@@ -584,6 +584,11 @@ impl Program {
     pub fn sets(&self, name: &str) -> usize {
         assignments(&self.stmts).get(name).copied().unwrap_or(0)
     }
+
+    /// Every name the code gives a value to.
+    pub fn assigned(&self) -> Vec<&str> {
+        assignments(&self.stmts).into_keys().collect()
+    }
 }
 
 // ───────────────────────── rules-view projection (ADR-0019) ─────────────────────────
@@ -2704,7 +2709,8 @@ pub struct Engine {
     pub project_root: PathBuf,
     pub caller_pkg: String,
     cache: HashMap<String, Arc<Service>>,
-    exports: HashMap<String, Vec<String>>,
+    /// What each package's manifest exports, or why it refuses the package.
+    exports: HashMap<String, Result<Option<Vec<String>>, String>>,
     secrets: Arc<dyn crate::secrets::SecretStore>,
     depth: usize,
     /// While spans are exported: the hop a run belongs to and the `invoke`
@@ -3527,34 +3533,19 @@ impl Engine {
             self.project_root.join("packages").join(pkg)
         }
     }
-    fn exports_of(&mut self, pkg: &str) -> Result<Vec<String>, String> {
-        if let Some(e) = self.exports.get(pkg) {
-            return Ok(e.clone());
+    /// What package `pkg` exports, None with no manifest; an error for a
+    /// package that its manifest refuses.
+    fn exports_of(&mut self, pkg: &str) -> Result<Option<Vec<String>>, String> {
+        if let Some(read) = self.exports.get(pkg) {
+            return read.clone();
         }
-        let manifest = self.pkg_dir(pkg).join("package.vjs");
-        let src = std::fs::read_to_string(&manifest).map_err(|_| {
-            format!(
-                "package {pkg:?} has no package.vjs manifest; cross-package invoke requires an EXPORTS list"
-            )
-        })?;
-        let prog = parse(&src).map_err(|e| format!("package {pkg} manifest: {e}"))?;
-        let list = prog
-            .surface
-            .iter()
-            .find(|e| e.name == "EXPORTS")
-            .map(|e| {
-                e.value
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default();
-        self.exports.insert(pkg.to_string(), list.clone());
-        Ok(list)
+        let shown = match pkg {
+            "default" => "package.vjs".to_string(),
+            _ => format!("packages/{pkg}/package.vjs"),
+        };
+        let read = crate::units::package_manifest(&self.pkg_dir(pkg), &shown).map(|m| m.map(|m| m.exports));
+        self.exports.insert(pkg.to_string(), read.clone());
+        read
     }
     /// The names an invoked service gives a value to: they land in the
     /// caller's pipeline (the flow page says where a value comes from).
@@ -3580,8 +3571,18 @@ impl Engine {
         if !valid(&pkg) || !valid(&svc) {
             return Err(format!("invalid service reference {name:?}"));
         }
-        if pkg != self.caller_pkg {
+        // no service of a refused package is called, by its own files either
+        let across = pkg != self.caller_pkg;
+        if across || pkg != "default" {
             let exports = self.exports_of(&pkg)?;
+            if !across {
+                return Ok((pkg, svc));
+            }
+            let Some(exports) = exports else {
+                return Err(format!(
+                    "package {pkg:?} has no package.vjs manifest; cross-package invoke requires an EXPORTS list"
+                ));
+            };
             if !exports.iter().any(|e| e == &svc) {
                 return Err(format!(
                     "service {pkg}:{svc} is not exported by package {pkg:?} (add {svc:?} to EXPORTS in its package.vjs, or talk to it over the bus)"
@@ -6658,6 +6659,14 @@ HEADERS = {Authorization: f"Bearer {secret("orders/token")}"}
         let prog = parse("invoke n:outer(v: 9)\n").unwrap();
         let ctx = run(&prog, &json!({}), &mut engine).unwrap();
         assert_eq!(ctx.emits, vec![("vx.deep".to_string(), json!({"r": 10}))]);
+        // a refused package: none of its services is called, by itself either
+        std::fs::write(pkg.join("package.vjs"), "ENABLED = 1\nEXPORTS = [\"outer\"]\n").unwrap();
+        for (caller, call) in [("default", "invoke n:outer(v: 9)\n"), ("n", "invoke inner(a: 1)\n")] {
+            let mut engine = Engine::live(root.clone(), caller.into());
+            let err = run(&parse(call).unwrap(), &json!({}), &mut engine).err().expect("refused");
+            let said = "packages/n/package.vjs: ENABLED is true or false, not 1";
+            assert_eq!(err.find(said).map(|_| ()), Some(()), "{err}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

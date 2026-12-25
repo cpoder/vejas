@@ -143,6 +143,164 @@ pub(crate) fn overlay_refusal(root: &Path, file: &str) -> Result<(), String> {
     ))
 }
 
+/// A file as its unit would load it: why `text` is refused as the file at
+/// `path` of the project `root`, or the warnings it loads with. Every door
+/// that writes a file asks before it writes. It needs no bus and no secret.
+pub(crate) fn checked(root: &Path, path: &Path, text: &str) -> Result<Vec<String>, String> {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("vpl") => check_detect(text),
+        Some("json") => checked_alone(path, text).map(|()| Vec::new()),
+        _ => checked_script(root, path, text),
+    }
+}
+
+/// `checked`, short of what the file asks of the others of its project.
+pub(crate) fn checked_alone(path: &Path, text: &str) -> Result<(), String> {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("vpl") => check_detect(text).map(drop),
+        Some("json") => serde_json::from_str::<Value>(text).map(drop).map_err(|e| format!("invalid JSON: {e}")),
+        _ => script_alone(path, text).map(drop),
+    }
+}
+
+/// The program of a script, once it parses and gives what is read of it when
+/// it is a manifest, a connector's or a package's.
+fn script_alone(path: &Path, src: &str) -> Result<vjs::Program, String> {
+    let prog = vjs::parse(src)?;
+    crate::connectors::manifest::check(&prog)?;
+    if is_package_manifest(path) {
+        manifest_of(&prog)?;
+    }
+    Ok(prog)
+}
+
+/// Whether `path` is the `package.vjs` of a package: a unit may have that name.
+fn is_package_manifest(path: &Path) -> bool {
+    let of_units = |dir: &std::ffi::OsStr| ["flows", "services", "connectors"].iter().any(|units| dir == *units);
+    path.file_name().is_some_and(|name| name == "package.vjs")
+        && !path.parent().and_then(Path::file_name).is_some_and(of_units)
+}
+
+/// `checked`, of a script: a flow, a service, a connector or a `package.vjs`.
+pub(crate) fn checked_script(root: &Path, path: &Path, src: &str) -> Result<Vec<String>, String> {
+    let prog = script_alone(path, src)?;
+    let pkg = pkg_of_path(root, path);
+    // the arguments of its invokes, against the services of its project
+    let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg.clone());
+    let problems = engine.check_invokes(&prog);
+    if !problems.is_empty() {
+        return Err(problems.join("\n"));
+    }
+    // what its emits set, against the sinks of its project (ADR-0043)
+    refuse_what_no_sink_carries(&prog, root, &pkg)?;
+    let kept = engine.kept_constants(&prog);
+    Ok([prog.warnings, kept].concat())
+}
+
+/// `checked`, of `after`, which an edit of the literal `name` made of
+/// `before`. What was wrong in the file already does not refuse the edit,
+/// unless it is in the manifest's value the edit gives: two wrong values are
+/// put right one after the other. A `package.vjs` has two values in all: an
+/// edit leaves it right or is refused.
+pub(crate) fn checked_edit(root: &Path, path: &Path, before: &str, after: &str, name: &str) -> Result<(), String> {
+    let Err(why) = checked(root, path, after) else { return Ok(()) };
+    if is_package_manifest(path) || checked(root, path, before).is_ok() {
+        return Err(why);
+    }
+    crate::connectors::manifest::check_edit(before, after, name)
+}
+
+/// The hash by which a file is known to the one who read it (`GET /file`), and
+/// by which the audit names what a write replaced and made.
+pub(crate) fn file_hash(text: &str) -> String {
+    review::sha256_hex(text)
+}
+
+/// A change made over what was read: `baseline` is the hash of the text the
+/// caller was given, when it names one. 409 when the file says something else
+/// now, with its hash. The caller holds the file's `decision_lock`.
+pub(crate) fn still_as_read(root: &Path, path: &Path, baseline: Option<&Value>) -> Result<(), Refused> {
+    let Some(baseline) = baseline else { return Ok(()) };
+    let baseline = baseline.as_str().ok_or("`baseline` is wanted, as a text")?;
+    let now = if path.exists() { file_hash(&shown_source(root, path)?) } else { String::new() };
+    if baseline == now {
+        return Ok(());
+    }
+    Err(Refused(409, json!({"error": "the file has changed since it was read", "hash": now}).to_string()))
+}
+
+/// The kinds of the audit records of a write of a whole file: through the file
+/// routes and tools, by a generation, a provisioning, an approved version.
+pub(crate) const FILE_WRITTEN: &str = "file-written";
+pub(crate) const FILE_GENERATED: &str = "file-generated";
+pub(crate) const PROVISIONED: &str = "provisioned";
+pub(crate) const VERSION_APPLIED: &str = "version-applied";
+pub(crate) const WHOLE_WRITES: [&str; 4] = [FILE_WRITTEN, FILE_GENERATED, PROVISIONED, VERSION_APPLIED];
+
+/// A whole file written by `/file/set` or `vejas_write_flow`, at a path
+/// `guard_path` gave: over what was read, checked, recorded, then reloaded.
+pub(crate) fn write_file(
+    registry: &Registry,
+    root: &Path,
+    path: &Path,
+    text: &str,
+    baseline: Option<&Value>,
+    actor: &str,
+) -> Result<Value, Refused> {
+    if path.extension().is_some_and(|ext| ext == "vjs") {
+        code_within("the content", text)?;
+    }
+    let warnings = {
+        let lock = decision_lock(root, &relative_to(root, path));
+        let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        still_as_read(root, path, baseline)?;
+        let warnings = checked(root, path, text)?;
+        write_recorded(root, path, text, FILE_WRITTEN, actor)?;
+        warnings
+    };
+    let (_, started, stopped) = reload(registry, root);
+    let mut answer = json!({"ok": true, "started": started, "stopped": stopped, "hash": file_hash(text)});
+    if !warnings.is_empty() {
+        answer["warnings"] = json!(warnings);
+    }
+    Ok(answer)
+}
+
+/// Write a file that `guard_path` gave (`write_unit`) and leave the audit's
+/// record of it. The caller holds the file's `decision_lock`.
+pub(crate) fn write_recorded(root: &Path, path: &Path, text: &str, kind: &str, actor: &str) -> Result<(), Refused> {
+    let before = fs::read_to_string(path).ok();
+    write_unit(root, path, text)?;
+    record_write(root, kind, path, actor, before.as_deref(), text);
+    Ok(())
+}
+
+/// The audit's record of a write of a file (ADR-0018): which file, by whom,
+/// the SHA-256 of what was there and of what is, its size. Never the text.
+pub(crate) fn record_write(root: &Path, kind: &str, path: &Path, actor: &str, before: Option<&str>, after: &str) {
+    let unit = flow_proc_name(root, path);
+    record_door(&unit, &json!({
+        "ts": now_secs(), "actor": actor, "kind": kind, "unit": unit, "file": relative_to(root, path),
+        "sha256_before": before.map(file_hash), "sha256_after": file_hash(after), "bytes": after.len(),
+    }));
+}
+
+/// The audit's record of a secret written: its name alone.
+pub(crate) fn record_secret(reference: &str, actor: &str) {
+    record_door("secrets", &json!({"ts": now_secs(), "actor": actor, "kind": "secret-set", "name": reference}));
+}
+
+/// Append the record of what a door wrote. Best effort, as a live promote: the
+/// write stands, and a record the audit does not take is logged.
+fn record_door(unit: &str, record: &Value) {
+    let written = bus::connect(&vejas_connector::bus_url!())
+        .map_err(|e| format!("NATS unreachable: {e}"))
+        .and_then(|bus| connectors::to_audit(&bus.jetstream(), unit, record));
+    if let Err(e) = written {
+        eprintln!("[vejas] audit: the {} record of {unit} was not written: {e}", record["kind"].as_str().unwrap_or("?"));
+    }
+}
+
 /// What a door that changes a value, or tries a change, takes: the fields it
 /// reads. A door that reads `value` wants it.
 pub(crate) const SET_FIELDS: &[&str] = &["file", "name", "key", "value"];
@@ -161,12 +319,7 @@ pub(crate) struct Edit<'a> {
 /// that the door does not read is refused by name, and so is one it wants and
 /// does not find. A `value` written as null is a value.
 pub(crate) fn edit_of<'a>(body: &'a Value, fields: &[&str]) -> Result<Edit<'a>, String> {
-    let read = fields.join(", ");
-    let given = body.as_object().ok_or_else(|| format!("an object is wanted, with the fields {read}"))?;
-    if let Some(other) = given.keys().find(|field| !fields.contains(&field.as_str())) {
-        let other: String = other.chars().take(64).collect();
-        return Err(format!("`{other}` is not a field here (the fields are {read})"));
-    }
+    let given = only_fields(body, fields)?;
     let text = |field: &str| {
         given.get(field).and_then(Value::as_str).ok_or_else(|| format!("`{field}` is wanted, as a text"))
     };
@@ -176,6 +329,32 @@ pub(crate) fn edit_of<'a>(body: &'a Value, fields: &[&str]) -> Result<Edit<'a>, 
         None => &Value::Null,
     };
     Ok(Edit { file: text("file")?, name: text("name")?, key: vjs::edit_key(&body["key"])?, value })
+}
+
+/// The fields of a request that changes something, none passed over: another
+/// than `fields` is refused by name.
+pub(crate) fn only_fields<'a>(body: &'a Value, fields: &[&str]) -> Result<&'a serde_json::Map<String, Value>, String> {
+    let read = fields.join(", ");
+    let given = body.as_object().ok_or_else(|| format!("an object is wanted, with the fields {read}"))?;
+    match given.keys().find(|field| !fields.contains(&field.as_str())) {
+        Some(other) => {
+            let other: String = other.chars().take(64).collect();
+            Err(format!("`{other}` is not a field here (the fields are {read})"))
+        }
+        None => Ok(given),
+    }
+}
+
+/// How many events a check replays: 20 when `n` is not given, else the whole
+/// number above 0 it gives.
+pub(crate) fn replay_count(body: &Value) -> Result<usize, String> {
+    match body.get("n") {
+        None => Ok(20),
+        Some(n) => match n.as_u64() {
+            Some(n) if n > 0 => Ok(usize::try_from(n).unwrap_or(usize::MAX)),
+            _ => Err("`n` is a whole number above 0".into()),
+        },
+    }
 }
 
 /// A write of one literal made directly, from the panel or a tool: a version
@@ -191,6 +370,9 @@ pub(crate) fn set_literal_now(
     value: &Value,
     actor: &str,
 ) -> Result<Value, Refused> {
+    // one change of a file at a time on this instance
+    let lock = decision_lock(root, file);
+    let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if cluster::clustered() || flow_runs_version(root, file) {
         return promote_version(root, file, name, key, value, actor);
     }
@@ -203,10 +385,9 @@ pub(crate) fn set_literal_now(
     }
     let key = vjs::audit_key(&src, name, key);
     code_within("the patched flow", &new_src)?;
-    // a connector's literal is checked before its file is written
-    crate::connectors::manifest::check_edit(&src, &new_src, name).map_err(|e| Refused(422, e))?;
+    checked_edit(root, &path, &src, &new_src, name)?;
     let rel = unit_rel(root, &path).ok_or("path not allowed")?;
-    fs::write(&path, &new_src).map_err(|e| Refused(500, e.to_string()))?;
+    write_whole(&path, &new_src).map_err(|e| Refused(500, e))?;
     let pair = paired(&new_src, name, key.as_str());
     let promote = Promote { file: &rel, name, key: &key, before: before.as_ref(), after: value, actor, parent: None, takes_back: None, pair };
     record_promote(root, &promote, None);
@@ -223,7 +404,7 @@ fn unchanged() -> Value {
 fn flow_runs_version(root: &Path, file: &str) -> bool {
     let Some(path) = flow_file(root, file) else { return false };
     let (Some(rel), Ok(src)) = (unit_rel(root, &path), fs::read_to_string(&path)) else { return false };
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let store = bus::connect(&url)
         .map_err(|e| e.to_string())
         .and_then(|bus| versions::open_store(&bus.jetstream()));
@@ -248,7 +429,7 @@ fn promote_version(
     let rel = unit_rel(root, &path).ok_or("path not allowed")?;
     let baseline = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let unit = flow_proc_name(root, &path);
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let unwritten = |why: String| Refused(503, format!("the promote wrote nothing: {why}"));
     let js = bus::connect(&url).map_err(|e| unwritten(format!("NATS unreachable: {e}")))?.jetstream();
     let store = versions::open_store(&js).map_err(unwritten)?;
@@ -263,7 +444,7 @@ fn promote_version(
     }
     let key = vjs::audit_key(&current, name, key);
     code_within("the patched flow", &new_src)?;
-    crate::connectors::manifest::check_edit(&current, &new_src, name).map_err(|e| Refused(422, e))?;
+    checked_edit(root, &path, &current, &new_src, name)?;
     let parent = versions::hash_content(&baseline);
     let pair = paired(&new_src, name, key.as_str());
     let promote = Promote { file: &rel, name, key: &key, before: before.as_ref(), after: value, actor, parent: Some(&parent), takes_back: None, pair };
@@ -381,32 +562,51 @@ pub(crate) const PROMOTE_INTENT: &str = "promote-intent";
 /// every name of one file, a link's included, takes the same lock.
 pub(crate) fn decision_lock(root: &Path, file: &str) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
-    let key = guard_path(root, file).map_or_else(|| file.to_string(), |path| real_file(&path).display().to_string());
+    // of a file not written yet, its folder's links followed, as they are
+    // once it is there
+    let named = |path: PathBuf| {
+        let in_dir = || Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?));
+        path.canonicalize().ok().or_else(in_dir).unwrap_or_else(|| real_file(&path)).display().to_string()
+    };
+    let key = guard_path(root, file).map_or_else(|| file.to_string(), named);
     let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     locks.entry(key).or_default().clone()
 }
 
 /// Write a file whole or not at all: the text to a file beside it, then a
 /// rename over it, so that no reader sees it half written. It keeps the
-/// file's permissions. A link stays a link: the file it leads to is written,
-/// beside itself. The caller has checked the path (`guard_path`), the file a
-/// link leads to included.
+/// file's permissions, and a file that they keep from being written is not.
+/// A link stays a link: the file it leads to is written, beside itself. Where
+/// no file can be put in its place (a folder that takes none, a file that is
+/// a mount of its own), the file itself is written. The caller has checked
+/// the path (`guard_path`), the file a link leads to included.
 pub(crate) fn write_whole(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::{ErrorKind, Write as _};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let path = &real_file(path);
     let name = path.file_name().ok_or("no file name")?.to_string_lossy();
+    let there = match fs::OpenOptions::new().write(true).open(path) {
+        Ok(file) => Some(file),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(e.to_string()),
+    };
     // not a `.vjs`: nothing reads it as a unit
     let tmp = path.with_file_name(format!(".{name}.{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-    let written = fs::write(&tmp, text).and_then(|()| match fs::metadata(path) {
-        Ok(meta) => fs::set_permissions(&tmp, meta.permissions()),
-        Err(_) => Ok(()),
+    let written = fs::write(&tmp, text).and_then(|()| match &there {
+        Some(file) => fs::set_permissions(&tmp, file.metadata()?.permissions()),
+        None => Ok(()),
     });
-    match written.and_then(|()| fs::rename(&tmp, path)) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            Err(e.to_string())
+    let Err(e) = written.and_then(|()| fs::rename(&tmp, path)) else { return Ok(()) };
+    let _ = fs::remove_file(&tmp);
+    let closed = matches!(
+        e.kind(),
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem | ErrorKind::ResourceBusy | ErrorKind::CrossesDevices
+    );
+    match there {
+        Some(mut file) if closed => {
+            file.write_all(text.as_bytes()).and_then(|()| file.set_len(text.len() as u64)).map_err(|e| e.to_string())
         }
+        _ => Err(e.to_string()),
     }
 }
 
@@ -442,7 +642,7 @@ pub(crate) fn record_promote(root: &Path, promote: &Promote, kind: Option<&str>)
     let Some(path) = guard_path(root, promote.file) else { return };
     let unit = flow_proc_name(root, &path);
     let name = promote.name;
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let Ok(bus) = bus::connect(&url) else {
         eprintln!(
             "[vejas] audit: NATS unreachable — live promote of {name} not recorded \
@@ -482,7 +682,7 @@ pub(crate) fn rollback_literal(
     // one rollback or approval of a file at a time on this instance
     let lock = decision_lock(root, file);
     let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let unwritten = |why: String| Refused(503, format!("the rollback wrote nothing: {why}"));
     let js = bus::connect(&url).map_err(|e| unwritten(format!("NATS unreachable: {e}")))?.jetstream();
     let on_file = fs::read_to_string(&path).map_err(|e| e.to_string())?;
@@ -515,6 +715,7 @@ pub(crate) fn rollback_literal(
     let asked = rollback::Asked { name, key, of_file: &of_file, on_file: &on_file, runs: &runs, versioned: overlay };
     let back = rollback::rolled_back(&records, &asked)?;
     code_within("the patched flow", &back.source)?;
+    checked_edit(root, &path, &runs, &back.source, name)?;
     let after = back.restored.clone().unwrap_or(Value::Null);
     // a rollback of a version is a change made as one, one of the file is not
     let parent = store.is_some().then(|| versions::hash_content(&on_file));
@@ -638,7 +839,9 @@ pub(crate) fn guard_path(root: &Path, rel: &str) -> Option<PathBuf> {
     if !(ok_dir && ok_ext) {
         return None;
     }
-    let p = root.join(rel);
+    // one spelling of a file for its lock, its record and what reads them: a
+    // doubled `/` and a `.` between two are left out
+    let p: PathBuf = root.join(rel).components().collect();
     // Symlink defense: the string checks above stop `..`, absolute escapes and
     // wrong extensions, but a symlink whose NAME ends `.vjs`/`.json` and sits in
     // an allowed dir would still pass them, and fs::read/write would follow it —
@@ -647,8 +850,8 @@ pub(crate) fn guard_path(root: &Path, rel: &str) -> Option<PathBuf> {
     // the real root; reject anything that escapes. An existing path is
     // canonicalized whole (catches a symlinked FILE); a not-yet-existing path (a
     // new file being written) has the nearest folder that exists canonicalized
-    // (catches a symlinked directory in the chain). We return the original `p` — callers only fs-read/
-    // write it — so no caller's path form changes; the check is the guard.
+    // (catches a symlinked directory in the chain). We return `p`, not what
+    // its links lead to: callers only fs-read/write it; the check is the guard.
     let canon_root = root.canonicalize().ok()?;
     let there = p.ancestors().find(|part| part.symlink_metadata().is_ok())?;
     let resolved = there.canonicalize().ok()?.join(p.strip_prefix(there).ok()?);
@@ -685,12 +888,12 @@ pub(crate) fn make_unit_dir(root: &Path, path: &Path) -> Result<bool, String> {
 /// write that fails leaves no folder that it made.
 pub(crate) fn write_unit(root: &Path, path: &Path, content: &str) -> Result<(), Refused> {
     let made = make_unit_dir(root, path).map_err(|e| Refused(400, e))?;
-    fs::write(path, content).map_err(|e| {
+    write_whole(path, content).map_err(|e| {
         if let Some(dir) = path.parent().filter(|_| made) {
             // takes an empty folder only
             let _ = fs::remove_dir(dir);
         }
-        Refused(500, e.to_string())
+        Refused(500, e)
     })
 }
 
@@ -754,6 +957,46 @@ pub(crate) fn read_detect(root: &Path, rel: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_is_checked_as_its_unit_loads_it_and_over_what_was_read() {
+        let root = std::env::temp_dir().join(format!("vejas-checked-{}", std::process::id()));
+        fs::create_dir_all(root.join("flows")).unwrap();
+        fs::create_dir_all(root.join("connectors")).unwrap();
+        fs::write(root.join("connectors/out.vjs"), "driver \"http-out\"\nURL = \"http://x\"\nSUBJECT = \"vx.o\"\n").unwrap();
+        let path = root.join("flows/a.vjs");
+        let flow = |options: &str| format!("source \"vx.a\"\nemit \"vx.o\", {{id: event.id}}{options}\n");
+        assert_eq!(checked(&root, &path, &flow("")), Ok(Vec::new()));
+        assert!(checked(&root, &path, &flow(", {key: event.id}")).unwrap_err().contains("this emit sets the key"));
+        assert!(checked(&root, &root.join("flows/a.json"), "{").unwrap_err().starts_with("invalid JSON"));
+        assert!(checked(&root, &root.join("detects/a.vpl"), "nonsense {").is_err());
+        // a package's manifest, and a flow of that name
+        let manifest = root.join("packages/p/package.vjs");
+        assert_eq!(checked(&root, &manifest, "ENABLED = false\n"), Ok(Vec::new()));
+        let refused = |on: &str| Err(format!("ENABLED is true or false, not {on}"));
+        assert_eq!(checked(&root, &manifest, "ENABLED = 1\n").map(drop), refused("1"));
+        assert_eq!(checked(&root, &root.join("flows/package.vjs"), "ENABLED = 1\n"), Ok(Vec::new()));
+        assert_eq!(checked_edit(&root, &manifest, "ENABLED = 1\n", "ENABLED = 2\n", "ENABLED"), refused("2"));
+        assert_eq!(checked_edit(&root, &manifest, "ENABLED = 1\n", "ENABLED = true\n", "ENABLED"), Ok(()));
+
+        fs::write(&path, flow("")).unwrap();
+        let read = json!(file_hash(&flow("")));
+        assert!(still_as_read(&root, &path, None).is_ok());
+        assert!(still_as_read(&root, &path, Some(&read)).is_ok());
+        fs::write(&path, flow(" ")).unwrap();
+        let Err(Refused(409, why)) = still_as_read(&root, &path, Some(&read)) else { panic!("a moved file is written over") };
+        assert!(why.contains("changed since it was read") && why.contains(&file_hash(&flow(" "))), "{why}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_replay_counts_whole_events_above_0() {
+        assert_eq!(replay_count(&json!({})), Ok(20));
+        assert_eq!(replay_count(&json!({"n": 3})), Ok(3));
+        for n in [json!(0), json!(-1), json!(2.5), json!("3"), Value::Null] {
+            assert!(replay_count(&json!({"n": n})).is_err(), "{n}");
+        }
+    }
 
     #[test]
     fn a_change_takes_the_fields_its_door_reads_and_no_other() {

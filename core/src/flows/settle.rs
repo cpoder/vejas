@@ -126,7 +126,7 @@ pub(crate) fn settle(
                         };
                     }
                     Err(de) => {
-                        said = format!("{error}, and its dead letter failed: {de}; it waits in hand");
+                        said = unwritten(&error, &de);
                         refused = Some((carried, de));
                     }
                 }
@@ -305,7 +305,7 @@ fn letter_unrun(
             eprintln!("[vejas] {name}: stream seq {seq}: {err}: a dead letter");
             format!("{err} — dead-lettered")
         }
-        Err(de) => format!("{err}, and its dead letter failed: {de}; it waits in hand"),
+        Err(de) => unwritten(&err, de),
     };
     metrics::observe(name, false, 0, 0.0);
     if metrics::observing() {
@@ -326,6 +326,16 @@ fn letter_unrun(
             }
             owed.keep(unit, msg, mark, attempts, err, hop.context(), refusal);
         }
+    }
+}
+
+/// The letter of a run that died earlier, written now that the queue takes it,
+/// in the trace: a hop under that run.
+pub(crate) fn late_letter(unit: &str, file: &Arc<str>, msg: &bus::Message, version: &Arc<str>, died_in: &trace::Context, err: &str) {
+    if metrics::observing() {
+        let hop = trace::Hop::begin(Some(died_in.clone()));
+        let span = hop_span(&hop, unit, file, msg, version, None, metrics::now_nanos());
+        record::end(span.attr("vejas.dlq", true).failed(err.to_string()), record::Extras::new());
     }
 }
 

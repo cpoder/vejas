@@ -215,8 +215,8 @@ fn floor(text: &str, mut at: usize) -> usize {
 
 /// What a letter keeps of its error, in bytes.
 const LAST_ERROR: usize = 4096;
-/// The same, of a letter that has nothing else left to cut.
-const SHORT_ERROR: usize = 1024;
+/// The same at least, of a letter over its limit.
+const SHORT_ERROR: usize = 64;
 
 fn bounded(error: &mut String, most: usize) {
     if error.len() > most {
@@ -233,51 +233,66 @@ fn kept_error(error: &str) -> String {
     error
 }
 
-/// A letter and its JSON within `limit` bytes. Bytes that are no text are
-/// kept whole for as long as they fit, beside the beginning of the text when
-/// the whole text does not. Past that the letter is `cut`: the text is what
-/// fits of it, to be read and not replayed, and the bytes are not there. With
-/// no text left, what came with the message goes (`carried`), then the error
-/// is cut to [`SHORT_ERROR`]: a letter is refused for its size only under a
-/// limit of a few KB.
-fn fitted(mut letter: Value, limit: usize) -> Result<(Value, Vec<u8>), String> {
+/// A letter's JSON within `limit` bytes. What a replay can do without goes
+/// first: the trace's state, the end of a long error, the text of bytes kept
+/// whole beside it but for its beginning, then the trace if the rest then
+/// fits. Past that the letter is `cut`, to be read and not replayed: what came
+/// with the message goes (`carried`) when the payload is then whole, or when
+/// it takes over an eighth of the limit, then the bytes for their text, then
+/// the end of the text. A letter is over a limit only when that is less than
+/// about 500 bytes and its subject.
+fn fitted(letter: &Value, limit: usize) -> Result<Vec<u8>, String> {
     let written = |letter: &Value| serde_json::to_vec(letter).map_err(|e| e.to_string());
-    let mut body = written(&letter)?;
-    if body.len() > limit && letter.get("payload_base64").is_some() {
-        let text = letter["payload"].as_str().unwrap_or_default().to_string();
+    let body = written(letter)?;
+    if body.len() <= limit {
+        return Ok(body);
+    }
+    let mut letter = letter.clone();
+    let share = limit / 8;
+    let over = |letter: &Value| written(letter).map(|body| body.len().saturating_sub(limit));
+    // with its name, quotes, colon and comma
+    let taken = |letter: &Value, field: &str| letter.get(field).map_or(0, |value| field.len() + 4 + value.to_string().len());
+    let without = |letter: &mut Value, field: &str| letter.as_object_mut().and_then(|fields| fields.remove(field));
+    let text = letter["payload"].as_str().unwrap_or_default().to_string();
+    let bytes = letter.get("payload_base64").is_some();
+
+    without(&mut letter, "tracestate");
+    if let Some(Value::String(error)) = letter.get_mut("last_error") {
+        bounded(error, share.max(SHORT_ERROR));
+    }
+    if taken(&letter, "masked") > share {
+        letter["masked"] = "whole".into();
+    }
+    if bytes {
         letter["payload"] = text[..floor(&text, BEGINNING)].into();
-        body = written(&letter)?;
-        if body.len() > limit {
-            if let Some(fields) = letter.as_object_mut() {
-                fields.remove("payload_base64");
-            }
-            letter["payload"] = text.into();
-            letter["cut"] = true.into();
-            body = written(&letter)?;
+    }
+    if (1..=taken(&letter, "traceparent")).contains(&over(&letter)?) {
+        without(&mut letter, "traceparent");
+    }
+    if over(&letter)? > 0 {
+        letter["cut"] = true.into();
+        let carried = taken(&letter, "carried");
+        if carried > share || over(&letter)? <= carried {
+            without(&mut letter, "carried");
         }
     }
-    while body.len() > limit {
+    if bytes && over(&letter)? > 0 {
+        without(&mut letter, "payload_base64");
+        letter["payload"] = text.into();
+    }
+    loop {
+        let body = written(&letter)?;
+        if body.len() <= limit {
+            return Ok(body);
+        }
         let text = letter["payload"].as_str().unwrap_or_default();
         if text.is_empty() {
-            if letter.as_object_mut().and_then(|fields| fields.remove("carried")).is_none() {
-                let Some(mut error) = letter["last_error"].as_str().filter(|e| e.len() > SHORT_ERROR).map(str::to_string) else {
-                    return Err(format!("a letter of {} bytes without its payload is over the server's limit", body.len()));
-                };
-                bounded(&mut error, SHORT_ERROR);
-                letter["last_error"] = error.into();
-            }
-            letter["cut"] = true.into();
-            body = written(&letter)?;
-            continue;
+            return Err(format!("a letter of {} bytes without its payload is over the limit of {limit}", body.len()));
         }
         // escaping may make the text take more room in the letter than its bytes
         let keep = floor(text, text.len() * (limit - limit / 10) / body.len());
-        let cut = text[..keep].to_string();
-        letter["payload"] = cut.into();
-        letter["cut"] = true.into();
-        body = written(&letter)?;
+        letter["payload"] = text[..keep].to_string().into();
     }
-    Ok((letter, body))
 }
 
 type Places = fn(&str) -> Vec<(usize, usize)>;
@@ -316,11 +331,18 @@ fn places_kept(payload: &str, places: &[(usize, usize)]) -> Option<Value> {
     Some(kept.into())
 }
 
+/// The bytes a message of the queue's stream may have, headers included, when
+/// the stream has a limit of its own.
+fn message_limit(js: &bus::JetStream) -> Option<usize> {
+    let stream = names::stream_of(js, Record::Letters).ok()?;
+    let own = js.stream_fill(stream).ok()??.max_msg_size?;
+    usize::try_from(own).ok().filter(|&own| own < js.max_payload())
+}
+
 /// Store a letter in the DLQ and announce it. The trace the message died in
 /// (ADR-0034): a replay continues it, so the death and the second chance read
-/// as one story. Never at the cost of the letter: if its headers push the
-/// letter past the server's limit, it goes without them. Nor does a payload
-/// near that limit cost the letter ([`fitted`]).
+/// as one story. A letter is made to fit ([`fitted`]) the server's limit, or
+/// the smaller one of the queue's stream when it refuses the letter for good.
 /// `id`, when given, is the letter's `Nats-Msg-Id`, and the limit leaves it
 /// room. Ok(false) when the stream dropped the letter for a duplicate of one
 /// with that id: nothing is announced then.
@@ -343,27 +365,26 @@ fn park(
             letter["masked"] = masked;
         }
     }
-    let headers = Envelope { id: id.map(str::to_string), ..Envelope::default() };
-    let limit = js.room(&headers);
-    let (mut letter, mut body) = fitted(letter, limit)?;
     if let Some(t) = trace {
-        for (name, value) in [("traceparent", Some(t.traceparent())), ("tracestate", t.state.clone())] {
-            let Some(value) = value else { continue };
-            letter[name] = value.into();
-            let traced = serde_json::to_vec(&letter).map_err(|e| e.to_string())?;
-            if traced.len() > limit {
-                break;
-            }
-            body = traced;
+        letter["traceparent"] = t.traceparent().into();
+        if let Some(state) = &t.state {
+            letter["tracestate"] = state.clone().into();
         }
     }
+    let headers = Envelope { id: id.map(str::to_string), ..Envelope::default() };
     let dlq_subject = format!("{}.{}", names::here().dlq_root, dlq_unit_token(unit));
-    let duplicate = if headers.is_empty() {
-        js.publish(&dlq_subject, body).map(|_| false).map_err(|e| e.to_string())
-    } else {
-        js.publish_carrying(&dlq_subject, body, &headers).map(|stored| stored.duplicate).map_err(|r| r.error)
+    let store = |limit: usize| {
+        let body = fitted(&letter, limit).map_err(|error| bus::Refusal { error, lasting: false })?;
+        js.publish_carrying(&dlq_subject, body, &headers)
     };
-    if duplicate.inspect_err(|_| count_refused(unit))? {
+    let room = js.room(&headers);
+    let mut stored = store(room);
+    if stored.as_ref().is_err_and(|refused| refused.lasting) {
+        if let Some(own) = message_limit(js) {
+            stored = store(own.saturating_sub(js.max_payload().saturating_sub(room)));
+        }
+    }
+    if stored.inspect_err(|_| count_refused(unit)).map_err(|refused| refused.error)?.duplicate {
         return Ok(false);
     }
     announce_dead_letter(js, unit, subject, attempts, version, trace);
@@ -427,7 +448,7 @@ fn dlq_events_subject() -> String {
 /// At most one event per unit per this many seconds, so that a burst of poison
 /// wakes a reader once and not ten thousand times. 0 announces every letter.
 fn dlq_event_gap() -> u64 {
-    std::env::var("VEJAS_DLQ_EVENT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60)
+    crate::environment::number("VEJAS_DLQ_EVENT_SECS")
 }
 
 /// The events due now. Each carries `count`, the dead letters it stands for, so
@@ -612,17 +633,15 @@ mod tests {
         assert_eq!((letter["first_seen"].as_u64(), letter["dead_at"].as_u64()), (Some(900), Some(1000)));
         let whole = bus::base64(&bytes);
         // room for both
-        let (kept, _) = fitted(letter.clone(), 100_000).unwrap();
+        let kept = within(&letter, 100_000);
         assert_eq!(kept["payload_base64"], whole.as_str());
         assert_eq!(kept["payload"], String::from_utf8_lossy(&bytes).as_ref());
         // room for the bytes and the beginning of the text
-        let (kept, body) = fitted(letter.clone(), 8000).unwrap();
-        assert!(body.len() <= 8000);
+        let kept = within(&letter, 8000);
         assert_eq!(kept["payload_base64"], whole.as_str());
         assert!(kept["payload"].as_str().unwrap().len() <= BEGINNING && kept.get("cut").is_none());
         // room for neither: cut, to be read and not replayed
-        let (kept, body) = fitted(letter, 3000).unwrap();
-        assert!(body.len() <= 3000);
+        let kept = within(&letter, 3000);
         assert!(kept.get("payload_base64").is_none() && kept["cut"] == true);
         assert!(kept["payload"].as_str().unwrap().len() > BEGINNING);
     }
@@ -704,17 +723,72 @@ mod tests {
         assert_eq!(take_due_dlq_events(&mut pending, 1001, 0).len(), 1, "gap 0 lets flow:a through");
     }
 
+    /// What `letter` keeps within `limit`, read back.
+    fn within(letter: &Value, limit: usize) -> Value {
+        let body = fitted(letter, limit).unwrap();
+        assert!(body.len() <= limit, "{} of {limit}", body.len());
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    fn with_headers(payload: &str, headers: usize, error: usize) -> Value {
+        let carried = Envelope { key: Some("k".into()), headers: vec![("h".into(), "v".repeat(headers))], ..Envelope::default() };
+        let mut letter = message_letter(&died(payload.as_bytes(), &carried), 1000);
+        letter["last_error"] = "e".repeat(error).into();
+        letter["traceparent"] = "t".repeat(55).into();
+        letter["tracestate"] = "s".repeat(500).into();
+        letter
+    }
+
     #[test]
-    fn a_letter_with_no_text_left_to_cut_drops_what_came_with_the_message_then_most_of_its_error() {
-        let carried = Envelope { headers: vec![("h".into(), "v".repeat(5000))], ..Envelope::default() };
-        let mut letter = letter_of(&died(b"", &carried), 1000);
-        let (kept, body) = fitted(letter.clone(), 2000).unwrap();
-        assert!(body.len() <= 2000 && kept["cut"] == true && kept.get("carried").is_none());
-        assert_eq!(kept["last_error"], "boom");
-        letter["last_error"] = "e".repeat(4000).into();
-        let (kept, body) = fitted(letter, 2000).unwrap();
-        assert!(body.len() <= 2000 && kept.get("carried").is_none());
-        assert_eq!(kept["last_error"].as_str().unwrap().len(), SHORT_ERROR);
+    fn a_letter_over_its_limit_loses_first_what_a_replay_can_do_without() {
+        // the state of the trace and the end of the error
+        let letter = with_headers(&"p".repeat(6000), 100, 4000);
+        let kept = within(&letter, 8000);
+        for field in ["payload", "carried", "traceparent"] {
+            assert_eq!(kept[field], letter[field], "{field}");
+        }
+        assert!(kept.get("cut").is_none() && kept.get("tracestate").is_none());
+        assert_eq!(kept["last_error"].as_str().unwrap().len(), 1000);
+        // then the trace, when that is enough
+        let mut letter = with_headers("p", 100, 10);
+        let limit = letter.to_string().len() - 550;
+        let kept = within(&letter, limit);
+        for field in ["tracestate", "traceparent"] {
+            assert!(kept.get(field).is_none(), "{field}");
+            letter.as_object_mut().unwrap().remove(field);
+        }
+        assert_eq!(kept, letter);
+    }
+
+    #[test]
+    fn large_headers_go_before_the_payload_and_small_ones_stay_beside_a_cut_one() {
+        // more headers than the limit leaves room for: the payload is whole
+        let kept = within(&with_headers("a short payload", 7900, 10), 8000);
+        assert!(kept["payload"] == "a short payload" && kept["cut"] == true && kept.get("carried").is_none(), "{kept}");
+        // two large ones: the payload has the room
+        let kept = within(&with_headers(&"p".repeat(9000), 7900, 10), 8000);
+        assert!(kept["payload"].as_str().unwrap().len() > 6000 && kept.get("carried").is_none());
+        // a large payload with its key and a few headers, which say which message it was
+        let letter = with_headers(&"p".repeat(9000), 100, 10);
+        let kept = within(&letter, 8000);
+        assert!(kept["payload"].as_str().unwrap().len() > 6000 && kept["cut"] == true);
+        assert_eq!((&kept["carried"], &kept["traceparent"]), (&letter["carried"], &letter["traceparent"]));
+        // no payload, and headers alone over the limit
+        let kept = within(&with_headers("", 7900, 10), 8000);
+        assert!(kept["payload"] == "" && kept["cut"] == true && kept.get("carried").is_none());
+    }
+
+    #[test]
+    fn a_letter_fits_a_small_limit_with_a_part_of_its_payload_and_of_its_error() {
+        let mut letter = with_headers(&"\n\u{1}é".repeat(1000), 300, 4000);
+        letter["masked"] = serde_json::json!(vec![[1000, 10]; PLACES_MAX]);
+        for limit in [600, 900, 2000, 8000] {
+            let kept = within(&letter, limit);
+            assert!(!kept["payload"].as_str().unwrap().is_empty() && kept["cut"] == true, "{limit}: {kept}");
+            assert!((SHORT_ERROR - 2..=limit / 8).contains(&kept["last_error"].as_str().unwrap().len()), "{limit}: {kept}");
+            assert_eq!(kept["masked"] == "whole", limit < 8000, "{limit}: places that take too much room are the payload whole");
+        }
+        assert!(fitted(&letter, 200).unwrap_err().contains("over the limit of 200"));
     }
 
     #[test]

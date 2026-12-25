@@ -13,7 +13,7 @@ use serde_json::Value;
 use vejas_connector::settings::letters_apart;
 use crate::canary::envelope_given;
 use crate::detects::check_detect;
-use crate::flows::refuse_what_no_sink_carries;
+use crate::files::checked_script;
 use crate::units::{pkg_of_path, project_of, vejas_root};
 use crate::{secrets, vjs};
 
@@ -192,22 +192,10 @@ fn check(files: &[PathBuf], verdict: fn(&Path, &str) -> Result<Vec<String>, Stri
     status
 }
 
-/// The verdict on a script, and its warnings.
+/// The verdict on a script, and its warnings: that of every door that writes
+/// one (`files::checked`), in the project the script is in.
 fn check_script(file: &Path, src: &str) -> Result<Vec<String>, String> {
-    let prog = vjs::parse(src)?;
-    crate::connectors::manifest::check(&prog)?;
-    let project = project_of(file);
-    let pkg = pkg_of_path(&project, file);
-    // the arguments of its invokes, against the services of its project
-    let mut engine = vjs::Engine::shadow(project.clone(), pkg.clone());
-    let problems = engine.check_invokes(&prog);
-    if !problems.is_empty() {
-        return Err(problems.join("\n"));
-    }
-    // what its emits set, against the sinks of its project (ADR-0043)
-    refuse_what_no_sink_carries(&prog, &project, &pkg)?;
-    let kept = engine.kept_constants(&prog);
-    Ok([prog.warnings, kept].concat())
+    checked_script(&project_of(file), file, src)
 }
 
 /// The text of a file, or why it cannot be read, with its name.
@@ -384,7 +372,7 @@ mod tests {
             assert_eq!(asked(&[writing]), Err(format!("`{writing}` is no command of vejas-runtime")));
         }
         assert_eq!(asked(&["-x"]), Err("`-x` is no option of vejas-runtime".into()));
-        assert_eq!(["", "vjs-test", "vjs-tset", "jvs-test!"].map(|word| letters_apart(word, "vjs-test")), [8, 0, 2, 3]);
+        assert_eq!(["", "vjs-test", "vjs-tset", "jvs-test!"].map(|word| letters_apart(word, "vjs-test")), [8, 0, 1, 2]);
     }
 
     #[test]

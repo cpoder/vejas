@@ -98,7 +98,7 @@ fn say_holders(connectors: &mut [Value], detects: &mut [Value]) {
     if waiting.is_empty() {
         return;
     }
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let keys: Vec<String> = waiting.iter().map(|(_, key)| key.clone()).collect();
     // a thread of its own: a frozen server answers in many seconds, and the
     // topology does not wait for it

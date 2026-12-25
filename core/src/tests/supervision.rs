@@ -147,10 +147,12 @@ fn a_stop_waits_for_what_owes_its_end_and_no_longer_than_its_bound() {
 #[test]
 fn a_stop_waits_as_long_as_vejas_stop_secs_says() {
     let of = |set: &str| stop_wait_from(Some(set.to_string()));
-    assert_eq!(stop_wait_from(None), Ok(Duration::from_secs(5)));
+    for unset in [stop_wait_from(None), of(""), of(" ")] {
+        assert_eq!(unset, Ok(Duration::from_secs(5)));
+    }
     assert_eq!(of("1"), Ok(Duration::from_secs(1)));
     assert_eq!(of(" 600 "), Ok(Duration::from_secs(600)));
-    for bad in ["0", "601", "1.5", "-1", "30s", ""] {
+    for bad in ["0", "601", "1.5", "-1", "30s"] {
         assert!(of(bad).is_err_and(|why| why.contains("VEJAS_STOP_SECS")), "{bad:?}");
     }
     assert_eq!(
@@ -548,7 +550,7 @@ fn a_package_that_does_not_run_serves_nothing() {
         fs::write(path, src).unwrap();
     };
     // a package, its manifest, and what is said of it when it is refused
-    let packages: [(&str, Option<&str>, Option<&str>); 7] = [
+    let packages: [(&str, Option<&str>, Option<&str>); 14] = [
         ("bare", None, None),
         ("silent", Some("NAME = \"silent\"\n"), None),
         ("on", Some("ENABLED = true\n"), None),
@@ -556,6 +558,13 @@ fn a_package_that_does_not_run_serves_nothing() {
         ("text", Some("ENABLED = \"false\"\n"), Some("ENABLED is true or false, not \"false\"")),
         ("twice", Some("ENABLED = true\nENABLED = false\n"), Some("line 2: the constant ENABLED is written twice, first on line 1")),
         ("broken", Some("ENABLED = \n"), Some("line ")),
+        ("close", Some("enabled = false\n"), Some("enabled is no name of a manifest; did you mean ENABLED?")),
+        ("short", Some("ENABLE = false\n"), Some("ENABLE is no name of a manifest; did you mean ENABLED?")),
+        ("export", Some("EXPORT = [\"a\"]\n"), Some("EXPORT is no name of a manifest; did you mean EXPORTS?")),
+        ("one", Some("EXPORTS = \"a\"\n"), Some("EXPORTS is a list of texts, not \"a\"")),
+        ("mixed", Some("EXPORTS = [\"a\", 1]\n"), Some("EXPORTS is a list of texts, not [")),
+        ("made", Some("EXPORTS = [upper(\"a\")]\n"), Some("EXPORTS is a list of texts, written once as it is")),
+        ("noted", Some("OWNER = \"ops\"\nREPORTS = 2\nEXPORTS = []\n"), None),
     ];
     for (pkg, manifest, _) in packages {
         if let Some(manifest) = manifest {
@@ -567,7 +576,7 @@ fn a_package_that_does_not_run_serves_nothing() {
         }
         write(&format!("packages/{pkg}/flows/_draft.vjs"), "api \"GET /draft\"\nrespond 200, {}\n");
     }
-    let runs = ["bare", "on", "silent"];
+    let runs = ["bare", "noted", "on", "silent"];
     let mut served: Vec<String> =
         serving_files(&root).iter().map(|(path, _)| unit_rel(&root, path).unwrap()).collect();
     served.sort();
@@ -582,7 +591,7 @@ fn a_package_that_does_not_run_serves_nothing() {
     }
     assert!(match_api_route(&root, "GET", "draft").unwrap().is_none());
     let tools: Vec<String> = flow_tools(&root).unwrap().0.into_iter().map(|(name, _, _)| name).collect();
-    assert_eq!(tools.len(), 6, "{tools:?}");
+    assert_eq!(tools.len(), 8, "{tools:?}");
     // the units of a refused package are listed, each with the reason
     let not_running = packages_not_running(&root);
     let all = scan_all(&root);

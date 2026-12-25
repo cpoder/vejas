@@ -32,7 +32,7 @@
 //! access.rs) holds the policy: the credentials, each kind's checks, what
 //! approving writes, the audit and the events.
 
-use vejas_connector::carry;
+use vejas_connector::{carry, environment};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -128,9 +128,9 @@ impl Bounds {
     /// that is not a number in its range, and a `max_bytes` that leaves no
     /// room for a proposal, are refused with the reason.
     pub fn from(get: impl Fn(&str) -> Option<String>) -> Result<Bounds, String> {
-        let number = |name: &str, default: u64, least: u64, most: u64| match get(name) {
+        let number = |name: &str, default: u64, least: u64, most: u64| match environment::given(get(name).as_deref()) {
             None => Ok(default),
-            Some(v) => match v.trim().parse::<u64>() {
+            Some(v) => match v.parse::<u64>() {
                 Ok(n) if (least..=most).contains(&n) => Ok(n),
                 _ => Err(format!(
                     "{name}={v:?} is not a whole number from {least} to {most}: refusing to start"
@@ -325,7 +325,7 @@ impl Stored {
 
 /// The record under `id`, named by it. A pending record's `created_at` is the
 /// time the bus stamped on it, whatever the record says, so that its age is
-/// the bus's. A decided one keeps the `created_at` its first transition
+/// the bus's, or the `submitted_at` of one written again while it waits. A decided one keeps the `created_at` its first transition
 /// copied from that stamp. A value that is not a record is none.
 pub fn read<Q: Queue + ?Sized>(q: &Q, id: &str) -> Result<Option<Stored>, String> {
     let Some(entry) = q.entry(id)? else { return Ok(None) };
@@ -334,7 +334,9 @@ pub fn read<Q: Queue + ?Sized>(q: &Q, id: &str) -> Result<Option<Stored>, String
     };
     let pending = record.get("status").and_then(Value::as_str) == Some("pending");
     if pending || !record.get("created_at").is_some_and(Value::is_u64) {
-        record.insert("created_at".into(), json!(entry.stored));
+        // one written again since it was submitted waits from then still
+        let since = record.get("submitted_at").and_then(Value::as_u64).map_or(entry.stored, |at| at.min(entry.stored));
+        record.insert("created_at".into(), json!(since));
     }
     record.insert("id".into(), json!(id));
     Ok(Some(Stored { record: Value::Object(record), revision: entry.revision, stamped: entry.stored }))
@@ -983,6 +985,7 @@ mod tests {
     fn bounds_come_from_the_environment() {
         let unset = |_: &str| None;
         assert_eq!(Bounds::from(unset).unwrap(), Bounds::default());
+        assert_eq!(Bounds::from(|_: &str| Some(String::new())).unwrap(), Bounds::default());
         assert_eq!(Bounds::default().max_age_secs, 7 * 24 * 3600);
         assert_eq!(Bounds::default().ttl_secs(), 7 * 12 * 3600);
         let b = Bounds::from(|name: &str| match name {

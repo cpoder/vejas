@@ -54,7 +54,7 @@ pub(crate) fn replay_literal(
     // operator knows what the diff was computed against.
     let stream = vejas_connector::names::here().stream.clone();
     let hydrated = before.source.as_deref().and_then(|subject| {
-        let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+        let url = vejas_connector::bus_url!();
         let js = bus::connect(&url).ok()?.jetstream();
         let seqs = recent(&js, &stream, subject, n, |message| message.runs_in(&before)).ok()?;
         (!seqs.is_empty()).then_some((js, subject, seqs))
@@ -277,7 +277,7 @@ pub(crate) fn time_travel(root: &Path, file: &str, candidate_src: &str, n: usize
     let effective = versions::running(root, &path)?;
     let unit = flow_proc_name(root, &path);
     let pkg = pkg_of_path(root, &path);
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let stream = vejas_connector::names::here().stream.clone();
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
     let current = effective.prog.clone()?;

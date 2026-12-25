@@ -118,8 +118,9 @@ pub(crate) fn restart_users(registry: &Registry, root: &Path, references: &[Stri
 /// Write one secret, then restart every unit whose file references it. Answers the restarted unit names, and the
 /// store's note when it could not make sure of a set that stands all the same
 /// (the note is logged too).
-pub(crate) fn set_secret(registry: &Registry, root: &Path, reference: &str, value: &str) -> Result<Value, String> {
+pub(crate) fn set_secret(registry: &Registry, root: &Path, reference: &str, value: &str, actor: &str) -> Result<Value, String> {
     let note = secrets::default_store().set(reference, value)?;
+    record_secret(reference, actor);
     if let Some(note) = &note {
         eprintln!("[vejas] secret {reference} set: {note}");
     }

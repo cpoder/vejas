@@ -432,6 +432,19 @@ fn an_approval_writes_a_file_whole_beside_it_then_over_it() {
     assert_eq!(fs::read_to_string(root.join("lib/real.vjs")).unwrap(), "LEVEL = 2\n", "the file it leads to holds the text");
     let beside: Vec<_> = fs::read_dir(root.join("lib")).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert_eq!(beside, vec![std::ffi::OsString::from("real.vjs")], "nothing is left beside the file");
+    // a folder that takes no file: the file itself is written, a shorter text whole
+    let real = root.join("lib/real.vjs");
+    let allow = |path: &Path, mode: u32| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    allow(&root.join("lib"), 0o555);
+    write_whole(&real, "L = 3\n").unwrap();
+    assert_eq!(fs::read_to_string(&real).unwrap(), "L = 3\n");
+    allow(&root.join("lib"), 0o755);
+    // a file that may not be written is left as it is (root may write any)
+    allow(&real, 0o444);
+    if fs::OpenOptions::new().write(true).open(&real).is_err() {
+        assert!(write_whole(&real, "L = 4\n").is_err());
+        assert_eq!(fs::read_to_string(&real).unwrap(), "L = 3\n");
+    }
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -724,33 +737,62 @@ fn provision_renders_checks_and_guards() {
     let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
     let mut params = serde_json::Map::new();
     params.insert("origin".into(), json!("acme"));
-    let out = provision(&registry, &root, "demo", "acme_it", &params, false).unwrap();
+    let out = provision(&registry, &root, "demo", "acme_it", &params, false, "test").unwrap();
     assert_eq!(out["ok"], true);
     let rendered =
         std::fs::read_to_string(root.join("packages/acme_it/connectors/hb.vjs")).unwrap();
     assert!(rendered.contains("vx.acme_it.ping"));
     assert!(rendered.contains("\"acme\""));
     // create-only by default; force overwrites
-    assert!(provision(&registry, &root, "demo", "acme_it", &params, false)
+    assert!(provision(&registry, &root, "demo", "acme_it", &params, false, "test")
         .unwrap_err()
         .contains("already exists"));
-    assert!(provision(&registry, &root, "demo", "acme_it", &params, true).is_ok());
+    assert!(provision(&registry, &root, "demo", "acme_it", &params, true, "test").is_ok());
     // missing param -> loud refusal, nothing written
     let empty = serde_json::Map::new();
-    assert!(provision(&registry, &root, "demo", "fresh_t", &empty, false)
+    assert!(provision(&registry, &root, "demo", "fresh_t", &empty, false, "test")
         .unwrap_err()
         .contains("missing param"));
     assert!(!root.join("packages/fresh_t").exists());
     // injection guard: a value that could escape a string literal is refused
     let mut evil = serde_json::Map::new();
     evil.insert("origin".into(), json!("x\"\nCMD = \"rm -rf /\""));
-    assert!(provision(&registry, &root, "demo", "evil_t", &evil, false)
+    assert!(provision(&registry, &root, "demo", "evil_t", &evil, false, "test")
         .unwrap_err()
         .contains("forbidden characters"));
     // slug and template names are pinned
-    assert!(provision(&registry, &root, "demo", "../oops", &params, false).is_err());
-    assert!(provision(&registry, &root, "../etc", "okslug", &params, false).is_err());
+    assert!(provision(&registry, &root, "demo", "../oops", &params, false, "test").is_err());
+    assert!(provision(&registry, &root, "../etc", "okslug", &params, false, "test").is_err());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A template goes over the package it made before: a file is not checked
+/// against those that it comes to replace.
+#[test]
+fn a_template_that_changes_a_service_goes_over_its_package() {
+    let root = std::env::temp_dir().join(format!("vejas-prov-over-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let (template, package) = (root.join("templates/t"), root.join("packages/acme"));
+    let write = |dir: &Path, asks: &str, args: &str| {
+        for (file, src) in [
+            ("services/quote.vjs", format!("driver \"http-rpc\"\nURL = \"http://quotes/{asks}\"\n")),
+            ("flows/ask.vjs", format!("source \"vx.ask\"\no = invoke quote({args})\nemit \"vx.quoted\", o\n")),
+        ] {
+            let path = dir.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, src).unwrap();
+        }
+    };
+    let made = || rendered(&root, &template, &package, "acme", &serde_json::Map::new()).map(|files| files.len());
+    write(&template, "{id}", "id: 1");
+    assert_eq!(made(), Ok(2));
+    write(&package, "{id}", "id: 1");
+    write(&template, "{id}/{shop}", "id: 1, shop: 2");
+    assert_eq!(made(), Ok(2));
+    // what a file says by itself is looked at all the same
+    write(&template, "{id}", "id: ");
+    assert!(made().unwrap_err().starts_with("flows/ask.vjs: "));
+    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
@@ -766,6 +808,11 @@ fn guard_path_accepts_absolute_only_under_root() {
     assert!(guard_path(&root, root.join("flows/x.vjs").to_str().unwrap()).is_some());
     // a not-yet-existing file under an allowed dir (a write) is allowed
     assert!(guard_path(&root, "flows/new.vjs").is_some());
+    // whatever way it is written, a file has one path
+    for written in ["flows/x.vjs", "./flows//x.vjs", "flows/./x.vjs", &format!("{}//flows/./x.vjs", root.display())] {
+        let path = guard_path(&root, written).unwrap();
+        assert_eq!(path.to_str(), root.join("flows/x.vjs").to_str(), "{written}");
+    }
     // string escapes still rejected
     assert!(guard_path(&root, "/etc/passwd").is_none());
     // a folder's name is a whole component, not a prefix
@@ -1401,4 +1448,69 @@ fn a_stream_with_a_to_and_no_emit_gives_what_it_passes_on_once() {
     let mut subjects: Vec<String> = emits.iter().map(|emit| emit_subject(emit, "vx", "two")).collect();
     subjects.sort();
     assert_eq!(subjects, ["vx.detect.two.Big", "vx.two"]);
+}
+
+/// The readers that refuse with a text of their own take the bounds that the
+/// table of the kit shows.
+#[test]
+fn a_reader_with_its_own_refusal_takes_the_bounds_of_the_table() {
+    let proposals = |name: &'static str| {
+        move |value: u64| proposals::Bounds::from(|asked| (asked == name).then(|| value.to_string())).is_ok()
+    };
+    let readers: [(&str, Box<dyn Fn(u64) -> bool>); 6] = [
+        ("VEJAS_STOP_SECS", Box::new(|n| stop_wait_from(Some(n.to_string())).is_ok())),
+        ("VEJAS_AGENT_RATE", Box::new(|n| agent_rate(Some(&n.to_string())).is_ok())),
+        ("VEJAS_AGENT_INFLIGHT", Box::new(|n| agent_inflight(Some(&n.to_string()), 65_536).is_ok())),
+        ("VEJAS_CANARIES", Box::new(|n| canaries_at_once(Some(&n.to_string())).is_ok())),
+        ("VEJAS_PROPOSALS_MAX_AGE_SECS", Box::new(proposals("VEJAS_PROPOSALS_MAX_AGE_SECS"))),
+        ("VEJAS_PROPOSALS_PENDING_MAX", Box::new(proposals("VEJAS_PROPOSALS_PENDING_MAX"))),
+    ];
+    for (name, takes) in readers {
+        let (least, most) = vejas_connector::environment::bounds(name);
+        // a cap of 10 000 needs more room than the bucket has by default
+        let most_taken = name != "VEJAS_PROPOSALS_PENDING_MAX";
+        assert!(takes(least) && (takes(most) || !most_taken), "{name}");
+        assert!(!takes(least - 1) && !takes(most + 1), "{name}");
+    }
+}
+
+#[test]
+fn a_unit_tests_bus_is_a_closed_port() {
+    if env::var_os("NATS_URL").is_none() {
+        assert_eq!(vejas_connector::bus_url!(), "nats://127.0.0.1:1");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_templates_folder_is_listed_once_and_no_file_is_left_out() {
+    use std::os::unix::fs::symlink;
+    let root = std::env::temp_dir().join(format!("vejas-template-links-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let template = root.join("template");
+    fs::create_dir_all(template.join("flows")).unwrap();
+    fs::create_dir_all(root.join("outside")).unwrap();
+    fs::write(template.join("flows/a.vjs"), "").unwrap();
+    fs::write(root.join("outside/kept.vjs"), "").unwrap();
+    symlink(".", template.join("again")).unwrap();
+    symlink("..", template.join("flows/up")).unwrap();
+    symlink("flows", template.join("copy")).unwrap();
+    symlink("flows/a.vjs", template.join("b.vjs")).unwrap();
+    let mut found = template_files(&template).unwrap();
+    found.sort();
+    assert_eq!(found, [PathBuf::from("b.vjs"), PathBuf::from("flows/a.vjs")]);
+    // what is not followed is refused, by its name
+    let (out, nothing) = ("a link that leads out of the template", "cannot be read");
+    for (target, link, why) in [
+        (root.join("outside"), "folder", out),
+        (root.join("outside/kept.vjs"), "flows/kept.vjs", out),
+        (root.join("gone.vjs"), "gone.vjs", nothing),
+    ] {
+        let link_at = template.join(link);
+        symlink(target, &link_at).unwrap();
+        let said = template_files(&template).unwrap_err();
+        assert!(said.starts_with(&format!("{link}: {why}")), "{said}");
+        fs::remove_file(link_at).unwrap();
+    }
+    fs::remove_dir_all(&root).unwrap();
 }

@@ -16,7 +16,7 @@ pub(crate) use vejas_connector::pull::Settled;
 
 /// Native VejasScript flow: NATS pull consumer + in-process interpreter.
 pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let stream = vejas_connector::names::here().stream.clone();
     let subj_root = vejas_connector::names::here().root.clone();
     let mut delay = Duration::from_secs(1);
@@ -368,7 +368,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         one_by_one = true;
                         give_back_the_rest(fetch, next.take(), after);
                         let ours = || alive() && keeping.ours();
-                        if !hold_in_a_row(&Holder { alive: &ours, ..holder }, &msg, seq) {
+                        if !hold_in_a_row(&Holder { alive: &ours, ..holder }, &msg, seq, &mut || owed.write_due(&unit, &mut settled)) {
                             if !alive() {
                                 owed.give_back();
                             }
@@ -422,7 +422,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             let dead = dead_letter(&unit, &owed, &msg, mark, 1, &err, &carried);
                             let said = match &dead {
                                 Ok(()) => format!("{err} — dead-lettered"),
-                                Err(de) => format!("{err}, and its dead letter failed: {de}; it waits in hand"),
+                                Err(de) => unwritten(&err, de),
                             };
                             record_trace(&handle.spec.name, &msg.subject, false,
                                 Some(said), vec![], prev, None, Some(&hop), msg.delivery());
@@ -539,6 +539,9 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             hand,
                             runs,
                             last,
+                            flow: &unit,
+                            owed: &mut owed,
+                            settled: &mut settled,
                         };
                         let ours = || alive() && hand.ours();
                         let ended = holds::hold(&Holder { alive: &ours, ..holder }, down, &mut holding);
@@ -649,7 +652,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                     }
                                     Err(de) => {
                                         record_trace(&handle.spec.name, &msg.subject, false,
-                                            Some(format!("{e}, and its dead letter failed: {de}; it waits in hand")),
+                                            Some(unwritten(&e, &de)),
                                             vec![], String::new(), Some((&msg.data, &event)), Some(&hop), msg.delivery());
                                         counted.ended(&msg, runs, left);
                                         refused = Some(de);

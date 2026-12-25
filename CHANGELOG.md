@@ -350,9 +350,9 @@ the demo, of the book and of the e2e suites give the results they gave.
 - **Breaking, the connector crate: `offsets::offset_get` and
   `offsets::offset_put` give a `Result`.**
 - **Breaking: a sink does not start with a setting that cannot be.**
-  `ATTEMPTS` and `DELAY_MS` are whole numbers, 0 or more; `PROBE_MAX_MS` and
-  `TIMEOUT_MS` are whole numbers, 1 or more; `HEALTH_URL`, once filled, is
-  an http or https URL; an `exec-sink`'s `CMD` and `ENV` hold no NUL byte.
+  `ATTEMPTS`, `DELAY_MS`, `PROBE_MAX_MS` and `TIMEOUT_MS` are whole numbers,
+  1 or more; `HEALTH_URL`, once filled, is an http or https URL; an
+  `exec-sink`'s `CMD` and `ENV` hold no NUL byte.
   The unit's state names the setting: correct it in the manifest. A number
   written as a text, `"9"`, is read as that number, by every connector and
   service, and `RETRY_ON` and `ANSWERS` take texts too.
@@ -361,9 +361,10 @@ the demo, of the book and of the e2e suites give the results they gave.
 - **Breaking: a manifest with a setting that nothing reads does not start.**
   Each driver has one table of its settings, with what each may be, its bounds
   and its default (the connectors page, `/drivers`, `vejas_drivers`). A name in
-  capitals that the table lacks and that the file does not read itself, a value
-  of another kind, a value out of its bounds and a needed setting that is
-  absent stop the unit, which reads `failed` with the reason:
+  capitals that the table lacks and that the file does not read itself, a
+  setting written in small letters (`timeout_ms = 1`), a value of another kind,
+  a value out of its bounds and a needed setting that is absent or null stop
+  the unit, which reads `failed` with the reason:
   `INTERVAL_SEC is no setting of http-poll; did you mean INTERVAL_SECS?`,
   `INTERVAL_SECS is a whole number, 1 to 31536000, not -1`,
   `TLS is true or false, not a text`, `SUBJECT is needed: …`. `vjs-check`, a
@@ -374,6 +375,18 @@ the demo, of the book and of the e2e suites give the results they gave.
   Also: a `0` for a time or a count that needs one at least is refused;
   `ALLOW = []` allows no subject; `"true"` and `"false"` as texts are read as
   the switches they write (`TLS`, `ENVELOPE`).
+- **Breaking: a number of the environment has bounds, and the start refuses
+  one out of them.** A value that is no number, or out of the bounds that
+  [the environment variables](docs/book/src/reference/env-vars.md#numbers-and-their-bounds)
+  give, ends the runtime, or the MQ or AMQP bridge, with the variable's name.
+  No value, or an empty one, is the value unless set. A variable that begins
+  with `VEJAS_` and is within two letters of a name the runtime reads is named
+  on the log. What to change: give each variable a number within its bounds.
+  Among them: a time in seconds is at most a year (31536000), and the age limit
+  of the stream or of the trace record at most a hundred years;
+  `VEJAS_ACK_WAIT_SECS` is from 0.1 to 86400, so leave it unset for the
+  server's 30 s; a `VEJAS_HTTP_*` value past its most is no longer cut down to
+  it.
 - **Breaking, the connector crate: `Driver` gives its `settings()`**, and
   `Config` holds them as `settings::read` gives them: `whole(key)` and
   `need(key)` in place of `u64_or`, `str_or`, `headers` and `env_vars`
@@ -424,6 +437,15 @@ the demo, of the book and of the e2e suites give the results they gave.
   run.** `ENABLED` is `true` or `false`; any other value, a manifest that does
   not parse or one that cannot be read refuses the package, and its units say
   why. What to change: write `ENABLED = true` or `ENABLED = false`.
+- **Breaking: `EXPORTS` is a list of texts, and a name close to a manifest's
+  two is refused.** Another kind of value, or `enabled`, `ENABELD` or `EXPORT`
+  in a `package.vjs`, refuses the package, and a call of one of its services
+  fails with the manifest's name. What to change: write `EXPORTS = ["a", "b"]`,
+  and spell the two names as they are.
+- **Breaking: a template is read inside its own folder.** A link in
+  `templates/<name>/` that leads out of it is refused by its name, as one that
+  leads to nothing is, and a folder is gone into once. What to change: copy
+  into the template what such a link leads to.
 - **Breaking: one route, one flow.** Of two routes that match a path, a
   literal segment wins over a parameter, from the left. Of two files with one
   verb and one shape, the first in the order of the files keeps the route and
@@ -433,7 +455,9 @@ the demo, of the book and of the e2e suites give the results they gave.
   text is held whole in `payload_base64` and replayed byte for byte;
   `GET /dlq`, `vejas_dlq` and the panel show its length in `bytes`. A letter
   keeps when the stream stored the message (`first_seen`), its `tracestate`
-  and each value of a header given several times.
+  and each value of a header given several times. A letter that an earlier
+  version wrote of such a payload holds U+FFFD in place of its bytes, and is
+  replayed with it.
 - **A replay is the same event, once.** A flow reads the same `envelope.id`
   as at the first delivery. The stream keeps one of two replays of a letter
   sent within its duplicate window, and a letter that was sent again but
@@ -1292,6 +1316,25 @@ the demo, of the book and of the e2e suites give the results they gave.
   whole version approved in the queue is no step: approve the one before it.
   In a cluster, `POST /surface/rollback` and `vejas_rollback_literal` now
   work, and write a version.
+- **A change is checked as it will run, made one at a time, and recorded.**
+  A file is checked as its unit would load it, as `vjs-check` does, before
+  any door writes it, and at both ends of a proposal; an approval that the
+  check refuses leaves the proposal pending, with the reason. Changes of one
+  file run one at a time. `GET /file` and `vejas_read` give a `hash`;
+  `/file/set` and `vejas_write_flow` take it as `baseline` and answer 409 when
+  the file moved.
+  Each write of a file or a secret leaves a record in the audit, and a
+  rollback puts back no value recorded before a later write of the whole
+  file. A test saved from an event takes a free number. `/provision` says
+  which units `started` and which were `refused`, detects included. In a
+  cluster, an instance whose file is not the one a proposal was made on
+  neither expires nor applies it.
+- **Breaking: the routes and tools that change something refuse a field they
+  do not know** (`/file/set`, `/fixture/set`, `/provision`, `/secrets/set`,
+  `/flows/new`, `/connectors/new`, the canary, time travel), and `n` must be a
+  whole number above 0. Send only the fields the HTTP API page names. A change
+  that would not load, such as a literal that makes an emit set what its sink
+  cannot carry, is now refused (422) where it was written.
 - **A promoted value lives through a deploy** (ADR-0021, amended). In a
   cluster, a version made from another file than an instance's waits for ten
   minutes before the instance evicts it; without a cluster it is evicted at
@@ -1807,11 +1850,12 @@ the demo, of the book and of the e2e suites give the results they gave.
 - **A dead letter that the queue refuses waits in hand, and the queue says
   how full it is** (ADR-0015, amendment G). A flow keeps the message of a
   refused letter in progress and goes on: it is not run again nor given to
-  another instance, the oldest letter is tried after 1, 2, 4 … 30 s, and
-  once one is taken the others are written at once, in order. It keeps 64
-  messages or 16 MB, then asks for no more. A stop gives them back. A letter
-  over the server's limit drops the carried key and headers, then keeps 1 KB
-  of its error. `/metrics` has `vejas_dead_letter_queue_letters`, `_limit`,
+  another instance, and the letters that wait are tried after 1, 2, 4 …
+  30 s, in order; one refused for its size stops none of the others. It
+  keeps 64 messages or 16 MB, then asks for no more. A stop gives them back.
+  A letter is made to fit the server's limit, or the smaller `max_msg_size`
+  of the queue's stream: large headers go before the payload is cut.
+  `/metrics` has `vejas_dead_letter_queue_letters`, `_limit`,
   `_dropped_total` and `vejas_dead_letters_refused_total{unit}`, the
   topology has `dead_letters`, and `<root>.dlq.events` says `filling` at 80 %
   of the queue's bound and `dropped` when a full queue lost its oldest. A

@@ -123,7 +123,8 @@ pub(crate) fn ask_agent(prompt: String) -> Result<String, String> {
 fn answer_of(mut command: Command, within: Duration) -> Result<String, String> {
     let (out, late) = connectors::output_within(&mut command, within, AGENT_ANSWER_MAX + 1)
         .map_err(|e| format!("agent spawn: {e}"))?;
-    if late {
+    // one that ended well has answered, whatever it left running
+    if late && !out.status.success() {
         return Err(format!("agent: no answer within {} s, so the program was stopped", within.as_secs()));
     }
     if out.stdout.len() > AGENT_ANSWER_MAX {
@@ -159,6 +160,19 @@ pub(crate) fn unique_target(dir: &Path, name: &str) -> PathBuf {
     target
 }
 
+/// Write a generated script under a name no file of `dir` has, checked as any
+/// write is, and recorded.
+fn write_new(root: &Path, dir: &Path, name: &str, code: &str, actor: &str) -> Result<PathBuf, String> {
+    // one at a time: the name is found, then taken
+    let lock = decision_lock(root, &relative_to(root, dir));
+    let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let target = unique_target(dir, name);
+    checked(root, &target, code)?;
+    write_whole(&target, code)?;
+    record_write(root, FILE_GENERATED, &target, actor, None, code);
+    Ok(target)
+}
+
 pub(crate) fn first_line_name(code: &str, prefix: &str, fallback: &str) -> String {
     code.lines()
         .next()
@@ -168,7 +182,7 @@ pub(crate) fn first_line_name(code: &str, prefix: &str, fallback: &str) -> Strin
         .unwrap_or_else(|| format!("{fallback}_{}", now_secs() % 100000))
 }
 
-pub(crate) fn generate_flow(root: &Path, prompt: &str) -> Result<String, String> {
+pub(crate) fn generate_flow(root: &Path, prompt: &str, actor: &str) -> Result<String, String> {
     if !agent_available() {
         return Err(NO_AGENT_CLI.into());
     }
@@ -183,8 +197,7 @@ pub(crate) fn generate_flow(root: &Path, prompt: &str) -> Result<String, String>
         return Err("generated flow has no `source` declaration".into());
     }
     let name = first_line_name(&code, "# flow:", "flow");
-    let target = unique_target(&root.join("flows"), &name);
-    fs::write(&target, &code).map_err(|e| e.to_string())?;
+    let target = write_new(root, &root.join("flows"), &name, &code, actor)?;
     // the name it runs under: the file's, which a taken name made order_sync_2
     let name = stem_of(&target).unwrap_or(name);
     Ok(json!({"ok": true, "file": target.display().to_string(), "flow": name, "lang": "vjs"})
@@ -211,7 +224,7 @@ Rules:
 
 Task: {task}"#;
 
-pub(crate) fn generate_connector(root: &Path, prompt: &str) -> Result<String, String> {
+pub(crate) fn generate_connector(root: &Path, prompt: &str, actor: &str) -> Result<String, String> {
     if !agent_available() {
         return Err(NO_AGENT_CLI.into());
     }
@@ -241,8 +254,7 @@ pub(crate) fn generate_connector(root: &Path, prompt: &str) -> Result<String, St
     let name = first_line_name(&code, "# connector:", "connector");
     let dir = root.join("connectors");
     let _ = fs::create_dir_all(&dir);
-    let target = unique_target(&dir, &name);
-    fs::write(&target, &code).map_err(|e| e.to_string())?;
+    let target = write_new(root, &dir, &name, &code, actor)?;
     let name = stem_of(&target).unwrap_or(name);
     Ok(json!({"ok": true, "file": target.display().to_string(), "connector": name, "driver": driver})
         .to_string())
@@ -304,17 +316,69 @@ pub(crate) fn render_template(src: &str, slug: &str, params: &serde_json::Map<St
     Ok(out)
 }
 
-pub(crate) fn template_files(dir: &Path, base: &Path, out: &mut Vec<PathBuf>) {
-    if let Ok(entries) = fs::read_dir(dir) {
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                template_files(&p, base, out);
-            } else if let Ok(rel) = p.strip_prefix(base) {
+/// The files of the template in `base`, by their path in it. A folder is gone
+/// into once, whatever links lead to it. A link that leads out of the template
+/// and what cannot be read are refused by name: a package made without them
+/// would not say so.
+pub(crate) fn template_files(base: &Path) -> Result<Vec<PathBuf>, String> {
+    let named = |path: &Path, why: String| format!("{}: {why}", path.strip_prefix(base).unwrap_or(path).display());
+    let home = base.canonicalize().map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::from([home.clone()]);
+    let mut folders = VecDeque::from([base.to_path_buf()]);
+    while let Some(folder) = folders.pop_front() {
+        let entries = fs::read_dir(&folder).and_then(|entries| entries.collect::<Result<Vec<_>, _>>());
+        let mut entries = entries.map_err(|e| named(&folder, format!("cannot be read: {e}")))?;
+        // a folder under its own name before the links to it
+        entries.sort_by_key(|e| (e.file_type().is_ok_and(|t| t.is_symlink()), e.file_name()));
+        for path in entries.iter().map(|e| e.path()) {
+            let real = path.canonicalize().map_err(|e| named(&path, format!("cannot be read: {e}")))?;
+            if !real.starts_with(&home) {
+                return Err(named(&path, "a link that leads out of the template; copy what it leads to into the template".into()));
+            }
+            if real.is_dir() {
+                if seen.insert(real) {
+                    folders.push_back(path);
+                }
+            } else if let Ok(rel) = path.strip_prefix(base) {
                 out.push(rel.to_path_buf());
             }
         }
     }
+    Ok(out)
+}
+
+/// The files of the template in `tdir` as `pkg_dir` is to hold them, each
+/// checked. Over a package that is there a file is checked by itself: what it
+/// asks of its neighbours is not said by those that it comes to replace, and a
+/// unit that does not start is in the answer.
+pub(crate) fn rendered(
+    root: &Path,
+    tdir: &Path,
+    pkg_dir: &Path,
+    slug: &str,
+    params: &serde_json::Map<String, Value>,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    let there = pkg_dir.exists();
+    let render = |rel: &Path| {
+        let body = render_template(&fs::read_to_string(tdir.join(rel)).map_err(|e| e.to_string())?, slug, params)?;
+        // a file of another kind (a note, say) is copied as it is
+        if rel.extension().is_some_and(|ext| ["vjs", "vpl", "json"].iter().any(|kind| ext == *kind)) {
+            let path = pkg_dir.join(rel);
+            if there {
+                checked_alone(&path, &body)?;
+            } else {
+                checked(root, &path, &body)?;
+            }
+        }
+        Ok(body)
+    };
+    let mut files = Vec::new();
+    for rel in template_files(tdir)? {
+        let body = render(&rel).map_err(|why: String| format!("{}: {why}", rel.display()))?;
+        files.push((rel, body));
+    }
+    Ok(files)
 }
 
 pub(crate) fn provision(
@@ -324,6 +388,7 @@ pub(crate) fn provision(
     slug: &str,
     params: &serde_json::Map<String, Value>,
     force: bool,
+    actor: &str,
 ) -> Result<Value, String> {
     if !valid_template_name(template) {
         return Err("invalid template name".into());
@@ -352,24 +417,9 @@ pub(crate) fn provision(
         ));
     }
     // two phases: render + validate EVERYTHING in memory, then write
-    let mut rels = Vec::new();
-    template_files(&tdir, &tdir, &mut rels);
-    if rels.is_empty() {
+    let rendered = rendered(root, &tdir, &pkg_dir, slug, params).map_err(|why| format!("template {template:?}: {why}"))?;
+    if rendered.is_empty() {
         return Err(format!("template {template:?} is empty"));
-    }
-    let mut rendered: Vec<(PathBuf, String)> = Vec::new();
-    for rel in &rels {
-        let src = fs::read_to_string(tdir.join(rel)).map_err(|e| e.to_string())?;
-        let body = render_template(&src, slug, params)
-            .map_err(|e| format!("{}: {e}", rel.display()))?;
-        let name = rel.to_string_lossy();
-        if name.ends_with(".vjs") {
-            connectors::manifest::check_source(&body).map_err(|e| format!("{}: {e}", rel.display()))?;
-        } else if name.ends_with(".json") {
-            serde_json::from_str::<Value>(&body)
-                .map_err(|e| format!("{}: invalid JSON: {e}", rel.display()))?;
-        }
-        rendered.push((rel.clone(), body));
     }
     let mut created = Vec::new();
     for (rel, body) in &rendered {
@@ -377,15 +427,21 @@ pub(crate) fn provision(
         if let Some(dir) = target.parent() {
             fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        fs::write(&target, body).map_err(|e| e.to_string())?;
+        let lock = decision_lock(root, &relative_to(root, &target));
+        let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = fs::read_to_string(&target).ok();
+        write_whole(&target, body)?;
+        record_write(root, PROVISIONED, &target, actor, before.as_deref(), body);
         created.push(format!("packages/{slug}/{}", rel.display()));
     }
-    let (_, _, _) = reload(registry, root);
-    let started: Vec<String> = scan_all(root)
+    reload(registry, root);
+    let mine = ["flow", "connector", "detect"].map(|kind| format!("{kind}:{slug}:"));
+    let made: Vec<String> = scan_all(root)
         .into_iter()
         .map(|s| s.name)
-        .filter(|n| n.starts_with(&format!("flow:{slug}:")) || n.starts_with(&format!("connector:{slug}:")))
+        .filter(|name| mine.iter().any(|unit| name.starts_with(unit)))
         .collect();
+    let Outcomes { started, refused, starting } = outcomes(registry, made, Duration::from_secs(3));
     // the provisioner's next step is writing these — hand it the exact list
     let store = secrets::default_store();
     let mut secret_refs = Vec::new();
@@ -401,10 +457,51 @@ pub(crate) fn provision(
             }
         }
     }
-    Ok(json!({
+    let mut answer = json!({
         "ok": true, "tenant": slug, "template": template,
-        "created": created, "started": started, "secret_refs": secret_refs,
-    }))
+        "created": created, "started": started, "refused": refused, "secret_refs": secret_refs,
+    });
+    if !starting.is_empty() {
+        answer["starting"] = json!(starting);
+    }
+    Ok(answer)
+}
+
+/// What became of the units a provisioning made: those that run, those that
+/// do not, each with why, and those that have not said yet.
+struct Outcomes {
+    started: Vec<String>,
+    refused: Vec<Value>,
+    starting: Vec<String>,
+}
+
+/// Wait for each of `units` to say whether it runs, `within` at most for them
+/// all.
+fn outcomes(registry: &Registry, mut units: Vec<String>, within: Duration) -> Outcomes {
+    units.sort_unstable();
+    let until = Instant::now() + within;
+    let mut out = Outcomes { started: Vec::new(), refused: Vec::new(), starting: Vec::new() };
+    loop {
+        units.retain(|name| {
+            let handle = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(name).cloned();
+            let Some(handle) = handle else { return true };
+            let state = handle.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match state.status.as_str() {
+                "starting" | "waiting" => return true,
+                "failed" | "restarting" => {
+                    let why = state.last_error.text().unwrap_or_default();
+                    out.refused.push(json!({"unit": name, "reason": record::shown().text(why, false)}));
+                }
+                _ => out.started.push(name.clone()),
+            }
+            false
+        });
+        if units.is_empty() || Instant::now() >= until {
+            out.starting = units;
+            return out;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Why a manifest's driver runs no connector: a driver a service declares
@@ -441,7 +538,7 @@ pub(crate) fn probe_connector(root: &Path, file: &str) -> Value {
         let name = if pkg == "default" { format!("connector:{stem}") } else { format!("connector:{pkg}:{stem}") };
         let ctx = connectors::Ctx {
             name,
-            nats_url: env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into()),
+            nats_url: vejas_connector::bus_url!(),
             stream: String::new(),
             subj_root: vejas_connector::names::here().root.clone(),
             config,
@@ -536,7 +633,7 @@ pub(crate) fn sap_subject(root: &Path) -> Result<String, String> {
 /// reach the live SAP without holding any state here.
 pub(crate) fn sap_rpc_request(root: &Path, op: &Value) -> Result<Value, String> {
     let subject = sap_subject(root)?;
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let nc = bus::connect(&url)?;
     let payload = serde_json::to_vec(op).map_err(|e| e.to_string())?;
     let msg = nc
@@ -562,5 +659,8 @@ mod agent_tests {
         assert!(why.starts_with("agent: no answer within"), "{why}");
         assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
         assert_eq!(answer_of(sh("echo '# flow: a'"), Duration::from_secs(30)).as_deref(), Ok("# flow: a\n"));
+        // one that ended well has answered, though something it left holds its output
+        let left = answer_of(sh("sleep 30 & echo '# flow: b'"), Duration::from_secs(1));
+        assert_eq!(left.as_deref(), Ok("# flow: b\n"));
     }
 }

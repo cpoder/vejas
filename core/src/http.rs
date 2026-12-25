@@ -1,6 +1,7 @@
 //! Requests, limits, routes and the HTTP server.
 
 use super::*;
+use vejas_connector::environment;
 use vejas_connector::names::{self, Record};
 
 /// The answer to what could not be read of what runs: `code` with why, and
@@ -116,26 +117,27 @@ pub(crate) fn body_error(e: &std::io::Error) -> (u16, String) {
 /// With the runtime's limit on open files, `open_files`, the connections are
 /// no more than its descriptors hold (`connections_within`).
 pub(crate) fn http_limits(get: impl Fn(&str) -> Option<String>, open_files: Option<u64>) -> tiny_http::Limits {
-    let num = |k: &str, cap: u64| {
-        get(k).and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| *n > 0).map(|n| n.min(cap))
+    let num = |k: &str| {
+        let most = environment::bounds(k).1;
+        get(k).and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| *n > 0).map(|n| n.min(most))
     };
     let mut limits = tiny_http::Limits::default();
-    if let Some(n) = num("VEJAS_HTTP_MAX_BODY_BYTES", 1 << 30) {
+    if let Some(n) = num("VEJAS_HTTP_MAX_BODY_BYTES") {
         limits.max_body_bytes = usize::try_from(n).unwrap_or(usize::MAX);
     }
-    if let Some(n) = num("VEJAS_HTTP_TIMEOUT_SECS", 86_400) {
+    if let Some(n) = num("VEJAS_HTTP_TIMEOUT_SECS") {
         limits.timeout = Some(Duration::from_secs(n));
     }
-    if let Some(n) = num("VEJAS_HTTP_MAX_CONNECTIONS", 65_536) {
+    if let Some(n) = num("VEJAS_HTTP_MAX_CONNECTIONS") {
         limits.max_connections = usize::try_from(n).unwrap_or(usize::MAX);
     }
-    if let Some(n) = num("VEJAS_HTTP_HEAD_TIMEOUT_SECS", 86_400) {
+    if let Some(n) = num("VEJAS_HTTP_HEAD_TIMEOUT_SECS") {
         limits.head_timeout = Some(Duration::from_secs(n));
     }
-    if let Some(n) = num("VEJAS_HTTP_IDLE_TIMEOUT_SECS", 86_400) {
+    if let Some(n) = num("VEJAS_HTTP_IDLE_TIMEOUT_SECS") {
         limits.idle_timeout = Some(Duration::from_secs(n));
     }
-    if let Some(n) = num("VEJAS_HTTP_BODY_PAUSE_SECS", 86_400) {
+    if let Some(n) = num("VEJAS_HTTP_BODY_PAUSE_SECS") {
         limits.body_pause_timeout = Some(Duration::from_secs(n));
     }
     if let Some(files) = open_files {
@@ -147,7 +149,7 @@ pub(crate) fn http_limits(get: impl Fn(&str) -> Option<String>, open_files: Opti
     limits.max_connections_per_address = match get("VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS")
         .and_then(|v| v.trim().parse::<u64>().ok())
     {
-        Some(n) => usize::try_from(n.min(65_536)).unwrap_or(usize::MAX),
+        Some(n) => usize::try_from(n.min(environment::bounds("VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS").1)).unwrap_or(usize::MAX),
         None => (limits.max_connections / 2).max(1),
     };
     limits
@@ -289,6 +291,15 @@ macro_rules! body_of {
         match read_body(&mut $request) {
             Ok(body) => body,
             Err(why) => return respond($request, 400, why, "text/plain"),
+        }
+    };
+}
+
+/// Refuse (422) a body with another field than the route's (`only_fields`).
+macro_rules! fields_of {
+    ($request:ident, $body:expr, $fields:expr) => {
+        if let Err(why) = only_fields(&$body, $fields) {
+            return respond($request, 422, why, "text/plain");
         }
     };
 }
@@ -682,13 +693,14 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 );
             }
             let body = body_of!(request);
+            fields_of!(request, body, &["ref", "value"]);
             let (Some(r), Some(v)) = (body["ref"].as_str(), body["value"].as_str()) else {
                 return respond(request, 400, "need ref+value".into(), "text/plain");
             };
             if v.is_empty() {
                 return respond(request, 400, "empty value".into(), "text/plain");
             }
-            match set_secret(&registry, &root, r, v) {
+            match set_secret(&registry, &root, r, v, &actor) {
                 Ok(answer) => respond(request, 200, answer.to_string(), "application/json"),
                 Err(e) => respond(request, 422, e, "text/plain"),
             }
@@ -711,6 +723,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 return respond(request, 409, e, "text/plain");
             }
             let body = body_of!(request);
+            fields_of!(request, body, &["template", "tenant_slug", "params", "force"]);
             let (Some(template), Some(slug)) =
                 (body["template"].as_str(), body["tenant_slug"].as_str())
             else {
@@ -718,7 +731,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             };
             let params = body["params"].as_object().cloned().unwrap_or_default();
             let force = body["force"].as_bool().unwrap_or(false);
-            match provision(&registry, &root, template, slug, &params, force) {
+            match provision(&registry, &root, template, slug, &params, force, &actor) {
                 Ok(out) => respond(request, 200, out.to_string(), "application/json"),
                 Err(e) => respond(request, 422, e, "text/plain"),
             }
@@ -758,7 +771,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 Ok(content) => respond(
                     request,
                     200,
-                    shown_paths(&root, json!({"path": p.display().to_string(), "content": content})).to_string(),
+                    shown_paths(&root, json!({"path": p.display().to_string(), "hash": file_hash(&content), "content": content})).to_string(),
                     "application/json",
                 ),
                 Err(e) => failed(request, 404, e),
@@ -772,6 +785,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 return respond(request, 409, e, "text/plain");
             }
             let body = body_of!(request);
+            fields_of!(request, body, &["path", "content", "baseline"]);
             let (Some(pstr), Some(content)) =
                 (body["path"].as_str(), body["content"].as_str())
             else {
@@ -780,19 +794,11 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             let Some(p) = guard_path(&root, pstr) else {
                 return respond(request, 400, "path not allowed".into(), "text/plain");
             };
-            // validate (parse) before writing
-            if pstr.ends_with(".vjs") {
-                if let Err(e) = code_within("the content", content).and_then(|()| crate::connectors::manifest::check_source(content)) {
-                    return respond(request, 422, e, "text/plain");
-                }
+            match write_file(&registry, &root, &p, content, body.get("baseline"), &actor) {
+                Ok(answer) => respond(request, 200, answer.to_string(), "application/json"),
+                Err(Refused(409, why)) => respond(request, 409, why, "application/json"),
+                Err(Refused(code, e)) => respond(request, code, e, "text/plain"),
             }
-            if let Err(Refused(code, e)) = write_unit(&root, &p, content) {
-                return respond(request, code, e, "text/plain");
-            }
-            let (_, started, stopped) = reload(&registry, &root);
-            let answer = json!({"ok": true, "started": started, "stopped": stopped});
-            let answer = if pstr.ends_with(".vjs") { warned(answer, &root, pstr, content) } else { answer };
-            respond(request, 200, answer.to_string(), "application/json")
         }
         (tiny_http::Method::Get, "/fixture") => {
             let Some(file) = qparam(&url, "file") else {
@@ -818,6 +824,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 return respond(request, 409, e, "text/plain");
             }
             let body = body_of!(request);
+            fields_of!(request, body, &["file", "content"]);
             let (Some(file), Some(content)) = (body["file"].as_str(), body["content"].as_str())
             else {
                 return respond(request, 400, "need file+content".into(), "text/plain");
@@ -833,9 +840,14 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             if let Some(dir) = fx.parent() {
                 let _ = fs::create_dir_all(dir);
             }
-            match fs::write(&fx, content) {
-                Ok(_) => respond(request, 200, json!({"ok": true}).to_string(), "application/json"),
-                Err(e) => respond(request, 500, e.to_string(), "text/plain"),
+            let lock = decision_lock(&root, &relative_to(&root, &fx));
+            let written = {
+                let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                write_recorded(&root, &fx, content, "fixture-written", &actor)
+            };
+            match written {
+                Ok(()) => respond(request, 200, json!({"ok": true}).to_string(), "application/json"),
+                Err(Refused(code, e)) => respond(request, code, e, "text/plain"),
             }
         }
         (tiny_http::Method::Post, "/surface/replay") => {
@@ -844,7 +856,10 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 Ok(edit) => edit,
                 Err(e) => return respond(request, 422, e, "text/plain"),
             };
-            let n = body["n"].as_u64().unwrap_or(20) as usize;
+            let n = match replay_count(&body) {
+                Ok(n) => n,
+                Err(e) => return respond(request, 422, e, "text/plain"),
+            };
             match replay_literal(&root, edit.file, edit.name, edit.key, edit.value, n) {
                 Ok(diff) => respond(request, 200, diff, "application/json"),
                 Err(e) => not_shown(request, 422, e),
@@ -854,11 +869,15 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             // ADR-0021: replay a window of real traffic through a whole candidate
             // version and diff it against the current effective version.
             let body = body_of!(request);
+            fields_of!(request, body, &["file", "candidate", "n"]);
             let file = body["file"].as_str().unwrap_or("").to_string();
             let Some(candidate) = body["candidate"].as_str().map(str::to_string) else {
                 return respond(request, 400, "candidate: the source to try".into(), "text/plain");
             };
-            let n = body["n"].as_u64().unwrap_or(20) as usize;
+            let n = match replay_count(&body) {
+                Ok(n) => n,
+                Err(e) => return respond(request, 422, e, "text/plain"),
+            };
             match time_travel(&root, &file, &candidate, n) {
                 Ok(diff) => respond(request, 200, diff, "application/json"),
                 Err(e) => not_shown(request, 422, e),
@@ -866,6 +885,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
         }
         (tiny_http::Method::Post, "/surface/canary/start") => {
             let body = body_of!(request);
+            fields_of!(request, body, &["file", "candidate"]);
             let file = body["file"].as_str().unwrap_or("").to_string();
             let Some(candidate) = body["candidate"].as_str().map(str::to_string) else {
                 return respond(request, 400, "candidate: the source to try".into(), "text/plain");
@@ -890,6 +910,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
         }
         (tiny_http::Method::Post, "/surface/canary/stop") => {
             let body = body_of!(request);
+            fields_of!(request, body, &["file"]);
             let file = body["file"].as_str().unwrap_or("").to_string();
             match canary_stop(&root, &file) {
                 Ok(out) => respond(request, 200, as_shown(out).to_string(), "application/json"),
@@ -932,12 +953,13 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 return respond(request, 409, e, "text/plain");
             }
             let body = body_of!(request);
+            fields_of!(request, body, &["prompt"]);
             let prompt = body["prompt"].as_str().unwrap_or("").to_string();
             if prompt.trim().is_empty() {
                 return respond(request, 400, "missing prompt".into(), "text/plain");
             }
             eprintln!("[vejas] asking the agent for a new flow…");
-            match generate_flow(&root, &prompt) {
+            match generate_flow(&root, &prompt, &actor) {
                 Ok(json) => {
                     let (_, started, _) = reload(&registry, &root);
                     eprintln!("[vejas] agent flow landed ({started} started)");
@@ -959,12 +981,13 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 return respond(request, 409, e, "text/plain");
             }
             let body = body_of!(request);
+            fields_of!(request, body, &["prompt"]);
             let prompt = body["prompt"].as_str().unwrap_or("").to_string();
             if prompt.trim().is_empty() {
                 return respond(request, 400, "missing prompt".into(), "text/plain");
             }
             eprintln!("[vejas] asking the agent for a new connector…");
-            match generate_connector(&root, &prompt) {
+            match generate_connector(&root, &prompt, &actor) {
                 Ok(json) => {
                     let (_, started, _) = reload(&registry, &root);
                     eprintln!("[vejas] agent connector landed ({started} started)");
@@ -990,7 +1013,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
 /// once NATS answers. Only that limit changes on a stream that exists: its
 /// other limits stay as they were set.
 pub(crate) fn stream_retention() {
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let here = names::here();
     let (name, config) = (&here.stream, bus::StreamConfig::bus(&here.stream, &here.root));
     while RUNNING.load(Ordering::SeqCst) {
@@ -1054,12 +1077,9 @@ pub(crate) fn refuse_request(request: Unanswered, status: u16, why: String, agen
 /// (`VEJAS_HTTP_MAX_INFLIGHT`), one thread each. Lower on a public runtime,
 /// whatever is asked: strangers share it.
 pub(crate) fn http_max_inflight() -> usize {
-    env::var("VEJAS_HTTP_MAX_INFLIGHT")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(256)
+    usize::try_from(environment::number("VEJAS_HTTP_MAX_INFLIGHT"))
+        .unwrap_or(usize::MAX)
         .min(if public::on() { public::REQUESTS_IN_FLIGHT_MAX } else { usize::MAX })
-        .max(1)
 }
 
 /// The requests the agent's credential may hold in flight, of `slots`: at

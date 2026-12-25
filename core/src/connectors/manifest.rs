@@ -19,16 +19,42 @@ pub(crate) fn read(
     engine: &mut Engine,
 ) -> Result<Result<Config, String>, String> {
     let ran = vjs::run(prog, &Value::Object(Map::new()), engine)?;
-    Ok(of_run(prog, driver, table, ran.vars))
+    let own = own_names(prog, driver, |name| ran.vars.get(name));
+    let small = in_small_letters(prog, driver, table, &own, |name| ran.vars.contains_key(name));
+    Ok(small.and_then(|()| of_run(prog, driver, table, ran.vars)))
 }
 
 /// [`read`], of a manifest that has run: what a declared service does on the
 /// meter of its caller.
 pub(crate) fn of_run(prog: &Program, driver: &str, table: &[Setting], vars: Map<String, Value>) -> Result<Config, String> {
     let given: Map<String, Value> = vars.into_iter().filter(|(name, _)| is_upper_name(name)).collect();
-    let mut own = prog.names_read();
-    own.extend(named_by_urls(driver, |name| given.get(name)));
+    let own = own_names(prog, driver, |name| given.get(name));
     settings::read(driver, table, given, &own)
+}
+
+/// The names that the file reads itself, or names in a URL which is filled.
+fn own_names<'a>(prog: &Program, driver: &str, value: impl Fn(&str) -> Option<&'a Value>) -> BTreeSet<String> {
+    let mut own = prog.names_read();
+    own.extend(named_by_urls(driver, value));
+    own
+}
+
+/// Refuse a setting that the file writes in small letters, and that nothing
+/// reads: its unit would run on the default, and nothing would say so.
+fn in_small_letters(
+    prog: &Program,
+    driver: &str,
+    table: &[Setting],
+    own: &BTreeSet<String>,
+    is_set: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    for name in prog.names_set().iter().filter(|name| !own.contains(*name)) {
+        let meant = table.iter().find(|s| s.name != name && s.name.eq_ignore_ascii_case(name));
+        if let Some(meant) = meant.filter(|s| !is_set(s.name)) {
+            return Err(format!("{name} is no setting of {driver}; did you mean {}?", meant.name));
+        }
+    }
+    Ok(())
 }
 
 /// The settings that a URL which is filled names, `{name}` by `{name}`.
@@ -57,8 +83,10 @@ fn check_of(prog: &Program, only: Option<&str>) -> Result<(), String> {
         .filter(|e| prog.sets(&e.name) <= 1)
         .map(|e| (e.name.as_str(), &e.value))
         .collect();
-    let mut own = prog.names_read();
-    own.extend(named_by_urls(driver, |name| literals.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)));
+    let own = own_names(prog, driver, |name| literals.iter().find(|(n, _)| *n == name).map(|(_, v)| *v));
+    if only.is_none() {
+        in_small_letters(prog, driver, table, &own, |name| prog.sets(name) > 0)?;
+    }
     let set: BTreeSet<String> = match only {
         None => prog.names_set().into_iter().filter(|name| is_upper_name(name)).collect(),
         // what is needed and absent is said of the file, not of the one name
@@ -163,6 +191,35 @@ mod tests {
         let mistyped = |every: &str| file("5", "{}") + &format!("INTERVAL_SEC = {every}\n");
         let why = check_edit(&mistyped("7"), &mistyped("8"), "INTERVAL_SEC").unwrap_err();
         assert_eq!(why, "INTERVAL_SEC is no setting of http-poll; did you mean INTERVAL_SECS?");
+    }
+
+    #[test]
+    fn a_needed_setting_that_is_null_is_absent() {
+        let file = |subject: &str| format!("driver \"timer\"\nSUBJECT = {subject}\nINTERVAL_SECS = 5\n");
+        let needed = |why: Result<(), String>| assert!(why.unwrap_err().starts_with("SUBJECT is needed: "));
+        needed(check_source(&file("null")));
+        needed(check_edit(&file("\"vx.a\""), &file("null"), "SUBJECT"));
+        assert_eq!(check_edit(&file("null"), &file("\"vx.a\""), "SUBJECT"), Ok(()));
+    }
+
+    #[test]
+    fn a_setting_in_small_letters_is_named_unless_the_file_reads_it() {
+        let file = |more: &str| format!("driver \"http-poll\"\nURL = \"http://a\"\nSUBJECT = \"vx.a\"\n{more}\n");
+        let started = |src: &str| {
+            let prog = vjs::parse(src).unwrap();
+            let mut engine = Engine::shadow(repository(), String::new());
+            read(&prog, "http-poll", table("http-poll"), &mut engine).unwrap().map(drop)
+        };
+        for name in ["interval_secs", "Interval_Secs"] {
+            let why = Err(format!("{name} is no setting of http-poll; did you mean INTERVAL_SECS?"));
+            let src = file(&format!("{name} = 5"));
+            assert_eq!(check_source(&src), why);
+            assert_eq!(started(&src), why);
+        }
+        for fine in ["interval_secs = 5\nINTERVAL_SECS = interval_secs", "INTERVAL_SECS = 5\ninterval_secs = 6", "every = 5"] {
+            assert_eq!(check_source(&file(fine)), Ok(()), "{fine}");
+            assert_eq!(started(&file(fine)), Ok(()), "{fine}");
+        }
     }
 
     fn repository() -> PathBuf {

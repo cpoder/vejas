@@ -111,7 +111,7 @@ use rskafka::client::Client;
 use serde_json::{json, Value};
 use tokio::sync::{watch, Semaphore};
 use vejas_connector::lease::{self, Held, Share};
-use vejas_connector::{bus, carry, names, HopEvent, Host};
+use vejas_connector::{bus, carry, environment, names, HopEvent, Host};
 
 use std::sync::LazyLock;
 use vejas_connector::hold::HOLD;
@@ -153,9 +153,9 @@ const MAX_PARTS: usize = 10_000;
 /// decoded. A power of two: zstd's window takes the next one, and a budget
 /// just above a power of two takes close to three times itself.
 pub fn decode_bytes() -> Result<usize, String> {
-    let Ok(value) = std::env::var("VEJAS_KAFKA_DECODE_BYTES") else { return Ok(DECODE_BYTES) };
+    let set = environment::set_as("VEJAS_KAFKA_DECODE_BYTES");
+    let Some(value) = environment::given(set.as_deref()) else { return Ok(DECODE_BYTES) };
     let n: usize = value
-        .trim()
         .parse()
         .map_err(|_| format!("VEJAS_KAFKA_DECODE_BYTES = {value:?} is no number of bytes"))?;
     if !n.is_power_of_two() || n < 1 << 20 {
@@ -169,8 +169,9 @@ pub fn decode_bytes() -> Result<usize, String> {
 /// VEJAS_KAFKA_DECODES: how many fetches decode at once in the instance,
 /// across its partitions and units.
 fn decode_permits() -> Result<usize, String> {
-    let Ok(value) = std::env::var("VEJAS_KAFKA_DECODES") else { return Ok(DECODES) };
-    match value.trim().parse::<usize>() {
+    let set = environment::set_as("VEJAS_KAFKA_DECODES");
+    let Some(value) = environment::given(set.as_deref()) else { return Ok(DECODES) };
+    match value.parse::<usize>() {
         Ok(n @ 1..=64) => Ok(n),
         _ => Err(format!("VEJAS_KAFKA_DECODES = {value:?} is not a count from 1 to 64")),
     }
@@ -949,7 +950,7 @@ mod tests {
         keep_positions(true, &known, &mut create).unwrap();
         assert_eq!(kept, BTreeMap::from([(0, 7), (1, 3)]));
         let mut none = BTreeMap::new();
-        keep_positions(false, &known, |part, next| Ok(drop(none.insert(part, next)))).unwrap();
+        keep_positions(false, &known, |part, next| Ok(_ = none.insert(part, next))).unwrap();
         assert!(none.is_empty());
         assert_eq!(keep_positions(true, &known, |part, _| Err(format!("no write for {part}"))), Err("no write for 0".into()));
     }
@@ -1043,8 +1044,10 @@ mod tests {
             Some(v) => unsafe { std::env::set_var("VEJAS_KAFKA_DECODE_BYTES", v) },
             None => unsafe { std::env::remove_var("VEJAS_KAFKA_DECODE_BYTES") },
         };
-        set(None);
-        assert_eq!(decode_bytes(), Ok(32 << 20));
+        for unset in [None, Some(""), Some(" ")] {
+            set(unset);
+            assert_eq!(decode_bytes(), Ok(32 << 20), "{unset:?}");
+        }
         set(Some("67108864"));
         assert_eq!(decode_bytes(), Ok(64 << 20));
         set(Some("50000000"));

@@ -9,7 +9,7 @@ use vejas_connector::names::{self, Record};
 // ───────────────────────── dead-letter queue (ADR-0015) ─────────────────────────
 /// Is there a dead-letter stream yet? Asked without making one.
 pub(crate) fn dlq_exists() -> bool {
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     bus::connect(&url)
         .map(|nc| nc.jetstream())
         .and_then(|js| js.stream_state_if_any(names::stream_of(&js, Record::Letters)?))
@@ -18,7 +18,7 @@ pub(crate) fn dlq_exists() -> bool {
 
 /// A connection, and the name of the stream the letters are in.
 pub(crate) fn dlq_js() -> Result<(bus::JetStream, &'static str), String> {
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let js = bus::connect(&url)?.jetstream();
     let stream = connectors::ensure_dlq_stream(&js)?;
     Ok((js, stream))
@@ -28,7 +28,7 @@ pub(crate) fn dlq_js() -> Result<(bus::JetStream, &'static str), String> {
 /// operator's or an agent's question, a few requests. Writing it has a
 /// connection of its own (record.rs).
 pub(crate) fn record_js() -> Result<bus::JetStream, String> {
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     Ok(bus::connect(&url)?.jetstream())
 }
 
@@ -312,8 +312,10 @@ struct Parked {
     consumer: Option<String>,
     // An emit a stream refused: its replay is for every reader of the subject.
     emit: bool,
-    // The payload was cut to fit the letter: it can be read, not replayed.
+    // The letter does not hold the message whole: it can be read, not replayed.
     cut: bool,
+    // It never held it: the source left the message where it came from.
+    unkept: bool,
     // The key, headers, time and id the message came with (ADR-0042).
     carried: vejas_connector::Envelope,
 }
@@ -333,17 +335,18 @@ fn parked(says: &Value) -> Result<Parked, String> {
         consumer: says["consumer"].as_str().map(str::to_string),
         emit: says["emit"].as_bool().unwrap_or(false),
         cut: says["cut"].as_bool().unwrap_or(false),
+        unkept: says["from"].is_object(),
         carried: vejas_connector::Envelope::from_kept(&says["carried"]),
     })
 }
 
 /// Why a letter cannot be replayed as it is, when it cannot.
 fn not_replayable(letter: &Parked, seq: u64, units: &HashSet<String>) -> Option<String> {
-    let Parked { subject, payload, original, unit, emit, cut, .. } = letter;
+    let Parked { subject, payload, original, unit, emit, cut, unkept, .. } = letter;
     if subject.is_empty() {
         return Some(format!("seq {seq}: the letter names no subject. Discard it."));
     }
-    if *cut && payload.is_empty() {
+    if *unkept && payload.is_empty() {
         // a message the bus refused for good at a source: the broker
         // kept it, in the dead-letter exchange of its queue if it has one
         return Some(format!(
@@ -356,7 +359,7 @@ fn not_replayable(letter: &Parked, seq: u64, units: &HashSet<String>) -> Option<
             None => String::new(),
         };
         return Some(format!(
-            "seq {seq}: the letter holds only the start of a payload too large to keep whole, so a replay would send another event.{kept} Discard the letter."
+            "seq {seq}: the letter holds only a part of a message too large to keep whole, so a replay would send another event.{kept} Discard the letter."
         ));
     }
     // An emit a stream refused is for every reader of its subject: no unit
@@ -510,7 +513,7 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
         match published {
             Ok(stored) if stored.duplicate => {
                 // it was sent: the letter goes, if the other replay left it
-                let _ = js.delete_message(letters, s);
+                let _ = take_away(&js, letters, s);
                 errs.push(format!("seq {s}: another replay has just sent it"));
             }
             Ok(_) => {
@@ -518,7 +521,7 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
                 if !version.is_empty() {
                     *died_under.entry(version).or_default() += 1;
                 }
-                if let Err(e) = js.delete_message(letters, s) {
+                if let Err(e) = take_away(&js, letters, s) {
                     // gone already is as good as removed
                     if !matches!(letter_at(&js, letters, &filters, s), Ok(None)) {
                         errs.push(format!("seq {s}: sent again, but the letter is still there ({e}): discard it, a second replay would run it twice"));
@@ -530,6 +533,13 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
     }
     dlq_audit(&js, "dlq-replay", actor, asked, n, Some(&died_under));
     Ok(json!({"replayed": n, "errors": errs}))
+}
+
+/// Delete a letter that was replayed or discarded: the queue did not drop it.
+fn take_away(js: &bus::JetStream, stream: &str, seq: u64) -> Result<(), String> {
+    js.delete_message(stream, seq)?;
+    dlq_gauge::took(1);
+    Ok(())
 }
 
 /// Whether `unit` is one of the units `declared`, and none of the others has
@@ -559,16 +569,18 @@ pub(crate) fn dlq_purge(root: &Path, asked: &Asked, actor: &str) -> Result<Value
     let mut n = 0u64;
     if by_subject {
         for filter in &filters {
-            n += js.purge_subjects(stream, filter)?;
+            let purged = js.purge_subjects(stream, filter)?;
+            dlq_gauge::took(purged);
+            n += purged;
         }
     } else if let Asked::One(seq) = asked {
         letter_at(&js, stream, &filters, *seq)?.ok_or_else(|| format!("no letter at seq {seq}"))?;
-        js.delete_message(stream, *seq)?;
+        take_away(&js, stream, *seq)?;
         n = 1;
     } else {
         let last = js.stream_state(stream)?.last_seq;
         each_letter(&js, stream, &filters, 1, last, |letter| {
-            if letter.says["unit"].as_str() == asked.unit() && js.delete_message(stream, letter.seq).is_ok() {
+            if letter.says["unit"].as_str() == asked.unit() && take_away(&js, stream, letter.seq).is_ok() {
                 n += 1;
             }
         })?;
@@ -629,18 +641,39 @@ pub(crate) fn golden_from_event(root: &Path, flow_unit: &str, seq: u64) -> Resul
     let case = json!({ "flow": rel, "input": event, "expect_emits": expect_emits });
     let dir = root.join("tests").join("vjs");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let name = format!("curated_{stem}_{seq}.json");
-    fs::write(
-        dir.join(&name),
-        serde_json::to_string_pretty(&case).unwrap_or_default(),
-    )
-    .map_err(|e| e.to_string())?;
+    let body = serde_json::to_string_pretty(&case).unwrap_or_default();
+    let name = new_case(&dir, &stem, seq, &body)?;
     Ok(with_hidden(json!({"ok": true, "case": name, "flow": rel, "expect_emits": expect_emits.len()}), hidden))
+}
+
+/// A golden case in a file of its own: `curated_<stem>_<n>.json`, the first
+/// number from `from` that no case has, so that none replaces another.
+fn new_case(dir: &Path, stem: &str, from: u64, body: &str) -> Result<String, String> {
+    use std::io::Write;
+    for n in from.. {
+        let name = format!("curated_{stem}_{n}.json");
+        match fs::OpenOptions::new().write(true).create_new(true).open(dir.join(&name)) {
+            Ok(mut file) => return file.write_all(body.as_bytes()).map(|()| name).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("no number is free for this case".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_case_saved_as_a_test_keeps_its_file() {
+        let dir = std::env::temp_dir().join(format!("vejas-cases-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(new_case(&dir, "route", 0, "one"), Ok("curated_route_0.json".into()));
+        assert_eq!(new_case(&dir, "route", 0, "two"), Ok("curated_route_1.json".into()));
+        assert_eq!(fs::read_to_string(dir.join("curated_route_0.json")).unwrap(), "one");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// The letter of `payload` as it is shown, its places those of `held`,
     /// values that the masks of this process do not know.

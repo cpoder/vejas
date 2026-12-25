@@ -225,26 +225,6 @@ impl Group {
         self.status = Some(status);
         Ok(status)
     }
-
-    /// What the command writes on stdout and stderr, read to their end, and
-    /// its status: `Child::wait_with_output`, with the group kept track of.
-    pub(super) fn output(mut self) -> io::Result<Output> {
-        drop(self.child.stdin.take());
-        let stderr = self.child.stderr.take().map(|mut pipe| {
-            std::thread::spawn(move || {
-                let mut read = Vec::new();
-                let _ = pipe.read_to_end(&mut read);
-                read
-            })
-        });
-        let mut stdout = Vec::new();
-        if let Some(mut pipe) = self.child.stdout.take() {
-            pipe.read_to_end(&mut stdout)?;
-        }
-        let stderr = stderr.map(|reader| reader.join().unwrap_or_default()).unwrap_or_default();
-        let status = self.wait()?;
-        Ok(Output { status, stdout, stderr })
-    }
 }
 
 /// What `Group::fed` keeps of each output of its command: its callers read no
@@ -278,8 +258,8 @@ fn first_of(mut pipe: impl Read, kept: usize) -> io::Result<Vec<u8>> {
 }
 
 impl Group {
-    /// [`Group::output`] for a command that is fed `input` and must end:
-    /// past `within`, its whole group is killed. The input is written while
+    /// The output and the status of a command that is fed `input` and must
+    /// end: past `within`, its whole group is killed. The input is written while
     /// the output is read, so that a command may write what it reads. Beside
     /// the output: how the writing went, and whether the time ran out. Both
     /// outputs are read to their end; of stdout the first `kept` bytes are
@@ -412,9 +392,7 @@ mod tests {
     #[test]
     fn a_command_that_ends_keeps_its_code_and_its_output() {
         let mut command = shell("echo out; echo err >&2; exit 3");
-        let out = Group::spawn(command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()))
-            .and_then(Group::output)
-            .unwrap();
+        let (out, _) = output_within(&mut command, Duration::from_secs(60), KEPT).unwrap();
         assert_eq!((out.status.code(), &out.stdout[..], &out.stderr[..]), (Some(3), &b"out\n"[..], &b"err\n"[..]));
         let mut group = Group::spawn(&mut shell("exit 4")).unwrap();
         assert!(within_5s(|| group.ended().is_some()));

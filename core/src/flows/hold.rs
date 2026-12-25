@@ -32,6 +32,11 @@ pub(crate) struct Holding<'a> {
     /// The failure it holds on: what the held service answers with once a
     /// person releases the message.
     pub(crate) last: connectors::answer::Failure,
+    /// The letters the flow owes, written while it waits as they are between
+    /// two messages.
+    pub(crate) flow: &'a Unit<'a>,
+    pub(crate) owed: &'a mut Waiting,
+    pub(crate) settled: &'a mut Settled,
 }
 
 /// The run that ended a hold: it passed, or it failed.
@@ -113,6 +118,11 @@ impl Again for Holding<'_> {
 
     fn on(&self) -> On {
         held_on(self.msg, self.carried)
+    }
+
+    fn woken(&mut self, _: Duration) -> bool {
+        self.owed.write_due(self.flow, self.settled);
+        false
     }
 
     fn held(&mut self, hold: &Held) {
@@ -314,8 +324,8 @@ pub(crate) fn give_back_at_a_stop(hand: Option<&bus::Message>, round: &mut bus::
 /// it does while a system is down (ADR-0040, point 4), and waits for a stop (a
 /// reload, or the runtime's) or a person's release (point 5): true for a
 /// release, false once the holder is not alive. A probe asked for is taken,
-/// and probes nothing.
-pub(crate) fn hold_in_a_row(holder: &Holder, msg: &bus::Message, seq: u64) -> bool {
+/// and probes nothing. `meanwhile` is called over and over as it waits.
+pub(crate) fn hold_in_a_row(holder: &Holder, msg: &bus::Message, seq: u64, meanwhile: &mut dyn FnMut()) -> bool {
     let name = holder.name;
     let said = format!(
         "stream seq {seq}: the last {} messages the flow took in failed in a row, twice each, and are dead letters, \
@@ -331,7 +341,11 @@ pub(crate) fn hold_in_a_row(holder: &Holder, msg: &bus::Message, seq: u64) -> bo
     hold.say();
     hold.show(Duration::ZERO, 0);
     loop {
-        match hold.wait(Duration::from_secs(3600), &mut |_| false) {
+        let mut woken = |_| {
+            meanwhile();
+            false
+        };
+        match hold.wait(Duration::from_secs(3600), &mut woken) {
             Woken::Stop => {
                 hold.over("stopped");
                 return false;
