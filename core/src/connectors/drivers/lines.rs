@@ -20,10 +20,59 @@ pub(super) enum Line {
     Long { size: usize, start: Vec<u8> },
 }
 
+/// Cuts the bytes it is fed into lines, holding `most` bytes of one at most.
+pub(super) struct Cutter {
+    most: usize,
+    line: Vec<u8>,
+    size: usize,
+}
+
+impl Cutter {
+    pub(super) fn new(most: usize) -> Cutter {
+        Cutter { most, line: Vec::new(), size: 0 }
+    }
+
+    /// Take `bytes` up to the end of a line at most: how many were taken, and
+    /// the line that ended there.
+    pub(super) fn feed(&mut self, bytes: &[u8]) -> (usize, Option<Line>) {
+        let end = bytes.iter().position(|&b| b == b'\n');
+        let part = &bytes[..end.unwrap_or(bytes.len())];
+        self.size = self.size.saturating_add(part.len());
+        // one byte past the bound at most, which says that the line is over it
+        let keep = part.len().min(self.most.saturating_add(1).saturating_sub(self.line.len()));
+        self.line.extend_from_slice(&part[..keep]);
+        match end {
+            Some(_) => (part.len() + 1, Some(self.take())),
+            None => (part.len(), None),
+        }
+    }
+
+    /// Whether a line has begun and not ended.
+    pub(super) fn begun(&self) -> bool {
+        self.size > 0
+    }
+
+    /// The last line, one with no `\n`, once nothing more comes.
+    pub(super) fn end(&mut self) -> Option<Line> {
+        self.begun().then(|| self.take())
+    }
+
+    fn take(&mut self) -> Line {
+        let mut line = std::mem::take(&mut self.line);
+        let size = std::mem::take(&mut self.size);
+        if size <= self.most {
+            return Line::Whole(line);
+        }
+        line.truncate(START);
+        line.shrink_to_fit();
+        Line::Long { size, start: line }
+    }
+}
+
 /// The next line of `from`, None at its end. A last line with no `\n` is a
 /// line.
 pub(super) fn next(from: &mut impl BufRead, most: usize) -> io::Result<Option<Line>> {
-    let (mut line, mut size) = (Vec::new(), 0usize);
+    let mut cutter = Cutter::new(most);
     loop {
         let read = match from.fill_buf() {
             Ok(read) => read,
@@ -31,29 +80,14 @@ pub(super) fn next(from: &mut impl BufRead, most: usize) -> io::Result<Option<Li
             Err(e) => return Err(e),
         };
         if read.is_empty() {
-            if size == 0 {
-                return Ok(None);
-            }
-            break;
+            return Ok(cutter.end());
         }
-        let end = read.iter().position(|&b| b == b'\n');
-        let part = &read[..end.unwrap_or(read.len())];
-        size = size.saturating_add(part.len());
-        // one byte past the bound at most, which says that the line is over it
-        let keep = part.len().min(most.saturating_add(1).saturating_sub(line.len()));
-        line.extend_from_slice(&part[..keep]);
-        let used = part.len() + usize::from(end.is_some());
+        let (used, line) = cutter.feed(read);
         from.consume(used);
-        if end.is_some() {
-            break;
+        if line.is_some() {
+            return Ok(line);
         }
     }
-    if size <= most {
-        return Ok(Some(Line::Whole(line)));
-    }
-    line.truncate(START);
-    line.shrink_to_fit();
-    Ok(Some(Line::Long { size, start: line }))
 }
 
 /// The lines of `from`, read by a thread of its own so that the source can

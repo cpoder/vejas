@@ -5,18 +5,20 @@
 //! program that is late, or ends, is stopped and started again before it is
 //! given another.
 
-use std::io::Write;
-use std::process::Stdio;
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::io::{Read, Write};
+use std::os::fd::AsFd;
+use std::process::{ChildStdout, Stdio};
+use std::sync::mpsc::{channel, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use serde::de::IgnoredAny;
 use serde_json::{json, Value};
 
 use crate::bus;
 use crate::connectors::drivers::exec::excerpt;
-use crate::connectors::drivers::lines::{self, Line};
+use crate::connectors::drivers::lines::{Cutter, Line};
 use crate::connectors::process::{shell, Group};
 use crate::connectors::{Ctx, Driver};
 
@@ -26,6 +28,20 @@ const READY_MS: u64 = 5_000;
 
 /// How long a wait goes without a look at the stop flag and at the program.
 const LOOK: Duration = Duration::from_millis(250);
+
+/// How long, and over how many bytes, what the program wrote on its own is
+/// read before a request is given up.
+const DRAIN_FOR: Duration = Duration::from_secs(1);
+const DRAIN_MOST: usize = 8 << 20;
+
+/// Once it had written something, how long its output stays empty before it is
+/// taken to have stopped: a writer that waited on a full pipe, or one that
+/// never stops, is not heard from at every instant. A quiet program costs no
+/// wait.
+const SETTLE: Duration = Duration::from_millis(5);
+
+/// What is read of the program's output at a time.
+const CHUNK: usize = 64 << 10;
 
 /// The bound on a line when the bus does not say what it takes: `probe` alone.
 const PROBE_LINE: usize = 8 << 20;
@@ -62,6 +78,9 @@ enum Silent {
     Ended,
     /// The unit is to stop.
     Stopped,
+    /// It writes faster than what it wrote on its own can be read: it was not
+    /// given the request.
+    Chatty,
 }
 
 /// One run of the program. What it was asked and what it says are its own: a
@@ -71,7 +90,17 @@ struct Program {
     /// To the thread that writes on its standard input, so that a program that
     /// does not read holds nobody.
     requests: Sender<Vec<u8>>,
-    lines: Receiver<Line>,
+    /// Its standard output, read here so that "nothing is left to read" is
+    /// known. None once it is closed.
+    out: Option<ChildStdout>,
+    /// What was read of it and not yet cut into lines: `chunk[at..read]`.
+    chunk: Vec<u8>,
+    at: usize,
+    read: usize,
+    cutter: Cutter,
+    /// The line that has begun began before the last request was written: it
+    /// answers none.
+    stale: bool,
     /// Whether its ready line may still come: its first line, when that is no
     /// JSON or has `ready` true.
     first: bool,
@@ -112,9 +141,58 @@ impl Program {
                 }
             }
         });
-        let lines = lines::read_ahead(stdout, name.to_string(), most);
-        let (unasked, said, name) = (0, String::new(), name.to_string());
-        Ok(Program { group, requests, lines, first: true, unasked, said, name })
+        Ok(Program {
+            group,
+            requests,
+            out: Some(stdout),
+            chunk: vec![0; CHUNK],
+            at: 0,
+            read: 0,
+            cutter: Cutter::new(most),
+            stale: false,
+            first: true,
+            unasked: 0,
+            said: String::new(),
+            name: name.to_string(),
+        })
+    }
+
+    /// The next line that was read whole, the stale one dropped.
+    fn cut(&mut self) -> Option<Line> {
+        while self.at < self.read {
+            let (used, line) = self.cutter.feed(&self.chunk[self.at..self.read]);
+            self.at += used;
+            let Some(line) = line else { continue };
+            if !std::mem::take(&mut self.stale) {
+                return Some(line);
+            }
+            self.unasked(line);
+        }
+        None
+    }
+
+    /// Wait `wait` at most for output, and read what there is: how many bytes,
+    /// none when there is nothing yet or no more to come (`out` is then None).
+    fn fill(&mut self, wait: Duration) -> usize {
+        let Some(out) = &mut self.out else { return 0 };
+        // up to the millisecond, so that a short wait is no busy one
+        let millis = u16::try_from(wait.as_micros().div_ceil(1000)).unwrap_or(u16::MAX);
+        let mut polled = [PollFd::new(out.as_fd(), PollFlags::POLLIN)];
+        // nothing to read, or a signal cut the wait short
+        if !matches!(poll(&mut polled, PollTimeout::from(millis)), Ok(1..)) {
+            return 0;
+        }
+        match out.read(&mut self.chunk) {
+            Ok(n) if n > 0 => {
+                (self.at, self.read) = (0, n);
+                return n;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return 0,
+            Ok(_) => {}
+            Err(e) => eprintln!("[{}] the command's output cannot be read: {e}", self.name),
+        }
+        self.out = None;
+        0
     }
 
     /// The next line that is not blank.
@@ -128,18 +206,22 @@ impl Program {
             if left.is_zero() {
                 return Err(Silent::Late);
             }
-            match self.lines.recv_timeout(left.min(LOOK)) {
-                Ok(Line::Whole(line)) if line.trim_ascii().is_empty() => {}
-                Ok(line) => return Ok(line),
+            match self.cut() {
+                Some(Line::Whole(line)) if line.trim_ascii().is_empty() => {}
+                Some(line) => return Ok(line),
+                None if self.fill(left.min(LOOK)) > 0 => {}
+                None if self.out.is_none() => {
+                    let last = self.cutter.end().filter(|_| !self.stale);
+                    return last.ok_or(Silent::Ended);
+                }
                 // one more look for what it wrote before it ended: a process it
                 // left behind may hold its output open
-                Err(RecvTimeoutError::Timeout) if self.group.ended().is_some() => {
+                None if self.group.ended().is_some() => {
                     if std::mem::replace(&mut ended, true) {
                         return Err(Silent::Ended);
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Err(Silent::Ended),
+                None => {}
             }
         }
     }
@@ -171,15 +253,28 @@ impl Program {
         }
     }
 
-    /// Take what the program said on its own, a few lines at a time so that
-    /// one that never stops talking holds nobody.
-    fn drain(&mut self) {
-        for _ in 0..64 {
-            let Ok(line) = self.lines.try_recv() else { break };
-            if !matches!(&line, Line::Whole(line) if line.trim_ascii().is_empty()) {
-                self.unasked(line);
+    /// Read all that the program has written on its own, to the last byte,
+    /// and drop it. False when it writes without end.
+    fn drain(&mut self) -> bool {
+        let began = Instant::now();
+        let mut bytes = self.read - self.at;
+        let mut wait = Duration::ZERO;
+        loop {
+            while let Some(line) = self.cut() {
+                if !matches!(&line, Line::Whole(line) if line.trim_ascii().is_empty()) {
+                    self.unasked(line);
+                }
+            }
+            if began.elapsed() >= DRAIN_FOR || bytes >= DRAIN_MOST {
+                return false;
+            }
+            match self.fill(wait) {
+                0 => break,
+                n => (bytes, wait) = (bytes + n, SETTLE),
             }
         }
+        self.stale = self.cutter.begun();
+        true
     }
 
     /// Wait for the ready line. A program that says none is served all the
@@ -198,7 +293,9 @@ impl Program {
 
     /// Give the program one request, and wait `within` at most for its answer.
     fn ask(&mut self, ctx: &Ctx, request: Vec<u8>, within: Duration) -> Result<Line, Silent> {
-        self.drain();
+        if !self.drain() {
+            return Err(Silent::Chatty);
+        }
         // a program that no longer reads is found by the wait
         let _ = self.requests.send(request);
         let until = Instant::now() + within;
@@ -228,6 +325,9 @@ impl Program {
                 }
             }
             Silent::Stopped => "the connector was stopped before the command answered".to_string(),
+            Silent::Chatty => "the command keeps writing on its standard output between requests: only answers go \
+                               there, the rest on standard error"
+                .to_string(),
         }
     }
 }
@@ -339,8 +439,11 @@ impl Driver for ExecRpc {
                 }
                 Err(silent) => {
                     refuse(ctx, &subject, &msg, program.why(&silent, settings.within));
-                    if matches!(silent, Silent::Stopped) {
-                        break;
+                    match silent {
+                        Silent::Stopped => break,
+                        // it is as able to answer as before
+                        Silent::Chatty => continue,
+                        Silent::Late | Silent::Ended => {}
                     }
                     // what it would say next answers the request it left
                     drop(program);
@@ -395,13 +498,18 @@ mod tests {
 
     /// The program `script`, ready or past its ready time.
     fn program(ctx: &Ctx, script: &str, ready_ms: u64) -> Program {
+        bounded(ctx, script, ready_ms, 1024)
+    }
+
+    /// The same, its lines bounded at `most` bytes.
+    fn bounded(ctx: &Ctx, script: &str, ready_ms: u64, most: usize) -> Program {
         let settings = Settings {
             cmd: script.into(),
             env: Vec::new(),
             within: Duration::from_secs(5),
             ready: Duration::from_millis(ready_ms),
         };
-        started(ctx, &settings, 1024).unwrap().unwrap()
+        started(ctx, &settings, most).unwrap().unwrap()
     }
 
     fn asked(ctx: &Ctx, program: &mut Program, request: &str) -> String {
@@ -471,6 +579,51 @@ mod tests {
         assert!(matches!(deaf.ask(&ctx, request, Duration::from_millis(300)), Err(Silent::Late)));
         let mut long = program(&ctx, "echo ready; read line; printf '%2000s\\n' x", 2000);
         assert_eq!(asked(&ctx, &mut long, "{}"), "long 2000");
+    }
+
+    #[test]
+    fn what_was_written_before_a_request_answers_none() {
+        let ctx = ctx(json!({}));
+        for before in ["seq 200", "seq 20000", "printf '%3000s\\n' x"] {
+            let mut program = program(&ctx, &format!("echo ready; {before}; {ECHO}"), 2000);
+            // past what a pipe holds, the program still waits to write the rest
+            thread::sleep(Duration::from_millis(200));
+            for n in 0..10 {
+                let request = format!("{{\"n\":{n}}}");
+                assert_eq!(asked(&ctx, &mut program, &request), request, "{before}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_begun_before_a_request_does_not_answer_it() {
+        let ctx = ctx(json!({}));
+        let script = "echo ready; printf 'begun '; read -r line; echo ended; printf '%s\\n' \"$line\"";
+        let mut program = program(&ctx, script, 2000);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(asked(&ctx, &mut program, "{}"), "{}");
+    }
+
+    #[test]
+    fn a_program_that_never_stops_writing_is_not_asked() {
+        let ctx = ctx(json!({}));
+        let mut program = program(&ctx, "echo ready; exec yes", 2000);
+        thread::sleep(Duration::from_millis(200));
+        let began = Instant::now();
+        assert_eq!(asked(&ctx, &mut program, "{}"), "Chatty");
+        assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+    }
+
+    #[test]
+    fn an_answer_longer_than_the_pipe_and_one_before_the_end() {
+        let ctx = ctx(json!({}));
+        let script = "echo ready; read -r line; head -c 300000 /dev/zero | tr '\\0' x; echo";
+        let mut long = bounded(&ctx, script, 2000, 1 << 20);
+        assert_eq!(asked(&ctx, &mut long, "{}"), "x".repeat(300_000));
+        for last in ["echo '{}'", "printf '{}'"] {
+            let mut last = program(&ctx, &format!("echo ready; read -r line; {last}; exit 0"), 2000);
+            assert_eq!(asked(&ctx, &mut last, "1"), "{}");
+        }
     }
 
     #[test]

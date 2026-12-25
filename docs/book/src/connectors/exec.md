@@ -117,9 +117,13 @@ started again: it never starts at `OFFSET_START` for that.
 
 The program reads one request on a line of its standard input and writes
 one answer, a line of JSON, on its standard output. It is given one request
-at a time, and writes nothing else there: a line that no request is waiting
-for is dropped, the first one of each start is named on the log, and the
-others are counted, the count said when the program is stopped.
+at a time. Only answers go on its standard output: what it logs goes on
+standard error. What it writes there before a request is dropped, the first
+line of each start named on the log and the others counted, the count said
+when the program is stopped; a line it writes there while a request waits is
+taken for its answer, as is the first of two lines for one request. One that
+writes there without end is not given the request, and its caller is answered
+an error.
 
 ```python
 import json, sys
