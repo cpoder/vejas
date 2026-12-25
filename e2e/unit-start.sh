@@ -9,8 +9,12 @@
 #               is in hand: each message once; renamed back: nothing twice
 #   U4 asked    POST /units/start gives the flow and the sink the past, each
 #               message once
+#   U5 stopped  renamed while the runtime is stopped: each message once
+#   U6 holds    a sink that holds is given the past from a sequence
 #   U3 two      two runtimes on one bus, the first with the new name: nothing
 #               is lost
+#   U7 shared   a flow that two instances run is given the past: each message
+#               once between them
 #
 # Throwaway nats(-js)+runtime on ports the system picks; teardown by PID.
 #   e2e/unit-start.sh                       (needs nats-server and the nats CLI)
@@ -89,7 +93,7 @@ for kind in ("flows", "connectors"):
             print(unit["older_left"])' "$1"; }
 
 flow() { printf 'source "vxu.in"\nemit "vxu.out", event\n' > "$1"; }
-sink() { printf '# connector: rows\ndriver "exec-sink"\nCMD = "sleep 0.3; cat >> %s; echo >> %s"\nSUBJECT = "vxu.in"\n' "$S/sink" "$S/sink" > "$1"; }
+sink() { printf '# connector: rows\ndriver "exec-sink"\nCMD = "if [ -e %s ]; then exit 75; fi; sleep 0.3; cat >> %s; echo >> %s"\nSUBJECT = "vxu.in"\nDELAY_MS = 100\nPROBE_MAX_MS = 500\n' "$S/down" "$S/sink" "$S/sink" > "$1"; }
 
 # the stream is made by the first flow that reads
 printf 'source "vxu.other"\nemit "vxu.other2", event\n' > "$R/flows/other.vjs"
@@ -153,6 +157,32 @@ wait_lines "$S/flow" 5 && wait_lines "$S/sink" 5 && sleep 3
 each "$S/flow" 131 135 && ok "the flow renamed back: nothing twice" || ko "the flow renamed back: $(grep -o '"n": *[0-9]*' "$S/flow" | tr '\n' ' ')"
 each "$S/sink" 131 135 && ok "the sink renamed back: nothing twice" || ko "the sink renamed back: $(grep -o '"n": *[0-9]*' "$S/sink" | tr '\n' ' ')"
 
+echo "U5 renamed while the runtime is stopped"
+: > "$S/flow"; : > "$S/sink"
+kill "$RT"; wait "$RT" 2>/dev/null; RT=""
+publish 141 145
+mv "$R/flows/a.vjs" "$R/flows/b.vjs"; mv "$R/connectors/rows.vjs" "$R/connectors/lines.vjs"
+start_runtime "$R" "$PORT" "$S/rt.log"; RT=$STARTED
+wait_lines "$S/flow" 5 && wait_lines "$S/sink" 5 && sleep 3
+each "$S/flow" 141 145 && ok "the flow: what was published meanwhile, once" || ko "the flow: $(grep -c '"n"' "$S/flow") runs"
+each "$S/sink" 141 145 && ok "the sink: what was published meanwhile, once" || ko "the sink: $(grep -c '"n"' "$S/sink") messages"
+mv "$R/flows/b.vjs" "$R/flows/a.vjs"; mv "$R/connectors/lines.vjs" "$R/connectors/rows.vjs"
+reload; sleep 3
+
+echo "U6 asked of a sink that holds"
+: > "$S/sink"; : > "$S/down"
+publish 151 152
+sleep 2
+mark=$(N stream info TSTART --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"]["last_seq"])')
+publish 153 155
+held=$((mark + 1))
+case $(start "{\"unit\": \"connector:rows\", \"from\": {\"seq\": $held}}") in *' 200') ok "asked while it holds" ;; *) ko "not asked" ;; esac
+sleep 1; rm -f "$S/down"
+wait_lines "$S/sink" 1 && sleep 4
+got=$(grep -o '"n": *[0-9]*' "$S/sink" | grep -o '[0-9]*$' | tr '\n' ' ')
+# the message it had in hand still goes, then what was asked
+[ "$got" = "151 153 154 155 " ] && ok "what it had in hand, then from that place on" || ko "the sink got $got"
+
 echo "U3 two runtimes, the first with the new name"
 flow "$R2/flows/a.vjs"
 start_runtime "$R2" "$PORT2" "$S/rt2.log"; RT2=$STARTED
@@ -165,6 +195,18 @@ got=$(grep -o '"n": *[0-9]*' "$S/flow" | grep -o '[0-9]*$' | sort -nu)
 [ "$got" = "$(seq 201 220)" ] && ok "no message is lost" || ko "lost: $(comm -23 <(seq 201 220 | sort) <(echo "$got" | sort) | tr '\n' ' ')"
 matches -F "flow:a is still read" < "$S/rt.log" && ok "the log says that both read" || ko "not said that both read"
 N consumer info TSTART flow_a > /dev/null 2>&1 && ok "the other runtime's consumer stays" || ko "the other runtime's consumer is gone"
+
+echo "U7 asked of a flow that two instances run"
+mv "$R/flows/c.vjs" "$R/flows/a.vjs"; reload; sleep 3
+: > "$S/flow"
+answer=$(start '{"unit": "flow:a", "from": {"seq": 1}}')
+waiting=$(echo "$answer" | grep -o '"messages":[0-9]*' | grep -o '[0-9]*$')
+[ -n "$waiting" ] && wait_lines "$S/flow" "$waiting" && sleep 3
+runs=$(grep -c '"n"' "$S/flow")
+twice=$(grep -o '"n": *[0-9]*' "$S/flow" | sort | uniq -d | wc -l)
+[ "$runs" = "${waiting:-none}" ] && [ "$twice" = 0 ] && ok "$runs messages, each once between them" || ko "$answer: $runs runs, $twice twice"
+publish 301 303
+wait_lines "$S/flow" $((runs + 3)) && ok "both go on" || ko "after it: $(grep -c '"n"' "$S/flow") runs"
 
 [ "$FAILED" = 0 ] && echo "unit-start: all hold" || { echo "unit-start: FAILED"; grep -F '[vejas]' "$S/rt.log" | tail -40; }
 exit "$FAILED"
