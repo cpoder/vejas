@@ -114,8 +114,8 @@ emit "vx.orders.priority", order, {key: customerId, headers: {eventType: "order.
     given (ADR-0039): the six that say what the request is and those its
     settings name, never one whose name reads as a credential. A flow reads
     them; no sink sends them on unless a flow sets them (ADR-0043).
-  - AMQP gives the application headers, and the `timestamp` property as the
-    time.
+  - AMQP gives the application headers and, as headers too, the message's
+    properties (ADR-0026), and the `timestamp` property as the time.
   - IBM MQ gives the message properties.
 
 ### 5. Traced end to end

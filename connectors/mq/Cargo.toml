@@ -20,6 +20,8 @@ description = "Vejas IBM MQ connector: a first-class bus citizen (ADR-0023). Own
 [dependencies]
 vejas-connector = { path = "../../sdk" }
 serde_json = "1"
+# The message id of an emit's id; async-nats has it in the tree.
+ring = "0.17"
 
 [dev-dependencies]
 # Its tests delete the streams they made.

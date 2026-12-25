@@ -1,6 +1,7 @@
 /core/target/
 # every connector crate, present and future (ADR-0037: no build output in the repo)
 /connectors/*/target/
+/connectors/*/stand-in/target/
 /e2e/node_modules/
 /e2e/out/
 .env

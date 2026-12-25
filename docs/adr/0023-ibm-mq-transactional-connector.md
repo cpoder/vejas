@@ -168,6 +168,21 @@ thread flags it and the source stops getting. Verified against real NATS KV: mut
 exclusion (a second acquire is blocked until release) and CAS fencing (a stale
 revision cannot renew over a newer holder).
 
+## Amendment (2026-12-25): connection, unit of work, text
+
+- The connection to the queue manager is opened again when it is gone, at both
+  ends; only a first opening that fails ends the process.
+- The sink runs on the crate's loop for sinks that deliver in batches
+  (`Ctx::consume_batches`). A batch is one unit of work of persistent messages;
+  the reason codes of MQPUT and MQCMIT say what becomes of it (table in
+  `docs/book/src/connectors/brokers.md`).
+- The source asks for its text in UTF-8 and without the message's properties,
+  and carries what the descriptor says as headers, time and, on demand, id
+  (ADR-0042, ADR-0043). The sink writes CCSID 1208 and the emit's id as MsgId.
+- The connector's program is tested against a stand-in of the client library
+  (`connectors/mq/stand-in`, `e2e/mq.sh`). A real queue manager stays the
+  declared exception.
+
 ## Rejected
 
 - **Exec-bridge (kcat-shaped) for MQ** — the one-way stdout model cannot place the

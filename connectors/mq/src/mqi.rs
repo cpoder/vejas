@@ -32,6 +32,38 @@ pub const MQCC_FAILED: MqLong = 2;
 pub const MQRC_NONE: MqLong = 0;
 pub const MQRC_NO_MSG_AVAILABLE: MqLong = 2033;
 pub const MQRC_TRUNCATED_MSG_FAILED: MqLong = 2080;
+pub const MQRC_BACKED_OUT: MqLong = 2003;
+/// The converted text is longer than the buffer: the message came as it was.
+const MQRC_CONVERTED_MSG_TOO_BIG: MqLong = 2120;
+const MQRC_CONVERTED_STRING_TOO_BIG: MqLong = 2190;
+
+/// The reasons the loops tell apart, and what each says of them.
+const REASONS: &[(MqLong, &str)] = &[
+    (2003, "the unit of work was backed out"),
+    (2009, "the connection is broken"),
+    (2018, "the connection's handle is no longer good"),
+    (2024, "the unit of work takes no more messages"),
+    (2030, "the message is longer than the queue takes"),
+    (2031, "the message is longer than the queue manager takes"),
+    (2035, "not authorised"),
+    (2048, "the queue takes no persistent message"),
+    (2051, "puts to the queue are inhibited"),
+    (2053, "the queue is full"),
+    (2056, "no space is left for the queue"),
+    (2059, "the queue manager is not available"),
+    (2102, "the system has not enough resources"),
+    (2123, "the outcome of the unit of work is mixed"),
+    (2124, "the outcome of the unit of work is not known yet"),
+    (2161, "the queue manager is quiescing"),
+    (2162, "the queue manager is stopping"),
+    (2192, "the queue manager's storage is full"),
+    (2202, "the connection is quiescing"),
+    (2203, "the connection is stopping"),
+    (2218, "the message is longer than the channel takes"),
+    (2279, "the channel was stopped"),
+    (2537, "the channel is not available"),
+    (2538, "the host is not available"),
+];
 
 // Struct versions.
 const MQCNO_VERSION_1: MqLong = 1;
@@ -58,17 +90,23 @@ const MQCNO_NONE: MqLong = 0;
 const MQGMO_WAIT: MqLong = 0x0000_0001;
 const MQGMO_SYNCPOINT: MqLong = 0x0000_0002;
 const MQGMO_FAIL_IF_QUIESCING: MqLong = 0x0000_2000;
-const MQWI_UNLIMITED: MqLong = -1;
+const MQGMO_CONVERT: MqLong = 0x0000_4000;
+const MQGMO_NO_PROPERTIES: MqLong = 0x0400_0000;
 
 // Put-message options.
 const MQPMO_SYNCPOINT: MqLong = 0x0000_0002;
 const MQPMO_FAIL_IF_QUIESCING: MqLong = 0x0000_2000;
 const MQPMO_NEW_MSG_ID: MqLong = 0x0000_0040;
 
-// Message type / format.
+// Message type / format / persistence.
 const MQMT_DATAGRAM: MqLong = 8;
 const MQFMT_STRING: &[u8; 8] = b"MQSTR   ";
 const MQFMT_NONE: &[u8; 8] = b"        ";
+const MQPER_PERSISTENT: MqLong = 1;
+/// UTF-8.
+const UTF_8: MqLong = 1208;
+/// `MQENC_NATIVE`: how this machine holds its numbers.
+pub const NATIVE_ENCODING: MqLong = if cfg!(target_endian = "big") { 273 } else { 546 };
 
 // ───────────────────────── descriptor structs ─────────────────────────
 // Every char array is fixed-size and space-padded per MQI convention. Layouts are
@@ -200,9 +238,8 @@ struct Mqmd {
 }
 impl Default for Mqmd {
     fn default() -> Self {
-        // MQCCSI_Q_MGR = 0 lets the queue manager set the CCSID; MQENC_NATIVE via 0
-        // is not correct in general, but for a byte-transparent JSON body we send
-        // MQFMT_STRING and let the QM's default encoding apply.
+        // A get is told the CCSID it wants, a put what its body is
+        // (MQCCSI_Q_MGR = 0: the queue manager's).
         Mqmd {
             StrucId: cc(b"MD  "),
             Version: MQMD_VERSION_1,
@@ -210,7 +247,7 @@ impl Default for Mqmd {
             MsgType: MQMT_DATAGRAM,
             Expiry: -1, // MQEI_UNLIMITED
             Feedback: 0,
-            Encoding: 273, // MQENC_NATIVE on little-endian (0x111)
+            Encoding: NATIVE_ENCODING,
             CodedCharSetId: 0, // MQCCSI_Q_MGR
             Format: cc8(MQFMT_STRING),
             Priority: -1, // MQPRI_PRIORITY_AS_Q_DEF
@@ -236,7 +273,7 @@ impl Default for Mqmd {
 struct Mqgmo {
     StrucId: [c_char; 4], // "GMO "
     Version: MqLong,      // 1
-    Options: MqLong,      // MQGMO_SYNCPOINT | MQGMO_WAIT | MQGMO_FAIL_IF_QUIESCING
+    Options: MqLong,
     WaitInterval: MqLong, // ms
     Signal1: MqLong,
     Signal2: MqLong,
@@ -247,7 +284,7 @@ impl Mqgmo {
         Mqgmo {
             StrucId: cc(b"GMO "),
             Version: MQGMO_VERSION_1,
-            Options: MQGMO_SYNCPOINT | MQGMO_WAIT | MQGMO_FAIL_IF_QUIESCING,
+            Options: MQGMO_SYNCPOINT | MQGMO_WAIT | MQGMO_FAIL_IF_QUIESCING | MQGMO_CONVERT | MQGMO_NO_PROPERTIES,
             WaitInterval: wait_ms,
             Signal1: 0,
             Signal2: 0,
@@ -306,11 +343,10 @@ fn cc48(s: &[u8]) -> [c_char; 48] {
     }
     out
 }
-fn set_q_name(dst: &mut [c_char; 48], name: &str) {
-    *dst = [b' ' as c_char; 48];
-    for (i, b) in name.bytes().take(48).enumerate() {
-        dst[i] = b as c_char;
-    }
+/// The text of a field: without the blanks and nulls that pad it.
+fn text_of(field: &[c_char]) -> String {
+    let bytes: Vec<u8> = field.iter().map(|c| *c as u8).collect();
+    String::from_utf8_lossy(&bytes).trim_end_matches([' ', '\0']).to_string()
 }
 
 // ───────────────────────── FFI: dlopen + MQI ─────────────────────────
@@ -351,7 +387,9 @@ type FnBack = unsafe extern "C" fn(MqHconn, *mut MqLong, *mut MqLong);
 type FnClose = unsafe extern "C" fn(MqHconn, *mut MqHobj, MqLong, *mut MqLong, *mut MqLong);
 type FnDisc = unsafe extern "C" fn(*mut MqHconn, *mut MqLong, *mut MqLong);
 
-struct Mqi {
+/// The eight calls of the client library.
+#[derive(Clone, Copy)]
+pub struct Mqi {
     connx: FnConnx,
     open: FnOpen,
     get: FnGet,
@@ -374,7 +412,7 @@ fn dl_err() -> String {
 }
 
 impl Mqi {
-    fn load() -> Result<Mqi, String> {
+    pub fn load() -> Result<Mqi, String> {
         let lib = std::env::var("VEJAS_MQ_LIB").unwrap_or_else(|_| "libmqic_r.so".into());
         let cpath = CString::new(lib.clone()).unwrap();
         let handle = unsafe { dlopen(cpath.as_ptr(), RTLD_NOW) };
@@ -405,15 +443,38 @@ impl Mqi {
 }
 
 // ───────────────────────── the Broker seam ─────────────────────────
-/// One MQ message crossing the boundary: the body bytes plus the identity fields
-/// the sink carries for downstream dedup (ADR-0023 open question 3 — CorrelId).
+/// A message as a source got it: its body, and what its descriptor says.
 #[derive(Clone, Debug, Default)]
 pub struct MqMessage {
     pub body: Vec<u8>,
-    pub correlid: [u8; 24],
+    /// Of the body: a message that was converted says what was asked.
+    pub ccsid: i32,
+    pub encoding: i32,
+    pub format: String,
+    /// The body is not in the CCSID asked: it is as it was on the queue.
+    pub unconverted: bool,
+    pub msg_id: [u8; 24],
+    pub correl_id: [u8; 24],
+    pub reply_to_queue: String,
+    pub reply_to_qmgr: String,
+    pub user: String,
+    /// GMT: `YYYYMMDD` and `HHMMSSTH`.
+    pub put_date: String,
+    pub put_time: String,
 }
 
-#[derive(Debug)]
+/// A message as a sink puts it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Outgoing<'a> {
+    pub body: &'a [u8],
+    /// None: the queue manager makes one.
+    pub msg_id: Option<[u8; 24]>,
+    pub correl_id: [u8; 24],
+    pub reply_to_queue: &'a str,
+    pub reply_to_qmgr: &'a str,
+}
+
+#[derive(Clone, Debug)]
 pub struct MqError {
     pub op: &'static str,
     pub comp_code: i32,
@@ -421,7 +482,11 @@ pub struct MqError {
 }
 impl std::fmt::Display for MqError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "MQ {} failed: CompCode={} Reason={}", self.op, self.comp_code, self.reason)
+        write!(f, "MQ {} failed: {}", self.op, self.reason)?;
+        match REASONS.iter().find(|(reason, _)| *reason == self.reason) {
+            Some((_, words)) => write!(f, ", {words}"),
+            None => write!(f, " (CompCode {})", self.comp_code),
+        }
     }
 }
 impl std::error::Error for MqError {}
@@ -477,28 +542,29 @@ pub fn outcome(comp_code: MqLong, reason: MqLong, data_len: MqLong, buf_len: usi
     }
 }
 
-/// The transactional queue seam. The source/sink loops in `main` are written
-/// against this trait so the commit-ordering invariant can be exercised against an
-/// in-memory fake with fault injection (the ADR's no-loss claim) without a live
-/// queue manager; the real MQI implementation is `MqiQueue`.
+/// The transactional queue seam. The source and sink loops are written
+/// against this trait so the commit-ordering invariant can be exercised against
+/// an in-memory fake with fault injection (the ADR's no-loss claim) without a
+/// live queue manager; the real MQI implementation is `MqiQueue`. Its calls
+/// are made on the thread that connected: a handle belongs to its thread.
 pub trait Broker {
     /// MQGET one message under syncpoint into a buffer of `room` bytes, waiting
-    /// up to `wait`. A message is got whole, and held under the unit of work
-    /// until `commit`/`backout`; a longer one stays on the queue
-    /// ([`Got::Larger`]).
+    /// up to `wait`, its text asked for in UTF-8 and without its properties.
+    /// A message is got whole, and held under the unit of work until
+    /// `commit`/`backout`; a longer one stays on the queue ([`Got::Larger`]).
     fn get_syncpoint(&mut self, wait: Duration, room: usize) -> Result<Got, MqError>;
-    /// MQPUT one message under syncpoint (staged in the unit of work).
-    fn put_syncpoint(&mut self, msg: &MqMessage) -> Result<(), MqError>;
-    /// MQCMIT — make the staged get/put permanent.
+    /// MQPUT one persistent message under syncpoint (staged in the unit of work).
+    fn put_syncpoint(&mut self, msg: &Outgoing) -> Result<(), MqError>;
+    /// MQCMIT — make the staged get/put permanent. An error says that it did
+    /// not, or that nobody knows.
     fn commit(&mut self) -> Result<(), MqError>;
     /// MQBACK — roll the unit of work back (a got message returns to the queue).
     fn backout(&mut self) -> Result<(), MqError>;
 }
 
-/// The real MQI-backed queue: an open connection + object handle, plus the loaded
-/// function pointers. Connects as a client via the standard MQSERVER/CCDT
-/// environment (no MQCD struct); the queue manager name may be empty to take the
-/// default.
+/// The real MQI-backed queue: an open connection + object handle. Connects as a
+/// client via the standard MQSERVER/CCDT environment (no MQCD struct); the
+/// queue manager name may be empty to take the default.
 pub struct MqiQueue {
     mqi: Mqi,
     hconn: MqHconn,
@@ -508,8 +574,7 @@ pub struct MqiQueue {
 
 impl MqiQueue {
     /// Connect to `qmgr` and open `queue` for input (get) or output (put).
-    pub fn open(qmgr: &str, queue: &str, for_output: bool) -> Result<MqiQueue, String> {
-        let mqi = Mqi::load()?;
+    pub fn open(mqi: Mqi, qmgr: &str, queue: &str, for_output: bool) -> Result<MqiQueue, MqError> {
         let mut hconn: MqHconn = -1;
         let (mut cc, mut rc): (MqLong, MqLong) = (0, 0);
         let mut cno = Mqcno::default();
@@ -538,16 +603,13 @@ impl MqiQueue {
             cno.Version = MQCNO_VERSION_5;
             cno.SecurityParmsPtr = (&mut csp) as *mut Mqcsp as *mut c_void;
         }
-        let mut qmgr_c = [b' ' as c_char; 48];
-        for (i, b) in qmgr.bytes().take(48).enumerate() {
-            qmgr_c[i] = b as c_char;
-        }
+        let qmgr_c = cc48(qmgr.as_bytes());
         unsafe { (mqi.connx)(qmgr_c.as_ptr(), &mut cno, &mut hconn, &mut cc, &mut rc) };
         if cc == MQCC_FAILED {
-            return Err(format!("MQCONNX({qmgr}) failed: CompCode={cc} Reason={rc}"));
+            return Err(MqError { op: "MQCONNX", comp_code: cc, reason: rc });
         }
         let mut od = Mqod::default();
-        set_q_name(&mut od.ObjectName, queue);
+        od.ObjectName = cc48(queue.as_bytes());
         let open_opts = if for_output {
             MQOO_OUTPUT | MQOO_FAIL_IF_QUIESCING
         } else {
@@ -556,19 +618,17 @@ impl MqiQueue {
         let mut hobj: MqHobj = -1;
         unsafe { (mqi.open)(hconn, &mut od, open_opts, &mut hobj, &mut cc, &mut rc) };
         if cc == MQCC_FAILED {
+            let failed = MqError { op: "MQOPEN", comp_code: cc, reason: rc };
             unsafe { (mqi.disc)(&mut hconn, &mut cc, &mut rc) };
-            return Err(format!("MQOPEN({queue}) failed: CompCode={cc} Reason={rc}"));
+            return Err(failed);
         }
         Ok(MqiQueue { mqi, hconn, hobj, read_buf: Vec::new() })
     }
-}
 
-impl Broker for MqiQueue {
-    fn get_syncpoint(&mut self, wait: Duration, room: usize) -> Result<Got, MqError> {
-        if self.read_buf.len() != room {
-            self.read_buf = vec![0u8; room];
-        }
-        let mut md = Mqmd::default();
+    /// One MQGET into the buffer: its descriptor, completion code, reason and
+    /// the message's length.
+    fn get(&mut self, wait: Duration) -> (Mqmd, MqLong, MqLong, MqLong) {
+        let mut md = Mqmd { CodedCharSetId: UTF_8, ..Mqmd::default() };
         let mut gmo = Mqgmo::get_under_syncpoint(wait.as_millis().min(i32::MAX as u128) as MqLong);
         let (mut cc, mut rc, mut data_len): (MqLong, MqLong, MqLong) = (0, 0, 0);
         unsafe {
@@ -584,9 +644,44 @@ impl Broker for MqiQueue {
                 &mut rc,
             )
         };
+        (md, cc, rc, data_len)
+    }
+
+    fn resize(&mut self, room: usize) {
+        if self.read_buf.len() != room {
+            self.read_buf = vec![0u8; room];
+        }
+    }
+}
+
+impl Broker for MqiQueue {
+    fn get_syncpoint(&mut self, wait: Duration, room: usize) -> Result<Got, MqError> {
+        self.resize(room);
+        let (mut md, mut cc, mut rc, mut data_len) = self.get(wait);
+        // the converted text does not fit: once more, with room for it
+        if cc == MQCC_WARNING && matches!(rc, MQRC_CONVERTED_MSG_TOO_BIG | MQRC_CONVERTED_STRING_TOO_BIG) {
+            self.backout()?;
+            let longer = usize::try_from(data_len).unwrap_or(0).saturating_mul(4);
+            self.resize(longer.clamp(room, i32::MAX as usize));
+            (md, cc, rc, data_len) = self.get(wait);
+        }
         match outcome(cc, rc, data_len, self.read_buf.len()) {
             Outcome::Nothing => Ok(Got::Nothing), // idle: no message within the wait, not an error
-            Outcome::Whole(n) => Ok(Got::Message(MqMessage { body: self.read_buf[..n].to_vec(), correlid: md.CorrelId })),
+            Outcome::Whole(n) => Ok(Got::Message(MqMessage {
+                body: self.read_buf[..n].to_vec(),
+                ccsid: md.CodedCharSetId,
+                encoding: md.Encoding,
+                format: text_of(&md.Format),
+                // a warning on a message it took: not converted
+                unconverted: cc == MQCC_WARNING,
+                msg_id: md.MsgId,
+                correl_id: md.CorrelId,
+                reply_to_queue: text_of(&md.ReplyToQ),
+                reply_to_qmgr: text_of(&md.ReplyToQMgr),
+                user: text_of(&md.UserIdentifier),
+                put_date: text_of(&md.PutDate),
+                put_time: text_of(&md.PutTime),
+            })),
             Outcome::Larger(len) => Ok(Got::Larger(len)),
             // the unit of work gives it back, and it is read again whole
             Outcome::Cut(len) => self.backout().map(|()| Got::Larger(len)),
@@ -594,25 +689,43 @@ impl Broker for MqiQueue {
         }
     }
 
-    fn put_syncpoint(&mut self, msg: &MqMessage) -> Result<(), MqError> {
-        let mut md = Mqmd::default();
-        md.CorrelId = msg.correlid;
+    fn put_syncpoint(&mut self, msg: &Outgoing) -> Result<(), MqError> {
+        let mut md = Mqmd {
+            Persistence: MQPER_PERSISTENT,
+            CorrelId: msg.correl_id,
+            ReplyToQ: cc48(msg.reply_to_queue.as_bytes()),
+            ReplyToQMgr: cc48(msg.reply_to_qmgr.as_bytes()),
+            ..Mqmd::default()
+        };
+        if std::str::from_utf8(msg.body).is_ok() {
+            md.CodedCharSetId = UTF_8;
+        } else {
+            md.Format = cc8(MQFMT_NONE);
+        }
         let mut pmo = Mqpmo::default();
+        if let Some(id) = msg.msg_id {
+            md.MsgId = id;
+            pmo.Options &= !MQPMO_NEW_MSG_ID;
+        }
+        let Ok(len) = MqLong::try_from(msg.body.len()) else {
+            // no queue manager takes it
+            return Err(MqError { op: "MQPUT", comp_code: MQCC_FAILED, reason: 2031 });
+        };
         let (mut cc, mut rc): (MqLong, MqLong) = (0, 0);
-        let mut body = msg.body.clone();
+        // MQPUT reads the buffer and does not write it
         unsafe {
             (self.mqi.put)(
                 self.hconn,
                 self.hobj,
                 &mut md,
                 &mut pmo,
-                body.len() as MqLong,
-                body.as_mut_ptr() as *mut c_void,
+                len,
+                msg.body.as_ptr() as *mut c_void,
                 &mut cc,
                 &mut rc,
             )
         };
-        if cc == MQCC_FAILED {
+        if cc == MQCC_FAILED || (cc != MQCC_OK && rc == MQRC_BACKED_OUT) {
             return Err(MqError { op: "MQPUT", comp_code: cc, reason: rc });
         }
         Ok(())
@@ -621,7 +734,8 @@ impl Broker for MqiQueue {
     fn commit(&mut self) -> Result<(), MqError> {
         let (mut cc, mut rc): (MqLong, MqLong) = (0, 0);
         unsafe { (self.mqi.cmit)(self.hconn, &mut cc, &mut rc) };
-        if cc == MQCC_FAILED {
+        // a warning too: the unit of work was backed out, or nobody knows
+        if cc != MQCC_OK {
             return Err(MqError { op: "MQCMIT", comp_code: cc, reason: rc });
         }
         Ok(())
@@ -637,10 +751,12 @@ impl Broker for MqiQueue {
     }
 }
 
+/// MQBACK first: MQDISC commits the unit of work in progress.
 impl Drop for MqiQueue {
     fn drop(&mut self) {
         let (mut cc, mut rc): (MqLong, MqLong) = (0, 0);
         unsafe {
+            (self.mqi.back)(self.hconn, &mut cc, &mut rc);
             (self.mqi.close)(self.hconn, &mut self.hobj, MQCO_NONE, &mut cc, &mut rc);
             (self.mqi.disc)(&mut self.hconn, &mut cc, &mut rc);
         }
@@ -706,19 +822,167 @@ mod outcomes {
     }
 }
 
-/// Hash an arbitrary idempotency key into the 24-byte CorrelId (ADR-0023 open
-/// question 3): MsgId is usually the queue manager's, and CorrelId is 24 binary
-/// bytes, so a key is folded to fit. FNV-1a twice over offset domains fills the
-/// 24 bytes deterministically — enough for downstream dedup, not a MAC.
-pub fn correlid_from_key(key: &str) -> [u8; 24] {
-    let mut out = [0u8; 24];
-    for (chunk, seed) in out.chunks_mut(8).zip([0xcbf29ce484222325u64, 0x100000001b3, 0x9e3779b97f4a7c15]) {
-        let mut h = seed;
-        for b in key.bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        chunk.copy_from_slice(&h.to_be_bytes());
+/// What the calls ask of the queue manager, against eight functions in the
+/// place of those of the library, which note what they are asked.
+#[cfg(test)]
+mod reading {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static CALLS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+        static GETS: RefCell<Vec<(MqLong, MqLong, MqLong)>> = const { RefCell::new(Vec::new()) }; // options, CCSID, room
+        static PUT: Cell<(MqLong, MqLong, MqLong)> = const { Cell::new((-1, -1, -1)) }; // CCSID, persistence, options
+        static COMMIT: Cell<(MqLong, MqLong)> = const { Cell::new((0, 0)) };
+        /// What the next get answers: body, format, CCSID, code and reason.
+        static WAITING: RefCell<Vec<(Vec<u8>, [u8; 8], MqLong, MqLong, MqLong)>> = const { RefCell::new(Vec::new()) };
     }
-    out
+    fn called(what: &'static str) {
+        CALLS.with_borrow_mut(|c| c.push(what));
+    }
+    unsafe extern "C" fn connx(_: *const c_char, _: *mut Mqcno, h: *mut MqHconn, cc: *mut MqLong, rc: *mut MqLong) {
+        (*h, *cc, *rc) = (1, MQCC_OK, MQRC_NONE);
+    }
+    unsafe extern "C" fn open(_: MqHconn, _: *mut Mqod, _: MqLong, h: *mut MqHobj, cc: *mut MqLong, rc: *mut MqLong) {
+        (*h, *cc, *rc) = (1, MQCC_OK, MQRC_NONE);
+    }
+    #[allow(clippy::too_many_arguments)]
+    unsafe extern "C" fn get(
+        _: MqHconn,
+        _: MqHobj,
+        md: *mut Mqmd,
+        gmo: *mut Mqgmo,
+        room: MqLong,
+        buf: *mut c_void,
+        len: *mut MqLong,
+        cc: *mut MqLong,
+        rc: *mut MqLong,
+    ) {
+        called("MQGET");
+        GETS.with_borrow_mut(|g| g.push(((*gmo).Options, (*md).CodedCharSetId, room)));
+        let (body, format, ccsid, code, reason) = WAITING.with_borrow_mut(|w| w.remove(0));
+        std::ptr::copy_nonoverlapping(body.as_ptr(), buf as *mut u8, body.len().min(room as usize));
+        (*md).Format = cc8(&format);
+        (*md).CodedCharSetId = ccsid;
+        (*len, *cc, *rc) = (body.len() as MqLong, code, reason);
+    }
+    unsafe extern "C" fn put(
+        _: MqHconn,
+        _: MqHobj,
+        md: *mut Mqmd,
+        pmo: *mut Mqpmo,
+        _: MqLong,
+        _: *mut c_void,
+        cc: *mut MqLong,
+        rc: *mut MqLong,
+    ) {
+        called("MQPUT");
+        PUT.set(((*md).CodedCharSetId, (*md).Persistence, (*pmo).Options));
+        (*cc, *rc) = (MQCC_OK, MQRC_NONE);
+    }
+    unsafe extern "C" fn cmit(_: MqHconn, cc: *mut MqLong, rc: *mut MqLong) {
+        called("MQCMIT");
+        (*cc, *rc) = COMMIT.get();
+    }
+    unsafe extern "C" fn back(_: MqHconn, cc: *mut MqLong, rc: *mut MqLong) {
+        called("MQBACK");
+        (*cc, *rc) = (MQCC_OK, MQRC_NONE);
+    }
+    unsafe extern "C" fn close(_: MqHconn, _: *mut MqHobj, _: MqLong, cc: *mut MqLong, rc: *mut MqLong) {
+        called("MQCLOSE");
+        (*cc, *rc) = (MQCC_OK, MQRC_NONE);
+    }
+    unsafe extern "C" fn disc(_: *mut MqHconn, cc: *mut MqLong, rc: *mut MqLong) {
+        called("MQDISC");
+        (*cc, *rc) = (MQCC_OK, MQRC_NONE);
+    }
+    fn queue() -> MqiQueue {
+        CALLS.with_borrow_mut(Vec::clear);
+        GETS.with_borrow_mut(Vec::clear);
+        COMMIT.set((MQCC_OK, MQRC_NONE));
+        MqiQueue { mqi: Mqi { connx, open, get, put, cmit, back, close, disc }, hconn: 1, hobj: 1, read_buf: Vec::new() }
+    }
+    fn answers(body: &[u8], format: &[u8; 8], ccsid: MqLong, code: MqLong, reason: MqLong) {
+        WAITING.with_borrow_mut(|w| w.push((body.to_vec(), *format, ccsid, code, reason)));
+    }
+    fn got(q: &mut MqiQueue, room: usize) -> MqMessage {
+        match q.get_syncpoint(Duration::ZERO, room).unwrap() {
+            Got::Message(m) => m,
+            other => panic!("{other:?}"),
+        }
+    }
+    fn put_of(body: &[u8], msg_id: Option<[u8; 24]>) -> (MqLong, MqLong, MqLong) {
+        queue().put_syncpoint(&Outgoing { body, msg_id, ..Outgoing::default() }).unwrap();
+        PUT.get()
+    }
+
+    #[test]
+    fn a_commit_that_was_rolled_back_is_an_error() {
+        for (code, reason) in [(MQCC_WARNING, 2003), (MQCC_WARNING, 2124), (MQCC_FAILED, 2009)] {
+            let mut q = queue();
+            COMMIT.set((code, reason));
+            assert!(q.commit().is_err(), "{code}/{reason}");
+        }
+    }
+
+    #[test]
+    fn a_reason_is_said_in_words_and_another_as_its_number() {
+        let said = |reason| MqError { op: "MQPUT", comp_code: MQCC_FAILED, reason }.to_string();
+        assert_eq!(said(2053), "MQ MQPUT failed: 2053, the queue is full");
+        assert_eq!(said(2085), "MQ MQPUT failed: 2085 (CompCode 2)");
+    }
+
+    #[test]
+    fn a_get_asks_for_utf8_without_properties() {
+        let mut q = queue();
+        answers(b"{}", MQFMT_STRING, UTF_8, MQCC_OK, MQRC_NONE);
+        let message = got(&mut q, 16);
+        assert!(!message.unconverted && message.ccsid == UTF_8 && message.format == "MQSTR");
+        let (options, ccsid, _) = GETS.with_borrow(|g| g[0]);
+        assert_eq!(options & (MQGMO_CONVERT | MQGMO_NO_PROPERTIES), MQGMO_CONVERT | MQGMO_NO_PROPERTIES);
+        assert_eq!(ccsid, UTF_8);
+    }
+
+    #[test]
+    fn a_message_that_could_not_be_converted_says_so() {
+        let mut q = queue();
+        answers(b"x", MQFMT_NONE, 819, MQCC_WARNING, 2110);
+        let message = got(&mut q, 16);
+        assert!(message.unconverted && message.ccsid == 819 && message.format.is_empty());
+    }
+
+    #[test]
+    fn a_text_that_grows_past_the_buffer_is_given_back_and_read_again_once() {
+        for reason in [MQRC_CONVERTED_MSG_TOO_BIG, MQRC_CONVERTED_STRING_TOO_BIG] {
+            let mut q = queue();
+            answers(&[0xe9; 10], MQFMT_STRING, 819, MQCC_WARNING, reason);
+            answers("éé".as_bytes(), MQFMT_STRING, UTF_8, MQCC_OK, MQRC_NONE);
+            assert_eq!(got(&mut q, 12).body, "éé".as_bytes());
+            assert_eq!(CALLS.with_borrow(Clone::clone), ["MQGET", "MQBACK", "MQGET"]);
+            assert_eq!(GETS.with_borrow(|g| g.iter().map(|g| g.2).collect::<Vec<_>>()), [12, 40]);
+        }
+        // and what comes then is taken, converted or not
+        let mut q = queue();
+        answers(b"abc", MQFMT_STRING, 819, MQCC_WARNING, MQRC_CONVERTED_MSG_TOO_BIG);
+        answers(b"abc", MQFMT_STRING, 819, MQCC_WARNING, MQRC_CONVERTED_MSG_TOO_BIG);
+        assert!(got(&mut q, 12).unconverted);
+    }
+
+    #[test]
+    fn a_put_says_its_text_is_utf8_and_is_persistent() {
+        let (ccsid, persistence, options) = put_of("é".as_bytes(), None);
+        assert_eq!((ccsid, persistence, options & MQPMO_NEW_MSG_ID), (UTF_8, MQPER_PERSISTENT, MQPMO_NEW_MSG_ID));
+        // bytes that are no text are not labelled as one
+        let (ccsid, _, options) = put_of(&[0xff], Some([7; 24]));
+        assert_eq!((ccsid, options & MQPMO_NEW_MSG_ID), (0, 0));
+    }
+
+    #[test]
+    fn a_queue_dropped_after_a_get_gives_the_message_back_first() {
+        let mut q = queue();
+        answers(b"{}", MQFMT_STRING, UTF_8, MQCC_OK, MQRC_NONE);
+        got(&mut q, 16);
+        drop(q);
+        assert_eq!(CALLS.with_borrow(Clone::clone), ["MQGET", "MQBACK", "MQCLOSE", "MQDISC"]);
+    }
 }

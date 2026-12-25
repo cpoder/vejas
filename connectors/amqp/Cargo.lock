@@ -60,8 +60,6 @@ dependencies = [
 [[package]]
 name = "amq-protocol-types"
 version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6857d51c6c9e9b45eacd355917c0e792cd3ceeaeab76a75d6475ea8980009fea"
 dependencies = [
  "cookie-factory",
  "nom",
@@ -1388,6 +1386,7 @@ name = "vejas-amqp"
 version = "0.1.0"
 dependencies = [
  "amiquip",
+ "amq-protocol-types",
  "crossbeam-channel",
  "mio 0.6.23",
  "percent-encoding 2.3.2",
@@ -1408,6 +1407,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "getrandom 0.2.17",
+ "percent-encoding 2.3.2",
  "serde_json",
  "tokio",
 ]

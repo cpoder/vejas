@@ -1,11 +1,14 @@
 # No queue manager in CI — invariants are CI-tested against a fake broker
 A meaningful mock of an IBM MQ queue manager would be a queue manager. What
-CI verifies instead: the env-file credential lint (above), and — in the
-crate's own tests (connectors/mq) — the sink's transactional invariants
-against a fault-injecting fake broker: put invisible until commit and
-discarded on backout, failed MQCMIT leaves the bus message unacked for
-redelivery (nothing lost, nothing phantom-delivered); plus the FFI layout
-proof (size_of each #[repr(C)] descriptor == its MQ*_LENGTH_1 from cmqc.h).
+CI verifies instead: the env-file credential lint (above); the crate's tests
+(connectors/mq), with what each reason code asks of a batch against a fake
+queue manager, and the layout of each #[repr(C)] descriptor (size_of == its
+MQ*_LENGTH_1); and e2e/mq.sh, which runs the real binary against a real bus and
+a stand-in of the client library (connectors/mq/stand-in): a restart during a
+batch, a commit that backs out, a full queue, a message over the queue's
+length, a stop during a batch and during a hold. "No loss" stands on persistent
+messages, one MQCMIT for a batch, the bus acked only after it, and on the queue
+manager's syncpoint behaving as the stand-in does.
 What to verify against a real queue manager before production: the MQI
 semantics the fake models (MQPUT syncpoint / MQCMIT / MQBACK behavior on
 YOUR qmgr version), channel auth + TLS for your channel, the CorrelId dedup
@@ -14,7 +17,7 @@ Developer-container CI leg if real usage warrants it (noted in ADR-0023,
 not built).
 
 ## Verified against a real queue manager (out of band)
-2026-08-23, against the free MQ Developer container (icr.io/ibm-messaging/mq,
+2026-08-23, an earlier build of the connector, against the free MQ Developer container (icr.io/ibm-messaging/mq,
 QM1): source drained real MQPUTs to the bus in order (CURDEPTH 5→0), sink
 landed bus messages as real MQPUTs (contents read back with amqsget), and
 the backout invariant held live — with the bus down, thousands of real
