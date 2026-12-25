@@ -425,6 +425,12 @@ e2e suites give the results they gave.
   that needs one is given it in `ENV`, which `exec-source` now takes too.
 - **A stopped command leaves no dead process** where the runtime is the first
   one of its container, and `docker-compose.yml` runs it with an init.
+- **Breaking: `docker-compose.yml` keeps the bus in a volume**, `bus`, which
+  `docker compose down` leaves. A bus that runs with the file of 0.8.0 is moved
+  into it by hand, before the new file is taken: [the
+  commands](docs/book/src/guides/upgrading.md#the-bus-of-docker-composeyml). What
+  the bus keeps through a restart, a container made again, a power cut or a lost
+  disk is on [its page](docs/book/src/concepts/bus.md#what-the-bus-keeps).
 - **Changed: what a command wrote on its standard error is masked** in the
   errors of `exec-sink` and `exec-source`, which quote its end. A dead letter
   keeps the first 4 KB of its error, whatever unit parked it.

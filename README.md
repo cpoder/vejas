@@ -160,8 +160,9 @@ drawing the route.
 ## Build and run
 
 `docker compose up` runs the last release's image, `ghcr.io/cpoder/vejas-runtime`;
-`docker compose up --build` builds this checkout instead. A Linux x86_64 binary is
-on [Releases](https://github.com/cpoder/vejas/releases/latest).
+`docker compose up --build` builds this checkout instead. The bus keeps its data in
+the volume `bus`, which `docker compose down` leaves and `down -v` removes. A Linux
+x86_64 binary is on [Releases](https://github.com/cpoder/vejas/releases/latest).
 
 Develop and test:
 
