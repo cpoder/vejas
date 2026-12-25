@@ -82,8 +82,16 @@
   .rail .add { color: var(--rail-ink2); }
   .rail .none { margin: 2px 8px; font-size: 13.5px; color: var(--rail-ink2); }
   .rail .pkg { margin: 8px 8px 2px 33px; font-size: 12.5px; color: var(--rail-ink2); }
-  .rail .foot { margin-top: auto; padding: 0 8px; font-size: 12.5px; color: var(--rail-ink2);
-                display: flex; align-items: center; gap: 2px; }
+  /* how many units work, and the ones that do not: first in the rail */
+  .rail .health { padding: 0 8px; font-size: 13px; color: var(--rail-ink2); flex: none; max-height: 45vh; overflow-y: auto;
+                  scrollbar-color: var(--rail-hi) transparent; }
+  .rail .health:empty { display: none; }
+  .rail .health .sum { display: flex; align-items: center; gap: 2px; margin: 0; color: var(--rail-ink); font-weight: 600; }
+  .rail .broken { display: block; margin-top: 10px; padding-left: 16px; }
+  .rail .broken a { color: var(--rail-ink); font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+  .rail .broken p { margin: 0; }
+  .rail .broken .why { overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+                       overflow-wrap: anywhere; }
 
   /* ---------- a page ---------- */
   main { padding: 28px 44px 72px; min-width: 0; }
@@ -105,7 +113,8 @@
   .callout { display: flex; gap: 10px; align-items: flex-start; border-radius: 10px; padding: 10px 14px;
              margin: -8px 0 22px; background: var(--err-wash); max-width: 900px; }
   .callout svg { color: var(--err); margin-top: 3px; }
-  .callout p { margin: 0; }
+  .callout p { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+  .section > .callout { margin: 0 0 12px; }
   .empty { color: var(--ink2); background: var(--surface); border: 1px dashed var(--line2); border-radius: 12px;
            padding: 22px 24px; display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
   .empty p { margin: 0; }
@@ -285,7 +294,7 @@
   .tools { display: flex; gap: 12px 20px; align-items: end; flex-wrap: wrap; margin-bottom: 16px; }
   .find { display: flex; gap: 8px; align-items: end; flex-wrap: wrap; }
   .find label, .flowsel { display: flex; flex-direction: column; gap: 4px; font-size: 13.5px; font-weight: 600; color: var(--ink2); }
-  .find input, .flowsel select, .token input, .gen textarea, .sec-row input {
+  .find input, .flowsel select, .token input, .gen textarea, .sec-row input, #ask input {
     font: 14px var(--sans); padding: 7px 10px; border: 1px solid var(--line2); border-radius: 8px;
     background: var(--surface); color: var(--ink); }
   .find input { width: 340px; max-width: 70vw; }
@@ -389,6 +398,13 @@
   .drivers { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 16px; font-size: 14px; color: var(--ink2); }
   .drivers code { color: var(--ink); font-weight: 600; }
 
+  #ask { width: min(460px, calc(100vw - 32px)); padding: 16px 18px; border-radius: 12px; border: 1px solid var(--line2);
+         background: var(--surface); color: var(--ink); box-shadow: 0 8px 28px rgba(0, 0, 0, .2); }
+  #ask::backdrop { background: rgba(0, 0, 0, .4); }
+  #ask label { display: block; font-weight: 600; margin-bottom: 6px; }
+  #ask input { width: 100%; }
+  #ask p { margin: 6px 0 0; }
+  #ask .bar { display: flex; gap: 6px; margin-top: 14px; }
   /* ---------- the map ---------- */
   .mapbar { min-height: 34px; display: flex; align-items: center; gap: 10px; font-size: 14px; color: var(--ink2); margin: -10px 0 8px; }
   .mapwrap { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow);
@@ -408,6 +424,7 @@
   svg.map .con rect { fill: var(--ground); }
   svg.map .svc text { font-weight: 500; fill: var(--ink2); }
   svg.map .st.ok { fill: var(--ok); } svg.map .st.off { fill: var(--ink3); } svg.map .st.bad { fill: var(--err); }
+  svg.map .con .st.ok, svg.map .con .st.off { display: none; }
   svg.map a.node:hover rect, svg.map .node:focus-visible rect, svg.map .subj:hover rect { stroke: var(--in); stroke-width: 2; }
   svg.map .node:focus { outline: none; }
   svg.map .node:focus-visible rect { stroke-width: 2.6; }
@@ -424,6 +441,12 @@
   .banner svg { color: var(--err); margin-top: 2px; }
   .banner p { margin: 0; }
   .banner b { color: var(--err); }
+  /* no answer from the runtime: said at the top, in sight wherever the page is,
+     and what the page shows is greyed */
+  #silent { position: sticky; top: 8px; z-index: 4; background: var(--err-wash); box-shadow: var(--shadow); border: 1px solid var(--err); }
+  body.silent :is(.page, .rail .health, .rail .meta, .rail .pill, .rail .dot) { filter: grayscale(1); }
+  body.silent :is(.page .num, .page .count, .page .state, .page svg.map .st, .rail .meta, .rail .pill, .rail .item .dot) { opacity: .5; }
+  body.silent .rail .health { opacity: .7; }
   /* a public runtime (ADR-0041): said once at the top, and no action shows */
   .demo-note { display: flex; gap: 10px; align-items: center; border-radius: 10px; padding: 10px 14px; margin: 0 0 18px;
                background: var(--in-wash); color: var(--ink); font-size: 14px; max-width: 1060px; }
@@ -445,7 +468,8 @@
   @media (max-width: 860px) {
     body { grid-template-columns: 1fr; background: var(--ground); }
     .rail { position: static; height: auto; flex-direction: row; flex-wrap: wrap; gap: 6px 18px; }
-    .rail .foot { display: none; }
+    .rail .health { flex-basis: 100%; }
+    #silent { position: fixed; left: 8px; right: 8px; margin: 0; }
     main { padding: 20px 16px 56px; }
     .row { grid-template-columns: 70px 20px minmax(0, 1fr); }
     .row .carried { grid-column: 3 / -1; }
@@ -488,11 +512,16 @@
     <svg width="28" height="28" viewBox="0 0 34 34" aria-hidden="true"><path d="M3 11 h17 a4.5 4.5 0 1 0 -4.5 -4.5"/><path d="M3 18 h24 a4.5 4.5 0 1 1 -4.5 4.5"/><path d="M3 25 h13"/></svg>
     Vejas
   </a>
+  <div class="health" id="rail-status"></div>
   <div><a class="item" href="#/" data-key="map"><svg class="i" aria-hidden="true"><use href="#i-map"/></svg><span class="t">Map</span></a></div>
   <div>
     <h2>Flows</h2>
     <div id="rail-flows"></div>
     <a class="item add" href="#/new" data-key="new"><svg class="i" aria-hidden="true"><use href="#i-plus"/></svg><span class="t">New flow</span></a>
+  </div>
+  <div id="rail-rules-sec" hidden>
+    <h2>Rules</h2>
+    <div id="rail-rules"></div>
   </div>
   <div>
     <h2>Watch</h2>
@@ -505,14 +534,22 @@
     <a class="item" href="#/services" data-key="services"><svg class="i" aria-hidden="true"><use href="#i-svc"/></svg><span class="t">Services</span><span class="meta" id="n-services"></span></a>
     <a class="item" href="#/secrets" data-key="secrets"><svg class="i" aria-hidden="true"><use href="#i-key"/></svg><span class="t">Secrets</span><span class="meta" id="n-secrets"></span></a>
   </div>
-  <div class="foot" id="rail-status"></div>
 </nav>
 
 <main>
   <div class="demo-note" id="demo-note" hidden><svg class="i" aria-hidden="true"><use href="#i-pulse"/></svg><p><b>A live demo, read only.</b> These flows run on real events as you watch. You can look at everything; nothing here can be changed.</p></div>
+  <div class="banner" id="silent" role="alert" hidden></div>
   <div class="banner" id="banner" role="alert" hidden></div>
   <div class="page" id="page"><p class="lede">Loading…</p></div>
 </main>
+<dialog id="ask" aria-labelledby="ask-label">
+  <form method="dialog">
+    <label id="ask-label" for="ask-token"></label>
+    <input type="password" id="ask-token" autocomplete="off">
+    <p class="bad" id="ask-why" role="alert">The runtime refused that token.</p>
+    <div class="bar"><button class="btn primary" value="use">Use it</button><button class="btn quiet" value="" formnovalidate>Cancel</button></div>
+  </form>
+</dialog>
 <div id="toast" role="status" aria-live="polite"></div>
 
 <script>
@@ -542,9 +579,13 @@ const smooth = () => matchMedia('(prefers-reduced-motion: reduce)').matches ? 'a
 const hrefFlow = n => '#/flow/' + enc(n);
 const hrefCon = n => '#/connector/' + enc(n);
 const hrefSvc = n => '#/service/' + enc(n);
+const hrefRule = n => '#/rule/' + enc(n);
 
 // what an answer that is no success says: its `error`, or its text
 const said = text => { try { return JSON.parse(text).error || text; } catch { return text; } };
+// What stands in place of a list the runtime could not read: a 503 says why
+// itself, and a bus that does not answer is said first.
+const heldText = (status, text) => status !== 503 && /nats|bus/i.test(text) ? `The bus does not answer: ${text}.` : text;
 async function getJSON(url) {
   const r = await fetch(url);
   if (!r.ok) throw Object.assign(new Error(said(await r.text()) || r.statusText), {status: r.status});
@@ -559,19 +600,34 @@ function toast(msg, err) {
 }
 const fail = e => toast(String(e && e.message || e).slice(0, 220), true);
 
-// With VEJAS_TOKEN set every write wants it. The panel asks once and keeps it in
-// this page's memory, never in storage: a reload asks again.
+// With VEJAS_TOKEN set every write wants it. The panel asks and keeps it in
+// this page's memory, never in storage: a reload asks again. A token that the
+// runtime refuses is forgotten, and asked again.
 let writeToken = '';
 const send = (url, payload, headers = {}) => fetch(url, { method: 'POST',
   headers: {'Content-Type': 'application/json',
     ...(writeToken ? {Authorization: `Bearer ${writeToken}`} : {}), ...headers},
   body: JSON.stringify(payload) });
+// A token typed in a field that hides it; '' when the person cancels.
+function askToken(label, refused) {
+  const ask = $('#ask'), field = $('#ask-token');
+  $('#ask-label').textContent = label;
+  $('#ask-why').hidden = !refused;
+  field.value = ''; ask.returnValue = '';
+  return new Promise(done => {
+    ask.addEventListener('close', () => done(ask.returnValue === 'use' ? field.value.trim() : ''), {once: true});
+    ask.showModal();
+  });
+}
 async function post(url, payload) {
   if (PUBLIC) throw new Error('This is a read-only demo: nothing can be changed here.');
   let res = await send(url, payload);
-  if (res.status === 401 && !writeToken) {
-    writeToken = (prompt('Write token (VEJAS_TOKEN)') || '').trim();
-    if (writeToken) res = await send(url, payload);
+  while (res.status === 401) {
+    const refused = !!writeToken;
+    writeToken = '';
+    writeToken = await askToken('Write token (VEJAS_TOKEN)', refused);
+    if (!writeToken) throw new Error('No write token: nothing was changed.');
+    res = await send(url, payload);
   }
   if (!res.ok) throw new Error(said(await res.text()));
   return res;
@@ -836,6 +892,7 @@ function rewrite(region, html) {
 const S = { surface: [], topo: {flows: [], connectors: []}, graph: {flows: [], services: [], connectors: []},
             events: [], dlq: [], proposals: [], secrets: null };
 let PAGE = null;  // the literals of the flow, service or connector on screen
+let UNIT = null;  // what gives the state of the unit whose page is on screen
 
 async function loadCore() {
   const [surface, topo, graph, secrets] = await Promise.all([
@@ -848,19 +905,34 @@ async function loadCore() {
   renderRail();
 }
 
+// The units the runtime runs, flows, connectors and rules, as /topology gives them.
+const unitsRun = () => ['flows', 'connectors', 'detects'].flatMap(k => S.topo[k] || []);
 function unitStatus(file) {
-  return [...(S.topo.flows || []), ...(S.topo.connectors || [])].find(t => t.file === file) || null;
+  return unitsRun().find(t => t.file === file) || null;
 }
-function stateOf(file) {
-  const st = unitStatus(file);
+// Its `health` says whether a unit works, its `status` what it is doing.
+function unitState(st) {
   if (!st) return {cls: 'off', label: 'Not running'};
-  const s = String(st.status || '');
-  // a running unit keeps the last error it met since it started (a message it failed on)
-  if (s.startsWith('running')) return {cls: 'ok', label: 'Running', since: st.last_error};
+  const s = String(st.status || ''), said = s ? s[0].toUpperCase() + s.slice(1) : 'Not running';
+  const h = st.health;
+  if (h === 'ok') return /^(running|serving)/.test(s) ? {cls: 'ok', label: 'Running'} : {cls: 'off', label: said};
   const by = st.held_by ? `, held by ${st.held_by}` : '';
-  return {cls: st.last_error ? 'bad' : 'off', label: s ? s[0].toUpperCase() + s.slice(1) + by : 'Not running', error: st.last_error, wait: st.waiting, hold: st.hold, name: st.name};
+  const label = h === 'failing' ? 'Failing' : h === 'standby' ? 'Standing by' + by : said;
+  return {cls: h === 'standby' || h === 'disabled' ? 'off' : 'bad', label, health: h, error: st.last_error,
+          wait: st.waiting, hold: st.hold, name: st.name};
 }
+const stateOf = file => unitState(unitStatus(file));
 const stateHtml = st => `<span class="state ${st.cls}"><span class="dot"></span>${esc(st.label)}</span>`;
+// A unit's page has its state in the head, and under it why it does not work.
+// Both follow /topology; the rest of the page may hold what is being typed.
+const headState = st => `<span id="unit-state">${stateHtml(st)}</span>`;
+const unitWhy = st => `<div id="unit-why">${errorHtml(st)}${waitHtml(st)}</div>`;
+function markUnit() {
+  const st = UNIT && UNIT();
+  if (!st) return;
+  rewrite($('#unit-state'), stateHtml(st));
+  rewrite($('#unit-why'), errorHtml(st) + waitHtml(st));
+}
 // a unit started takes nothing until the run it replaces has ended
 const waitHtml = st => st.wait ? `<p class="note">Waiting since <b class="num">${clock(st.wait.since)}</b>: ${esc(st.wait.reason)}.</p>` : '';
 // how a secret reads in /secrets: a store that gives no answer is not a
@@ -873,8 +945,9 @@ const callout = msg => `<div class="callout">${icon('alert')}<p>${esc(msg)}</p><
 function errorHtml(st) {
   const h = st.hold;
   // a unit that waits says why, whatever it holds
-  const waits = st.label === 'Waiting' && st.error ? callout(`It waits: ${st.error}`) : '';
-  if (!h) return waits || (st.error ? callout(`It stopped on an error: ${st.error}`) : '');
+  const waits = st.health === 'waiting' && st.error ? callout(`It waits: ${st.error}`) : '';
+  const what = st.health === 'failing' ? 'It is failing' : 'It stopped on an error';
+  if (!h) return waits || (st.error ? callout(`${what}: ${st.error}`) : '');
   const on = `${h.stream_seq ? `message <b class="num">${esc(h.stream_seq)}</b> of ` : 'a message of '}<span class="subject">${esc(h.subject)}</span>`;
   const behind = h.behind ? `, with ${plural(h.behind, 'message')} behind it` : '';
   const next = h.next_probe_at ? `It tries again at <b class="num">${clock(h.next_probe_at)}</b>` : 'It waits for a person';
@@ -976,15 +1049,44 @@ function conFile(name) {
 }
 
 /* ---------- the rail ---------- */
+// A unit that does not work is one of these, the worst first.
+const BROKEN = ['stopped', 'held', 'waiting', 'failing'];
+const KINDS = {flow: ['flow', hrefFlow], connector: ['connector', hrefCon], detect: ['rule', hrefRule]};
+// `connector:orders` and `detect:shop:ssh`: the kind, then the name its page takes
+function unitParts(u) {
+  const at = String(u.name).indexOf(':');
+  const [word, href] = KINDS[u.name.slice(0, at)] || KINDS.flow;
+  const name = u.name.slice(at + 1);
+  return {word, name, href: href(name)};
+}
+// Since when a unit has not worked, when the runtime says it.
+const brokenSince = u => (u.health === 'held' && u.hold && u.hold.since) || (u.health === 'waiting' && u.waiting && u.waiting.since)
+  || u.failing_since || u.last_error_at;
+function healthHtml(units) {
+  if (!units.length) return '';
+  const broken = units.filter(u => BROKEN.includes(u.health))
+    .sort((a, b) => BROKEN.indexOf(a.health) - BROKEN.indexOf(b.health) || a.name.localeCompare(b.name));
+  const works = units.length - broken.length;
+  return `<p class="sum"><span class="dot ${broken.length ? 'bad' : ''}"></span>${works} of ${plural(units.length, 'unit')} ${works === 1 ? 'works' : 'work'}</p>`
+    + broken.map(u => {
+      const p = unitParts(u), since = brokenSince(u);
+      const why = String(u.last_error || (u.waiting && u.waiting.reason) || '').split('\n')[0];
+      return `<div class="broken" data-key="broken-${esc(u.name)}"><a href="${p.href}">${esc(shortName(p.name))}</a>
+        <p>${p.word} ${u.health}${since ? ` since ${ago(since)}` : ''}</p>${why ? `<p class="why" title="${esc(why)}">${esc(why)}</p>` : ''}</div>`;
+    }).join('');
+}
+// A rail item of a flow or of a rule, with the dot of its state.
+function railItem(href, key, name, st) {
+  return `<a class="item" href="${href}" data-key="${key}/${esc(name)}" title="${esc(name)}: ${esc(st.label)}"><span class="dot ${st.cls === 'ok' ? '' : st.cls}"></span><span class="t">${esc(shortName(name))}</span></a>`;
+}
 function renderRail() {
   const pkgOf = f => (f.pkg && f.pkg !== 'default' ? f.pkg : '');
   const flows = [...(S.graph.flows || [])].sort((a, b) => pkgOf(a).localeCompare(pkgOf(b)) || a.name.localeCompare(b.name));
   let pkg = '';
   rewrite($('#rail-flows'), flows.map(f => {
-    const st = stateOf(f.file);
     // flows of a package sit under its name, so each name reads in full
     const head = pkgOf(f) !== pkg ? `<p class="pkg">package ${esc(pkg = pkgOf(f))}</p>` : '';
-    return `${head}<a class="item" href="${hrefFlow(f.name)}" data-key="flow/${esc(f.name)}" title="${esc(f.name)}: ${esc(st.label)}"><span class="dot ${st.cls === 'ok' ? '' : st.cls}"></span><span class="t">${esc(shortName(f.name))}</span></a>`;
+    return head + railItem(hrefFlow(f.name), 'flow', f.name, stateOf(f.file));
   }).join('') || '<p class="none">No flow yet.</p>');
   $('#n-connectors').textContent = (S.graph.connectors || []).length || '';
   $('#n-services').textContent = (S.graph.services || []).length || '';
@@ -992,14 +1094,19 @@ function renderRail() {
   const ns = $('#n-secrets');
   ns.textContent = missing ? `${missing} missing` : '';
   ns.className = missing ? 'pill' : 'meta';
-  const running = flows.filter(f => stateOf(f.file).cls === 'ok').length;
-  $('#rail-status').innerHTML = flows.length
-    ? `<span class="dot ${running === flows.length ? '' : 'off'}"></span>${running} of ${plural(flows.length, 'flow')} running`
-    : '';
+  const rules = S.topo.detects || [];
+  $('#rail-rules-sec').hidden = !rules.length;
+  rewrite($('#rail-rules'), rules.map(u => unitParts(u).name).sort().map(name =>
+    railItem(hrefRule(name), 'rule', name, unitState(rules.find(u => u.name === 'detect:' + name)))).join(''));
+  // on a narrow screen the rail sits above the page: a click just after it grew
+  // or shrank does not act, as after a page is drawn
+  const rail = $('.rail'), height = rail.offsetHeight;
+  rewrite($('#rail-status'), healthHtml(unitsRun()));
+  if (rail.offsetHeight !== height) DRAWN_AT = Date.now();
   markRail();
 }
 function markRail() {
-  const key = R.page === 'flow' ? 'flow/' + R.arg : R.page === 'connector' ? 'connectors' : R.page === 'service' ? 'services' : R.page;
+  const key = R.page === 'flow' || R.page === 'rule' ? R.page + '/' + R.arg : R.page === 'connector' ? 'connectors' : R.page === 'service' ? 'services' : R.page;
   for (const a of $$('.rail .item')) {
     if (a.dataset.key === key) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   }
@@ -1046,13 +1153,13 @@ async function render(opts = {}) {
   const view = document.createElement('div'); view.className = 'page';
   // a page hands back the literals it shows in hooks.ctx: they become PAGE only
   // once it is on screen, never while an older page still is
-  const hooks = {after: null, ctx: null};
+  const hooks = {after: null, ctx: null, state: null};
   // the page name comes from the address bar: only our own pages, never a prototype's member
   const page = PUBLIC && ['new', 'secrets'].includes(r.page) ? pageMissing : Object.hasOwn(PAGES, r.page) ? PAGES[r.page] : pageMissing;
   try { await page(view, r, hooks); }
-  catch (e) { hooks.ctx = null; view.innerHTML = `<div class="head"><h1>This page did not load</h1></div><p class="lede">${esc(e.message)}</p>`; }
+  catch (e) { hooks.ctx = hooks.state = null; r.failed = true; view.innerHTML = `<div class="head"><h1>This page did not load</h1></div><p class="lede">${esc(e.message)}</p>`; }
   if (token !== pageToken) return;  // a newer route took over meanwhile
-  PAGE = hooks.ctx; SHOWN = r;
+  PAGE = hooks.ctx; UNIT = hooks.state; SHOWN = r;
   view.id = 'page';
   $('#page').replaceWith(view);
   window.scrollTo(0, opts.keepScroll ? y : 0);
@@ -1071,14 +1178,15 @@ let MAP = null;
 async function pageMap(view, r, hooks) {
   document.title = 'Map · Vejas';
   const flows = S.graph.flows || [], cons = S.graph.connectors || [];
-  if (!flows.length && !cons.length) {
+  const rules = S.topo.detects || [];
+  if (!flows.length && !cons.length && !rules.length) {
     view.innerHTML = `<div class="head"><h1>Map</h1></div><p class="lede">What runs in this runtime, drawn from its code.</p>
       <div class="empty">${icon('flow')}<p><b>Nothing runs here yet.</b> Describe a first flow and an agent writes it.</p><a class="btn primary" href="#/new">${icon('plus')}New flow</a></div>`;
     return;
   }
-  const running = flows.filter(f => stateOf(f.file).cls === 'ok').length;
+  const counted = [plural(flows.length, 'flow'), plural(cons.length, 'connector'), ...(rules.length ? [plural(rules.length, 'rule')] : [])];
   view.innerHTML = `<div class="head"><h1>Map</h1></div>
-    <p class="lede">${plural(flows.length, 'flow')} (${running} running) and ${plural(cons.length, 'connector')}, drawn from the code. Open a flow to read it, or pick a subject to follow its path.</p>
+    <p class="lede">${orList(counted, 'and')}, drawn from the code. Open a flow to read it, or pick a subject to follow its path.</p>
     <div class="mapbar" id="mapbar"></div>
     <div class="mapwrap"><svg class="map" id="map" aria-label="Map of the flows and connectors"></svg></div>
     <div class="legend" style="margin-left:0"><span><i class="ln"></i>Always goes there</span><span><i class="ln may"></i>Can go there (wildcard subject)</span><span><i class="ln call"></i>Calls a service</span></div>`;
@@ -1108,7 +1216,8 @@ function drawMap(svg, bar, focus) {
   const outs = cons.filter(c => (c.subjects_in || []).length);
   const srcs = uniq(flows.flatMap(f => f.sources || []));
   const sinks = uniq([...flows.flatMap(f => f.emits || []), ...services.flatMap(s => s.emits || [])]);
-  const mids = [...flows.map(n => ({t: 'f', n})), ...services.map(n => ({t: 'v', n}))];
+  // the panel does not read a rule's subjects: it stands among the flows, with no line
+  const mids = [...flows.map(n => ({t: 'f', n})), ...services.map(n => ({t: 'v', n})), ...(S.topo.detects || []).map(n => ({t: 'r', n}))];
   const rows = Math.max(ins.length, srcs.length, mids.length, sinks.length, outs.length, 1);
   const rowH = 54, top = 44, W = 1080, H = top + rows * rowH + 8;
   const C = {ins: [4, 184], src: [214, 184], mid: [428, 240], sink: [700, 184], outs: [916, 160]};
@@ -1116,9 +1225,12 @@ function drawMap(svg, bar, focus) {
   const pos = Object.create(null);  // keys come from names and the address bar
   let nodes = '';
   const colh = (c, t) => `<text class="colh" x="${C[c][0]}" y="20">${t}</text>`;
+  // the dot of a unit's state, which each poll of /topology sets again
+  const dot = (unit, st, x, yy) => `<circle class="st ${st.cls}" data-unit="${esc(unit)}" cx="${x}" cy="${yy}" r="4.5"/>`;
   const con = (c, k, col, yy) => {
     pos[k] = {x: col[0], y: yy, w: col[1]};
-    return `<a class="node con" href="${hrefCon(c.name)}" data-k="${esc(k)}" aria-label="Connector ${esc(c.name)}"><title>${esc(c.name)}, ${esc(driverWord(c))}</title><rect x="${col[0]}" y="${yy - 17}" width="${col[1]}" height="34" rx="8"/><use href="#i-plug" x="${col[0] + 9}" y="${yy - 8}" width="16" height="16"/><text x="${col[0] + 32}" y="${yy + 4.5}" data-w="${col[1] - 40}">${esc(c.name)}</text></a>`;
+    const file = conFile(c.name), st = file ? stateOf(file) : unitState(null);
+    return `<a class="node con" href="${hrefCon(c.name)}" data-k="${esc(k)}" aria-label="Connector ${esc(c.name)}, ${esc(st.label)}"><title>${esc(c.name)}, ${esc(driverWord(c))}: ${esc(st.label)}</title><rect x="${col[0]}" y="${yy - 17}" width="${col[1]}" height="34" rx="8"/><use href="#i-plug" x="${col[0] + 9}" y="${yy - 8}" width="16" height="16"/><text x="${col[0] + 32}" y="${yy + 4.5}" data-w="${col[1] - 54}">${esc(c.name)}</text>${dot('connector:' + c.name, st, col[0] + col[1] - 12, yy)}</a>`;
   };
   const subj = (s, k, col, yy, side) => {
     pos[k] = {x: col[0], y: yy, w: col[1]};
@@ -1128,10 +1240,12 @@ function drawMap(svg, bar, focus) {
   srcs.forEach((s, i) => { nodes += subj(s, 's:' + s, C.src, y(i, srcs.length), 'in'); });
   mids.forEach((m, i) => {
     const yy = y(i, mids.length);
-    if (m.t === 'f') {
-      const f = m.n, k = 'f:' + f.name, st = stateOf(f.file);
+    if (m.t === 'f' || m.t === 'r') {
+      const rule = m.t === 'r';
+      const name = rule ? unitParts(m.n).name : m.n.name, k = m.t + ':' + name, st = rule ? unitState(m.n) : stateOf(m.n.file);
+      const word = rule ? 'Rule' : 'Flow';
       pos[k] = {x: C.mid[0], y: yy, w: C.mid[1]};
-      nodes += `<a class="node flow" href="${hrefFlow(f.name)}" data-k="${esc(k)}" aria-label="Flow ${esc(f.name)}, ${esc(st.label)}"><title>${esc(f.name)}: ${esc(st.label)}</title><rect x="${C.mid[0]}" y="${yy - 18}" width="${C.mid[1]}" height="36" rx="9"/><circle class="st ${st.cls}" cx="${C.mid[0] + 16}" cy="${yy}" r="4.5"/><text x="${C.mid[0] + 30}" y="${yy + 4.5}" data-w="${C.mid[1] - 40}">${esc(shortName(f.name))}</text></a>`;
+      nodes += `<a class="node flow" href="${rule ? hrefRule(name) : hrefFlow(name)}" data-k="${esc(k)}" aria-label="${word} ${esc(name)}, ${esc(st.label)}"><title>${esc(name)}: ${esc(st.label)}</title><rect x="${C.mid[0]}" y="${yy - 18}" width="${C.mid[1]}" height="36" rx="9"/>${dot(rule ? m.n.name : 'flow:' + name, st, C.mid[0] + 16, yy)}<text x="${C.mid[0] + 30}" y="${yy + 4.5}" data-w="${C.mid[1] - 40}">${esc(shortName(name))}${rule ? ' (rule)' : ''}</text></a>`;
     } else {
       const s = m.n, k = 'v:' + s.name, x = C.mid[0] + 18, w = C.mid[1] - 36;
       pos[k] = {x, y: yy, w};
@@ -1223,6 +1337,17 @@ function drawMap(svg, bar, focus) {
   svg.addEventListener('focusin', peek); svg.addEventListener('focusout', unpeek);
   MAP = {clear: () => { sel.clear(); commit(); }};
   if (sel.size) commit(); else paint(sel);
+}
+
+// The map is not drawn again by a poll: its dots and their words are set where they are.
+function markMap() {
+  for (const c of $$('#map circle[data-unit]')) {
+    const u = unitsRun().find(u => u.name === c.dataset.unit);
+    const st = unitState(u || null), a = c.closest('a'), title = $('title', a);
+    c.setAttribute('class', 'st ' + st.cls);
+    title.textContent = title.textContent.replace(/: [^:]*$/, ': ' + st.label);
+    a.setAttribute('aria-label', a.getAttribute('aria-label').replace(/, [^,]*(, held by .*)?$/, ', ' + st.label));
+  }
 }
 
 /* ---------- a flow's page: what it receives, computes, checks and sends ---------- */
@@ -1348,7 +1473,7 @@ function flowLede(f) {
 
 async function pageFlow(view, r, hooks) {
   const f = (S.graph.flows || []).find(x => x.name === r.arg);
-  if (!f) return pageMissing(view, r, null, 'flow');
+  if (!f) return pageUnit(view, r, hooks, 'flow', 'flow');
   document.title = `${shortName(f.name)} · Vejas`;
   const [shape, preview] = await Promise.all([
     getJSON('/shape?file=' + enc(f.file)).catch(e => ({error: e.message})),
@@ -1358,11 +1483,12 @@ async function pageFlow(view, r, hooks) {
   const ctx = makeCtx(f.file, 'flow', {pipeline: (preview && preview.pipeline) || {}, input: preview && preview.fixture ? preview.input : undefined});
   hooks.ctx = ctx;
   const st = stateOf(f.file);
+  hooks.state = () => stateOf(f.file);
   const promoted = (unitStatus(f.file) || {}).version ? '<span class="tag">promoted</span>' : '';
-  let html = `<div class="head"><h1>${esc(shortName(f.name))}</h1>${promoted}${stateHtml(st)}${f.pkg && f.pkg !== 'default' ? `<span class="tag">package ${esc(f.pkg)}</span>` : ''}
+  let html = `<div class="head"><h1>${esc(shortName(f.name))}</h1>${promoted}${headState(st)}${f.pkg && f.pkg !== 'default' ? `<span class="tag">package ${esc(f.pkg)}</span>` : ''}
     <div class="actions"><button class="btn" type="button" data-act="open-code">${icon('code')}Open the code</button></div></div>
     <p class="lede" id="flow-lede">${flowLede(f)}</p>`;
-  html += errorHtml(st) + waitHtml(st);
+  html += unitWhy(st);
   if (preview && preview.error) html += callout(`With the sample event, it fails: ${preview.error}`);
   if (f.lang !== 'vjs') {
     html += `<p class="lede">This flow is not written in VejasScript: the panel shows its values, not its path.</p>`;
@@ -1873,6 +1999,18 @@ async function pageService(view, r, hooks) {
   view.innerHTML = html;
 }
 
+/* ---------- a unit by its state alone: a rule, or a unit whose code is not drawn ---------- */
+async function pageUnit(view, r, hooks, kind, word) {
+  const unit = () => unitsRun().find(u => u.name === kind + ':' + r.arg), u = unit();
+  if (!u) return pageMissing(view, r, null, word);
+  document.title = `${shortName(r.arg)} · Vejas`;
+  const st = unitState(u);
+  hooks.state = () => unitState(unit());
+  view.innerHTML = `<div class="head"><h1>${esc(shortName(r.arg))}</h1>${headState(st)}<span class="tag">${word}</span></div>
+    <p class="lede">It is the file <code>${esc(baseName(u.file))}</code>.</p>${unitWhy(st)}`;
+}
+const pageRule = (view, r, hooks) => pageUnit(view, r, hooks, 'detect', 'rule');
+
 /* ---------- connectors ---------- */
 function connectorDir(c) {
   if ((c.subjects_out || []).length) return `publishes on ${patternsHtml(c.subjects_out, 'in')}`;
@@ -1902,13 +2040,14 @@ async function pageConnectors(view) {
 }
 async function pageConnector(view, r, hooks) {
   const c = (S.graph.connectors || []).find(x => x.name === r.arg);
-  if (!c) return pageMissing(view, r, null, 'connector');
+  if (!c) return pageUnit(view, r, hooks, 'connector', 'connector');
   document.title = `${c.name} · Vejas`;
   const file = conFile(c.name);
   await loadEvents(r);
   const ctx = makeCtx(file, 'connector');
   hooks.ctx = ctx;
-  const st = file ? stateOf(file) : {cls: 'off', label: 'Not running'};
+  const state = () => file ? stateOf(file) : {cls: 'off', label: 'Not running'}, st = state();
+  hooks.state = state;
   const evs = S.events.filter(e => e.flow === 'connector:' + c.name);
   const dir = connectorDir(c);
   // where it sits in the runtime: the flows it feeds, or the flows and services that feed it
@@ -1924,11 +2063,10 @@ async function pageConnector(view, r, hooks) {
     const fed = units.filter(u => (u.emits || []).some(e => ins.some(p => overlaps(p, e))));
     if (fed.length) ties = ` Fed by ${orList(fed.map(whoHtml), 'and')}.`;
   }
-  let html = `<div class="head"><h1>${esc(c.name)}</h1>${stateHtml(st)}<span class="tag">${esc(driverWord(c))}</span>
+  let html = `<div class="head"><h1>${esc(c.name)}</h1>${headState(st)}<span class="tag">${esc(driverWord(c))}</span>
     <div class="actions"><button class="btn" type="button" data-act="open-code">${icon('code')}Open the code</button></div></div>
     <p class="lede">It uses the driver <code>${esc(c.driver)}</code>${dir ? ` and ${dir}` : ''}.${ties}${evs.length ? ` Latest event at <b class="num">${clock(Math.max(...evs.map(e => e.ts || 0)))}</b>.` : ''}</p>`;
-  html += errorHtml(st) + waitHtml(st);
-  if (st.since) html += `<p class="note">The last error it met since it started: ${esc(trunc(st.since, 300))}</p>`;
+  html += unitWhy(st);
   html += valuesSections(ctx, {});
   if (!Object.keys(ctx.entries).length) html += `<section class="section"><h2>Settings</h2><p>It has no setting.</p></section>`;
   const refs = c.secret_refs || [];
@@ -2096,7 +2234,9 @@ function activityRefresh(force) {
   A.sig = sig; A.seen = new Set(groups.map(g => g.id));
   $('#newer').hidden = true;
   if (!groups.length) {
-    list.innerHTML = S.eventsHeld ? `<div class="it none"><p>${esc(S.eventsHeld)}</p></div>` : `<div class="it none"><p>${A.flow ? 'No event for this flow yet.' : 'No event yet.'} Events show here as soon as a connector or a flow handles one.</p></div>`;
+    list.innerHTML = silent() ? '<div class="it none"><p>The runtime does not answer.</p></div>'
+      : S.eventsHeld ? `<div class="it none"><p>${esc(S.eventsHeld)}</p></div>`
+      : `<div class="it none"><p>${A.flow ? 'No event for this flow yet.' : 'No event yet.'} Events show here as soon as a connector or a flow handles one.</p></div>`;
     return;
   }
   const restore = holdPlace(list);
@@ -2247,6 +2387,7 @@ async function pageReview(view, r, hooks) {
   REVIEW = null; CONFIRM = null;
   view.innerHTML = `<div class="head"><h1>To review</h1></div>
     <p class="lede">What needs a person: changes an agent proposes, and events that could not be handled.</p>
+    <div id="review-held" role="alert"></div>
     <div id="review-body"></div>
     <div id="review-new" class="review-new" aria-live="polite"></div>
     <div id="confirm" class="confirm" role="dialog" aria-labelledby="confirm-title" hidden></div>`;
@@ -2269,6 +2410,16 @@ function proposalChange(p) {
 function reviewRefresh(force) {
   const body = $('#review-body');
   if (!body) return;
+  // A queue that cannot be read is said, never shown as an empty one: in place
+  // of a page with no card, above the cards otherwise. The page is drawn whole
+  // once it is read again.
+  if (S.reviewHeld && (!REVIEW || !REVIEW.cards.length && !REVIEW.rows.length && !REVIEW.later.length)) {
+    REVIEW = null;
+    body.innerHTML = `<p>${esc(S.reviewHeld)}</p><p class="muted">What needs a person is not read.</p>`;
+  }
+  const held = $('#review-held');
+  if (held) held.innerHTML = S.reviewHeld && REVIEW ? callout(S.reviewHeld) : '';
+  if (S.reviewHeld && !REVIEW) return;
   if (force || !REVIEW || !REVIEW.read) { reviewDraw(body); return; }
   const d = reviewDelta(REVIEW, S);
   for (const [id, status] of d.gone) {
@@ -2293,6 +2444,9 @@ function markGone(card, status) {
   const as = $('.gone-as', card);
   if (as) as.textContent = status;
 }
+// One line once the dead-letter queue holds 80 % of the letters it can.
+const fillingHtml = q => q && q.limit > 0 && q.letters >= .8 * q.limit
+  ? callout(`The queue is nearly full: it holds ${q.letters} of ${q.limit} letters. Replay or discard some.`) : '';
 // A dead letter's row.
 const dlRow = e => `<div class="it dl" data-key="dl-${Number(e.seq)}"><span class="gone-as"></span><div>
         <div>${unitLink(e.unit)} could not handle an event on <span class="subject">${esc(e.original_subject || '')}</span></div>
@@ -2329,7 +2483,7 @@ function reviewDraw(body) {
   }
   // what a person reads before deciding, and the token, where the first card is
   const intro = `<p>An agent proposes, a person decides. Read the whole change before approving it: approving applies exactly the change shown, at once, and is refused if the file moved since. A proposal never changes a credential: a person changes one in the secret store or in the repository. Approving takes the approval token, which is not the agent's: the agent that proposed cannot approve itself.</p>
-      <div class="token"><label for="approval-token">Approval token</label><input type="password" id="approval-token" autocomplete="off" value="${esc(approvalToken)}"><span class="muted">Kept in this tab only, never stored.</span></div>`;
+      <div class="token"><label for="approval-token">Approval token</label><input type="password" id="approval-token" autocomplete="off" value="${esc(approvalToken)}"><span class="muted">Kept in this tab only, never stored.</span><span class="bad" id="token-why" role="alert"></span></div>`;
   let html = '';
   if (props) {
     html += `<section class="section" style="margin-top:0"><h2>Changes proposed by agents <span class="count">${pending.length}</span></h2>
@@ -2341,6 +2495,7 @@ function reviewDraw(body) {
   }
   html += `<section class="section"${html ? '' : ' style="margin-top:0"'}><h2>Dead letters <span class="count">${S.dlq.length}</span></h2>
     <p>Events a connector or a flow could not handle, kept instead of lost. ${PUBLIC ? 'On this demo they stay as they are.' : 'Fix the cause first, then replay them. Discarding deletes them for good.'}</p>`;
+  html += fillingHtml((S.topo || {}).dead_letters);
   html += rows.length ? `<div class="list">${rows.map(dlRow).join('')}</div>
       <div class="bar"><button class="btn" type="button" data-act="dlq" data-path="/dlq/replay">${icon('replay')}Replay all</button><button class="btn quiet" type="button" data-act="dlq" data-path="/dlq/purge">${icon('trash')}Discard all</button></div>`
     : S.dlqHeld ? `<p>${esc(S.dlqHeld)}</p>` : '<p class="muted">None.</p>';
@@ -2365,9 +2520,22 @@ function reviewDraw(body) {
     if (!seqs.has(Number(d.seq))) markGone($$('.dl', body).find(c => c.dataset.key === 'dl-' + Number(d.seq)), 'handled');
   }
   const tok = $('#approval-token');
-  if (tok) tok.addEventListener('input', ev => { approvalToken = ev.target.value.trim(); });
+  if (tok) tok.addEventListener('input', ev => { approvalToken = ev.target.value.trim(); $('#token-why').textContent = ''; });
   // the queue the runtime refused is read again with the token entered
-  if (tok) tok.addEventListener('change', () => { if (QUEUE_LOCKED) pollReview(); });
+  if (tok) tok.addEventListener('change', async () => {
+    if (!QUEUE_LOCKED) return;
+    await pollReview();
+    if (QUEUE_LOCKED && approvalToken) forgetApproval(true);
+  });
+}
+// An approval token that the runtime refused is forgotten, and its field on the
+// review page says so: what was asked for stays as it was.
+function forgetApproval(say) {
+  approvalToken = '';
+  const field = $('#approval-token'), why = $('#token-why');
+  if (field) field.value = '';
+  if (why) why.textContent = say ? 'The runtime refused that token: enter it again.' : '';
+  if (field && say) field.focus();
 }
 // In governed mode a replay, a discard or a connector test is a human act
 // (ADR-0024): the server answers 409 or 401 and the approval token goes with the
@@ -2377,8 +2545,10 @@ async function humanPost(path, body) {
   if (PUBLIC) throw new Error('This is a read-only demo: nothing can be changed here.');
   let tok = approvalToken;
   let res = await send(path, body, tok ? {'X-Approval-Token': tok} : {});
-  if ((res.status === 409 || res.status === 401) && !tok) {
-    tok = (prompt('Approval token in governed mode, otherwise the write token') || '').trim();
+  while (res.status === 401 || res.status === 409 && !tok) {
+    const refused = !!tok;
+    if (refused) forgetApproval();
+    tok = await askToken('Approval token in governed mode, otherwise the write token', refused);
     if (!tok) return null;
     res = await send(path, body, {'X-Approval-Token': tok, Authorization: `Bearer ${tok}`});
     if (res.ok) approvalToken = tok;
@@ -2445,6 +2615,7 @@ async function decideProposal(id, action, sha) {
     const res = await fetch('/proposals/' + enc(id) + '/' + action, {method: 'POST',
       headers: {'X-Approval-Token': approvalToken, 'Content-Type': 'application/json'},
       body: JSON.stringify(action === 'approve' ? {diff_sha256: sha} : {})});
+    if (res.status === 401) forgetApproval(true);
     if (!res.ok) throw new Error(said(await res.text()));
     toast(action === 'approve' ? 'Approved. The change is live.' : 'Rejected.');
     // greyed where it stands: the list does not move
@@ -2528,7 +2699,7 @@ async function pageNew(view, r) {
   });
 }
 
-const PAGES = {map: pageMap, flow: pageFlow, service: pageService, services: pageServices, connector: pageConnector,
+const PAGES = {map: pageMap, flow: pageFlow, rule: pageRule, service: pageService, services: pageServices, connector: pageConnector,
                connectors: pageConnectors, activity: pageActivity, review: pageReview, secrets: pageSecrets, new: pageNew};
 
 /* ---------- one listener for every action ---------- */
@@ -2599,18 +2770,22 @@ const queueHeaders = () => ({...(approvalToken ? {'X-Approval-Token': approvalTo
 async function pollReview() {
   let opened = false;
   try {
-    const letters = getJSON('/dlq').catch(e => { if (e.status !== 503) throw e; return {held: e.message}; });
-    const [d, q] = await Promise.all([letters, PUBLIC ? null : fetch('/proposals', {headers: queueHeaders()})]);
+    const [d, q] = await Promise.all([fetch('/dlq'), PUBLIC ? null : fetch('/proposals', {headers: queueHeaders()})]);
     const locked = !!q && q.status === 401;
-    if (q && !locked && !q.ok) return;
-    const p = q && !locked ? await q.json() : null;
-    // letters that come to be shown draw the page again
-    opened = QUEUE_LOCKED && !locked || !!S.dlqHeld && !d.held;
-    S.dlqHeld = d.held || '';
-    if (!d.held) S.dlq = d.dead_letters || [];
-    if (!locked) S.proposals = (p && p.proposals) || [];
-    QUEUE_LOCKED = locked;
-    REVIEW_READ = true;
+    // 503: the runtime says why it shows no letter yet, and the proposals are read
+    const held = d.status === 503 ? said(await d.text()) : '';
+    const refused = !d.ok && !held ? d : q && !locked && !q.ok ? q : null;
+    S.reviewHeld = refused ? heldText(refused.status, said(await refused.text()) || refused.statusText) : '';
+    if (!refused) {
+      const letters = held ? null : await d.json(), p = q && !locked ? await q.json() : null;
+      // letters that come to be shown draw the page again
+      opened = QUEUE_LOCKED && !locked || !!S.dlqHeld && !held;
+      S.dlqHeld = held;
+      if (letters) S.dlq = letters.dead_letters || [];
+      if (!locked) S.proposals = (p && p.proposals) || [];
+      QUEUE_LOCKED = locked;
+      REVIEW_READ = true;
+    }
   } catch { return; }
   renderReviewCount();
   if (SHOWN && SHOWN.page === 'review') {
@@ -2633,22 +2808,61 @@ async function pollEvictions() {
     el.hidden = false;
   } catch {}
 }
+// /topology is asked every 10 s, which is also how the page knows that the
+// runtime answers. After two asks in a row with no answer it says so, asks
+// every 5 s for a minute, then every 15, and leaves the other polls until then.
+let heard = Date.now(), misses = 0;
+const silent = () => misses >= 2;
 async function pollTopo() {
-  try { S.topo = await getJSON('/topology'); renderRail(); } catch {}
+  let topo = null;
+  try {
+    const r = await fetch('/topology', {signal: AbortSignal.timeout(8000)});
+    // an answer below 500 that is no success is an answer: what was read stands
+    if (r.status < 500) topo = r.ok ? await r.json() : S.topo;
+  } catch {}
+  if (topo) {
+    const was = silent();
+    misses = 0; heard = Date.now(); S.topo = topo;
+    if (was) await answers(); else { renderRail(); markMap(); markUnit(); }
+  } else if (++misses === 2) {
+    const at = new Date(heard).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', hourCycle: 'h23'});
+    $('#silent').innerHTML = `${icon('alert')}<p><b>The runtime has not answered since <span class="num">${at}</span>.</b> What is shown is of that time.</p>`;
+    sayNothing(true);
+  }
+  setTimeout(pollTopo, !misses ? 10000 : Date.now() - heard < 60000 ? 5000 : 15000);
+}
+// The band comes or goes above the cards: a click just after does not act.
+function sayNothing(on) {
+  $('#silent').hidden = !on;
+  document.body.classList.toggle('silent', on);
+  DRAWN_AT = Date.now();
+}
+// The runtime answers again: what it holds is read at once, and a page read
+// while it was silent is drawn again, unless something is typed on it.
+const DRAWN_ONCE = ['map', 'flow', 'rule', 'service', 'services', 'connector', 'connectors'];
+const typing = () => !!$('dialog[open], #page textarea, #page .changed') || !!document.activeElement?.closest('#page input, #page select');
+async function answers() {
+  sayNothing(false);
+  try { await loadCore(); } catch {}
+  await Promise.all([pollReview(), pollEvents(), pollEvictions()]);
+  if (SHOWN && (SHOWN.failed || DRAWN_ONCE.includes(SHOWN.page) && !typing())) await render({keepScroll: true});
+  markMap(); markUnit();
 }
 
 (async function start() {
   try { await Promise.all([loadCore(), pollReview()]); }
   catch (e) {
-    $('#page').innerHTML = `<div class="head"><h1>The runtime does not answer</h1></div><p class="lede">${esc(e.message)}</p>`;
+    $('#page').innerHTML = `<div class="head"><h1>The runtime does not answer</h1></div><p class="lede">${esc(e.message)}. The page asks again every few seconds.</p>`;
+    setTimeout(start, 5000);
     return;
   }
   await render();
   pollEvictions();
-  setInterval(pollEvents, 4000);
-  setInterval(pollReview, 5000);
-  setInterval(pollEvictions, 5000);
-  setInterval(pollTopo, 10000);
+  const every = (ms, poll) => setInterval(() => { if (!silent()) poll(); }, ms);
+  every(4000, pollEvents);
+  every(5000, pollReview);
+  every(5000, pollEvictions);
+  setTimeout(pollTopo, 10000);
 })();
 </script>
 </body>

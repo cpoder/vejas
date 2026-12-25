@@ -1,6 +1,7 @@
 //! Requests, limits, routes and the HTTP server.
 
 use super::*;
+use vejas_connector::environment;
 use vejas_connector::names::{self, Record};
 
 /// The answer to what could not be read of what runs: `code` with why, and
@@ -116,26 +117,27 @@ pub(crate) fn body_error(e: &std::io::Error) -> (u16, String) {
 /// With the runtime's limit on open files, `open_files`, the connections are
 /// no more than its descriptors hold (`connections_within`).
 pub(crate) fn http_limits(get: impl Fn(&str) -> Option<String>, open_files: Option<u64>) -> tiny_http::Limits {
-    let num = |k: &str, cap: u64| {
-        get(k).and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| *n > 0).map(|n| n.min(cap))
+    let num = |k: &str| {
+        let most = environment::bounds(k).1;
+        get(k).and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| *n > 0).map(|n| n.min(most))
     };
     let mut limits = tiny_http::Limits::default();
-    if let Some(n) = num("VEJAS_HTTP_MAX_BODY_BYTES", 1 << 30) {
+    if let Some(n) = num("VEJAS_HTTP_MAX_BODY_BYTES") {
         limits.max_body_bytes = usize::try_from(n).unwrap_or(usize::MAX);
     }
-    if let Some(n) = num("VEJAS_HTTP_TIMEOUT_SECS", 86_400) {
+    if let Some(n) = num("VEJAS_HTTP_TIMEOUT_SECS") {
         limits.timeout = Some(Duration::from_secs(n));
     }
-    if let Some(n) = num("VEJAS_HTTP_MAX_CONNECTIONS", 65_536) {
+    if let Some(n) = num("VEJAS_HTTP_MAX_CONNECTIONS") {
         limits.max_connections = usize::try_from(n).unwrap_or(usize::MAX);
     }
-    if let Some(n) = num("VEJAS_HTTP_HEAD_TIMEOUT_SECS", 86_400) {
+    if let Some(n) = num("VEJAS_HTTP_HEAD_TIMEOUT_SECS") {
         limits.head_timeout = Some(Duration::from_secs(n));
     }
-    if let Some(n) = num("VEJAS_HTTP_IDLE_TIMEOUT_SECS", 86_400) {
+    if let Some(n) = num("VEJAS_HTTP_IDLE_TIMEOUT_SECS") {
         limits.idle_timeout = Some(Duration::from_secs(n));
     }
-    if let Some(n) = num("VEJAS_HTTP_BODY_PAUSE_SECS", 86_400) {
+    if let Some(n) = num("VEJAS_HTTP_BODY_PAUSE_SECS") {
         limits.body_pause_timeout = Some(Duration::from_secs(n));
     }
     if let Some(files) = open_files {
@@ -147,7 +149,7 @@ pub(crate) fn http_limits(get: impl Fn(&str) -> Option<String>, open_files: Opti
     limits.max_connections_per_address = match get("VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS")
         .and_then(|v| v.trim().parse::<u64>().ok())
     {
-        Some(n) => usize::try_from(n.min(65_536)).unwrap_or(usize::MAX),
+        Some(n) => usize::try_from(n.min(environment::bounds("VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS").1)).unwrap_or(usize::MAX),
         None => (limits.max_connections / 2).max(1),
     };
     limits
@@ -1010,7 +1012,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
 /// once NATS answers. Only that limit changes on a stream that exists: its
 /// other limits stay as they were set.
 pub(crate) fn stream_retention() {
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let here = names::here();
     let (name, config) = (&here.stream, bus::StreamConfig::bus(&here.stream, &here.root));
     while RUNNING.load(Ordering::SeqCst) {
@@ -1074,12 +1076,9 @@ pub(crate) fn refuse_request(request: Unanswered, status: u16, why: String, agen
 /// (`VEJAS_HTTP_MAX_INFLIGHT`), one thread each. Lower on a public runtime,
 /// whatever is asked: strangers share it.
 pub(crate) fn http_max_inflight() -> usize {
-    env::var("VEJAS_HTTP_MAX_INFLIGHT")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(256)
+    usize::try_from(environment::number("VEJAS_HTTP_MAX_INFLIGHT"))
+        .unwrap_or(usize::MAX)
         .min(if public::on() { public::REQUESTS_IN_FLIGHT_MAX } else { usize::MAX })
-        .max(1)
 }
 
 /// The requests the agent's credential may hold in flight, of `slots`: at

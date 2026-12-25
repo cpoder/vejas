@@ -25,7 +25,7 @@ impl Letters<Unwritten> {
     }
 
     /// Write the letters that wait, in the stream's order, and ack their
-    /// messages. It stops at the first the queue refuses, with its words.
+    /// messages. What the queue says of the first it refuses, if it does.
     pub(super) fn write(&mut self, unit: &Attempt, begun: &Begun, guard: &mut PanicGuard) -> Result<(), String> {
         let Attempt { handle, js, stream, version, .. } = *unit;
         let name = &handle.spec.name;
@@ -51,6 +51,7 @@ impl Letters<Unwritten> {
             let _ = kept.msg.ack();
             guard.lettered(mark, kept.taken_in);
             eprintln!("[vejas] {name}: stream seq {}: {}: a dead letter, now that the queue takes it", mark.seq, kept.err);
+            late_letter(name, unit.code_file, &kept.msg, version, &kept.carried, &kept.err);
             Ok(())
         })?;
         health::trouble(name, "letters", None);

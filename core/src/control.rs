@@ -33,7 +33,7 @@ pub fn start(registry: Registry, root: PathBuf) {
 }
 
 fn supervise(registry: Registry, root: PathBuf, tenant: String) {
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let subj_root = vejas_connector::names::here().root.clone();
     // Control subjects live under their OWN root, outside the persisted data
     // root: a JetStream stream capturing the command subject answers requests
@@ -42,7 +42,7 @@ fn supervise(registry: Registry, root: PathBuf, tenant: String) {
     let ctl_root =
         env::var("VEJAS_CONTROL_ROOT").unwrap_or_else(|_| format!("{subj_root}c"));
     let status_every = Duration::from_secs(
-        env::var("VEJAS_STATUS_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60).max(5),
+        vejas_connector::environment::number("VEJAS_STATUS_SECS").max(5),
     );
     let cmd_subj = format!("{ctl_root}.{tenant}.cmd");
     let status_subj = format!("{ctl_root}.{tenant}.status");
@@ -133,7 +133,7 @@ fn status_payload(registry: &Registry, root: &std::path::Path, tenant: &str) -> 
 /// How many proposals wait for a decision, or None when the queue does not
 /// open.
 fn pending_proposals() -> Option<usize> {
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let store = crate::proposals::open_store(&crate::bus::connect(&url).ok()?.jetstream())?;
     let listed = crate::proposals::list(&store).ok()?;
     Some(listed.iter().filter(|stored| stored.status() == "pending").count())

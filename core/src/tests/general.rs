@@ -1402,3 +1402,68 @@ fn a_stream_with_a_to_and_no_emit_gives_what_it_passes_on_once() {
     subjects.sort();
     assert_eq!(subjects, ["vx.detect.two.Big", "vx.two"]);
 }
+
+/// The readers that refuse with a text of their own take the bounds that the
+/// table of the kit shows.
+#[test]
+fn a_reader_with_its_own_refusal_takes_the_bounds_of_the_table() {
+    let proposals = |name: &'static str| {
+        move |value: u64| proposals::Bounds::from(|asked| (asked == name).then(|| value.to_string())).is_ok()
+    };
+    let readers: [(&str, Box<dyn Fn(u64) -> bool>); 6] = [
+        ("VEJAS_STOP_SECS", Box::new(|n| stop_wait_from(Some(n.to_string())).is_ok())),
+        ("VEJAS_AGENT_RATE", Box::new(|n| agent_rate(Some(&n.to_string())).is_ok())),
+        ("VEJAS_AGENT_INFLIGHT", Box::new(|n| agent_inflight(Some(&n.to_string()), 65_536).is_ok())),
+        ("VEJAS_CANARIES", Box::new(|n| canaries_at_once(Some(&n.to_string())).is_ok())),
+        ("VEJAS_PROPOSALS_MAX_AGE_SECS", Box::new(proposals("VEJAS_PROPOSALS_MAX_AGE_SECS"))),
+        ("VEJAS_PROPOSALS_PENDING_MAX", Box::new(proposals("VEJAS_PROPOSALS_PENDING_MAX"))),
+    ];
+    for (name, takes) in readers {
+        let (least, most) = vejas_connector::environment::bounds(name);
+        // a cap of 10 000 needs more room than the bucket has by default
+        let most_taken = name != "VEJAS_PROPOSALS_PENDING_MAX";
+        assert!(takes(least) && (takes(most) || !most_taken), "{name}");
+        assert!(!takes(least - 1) && !takes(most + 1), "{name}");
+    }
+}
+
+#[test]
+fn a_unit_tests_bus_is_a_closed_port() {
+    if env::var_os("NATS_URL").is_none() {
+        assert_eq!(vejas_connector::bus_url!(), "nats://127.0.0.1:1");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_templates_folder_is_listed_once_and_no_file_is_left_out() {
+    use std::os::unix::fs::symlink;
+    let root = std::env::temp_dir().join(format!("vejas-template-links-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let template = root.join("template");
+    fs::create_dir_all(template.join("flows")).unwrap();
+    fs::create_dir_all(root.join("outside")).unwrap();
+    fs::write(template.join("flows/a.vjs"), "").unwrap();
+    fs::write(root.join("outside/kept.vjs"), "").unwrap();
+    symlink(".", template.join("again")).unwrap();
+    symlink("..", template.join("flows/up")).unwrap();
+    symlink("flows", template.join("copy")).unwrap();
+    symlink("flows/a.vjs", template.join("b.vjs")).unwrap();
+    let mut found = template_files(&template).unwrap();
+    found.sort();
+    assert_eq!(found, [PathBuf::from("b.vjs"), PathBuf::from("flows/a.vjs")]);
+    // what is not followed is refused, by its name
+    let (out, nothing) = ("a link that leads out of the template", "cannot be read");
+    for (target, link, why) in [
+        (root.join("outside"), "folder", out),
+        (root.join("outside/kept.vjs"), "flows/kept.vjs", out),
+        (root.join("gone.vjs"), "gone.vjs", nothing),
+    ] {
+        let link_at = template.join(link);
+        symlink(target, &link_at).unwrap();
+        let said = template_files(&template).unwrap_err();
+        assert!(said.starts_with(&format!("{link}: {why}")), "{said}");
+        fs::remove_file(link_at).unwrap();
+    }
+    fs::remove_dir_all(&root).unwrap();
+}

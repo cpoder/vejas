@@ -11,6 +11,11 @@ use super::*;
 pub(crate) const KEPT: usize = 64;
 pub(crate) const KEPT_BYTES: usize = 16 * 1024 * 1024;
 
+/// What a run says whose letter the queue refused, the run's error `err` first.
+pub(crate) fn unwritten(err: &str, refusal: &str) -> String {
+    format!("{err}, and its dead letter failed: {refusal}; its message is kept in hand until the queue takes it")
+}
+
 /// How often the log says again that letters wait.
 const SAID_EVERY: Duration = Duration::from_secs(60);
 
@@ -19,6 +24,8 @@ struct Owed {
     msg: bus::Message,
     attempts: i64,
     err: String,
+    /// What its run said ([`unwritten`]).
+    said: String,
     trace: trace::Context,
     /// The version that ran it, and the consumer that gave it (`letter_id`).
     version: Arc<str>,
@@ -83,8 +90,9 @@ impl Waiting {
         let number = self.hand.get_or_insert_with(InHand::start).keep(msg.keeper(), Moment::now());
         let consumer = msg.consumer().unwrap_or(unit.durable).to_string();
         self.bytes += msg.data.len();
+        let said = unwritten(&err, &refusal);
         self.refusal = refusal;
-        self.letters.keep(mark, Owed { msg, attempts, err, trace, version: unit.version.clone(), consumer, number });
+        self.letters.keep(mark, Owed { msg, attempts, err, said, trace, version: unit.version.clone(), consumer, number });
         self.say(unit);
     }
 
@@ -112,8 +120,9 @@ impl Waiting {
         self.hand = Some(hand);
     }
 
-    /// Try the oldest again once its time has come: when the queue takes it,
-    /// the others are written at once, first to last.
+    /// Try them again once their time has come, first to last. One that the
+    /// queue takes ends its message, in the trace too, whose run could not say
+    /// that it became a letter.
     pub(crate) fn write_due(&mut self, unit: &Unit, settled: &mut Settled) {
         if self.is_empty() {
             return;
@@ -127,6 +136,8 @@ impl Waiting {
         let written = letters.write_each(|mark, owed| {
             write_letter(unit, &owed.msg, mark, owed.attempts, &owed.err, &owed.trace, &owed.version, &owed.consumer)?;
             eprintln!("[vejas] {name}: stream seq {}: {}: a dead letter, now that the queue takes it", mark.seq, owed.err);
+            health::reworded(name, &owed.said, format!("{} — dead-lettered", owed.err));
+            late_letter(name, unit.file, &owed.msg, &owed.version, &owed.trace, &owed.err);
             let _ = owed.msg.ack();
             settled.add(&owed.msg);
             unit.runs.gone(&owed.msg);

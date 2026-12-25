@@ -106,6 +106,22 @@ pub fn here() -> &'static Names {
     })
 }
 
+/// The bus: `NATS_URL`, or the server's own port on this machine. In a unit
+/// test that port is closed, so no test reaches a bus it was not given. Read
+/// through [`crate::bus_url!`], which knows whether its crate is under test.
+pub fn bus_url(in_a_unit_test: bool) -> String {
+    let port = if in_a_unit_test { 1 } else { 4222 };
+    std::env::var("NATS_URL").unwrap_or_else(|_| format!("nats://127.0.0.1:{port}"))
+}
+
+/// The bus this process talks to ([`names::bus_url`](crate::names::bus_url)).
+#[macro_export]
+macro_rules! bus_url {
+    () => {
+        $crate::names::bus_url(cfg!(test))
+    };
+}
+
 /// Which stream a deployment keeps a record in.
 #[derive(Debug, PartialEq)]
 enum Choice {

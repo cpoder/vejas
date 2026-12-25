@@ -1,6 +1,7 @@
 //! The rules' units.
 
 use super::*;
+use vejas_connector::environment;
 use vejas_connector::subject::{self, covers, meet};
 
 mod attempt;
@@ -514,23 +515,20 @@ pub(crate) fn time_hint(time: Option<&str>, source: Option<&str>) -> varpulis_en
 /// on it makes it a dead letter; two on the restore of a snapshot drop it
 /// ([`PanicGuard`], ADR-0015 Amendment D).
 pub(crate) fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let stream = vejas_connector::names::here().stream.clone();
     let subj_root = vejas_connector::names::here().root.clone();
     // Snapshot cadence (ADR-0031 point 4): whichever comes first, at a batch
     // boundary with nothing left for redelivery.
-    let snapshot_every = Duration::from_secs(
-        env::var("VEJAS_SNAPSHOT_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(5).max(1),
-    );
-    let snapshot_every_acks: u64 =
-        env::var("VEJAS_SNAPSHOT_ACKS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000).max(1);
+    let snapshot_every = Duration::from_secs(environment::number("VEJAS_SNAPSHOT_SECS"));
+    let snapshot_every_acks = environment::number("VEJAS_SNAPSHOT_ACKS");
     // A window whose sources go quiet closes about this long after its end,
     // and an absence about this long after its deadline: once a source has
     // sent nothing for the grace, its event time moves on with the bus's clock
     // (varpulis `Program::set_idle_grace`), told with each message and while
     // the unit has nothing to read (`detects::silence`). 0 turns it off: the
     // unit is then judged in event time alone.
-    let idle_grace = match env::var("VEJAS_IDLE_CLOSE_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(60) {
+    let idle_grace = match environment::number("VEJAS_IDLE_CLOSE_SECS") {
         0 => None,
         secs => Some(Duration::from_secs(secs)),
     };
@@ -725,20 +723,9 @@ pub(crate) fn reset_streams(old: &[u8], program: &varpulis_engine::Program) -> u
 /// `VEJAS_DETECT_MAX_RUNS`: how many runs a pattern of a detect unit keeps
 /// open at once (per partition for a partitioned one). Unset, the engine's
 /// default (10 000) holds. Past it, new runs are not opened and are counted
-/// as `runs_dropped`. A value that is not a positive number is said once and
-/// ignored.
+/// as `runs_dropped`.
 pub(crate) fn detect_max_runs() -> Option<usize> {
-    static SAID: AtomicBool = AtomicBool::new(false);
-    let raw = env::var("VEJAS_DETECT_MAX_RUNS").ok()?;
-    match raw.trim().parse::<usize>() {
-        Ok(n) if n > 0 => Some(n),
-        _ => {
-            if !SAID.swap(true, Ordering::Relaxed) {
-                eprintln!("[vejas] VEJAS_DETECT_MAX_RUNS={raw:?} is not a positive number: the engine's default holds");
-            }
-            None
-        }
-    }
+    environment::set("VEJAS_DETECT_MAX_RUNS").map(|n| usize::try_from(n).unwrap_or(usize::MAX))
 }
 
 /// How a detect unit's VPL is compiled: its `timer()`s run on the wall clock,

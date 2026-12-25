@@ -32,7 +32,7 @@
 //! access.rs) holds the policy: the credentials, each kind's checks, what
 //! approving writes, the audit and the events.
 
-use vejas_connector::carry;
+use vejas_connector::{carry, environment};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -128,9 +128,9 @@ impl Bounds {
     /// that is not a number in its range, and a `max_bytes` that leaves no
     /// room for a proposal, are refused with the reason.
     pub fn from(get: impl Fn(&str) -> Option<String>) -> Result<Bounds, String> {
-        let number = |name: &str, default: u64, least: u64, most: u64| match get(name) {
+        let number = |name: &str, default: u64, least: u64, most: u64| match environment::given(get(name).as_deref()) {
             None => Ok(default),
-            Some(v) => match v.trim().parse::<u64>() {
+            Some(v) => match v.parse::<u64>() {
                 Ok(n) if (least..=most).contains(&n) => Ok(n),
                 _ => Err(format!(
                     "{name}={v:?} is not a whole number from {least} to {most}: refusing to start"
@@ -985,6 +985,7 @@ mod tests {
     fn bounds_come_from_the_environment() {
         let unset = |_: &str| None;
         assert_eq!(Bounds::from(unset).unwrap(), Bounds::default());
+        assert_eq!(Bounds::from(|_: &str| Some(String::new())).unwrap(), Bounds::default());
         assert_eq!(Bounds::default().max_age_secs, 7 * 24 * 3600);
         assert_eq!(Bounds::default().ttl_secs(), 7 * 12 * 3600);
         let b = Bounds::from(|name: &str| match name {

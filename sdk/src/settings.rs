@@ -108,12 +108,16 @@ pub fn check_written<'a>(
     if let Some(name) = set.iter().find(|name| !read.contains(*name) && !table.iter().any(|s| s.name == **name)) {
         return Err(unknown(driver, table, name));
     }
+    let mut nulls = BTreeSet::new();
     for (name, value) in literals {
-        if let Some(setting) = table.iter().find(|s| s.name == name && !value.is_null()) {
+        if value.is_null() {
+            // read as no value
+            nulls.insert(name);
+        } else if let Some(setting) = table.iter().find(|s| s.name == name) {
             setting.value(value.clone())?;
         }
     }
-    match table.iter().find(|s| s.needed && !set.contains(s.name)) {
+    match table.iter().find(|s| s.needed && (!set.contains(s.name) || nulls.contains(s.name))) {
         Some(setting) => Err(setting.missing()),
         None => Ok(()),
     }
@@ -134,18 +138,24 @@ fn unknown(driver: &str, table: &[Setting], name: &str) -> String {
     }
 }
 
-/// How many letters to add, take out or change to go from one word to the other.
+/// How many letters to add, take out, change, or swap with the next one, to go
+/// from one word to the other.
 pub fn letters_apart(from: &str, to: &str) -> usize {
-    let to: Vec<char> = to.chars().collect();
-    // the distances from what was read of `from` to each beginning of `to`
+    let (from, to): (Vec<char>, Vec<char>) = (from.chars().collect(), to.chars().collect());
+    // the distances from what was read of `from` to each beginning of `to`,
+    // and those from what was read one letter before
     let mut row: Vec<usize> = (0..=to.len()).collect();
-    for (i, letter) in from.chars().enumerate() {
-        let mut diagonal = std::mem::replace(&mut row[0], i + 1);
-        for (j, other) in to.iter().enumerate() {
-            let changed = diagonal + usize::from(letter != *other);
-            diagonal = row[j + 1];
-            row[j + 1] = changed.min(diagonal + 1).min(row[j] + 1);
+    let mut before = row.clone();
+    for i in 0..from.len() {
+        let mut next = vec![i + 1];
+        for j in 0..to.len() {
+            let mut apart = (row[j] + usize::from(from[i] != to[j])).min(row[j + 1] + 1).min(next[j] + 1);
+            if i > 0 && j > 0 && from[i] == to[j - 1] && from[i - 1] == to[j] {
+                apart = apart.min(before[j - 1] + 1);
+            }
+            next.push(apart);
         }
+        before = std::mem::replace(&mut row, next);
     }
     row[to.len()]
 }
@@ -366,7 +376,19 @@ mod tests {
         assert_eq!(check(&set, json!(2)), Err("TLS is true or false, not 2".into()));
         let mistyped = BTreeSet::from(["SUBJET".to_string()]);
         assert_eq!(check(&mistyped, json!(true)), Err("SUBJET is no setting of http-poll; did you mean SUBJECT?".into()));
-        assert_eq!(check(&none, json!(true)), Err("SUBJECT is needed: where it publishes".into()));
+        let needed = Err("SUBJECT is needed: where it publishes".into());
+        assert_eq!(check(&none, json!(true)), needed);
+        // a null is read as no value
+        let null = check_written("http-poll", TABLE, &set, [("SUBJECT", &Value::Null), ("TLS", &Value::Null)], &none);
+        assert_eq!(null, needed);
+    }
+
+    #[test]
+    fn two_letters_swapped_are_one_letter_apart() {
+        for (from, apart) in [("EXPORTS", 0), ("EXPROTS", 1), ("EXPORT", 1), ("XEPROTS", 2), ("EXTORPS", 2), ("", 7)] {
+            assert_eq!(letters_apart(from, "EXPORTS"), apart, "{from}");
+            assert_eq!(letters_apart("EXPORTS", from), apart, "{from}");
+        }
     }
 
     #[test]

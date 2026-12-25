@@ -295,7 +295,7 @@ pub(crate) fn publish_emits(ctx: &vjs::Ctx, carried: &trace::Context) -> Result<
     if emits.is_empty() {
         return Ok(());
     }
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let nc = bus::connect(&url).map_err(|e| Unsent::Unconfirmed(format!("NATS unreachable: {e}")))?;
     nc.read_streams();
     let root = vejas_connector::names::here().root.clone();
