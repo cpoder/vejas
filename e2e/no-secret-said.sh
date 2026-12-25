@@ -3,7 +3,8 @@
 # whose secrets are random texts has flows, a service and connectors that fail
 # in ten ways. None of those texts is then in the log, /topology, /events,
 # /dlq, /traces, an answer, the last_error of a letter at rest, the trace
-# record, the audit or a control message.
+# record, the audit or a control message. Nor is one shown of a dead letter
+# whose payload held it, by a runtime started after the secret was rotated.
 #   e2e/no-secret-said.sh                        (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -68,16 +69,21 @@ nats-server -js -sd "$S/n" -a 127.0.0.1 -p $PORT > "$S/nats.log" 2>&1 & NP=$!
 for _ in $(seq 1 50); do nats -s $URL account info > /dev/null 2>&1 && break; sleep 0.1; done
 kill -0 $NP 2>/dev/null || { echo "nats-server did not start"; exit 1; }
 nats -s $URL sub 'vxc.>' > "$S/control" 2>&1 & SUB=$!
-env -u SLACK_WEBHOOK_URL NATS_URL=$URL VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1:8850 VEJAS_TOKEN="$TOK" \
-  VEJAS_ACK_WAIT_SECS=1 VEJAS_TENANT=said VEJAS_STATUS_SECS=5 "$BIN" > "$S/log" 2>&1 & RT=$!
-for _ in $(seq 1 100); do curl -sf -o /dev/null "$H/healthz" && break; sleep 0.1; done
-kill -0 $RT 2>/dev/null || { echo "the runtime exited"; tail -20 "$S/log"; exit 1; }
-for _ in $(seq 1 100); do [ "$(curl -s "$H/topology" | grep -o '"status":"running' | wc -l)" -ge 9 ] && break; sleep 0.1; done
+start(){
+  env -u SLACK_WEBHOOK_URL NATS_URL=$URL VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1:8850 VEJAS_TOKEN="$TOK" \
+    VEJAS_ACK_WAIT_SECS=1 VEJAS_TENANT=said VEJAS_STATUS_SECS=5 "$BIN" >> "$S/log" 2>&1 & RT=$!
+  for _ in $(seq 1 100); do curl -sf -o /dev/null "$H/healthz" && break; sleep 0.1; done
+  kill -0 $RT 2>/dev/null || { echo "the runtime exited"; tail -20 "$S/log"; exit 1; }
+  for _ in $(seq 1 100); do [ "$(curl -s "$H/topology" | grep -o '"status":"running' | wc -l)" -ge 9 ] && break; sleep 0.1; done
+}
+start
 
 for subject in field subject time call tell; do nats -s $URL pub vx.n.$subject '{"id":"m1"}' > /dev/null 2>&1; done
 nats -s $URL pub vx.n.erp '{"id":"m2"}' > /dev/null 2>&1
 nats -s $URL pub vx.n.sink '{"id":"m3"}' > /dev/null 2>&1
 nats -s $URL pub vx.n.sink '{"id":"m4"}' > /dev/null 2>&1
+# a message that carries one of the secrets in its text, and dies
+nats -s $URL pub vx.n.field "{\"id\":\"m5\",\"note\":\"sent with $VEJAS_SECRET_DB_PASS\"}" > /dev/null 2>&1
 
 letters(){ curl -s "$H/dlq" | python3 -c 'import json,sys; print(len({d["unit"] for d in json.load(sys.stdin)["dead_letters"]}))' 2>/dev/null; }
 for _ in $(seq 1 300); do [ "$(letters)" -ge 6 ] 2>/dev/null && break; sleep 0.1; done
@@ -125,6 +131,22 @@ for place in log topology events dlq traces answers letters record audit control
   n=$(grep -o -F -f "$S/secrets" "$S/$place" | wc -l)
   [ "$n" = 0 ] && ok "$place: none of the secrets" || ko "$place: $n times a secret, as in: $(grep -m1 -F -f "$S/secrets" "$S/$place" | head -c 400)"
 done
+
+# the secrets are rotated and the runtime started again: no process knows the
+# former values, and the letters written before still hold one
+for _ in $(seq 1 300); do curl -s "$H/dlq" | matches -F m5 && break; sleep 0.1; done
+kill $RT; wait $RT 2>/dev/null
+for name in FLOW_FIELD FLOW_SUBJECT FLOW_TIME CRM_KEY ERP_KEY SINK_KEY DB_PASS APP_LINK API_KEY API_STATUS; do
+  export "VEJAS_SECRET_$name=$(python3 -c 'import secrets, string; print("".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(24)))')"
+done
+start
+curl -s "$H/dlq" > "$S/dlq-again"
+matches -F 'sent with <secret>' < "$S/dlq-again" && ok "the letter is cut where it held a secret" \
+  || ko "the letter after the rotation: $(grep -o '.\{0,40\}m5.\{0,80\}' "$S/dlq-again" | head -c 400)"
+curl -s "$H/events" >> "$S/dlq-again"
+curl -s "$H/traces?search=m5" >> "$S/dlq-again"
+n=$(grep -o -F -f "$S/secrets" "$S/dlq-again" | wc -l)
+[ "$n" = 0 ] && ok "after a rotation and a restart: none of the former secrets" || ko "after a restart: $n times a former secret"
 
 [ $fail = 0 ] && echo "NO SECRET SAID" || { echo "A SECRET IS SAID"; tail -30 "$S/log"; }
 exit $fail

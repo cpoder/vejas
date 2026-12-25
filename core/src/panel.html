@@ -543,9 +543,11 @@ const hrefFlow = n => '#/flow/' + enc(n);
 const hrefCon = n => '#/connector/' + enc(n);
 const hrefSvc = n => '#/service/' + enc(n);
 
+// what an answer that is no success says: its `error`, or its text
+const said = text => { try { return JSON.parse(text).error || text; } catch { return text; } };
 async function getJSON(url) {
   const r = await fetch(url);
-  if (!r.ok) throw new Error((await r.text()) || r.statusText);
+  if (!r.ok) throw Object.assign(new Error(said(await r.text()) || r.statusText), {status: r.status});
   return r.json();
 }
 let toastTimer = 0;
@@ -571,7 +573,7 @@ async function post(url, payload) {
     writeToken = (prompt('Write token (VEJAS_TOKEN)') || '').trim();
     if (writeToken) res = await send(url, payload);
   }
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw new Error(said(await res.text()));
   return res;
 }
 const setLiteral = (file, name, key, value) => post('/surface/set', {file, name, key, value});
@@ -1335,7 +1337,7 @@ const stop = (cls, mark, title, rest, body) =>
 
 function flowLede(f) {
   const evs = S.events.filter(e => e.flow === 'flow:' + f.name);
-  if (!evs.length) return 'No event has gone through it yet.';
+  if (!evs.length) return S.eventsHeld ? esc(S.eventsHeld) : 'No event has gone through it yet.';
   // one event retried five times is one event: it failed if its last attempt did
   const byEvent = messagesOf(evs);
   const n = byEvent.length, failed = byEvent.filter(m => !m.last.ok).length;
@@ -2076,7 +2078,7 @@ function activityRefresh(force) {
   const list = $('#events');
   if (!list || (!force && SHOWN !== R)) return;  // another page is loading
   const groups = traceGroups(S.events, A.flow);
-  const sig = groups.map(g => g.id + g.hops.length + (g.ok ? '' : 'x')).join('|');
+  const sig = (S.eventsHeld || '') + groups.map(g => g.id + g.hops.length + (g.ok ? '' : 'x')).join('|');
   if (!force && sig === A.sig) return;
   // the rows open in the list, read from the page itself so they never drift from it
   const open = $$('.it', list).filter(it => $('.row', it)?.getAttribute('aria-expanded') === 'true');
@@ -2089,7 +2091,7 @@ function activityRefresh(force) {
   A.sig = sig; A.seen = new Set(groups.map(g => g.id));
   $('#newer').hidden = true;
   if (!groups.length) {
-    list.innerHTML = `<div class="it none"><p>${A.flow ? 'No event for this flow yet.' : 'No event yet.'} Events show here as soon as a connector or a flow handles one.</p></div>`;
+    list.innerHTML = S.eventsHeld ? `<div class="it none"><p>${esc(S.eventsHeld)}</p></div>` : `<div class="it none"><p>${A.flow ? 'No event for this flow yet.' : 'No event yet.'} Events show here as soon as a connector or a flow handles one.</p></div>`;
     return;
   }
   const restore = holdPlace(list);
@@ -2109,7 +2111,7 @@ async function toggleTrace(btn) {
   box.innerHTML = '<p class="muted">Reading the trace record…</p>';
   try {
     const r = await fetch('/traces/' + enc(id));
-    if (!r.ok) { box.innerHTML = `<p class="muted">${esc(await r.text())}</p>${ring.length ? ringHtml(ring) : ''}`; return; }
+    if (!r.ok) { box.innerHTML = `<p class="muted">${esc(said(await r.text()))}</p>${ring.length ? ringHtml(ring) : ''}`; return; }
     box.innerHTML = traceHtml((await r.json()).hops || [], ring);
     box.dataset.loaded = '1';
   } catch (e) { box.innerHTML = `<p class="bad">${esc(e.message)}</p>`; }
@@ -2316,7 +2318,7 @@ function reviewDraw(body) {
   const fresh = $('#review-new');
   if (fresh) fresh.innerHTML = '';
   if (!REVIEW_READ) { body.innerHTML = '<p class="muted">Reading what needs a person…</p>'; return; }
-  if (!cards.length && !rows.length && !later.length && !S.proposals.length && !QUEUE_LOCKED) {
+  if (!cards.length && !rows.length && !later.length && !S.proposals.length && !QUEUE_LOCKED && !S.dlqHeld) {
     body.innerHTML = `<div class="empty">${icon('inbox')}<p><b>Nothing to review.</b> Changes agents propose, and events that could not be handled, land here.</p></div>`;
     return;
   }
@@ -2336,7 +2338,7 @@ function reviewDraw(body) {
     <p>Events a connector or a flow could not handle, kept instead of lost. ${PUBLIC ? 'On this demo they stay as they are.' : 'Fix the cause first, then replay them. Discarding deletes them for good.'}</p>`;
   html += rows.length ? `<div class="list">${rows.map(dlRow).join('')}</div>
       <div class="bar"><button class="btn" type="button" data-act="dlq" data-path="/dlq/replay">${icon('replay')}Replay all</button><button class="btn quiet" type="button" data-act="dlq" data-path="/dlq/purge">${icon('trash')}Discard all</button></div>`
-    : '<p class="muted">None.</p>';
+    : S.dlqHeld ? `<p>${esc(S.dlqHeld)}</p>` : '<p class="muted">None.</p>';
   html += '</section>';
   if (later.length) {
     html += `<section class="section" data-key="later"><h2>New since the page opened <span class="count">${later.length}</span></h2>
@@ -2376,7 +2378,7 @@ async function humanPost(path, body) {
     res = await send(path, body, {'X-Approval-Token': tok, Authorization: `Bearer ${tok}`});
     if (res.ok) approvalToken = tok;
   }
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw new Error(said(await res.text()));
   return res;
 }
 // A dead letter's Replay or Discard: a deliberate click, as a decision takes
@@ -2438,7 +2440,7 @@ async function decideProposal(id, action, sha) {
     const res = await fetch('/proposals/' + enc(id) + '/' + action, {method: 'POST',
       headers: {'X-Approval-Token': approvalToken, 'Content-Type': 'application/json'},
       body: JSON.stringify(action === 'approve' ? {diff_sha256: sha} : {})});
-    if (!res.ok) throw new Error(await res.text());
+    if (!res.ok) throw new Error(said(await res.text()));
     toast(action === 'approve' ? 'Approved. The change is live.' : 'Rejected.');
     // greyed where it stands: the list does not move
     const status = action === 'approve' ? 'approved' : 'rejected';
@@ -2564,10 +2566,12 @@ function eventsUrl(r = R) {
 async function loadEvents(r = R) {
   const url = eventsUrl(r);
   if (!url) return false;
-  let events;
-  try { events = (await getJSON(url)).events || []; } catch { return false; }
+  let events, held = '';
+  // 503: the runtime says why it shows no message yet
+  try { events = (await getJSON(url)).events || []; } catch (e) { if (e.status !== 503) return false; events = []; held = e.message; }
   if (url !== eventsUrl()) return false;  // the page changed meanwhile
   S.events = events;
+  S.eventsHeld = held;
   return true;
 }
 // The poll refreshes the page on screen, and only while no other is loading:
@@ -2590,12 +2594,15 @@ const queueHeaders = () => ({...(approvalToken ? {'X-Approval-Token': approvalTo
 async function pollReview() {
   let opened = false;
   try {
-    const [d, q] = await Promise.all([getJSON('/dlq'), PUBLIC ? null : fetch('/proposals', {headers: queueHeaders()})]);
+    const letters = getJSON('/dlq').catch(e => { if (e.status !== 503) throw e; return {held: e.message}; });
+    const [d, q] = await Promise.all([letters, PUBLIC ? null : fetch('/proposals', {headers: queueHeaders()})]);
     const locked = !!q && q.status === 401;
     if (q && !locked && !q.ok) return;
     const p = q && !locked ? await q.json() : null;
-    opened = QUEUE_LOCKED && !locked;
-    S.dlq = d.dead_letters || [];
+    // letters that come to be shown draw the page again
+    opened = QUEUE_LOCKED && !locked || !!S.dlqHeld && !d.held;
+    S.dlqHeld = d.held || '';
+    if (!d.held) S.dlq = d.dead_letters || [];
     if (!locked) S.proposals = (p && p.proposals) || [];
     QUEUE_LOCKED = locked;
     REVIEW_READ = true;

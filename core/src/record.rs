@@ -1465,8 +1465,9 @@ fn entity(rest: &[u8]) -> Escape {
 /// `bytes` with one level of escapes read, the bytes around them kept, and an
 /// escape the text was cut inside of left out. `spans` places `bytes` in the
 /// original text: none for the text itself. None when there is nothing to read.
-fn read_escapes(bytes: &[u8], spans: Option<&[(usize, usize)]>, whole: bool) -> Option<View> {
+fn read_escapes(bytes: &[u8], spans: Option<&[(usize, usize)]>, whole: bool, percent: bool) -> Option<View> {
     let escape = |i: usize| match bytes[i] {
+        b'%' if !percent => Escape::Not,
         b'\\' | b'%' | b'&' => match escape_at(bytes, i) {
             Escape::Cut if whole => Escape::Not,
             escape => escape,
@@ -1527,13 +1528,27 @@ fn readings_of(text: &[u8], whole: bool) -> Vec<View> {
     let mut views: Vec<View> = Vec::new();
     while views.len() < usize::from(NEST_MAX) {
         let next = match views.last() {
-            None => read_escapes(text, None, whole),
-            Some(view) => read_escapes(&view.bytes, Some(&view.spans), whole),
+            None => read_escapes(text, None, whole, true),
+            Some(view) => read_escapes(&view.bytes, Some(&view.spans), whole, true),
         };
         let Some(next) = next else { break };
         views.push(next);
     }
+    // A `%` and one hex digit right before a value that begins with another
+    // read as one byte, and the value loses its first: where other escapes
+    // are too, they are also read alone.
+    if percent_and_other(text) {
+        views.extend(read_escapes(text, None, whole, false));
+    }
     views
+}
+
+/// Does `text` hold a `%XX`, and an escape of another kind?
+fn percent_and_other(text: &[u8]) -> bool {
+    let reads = |kind: u8| {
+        text.iter().enumerate().any(|(i, &b)| b == kind && matches!(escape_at(text, i), Escape::Reads { .. }))
+    };
+    reads(b'%') && (reads(b'\\') || reads(b'&'))
 }
 
 /// A form key as it reads, its `%XX` decoded.
@@ -6231,7 +6246,13 @@ mod tests {
         }
         assert_eq!(forms("a%2Fb%252Fc"), ["a/b%2Fc", "a/b/c"]);
         assert_eq!(forms("horse battery"), ["horse+battery"]);
-        assert_eq!(forms(r"a%20b\nc d"), ["a b\nc d", r"a%20b\nc+d", "a+b\nc+d"]);
+        // and without its `%XX`, where other escapes are too
+        assert_eq!(forms(r"a%20b\nc d"), ["a b\nc d", "a%20b\nc d", r"a%20b\nc+d", "a+b\nc+d", "a%20b\nc+d"]);
+        // a `%` and a digit before a value takes its first character in one
+        // reading, and not in this one
+        for (written, value) in [(r"ab\/cd-Xq9", "ab/cd-Xq9"), (r"ab\u002Bcd-Xq9", "ab+cd-Xq9"), ("ab&#x35;cd-Xq9", "ab5cd-Xq9")] {
+            assert_eq!(text(&format!("LIKE '%4{written}'"), &[value], false), "LIKE '%4<secret>'", "{written}");
+        }
         // too little of it to be looked for
         assert!(forms("%41%42%43").is_empty());
         // what a value reads as is plain by its own characters
