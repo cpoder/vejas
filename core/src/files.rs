@@ -848,9 +848,8 @@ pub(crate) fn rollback_literal(
 /// audit record that names no file is then not known to be of this one.
 fn name_shared(root: &Path, path: &Path) -> bool {
     let (unit, Some(stem)) = (flow_proc_name(root, path), path.file_name()) else { return true };
-    let packages = fs::read_dir(root.join("packages")).into_iter().flatten().flatten().map(|entry| entry.path());
     std::iter::once(root.to_path_buf())
-        .chain(packages)
+        .chain(package_folders(root))
         .flat_map(|package| ["flows", "services", "connectors"].map(|dir| package.join(dir).join(stem)))
         .any(|other| other != path && other.is_file() && flow_proc_name(root, &other) == unit)
 }

@@ -12,7 +12,7 @@ use crate::connectors::driver_for;
 use crate::files::{checked, relative_to};
 use crate::provision::unknown_driver;
 use crate::topology::vjs_files;
-use crate::units::{packages_not_running, scan_all, scan_packages, serving_files, unloaded};
+use crate::units::{is_aside, packages_not_running, scan_all, scan_packages, serving_files, unloaded};
 use crate::{versions, vjs};
 
 /// What reading a workspace found.
@@ -139,7 +139,7 @@ fn line_of(root: &Path, file: &Path, why: &str) -> String {
 fn files_of(root: &Path) -> Result<BTreeSet<PathBuf>, String> {
     fs::read_dir(root).map_err(|e| format!("{} cannot be read: {e}", root.display()))?;
     let mut bases = vec![root.to_path_buf()];
-    bases.extend(listed(&root.join("packages"))?.into_iter().filter(|dir| dir.is_dir()));
+    bases.extend(listed(&root.join("packages"))?.into_iter().filter(|dir| dir.is_dir() && !is_aside(dir)));
     let mut files = BTreeSet::new();
     for base in &bases {
         files.extend(Some(base.join("package.vjs")).filter(|manifest| manifest.exists()));
