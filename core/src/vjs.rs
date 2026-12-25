@@ -5202,7 +5202,7 @@ mod tests {
             ("list.email = 1", "list is a list: list.email cannot be set"),
             ("doc.email.domain = 1", "doc.email is a text: doc.email.domain cannot be set"),
             ("out = list[ok]", "an index is a number or a text, this one is true; to filter, write a comparison"),
-            ("out = list[list]", "this one is [1]"),
+            ("out = list[list]", "this one is a list of 1"),
             ("out = doc[doc]", "an index is a number or a text"),
             ("out = missing[ok]", "this one is true"),
         ];
