@@ -301,6 +301,33 @@ the demo, of the book and of the e2e suites give the results they gave.
   that reads one: not JSON, cut, too long or too slow. An empty body is no
   body. Time travel and the canary need `candidate`, a golden case `flow`
   and `seq`.
+- **Breaking: an `api` flow answers once.** `respond` does not end a run, and
+  a second `respond` in one run fails it: nothing it emitted leaves. One in a
+  `try` that failed is undone with the `try`. At load, a `respond` that a run
+  may reach after another is a warning, and one that follows another with
+  nothing in between is refused; `vjs-check`, the log, `vejas_write_flow`,
+  `vejas_propose` and `/file/set` give the warnings. What to change: put what
+  follows a guard under an `else`.
+- **Breaking: a `respond` status is a whole number from 200 to 599.** Anything
+  else fails the run, and a literal that is none does not load. What to
+  change: give a status for a value that may be null, as
+  `respond e.status ?? 503, {...}` does.
+- **Breaking: a run that reaches no `respond` is answered `202 {"ok": true}`**,
+  without the run's emits, and `openapi.json` says 202 for a flow that has no
+  `respond`. What to change: a caller that reads `emits` in the answer is
+  given them by a `respond`.
+- **Breaking: the `api` routes are those of the files that run.** A file of a
+  package switched off, a file whose name starts with `_` and a unit that is
+  not loaded serve no route and no tool.
+- **Breaking: a package whose `package.vjs` is not read as meant does not
+  run.** `ENABLED` is `true` or `false`; any other value, a manifest that does
+  not parse or one that cannot be read refuses the package, and its units say
+  why. What to change: write `ENABLED = true` or `ENABLED = false`.
+- **Breaking: one route, one flow.** Of two routes that match a path, a
+  literal segment wins over a parameter, from the left. Of two files with one
+  verb and one shape, the first in the order of the files keeps the route and
+  the other is refused, with the reason in `/topology` and in the log. What to
+  change: give the second file a route of its own.
 - **A dead letter keeps the message as it came.** A payload that is not UTF-8
   text is held whole in `payload_base64` and replayed byte for byte;
   `GET /dlq`, `vejas_dlq` and the panel show its length in `bytes`. A letter
@@ -413,6 +440,20 @@ the demo, of the book and of the e2e suites give the results they gave.
   ends its pull requests on the bus, in three quarters of a second at most.
   The messages behind then go back first to last, for the next that asks, this
   instance or another (ADR-0040).
+- **A flow keeps the message it calls a system for, however long the call
+  takes.** A flow that takes its messages one by one says that the one it runs
+  is in progress, so a call may last longer than `VEJAS_ACK_WAIT_SECS`, and a
+  stop of the runtime gives the message back once its run has ended.
+- **A message that comes back runs alone**, and is settled as soon as it
+  ends. At its fifth delivery, emits that the bus still does not confirm make
+  it a dead letter: `its emits were never confirmed: …`.
+- **Breaking: a call counts wherever a flow writes it**, in an emit's body, a
+  condition, an argument, a text's hole or a list as well as in a statement.
+  Such a flow takes its messages one by one, one at a time across instances
+  when the service holds, and `/graph` and the topology show the call. It does
+  not start when an emit of that service sets a part that a sink does not send
+  (ADR-0043): change the sink's `OPTIONS` as the refusal says. A service that
+  says `WHEN_DOWN = "dead-letter"` holds no flow.
 - **A flow that stops gives back at once what it did not run.** On an edit, a
   promote, a reload or a stop of the runtime, what the flow ran is settled,
   and the other messages it took go back to the bus, first to last, to be
@@ -1241,6 +1282,33 @@ the demo, of the book and of the e2e suites give the results they gave.
   stop while it holds publishes `stopped`. In `vejas-connector`, a bus of
   its own (`bus::connect_own`) closes its connection once nothing holds it,
   so a source that connects again keeps one connection.
+- **The masks take a short word or number out where it stands alone.** A
+  value the store handed out that is fewer than 12 characters of letters of
+  one case (a capital first or not) or of digits alone, such as `user` or
+  `5432`, is taken out where no letter or digit of any alphabet touches it (a
+  terminal's colour code and an option's letter, `-p`, are no part of it),
+  from a number of JSON only when the number is that value, and never from an
+  object key, a subject or a unit's name. Every other value is taken out
+  wherever it appears.
+- **A value that holds escapes is also looked for with them read**: a
+  credential with a `%`, a `\`, an `&` or a space is found with its escapes of
+  JSON, of a URL and of XML read, and with `+` for its spaces.
+- **A value with white space at its ends is found without it**, as `trim()`
+  leaves it, in a `base64()` of it too.
+- **A bare `<secret>` is read as the masks' own mark** when nothing closes it,
+  the text was not cut, no element stands in the text, and what follows the
+  tag does not read as the rest of a value. A reason that quotes the mark is
+  then shown whole.
+- **An `api` request's path is recorded without the parameters that are
+  credentials**: a parameter named as one (`{token}`, `{api_key}`) is
+  `<masked>` in `request.path`, as it is in `request.params`, and so is one
+  that the masks take out of the parameters.
+- **The audit's records go through the masks**: the values a promote and a
+  rollback name, and the texts of a proposal. `masked` says which of
+  `before` and `after` were not kept, and a rollback to a value that was not
+  kept writes nothing and says to set it by hand. The version before does
+  not read `masked`: after going back to it, set such a literal by hand, do
+  not roll it back.
 - **A text past the masks' credential bound is masked to its end**,
   whatever its last value, in the dead letters, a time travel and the
   trace record alike.
@@ -1313,6 +1381,15 @@ the demo, of the book and of the e2e suites give the results they gave.
   stream two times at which it was made. A stream made before the last message
   that the unit took was stored, or that holds one as old, is the stream that
   stored it, whatever time a server gives.
+- **On a bus of several servers, an emit or an alert whose stream has no
+  leader for a moment is tried again until the stream has stored it.** A
+  publish that no one answers, on a subject that a stream takes, leaves its
+  batch unconfirmed: a flow and a detect take their messages again, and no
+  delivery counts against them. It is refused when the server, asked for that
+  stream (`$JS.API.STREAM.INFO`), says that there is none or that it does not
+  take the subject. A list of the streams that names one as missing keeps
+  what was known of it; one never known, other than the runtime's own, is
+  named once on the log.
 - **A detect unit whose consumer is deleted while it runs starts again.**
   When its consumer was deleted, alone or with the bus stream, the unit
   stayed `running` with no error and read nothing more. The unit now ends

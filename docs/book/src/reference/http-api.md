@@ -44,6 +44,10 @@ is given as its start.
 | `GET /shape?file=<path>` | A flow's or a service's shape, for the panel's flow page: the event fields it reads, each value it computes with the business literals it uses, its calls, its checks (the rules projection), what it sends, and the comment above each literal. |
 | `GET /evictions` | Version-overlay evictions (git-wins, loud — ADR-0021). |
 
+`POST /file/set` of a script answers its `warnings`, when it has some. The
+routes are those of the files that run: [expose an API](../guides/expose-an-api.md)
+says which flow has a path, and what it is answered.
+
 In a cluster an `api` route runs the flow's promoted version when there is
 one ([change safely](../guides/change-safely.md)). An instance that has not
 read the versions yet answers 503 with `Retry-After: 1` and

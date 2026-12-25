@@ -16,8 +16,9 @@
 //! `--key value`, a URL's userinfo), as it is and once its escapes are read
 //! (JSON's, `%XX`, XML's entities). Every value a secret store handed out in
 //! this process is taken out of any string, key or number, as it is or once the
-//! text's escapes are read. Where a value ends is found on the original text
-//! and every cut is made in one pass, so one never hides another from the
+//! text's escapes are read; a short word or number (`is_plain`) where it stands
+//! alone, and never out of a key. Where a value ends is found on the original
+//! text and every cut is made in one pass, so one never hides another from the
 //! scrub.
 //!
 //! The hot path hands the span over a queue bounded in count and in bytes, and
@@ -39,6 +40,7 @@ use serde_json::{json, Value};
 use vejas_connector::names::{self, Record};
 use vejas_connector::Envelope;
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
@@ -655,7 +657,7 @@ const NEST_MAX: u8 = 6;
 const DEPTH_MAX: u16 = 100;
 /// A text cut before the record saw it loses a value handed out that it ends
 /// in the start of, from this many bytes of it.
-const PREFIX_MIN: usize = 4;
+pub(crate) const PREFIX_MIN: usize = 4;
 
 /// What marks where a text was cut inside a longer one: an error's brief of a
 /// value, the call it names, the start of an answer it quotes. What comes
@@ -706,16 +708,129 @@ const AROUND: [(&str, &str, &[u8]); 8] = [
 /// that hold no part of the value: found in them, it would take that byte
 /// out. What it leaves shown is no more than the start the masks leave of a
 /// value before a cut.
-fn shows_enough(form: &str) -> bool {
-    let marks = form.matches(MASKED).count() * MASKED.len() + form.matches(TAKEN_OUT).count() * TAKEN_OUT.len();
-    form.len().saturating_sub(marks) >= PREFIX_MIN
+fn shows_enough(form: &[u8]) -> bool {
+    let marks = |mark: &str| form.windows(mark.len()).filter(|w| *w == mark.as_bytes()).count() * mark.len();
+    form.len().saturating_sub(marks(MASKED) + marks(TAKEN_OUT)) >= PREFIX_MIN
 }
+
+/// A word or a number of fewer characters than this is plain (`is_plain`).
+const PLAIN_BELOW: usize = 12;
+
+/// Is a value a word or a number that any text may hold for reasons of its
+/// own: letters of one case, a capital first or not (`user`, `PROD`,
+/// `Production`), or digits (`5432`), fewer than `PLAIN_BELOW` of them? Such
+/// a one is taken out where it stands alone (`stands_alone`), and stays in a
+/// longer word or number, and in a key. Any other value is taken out wherever
+/// it is found.
+fn is_plain(bytes: &[u8]) -> bool {
+    let Some((first, rest)) = bytes.split_first() else { return false };
+    bytes.len() < PLAIN_BELOW
+        && (first.is_ascii_alphabetic() && rest.iter().all(u8::is_ascii_lowercase)
+            || bytes.iter().all(u8::is_ascii_uppercase)
+            || bytes.iter().all(u8::is_ascii_digit))
+}
+
+/// Does the plain value at `start..end` of `bytes` stand alone in them?
+fn stands_alone(bytes: &[u8], start: usize, end: usize) -> bool {
+    begins_alone(bytes, start) && ends_alone(bytes, start, end)
+}
+
+/// Does nothing run into the word or the number that starts at `start`: no
+/// letter and no digit right before it, nor, before a number, a `.` or a `,`
+/// after a digit, which make it the end of a longer one (`1.5432`)?
+fn begins_alone(bytes: &[u8], start: usize) -> bool {
+    let before = &bytes[..start];
+    match before {
+        [.., digit, b'.' | b','] if digit.is_ascii_digit() => !bytes[start].is_ascii_digit(),
+        _ => !ends_in_word(before) || ends_in_colour_code(before) || ends_in_option_letter(before),
+    }
+}
+
+/// The same after the one at `start..end`: `5432` in `5432.50` is the start
+/// of a longer number, in `port 5432.` a number.
+fn ends_alone(bytes: &[u8], start: usize, end: usize) -> bool {
+    let after = &bytes[end..];
+    match after {
+        [b'.' | b',', digit, ..] if digit.is_ascii_digit() => !bytes[start].is_ascii_digit(),
+        _ => !begins_in_word(after),
+    }
+}
+
+/// Is the character that ends `bytes` a letter or a digit, of any alphabet?
+/// Bytes that are no character are neither, and the mark of a cut is neither.
+fn ends_in_word(bytes: &[u8]) -> bool {
+    match bytes.last() {
+        Some(last) if last.is_ascii() => last.is_ascii_alphanumeric(),
+        Some(_) => (2..=4.min(bytes.len()))
+            .find_map(|n| std::str::from_utf8(&bytes[bytes.len() - n..]).ok())
+            .is_some_and(|c| c.chars().all(char::is_alphanumeric)),
+        None => false,
+    }
+}
+
+/// The same for the character that begins them.
+fn begins_in_word(bytes: &[u8]) -> bool {
+    match bytes.first() {
+        Some(first) if first.is_ascii() => first.is_ascii_alphanumeric(),
+        Some(_) => (2..=4.min(bytes.len()))
+            .find_map(|n| std::str::from_utf8(&bytes[..n]).ok())
+            .is_some_and(|c| c.chars().all(char::is_alphanumeric)),
+        None => false,
+    }
+}
+
+/// Do `bytes` end in a terminal's colour code (`[33m`)? The `m` is no letter
+/// of the word that follows.
+fn ends_in_colour_code(bytes: &[u8]) -> bool {
+    let Some(code) = bytes.strip_suffix(b"m") else { return false };
+    let digits = code.iter().rev().take_while(|&&b| b.is_ascii_digit() || b == b';').count();
+    code[..code.len() - digits].ends_with(b"[")
+}
+
+/// Do `bytes` end in an option of one letter (`-p`), its value glued to it?
+fn ends_in_option_letter(bytes: &[u8]) -> bool {
+    let [before @ .., b'-', letter] = bytes else { return false };
+    letter.is_ascii_alphabetic() && before.last().is_none_or(|&b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\''))
+}
+
+/// How a longer value holds another, as bits: what masks took out of the
+/// longer one depends on it (`TAKEN`). A plain one, and where it stands:
+const PLAIN: u8 = 1;
+const AT_THE_START: u8 = 2;
+const AT_THE_END: u8 = 4;
+const IN_A_WORD: u8 = 8;
+/// in a reading of the longer one, not in the longer one as it is;
+const READ: u8 = 16;
+/// and by a form learned of it (`read_forms`), not as it is.
+const LEARNED: u8 = 32;
+
+fn place_in(longer: &[u8], start: usize, end: usize) -> u8 {
+    let place = PLAIN | u8::from(start == 0) * AT_THE_START | u8::from(end == longer.len()) * AT_THE_END;
+    if stands_alone(longer, start, end) { place } else { PLAIN | IN_A_WORD }
+}
+
+/// What masks took out of a longer value: no plain one in a key; the plain
+/// ones where a word of the text ran into the longer one at both ends, at one
+/// or at none; and each value wherever it is, by masks that knew neither a
+/// plain value nor a learned form, in a reading or only as it is.
+const TAKEN: [u8; 7] = [
+    READ | LEARNED,
+    READ | LEARNED | PLAIN,
+    READ | LEARNED | PLAIN | AT_THE_START,
+    READ | LEARNED | PLAIN | AT_THE_END,
+    READ | LEARNED | PLAIN | AT_THE_START | AT_THE_END,
+    READ | PLAIN | AT_THE_START | AT_THE_END | IN_A_WORD,
+    PLAIN | AT_THE_START | AT_THE_END | IN_A_WORD,
+];
 
 #[cfg(test)]
 thread_local! {
     /// The passes over the pairs of a text (`Scrub::pair_cuts`), counted
     /// for the tests.
     static PAIR_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The searches for what closes a `<secret>` (`last_closer`), counted
+    /// as `PAIR_PASSES` are.
+    static CLOSER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The places read for the start of a value a text ends in
     /// (`Scrub::start_at_end`), counted for the tests.
     static PLACES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -869,6 +984,7 @@ const PUBLIC_TEXT_ATTRS: &[&str] = &[
 
 /// The attribute that holds a hop's subject.
 const SUBJECT_ATTR: &str = "messaging.destination.name";
+const UNIT_ATTR: &str = "vejas.unit";
 
 /// Does a record keep this attribute? A public one keeps no text an event may
 /// have made: of the text attributes, the subject, shown as the code declares
@@ -881,7 +997,10 @@ fn keeps(scrub: &Scrub, key: &str, value: &Attr) -> bool {
 /// runtime, masked, and cut at `SUBJECT_MAX`.
 fn write_subject(out: &mut String, subject: &str, scrub: &Scrub) {
     let shown = scrub.public.as_ref().map_or(subject, |d| d.shown(subject));
-    scrub.write_text(out, shown, false, SUBJECT_MAX);
+    if !reads_as_text(shown.as_bytes(), false) {
+        return json_string(out, MASKED);
+    }
+    scrub.write_name(out, shown, SUBJECT_MAX);
 }
 
 /// The values the secret stores handed out, found in one pass however many,
@@ -890,27 +1009,81 @@ enum Vault {
     Empty,
     Values {
         finder: AhoCorasick,
-        /// The finder's patterns, by index.
-        values: Vec<String>,
+        /// The finder's patterns, by index: the values, then what each of
+        /// them reads as (`read_forms`).
+        patterns: Vec<Pattern>,
         longest: usize,
-        /// The values by their first bytes: does a text end with the start of one?
+        /// The patterns by their first bytes: does a text end with the start of one?
         starts: HashMap<[u8; PREFIX_MIN], Vec<usize>>,
-        /// The values that read as numbers, by the bits of the float JSON reads
-        /// them as: a number too long for an integer arrives as one.
+        /// The patterns that read as numbers, by the bits of the float JSON
+        /// reads them as: a number too long for an integer arrives as one.
         numbers: HashSet<u64>,
-        /// Which of them are JSON documents themselves (an object or an array),
-        /// by index: a record must not keep one forwarded as JSON.
-        documents: Vec<bool>,
-        /// Which of them are found as a credential's value is, masked, by
-        /// index: a value as older masks left it, its credential pairs
-        /// masked (`Scrub::learn_older_forms`).
-        masked: Vec<bool>,
+        /// Whether one of them is a JSON document (`Pattern::document`).
+        documents: bool,
         /// Whether one of them holds `CUT_MARK`: the start of one before a
         /// mark may then run across the marks before it.
         holds_mark: bool,
     },
     /// They could not be indexed: every string is kept out, whole.
     Unusable,
+}
+
+/// What the finder looks for: a value, or a form learned of one.
+struct Pattern {
+    bytes: Vec<u8>,
+    /// The value it is or comes from, by index.
+    of: usize,
+    /// Whether the value, or this form of it, is a JSON document itself (an
+    /// object or an array): a record must not keep one forwarded as JSON.
+    document: bool,
+    /// Whether it is found as a credential's value is, masked: a value as
+    /// older masks left it, its credential pairs masked
+    /// (`Scrub::learn_older_forms`).
+    masked: bool,
+    /// See `is_plain`: by its own characters, whatever the value.
+    plain: bool,
+}
+
+/// Where `start..end` of a reading is in the text it is read in, by its
+/// `spans`; the text itself has none.
+fn in_text(spans: Option<&[(usize, usize)]>, start: usize, end: usize) -> (usize, usize) {
+    spans.map_or((start, end), |s| (s[start].0, s[end - 1].1))
+}
+
+/// `bytes` without the white space at their ends, as `str::trim` takes it.
+fn trimmed(bytes: &[u8]) -> &[u8] {
+    std::str::from_utf8(bytes).map_or_else(|_| bytes.trim_ascii(), |text| text.trim().as_bytes())
+}
+
+/// What a value is also found as. One that holds escapes of its own: each of
+/// its `readings`, since a text gives a value so once its own escapes are
+/// read, and those of the value are read with them. One with white space at
+/// an end, or whose reading has: without it, as `trim()` leaves it in a flow.
+/// And a `+` for each space, as a form writes one, in the value and in each.
+/// A value with no escape, no space and no white space at an end has none.
+fn read_forms(value: &[u8]) -> Vec<Vec<u8>> {
+    if !value.iter().any(|b| matches!(b, b'%' | b'\\' | b'&' | b' ')) && trimmed(value).len() == value.len() {
+        return Vec::new();
+    }
+    // a value is never cut: an escape that its end leaves open stays in it,
+    // and a text that ends there reads without it
+    let mut forms: Vec<Vec<u8>> = readings(value).into_iter().map(|view| view.bytes).collect();
+    for view in readings_of(value, true) {
+        if !forms.contains(&view.bytes) {
+            forms.push(view.bytes);
+        }
+    }
+    let bare: Vec<Vec<u8>> = std::iter::once(value)
+        .chain(forms.iter().map(Vec::as_slice))
+        .filter(|form| trimmed(form).len() < form.len())
+        .map(|form| trimmed(form).to_vec())
+        .collect();
+    forms.extend(bare);
+    let spaced = std::iter::once(value).chain(forms.iter().map(Vec::as_slice)).filter(|form| form.contains(&b' '));
+    let plus: Vec<Vec<u8>> = spaced.map(|form| form.iter().map(|&b| if b == b' ' { b'+' } else { b }).collect()).collect();
+    forms.extend(plus);
+    forms.retain(|form| shows_enough(form));
+    forms
 }
 
 impl Vault {
@@ -923,30 +1096,54 @@ impl Vault {
         if values.is_empty() {
             return Vault::Empty;
         }
-        let mut seen = HashSet::new();
-        let values: Vec<String> = values.iter().filter(|v| seen.insert(v.as_str())).cloned().collect();
+        let mut seen: HashSet<Cow<[u8]>> = HashSet::new();
+        let mut patterns: Vec<Pattern> = values
+            .iter()
+            .filter(|v| seen.insert(Cow::Borrowed(v.as_bytes())))
+            .enumerate()
+            .map(|(of, v)| Pattern {
+                bytes: v.as_bytes().to_vec(),
+                of,
+                document: is_document(v),
+                masked: masked.contains(v),
+                plain: is_plain(v.as_bytes()),
+            })
+            .collect();
+        for of in 0..patterns.len() {
+            let (document, masked) = (patterns[of].document, patterns[of].masked);
+            for bytes in read_forms(&patterns[of].bytes) {
+                if seen.insert(Cow::Owned(bytes.clone())) {
+                    let (document, plain) = (document || is_document(&String::from_utf8_lossy(&bytes)), is_plain(&bytes));
+                    patterns.push(Pattern { bytes, of, document, masked, plain });
+                }
+            }
+        }
         let mut starts: HashMap<[u8; PREFIX_MIN], Vec<usize>> = HashMap::new();
-        for (i, value) in values.iter().enumerate() {
-            if let Some(head) = value.as_bytes().first_chunk::<PREFIX_MIN>() {
+        for (i, pattern) in patterns.iter().enumerate() {
+            if let Some(head) = pattern.bytes.first_chunk::<PREFIX_MIN>() {
                 starts.entry(*head).or_default().push(i);
             }
         }
         // read as JSON reads it: its float parsing is not Rust's, to the last bit
-        let numbers = values
+        let numbers = patterns
             .iter()
-            .filter(|v| v.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E')))
+            .filter(|p| p.bytes.iter().all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E')))
+            .filter_map(|p| std::str::from_utf8(&p.bytes).ok())
             .flat_map(|v| [serde_json::from_str::<f64>(v).ok(), v.parse::<f64>().ok()])
             .flatten()
             .map(f64::to_bits)
             .collect();
-        match AhoCorasick::new(&values) {
+        // the automaton a full table would take grows with each long value
+        let finder = AhoCorasick::builder()
+            .kind(Some(aho_corasick::AhoCorasickKind::ContiguousNFA))
+            .build(patterns.iter().map(|p| &p.bytes));
+        match finder {
             Ok(finder) => Vault::Values {
                 finder,
-                longest: values.iter().map(String::len).max().unwrap_or(0),
-                documents: values.iter().map(|v| is_document(v)).collect(),
-                masked: values.iter().map(|v| masked.contains(v)).collect(),
-                holds_mark: values.iter().any(|v| v.contains(CUT_MARK)),
-                values,
+                longest: patterns.iter().map(|p| p.bytes.len()).max().unwrap_or(0),
+                documents: patterns.iter().any(|p| p.document),
+                holds_mark: patterns.iter().any(|p| String::from_utf8_lossy(&p.bytes).contains(CUT_MARK)),
+                patterns,
                 starts,
                 numbers,
             },
@@ -962,9 +1159,10 @@ impl Vault {
 
     /// Where its values are in `text`, as it is and in each of `views`, its
     /// readings: a cut from the first byte each was read from to the last
-    /// (see `Scrub::vault_cuts`).
-    fn cuts(&self, text: &str, views: &[View], with: With, cuts: &mut Vec<Cut>) {
-        let Vault::Values { finder, masked, .. } = self else { return };
+    /// (see `Scrub::vault_cuts`). A plain one is found where it stands alone
+    /// in what it is read in, and nowhere in a `key`.
+    fn cuts(&self, text: &str, views: &[View], key: bool, with: With, cuts: &mut Vec<Cut>) {
+        let Vault::Values { finder, patterns, .. } = self else { return };
         let whole = Cut { start: 0, end: text.len(), with };
         let before = cuts.len();
         let read = std::iter::once((text.as_bytes(), None)).chain(views.iter().map(|v| (&v.bytes[..], Some(&v.spans[..]))));
@@ -976,16 +1174,17 @@ impl Vault {
             };
             let (mark, most) = (cuts.len(), 4 * bytes.len() + 64);
             for m in found {
+                let pattern = &patterns[m.pattern().as_usize()];
+                if pattern.plain && (key || !stands_alone(bytes, m.start(), m.end())) {
+                    continue;
+                }
                 if cuts.len() - mark >= most {
                     cuts.truncate(before);
                     cuts.push(whole);
                     return;
                 }
-                let (start, end) = match spans {
-                    None => (m.start(), m.end()),
-                    Some(s) => (s[m.start()].0, s[m.end() - 1].1),
-                };
-                let with = if masked[m.pattern().as_usize()] { With::Masked } else { with };
+                let (start, end) = in_text(spans, m.start(), m.end());
+                let with = if pattern.masked { With::Masked } else { with };
                 cuts.push(Cut { start, end, with });
             }
         }
@@ -1025,7 +1224,7 @@ impl Values {
         match &self.0 {
             Vault::Empty => {}
             Vault::Unusable => cuts.push(Cut { start: 0, end: text.len(), with: With::Masked }),
-            vault @ Vault::Values { .. } => vault.cuts(text, &readings(text.as_bytes()), With::Masked, &mut cuts),
+            vault @ Vault::Values { .. } => vault.cuts(text, &readings(text.as_bytes()), false, With::Masked, &mut cuts),
         }
         let mut found: Vec<(usize, usize)> =
             cuts.iter().map(|c| (floor_boundary(text, c.start), ceil_boundary(text, c.end))).collect();
@@ -1226,9 +1425,12 @@ fn entity(rest: &[u8]) -> Escape {
 /// `bytes` with one level of escapes read, the bytes around them kept, and an
 /// escape the text was cut inside of left out. `spans` places `bytes` in the
 /// original text: none for the text itself. None when there is nothing to read.
-fn read_escapes(bytes: &[u8], spans: Option<&[(usize, usize)]>) -> Option<View> {
+fn read_escapes(bytes: &[u8], spans: Option<&[(usize, usize)]>, whole: bool) -> Option<View> {
     let escape = |i: usize| match bytes[i] {
-        b'\\' | b'%' | b'&' => escape_at(bytes, i),
+        b'\\' | b'%' | b'&' => match escape_at(bytes, i) {
+            Escape::Cut if whole => Escape::Not,
+            escape => escape,
+        },
         _ => Escape::Not,
     };
     let first = (0..bytes.len()).find(|&i| !matches!(escape(i), Escape::Not))?;
@@ -1276,11 +1478,17 @@ fn same_length_text(mut bytes: Vec<u8>) -> String {
 /// down to `NEST_MAX`: JSON escaped in a string of JSON, a URL percent-encoded
 /// in a query. The text itself is not among them.
 fn readings(text: &[u8]) -> Vec<View> {
+    readings_of(text, false)
+}
+
+/// The same for a `whole` text, which nothing cut: an escape that its end
+/// leaves open is kept as it is.
+fn readings_of(text: &[u8], whole: bool) -> Vec<View> {
     let mut views: Vec<View> = Vec::new();
     while views.len() < usize::from(NEST_MAX) {
         let next = match views.last() {
-            None => read_escapes(text, None),
-            Some(view) => read_escapes(&view.bytes, Some(&view.spans)),
+            None => read_escapes(text, None, whole),
+            Some(view) => read_escapes(&view.bytes, Some(&view.spans), whole),
         };
         let Some(next) = next else { break };
         views.push(next);
@@ -1431,13 +1639,10 @@ impl Scrub {
     /// document itself? Read as JSON, the text would give it in pieces, none of
     /// them a value handed out: it is scrubbed as a text instead.
     fn spans_json(&self, json: &[u8]) -> bool {
-        let Vault::Values { finder, documents, .. } = &*self.vault else { return false };
-        if !documents.contains(&true) {
-            return false;
-        }
+        let Vault::Values { finder, patterns, documents: true, .. } = &*self.vault else { return false };
         finder
             .try_find_overlapping_iter(json)
-            .map_or(true, |mut found| found.any(|m| documents[m.pattern().as_usize()]))
+            .map_or(true, |mut found| found.any(|m| patterns[m.pattern().as_usize()].document))
     }
 
     /// Whether `text`, the JSON these masks wrote before they knew all
@@ -1447,22 +1652,22 @@ impl Scrub {
     /// says so, or as a float a value reads as. Masked again, a text that
     /// may not would come out as it is.
     fn may_hold(&self, text: &str) -> bool {
-        let Vault::Values { values, numbers, .. } = &*self.vault else {
+        let Vault::Values { patterns, numbers, .. } = &*self.vault else {
             return matches!(*self.vault, Vault::Unusable);
         };
         // a value starts as it does, or, in a string, as JSON writes it; a
         // form older masks left of one (`learn_older_forms`) is found by what
         // follows what they wrote first, which any masked text may hold
         let heads = self.heads.get_or_init(|| {
-            let heads = values.iter().flat_map(|v| {
-                let mut after = v.as_str();
-                while let Some(rest) = after.strip_prefix(MASKED).or_else(|| after.strip_prefix(TAKEN_OUT)) {
+            let heads = patterns.iter().flat_map(|p| {
+                let mut after = &p.bytes[..];
+                while let Some(rest) = after.strip_prefix(MASKED.as_bytes()).or_else(|| after.strip_prefix(TAKEN_OUT.as_bytes())) {
                     after = rest;
                 }
-                let v = if after.is_empty() { v.as_str() } else { after };
-                let written = serde_json::to_string(v).unwrap_or_default();
+                let v = if after.is_empty() { &p.bytes[..] } else { after };
+                let written = serde_json::to_string(&String::from_utf8_lossy(v)).unwrap_or_default();
                 let written = written.get(1..written.len().saturating_sub(1)).unwrap_or_default();
-                [v, written].map(|v| v.as_bytes()[..v.len().min(PREFIX_MIN)].to_vec())
+                [v, written.as_bytes()].map(|v| v[..v.len().min(PREFIX_MIN)].to_vec())
             });
             AhoCorasick::new(heads).ok()
         });
@@ -1482,30 +1687,58 @@ impl Scrub {
     /// a rule masked it or its credential pairs. A form that shows less of
     /// the value than `PREFIX_MIN` bytes is not learned (`shows_enough`).
     fn learn_older_forms(&mut self) {
-        let Vault::Values { finder, values, .. } = &*self.vault else { return };
-        let (mut forms, mut masked) = (Vec::new(), HashSet::new());
-        for (i, value) in values.iter().enumerate() {
-            let Ok(found) = finder.try_find_overlapping_iter(value.as_bytes()) else { continue };
-            let inner: Vec<(usize, Cut)> = found
-                .filter(|m| m.pattern().as_usize() != i)
-                .map(|m| (m.pattern().as_usize(), Cut { start: m.start(), end: m.end(), with: With::Secret }))
+        let Vault::Values { finder, patterns, .. } = &*self.vault else { return };
+        let (mut values, mut forms, mut masked) = (Vec::new(), Vec::new(), HashSet::new());
+        for (i, pattern) in patterns.iter().enumerate().take_while(|&(i, p)| p.of == i) {
+            let Ok(value) = std::str::from_utf8(&pattern.bytes) else { continue };
+            values.push(value.to_string());
+            let views = readings(value.as_bytes());
+            let read = std::iter::once((value.as_bytes(), None)).chain(views.iter().map(|v| (&v.bytes[..], Some(&v.spans[..]))));
+            let mut inner: Vec<(usize, u8, Cut)> = Vec::new();
+            for (bytes, spans) in read {
+                for m in finder.try_find_overlapping_iter(bytes).into_iter().flatten() {
+                    let found = m.pattern().as_usize();
+                    let held = &patterns[found];
+                    if held.of == i {
+                        continue;
+                    }
+                    let place = if held.plain { place_in(bytes, m.start(), m.end()) } else { 0 };
+                    let how = u8::from(spans.is_some()) * READ | u8::from(held.of != found) * LEARNED;
+                    let (start, end) = in_text(spans, m.start(), m.end());
+                    inner.push((held.of, place | how, Cut { start, end, with: With::Secret }));
+                }
+            }
+            let mut held: Vec<usize> = inner.iter().map(|&(held, ..)| held).collect();
+            held.sort_unstable();
+            held.dedup();
+            // the values of a set, held in one of these ways
+            let taken = |set: &[usize], places: u8| -> Vec<Cut> {
+                inner.iter().filter(|(v, place, _)| set.contains(v) && place & !places == 0).map(|&(.., cut)| cut).collect()
+            };
+            // masks that took the same of it left it the same
+            let mut ways: Vec<u8> = inner.iter().map(|&(_, place, _)| place).collect();
+            ways.sort_unstable();
+            ways.dedup();
+            let mut left = HashSet::new();
+            let places: Vec<u8> = TAKEN
+                .into_iter()
+                .filter(|places| left.insert(ways.iter().map(|way| way & !places == 0).collect::<Vec<bool>>()))
                 .collect();
             let mut around = self.forms_around(value, &[]);
             if !inner.is_empty() {
-                around.extend(self.forms_around(value, &inner.iter().map(|&(_, c)| c).collect::<Vec<_>>()));
+                for &places in &places {
+                    around.extend(self.forms_around(value, &taken(&held, places)));
+                }
             }
             for form in around {
                 masked.insert(form.clone());
                 forms.push(form);
             }
             let mut pairs = Vec::new();
-            self.pair_cuts(value, false, &mut pairs);
+            self.pair_cuts(value, false, &|_| false, &mut pairs);
             if inner.is_empty() && pairs.is_empty() {
                 continue;
             }
-            let mut held: Vec<usize> = inner.iter().map(|&(p, _)| p).collect();
-            held.sort_unstable();
-            held.dedup();
             let sets: Vec<Vec<usize>> = if held.len() <= OLDER_HELD_MAX {
                 (0..1usize << held.len())
                     .map(|bits| held.iter().enumerate().filter(|&(j, _)| bits >> j & 1 == 1).map(|(_, &p)| p).collect())
@@ -1513,8 +1746,8 @@ impl Scrub {
             } else {
                 vec![held]
             };
-            for set in &sets {
-                let taken: Vec<Cut> = inner.iter().filter(|(p, _)| set.contains(p)).map(|&(_, c)| c).collect();
+            for (set, &places) in sets.iter().flat_map(|set| places.iter().map(move |places| (set, places))) {
+                let taken = taken(set, places);
                 if !taken.is_empty() {
                     forms.push(apply(value, taken.clone()));
                 }
@@ -1525,10 +1758,10 @@ impl Scrub {
                 }
             }
         }
-        forms.retain(|form| shows_enough(form));
+        forms.retain(|form| shows_enough(form.as_bytes()));
         if !forms.is_empty() {
-            let all: Vec<String> = values.iter().cloned().chain(forms).collect();
-            self.vault = Arc::new(Vault::with_masked(&all, &masked));
+            values.extend(forms);
+            self.vault = Arc::new(Vault::with_masked(&values, &masked));
         }
     }
 
@@ -1544,7 +1777,7 @@ impl Scrub {
             }
             let text = [before, value, after].concat();
             let mut cuts = Vec::new();
-            self.pair_cuts(&text, false, &mut cuts);
+            self.pair_cuts(&text, false, &|_| false, &mut cuts);
             if cuts.is_empty() {
                 continue;
             }
@@ -1559,35 +1792,46 @@ impl Scrub {
         forms
     }
 
-    /// Does `text` hold a value handed out?
-    fn holds_secret(&self, text: &str) -> bool {
+    /// Does a number of JSON, as it is written, hold a value handed out? A
+    /// plain one stands alone in it: it is the number, whatever its sign.
+    fn holds_secret(&self, number: &str) -> bool {
         match &*self.vault {
             Vault::Empty => false,
             Vault::Unusable => true,
-            Vault::Values { finder, .. } => finder.is_match(text),
+            Vault::Values { finder, .. } => {
+                let mut cuts = Vec::new();
+                if finder.is_match(number) {
+                    self.vault_cuts(number, &[], false, &mut cuts);
+                }
+                !cuts.is_empty()
+            }
         }
     }
 
     /// Where the values handed out are in `text`, as it is and as it reads
-    /// once its escapes are read, overlapping ones included. Values nested in
-    /// one another (aaaa, aaaaa, ...) over a run of the same byte would match
-    /// at every position many times: past four matches a byte, the whole text
-    /// goes, which is about what they cover anyway.
-    fn vault_cuts(&self, text: &str, views: &[View], cuts: &mut Vec<Cut>) {
-        self.vault.cuts(text, views, With::Secret, cuts);
+    /// once its escapes are read, overlapping ones included; in a `key`, none
+    /// that is plain. Values nested in one another (aaaa, aaaaa, ...) over a
+    /// run of the same byte would match at every position many times: past
+    /// four matches a byte, the whole text goes, which is about what they
+    /// cover anyway.
+    fn vault_cuts(&self, text: &str, views: &[View], key: bool, cuts: &mut Vec<Cut>) {
+        self.vault.cuts(text, views, key, With::Secret, cuts);
     }
 
     /// Where `bytes`, from `from` on, end in the start of a value handed out,
     /// `PREFIX_MIN` bytes of it or more: the first place one starts, so that
-    /// the longest start goes.
-    fn start_at_end(&self, bytes: &[u8], from: usize) -> Option<usize> {
-        let Vault::Values { values, starts, longest, .. } = &*self.vault else { return None };
+    /// the longest start goes. A plain value starts where a word or a number
+    /// does (`begins_alone`), and nowhere in a `key`.
+    fn start_at_end(&self, bytes: &[u8], from: usize, key: bool) -> Option<usize> {
+        let Vault::Values { patterns, starts, longest, .. } = &*self.vault else { return None };
         (from.max(bytes.len().saturating_sub(longest.saturating_sub(1)))..bytes.len()).find(|&i| {
             #[cfg(test)]
             PLACES_READ.with(|n| n.set(n.get() + 1));
             let Some(ids) = bytes.get(i..i + PREFIX_MIN).and_then(|head| starts.get(head)) else { return false };
             let tail = &bytes[i..];
-            ids.iter().any(|&id| values[id].len() > tail.len() && values[id].as_bytes().starts_with(tail))
+            ids.iter().map(|&id| &patterns[id]).any(|p| {
+                p.bytes.len() > tail.len() && p.bytes.starts_with(tail) && (!p.plain || !key && begins_alone(bytes, i))
+            })
         })
     }
 
@@ -1597,7 +1841,7 @@ impl Scrub {
     /// end of a cut text (`vault_start_at_end`). So does an escape the cut
     /// stopped inside of, and a character it cut in two. What lies between
     /// two marks is read once, unless a value holds a mark itself.
-    fn mark_cuts(&self, text: &str, views: &[View], cuts: &mut Vec<Cut>) {
+    fn mark_cuts(&self, text: &str, views: &[View], key: bool, cuts: &mut Vec<Cut>) {
         let Vault::Values { holds_mark, .. } = &*self.vault else { return };
         static MARKS: OnceLock<AhoCorasick> = OnceLock::new();
         let marks = MARKS.get_or_init(|| AhoCorasick::new([CUT_MARK]).expect("one mark is a valid pattern"));
@@ -1620,7 +1864,7 @@ impl Scrub {
                 let start = [Some(end), escape]
                     .into_iter()
                     .flatten()
-                    .filter_map(|end| self.start_at_end(&bytes[..end], from))
+                    .filter_map(|end| self.start_at_end(&bytes[..end], from, key))
                     .min();
                 if let Some(start) = start {
                     let place = |i: usize| spans.map_or(i, |s: &[(usize, usize)]| s[i].0);
@@ -1631,19 +1875,40 @@ impl Scrub {
     }
 
     /// Where a text that ends in the start of a value handed out, `PREFIX_MIN`
-    /// bytes of it or more, as it is or once its escapes are read, starts it;
-    /// the text's length when it does not.
+    /// bytes of it or more, as it is or once its escapes are read, is to end;
+    /// the text's length when it does not. A value found whole loses no part
+    /// of itself to that cut: one that ends the text and holds the start stays,
+    /// to be taken out as a value, and one that stands over the start goes
+    /// whole with it. In a text read as JSON it always goes with the cut: the
+    /// strings of the JSON may split it, and no part would be found.
     fn vault_start_at_end(&self, text: &str) -> usize {
         if !matches!(*self.vault, Vault::Values { .. }) {
             return text.len();
         }
-        let start_in = |bytes: &[u8]| self.start_at_end(bytes, 0);
+        let start_in = |bytes: &[u8]| self.start_at_end(bytes, 0, false);
         // a cut inside a character left U+FFFD: what is before it may start a value
         let probe = text.trim_end_matches('\u{FFFD}');
         let mut at = start_in(probe.as_bytes()).unwrap_or(text.len());
-        for view in readings(probe.as_bytes()) {
+        let views = readings(probe.as_bytes());
+        for view in &views {
             if let Some(i) = start_in(&view.bytes) {
                 at = at.min(view.spans[i].0);
+            }
+        }
+        // no start: the values are not looked for
+        if at >= probe.len() {
+            return floor_boundary(text, at);
+        }
+        let mut whole = Vec::new();
+        self.vault_cuts(probe, &views, false, &mut whole);
+        if !opens_json(text) && whole.iter().any(|c| c.start <= at && c.end == probe.len()) {
+            return text.len();
+        }
+        // from the last to the first: each one that stands over `at` moves it back
+        whole.sort_unstable_by_key(|c| Reverse(c.start));
+        for c in &whole {
+            if c.start < at && at < c.end {
+                at = c.start;
             }
         }
         floor_boundary(text, at)
@@ -1654,8 +1919,10 @@ impl Scrub {
     /// URL's query, a header line, an XML tag's attributes, and inside a
     /// value already found, since where a header's value ends is a guess and
     /// may run into the next credential's. Overlapping cuts are made as one.
-    /// A `cut` text may stop inside a value.
-    fn pair_cuts(&self, text: &str, cut: bool, cuts: &mut Vec<Cut>) {
+    /// A `cut` text may stop inside a value. `is_mark` says whether the bare
+    /// `<secret>` that starts at a byte of `text` is the masks' own mark: it
+    /// is text then, and what follows it is no value of its.
+    fn pair_cuts(&self, text: &str, cut: bool, is_mark: &dyn Fn(usize) -> bool, cuts: &mut Vec<Cut>) {
         let bytes = text.as_bytes();
         // a text these masks wrote has its pairs masked: the rules on names
         // do not move, and with the names off only a URL's user info is cut
@@ -1732,7 +1999,8 @@ impl Scrub {
                     .map(|(start, end)| Cut { start, end, with: With::Masked }),
                 Form::Xml => {
                     let empty = text[..value].ends_with("/>");
-                    (!empty && self.hides(key.as_str())).then(|| {
+                    let mark = whole.as_str() == TAKEN_OUT && is_mark(whole.start());
+                    (!empty && !mark && self.hides(key.as_str())).then(|| {
                         let name = &text[caps.name("xp").map_or(key.start(), |p| p.start())..key.end()];
                         Cut { start: value, end: xml_end(text, value, name, cut), with: With::Masked }
                     })
@@ -1766,10 +2034,16 @@ impl Scrub {
     /// `AGAIN_PASSES` times at most: a value a pass takes out may leave a
     /// value that holds it as older masks left it.
     fn scrubbed<'t>(&self, text: &'t str, cut: bool) -> Cow<'t, str> {
-        let mut shown = self.scrubbed_once(text, cut);
+        self.scrubbed_as(text, cut, false)
+    }
+
+    /// The same, for a text or for the `key` of an object, where no plain
+    /// value is looked for.
+    fn scrubbed_as<'t>(&self, text: &'t str, cut: bool, key: bool) -> Cow<'t, str> {
+        let mut shown = self.scrubbed_once(text, cut, key);
         if !self.names {
             for _ in 1..AGAIN_PASSES {
-                let next = match self.scrubbed_once(&shown, false) {
+                let next = match self.scrubbed_once(&shown, false, key) {
                     Cow::Owned(next) if next != *shown => next,
                     _ => break,
                 };
@@ -1779,20 +2053,22 @@ impl Scrub {
         shown
     }
 
-    /// One pass of `scrubbed`.
-    fn scrubbed_once<'t>(&self, text: &'t str, cut: bool) -> Cow<'t, str> {
+    /// One pass of `scrubbed_as`.
+    fn scrubbed_once<'t>(&self, text: &'t str, cut: bool, key: bool) -> Cow<'t, str> {
         let text = if cut { &text[..self.vault_start_at_end(text)] } else { text };
         let views = readings(text.as_bytes());
         let mut cuts = Vec::new();
-        self.vault_cuts(text, &views, &mut cuts);
-        self.mark_cuts(text, &views, &mut cuts);
-        self.pair_cuts(text, cut, &mut cuts);
+        self.vault_cuts(text, &views, key, &mut cuts);
+        self.mark_cuts(text, &views, key, &mut cuts);
+        let is_mark = mark_reader(text, cut, &views);
+        self.pair_cuts(text, cut, &is_mark, &mut cuts);
         // a key escaped (an entity, %XX, a JSON string) is a key all the same:
         // what a reading masks covers the escapes it was read from
         for view in &views {
             let read = same_length_text(view.bytes.clone());
             let mut found = Vec::new();
-            self.pair_cuts(&read, cut, &mut found);
+            let in_text = |i: usize| view.spans.get(i).is_some_and(|&(at, _)| is_mark(at));
+            self.pair_cuts(&read, cut, &in_text, &mut found);
             for c in found {
                 // a cut of the reading covers the bytes it was read from; one
                 // that starts where the reading ends covers none
@@ -1837,7 +2113,7 @@ impl Scrub {
             return;
         }
         let first = text.trim_start().as_bytes().first().copied();
-        if nest < NEST_MAX && matches!(first, Some(b'{' | b'[' | b'"')) && !self.spans_json(text.as_bytes()) {
+        if nest < NEST_MAX && opens_json(text) && !self.spans_json(text.as_bytes()) {
             let text = if cut { &text[..self.vault_start_at_end(text)] } else { text };
             let whole = made_whole(text, !drop);
             let complete = match &whole {
@@ -1939,9 +2215,14 @@ impl Scrub {
         self.write_text_in(out, &error[..self.vault_start_at_end(error)], false, TEXT_MAX, 0);
     }
 
-    /// An object key: scrubbed as a text, never read as JSON.
-    fn write_key(&self, out: &mut String, key: &str) {
-        self.write_text_in(out, key, false, usize::MAX, NEST_MAX);
+    /// A name (an object key, a subject, a unit's name): scrubbed as a
+    /// text, never read as JSON, and a plain value stays in it. The word there
+    /// says which field, subject or unit it is, and two would become one.
+    fn write_name(&self, out: &mut String, name: &str, max: usize) {
+        match *self.vault {
+            Vault::Unusable => json_string(out, TAKEN_OUT),
+            _ => json_string(out, &clip(&self.scrubbed_as(name, false, true), max)),
+        }
     }
 
     /// Whether a value in base64, under a key that says it is one
@@ -2471,6 +2752,63 @@ fn xml_end(text: &str, at: usize, name: &str, cut: bool) -> usize {
     text[at..].find('<').map_or(bytes.len(), |n| at + n)
 }
 
+/// Where the last thing that may close a bare `<secret>` of `text` starts: an
+/// end tag of the name, in any case, or the mark of a cut, as written or in
+/// one of the `views` of the text.
+fn last_closer(text: &str, views: &[View]) -> Option<usize> {
+    #[cfg(test)]
+    CLOSER_READS.with(|n| n.set(n.get() + 1));
+    let last = |bytes: &[u8]| {
+        let tag = bytes.windows(8).rposition(|w| w.eq_ignore_ascii_case(b"</secret"));
+        let cut = bytes.windows(CUT_MARK.len()).rposition(|w| w == CUT_MARK.as_bytes());
+        tag.max(cut)
+    };
+    let in_views = views.iter().filter_map(|v| last(&v.bytes).map(|i| v.spans[i].0));
+    in_views.chain(last(text.as_bytes())).max()
+}
+
+/// Whether the bare `<secret>` that starts at a byte of `text` is the mark
+/// these masks write, and no element's tag: nothing closes it (`last_closer`),
+/// the text was not cut, what follows it is not the rest of a text that a
+/// sender cut inside an element (`runs_on`, and no white space but what ends
+/// the text), and no element stands in the text. Each thing a whole text is read for is read once, and only when a
+/// mark asks for it.
+fn mark_reader<'a>(text: &'a str, cut: bool, views: &'a [View]) -> impl Fn(usize) -> bool + 'a {
+    let closer = OnceCell::new();
+    let blank = OnceCell::new();
+    let element = OnceCell::new();
+    move |at: usize| {
+        !cut && text[at..].starts_with(TAKEN_OUT)
+            && closer.get_or_init(|| last_closer(text, views)).is_none_or(|c| c < at)
+            && !(runs_on(&text[at + TAKEN_OUT.len()..])
+                && blank.get_or_init(|| text.trim_end().rfind(char::is_whitespace)).is_none_or(|b| b < at + TAKEN_OUT.len()))
+            && !*element.get_or_init(|| holds_element(text))
+    }
+}
+
+/// Does what follows a tag begin as the value of an element does: a letter, a
+/// digit, one of `+ - _`, or a `<` that opens none of the masks' marks?
+fn runs_on(after: &str) -> bool {
+    after.starts_with(|c: char| c.is_alphanumeric() || "+-_<".contains(c)) && !starts_with_mark(after)
+}
+
+fn starts_with_mark(text: &str) -> bool {
+    [TAKEN_OUT, MASKED, "<masked…>"].iter().any(|mark| text.starts_with(mark))
+}
+
+/// Does `text` hold a tag as it is written, the masks' marks apart?
+fn holds_element(text: &str) -> bool {
+    text.match_indices('<').any(|(at, _)| {
+        let tag = &text[at..];
+        tag[1..].starts_with(|c: char| c.is_alphabetic() || "/!?".contains(c)) && !starts_with_mark(tag)
+    })
+}
+
+/// Whether a text begins as JSON does, and is read as JSON if it can be.
+fn opens_json(text: &str) -> bool {
+    matches!(text.trim_start().as_bytes().first(), Some(b'{' | b'[' | b'"'))
+}
+
 fn floor_boundary(text: &str, mut i: usize) -> usize {
     i = i.min(text.len());
     while !text.is_char_boundary(i) {
@@ -2590,7 +2928,7 @@ impl<'de> Visitor<'de> for Json<'_> {
             }
             comma = true;
             let key = key.as_str();
-            self.scrub.write_key(self.out, key);
+            self.scrub.write_name(self.out, key, usize::MAX);
             self.out.push(':');
             if self.scrub.hides(key) {
                 map.next_value_seed(Hidden(&mut *self.out))?;
@@ -3017,6 +3355,11 @@ impl Shown {
         shown_text(&self.0, text, cut)
     }
 
+    /// A subject, as the pages show one: a plain value stays in it.
+    pub fn name(&self, name: &str) -> String {
+        self.0.scrubbed_as(name, false, true).into_owned()
+    }
+
     /// An error, as the record keeps one: it may quote the start of an answer.
     pub fn error(&self, error: &str) -> String {
         shown_error(&self.0, error)
@@ -3052,9 +3395,8 @@ impl Shown {
     /// These masks for what older masks wrote: they take out the values
     /// handed out since, as they are and as the older masks left them, and
     /// read no rule on names. Those do not move from one generation to the
-    /// next, and on what they wrote they would read more than they read the
-    /// first time: `<secret>` reads as an element named so, whose text they
-    /// would mask.
+    /// next, and on what they wrote they might read more than they read the
+    /// first time.
     pub fn again(&self) -> Shown {
         Shown(Arc::new(Scrub { names: false, ..(*self.0).clone() }))
     }
@@ -3095,8 +3437,8 @@ impl Shown {
     /// flags and nulls put back, so a branch on them goes as it goes live. A
     /// number stays as `json` shows it, since a candidate is any code: masked
     /// when named as a credential (a code often is one, `mfa_token: 482913`),
-    /// taken out when it holds a value handed out (`18443 - 10000` gives
-    /// `8443` back).
+    /// taken out when it holds a value handed out (a subtraction gives it
+    /// back), a plain one when it is the number (`is_plain`).
     pub fn shadow_input(&self, event: &Value) -> (Value, Vec<String>) {
         let mut hidden = Vec::new();
         let read = restored(event, shown_json(&self.0, event), "", &mut hidden);
@@ -3228,6 +3570,8 @@ impl Exported {
         let mut out = String::with_capacity(text.len() + 16);
         if key == SUBJECT_ATTR {
             write_subject(&mut out, text, &self.0);
+        } else if key == UNIT_ATTR {
+            self.0.write_name(&mut out, text, usize::MAX);
         } else {
             self.0.write_attr(&mut out, value);
         }
@@ -3294,6 +3638,7 @@ fn render(span: &Span, extras: &Extras, scrub: &Scrub) -> String {
         out.push(':');
         match value {
             _ if *key == SUBJECT_ATTR => subjects.write_attr(&mut out, value, scrub),
+            Attr::Str(unit) if *key == UNIT_ATTR => scrub.write_name(&mut out, unit, usize::MAX),
             _ => scrub.write_attr(&mut out, value),
         }
     }
@@ -4192,14 +4537,11 @@ mod tests {
             // masked again, they keep every byte
             assert_eq!(again.0.scrubbed(text, false), *text);
             assert_eq!(read(again.text(&json.to_string(), false)), json);
-            // a first mask shows them as masks that know no value do, which
-            // read `<secret>` as an element a rule on names masks the text of
+            // a first mask shows them as masks that know no value do
             assert_eq!(shown.0.scrubbed(text, false), none.0.scrubbed(text, false), "{text:?}");
             assert_eq!(shown.text(&json.to_string(), false), none.text(&json.to_string(), false), "{text:?}");
-            if !text.contains(TAKEN_OUT) {
-                assert_eq!(shown.0.scrubbed(text, false), *text);
-                assert_eq!(read(shown.text(&json.to_string(), false)), json);
-            }
+            assert_eq!(shown.0.scrubbed(text, false), *text);
+            assert_eq!(read(shown.text(&json.to_string(), false)), json);
         }
     }
 
@@ -4811,9 +5153,412 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_value_is_taken_out_where_it_stands_alone() {
+        // a value, a text, what is shown of it
+        let texts = [
+            // letters of one case, a capital first or not
+            ("user", "user", "<secret>"),
+            ("user", "the user is gone", "the <secret> is gone"),
+            ("user", "username, superuser and users", "username, superuser and users"),
+            ("user", "user1 or 2user", "user1 or 2user"),
+            ("user", "User or USER", "User or USER"),
+            ("user", "user_id, user-agent, \"user\"", "<secret>_id, <secret>-agent, \"<secret>\""),
+            ("user", "vx.user.created, v1.user", "vx.<secret>.created, v1.<secret>"),
+            ("user", "a+user+b", "a+<secret>+b"),
+            ("user", "caféuser or useré", "caféuser or useré"),
+            ("user", "é user é", "é <secret> é"),
+            ("PROD", "PROD, PRODUCT, eu-PROD-1", "<secret>, PRODUCT, eu-<secret>-1"),
+            ("Production", "Production and Productions", "<secret> and Productions"),
+            ("Production", "production, preProduction", "production, preProduction"),
+            ("abcdefghijk", "xabcdefghijk or abcdefghijk", "xabcdefghijk or <secret>"),
+            // digits: a point or a comma with a digit past it is the number's
+            ("5432", "port 5432.", "port <secret>."),
+            ("5432", "db:5432/orders", "db:<secret>/orders"),
+            ("5432", "15432.5 or 5432.50", "15432.5 or 5432.50"),
+            ("5432", "0.5432 or 1,5432 or 5432,10", "0.5432 or 1,5432 or 5432,10"),
+            ("5432", "5432, 10 or .5432 or -5432", "<secret>, 10 or .<secret> or -<secret>"),
+            ("5432", "x5432 or 5432px", "x5432 or 5432px"),
+            ("12345678901", "012345678901 or 12345678901", "012345678901 or <secret>"),
+            // in what a text reads as, beside what stands there in it
+            ("user", "a%20user%20b", "a%20<secret>%20b"),
+            ("user", "a%75ser or %75ser", "a%75ser or <secret>"),
+            ("user", "user%C3%A9 or %C3%A9user", "<secret>%C3%A9 or %C3%A9user"),
+            ("user", "line\\nuser\\tline", "line\\n<secret>\\tline"),
+            ("user", "&lt;user&gt; &#117;ser", "&lt;<secret>&gt; <secret>"),
+            ("user", "%2575ser, x%2575ser", "<secret>, x%2575ser"),
+            ("5432", "%205432 or 1%2C5432", "%20<secret> or 1%2C5432"),
+            ("5432", "port%3D%35432", "port%3D<secret>"),
+            // where a text says that it was cut, the word ends
+            ("user", "got \"user…, user1…", "got \"<secret>…, user1…"),
+            ("user", "…user or …user1", "…<secret> or …user1"),
+            ("Production", "in Produ…, inProdu…", "in <secret>…, inProdu…"),
+            ("Production", "in %50rodu…", "in <secret>…"),
+            ("54321", "port 5432…, 15432…, 1.5432…", "port <secret>…, 15432…, 1.5432…"),
+            // any other value is taken out wherever it is
+            ("hunter2", "xhunter2y", "x<secret>y"),
+            ("Xk9fQ2pL", "aXk9fQ2pLb", "a<secret>b"),
+            ("eu-west-1", "eu-west-1a", "<secret>a"),
+            ("uSer", "xuSery", "x<secret>y"),
+            ("USer", "xUSery", "x<secret>y"),
+            ("élan", "bélange", "b<secret>ge"),
+            ("abcdefghijkl", "xabcdefghijkly", "x<secret>y"),
+            ("123456789012", "01234567890123", "0<secret>3"),
+            ("54.32", "154.321", "1<secret>1"),
+            ("hunter2", "xhunter…", "x<secret>…"),
+        ];
+        // the same of a text that came cut, where it ends
+        let ends = [
+            ("Production", "in Produ", "in "),
+            ("Production", "inProdu", "inProdu"),
+            ("Production", "in Production", "in <secret>"),
+            ("Production", "caféProdu", "caféProdu"),
+            ("Production", "in%20Produ", "in%20"),
+            ("54321", "port 5432", "port "),
+            ("54321", "port 15432", "port 15432"),
+            ("54321", "port 1.5432", "port 1.5432"),
+            ("hunter2", "xhunt", "x"),
+        ];
+        let texts = texts.into_iter().map(|row| (row, false)).chain(ends.into_iter().map(|row| (row, true)));
+        for ((value, given, shown), cut) in texts {
+            shown_by_each_path(value, given, shown, cut);
+        }
+    }
+
+    /// `given` is shown as `shown` by masks that know `value`: as a text, in
+    /// a payload, in base64 and masked again, and what decides that a text
+    /// need not be read lets it through where a mask changes it.
+    fn shown_by_each_path(value: &str, given: &str, shown: &str, cut: bool) {
+        use base64::Engine as _;
+        let (masks, row) = (scrub(&[value]), format!("{value} in {given}"));
+        assert_eq!(text(given, &[value], cut), shown, "{row}");
+        assert_eq!(masked_again(&[value], given, cut), shown, "{row}, masked again");
+        let changes = shown != given;
+        let payload = json!({ "note": given }).to_string();
+        assert!(!changes || masks.may_hold(&payload), "{row}: may hold it");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(given);
+        assert_eq!(masks.hides_in_base64(&encoded, cut, 0), changes, "{row}, in base64");
+        if !cut {
+            assert_eq!(input_of(payload.as_bytes(), &[value]), json!({ "note": shown }), "{row}, in a payload");
+        }
+    }
+
+    /// Nothing of the values is shown of `given`, which holds `mark` in them,
+    /// on each path that cuts the start of a value off the end of a text.
+    fn hidden_at_the_end(values: &[&str], given: &str, mark: &str) {
+        use base64::Engine as _;
+        let shown = Shown(Arc::new(scrub(values)));
+        let cut_json = json!({ "note": given }).to_string();
+        let cut_json = cut_json.strip_suffix("\"}").expect("a string last");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(given);
+        let kept = json!({ "data_base64": encoded }).to_string();
+        let cut_key = format!("{{\"a\":1,{}", cut_json.strip_prefix("{\"note\":").expect("the key first"));
+        for (path, got) in [
+            ("error", shown.error(given)),
+            ("a cut text", shown.text(given, true)),
+            ("a JSON text cut in a string", shown.text(cut_json, true)),
+            ("an object cut in a key", shown.text(&cut_key, true)),
+            ("a cut base64 field", shown.text(&kept[..kept.len() - 2], true)),
+        ] {
+            assert!(!got.contains(mark) && !got.contains(&encoded), "{path}: {given:?} shows {got}");
+        }
+    }
+
+    #[test]
+    fn a_value_that_ends_a_text_is_taken_out_though_its_end_starts_one() {
+        let lines = ["-----BEGIN PRIVATE KEY-----", "MIIEvQz71MADEUP", "-----END PRIVATE KEY-----"];
+        for pem in [lines.join("\n"), lines.join("\r\n")] {
+            let written = pem.replace('\r', "\\r").replace('\n', "\\n");
+            for given in [format!("401: the key {pem}"), format!("401: the key {written}"), json!({ "k": pem }).to_string()] {
+                hidden_at_the_end(&[&pem], &given, "Qz71");
+            }
+            assert_eq!(Shown(Arc::new(scrub(&[&pem]))).error(&format!("401: {pem}")), "401: <secret>");
+        }
+        let hook = "https://hooks.example/T0/Qz72fQ2pL/orders";
+        hidden_at_the_end(&[hook, "orders-rw-77"], &format!("502 from {hook}"), "Qz72");
+        // a value that stands over the start of another goes whole with it
+        let (a, b, c) = ("Qz73a-first-mnop", "mnop-Qz73b-rstu", "rstu-Qz73c-last");
+        for given in [format!("k {a}-Q"), format!("k {a}-Qz73b-rstu-Qz"), format!("k {a}-Qz73b-rstu-Qz73c-last")] {
+            hidden_at_the_end(&[a, b, c], &given, "Qz73");
+        }
+        // a value that starts with its own end: whole, twice, one byte short
+        let own = "Kw7p-Qz74-Kw7p";
+        let short = &own[..own.len() - 1];
+        for given in [own.to_string(), format!("{own}{own}"), format!("{own}{short}"), short.to_string()] {
+            hidden_at_the_end(&[own], &format!("seen {given}"), "Qz74");
+            hidden_at_the_end(&[own], &format!("seen {given}\u{FFFD}"), "Qz74");
+        }
+        assert_eq!(Shown(Arc::new(scrub(&[own]))).error(&format!("seen {own}")), "seen <secret>");
+        // a quote of the value closes the string of a JSON text it is written in
+        let quoting = "Qz75\"XEED-Qz75";
+        hidden_at_the_end(&[quoting], &format!("{{\"note\":\"{quoting}"), "XEED");
+    }
+
+    #[test]
+    fn a_value_is_found_without_the_white_space_at_its_ends() {
+        let token = "Qz81-made-up-token";
+        for value in [format!("{token}\n"), format!("{token}\r\n"), format!("  {token}  "), format!("\u{a0}{token}\u{a0}"), format!("{token}%0A")] {
+            shown_by_each_path(&value, &format!("sent {token} on"), "sent <secret> on", false);
+            hidden_at_the_end(&[&value], &format!("401: {token}"), "Qz81");
+        }
+        let pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQz82MADEUP\n-----END PRIVATE KEY-----";
+        let kept = format!("{pem}\n");
+        shown_by_each_path(&kept, &format!("key {pem} refused"), "key <secret> refused", false);
+        hidden_at_the_end(&[&kept], &format!("401: the key {pem}"), "Qz82");
+        // too little is left of it without its blanks
+        assert!(read_forms(b"  ok ").iter().all(|form| form != b"ok"));
+        // one that is plain without them is taken out where it stands alone
+        shown_by_each_path("user\n", "user of users", "<secret> of users", false);
+        // and one with none at its ends learns nothing more
+        assert!(read_forms(token.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn what_a_plain_value_may_stand_beside() {
+        // a reader sees the value there as a word of its own
+        let alone = [
+            "the password is \"hunter\"",
+            "the password is “hunter”",
+            "password ‘hunter’ refused",
+            "mot de passe «hunter» refusé",
+            "mot de passe « hunter » refusé",
+            "mot de passe «\u{a0}hunter\u{a0}» refusé",
+            "mot de passe :\u{a0}hunter",
+            "Kennwort „hunter“ abgelehnt",
+            "密码：hunter",
+            "hunter，错误",
+            "密码是 hunter。",
+            "login failed—hunter",
+            "login–hunter",
+            "app→hunter",
+            "•hunter",
+            "app·hunter",
+            "…hunter",
+            "hunter…",
+            "✗hunter",
+            "pw\u{200b}hunter",
+            "\u{feff}hunter",
+            "\u{fffd}hunter\u{fffd}",
+            "€54321",
+            "54321°",
+            "§54321",
+            "password \\u201chunter\\u201d",
+            "password&nbsp;hunter",
+            "password&#160;hunter",
+            "password%C2%A0hunter",
+            "&laquo;hunter&raquo;",
+            "\u{1b}[33mhunter\u{1b}[0m",
+            "\\u001b[33mhunter\\u001b[0m",
+            "\\x1b[33mhunter\\x1b[0m",
+            "\\e[33mhunter\\e[0m",
+            "mysql -uapp -phunter -h db",
+            "--pass=hunter",
+            "pw=\\'hunter\\'",
+            "app\\thunter\\tx",
+            "app\\nhunter\\nx",
+            "b'hunter'",
+            "app_hunter_db",
+            "postgres://hunter@db/x",
+            "postgres://app:hunter@db/x",
+            "app:hunter",
+            "connect db.internal:54321: refused",
+            "#54321",
+            "-54321",
+            "+54321",
+            "port 54321.",
+            "port 54321, then",
+            "hunter\u{301}",
+            "🔑hunter",
+        ];
+        for given in alone {
+            let shown = Shown(Arc::new(scrub(&["hunter", "54321"]))).text(given, false);
+            assert!(!shown.contains("hunter") && !shown.contains("54321"), "{given:?} is shown as {shown:?}");
+        }
+        // it is part of another word or number there, or of an escape that
+        // no reading knows
+        let part = [
+            "app\\0hunter\\0",
+            "app\\x00hunter\\x00",
+            "app\\000hunter\\000",
+            "app\\vhunter",
+            "app\\ahunter",
+            "password=3Dhunter=0A",
+            "app^Mhunter^M",
+            "(pw=\\2ahunter)",
+            "password HUNTER",
+            "port54321",
+            "54321ms",
+            "54,321 and 54.321",
+            "54321.5",
+            "54321,5",
+            "54321e3",
+            "154321",
+            "٣54321",
+            "1,54321,2",
+            "1.54321.2",
+            "hunters",
+            "éhunter",
+            "密hunter",
+            "54321ᵉ",
+        ];
+        for given in part {
+            let shown = Shown(Arc::new(scrub(&["hunter", "54321"]))).text(given, false);
+            assert!(!shown.contains("<secret>"), "{given:?} is shown as {shown:?}");
+        }
+    }
+
+    #[test]
+    fn an_element_that_its_sender_cut_keeps_no_value() {
+        let (made, other) = ("Zq7-made-up", "Kp61-other-0061");
+        let conf = "<conf><user>ann</user><secret>";
+        for given in [
+            format!("<secret>{made}</secret>"),
+            format!("<secret><![CDATA[{made}]]>"),
+            format!("  <secret>{made}"),
+            format!("{conf}{}...", &made[..8]),
+            format!("{conf}{made}"),
+            format!("<conf><secret>{made} [truncated]"),
+            format!("<conf><secret>{made}</conf>"),
+            format!("<conf><secret>{made}<user>ann</user></conf>"),
+            format!("<conf>\n<secret>{made}\n<user>ann\n</conf>"),
+            format!("\\u003csecret\\u003e{made}"),
+        ] {
+            let got = text(&given, &[other], false);
+            assert!(!got.contains(&made[..6]), "{given}: {got}");
+        }
+    }
+
+    #[test]
+    fn a_plain_value_stays_in_a_subject_and_a_units_name() {
+        let extras = Extras { emits: vec!["vx.orders.out".into(), "vx.Kq77-token-value.in".into()], ..Extras::default() };
+        let record = rendered(&span(), extras, &["orders", "Kq77-token-value"]);
+        assert_eq!(record["subject"], "vx.orders.in");
+        assert_eq!(record["emits"], json!(["vx.orders.out", "vx.<secret>.in"]));
+        assert_eq!(record["attributes"]["vejas.unit"], "flow:orders");
+        let shown = Shown(Arc::new(scrub(&["orders", "Kq77-token-value"])));
+        assert_eq!(shown.name("vx.orders.in"), "vx.orders.in");
+        assert_eq!(shown.name("vx.Kq77-token-value.in"), "vx.<secret>.in");
+    }
+
+    #[test]
+    fn a_value_that_ends_inside_an_escape_loses_no_end() {
+        for end in ["%", "%4", "&b", "&amp;m", "\\u00"] {
+            let value = format!("Qz83\\nbK&#39;UjXP{end}");
+            let written = json!(value).to_string();
+            shown_by_each_path(&value, &format!("say {written} to"), "say \"<secret>\" to", false);
+        }
+    }
+
+    #[test]
+    fn the_mark_of_the_masks_is_read_as_text() {
+        let value = "Kp61-secret-mark-0061";
+        let reason = "the key <secret> is refused: the account 4711 may not write";
+        for given in [
+            reason,
+            "<secret>",
+            "a <secret>, then <secret> and more",
+            "&lt;/secret&gt; reads before <secret> opens",
+            "could not reach <secret>-db.internal: timed out after 30 s",
+            "keys <secret><secret> are refused: ask ann",
+            "https://h/<secret>/orders",
+            "'<secret>'",
+            "<secret>@host",
+            "<masked> and <secret>: expired",
+        ] {
+            shown_by_each_path(value, given, given, false);
+        }
+        shown_by_each_path(value, &format!("the key {value} is refused: {reason}"), &format!("the key <secret> is refused: {reason}"), false);
+        // an element of that name is masked: one that is closed, cut, or
+        // written another way
+        let closed = format!("&lt;/secret{}", "&gt;");
+        for (given, shown) in [
+            ("<secret>hunter2</secret>", "<secret><masked></secret>".to_string()),
+            ("<secret>hunter2</SECRET> x", "<secret><masked>".to_string()),
+            ("<secret>hunter2…", "<secret><masked>".to_string()),
+            ("<secret>hunter2%E2%80%A6", "<secret><masked>".to_string()),
+            ("<secret id=\"1\">hunter2", "<secret id=\"1\"><masked>".to_string()),
+            ("<ns:secret>hunter2", "<ns:secret><masked>".to_string()),
+            ("<Secret>hunter2", "<Secret><masked>".to_string()),
+            (&format!("<secret>hunter2{closed}"), format!("<secret><masked>")),
+            // one that its sender cut and did not say so: what follows its
+            // tag runs to the end of the text
+            ("token <secret>hunter2", "token <secret><masked>".to_string()),
+            ("<secret>hunter2...", "<secret><masked>".to_string()),
+            ("  <secret>hunter2\n", "  <secret><masked>".to_string()),
+            ("<secret>hunter2</conf>", "<secret><masked></conf>".to_string()),
+            // and one beside another element
+            ("<conf><secret>hunter2 [truncated]", "<conf><secret><masked>".to_string()),
+            ("<conf>\n<secret>hunter2\n<user>ann\n</conf>", "<conf>\n<secret><masked><user>".to_string()),
+            ("</secret> closes before <secret>hunter2 opens", "</secret> closes before <secret><masked>".to_string()),
+            ("<?xml?> <secret>hunter2 and more", "<?xml?> <secret><masked>".to_string()),
+        ] {
+            let got = text(given, &[value], false);
+            assert!(!got.contains("hunter2"), "{given}: {got}");
+            assert!(got.starts_with(&shown), "{given}: {got}");
+        }
+        // and one in a text that was cut
+        assert_eq!(text("<secret>hunter2", &[value], true), "<secret><masked>");
+        // masked twice, the text is the same
+        let once = text("a <secret>: hunter2", &[value], false);
+        assert_eq!(text(&once, &[value], false), once);
+    }
+
+    #[test]
+    fn what_closes_a_mark_is_looked_for_once_a_text() {
+        let masks = scrub(&["Kp62-many-marks-0062"]);
+        let reads = || CLOSER_READS.with(|n| n.get());
+        let many = "<secret> and ".repeat(10_000);
+        let before = reads();
+        assert_eq!(masks.scrubbed(&many, false), many);
+        assert_eq!(reads() - before, 1);
+        let before = reads();
+        masks.scrubbed(&"<name> and ".repeat(100), false);
+        assert_eq!(reads() - before, 0);
+    }
+
+    #[test]
+    fn a_plain_value_is_a_number_of_json_or_is_not_in_it() {
+        for (value, given, shown) in [
+            ("5432", r#"{"port":5432,"n":-5432}"#, r#"{"port":"<secret>","n":"<secret>"}"#),
+            ("5432", r#"{"amount":15432,"n":[54321,5432.5,0.5432]}"#, r#"{"amount":15432,"n":[54321,5432.5,0.5432]}"#),
+            ("5432", r#"{"port":5432.0}"#, r#"{"port":"<secret>"}"#),
+            ("5432", r#"{"port":"5432"}"#, r#"{"port":"<secret>"}"#),
+            ("user", r#"{"n":[1,2.5,null,true]}"#, r#"{"n":[1,2.5,null,true]}"#),
+            // any other value is taken out of a number that holds it
+            ("123456789012", r#"{"n":91234567890120}"#, r#"{"n":"<secret>"}"#),
+            ("54.32", r#"{"n":154.321}"#, r#"{"n":"<secret>"}"#),
+        ] {
+            let read: Value = serde_json::from_str(shown).unwrap();
+            assert_eq!(input_of(given.as_bytes(), &[value]), read, "{value}");
+            assert!(shown == given || scrub(&[value]).may_hold(given), "{value} in {given}: may hold it");
+        }
+    }
+
+    #[test]
+    fn a_plain_value_stays_in_a_key() {
+        for (value, given, shown) in [
+            ("user", r#"{"user":"ann","user_id":7}"#, r#"{"user":"ann","user_id":7}"#),
+            ("user", r#"{"a":{"user":"user"}}"#, r#"{"a":{"user":"<secret>"}}"#),
+            ("5432", r#"{"5432":5432}"#, r#"{"5432":"<secret>"}"#),
+            ("Production", r#"{"in Produ…":1}"#, r#"{"in Produ…":1}"#),
+            // two keys that differ stay two
+            ("user", r#"{"user-1":1,"user-2":2}"#, r#"{"user-1":1,"user-2":2}"#),
+            // any other value is taken out of a key too
+            ("hunter2", r#"{"xhunter2":1}"#, r#"{"x<secret>":1}"#),
+            ("hunter2", r#"{"xhunt…":1}"#, r#"{"x<secret>…":1}"#),
+        ] {
+            assert_eq!(input_of(given.as_bytes(), &[value]).to_string(), shown, "{value}");
+            // and in the JSON a string holds, or a text that was cut
+            let held = json!({ "body": given }).to_string();
+            assert_eq!(input_of(held.as_bytes(), &[value])["body"], shown, "{value}, in a string");
+        }
+        let cut = text(r#"{"user":"user","n":"ab"#, &["user"], true);
+        assert_eq!(cut, r#"{"user":"<secret>","n":"ab"#);
+    }
+
+    #[test]
     fn overlapping_vault_values_go_as_one() {
-        // the short one starts first: replaced alone, it would leave "ef"
-        assert_eq!(text("xabcdefy", &["bcdef", "abcd"], false), "x<secret>y");
+        // the short one starts first: replaced alone, it would leave "e-f"
+        assert_eq!(text("xa-bcde-fy", &["bcde-f", "a-bcd"], false), "x<secret>y");
         assert_eq!(text("one s3cr3t, two s3cr3t", &["s3cr3t"], false), "one <secret>, two <secret>");
         assert_eq!(text("nothing here", &["s3cr3t"], false), "nothing here");
     }
@@ -5034,24 +5779,25 @@ mod tests {
 
     #[test]
     fn a_shadow_run_reads_what_holds_no_credential() {
-        let shown = Shown(Arc::new(scrub(&["8443", "tok-HANDED-7741"])));
+        let shown = Shown(Arc::new(scrub(&["8443", "844300000001", "tok-HANDED-7741"])));
         let event = json!({
             "auth_level": 3, "password_expired": true, "auth_type": "basic", "amount": 18443, "port": 8443,
             "auth": {"user": "bob", "mfa": false}, "next_token": null, "note": "tok-HANDED-7741",
             "headers": [{"name": "Authorization", "value": "Bearer x-1"}], "id": 5, "mfa_token": 482913,
-            "pair": {"name": "api_key", "value": 77120}, "neg": -8443, "total": 120,
+            "pair": {"name": "api_key", "value": 77120}, "neg": -8443, "total": 120, "account": 1844300000001u64,
         });
         let (read, hidden) = shown.shadow_input(&event);
         // a number that holds a value handed out gives it back to any code
-        // (`amount - 10000`): it stays out, and is named
+        // (`account - 1000000000000`): it stays out, and is named. A plain
+        // value (`is_plain`) is out where it is the number
         assert_eq!(read, json!({
-            "auth_level": MASKED, "password_expired": true, "auth_type": MASKED, "amount": TAKEN_OUT, "port": TAKEN_OUT,
+            "auth_level": MASKED, "password_expired": true, "auth_type": MASKED, "amount": 18443, "port": TAKEN_OUT,
             "auth": MASKED, "next_token": null, "note": TAKEN_OUT,
             "headers": [{"name": "Authorization", "value": MASKED}], "id": 5, "mfa_token": MASKED,
-            "pair": {"name": "api_key", "value": MASKED}, "neg": TAKEN_OUT, "total": 120,
+            "pair": {"name": "api_key", "value": MASKED}, "neg": TAKEN_OUT, "total": 120, "account": TAKEN_OUT,
         }));
         let paths = [
-            "amount", "auth", "auth_level", "auth_type", "headers[0].value", "mfa_token", "neg", "note", "pair.value", "port",
+            "account", "auth", "auth_level", "auth_type", "headers[0].value", "mfa_token", "neg", "note", "pair.value", "port",
         ];
         assert_eq!(hidden, paths);
         // what it cannot read at all, it does not read
@@ -5339,6 +6085,101 @@ mod tests {
     }
 
     #[test]
+    fn a_value_that_holds_escapes_is_found_however_a_text_writes_it() {
+        // JSON, with its `/` as PHP writes them, and with the signs .NET and
+        // Go escape; a query, a form; XML
+        fn json(s: &str) -> String {
+            let text = serde_json::to_string(s).unwrap();
+            text[1..text.len() - 1].to_string()
+        }
+        fn signs(s: &str) -> String {
+            ["<", ">", "&", "'", "+"].iter().fold(json(s), |t, c| t.replace(c, &esc(&format!("{:04X}", c.as_bytes()[0]))))
+        }
+        fn query(s: &str) -> String {
+            let kept = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+            s.bytes().map(|b| if kept(b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+        }
+        fn xml(s: &str) -> String {
+            s.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;").replace('\'', "&#39;").replace('\n', "&#xA;")
+        }
+        let writers: [fn(&str) -> String; 7] =
+            [str::to_string, json, |s| json(s).replace('/', "\\/"), signs, query, |s| query(s).replace("%20", "+"), xml];
+        for value in [
+            "postgres://app:p%40ss-K15@db.internal:5432/app?sslmode=require",
+            "https://files.example/in?sv=2024&sig=Zm9v%2BbarK16%3D&se=2027",
+            "-----BEGIN KEY-----\nMIIEv/AIB+DANBK17==\n-----END KEY-----\n",
+            r"-----BEGIN KEY-----\nMIIEv/AIB+DANBK18==\n-----END KEY-----\n",
+            r#"{"type":"account","key":"-----BEGIN-----\nMIIE/K19\n-----END-----\n","id": 7}"#,
+            "correct horse battery K20",
+            r"DOMAIN\svc_account+K21",
+            "aB3$&amp;kL9&lt;K22 é",
+        ] {
+            for first in &writers {
+                for second in &writers {
+                    let given = format!("see: {} (end)", second(&first(value)));
+                    // masked when a rule on names masks some of it too: the password of a URL
+                    let shown = text(&given, &[value], false).replace(MASKED, TAKEN_OUT);
+                    assert_eq!(shown, "see: <secret> (end)", "{value} in {given}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_reads_as_each_text_that_its_escapes_give() {
+        let forms = |value: &str| -> Vec<String> {
+            read_forms(value.as_bytes()).iter().map(|form| String::from_utf8_lossy(form).into_owned()).collect()
+        };
+        // one with neither an escape nor a space reads as it is
+        for value in ["Xk9fQ2pL", "a+b/c=d", "user", "mot-de-passé"] {
+            assert!(forms(value).is_empty(), "{value}");
+        }
+        assert_eq!(forms("a%2Fb%252Fc"), ["a/b%2Fc", "a/b/c"]);
+        assert_eq!(forms("horse battery"), ["horse+battery"]);
+        assert_eq!(forms(r"a%20b\nc d"), ["a b\nc d", r"a%20b\nc+d", "a+b\nc+d"]);
+        // too little of it to be looked for
+        assert!(forms("%41%42%43").is_empty());
+        // what a value reads as is plain by its own characters
+        assert_eq!(text("%75ser, username and user", &["%75ser"], false), "<secret>, username and <secret>");
+        assert_eq!(text("xhunter2", &["hunter%32"], false), "x<secret>");
+        // and the start of it goes from the end of a cut text
+        assert_eq!(text("got p@ss-K2", &["p%40ss-K23"], true), "got ");
+        assert_eq!(text("got p@ss-K2…", &["p%40ss-K23"], false), "got <secret>…");
+        // a JSON document that a text reads differently is found as one
+        let (document, read) = (r#"{"k":"a%2Fb-K24"}"#, r#"{"k":"a/b-K24"}"#);
+        assert_eq!(input_of(read.as_bytes(), &[document]), "<secret>");
+        // and so is one that is a document only once it is read
+        let escaped = read.replace('"', "\\\"");
+        assert_eq!(input_of(read.as_bytes(), &[&escaped]), "<secret>");
+        // the fast path tells of it, as it does of the value
+        for (value, given) in [("p%40ss-K23", "p@ss-K23"), ("horse battery", "horse+battery"), (r"q\\\/ss-K25", r"q\/ss-K25")] {
+            shown_by_each_path(value, given, "<secret>", false);
+        }
+    }
+
+    #[test]
+    fn a_value_that_holds_escapes_is_found_as_older_masks_left_it() {
+        // masks that knew the first one left the second one so, in a text
+        // that writes the second as it reads
+        let (first, second) = ("Kc3-first-value-0091", "a%2Fb;Kc3-first-value-0091;c d");
+        for given in ["a%2Fb;<secret>;c d", "a/b;<secret>;c d", "a/b;<secret>;c+d"] {
+            assert_eq!(masked_again(&[first, second], given, false), "<secret>", "{given}");
+        }
+        // one that holds another where it writes an escape: as these masks
+        // leave it, and as masks that look for the value alone do
+        let (inner, longer) = (r#""tail-K28\n"#, r#"Dq-first\"tail-K28\n"#);
+        assert_eq!(text(longer, &[inner], false), "Dq-first<secret>");
+        for given in ["Dq-first<secret>", r"Dq-first\<secret>", r"Dq-first\\<secret>"] {
+            assert_eq!(masked_again(&[longer, inner], given, false), "<secret>", "{given}");
+        }
+        let (inner, longer) = ("/inner-K29", "first%2Finner-K29;last");
+        assert_eq!(text(longer, &[inner], false), "first<secret>;last");
+        assert_eq!(masked_again(&[longer, inner], "first<secret>;last", false), "<secret>");
+        // a value is not one of those that it holds as they read
+        assert_eq!(masked_again(&["a%2Fb%252Fc-K26", first], "a/b%2Fc-K26", false), "<secret>");
+    }
+
+    #[test]
     fn a_text_cut_inside_an_escape_loses_the_start_of_a_vault_value() {
         let value = "abcdef+ghijK13";
         for error in [
@@ -5584,7 +6425,8 @@ mod tests {
             t
         }
         fn vault_number(&mut self) -> u64 {
-            let v = 7_000_000_000 + self.rng.below(1_000_000_000);
+            // twelve digits: a shorter one is plain, and stays in `[1,<it>]` read as a text
+            let v = 700_000_000_000 + self.rng.below(100_000_000_000);
             self.vault.push(v.to_string());
             v
         }

@@ -454,10 +454,28 @@ fn an_api_request_reads_its_query_and_its_path_decoded() {
         "# flow: get_order\napi \"GET /orders/{id}\"\nrespond 200, {id: id}\n",
     )
     .unwrap();
-    let (_, params, _) = match_api_route(&root, "GET", "orders/a%20b%2Fc").unwrap().unwrap();
+    let (_, params, path, _) = match_api_route(&root, "GET", "orders/a%20b%2Fc").unwrap().unwrap();
+    assert_eq!(path, "/orders/a%20b%2Fc", "a parameter is recorded as it came");
     assert_eq!(params, vec![("id".to_string(), "a b/c".to_string())], "an encoded / stays inside its parameter");
     assert!(match_api_route(&root, "GET", "%6Frders/1").unwrap().is_some(), "a literal segment is matched decoded");
     assert!(match_api_route(&root, "GET", "orders/a/c").unwrap().is_none(), "a / as sent separates segments");
+    fs::write(
+        root.join("flows").join("reset.vjs"),
+        "# flow: reset\napi \"GET /reset/{token}/{user}/{apiKey}\"\nrespond 200, {user: user}\n",
+    )
+    .unwrap();
+    let (_, params, path, _) = match_api_route(&root, "GET", "reset//t%2F1/a%40b/k-2/").unwrap().unwrap();
+    assert_eq!(params[0], ("token".to_string(), "t/1".to_string()), "the flow reads the parameter as sent");
+    assert_eq!(path, "/reset//<masked>/a%40b/<masked>/", "the record keeps no credential's parameter");
+    fs::write(
+        root.join("flows").join("config.vjs"),
+        "# flow: config\napi \"PUT /config/{name}/{value}\"\nrespond 200, {}\n",
+    )
+    .unwrap();
+    let (_, params, path, _) = match_api_route(&root, "PUT", "config/DB_PASSWORD/tok-made-up-77").unwrap().unwrap();
+    assert_eq!((params[1].1.as_str(), path.as_str()), ("tok-made-up-77", "/config/DB_PASSWORD/<masked>"));
+    let (_, _, path, _) = match_api_route(&root, "PUT", "config/colour/blue").unwrap().unwrap();
+    assert_eq!(path, "/config/colour/blue");
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -739,8 +757,8 @@ fn flow_emits_detects_bus_writers() {
     // A': a DYNAMIC subject (lowercase local, invisible to emit_subjects).
     w("dyn.vjs", "api \"GET /thing\"\ns = \"vx.leak\"\nemit s, {x: 1}\nrespond 200, {ok: true}\n");
     // A'': invoke of a service (which may emit) — statement-level, in a respond
-    // arg, and nested in a dict value. All are invisible to emit_subjects and
-    // (for the nested one) to prog.invokes, yet all can write the bus.
+    // arg, and nested in a dict value. All are invisible to emit_subjects, yet
+    // all can write the bus.
     w("inv_stmt.vjs", "api \"GET /thing\"\ninvoke notify(m: 1)\nrespond 200, {ok: true}\n");
     w("inv_respond.vjs", "api \"GET /thing\"\nrespond 200, invoke notify(m: 1)\n");
     w("inv_nested.vjs", "api \"GET /thing\"\nx = {a: invoke notify(m: 1)}\nrespond 200, {ok: true}\n");
@@ -757,12 +775,11 @@ fn flow_emits_detects_bus_writers() {
     let dyn_prog = vjs::parse(&std::fs::read_to_string(root.join("flows").join("dyn.vjs")).unwrap()).unwrap();
     assert!(dyn_prog.emit_subjects.is_empty(), "dynamic subject is invisible to emit_subjects");
     assert!(flow_writes_bus(&root, "flows/dyn.vjs"), "a dynamic-subject emit still writes the bus (A')");
-    // invoke in any position writes the bus (A''); the nested case is invisible
-    // even to prog.invokes (statement-level static list).
+    // invoke in any position writes the bus (A''), and prog.invokes names it.
     assert!(flow_writes_bus(&root, "flows/inv_stmt.vjs"), "a statement invoke can emit (A'')");
     assert!(flow_writes_bus(&root, "flows/inv_respond.vjs"), "an invoke in a respond arg can emit (A'')");
     let nested = vjs::parse(&std::fs::read_to_string(root.join("flows").join("inv_nested.vjs")).unwrap()).unwrap();
-    assert!(nested.invokes.is_empty(), "a nested invoke is invisible to prog.invokes");
+    assert_eq!(nested.invokes, ["notify"], "a nested invoke is listed");
     assert!(flow_writes_bus(&root, "flows/inv_nested.vjs"), "an invoke nested in a value can emit (A'')");
     // a path escaping root resolves to no flow → treated as non-emitting (the
     // top-level method gate and guard_path already bar it from running).

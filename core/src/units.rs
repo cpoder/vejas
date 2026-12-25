@@ -298,16 +298,44 @@ pub(crate) fn mtime_of(path: &Path) -> u64 {
 
 // ───────────────────────── package scan ─────────────────────────
 
-pub(crate) fn package_enabled(pkg_dir: &Path) -> bool {
-    let manifest = pkg_dir.join("package.vjs");
-    if let Ok(src) = fs::read_to_string(&manifest) {
-        if let Ok(prog) = vjs::parse(&src) {
-            if let Some(e) = prog.surface.iter().find(|e| e.name == "ENABLED") {
-                return e.value.as_bool().unwrap_or(true);
-            }
-        }
+/// Whether the package in `pkg_dir` is switched on. An error is a manifest
+/// that cannot be read as meant: its package is refused. No manifest, or no
+/// `ENABLED` in it, is on.
+pub(crate) fn package_state(pkg_dir: &Path) -> Result<bool, String> {
+    let pkg = pkg_dir.file_name().unwrap_or_default().to_string_lossy();
+    let manifest = format!("packages/{pkg}/package.vjs");
+    let src = match fs::read_to_string(pkg_dir.join("package.vjs")) {
+        Ok(src) => src,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(format!("{manifest}: cannot be read: {e}")),
+    };
+    let prog = vjs::parse(&src).map_err(|e| format!("{manifest}: {e}"))?;
+    let written = prog.surface.iter().find(|e| e.name == "ENABLED").map(|e| &e.value);
+    match (prog.sets("ENABLED"), written) {
+        (0, _) => Ok(true),
+        (1, Some(Value::Bool(on))) => Ok(*on),
+        (1, Some(other)) => Err(format!("{manifest}: ENABLED is true or false, not {other}")),
+        _ => Err(format!("{manifest}: ENABLED is true or false, written once as it is")),
     }
-    true
+}
+
+pub(crate) fn package_enabled(pkg_dir: &Path) -> bool {
+    matches!(package_state(pkg_dir), Ok(true))
+}
+
+/// Each package under `root` that does not simply run, by its folder: false
+/// is switched off, an error why it is refused.
+pub(crate) fn packages_not_running(root: &Path) -> HashMap<PathBuf, Result<bool, String>> {
+    let Ok(pkgs) = fs::read_dir(root.join("packages")) else { return HashMap::new() };
+    pkgs.flatten()
+        .map(|p| p.path())
+        .filter(|dir| dir.is_dir())
+        .map(|dir| {
+            let state = package_state(&dir);
+            (dir, state)
+        })
+        .filter(|(_, state)| *state != Ok(true))
+        .collect()
 }
 
 pub(crate) fn scan_units(dir: &Path, pkg: &str, kind: Kind, out: &mut Vec<Spec>) {
@@ -341,7 +369,12 @@ pub(crate) fn scan_units(dir: &Path, pkg: &str, kind: Kind, out: &mut Vec<Spec>)
     }
 }
 
+/// The units of the files, those of a refused package among them.
 pub(crate) fn scan_all(root: &Path) -> Vec<Spec> {
+    scan_packages(root, &packages_not_running(root))
+}
+
+fn scan_packages(root: &Path, not_running: &HashMap<PathBuf, Result<bool, String>>) -> Vec<Spec> {
     let mut out = Vec::new();
     scan_units(&root.join("flows"), "default", Kind::Flow, &mut out);
     scan_units(&root.join("connectors"), "default", Kind::Connector, &mut out);
@@ -353,7 +386,7 @@ pub(crate) fn scan_all(root: &Path) -> Vec<Spec> {
                 continue;
             }
             let pkg = p.file_name().to_string_lossy().to_string();
-            if !package_enabled(&dir) {
+            if not_running.get(&dir) == Some(&Ok(false)) {
                 continue;
             }
             scan_units(&dir.join("flows"), &pkg, Kind::Flow, &mut out);
@@ -1058,8 +1091,8 @@ fn restart_versioned(registry: &Registry, root: &Path) {
 pub(crate) fn restart_unit(registry: &Registry, root: &Path, name: &str) -> bool {
     RELOADS.alone(|| {
         let all = scan_all(root);
-        // refused at load: it stays so (`durable_clashes`)
-        if durable_clashes(&all).contains_key(name) {
+        // refused at load: it stays so
+        if unloaded(&all, &packages_not_running(root)).contains_key(name) {
             return false;
         }
         let Some(spec) = all.into_iter().find(|s| s.name == name) else {
@@ -1112,13 +1145,57 @@ pub(crate) fn makes_consumer(spec: &Spec) -> bool {
     }
 }
 
-/// The files of the units not loaded because they read the durable consumer
-/// of another (`durable_clashes`): they serve nothing, no api route and no
-/// tool, as their unit runs nothing.
-pub(crate) fn not_loaded(root: &Path) -> HashSet<PathBuf> {
-    let all = scan_all(root);
-    let clashes = durable_clashes(&all);
-    all.into_iter().filter(|spec| clashes.contains_key(&spec.name)).map(|spec| spec.path).collect()
+/// The units of `specs` that are not loaded, each with why: those of a
+/// refused package, and, of the others, those that read the durable consumer
+/// of another (`durable_clashes`).
+pub(crate) fn unloaded(specs: &[Spec], not_running: &HashMap<PathBuf, Result<bool, String>>) -> HashMap<String, String> {
+    // packages/<pkg>/<flows|connectors|detects>/<file>
+    let refusal = |spec: &Spec| not_running.get(spec.path.parent()?.parent()?)?.as_ref().err();
+    // a path is taken apart only where a package does not run: the api
+    // routes are read at each request
+    let refused = if not_running.is_empty() { &[] } else { specs };
+    let mut out: HashMap<String, String> =
+        refused.iter().filter_map(|spec| Some((spec.name.clone(), refusal(spec)?.clone()))).collect();
+    let others: Vec<Spec>;
+    let specs = if out.is_empty() {
+        specs
+    } else {
+        others = specs.iter().filter(|spec| !out.contains_key(&spec.name)).cloned().collect();
+        &others
+    };
+    for (name, other) in durable_clashes(specs) {
+        let Some(spec) = specs.iter().find(|spec| spec.name == name) else { continue };
+        let why = format!(
+            "not loaded: it reads the durable consumer {} as {other} does; rename one of the two files",
+            reads(spec)
+        );
+        out.insert(name, why);
+    }
+    out
+}
+
+/// The files that serve an api route or a tool: those of `vjs_files`, without
+/// the ones whose name starts with `_`, those of a package that does not run
+/// and those of the units not loaded (`unloaded`).
+pub(crate) fn serving_files(root: &Path) -> Vec<(PathBuf, String)> {
+    let not_running = packages_not_running(root);
+    let all = scan_packages(root, &not_running);
+    let refused = unloaded(&all, &not_running);
+    let refused: HashSet<&Path> = if refused.is_empty() {
+        HashSet::new()
+    } else {
+        all.iter().filter(|spec| refused.contains_key(&spec.name)).map(|spec| spec.path.as_path()).collect()
+    };
+    let mut files = vjs_files(root);
+    files.retain(|(path, _)| {
+        let name = path.as_os_str().as_encoded_bytes().rsplit(|b| *b == std::path::MAIN_SEPARATOR as u8).next();
+        !name.is_some_and(|name| name.starts_with(b"_"))
+            && !refused.contains(path.as_path())
+            // flows/ or services/ of the root, or of a package
+            && (not_running.is_empty()
+                || !path.parent().and_then(Path::parent).is_some_and(|dir| not_running.contains_key(dir)))
+    });
+    files
 }
 
 /// What a reload answers: the units it found, those it started and those it
@@ -1242,8 +1319,12 @@ pub(crate) fn reload(registry: &Registry, root: &Path) -> Counts {
 pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
     // before any unit starts: a reference that clashes resolves for none
     secrets::declare(secrets_inventory(root).into_iter().map(|(reference, _)| reference));
-    let all = scan_all(root);
-    let clashes = durable_clashes(&all);
+    let not_running = packages_not_running(root);
+    let all = scan_packages(root, &not_running);
+    let not_loaded = unloaded(&all, &not_running);
+    for why in not_running.values().filter_map(|state| state.as_ref().err()) {
+        eprintln!("[vejas] {why}");
+    }
     let mut wanted: HashMap<String, Spec> = HashMap::new();
     for spec in all {
         wanted.insert(spec.name.clone(), spec);
@@ -1254,9 +1335,17 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
     for why in refused {
         eprintln!("[vejas] {why}");
     }
+    // Routes that another file keeps: a flow refuses its own as it starts
+    // (`supervise_vjs`), so one whose answer changed starts again. A service
+    // is no unit, and is named here.
+    let routes = route_refusals(root).unwrap_or_default();
+    for (path, why) in routes.iter().filter(|(path, _)| wanted.values().all(|spec| spec.path != **path)) {
+        eprintln!("[vejas] {}: {why}", unit_rel(root, path).unwrap_or_default());
+    }
     let mut started = 0;
     let mut stopped = 0;
-    let current: HashMap<String, (bool, u64)> = {
+    // of each unit: whether it is stopped, its file's time, and the route refusal it shows
+    let current: HashMap<String, (bool, u64, Option<String>)> = {
         let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for (name, handle) in reg.iter() {
             if !wanted.contains_key(name) && !handle.stop.load(Ordering::SeqCst) {
@@ -1265,7 +1354,11 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
             }
         }
         reg.iter()
-            .map(|(n, h)| (n.clone(), (h.stop.load(Ordering::SeqCst), h.spec.mtime)))
+            .map(|(n, h)| {
+                let state = h.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let refused = state.last_error.clone().filter(|why| why.starts_with("its route, "));
+                (n.clone(), (h.stop.load(Ordering::SeqCst), h.spec.mtime, refused))
+            })
             .collect()
     };
     // Every run this reload replaces is told to stop before any unit starts:
@@ -1275,11 +1368,7 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
     let mut refusals: Vec<(Spec, String)> = Vec::new();
     let mut starts: Vec<Spec> = Vec::new();
     for (name, spec) in &wanted {
-        if let Some(other) = clashes.get(name) {
-            let why = format!(
-                "not loaded: it reads the durable consumer {} as {other} does; rename one of the two files",
-                reads(spec)
-            );
+        if let Some(why) = not_loaded.get(name) {
             let said = {
                 let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 match reg.get(name) {
@@ -1293,15 +1382,18 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
                 }
             };
             if !said {
-                eprintln!("[vejas] {name}: {why}");
-                refusals.push((spec.clone(), why));
+                // a package's refusal is said above, once for the package
+                if !not_running.values().any(|state| state.as_ref().err() == Some(why)) {
+                    eprintln!("[vejas] {name}: {why}");
+                }
+                refusals.push((spec.clone(), why.clone()));
             }
             continue;
         }
         let restart = match current.get(name) {
             None => true,
-            Some((true, _)) => true,
-            Some((false, old_mtime)) if *old_mtime != spec.mtime => {
+            Some((true, ..)) => true,
+            Some((false, old_mtime, refused)) if *old_mtime != spec.mtime || refused.as_ref() != routes.get(&spec.path) => {
                 if let Some(handle) = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(name) {
                     handle.stop.store(true, Ordering::SeqCst);
                 }

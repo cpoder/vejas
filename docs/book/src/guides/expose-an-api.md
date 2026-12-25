@@ -131,10 +131,45 @@ respond 200, {id: id, status: "shipped"}
   it named and the flow was not given in `request.withheld_headers`. A value
   the flow passes on, in its answer or an emit, shows there as the flow
   wrote it, masked by its key as any value is: name a header for what the
-  flow reads in it, not to forward it.
+  flow reads in it, not to forward it. In the record's `request.path`, a
+  parameter whose name reads as a credential's (`/reset/{token}`), or that
+  the masks take out of `request.params`, is `<masked>`; the flow reads it as
+  sent.
 - A path parameter named `event` or `request` is read as
   `request.params.event`, and a body field named `request` as
   `event.request`: those two names are the runtime's.
+- A run answers once, and `respond` does not end it: a second `respond` fails
+  the run, and nothing it emitted leaves. Write a guard with an `else`:
+
+  ```
+  # flow: order_create
+  api "POST /orders"
+
+  if customer == null:
+    respond 400, {error: "no customer"}
+  else:
+    emit "vx.orders.created", {customer: customer}
+    respond 201, {customer: customer}
+  end
+  ```
+
+  A `respond` in a `try` that failed is undone with the rest of the `try`, so
+  its `catch` may answer. The check of a flow warns about a `respond` that a
+  run may reach after another, and refuses one that follows another with
+  nothing in between.
+- The status is a whole number from 200 to 599; anything else fails the run,
+  and a literal that is none is refused at load. In a `catch`, `e.status` is
+  null when the system gave no answer: `respond e.status ?? 503, {why: e.error}`.
+- A run that reaches no `respond` is answered `202 {"ok": true}`, and
+  `openapi.json` says 202 for a flow that has none.
+- Of two routes that match a path, the one with a literal segment where the
+  other has a parameter wins, from the left: `/users/search` before
+  `/users/{id}`. Two files with one verb and one shape are one route: the first
+  in the order of the files keeps it, and the other is refused, with the reason
+  in `/topology` and in the log.
+- A file whose name starts with `_`, a file of a package switched off
+  (`ENABLED = false` in its `package.vjs`) and a unit that is not loaded serve
+  no route and no tool.
 - `respond` is the HTTP answer, sent once the bus has confirmed the run's
   `emit`s, so a caller told 2xx can count on them. When the bus does not
   confirm them, the answer is 503 and the caller sends the request again;

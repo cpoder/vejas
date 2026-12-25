@@ -44,6 +44,11 @@ Consumers must be idempotent or
 carry a dedup key; the transport invariants are CI-tested on a live bus
 (FIFO, redelivery→cap→DLQ, kill -9 no-loss, reconnection).
 
+A flow that calls a system, a sink and a unit that holds keep what they have
+in hand in progress, so `VEJAS_ACK_WAIT_SECS` bounds none of their calls. It
+is how long the bus takes to give a message again when the one that had it
+died or lost the bus.
+
 A flow that stops, for an edit, a promote, a reload or the end of the runtime,
 settles what it ran and gives the other messages it took back to the bus at
 once, first to last. The flow as it starts again, or another instance, takes

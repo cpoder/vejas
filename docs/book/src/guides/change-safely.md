@@ -33,10 +33,8 @@ A rollback reads the audit's records of that file and that key, and takes
 back the newest promote that no rollback took back yet. So after 1, then 2,
 then 3, a first rollback gives 2, a second gives 1, and a third says that
 there is nothing before. To go forward again, promote the value. A key that
-a promote added is removed by its rollback. A value that the audit did not
-keep, because it reads as a credential, is not put back: the answer names
-the key, and you set it by hand. A rollback that would change nothing says
-so.
+a promote added is removed by its rollback. A rollback that would change
+nothing says so.
 
 A rollback writes what a promote writes: the file, or a version in a cluster
 and where the flow runs one. When the version has nothing else of its own,
@@ -47,6 +45,11 @@ from (`parent`), so this holds too when a later promote replaced the version
 before it was evicted.
 An instance whose file is not the one the version was made from refuses the
 rollback (409): ask an instance that runs the version.
+
+The audit record goes through the masks: a value that reads as a credential
+is not kept in it, and a rollback to such a value writes nothing and asks you
+to set it by hand. The record names in `masked` which of `before` and `after`
+were not kept.
 
 ## Bigger changes: time-travel and canary
 

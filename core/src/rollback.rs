@@ -270,6 +270,10 @@ mod tests {
         let masked = json!({"file": FILE, "name": "PRICE", "key": "-", "before": "<masked>", "after": "<masked>", "masked": ["before", "after"]});
         let why = back(&[masked.clone()], &price(2), &price(2), false, true).unwrap_err();
         assert!(why.contains("PRICE: its former value was not kept"), "{why}");
+        // the newest that stands, once the one after it was taken back
+        let after = [masked.clone(), promote(5, 2), rollback(2, 5)];
+        let why = back(&after, &price(2), &price(2), false, true).unwrap_err();
+        assert!(why.contains("PRICE: its former value was not kept"), "{why}");
         // the file holds it, when the step is a version's last
         assert!(back(&[masked], &price(1), &price(2), true, true).unwrap().gives_file);
     }
