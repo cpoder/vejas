@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use vejas_connector::settings::letters_apart;
 use crate::canary::envelope_given;
 use crate::detects::check_detect;
 use crate::flows::refuse_what_no_sink_carries;
@@ -123,22 +124,6 @@ fn unknown(name: &str) -> String {
     format!("`{name}` is no {kind} of vejas-runtime{meant}")
 }
 
-/// How many letters to add, take out or change to go from one word to the other.
-fn letters_apart(from: &str, to: &str) -> usize {
-    let to: Vec<char> = to.chars().collect();
-    // the distances from what was read of `from` to each beginning of `to`
-    let mut row: Vec<usize> = (0..=to.len()).collect();
-    for (i, letter) in from.chars().enumerate() {
-        let mut diagonal = std::mem::replace(&mut row[0], i + 1);
-        for (j, other) in to.iter().enumerate() {
-            let changed = diagonal + usize::from(letter != *other);
-            diagonal = row[j + 1];
-            row[j + 1] = changed.min(diagonal + 1).min(row[j] + 1);
-        }
-    }
-    row[to.len()]
-}
-
 /// The usage: what no argument does, then each command on a line.
 pub(crate) fn usage() -> String {
     let rows: Vec<(String, &str)> =
@@ -210,6 +195,7 @@ fn check(files: &[PathBuf], verdict: fn(&Path, &str) -> Result<Vec<String>, Stri
 /// The verdict on a script, and its warnings.
 fn check_script(file: &Path, src: &str) -> Result<Vec<String>, String> {
     let prog = vjs::parse(src)?;
+    crate::connectors::manifest::check(&prog)?;
     let project = project_of(file);
     let pkg = pkg_of_path(&project, file);
     // the arguments of its invokes, against the services of its project

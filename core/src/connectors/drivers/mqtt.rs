@@ -8,7 +8,7 @@ use vejas_connector::{bus, dlq, lease, publish_with, Envelope, Failed, HopEvent}
 
 use std::sync::LazyLock;
 use vejas_connector::hold::HOLD;
-use vejas_connector::settings::{joined, needed, setting, text, whole, Kind, Setting};
+use vejas_connector::settings::{joined, needed, setting, text, whole, Kind as Takes, Setting};
 use crate::connectors::http_client::PROBE;
 use crate::connectors::{Ctx, Driver};
 use crate::health;
@@ -197,7 +197,7 @@ const BROKER_SETTINGS: &[Setting] = &[
     text("USERNAME", "the user"),
     text("PASSWORD", "its password, given with secret()"),
     whole("KEEPALIVE_SECS", 1, 65_535, 30, "the keepalive of the session"),
-    setting("TLS", Kind::Switch { default: false }, "speak TLS"),
+    setting("TLS", Takes::Switch { default: false }, "speak TLS"),
 ];
 
 static MQTT_IN: &[Setting] = BROKER_SETTINGS;

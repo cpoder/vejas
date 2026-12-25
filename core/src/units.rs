@@ -881,12 +881,15 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
     let subj_root = vejas_connector::names::here().root.clone();
     let mut delay = Duration::from_secs(1);
     let stop = Arc::new(AtomicBool::new(true));
+    // the reason its manifest was last refused for, which the log says once
+    let mut said = None;
     loop {
         if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
             break;
         }
         health::run_starts(&handle.spec.name);
         let began = Instant::now();
+        let mut refused = false;
         let attempt = contained(|| -> Result<(), String> {
             let src = fs::read_to_string(&handle.spec.path).map_err(|e| e.to_string())?;
             let prog = vjs::parse(&src)?;
@@ -902,23 +905,19 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
             // manifest's UPPERCASE variables are the driver's config.
             let mut cfg_engine =
                 vjs::Engine::live(root.clone(), handle.spec.pkg.clone());
-            let cfg_ctx = vjs::run(&prog, &Value::Object(serde_json::Map::new()), &mut cfg_engine)?;
-            let mut config = serde_json::Map::new();
-            for (k, v) in cfg_ctx.vars {
-                if k != "event"
-                    && k.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit())
-                    && k.chars().any(|c| c.is_ascii_uppercase())
-                {
-                    config.insert(k, v);
-                }
-            }
-            let config = connectors::Config(config);
+            let table = driver.settings();
+            let config = connectors::manifest::read(&prog, &driver_name, table, &mut cfg_engine)?
+                .map_err(|e| {
+                    refused = true;
+                    e
+                })?;
             // what a sink asks while its system is down (ADR-0040)
             let health = if driver.kind().starts_with("sink") {
                 connectors::answer::health(&config, connectors::SINK_TIMEOUT_MS)?
             } else {
                 None
             };
+            said = None;
             let status = format!("running ({})", driver.kind());
             set_state(&handle, |st| {
                 st.status = status.clone();
@@ -999,9 +998,12 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                 thread::sleep(Duration::from_millis(300));
             }
             Err(e) => {
-                eprintln!("[vejas] connector {}: {e}", handle.spec.name);
+                if !refused || said.as_ref() != Some(&e) {
+                    eprintln!("[vejas] connector {}: {e}", handle.spec.name);
+                    said = refused.then(|| e.clone());
+                }
                 set_state(&handle, |st| {
-                    st.status = "restarting".into();
+                    st.status = if refused { "failed" } else { "restarting" }.into();
                     st.restarts += 1;
                     st.last_error.say(Some(e));
                 });

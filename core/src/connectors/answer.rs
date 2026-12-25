@@ -284,6 +284,12 @@ fn pieces(template: &str) -> Result<Vec<Piece<'_>>, String> {
     Ok(out)
 }
 
+/// The `{name}`s of a URL: none of one that is not well written.
+pub(super) fn names(template: &str) -> Vec<String> {
+    let pieces = pieces(template).unwrap_or_default().into_iter();
+    pieces.filter_map(|piece| if let Piece::Name(name) = piece { Some(name.to_string()) } else { None }).collect()
+}
+
 /// Whether arguments named `args` fit a service whose URL is `template` and
 /// whose declaration names `settings` (ADR-0032, point 1). Each `{name}` of the
 /// URL is an argument or a setting, and each argument but `body` fills one, so

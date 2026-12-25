@@ -13,7 +13,7 @@ use vejas_connector::clock::epoch_secs;
 use vejas_connector::{publish_with, subject, Host, RUNNING};
 
 use std::sync::LazyLock;
-use vejas_connector::settings::{joined, setting, whole, Kind, Setting};
+use vejas_connector::settings::{joined, setting, whole, Kind as Takes, Setting};
 use crate::signature::SIGNATURE;
 use crate::bus;
 use crate::connectors::slot::Slot;
@@ -28,12 +28,12 @@ static HTTP_IN: LazyLock<Vec<Setting>> = LazyLock::new(|| {
         whole("MAX_CONNECTIONS", 1, 65_535, 512, "past it, a 503"),
         setting(
             "ALLOW",
-            Kind::Texts,
+            Takes::Texts,
             "the subject suffixes a request may publish to, each with what is under it; unset, any; [] allows none",
         ),
         setting(
             "API_HEADERS",
-            Kind::Texts,
+            Takes::Texts,
             "request headers that go on the bus beside accept, content-type, idempotency-key, user-agent, \
              x-correlation-id and x-request-id, never one whose name reads as a credential",
         ),

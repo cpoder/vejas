@@ -896,7 +896,7 @@ mod tests {
     use serde_json::{json, Map, Value};
 
     use super::*;
-    use crate::connectors::Config;
+    use super::super::KAFKA_OUT;
 
     fn ctx(pairs: &[(&str, Value)]) -> Result<Ctx, String> {
         let mut m = Map::new();
@@ -917,7 +917,7 @@ mod tests {
             host: crate::connectors::host(),
             acts: Default::default(),
             health: None,
-        }
+        })
     }
 
     #[test]

@@ -246,13 +246,16 @@ pub(crate) fn proposed_source(kind: &str, payload: &Value, before: &str) -> Resu
     match kind {
         "version" => {
             let candidate = payload["candidate"].as_str().ok_or("payload.candidate required")?;
-            vjs::parse(candidate).map_err(|e| format!("the candidate does not parse: {e}"))?;
+            let prog = vjs::parse(candidate).map_err(|e| format!("the candidate does not parse: {e}"))?;
+            crate::connectors::manifest::check(&prog)?;
             Ok(candidate.to_string())
         }
         "set_literal" => {
             let name = payload["name"].as_str().ok_or("payload.name required")?;
             let key = vjs::edit_key(&payload["key"])?;
-            vjs::set_literal(before, name, key, &payload["value"])
+            let after = vjs::set_literal(before, name, key, &payload["value"])?;
+            crate::connectors::manifest::check_source(&after)?;
+            Ok(after)
         }
         other => Err(format!("unknown proposal kind {other:?}")),
     }

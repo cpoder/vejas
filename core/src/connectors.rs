@@ -28,6 +28,7 @@ mod audit;
 mod drivers;
 mod host;
 mod http_client;
+pub(crate) mod manifest;
 mod process;
 mod schedule;
 mod slot;

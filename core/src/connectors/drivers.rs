@@ -54,13 +54,19 @@ pub fn driver_for(name: &str) -> Option<Box<dyn Driver>> {
     }
 }
 
-pub fn catalog() -> Vec<(&'static str, &'static str, &'static str)> {
+/// Each driver: its name, its kind, and what it does with each of its settings.
+pub fn catalog() -> Vec<(&'static str, &'static str, String)> {
     [
         "http-in", "timer", "http-poll", "oauth-poll", "slack-out", "http-out",
         "exec-source", "exec-sink", "exec-stream-source", "exec-rpc",
         "mqtt-in", "mqtt-out", "kafka-in", "kafka-out",
     ]
     .iter()
-    .filter_map(|n| driver_for(n).map(|d| (*n, d.kind(), d.about())))
+    .filter_map(|n| {
+        driver_for(n).map(|d| {
+            let settings: Vec<String> = d.settings().iter().map(|s| s.line()).collect();
+            (*n, d.kind(), format!("{} Settings: {}.", d.about(), settings.join("; ")))
+        })
+    })
     .collect()
 }

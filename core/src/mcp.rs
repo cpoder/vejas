@@ -250,7 +250,7 @@ pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Valu
             // validate before writing: .vjs must parse, .json (fixtures) must be JSON
             if p.ends_with(".vjs") {
                 code_within("the content", content)?;
-                vjs::parse(content)?;
+                crate::connectors::manifest::check_source(content)?;
             } else if p.ends_with(".json") {
                 serde_json::from_str::<Value>(content)
                     .map_err(|e| format!("fixture must be valid JSON: {e}"))?;

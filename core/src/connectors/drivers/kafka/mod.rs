@@ -912,7 +912,6 @@ mod tests {
     use serde_json::Map;
 
     use super::*;
-    use crate::connectors::Config;
 
     fn ctx(pairs: &[(&str, Value)]) -> Result<Ctx, String> {
         let mut m = Map::new();
@@ -933,7 +932,7 @@ mod tests {
             host: crate::connectors::host(),
             acts: Default::default(),
             health: None,
-        }
+        })
     }
 
     #[test]
