@@ -101,7 +101,7 @@ use vejas_connector::envelope::{self, Carries, Envelope, Sends};
 use vejas_connector::environment;
 use vejas_connector::lease;
 use vejas_connector::names;
-use vejas_connector::{Ctx, Taken, RUNNING};
+use vejas_connector::{secrets_of, store_fitted, Ctx, Gave, Stores, Taken, RUNNING};
 mod link;
 mod sink;
 mod tls;
@@ -187,28 +187,16 @@ pub trait AmqpSource {
     fn reject(&mut self, tag: u64) -> Result<(), String>;
 }
 
-/// The bus, as a source uses it: what fits, a publish that waits for the
-/// stream, and a letter for a message it can never store. Abstracted so the
-/// source loop can be tested without a server.
-pub trait SourceBus {
-    fn max_payload(&self) -> usize;
-    fn fits(&self, len: usize, envelope: &Envelope) -> bool;
-    fn store(&self, subject: &str, body: &[u8], envelope: &Envelope) -> Result<bus::Stored, bus::Refusal>;
+/// The bus, as a source uses it: what [`Stores`] does, and a letter for a
+/// message it can never store. Abstracted so the source loop can be tested
+/// without a server.
+pub trait SourceBus: Stores {
     /// A dead letter without the body: where the message was going, why, its
     /// size and where it came from.
     fn park(&self, unit: &str, subject: &str, why: &str, size: usize, from: &[(&str, &str)]) -> Result<(), String>;
 }
 
 impl SourceBus for bus::JetStream {
-    fn max_payload(&self) -> usize {
-        bus::JetStream::max_payload(self)
-    }
-    fn fits(&self, len: usize, envelope: &Envelope) -> bool {
-        bus::JetStream::fits(self, len, envelope)
-    }
-    fn store(&self, subject: &str, body: &[u8], envelope: &Envelope) -> Result<bus::Stored, bus::Refusal> {
-        self.publish_carrying(subject, body, envelope)
-    }
     fn park(&self, unit: &str, subject: &str, why: &str, size: usize, from: &[(&str, &str)]) -> Result<(), String> {
         dlq::unkept_to_dlq(self, unit, subject, why, size, from)
     }
@@ -314,22 +302,15 @@ enum Note {
     EarlyTime,
     /// An id past AMQP's 255 bytes, which goes hashed.
     LongId,
-    /// A source's message whose headers did not fit on the bus with its body.
-    NoHeaders,
-    /// A source's message whose time or id did not fit on the bus with its body.
-    BodyAlone,
+    /// A source's message that did not fit on the bus with all it carries.
+    Gave(Gave),
 }
 
 impl Note {
     /// The line for the messages on `subject`, or from the queue a source reads.
     fn line(self, subject: &str) -> String {
         match self {
-            Note::NoHeaders => format!(
-                "a message from {subject} did not fit on the bus with its headers: its body went without them, here and on such messages from now on"
-            ),
-            Note::BodyAlone => format!(
-                "a message from {subject} did not fit on the bus with what it carries: its body went alone, without headers, time or id, here and on such messages from now on"
-            ),
+            Note::Gave(gave) => gave.line(subject),
             Note::Key => format!(
                 "the key of the messages on {subject} is not sent: AMQP has a place for it in the routing key only, which VEJAS_AMQP_KEY_ROUTES=1 asks for"
             ),
@@ -532,47 +513,19 @@ fn run_source(
     Ok(())
 }
 
-/// Store a message on the bus with what it carries, or with what of it fits:
-/// the headers give way first, then the time and the id, as http-in's do. A
-/// stream that refuses it for good with any of them is asked once more for the
-/// body alone. The log says once what gave way.
+/// Store a message on the bus, with what of its envelope fits
+/// ([`store_fitted`]). The log says once what gave way.
 fn store(
     bus: &dyn SourceBus,
     source: &SourceSettings,
     msg: &InMsg,
     tally: &mut Tally,
 ) -> Result<bus::Stored, bus::Refusal> {
-    let len = msg.body.len();
-    if !bus.fits(len, &Envelope::default()) {
-        let error = format!("it is {len} bytes, and the bus takes {} at most", bus.max_payload());
-        return Err(bus::Refusal { error, lasting: true });
+    let (stored, gave) = store_fitted(bus, &source.subject, &msg.body, &msg.envelope)?;
+    if let Some(gave) = gave {
+        tally.say(Note::Gave(gave), &source.queue);
     }
-    let (envelope, gave) = fitted(bus, len, &msg.envelope);
-    let (stored, gave) = match bus.store(&source.subject, &msg.body, &envelope) {
-        // a stream's own size limit, which the server's says nothing of
-        Err(refused) if refused.lasting && !envelope.is_empty() => {
-            (bus.store(&source.subject, &msg.body, &Envelope::default()), Some(Note::BodyAlone))
-        }
-        stored => (stored, gave),
-    };
-    if let (Ok(_), Some(note)) = (&stored, gave) {
-        tally.say(note, &source.queue);
-    }
-    stored
-}
-
-/// What of `carried` fits on the bus beside a body of `len` bytes, which fits
-/// alone: all of it, or all but the headers and the marker that says they are
-/// the source's own, or nothing. With it, what gave way.
-fn fitted(bus: &dyn SourceBus, len: usize, carried: &Envelope) -> (Envelope, Option<Note>) {
-    if bus.fits(len, carried) {
-        return (carried.clone(), None);
-    }
-    let without = Envelope { headers: Vec::new(), implicit: false, ..carried.clone() };
-    if !carried.headers.is_empty() && bus.fits(len, &without) {
-        return (without, Some(Note::NoHeaders));
-    }
-    (Envelope::default(), Some(Note::BodyAlone))
+    Ok(stored)
 }
 
 /// Sleep for `pause`, and wake early when the bridge is asked to stop.
@@ -655,30 +608,6 @@ static SECRETS: OnceLock<Vec<String>> = OnceLock::new();
 fn mask(line: &str) -> String {
     let secrets = SECRETS.get().map_or(&[][..], Vec::as_slice);
     secrets.iter().fold(line.to_string(), |line, secret| line.replace(secret.as_str(), "***"))
-}
-
-/// The passwords of `urls`, as written and decoded. `bus`, for `NATS_URL`: a
-/// list of URLs set apart by commas, where a user without a password is a
-/// token. Longest first, so that none is left in part.
-fn secrets_of(urls: &[(&str, bool)]) -> Vec<String> {
-    let mut secrets = Vec::new();
-    for (list, bus) in urls {
-        for url in list.split(|c| *bus && c == ',') {
-            let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-            let Some((userinfo, _)) = rest.rsplit_once('@') else { continue };
-            let written = match userinfo.split_once(':') {
-                Some((_, password)) => password,
-                None if *bus => userinfo,
-                None => continue,
-            };
-            let decoded = percent_encoding::percent_decode_str(written).decode_utf8_lossy();
-            secrets.extend([written.to_string(), decoded.into_owned()]);
-        }
-    }
-    secrets.retain(|secret| !secret.is_empty());
-    secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    secrets.dedup();
-    secrets
 }
 
 /// A setting that takes 1, true, 0 or false: another value stops the start.
@@ -1037,7 +966,7 @@ mod tests {
         let headers: usize = envelope.headers.iter().map(|(name, value)| name.len() + value.len() + 4).sum();
         12 + headers + envelope.id.as_ref().map_or(0, |id| id.len() + 15) + envelope.time.map_or(0, |_| 25)
     }
-    impl SourceBus for FakeBus {
+    impl Stores for FakeBus {
         fn max_payload(&self) -> usize {
             self.limit
         }
@@ -1051,6 +980,8 @@ mod tests {
             }
             answer
         }
+    }
+    impl SourceBus for FakeBus {
         fn park(&self, unit: &str, subject: &str, why: &str, size: usize, from: &[(&str, &str)]) -> Result<(), String> {
             if self.letters_fail {
                 return Err("no stream stores vxdlq.>".into());
@@ -1109,8 +1040,8 @@ mod tests {
         let no_headers = Envelope { headers: Vec::new(), implicit: false, ..carried.clone() };
         assert_eq!(stored[1].1, no_headers, "the headers gave way, and the marker with them");
         assert_eq!(stored[2].1, Envelope::default(), "then the time and the id");
-        assert_eq!(tally.said, vec![Note::NoHeaders, Note::BodyAlone], "each said once");
-        assert!(Note::NoHeaders
+        assert_eq!(tally.said, vec![Note::Gave(Gave::Headers), Note::Gave(Gave::AllButBody)], "each said once");
+        assert!(Note::Gave(Gave::Headers)
             .line("orders")
             .starts_with("a message from orders did not fit on the bus with its headers"));
         assert!(pauses.is_empty() && src.unacked.is_empty() && src.rejected.is_empty());
@@ -1153,7 +1084,7 @@ mod tests {
         let mut tally = Tally::default();
         let pauses = run(&mut src, &bus, 3, &mut tally);
         assert_eq!(*bus.stored.borrow(), vec![(b"m1".to_vec(), Envelope::default())]);
-        assert_eq!(tally.said, vec![Note::BodyAlone]);
+        assert_eq!(tally.said, vec![Note::Gave(Gave::AllButBody)]);
         assert_eq!(src.rejected, vec![b"m2".to_vec()]);
         assert!(bus.parked.borrow()[0].ends_with("[(\"queue\", \"orders\")]: stream is sealed"), "{:?}", bus.parked);
         assert!(pauses.is_empty());
@@ -1410,15 +1341,6 @@ mod tests {
     fn a_sink_does_not_start_without_its_durable() {
         assert_eq!(durable_of(Some("orders".into())), Ok("orders".into()));
         assert!(durable_of(None).unwrap_err().contains("VEJAS_AMQP_DURABLE=vejas_amqp"));
-    }
-
-    #[test]
-    fn every_password_of_both_urls_is_masked() {
-        let secrets = secrets_of(&[("amqp://u:a%40b@broker", false), ("nats://t0ken@a:4222,nats://u:pw2@b", true)]);
-        let shown = |line: &str| secrets.iter().fold(line.to_string(), |line, s| line.replace(s.as_str(), "***"));
-        assert_eq!(shown("a%40b a@b t0ken pw2 broker"), "*** *** *** *** broker");
-        assert_eq!(secrets_of(&[("amqp://user@broker", false), ("127.0.0.1:4222", true)]), Vec::<String>::new());
-        assert_eq!(secrets_of(&[("amqp://u:a,b@broker", false)]), ["a,b"]);
     }
 
     #[test]

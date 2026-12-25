@@ -1408,6 +1408,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "getrandom 0.2.17",
+ "percent-encoding 2.3.2",
  "serde_json",
  "tokio",
 ]
