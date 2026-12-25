@@ -551,6 +551,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             // the supervision registry; counters & histograms from the metrics
             // module accumulated on the flow hot path.
             let gauges: Vec<metrics::Gauge> = {
+                forget_removed(&registry);
                 let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 reg.values()
                     .map(|h| {

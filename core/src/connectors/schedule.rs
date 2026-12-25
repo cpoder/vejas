@@ -107,6 +107,7 @@ impl<'a> Schedule<'a> {
         if unkept && first == First::AfterAnInterval {
             schedule.keep(now);
         }
+        ctx.host.works(&ctx.name);
         schedule
     }
 

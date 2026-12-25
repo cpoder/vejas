@@ -440,16 +440,37 @@ many more.
 
   | `health` | The unit |
   |---|---|
-  | `ok` | works: an `mqtt-in` as soon as it is subscribed again, an `exec-stream-source` once its command has run for a minute, with or without a message |
-  | `failing` | its last event or turn failed, or it has a trouble that lasts |
+  | `ok` | does its work: an `mqtt-in` once it is subscribed again, a sink once its consumer answers, an `exec-stream-source` once its command has run for a minute, with or without a message |
+  | `failing` | its last event or turn failed, it has a trouble, or it is a connector whose last run ended with an error and no run has worked since |
   | `held` | holds its message while a system is down |
-  | `waiting` | waits for the bus, or for what stands before its next message |
+  | `waiting` | waits for the bus, or for what stands before its next message. While the bus is away, every unit that runs, starts, restarts or stands by says so; an `api` flow does not, its callers are told by the answer they get |
   | `standby` | another instance holds its lease |
   | `stopped` | was refused, is restarting or has ended |
 
   Beside it: `failures` in a row, `failing_since`, `last_error_at`,
   `last_ok_at`, and `last_error`, which is null once the unit works again.
-  `status` says what the unit is doing.
+  `failing_since` is the oldest of what keeps the unit from `ok` now: its
+  failures in a row, its troubles, its failed run, or the bus that is away.
+  `last_error_at` is the time of the text in `last_error`, and with none, of the
+  last one. `status` says what the unit is doing.
+
+  A trouble of one message or record (a `remember` mark that is not written, a
+  record with no offset, a rule's timers that fail) is over once it was not
+  said again for a minute, or as soon as what it could not do is done. A
+  connector's failed run is over at the first event or turn that goes well,
+  when the driver reaches its system, or once a run has lasted a minute without
+  an error. A run that ends while the bus is away is not kept, and the unit
+  starts again as soon as the bus is back.
+
+  A unit whose file is gone, or whose package is switched off, is listed until
+  its run has ended, then nowhere. Put back under the same name, it starts with
+  no past.
+
+- `/topology` also says `bus`: `{"connected": true, "since": null, "error": null}`,
+  or `false` with the time the connection was lost, in seconds since the epoch,
+  and why the last try to connect failed (`authorization violation`, say).
+  `vejas_bus_connected` is 1 or 0. A server that stands still without closing
+  its connections is seen away once the client's pings get no answer.
 - `vejas_unit_failing{unit,kind}` is 1 while a unit is `failing`, `held` or
   `waiting`, and `vejas_unit_up{unit,kind}` 0 while it is `stopped`. `kind` is `flow`,
   `connector` or `detect`. These two rules cover every unit:

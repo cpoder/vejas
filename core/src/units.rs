@@ -54,6 +54,9 @@ pub(crate) struct Handle {
     pub(crate) spec: Spec,
     pub(crate) state: Mutex<ProcState>,
     pub(crate) stop: AtomicBool,
+    /// Its file left, or its package is switched off: once its run has ended it
+    /// is listed nowhere ([`forget_removed`]).
+    pub(crate) removed: AtomicBool,
     /// What a person asks of the unit while it holds: to release its message,
     /// or to probe now (ADR-0040, point 5). Its loop takes them.
     pub(crate) acts: Arc<Acts>,
@@ -276,6 +279,10 @@ impl Host for UnitHost {
         health::trouble(unit, key, why)
     }
 
+    fn works(&self, unit: &str) {
+        health::works(unit)
+    }
+
     fn manifest(&self) -> &str {
         &self.manifest
     }
@@ -475,16 +482,17 @@ pub(crate) fn pause_plan(on_message: bool, delay: Duration) -> (Duration, Durati
 
 /// Wait as [`pause_plan`] says, giving back in between what the attempt took
 /// and did not settle, in the order it took them; a backoff doubles, up to
-/// 30 s. A stop of the unit ends the wait after the give-back.
+/// 30 s. A stop of the unit ends the wait after the give-back, and so does the
+/// bus that is back.
 pub(crate) fn pause_after(handle: &Handle, on_message: bool, delay: &mut Duration, give_back: Vec<bus::Keeper>) {
     let (first, rest) = pause_plan(on_message, *delay);
     thread::sleep(first);
     for keeper in give_back {
         let _ = keeper.nak();
     }
-    sleep_unless_stopped(handle, rest);
-    if !on_message {
-        *delay = (*delay * 2).min(Duration::from_secs(30));
+    let bus_back = sleep_unless_stopped(handle, rest);
+    if bus_back || !on_message {
+        *delay = next_delay(*delay, bus_back);
     }
 }
 
@@ -498,16 +506,28 @@ pub(crate) fn after_a_run(delay: Duration, ran: Duration) -> Duration {
     }
 }
 
-/// Sleep `pause`, or until the unit or the process stops.
-pub(crate) fn sleep_unless_stopped(handle: &Handle, pause: Duration) {
+/// Sleep `pause`, or until the unit or the process stops. Begun while the bus
+/// is away, it also ends when the bus is back, which it says.
+pub(crate) fn sleep_unless_stopped(handle: &Handle, pause: Duration) -> bool {
     let until = Instant::now() + pause;
+    let away = health::bus_away().is_some();
     while RUNNING.load(Ordering::SeqCst) && !handle.stop.load(Ordering::SeqCst) {
         let now = Instant::now();
         if now >= until {
-            return;
+            break;
+        }
+        if away && health::bus_away().is_none() {
+            return true;
         }
         thread::sleep((until - now).min(Duration::from_millis(100)));
     }
+    false
+}
+
+/// The next pause of a backoff: twice this one, up to 30 s, or a second again
+/// once the bus is back.
+fn next_delay(delay: Duration, bus_back: bool) -> Duration {
+    if bus_back { Duration::from_secs(1) } else { (delay * 2).min(Duration::from_secs(30)) }
 }
 
 /// The root of the project the process works on: VEJAS_ROOT, else the current
@@ -773,11 +793,24 @@ pub(crate) fn after_the_attempt_stopping(unit: &str) {
 /// replaces to end.
 pub(crate) const STILL_WAITING_EVERY: Duration = Duration::from_secs(300);
 
+/// Take out of the registry each unit that left the files and whose run has
+/// ended, with what its health holds: what lists the units calls it first.
+pub(crate) fn forget_removed(registry: &Registry) {
+    registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|name, handle| {
+        let gone = handle.removed.load(Ordering::SeqCst) && handle.exited.within(Duration::ZERO);
+        if gone {
+            health::forget(name);
+        }
+        !gone
+    });
+}
+
 /// Put `handle` in the registry in place of the unit's handle before it,
 /// which is stopped. The registry holds the unit's last handle, which a
 /// stop, a reload and the removal of its file reach. The starts and stops
 /// of units run one at a time ([`RELOADS`]).
 pub(crate) fn replace(registry: &Registry, handle: &Arc<Handle>) {
+    forget_removed(registry);
     let before = registry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -791,6 +824,14 @@ pub(crate) fn replace(registry: &Registry, handle: &Arc<Handle>) {
 /// its own thread, for the runs it replaces to end
 /// ([`after_the_runs_it_replaces`]).
 pub(crate) fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
+    let put_back = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&spec.name)
+        .is_some_and(|before| before.removed.load(Ordering::SeqCst));
+    if put_back {
+        health::forget(&spec.name);
+    }
     let handle = Arc::new(Handle {
         spec: spec.clone(),
         state: Mutex::new(ProcState {
@@ -804,6 +845,7 @@ pub(crate) fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
             waiting: None,
         }),
         stop: AtomicBool::new(false),
+        removed: AtomicBool::new(false),
         acts: Arc::default(),
         exited: Exited::default(),
         version: Mutex::default(),
@@ -825,6 +867,10 @@ pub(crate) fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
     let spawned = thread::Builder::new().name(spec.name.clone()).spawn(move || {
         let _exits = exits;
         after_the_runs_it_replaces(&handle, &before);
+        // the removed run it was put back after has now said its last
+        if put_back {
+            health::forget(&handle.spec.name);
+        }
         match spec.kind {
             Kind::Flow => supervise_vjs(handle, root),
             Kind::Connector => supervise_connector(handle, root),
@@ -909,6 +955,7 @@ pub(crate) fn refuse_proc(registry: &Registry, spec: Spec, why: String) {
             waiting: None,
         }),
         stop: AtomicBool::new(true),
+        removed: AtomicBool::new(false),
         acts: Arc::default(),
         exited: Exited::already(),
         version: Mutex::default(),
@@ -1024,6 +1071,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                 }
                 r2.store(false, Ordering::SeqCst);
             });
+            health::driver_runs(&handle.spec.name);
             let ran = driver.run(&ctx);
             drop(held);
             ran
@@ -1045,6 +1093,11 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                     eprintln!("[vejas] connector {}: {e}", handle.spec.name);
                     said = refused.then(|| e.clone());
                 }
+                // a run that ends while the bus is away ended for that, which
+                // the unit says as long as it lasts and no longer
+                if !refused && health::bus_away().is_none() {
+                    health::attempt_failed(&handle.spec.name, &e);
+                }
                 set_state(&handle, |st| {
                     st.status = if refused { "failed" } else { "restarting" }.into();
                     st.restarts += 1;
@@ -1054,8 +1107,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                     break;
                 }
                 delay = after_a_run(delay, began.elapsed());
-                sleep_unless_stopped(&handle, delay);
-                delay = (delay * 2).min(Duration::from_secs(30));
+                delay = next_delay(delay, sleep_unless_stopped(&handle, delay));
             }
         }
     }
@@ -1497,9 +1549,11 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
     let current: HashMap<String, (bool, u64, Option<String>)> = {
         let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for (name, handle) in reg.iter() {
-            if !wanted.contains_key(name) && !handle.stop.load(Ordering::SeqCst) {
-                handle.stop.store(true, Ordering::SeqCst);
-                stopped += 1;
+            if !wanted.contains_key(name) {
+                handle.removed.store(true, Ordering::SeqCst);
+                if !handle.stop.swap(true, Ordering::SeqCst) {
+                    stopped += 1;
+                }
             }
         }
         reg.iter()

@@ -118,6 +118,7 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
         set_state(&handle, |st| {
             st.status = "standby".into();
             st.consumer = None;
+            st.last_error.say(None);
         });
         let unit = handle.clone();
         let alive = move || RUNNING.load(Ordering::SeqCst) && !unit.stop.load(Ordering::SeqCst);

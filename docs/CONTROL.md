@@ -90,7 +90,7 @@ authentication.
 | Tier | `cmd` | `args` | `result` |
 |---|---|---|---|
 | 1 telemetry | `ping` | — | `{pong: true, ts, runtime_version, bundle}` |
-| 1 telemetry | `status` | — | topology (flows, connectors and rules: statuses, health, restarts, last_error and its time), versions, secret references with resolve-status (**statuses only, never values**), pending proposal count |
+| 1 telemetry | `status` | — | topology (flows, connectors and rules: statuses, health, restarts, last_error and its time), whether the bus is connected, versions, secret references with resolve-status (**statuses only, never values**), pending proposal count |
 | 1 telemetry | `events` | `{unit?, n?}` | trace-ring excerpt (same shape as `GET /events`, and refused with the same text while a secret has had no answer) |
 | 1 telemetry | `probe` | `{file}` | connector test verdict (same as `POST /connectors/test`) |
 | 2 operations | `reload` | — | `{total, started, stopped}` |
@@ -135,6 +135,7 @@ Every `STATUS_SECS` on `vxc.<tenant>.status`:
 { "ts": "…", "tenant": "…", "bundle": "<REVISION>", "runtime_version": "…",
   "units": [{"name": "…", "status": "…", "health": "ok", "restarts": 0,
              "last_error": null, "last_error_at": null}],
+  "bus": {"connected": true, "since": null},
   "pending_proposals": 0 }
 ```
 

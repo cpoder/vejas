@@ -5,6 +5,7 @@ use super::*;
 // ───────────────────────── introspection ─────────────────────────
 
 pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
+    forget_removed(registry);
     let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut flows = Vec::new();
     let mut connectors = Vec::new();
@@ -42,8 +43,10 @@ pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
         }
     }
     drop(reg);
-    // the instance names are the operator's, as a partition's holder is
-    if !public::on() {
+    let away = health::bus_away();
+    // the instance names are the operator's, as a partition's holder is; a
+    // bus that is away is not asked
+    if !public::on() && away.is_none() {
         say_holders(&mut connectors, &mut detects);
     }
     // which version each flow runs, read once the registry is given back
@@ -55,7 +58,10 @@ pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
             Err(_) => {}
         }
     }
-    json!({ "flows": flows, "connectors": connectors, "detects": detects, "dead_letters": dead_letter_queue() })
+    json!({
+        "flows": flows, "connectors": connectors, "detects": detects,
+        "dead_letters": dead_letter_queue(), "bus": health::bus_state(),
+    })
 }
 
 /// The unit's health beside its status (`health`).

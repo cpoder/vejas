@@ -268,6 +268,7 @@ impl Driver for MqttIn {
                             answer_by = None;
                             without = None;
                             ctx.host.trouble(&ctx.name, "subscribe", None);
+                            ctx.host.works(&ctx.name);
                             // the source works: a quiet topic says no more
                             health::turn_ended(&ctx.name, before);
                             let lost = if code < qos { ". The broker grants QoS 0: messages can be lost" } else { "" };

@@ -430,7 +430,9 @@ fn letter(
             let pause = refusal_pause(u32::try_from(delivered).unwrap_or(u32::MAX));
             let said = format!("{err}, and its dead letter failed: {refusal}; it is tried again in {} s", pause.as_secs());
             eprintln!("[vejas] {name}: stream seq {}: {said}", mark.seq);
-            health::trouble(name, "letters", Some(&said));
+            // given back: another instance, or a run that goes well, may
+            // end it without a word here
+            health::passing(name, "letters", &said);
             let _ = msg.nak_after(pause);
             false
         }

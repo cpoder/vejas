@@ -434,6 +434,8 @@ fn run(ctx: &Ctx) -> Result<(), String> {
         }
     };
     let Some((parts, log)) = topic_parts(&alive, &rt, &client, &settings.topic, &brokers, "kafka-in")? else { return Ok(()) };
+    // a broker gave the topic
+    ctx.host.works(&ctx.name);
     let keys = keys_of(&ctx.name, &settings.topic);
     let first_start = FirstStarts { ctx, rt: &rt, client: &client, offsets: &offsets, key: format!("{keys}.start"), settings: &settings, log: &log, parts };
     let Some(first) = first_start.take()? else { return Ok(()) };

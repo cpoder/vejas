@@ -917,7 +917,7 @@ function unitState(st) {
   const h = st.health;
   if (h === 'ok') return /^(running|serving)/.test(s) ? {cls: 'ok', label: 'Running'} : {cls: 'off', label: said};
   const by = st.held_by ? `, held by ${st.held_by}` : '';
-  const label = h === 'failing' ? 'Failing' : h === 'standby' ? 'Standing by' + by : said;
+  const label = h === 'failing' ? 'Failing' : h === 'waiting' ? 'Waiting' : h === 'standby' ? 'Standing by' + by : said;
   return {cls: h === 'standby' || h === 'disabled' ? 'off' : 'bad', label, health: h, error: st.last_error,
           wait: st.waiting, hold: st.hold, name: st.name};
 }
@@ -941,11 +941,14 @@ const secretState = s => !s || s.status === 'missing' ? {dot: 'bad', cls: 'bad',
   : s.status === 'unreadable' ? {dot: 'off', cls: 'bad', word: 'store not answering', why: s.error || ''}
   : {dot: '', cls: 'muted', word: 'resolves', why: ''};
 const callout = msg => `<div class="callout">${icon('alert')}<p>${esc(msg)}</p></div>`;
+// the `last_error` of a unit that only waits for the bus, as the runtime words it
+const BUS_AWAY = 'the connection to the bus is down: it waits for it';
 // what stopped a unit, or what it holds a message for: a system that is down, or a person (ADR-0040)
 function errorHtml(st) {
   const h = st.hold;
   // a unit that waits says why, whatever it holds
-  const waits = st.health === 'waiting' && st.error ? callout(`It waits: ${st.error}`) : '';
+  const why = st.error === BUS_AWAY ? 'the connection to the bus is down' : st.error;
+  const waits = st.health === 'waiting' && st.error ? callout(`It waits: ${why}`) : '';
   const what = st.health === 'failing' ? 'It is failing' : 'It stopped on an error';
   if (!h) return waits || (st.error ? callout(`${what}: ${st.error}`) : '');
   const on = `${h.stream_seq ? `message <b class="num">${esc(h.stream_seq)}</b> of ` : 'a message of '}<span class="subject">${esc(h.subject)}</span>`;
@@ -1067,8 +1070,13 @@ function healthHtml(units) {
   const broken = units.filter(u => BROKEN.includes(u.health))
     .sort((a, b) => BROKEN.indexOf(a.health) - BROKEN.indexOf(b.health) || a.name.localeCompare(b.name));
   const works = units.length - broken.length;
+  // a bus that is away is said once, not under each unit that only waits for it
+  const bus = S.topo.bus, away = bus && !bus.connected;
+  const since = away && new Date(bus.since * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', hourCycle: 'h23'});
   return `<p class="sum"><span class="dot ${broken.length ? 'bad' : ''}"></span>${works} of ${plural(units.length, 'unit')} ${works === 1 ? 'works' : 'work'}</p>`
-    + broken.map(u => {
+    + (away ? `<div class="broken" data-key="bus-away"><p>No connection to the bus since <span class="num">${since}</span></p>${
+      bus.error ? `<p class="why" title="${esc(bus.error)}">${esc(bus.error)}</p>` : ''}</div>` : '')
+    + broken.filter(u => !(away && u.last_error === BUS_AWAY)).map(u => {
       const p = unitParts(u), since = brokenSince(u);
       const why = String(u.last_error || (u.waiting && u.waiting.reason) || '').split('\n')[0];
       return `<div class="broken" data-key="broken-${esc(u.name)}"><a href="${p.href}">${esc(shortName(p.name))}</a>

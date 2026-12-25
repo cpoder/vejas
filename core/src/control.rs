@@ -126,6 +126,7 @@ fn status_payload(registry: &Registry, root: &std::path::Path, tenant: &str) -> 
         "bundle": env::var("VEJAS_BUNDLE").ok(),
         "runtime_version": env!("CARGO_PKG_VERSION"),
         "units": units,
+        "bus": topo["bus"],
         "pending_proposals": pending_proposals(),
     })
 }
@@ -294,6 +295,7 @@ mod tests {
                 waiting: None,
             }),
             stop: std::sync::atomic::AtomicBool::new(false),
+            removed: Default::default(),
             acts: Arc::default(),
             exited: crate::Exited::already(),
             version: Default::default(),

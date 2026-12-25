@@ -120,10 +120,6 @@ const LEFT_BEHIND: Duration = Duration::from_secs(1);
 /// How often a source looks at its stop flag while its command says nothing.
 const LOOK: Duration = Duration::from_millis(250);
 
-/// How long a command of a stream source runs without ending before it is
-/// taken to work, whether it prints or not.
-const WORKS_AFTER: Duration = Duration::from_secs(60);
-
 /// A command of a source that runs on: once it has run `after`, it ends the
 /// row of the unit's failures, unless the unit failed at something since it
 /// was started.
@@ -395,6 +391,10 @@ fn kept(
 /// The longest text that is taken for an offset: it goes back to the command
 /// in its environment.
 const LONGEST_OFFSET: usize = 4096;
+
+/// A record without its offset is said at most this often, and is no trouble
+/// any more once the records of that long had theirs.
+const OFFSET_SAID_EVERY: Duration = Duration::from_secs(1);
 
 /// A record's offset as it is, and the one to resume from once the record is
 /// stored: the number after a whole number, a text as it is. None when the
@@ -707,6 +707,9 @@ impl Driver for ExecStreamSource {
         let most = longest_line(&js);
         let mut skipped = Skipped::default();
         let mut no_offset_said = false;
+        // when a record without its offset last came, and when the unit last
+        // said so
+        let mut no_offset: Option<(Instant, Instant)> = None;
         let mut shared_offset_said = false;
         let mut unstored = 0;
 
@@ -733,7 +736,7 @@ impl Driver for ExecStreamSource {
             .map_err(|e| e.to_string())?;
 
             let errors = passed_on(&mut child);
-            let mut runs_on = RunsOn::begin(&ctx.name, WORKS_AFTER);
+            let mut runs_on = RunsOn::begin(&ctx.name, health::WORKS_AFTER);
 
             // per-run offset state: advanced in memory per record, flushed to KV on
             // the cadence below and at drain (never per record).
@@ -756,12 +759,23 @@ impl Driver for ExecStreamSource {
                     return true;
                 };
                 let offset = offset_store.as_ref().and_then(|_| offsets_of(rec.get(&offset_field)));
-                if offset_store.is_some() && offset.is_none() && !std::mem::replace(&mut no_offset_said, true) {
-                    let why = format!(
-                        "a record has no offset in its field {offset_field}, a whole number or a text: the offset does not move with it"
-                    );
-                    eprintln!("[{}] {why}", ctx.name);
-                    ctx.host.trouble(&ctx.name, "offset_field", Some(&why));
+                if offset_store.is_some() && offset.is_none() {
+                    // at most once a second: this is on each record's path
+                    let now = Instant::now();
+                    let said = no_offset.map(|(_, said)| said).filter(|said| now - *said < OFFSET_SAID_EVERY);
+                    no_offset = Some((now, said.unwrap_or(now)));
+                    if said.is_none() {
+                        let why = format!(
+                            "a record has no offset in its field {offset_field}, a whole number or a text: the offset does not move with it"
+                        );
+                        if !std::mem::replace(&mut no_offset_said, true) {
+                            eprintln!("[{}] {why}", ctx.name);
+                        }
+                        health::passing(&ctx.name, "offset_field", &why);
+                    }
+                } else if no_offset.is_some_and(|(seen, _)| seen.elapsed() >= OFFSET_SAID_EVERY) {
+                    no_offset = None;
+                    ctx.host.trouble(&ctx.name, "offset_field", None);
                 }
                 if let Some((at, _)) = &offset {
                     if previous.as_ref() == Some(at) && !std::mem::replace(&mut shared_offset_said, true) {
@@ -897,7 +911,7 @@ mod tests {
     #[test]
     fn a_command_that_runs_on_ends_the_row_of_failures() {
         let unit = "connector:runs_on";
-        let health = || health::view(unit, "running", &Default::default()).health;
+        let health = || health::view_at(unit, "running", &Default::default(), None, Instant::now()).health;
         health::event(unit, false, Some("exec: exit Some(3)"));
         let ctx = ctx(serde_json::json!({}));
         ctx.running.store(true, std::sync::atomic::Ordering::SeqCst);
