@@ -161,6 +161,15 @@ pub fn of(kind: &str, file: &str, before: &str, after: &str) -> Result<Change, S
     let both = read_before.is_some() && read_after.is_some();
     let a_held = hidden(before, read_before.as_ref().filter(|_| both));
     let b_held = hidden(after, read_after.as_ref().filter(|_| both));
+    if a_held.over || b_held.over {
+        return Err(format!(
+            "the change is too large to be read here: a review reads at most {} MiB of the paths of \
+             a file's values, and a path of at most {} KiB (ADR-0024). Propose it in smaller parts, or \
+             change the file in the repository",
+            PATHS_MAX >> 20,
+            PATH_MAX >> 10
+        ));
+    }
     let changed = changed_values(&a_held, &b_held);
     if !changed.is_empty() {
         // the first few paths, so that a large source gives a short answer
@@ -308,6 +317,24 @@ struct Masked {
 struct Held {
     masked: Vec<Masked>,
     defs: Vec<(usize, String, Option<String>)>,
+    /// The bytes of the paths kept.
+    paths: usize,
+    /// A path, or all of them, past what is read: the rest was not.
+    over: bool,
+}
+
+/// The most bytes of paths a review keeps, and the longest path it reads: what
+/// decides a value is looked up under each part of its path.
+const PATHS_MAX: usize = 4 << 20;
+const PATH_MAX: usize = 4 << 10;
+
+impl Held {
+    /// Room for one more path, `path`, unless the review is past what it reads.
+    fn room(&mut self, path: &str) -> bool {
+        self.paths += path.len();
+        self.over |= path.len() > PATH_MAX || self.paths > PATHS_MAX;
+        !self.over
+    }
 }
 
 /// The values of a source the panel masks (ADR-0017), each at its own value:
@@ -328,7 +355,7 @@ fn hidden(src: &str, program: Option<&crate::vjs::Program>) -> Held {
     for (i, t) in toks.iter().enumerate() {
         if let Tok::Ident(name) = &t.tok {
             let gives = crate::vjs::is_upper_name(name) && toks.get(i + 1).map(|n| &n.tok) == Some(&Tok::Eq);
-            if gives && (line_start || program.is_none()) {
+            if gives && (line_start || program.is_none()) && held.room(name) {
                 held.defs.push((t.pos, name.clone(), None));
                 if program.is_none() {
                     if let Some(literal) = (Reader { src, toks: &toks, i: i + 2, depth: 0 }).literal() {
@@ -347,7 +374,7 @@ fn hidden(src: &str, program: Option<&crate::vjs::Program>) -> Held {
             Some(literal) => walk(src, &literal, key_hides(&entry.name), entry.name.clone(), &mut held),
             // read as the parser reads it, a literal always is; if one is
             // not, a literal that may hold a credential is masked whole
-            None if key_hides(&entry.name) || masks_in(&entry.value) => {
+            None if (key_hides(&entry.name) || masks_in(&entry.value)) && held.room(&entry.name) => {
                 let (from, to) = entry.value_span;
                 let to = from + src[from..to.min(src.len())].trim_end().len();
                 held.defs.push((from, entry.name.clone(), Some(src[from..to].to_string())));
@@ -392,7 +419,7 @@ fn given(src: &str, toks: &[Spanned], held: &mut Held) {
             continue;
         }
         // an assignment is a definition of its name, whatever it gives
-        if assigns {
+        if assigns && held.room(&name) {
             held.defs.push((start, name.clone(), None));
         }
         let end = expression_end(toks, i);
@@ -411,6 +438,9 @@ fn given(src: &str, toks: &[Spanned], held: &mut Held) {
             };
             if held.masked.iter().any(|m| m.span.0 <= t.pos && t.pos < m.span.1) {
                 continue;
+            }
+            if !held.room(&name) {
+                return;
             }
             held.defs.push((t.pos, name.clone(), Some(value)));
             held.masked.push(Masked { path: name.clone(), span: (t.pos, to) });
@@ -492,7 +522,12 @@ fn names_something(toks: &[Spanned], at: usize) -> bool {
 /// reads as `mark`.
 pub(crate) fn without_credentials(src: &str, mark: &str) -> String {
     let program = crate::vjs::parse(src).ok();
-    let mut spans: Vec<(usize, usize)> = hidden(src, program.as_ref()).masked.iter().map(|m| m.span).collect();
+    let held = hidden(src, program.as_ref());
+    // not read to its end: what it holds after is not known
+    if held.over {
+        return mark.to_string();
+    }
+    let mut spans: Vec<(usize, usize)> = held.masked.iter().map(|m| m.span).collect();
     spans.sort_unstable();
     let mut out = String::new();
     let mut at = 0;
@@ -627,13 +662,23 @@ impl Reader<'_> {
 /// and the keys of its tables, each a definition of its path.
 fn walk(src: &str, literal: &Literal, under: bool, path: String, held: &mut Held) {
     use crate::record::{pair_named, pair_value, path_hides};
+    if held.over || path.len() > PATH_MAX {
+        held.over = true;
+        return;
+    }
     match literal {
         Literal::Str(span, value) if under => {
+            if !held.room(&path) {
+                return;
+            }
             held.defs.push((span.0, path.clone(), Some(value.clone())));
             held.masked.push(Masked { path, span: *span });
         }
         Literal::Str(..) | Literal::Scalar => {}
         Literal::Deep(span) => {
+            if !held.room(&path) {
+                return;
+            }
             held.defs.push((span.0, path.clone(), Some(src[span.0..span.1].to_string())));
             held.masked.push(Masked { path, span: *span });
         }
@@ -656,6 +701,9 @@ fn walk(src: &str, literal: &Literal, under: bool, path: String, held: &mut Held
                 let under = under || path_hides(key) || (named && pair_value(key));
                 let plain = !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
                 let path = if plain { format!("{path}.{key}") } else { format!("{path}[{}]", json!(key)) };
+                if !held.room(&path) {
+                    return;
+                }
                 held.defs.push((*at, path.clone(), None));
                 walk(src, value, under, path, held);
             }
@@ -1290,5 +1338,22 @@ mod tests {
         }
         assert_eq!(edits(&["a"; 10], &["b"; 10], 5), None, "past the bound");
         assert_eq!(edits(&["a"; 1], &["a"; 9], 5), None, "past the bound by length alone");
+    }
+
+    #[test]
+    fn a_change_whose_paths_pass_what_is_read_is_refused_and_shown_masked() {
+        let long = "k".repeat(PATH_MAX);
+        let deep = format!("source \"vx.in\"\nAUTH = {{{long}: {{a: 1}}}}\n");
+        // a long key above many short ones: a small file, 6 MiB of paths
+        let rows: String = (0..2_000).map(|i| format!("k{i}: 1, ")).collect();
+        let many = format!("source \"vx.in\"\nTABLE = {{{}: {{{rows}}}}}\n", "r".repeat(3_000));
+        for after in [deep, many] {
+            let why = of("version", "f.vjs", "source \"vx.in\"\n", &after).unwrap_err();
+            assert!(why.contains("too large to be read here"), "{why}");
+            assert_eq!(without_credentials(&after, "<hidden>"), "<hidden>");
+        }
+        // a path under the bound is read
+        let fits = format!("source \"vx.in\"\nAUTH = {{{}: 1}}\n", "k".repeat(PATH_MAX - 5));
+        assert!(of("version", "f.vjs", "source \"vx.in\"\n", &fits).is_ok());
     }
 }
