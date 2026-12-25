@@ -192,7 +192,7 @@ pub(super) fn publish_waiting(
         if !std::mem::replace(&mut waits, true) {
             let why = format!("publish to {subject}: {}; it is tried again until the bus takes it", refusal.error);
             eprintln!("[{}] {why}", ctx.name);
-            ctx.host.trouble(&ctx.name, Some(&why));
+            ctx.host.trouble(&ctx.name, "publish", Some(&why));
         }
         if !ctx.pause(pause) {
             break Through::Stopped(refusal.error);
@@ -200,7 +200,7 @@ pub(super) fn publish_waiting(
         pause = (pause * 2).min(MOST_PAUSE);
     };
     if waits {
-        ctx.host.trouble(&ctx.name, None);
+        ctx.host.trouble(&ctx.name, "publish", None);
     }
     ended
 }

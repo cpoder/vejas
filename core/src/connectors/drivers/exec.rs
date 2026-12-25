@@ -288,7 +288,7 @@ fn kept(
         if !std::mem::replace(&mut troubled, true) {
             let why = format!("{why}; its dead letter is refused ({error}) and is tried again");
             eprintln!("[{}] {why}", ctx.name);
-            ctx.host.trouble(&ctx.name, Some(&why));
+            ctx.host.trouble(&ctx.name, "letter", Some(&why));
         }
         if !ctx.pause(pause) {
             break false;
@@ -296,7 +296,7 @@ fn kept(
         pause = (pause * 2).min(Duration::from_secs(30));
     };
     if troubled {
-        ctx.host.trouble(&ctx.name, None);
+        ctx.host.trouble(&ctx.name, "letter", None);
     }
     if lettered {
         eprintln!("[{}] {why}: it is a dead letter", ctx.name);
@@ -336,7 +336,7 @@ fn commit(ctx: &Ctx, store: &bus::Kv, key: &str, pending: &Option<String>, commi
             *committed = pending.clone();
             if std::mem::take(failed) > 0 {
                 eprintln!("[{}] the offsets are stored again", ctx.name);
-                ctx.host.trouble(&ctx.name, None);
+                ctx.host.trouble(&ctx.name, "offsets", None);
             }
         }
         Err(e) => {
@@ -345,7 +345,7 @@ fn commit(ctx: &Ctx, store: &bus::Kv, key: &str, pending: &Option<String>, commi
             if failed.is_power_of_two() {
                 eprintln!("[{}] {why}", ctx.name);
             }
-            ctx.host.trouble(&ctx.name, Some(&why));
+            ctx.host.trouble(&ctx.name, "offsets", Some(&why));
         }
     }
 }
@@ -624,7 +624,7 @@ impl Driver for ExecStreamSource {
                         "a record has no offset in its field {offset_field}, a whole number or a text: the offset does not move with it"
                     );
                     eprintln!("[{}] {why}", ctx.name);
-                    ctx.host.trouble(&ctx.name, Some(&why));
+                    ctx.host.trouble(&ctx.name, "offset_field", Some(&why));
                 }
                 if let Some((at, _)) = &offset {
                     if previous.as_ref() == Some(at) && !std::mem::replace(&mut shared_offset_said, true) {

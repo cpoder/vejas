@@ -192,7 +192,7 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
     set_state(&handle, |st| {
         st.status = "running".into();
         st.started_at = Some(now_secs());
-        st.last_error = None;
+        st.last_error.say(None);
         st.consumer = consumes.then(|| begun.consumer.clone());
         st.reads = filters.clone();
     });

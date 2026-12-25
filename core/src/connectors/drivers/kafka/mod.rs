@@ -719,7 +719,7 @@ fn steps(ctx: &Ctx, rt: &tokio::runtime::Runtime, unit: &Arc<Unit>, mut parts: u
         let kept = tasks.iter().filter(|(_, task)| running.contains(&task.held));
         let unread = partition::not_read(kept.map(|(part, task)| (*part, &*task.health)), Instant::now());
         if unread != said {
-            unit.host.trouble(&unit.name, unread.as_deref());
+            unit.host.trouble(&unit.name, "partitions", unread.as_deref());
             said = unread;
         }
         let holders = unit.share.holders();
@@ -732,7 +732,7 @@ fn steps(ctx: &Ctx, rt: &tokio::runtime::Runtime, unit: &Arc<Unit>, mut parts: u
         rt.block_on(async { tokio::time::sleep(STEP).await });
     };
     if said.is_some() {
-        unit.host.trouble(&unit.name, None);
+        unit.host.trouble(&unit.name, "partitions", None);
     }
     // stop: every task, each committed behind its fence
     let _ = metadata_stop.send(true);

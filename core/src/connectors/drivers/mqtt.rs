@@ -242,7 +242,7 @@ impl Driver for MqttIn {
                             }
                             answer_by = None;
                             without = None;
-                            ctx.host.trouble(&ctx.name, None);
+                            ctx.host.trouble(&ctx.name, "subscribe", None);
                             let lost = if code < qos { ". The broker grants QoS 0: messages can be lost" } else { "" };
                             eprintln!("[{}] mqtt subscribed {topic} @qos{code} -> {subject}{lost}", ctx.name);
                         }
@@ -265,7 +265,7 @@ impl Driver for MqttIn {
                     ctx.failed(&subject, e.clone());
                     // one that lasts is the unit's state, not only a line
                     if without.get_or_insert_with(Instant::now).elapsed() >= crate::mqtt::ANSWERS_WITHIN {
-                        ctx.host.trouble(&ctx.name, Some(&e));
+                        ctx.host.trouble(&ctx.name, "subscribe", Some(&e));
                     }
                     eprintln!("[{}] mqtt: {e}; reconnect in 2s", ctx.name);
                     let mut slept = 0;

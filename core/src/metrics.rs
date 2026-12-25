@@ -431,29 +431,45 @@ fn esc(s: &str) -> String {
 
 /// Render the full Prometheus text exposition. `gauges` are process-supervision
 /// facts pulled live from the registry: (unit, kind, restarts).
-pub fn render(gauges: &[(String, String, u64)]) -> String {
+/// What `/metrics` says of a unit of the registry.
+pub struct Gauge {
+    pub unit: String,
+    /// `flow`, `connector` or `detect`.
+    pub kind: &'static str,
+    pub restarts: u64,
+    /// Its word ([`crate::health`]).
+    pub health: &'static str,
+}
+
+pub fn render(gauges: &[Gauge]) -> String {
     let map = units();
     let mut out = String::with_capacity(4096);
 
     out.push_str("# HELP vejas_up 1 while the runtime is serving.\n");
     out.push_str("# TYPE vejas_up gauge\nvejas_up 1\n");
 
-    let mut flows = 0u64;
-    let mut connectors = 0u64;
-    for (_, kind, _) in gauges {
-        match kind.as_str() {
-            "connector" => connectors += 1,
-            _ => flows += 1,
-        }
-    }
     out.push_str("# HELP vejas_units Supervised units by kind.\n");
     out.push_str("# TYPE vejas_units gauge\n");
-    out.push_str(&format!("vejas_units{{kind=\"flow\"}} {flows}\n"));
-    out.push_str(&format!("vejas_units{{kind=\"connector\"}} {connectors}\n"));
+    for kind in ["flow", "connector", "detect"] {
+        let n = gauges.iter().filter(|g| g.kind == kind).count();
+        out.push_str(&format!("vejas_units{{kind=\"{kind}\"}} {n}\n"));
+    }
+
+    type Said = (&'static str, &'static str, fn(&str) -> bool);
+    let said: [Said; 2] = [
+        ("vejas_unit_failing", "1 while the unit is failing or held.", |h| h == "failing" || h == "held"),
+        ("vejas_unit_up", "0 while the unit is stopped: refused, restarting or ended.", |h| h != "stopped"),
+    ];
+    for (name, help, is) in said {
+        out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n"));
+        for g in gauges {
+            out.push_str(&format!("{name}{{unit=\"{}\",kind=\"{}\"}} {}\n", esc(&g.unit), g.kind, u8::from(is(g.health))));
+        }
+    }
 
     out.push_str("# HELP vejas_flow_restarts Supervisor restarts of a unit since it was (re)loaded.\n");
     out.push_str("# TYPE vejas_flow_restarts gauge\n");
-    for (unit, _, restarts) in gauges {
+    for Gauge { unit, restarts, .. } in gauges {
         out.push_str(&format!(
             "vejas_flow_restarts{{unit=\"{}\"}} {restarts}\n",
             esc(unit)
@@ -1392,7 +1408,7 @@ mod tests {
         inc_dead_letter("flow:t");
         inc_rejected("flow:t");
         inc_emit_duplicates("flow:t", 2);
-        let text = render(&[("flow:t".into(), "flow".into(), 1)]);
+        let text = render(&[Gauge { unit: "flow:t".into(), kind: "flow", restarts: 1, health: "ok" }]);
         assert!(text.contains("vejas_emit_duplicates_total{flow=\"flow:t\"} 2"), "{text}");
         assert!(text.contains("vejas_flow_panics_total{unit=\"flow:t\"} 0"), "a flow shows its panics, none");
         inc_flow_panic("flow:panics_t");

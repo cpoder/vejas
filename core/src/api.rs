@@ -432,7 +432,6 @@ impl Drop for HeldMarks<'_> {
 /// Run an API flow on the request event; map its `respond` to (status, body).
 /// `flow` is the source its route was read from (`match_api_route`).
 pub(crate) fn run_api_flow(
-    registry: &Registry,
     root: &Path,
     file: &str,
     flow: &versions::Running,
@@ -547,22 +546,25 @@ pub(crate) fn run_api_flow(
         _ => 0,
     };
     metrics::observe(&unit, !failed, emits, t0.elapsed().as_secs_f64());
-    // what failed is said to who runs the flow: on the log and in its state
+    // what failed is said to who runs the flow: on the log, and on the run's
+    // hop, in the ring and in the unit's health
     let error = match (&result, &unsent) {
-        (Err(e), _) if !not_json && !refused => Some(e.as_str()),
+        (Err(e), _) if !not_json => Some(e.as_str()),
         (_, Some(u)) => Some(u.error()),
         _ => None,
     };
-    if let Some(e) = error {
+    // a flow refused at load is said by its supervision
+    if let Some(e) = error.filter(|_| !refused) {
         eprintln!("[vejas] {unit}: {e}");
-        if let Some(handle) = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&unit) {
-            set_state(handle, |st| {
-                // a unit that is parked keeps why
-                if st.status != "failed" {
-                    st.last_error = Some(e.to_string());
-                }
-            });
-        }
+    }
+    // a body that is not JSON ran nothing
+    if !not_json {
+        let subjects = match &result {
+            Ok(ctx) => ctx.emits.iter().map(|(subject, _)| subject.clone()).collect(),
+            Err(_) => Vec::new(),
+        };
+        let subject = format!("{method} {route}");
+        record_trace(&unit, &subject, !failed, error.map(str::to_string), subjects, String::new(), None, Some(&hop), None);
     }
     let told = |e: &str| json!({"error": record::shown().error(e)}).to_string();
     let (code, body) = match (&result, &unsent) {

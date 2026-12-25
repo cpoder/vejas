@@ -129,7 +129,7 @@ impl InOrder {
         while let Some(e) = self.asks()? {
             if self.said.as_ref() != Some(&e) {
                 eprintln!("[vejas] {}: {e}: it reads nothing more until the bus answers", unit.spec.name);
-                set_state(unit, |st| st.last_error = Some(e.clone()));
+                health::trouble(&unit.spec.name, "stream", Some(&e));
                 self.said = Some(e);
             }
             thread::sleep(Duration::from_secs(1));
@@ -137,12 +137,8 @@ impl InOrder {
                 return Ok(false);
             }
         }
-        if let Some(said) = self.said.take() {
-            set_state(unit, |st| {
-                if st.last_error.as_ref() == Some(&said) {
-                    st.last_error = None;
-                }
-            });
+        if self.said.take().is_some() {
+            health::trouble(&unit.spec.name, "stream", None);
         }
         Ok(true)
     }

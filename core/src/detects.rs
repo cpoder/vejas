@@ -573,7 +573,7 @@ pub(crate) fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
         set_state(&handle, |st| {
             st.status = "restarting".into();
             st.restarts += 1;
-            st.last_error = Some(failure);
+            st.last_error.say(Some(failure));
         });
         // a batch the bus did not confirm starts the unit again: one
         // that ran a while since its last start starts again soon, and so

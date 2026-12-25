@@ -19,11 +19,11 @@ pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
             "status": st.status,
             "restarts": st.restarts,
             "started_at": st.started_at,
-            "last_error": st.last_error,
             "hold": st.hold,
             // a unit started takes nothing until the run it replaces has ended
             "waiting": st.waiting.map(|since| json!({"reason": "the run it replaces has not ended", "since": since})),
         });
+        say_health(&mut entry, health::view(&handle.spec.name, &st.status, &st.last_error));
         // what the engine lost without an error, since the process started
         if let Some(total) = matches!(handle.spec.kind, Kind::Detect).then(|| metrics::losses(&handle.spec.name)).flatten() {
             entry["losses"] = losses_json(&total);
@@ -56,6 +56,16 @@ pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
         }
     }
     json!({ "flows": flows, "connectors": connectors, "detects": detects })
+}
+
+/// The unit's health beside its status (`health`).
+fn say_health(entry: &mut Value, unit: health::View) {
+    entry["health"] = json!(unit.health);
+    entry["failures"] = json!(unit.failures);
+    entry["failing_since"] = json!(unit.failing_since);
+    entry["last_error_at"] = json!(unit.last_error_at);
+    entry["last_ok_at"] = json!(unit.last_ok_at);
+    entry["last_error"] = json!(unit.last_error);
 }
 
 /// `version`, the one that runs, and `waits`, one made from another file

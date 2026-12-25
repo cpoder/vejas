@@ -260,7 +260,11 @@ mod tests {
                 status: "running (sink)".into(),
                 restarts: 1,
                 started_at: None,
-                last_error: Some("POST https://hooks.example/ctl-s3cr3t-HANDED-9931 failed: 500".into()),
+                last_error: {
+                    let mut said = crate::health::Supervision::default();
+                    said.say(Some("POST https://hooks.example/ctl-s3cr3t-HANDED-9931 failed: 500".into()));
+                    said
+                },
                 hold: None,
                 consumer: None,
                 reads: Vec::new(),
