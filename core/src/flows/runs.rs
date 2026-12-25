@@ -37,7 +37,8 @@ pub(crate) enum End {
     Left,
     /// A hold begins, for a system that is down (ADR-0040): the run that led
     /// to it ended, and the hold counts none. Said before the first wait, as
-    /// a process that ends during the hold says nothing.
+    /// a process that ends during the hold says nothing. Said too of a run
+    /// that found no room among the runs, which counts none.
     Held,
     /// [`End::Left`] of the run that ended a hold: the mark came down as the
     /// hold began, and says this run again.

@@ -552,12 +552,13 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             guard.done();
                         }
                         // The runs hold too much together: the message comes
-                        // back in a second, and no run of it is counted.
+                        // back, later each time, and no run of it is counted.
                         Err(e) if budget::crowded() => {
                             eprintln!("[vejas] {}: {e}", handle.spec.name);
                             // not here when it was held and is the flow's no more
                             if held_note.is_none() || keeping.ours() {
-                                let _ = msg.nak_after(Duration::from_secs(1));
+                                counted.ended(&msg, runs, End::Held);
+                                let _ = msg.nak_after(budget::crowded_pause(delivered));
                                 keeping.done();
                             } else {
                                 keeping.forget();

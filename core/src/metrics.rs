@@ -441,6 +441,9 @@ pub fn render(gauges: &[(String, String, u64)]) -> String {
     out.push_str("# HELP vejas_runs_held_bytes What the runs hold together, in bytes, counted a MiB at a time.\n");
     out.push_str("# TYPE vejas_runs_held_bytes gauge\n");
     out.push_str(&format!("vejas_runs_held_bytes {}\n", crate::budget::runs_held()));
+    out.push_str("# HELP vejas_runs_refused_total Runs refused for what the runs hold together (VEJAS_RUNS_MAX_BYTES).\n");
+    out.push_str("# TYPE vejas_runs_refused_total counter\n");
+    out.push_str(&format!("vejas_runs_refused_total {}\n", crate::budget::runs_refused()));
 
     let mut flows = 0u64;
     let mut connectors = 0u64;
