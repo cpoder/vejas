@@ -277,7 +277,7 @@ event has its own time, and what becomes of it depends on the rule.
 | The rule | An event that comes behind the others |
 |---|---|
 | A sequence whose steps each take one event, `A -> B` | counts as if it had come on time, whichever source lags |
-| A sequence with `NOT`, `all`, `and` or `or` | counts in the sequences that are open when it comes; a later step that was read before it is not looked for again, and no counter says so |
+| A sequence with `NOT`, `all`, `and` or `or` | counts in the sequences that are open when it comes; a later step that was read before it is not looked for again, and no counter says so: see *An absence* below |
 | A window with an `.aggregate()` | counts while its window is open; after that it is dropped, and counted in `late_events` |
 | A `join()` | finds the other side while the window and its `lag:` hold it ([Joins](#joins)) |
 
@@ -297,6 +297,20 @@ stream Brute = Failed
 
 Every window then waits fifteen minutes more, for the sources that are on time
 too: its alert comes that much later.
+
+- **An absence.** `Order -> NOT Ack` is raised for an order that is read after
+  its ack. It is right when the acks lag, as it waits for them. Where the orders
+  can lag behind the acks, write it as an outer join, whose `lag:` says by how
+  much:
+
+  ```vpl
+  stream Unanswered = left_join(Order, Ack)
+      .on(Order.id == Ack.id)
+      .window(10m, lag: 15m)
+      .where(Ack.id is null)
+      .emit(rule: "order_unanswered", id: Order.id)
+      .to(Bus, topic: "vx.alerts.unanswered")
+  ```
 
 - **A source that is cut off.** After `VEJAS_IDLE_CLOSE_SECS` (60) of silence,
   the time of its type moves on with the bus's clock, so the windows of the
