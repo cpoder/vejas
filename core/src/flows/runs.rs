@@ -121,7 +121,6 @@ impl Answers {
 /// The marks of what one flow reads, in the deployment's bucket.
 pub(crate) struct Runs<'a> {
     js: &'a bus::JetStream,
-    durable: &'a str,
     bucket: bus::KvConfig,
     /// The bucket, once a mark was asked for.
     kept: RefCell<Option<bus::Kv>>,
@@ -148,18 +147,21 @@ fn key(consumer: &str, seq: u64, stored: Option<i64>) -> String {
 }
 
 impl<'a> Runs<'a> {
-    pub(crate) fn of(js: &'a bus::JetStream, durable: &'a str) -> Self {
+    pub(crate) fn of(js: &'a bus::JetStream) -> Self {
         let bucket = bus::KvConfig {
             bucket: vejas_connector::names::here().runs.clone(),
             history: 1,
             max_age: KEPT,
             ..Default::default()
         };
-        Runs { js, durable, bucket, kept: RefCell::default(), answers: Answers::default(), refused: Cell::default() }
+        Runs { js, bucket, kept: RefCell::default(), answers: Answers::default(), refused: Cell::default() }
     }
 
+    /// The consumer is the one that gave the message: a flow may read through
+    /// several, and each counts its own runs.
     fn key_of(&self, msg: &bus::Message) -> Option<String> {
-        msg.delivery().map(|d| key(self.durable, d.stream_seq, d.stored))
+        let consumer = msg.consumer()?;
+        msg.delivery().map(|d| key(consumer, d.stream_seq, d.stored))
     }
 
     /// The bucket's word on the number of a key, or none ([`Answers`]).
@@ -285,6 +287,22 @@ mod tests {
         assert!(answers.asked(at + LEFT_ALONE));
         assert_eq!(answers.heard(at + LEFT_ALONE, Ok(3)), Some(3));
         assert!(answers.asked(at + LEFT_ALONE));
+    }
+
+    /// `cargo test flows:: -- --ignored`.
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_message_has_a_key_and_a_letter_id_of_its_consumer() {
+        let server = crate::flows::hold::tests::Server::start();
+        let first = "flow_orders";
+        let second = vejas_connector::durable::of_subject(first, "vx.in");
+        let (one, two) = (server.message(first), server.message(&second));
+        let runs = Runs::of(&server.js);
+        let (one_key, two_key) = (runs.key_of(&one).unwrap(), runs.key_of(&two).unwrap());
+        assert!(one_key.starts_with("flow_orders.1."), "{one_key}");
+        assert!(two_key.starts_with(&format!("{second}.1.")), "{two_key}");
+        let id = |msg: &bus::Message| letter_id(msg.consumer().unwrap(), "v1", "T", MessageMark::of(msg));
+        assert_ne!(id(&one), id(&two));
     }
 
     #[test]

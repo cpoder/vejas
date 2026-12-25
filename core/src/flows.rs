@@ -190,7 +190,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             // statement it ran with this file's code (ADR-0034, point 8).
             let code_file: Arc<str> = relative_to(&root, &handle.spec.path).into();
             // How often a message that comes back ran.
-            let counted = Runs::of(&js, &durable);
+            let counted = Runs::of(&js);
             // What settling a run needs of this flow.
             let unit = Unit {
                 handle: &handle,

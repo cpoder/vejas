@@ -70,8 +70,8 @@ in its error, and the flow goes on with the next message. The flow knows a
 message by its stream sequence and the time the stream stored it, so a
 stream made again inherits no failure, and it counts up to 16 failing
 messages at a time, each on its own. Every letter of a flow carries a fixed
-`Nats-Msg-Id`, made of the flow, the version and the message's stream,
-sequence and stored time, so that a runtime stopped between a letter and its
+`Nats-Msg-Id`, made of the consumer that gave the message (named after the
+flow), the version and the message's stream, sequence and stored time, so that a runtime stopped between a letter and its
 ack writes no second one within the queue's duplicate window (2 minutes). A letter the queue refuses is tried again 1 s later, then 2,
 4 and so on up to 30 s, and its run counts as failed once. The flow keeps
 the messages in memory: a new version, a reload of the flow, or a restart

@@ -229,7 +229,8 @@ pub(crate) fn dead_letter(
     trace: &trace::Context,
 ) -> Result<(), String> {
     let name = &unit.handle.spec.name;
-    let id = letter_id(name, unit.version, unit.stream, mark);
+    // of the consumer that gave it, as its mark is (`Runs`)
+    let id = letter_id(msg.consumer().unwrap_or(unit.durable), unit.version, unit.stream, mark);
     let stored = letter_once(
         unit.js,
         &connectors::Died {
