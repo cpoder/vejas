@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use async_nats::client::{Request, Statistics};
+use async_nats::client::{Request, RequestErrorKind, Statistics};
 use async_nats::connection::State;
 use async_nats::jetstream::{self, kv, object_store};
 use async_nats::{
@@ -798,7 +798,12 @@ impl Bus {
         })
     }
 
-    /// A core request: the answer, or an error when nobody answers within `within`.
+    /// The header of a request that says until when its caller waits, in
+    /// milliseconds since 1970.
+    pub const EXPIRES: &'static str = "Vejas-Expires";
+
+    /// A core request: the answer, or an error when nobody answers within
+    /// `within`. It says until when the caller waits ([`Bus::EXPIRES`]).
     pub fn request(
         &self,
         subject: &str,
@@ -809,14 +814,23 @@ impl Bus {
     }
 
     fn request_bytes(&self, subject: &str, payload: Bytes, within: Duration) -> Result<Message, String> {
-        let request = Request::new().payload(payload).timeout(Some(within));
+        let until = (SystemTime::now() + within).duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+        let mut headers = HeaderMap::new();
+        headers.insert(Self::EXPIRES, until.to_string());
+        let request = Request::new().headers(headers).payload(payload).timeout(Some(within));
         let answer = wait(
             self.0
                 .link
                 .client
                 .send_request(subject.to_string(), request),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| match e.kind() {
+            // who took the request may be at work on it still
+            RequestErrorKind::TimedOut => {
+                format!("no answer within {} s: it may still be done; look before asking again", within.as_secs_f64())
+            }
+            _ => e.to_string(),
+        })?;
         Ok(Message::new(answer, self.0.link.clone()))
     }
 

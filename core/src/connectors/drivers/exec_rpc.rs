@@ -10,7 +10,7 @@ use std::os::fd::AsFd;
 use std::process::{ChildStdout, Stdio};
 use std::sync::mpsc::{channel, Sender};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use serde::de::IgnoredAny;
@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use vejas_connector::settings::{needed, setting, whole, Kind, Setting, DAY_MS};
 
 use crate::bus;
-use crate::connectors::drivers::exec::{excerpt, named};
+use crate::connectors::drivers::exec::{excerpt, left_alone, named, NOPERM, STARTED_LATER};
 use crate::connectors::drivers::lines::{Cutter, Line};
 use crate::connectors::process::{shell, Group};
 use crate::connectors::{Ctx, Driver};
@@ -357,17 +357,45 @@ fn longer(ready: Duration) -> Duration {
     (ready.max(Duration::from_millis(READY_MS)) * 2).min(READY_MOST).max(ready)
 }
 
+/// Why a run of the program ended, and whether its system refused the
+/// credential (status 77).
+#[derive(Debug)]
+struct Ends {
+    why: String,
+    refused: bool,
+}
+
+impl From<String> for Ends {
+    fn from(why: String) -> Ends {
+        Ends { why, refused: false }
+    }
+}
+
+/// A run that failed ends the driver with its error. One whose credential was
+/// refused is waited out here: the program is then started again.
+fn failed(ctx: &Ctx, subject: &str, ends: Ends) -> Result<(), String> {
+    if !ends.refused {
+        return Err(ends.why);
+    }
+    let why = format!("{}; {STARTED_LATER}", ends.why);
+    eprintln!("[{}] exec-rpc: {why}", ctx.name);
+    ctx.failed(subject, why);
+    left_alone(ctx);
+    Ok(())
+}
+
 /// A program that is ready, or served without saying so after `within`. None:
 /// the unit is to stop.
-fn started(ctx: &Ctx, settings: &Settings, within: Duration, most: usize) -> Result<Option<Program>, String> {
+fn started(ctx: &Ctx, settings: &Settings, within: Duration, most: usize) -> Result<Option<Program>, Ends> {
     let mut program = Program::start(&ctx.name, settings, most)?;
     match program.ready(ctx, within) {
         Ok(()) => Ok(Some(program)),
         Err(Silent::Stopped) => Ok(None),
         Err(silent) => {
             let why = program.why(&silent, within);
+            let refused = program.group.ended() == Some(Some(NOPERM));
             let said = std::mem::take(&mut program.said);
-            Err(if said.is_empty() { why } else { format!("{why}, after: {said}") })
+            Err(Ends { why: if said.is_empty() { why } else { format!("{why}, after: {said}") }, refused })
         }
     }
 }
@@ -391,6 +419,17 @@ fn one_line(request: &[u8]) -> Result<Vec<u8>, String> {
     Ok(line.into_bytes())
 }
 
+/// How far the clocks of two machines may be apart: a request is late past it.
+const CLOCKS: Duration = Duration::from_secs(1);
+
+/// How long ago the caller of a request stopped waiting, when that is past
+/// [`CLOCKS`]: `until` is its header [`bus::Bus::EXPIRES`]. None for a request
+/// that says nothing of it.
+fn late_by(until: Option<&str>, now: SystemTime) -> Option<Duration> {
+    let until = Duration::from_millis(until?.trim().parse().ok()?);
+    now.duration_since(UNIX_EPOCH).ok()?.checked_sub(until).filter(|late| *late > CLOCKS)
+}
+
 /// Answer a request that the program did not answer, and record the failure.
 fn refuse(ctx: &Ctx, subject: &str, msg: &bus::Message, why: String) {
     eprintln!("[{}] exec-rpc: {why}", ctx.name);
@@ -409,20 +448,25 @@ fn serve(
     most: usize,
     sub: &mut bus::Subscription,
     mut program: Program,
-) -> Result<(), String> {
+) -> Result<(), Ends> {
     let mut ready = settings.ready;
     while ctx.alive() {
         let Ok(msg) = sub.next_timeout(Duration::from_millis(300)) else {
             // Idle timeout: notice if the child died so we restart.
             program.drain();
             if let Some(code) = program.group.ended() {
-                return Err(format!("child exited: {code:?}"));
+                return Err(Ends { why: format!("child exited: {code:?}"), refused: code == Some(NOPERM) });
             }
             continue;
         };
         // A dead letter's replay is for the JetStream consumer the letter
         // died in, never a request (ADR-0015 Amendment C).
         if msg.replay_for().is_some() {
+            continue;
+        }
+        if let Some(late) = late_by(msg.header(bus::Bus::EXPIRES), SystemTime::now()) {
+            let why = format!("the request came {} s after its caller stopped waiting: it is not run", late.as_secs());
+            refuse(ctx, &subject, &msg, why);
             continue;
         }
         let request = match one_line(&msg.data) {
@@ -446,7 +490,11 @@ fn serve(
                 refuse(ctx, &subject, &msg, why);
             }
             Err(silent) => {
-                refuse(ctx, &subject, &msg, program.why(&silent, settings.within));
+                let why = program.why(&silent, settings.within);
+                refuse(ctx, &subject, &msg, why.clone());
+                if matches!(silent, Silent::Ended) && program.group.ended() == Some(Some(NOPERM)) {
+                    return Err(Ends { why, refused: true });
+                }
                 match silent {
                     Silent::Stopped => break,
                     // it is as able to answer as before
@@ -522,7 +570,11 @@ impl Driver for ExecRpc {
         // an answer is one message: no longer line is held
         let most = nc.jetstream().max_payload();
 
-        let Some(program) = started(ctx, &settings, settings.ready, most)? else { return Ok(()) };
+        let program = match started(ctx, &settings, settings.ready, most) {
+            Ok(Some(program)) => program,
+            Ok(None) => return Ok(()),
+            Err(ends) => return failed(ctx, &subject, ends),
+        };
         eprintln!("[{}] exec-rpc: {} serving {subject}", ctx.name, named(&settings.cmd));
 
         // Queue group (not a plain subscribe) so N clustered instances share the
@@ -532,20 +584,22 @@ impl Driver for ExecRpc {
         // the program is ready and the requests come to it
         ctx.host.works(&ctx.name);
         // a stop of the process waits for the callers to be told
-        let _owing = Owing::new(&ctx.name);
+        let owing = Owing::new(&ctx.name);
         let ended = serve(ctx, &settings, &subject, most, &mut sub, program);
         let why = match &ended {
             Ok(()) => "the connector was stopped before the command was asked",
-            Err(why) => why,
+            Err(ends) => &ends.why,
         };
         turn_away(ctx, sub, why);
         let _ = nc.read_by_the_server();
-        ended
+        drop(owing);
+        ended.or_else(|ends| failed(ctx, &subject, ends))
     }
     fn probe(&self, ctx: &Ctx) -> Result<String, String> {
         let settings = Settings::of(ctx)?;
         let most = bus::connect(&ctx.nats_url).map_or(PROBE_LINE, |nc| nc.jetstream().max_payload());
-        let mut program = started(ctx, &settings, settings.ready, most)?.ok_or("the connector is stopped")?;
+        let program = started(ctx, &settings, settings.ready, most).map_err(|ends| ends.why)?;
+        let mut program = program.ok_or("the connector is stopped")?;
         let answer = program.ask(ctx, b"{\"op\":\"ping\"}\n".to_vec(), settings.within);
         let line = match answer {
             Ok(Line::Whole(line)) => line,
@@ -739,4 +793,17 @@ mod tests {
         assert!(why.starts_with("ping failed: no answer within 0.2 s, and the command had said nothing"), "{why}");
         assert!(began.elapsed() < Duration::from_secs(5));
     }
+
+    #[test]
+    fn a_request_is_late_once_its_caller_stopped_waiting_more_than_a_second_ago() {
+        let at = |ms: u64| UNIX_EPOCH + Duration::from_millis(ms);
+        assert_eq!(late_by(Some("10000"), at(22_500)), Some(Duration::from_millis(12_500)));
+        for now in [0, 10_000, 11_000] {
+            assert_eq!(late_by(Some("10000"), at(now)), None, "{now}");
+        }
+        for unsaid in [None, Some(""), Some("soon"), Some("-1"), Some("99999999999999999999999")] {
+            assert_eq!(late_by(unsaid, at(22_500)), None, "{unsaid:?}");
+        }
+    }
+
 }

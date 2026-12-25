@@ -1511,6 +1511,14 @@ impl Reloads {
     }
 }
 
+static RELOADED: AtomicU64 = AtomicU64::new(0);
+
+/// How many reloads have begun: a unit that waits out a refused credential
+/// ends its wait at one.
+pub(crate) fn reloads() -> u64 {
+    RELOADED.load(Ordering::SeqCst)
+}
+
 /// Rescan the files and run the units they give ([`reload_now`]), one reload
 /// at a time ([`Reloads`]).
 pub(crate) fn reload(registry: &Registry, root: &Path) -> Counts {
@@ -1522,6 +1530,7 @@ pub(crate) fn reload(registry: &Registry, root: &Path) -> Counts {
 /// started takes nothing until the runs it replaces have ended
 /// ([`after_the_runs_it_replaces`]).
 pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
+    RELOADED.fetch_add(1, Ordering::SeqCst);
     // before any unit starts: a reference that clashes resolves for none
     know_secrets(root);
     let not_running = packages_not_running(root);

@@ -303,6 +303,22 @@ the demo, of the book and of the e2e suites give the results they gave.
   A set into a secrets file mounted alone reserves its room first, so a full
   file system leaves the file as it was. A set through a link writes the file
   the link points to.
+- **Breaking: the statuses 65, 75 and 77 of a command are read** (ADR-0011).
+  A command of `exec-sink` that exits 65 makes a dead letter of its message at
+  once, 75 holds the sink without asking the message behind it, and 77 holds
+  it and runs the command again after 10 minutes. A command of
+  `exec-stream-source` or `exec-rpc` that ends with 77 is started again after
+  10 minutes, or at a reload. A command that exits with one of these for
+  reasons of its own has to exit with another status. In the connector crate,
+  `Failed` has one more variant, `Failed::Part`.
+- **What an exec command can say, and what it is told.** A sink's command that
+  took a part of its message exits 65 with `{"rest": …}` on its standard
+  output, which the dead letter holds in place of the message. It is given
+  `VEJAS_MESSAGE`, its message's stream and sequence. With `CONFIRM = true`,
+  the command of `exec-stream-source` is told on its standard input what the
+  bus has. A request carries `Vejas-Expires`, and `exec-rpc` does not run one
+  whose caller stopped waiting; a caller whose time passed reads that the
+  request may still be done.
 - **Breaking: `exec-sink` ends a command after `TIMEOUT_MS`**, 5 minutes by
   default. Past it, the command's whole process group is killed and the
   message is answered an error. Give a command that takes longer a higher
