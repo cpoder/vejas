@@ -2000,6 +2000,9 @@ e2e suites give the results they gave.
 - **The first file of a new folder** is written by `/file/set` and
   `vejas_write_flow`: `flows/`, `services/` or `connectors/`, at the root or
   in a package that is there.
+- **A detect unit without state gives back at once what it did not feed.**
+  At a clean stop, the messages it read and did not run go back to the bus, as
+  a flow's do, and the next reader has them without the ack wait.
 - **A detect unit takes its last snapshot as it stops.** A clean stop was
   to take a snapshot at what the unit acked, so that the next start would
   replay none of it. The unit's reader usually ended first, and the unit
