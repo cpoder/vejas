@@ -488,6 +488,10 @@ mod tests {
     /// Deliver `bodies` on a queue manager with these faults: what became of
     /// each, and the manager after.
     fn run(faults: &[(&'static str, usize, i32)], bodies: &[&str]) -> (Vec<Settled>, Manager) {
+        run_while(faults, bodies, &|| true)
+    }
+
+    fn run_while(faults: &[(&'static str, usize, i32)], bodies: &[&str], alive: &dyn Fn() -> bool) -> (Vec<Settled>, Manager) {
         let manager = Rc::new(RefCell::new(Manager { faults: faults.to_vec(), ..Manager::default() }));
         let (envelope, context) = (Envelope::default(), trace::Hop::begin(None).context());
         let taken: Vec<Taken> = bodies
@@ -506,8 +510,7 @@ mod tests {
         let messages: Vec<Result<Outgoing, String>> =
             bodies.iter().map(|body| Ok(Outgoing { body: body.as_bytes(), ..Outgoing::default() })).collect();
         let (seen, acts) = (Seen, Acts::default());
-        let alive = || true;
-        let holder = Holder { name: "connector:t", says: "[t]", host: &seen, acts: &acts, alive: &alive, place: None };
+        let holder = Holder { name: "connector:t", says: "[t]", host: &seen, acts: &acts, alive, place: None };
         let shared = manager.clone();
         let mut sender = Sender::new(move || {
             shared.borrow_mut().call("MQCONNX")?;
@@ -556,6 +559,16 @@ mod tests {
     fn a_connection_that_cannot_open_is_asked_again() {
         let (settled, manager) = run(&[("MQCONNX", 1, 2538)], &BODIES);
         all_once(&settled, &manager, "one refused connection");
+    }
+
+    #[test]
+    fn a_refused_credential_is_not_tried_again_at_once() {
+        // the unit is looked at for two seconds, then stops
+        let began = Instant::now();
+        let alive = || began.elapsed() < Duration::from_secs(2);
+        let (settled, manager) = run_while(&[("MQCONNX", 1, 2035)], &BODIES, &alive);
+        assert_eq!(settled, [Settled::Left, Settled::Left, Settled::Left, Settled::Left, Settled::Left]);
+        assert_eq!(calls(&manager, "MQCONNX"), 1);
     }
 
     #[test]
