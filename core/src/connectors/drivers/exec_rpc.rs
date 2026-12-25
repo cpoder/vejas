@@ -5,6 +5,7 @@
 //! program that is late, or ends, is stopped and started again before it is
 //! given another.
 
+use vejas_connector::settings::{needed, setting, whole, Kind, Setting, DAY_MS};
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::process::{ChildStdout, Stdio};
@@ -65,15 +66,12 @@ struct Settings {
 
 impl Settings {
     fn of(ctx: &Ctx) -> Result<Settings, String> {
-        // a year at most: an instant further on may not exist
-        let millis = |key, default, least| {
-            ctx.config.whole(key, default, least).map(|ms| Duration::from_millis(ms.min(31_536_000_000)))
-        };
+        let millis = |key| ctx.config.whole(key).map(Duration::from_millis);
         Ok(Settings {
-            cmd: ctx.config.str("CMD").ok_or("CMD required")?,
-            env: ctx.config.env_vars(),
-            within: millis("TIMEOUT_MS", TIMEOUT_MS, 1)?,
-            ready: millis("READY_MS", READY_MS, 0)?,
+            cmd: ctx.config.need("CMD")?,
+            env: ctx.config.fields("ENV"),
+            within: millis("TIMEOUT_MS")?,
+            ready: millis("READY_MS")?,
         })
     }
 }
@@ -493,16 +491,27 @@ fn turn_away(ctx: &Ctx, mut sub: bus::Subscription, why: &str) {
 }
 
 pub(super) struct ExecRpc;
+static EXEC_RPC: &[Setting] = &[
+    needed("CMD", "the long-running command: one JSON request a line in, one reply a line out"),
+    needed("REQUEST_SUBJECT", "where the requests come by NATS request/reply, outside the runtime's subjects (\"vxrpc.sap\")"),
+    setting("ENV", Kind::Fields, "handed to CMD's environment, never to its arguments"),
+    whole("TIMEOUT_MS", 1, DAY_MS, 30_000, "a program that has not answered by then is stopped and started again"),
+    whole("READY_MS", 0, DAY_MS, 5000, "how long its ready line (not JSON, or \"ready\": true) is awaited before requests are served"),
+];
+
 impl Driver for ExecRpc {
     fn kind(&self) -> &'static str {
         "rpc:exec"
     }
     fn about(&self) -> &'static str {
-        "Runs CMD as a long-running request/reply process (one JSON request per line on stdin -> one JSON reply per line on stdout) and serves it over NATS request/reply on REQUEST_SUBJECT — so MCP tools can drive an interactive connector like SAP (sap_list / sap_describe / sap_call). Keep REQUEST_SUBJECT OUTSIDE the vx.* JetStream subjects (e.g. \"vxrpc.sap\"). ENV = {\"KEY\": secret(\"…\")} is handed to the child environment (secrets never touch argv). One SAP logon is held open and requests are serialized. The program may print one line when it is ready: its first line, if it is not JSON or has \"ready\": true, is that line whenever it comes. It is awaited READY_MS (default 5000), after which requests are served all the same. A line that no request is waiting for is dropped, and the first one of each start is named on the log. A request that is not JSON is answered an error and not given to the program. A program that has not answered after TIMEOUT_MS (default 30000), or that ends, is stopped and started again, and the caller is answered {\"error\": …}. Config: CMD, REQUEST_SUBJECT, ENV (optional), TIMEOUT_MS (optional), READY_MS (optional)."
+        "Runs CMD as a long-running request/reply process and serves it over NATS request/reply on REQUEST_SUBJECT, one request at a time, so that MCP tools drive an interactive connector such as SAP. A request that is not JSON is answered an error and not given to the program."
+    }
+    fn settings(&self) -> &'static [Setting] {
+        EXEC_RPC
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let settings = Settings::of(ctx)?;
-        let subject = ctx.config.str("REQUEST_SUBJECT").ok_or("REQUEST_SUBJECT required")?;
+        let subject = ctx.config.need("REQUEST_SUBJECT")?;
         if subject.starts_with(&format!("{}.", ctx.subj_root)) {
             return Err(format!(
                 "REQUEST_SUBJECT must not be under {}.* (JetStream-captured); use e.g. vxrpc.sap",
