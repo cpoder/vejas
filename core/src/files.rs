@@ -171,7 +171,8 @@ pub(crate) fn set_literal_now(
     let new_src = vjs::set_literal(&src, name, key, value)?;
     code_within("the patched flow", &new_src)?;
     fs::write(&path, new_src).map_err(|e| Refused(500, e.to_string()))?;
-    record_promote(root, &Promote { file, name, key, before: before.as_ref(), after: value, actor, parent: None }, None);
+    let rel = unit_rel(root, &path).ok_or("path not allowed")?;
+    record_promote(root, &Promote { file: &rel, name, key, before: before.as_ref(), after: value, actor, parent: None }, None);
     let _ = reload(registry, root);
     Ok(json!({"ok": true, "file": file, "name": name, "key": key}))
 }
@@ -217,7 +218,7 @@ fn promote_version(
     let new_src = vjs::set_literal(&current, name, key, value)?;
     code_within("the patched flow", &new_src)?;
     let parent = versions::hash_content(&baseline);
-    let promote = Promote { file, name, key, before: before.as_ref(), after: value, actor, parent: Some(&parent) };
+    let promote = Promote { file: &rel, name, key, before: before.as_ref(), after: value, actor, parent: Some(&parent) };
     write_version(&js, &store, &rel, &unit, &baseline, &new_src, at, &promote)?;
     record_promote(root, &promote, None);
     Ok(json!({"ok": true, "versioned": true, "flow": unit, "parent": parent}))
@@ -225,6 +226,8 @@ fn promote_version(
 
 /// One change of a literal, as the audit is told of it.
 pub(crate) struct Promote<'a> {
+    /// The flow's path from the root (`unit_rel`), whatever the caller sent:
+    /// every instance of a cluster reads it, whatever its own root.
     pub(crate) file: &'a str,
     pub(crate) name: &'a str,
     pub(crate) key: &'a str,
@@ -438,7 +441,10 @@ pub(crate) fn rollback_literal(
     let records = connectors::audit_recent(&js, &unit, 500).map_err(unwritten)?;
     let alone = !name_shared(root, &path);
     let of_file = |named: Option<&str>| match named {
-        Some(named) => guard_path(root, named).and_then(|path| unit_rel(root, &path)).as_deref() == Some(rel.as_str()),
+        Some(named) => {
+            let here = |from_root: &str| guard_path(root, from_root).is_some_and(|path| path.is_file());
+            rollback::named_file(named, here).as_deref() == Some(rel.as_str())
+        }
         None => alone,
     };
     let asked = rollback::Asked { name, key, of_file: &of_file, on_file: &on_file, runs: &runs, versioned: overlay };
@@ -447,7 +453,7 @@ pub(crate) fn rollback_literal(
     let after = back.restored.clone().unwrap_or(Value::Null);
     // a rollback of a version is a change made as one, one of the file is not
     let parent = store.is_some().then(|| versions::hash_content(&on_file));
-    let promote = Promote { file, name, key, before: back.was.as_ref(), after: &after, actor, parent: parent.as_deref() };
+    let promote = Promote { file: &rel, name, key, before: back.was.as_ref(), after: &after, actor, parent: parent.as_deref() };
     match &store {
         Some(store) if back.gives_file => {
             intend(&js, &unit, &promote, parent.as_deref().unwrap_or_default(), at)?;

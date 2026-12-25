@@ -1,6 +1,8 @@
 //! What a rollback puts back (ADR-0018), read from the audit's records and the
 //! sources alone.
 
+use std::path::Path;
+
 use serde_json::{json, Value};
 
 use crate::connectors::masked;
@@ -34,6 +36,23 @@ pub(crate) struct Asked<'a> {
     /// The source that runs: the version's, or the file.
     pub(crate) runs: &'a str,
     pub(crate) versioned: bool,
+}
+
+/// The file of the workspace that a record names, as its path from the root.
+/// A record may hold a whole path, of this root or of another instance's: it is
+/// of the file `here` whose path from the root ends it, the longest if several.
+pub(crate) fn named_file(named: &str, here: impl Fn(&str) -> bool) -> Option<String> {
+    let path = Path::new(named);
+    if path.is_relative() {
+        return Some(named.trim_start_matches("./").to_string());
+    }
+    let mut ends = path.components();
+    while ends.next().is_some() {
+        if let Some(end) = ends.as_path().to_str().filter(|end| here(end)) {
+            return Some(end.to_string());
+        }
+    }
+    None
 }
 
 /// The promotes of the literal that still stand, oldest first. A rollback's
@@ -240,6 +259,29 @@ mod tests {
             let named = [promote(10, 25), records[2].clone()];
             assert_eq!(back(&named, &price(10), &price(25), true, false).unwrap().restored, Some(json!(10)));
         }
+    }
+
+    #[test]
+    fn a_record_is_of_the_file_whose_path_from_the_root_ends_it() {
+        let here = |path: &str| matches!(path, "flows/price.vjs" | "packages/x/flows/price.vjs");
+        for (named, file) in [
+            ("flows/price.vjs", Some("flows/price.vjs")),
+            ("./flows/price.vjs", Some("flows/price.vjs")),
+            ("/srv/b/flows/price.vjs", Some("flows/price.vjs")),
+            ("/srv/b/packages/x/flows/price.vjs", Some("packages/x/flows/price.vjs")),
+            ("/srv/packages/y/flows/price.vjs", Some("flows/price.vjs")),
+            ("/srv/b/flows/other.vjs", None),
+        ] {
+            assert_eq!(named_file(named, here).as_deref(), file, "{named}");
+        }
+        // a promote, a rollback and an eviction recorded on another root
+        let whole = |record: Value| with(record, "file", json!("/srv/b/flows/price.vjs"));
+        let of_file = |named: Option<&str>| named.is_some_and(|named| named_file(named, here).as_deref() == Some(FILE));
+        let asked = Asked { name: "PRICE", key: "-", of_file: &of_file, on_file: &price(10), runs: &price(25), versioned: true };
+        let mut records = vec![whole(promote(10, 25)), whole(promote(25, 30)), whole(rollback(30, 25))];
+        assert_eq!(rolled_back(&records, &asked).unwrap().restored, Some(json!(10)));
+        records.push(whole(json!({"kind": "overlay-evicted", "file": FILE})));
+        assert!(rolled_back(&records, &asked).unwrap_err().starts_with("nothing to roll back"));
     }
 
     #[test]
