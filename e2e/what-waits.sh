@@ -54,7 +54,7 @@ send(){ for i in $(seq "$2" "$3"); do nats -s $URL pub "vx.$1" "{\"id\":\"$i\"}"
 begin(){
   local d="$S/$1"; mkdir -p "$d/connectors" "$d/flows"
   printf 'driver "http-out"\nSUBJECT = "sk.pay"\nURL = "http://127.0.0.1:%s/pay"\nATTEMPTS = 1\nDELAY_MS = 300\nPROBE_MAX_MS = 1000\n' $SP > "$d/connectors/pay.vjs"
-  printf 'source "vx.orders"\nemit("vx.done", event)\n' > "$d/flows/orders.vjs"
+  printf 'source "vx.orders"\nemit "vx.done", {id: id}\n' > "$d/flows/orders.vjs"
   : > "$S/taken"
   nats-server -js -sd "$d/n" -a 127.0.0.1 -p $PORT > /dev/null 2>&1 & NP=$!
   until_true 5 nats -s $URL server check connection > /dev/null 2>&1
@@ -70,17 +70,18 @@ begin limit 6
 send sk.pay 1 1
 sleep 1
 send sk.pay 2 10
-# the flow is switched off: its consumer stays, and messages come for it
+# the flow's file is removed: its consumer stays, and messages come for it
 rm "$S/limit/flows/orders.vjs"
 curl -s -m 5 -o /dev/null -X POST "$H/reload"
+sleep 1
 send orders 1 3
 until_true 8 log "connector:pay: its oldest message waits since" && ok "the sink: said before the stream lets go" || ko "the sink: nothing said before"
-until_true 8 log "flow_orders: its oldest message waits since" && ok "the removed flow: said too, by its consumer's name" || ko "the removed flow: nothing said before"
+until_true 8 log "flow_orders: its oldest message waits since" && ok "the removed flow: said too, by the name of its consumer" || ko "the removed flow: nothing said before"
 case "$(metric vejas_unit_oldest_waiting_seconds connector:pay)" in [1-9]*) ok "the age of the oldest is in /metrics" ;; *) ko "no age in /metrics" ;; esac
 field connector:pay waits_since | matches -E '^"20' && ok "and since when in /topology" || ko "no waits_since in /topology"
 sleep 8
 log "connector:pay: the stream let go of messages that waited for it" && ok "the sink: what went unread is said" || ko "the sink: nothing said of what went"
-log "flow_orders: the stream let go of messages that waited for it" && ok "the removed flow: said too" || ko "the removed flow: nothing said of what went"
+log "flow_orders: the stream let go of messages that waited for it" && ok "the removed flow: said too, by the name of its consumer" || ko "the removed flow: nothing said of what went"
 for unit in connector:pay flow_orders; do
   case "$(metric vejas_unit_unread_let_go_total $unit)" in [1-9]*) ok "$unit: counted" ;; *) ko "$unit: not counted" ;; esac
   until_true 3 event waiting $unit && until_true 3 event let_go $unit && ok "$unit: both events on vx.dlq.events" || ko "$unit: events missing"

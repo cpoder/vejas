@@ -132,6 +132,7 @@ fn read(js: &bus::JetStream, stream: &str, registry: &Registry) -> Result<Vec<Co
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .values()
+        .filter(|handle| !handle.removed.load(Ordering::SeqCst))
         .map(|handle| (handle.spec.name.clone(), reads(&handle.spec)))
         .collect();
     let of = units_of(&all, &declared);

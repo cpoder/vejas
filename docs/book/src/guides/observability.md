@@ -105,8 +105,8 @@ What to know when you read them:
   runtime stops before it is sent. The line said at half of the age limit is the
   warning for it.
 - A consumer that no declared unit has, one of a unit that was removed or
-  switched off, goes by its own name (`flow_orders`). A consumer that a unit
-  keeps for a subject that it reads no more is counted with that unit;
+  switched off, goes by its own name (`flow_orders` for `flow:orders`). A
+  consumer that a unit keeps for a subject that it reads no more is counted with that unit;
   `nats consumer rm` forgets it.
 - A detect unit with state says what it lost itself
   (`vejas_detect_aged_out_total`), so only its `waiting` is said here.
