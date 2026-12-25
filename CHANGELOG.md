@@ -2080,6 +2080,14 @@ e2e suites give the results they gave.
   failures, two failing messages at once, four in a row, a queue that
   refuses letters and a stream made again, on the build with test faults,
   in the same CI job as `e2e/detect-poison.sh`.
+- **What waits near a limit of the stream is said, and what the stream lets
+  go of before a unit was given it.** With a limit of age, messages or bytes,
+  the runtime looks at the units' durable consumers. A message that has waited
+  more than half of `VEJAS_STREAM_MAX_AGE_SECS` is said once; messages that
+  went unread are said at once, then every ten minutes at most. Both are on
+  the log and on `<root>.dlq.events` (`waiting`, `let_go`), in `/metrics`
+  (`vejas_unit_oldest_waiting_seconds`, `vejas_unit_unread_let_go_total`) and
+  in `/topology` (`waits_since`, `let_go`).
 - **A dead letter that the queue refuses waits in hand, and the queue says
   how full it is** (ADR-0015, amendment G). A flow keeps the message of a
   refused letter in progress and goes on: it is not run again nor given to

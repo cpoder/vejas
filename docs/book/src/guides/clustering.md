@@ -84,7 +84,7 @@ made again`, makes it again, and takes the key.
 
 Because every publish is confirmed by JetStream **before** the source acks
 its input, a killed instance loses nothing — the message redelivers to a
-survivor. When the server that leads a stream dies, the stream has no leader
+survivor, as long as the stream keeps it ([its limits](observability.md#what-waits-near-the-streams-limits)). When the server that leads a stream dies, the stream has no leader
 until another is elected: an emit or an alert for it is tried again until the
 stream has stored it.
 

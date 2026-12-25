@@ -6,24 +6,15 @@
 use super::*;
 use std::sync::MutexGuard;
 use vejas_connector::clock::iso8601_utc;
+use vejas_connector::durable::is_of_subject;
 use vejas_connector::names;
 
 const LOOK_EVERY: Duration = Duration::from_secs(30);
 /// How often at most a unit's loss is said while it goes on.
 const SAY_EVERY: Duration = Duration::from_secs(600);
 
-/// The detect units with state: the reader of each says what it lost.
-static OWN_WORDS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// What the looks keep. None while the stream has no limit.
 static SEEN: Mutex<Option<Looks>> = Mutex::new(None);
-
-pub(crate) fn has_its_own_words(unit: &str, state: bool) {
-    let mut all = OWN_WORDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    match state {
-        true => all.insert(unit.to_string()),
-        false => all.remove(unit),
-    };
-}
 
 fn seen() -> MutexGuard<'static, Option<Looks>> {
     SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -130,11 +121,6 @@ fn units_of(all: &[Value], declared: &[(String, String)]) -> HashMap<String, Opt
             let read = consumer.holding.is_none() || Some(&consumer.name) == newest.as_ref();
             of.insert(consumer.name, read.then(|| unit.clone()));
         }
-        for name in all.iter().filter_map(|c| c["name"].as_str()) {
-            if vejas_connector::durable::is_of_subject(durable, name) {
-                of.entry(name.to_string()).or_insert_with(|| Some(unit.clone()));
-            }
-        }
     }
     of
 }
@@ -149,7 +135,6 @@ fn read(js: &bus::JetStream, stream: &str, registry: &Registry) -> Result<Vec<Co
         .map(|handle| (handle.spec.name.clone(), reads(&handle.spec)))
         .collect();
     let of = units_of(&all, &declared);
-    let own_words = OWN_WORDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     let mut read = Vec::new();
     for info in all.iter().filter(|info| info["config"]["durable_name"].is_string()) {
         let Some(name) = info["name"].as_str() else { continue };
@@ -165,11 +150,13 @@ fn read(js: &bus::JetStream, stream: &str, registry: &Registry) -> Result<Vec<Co
             .max(floor)
             .max(count(&info["config"]["opt_start_seq"]).saturating_sub(1));
         let pending = count(&info["num_pending"]);
-        let filters = bus::filters_of(&info["config"]);
+        let mut filters = bus::filters_of(&info["config"]);
+        if filters.is_empty() {
+            filters.push(">".to_string());
+        }
         let first_after = |seq: u64| -> Result<Option<(u64, i64)>, String> {
             let mut first: Option<(u64, i64)> = None;
-            let all_of_it = [">".to_string()];
-            for filter in if filters.is_empty() { &all_of_it[..] } else { &filters[..] } {
+            for filter in &filters {
                 if let Some(message) = js.next_message(stream, filter, seq.saturating_add(1))? {
                     let found = message.stored.map(|stored| (message.sequence, stored));
                     first = first.into_iter().chain(found).min();
@@ -179,7 +166,12 @@ fn read(js: &bus::JetStream, stream: &str, registry: &Registry) -> Result<Vec<Co
         };
         let waits = pending > 0 || count(&info["num_ack_pending"]) > 0;
         let since = if waits { first_after(floor)?.map(|(_, stored)| stored) } else { None };
-        let undelivered = if pending > 0 && !own_words.contains(&unit) { first_after(given)? } else { None };
+        // A detect unit with state names itself on its consumers, which are not
+        // those of a subject: its reader says what it lost
+        let own_words = unit.starts_with("detect:")
+            && info["config"]["metadata"]["vejas_unit"].is_string()
+            && !is_of_subject(&durable_of(&Kind::Detect, &unit), name);
+        let undelivered = if pending > 0 && !own_words { first_after(given)? } else { None };
         read.push(Consumer { name: name.to_string(), unit, given, since, undelivered });
     }
     Ok(read)
@@ -192,11 +184,10 @@ fn say(js: &bus::JetStream, stream: &str, state: &bus::StreamState, event: Event
     let (transition, unit, first) = match event {
         Event::Waiting { unit, since } => {
             let goes = iso(since.saturating_add(i64::try_from(state.max_age.as_nanos()).unwrap_or(i64::MAX)));
-            let limit = match bus::bus_max_age() {
-                Some(set) if set == state.max_age => format!("VEJAS_STREAM_MAX_AGE_SECS is {age}"),
-                _ => format!("the max_age of the stream is {age} s"),
-            };
-            eprintln!("[vejas] {unit}: its oldest message waits since {}; the stream lets go of it at {goes} ({limit})", iso(since));
+            eprintln!(
+                "[vejas] {unit}: its oldest message waits since {}; the stream lets go of it at {goes} (VEJAS_STREAM_MAX_AGE_SECS is {age})",
+                iso(since)
+            );
             said["since"] = iso(since).into();
             said["gone_at"] = goes.into();
             ("waiting", unit, since)
