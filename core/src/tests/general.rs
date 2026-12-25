@@ -1095,7 +1095,10 @@ fn a_replay_reads_flags_and_numbers_and_names_what_it_did_not_see() {
     // a number named as a credential is not read, and the answer says so
     let diff = flow("shadow_level", "auth_level > TH");
     let _ = std::fs::remove_dir_all(&root);
-    assert_eq!((&diff["changed"], &diff["results"][0]["hidden"]), (&json!(0), &json!(["auth_level"])), "{diff}");
+    assert_eq!(diff["results"][0]["hidden"], json!(["auth_level"]), "{diff}");
+    // the run has its mask to compare, which is no number, and says so
+    let error = &diff["results"][0]["after"]["error"];
+    assert_eq!(error, "line 3: cannot compare a text of 8 characters with 50: auth_level > TH", "{diff}");
 }
 
 #[test]

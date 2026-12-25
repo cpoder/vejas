@@ -112,6 +112,7 @@ source "vx.fo.code"
 try:
     emit "vx.fo.code_inside", {n: event.n}
     x = event.n.deep
+    big = event.n.total > 0
 catch e:
     emit "vx.fo.code_caught", {error: e.error, attempts: e.attempts}
 end
@@ -255,6 +256,10 @@ A=$(msgs vx.fo.code_caught)
   && [ "$(count vx.fo.code_inside n)" = 0 ] && ! letters | matches 'flow:code' \
   && ok "caught on the first delivery, what the try sent dropped, the message done" \
   || ko "code: $A; inside $(count vx.fo.code_inside n); letters $(letters)"
+nats -s $URL pub vx.fo.code '{"n":{"total":"12,50"}}' > /dev/null 2>&1
+until_sent vx.fo.code_caught attempts 2
+msgs vx.fo.code_caught | matches 'cannot compare \\"12,50\\" with 0: event.n.total > 0' \
+  && ok "a total that is no number is caught, and named" || ko "a total: $(msgs vx.fo.code_caught)"
 
 echo "── an api flow remembers, and remember is a write"
 post(){ curl -s -m 10 -w ' %{http_code}' "$@"; }
