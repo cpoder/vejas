@@ -125,7 +125,7 @@ pub(crate) fn letter_shown(seq: u64, mut says: Value, scrub: &record::Shown) -> 
     let cut = long || fields.get("cut") == Some(&Value::Bool(true));
     let mut shown = as_shown_with(says, scrub);
     if !pieces.is_empty() {
-        let held = record::Shown::of(&pieces);
+        let held = scrub.only(&pieces);
         let fields = shown.as_object_mut()?;
         if let Some(Value::String(payload)) = fields.get_mut("payload") {
             *payload = held.text(payload, cut);
