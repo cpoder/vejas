@@ -929,7 +929,7 @@ function unitState(st) {
   if (!st) return {cls: 'off', label: 'Not running'};
   const s = String(st.status || ''), said = s ? s[0].toUpperCase() + s.slice(1) : 'Not running';
   const h = st.health;
-  if (h === 'ok') return /^(running|serving)/.test(s) ? {cls: 'ok', label: 'Running'} : {cls: 'off', label: said};
+  if (h === 'ok') return /^(running|serving)/.test(s) ? {cls: 'ok', label: 'Running'} : {cls: 'off', label: said, again: st.rebuilding};
   const by = st.held_by ? `, held by ${st.held_by}` : '';
   const label = h === 'failing' ? 'Failing' : h === 'waiting' ? 'Waiting' : h === 'standby' ? 'Standing by' + by : said;
   return {cls: h === 'standby' || h === 'disabled' ? 'off' : 'bad', label, health: h, error: st.last_error,
@@ -947,8 +947,10 @@ function markUnit() {
   rewrite($('#unit-state'), stateHtml(st));
   rewrite($('#unit-why'), errorHtml(st) + waitHtml(st));
 }
-// a unit started takes nothing until the run it replaces has ended
-const waitHtml = st => st.wait ? `<p class="note">Waiting since <b class="num">${clock(st.wait.since)}</b>: ${esc(st.wait.reason)}.</p>` : '';
+// a unit started takes nothing until the run it replaces has ended; a rule
+// whose snapshot cannot be restored reads its stream again first
+const waitHtml = st => (st.wait ? `<p class="note">Waiting since <b class="num">${clock(st.wait.since)}</b>: ${esc(st.wait.reason)}.</p>` : '')
+  + (st.again ? `<p class="note">It reads the stream again to have its state back: ${plural(st.again.read, 'message')} so far, at sequence <b class="num">${esc(st.again.at)}</b> of <b class="num">${esc(st.again.to)}</b>.</p>` : '');
 // how a secret reads in /secrets: a store that gives no answer is not a
 // missing value, since the value read last stands
 const secretState = s => !s || s.status === 'missing' ? {dot: 'bad', cls: 'bad', word: 'missing', why: (s && s.error) || ''}

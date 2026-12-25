@@ -48,6 +48,19 @@ pub(crate) struct ProcState {
     /// Since when the unit waits for the run it replaces to end, before it
     /// takes anything ([`after_the_runs_it_replaces`]).
     pub(crate) waiting: Option<u64>,
+    /// How far a detect unit whose status is `rebuilding` got.
+    pub(crate) rebuilding: Rebuilding,
+}
+
+/// A detect unit reads its stream again to have its state back
+/// (`detects::rebuild`).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Rebuilding {
+    /// The messages it read again so far.
+    pub(crate) read: u64,
+    /// The sequence it is at, and the one it reads up to.
+    pub(crate) at: u64,
+    pub(crate) to: u64,
 }
 
 pub(crate) struct Handle {
@@ -843,6 +856,7 @@ pub(crate) fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
             consumer: None,
             reads: Vec::new(),
             waiting: None,
+            rebuilding: Default::default(),
         }),
         stop: AtomicBool::new(false),
         removed: AtomicBool::new(false),
@@ -953,6 +967,7 @@ pub(crate) fn refuse_proc(registry: &Registry, spec: Spec, why: String) {
             consumer: None,
             reads: Vec::new(),
             waiting: None,
+            rebuilding: Default::default(),
         }),
         stop: AtomicBool::new(true),
         removed: AtomicBool::new(false),

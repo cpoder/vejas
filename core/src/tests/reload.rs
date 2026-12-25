@@ -146,6 +146,7 @@ fn state(status: &str) -> ProcState {
         consumer: None,
         reads: Vec::new(),
         waiting: None,
+        rebuilding: Default::default(),
     }
 }
 

@@ -293,6 +293,7 @@ mod tests {
                 consumer: None,
                 reads: Vec::new(),
                 waiting: None,
+                rebuilding: Default::default(),
             }),
             stop: std::sync::atomic::AtomicBool::new(false),
             removed: Default::default(),

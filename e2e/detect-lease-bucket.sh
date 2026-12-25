@@ -305,7 +305,8 @@ c = json.load(sys.stdin)
 print(' '.join(str(eval('c' + ''.join(f'[{k!r}]' for k in f.split('.')))) for f in sys.argv[1:]))" "${@:2}" 2>/dev/null
 }
 # resets INSTANCE: the losses it counts for UNIT in streams_reset
-resets() { curl -s --max-time 2 "http://127.0.0.1:${PORT[$1]}/metrics" | grep -F "vejas_detect_losses_total{unit=\"$UNIT\",kind=\"streams_reset\"} " | awk '{print $2}'; }
+metrics_of() { curl -s --max-time 2 "http://127.0.0.1:${PORT[$1]}/metrics"; }
+resets() { metrics_of "$1" | grep -F "vejas_detect_losses_total{unit=\"$UNIT\",kind=\"streams_reset\"} " | awk '{print $2}'; }
 # the consumers of the sequence's holdings, and whether A's is the only one
 readers() { "$NATS" -s "$URL" consumer ls "$STREAM" 2>/dev/null | grep -o 'detect-seq-[0-9a-f-]*' | sort -u | tr '\n' ' '; }
 only_as() { [ "$(readers)" = "$(consumer A) " ]; }
@@ -574,6 +575,8 @@ again() {
   if await 30 runs A; then ok "A runs with $2"; else bad "A never ran with $2: $(status A), $(field A last_error)"; fi
   matches "detect:seq: $3: the unit reads $STREAM again, all it holds from seq 1," < "$WORK/b7-A.log" && ok "its log says it" || bad "its log says nothing of it"
   [ "$(resets A)" = 0 ] && ok "nothing counted in streams_reset" || bad "streams_reset is $(resets A), wanted 0"
+  metrics_of A | matches "vejas_detect_rebuilt_total{unit=\"$UNIT\"} 1" && ok "vejas_detect_rebuilt_total=1" \
+    || bad "the rebuild is not counted: $(metrics_of A | grep -F vejas_detect_rebuilt_total)"
   pub closed "$1" 20 > /dev/null
   await 20 all_alerted "$1" 20
   alerted "$1" 20 "the pairs opened before"

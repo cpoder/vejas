@@ -178,10 +178,18 @@ pub(super) fn rebuild(
         eprintln!("[vejas] {name}: {stream} let go of what came before seq {}: what the unit held of that is lost", now.first_seq);
         losses.reset(name, streams.max(1), js, subj_root);
     }
-    let (began, mut read, mut fed) = (Instant::now(), 0u64, place.stand.fed);
+    let say = |read: u64, at: u64| {
+        set_state(handle, |st| (st.status, st.rebuilding) = ("rebuilding".into(), Rebuilding { read, at, to }));
+        Instant::now()
+    };
+    let began = say(0, 0);
+    let (mut said, mut read, mut fed) = (began, 0u64, place.stand.fed);
     again.state(start, LATE, &mut |msg| {
         read += 1;
         let mark = MessageMark::of(msg);
+        if said.elapsed() >= Duration::from_secs(1) {
+            said = say(read, mark.seq);
+        }
         // the replay of another unit's dead letter was not fed (`reader`)
         let fits = !msg.replay_elsewhere(name) && !guard.passes_over(mark);
         let Some(event_type) = event_type_of(sources, &msg.subject).filter(|_| fits) else { return false };
@@ -203,6 +211,7 @@ pub(super) fn rebuild(
     }
     place.stand = place.stand.with_fed(Some(fed)).told_by(told);
     losses.starts_from(program);
+    metrics::inc_rebuilt(name);
     eprintln!("[vejas] {name}: its state is rebuilt: {read} messages read again in {:.1} s", began.elapsed().as_secs_f64());
     Ok(None)
 }

@@ -74,6 +74,8 @@ struct Unit {
     timer_emits: u64,
     /// Stream sequences that went before a detect unit read them.
     aged_out: u64,
+    /// Times a detect unit read its stream again to have its state back.
+    rebuilt: u64,
     /// Panics a detect unit caught, each one followed by a restart.
     panics: u64,
     /// Times a flow or detect unit stopped at a message it failed on twice,
@@ -340,6 +342,14 @@ pub fn add_aged_out(unit: &str, sequences: u64) {
     let u = map.entry(unit.to_string()).or_default();
     u.detect = true;
     u.aged_out = u.aged_out.saturating_add(sequences);
+}
+
+/// A detect unit read its stream again, and has its state back.
+pub fn inc_rebuilt(unit: &str) {
+    let mut map = units();
+    let u = map.entry(unit.to_string()).or_default();
+    u.detect = true;
+    u.rebuilt += 1;
 }
 
 /// A detect unit caught a panic, and starts again (ADR-0015, Amendment D).
@@ -619,7 +629,12 @@ pub fn render(gauges: &[Gauge]) -> String {
     for (unit, u) in map.iter().filter(|(_, u)| u.detect) {
         out.push_str(&format!("vejas_detect_aged_out_total{{unit=\"{}\"}} {}\n", esc(unit), u.aged_out));
     }
-    out.push_str("# HELP vejas_detect_panics_total Panics a detect unit caught, each one followed by a restart: on a message, which a second one on it makes a dead letter; on the restore of a snapshot, which a second one drops; or elsewhere.\n");
+    out.push_str("# HELP vejas_detect_rebuilt_total Times a detect unit had its state back from the bus stream, its snapshot being gone, damaged or refused by the engine.\n");
+    out.push_str("# TYPE vejas_detect_rebuilt_total counter\n");
+    for (unit, u) in map.iter().filter(|(_, u)| u.detect) {
+        out.push_str(&format!("vejas_detect_rebuilt_total{{unit=\"{}\"}} {}\n", esc(unit), u.rebuilt));
+    }
+    out.push_str("# HELP vejas_detect_panics_total Panics a detect unit caught, each one followed by a restart: on a message, which a second one on it makes a dead letter; on the restore of a snapshot, which a second one drops; on a message read again to rebuild the state; or elsewhere.\n");
     out.push_str("# TYPE vejas_detect_panics_total counter\n");
     for (unit, u) in map.iter().filter(|(_, u)| u.detect) {
         out.push_str(&format!("vejas_detect_panics_total{{unit=\"{}\"}} {}\n", esc(unit), u.panics));
@@ -1467,6 +1482,8 @@ mod tests {
         assert!(text.contains("vejas_detect_aged_out_total{unit=\"detect:losses_t\"} 0"), "and what went before it read it, none");
         add_aged_out("detect:losses_t", 55);
         add_aged_out("detect:losses_t", 2);
+        inc_rebuilt("detect:losses_t");
+        assert!(render(&[]).contains("vejas_detect_rebuilt_total{unit=\"detect:losses_t\"} 1"));
         assert!(render(&[]).contains("vejas_detect_aged_out_total{unit=\"detect:losses_t\"} 57"));
         inc_detect_panic(unit);
         inc_detect_panic(unit);

@@ -33,6 +33,10 @@ pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
         if matches!(handle.spec.kind, Kind::Detect) {
             entry["consumer"] = json!(st.consumer);
         }
+        if st.status == "rebuilding" {
+            let Rebuilding { read, at, to } = st.rebuilding;
+            entry["rebuilding"] = json!({"read": read, "at": at, "to": to});
+        }
         if let Some(kafka) = matches!(handle.spec.kind, Kind::Connector).then(|| metrics::kafka_of(&handle.spec.name)).flatten() {
             entry["kafka"] = kafka_topology(&kafka, vejas_connector::lease::instance_id(), public::on());
         }

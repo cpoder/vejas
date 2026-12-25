@@ -245,7 +245,7 @@ pub(crate) fn view_at(name: &str, status: &str, supervision: &Supervision, away:
         // an `api` flow ("serving") tells its callers itself; a unit that
         // already waits for the bus says it with the same words as the others
         let away = away.filter(|_| match status.split_whitespace().next().unwrap_or_default() {
-            "running" | "starting" | "restarting" | "standby" => true,
+            "running" | "starting" | "restarting" | "rebuilding" | "standby" => true,
             "waiting" => unit.troubles.iter().any(|t| t.key == "waits"),
             _ => false,
         });
@@ -304,6 +304,7 @@ mod tests {
             ("running (source:mqtt)", true, false, "failing"),
             ("serving (api)", false, false, "ok"),
             ("starting", false, false, "ok"),
+            ("rebuilding", false, false, "ok"),
             ("held", true, true, "held"),
             ("waiting", true, false, "waiting"),
             ("standby (source:timer)", false, true, "standby"),
@@ -358,7 +359,7 @@ mod tests {
     fn a_unit_waits_for_a_bus_that_is_away_unless_something_else_holds_it() {
         let name = "flow:health_bus";
         let waits = ("waiting", Some(BUS_AWAY.to_string()), Some(7), Some(7));
-        for status in ["running", "running (sink, leader)", "starting", "restarting", "standby (source:timer)"] {
+        for status in ["running", "running (sink, leader)", "starting", "restarting", "rebuilding", "standby (source:timer)"] {
             assert_eq!(shown(name, status, Some(7), 0), waits, "{status}");
         }
         for (status, said) in [("held", "held"), ("failed", "stopped"), ("stopped", "stopped"), ("serving (api)", "ok"), ("waiting", "waiting")] {
