@@ -546,6 +546,7 @@ pub(crate) fn probe_connector(root: &Path, file: &str) -> Value {
             host: connectors::host(),
             acts: Arc::default(),
             health: None,
+            durable_as: None,
         };
         driver.probe(&ctx)
     })();

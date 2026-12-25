@@ -584,6 +584,7 @@ mod tests {
             host: crate::connectors::host(),
             acts: Default::default(),
             health: None,
+            durable_as: None,
         };
         ctx.running.store(true, Ordering::SeqCst);
         ctx

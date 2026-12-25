@@ -147,10 +147,11 @@ impl Ctx {
         Ok(Carries::declared(self.config.str("OPTIONS").as_deref(), can)?.unwrap_or(Sends::Parts(default)))
     }
 
-    /// This sink's own durable consumer, which its name gives. It reads
-    /// through it, or through one of its subject's ([`durable::shared`]).
+    /// This sink's own durable consumer, which its name gives, or
+    /// [`Ctx::durable_as`]. It reads through it, or through one of its
+    /// subject's ([`durable::shared`]).
     pub fn durable(&self) -> String {
-        self.name.replace([':', '.', '-'], "_")
+        self.durable_as.clone().unwrap_or_else(|| self.name.replace([':', '.', '-'], "_"))
     }
 
     /// The system a sink delivers to, as the state and the events of its hold
@@ -1186,6 +1187,7 @@ mod live {
             host: hops.clone(),
             acts: Arc::default(),
             health: None,
+            durable_as: None,
         }
     }
 
