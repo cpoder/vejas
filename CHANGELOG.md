@@ -384,7 +384,8 @@ the demo, of the book and of the e2e suites give the results they gave.
   keeps its place, the log says so at a start of the version that reads a
   durable of a subject once nothing was read there for a minute, and a version
   put back goes on from there;
-  `nats consumer rm` forgets it. So a unit that comes back to a subject after
+  `nats consumer rm` forgets it. A version that is put back reads on where the
+  other one stopped, once no instance has read its old durable for a minute. So a unit that comes back to a subject after
   a month reads that month. A unit whose subjects do not change reads what it
   read, through the same durable. A replay of a dead letter asks which
   subjects the unit reads now. `e2e/subject-change.sh` runs it.
