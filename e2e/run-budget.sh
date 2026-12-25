@@ -628,7 +628,7 @@ C=$(call vejas_canary_start "$(args "{'file': 'flows/shown.vjs', 'candidate': $S
 [ "$C" = 200 ] || ko "the canary did not start: $C $(said)"
 C=$(page); [ "$C" = 200 ] && ok "with room, the api flow answers 200" || ko "the api flow with room: $C $(head -c 200 "$S/page.out")"
 # the victim's message is held, then the holder takes its 4 MiB and keeps them
-pub victim; until_true 'topology | grep -q "\"hold\":{"' || ko "the victim was never held"
+pub victim; until_true 'topology | matches -F "\"hold\":{"' || ko "the victim was never held"
 pub hold; until_true '[ -s "$S/slow.called" ]' || ko "the holder never called"
 C=$(page)
 [ "$C" = 503 ] && grep -qi '^retry-after: 1' "$S/page.head" && grep -q VEJAS_RUNS_MAX_BYTES "$S/page.out" \
@@ -637,14 +637,14 @@ C=$(call vejas_time_travel "$(args "{'file': 'flows/shown.vjs', 'candidate': $SA
 [ "$C" = 503 ] && said | matches "^ERR .*VEJAS_RUNS_MAX_BYTES" \
   && ok "a time travel: 503, the tool's error, nothing compared" || ko "a time travel with the runs full: $C $(said | head -c 200)"
 pub shown
-until_true 'call vejas_canary_status "$(args "{\"file\": \"flows/shown.vjs\"}")" > /dev/null; said | grep -q "\"not_recorded\":1"'
+until_true 'call vejas_canary_status "$(args "{\"file\": \"flows/shown.vjs\"}")" > /dev/null; said | matches "\"not_recorded\":1"'
 said | matches '"changed":0.*"not_recorded":1' \
   && ok "the canary leaves the event out: not_recorded 1, changed 0" || ko "the canary with the runs full: $(said | head -c 300)"
 pub plain; until_true 'grep -q "flow:plain: the runs hold" "$S/rt.log"' || ko "plain was not refused"
 C=$(curl -s -m 30 -o "$S/release.out" -w "%{http_code}" -X POST -H "Authorization: Bearer $OPER" \
   -d '{"unit": "flow:victim"}' "$H/hold/release")
 sleep 1.5
-[ "$C" = 200 ] && [ "$(heard vx.full.caught)" = 0 ] && topology | matches '"hold":\{' \
+[ "$C" = 200 ] && [ "$(heard vx.full.caught)" = 0 ] && topology | matches -F '"hold":{' \
   && ok "a release with the runs full waits: the message is still held" \
   || ko "a release with the runs full: $C $(cat "$S/release.out"), heard $(heard vx.full.caught)"
 touch "$S/slow.go"
