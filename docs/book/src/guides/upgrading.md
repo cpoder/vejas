@@ -139,6 +139,9 @@ Stop every 0.8.0 instance before the first new one starts.
   can close. A rule that you edited, to pass `check` for example, starts again
   without what it held, counted in `streams_reset`. A rule with a join is read
   again from the stream, as 0.8.0 kept nothing of a join.
+- An alert that silence raised in 0.8.0 since the unit's last message (an
+  absence, a window closed by time) can be stored a second time, however long
+  ago that was, since 0.8.0 gave its alerts no id.
 - When the saved state cannot be put back, the unit reads it again from the
   stream
   ([when a snapshot cannot be put back](../concepts/detects.md#when-a-snapshot-cannot-be-put-back)).
