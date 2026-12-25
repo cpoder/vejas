@@ -7,6 +7,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ## [Unreleased]
 
+**From 0.8.0, read [Upgrade from 0.8](docs/book/src/guides/upgrading.md)
+before the first start**: what is refused, what is read otherwise, and the
+way back.
+
 ### Added
 - **Bounds on a request's head and body, an idle connection and one
   client address** for the panel and API server. A request's headers
@@ -238,8 +242,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 ### Changed — detects, from the Varpulis engine (varpulis #343, #345)
 
 The Varpulis engine moves from 534fc96 to c7d2344. With this move alone, a
-detect that loaded still loads. Some judge their events otherwise, as below. The detects of
-the demo, of the book and of the e2e suites give the results they gave.
+detect that loaded still loads (from 0.8.0, see
+[Upgrade from 0.8](docs/book/src/guides/upgrading.md)). Some judge their
+events otherwise, as below. The detects of the demo, of the book and of the
+e2e suites give the results they gave.
 
 - **A sequence no longer takes a step stamped before its run's latest
   event.** In `Login as l -> Payment where user == l.user as p`, a

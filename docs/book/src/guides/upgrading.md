@@ -1,0 +1,162 @@
+# Upgrade from 0.8
+
+This page is for a deployment that runs 0.8.0 and takes the next release.
+Read it once before you start the new runtime.
+
+## Before
+
+Run the new release's `check` on the whole workspace: flows, services,
+connectors, packages and detects. It needs no bus and no secret, and it can
+run beside the deployment that is up
+([Checking a workspace](../reference/command-line.md#checking-a-workspace)).
+
+```sh
+vejas-runtime check my-root
+```
+
+Each refused file is a line that says why. Correct a copy and keep the files
+of 0.8.0: [the way back](#the-way-back) wants them. Set `VEJAS_SUBJECT_ROOT` for the command when yours is not `vx`. `check`
+does not read the runtime's environment: see the settings under
+[Flows and connectors](#flows-and-connectors).
+
+A NATS user with a publish allow-list needs more subjects than with 0.8.0. Add
+them first: the lists for
+[detects](../concepts/detects.md#several-runtimes), for
+[flows and sinks](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#durable-consumers),
+for the bucket `<stream>_RUNS`, which the runtime now makes by itself
+([how a message dies](dlq-replay.md#how-a-message-dies)), and, with a stream
+or a root of its own, for
+[the deployment's names](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#two-deployments-on-one-bus).
+
+## Detects
+
+### Refused at load now
+
+0.8.0 loaded each of these.
+
+| Code | A rule that meets it | What to write |
+|---|---|---|
+| | `.from(Bus, topic: "orders")` or `.to(...)` outside the subject root | a subject under the root: `vx.orders` ([outside the root](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#reading-from-outside-the-root)) |
+| | two event types read `vx.auth` and `vx.>` | one type for the two, told apart with `.where()` |
+| E013 | `join(A, B)` with no `.window()`; `.window(5s, sliding: 10s)` | `.window(5m)` after the join; a slide no longer than the window |
+| E015 | `.within()` twice on one stream | one `.within()` |
+| E016 | `join(stream X = EventX, ...)`; `.aggregate()` on a join | declare `X` above, then `join(X, ...)`; aggregate in a second stream with a `.window()` |
+| E020 | `.each()`, or `all A as x`, with no `->` | a sequence, or a named `pattern` |
+| E023 | `.emit(...)` then `.where(...)` | `.where()` before `.emit()` |
+| E024 | `.allowed_lateness()` on a stream that reads another stream's output | declare it on the stream that reads the input events |
+| E044 | a `pattern` and a `stream` of one name | another name for one of them |
+| E045 | `A as a -> all B as b` with no `.within()` | add `.within()` |
+| E047 | the aliases `a` and `a_b` in one sequence | rename `a_b` |
+| E048, E049 | `.emit(timestamp: a.ts)`; `.emit(y: a.v, y: b.v)` | another name, as `event_time`; a name for each field |
+| E055 | a field that the operator before does not give | give it there: `last(threshold)` in an `.aggregate()` |
+| E062 | `.emit(v: 1 / 0)` | an expression that has a value |
+| E063, E064 | `v is 1`, `v == null`, `v != null` | `v == 1`, `v is null`, `v is not null` |
+| E090 | `.forecast()` | a stream on the first steps of the pattern, to be warned early |
+| E090 | `.trend_aggregate()` after a pattern | `count()`, `sum()` and the other aggregates over the closure |
+| E100, E101 | `import "other.vpl"`; `context`, `.context()` | the declarations in the same program; no context |
+| E102 | `timer(0s)` | a period above zero |
+| E103, E104 | `.enrich(...)`, `.alert(webhook: ...)` | `.to()` a subject that a flow reads, and call the system there |
+| | an output field `if`, `then` or `else`; `where v > a.v.log()` on one line | the name between backticks; `log(a.v)`, or `.log()` on its own line |
+
+### Read otherwise
+
+These rules load, and give other results than with 0.8.0.
+
+- **Durations and dates in a payload are milliseconds.** `90s` is `90000`, and
+  `b.timestamp - a.timestamp` is a number of milliseconds. Change what reads
+  the alerts.
+- **A step stamped before the one before it is not taken.** A `B` stamped
+  earlier than its run's `A` does not follow it, counted in
+  `sequence_steps_out_of_order`. Stamp every source a sequence reads
+  ([the contract](../concepts/detects.md#the-contract)).
+- **Each event of a closure waits for its own.** In
+  `Login -> all Purchase as p -> Refund where order == p.order`, each purchase
+  gives its match at its own refund. `-> NOT Refund` there gives one match for
+  each purchase that no refund answered. Write `.longest()` for one match.
+- **A window's result is dated at the end of its window**, not at its last
+  event.
+- **A sliding window gives one result for each slide**, once the event time
+  passes its end, not one for each event.
+- **A late event is not added to a window that gave its result.** It is
+  counted in `late_events`. `.watermark(out_of_order: 30s)` waits longer.
+- **A `join()` gives its results**: check what reads them
+  ([Joins](../concepts/detects.md#joins)).
+- **One message is one event.** An array is a dead letter: a flow splits a
+  batch ([the contract](../concepts/detects.md#the-contract)).
+- **The default subject of a packaged rule names its package**:
+  `vx.detect.<package>.<unit>.<stream>`. To keep the old subject, write it in
+  `.to()`.
+
+The [engine's CHANGELOG](https://github.com/varpulis/varpulis/blob/59a5104ded604aad7c0097ddf718ffe793559079/CHANGELOG.md)
+has every change of the rules.
+
+## Flows and connectors
+
+`check` names what a file must change:
+
+- what the parser would read in part, such as a missing comma or `5m` as a number: [expressions](../reference/vejascript.md#how-an-expression-is-read);
+- a `source`, an `emit` or a `SUBJECT` outside the subject root: [subjects](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md);
+- a manifest setting that nothing reads or that is out of bounds: [settings](../concepts/connectors.md#the-settings-of-each-driver);
+- a `respond` that follows another, or a status outside 200 to 599; two files with one route: [APIs](expose-an-api.md#sync-a-flow-that-is-an-api);
+- `ENABLED` or `EXPORTS` written otherwise in a package: [packages](../concepts/composition.md#across-packages-exports).
+
+Look at these yourself:
+
+- `not a in B` is now `not (a in B)`, `[]` goes one level into lists of lists, `[1 -1]` is a subtraction, and a constant has its value everywhere: [expressions](../reference/vejascript.md#how-an-expression-is-read).
+- An `api` flow answers once, and one that reaches no `respond` answers 202 without its emits: [APIs](expose-an-api.md#sync-a-flow-that-is-an-api).
+- A sink now waits while its system is down, and `http-out` and `slack-out` wait 30 s for an answer: [sinks](../concepts/connectors.md#while-its-system-is-down-a-sink-holds).
+- Exec commands have time limits, meaningful exit statuses 65, 75 and 77, a ready line, and no longer inherit `NATS_URL`: [exec bridges](../connectors/exec.md).
+- SAP needs `CONFIRM = true` and another sink command: [SAP](../connectors/sap.md). Salesforce needs `SF_OPERATION` and gives typed values: [Salesforce](../connectors/salesforce.md).
+- AMQP and IBM MQ want their queue or durable named, and `mqtt-out` adds the instance to its client id in a cluster: [brokers](../connectors/brokers.md).
+- An empty secret is missing: [secrets](../concepts/secrets.md).
+- A number in the environment that is out of bounds stops the start: [bounds](../reference/env-vars.md#numbers-and-their-bounds). `VEJAS_CLUSTER` and `VEJAS_REQUIRE_APPROVAL` take `1`, `true`, `0` or `false`.
+- Governed mode needs two different tokens, the agent has its own, and an approval names the change it read: [governed mode](governed-mode.md).
+- A replay or a purge of dead letters says which: [dead letters](dlq-replay.md#seeing-and-replaying).
+- `vejas-runtime` with an argument it does not know ends with status 2: [command line](../reference/command-line.md).
+- A program that calls the HTTP API or the MCP tools sends only the fields a route reads: [HTTP API](../reference/http-api.md#what-a-write-is-held-to).
+
+A program that reads the runtime's own answers, or that is built on the
+connector crate, has more to read in the CHANGELOG.
+
+## The first start
+
+Stop every 0.8.0 instance before the first new one starts.
+
+- **A detect takes up the state that 0.8.0 saved**: a sequence that was open
+  can close. A rule that you edited, to pass `check` for example, starts again
+  without what it held, counted in `streams_reset`.
+- When the saved state cannot be put back, the unit reads it again from the
+  stream
+  ([when a snapshot cannot be put back](../concepts/detects.md#when-a-snapshot-cannot-be-put-back)).
+- A sequence that was open and had taken an event out of the order of time can
+  give one match more or one less.
+- An absence that was open waits for its whole `within` again, once.
+- A deployment whose stream is not `VEJAS` does not take over the detect state
+  ([several runtimes](../concepts/detects.md#several-runtimes)).
+- A poll or a timer waits for its turn
+  ([schedule](../concepts/connectors.md#the-schedule-of-a-poll-and-of-a-timer)).
+- In a cluster, a version promoted with 0.8.0 stops running: promote it again
+  ([versions](change-safely.md#in-a-cluster-a-promote-is-a-version)).
+- A proposal that was waiting at the upgrade expires: propose it again
+  ([governed mode](governed-mode.md)).
+
+## The way back
+
+1. Stop every new instance.
+2. Put back the workspace as 0.8.0 read it.
+3. Start 0.8.0.
+
+There is nothing to remove from the bus first: 0.8.0 reads the detect state it
+saved itself, and leaves what the new release added.
+
+- Flows and sinks go on from where they are.
+- A detect whose rule is the same as before the upgrade goes on from the state
+  0.8.0 saved. It reads again what came since, and **raises those alerts a
+  second time**.
+- A detect that was added or edited since reads the stream from its first
+  message, and raises again all that its rule finds there.
+- A detect can only read again what the stream still holds: keep it
+  (`VEJAS_STREAM_MAX_AGE_SECS`) longer than you may want to go back.
+
+Make whatever receives the alerts ready for copies. Upgrading again takes up
+the state where 0.8.0 left it.
