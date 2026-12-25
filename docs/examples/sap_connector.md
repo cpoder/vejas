@@ -21,7 +21,9 @@ runtime**. Consequences:
 - **Secrets via `secret()`** (ADR-0008), handed to the process environment, never
   argv.
 
-It speaks two shapes, both over stdio JSON (one object per line):
+It speaks three shapes over stdio JSON; `docs/book/src/connectors/sap.md` has
+their drivers, settings and statuses. `vejas-sap-rfc sink` handles one request
+a message for `exec-sink`. The two others, one object per line:
 
 ### 1. Request/reply (client) — read & call
 
@@ -39,8 +41,9 @@ reply per line on stdout.
   without the caller knowing types. Inputs may be scalars, structures (JSON
   object) or tables (JSON array of rows).
 
-This is the path a future `exec-rpc` driver exposes as MCP tools
-(`sap_list` / `sap_describe` / `sap_call`).
+A BAPI that changes something is saved only with `"commit": true`. This is the
+path the `exec-rpc` driver exposes as MCP tools (`sap_list` / `sap_describe` /
+`sap_call` / `sap_send_idoc`).
 
 ### 2. Streaming (server) — IDoc inbound
 
@@ -48,7 +51,8 @@ This is the path a future `exec-rpc` driver exposes as MCP tools
 (`RfcRegisterServer`) and enters `RfcListenAndDispatch`. Every call SAP makes to
 it is marshalled from metadata and emitted as one JSON line on stdout. For
 `IDOC_INBOUND_ASYNCHRONOUS`, the IDoc control (EDI_DC40) and data (EDI_DD40)
-records ride in the `tables`. This is the long-running **exec-stream-source**
+records ride in the `tables`. SAP is answered once the runtime says the bus
+has the call. This is the long-running **exec-stream-source**
 shape, so a Vejas manifest publishes each line to the bus — see
 `sap_idoc.vjs.example`.
 
@@ -59,6 +63,7 @@ CMD = "/opt/vejas/vejas-sap-rfc idoc-server"
 ENV = {LD_LIBRARY_PATH: "…/exe", SAP_ASHOST: "…", SAP_USER: "…",
        SAP_PASSWD: secret("sap/…"), SAP_PROGRAM_ID: "VEJAS_IDOC",
        SAP_GWHOST: "…", SAP_GWSERV: "sapgw00"}
+CONFIRM = true
 ```
 
 SAP side (once, by a Basis admin): an RFC destination (SM59, "Registered Server

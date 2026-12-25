@@ -311,6 +311,18 @@ the demo, of the book and of the e2e suites give the results they gave.
   10 minutes, or at a reload. A command that exits with one of these for
   reasons of its own has to exit with another status. In the connector crate,
   `Failed` has one more variant, `Failed::Part`.
+- **Breaking: the SAP connector confirms to SAP what the bus has, and says
+  what SAP refused** (ADR-0014). The manifest of `vejas-sap-rfc idoc-server`
+  needs `CONFIRM = true`: a call is answered to SAP once the bus has it, and
+  without the setting the program does not register. A sink's `CMD` is now
+  `vejas-sap-rfc sink`, with `OPTIONS = "id"`: it ends with 65, 75, 77 or 1
+  when SAP did not take the message, and sends one IDoc for a message that is
+  tried again. A BAPI is saved with `"commit": true` in its call (`commit` in
+  `sap_call`); `BAPI_TRANSACTION_COMMIT` and `_ROLLBACK` as calls of their own
+  are refused. In answers and events, numbers are JSON numbers, a table is
+  always `{"rows","total","returned"}`, and a field that cannot be read is an
+  error: change what compares such a value with a text. `null` sets nothing,
+  and a boolean is `X` or empty.
 - **What an exec command can say, and what it is told.** A sink's command that
   took a part of its message exits 65 with `{"rest": …}` on its standard
   output, which the dead letter holds in place of the message. It is given

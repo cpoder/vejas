@@ -79,3 +79,18 @@ gateway is guaranteed.
   vs. an official library already on every SAP host (see spike above).
 - **OData/SOAP only** — rejected as the primary path: not guaranteed on the
   classic installed base; kept as an accelerator where Gateway exists.
+
+## Amendment (2026-12-25): SAP is told what the bus has, and the runtime what SAP refused
+
+- The program that SAP calls answers SAP only once the runtime says the bus has
+  the call (`exec-stream-source` with `CONFIRM = true`). A call that is not
+  taken is answered RFC_EXTERNAL_FAILURE, and SAP keeps it.
+- A third mode, `sink`, takes one request and ends with a status (0, 65, 75,
+  77, 1) that `exec-sink` reads.
+- A BAPI and its commit are one request, in one session. A commit as a call of
+  its own is refused.
+- An IDoc's transaction id comes from the message's id and is not confirmed at
+  the send, so that a message tried again is one IDoc.
+- A stand-in for `libsapnwrfc` (`connectors/sap-rfc/stand-in`), never shipped,
+  lets CI run the real binary (`e2e/sap.sh`). It says nothing of what SAP does.
+

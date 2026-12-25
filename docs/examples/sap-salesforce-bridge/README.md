@@ -35,7 +35,8 @@ read and correct.
 
 **SF → SAP** (`sf_to_sap_idoc.vjs`): the Salesforce export streams one account per
 message; the flow maps each to an `IDOC_INBOUND_ASYNCHRONOUS` request; the SAP
-sink sends it in over tRFC (exactly-once, dedup by transaction id).
+sink sends it in over tRFC under a transaction id made from the message's id,
+so that SAP takes one IDoc for a message that is tried again.
 
 **SAP → SF** (`sap_idoc_to_sf.vjs`): SAP pushes an inbound IDoc with many account
 segments to our registered RFC server, which streams it; the flow collects the
@@ -47,7 +48,7 @@ segments to our registered RFC server, which streams it; the flow collects the
 |---|---|
 | `connectors/sf_export.vjs`   | `exec-stream-source` — Salesforce Bulk 2.0 export → `vx.sf.accounts` |
 | `flows/sf_to_sap_idoc.vjs`   | account → `send_idoc` request → `vx.sap.idoc.out` |
-| `connectors/sap_out.vjs`     | `exec-sink` — `vejas-sap-rfc` sends the IDoc into SAP (tRFC) |
+| `connectors/sap_out.vjs`     | `exec-sink` — `vejas-sap-rfc sink` sends the IDoc into SAP (tRFC) |
 | `connectors/sap_idoc_in.vjs` | `exec-stream-source` — registered RFC server → `vx.sap.idoc` |
 | `flows/sap_idoc_to_sf.vjs`   | IDoc segments → batch → `vx.sf.ingest` |
 | `connectors/sf_ingest.vjs`   | `exec-sink` — `vejas-salesforce ingest` Bulk-inserts the batch |
