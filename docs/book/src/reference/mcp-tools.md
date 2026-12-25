@@ -67,7 +67,7 @@ List running flows, connectors and detect units with their status. Each unit has
 
 ## `vejas_graph`
 
-The pipeline graph: sources, flows, composed services, destinations, connectors.
+The pipeline graph: sources, flows, composed services, destinations, connectors. A connector has the name of its unit without `connector:` (`out`, or `acme:out` in the package `acme`) and its `file` from the root.
 
 ## `vejas_surface`
 
@@ -87,7 +87,7 @@ Read a script file (.vjs) or fixture (.json), then its SHA-256: the `baseline` t
 
 ## `vejas_write_flow`
 
-Create or overwrite a .vjs script (checked as its unit would load it, hot-reloaded, 1 MiB at most) or a .json fixture. path under flows/, connectors/, or packages/\<pkg>/flows|services|fixtures. `baseline`, when given, is the SHA-256 (hex) of the file as you read it: the write is refused when the file says something else now, with its hash. The answer holds the script's `warnings`, when it has some.
+Create or overwrite a .vjs script (checked as its unit would load it, hot-reloaded, 1 MiB at most) or a .json fixture. path under flows/, connectors/, or packages/\<pkg>/flows|services|fixtures. `baseline`, when given, is the SHA-256 (hex) of the file as you read it: the write is refused when the file says something else now, with its hash. The answer holds the script's `warnings`, when it has some. A constant that writes a credential as a text is refused: store it and give `secret("path/key")`.
 
 ## `vejas_set_literal`
 
@@ -159,7 +159,7 @@ Synchronously test one connector instance: evaluate its manifest with the real s
 
 ## `vejas_provision`
 
-Instantiate a tenant package from a template (templates/\<name>/, ${param} substitution, every file checked as its unit would load it, hot-started). Returns created files, the units `started` and those `refused` with the reason, waiting 3 s at most (a unit that has not said by then is in `starting`), and the secret references left to write. Refuses an existing package unless force (which overwrites template-rendered files).
+Instantiate a tenant package from a template (templates/\<name>/, ${param} substitution, every file checked as its unit would load it, hot-started). Returns created files, the units `started` and those `refused` with the reason, waiting 3 s at most (a unit that has not said by then is in `starting`), and the secret references left to write. Refuses an existing package unless force (which overwrites template-rendered files). A template that writes a credential as a text is refused (it takes `secret()`), and a param that a `CMD` holds takes letters, digits and `_./:=@%+,-`, and does not begin with `-`.
 
 ## `sap_list`
 

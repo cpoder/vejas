@@ -194,7 +194,8 @@ pub(crate) fn checked_script(root: &Path, path: &Path, src: &str) -> Result<Vec<
     // what its emits set, against the sinks of its project (ADR-0043)
     refuse_what_no_sink_carries(&prog, root, &pkg)?;
     let kept = engine.kept_constants(&prog);
-    Ok([prog.warnings, kept].concat())
+    let written = credential_words(&credentials_written(&prog));
+    Ok([prog.warnings, kept, written].concat())
 }
 
 /// `checked`, of `after`, which an edit of the literal `name` made of
@@ -208,6 +209,88 @@ pub(crate) fn checked_edit(root: &Path, path: &Path, before: &str, after: &str, 
         return Err(why);
     }
     crate::connectors::manifest::check_edit(before, after, name)
+}
+
+/// A text that a constant of a file holds under a name that reads as a
+/// credential's (ADR-0017).
+struct Written<'a> {
+    /// `API_TOKEN`, or `HEADERS.Authorization`.
+    at: String,
+    /// The name itself: `Authorization`.
+    name: &'a str,
+    value: &'a str,
+}
+
+/// Each credential that the constants of `prog` write out, in the constant
+/// itself or under a key at any depth of one. A constant of test data, a body
+/// or a payload, is left out, as a recipe's admission leaves it out.
+fn credentials_written(prog: &vjs::Program) -> Vec<Written<'_>> {
+    fn walk<'a>(at: String, name: &'a str, hides: bool, value: &'a Value, out: &mut Vec<Written<'a>>) {
+        match value {
+            Value::String(text) if hides && !text.is_empty() => out.push(Written { at, name, value: text }),
+            Value::Object(table) => {
+                for (key, value) in table {
+                    walk(format!("{at}.{key}"), key, record::key_hides(key), value, out);
+                }
+            }
+            Value::Array(items) => {
+                for (n, value) in items.iter().enumerate() {
+                    walk(format!("{at}.{n}"), name, false, value, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for entry in &prog.surface {
+        let name = entry.name.as_str();
+        if !name.contains("BODY") && !name.contains("PAYLOAD") {
+            walk(name.to_string(), name, record::key_hides(name), &entry.value, &mut out);
+        }
+    }
+    out
+}
+
+/// What is said of each, never with its value.
+fn credential_words(written: &[Written]) -> Vec<String> {
+    written
+        .iter()
+        .map(|Written { at, name, .. }| {
+            let write = if at == name { format!("{name} = ") } else { format!("{name}: ") };
+            format!(
+                "{at} reads as a credential, and a file never holds one: store it (POST /secrets/set, \
+                 vejas_set_secret) and write {write}secret(\"path/key\")"
+            )
+        })
+        .collect()
+}
+
+/// The warnings of a script that is loaded as it is: what runs goes on.
+pub(crate) fn credential_warnings(prog: &vjs::Program) -> Vec<String> {
+    credential_words(&credentials_written(prog))
+}
+
+fn refused(written: &[Written]) -> Result<(), String> {
+    match written {
+        [] => Ok(()),
+        written => Err(credential_words(written).join("\n")),
+    }
+}
+
+/// Why a door writes no file that holds `src`, a script: a credential is given
+/// by `secret()`.
+pub(crate) fn no_credential(src: &str) -> Result<(), String> {
+    refused(&credentials_written(&vjs::parse(src)?))
+}
+
+/// [`no_credential`], of an edit of one literal: what `before` held already
+/// does not refuse it.
+pub(crate) fn no_new_credential(before: &str, after: &str) -> Result<(), String> {
+    let (before, after) = (vjs::parse(before).ok(), vjs::parse(after)?);
+    let held = before.as_ref().map(credentials_written).unwrap_or_default();
+    let mut new = credentials_written(&after);
+    new.retain(|w| !held.iter().any(|h| h.at == w.at && h.value == w.value));
+    refused(&new)
 }
 
 /// The hash by which a file is known to the one who read it (`GET /file`), and
@@ -255,6 +338,9 @@ pub(crate) fn write_file(
         let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         still_as_read(root, path, baseline)?;
         let warnings = checked(root, path, text)?;
+        if path.extension().is_some_and(|ext| ext == "vjs") {
+            no_credential(text)?;
+        }
         write_recorded(root, path, text, FILE_WRITTEN, actor)?;
         warnings
     };
@@ -385,6 +471,7 @@ pub(crate) fn set_literal_now(
     }
     let key = vjs::audit_key(&src, name, key);
     code_within("the patched flow", &new_src)?;
+    no_new_credential(&src, &new_src)?;
     checked_edit(root, &path, &src, &new_src, name)?;
     let rel = unit_rel(root, &path).ok_or("path not allowed")?;
     write_whole(&path, &new_src).map_err(|e| Refused(500, e))?;
@@ -444,6 +531,7 @@ fn promote_version(
     }
     let key = vjs::audit_key(&current, name, key);
     code_within("the patched flow", &new_src)?;
+    no_new_credential(&current, &new_src)?;
     checked_edit(root, &path, &current, &new_src, name)?;
     let parent = versions::hash_content(&baseline);
     let pair = paired(&new_src, name, key.as_str());
@@ -957,6 +1045,54 @@ pub(crate) fn read_detect(root: &Path, rel: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_door_writes_no_file_that_holds_a_credential() {
+        let root = std::env::temp_dir().join(format!("vejas-credential-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("services")).unwrap();
+        let path = root.join("services/crm.vjs");
+        let src = |token: &str, auth: &str, label: &str| {
+            format!(
+                "LABEL = \"{label}\"\nAPI_TOKEN = {token}\n\
+                 HEADERS = {{Authorization: {auth}, Accept: \"text/plain\"}}\n"
+            )
+        };
+        let registry: Registry = Arc::default();
+        let write = |text: &str| write_file(&registry, &root, &path, text, None, "test").map_err(|refused| refused.1);
+        // a constant and a key, each said without its value
+        let why = write(&src("\"made-up-plain-1\"", "\"made-up-plain-2\"", "a")).unwrap_err();
+        assert!(why.starts_with("API_TOKEN reads as a credential, and a file never holds one: "), "{why}");
+        assert!(why.contains("write API_TOKEN = secret(\"path/key\")\nHEADERS.Authorization reads as "), "{why}");
+        assert!(why.ends_with("write Authorization: secret(\"path/key\")"), "{why}");
+        assert!(!why.contains("made-up"), "{why}");
+        assert!(!path.exists());
+        // an empty text, a number, a boolean, null, and test data are left
+        for text in ["\"\"", "7", "true", "null"] {
+            assert_eq!(no_credential(&format!("API_TOKEN = {text}\nBODY_SECRET = \"x\"\nTEST_PAYLOAD = {{token: \"x\"}}\n")), Ok(()));
+        }
+        assert!(no_credential("A = {b: [{client_secret: \"x\"}]}\n").unwrap_err().starts_with("A.b.0.client_secret reads"));
+
+        // a file that holds one already: an edit of another literal is taken,
+        // one that writes a credential is not
+        let held = src("\"made-up-plain-1\"", "\"\"", "a");
+        fs::write(&path, &held).unwrap();
+        let file = "services/crm.vjs";
+        let set = |name: &str, key: Option<&str>, value: Value| {
+            set_literal_now(&registry, &root, file, name, key, &value, "test").map_err(|refused| refused.1)
+        };
+        assert!(set("LABEL", None, json!("b")).is_ok());
+        for (name, key, value) in [("API_TOKEN", None, "made-up-plain-3"), ("HEADERS", Some("Authorization"), "made-up-plain-4")] {
+            let why = set(name, key, json!(value)).unwrap_err();
+            assert!(why.contains("reads as a credential"), "{why}");
+            assert!(!why.contains("made-up"), "{why}");
+        }
+        assert!(fs::read_to_string(&path).unwrap().contains("made-up-plain-1"));
+        // read from the disk it is a warning, and it loads
+        let warnings = checked(&root, &path, &held).unwrap();
+        assert!(warnings.iter().any(|w| w.starts_with("API_TOKEN reads as a credential")), "{warnings:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_file_is_checked_as_its_unit_loads_it_and_over_what_was_read() {

@@ -766,6 +766,63 @@ fn provision_renders_checks_and_guards() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A project of these files.
+fn project_of_files(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!("vejas-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    for (file, src) in files {
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, src).unwrap();
+    }
+    root
+}
+
+#[test]
+fn a_connector_of_the_graph_has_the_name_of_its_unit_and_its_file() {
+    let out = "driver \"http-out\"\nURL = \"http://x\"\nSUBJECT = \"vx.o\"\n";
+    let root = project_of_files(
+        "graph-names",
+        &[("connectors/out.vjs", out), ("packages/acme/connectors/out.vjs", out), ("packages/globex/connectors/out.vjs", out), ("packages/default/connectors/out.vjs", out)],
+    );
+    let mut given: Vec<(String, String)> = connector_graph(&root)
+        .iter()
+        .map(|c| (c["name"].as_str().unwrap().to_string(), c["file"].as_str().unwrap().to_string()))
+        .collect();
+    given.sort();
+    let wanted = [
+        ("acme:out", "packages/acme/connectors/out.vjs"),
+        ("globex:out", "packages/globex/connectors/out.vjs"),
+        ("out", "connectors/out.vjs"),
+    ];
+    assert_eq!(given, wanted.map(|(name, file)| (name.to_string(), file.to_string())));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn one_name_is_one_unit() {
+    let flow = "source \"vx.a\"\nemit \"vx.b\", {n: 1}\n";
+    let root = project_of_files(
+        "one-name",
+        &[("flows/route.vjs", flow), ("packages/default/flows/route.vjs", flow), ("flows/acme:x.vjs", flow), ("packages/acme/flows/x.vjs", flow)],
+    );
+    let not_running = packages_not_running(&root);
+    assert_eq!(
+        not_running.get(&root.join("packages/default")),
+        Some(&Err("packages/default: its units would have the names of the root's; rename the folder".to_string()))
+    );
+    let units = scan_packages(&root, &not_running);
+    assert_eq!(units.iter().filter(|u| u.name == "flow:route").count(), 1);
+    let refused = unloaded(&units, &not_running);
+    assert!(!refused.contains_key("flow:route"), "{refused:?}");
+    assert_eq!(
+        refused.get("flow:acme:x").map(String::as_str),
+        Some("not loaded: flows/acme:x.vjs and packages/acme/flows/x.vjs both give this name; rename one of the files")
+    );
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// A template goes over the package it made before: a file is not checked
 /// against those that it comes to replace.
 #[test]

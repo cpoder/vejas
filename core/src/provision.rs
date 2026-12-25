@@ -169,6 +169,7 @@ fn write_new(root: &Path, dir: &Path, name: &str, code: &str, actor: &str) -> Re
     let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let target = unique_target(dir, name);
     checked(root, &target, code)?;
+    no_credential(code)?;
     write_whole(&target, code)?;
     record_write(root, FILE_GENERATED, &target, actor, None, code);
     Ok(target)
@@ -270,11 +271,15 @@ pub(crate) fn generate_connector(root: &Path, prompt: &str, actor: &str) -> Resu
 // declarative (files on disk), the operator's app calls one operation.
 
 pub(crate) fn valid_slug(s: &str) -> bool {
-    !s.is_empty()
+    s != ROOT_PACKAGE
+        && !s.is_empty()
         && s.len() <= 64
         && s.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false)
         && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
+
+/// The package of the root's units: no tenant takes its name.
+pub(crate) const ROOT_PACKAGE: &str = "default";
 
 pub(crate) fn valid_template_name(s: &str) -> bool {
     !s.is_empty()
@@ -290,6 +295,43 @@ pub(crate) fn valid_param_value(s: &str) -> bool {
         && s.chars().all(|c| {
             c.is_ascii_alphanumeric() || "-_./:?=&%$@#+, ".contains(c)
         })
+}
+
+/// What a param that a `CMD` holds takes: a shell reads it as one word, and as
+/// no option.
+fn valid_command_value(s: &str) -> bool {
+    !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || "_./:=@%+,-".contains(c))
+}
+
+/// Refuse a param that the `CMD` of `body`, a file rendered from `template`,
+/// holds and a shell would read as more than a word. Which params it holds is
+/// read from the file rendered with a marker in the place of each.
+fn params_in_command(template: &str, body: &str, slug: &str, params: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let Some(driver) = vjs::parse(body)?.driver else { return Ok(()) };
+    let table = connectors::driver_for(&driver).map(|d| d.settings()).or_else(|| connectors::answer::settings_of(&driver));
+    if !table.is_some_and(|table| table.iter().any(|setting| setting.name == "CMD")) {
+        return Ok(());
+    }
+    let markers: serde_json::Map<String, Value> =
+        params.keys().enumerate().map(|(n, name)| (name.clone(), format!("vxparam{n}_").into())).collect();
+    let marked = render_template(template, slug, &markers)?;
+    let prog = vjs::parse(&marked)?;
+    if prog.sets("CMD") == 0 {
+        return Ok(());
+    }
+    // a CMD that the file does not write out as one text may hold any of them
+    let written = prog.surface.iter().find(|e| e.name == "CMD" && prog.sets("CMD") == 1);
+    let command = written.and_then(|e| e.value.as_str()).unwrap_or(&marked);
+    for (name, value) in params {
+        let held = markers[name].as_str().is_some_and(|marker| command.contains(marker));
+        if held && !value.as_str().is_some_and(valid_command_value) {
+            return Err(format!(
+                "param {name:?} is in CMD, which a shell reads: it takes letters, digits and _./:=@%+,- there, \
+                 and does not begin with -"
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn render_template(src: &str, slug: &str, params: &serde_json::Map<String, Value>) -> Result<String, String> {
@@ -362,7 +404,8 @@ pub(crate) fn rendered(
 ) -> Result<Vec<(PathBuf, String)>, String> {
     let there = pkg_dir.exists();
     let render = |rel: &Path| {
-        let body = render_template(&fs::read_to_string(tdir.join(rel)).map_err(|e| e.to_string())?, slug, params)?;
+        let template = fs::read_to_string(tdir.join(rel)).map_err(|e| e.to_string())?;
+        let body = render_template(&template, slug, params)?;
         // a file of another kind (a note, say) is copied as it is
         if rel.extension().is_some_and(|ext| ["vjs", "vpl", "json"].iter().any(|kind| ext == *kind)) {
             let path = pkg_dir.join(rel);
@@ -371,6 +414,10 @@ pub(crate) fn rendered(
             } else {
                 checked(root, &path, &body)?;
             }
+        }
+        if rel.extension().is_some_and(|ext| ext == "vjs") {
+            params_in_command(&template, &body, slug, params)?;
+            no_credential(&body)?;
         }
         Ok(body)
     };
@@ -393,6 +440,9 @@ pub(crate) fn provision(
 ) -> Result<Value, String> {
     if !valid_template_name(template) {
         return Err("invalid template name".into());
+    }
+    if slug == ROOT_PACKAGE {
+        return Err("invalid tenant_slug: default is the root's".into());
     }
     if !valid_slug(slug) {
         return Err("invalid tenant_slug (lowercase [a-z0-9_], starts with a letter)".into());
@@ -664,5 +714,88 @@ mod agent_tests {
         // one that ended well has answered, though something it left holds its output
         let left = answer_of(sh("sleep 30 & echo '# flow: b'"), Duration::from_secs(1));
         assert_eq!(left.as_deref(), Ok("# flow: b\n"));
+    }
+}
+
+#[cfg(test)]
+mod template_tests {
+    use super::*;
+
+    /// A project with one template, of one file.
+    fn project(name: &str, file: &str, src: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("vejas-template-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let path = root.join("templates/t").join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, src).unwrap();
+        root
+    }
+
+    fn made(root: &Path, params: Value) -> Result<String, String> {
+        let params = params.as_object().unwrap().clone();
+        let files = rendered(root, &root.join("templates/t"), &root.join("packages/acme"), "acme", &params)?;
+        Ok(files.into_iter().map(|(_, body)| body).collect())
+    }
+
+    #[test]
+    fn a_param_that_a_command_holds_is_one_word_and_no_option() {
+        let root = project(
+            "command",
+            "connectors/pull.vjs",
+            "driver \"exec-source\"\nSUBJECT = \"vx.${tenant_slug}.in\"\nCMD = \"pull.sh ${account}\"\nENV = {ACCOUNT_NAME: \"${label}\"}\n",
+        );
+        for value in ["a b", "a&b", "$HOME", "a#b", "-rf", "a?b"] {
+            let why = made(&root, json!({"account": value, "label": "x"})).unwrap_err();
+            assert_eq!(
+                why,
+                "connectors/pull.vjs: param \"account\" is in CMD, which a shell reads: it takes letters, digits and \
+                 _./:=@%+,- there, and does not begin with -",
+                "{value}"
+            );
+            // elsewhere in the same file the value is taken
+            assert!(made(&root, json!({"account": "x", "label": value})).is_ok(), "{value}");
+        }
+        for value in ["", "eu-1", "a_b.c/d:e=f@g%h+i,j"] {
+            let body = made(&root, json!({"account": value, "label": "A B"})).unwrap();
+            assert!(body.contains(&format!("pull.sh {value}\"")), "{body}");
+            assert!(!body.contains("vxparam"), "{body}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_command_that_is_put_together_may_hold_any_param_of_its_file() {
+        let root = project(
+            "composed",
+            "connectors/pull.vjs",
+            "driver \"exec-source\"\nSUBJECT = \"vx.in\"\nHOST = \"${host}\"\nCMD = \"pull.sh \" + HOST\n",
+        );
+        assert!(made(&root, json!({"host": "a b"})).unwrap_err().contains("param \"host\" is in CMD"));
+        assert!(made(&root, json!({"host": "a.b"})).is_ok());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_template_gives_a_credential_by_secret() {
+        let src = |token: &str| format!("source \"vx.in\"\nTOKEN = {token}\nemit \"vx.out\", {{n: 1}}\n");
+        let root = project("credential", "flows/a.vjs", &src("\"${token}\""));
+        let why = made(&root, json!({"token": "made-up-plain-1"})).unwrap_err();
+        assert_eq!(
+            why,
+            "flows/a.vjs: TOKEN reads as a credential, and a file never holds one: store it (POST /secrets/set, \
+             vejas_set_secret) and write TOKEN = secret(\"path/key\")"
+        );
+        fs::write(root.join("templates/t/flows/a.vjs"), src("secret(\"${tenant_slug}/token\")")).unwrap();
+        assert!(made(&root, json!({})).unwrap().contains("secret(\"acme/token\")"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn no_tenant_has_the_name_of_the_roots_package() {
+        assert!(!valid_slug("default"));
+        let registry: Registry = Arc::default();
+        let none = serde_json::Map::new();
+        let why = provision(&registry, Path::new("/nowhere"), "t", "default", &none, false, "test").unwrap_err();
+        assert_eq!(why, "invalid tenant_slug: default is the root's");
     }
 }
