@@ -167,8 +167,10 @@ impl Waiting {
         }
     }
 
-    /// Wait, at the bound, until the queue takes a letter or the flow stops.
+    /// Say the letters that wait, which a new attempt of the flow does not
+    /// know, then wait at the bound until the queue takes one or the flow stops.
     pub(crate) fn wait_for_room(&mut self, unit: &Unit, settled: &mut Settled, alive: &dyn Fn() -> bool) {
+        self.say(unit);
         while self.full(0) && alive() {
             thread::sleep(self.letters.wait().unwrap_or_default().min(Duration::from_millis(100)));
             self.write_due(unit, settled);

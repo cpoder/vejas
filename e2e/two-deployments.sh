@@ -115,7 +115,7 @@ last() {
 }
 count() { n stream info "$1" -j | python3 -c 'import json, sys; print(json.load(sys.stdin)["state"]["messages"])' 2>/dev/null; }
 status() { curl -s -m 5 "${HTTP[$1]}/topology" | python3 -c 'import json, sys
-for u in [u for kind in json.load(sys.stdin).values() for u in kind]:
+for u in [u for kind in json.load(sys.stdin).values() if isinstance(kind, list) for u in kind]:
     if u["name"] == sys.argv[1]: print(u["status"], u.get("held_by", "-"))' "$2"; }
 is() { status "$1" "$2" | matches "^$3"; }
 up() { # NAME: its rule runs and its flow runs
