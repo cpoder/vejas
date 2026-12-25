@@ -3140,7 +3140,7 @@ impl Engine {
         if started.elapsed() < time {
             return Ok(());
         }
-        let why = format!("the run has taken {} s: {call} is not called", time.as_secs());
+        let why = format!("the run has taken more than {} s: {call} is not called", time.as_secs());
         let failure = crate::connectors::answer::Failure::unanswered(why);
         let error = failure.error.clone();
         self.failure = Some(failure);
@@ -5992,7 +5992,7 @@ HEADERS = {Authorization: f"Bearer {secret("orders/token")}"}
             ("x = secret(\"orders/token\")\n", "secret"),
         ] {
             let e = failed(run(&parse(code).unwrap(), &json!({}), &mut engine));
-            assert_eq!(e, format!("the run has taken 0 s: {what} is not called"));
+            assert_eq!(e, format!("the run has taken more than 0 s: {what} is not called"));
             assert!(engine.take_failure().is_some_and(|f| f.retry && !f.holds()));
         }
         assert!(calls.lock().unwrap().is_empty());

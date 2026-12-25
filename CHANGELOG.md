@@ -1871,17 +1871,25 @@ the demo, of the book and of the e2e suites give the results they gave.
   of a declared service, which run on the budget of the run that invokes it;
   a declaration that does not load is read once, as one that does. A live
   run has `VEJAS_RUN_SECS`, 300 by default for a flow on the bus and 60 at
-  most for an `api` route: past it, `invoke`, `seen`, `remember` and
-  `secret` call nothing and the run fails, as a failure that a later try may
-  change. A call that is out is not cut, its own `TIMEOUT_MS` bounds it.
+  most for an `api` route. The run is not cut at that time: its next
+  `invoke`, `seen`, `remember` or `secret` calls nothing and the run fails
+  there, as a failure that a later try may change. A call that is out is not
+  cut either, its own `TIMEOUT_MS` bounds it.
   What the runs of the process hold together is bounded by
   `VEJAS_RUNS_MAX_BYTES`, 1 GiB by default: past it, the run that asks for
-  more stops, an `api` route or a tool answers `503` with `Retry-After: 1`,
-  and a flow's message comes back a second later.
-  `vejas_runs_held_bytes` gives what they hold. Checking a file and showing
-  its page (`/shape`, `/graph`) take a time in proportion to its size.
-  **Breaking:** a run that waits longer than its time fails: give a flow
-  that needs more a larger `VEJAS_RUN_SECS`.
+  more stops. An `api` route, a preview, `vejas_run_flow`, a replay, a time
+  travel and a tool answer `503` with `Retry-After: 1`, and nothing is
+  compared; a canary leaves the event out and counts it with
+  `not_recorded`; a flow's message comes back a second later, then less and
+  less often, 30 s apart at most, with no try counted, and the calls that
+  the run had made are made again; a release of a held message waits for
+  room. A run that holds more than the bound by itself fails as one past its
+  budget. `vejas_runs_held_bytes` gives what the runs hold, and
+  `vejas_runs_refused_total` counts the refusals. A step of `/shape` no
+  longer takes in the constants written on the lines after it.
+  **Breaking:** a run that has taken longer than its time fails at its next
+  `invoke`, `seen`, `remember` or `secret`: give a flow that needs more a
+  larger `VEJAS_RUN_SECS`.
 - **At most two canaries run at once** (the review of ADR-0045 point 7). A
   canary runs its candidate on each message of its flow, in a thread of its
   own, after the call that started it has ended: the agent's requests in
