@@ -21,6 +21,12 @@ ports_free() {
   return 1
 }
 
+# now_ms [MS]: the milliseconds since 1970, MS more when it is given. They are
+# cut from the nanoseconds: some versions of date (uutils 0.10) drop the zeros
+# that %3N begins with, and give .987 for .0987. e2e/reads-all.sh holds every
+# script to it.
+now_ms() { echo $(($(date +%s%N) / 1000000 + ${1:-0})); }
+
 # cmd | matches [-E] [-F] [-i] [-w] [-x] [--] PATTERN: succeeds when its input
 # holds a line that PATTERN matches, as `cmd | grep -q PATTERN` does, and reads
 # that input to its end. It reads its input and nothing else: given a file, or

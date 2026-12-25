@@ -317,7 +317,7 @@ PY
 printf '# connector: slow\ndriver "exec-rpc"\nCMD = "exec python3 %s %s"\nREQUEST_SUBJECT = "vxrpc.slow"\n' "$S/slow.py" "$S/ran" > "$C/slow.vjs"
 : > "$S/ran"; reload
 for _ in $(seq 80); do grep -q 'serving vxrpc.slow' "$S/rt.log" && break; sleep 0.1; done
-in_2s() { echo "Vejas-Expires:$(($(date +%s%3N) + 2000))"; }
+in_2s() { echo "Vejas-Expires:$(now_ms 2000)"; }
 nats -s "$URL" req vxrpc.slow '{"id":1}' -H "$(in_2s)" --timeout 2s > /dev/null 2>&1 & ONE=$!
 sleep 0.2
 nats -s "$URL" req vxrpc.slow '{"id":2}' -H "$(in_2s)" --timeout 2s > /dev/null 2>&1 & TWO=$!
