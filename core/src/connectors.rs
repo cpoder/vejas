@@ -37,6 +37,7 @@ pub use vejas_connector::{Config, Ctx, Driver};
 
 // What the rest of the runtime uses.
 pub use audit::{audit_recent, to_audit};
+pub(crate) use audit::masked;
 pub use drivers::{catalog, driver_for, kafka_check_instance};
 pub(crate) use drivers::HttpOutHeaders;
 pub use host::host;

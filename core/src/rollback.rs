@@ -1,8 +1,9 @@
 //! What a rollback puts back (ADR-0018), read from the audit's records and the
 //! sources alone.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
+use crate::connectors::masked;
 use crate::files::{restorable, PROMOTE_INTENT};
 use crate::{versions, vjs};
 
@@ -84,13 +85,15 @@ pub(crate) fn rolled_back(records: &[Value], asked: &Asked) -> Result<Back, Stri
         .pop()
         .ok_or_else(|| format!("nothing to roll back: the audit holds no earlier promote of {what} that still stands"))?;
     let was = vjs::get_literal(runs, name, key);
-    // in a version, the last step back gives what the file holds
-    let restored = if versioned && standing.is_empty() {
-        vjs::get_literal(on_file, name, key)
-    } else if target["absent"] == true && !whole {
+    let restored = if target["absent"] == true && !whole {
         None
     } else {
-        Some(restorable(target, name, key)?)
+        Some(restorable(target, name, key).or_else(|why| {
+            // a value the audit did not keep is the file's where a version
+            // has no older step and the file's reads the same to the audit
+            let kept = |value: &Value| masked(&json!({"name": name, "key": key, "before": value}))["before"] == target["before"];
+            vjs::get_literal(on_file, name, key).filter(|value| versioned && standing.is_empty() && kept(value)).ok_or(why)
+        })?)
     };
     if was == restored {
         return Err(format!("{what} already holds the value of before its last promote: nothing was written"));
@@ -115,7 +118,6 @@ pub(crate) fn rolled_back(records: &[Value], asked: &Asked) -> Result<Back, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     const FILE: &str = "flows/price.vjs";
 
@@ -228,9 +230,13 @@ mod tests {
         let one = [promote(10, 25), promote(25, 30), rollback(30, 25)];
         let second = back(&one, &price(10), &price(25), true, true).unwrap();
         assert_eq!((second.restored, second.source, second.gives_file), (Some(json!(10)), price(10), true));
-        // the last step gives the file's value, whatever the audit holds
+        // the value of before, whatever the file holds
         let last = back(&[promote(3, 25)], &price(10), &price(25), true, true).unwrap();
-        assert_eq!((last.restored, last.gives_file), (Some(json!(10)), true));
+        assert_eq!((last.restored, last.source, last.gives_file), (Some(json!(3)), price(3), false));
+        // a whole version approved with PRICE 40 and LIMIT 7, then PRICE 45
+        let approved = |price: u32| format!("PRICE = {price}\nLIMIT = 7\n");
+        let got = back(&[promote(40, 45)], "PRICE = 10\nLIMIT = 1\n", &approved(45), true, true).unwrap();
+        assert_eq!((got.source, got.gives_file), (approved(40), false));
         // a version that differs by something else stays a version
         let longer = |value| format!("{}# tuned\n", price(value));
         let got = back(&[promote(10, 25)], &price(10), &longer(25), true, true).unwrap();
@@ -274,7 +280,15 @@ mod tests {
         let after = [masked.clone(), promote(5, 2), rollback(2, 5)];
         let why = back(&after, &price(2), &price(2), false, true).unwrap_err();
         assert!(why.contains("PRICE: its former value was not kept"), "{why}");
-        // the file holds it, when the step is a version's last
-        assert!(back(&[masked], &price(1), &price(2), true, true).unwrap().gives_file);
+        // a version's last step takes the file's value, when it reads the same
+        let at = |user: &str| format!("PRICE = \"postgres://{user}:pw@db/x\"\n");
+        let kept = json!({"file": FILE, "name": "PRICE", "key": "-", "before": "postgres://ann:<masked>@db/x", "masked": ["before"]});
+        assert!(back(&[kept.clone()], &at("ann"), &price(2), true, true).unwrap().gives_file);
+        for (file, versioned) in [(at("bob"), true), (at("ann"), false), (price(1), true)] {
+            let why = back(&[kept.clone()], &file, &price(2), versioned, true).unwrap_err();
+            assert!(why.contains("its former value was not kept"), "{why}");
+        }
+        // and not when an older step stands
+        assert!(back(&[promote(1, 2), kept], &at("ann"), &price(2), true, true).is_err());
     }
 }
