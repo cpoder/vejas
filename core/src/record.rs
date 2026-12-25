@@ -3514,8 +3514,17 @@ impl Shown {
 
     /// Masks that know `values` alone, for what the masks of now wrote: what a
     /// dead letter held when it was parked.
-    pub fn of(values: &[String]) -> Shown {
-        Shown(Arc::new(Scrub { vault: Arc::new(Vault::of(values)), names: false, ..Scrub::new() }))
+    pub fn only(&self, values: &[String]) -> Shown {
+        Shown(Arc::new(Scrub {
+            keys: self.0.keys.clone(),
+            pairs: self.0.pairs.clone(),
+            names: false,
+            vault: Arc::new(Vault::of(values)),
+            generation: None,
+            public: None,
+            declared_at: None,
+            heads: OnceLock::new(),
+        }))
     }
 
     /// What a dead letter kept of its message beside the payload (its key,
