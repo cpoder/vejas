@@ -1,6 +1,7 @@
 //! The panel's page, and the secrets' doors with their rotation flags.
 
 use super::*;
+use std::collections::BTreeSet;
 
 /// Secret references the operator asked to rotate (`rotate_requested` over
 /// the control channel, CONTROL.md). A flag, nothing more: the value is typed
@@ -47,21 +48,32 @@ pub(crate) fn panel_html() -> String {
 
 /// Every secret reference declared anywhere, aggregated: ref -> using files.
 pub(crate) fn secrets_inventory(root: &Path) -> Vec<(String, Vec<String>)> {
-    let mut map: HashMap<String, Vec<String>> = HashMap::new();
-    let mut scan = |files: Vec<(PathBuf, String)>| {
-        for (path, _pkg) in files {
-            let Ok(src) = fs::read_to_string(&path) else { continue };
-            let Ok(prog) = vjs::parse(&src) else { continue };
-            for (_var, r) in prog.secret_refs {
-                map.entry(r).or_default().push(path.display().to_string());
+    let mut map: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for (path, _pkg) in vjs_files(root).into_iter().chain(connector_files(root)) {
+        // what runs, a promoted version, may name a reference its file does not
+        let runs = versions::running(root, &path).ok();
+        let file = match &runs {
+            Some(flow) if flow.version.is_none() => None,
+            _ => versions::on_file(&path).ok(),
+        };
+        for flow in runs.iter().chain(&file) {
+            let Ok(prog) = &flow.prog else { continue };
+            for (_var, r) in &prog.secret_refs {
+                map.entry(r.clone()).or_default().insert(path.display().to_string());
             }
         }
-    };
-    scan(vjs_files(root));
-    scan(connector_files(root));
-    let mut out: Vec<(String, Vec<String>)> = map.into_iter().collect();
+    }
+    let mut out: Vec<(String, Vec<String>)> =
+        map.into_iter().map(|(r, used_by)| (r, used_by.into_iter().collect())).collect();
     out.sort();
     out
+}
+
+/// Tell the table what the workspace names, and read what is new of it before
+/// going on, for two seconds at most.
+pub(crate) fn know_secrets(root: &Path) {
+    secrets::declare(secrets_inventory(root).into_iter().map(|(reference, _)| reference));
+    secrets::read_declared(Duration::from_secs(2));
 }
 
 /// The Secrets surface: references, who uses them, and whether each one

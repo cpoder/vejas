@@ -588,7 +588,7 @@ const said = text => { try { return JSON.parse(text).error || text; } catch { re
 const heldText = (status, text) => status !== 503 && /nats|bus/i.test(text) ? `The bus does not answer: ${text}.` : text;
 async function getJSON(url) {
   const r = await fetch(url);
-  if (!r.ok) throw new Error((await r.text()) || r.statusText);
+  if (!r.ok) throw Object.assign(new Error(said(await r.text()) || r.statusText), {status: r.status});
   return r.json();
 }
 let toastTimer = 0;
@@ -1451,7 +1451,7 @@ const stop = (cls, mark, title, rest, body) =>
 
 function flowLede(f) {
   const evs = S.events.filter(e => e.flow === 'flow:' + f.name);
-  if (!evs.length) return 'No event has gone through it yet.';
+  if (!evs.length) return S.eventsHeld ? esc(S.eventsHeld) : 'No event has gone through it yet.';
   // one event retried five times is one event: it failed if its last attempt did
   const byEvent = messagesOf(evs);
   const n = byEvent.length, failed = byEvent.filter(m => !m.last.ok).length;
@@ -2206,7 +2206,7 @@ function activityRefresh(force) {
   const list = $('#events');
   if (!list || (!force && SHOWN !== R)) return;  // another page is loading
   const groups = traceGroups(S.events, A.flow);
-  const sig = groups.map(g => g.id + g.hops.length + (g.ok ? '' : 'x')).join('|');
+  const sig = (S.eventsHeld || '') + groups.map(g => g.id + g.hops.length + (g.ok ? '' : 'x')).join('|');
   if (!force && sig === A.sig) return;
   // the rows open in the list, read from the page itself so they never drift from it
   const open = $$('.it', list).filter(it => $('.row', it)?.getAttribute('aria-expanded') === 'true');
@@ -2219,7 +2219,9 @@ function activityRefresh(force) {
   A.sig = sig; A.seen = new Set(groups.map(g => g.id));
   $('#newer').hidden = true;
   if (!groups.length) {
-    list.innerHTML = silent() ? '<div class="it none"><p>The runtime does not answer.</p></div>' : `<div class="it none"><p>${A.flow ? 'No event for this flow yet.' : 'No event yet.'} Events show here as soon as a connector or a flow handles one.</p></div>`;
+    list.innerHTML = silent() ? '<div class="it none"><p>The runtime does not answer.</p></div>'
+      : S.eventsHeld ? `<div class="it none"><p>${esc(S.eventsHeld)}</p></div>`
+      : `<div class="it none"><p>${A.flow ? 'No event for this flow yet.' : 'No event yet.'} Events show here as soon as a connector or a flow handles one.</p></div>`;
     return;
   }
   const restore = holdPlace(list);
@@ -2239,7 +2241,7 @@ async function toggleTrace(btn) {
   box.innerHTML = '<p class="muted">Reading the trace record…</p>';
   try {
     const r = await fetch('/traces/' + enc(id));
-    if (!r.ok) { box.innerHTML = `<p class="muted">${esc(await r.text())}</p>${ring.length ? ringHtml(ring) : ''}`; return; }
+    if (!r.ok) { box.innerHTML = `<p class="muted">${esc(said(await r.text()))}</p>${ring.length ? ringHtml(ring) : ''}`; return; }
     box.innerHTML = traceHtml((await r.json()).hops || [], ring);
     box.dataset.loaded = '1';
   } catch (e) { box.innerHTML = `<p class="bad">${esc(e.message)}</p>`; }
@@ -2396,13 +2398,13 @@ function reviewRefresh(force) {
   // A queue that cannot be read is said, never shown as an empty one: in place
   // of a page with no card, above the cards otherwise. The page is drawn whole
   // once it is read again.
-  if (S.dlqHeld && (!REVIEW || !REVIEW.cards.length && !REVIEW.rows.length && !REVIEW.later.length)) {
+  if (S.reviewHeld && (!REVIEW || !REVIEW.cards.length && !REVIEW.rows.length && !REVIEW.later.length)) {
     REVIEW = null;
-    body.innerHTML = `<p>${esc(S.dlqHeld)}</p><p class="muted">What needs a person is not read.</p>`;
+    body.innerHTML = `<p>${esc(S.reviewHeld)}</p><p class="muted">What needs a person is not read.</p>`;
   }
   const held = $('#review-held');
-  if (held) held.innerHTML = S.dlqHeld && REVIEW ? callout(S.dlqHeld) : '';
-  if (S.dlqHeld && !REVIEW) return;
+  if (held) held.innerHTML = S.reviewHeld && REVIEW ? callout(S.reviewHeld) : '';
+  if (S.reviewHeld && !REVIEW) return;
   if (force || !REVIEW || !REVIEW.read) { reviewDraw(body); return; }
   const d = reviewDelta(REVIEW, S);
   for (const [id, status] of d.gone) {
@@ -2460,7 +2462,7 @@ function reviewDraw(body) {
   const fresh = $('#review-new');
   if (fresh) fresh.innerHTML = '';
   if (!REVIEW_READ) { body.innerHTML = '<p class="muted">Reading what needs a person…</p>'; return; }
-  if (!cards.length && !rows.length && !later.length && !S.proposals.length && !QUEUE_LOCKED) {
+  if (!cards.length && !rows.length && !later.length && !S.proposals.length && !QUEUE_LOCKED && !S.dlqHeld) {
     body.innerHTML = `<div class="empty">${icon('inbox')}<p><b>Nothing to review.</b> Changes agents propose, and events that could not be handled, land here.</p></div>`;
     return;
   }
@@ -2481,7 +2483,7 @@ function reviewDraw(body) {
   html += fillingHtml((S.topo || {}).dead_letters);
   html += rows.length ? `<div class="list">${rows.map(dlRow).join('')}</div>
       <div class="bar"><button class="btn" type="button" data-act="dlq" data-path="/dlq/replay">${icon('replay')}Replay all</button><button class="btn quiet" type="button" data-act="dlq" data-path="/dlq/purge">${icon('trash')}Discard all</button></div>`
-    : '<p class="muted">None.</p>';
+    : S.dlqHeld ? `<p>${esc(S.dlqHeld)}</p>` : '<p class="muted">None.</p>';
   html += '</section>';
   if (later.length) {
     html += `<section class="section" data-key="later"><h2>New since the page opened <span class="count">${later.length}</span></h2>
@@ -2725,10 +2727,12 @@ function eventsUrl(r = R) {
 async function loadEvents(r = R) {
   const url = eventsUrl(r);
   if (!url) return false;
-  let events;
-  try { events = (await getJSON(url)).events || []; } catch { return false; }
+  let events, held = '';
+  // 503: the runtime says why it shows no message yet
+  try { events = (await getJSON(url)).events || []; } catch (e) { if (e.status !== 503) return false; events = []; held = e.message; }
   if (url !== eventsUrl()) return false;  // the page changed meanwhile
   S.events = events;
+  S.eventsHeld = held;
   return true;
 }
 // The poll refreshes the page on screen, and only while no other is loading:
@@ -2753,12 +2757,16 @@ async function pollReview() {
   try {
     const [d, q] = await Promise.all([fetch('/dlq'), PUBLIC ? null : fetch('/proposals', {headers: queueHeaders()})]);
     const locked = !!q && q.status === 401;
-    const refused = !d.ok ? d : q && !locked && !q.ok ? q : null;
-    S.dlqHeld = refused ? heldText(refused.status, said(await refused.text()) || refused.statusText) : '';
+    // 503: the runtime says why it shows no letter yet, and the proposals are read
+    const held = d.status === 503 ? said(await d.text()) : '';
+    const refused = !d.ok && !held ? d : q && !locked && !q.ok ? q : null;
+    S.reviewHeld = refused ? heldText(refused.status, said(await refused.text()) || refused.statusText) : '';
     if (!refused) {
-      const letters = await d.json(), p = q && !locked ? await q.json() : null;
-      opened = QUEUE_LOCKED && !locked;
-      S.dlq = letters.dead_letters || [];
+      const letters = held ? null : await d.json(), p = q && !locked ? await q.json() : null;
+      // letters that come to be shown draw the page again
+      opened = QUEUE_LOCKED && !locked || !!S.dlqHeld && !held;
+      S.dlqHeld = held;
+      if (letters) S.dlq = letters.dead_letters || [];
       if (!locked) S.proposals = (p && p.proposals) || [];
       QUEUE_LOCKED = locked;
       REVIEW_READ = true;

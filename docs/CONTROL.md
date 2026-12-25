@@ -91,7 +91,7 @@ authentication.
 |---|---|---|---|
 | 1 telemetry | `ping` | — | `{pong: true, ts, runtime_version, bundle}` |
 | 1 telemetry | `status` | — | topology (flows, connectors and rules: statuses, health, restarts, last_error and its time), versions, secret references with resolve-status (**statuses only, never values**), pending proposal count |
-| 1 telemetry | `events` | `{unit?, n?}` | trace-ring excerpt (same shape as `GET /events`) |
+| 1 telemetry | `events` | `{unit?, n?}` | trace-ring excerpt (same shape as `GET /events`, and refused with the same text while a secret has had no answer) |
 | 1 telemetry | `probe` | `{file}` | connector test verdict (same as `POST /connectors/test`) |
 | 2 operations | `reload` | — | `{total, started, stopped}` |
 | 2 operations | `restart` | `{unit}` | `{ok}` |

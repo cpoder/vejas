@@ -7322,7 +7322,7 @@ end
             Err("vault: connection refused".into())
         }
         fn read(&self, reference: &str) -> Result<String, crate::secrets::Missing> {
-            self.get(reference).map_err(|error| crate::secrets::Missing { error, later: true })
+            self.get(reference).map_err(|error| crate::secrets::Missing { error, later: true, refused: false })
         }
     }
 
