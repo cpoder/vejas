@@ -795,6 +795,11 @@ fn guard_path_accepts_absolute_only_under_root() {
     assert!(guard_path(&root, root.join("flows/x.vjs").to_str().unwrap()).is_some());
     // a not-yet-existing file under an allowed dir (a write) is allowed
     assert!(guard_path(&root, "flows/new.vjs").is_some());
+    // whatever way it is written, a file has one path
+    for written in ["flows/x.vjs", "./flows//x.vjs", "flows/./x.vjs", &format!("{}//flows/./x.vjs", root.display())] {
+        let path = guard_path(&root, written).unwrap();
+        assert_eq!(path.to_str(), root.join("flows/x.vjs").to_str(), "{written}");
+    }
     // string escapes still rejected
     assert!(guard_path(&root, "/etc/passwd").is_none());
     // a folder's name is a whole component, not a prefix

@@ -826,7 +826,9 @@ pub(crate) fn guard_path(root: &Path, rel: &str) -> Option<PathBuf> {
     if !(ok_dir && ok_ext) {
         return None;
     }
-    let p = root.join(rel);
+    // one spelling of a file for its lock, its record and what reads them: a
+    // doubled `/` and a `.` between two are left out
+    let p: PathBuf = root.join(rel).components().collect();
     // Symlink defense: the string checks above stop `..`, absolute escapes and
     // wrong extensions, but a symlink whose NAME ends `.vjs`/`.json` and sits in
     // an allowed dir would still pass them, and fs::read/write would follow it —
@@ -835,8 +837,8 @@ pub(crate) fn guard_path(root: &Path, rel: &str) -> Option<PathBuf> {
     // the real root; reject anything that escapes. An existing path is
     // canonicalized whole (catches a symlinked FILE); a not-yet-existing path (a
     // new file being written) has the nearest folder that exists canonicalized
-    // (catches a symlinked directory in the chain). We return the original `p` — callers only fs-read/
-    // write it — so no caller's path form changes; the check is the guard.
+    // (catches a symlinked directory in the chain). We return `p`, not what
+    // its links lead to: callers only fs-read/write it; the check is the guard.
     let canon_root = root.canonicalize().ok()?;
     let there = p.ancestors().find(|part| part.symlink_metadata().is_ok())?;
     let resolved = there.canonicalize().ok()?.join(p.strip_prefix(there).ok()?);
