@@ -186,6 +186,10 @@ The recommendation was `hold`, and the founder chose hold as the default,
 
 ## Amendment (2026-12-24): a sink holds as a flow does
 
+*2026-12-25:* a 401 or a 407 is `Down` for a sink (point 7): it refuses the
+sink's own credential. A sink whose manifest has `FORWARD_HEADERS` keeps them
+`Answered`, as a 403.
+
 A sink delivers to a system as a flow calls one, and the same reasons hold
 for it: an outage is not the messages' fault, the ones behind the first gain
 nothing by being sent meanwhile, and order matters. So one rule, one set of

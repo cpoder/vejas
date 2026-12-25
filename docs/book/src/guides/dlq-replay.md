@@ -72,7 +72,10 @@ stream made again inherits no failure, and it counts up to 16 failing
 messages at a time, each on its own. Every letter of a flow carries a fixed
 `Nats-Msg-Id`, made of the consumer that gave the message (named after the
 flow), the version and the message's stream, sequence and stored time, so that a runtime stopped between a letter and its
-ack writes no second one within the queue's duplicate window (2 minutes). The flow keeps
+ack writes no second one within the queue's duplicate window (2 minutes). So
+does every letter of a sink, whose id names the unit and the message. A letter
+that was replayed or discarded within the window is written again if its
+message comes back. The flow keeps
 the messages it panicked on in memory: a new version, a reload of the flow, or a restart
 of the runtime gives each two tries of its own. `last_error` says when a
 message became a letter, and `vejas_flow_panics_total` on `/metrics` counts

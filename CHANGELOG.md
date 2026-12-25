@@ -298,7 +298,7 @@ e2e suites give the results they gave.
   `unreadable` with why. `status` there is `ok`, `missing` or `unreadable`,
   with `error` for the last two.
 - **Breaking: a system that refuses the credential is waited for** (ADR-0040).
-  A sink that gets a 401, 403 or 407 tries the message again, then the message
+  A sink that gets a 403 tries the message again, then the message
   behind it: when that one passes, the first is a dead letter; when it is
   refused too, the sink holds and probes. A flow holds on a 401 or 407 from a
   service it invokes, as on a 503, and an `api` flow answers 503 to it; a 403
@@ -307,6 +307,12 @@ e2e suites give the results they gave.
   the 30 s. To keep every message moving, give the unit
   `WHEN_DOWN = "dead-letter"`, or give a service a `RETRY_ON` of its own,
   which lists what may change in place of the defaults.
+- **Breaking: a sink holds on a 401 or a 407.** They refuse the sink's own
+  credential: the sink holds as for a 503, and sends the first message alone at
+  each probe. No `RETRY_ON` is needed for it. A sink whose manifest has
+  `FORWARD_HEADERS` reads a 401 or a 407 as a 403, as a message may bring its
+  own credential. To have refused messages made dead letters while the others
+  go on, give the sink `WHEN_DOWN = "dead-letter"`.
 - **Breaking: a Vault reference holds no `..`, `#`, `?`, `%` nor control
   character.** Such a reference is refused, with its name. Rename the path or
   the key in Vault and in the `secret()` that reads it.
@@ -445,6 +451,10 @@ e2e suites give the results they gave.
   service, and `RETRY_ON` and `ANSWERS` take texts too.
 - A sink's dead letter and hops name the subject the message came on, also
   when the sink's `SUBJECT` has a wildcard. A replay publishes on it.
+- A sink's dead letter has an id made of its message: a message that comes
+  again while the queue holds its letter, within the queue's duplicate window,
+  is acked with no second letter. A letter of a flow, a rule or a sink whose
+  copy was replayed or discarded within that window is written again.
 - **Breaking: a manifest with a setting that nothing reads does not start.**
   Each driver has one table of its settings, with what each may be, its bounds
   and its default (the connectors page, `/drivers`, `vejas_drivers`). A name in
