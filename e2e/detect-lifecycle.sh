@@ -27,6 +27,9 @@
 #                   after the stop: each alerts once
 #   L5 bus down     with the bus down, a stop is prompt and says that the
 #                   unit took no last snapshot
+#   L6 refused      a rule that is refused at load: its unit alone is stopped,
+#                   with the line, the code and the hint, is not started again,
+#                   and keeps its snapshot, which the corrected rule takes up
 #
 # Throwaway nats(-js)+runtime on their own ports; teardown by captured PID.
 #   e2e/detect-lifecycle.sh   (after cargo build --release --manifest-path core/Cargo.toml)
@@ -135,7 +138,10 @@ start_rt() {
     [ "$SECONDS" -ge "$deadline" ] && { echo "the runtime never answered: $(tail -5 "$WORK/rt.log")"; exit 1; }
     sleep 0.05
   done
-  eventually 20 running detect:seq && eventually 20 running detect:big || { echo "the units never ran"; diag; exit 1; }
+  local u
+  for u in ${WAITS_FOR:-seq big}; do
+    eventually 20 running "detect:$u" || { echo "detect:$u never ran"; diag; exit 1; }
+  done
 }
 stop_rt() { kill "$RT_PID" 2>/dev/null; wait "$RT_PID" 2>/dev/null; RT_PID=""; }
 # pub SUBJECT PAYLOAD: published once the stream has stored it
@@ -308,6 +314,38 @@ took=$(( ($(date +%s%N) - t0) / 1000000 ))
 log_since "$LOG_AT" | matches -F 'detect:seq: it stops: no last snapshot, the connection to the bus is down' \
   && ok "the log says the sequence took no last snapshot, the bus being down" \
   || bad "the log says nothing of the sequence's last snapshot: $(log_since "$LOG_AT" | grep -m1 -E 'detect:seq: ' | cut -c1-120)"
+
+echo "L6 a rule that is refused at load"
+bus l6
+start_rt
+opened w1
+eventually 10 settled detect:seq || bad "w1 was not taken"
+stop_rt
+cp "$ROOT/detects/seq.vpl" "$WORK/seq.vpl"
+printf '\nstream NoId = Opened\n    .where(id == null)\n    .emit(id: id)\n' >> "$ROOT/detects/seq.vpl"
+LOG_AT=$(wc -l < "$WORK/rt.log")
+WAITS_FOR=big start_rt
+refused() { [ "$(unit detect:seq status)" = failed ]; }
+eventually 10 refused || bad "detect:seq is $(unit detect:seq status)"
+sleep 4
+why=$(unit detect:seq last_error)
+printf '%s' "$why" | matches -E 'error\[E064\]' && printf '%s' "$why" | matches -F 'hint:' && printf '%s' "$why" | matches -E '[0-9]+:[0-9]+' \
+  && [ "$(unit detect:seq health)" = stopped ] && [ "$(unit detect:seq restarts)" = 0 ] \
+  && curl -s "$API/metrics" | matches -F 'vejas_unit_up{unit="detect:seq",kind="detect"} 0' \
+  && ok "the unit is stopped with the line, the code and the hint, and is not started again" \
+  || bad "refused unit: $(unit detect:seq health), $(unit detect:seq restarts) restarts: $why"
+[ "$(log_since "$LOG_AT" | grep -c 'error\[E064\]')" = 1 ] && ok "the log says it once" \
+  || bad "the log says it $(log_since "$LOG_AT" | grep -c 'error\[E064\]') times"
+order o6
+big6() { [ "$(seen l6-big.txt o6)" -ge 1 ]; }
+eventually 10 big6 && ok "the other unit runs" || bad "o6 never alerted: $(unit detect:big status)"
+cp "$WORK/seq.vpl" "$ROOT/detects/seq.vpl"
+eventually 20 running detect:seq || bad "the corrected rule did not start: $(unit detect:seq status)"
+closed w1
+w1() { [ "$(seen l6.txt w1)" -ge 1 ]; }
+eventually 20 w1 && once l6.txt w1 && ok "the corrected rule starts on its own and completes what was open: its snapshot stayed" \
+  || bad "w1 alerted: $(counts l6.txt w1)"
+stop_rt
 
 echo
 [ "$fail" -eq 0 ] && echo "detect-lifecycle: all passed" || { echo "detect-lifecycle: FAILED"; diag; }

@@ -158,6 +158,9 @@ jobs:
       - name: What a unit whose state is lost reads again of its stream, against a real server
         run: "cargo test --manifest-path core/Cargo.toml rebuild::tests -- --ignored"
 
+      - name: The alerts that a detect does not publish, against a real server
+        run: "cargo test --manifest-path core/Cargo.toml detects::tests -- --ignored"
+
       - name: The vendored tiny_http's own tests (third_party/tiny_http/README.md)
         run: cargo test --lib --manifest-path third_party/tiny_http/Cargo.toml
 

@@ -411,6 +411,7 @@ pub(crate) mod tests {
     pub(crate) struct Server {
         child: Child,
         store: std::path::PathBuf,
+        pub(crate) nc: bus::Bus,
         pub(crate) js: bus::JetStream,
     }
 
@@ -434,10 +435,11 @@ pub(crate) mod tests {
             log.by_ref().find(|l| l.contains("Server is ready")).expect("nats-server ready");
             // read to the end, so that the server never waits on a full pipe
             std::thread::spawn(move || log.count());
-            let js = bus::connect(&format!("nats://127.0.0.1:{port}")).unwrap().jetstream();
+            let nc = bus::connect(&format!("nats://127.0.0.1:{port}")).unwrap();
+            let js = nc.jetstream();
             js.add_stream(&bus::StreamConfig::bus("T", "vx")).unwrap();
             js.publish("vx.in", "{}").unwrap();
-            Server { child, store, js }
+            Server { child, store, nc, js }
         }
 
         /// The message, given by the durable consumer `durable`.

@@ -42,7 +42,10 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
     let Settings { url, stream, subj_root, .. } = settings;
     after_the_attempt_stopping(&handle.spec.name);
     let src = fs::read_to_string(&handle.spec.path).map_err(|e| e.to_string())?;
-    let mut program = compile_detect(&src)?;
+    let mut program = match compile_detect(&src) {
+        Ok(program) => program,
+        Err(why) => return Ok(Ended::Refused { why, source: src }),
+    };
     if let Some(max) = detect_max_runs() {
         program.set_max_runs(max);
     }

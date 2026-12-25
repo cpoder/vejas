@@ -122,7 +122,10 @@ pub(super) fn feed(
                 let first = outbox.held();
                 let mut ids = AlertIds::of(&msg, stream, &handle.spec.name).filter(|_| !emits.is_empty());
                 let (held, parked) = match hold_alerts(outbox, &emits, &subj_root, &stem, &carried, ids.as_mut()) {
-                    Ok(held) => (held, Vec::new()),
+                    Ok(mut held) => {
+                        let stray = park_stray(&js, &handle.spec.name, &mut held, &version, &carried)?;
+                        (held, stray)
+                    }
                     Err(error) => {
                         park_run(&js, &handle.spec.name, &emits, &subj_root, &stem, &error, &version, &carried)?;
                         (Default::default(), vec![error])

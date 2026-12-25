@@ -37,6 +37,12 @@
 #                     was down: it takes the catch-up beat, and alerts once
 #   D13 NOT mid-pattern  `A -> NOT B -> C`: the C that comes next raises the
 #                     orders no B followed, and only those, once each
+#   D14 computed topic `.to(Bus, topic: dest)`: an alert whose subject is under
+#                     the root goes there; one whose subject is not is alone a
+#                     dead letter, with the reason, once, through a kill -9, and
+#                     its replay keeps it
+#   D15 join          `join()` pairs two sources by key: one side before a clean
+#                     stop, or a kill -9, the other after it: one alert
 #   D3 vpl-check      the engine's verdict on the CLI: ok / refused, with exit codes,
 #                     and its warnings on stderr
 #   D4 topology       /topology lists the units under "detects", lang vpl, running
@@ -740,6 +746,179 @@ python3 - "$WORK/midnot.txt" <<'PY' && ok "a beat raises the orders not shipped 
 import json, sys
 alerts=[json.loads(l) for l in open(sys.argv[1]) if l.startswith("{")]
 assert [(a["rule"], a["order"], a["beat"]) for a in alerts]==[("unshipped","m1",1),("unshipped","m3",3)], alerts
+PY
+
+echo "── D14 a topic computed from the event: under the root, or that alert alone is a dead letter"
+kill "$RT_PID"; wait "$RT_PID" 2>/dev/null; RT_PID=""
+cat > "$ROOT/detects/routed.vpl" <<'VPL'
+connector Bus = nats (
+    url: "ignored-by-vejas: the bus is NATS_URL"
+)
+
+event Ping:
+    n: int
+    dest: str
+
+stream Echo = Ping
+    .from(Bus, topic: "vxt.rt.ping")
+    .emit(n: n, dest: dest)
+    .to(Bus, topic: dest)
+VPL
+cat > "$ROOT/detects/triage.vpl" <<'VPL'
+connector Bus = nats (
+    url: "ignored-by-vejas: the bus is NATS_URL"
+)
+
+event Job:
+    id: str
+    a: str
+    b: str
+    c: str
+    late: str
+event Done:
+    id: str
+
+stream Jobs = Job
+    .from(Bus, topic: "vxt.rt.job")
+
+stream Dones = Done
+    .from(Bus, topic: "vxt.rt.done")
+
+stream First = Job as j -> Done as d
+    .where(d.id == j.id)
+    .within(10m)
+    .emit(at: "a", dest: j.a)
+    .to(Bus, topic: dest)
+
+stream Second = Job as j -> Done as d
+    .where(d.id == j.id)
+    .within(10m)
+    .emit(at: "b", dest: j.b)
+    .to(Bus, topic: dest)
+
+stream Third = Job as j -> Done as d
+    .where(d.id == j.id)
+    .within(10m)
+    .emit(at: "c", dest: j.c)
+    .to(Bus, topic: dest)
+
+pattern Silent =
+    Job as j
+    -> NOT Done where id == j.id
+    within 3s
+    partition by id
+
+stream Late = Silent
+    .emit(at: "late", dest: j.late)
+    .to(Bus, topic: dest)
+VPL
+# no snapshot after the first: a restart reads the messages again and raises their alerts again
+SNAP_SECS=600 start_rt
+( timeout 90 "$NATS" -s "$URL" sub 'vxt.rt.out.>' --raw > "$WORK/routed.txt" 2>/dev/null ) & SUB_PID=$!
+sleep 0.5
+rt_pub() { "$NATS" -s "$URL" pub "vxt.rt.$1" "$2" > /dev/null 2>&1; }
+# one message each; the first and the last go, each of those between is refused
+python3 - > "$WORK/pings.jsonl" <<'PY'
+import json
+dests = ["vxt.rt.out.a.b", "", "vxt.rt.out a", "vxt.rt.out\nb", "vxt.rt..out", "vxt..a", ".vxt.a", "vxt.rt.out.",
+         "*", ">", "vxt.rt.out.*", "vxt.rt.out.>", "other.out", "vxt", "vxt." + "a" * 1021, "vxt.rt.out.last"]
+for n, dest in enumerate(dests):
+    print(json.dumps({"event_type": "Ping", "n": n, "dest": dest}))
+PY
+while IFS= read -r ping; do rt_pub ping "$ping"; done < "$WORK/pings.jsonl"
+rt_pub job '{"event_type":"Job","id":"j1","a":"vxt.rt.out.first","b":"vxt.rt.out b","c":"vxt.rt.out.third","late":"vxt.rt.out.never"}'
+rt_pub done '{"event_type":"Done","id":"j1"}'
+rt_pub job '{"event_type":"Job","id":"j2","a":"x","b":"x","c":"x","late":"elsewhere.late"}'
+# stray: the letters of the two units, one line each: unit, subject, reason
+stray() {
+  curl -s "http://127.0.0.1:$HTTP_P/dlq" | python3 -c "
+import json, sys
+for l in json.load(sys.stdin)['dead_letters']:
+    if l.get('unit') in ('detect:routed', 'detect:triage'):
+        print(json.dumps([l['unit'], l['original_subject'], l['last_error']]))" | sort
+}
+deadline=$((SECONDS+20)); while [ "$SECONDS" -lt "$deadline" ]; do [ "$(stray | wc -l)" -ge 16 ] && break; sleep 0.3; done
+sleep 1
+stray > "$WORK/stray.txt"
+python3 - "$WORK/routed.txt" "$WORK/stray.txt" "$WORK/pings.jsonl" <<'PY' && ok "the subjects under the root go there; each other alert is alone a dead letter with its reason, of a message and of a silence" || bad "computed topic: alerts $(tr '\n' ' ' < "$WORK/routed.txt") letters $(cut -c1-200 "$WORK/stray.txt" | tr '\n' ' ')"
+import json, sys
+alerts = [json.loads(l) for l in open(sys.argv[1]) if l.startswith("{")]
+letters = [json.loads(l) for l in open(sys.argv[2])]
+assert sorted(a["dest"] for a in alerts) == ["vxt.rt.out.a.b", "vxt.rt.out.first", "vxt.rt.out.last", "vxt.rt.out.third"], alerts
+refused = [json.loads(l)["dest"] for l in open(sys.argv[3])][1:-1]
+assert sorted(s for u, s, _ in letters if u == "detect:routed") == sorted(refused), letters
+assert sorted(s for u, s, _ in letters if u == "detect:triage") == ["elsewhere.late", "vxt.rt.out b"], letters
+assert all(why.startswith("publish ") for _, _, why in letters), letters
+PY
+# the unit's state has not moved past the two Jobs on disk: it reads them again
+kill -9 "$RT_PID"; wait "$RT_PID" 2>/dev/null; RT_PID=""
+sleep 2.5   # the lease of the one killed ages out
+SNAP_SECS=600 start_rt
+sleep 5
+# what the stream holds: a second publish of an alert is dropped there, though a
+# subscriber of the subject hears it
+kept() {
+  "$NATS" -s "$URL" stream subjects TTEST 'vxt.rt.out.>' --json 2>/dev/null \
+    | python3 -c 'import json, sys; print(sum(json.load(sys.stdin).values()))'
+}
+[ "$(stray)" = "$(cat "$WORK/stray.txt")" ] && [ "$(kept)" = 4 ] \
+  && ok "after a kill -9: the same letters, one each, and one copy of each alert on the stream" \
+  || bad "after kill -9: $(kept) alerts on the stream, $(stray | wc -l) letters"
+kill "$SUB_PID" 2>/dev/null
+replay=$(curl -s -X POST "http://127.0.0.1:$HTTP_P/dlq/replay" -d '{"unit":"detect:triage"}')
+printf '%s' "$replay" | python3 -c '
+import json, sys
+r = json.load(sys.stdin)
+assert r["replayed"] == 0 and len(r["errors"]) == 2, r
+assert any("VEJAS_SUBJECT_ROOT" in e for e in r["errors"]) and any("white space" in e for e in r["errors"]), r' \
+  && [ "$(stray)" = "$(cat "$WORK/stray.txt")" ] \
+  && ok "a replay publishes neither, and each stays a letter with the reason" || bad "replay of a stray alert: $replay"
+
+echo "── D15 a join over a restart"
+kill "$RT_PID"; wait "$RT_PID" 2>/dev/null; RT_PID=""
+cat > "$ROOT/detects/settled.vpl" <<'VPL'
+connector Bus = nats (
+    url: "ignored-by-vejas: the bus is NATS_URL"
+)
+
+event Order:
+    order_id: str
+    total: float
+event Payment:
+    order_id: str
+    amount: float
+
+stream Orders = Order
+    .from(Bus, topic: "vxt.jn.order")
+
+stream Payments = Payment
+    .from(Bus, topic: "vxt.jn.payment")
+
+stream Settled = join(Order, Payment)
+    .on(Order.order_id == Payment.order_id)
+    .window(5m, lag: 10m)
+    .emit(order: Order.order_id, total: Order.total, paid: Payment.amount)
+    .to(Bus, topic: "vxt.jn.settled")
+VPL
+( timeout 90 "$NATS" -s "$URL" sub vxt.jn.settled --raw > "$WORK/settled.txt" 2>/dev/null ) & SUB_PID=$!
+start_rt
+jn() { "$NATS" -s "$URL" pub "vxt.jn.$1" "$2" > /dev/null 2>&1; }
+for stop in TERM KILL; do
+  id="o-$stop"
+  jn order "{\"event_type\":\"Order\",\"order_id\":\"$id\",\"total\":10.0}"
+  sleep 1.5
+  kill -"$stop" "$RT_PID"; wait "$RT_PID" 2>/dev/null; RT_PID=""
+  sleep 2.5   # the lease of the one killed ages out
+  start_rt
+  jn payment "{\"event_type\":\"Payment\",\"order_id\":\"$id\",\"amount\":10.0}"
+  deadline=$((SECONDS+10)); while [ "$SECONDS" -lt "$deadline" ]; do grep -q "\"$id\"" "$WORK/settled.txt" && break; sleep 0.2; done
+done
+sleep 1
+kill "$SUB_PID" 2>/dev/null
+python3 - "$WORK/settled.txt" <<'PY' && ok "an order before a clean stop or a kill -9, its payment after: one alert each" || bad "join over a restart: $(cat "$WORK/settled.txt")"
+import json, sys
+alerts=[json.loads(l) for l in open(sys.argv[1]) if l.startswith("{")]
+assert [(a["order"], a["total"], a["paid"]) for a in alerts]==[("o-TERM",10.0,10.0),("o-KILL",10.0,10.0)], alerts
 PY
 
 if [ "$fail" -eq 0 ]; then echo "detect: all invariants hold ✓"; else echo "detect: FAILED"; tail -30 "$WORK/rt.log"; fi

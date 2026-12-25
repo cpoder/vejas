@@ -121,6 +121,16 @@ pub(crate) struct Held {
     ids: Option<String>,
     numbers: Vec<usize>,
     hashes: Vec<u64>,
+    stray: Vec<Stray>,
+}
+
+/// An alert whose `.to()` computed a subject that nothing is published on: it
+/// is not held, and the caller writes its dead letter ([`park_stray`]).
+pub(crate) struct Stray {
+    subject: String,
+    payload: Vec<u8>,
+    id: Option<String>,
+    error: String,
 }
 
 impl Held {
@@ -142,7 +152,8 @@ impl Held {
 /// Hold the alerts of one run of a detect unit in the batch, under their
 /// `ids` unless a timer raised them. They leave all together or not at all
 /// (ADR-0032): the first one the batch will not hold, a payload over the
-/// server's limit, takes the others back out, and is the error.
+/// server's limit, takes the others back out, and is the error. One whose
+/// computed topic is not under the root is set aside alone (`Held::stray`).
 pub(crate) fn hold_alerts(
     outbox: &mut bus::Batch,
     emits: &[varpulis_engine::Emit],
@@ -157,10 +168,18 @@ pub(crate) fn hold_alerts(
     for emit in emits {
         let subject = emit_subject(emit, subj_root, stem);
         let payload = emit.to_payload();
-        let held = match &mut ids {
+        let named = ids.as_mut().map(|ids| ids.next(&subject, &payload));
+        // a topic the program writes is judged at load (`under_the_root`)
+        if emit.sink.as_ref().is_some_and(|sink| sink.dynamic_topic) {
+            if let Err(why) = subject::own(subj_root, &subject) {
+                let error = format!("publish {why}");
+                all.stray.push(Stray { subject, payload, id: named.map(|(id, ..)| id), error });
+                continue;
+            }
+        }
+        let held = match named {
             None => outbox.publish_traced(&subject, payload, carried),
-            Some(ids) => {
-                let (id, number, hash) = ids.next(&subject, &payload);
+            Some((id, number, hash)) => {
                 all.numbers.push(number);
                 all.hashes.push(hash);
                 let envelope = vejas_connector::Envelope { id: Some(id), ..Default::default() };
@@ -191,23 +210,65 @@ pub(crate) fn park_run(
 ) -> Result<(), String> {
     for emit in emits {
         let subject = emit_subject(emit, subj_root, stem);
-        connectors::emit_to_dlq(js, &connectors::Died {
-            unit,
-            subject: &subject,
-            attempts: 1,
-            error,
-            payload: &emit.to_payload(),
-            version,
-            trace: Some(carried),
-            message: None,
-            consumer: "",
-            stored: None,
-            carried: &Default::default(),
-        })
-            .map_err(|de| format!("{error}, and its dead letter failed: {de} (the unit starts again)"))?;
-        metrics::inc_dead_letter(unit);
+        alert_letter(js, unit, version, &subject, &emit.to_payload(), error, Some(carried), None)?;
     }
     eprintln!("[vejas] {unit}: {error}: none of the run's {} alerts left, each is a dead letter", emits.len());
+    Ok(())
+}
+
+/// The letters of the alerts of a run that [`hold_alerts`] set aside, each
+/// with its own reason, which are given back for the run's record.
+pub(crate) fn park_stray(
+    js: &bus::JetStream,
+    unit: &str,
+    held: &mut Held,
+    version: &str,
+    carried: &trace::Context,
+) -> Result<Vec<String>, String> {
+    let mut said = Vec::new();
+    for Stray { subject, payload, id, error } in std::mem::take(&mut held.stray) {
+        alert_letter(js, unit, version, &subject, &payload, &error, Some(carried), id.as_deref())?;
+        eprintln!("[vejas] {unit}: {error}: the alert is a dead letter");
+        said.push(error);
+    }
+    Ok(said)
+}
+
+/// The dead letter of one alert, whose replay publishes it where it was going.
+/// Under the alert's `id`, a run that raises it again writes no second one.
+/// An error means that it is not kept.
+#[allow(clippy::too_many_arguments)]
+fn alert_letter(
+    js: &bus::JetStream,
+    unit: &str,
+    version: &str,
+    subject: &str,
+    payload: &[u8],
+    error: &str,
+    trace: Option<&trace::Context>,
+    id: Option<&str>,
+) -> Result<(), String> {
+    let died = connectors::Died {
+        unit,
+        subject,
+        attempts: 1,
+        error,
+        payload,
+        version,
+        trace,
+        message: None,
+        consumer: "",
+        stored: None,
+        carried: &Default::default(),
+    };
+    let written = match id {
+        Some(id) => connectors::emit_to_dlq_once(js, &died, id),
+        None => connectors::emit_to_dlq(js, &died).map(|()| true),
+    }
+    .map_err(|de| format!("{error}, and its dead letter failed: {de} (the unit starts again)"))?;
+    if written {
+        metrics::inc_dead_letter(unit);
+    }
     Ok(())
 }
 
@@ -236,21 +297,7 @@ pub(crate) fn confirm_alerts(
     let mut parked = Vec::with_capacity(answered.refused.len());
     for r in answered.refused {
         let error = format!("publish {}: {}", r.subject, r.error);
-        connectors::emit_to_dlq(js, &connectors::Died {
-            unit,
-            subject: &r.subject,
-            attempts: 1,
-            error: &error,
-            payload: &r.payload,
-            version,
-            trace: trace_of(r.index).as_ref(),
-            message: None,
-            consumer: "",
-            stored: None,
-            carried: &Default::default(),
-        })
-            .map_err(|de| format!("{error}, and its dead letter failed: {de} (the unit starts again)"))?;
-        metrics::inc_dead_letter(unit);
+        alert_letter(js, unit, version, &r.subject, &r.payload, &error, trace_of(r.index).as_ref(), None)?;
         eprintln!("[vejas] {unit}: {error}: the alert is a dead letter");
         parked.push((r.index, error));
     }
@@ -328,7 +375,10 @@ impl Unprompted {
         let (start_nanos, began) = (metrics::now_nanos(), Instant::now());
         let first = outbox.held();
         let (held, parked) = match hold_alerts(outbox, emits, subj_root, stem, &carried, ids) {
-            Ok(held) => (held, None),
+            Ok(mut held) => {
+                let stray = park_stray(js, &handle.spec.name, &mut held, version, &carried)?;
+                (held, stray.into_iter().next())
+            }
             Err(error) => {
                 park_run(js, &handle.spec.name, emits, subj_root, stem, &error, version, &carried)?;
                 (Held::default(), Some(error))
@@ -560,6 +610,22 @@ pub(crate) fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                     st.status = "standby".into();
                     st.consumer = None;
                 });
+                delay = Duration::from_secs(1);
+                continue 'outer;
+            }
+            // only another text of the file can load: the unit waits for one
+            Ok(Ok(Ended::Refused { why, source })) => {
+                eprintln!("[vejas] {}: {why}", handle.spec.name);
+                set_state(&handle, |st| {
+                    st.status = "failed".into();
+                    st.last_error.say(Some(why));
+                });
+                while RUNNING.load(Ordering::SeqCst)
+                    && !handle.stop.load(Ordering::SeqCst)
+                    && std::fs::read_to_string(&handle.spec.path).is_ok_and(|now| now == source)
+                {
+                    thread::sleep(Duration::from_millis(500));
+                }
                 delay = Duration::from_secs(1);
                 continue 'outer;
             }
@@ -798,12 +864,12 @@ fn under_the_root(program: &varpulis_engine::Program, root: &str) -> Result<(), 
     for from in program.sources() {
         if let Some(topic) = &from.topic_override {
             subject::reads(root, topic)
-                .map_err(|e| format!("events {}: .from({}) topic {e}", from.event_type, from.connector_name))?;
+                .map_err(|e| format!("events {}, .from({}): topic {e}", from.event_type, from.connector_name))?;
         }
     }
     for to in program.sinks() {
         if let Some(topic) = &to.topic {
-            subject::own(root, topic).map_err(|e| format!("stream {}: .to({}) topic {e}", to.stream, to.connector_name))?;
+            subject::own(root, topic).map_err(|e| format!("stream {}, .to({}): topic {e}", to.stream, to.connector_name))?;
         }
     }
     Ok(())
@@ -975,5 +1041,55 @@ mod subject_tests {
     fn a_packaged_rule_names_its_package_in_its_subject() {
         assert_eq!(subject_stem("detect:shop"), "shop");
         assert_eq!(subject_stem("detect:acme:shop"), "acme.shop");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flows::hold::tests::Server;
+
+    /// `cargo test detects::tests -- --ignored`.
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn an_alert_whose_computed_topic_is_not_under_the_root_alone_is_a_dead_letter() {
+        let server = Server::start();
+        let mut program = compile_detect(
+            "connector Bus = nats(url: \"x\")\nevent T:\n    dest: str\n\n\
+             stream Routed = T\n    .emit(dest: dest)\n    .to(Bus, topic: dest)\n",
+        )
+        .unwrap();
+        let now = varpulis_engine::Utc::now();
+        let long = format!("vx.{}", "a".repeat(1022));
+        let strays = ["", "vx.a b", "vx.a\nb", "vx.a..b", "vx..a", "vx.a.", "vx.*", "vx.>", "other.a", "vx", &long];
+        let mut emits = Vec::new();
+        for (n, to) in ["vx.out.a.b"].iter().chain(&strays).chain(&["vx.out.last"]).enumerate() {
+            let event = serde_json::to_vec(&serde_json::json!({"dest": to, "n": n})).unwrap();
+            emits.extend(program.feed_json_at("T", &event, time_hint(None, None), now).unwrap());
+        }
+        assert_eq!(emits.len(), strays.len() + 2);
+        // twice, as a unit does that reads the message again after a crash
+        for _ in 0..2 {
+            let mut outbox = server.nc.batch_stored("vx");
+            let mut ids = AlertIds::at("T", 1, Some(1), "detect:routed");
+            let carried = trace::Hop::begin(None).context();
+            let mut held = hold_alerts(&mut outbox, &emits, "vx", "routed", &carried, Some(&mut ids)).unwrap();
+            assert_eq!(held.subjects, ["vx.out.a.b", "vx.out.last"]);
+            let said = park_stray(&server.js, "detect:routed", &mut held, "v1", &carried).unwrap();
+            assert_eq!(said.len(), strays.len());
+            for (said, to) in said.iter().zip(&strays) {
+                let why = subject::own("vx", to).unwrap_err();
+                assert_eq!(said, &format!("publish {why}"), "{to:?}");
+            }
+            confirm_alerts(&mut outbox, &server.js, "detect:routed", "v1", |_| None).unwrap();
+        }
+        let (mut stored, mut from) = (Vec::new(), 1);
+        while let Some(message) = server.js.next_message("T", "vx.out.>", from).unwrap() {
+            from = message.sequence + 1;
+            stored.push(message.subject);
+        }
+        assert_eq!(stored, ["vx.out.a.b", "vx.out.last"], "one copy of each");
+        let letters = vejas_connector::names::stream_of(&server.js, vejas_connector::names::Record::Letters).unwrap();
+        assert_eq!(server.js.stream_state(letters).unwrap().messages, strays.len() as u64);
     }
 }
