@@ -2149,6 +2149,16 @@ pub struct StreamState {
     pub first_stored: Option<i64>,
 }
 
+/// A stream's state beside its bounds, as STREAM.INFO answers them.
+#[derive(Clone, Copy, Debug)]
+pub struct Fill {
+    pub state: StreamState,
+    pub bytes: u64,
+    /// The bounds, None where there is none.
+    pub max_msgs: Option<u64>,
+    pub max_bytes: Option<u64>,
+}
+
 /// A consumer's ack floor, as CONSUMER.INFO answers it: the stream sequence
 /// up to which it acked everything. The server answers 0 until the
 /// consumer's first ack lifts it, and the floor of a consumer made at a start
@@ -2628,6 +2638,20 @@ impl JetStream {
     pub fn stream_state_if_any(&self, stream: &str) -> Result<Option<StreamState>, String> {
         match self.api_coded(format!("STREAM.INFO.{stream}"), Bytes::new()) {
             Ok(info) => Ok(Some(state_of(&info))),
+            Err((Some(STREAM_NOT_FOUND), _)) => Ok(None),
+            Err((_, what)) => Err(what),
+        }
+    }
+
+    /// How full a stream is, None when there is no such stream.
+    pub fn stream_fill(&self, stream: &str) -> Result<Option<Fill>, String> {
+        match self.api_coded(format!("STREAM.INFO.{stream}"), Bytes::new()) {
+            Ok(info) => Ok(Some(Fill {
+                state: state_of(&info),
+                bytes: info["state"]["bytes"].as_u64().unwrap_or(0),
+                max_msgs: info["config"]["max_msgs"].as_u64(),
+                max_bytes: info["config"]["max_bytes"].as_u64(),
+            })),
             Err((Some(STREAM_NOT_FOUND), _)) => Ok(None),
             Err((_, what)) => Err(what),
         }

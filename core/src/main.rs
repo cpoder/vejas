@@ -42,6 +42,7 @@ mod mqtt;
 mod owed;
 mod proposals;
 mod public;
+mod queue;
 mod record;
 mod review;
 mod secrets;
@@ -99,6 +100,7 @@ use topology::*;
 use provision::*;
 use letters::*;
 use owed::*;
+use queue::*;
 use traces::*;
 use api::*;
 use mcp::*;
@@ -339,6 +341,8 @@ fn main() {
     } else {
         control::start(registry.clone(), root.clone());
     }
+
+    background("dead-letter-queue", watch_dead_letter_queue);
 
     // watch VEJAS_VERSIONS: a promote on any instance fans out here (ADR-0021)
     {

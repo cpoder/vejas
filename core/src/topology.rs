@@ -55,7 +55,7 @@ pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
             Err(_) => {}
         }
     }
-    json!({ "flows": flows, "connectors": connectors, "detects": detects })
+    json!({ "flows": flows, "connectors": connectors, "detects": detects, "dead_letters": dead_letter_queue() })
 }
 
 /// The unit's health beside its status (`health`).
