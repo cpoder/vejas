@@ -762,7 +762,9 @@ the demo, of the book and of the e2e suites give the results they gave.
   within what the bus server may have on the way to a connection
   (`max_pending`). A sink that sends in batches asks again until its batch is
   full. A shadow replay and a time travel compare every event they counted,
-  also when the connection closes meanwhile, or end with an error.
+  also when the connection closes meanwhile, or end with an error. A limit
+  that you gave a unit's consumer (`max_batch`, `max_expires`, `max_bytes`)
+  under what the unit asks for is the unit's error, which names it.
 - **A unit has one request for messages on the bus at a time**, and a flow that
   calls no system a second one, for the round after (ADR-0035, amendment of
   2026-12-24). That holds when the bus stalls too: as it goes on, a sink, a
