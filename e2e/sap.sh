@@ -61,6 +61,13 @@ class Bus:
     """The few requests of the NATS protocol that read the stream."""
 
     def request(self, subject, body=b""):
+        """The reply, or an empty object when none came in 5 s."""
+        try:
+            return self.ask(subject, body)
+        except TimeoutError:
+            return b"{}"
+
+    def ask(self, subject, body):
         with socket.create_connection(("127.0.0.1", NPORT), 5) as s:
             f = s.makefile("rwb")
             f.readline()
@@ -97,6 +104,7 @@ class Case:
         for d in (f"{self.root}/connectors", f"{self.root}/flows", self.sap):
             os.makedirs(d)
         self.np = self.rt = None
+        self.failed = len(FAILED)
         self.nats()
 
     def __enter__(self):
@@ -109,6 +117,9 @@ class Case:
                 p.wait(20)
         if kind is Exception or kind and issubclass(kind, Exception):
             check(False, "the case ran to its end", repr(why))
+        if len(FAILED) > self.failed:
+            lines = [l for l in self.log().split("\n") if l.strip()]
+            print("    | " + "\n    | ".join(l[:300] for l in lines[-12:]))
         shutil.rmtree(self.dir, ignore_errors=True)
         return kind is not None and issubclass(kind, Exception)
 
@@ -125,8 +136,10 @@ class Case:
         return "ENV = {%s}" % ", ".join(f"{k}: {json.dumps(v)}" for k, v in env.items())
 
     def manifest(self, name, driver, subject="", cmd="", options="", **env):
+        # the sap_* tools find their connector by the first word of CMD
+        start = "" if driver == "exec-rpc" else "exec "
         where = {"exec-rpc": "REQUEST_SUBJECT", "exec-sink": "SUBJECT", "exec-stream-source": "SUBJECT"}[driver]
-        self.write(f"connectors/{name}.vjs", f'driver "{driver}"\n{where} = "{subject}"\nCMD = "exec {SAP} {cmd}"\n{self.env(**env)}\n{options}\n')
+        self.write(f"connectors/{name}.vjs", f'driver "{driver}"\n{where} = "{subject}"\nCMD = "{start}{SAP} {cmd}"\n{self.env(**env)}\n{options}\n')
 
     def start(self, **env):
         keep = {k: v for k, v in os.environ.items() if not k.startswith(("SAP_", "VEJAS_", "STANDIN_"))}
@@ -140,7 +153,10 @@ class Case:
         self.rt.wait(30)
 
     def log(self):
-        return open(f"{self.dir}/rt.log", errors="replace").read()
+        try:
+            return open(f"{self.dir}/rt.log", errors="replace").read()
+        except OSError:
+            return ""
 
     def http(self, path, body=None):
         req = urllib.request.Request(f"http://127.0.0.1:{PORT}{path}", body, {"Content-Type": "application/json"})
@@ -157,8 +173,9 @@ class Case:
             return {"said": said}
 
     def publish(self, subject, body):
-        got = bus.request(subject, body if isinstance(body, bytes) else json.dumps(body).encode())
-        assert b'"seq"' in got, got
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        # the stream is made as the runtime starts
+        assert until(lambda: b'"seq"' in bus.request(subject, data)), f"{subject} was not stored"
 
     def seen(self, key=None):
         """What SAP noted, or the lines of it that hold `key`."""
@@ -315,13 +332,13 @@ def once(c, how, secs=40):
 
 def idocs_to_sap():
     with Case("an IDoc that SAP refuses") as c:
-        sink(c, STANDIN_REFUSE=1)
+        sink(c)
         c.start()
-        c.publish("vx.sap.idoc.out", SEND)
-        time.sleep(1)
+        c.publish("vx.sap.idoc.out", {**SEND, "data": [{"SEGNAM": "E1MARAM", "SDATA": "REFUSE-ME"}]})
         c.publish("vx.sap.idoc.out", SEND)
         letters = until(c.letters, 20, 0.5)
-        check(letters and "no authorization" in letters[-1]["last_error"], "a dead letter that says what SAP said", letters)
+        check(letters and "no authorization" in letters[0]["last_error"], "a dead letter that says what SAP said", letters)
+        check(until(lambda: len(c.seen("idoc")) == 1), "and the message behind it passes", c.seen("idoc"))
     with Case("a logon that is refused") as c:
         sink(c, STANDIN_LOGON="refused")
         c.start()
@@ -404,7 +421,7 @@ def statuses():
         status, out, last, _ = run(request, **env)
         check(status == want and (word == "OK" and '"ok":true' in out or word in last), f"{want}: {word}", f"status {status}, last line {last!r}, answer {out[:200]!r}")
     for mode in ((), ("sink",), ("idoc-server",)):
-        status, out, last, _ = run("", mode, STANDIN_LOGON="refused", CONFIRM_IS="a pipe")
+        status, out, last, _ = run(SEND if mode == ("sink",) else "", mode, STANDIN_LOGON="refused", CONFIRM_IS="a pipe")
         rpc = not mode
         check(status == 77 and "incorrect" in last and ("incorrect" in out) == rpc, f"a refused logon, {mode[0] if mode else 'request/reply'}: 77, said on standard error" + (" and output" if rpc else ""), f"{status} {out!r} {last!r}")
 

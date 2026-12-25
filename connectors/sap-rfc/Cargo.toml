@@ -11,7 +11,8 @@ description = "Vejas SAP connector: native Rust over the SAP NW RFC SDK (libsapn
 # will run (matching glibc) — e.g. a rust container on the SAP host.
 
 [dependencies]
-serde_json = "1"
+# digits as SAP gives them (packed numbers go past what a float holds)
+serde_json = { version = "1", features = ["arbitrary_precision"] }
 
 [[bin]]
 name = "vejas-sap-rfc"

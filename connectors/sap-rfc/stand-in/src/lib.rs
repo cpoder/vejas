@@ -13,6 +13,7 @@
 //!   STANDIN_LOGON=refused   STANDIN_GONE=1        no connection
 //!   STANDIN_LOSE_AT=k       the k-th invoke or submit is done, and its connection lost
 //!   STANDIN_REFUSE=1        SAP refuses each invoke and submit
+//!                           (an IDoc holding REFUSE-ME is refused without it)
 //!   STANDIN_SECS=n          each invoke and submit takes n seconds
 //!   STANDIN_STALE_AT=k      the k-th reset of a session finds its connection lost
 //!   STANDIN_UNREADABLE=NAME a field that cannot be read
@@ -685,6 +686,9 @@ pub unsafe extern "C" fn RfcSubmitTransaction(transaction: *mut u8, e: *mut Erro
         Ok(lose) => lose,
         Err(rc) => return rc,
     };
+    if transaction.calls.iter().any(|c| c.to_string().contains("REFUSE-ME")) {
+        return fail(e, ABAP_EXCEPTION, "NO_AUTHORITY", "no authorization for this");
+    }
     let new = !held().contains(&transaction.tid);
     note(json!({"submit": transaction.tid, "new": new}));
     if new {
