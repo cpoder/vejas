@@ -42,14 +42,17 @@ pub(crate) struct Asked<'a> {
 }
 
 /// The file of the workspace that a record names, as its path from the root.
-/// A record may hold a whole path, of this root or of another instance's: it is
-/// of the file `here` whose path from the root ends it, the longest if several.
+/// A record may hold that, or a path through the root, this one or another
+/// instance's: it is then of the file `here` whose path from the root ends it,
+/// the longest if several.
 pub(crate) fn named_file(named: &str, here: impl Fn(&str) -> bool) -> Option<String> {
+    let named = named.trim_start_matches("./");
     let path = Path::new(named);
-    if path.is_relative() {
-        return Some(named.trim_start_matches("./").to_string());
-    }
     let mut ends = path.components();
+    let first = ends.clone().next().and_then(|first| first.as_os_str().to_str());
+    if matches!(first, Some("flows" | "services" | "connectors" | "packages")) {
+        return Some(named.to_string());
+    }
     while ends.next().is_some() {
         if let Some(end) = ends.as_path().to_str().filter(|end| here(end)) {
             return Some(end.to_string());
@@ -295,6 +298,11 @@ mod tests {
             ("/srv/b/packages/x/flows/price.vjs", Some("packages/x/flows/price.vjs")),
             ("/srv/packages/y/flows/price.vjs", Some("flows/price.vjs")),
             ("/srv/b/flows/other.vjs", None),
+            // through a root that is given as a relative path
+            ("my-root/flows/price.vjs", Some("flows/price.vjs")),
+            ("my-root/packages/x/flows/price.vjs", Some("packages/x/flows/price.vjs")),
+            // from the root, of a package that is not here: not the root's flow
+            ("packages/y/flows/price.vjs", Some("packages/y/flows/price.vjs")),
         ] {
             assert_eq!(named_file(named, here).as_deref(), file, "{named}");
         }

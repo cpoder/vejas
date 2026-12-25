@@ -122,7 +122,9 @@ pub fn hydrate_recent_with<T>(
     read: impl Fn(&[u8], &crate::envelope::Envelope) -> Option<T>,
 ) -> Result<Vec<(u64, String, T)>, String> {
     let n = n.clamp(1, 5000);
-    let Ok(state) = js.stream_state(stream) else { return Ok(Vec::new()) };
+    // a stream that is not there holds nothing; a bus that does not answer is
+    // an error, not nothing
+    let Some(state) = js.stream_state_if_any(stream)? else { return Ok(Vec::new()) };
     if state.last_seq == 0 {
         return Ok(Vec::new()); // empty stream: nothing persisted yet
     }

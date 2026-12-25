@@ -693,6 +693,8 @@ pub(crate) fn apply_approved(
         other => return Err(format!("unknown proposal kind {other:?}").into()),
     };
     let versioned = cluster::clustered() || target.runs_version;
+    // the file as the audit names it, known before anything is written
+    let recorded = unit_rel(root, &target.path).ok_or("path not allowed")?;
     let result = if versioned {
         let rel = target.rel.as_deref().ok_or("clustered: a proposal takes a flow's file")?;
         let store = versions::open_store(js)?;
@@ -717,8 +719,7 @@ pub(crate) fn apply_approved(
     };
     if let Some((name, key, before)) = literal {
         let parent = versioned.then(|| versions::hash_content(&target.file_src));
-        let rel = unit_rel(root, &target.path).ok_or("path not allowed")?;
-        let promote = Promote { file: &rel, name, key, before: before.as_ref(), after: &payload["value"], actor, parent: parent.as_deref(), takes_back: None };
+        let promote = Promote { file: &recorded, name, key, before: before.as_ref(), after: &payload["value"], actor, parent: parent.as_deref(), takes_back: None };
         record_promote(root, &promote, None);
     }
     Ok(result)

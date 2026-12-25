@@ -170,8 +170,8 @@ pub(crate) fn set_literal_now(
     let before = vjs::get_literal(&src, name, key);
     let new_src = vjs::set_literal(&src, name, key, value)?;
     code_within("the patched flow", &new_src)?;
-    fs::write(&path, new_src).map_err(|e| Refused(500, e.to_string()))?;
     let rel = unit_rel(root, &path).ok_or("path not allowed")?;
+    fs::write(&path, new_src).map_err(|e| Refused(500, e.to_string()))?;
     record_promote(root, &Promote { file: &rel, name, key, before: before.as_ref(), after: value, actor, parent: None, takes_back: None }, None);
     let _ = reload(registry, root);
     Ok(json!({"ok": true, "file": file, "name": name, "key": key}))
