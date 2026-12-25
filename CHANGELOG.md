@@ -104,8 +104,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   is neither a text nor null. The text of the
   value alone is rewritten: comments and commas stay. An edit to the value
   that is there already writes nothing and answers
-  `{"ok": true, "unchanged": true}`. The audit names a whole constant with
-  `"key": null`: a script that filters the audit on `"-"` takes null too.
+  `{"ok": true, "unchanged": true}`. The audit and the answers of an edit and
+  of a rollback name a whole constant with `"key": null`: a script that filters
+  on `"-"` takes null too.
 - **The rules view names each statement of a branch that acts**: `invoke
   refund`, `remember`, and an emit with what its options set, as in
   `→ vx.big.out (key, headers)`, or `(options)` when the code computes them.
