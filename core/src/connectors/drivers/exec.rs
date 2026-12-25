@@ -365,7 +365,7 @@ impl Driver for ExecSource {
         let within = Duration::from_secs(ctx.config.whole("TIMEOUT_SECS", 3600, 1)?);
         let env = ctx.config.env_vars();
         let js = ctx.jetstream()?;
-        eprintln!("[{}] exec-source: `{cmd}` every {interval}s -> {subject}", ctx.name);
+        eprintln!("[{}] exec-source: {} every {interval}s -> {subject}", ctx.name, named(&cmd));
         let most = longest_line(&js);
         let mut skipped = Skipped::default();
         let mut schedule = Schedule::open(ctx, &js, interval, First::AtOnce);
@@ -460,6 +460,18 @@ impl Driver for ExecSink {
             }
             handed(&name, &mut child, data, within)
         })
+    }
+}
+
+/// A command as the log names it, at the start of its unit: its first word,
+/// and how many follow. What it is given may be a credential.
+pub(super) fn named(cmd: &str) -> String {
+    let mut words = cmd.split_whitespace();
+    let first = words.next().unwrap_or_default();
+    match words.count() {
+        0 => format!("`{first}`"),
+        1 => format!("`{first}` and 1 more word"),
+        more => format!("`{first}` and {more} more words"),
     }
 }
 
@@ -558,7 +570,7 @@ impl Driver for ExecStreamSource {
         // widens to one interval — exactly a Kafka consumer's auto-commit-interval.
         let commit_every =
             Duration::from_millis(ctx.config.u64_or("OFFSET_COMMIT_MS", 100).max(1));
-        eprintln!("[{}] exec-stream-source: `{cmd}` -> {subject} (streaming)", ctx.name);
+        eprintln!("[{}] exec-stream-source: {} -> {subject} (streaming)", ctx.name, named(&cmd));
         let most = longest_line(&js);
         let mut skipped = Skipped::default();
         let mut no_offset_said = false;
@@ -809,6 +821,17 @@ mod tests {
         let said = said(stderr.as_bytes());
         assert!(said.len() <= SAID && said.ends_with("the last line"), "{said}");
         assert!(!said.contains("hunter2"), "{said}");
+    }
+
+    /// The log, a letter and an answer mask their error again.
+    #[test]
+    fn what_a_command_said_is_not_changed_by_a_second_pass_of_the_masks() {
+        let stderr = "password=hunter2\nAuthorization: Bearer abc.def-123\nAPI_KEY: k-123456\n\
+                      {\"token\": \"t-123456\"} postgres://app:s3cr3t-pw@db/x\nexit 1: refused\n";
+        let once = said(stderr.as_bytes());
+        assert!(once.contains("<masked>") && !once.contains("hunter2"), "{once}");
+        let why = format!("sink: exit Some(1): {once}");
+        assert_eq!(crate::record::shown().error(&why), why);
     }
 
     #[test]

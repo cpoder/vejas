@@ -155,8 +155,8 @@ pub(crate) fn as_shown_with(mut v: Value, scrub: &record::Shown) -> Value {
 }
 
 /// Proposals as pages and agents are shown them: the change as it was
-/// proposed, since it goes into the repository as it is and an agent may
-/// revise it; the evidence, events of the bus, masked (ADR-0034).
+/// proposed, the candidate with the credentials the change masks, and the
+/// evidence, events of the bus, masked (ADR-0034).
 pub(crate) fn proposals_shown(list: Vec<Value>) -> Vec<Value> {
     let scrub = record::shown();
     list.into_iter().map(|p| proposal_shown(p, &scrub)).collect()
@@ -172,6 +172,13 @@ pub(crate) fn proposal_shown(mut p: Value, scrub: &record::Shown) -> Value {
     // release cannot tell what in the rest is masked (ADR-0045 point 8)
     if p["kind"].as_str().is_some_and(|kind| !proposals::known(kind)) {
         return proposals::common(p);
+    }
+    // the candidate is shown as its change is, its credentials masked: the
+    // queue keeps it whole, since an approval writes it
+    if let Some(candidate) = p.get_mut("payload").and_then(|payload| payload.get_mut("candidate")) {
+        if let Some(src) = candidate.as_str() {
+            *candidate = crate::review::without_credentials(src, record::MASKED).into();
+        }
     }
     if let Some(evidence) = p.get_mut("evidence") {
         let shown = scrub.json(evidence);

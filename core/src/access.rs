@@ -218,7 +218,7 @@ pub(crate) fn mcp_door(
     if agent.is_some_and(&presents) {
         return Ok(McpCaller::Agent);
     }
-    let unauthorized = |what: &str| (401, format!("unauthorized: set Authorization: Bearer <{what}>"));
+    let unauthorized = |what: &str| (401, format!("unauthorized: send {what} as a bearer token in the Authorization header"));
     if governed {
         return Err(match agent {
             None => (403, MCP_CLOSED.into()),
@@ -391,7 +391,7 @@ pub(crate) fn queue_reader(request: &tiny_http::Request) -> bool {
 
 /// What `GET /proposals` answers without a credential in governed mode.
 pub(crate) const QUEUE_CLOSED: &str = "unauthorized: in governed mode the proposal queue is read with \
-    VEJAS_TOKEN (Authorization: Bearer) or the approval token (X-Approval-Token) (ADR-0045)";
+    VEJAS_TOKEN, sent as a bearer token, or the approval token, sent in X-Approval-Token (ADR-0045)";
 
 /// Does the request carry a valid `Authorization: Bearer <token>`? Constant-time.
 pub(crate) fn bearer_authorized(request: &tiny_http::Request, token: &str) -> bool {

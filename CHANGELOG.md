@@ -88,6 +88,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `e2e/proposal-queue.sh` checks the queue across two instances, and
   `e2e/approval-faults.sh` an approval killed at each step, refused or
   answered late by the bus, through a proxy (`e2e/nats-proxy.py`).
+- **A proposal masks what the code gives a credential's name** (`apiToken =
+  "…"`, `TOKEN = "…" + ""`, an f-string), in its change as a constant is, and
+  no proposal changes it. `GET /proposals` and `vejas_proposals` give
+  `payload.candidate` with the values the change masks read as `<masked>`;
+  the queue keeps it whole. A client that read the candidate back to submit it
+  again keeps its own copy.
 - **An emit carries a key, headers and a time** (ADR-0042):
   `emit "vx.out", body, {key: id, headers: {eventType: "x"}, time: at}`. The
   time is milliseconds or an RFC 3339 text with its offset. A literal options
@@ -1418,6 +1424,22 @@ the demo, of the book and of the e2e suites give the results they gave.
   kept writes nothing and says to set it by hand. The version before does
   not read `masked`: after going back to it, set such a literal by hand, do
   not roll it back.
+- **The log, a letter's error and an answer are masked as the trace record
+  is.** Every line of the runtime's log goes through the masks. A dead letter
+  keeps its `last_error` masked, 4 KB at most, and its payload whole. An
+  answer that says an error is masked; what an `api` flow answers with
+  `respond` is left as it is. `exec-source`, `exec-stream-source` and
+  `exec-rpc` name their command by its first word and the count of the
+  others. An error of a flow's code quotes a text only when it was read by a
+  path that names no credential, and otherwise gives its size
+  (`a text of 22 characters`, `a list of 3`). The audit keeps no value of a
+  pair that names a credential when that value is promoted alone. On a public
+  runtime a missing secret reads `a secret is not set`, and a page's code
+  writes `secret("…")`. A few messages about tokens are worded anew.
+- **Breaking: an `api` flow whose own code fails answers
+  `500 {"error": "the flow failed", "trace_id": "…"}`**, and no more the
+  text of its error. Read it on the log, in the unit's `last_error` or in the
+  trace, which `trace_id` names. A caller that read the text reads the status.
 - **A text past the masks' credential bound is masked to its end**,
   whatever its last value, in the dead letters, a time travel and the
   trace record alike.

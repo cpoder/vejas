@@ -18,10 +18,12 @@ fn a_rollback_reads_past_a_promote_s_intent() {
 
 #[test]
 fn a_rollback_puts_back_no_value_the_audit_did_not_keep() {
-    let refused = "api_key: its former value was not kept, as it reads as a credential; set it by hand";
+    let refused = "the former value of api_key was not kept, as it reads as a credential; set it by hand";
     let record = |masked: Value| json!({"name": "AUTH", "key": "api_key", "before": "<masked>", "masked": masked});
     assert_eq!(restorable(&record(json!(["before", "after"])), "AUTH", "api_key"), Err(refused.to_string()));
-    assert!(restorable(&record(json!(["before"])), "API_KEY", "-").unwrap_err().starts_with("API_KEY: "));
+    assert!(restorable(&record(json!(["before"])), "API_KEY", "-").unwrap_err().contains("of API_KEY was"));
+    // an answer is masked: the sentence comes through whole
+    assert_eq!(crate::record::shown().error(refused), refused);
     // what was written may be masked, and the former value kept
     assert_eq!(restorable(&record(json!(["after"])), "AUTH", "api_key"), Ok(json!("<masked>")));
     // a record that says nothing of the masks, and a value that reads as a mark

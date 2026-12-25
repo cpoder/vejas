@@ -715,7 +715,7 @@ pub(crate) fn apply_approved(
         }
     };
     if let Some((name, key, before)) = literal {
-        record_promote(root, file, name, key, &before, &payload["value"], actor);
+        record_promote(root, file, after, name, key, &before, &payload["value"], actor);
     }
     Ok(result)
 }

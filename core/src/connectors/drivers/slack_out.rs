@@ -39,8 +39,9 @@ impl Driver for SlackOut {
                 .and_then(|v| v["text"].as_str().map(|s| s.to_string()))
                 .unwrap_or_else(|| String::from_utf8_lossy(data).into_owned());
             let Some(slack) = &slack else {
-                eprintln!("[{name}] DRY-RUN would post: {text}");
-                return Ok(Some(dry_run(&text)));
+                let start = start_of(&text);
+                eprintln!("[{name}] DRY-RUN would post: {start}");
+                return Ok(Some(format!("DRY-RUN: {start}")));
             };
             let payload = serde_json::json!({ "text": text }).to_string();
             slack.post(&headers, payload.as_bytes(), trace).map(answer_text)
@@ -48,13 +49,13 @@ impl Driver for SlackOut {
     }
 }
 
-/// What a sink with no webhook answers: the start of the text it would post.
-/// A text cut says so, for the masks that read the answer as whole to find
-/// a value it stops in (record.rs, `CUT_MARK`).
-fn dry_run(text: &str) -> String {
+/// The start of the text a sink with no webhook would post, on the log and in
+/// its answer. A text cut says so, for the masks that read it as whole to
+/// find a value it stops in (record.rs, `CUT_MARK`).
+fn start_of(text: &str) -> String {
     let shown: String = text.chars().take(160).collect();
     let mark = if shown.len() < text.len() { "…" } else { "" };
-    format!("DRY-RUN: {shown}{mark}")
+    format!("{shown}{mark}")
 }
 
 #[cfg(test)]
@@ -64,12 +65,16 @@ mod tests {
     #[test]
     fn a_dry_run_says_where_it_cut_the_text() {
         let value = "Kr41-late-dry-run-0041-abcdef";
-        let answer = dry_run(&format!("{}{value}", "a".repeat(150)));
+        let answer = start_of(&format!("{}{value}", "a".repeat(150)));
         assert!(answer.ends_with("Kr41-late-…"), "{answer}");
-        assert_eq!(dry_run("short"), "DRY-RUN: short");
+        assert_eq!(start_of("short"), "short");
         // handed out once the answer was made, and read as a whole answer is
         crate::secrets::hand_out(value);
-        let shown = crate::record::shown().text(&answer, false);
-        assert!(!shown.contains("Kr41"), "{shown}");
+        for shown in [
+            crate::record::shown().text(&format!("DRY-RUN: {answer}"), false),
+            crate::record::shown().error(&format!("[connector:alerts] DRY-RUN would post: {answer}")),
+        ] {
+            assert!(!shown.contains("Kr41"), "{shown}");
+        }
     }
 }
