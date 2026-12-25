@@ -171,11 +171,11 @@ Describe a SAP function module's interface: every parameter's name, direction (i
 
 ## `sap_call`
 
-Call a SAP function module (BAPI/RFC) on the live system and return its outputs. `import` values may be scalars, structures (a JSON object) or tables (an array of row objects); every EXPORT/CHANGING scalar & structure and every TABLES parameter comes back auto-marshalled from metadata. `max_rows` caps table output. E.g. func="RFC_READ_TABLE", import={"QUERY_TABLE":"T000"}. Refused in governed mode: a function can change the system, and no human approved the call.
+Call a SAP function module (BAPI/RFC) on the live system and return its outputs. `import` values may be scalars, structures (a JSON object) or tables (an array of row objects); every EXPORT/CHANGING scalar & structure and every TABLES parameter comes back auto-marshalled from metadata. `max_rows` caps table output. E.g. func="RFC_READ_TABLE", import={"QUERY_TABLE":"T000"}. A BAPI that changes something needs `commit: true`: without it SAP saves nothing. With it, a RETURN of type E or A is rolled back and answered `ok:false`, else the change is committed. Refused in governed mode: a function can change the system, and no human approved the call.
 
 ## `sap_send_idoc`
 
-Send an IDoc INTO SAP via transactional RFC (exactly-once). `control` is the EDI_DC40 control record (e.g. {TABNAM:"EDI_DC40", IDOCTYP:"MATMAS05", MESTYP:"MATMAS", SNDPRN, SNDPRT:"LS", RCVPRN, RCVPRT:"LS", DIRECT:"2"}); `data` is the array of EDI_DD40 segments ({SEGNAM, SDATA}). Pass a stable `tid` (24 chars) derived from an idempotency key for dedup across retries; omit for a fresh one. Returns the transaction id. Refused in governed mode: no human approved the send.
+Send an IDoc INTO SAP via transactional RFC, once for one `tid`. `control` is the EDI_DC40 control record (e.g. {TABNAM:"EDI_DC40", IDOCTYP:"MATMAS05", MESTYP:"MATMAS", SNDPRN, SNDPRT:"LS", RCVPRN, RCVPRT:"LS", DIRECT:"2"}); `data` is the array of EDI_DD40 segments ({SEGNAM, SDATA}). SAP takes one IDoc for one `tid`: pass the same one, derived from an idempotency key, each time the same IDoc is sent; a `tid` that is not 24 characters is sent as 24 digits of its SHA-256. Omit it for a new one. Returns the transaction id. Refused in governed mode: no human approved the send.
 
 ## `vejas_trace`
 

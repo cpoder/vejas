@@ -1,7 +1,10 @@
 //! What a connector that is a program of its own needs to run on this crate's
 //! loop (ADR-0038): a [`Ctx`] made from what it knows, and a [`Host`] that
 //! writes on the log what the runtime would show. Its program sets
-//! [`crate::RUNNING`] to false when it is asked to stop.
+//! [`crate::RUNNING`] to false when it is asked to stop. With them, what a
+//! source stores of a message that does not fit on the bus with what it
+//! carries ([`store_fitted`]), and the passwords a bridge's log must not show
+//! ([`secrets_of`]).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
@@ -9,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::hold::Held;
 use crate::hop::{HopEvent, Host};
-use crate::{names, Config, Ctx};
+use crate::{bus, names, Config, Ctx, Envelope};
 
 impl Ctx {
     /// The context of the unit `name` as a program of its own: the bus at
@@ -95,6 +98,114 @@ impl Host for OnTheLog {
     }
 }
 
+/// The bus, as a source stores on it: what fits, and a publish that waits for
+/// the stream. A trait, so that a source's loop can be tested without a server.
+pub trait Stores {
+    fn max_payload(&self) -> usize;
+    fn fits(&self, len: usize, envelope: &Envelope) -> bool;
+    fn store(&self, subject: &str, body: &[u8], envelope: &Envelope) -> Result<bus::Stored, bus::Refusal>;
+}
+
+impl Stores for bus::JetStream {
+    fn max_payload(&self) -> usize {
+        bus::JetStream::max_payload(self)
+    }
+    fn fits(&self, len: usize, envelope: &Envelope) -> bool {
+        bus::JetStream::fits(self, len, envelope)
+    }
+    fn store(&self, subject: &str, body: &[u8], envelope: &Envelope) -> Result<bus::Stored, bus::Refusal> {
+        self.publish_carrying(subject, body, envelope)
+    }
+}
+
+/// What of a message's envelope did not go to the bus with its body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gave {
+    /// The headers did not fit.
+    Headers,
+    /// The time or the id did not fit either.
+    AllButBody,
+}
+
+impl Gave {
+    /// What a source says of it, once, of the messages from `from`.
+    pub fn line(self, from: &str) -> String {
+        match self {
+            Gave::Headers => format!(
+                "a message from {from} did not fit on the bus with its headers: its body went without them, here and on such messages from now on"
+            ),
+            Gave::AllButBody => format!(
+                "a message from {from} did not fit on the bus with what it carries: its body went alone, without headers, time or id, here and on such messages from now on"
+            ),
+        }
+    }
+}
+
+/// Store a message on the bus with what it carries, or with what of it fits:
+/// the headers give way first, then the time and the id, as http-in's do. A
+/// stream that refuses it for good with any of them is asked once more for the
+/// body alone. With what the stream stored, what gave way. A body that does not
+/// fit alone is refused for good.
+pub fn store_fitted<B: Stores + ?Sized>(
+    bus: &B,
+    subject: &str,
+    body: &[u8],
+    carried: &Envelope,
+) -> Result<(bus::Stored, Option<Gave>), bus::Refusal> {
+    let len = body.len();
+    if !bus.fits(len, &Envelope::default()) {
+        let error = format!("it is {len} bytes, and the bus takes {} at most", bus.max_payload());
+        return Err(bus::Refusal { error, lasting: true });
+    }
+    let (envelope, gave) = fitted(bus, len, carried);
+    let (stored, gave) = match bus.store(subject, body, &envelope) {
+        // a stream's own size limit, which the server's says nothing of
+        Err(refused) if refused.lasting && !envelope.is_empty() => {
+            (bus.store(subject, body, &Envelope::default()), Some(Gave::AllButBody))
+        }
+        stored => (stored, gave),
+    };
+    stored.map(|stored| (stored, gave))
+}
+
+/// What of `carried` fits on the bus beside a body of `len` bytes, which fits
+/// alone: all of it, or all but the headers and the marker that says they are
+/// the source's own, or nothing. With it, what gave way.
+fn fitted<B: Stores + ?Sized>(bus: &B, len: usize, carried: &Envelope) -> (Envelope, Option<Gave>) {
+    if bus.fits(len, carried) {
+        return (carried.clone(), None);
+    }
+    let without = Envelope { headers: Vec::new(), implicit: false, ..carried.clone() };
+    if !carried.headers.is_empty() && bus.fits(len, &without) {
+        return (without, Some(Gave::Headers));
+    }
+    (Envelope::default(), Some(Gave::AllButBody))
+}
+
+/// The passwords of `urls`, as written and decoded. `bus`, for `NATS_URL`: a
+/// list of URLs set apart by commas, where a user without a password is a
+/// token. Longest first, so that none is left in part.
+pub fn secrets_of(urls: &[(&str, bool)]) -> Vec<String> {
+    let mut secrets = Vec::new();
+    for (list, bus) in urls {
+        for url in list.split(|c| *bus && c == ',') {
+            let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+            let Some((userinfo, _)) = rest.rsplit_once('@') else { continue };
+            let written = match userinfo.split_once(':') {
+                Some((_, password)) => password,
+                None if *bus => userinfo,
+                None => continue,
+            };
+            let decoded = percent_encoding::percent_decode_str(written).decode_utf8_lossy();
+            secrets.extend([written.to_string(), decoded.into_owned()]);
+        }
+    }
+    secrets.retain(|secret| !secret.is_empty());
+    secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    secrets.dedup();
+    secrets
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,5 +241,14 @@ mod tests {
         assert!(ctx.alive() && ctx.config.0.is_empty());
         assert_eq!(ctx.durable(), "connector_out");
         assert_eq!(Ctx { durable_as: Some("vejas_amqp".into()), ..ctx }.durable(), "vejas_amqp");
+    }
+
+    #[test]
+    fn every_password_of_both_urls_is_masked() {
+        let secrets = secrets_of(&[("amqp://u:a%40b@broker", false), ("nats://t0ken@a:4222,nats://u:pw2@b", true)]);
+        let shown = |line: &str| secrets.iter().fold(line.to_string(), |line, s| line.replace(s.as_str(), "***"));
+        assert_eq!(shown("a%40b a@b t0ken pw2 broker"), "*** *** *** *** broker");
+        assert_eq!(secrets_of(&[("amqp://user@broker", false), ("127.0.0.1:4222", true)]), Vec::<String>::new());
+        assert_eq!(secrets_of(&[("amqp://u:a,b@broker", false)]), ["a,b"]);
     }
 }

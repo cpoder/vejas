@@ -1,6 +1,6 @@
 # 0038 — One connector contract, two packagings
 
-- Status: Accepted (partial). Steps 1 and 2 are built: `connectors.rs` is split, and the crate is at `sdk/`, with the runtime, IBM MQ and AMQP on it. Request/reply serving stays in `exec-rpc` until a second driver needs it. Steps 3 and 4 are not built. A bridge can already run the crate's sink loop (`Ctx::bridge`, a host that writes on the log, a durable given by its name): the AMQP sink does. (The founder chose this on 2026-11-26.)
+- Status: Accepted (partial). Steps 1 and 2 are built: `connectors.rs` is split, and the crate is at `sdk/`, with the runtime, IBM MQ and AMQP on it. Request/reply serving stays in `exec-rpc` until a second driver needs it. Steps 3 and 4 are not built. A bridge can already run the crate's sink loop (`Ctx::bridge`, a host that writes on the log, a durable given by its name): the AMQP sink does, and the IBM MQ sink. (The founder chose this on 2026-11-26.)
 - Date: 2026-11-26
 
 ## Context
