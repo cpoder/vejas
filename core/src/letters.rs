@@ -548,15 +548,14 @@ pub(crate) fn dlq_purge(root: &Path, asked: &Asked, actor: &str) -> Result<Value
 /// the test" — and write a golden case under tests/vjs/. The generated name is
 /// prefixed `curated_` so it never collides with the hand-written NN_ cases.
 pub(crate) fn golden_from_event(root: &Path, flow_unit: &str, seq: u64) -> Result<Value, String> {
-    // the stored input for this flow+seq (the ring keeps the full event as replay
-    // fuel; /events strips it, but we read TRACES directly here)
+    // the stored input for this flow+seq: the ring keeps the event's bytes,
+    // or says where the stream holds them
+    let entry = ring().unit(flow_unit).find(|e| e.seq == seq).cloned();
+    let none = "no stored event for that flow/seq (ring rotated, or a non-JSON event)";
     let event = {
-        let map = TRACES.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.get(flow_unit)
-            .and_then(|ring| ring.iter().find(|e| e["seq"].as_u64() == Some(seq)))
-            .and_then(|e| e.get("event").cloned())
-            .filter(|v| !v.is_null())
-            .ok_or("no stored event for that flow/seq (ring rotated, or a non-JSON event)")?
+        let entry = entry.ok_or(none)?;
+        let data = entry.event_bytes()?.ok_or(none)?;
+        Message::of(&data).event().clone()
     };
     // map the unit back to its flow file (repo-relative)
     let file = vjs_files(root)

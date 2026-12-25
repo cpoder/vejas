@@ -4,12 +4,243 @@ use super::*;
 
 // ───────────────────────── event trace ─────────────────────────
 //
-// The last events each flow processed, in memory (ring of 50 per flow) — the
-// minimal honest answer to "what just went through, and did it work?". Served
-// by GET /events, the vejas_events MCP tool, and the panel's live strip.
+// The last events each flow processed, in memory: the minimal honest answer to
+// "what just went through, and did it work?". Served by GET /events, the
+// vejas_events MCP tool, and the panel's live strip. A unit's ring holds 50
+// entries, and the rings are bounded in bytes too: an entry keeps the bytes of
+// its message, parsed when it is read.
 
-pub(crate) static TRACES: OnceLock<Mutex<HashMap<String, VecDeque<Value>>>> = OnceLock::new();
+/// The entries a unit's ring holds at most.
+const PER_UNIT: usize = 50;
+
+/// What all rings hold at most, unless `VEJAS_EVENTS_MAX_BYTES` says. A unit
+/// holds an eighth of it at most.
+pub(crate) const RING_BYTES: usize = 32 << 20;
+
+/// An event of more than this is not kept: its entry says where the stream
+/// holds it. A smaller bound under a small ring (`Ring::whole`).
+pub(crate) const EVENT_WHOLE: usize = 256 << 10;
+
+/// One hop of one unit.
+pub(crate) struct Entry {
+    pub(crate) seq: u64,
+    pub(crate) ts: u64,
+    pub(crate) subject: String,
+    ok: bool,
+    error: Option<String>,
+    emits: Vec<String>,
+    preview: String,
+    response: Option<String>,
+    pub(crate) trace_id: Option<String>,
+    span_id: Option<String>,
+    /// The JetStream message the hop consumed and which delivery of it this
+    /// was: a retry shares the message, another message of the trace does not.
+    delivery: Option<bus::Delivery>,
+    /// The event, for who runs it again; `/events` shows its preview.
+    event: Event,
+}
+
+/// The event an entry holds.
+pub(crate) enum Event {
+    None,
+    Kept(Box<[u8]>),
+    /// Too large to be kept: it is read on the stream.
+    OnStream,
+}
+
+impl Entry {
+    /// Its preview: the one given, or the start of the event it keeps.
+    pub(crate) fn preview(&self) -> String {
+        match &self.event {
+            Event::Kept(data) if self.preview.is_empty() => preview_of(Message::of(data).event()),
+            _ => self.preview.clone(),
+        }
+    }
+
+    /// The bytes of the event, None when the hop kept none. One too large to
+    /// be kept is read on the stream, where `subject` and the time it was
+    /// stored must still be those of the hop.
+    pub(crate) fn event_bytes(&self) -> Result<Option<std::borrow::Cow<'_, [u8]>>, String> {
+        match &self.event {
+            Event::None => Ok(None),
+            Event::Kept(data) => Ok(Some((&data[..]).into())),
+            Event::OnStream => {
+                // no sequence: nothing to read, on any stream
+                if self.delivery.is_none() {
+                    return Err("event 0 is no longer on the stream".into());
+                }
+                let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+                let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
+                Ok(Some(self.read_on(&js, &vejas_connector::names::here().stream)?.into()))
+            }
+        }
+    }
+
+    /// The event as `stream` holds it, at the sequence the hop consumed.
+    fn read_on(&self, js: &bus::JetStream, stream: &str) -> Result<Vec<u8>, String> {
+        let seq = self.delivery.as_ref().map_or(0, |d| d.stream_seq);
+        let gone = || format!("event {seq} is no longer on the stream");
+        let delivery = self.delivery.as_ref().ok_or_else(gone)?;
+        // the first message of its subject from there: the hop's own, unless
+        // it left the stream, or the stream was made again since
+        let held = js
+            .next_message(stream, &self.subject, seq)?
+            .filter(|held| held.sequence == seq && delivery.stored.is_none_or(|at| held.stored == Some(at)))
+            .ok_or_else(gone)?;
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.decode(held.payload).map_err(|e| e.to_string())
+    }
+
+    /// The entry as `/events` shows it, before the masks.
+    fn shown(&self) -> Value {
+        let delivery = self.delivery.as_ref();
+        json!({
+            "seq": self.seq, "ts": self.ts, "subject": self.subject,
+            "ok": self.ok, "error": self.error, "emits": self.emits, "preview": self.preview(),
+            "response": self.response, "trace_id": self.trace_id, "span_id": self.span_id,
+            "stream_seq": delivery.map(|d| d.stream_seq),
+            "attempt": delivery.map(|d| d.delivered),
+            // a dead letter's replay: the message that died, the same event
+            "replay_of": delivery.and_then(|d| d.replay_of),
+        })
+    }
+
+    /// The bytes it takes in the ring, close enough to what the allocator gives.
+    fn weight(&self) -> usize {
+        let text = |t: &Option<String>| t.as_ref().map_or(0, String::len);
+        let event = match &self.event {
+            Event::Kept(data) => data.len(),
+            _ => 0,
+        };
+        std::mem::size_of::<Entry>()
+            + self.subject.len()
+            + text(&self.error)
+            + self.preview.len()
+            + text(&self.response)
+            + text(&self.trace_id)
+            + text(&self.span_id)
+            + self.emits.iter().map(|s| s.len() + std::mem::size_of::<String>()).sum::<usize>()
+            + event
+    }
+}
+
+#[derive(Default)]
+struct UnitRing {
+    entries: VecDeque<Arc<Entry>>,
+    bytes: usize,
+}
+
+/// The rings of all units, and the bytes they hold.
+pub(crate) struct Ring {
+    units: HashMap<String, UnitRing>,
+    bytes: usize,
+    max: usize,
+}
+
+impl Ring {
+    pub(crate) fn new(max: usize) -> Ring {
+        Ring { units: HashMap::new(), bytes: 0, max }
+    }
+
+    /// The most bytes an entry keeps of its event, and of the subjects it
+    /// emitted: `EVENT_WHOLE`, less when a unit's share is small.
+    fn whole(&self) -> usize {
+        EVENT_WHOLE.min(self.max / 8 / 4)
+    }
+
+    /// Keep `entry` last in the ring of `unit`. The unit lets its oldest go
+    /// past its count or its share; past the total, the unit that holds the
+    /// most lets its oldest go.
+    fn push(&mut self, unit: &str, entry: Arc<Entry>) {
+        let weight = entry.weight();
+        if !self.units.contains_key(unit) {
+            self.units.insert(unit.to_string(), UnitRing::default());
+        }
+        let share = self.max / 8;
+        let Some(ring) = self.units.get_mut(unit) else { return };
+        ring.entries.push_back(entry);
+        ring.bytes += weight;
+        self.bytes += weight;
+        while ring.entries.len() > PER_UNIT || ring.bytes > share {
+            let Some(gone) = ring.oldest_goes() else { break };
+            self.bytes -= gone;
+        }
+        while self.bytes > self.max {
+            let Some(most) = self.units.values_mut().max_by_key(|unit| unit.bytes) else { break };
+            let Some(gone) = most.oldest_goes() else { break };
+            self.bytes -= gone;
+        }
+    }
+
+    pub(crate) fn unit(&self, unit: &str) -> impl DoubleEndedIterator<Item = &Arc<Entry>> {
+        self.units.get(unit).into_iter().flat_map(|ring| ring.entries.iter())
+    }
+
+    fn all(&self) -> impl Iterator<Item = (&str, &Arc<Entry>)> {
+        self.units.iter().flat_map(|(name, ring)| ring.entries.iter().map(move |e| (name.as_str(), e)))
+    }
+}
+
+impl UnitRing {
+    /// Its oldest entry let go, and the bytes that frees.
+    fn oldest_goes(&mut self) -> Option<usize> {
+        let gone = self.entries.pop_front()?.weight();
+        self.bytes -= gone;
+        Some(gone)
+    }
+}
+
+static TRACES: OnceLock<Mutex<Ring>> = OnceLock::new();
 pub(crate) static TRACE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The ring, locked. Every message's hop waits on this lock.
+pub(crate) fn ring() -> std::sync::MutexGuard<'static, Ring> {
+    TRACES
+        .get_or_init(|| {
+            let max = env::var("VEJAS_EVENTS_MAX_BYTES").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0);
+            Mutex::new(Ring::new(max.unwrap_or(RING_BYTES)))
+        })
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `text`, cut to `most` bytes at most, and marked when it is.
+fn cut_to(mut text: String, most: usize) -> String {
+    if text.len() > most {
+        let mut at = most;
+        while !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        text.truncate(at);
+        text.shrink_to_fit();
+        text.push('…');
+    }
+    text
+}
+
+/// The subjects a hop emitted, the first `most` bytes of them, then how many
+/// more there were.
+fn first_of(mut emits: Vec<String>, most: usize) -> Vec<String> {
+    let mut left = most;
+    let fits = emits.iter().take_while(|s| match left.checked_sub(s.len() + std::mem::size_of::<String>()) {
+        Some(rest) => {
+            left = rest;
+            true
+        }
+        None => false,
+    });
+    let kept = fits.count();
+    if kept < emits.len() {
+        let more = emits.len() - kept;
+        emits.truncate(kept);
+        emits.shrink_to_fit();
+        emits.push(format!("… {more} more"));
+    }
+    emits
+}
+
+/// An event a hop processed: its message's bytes, and as it was read.
+pub type Processed<'a> = (&'a [u8], &'a Value);
 
 #[allow(clippy::too_many_arguments)]
 pub fn record_trace(
@@ -19,7 +250,7 @@ pub fn record_trace(
     error: Option<String>,
     emits: Vec<String>,
     preview: String,
-    event: Option<Value>,
+    event: Option<Processed>,
     trace: Option<&trace::Hop>,
     delivery: Option<bus::Delivery>,
 ) {
@@ -37,7 +268,7 @@ pub fn record_trace_full(
     error: Option<String>,
     emits: Vec<String>,
     preview: String,
-    event: Option<Value>,
+    event: Option<Processed>,
     response: Option<String>,
     trace: Option<&trace::Hop>,
     delivery: Option<bus::Delivery>,
@@ -50,24 +281,29 @@ pub fn record_trace_full(
     };
     health::event(unit, ok, error.as_deref());
     let seq = TRACE_SEQ.fetch_add(1, Ordering::SeqCst);
-    let mut map = TRACES.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let ring = map.entry(unit.to_string()).or_default();
-    ring.push_back(json!({
-        "seq": seq, "ts": now_secs(), "flow": unit, "subject": subject,
-        "ok": ok, "error": error, "emits": emits, "preview": preview,
-        "response": response, "trace_id": trace_id, "span_id": span_id,
-        // the JetStream message the hop consumed and which delivery of it this
-        // was: a retry shares the message, another message of the trace does not
-        "stream_seq": delivery.as_ref().map(|d| d.stream_seq),
-        "attempt": delivery.as_ref().map(|d| d.delivered),
-        // a dead letter's replay: the message that died, the same event
-        "replay_of": delivery.as_ref().and_then(|d| d.replay_of),
-        // the full event, kept for shadow-replay; stripped from /events output
-        "event": event,
-    }));
-    while ring.len() > 50 {
-        ring.pop_front();
-    }
+    // the copy is made before the lock is taken for the second time
+    let whole = ring().whole();
+    let (event, preview) = match event {
+        None => (Event::None, preview),
+        Some((data, _)) if data.len() <= whole => (Event::Kept(data.into()), preview),
+        Some((_, read)) if preview.is_empty() => (Event::OnStream, preview_of(read)),
+        Some(_) => (Event::OnStream, preview),
+    };
+    let entry = Arc::new(Entry {
+        seq,
+        ts: now_secs(),
+        subject: subject.to_string(),
+        ok,
+        error: error.map(|e| cut_to(e, whole / 4)),
+        emits: first_of(emits, whole),
+        preview,
+        response: response.map(|r| cut_to(r, whole / 4)),
+        trace_id,
+        span_id,
+        delivery,
+        event,
+    });
+    ring().push(unit, entry);
 }
 
 /// Newest-first flat list of trace entries, optionally for one flow, capped.
@@ -384,25 +620,21 @@ pub(crate) fn answer_with(head: Value, results: Vec<ShownResult>) -> String {
 }
 
 pub(crate) fn events_out(flow: Option<&str>, paths: bool) -> String {
-    let newest_first = |hops: &mut Vec<&Value>| {
-        hops.sort_unstable_by_key(|e| std::cmp::Reverse(e["seq"].as_u64().unwrap_or(0)))
-    };
-    // Every message's hop waits on this lock: under it, only the choice, a copy
-    // of what goes out and its preview (bounded); the serialising after.
-    let events: Vec<Value> = {
-        let map = TRACES.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut picked: Vec<&Value> = match flow {
+    let newest_first = |hops: &mut Vec<(&str, &Arc<Entry>)>| hops.sort_unstable_by_key(|(_, e)| std::cmp::Reverse(e.seq));
+    // Every message's hop waits on this lock: under it, only the choice; the
+    // copies, the previews and the serialising after.
+    let picked: Vec<(String, Arc<Entry>)> = {
+        let ring = ring();
+        let mut picked: Vec<(&str, &Arc<Entry>)> = match flow {
             Some(f) => {
                 // the unit's own ring (50) whole; the other hops capped, so a
                 // busy path never pushes the unit's oldest events out
-                let mut own: Vec<&Value> = map.get(f).map(|ring| ring.iter().collect()).unwrap_or_default();
+                let mut own: Vec<(&str, &Arc<Entry>)> = ring.unit(f).map(|e| (f, e)).collect();
                 if paths {
-                    let traces: HashSet<&str> = own.iter().filter_map(|e| e["trace_id"].as_str()).collect();
-                    let mut others: Vec<&Value> = map
-                        .iter()
-                        .filter(|(name, _)| name.as_str() != f)
-                        .flat_map(|(_, ring)| ring.iter())
-                        .filter(|e| e["trace_id"].as_str().is_some_and(|t| traces.contains(t)))
+                    let traces: HashSet<&str> = own.iter().filter_map(|(_, e)| e.trace_id.as_deref()).collect();
+                    let mut others: Vec<(&str, &Arc<Entry>)> = ring
+                        .all()
+                        .filter(|&(name, e)| name != f && e.trace_id.as_deref().is_some_and(|t| traces.contains(t)))
                         .collect();
                     newest_first(&mut others);
                     others.truncate(PATH_HOPS_MAX);
@@ -410,42 +642,23 @@ pub(crate) fn events_out(flow: Option<&str>, paths: bool) -> String {
                 }
                 own
             }
-            None => map.values().flat_map(|ring| ring.iter()).collect(),
+            None => ring.all().collect(),
         };
         newest_first(&mut picked);
         if flow.is_none() {
             picked.truncate(100);
         }
-        picked
-            .into_iter()
-            .map(|e| {
-                let mut out = serde_json::Map::new();
-                if let Some(o) = e.as_object() {
-                    // the stored event stays in (replay fuel); a copy of the rest
-                    for (k, v) in o.iter().filter(|(k, _)| k.as_str() != "event") {
-                        out.insert(k.clone(), v.clone());
-                    }
-                    // Hot loops store the event and no preview (one JSON walk
-                    // less per message); derive it here, on read.
-                    if out.get("preview").and_then(Value::as_str).is_none_or(str::is_empty) {
-                        let pv = o.get("event").map(preview_of).unwrap_or_default();
-                        out.insert("preview".into(), Value::String(pv));
-                    }
-                }
-                Value::Object(out)
-            })
-            .collect()
+        picked.into_iter().map(|(name, e)| (name.to_string(), Arc::clone(e))).collect()
     };
+    let events: Vec<Value> = picked
+        .into_iter()
+        .map(|(unit, e)| {
+            let mut out = e.shown();
+            out["flow"] = Value::String(unit);
+            out
+        })
+        .collect();
     as_shown(json!({ "events": events })).to_string()
-}
-
-/// A trace entry's preview: the stored one, or derived from the stored event
-/// when the hot loop skipped serialising it.
-pub(crate) fn trace_preview(entry: &Value) -> String {
-    match entry.get("preview").and_then(Value::as_str) {
-        Some(p) if !p.is_empty() => p.to_string(),
-        _ => entry.get("event").map(preview_of).unwrap_or_default(),
-    }
 }
 
 /// The beginning of an event as the ring shows it: 160 characters at most,
@@ -533,5 +746,113 @@ pub(crate) fn clipped(v: &Value, room: &mut usize) -> Value {
             take(room, other.to_string().len());
             other.clone()
         }
+    }
+}
+
+/// An event as a hop gives it to the ring, for the tests.
+#[cfg(test)]
+pub(crate) fn processed(event: Value) -> Processed<'static> {
+    let data = serde_json::to_vec(&event).unwrap_or_default();
+    (Box::leak(data.into_boxed_slice()), Box::leak(Box::new(event)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(seq: u64, event: Event, emits: Vec<String>) -> Arc<Entry> {
+        Arc::new(Entry {
+            seq,
+            ts: 0,
+            subject: "vx.in".into(),
+            ok: true,
+            error: None,
+            emits,
+            preview: String::new(),
+            response: None,
+            trace_id: None,
+            span_id: None,
+            delivery: None,
+            event,
+        })
+    }
+
+    fn kept(seq: u64, bytes: usize) -> Arc<Entry> {
+        entry(seq, Event::Kept(vec![b' '; bytes].into()), Vec::new())
+    }
+
+    fn seqs(ring: &Ring, unit: &str) -> Vec<u64> {
+        ring.unit(unit).map(|e| e.seq).collect()
+    }
+
+    #[test]
+    fn a_unit_holds_fifty_entries_and_an_eighth_of_the_bytes() {
+        let mut ring = Ring::new(800_000);
+        for seq in 0..60 {
+            ring.push("count", kept(seq, 0));
+        }
+        assert_eq!(seqs(&ring, "count"), (10..60).collect::<Vec<_>>());
+        for seq in 0..5 {
+            ring.push("share", kept(seq, 30_000));
+        }
+        assert_eq!(seqs(&ring, "share"), [2, 3, 4], "100,000 bytes are an eighth");
+        assert!(ring.units["share"].bytes <= 100_000);
+    }
+
+    #[test]
+    fn past_the_total_the_unit_that_holds_the_most_loses_its_oldest() {
+        let mut ring = Ring::new(80_000);
+        for unit in 0..10 {
+            ring.push(&format!("u{unit}"), kept(0, 7_000));
+            ring.push(&format!("u{unit}"), kept(1, 1_000));
+        }
+        ring.push("small", kept(2, 100));
+        assert!(ring.bytes <= 80_000, "{}", ring.bytes);
+        assert_eq!(ring.bytes, ring.units.values().map(|u| u.bytes).sum::<usize>());
+        assert_eq!(seqs(&ring, "small"), [2]);
+        assert!((0..10).any(|unit| seqs(&ring, &format!("u{unit}")) == [1]));
+        assert_eq!(seqs(&ring, "u9"), [0, 1], "the last to come holds what it brought");
+    }
+
+    #[test]
+    fn a_large_event_is_left_to_the_stream_and_keeps_its_preview() {
+        let event = json!({"b": "y".repeat(EVENT_WHOLE), "a": 1});
+        let data = serde_json::to_vec(&event).unwrap();
+        record_trace("flow:large_probe", "vx.large", true, None, vec![], String::new(), Some((&data, &event)), None, None);
+        let small = json!({"b": 2, "a": 1});
+        let bytes = br#"{"b": 2, "a": 1}"#;
+        record_trace("flow:large_probe", "vx.large", true, None, vec![], String::new(), Some((bytes, &small)), None, None);
+        let held: Vec<Arc<Entry>> = ring().unit("flow:large_probe").cloned().collect();
+        assert!(matches!(held[0].event, Event::OnStream) && matches!(held[1].event, Event::Kept(_)));
+        assert!(held[0].weight() < 2_000, "{}", held[0].weight());
+        assert_eq!((held[0].preview(), held[1].preview()), (preview_of(&event), preview_of(&small)));
+        assert_eq!(held[0].event_bytes().unwrap_err(), "event 0 is no longer on the stream");
+    }
+
+    #[test]
+    fn a_hop_keeps_the_first_of_very_many_subjects() {
+        let emits: Vec<String> = (0..100_000).map(|i| format!("vx.out.{i}")).collect();
+        let kept = first_of(emits.clone(), 10_000);
+        assert!(kept.len() < 400 && kept[0] == "vx.out.0", "{}", kept.len());
+        assert_eq!(kept.last().unwrap(), &format!("… {} more", 100_000 - (kept.len() - 1)));
+        assert_eq!(first_of(emits[..3].to_vec(), 10_000), emits[..3]);
+        assert_eq!(cut_to("ééé".into(), 3), "é…");
+    }
+
+    #[test]
+    #[ignore = "needs nats-server on PATH"]
+    fn an_event_left_to_the_stream_is_read_there_while_it_is_there() {
+        let server = crate::flows::hold::tests::Server::start();
+        let at = server.js.message_stored("T", 1).unwrap();
+        let delivery = |stored| Some(bus::Delivery { delivered: 1, number: 1, stream_seq: 1, replay_of: None, stored, more: 0 });
+        let mut hop = Arc::into_inner(entry(0, Event::OnStream, Vec::new())).unwrap();
+        hop.delivery = delivery(at);
+        assert_eq!(hop.read_on(&server.js, "T").unwrap(), b"{}");
+        // stored at another time: a stream made again gave the sequence away
+        hop.delivery = delivery(at.map(|at| at - 1));
+        assert_eq!(hop.read_on(&server.js, "T").unwrap_err(), "event 1 is no longer on the stream");
+        hop.delivery = delivery(at);
+        hop.subject = "vx.other".into();
+        assert!(hop.read_on(&server.js, "T").is_err());
     }
 }

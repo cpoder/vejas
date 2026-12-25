@@ -491,8 +491,8 @@ fn replay_literal_diffs_on_traced_events() {
         "source \"vx.rp.test\"\nTH = 500\nif amount > TH:\n  emit \"vx.out\", {a: amount}\nend\n",
     )
     .unwrap();
-    record_trace("flow:replay_probe", "vx.rp.test", true, None, vec!["vx.out".into()], "{}".into(), Some(json!({"amount": 700})), None, None);
-    record_trace("flow:replay_probe", "vx.rp.test", true, None, vec![], "{}".into(), Some(json!({"amount": 300})), None, None);
+    record_trace("flow:replay_probe", "vx.rp.test", true, None, vec!["vx.out".into()], "{}".into(), Some(processed(json!({"amount": 700}))), None, None);
+    record_trace("flow:replay_probe", "vx.rp.test", true, None, vec![], "{}".into(), Some(processed(json!({"amount": 300}))), None, None);
     let diff = read_back(replay_literal(&root, "flows/replay_probe.vjs", "TH", None, &json!(200), 20).unwrap());
     assert_eq!(diff["events"], 2);
     // 700 emitted before and after; 300 emits only after the change
@@ -604,8 +604,8 @@ fn a_replay_leaves_out_the_events_whose_calls_are_not_recorded() {
         "source \"vx.rc.test\"\nLIMIT = 100\no = invoke get_limit(id: event.id)\nif o.body.n > LIMIT:\n  emit \"vx.out\", {n: o.body.n}\nend\n",
     )
     .unwrap();
-    record_trace("flow:replay_calls", "vx.rc.test", true, None, vec![], "{}".into(), Some(json!({"id": "A"})), None, None);
-    record_trace("flow:replay_calls", "vx.rc.test", true, None, vec![], "{}".into(), Some(json!({"id": "B"})), None, None);
+    record_trace("flow:replay_calls", "vx.rc.test", true, None, vec![], "{}".into(), Some(processed(json!({"id": "A"}))), None, None);
+    record_trace("flow:replay_calls", "vx.rc.test", true, None, vec![], "{}".into(), Some(processed(json!({"id": "B"}))), None, None);
     let diff = read_back(replay_literal(&root, "flows/replay_calls.vjs", "LIMIT", None, &json!(10), 20).unwrap());
     // two refusals of the same call do not read as "unchanged"
     assert_eq!((&diff["events"], &diff["changed"], &diff["not_recorded"]), (&json!(2), &json!(0), &json!(2)), "{diff}");
@@ -616,7 +616,7 @@ fn a_replay_leaves_out_the_events_whose_calls_are_not_recorded() {
         "source \"vx.ra.test\"\nPREFIX = \"\"\no = invoke get_limit(id: f\"{PREFIX}{event.id}\")\nemit \"vx.out\", {n: o.body.n}\n",
     )
     .unwrap();
-    record_trace("flow:replay_args", "vx.ra.test", true, None, vec![], "{}".into(), Some(json!({"id": "A"})), None, None);
+    record_trace("flow:replay_args", "vx.ra.test", true, None, vec![], "{}".into(), Some(processed(json!({"id": "A"}))), None, None);
     let diff = read_back(replay_literal(&root, "flows/replay_args.vjs", "PREFIX", None, &json!("X-"), 20).unwrap());
     assert_eq!((&diff["events"], &diff["changed"], &diff["not_recorded"]), (&json!(1), &json!(1), &json!(0)), "{diff}");
     // and one that fails before its call, or calls another service
@@ -896,7 +896,7 @@ fn what_pages_and_agents_are_shown_of_the_bus_is_masked() {
         Some("POST https://hooks.example/hooks-s3cr3t-T0K3N-7f1 failed: 500".into()),
         vec![],
         r#"{"id":7,"password":"hunter2","header":{"name":"Authorization","value":"Bearer abc"}}"#.into(),
-        Some(json!({"id": 7, "password": "hunter2"})),
+        Some(processed(json!({"id": 7, "password": "hunter2"}))),
         Some(r#"{"echo":"hooks-s3cr3t-T0K3N-7f1"}"#.into()),
         None,
         Some(bus::Delivery { delivered: 2, number: 2, stream_seq: 41, replay_of: None, stored: None, more: 0 }),
@@ -1017,7 +1017,7 @@ fn a_shadow_run_never_reads_a_credential_of_a_real_event() {
     )
     .unwrap();
     let event = json!({"n": 5, "password": "pw-rename-7731", "headers": [{"name": "Authorization", "value": "Bearer rn-55"}]});
-    record_trace("flow:rename_probe", "vx.rn.test", true, None, vec![], "{}".into(), Some(event), None, None);
+    record_trace("flow:rename_probe", "vx.rn.test", true, None, vec![], "{}".into(), Some(processed(event)), None, None);
     let diff = read_back(replay_literal(&root, "flows/rename_probe.vjs", "TH", None, &json!(2), 20).unwrap());
     let shown = diff.to_string();
     // a name no mask reads would carry it out: it never enters the run
@@ -1036,7 +1036,7 @@ fn a_replay_reads_flags_and_numbers_and_names_what_it_did_not_see() {
         let src = format!("source \"vx.{name}.test\"\nTH = 10\nif {cond}:\n  emit \"vx.out\", {{id: id}}\nend\n");
         std::fs::write(root.join("flows").join(format!("{name}.vjs")), src).unwrap();
         let event = json!({"id": 4, "amount": 30, "password_expired": true, "auth_level": 30, "auth_type": "sso"});
-        record_trace(&format!("flow:{name}"), &format!("vx.{name}.test"), true, None, vec![], "{}".into(), Some(event), None, None);
+        record_trace(&format!("flow:{name}"), &format!("vx.{name}.test"), true, None, vec![], "{}".into(), Some(processed(event)), None, None);
         read_back(replay_literal(&root, &format!("flows/{name}.vjs"), "TH", None, &json!(50), 20).unwrap())
     };
     // a flag named like a credential and a plain number: read as live, so
@@ -1061,7 +1061,7 @@ fn a_golden_case_keeps_no_credential_of_its_event() {
     )
     .unwrap();
     let event = json!({"id": 3, "password": "pw-golden-4417"});
-    record_trace("flow:golden_probe", "vx.gp.test", true, None, vec![], "{}".into(), Some(event), None, None);
+    record_trace("flow:golden_probe", "vx.gp.test", true, None, vec![], "{}".into(), Some(processed(event)), None, None);
     let events: Value = serde_json::from_str(&events_json(Some("flow:golden_probe"))).unwrap();
     let seq = events["events"][0]["seq"].as_u64().unwrap();
     let out = golden_from_event(&root, "flow:golden_probe", seq).unwrap();
@@ -1087,7 +1087,7 @@ fn an_event_too_deep_to_read_leaves_the_others_their_shape() {
 
 #[test]
 fn events_json_strips_the_full_event() {
-    record_trace("flow:strip_probe", "vx.sp.test", true, None, vec![], "{\"a\":1}".into(), Some(json!({"a": 1})), None, None);
+    record_trace("flow:strip_probe", "vx.sp.test", true, None, vec![], "{\"a\":1}".into(), Some(processed(json!({"a": 1}))), None, None);
     let out: Value = serde_json::from_str(&events_json(Some("flow:strip_probe"))).unwrap();
     let entry = &out["events"][0];
     assert_eq!(entry["flow"], "flow:strip_probe");

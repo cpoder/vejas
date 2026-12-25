@@ -2,7 +2,7 @@
 
 use super::*;
 
-mod hold;
+pub(crate) mod hold;
 mod runs;
 mod settle;
 pub(crate) use hold::*;
@@ -604,7 +604,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                         dead_lettered = true;
                                         record_trace(&handle.spec.name, &msg.subject, false,
                                             Some(format!("{e} — dead-lettered after {delivered} deliveries")),
-                                            vec![], String::new(), Some(event.clone()), Some(&hop), msg.delivery());
+                                            vec![], String::new(), Some((&msg.data, &event)), Some(&hop), msg.delivery());
                                         let _ = msg.ack();
                                         settled.add(&msg);
                                         counted.ended(&msg, runs, End::Settled);
@@ -612,14 +612,14 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                     Err(de) => {
                                         record_trace(&handle.spec.name, &msg.subject, false,
                                             Some(format!("{e} — DLQ publish failed: {de}")),
-                                            vec![], String::new(), Some(event.clone()), Some(&hop), msg.delivery());
+                                            vec![], String::new(), Some((&msg.data, &event)), Some(&hop), msg.delivery());
                                         counted.ended(&msg, runs, End::Left);
                                         let _ = msg.nak();
                                     }
                                 }
                             } else {
                                 record_trace(&handle.spec.name, &msg.subject, false, Some(e.clone()),
-                                    vec![], String::new(), Some(event.clone()), Some(&hop), msg.delivery());
+                                    vec![], String::new(), Some((&msg.data, &event)), Some(&hop), msg.delivery());
                                 // no ack -> redelivery after ack_wait; after a call,
                                 // after the service's delay
                                 let end = if held_note.is_some() { End::LeftAfterHold } else { End::Left };

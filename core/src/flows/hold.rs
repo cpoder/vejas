@@ -119,7 +119,7 @@ impl Again for Holding<'_> {
         let service = hold.service.as_deref().unwrap_or_default();
         record_trace(self.unit, &self.msg.subject, false,
             Some(format!("{}, held while {service} is down", hold.last_error)),
-            vec![], String::new(), Some(self.event.clone()), None, self.msg.delivery());
+            vec![], String::new(), Some((&self.msg.data, &self.event)), None, self.msg.delivery());
     }
 }
 

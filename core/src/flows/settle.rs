@@ -93,7 +93,7 @@ pub(crate) fn settle(ran: Vec<Ran>, confirmed: &Result<bus::Answered, String>, u
             // The preview is derived from the stored event when /events is
             // read; serialising it here cost every message a second walk of
             // its JSON.
-            record_trace(name, &msg.subject, true, None, run.subjects, String::new(), Some(run.event), Some(&run.hop), msg.delivery());
+            record_trace(name, &msg.subject, true, None, run.subjects, String::new(), Some((&msg.data, &run.event)), Some(&run.hop), msg.delivery());
             acked.push(run.msg);
             continue;
         };
@@ -130,7 +130,7 @@ pub(crate) fn settle(ran: Vec<Ran>, confirmed: &Result<bus::Answered, String>, u
             let span = if dead_lettered { span.attr("vejas.dlq", true) } else { span };
             record::end(span.failed(error), record::Extras::new().input(&msg.data).steps(run.steps));
         }
-        record_trace(name, &msg.subject, false, Some(said), vec![], String::new(), Some(run.event), Some(&run.hop), msg.delivery());
+        record_trace(name, &msg.subject, false, Some(said), vec![], String::new(), Some((&msg.data, &run.event)), Some(&run.hop), msg.delivery());
         if dead_lettered {
             acked.push(run.msg);
             continue;
