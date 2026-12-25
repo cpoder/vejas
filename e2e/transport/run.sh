@@ -14,7 +14,8 @@
 #                      same trace id at every hop, parents chained, the
 #                      caller's traceparent honoured (http-in and an api
 #                      flow), the sink's HTTP call carries it on, a caller's
-#                      unsampled flag is followed, no span dropped, a
+#                      unsampled flag is followed by an api flow and not by
+#                      http-in, which samples for itself, no span dropped, a
 #                      graceful stop flushes the last spans (ADR-0034,
 #                      against a stub collector)
 #
@@ -260,10 +261,14 @@ TC=0af7651916cd43dd8448eb211c80319c; PC=b7ad6b7169203331
 TD=1bf92f3577b34da6a3ce929d0e0e4737; PD=10f067aa0ba902b8
 RA=$(curl -s -X POST -H "traceparent: 00-$TA-$PA-01" -d '{"order":"A-1"}' "http://127.0.0.1:$IN_P/ingest/t6.in")
 RB=$(curl -s -X POST -d '{"order":"B-2"}' "http://127.0.0.1:$IN_P/ingest/t6.in")
-# D: the caller sampled its trace out (flag 00); the default sampler follows it.
+# D: the caller sampled its trace out (flag 00): http-in samples for itself and
+# keeps the ids; F: an api flow follows the flag.
 curl -s -X POST -H "traceparent: 00-$TD-$PD-00" -d '{"order":"D-4"}' "http://127.0.0.1:$IN_P/ingest/t6.in" >/dev/null
 curl -s -X POST -H "TraceParent: 00-$TC-$PC-01" -H 'content-type: application/json' \
   -d '{"order":"C-3"}' "http://127.0.0.1:$HTTP_P/api/t6" >/dev/null
+TF=3df92f3577b34da6a3ce929d0e0e473a; PF=40f067aa0ba902bb
+curl -s -X POST -H "traceparent: 00-$TF-$PF-00" -H 'content-type: application/json' \
+  -d '{"order":"F-6"}' "http://127.0.0.1:$HTTP_P/api/t6" >/dev/null
 TB=$(printf '%s' "$RB" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("trace_id",""))' 2>/dev/null)
 case "$RA" in *"\"trace_id\":\"$TA\""*) pass "http-in answers with the trace id it continued";;
   *) bad "http-in answer lacks the caller's trace id: $RA";; esac
@@ -272,7 +277,7 @@ case "$RA" in *"\"trace_id\":\"$TA\""*) pass "http-in answers with the trace id 
 # Every span the three events produce, checked once the last ones are in.
 cat > "$T6/check.py" <<'PY'
 import json, sys
-received, ta, pa, tb, tc, pc, td = sys.argv[1:8]
+received, ta, pa, tb, tc, pc, td, pd, tf = sys.argv[1:10]
 spans, sinks = [], []
 for line in open(received):
     rec = json.loads(line)
@@ -311,16 +316,17 @@ def sampled_out(trace):
     if not any((r["traceparent"] or "").startswith(f"00-{trace}-") and r["traceparent"].endswith("-00") for r in sinks):
         return "the sink's HTTP call lost the trace or its unsampled flag"
     return ""
-done = sys.argv[8] in ("final", "stop")
-if sys.argv[8] == "stop":   # E only: the spans a graceful stop had to flush
-    te, pe = sys.argv[9:11]
+done = sys.argv[10] in ("final", "stop")
+if sys.argv[10] == "stop":   # E only: the spans a graceful stop had to flush
+    te, pe = sys.argv[11:13]
     print("E", chain(te, pe, ["connector:t6_in", "flow:t6_first", "flow:t6_second", "connector:t6_out"]) or "ok")
     sys.exit(0)
 errors = {
     "A": chain(ta, pa, ["connector:t6_in", "flow:t6_first", "flow:t6_second", "connector:t6_out"]),
     "B": chain(tb, "", ["connector:t6_in", "flow:t6_first", "flow:t6_second", "connector:t6_out"]),
     "C": chain(tc, pc, ["flow:t6_api", "flow:t6_second", "connector:t6_out"]),
-    "D": sampled_out(td),
+    "D": chain(td, pd, ["connector:t6_in", "flow:t6_first", "flow:t6_second", "connector:t6_out"]),
+    "F": sampled_out(tf),
 }
 if any(errors.values()) and not done:
     sys.exit(1)
@@ -328,16 +334,17 @@ for k, e in errors.items():
     print(f"{k} {e or 'ok'}")
 PY
 for _ in $(seq 1 150); do
-  python3 "$T6/check.py" "$T6/received" "$TA" "$PA" "$TB" "$TC" "$PC" "$TD" wait >/dev/null 2>&1 && break
+  python3 "$T6/check.py" "$T6/received" "$TA" "$PA" "$TB" "$TC" "$PC" "$TD" "$PD" "$TF" wait >/dev/null 2>&1 && break
   sleep 0.1
 done
-VERDICT=$(python3 "$T6/check.py" "$T6/received" "$TA" "$PA" "$TB" "$TC" "$PC" "$TD" final 2>&1)
-for case_ in A B C D; do
+VERDICT=$(python3 "$T6/check.py" "$T6/received" "$TA" "$PA" "$TB" "$TC" "$PC" "$TD" "$PD" "$TF" final 2>&1)
+for case_ in A B C D F; do
   case "$case_" in
     A) what="http-in with a caller's traceparent: one trace, parents chained to the sink's HTTP call";;
     B) what="http-in without one: one trace, parents chained to the sink's HTTP call";;
     C) what="an api flow with a caller's traceparent: one trace, parents chained to the sink's HTTP call";;
-    D) what="a trace the caller sampled out: no span exported, the flag carried to the sink's call";;
+    D) what="http-in with a caller's unsampled flag: sampled as the runtime says, its ids kept";;
+    F) what="an api flow with a caller's unsampled flag: no span exported, the flag carried to the sink's call";;
   esac
   verdict=$(printf '%s\n' "$VERDICT" | sed -n "s/^$case_ //p")
   [ "$verdict" = "ok" ] && pass "$what" || bad "$what: ${verdict:-no verdict: $VERDICT}"
@@ -361,7 +368,7 @@ curl -s -X POST -H "traceparent: 00-$TE-$PE-01" -d '{"order":"E-5"}' "http://127
 for _ in $(seq 1 50); do grep -q "00-$TE-" "$T6/received" && break; sleep 0.1; done
 kill -TERM "$RT_PID" 2>/dev/null
 for _ in $(seq 1 80); do kill -0 "$RT_PID" 2>/dev/null || break; sleep 0.1; done
-verdict=$(python3 "$T6/check.py" "$T6/received" "$TA" "$PA" "$TB" "$TC" "$PC" "$TD" stop "$TE" "$PE" 2>&1 | sed -n 's/^E //p')
+verdict=$(python3 "$T6/check.py" "$T6/received" "$TA" "$PA" "$TB" "$TC" "$PC" "$TD" "$PD" "$TF" stop "$TE" "$PE" 2>&1 | sed -n 's/^E //p')
 [ "$verdict" = "ok" ] && pass "a graceful stop exports the spans of the last event" \
   || bad "a graceful stop lost spans: ${verdict:-no verdict}"
 kill "$STUB_PID" 2>/dev/null

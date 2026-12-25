@@ -260,12 +260,18 @@ curl -s "$H/traces/$TC" | matches 'flow:rec_store' \
 
 echo "── a caller's sampled-out trace leaves only its failures"
 TD=1bf92f3577b34da6a3ce929d0e0e4737; PD=10f067aa0ba902b8
-curl -s -X POST -H "traceparent: 00-$TD-$PD-00" -d '{"order":"D-4"}' "http://127.0.0.1:$IN/ingest/rec.in" > /dev/null
+nats -s $URL pub vx.rec.in '{"order":"D-4"}' -H "traceparent:00-$TD-$PD-00" > /dev/null 2>&1
 for _ in $(seq 1 100); do curl -s "$H/events" | matches "$TD" && \
   curl -s "$H/events?flow=flow:rec_store" | matches "$TD" && break; sleep 0.1; done
 sleep 0.5
 case "$(curl -s -o /dev/null -w '%{http_code}' "$H/traces/$TD")" in
   404) ok "a successful sampled-out trace is not kept";; *) ko "a sampled-out trace was kept";; esac
+TG=3bf92f3577b34da6a3ce929d0e0e4739; PG=40f067aa0ba902bb
+curl -s -X POST -H "traceparent: 00-$TG-$PG-00" -d '{"order":"G-7"}' "http://127.0.0.1:$IN/ingest/rec.in" > /dev/null
+for _ in $(seq 1 100); do curl -s "$H/traces/$TG" | matches 'flow:rec_store' && break; sleep 0.1; done
+curl -s "$H/traces/$TG" | matches 'connector:rec_in' \
+  && ok "http-in records a request its caller sampled out, as the runtime's sampler says" \
+  || ko "http-in, sampled out by its caller: $(curl -s "$H/traces/$TG" | cut -c1-160)"
 TF=2bf92f3577b34da6a3ce929d0e0e4738; PF=20f067aa0ba902b9
 nats -s $URL pub vx.rec.bad '{"order":"F-6"}' -H "traceparent:00-$TF-$PF-00" > /dev/null 2>&1
 for _ in $(seq 1 150); do
