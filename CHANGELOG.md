@@ -1450,9 +1450,11 @@ the demo, of the book and of the e2e suites give the results they gave.
   start and after a reload, waited for 2 s at most. Until each has had an
   answer (a value, or that there is none), `/dlq`, `/events`, `/traces`, time
   travel, a preview, a replayed literal, the canary, "save as a test" and
-  their MCP tools answer `503`: a store that refuses a path keeps them so
-  until it is allowed or the reference removed. The runtime's tokens,
-  `VAULT_TOKEN`, the bus's password and the exporter's key are masked too. A
+  their MCP tools answer `503`. A path that the token may not read, while it
+  reads others, holds nothing up: what it holds was given to no run of this
+  process, and the log and the Secrets page name it. The runtime's own
+  credentials are masked too: its tokens, `VAULT_TOKEN`, the passwords of the
+  bus, AMQP and MQ, the key of `SLACK_WEBHOOK_URL` and the exporter's key. A
   trace is masked again as it is read. A dead letter keeps in `masked` the
   places of its payload that held a secret, and is cut there when shown, after
   a rotation too. A text with `%XX` and another kind of escape is also read

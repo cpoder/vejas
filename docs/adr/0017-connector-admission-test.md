@@ -133,7 +133,9 @@ know a value only once the process has read it. The runtime therefore reads
 every reference of the workspace, those of a running version included, at the
 start and after a reload, and waits two seconds for it. Until each has had an
 answer, a surface that shows the content of messages answers `503` instead.
-The runtime's own credentials are among the values. A trace is masked again
+A path that the token may not read, while it reads others, holds nothing up:
+what it holds was given to no run of this process; the log and the Secrets
+page name it. The runtime's own credentials are among the values. A trace is masked again
 as it is read. A dead letter keeps the places of its payload that held a
 value (`masked`), which outlive a rotation; a message of the stream carries
 no such mark.

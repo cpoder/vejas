@@ -44,12 +44,15 @@ place: `/dlq`, `/events`, `/traces`, `/traces/{id}`, time travel, a preview, a
 replayed literal, the canary, "save as a test" and the MCP tools that do the
 same answer `503` with `the secret store has not answered yet (…): messages
 are shown once it has`. `/topology`, `/healthz`, `/metrics`, `/secrets` and the
-pages of code answer as usual. A refusal (a 403 on a path the token may not
-read) is no answer: give the token that path, or remove the reference.
+pages of code answer as usual. A path that the token may not read, while it
+reads others, holds nothing up: what it holds was given to no run of this
+process; the log and the Secrets page name it. A token that may read none of
+the paths, or one that has expired, keeps those surfaces at `503`.
 
 The runtime's own credentials are masked too: `VEJAS_TOKEN`, the approval
-token, the agent's, `VAULT_TOKEN`, the password or token in `NATS_URL`, and
-the key the OTLP exporter sends in a header.
+token, the agent's, `VAULT_TOKEN`, `VEJAS_MQ_PASSWORD`, the password or token
+in `NATS_URL` and `VEJAS_AMQP_URL`, what follows the host in
+`SLACK_WEBHOOK_URL`, and a key in the OTLP exporter's headers.
 
 **A value that was rotated away** is known to no process once the runtime
 restarts. A dead letter remembers where its payload held a secret, and is cut
