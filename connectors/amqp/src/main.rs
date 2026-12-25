@@ -84,7 +84,7 @@
 //!
 //! amiquip is sync/no-tokio, with its default features off (no openssl-sys):
 //! amqps:// runs TLS through rustls over amiquip's mio stream (`tls.rs`). The
-//! transactional ordering is exercised against a fake below with fault
+//! transactional ordering is exercised against fakes with fault
 //! injection, and CI certifies the connector against a real RabbitMQ (the
 //! amqp_source and amqp_sink recipes, ADR-0017, and e2e/amqp-carries.sh).
 
@@ -657,18 +657,18 @@ fn mask(line: &str) -> String {
     secrets.iter().fold(line.to_string(), |line, secret| line.replace(secret.as_str(), "***"))
 }
 
-/// The passwords of `urls`, each a list of URLs set apart by commas, as
-/// written and decoded; with `tokens`, a user without a password is one.
-/// Longest first, so that none is left in part.
+/// The passwords of `urls`, as written and decoded. `bus`, for `NATS_URL`: a
+/// list of URLs set apart by commas, where a user without a password is a
+/// token. Longest first, so that none is left in part.
 fn secrets_of(urls: &[(&str, bool)]) -> Vec<String> {
     let mut secrets = Vec::new();
-    for (list, tokens) in urls {
-        for url in list.split(',') {
+    for (list, bus) in urls {
+        for url in list.split(|c| *bus && c == ',') {
             let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
             let Some((userinfo, _)) = rest.rsplit_once('@') else { continue };
             let written = match userinfo.split_once(':') {
                 Some((_, password)) => password,
-                None if *tokens => userinfo,
+                None if *bus => userinfo,
                 None => continue,
             };
             let decoded = percent_encoding::percent_decode_str(written).decode_utf8_lossy();
@@ -1418,6 +1418,7 @@ mod tests {
         let shown = |line: &str| secrets.iter().fold(line.to_string(), |line, s| line.replace(s.as_str(), "***"));
         assert_eq!(shown("a%40b a@b t0ken pw2 broker"), "*** *** *** *** broker");
         assert_eq!(secrets_of(&[("amqp://user@broker", false), ("127.0.0.1:4222", true)]), Vec::<String>::new());
+        assert_eq!(secrets_of(&[("amqp://u:a,b@broker", false)]), ["a,b"]);
     }
 
     #[test]

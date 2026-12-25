@@ -691,9 +691,9 @@ the demo, of the book and of the e2e suites give the results they gave.
   stay in progress until then and come back first to last at a stop; while
   the connection is away the sink holds; while the broker blocks its
   publishers (a memory or disk alarm) it says so and waits. A message the
-  broker refuses, returns or closes the channel on is a dead letter at its
-  fifth failure, with the broker's words; no other message counts a failure
-  for it. The headers `CC` and `BCC` are not sent. `VEJAS_AMQP_URL` is read
+  broker refuses, returns or closes the channel on goes again 1, 5, 15 and
+  30 s later and is a dead letter at its fifth failure, with the broker's
+  words; no other message counts a failure for it. The headers `CC` and `BCC` are not sent. `VEJAS_AMQP_URL` is read
   the same for `amqp://` and `amqps://`, its user, password and vhost
   percent-decoded, and no line of the bridge shows a password. What changes:
   `VEJAS_AMQP_DURABLE` is required for a sink, one name for each (a sink that
