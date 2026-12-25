@@ -8,6 +8,8 @@ pub(crate) enum Ended {
     Stopped,
     /// Its lease was lost: it stands by again, with no restart counted.
     LeaseLost,
+    /// The engine or the runtime refuses the unit's file, `source`, at load.
+    Refused { why: String, source: String },
 }
 
 /// The snapshot an attempt takes as it ends, `why`, for a unit that owes one:

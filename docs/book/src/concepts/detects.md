@@ -879,6 +879,17 @@ past that many refused letters the unit reads nothing more until the queue
 takes them. A stateless unit gives the message back to its consumer for the
 same time.
 
+## A rule that is refused at load
+
+A unit whose file the engine or the runtime refuses is stopped, and it alone:
+the other units run. The log says it once, and `/topology`, the panel and
+`vejas_topology` give it the status `failed` with the refusal as its
+`last_error`, which names the code, the line and the hint. `/metrics` has
+`vejas_unit_up` at 0 for it. It is not started again until its file has other
+text. Its snapshot is left as it is, and the corrected rule takes it up if it
+still fits (see [Snapshot and resume](#snapshot-and-resume)). `vpl-check`
+gives the same verdict before a unit is started.
+
 ## What the engine loses, counted
 
 A pattern keeps at most 10 000 sequences open at once (per partition for a
