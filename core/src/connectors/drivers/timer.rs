@@ -1,5 +1,6 @@
 //! timer: emits a payload on a subject every INTERVAL_SECS.
 
+use vejas_connector::settings::{needed, setting, whole, Kind, Setting, YEAR_SECS};
 use serde_json::{Map, Value};
 use vejas_connector::clock::iso8601_utc;
 use vejas_connector::envelope::Envelope;
@@ -23,16 +24,25 @@ fn stamp_ts(payload: &Value, secs: u64) -> Value {
 }
 
 pub(super) struct Timer;
+static TIMER: &[Setting] = &[
+    needed("SUBJECT", "where it emits"),
+    whole("INTERVAL_SECS", 1, YEAR_SECS, 60, "the seconds between two ticks"),
+    setting("PAYLOAD", Kind::Any, "what a tick carries; an object gains a ts field when it has none"),
+];
+
 impl Driver for Timer {
     fn kind(&self) -> &'static str {
         "source:interval"
     }
     fn about(&self) -> &'static str {
-        "Emits PAYLOAD on SUBJECT every INTERVAL_SECS; an object payload gains a ts field (ISO 8601 UTC, the time the tick was due) when absent. The schedule is kept on the bus, so a restart goes on with the same beat: a tick that fell due meanwhile is sent at once, one however many were missed. Config: SUBJECT, INTERVAL_SECS, PAYLOAD."
+        "Emits PAYLOAD on SUBJECT every INTERVAL_SECS. The schedule is kept on the bus, so a restart goes on with the same beat: a tick that fell due meanwhile is sent at once, one however many were missed."
+    }
+    fn settings(&self) -> &'static [Setting] {
+        TIMER
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
-        let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?)?;
-        let interval = ctx.config.u64_or("INTERVAL_SECS", 60).max(1);
+        let subject = ctx.subject(&ctx.config.need("SUBJECT")?)?;
+        let interval = ctx.config.whole("INTERVAL_SECS")?;
         let payload = ctx.config.value("PAYLOAD").unwrap_or(Value::Object(Map::new()));
         let js = ctx.jetstream()?;
         eprintln!("[{}] timer every {interval}s -> {subject}", ctx.name);

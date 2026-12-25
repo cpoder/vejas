@@ -1,5 +1,6 @@
 //! oauth-poll: the OAuth2 client-credentials REST poller.
 
+use vejas_connector::settings::{needed, setting, text, whole, Kind, Setting, YEAR_SECS};
 use std::collections::HashSet;
 use std::time::Instant;
 
@@ -286,23 +287,45 @@ fn parse_expands(cfg: &Config) -> Result<Vec<Expand>, String> {
     Ok(out)
 }
 
+static OAUTH_POLL: &[Setting] = &[
+    needed("TOKEN_URL", "where the token is asked"),
+    needed("CLIENT_ID", "who asks for it"),
+    needed("CLIENT_SECRET", "its secret, given with secret()"),
+    text("SCOPE", "the scope asked for; left out of the request when unset"),
+    needed("BASE_URL", "what the endpoints are under"),
+    setting("ENDPOINTS", Kind::Texts, "the paths it GETs; ENDPOINTS, EXPAND or both"),
+    setting(
+        "EXPAND",
+        Kind::Any,
+        "[{name, list, detail, key, as, list_field?}]: each item of the list answer's array (list_field, \
+         \"value\" when unset) is given the answer of its detail call, {key} filled in the detail path",
+    ),
+    setting("NEXT_LINK_FIELD", Kind::Text { default: Some("@odata.nextLink") }, "the field that links to the next page"),
+    whole("MAX_PAGES", 1, 1_000_000, 10, "the most pages of one endpoint in a turn"),
+    needed("SUBJECT", "where it publishes each page"),
+    whole("INTERVAL_SECS", 1, YEAR_SECS, 300, "the seconds between two turns"),
+];
+
 impl Driver for OAuthPoll {
     fn kind(&self) -> &'static str {
         "source:poll"
     }
     fn about(&self) -> &'static str {
-        "OAuth2 client-credentials REST poller: takes a token from TOKEN_URL, GETs each of ENDPOINTS with the Bearer (pagination via NEXT_LINK_FIELD, default \"@odata.nextLink\", capped by MAX_PAGES; a next page on another scheme, host or port than its page is not followed, since the token would go along), publishes one {endpoint, fetched_at, body} message per page on SUBJECT every INTERVAL_SECS (endpoint: as ENDPOINTS names it, without its query). EXPAND = [{name, list, detail, key, as, list_field?}] does a client-side $expand: each item of the list response's array (list_field, default \"value\"; use \"resources\"/\"data\" for other APIs; a bare-string item becomes {key: id}) is enriched with its per-item detail call ({key} substituted in the detail path, percent-encoded as one segment of it; an id is a text or a number; a detail that is \"{key}\" alone is the item's link, followed on the list page's origin only) and the page ships as ONE envelope under endpoint=name — sized for list APIs without a server-side expand (sequential detail calls, keep pages small). The schedule is kept on the bus, so a poll that is restarted waits for its turn; one with a new or an edited manifest goes at once. What a turn leaves out is a failure that is shown: a missing detail (null on its item), a page over what the bus takes, a next page past MAX_PAGES, an answer that is not JSON or is over 8 MiB (or what the bus takes, if more). Config: TOKEN_URL, CLIENT_ID, CLIENT_SECRET (use secret()), SCOPE (optional — omitted when empty, e.g. CrowdStrike), BASE_URL, ENDPOINTS and/or EXPAND, SUBJECT, INTERVAL_SECS, MAX_PAGES."
+        "OAuth2 client-credentials REST poller: takes a token, GETs each of ENDPOINTS with it, follows the next pages of the same scheme, host and port, and publishes one {endpoint, fetched_at, body} message a page. The schedule is kept on the bus; what a turn leaves out is a failure that is shown."
+    }
+    fn settings(&self) -> &'static [Setting] {
+        OAUTH_POLL
     }
     fn probe(&self, ctx: &Ctx) -> Result<String, String> {
-        let token_url = ctx.config.str("TOKEN_URL").ok_or("TOKEN_URL required")?;
-        let client_id = ctx.config.str("CLIENT_ID").ok_or("CLIENT_ID required")?;
-        let client_secret = ctx.config.str("CLIENT_SECRET").ok_or("CLIENT_SECRET required")?;
-        let scope = ctx.config.str_or("SCOPE", ""); // optional (CrowdStrike: none)
-        let base = ctx.config.str("BASE_URL").ok_or("BASE_URL required")?;
+        let token_url = ctx.config.need("TOKEN_URL")?;
+        let client_id = ctx.config.need("CLIENT_ID")?;
+        let client_secret = ctx.config.need("CLIENT_SECRET")?;
+        let scope = ctx.config.str("SCOPE").unwrap_or_default(); // optional (CrowdStrike: none)
+        let base = ctx.config.need("BASE_URL")?;
         let ep = ctx
             .config
-            .value("ENDPOINTS")
-            .and_then(|v| v.as_array().and_then(|a| a.first().and_then(|e| e.as_str().map(|s| s.to_string()))))
+            .texts("ENDPOINTS")
+            .and_then(|a| a.into_iter().next())
             .or_else(|| {
                 parse_expands(&ctx.config).ok().and_then(|ex| ex.first().map(|s| s.list.clone()))
             })
@@ -331,30 +354,20 @@ impl Driver for OAuthPoll {
         }
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
-        let token_url = ctx.config.str("TOKEN_URL").ok_or("TOKEN_URL required")?;
-        let client_id = ctx.config.str("CLIENT_ID").ok_or("CLIENT_ID required")?;
-        let client_secret = ctx.config.str("CLIENT_SECRET").ok_or("CLIENT_SECRET required")?;
-        let scope = ctx.config.str_or("SCOPE", ""); // optional: omitted from the token form when empty
-        let base = ctx.config.str("BASE_URL").ok_or("BASE_URL required")?;
-        let endpoints: Vec<String> = ctx
-            .config
-            .value("ENDPOINTS")
-            .and_then(|v| {
-                v.as_array().map(|a| {
-                    a.iter()
-                        .filter_map(|e| e.as_str().map(|s| s.to_string()))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .unwrap_or_default();
+        let token_url = ctx.config.need("TOKEN_URL")?;
+        let client_id = ctx.config.need("CLIENT_ID")?;
+        let client_secret = ctx.config.need("CLIENT_SECRET")?;
+        let scope = ctx.config.str("SCOPE").unwrap_or_default(); // optional: omitted from the token form when empty
+        let base = ctx.config.need("BASE_URL")?;
+        let endpoints = ctx.config.texts("ENDPOINTS").unwrap_or_default();
         let expands = parse_expands(&ctx.config)?;
         if endpoints.is_empty() && expands.is_empty() {
             return Err("ENDPOINTS or EXPAND required".into());
         }
-        let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?)?;
-        let interval = ctx.config.u64_or("INTERVAL_SECS", 300).max(1);
-        let max_pages = ctx.config.u64_or("MAX_PAGES", 10).max(1);
-        let next_field = ctx.config.str_or("NEXT_LINK_FIELD", "@odata.nextLink");
+        let subject = ctx.subject(&ctx.config.need("SUBJECT")?)?;
+        let interval = ctx.config.whole("INTERVAL_SECS")?;
+        let max_pages = ctx.config.whole("MAX_PAGES")?;
+        let next_field = ctx.config.need("NEXT_LINK_FIELD")?;
         let js = ctx.jetstream()?;
         eprintln!(
             "[{}] oauth-poll {} endpoint(s) + {} expand(s) on {} every {interval}s -> {subject}",
