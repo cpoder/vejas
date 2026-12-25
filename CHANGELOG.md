@@ -361,11 +361,12 @@ the demo, of the book and of the e2e suites give the results they gave.
   `INTERVAL_SECS is a whole number, 1 to 31536000, not -1`,
   `TLS is true or false, not a text`, `SUBJECT is needed: …`. `vjs-check`, a
   proposal, a generated connector, a template, a file written over the API and
-  an edit of a literal say the same before anything runs. The way out is in the
-  error: rename or remove the setting, or give it a value of its kind. Also:
-  a `0` for a time or a count that needs one at least is refused; `ALLOW = []`
-  allows no subject; `"true"` and `"false"` as texts are read as the switches
-  they write (`TLS`, `ENVELOPE`).
+  an edit of a literal say the same before anything runs (an edit of a file
+  that did not pass is refused for the value it writes alone). The way out is
+  in the error: rename or remove the setting, or give it a value of its kind.
+  Also: a `0` for a time or a count that needs one at least is refused;
+  `ALLOW = []` allows no subject; `"true"` and `"false"` as texts are read as
+  the switches they write (`TLS`, `ENVELOPE`).
 - **Breaking, the connector crate: `Driver` gives its `settings()`**, and
   `Config` holds them as `settings::read` gives them: `whole(key)` and
   `need(key)` in place of `u64_or`, `str_or`, `headers` and `env_vars`

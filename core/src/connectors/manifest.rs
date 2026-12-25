@@ -42,6 +42,11 @@ fn named_by_urls<'a>(driver: &str, value: impl Fn(&str) -> Option<&'a Value>) ->
 /// each name, each literal value, what is needed. A file that declares none
 /// passes.
 pub(crate) fn check(prog: &Program) -> Result<(), String> {
+    check_of(prog, None)
+}
+
+/// [`check`], of the names of the file or of `only` one.
+fn check_of(prog: &Program, only: Option<&str>) -> Result<(), String> {
     let Some(driver) = prog.driver.as_deref() else { return Ok(()) };
     let own_table = driver_for(driver).map(|d| d.settings());
     let Some(table) = own_table.or_else(|| answer::settings_of(driver)) else { return Ok(()) };
@@ -54,8 +59,24 @@ pub(crate) fn check(prog: &Program) -> Result<(), String> {
         .collect();
     let mut own = prog.names_read();
     own.extend(named_by_urls(driver, |name| literals.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)));
-    let set: BTreeSet<String> = prog.names_set().into_iter().filter(|name| is_upper_name(name)).collect();
+    let set: BTreeSet<String> = match only {
+        None => prog.names_set().into_iter().filter(|name| is_upper_name(name)).collect(),
+        // what is needed and absent is said of the file, not of the one name
+        Some(one) => table.iter().filter(|s| s.needed).map(|s| s.name).chain([one]).map(String::from).collect(),
+    };
+    let literals = literals.into_iter().filter(|(name, _)| only.is_none_or(|one| one == *name));
     settings::check_written(driver, table, &set, literals, &own)
+}
+
+/// [`check`], of `after`, which an edit of the literal `name` made of `before`.
+/// What else was wrong in the file already does not refuse the edit: two wrong
+/// values are put right one after the other.
+pub(crate) fn check_edit(before: &str, after: &str, name: &str) -> Result<(), String> {
+    let after = vjs::parse(after)?;
+    check(&after).or_else(|why| match check_source(before) {
+        Ok(()) => Err(why),
+        Err(_) => check_of(&after, Some(name)),
+    })
 }
 
 /// [`check`], of a source not yet parsed.
@@ -122,6 +143,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An edit is refused for what it writes, not for what the file held.
+    #[test]
+    fn two_wrong_values_are_put_right_one_after_the_other() {
+        let file = |every: &str, headers: &str| {
+            format!("driver \"http-poll\"\nURL = \"http://a\"\nSUBJECT = \"vx.a\"\nINTERVAL_SECS = {every}\nHEADERS = {headers}\n")
+        };
+        let [both, one, none] = [file("0", "\"x\""), file("5", "\"x\""), file("5", "{\"X\": 1}")];
+        assert!(check_source(&one).unwrap_err().starts_with("HEADERS is a map of texts"));
+        assert_eq!(check_edit(&both, &one, "INTERVAL_SECS"), Ok(()));
+        assert_eq!(check_edit(&one, &none, "HEADERS"), Ok(()));
+        // what it writes is refused, whatever the file held
+        let wrong = "INTERVAL_SECS is a whole number, 1 to 31536000, not -1".to_string();
+        assert_eq!(check_edit(&both, &file("-1", "\"x\""), "INTERVAL_SECS"), Err(wrong.clone()));
+        assert_eq!(check_edit(&none, &file("-1", "{\"X\": 1}"), "INTERVAL_SECS"), Err(wrong));
+        // a name that nothing reads: the edit would change nothing
+        let mistyped = |every: &str| file("5", "{}") + &format!("INTERVAL_SEC = {every}\n");
+        let why = check_edit(&mistyped("7"), &mistyped("8"), "INTERVAL_SEC").unwrap_err();
+        assert_eq!(why, "INTERVAL_SEC is no setting of http-poll; did you mean INTERVAL_SECS?");
     }
 
     fn repository() -> PathBuf {

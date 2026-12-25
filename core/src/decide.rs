@@ -254,7 +254,7 @@ pub(crate) fn proposed_source(kind: &str, payload: &Value, before: &str) -> Resu
             let name = payload["name"].as_str().ok_or("payload.name required")?;
             let key = vjs::edit_key(&payload["key"])?;
             let after = vjs::set_literal(before, name, key, &payload["value"])?;
-            crate::connectors::manifest::check_source(&after)?;
+            crate::connectors::manifest::check_edit(before, &after, name)?;
             Ok(after)
         }
         other => Err(format!("unknown proposal kind {other:?}")),

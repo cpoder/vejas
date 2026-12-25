@@ -179,7 +179,7 @@ impl Setting {
             (Kind::Switch { .. }, Value::Bool(_)) => return Ok(value),
             (Kind::Switch { .. }, Value::String(text)) => text.trim().to_ascii_lowercase().parse::<bool>().ok().map(Value::from),
             (Kind::Texts, Value::Array(list)) => match list.iter().find(|one| !one.is_string()) {
-                Some(other) => return Err(self.refused(&format!("a list that holds {}", shown(other)))),
+                Some(other) => return Err(self.refused(&format!("a list that holds {}", self.named(other)))),
                 None => return Ok(value),
             },
             (Kind::Statuses, _) => {
@@ -208,7 +208,16 @@ impl Setting {
             }
             _ => None,
         };
-        read.ok_or_else(|| self.refused(&shown(&value)))
+        read.ok_or_else(|| self.refused(&self.named(&value)))
+    }
+
+    /// `value` as an error of this setting names it (`shown`). A number where
+    /// a text is wanted is not quoted: it may be a password that looks like one.
+    fn named(&self, value: &Value) -> String {
+        match (self.kind, value) {
+            (Kind::Text { .. } | Kind::OneOf { .. } | Kind::Texts, Value::Number(_)) => "a number".into(),
+            _ => shown(value),
+        }
     }
 
     fn refused(&self, given: &str) -> String {
@@ -328,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn a_value_of_another_kind_or_out_of_bounds_is_refused_and_no_text_is_quoted() {
+    fn a_value_of_another_kind_or_out_of_bounds_is_refused_and_no_text_nor_its_number_is_quoted() {
         for (value, why) in [
             (json!({"INTERVAL_SECS": -1}), "INTERVAL_SECS is a whole number, 1 to 31536000, not -1"),
             (json!({"INTERVAL_SECS": 0}), "INTERVAL_SECS is a whole number, 1 to 31536000, not 0"),
@@ -339,8 +348,9 @@ mod tests {
             (json!({"RETRY_ON": [409, 700]}), "RETRY_ON is a list of statuses, 100 to 599, not 700"),
             (json!({"HEADERS": {"X": ["a"]}}), "HEADERS is a map of texts, numbers and booleans, not a map whose \"X\" is a list"),
             (json!({"ALLOW": "shop"}), "ALLOW is a list of texts, not a text"),
-            (json!({"ALLOW": ["a", 2]}), "ALLOW is a list of texts, not a list that holds 2"),
-            (json!({"USERNAME": 12}), "USERNAME is a text, not 12"),
+            (json!({"ALLOW": ["a", 2]}), "ALLOW is a list of texts, not a list that holds a number"),
+            (json!({"USERNAME": 12}), "USERNAME is a text, not a number"),
+            (json!({"USERNAME": true}), "USERNAME is a text, not true"),
         ] {
             assert_eq!(refused(value), why);
         }
