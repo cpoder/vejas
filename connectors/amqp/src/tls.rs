@@ -75,14 +75,9 @@ fn root_store(ca_file: Option<&str>) -> Result<rustls::RootCertStore, String> {
     Ok(roots)
 }
 
-/// Connect a TLS stream to `host:port`, verifying the server against the CA (or the
-/// webpki roots) with `server_name` as the SNI / certificate name.
-pub fn connect(
-    host: &str,
-    port: u16,
-    server_name: &str,
-    ca_file: Option<&str>,
-) -> Result<RustlsMioStream, String> {
+/// TLS over `sock`, verifying the server against the CA (or the webpki roots)
+/// with `server_name` as the SNI / certificate name.
+pub fn wrap(sock: mio::net::TcpStream, server_name: &str, ca_file: Option<&str>) -> Result<RustlsMioStream, String> {
     let config = rustls::ClientConfig::builder()
         .with_root_certificates(root_store(ca_file)?)
         .with_no_client_auth();
@@ -90,10 +85,6 @@ pub fn connect(
         .map_err(|_| format!("invalid TLS server name {server_name}"))?;
     let conn = rustls::ClientConnection::new(Arc::new(config), name)
         .map_err(|e| format!("rustls client init: {e}"))?;
-    let addr = format!("{host}:{port}")
-        .parse()
-        .map_err(|e| format!("bad address {host}:{port}: {e}"))?;
-    let sock = mio::net::TcpStream::connect(&addr).map_err(|e| format!("tcp connect: {e}"))?;
     Ok(RustlsMioStream {
         tls: rustls::StreamOwned::new(conn, sock),
     })

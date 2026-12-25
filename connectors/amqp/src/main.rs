@@ -6,9 +6,12 @@
 //!
 //!   source (AMQP→bus): basic_consume (manual ack) → NATS publish (await pub-ack)
 //!                      → ack. Crash before the ack → redelivered (no loss).
-//!   sink   (bus→AMQP): durable pull → basic_publish + publisher confirm → ack NATS.
-//!                      Crash between confirm and ack → dup publish; the emit's
-//!                      id goes as `message_id` for downstream dedup (ADR-0043).
+//!   sink   (bus→AMQP): the crate's sink loop (`Ctx::consume_batches`, as
+//!                      `kafka-out`): a batch is published, persistent, and its
+//!                      messages are acked on the bus once the broker confirms
+//!                      them, which is once they are on disk in a durable
+//!                      queue. Crash in between → dup publish; the emit's id
+//!                      goes as `message_id` for downstream dedup (ADR-0043).
 //!
 //! What a message carries beside its body maps both ways (ADR-0042, ADR-0043):
 //! application headers ↔ headers, the `timestamp` property (seconds) ↔ the time
@@ -27,9 +30,15 @@
 //! the same id. A header with a longer name is not sent, nor is a time before
 //! 1970, which an AMQP timestamp cannot hold; the log says each once.
 //!
-//! Beside VEJAS_AMQP_MODE, _URL, _QUEUE, _SUBJECT, _ROUTING_KEY, _DURABLE,
-//! _COMPETING, _WAIT_SECS, the TLS settings and VEJAS_STREAM:
+//! VEJAS_AMQP_URL is `amqp[s]://user:password@host:port/vhost`, its user,
+//! password and vhost percent-decoded, and takes the parameters `heartbeat`,
+//! `connection_timeout` and `channel_max`, no other.
 //!
+//! Beside VEJAS_AMQP_MODE, _URL, _QUEUE, _SUBJECT, _ROUTING_KEY, _COMPETING,
+//! _WAIT_SECS, the TLS settings and VEJAS_STREAM:
+//!
+//! - VEJAS_AMQP_DURABLE (sink, required): the name of this sink's place on
+//!   the bus, one for each sink.
 //! - VEJAS_AMQP_EXCHANGE (sink): the exchange it publishes on. The bridge checks
 //!   at start that the broker has it (a passive declare) and does not start
 //!   otherwise. Unset: the default exchange, where a routing key names a queue.
@@ -50,11 +59,11 @@
 //!
 //! A sink sends each message `mandatory`: one that no queue takes (an exchange
 //! with no binding for its routing key, or the default exchange and a routing
-//! key that names no queue) comes back from the broker, is not acked on the
-//! bus, goes again a second later, and is a dead letter after 5 deliveries,
-//! with the broker's reason (312 NO_ROUTE). A message the broker refuses
-//! (`basic.nack`) is not acked, and comes again when the consumer's ack wait
-//! runs out; the log counts them.
+//! key that names no queue) comes back from the broker, goes again later, and
+//! is a dead letter after 5 deliveries, with the broker's reason (312
+//! NO_ROUTE). So is one the broker refuses (`basic.nack`), and one that makes
+//! it close the channel. While the broker blocks its publishers, or the
+//! connection is away, the sink keeps its messages in hand.
 //!
 //! A source stores a message with what it carries. When that does not fit on
 //! the bus, the headers give way first, and the marker that says they are the
@@ -67,12 +76,11 @@
 //! stream, no leader) goes back to the queue, and comes again after a pause
 //! that doubles from half a second up to 30 s.
 //!
-//! When the broker closes
-//! the connection or the channel, or they are lost, the bridge opens them
-//! again, after half a second, then twice as long each time up to 30 s: the
-//! message a sink had in hand goes again, and one a source had not acked comes
-//! again from the broker. Only at start does a failure to open them stop the
-//! bridge.
+//! When the broker closes the connection or the channel, or they are lost, the
+//! bridge opens them again, after half a second, then twice as long each time
+//! up to 30 s: a sink's messages that have no answer go again, and one a
+//! source had not acked comes again from the broker. Only at start does a
+//! failure to open them stop the bridge.
 //!
 //! amiquip is sync/no-tokio, with its default features off (no openssl-sys):
 //! amqps:// runs TLS through rustls over amiquip's mio stream (`tls.rs`). The
@@ -80,34 +88,45 @@
 //! injection, and CI certifies the connector against a real RabbitMQ (the
 //! amqp_source and amqp_sink recipes, ADR-0017, and e2e/amqp-carries.sh).
 
+// Every line of this program goes through the masks of its process (`said`).
+macro_rules! eprintln {
+    ($($line:tt)*) => { vejas_connector::said::line(format_args!($($line)*)) };
+}
+
 // The bus, from the connector crate (ADR-0038): one sync API over `async-nats`
 // on one small tokio runtime, and no NATS type anywhere else (ADR-0035).
 use vejas_connector::bus;
 use vejas_connector::dlq;
-use vejas_connector::envelope::{self, Carries, Envelope};
+use vejas_connector::envelope::{self, Carries, Envelope, Sends};
+use vejas_connector::environment;
 use vejas_connector::lease;
 use vejas_connector::names;
-use vejas_connector::trace;
-use vejas_connector::MAX_DELIVERIES;
+use vejas_connector::{Ctx, Taken, RUNNING};
+mod link;
+mod sink;
 mod tls;
 
+use link::{Address, Link};
+use sink::{Outgoing, Publisher, FIRST_PAUSE, MAX_PAUSE, SHORT};
+
 use amiquip::{
-    AmqpProperties, AmqpValue, Auth, Channel, Confirm, ConfirmPayload, Connection, ConnectionOptions, ConnectionTuning,
-    Consumer, ConsumerMessage, ConsumerOptions, Exchange, FieldTable, Publish, QueueDeclareOptions, Return,
+    AmqpProperties, AmqpValue, Channel, Consumer, ConsumerMessage, ConsumerOptions, FieldTable, QueueDeclareOptions,
 };
-use crossbeam_channel::{Receiver, RecvTimeoutError};
+use crossbeam_channel::RecvTimeoutError;
 
 // Present our rustls-over-mio stream to amiquip as a pollable byte stream (ADR-0026).
 impl amiquip::IoStream for tls::RustlsMioStream {}
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::os::raw::c_int;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-static STOP: AtomicBool = AtomicBool::new(false);
+/// When the bridge first saw that it is to stop.
+static STOPPING: OnceLock<Instant> = OnceLock::new();
 extern "C" fn on_signal(_: c_int) {
-    STOP.store(true, Ordering::SeqCst);
+    RUNNING.store(false, Ordering::SeqCst);
 }
 extern "C" {
     fn signal(signum: c_int, handler: extern "C" fn(c_int)) -> usize;
@@ -119,7 +138,18 @@ fn install_signals() {
     }
 }
 fn alive() -> bool {
-    !STOP.load(Ordering::SeqCst)
+    let alive = RUNNING.load(Ordering::SeqCst);
+    if !alive {
+        STOPPING.get_or_init(Instant::now);
+    }
+    alive
+}
+/// What is left of `VEJAS_STOP_SECS`, and `most` at most: `most` while the
+/// bridge runs.
+fn left_to_stop(most: Duration) -> Duration {
+    let Some(since) = STOPPING.get() else { return most };
+    let bound = Duration::from_secs(environment::number("VEJAS_STOP_SECS"));
+    bound.saturating_sub(since.elapsed() + Duration::from_millis(200)).min(most)
 }
 
 fn env(k: &str) -> Option<String> {
@@ -128,23 +158,7 @@ fn env(k: &str) -> Option<String> {
 fn env_or(k: &str, d: &str) -> String {
     env(k).unwrap_or_else(|| d.to_string())
 }
-fn flag(k: &str) -> bool {
-    matches!(env(k).as_deref(), Some("1") | Some("true"))
-}
-
-/// AMQP holds a short string (a routing key, a `message_id`, a header name) in
-/// 255 bytes, and RabbitMQ closes the connection on a longer one.
-const SHORT: usize = 255;
-/// How long a message the broker returned waits on the bus before it goes again.
-const RETRY_AFTER: Duration = Duration::from_secs(1);
-/// How long the sink waits for the broker's answer to one publish.
-const CONFIRM_WAIT: Duration = Duration::from_secs(30);
-/// The pause before the connection opens again: doubled each time up to
-/// MAX_PAUSE, and FIRST_PAUSE again after a connection that lasted STEADY. A
-/// source waits the same way before a message the bus may take later comes
-/// again, and from FIRST_PAUSE again once the bus takes one.
-const FIRST_PAUSE: Duration = Duration::from_millis(500);
-const MAX_PAUSE: Duration = Duration::from_secs(30);
+/// A connection that lasted this long is opened again from the first pause.
 const STEADY: Duration = Duration::from_secs(60);
 
 // ───────────────────────── the seams ─────────────────────────
@@ -198,24 +212,6 @@ impl SourceBus for bus::JetStream {
     fn park(&self, unit: &str, subject: &str, why: &str, size: usize, from: &[(&str, &str)]) -> Result<(), String> {
         dlq::unkept_to_dlq(self, unit, subject, why, size, from)
     }
-}
-
-/// What the broker answered a publish.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Answer {
-    /// `basic.ack`: the broker has the message.
-    Confirmed,
-    /// `basic.nack`: the broker refused it.
-    Refused,
-    /// `basic.return`: no queue took a `mandatory` message; the broker's code
-    /// and text.
-    Returned(String),
-}
-
-/// Sink seam — publish one message and wait for the broker's answer. An error is
-/// a lost channel or connection.
-pub trait AmqpSink {
-    fn publish(&mut self, body: &[u8], routing_key: &str, properties: AmqpProperties) -> Result<Answer, String>;
 }
 
 // ───────────────────────── what a message carries ─────────────────────────
@@ -310,6 +306,8 @@ fn carries(key_routes: bool) -> Carries {
 enum Note {
     /// The key, without VEJAS_AMQP_KEY_ROUTES=1.
     Key,
+    /// A header `CC` or `BCC`, which RabbitMQ reads as routing keys.
+    Routing,
     /// A header whose name is past AMQP's 255 bytes.
     LongName,
     /// A time before 1970.
@@ -335,6 +333,9 @@ impl Note {
             Note::Key => format!(
                 "the key of the messages on {subject} is not sent: AMQP has a place for it in the routing key only, which VEJAS_AMQP_KEY_ROUTES=1 asks for"
             ),
+            Note::Routing => format!(
+                "the headers CC and BCC of the messages on {subject} are not sent: RabbitMQ reads them as lists of routing keys"
+            ),
             Note::LongName => format!(
                 "the headers of the messages on {subject} whose name is over {SHORT} bytes are not sent: AMQP holds a header name in {SHORT}"
             ),
@@ -357,7 +358,9 @@ fn properties_of(envelope: &Envelope) -> (AmqpProperties, Vec<Note>) {
     let mut notes = Vec::new();
     let mut table = FieldTable::new();
     for (name, value) in &envelope.headers {
-        if name.len() > SHORT {
+        if name == "CC" || name == "BCC" {
+            notes.push(Note::Routing);
+        } else if name.len() > SHORT {
             notes.push(Note::LongName);
         } else {
             table.insert(name.clone(), AmqpValue::LongString(value.clone()));
@@ -410,55 +413,6 @@ fn check_sink(key_routes: bool, exchange: Option<&str>, routing_key: &str) -> Re
     Ok(())
 }
 
-// ───────────────────────── what becomes of a message ─────────────────────────
-/// What becomes of one message the sink read.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Outcome {
-    /// The broker has it: ack it on the bus.
-    Ack,
-    /// No queue took it: nak it, and it goes again after RETRY_AFTER.
-    Retry(String),
-    /// The broker refused it: leave it, and it comes again when the consumer's
-    /// ack wait runs out.
-    Leave(String),
-    /// No delivery could change it, or it came MAX_DELIVERIES times: a dead letter.
-    DeadLetter(String),
-    /// The channel or the connection is lost: nak it, and open them again.
-    Reconnect(String),
-}
-
-/// One message to the broker, on its `delivered`th delivery, and what becomes
-/// of it. A routing key past AMQP's 255 bytes is no delivery's to change.
-fn deliver(
-    sink: &mut dyn AmqpSink,
-    body: &[u8],
-    routing_key: &str,
-    properties: AmqpProperties,
-    delivered: i64,
-) -> Outcome {
-    if routing_key.len() > SHORT {
-        return Outcome::DeadLetter(format!(
-            "the routing key is {} bytes, and AMQP holds one in {SHORT}",
-            routing_key.len()
-        ));
-    }
-    decide(sink.publish(body, routing_key, properties), delivered)
-}
-
-/// What the broker's answer to the `delivered`th delivery of a message makes of it.
-fn decide(answer: Result<Answer, String>, delivered: i64) -> Outcome {
-    match answer {
-        Ok(Answer::Confirmed) => Outcome::Ack,
-        Ok(Answer::Refused) => Outcome::Leave("the broker refused it (basic.nack)".into()),
-        // the dead letter counts the deliveries (`attempts`)
-        Ok(Answer::Returned(why)) if delivered >= MAX_DELIVERIES => {
-            Outcome::DeadLetter(format!("the broker returned it: {why}"))
-        }
-        Ok(Answer::Returned(why)) => Outcome::Retry(format!("the broker returned it: {why}")),
-        Err(lost) => Outcome::Reconnect(lost),
-    }
-}
-
 /// Why a loop ended before it was asked to stop.
 #[derive(Debug)]
 enum Stop {
@@ -466,19 +420,13 @@ enum Stop {
     Open(String),
     /// The channel or the connection is lost.
     Lost(String),
-    /// The bus failed: the bridge ends.
-    Fatal(String),
 }
 
 /// What a bridge keeps across connections: the notes it wrote, and its counts.
 #[derive(Default)]
 struct Tally {
     said: Vec<Note>,
-    /// A sink's messages the broker returned (`basic.return`).
-    returned: u64,
-    /// A sink's messages the broker refused (`basic.nack`).
-    refused: u64,
-    /// The dead letters the bridge wrote.
+    /// The dead letters a source wrote.
     dead: u64,
     /// A source's copies the stream dropped for a duplicate.
     duplicates: u64,
@@ -495,8 +443,6 @@ impl Tally {
 
 /// What a sink is set to do.
 struct SinkSettings {
-    unit: String,
-    durable: String,
     subject: String,
     routing_key: String,
     key_routes: bool,
@@ -636,104 +582,20 @@ fn rest(pause: Duration, alive: &dyn Fn() -> bool) {
     }
 }
 
-fn run_sink(
-    sink: &mut dyn AmqpSink,
-    js: &bus::JetStream,
-    sub: &bus::Puller,
-    settings: &SinkSettings,
-    tally: &mut Tally,
-    alive: &dyn Fn() -> bool,
-) -> Result<(), Stop> {
-    let carries = carries(settings.key_routes);
-    while alive() {
-        for m in sub.round().map_err(Stop::Fatal)? {
-            if !alive() {
-                return Ok(()); // left un-acked: it comes again
-            }
-            // a dead letter's replay is for the unit the letter died in
-            // (ADR-0015 Amendment C)
-            if m.replay_elsewhere(&settings.unit) {
-                let _ = m.ack();
-                continue;
-            }
-            // what the message came with, which a dead letter keeps, and what
-            // goes: never the headers a source let in (ADR-0042)
-            let kept = m.envelope();
-            if !kept.not_carried(carries).is_empty() {
-                // never in silence (ADR-0043, point 3)
-                tally.say(Note::Key, &settings.subject);
-            }
-            let sent = kept.sent_by(carries);
-            let routing = sent.key.as_deref().unwrap_or(&settings.routing_key);
-            let (properties, notes) = properties_of(&sent);
-            for note in notes {
-                tally.say(note, &settings.subject);
-            }
-            let delivered = m.delivery().map_or(1, |d| d.delivered);
-            match deliver(sink, &m.data, routing, properties, delivered) {
-                Outcome::Ack => {
-                    let _ = m.ack(); // confirmed by the broker → safe to ack the bus
-                }
-                Outcome::Retry(why) => {
-                    tally.returned += 1;
-                    eprintln!(
-                        "[vejas-amqp] a message on {} is not delivered: {why}; it goes again in {}s, delivery {delivered} of {MAX_DELIVERIES} ({} returned so far)",
-                        m.subject,
-                        RETRY_AFTER.as_secs(),
-                        tally.returned
-                    );
-                    let _ = m.nak_after(RETRY_AFTER);
-                }
-                Outcome::Leave(why) => {
-                    tally.refused += 1;
-                    eprintln!(
-                        "[vejas-amqp] a message on {} is not delivered: {why}; not acking, will redeliver ({} refused so far)",
-                        m.subject, tally.refused
-                    );
-                }
-                Outcome::DeadLetter(why) => {
-                    let parked = dlq::to_dlq(
-                        js,
-                        &dlq::Died {
-                            unit: &settings.unit,
-                            subject: &m.subject,
-                            attempts: delivered,
-                            error: &why,
-                            payload: &m.data,
-                            version: "",
-                            trace: Some(&trace::Hop::of(&m).context()),
-                            message: m.delivery().map(|d| d.message()),
-                            consumer: &settings.durable,
-                            stored: m.delivery().and_then(|d| d.stored),
-                            carried: &kept,
-                        },
-                    );
-                    match parked {
-                        Ok(()) => {
-                            tally.dead += 1;
-                            eprintln!(
-                                "[vejas-amqp] a message on {} is a dead letter of {}, on delivery {delivered}: {why} ({} dead letter{} so far)",
-                                m.subject,
-                                settings.unit,
-                                tally.dead,
-                                if tally.dead == 1 { "" } else { "s" }
-                            );
-                            let _ = m.ack();
-                        }
-                        Err(e) => {
-                            eprintln!("[vejas-amqp] a message on {} is not delivered: {why}; its dead letter failed ({e}), it goes again", m.subject);
-                            let _ = m.nak_after(RETRY_AFTER);
-                        }
-                    }
-                }
-                Outcome::Reconnect(why) => {
-                    let _ = m.nak();
-                    return Err(Stop::Lost(why));
-                }
-            }
-        }
+/// A message as it goes to the broker: its properties, and its routing key,
+/// which is its own key only with VEJAS_AMQP_KEY_ROUTES=1.
+fn outgoing<'a>(taken: &Taken<'a>, settings: &SinkSettings, tally: &mut Tally) -> Outgoing<'a> {
+    let key = taken.envelope.key.as_deref();
+    if key.is_some() && !settings.key_routes {
+        // never in silence (ADR-0043, point 3)
+        tally.say(Note::Key, &settings.subject);
     }
-    Ok(())
+    let (properties, notes) = properties_of(taken.envelope);
+    for note in notes {
+        tally.say(note, &settings.subject);
+    }
+    let routing_key = key.filter(|_| settings.key_routes).unwrap_or(&settings.routing_key).to_string();
+    Outgoing { body: taken.data, routing_key, properties }
 }
 
 // ───────────────────────── amiquip-backed impls ─────────────────────────
@@ -785,134 +647,126 @@ impl AmqpSource for AmqpConsumer<'_> {
     }
 }
 
-/// Real sink: a confirm-enabled channel, its confirms, and the messages the
-/// broker returns. Publish one `mandatory`, wait for its confirm, report what
-/// the broker answered.
-struct AmqpPublisher<'a> {
-    exchange: Exchange<'a>,
-    confirms: Receiver<Confirm>,
-    /// The messages no queue took (`basic.return`).
-    returns: Receiver<Return>,
-    /// The delivery tag of the last publish on this channel: the broker
-    /// numbers them from 1.
-    published: u64,
+/// The passwords that no line shows: those of `VEJAS_AMQP_URL`, as written
+/// and decoded, and of `NATS_URL`, a token too.
+static SECRETS: OnceLock<Vec<String>> = OnceLock::new();
+
+fn mask(line: &str) -> String {
+    let secrets = SECRETS.get().map_or(&[][..], Vec::as_slice);
+    secrets.iter().fold(line.to_string(), |line, secret| line.replace(secret.as_str(), "***"))
 }
 
-/// Whether a confirm is the one of the publish numbered `tag`.
-fn confirms_tag(payload: ConfirmPayload, tag: u64) -> bool {
-    payload.delivery_tag == tag || (payload.multiple && payload.delivery_tag > tag)
-}
-
-impl AmqpSink for AmqpPublisher<'_> {
-    fn publish(&mut self, body: &[u8], routing_key: &str, properties: AmqpProperties) -> Result<Answer, String> {
-        // whatever the exchange and the key: a message no queue takes comes
-        // back, and is never lost in silence
-        let publish =
-            Publish { body, routing_key: routing_key.to_string(), mandatory: true, immediate: false, properties };
-        self.exchange.publish(publish).map_err(|e| format!("the publish failed: {e}"))?;
-        self.published += 1;
-        let deadline = Instant::now() + CONFIRM_WAIT;
-        let confirmed = loop {
-            match self.confirms.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(Confirm::Ack(p)) if confirms_tag(p, self.published) => break true,
-                Ok(Confirm::Nack(p)) if confirms_tag(p, self.published) => break false,
-                Ok(_) => continue, // an earlier publish's
-                Err(RecvTimeoutError::Timeout) => {
-                    return Err(format!("no publisher confirm within {}s", CONFIRM_WAIT.as_secs()))
-                }
-                Err(RecvTimeoutError::Disconnected) => return Err("the channel is closed".into()),
-            }
-        };
-        // the broker returns a mandatory message no queue took (basic.return)
-        // before it confirms it (basic.ack), on the same channel
-        if let Some(back) = self.returns.try_iter().last() {
-            return Ok(Answer::Returned(format!("{} {}", back.reply_code, back.reply_text)));
+/// The passwords of `urls`, each a list of URLs set apart by commas, as
+/// written and decoded; with `tokens`, a user without a password is one.
+/// Longest first, so that none is left in part.
+fn secrets_of(urls: &[(&str, bool)]) -> Vec<String> {
+    let mut secrets = Vec::new();
+    for (list, tokens) in urls {
+        for url in list.split(',') {
+            let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+            let Some((userinfo, _)) = rest.rsplit_once('@') else { continue };
+            let written = match userinfo.split_once(':') {
+                Some((_, password)) => password,
+                None if *tokens => userinfo,
+                None => continue,
+            };
+            let decoded = percent_encoding::percent_decode_str(written).decode_utf8_lossy();
+            secrets.extend([written.to_string(), decoded.into_owned()]);
         }
-        Ok(if confirmed { Answer::Confirmed } else { Answer::Refused })
     }
+    secrets.retain(|secret| !secret.is_empty());
+    secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    secrets.dedup();
+    secrets
+}
+
+/// A setting that takes 1, true, 0 or false: another value stops the start.
+fn switch(name: &str) -> bool {
+    lease::flag(name).unwrap_or_else(|why| refuse(&why))
+}
+
+fn refuse(why: &str) -> ! {
+    eprintln!("[vejas-amqp] {why}");
+    std::process::exit(2);
+}
+
+/// A sink's durable, which it does not start without.
+fn durable_of(named: Option<String>) -> Result<String, String> {
+    named.ok_or_else(|| {
+        "VEJAS_AMQP_DURABLE is required: the name of this sink's place on the bus, one for each sink (a sink that ran without it reads on with VEJAS_AMQP_DURABLE=vejas_amqp)".into()
+    })
 }
 
 fn main() {
+    // before the first line: no password is written
+    let url = env_or("VEJAS_AMQP_URL", "amqp://guest:guest@127.0.0.1:5672");
+    let nats_url = vejas_connector::bus_url!();
+    let written = env("VEJAS_AMQP_URL").unwrap_or_default();
+    let _ = SECRETS.set(secrets_of(&[(&written, false), (&nats_url, true)]));
+    vejas_connector::said::mask_with(mask);
     // VEJAS_CLUSTER takes 1, true, 0 or false, as the runtime reads it. Any
     // other value used to read as no: a bridge of a cluster that could not
     // open the lease's bucket ran its queue unleased, while a peer could hold
     // the lease (ADR-0020). It refuses the start.
     if let Err(why) = lease::flag("VEJAS_CLUSTER") {
-        eprintln!("[vejas-amqp] {why}");
-        std::process::exit(2);
+        refuse(&why);
     }
     if let Err(why) = names::here().check() {
-        eprintln!("[vejas-amqp] {why}");
-        std::process::exit(2);
+        refuse(&why);
     }
-    // the numbers that the kit reads, within their bounds
-    if let Err(why) = vejas_connector::environment::check() {
-        eprintln!("[vejas-amqp] {why}");
-        std::process::exit(2);
+    // the numbers that are read, within their bounds
+    if let Err(why) = environment::check() {
+        refuse(&why);
     }
     install_signals();
     let sink = match env("VEJAS_AMQP_MODE").as_deref() {
         Some("sink") => true,
         Some("source") => false,
-        _ => {
-            eprintln!("[vejas-amqp] VEJAS_AMQP_MODE must be source or sink");
-            std::process::exit(2);
-        }
+        _ => refuse("VEJAS_AMQP_MODE must be source or sink"),
     };
-    let url = env_or("VEJAS_AMQP_URL", "amqp://guest:guest@127.0.0.1:5672");
     let queue = env("VEJAS_AMQP_QUEUE").unwrap_or_default();
     let subject = match env("VEJAS_AMQP_SUBJECT").or_else(|| env("VEJAS_SUBJECT")) {
         Some(s) => s,
-        None => {
-            eprintln!("[vejas-amqp] VEJAS_AMQP_SUBJECT required");
-            std::process::exit(2);
-        }
+        None => refuse("VEJAS_AMQP_SUBJECT required"),
     };
     let check = if sink { vejas_connector::subject::reads } else { vejas_connector::subject::own };
     if let Err(e) = check(vejas_connector::subject::root(), &subject) {
-        eprintln!("[vejas-amqp] VEJAS_AMQP_SUBJECT {e}");
-        std::process::exit(2);
+        refuse(&format!("VEJAS_AMQP_SUBJECT {e}"));
     }
-    let nats_url = env_or("NATS_URL", "127.0.0.1:4222");
-    let durable = env_or("VEJAS_AMQP_DURABLE", "vejas_amqp");
-    let stream = names::here().stream.clone();
-    let unit = unit_of(env("VEJAS_AMQP_UNIT"), sink, &durable, &subject);
-
-    let sink_settings = SinkSettings {
-        unit: unit.clone(),
-        durable,
-        subject: subject.clone(),
-        routing_key: env_or("VEJAS_AMQP_ROUTING_KEY", &queue),
-        key_routes: flag("VEJAS_AMQP_KEY_ROUTES"),
-        exchange: env("VEJAS_AMQP_EXCHANGE"),
-    };
-    if sink {
-        let s = &sink_settings;
-        if let Err(e) = check_sink(s.key_routes, s.exchange.as_deref(), &s.routing_key) {
-            eprintln!("[vejas-amqp] {e}");
-            std::process::exit(2);
-        }
-    }
-
-    let js = match bus::connect(&nats_url) {
-        Ok(bus) => bus.jetstream(),
-        Err(e) => {
-            eprintln!("[vejas-amqp] cannot connect to NATS at {nats_url}: {e}");
-            std::process::exit(1);
-        }
-    };
+    let server_name = env("VEJAS_AMQP_TLS_SERVER_NAME");
+    let address = Address::read(&url, server_name, env("VEJAS_AMQP_TLS_CA")).unwrap_or_else(|why| refuse(&why));
+    let (key_routes, dedupe, competing) = (
+        switch("VEJAS_AMQP_KEY_ROUTES"),
+        switch("VEJAS_AMQP_DEDUPE_MESSAGE_ID"),
+        switch("VEJAS_AMQP_COMPETING"),
+    );
+    let durable = sink.then(|| durable_of(env("VEJAS_AMQP_DURABLE")).unwrap_or_else(|why| refuse(&why)));
+    let unit = unit_of(env("VEJAS_AMQP_UNIT"), sink, durable.as_deref().unwrap_or_default(), &subject);
+    let ctx = Ctx { durable_as: durable, ..Ctx::bridge(unit.clone(), nats_url) };
 
     let result = if sink {
-        sink_mode(&js, &url, &stream, &sink_settings)
+        let settings = SinkSettings {
+            subject,
+            routing_key: env_or("VEJAS_AMQP_ROUTING_KEY", &queue),
+            key_routes,
+            exchange: env("VEJAS_AMQP_EXCHANGE"),
+        };
+        if let Err(e) = check_sink(key_routes, settings.exchange.as_deref(), &settings.routing_key) {
+            refuse(&e);
+        }
+        sink_mode(&ctx, address, &url, &settings)
     } else {
         let source = SourceSettings {
             unit,
             queue,
             subject,
-            wait: Duration::from_secs(env("VEJAS_AMQP_WAIT_SECS").and_then(|s| s.parse().ok()).unwrap_or(3)),
-            dedupe: flag("VEJAS_AMQP_DEDUPE_MESSAGE_ID"),
+            wait: Duration::from_secs(environment::number("VEJAS_AMQP_WAIT_SECS")),
+            dedupe,
         };
-        source_mode(&js, &url, &source, flag("VEJAS_AMQP_COMPETING"))
+        match bus::connect(&ctx.nats_url) {
+            Ok(bus) => source_mode(&bus.jetstream(), &url, &address, &source, competing),
+            Err(e) => Err(format!("cannot connect to NATS at {}: {e}", ctx.nats_url)),
+        }
     };
     match result {
         Ok(()) => eprintln!("[vejas-amqp] stopped cleanly"),
@@ -923,7 +777,13 @@ fn main() {
     }
 }
 
-fn source_mode(js: &bus::JetStream, url: &str, source: &SourceSettings, competing: bool) -> Result<(), String> {
+fn source_mode(
+    js: &bus::JetStream,
+    url: &str,
+    address: &Address,
+    source: &SourceSettings,
+    competing: bool,
+) -> Result<(), String> {
     // Singleton by default (ADR-0026, because order): RabbitMQ round-robins N
     // consumers so competing is duplication-safe, but the queue's order is lost
     // across N — so one consumer holds a lease. VEJAS_AMQP_COMPETING=1 opts out.
@@ -933,7 +793,7 @@ fn source_mode(js: &bus::JetStream, url: &str, source: &SourceSettings, competin
     // opens.
     let mut tally = Tally::default();
     if competing {
-        return keep_open(url, &alive, |channel| run_source_amqp(channel, js, source, &mut tally, &alive));
+        return keep_open(address, url, &alive, |channel| run_source_amqp(channel, js, source, &mut tally, &alive));
     }
     let (key, former) = lease_keys(&source.queue, &source.unit, url);
     loop {
@@ -946,7 +806,7 @@ fn source_mode(js: &bus::JetStream, url: &str, source: &SourceSettings, competin
             }
         };
         let source_alive = || alive() && held.as_ref().is_none_or(|l| !l.lost());
-        keep_open(url, &source_alive, |channel| run_source_amqp(channel, js, source, &mut tally, &source_alive))?;
+        keep_open(address, url, &source_alive, |channel| run_source_amqp(channel, js, source, &mut tally, &source_alive))?;
         if !alive() || held.is_none() {
             return Ok(());
         }
@@ -980,42 +840,37 @@ fn run_source_amqp(
     run_source(&mut src, js, source, tally, alive, &mut |pause| rest(pause, alive))
 }
 
-fn sink_mode(js: &bus::JetStream, url: &str, stream: &str, sink: &SinkSettings) -> Result<(), String> {
-    // Bind (creating if absent) the durable pull consumer on the stream — the
-    // runtime owns the stream, but pull_durable only BINDS an existing durable,
-    // so a standalone connector must declare it first (idempotent). It outlives
-    // the AMQP connections.
-    let filter = [sink.subject.clone()];
-    let _ = js.create_pull_consumer(stream, &sink.durable, &filter, Duration::ZERO, None);
-    let sub = js.pull_durable(stream, &sink.durable, Some(&sink.subject))?;
-    let mut tally = Tally::default();
-    keep_open(url, &alive, |channel| run_sink_amqp(channel, js, &sub, sink, &mut tally))
-}
-
-fn run_sink_amqp(
-    channel: &Channel,
-    js: &bus::JetStream,
-    sub: &bus::Puller,
-    sink: &SinkSettings,
-    tally: &mut Tally,
-) -> Result<(), Stop> {
-    let open = |e: amiquip::Error| Stop::Open(e.to_string());
-    let exchange = match &sink.exchange {
-        Some(name) => channel.exchange_declare_passive(name.as_str()).map_err(|e| {
-            Stop::Open(format!("the exchange {name:?} (VEJAS_AMQP_EXCHANGE) is not one the broker has: {e}"))
-        })?,
-        None => Exchange::direct(channel),
-    };
-    channel.enable_publisher_confirms().map_err(open)?;
-    let confirms = channel.listen_for_publisher_confirms().map_err(open)?;
-    let returns = channel.listen_for_returns().map_err(open)?;
+/// The sink, on the crate's loop for one that delivers in batches. A broker
+/// that cannot be reached at the start ends the bridge; later the sink holds.
+fn sink_mode(ctx: &Ctx, address: Address, url: &str, sink: &SinkSettings) -> Result<(), String> {
+    let mut publisher = Publisher::new(Link::new(address, sink.exchange.clone()));
+    let stops = || !alive();
+    match sink::Broker::ready(&mut publisher.broker, &stops) {
+        Ok(true) => {}
+        Ok(false) => return Ok(()),
+        Err(e) => return Err(format!("cannot open AMQP at {}: {e}", redact(url))),
+    }
     let on = match &sink.exchange {
         Some(name) => format!("exchange {name}"),
         None => "the default exchange".into(),
     };
-    eprintln!("[vejas-amqp] sink: {} → AMQP {on} (publish→confirm→ack), dead letters of {}", sink.subject, sink.unit);
-    let mut publisher = AmqpPublisher { exchange, confirms, returns, published: 0 };
-    run_sink(&mut publisher, js, sub, sink, tally, &alive)
+    eprintln!("[vejas-amqp] sink: {} → AMQP {on} (publish→confirm→ack), dead letters of {}", sink.subject, ctx.name);
+    let (js, says) = (ctx.jetstream()?, format!("[{}]", ctx.name));
+    let mut tally = Tally::default();
+    let parts = Sends::Parts(carries(true));
+    let ran = ctx.consume_batches(&sink.subject, parts, sink::BATCH, sink::BATCH_BYTES, |taken, ours, kept, until_told, read| {
+        // a stop gives nothing back while its answers are waited for, and the
+        // process does not leave before the bus was told what became of them
+        *until_told = Some(Box::new(kept.busy()));
+        let holder = ctx.holder(&js, read, &says, ours);
+        let messages: Vec<Outgoing> = taken.iter().map(|t| outgoing(t, sink, &mut tally)).collect();
+        // a second of the bound is left to tell the bus, and to close
+        let bound = Duration::from_secs(environment::number("VEJAS_STOP_SECS")).saturating_sub(Duration::from_millis(1500));
+        let stop = sink::Stop { told: &stops, bound: bound.max(Duration::from_millis(500)) };
+        (publisher.deliver(&holder, ctx.service(), taken, &messages, stop), Ok(()))
+    });
+    publisher.broker.close(left_to_stop(link::CLOSE_WAIT));
+    ran
 }
 
 /// Open the connection and a channel, run `session` on them, and open them
@@ -1023,33 +878,43 @@ fn run_sink_amqp(
 /// failure to open them ends the bridge at start only, as does a failure of
 /// the bus at any time.
 fn keep_open(
+    address: &Address,
     url: &str,
     alive: &dyn Fn() -> bool,
     mut session: impl FnMut(&Channel) -> Result<(), Stop>,
 ) -> Result<(), String> {
     let mut started = false;
     let mut pause = FIRST_PAUSE;
+    let cannot = |e: String| Stop::Open(format!("cannot open AMQP at {}: {e}", redact(url)));
     while alive() {
         let began = Instant::now();
-        let stop = match open(url) {
-            Err(e) => Stop::Open(format!("cannot open AMQP at {}: {e}", redact(url))),
-            Ok(mut conn) => {
-                let ended = match conn.open_channel(None) {
-                    Ok(channel) => session(&channel),
+        let mut open = None;
+        let ended = match link::connect(address, &|| !alive()) {
+            Ok(None) => return Ok(()),
+            Err(e) => Err(cannot(e)),
+            Ok(Some(mut connection)) => {
+                let channel = connection.open_channel(None);
+                let ended = match &channel {
+                    Ok(channel) => session(channel),
                     Err(e) => Err(Stop::Open(format!("cannot open a channel: {e}"))),
                 };
-                let _ = conn.close();
-                match ended {
-                    Ok(()) => return Ok(()),
-                    Err(stop) => stop,
-                }
+                open = Some((channel.ok(), connection));
+                ended
             }
         };
-        let why = match stop {
-            Stop::Fatal(e) => return Err(e),
-            Stop::Open(e) if !started => return Err(e),
-            Stop::Open(e) => e,
-            Stop::Lost(e) => {
+        let close = |open: Option<(Option<Channel>, amiquip::Connection)>| {
+            if let Some((channel, connection)) = open {
+                link::close(channel, connection, left_to_stop(link::CLOSE_WAIT));
+            }
+        };
+        let why = match ended {
+            Ok(()) => {
+                close(open);
+                return Ok(());
+            }
+            Err(Stop::Open(e)) if !started => return Err(e),
+            Err(Stop::Open(e)) => e,
+            Err(Stop::Lost(e)) => {
                 started = true;
                 e
             }
@@ -1058,20 +923,11 @@ fn keep_open(
             pause = FIRST_PAUSE;
         }
         eprintln!("[vejas-amqp] {why}; opening the connection again in {:.1}s", pause.as_secs_f32());
+        close(open);
         rest(pause, alive);
         pause = (pause * 2).min(MAX_PAUSE);
     }
     Ok(())
-}
-
-/// amqps:// → pure-Rust rustls over amiquip's mio stream (ADR-0026 Q1); amqp://
-/// → plaintext. Both avoid amiquip's native-tls (openssl-sys) default.
-fn open(url: &str) -> Result<Connection, String> {
-    if url.starts_with("amqps://") {
-        open_tls(url)
-    } else {
-        Connection::insecure_open(url).map_err(|e| e.to_string())
-    }
 }
 
 /// The URL as the log shows it: without its password.
@@ -1085,33 +941,6 @@ fn redact(url: &str) -> String {
         }
         _ => url.to_string(),
     }
-}
-
-/// Open an amqps:// connection with pure-Rust rustls TLS (ADR-0026 Q1). Minimal URL
-/// parse (amqps://[user:pass@]host[:port][/vhost]); trust roots come from
-/// VEJAS_AMQP_TLS_CA (a PEM, e.g. a self-signed broker) or the webpki roots, and the
-/// SNI defaults to the URL host (VEJAS_AMQP_TLS_SERVER_NAME overrides).
-fn open_tls(url: &str) -> Result<Connection, String> {
-    let rest = url.trim_start_matches("amqps://");
-    let (userinfo, hostpart) = rest.split_once('@').unwrap_or(("", rest));
-    let (user, pass) = match userinfo.split_once(':') {
-        Some((u, p)) => (u.to_string(), p.to_string()),
-        None if !userinfo.is_empty() => (userinfo.to_string(), String::new()),
-        None => ("guest".to_string(), "guest".to_string()),
-    };
-    let (hostport, vhost) = match hostpart.split_once('/') {
-        Some((hp, v)) if !v.is_empty() => (hp, v.to_string()),
-        Some((hp, _)) => (hp, "/".to_string()),
-        None => (hostpart, "/".to_string()),
-    };
-    let (host, port) = match hostport.split_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| "bad port in URL")?),
-        None => (hostport.to_string(), 5671),
-    };
-    let server_name = env("VEJAS_AMQP_TLS_SERVER_NAME").unwrap_or_else(|| host.clone());
-    let stream = tls::connect(&host, port, &server_name, env("VEJAS_AMQP_TLS_CA").as_deref())?;
-    let options = ConnectionOptions::default().auth(Auth::Plain { username: user, password: pass }).virtual_host(vhost);
-    Connection::insecure_open_stream(stream, options, ConnectionTuning::default()).map_err(|e| e.to_string())
 }
 
 // ───────────────────────── tests ─────────────────────────
@@ -1382,92 +1211,6 @@ mod tests {
         assert_eq!(s.queue.len(), 2, "unacked message returns to the queue");
     }
 
-    /// A broker that answers each publish as told, or has lost the connection.
-    #[derive(Default)]
-    struct FakeSink {
-        delivered: Vec<(Vec<u8>, String)>,
-        answer: Option<Answer>,
-        calls: usize,
-    }
-    impl AmqpSink for FakeSink {
-        fn publish(&mut self, body: &[u8], routing_key: &str, _properties: AmqpProperties) -> Result<Answer, String> {
-            self.calls += 1;
-            let answer = self.answer.clone().ok_or("connection closed by the broker")?;
-            if answer == Answer::Confirmed {
-                self.delivered.push((body.to_vec(), routing_key.to_string()));
-            }
-            Ok(answer)
-        }
-    }
-    fn answering(answer: Option<Answer>) -> FakeSink {
-        FakeSink { answer, ..Default::default() }
-    }
-
-    #[test]
-    fn sink_confirms_gate_the_bus_ack() {
-        let mut ok = answering(Some(Answer::Confirmed));
-        assert_eq!(deliver(&mut ok, b"x", "rk", AmqpProperties::default(), 1), Outcome::Ack);
-        assert_eq!(ok.delivered, vec![(b"x".to_vec(), "rk".to_string())]);
-
-        // a broker nack: not acked, it comes again when the ack wait runs out,
-        // and is never a dead letter
-        let mut refused = answering(Some(Answer::Refused));
-        for delivered in [1, MAX_DELIVERIES, MAX_DELIVERIES + 3] {
-            let outcome = deliver(&mut refused, b"y", "rk", AmqpProperties::default(), delivered);
-            assert!(matches!(outcome, Outcome::Leave(_)), "{outcome:?}");
-        }
-        assert!(refused.delivered.is_empty(), "nack'd publish never delivered");
-    }
-
-    #[test]
-    fn a_returned_message_goes_again_then_is_a_dead_letter_with_the_reason() {
-        let mut sink = answering(Some(Answer::Returned("312 NO_ROUTE".into())));
-        for delivered in 1..MAX_DELIVERIES {
-            assert_eq!(
-                deliver(&mut sink, b"m", "nobody", AmqpProperties::default(), delivered),
-                Outcome::Retry("the broker returned it: 312 NO_ROUTE".into())
-            );
-        }
-        match deliver(&mut sink, b"m", "nobody", AmqpProperties::default(), MAX_DELIVERIES) {
-            Outcome::DeadLetter(why) => assert!(why.contains("312 NO_ROUTE"), "{why}"),
-            other => panic!("{other:?}"),
-        }
-        assert!(sink.delivered.is_empty());
-    }
-
-    #[test]
-    fn a_routing_key_past_255_bytes_is_a_dead_letter_at_once() {
-        let mut sink = answering(Some(Answer::Confirmed));
-        let long = "k".repeat(300);
-        match deliver(&mut sink, b"m", &long, AmqpProperties::default(), 1) {
-            Outcome::DeadLetter(why) => assert!(why.contains("300 bytes"), "{why}"),
-            other => panic!("{other:?}"),
-        }
-        assert_eq!(sink.calls, 0, "never sent: the broker would close the connection");
-        // 255 bytes still go
-        assert_eq!(deliver(&mut sink, b"m", &"k".repeat(255), AmqpProperties::default(), 1), Outcome::Ack);
-    }
-
-    #[test]
-    fn a_lost_channel_reopens_and_the_message_is_not_acked() {
-        let mut lost = answering(None);
-        match deliver(&mut lost, b"m", "rk", AmqpProperties::default(), 1) {
-            Outcome::Reconnect(why) => assert!(why.contains("closed"), "{why}"),
-            other => panic!("{other:?}"),
-        }
-        // however many times it came: a lost connection is no message's fault
-        assert!(matches!(decide(Err("gone".into()), MAX_DELIVERIES + 1), Outcome::Reconnect(_)));
-    }
-
-    #[test]
-    fn a_confirm_is_matched_to_its_publish() {
-        let p = |delivery_tag, multiple| ConfirmPayload { delivery_tag, multiple };
-        assert!(confirms_tag(p(3, false), 3));
-        assert!(!confirms_tag(p(2, false), 3), "a late confirm of an earlier publish");
-        assert!(confirms_tag(p(4, true), 3));
-        assert!(!confirms_tag(p(2, true), 3));
-    }
-
     #[test]
     fn key_routes_needs_an_exchange() {
         let refused = check_sink(true, None, "q").unwrap_err();
@@ -1659,5 +1402,27 @@ mod tests {
         assert_eq!(redact("amqps://u:p@ss@broker/vh@x"), "amqps://u:***@broker/vh@x");
         assert_eq!(redact("amqp://broker:5672"), "amqp://broker:5672");
         assert_eq!(redact("amqp://user@broker"), "amqp://user@broker");
+    }
+
+    #[test]
+    fn a_sink_does_not_start_without_its_durable() {
+        assert_eq!(durable_of(Some("orders".into())), Ok("orders".into()));
+        assert!(durable_of(None).unwrap_err().contains("VEJAS_AMQP_DURABLE=vejas_amqp"));
+    }
+
+    #[test]
+    fn every_password_of_both_urls_is_masked() {
+        let secrets = secrets_of(&[("amqp://u:a%40b@broker", false), ("nats://t0ken@a:4222,nats://u:pw2@b", true)]);
+        let shown = |line: &str| secrets.iter().fold(line.to_string(), |line, s| line.replace(s.as_str(), "***"));
+        assert_eq!(shown("a%40b a@b t0ken pw2 broker"), "*** *** *** *** broker");
+        assert_eq!(secrets_of(&[("amqp://user@broker", false), ("127.0.0.1:4222", true)]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_headers_that_route_are_not_sent() {
+        let headers = [("CC", "a"), ("BCC", "b"), ("Cc", "c")].map(|(n, v)| (n.to_string(), v.to_string()));
+        let (properties, notes) = properties_of(&Envelope { headers: headers.to_vec(), ..Envelope::default() });
+        let names: Vec<&String> = properties.headers().iter().flatten().map(|(name, _)| name).collect();
+        assert_eq!((names, notes), (vec![&"Cc".to_string()], vec![Note::Routing]));
     }
 }
