@@ -191,7 +191,10 @@ proxy in front that lets the agent's network reach `/mcp` alone.
    shows the whole change before Approve, against the source the flow runs:
    every line it makes, raw, the characters that print nothing or move text
    shown as escapes, a character outside ASCII on a changed line marked, a
-   credential masked at its own value. A credential is masked when it is a
+   credential masked at its own value. While a unit's file that changed on
+   the disk waits for a reload, an approval that writes a file is refused
+   (409, the units named; `POST /reload`, then read the change again): the
+   proposal stays pending. A credential is masked when it is a
    string: a constant, or what the code gives a name that reads as a
    credential's (`apiToken = "…"`, `TOKEN = "…" + ""`, an f-string,
    `{password: "…"}`). No proposal changes one, and `GET /proposals` and
