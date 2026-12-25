@@ -150,17 +150,17 @@ impl Again<'_> {
 }
 
 /// The time a rebuilt engine is told, in the bus's nanoseconds: what the
-/// snapshot says that its engine had been told (`said`). A snapshot that does
-/// not say was taken at `taken_at`, and its engine had been told [`UNTOLD`]
-/// less if the unit had read by then all that was stored for it:
-/// `after_snapshot` is when its first message after the snapshot's own
-/// sequence arrived. Never past `unread`, when the first message that is still
-/// to be read arrived.
+/// snapshot says that its engine had been told (`said`), none when that is 0,
+/// for nothing. A snapshot that does not say, as one of an earlier release,
+/// was taken at `taken_at`, and its engine had been told [`UNTOLD`] less if the
+/// unit had read by then all that was stored for it: `after_snapshot` is when
+/// its first message after the snapshot's own sequence arrived. Never past
+/// `unread`, when the first message that is still to be read arrived.
 fn told(said: Option<i64>, taken_at: Option<i64>, after_snapshot: Option<i64>, unread: Option<i64>) -> Option<i64> {
     let by_then = taken_at
         .map(|taken_at| taken_at.saturating_sub(nanos(UNTOLD)))
         .filter(|&by| after_snapshot.is_none_or(|next| next >= by));
-    let told = said.or(by_then)?;
+    let told = said.or(by_then).filter(|&told| told > 0)?;
     Some(unread.map_or(told, |unread| told.min(unread)))
 }
 
@@ -305,6 +305,7 @@ mod tests {
             ("it does not, and all was read", None, taken, None, None, told_then),
             ("what came after it arrived later", None, taken, told_then, None, told_then),
             ("it was still in a backlog", None, taken, Some(9 * HOUR), None, None),
+            ("it says that nothing was told", Some(0), taken, None, None, None),
             ("no snapshot", None, None, None, Some(HOUR), None),
             ("a message still to be read", Some(8 * HOUR), taken, None, Some(7 * HOUR), Some(7 * HOUR)),
             ("one that arrived later", None, taken, None, Some(11 * HOUR), told_then),
@@ -440,7 +441,6 @@ mod tests {
         let of = |source: &str, before: i64| -> Vec<&'a Call> {
             held.iter().filter(|(at, message)| *at < before && message.as_ref().unwrap().0 == source).copied().collect()
         };
-        let read = |call: &&&Call| rule.contains(call.1.as_ref().unwrap().0);
         let last = ["A", "B", "C"].into_iter().filter(|source| rule.contains(source));
         let last: Vec<Option<i64>> = last.map(|source| of(source, i64::MAX).last().map(|call| call.0)).collect();
         let stored = if grace.is_none() { last.into_iter().min() } else { last.into_iter().max() }.flatten();
@@ -448,7 +448,8 @@ mod tests {
         let (Some(from), _) = since(program.reach().unwrap(), grace.unwrap_or_default(), stored, &now) else {
             return held.to_vec();
         };
-        let first: &Call = held.iter().find(read).unwrap_or(&held[0]);
+        // the engine here is fed every source, the rule's or not
+        let first: &Call = held[0];
         let again = |call: &&&Call| !std::ptr::eq(**call, first);
         let mut given = vec![first];
         for source in ["A", "B", "C"] {

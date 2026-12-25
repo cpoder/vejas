@@ -870,7 +870,8 @@ fn snapshot_unit(
         era: stand.era,
         looked: stand.read_to(),
         fed: stand.fed_before(),
-        told: stand.told,
+        // always said: 0 for nothing yet
+        told: Some(stand.told.unwrap_or(0)),
         state,
     };
     connectors::snapshot_put(&store.objects, &store.object, &snap)?;

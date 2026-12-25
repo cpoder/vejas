@@ -582,8 +582,9 @@ Three things can differ from a snapshot that is put back:
 
 - With no snapshot left in the store, nothing says what silence had closed
   near the last message the unit read, or after it: such an alert can come a
-  second time. Where it has the id it had, the stream drops the copy that comes
-  within its duplicate window ([next](#each-alert-once)).
+  second time. So can what silence raised since the last snapshot, when that
+  snapshot is lost too. Where an alert has the id it had, the stream drops the
+  copy that comes within its duplicate window ([next](#each-alert-once)).
 - A rule that was edited not long ago takes in what came before the edit too.
 - A sequence that the cap on open sequences let go of can be open again.
 

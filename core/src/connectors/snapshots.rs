@@ -36,9 +36,9 @@ pub struct Snapshot {
     /// leaves it aside.
     pub fed: Option<MessageMark>,
     /// The latest time its engine was told, in nanoseconds since 1970 on the
-    /// bus's clock: that a message came, or that nothing had by then. None in
-    /// a snapshot taken before snapshots said it, and where silence closes
-    /// nothing.
+    /// bus's clock: that a message came, or that nothing had by then. 0 when
+    /// it was told nothing, as where silence closes nothing; None only in a
+    /// snapshot taken before snapshots said it.
     pub told: Option<i64>,
     pub state: Vec<u8>,
 }
@@ -354,7 +354,7 @@ fn encode(snap: &Snapshot) -> Vec<u8> {
 
 /// A snapshot from what is stored. A header without `stream_created`, or
 /// without `stored`, of a snapshot taken before snapshots said it, reads as
-/// None, and so does one without `told`; one without `era` reads as the first,
+/// None, and so does one without `told`, which every snapshot taken now says; one without `era` reads as the first,
 /// one without `looked` as 0, and one without `fed` as one whose engine was
 /// fed the message at `seq`.
 fn decode(bytes: &[u8]) -> Result<Snapshot, String> {

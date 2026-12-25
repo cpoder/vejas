@@ -350,10 +350,11 @@ unit says how far it read:
   at. What the engine gives is dropped: it was published when the messages
   were read first. At the end the engine is told the time that it had been told
   last, which the snapshot's description says, so that what silence had closed
-  is closed. Where that is not said, it is a minute before the snapshot was
-  taken, if the unit had read by then all that was stored for it, and never
-  past the arrival of the first message still to be read. With no snapshot at
-  all, nothing is told. The unit then takes a
+  is closed. A snapshot always says it, also when its engine had been told
+  nothing. For one of an earlier release, which does not say, it is a minute
+  before the snapshot was taken, if the unit had read by then all that was
+  stored for it. It is never past the arrival of the first message still to be
+  read. With no snapshot at all, nothing is told. The unit then takes a
   snapshot, before it reads on.
 - *When not.* A rule with no such length (a window, a timer, a pattern without
   `within`, a trend) and a stream made again or cut back: the unit starts after
