@@ -214,7 +214,23 @@ pub(crate) fn bus_away() -> Option<u64> {
 pub(crate) fn bus_state() -> Value {
     let url = vejas_connector::bus_url!();
     let away = bus::away_since(&url);
-    json!({"connected": away.is_none(), "since": away, "error": bus::away_because(&url)})
+    let server = bus::connect(&url).ok().and_then(|bus| bus.server_version());
+    json!({"connected": away.is_none(), "since": away, "error": bus::away_because(&url), "server": server})
+}
+
+/// The oldest nats-server that gives the next dead letter of a queue from
+/// which letters were taken one by one; an older one can jump over one.
+const SERVER_FIRST_RIGHT: (u64, u64, u64) = (2, 10, 25);
+
+/// What the log says of a server older than that: nothing of a version that
+/// cannot be read.
+pub(crate) fn server_too_old(version: &str) -> Option<String> {
+    let mut parts = version.split(['.', '-', '+']).map(|part| part.parse::<u64>().ok());
+    let read = (parts.next()??, parts.next()??, parts.next()??);
+    let (major, minor, patch) = SERVER_FIRST_RIGHT;
+    (read < SERVER_FIRST_RIGHT).then(|| {
+        format!("[vejas] nats-server {version} is older than {major}.{minor}.{patch}: it can pass over dead letters that it holds; update it")
+    })
 }
 
 /// A unit's health as `/topology` and `/metrics` give it.
@@ -295,6 +311,16 @@ fn word(status: &str, troubled: bool, failed: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_older_than_the_first_right_one_is_said() {
+        for version in ["2.10.0", "2.10.24", "2.9.99", "1.4.1"] {
+            assert!(server_too_old(version).is_some_and(|line| line.contains(version) && line.contains("older than 2.10.25")), "{version}");
+        }
+        for version in ["2.10.25", "2.10.29", "2.11.0", "2.11.0-beta.1", "3.0.0", "", "2.10", "latest"] {
+            assert_eq!(server_too_old(version), None, "{version}");
+        }
+    }
 
     #[test]
     fn the_word_of_a_unit() {

@@ -552,6 +552,11 @@ impl Bus {
         wait(self.0.link.barrier())
     }
 
+    /// The server's version, as it said when the connection opened.
+    pub fn server_version(&self) -> Option<String> {
+        Some(self.0.link.client.server_info().version).filter(|version| !version.is_empty())
+    }
+
     /// The connection is up now. A write while it is down waits for it, as
     /// long as its own bound lets it, before it fails.
     pub fn connected(&self) -> bool {
