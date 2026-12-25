@@ -98,6 +98,15 @@ same way.
 A secrets path that is a link is followed: a set writes the file it points
 to, and the link stays.
 
+## At the doors that write
+
+`/file/set`, `/surface/set`, `/provision`, the version of a cluster and their
+MCP tools refuse a file whose constant, or a key of a document at any depth,
+reads as a credential's and holds a text that is not empty, unless its name
+holds `BODY` or `PAYLOAD`: give it with `secret()`, a template too. A file read
+from the disk runs as it is, and `check` and the log say the same words as a
+warning; an edit of another literal in it is taken.
+
 What keeps the rule real, rather than aspirational:
 
 - **One pattern, three enforcement points.** The credential-shaped-key
