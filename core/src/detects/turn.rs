@@ -15,7 +15,7 @@ pub(super) struct Books {
     /// so is raised again by a start from before it.
     pub(super) moved: bool,
     /// The dead letters the queue refused: no snapshot is taken past them.
-    pub(super) letters: Letters,
+    pub(super) letters: Letters<Unwritten>,
     /// When the last snapshot was taken, or tried.
     pub(super) last_try: Instant,
     /// How many the store refused since the last it took.

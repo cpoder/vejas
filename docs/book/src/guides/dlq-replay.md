@@ -72,9 +72,8 @@ stream made again inherits no failure, and it counts up to 16 failing
 messages at a time, each on its own. Every letter of a flow carries a fixed
 `Nats-Msg-Id`, made of the consumer that gave the message (named after the
 flow), the version and the message's stream, sequence and stored time, so that a runtime stopped between a letter and its
-ack writes no second one within the queue's duplicate window (2 minutes). A letter the queue refuses is tried again 1 s later, then 2,
-4 and so on up to 30 s, and its run counts as failed once. The flow keeps
-the messages in memory: a new version, a reload of the flow, or a restart
+ack writes no second one within the queue's duplicate window (2 minutes). The flow keeps
+the messages it panicked on in memory: a new version, a reload of the flow, or a restart
 of the runtime gives each two tries of its own. `last_error` says when a
 message became a letter, and `vejas_flow_panics_total` on `/metrics` counts
 these failures, each one a restart.
@@ -117,14 +116,45 @@ run's alerts leave, and each is a dead letter. A payload too large for a
 letter is cut to fit, and the letter says so (`"cut": true`): it can be read,
 not replayed.
 
+## When the queue refuses a letter
+
+A flow that the queue refuses a letter keeps the message in hand: in progress
+on the bus, not run again, and given to no other instance. It goes on with the
+messages behind. The letters that wait are tried again after 1 s, first to
+last, then 2, 4 and so on up to 30 s while the queue takes none. One that it
+refuses alone, for its size, stops none of the others. Once a letter is written
+its message is acked, and its trace gets a hop with `vejas.dlq`. Its run counts
+as failed once.
+
+The flow keeps 64 messages or 16 MB at most. At that bound it asks for no more
+messages until the queue takes a letter. While letters wait, `last_error` says
+why the oldest died, what the queue answers, when it is tried next and how many
+wait, and the log says it at the first refusal, then every minute at most. A
+stop of the flow or of the runtime gives the messages back: whoever reads them
+next runs each once more, and writes its letter. A flow that holds writes them
+meanwhile. One that calls a service that holds takes
+[one message at a time](../concepts/composition.md#while-a-system-is-down-the-hold), as
+any flow does after a hold: with a letter in hand it takes no new message until
+that letter is written.
+
+A detect unit keeps its letters the same way (with state), or gives the message
+back for the pause (without). A sink keeps its one message in hand.
+
+A letter is made to fit the server's limit for a message, or the queue's own
+(`max_msg_size` of its stream) when that is smaller. A long error is cut
+first. When the letter still does not fit it says `cut`: it is read, not
+replayed. The key and headers that came with the message go if the payload is
+then whole, or if they take over an eighth of the limit, then the payload keeps
+its beginning.
+
 ## What a letter keeps
 
 A letter holds the message as it came. `first_seen` is when the stream
 stored it, `dead_at` when it became a letter. `carried` holds its key, time,
-id and headers; a header given several times reads joined in
+id and headers, as a flow reads them in `envelope` (64 headers and 16 KB at
+most); a header given several times reads joined in
 `carried.headers`, and `carried.repeats` holds each value. `tracestate` is
-kept beside `traceparent`. A letter too large with one of the two trace
-fields goes without it.
+kept beside `traceparent`. A letter too large goes without its `tracestate`.
 
 A payload that is not UTF-8 text is held whole in `payload_base64`, beside
 `payload`, the text one can read. When both do not fit, `payload` keeps its
@@ -194,6 +224,23 @@ happens next is a flow or a sink like any other:
   cluster keeps its own window.
 - **It cannot feed itself.** A reader of these events that keeps failing
   dead-letters them, and those letters are not announced.
+- An event that could not be published counts again, and is tried 5 s later.
+  At a stop, the runtime publishes what its windows still hold.
+
+The queue keeps its last 100,000 letters and drops the oldest past that. The
+runtime looks at it every 30 s and says two things on the same subject:
+
+```json
+{"transition": "filling", "ts": 1793980000, "letters": 80000, "limit": 100000}
+{"transition": "dropped", "ts": 1793990000, "count": 120, "letters": 100000, "limit": 100000}
+```
+
+`filling` comes at 80 % of the bound, in letters or in bytes, and again only
+after the queue went under 70 %. `dropped` counts the letters a full queue
+dropped since it was last said, at most every ten minutes; letters that a purge
+or a replay of this runtime took away are not counted. Each has a
+`Nats-Msg-Id`, so that several instances leave one `filling` on the stream. An
+instance that starts later says it again while the queue is over 80 %.
 
 [`dlq_webhook.vjs.example`](https://github.com/cpoder/vejas/blob/master/docs/examples/dlq_webhook.vjs.example)
 posts the event to a URL: a chat channel, or a runner that starts your agent

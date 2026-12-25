@@ -34,6 +34,15 @@ vejas_agent_calls_total{outcome="door"} 3
 vejas_agent_calls_total{outcome="rate"} 0
 ```
 
+The dead-letter queue, looked at every 30 s:
+
+- `vejas_dead_letter_queue_letters`: letters it holds.
+- `vejas_dead_letter_queue_limit`: letters it holds at most.
+- `vejas_dead_letter_queue_dropped_total`: letters it dropped, being full, as this runtime saw it.
+- `vejas_dead_letters_refused_total{unit}`: writes of a letter that it refused, by a flow, a rule, a sink or `kafka-in`; a letter tried again counts again.
+
+`/topology` and `vejas_topology` give `dead_letters`: `letters`, `limit` and `oldest`, when the stream stored its first (epoch seconds); null before there is a queue.
+
 The Kafka units are counted by unit:
 
 - `vejas_kafka_records_in_total`: records `kafka-in` read.
