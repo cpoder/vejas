@@ -105,16 +105,14 @@ pub fn compute(op: &BinOp, a: &Number, b: &Number) -> Value {
         return Value::Null;
     }
     // two integers whose result fits, the other usual case
-    if let (Some(a), Some(b)) = (a.as_i64(), b.as_i64()) {
-        let whole = match op {
-            BinOp::Add => a.checked_add(b),
-            BinOp::Sub => a.checked_sub(b),
-            BinOp::Mul => a.checked_mul(b),
-            _ => None,
-        };
-        if let Some(whole) = whole {
-            return whole.into();
-        }
+    let whole = a.as_i64().zip(b.as_i64()).and_then(|(a, b)| match op {
+        BinOp::Add => a.checked_add(b),
+        BinOp::Sub => a.checked_sub(b),
+        BinOp::Mul => a.checked_mul(b),
+        _ => None,
+    });
+    if let Some(whole) = whole {
+        return whole.into();
     }
     let exact = decimal(a).zip(decimal(b)).and_then(|(a, b)| match op {
         BinOp::Add => aligned(a, b).and_then(|(a, b, k)| Some(of_decimal(a.checked_add(b)?, k))),
@@ -125,11 +123,7 @@ pub fn compute(op: &BinOp, a: &Number, b: &Number) -> Value {
             let (a, b, _) = aligned(a, b)?;
             (a.unsigned_abs() < EXACT && b.unsigned_abs() < EXACT).then(|| {
                 let q = a as f64 / b as f64;
-                if q.fract() == 0.0 {
-                    of_decimal(q as i128, 0)
-                } else {
-                    num(q)
-                }
+                if q.fract() == 0.0 { Value::from(q as i64) } else { num(q) }
             })
         }
     });
@@ -163,8 +157,7 @@ pub fn round(x: &Number, places: i32) -> Value {
     let q = m / p + if rest >= p.unsigned_abs() - rest { m.signum() } else { 0 };
     match u32::try_from(places) {
         Ok(places) => of_decimal(q, places),
-        // `q` is 0 unless `10^-places` is of the size of `m`
-        Err(_) if q == 0 => of_decimal(0, 0),
+        // no more than `dropped`, whose power fits
         Err(_) => of_decimal(q * 10i128.pow(places.unsigned_abs()), 0),
     }
 }
