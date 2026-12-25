@@ -1793,11 +1793,12 @@ the demo, of the book and of the e2e suites give the results they gave.
 - **A dead letter that the queue refuses waits in hand, and the queue says
   how full it is** (ADR-0015, amendment G). A flow keeps the message of a
   refused letter in progress and goes on: it is not run again nor given to
-  another instance, the oldest letter is tried after 1, 2, 4 … 30 s, and
-  once one is taken the others are written at once, in order. It keeps 64
-  messages or 16 MB, then asks for no more. A stop gives them back. A letter
-  over the server's limit drops the carried key and headers, then keeps 1 KB
-  of its error. `/metrics` has `vejas_dead_letter_queue_letters`, `_limit`,
+  another instance, and the letters that wait are tried after 1, 2, 4 …
+  30 s, in order; one refused for its size stops none of the others. It
+  keeps 64 messages or 16 MB, then asks for no more. A stop gives them back.
+  A letter is made to fit the server's limit, or the smaller `max_msg_size`
+  of the queue's stream: large headers go before the payload is cut.
+  `/metrics` has `vejas_dead_letter_queue_letters`, `_limit`,
   `_dropped_total` and `vejas_dead_letters_refused_total{unit}`, the
   topology has `dead_letters`, and `<root>.dlq.events` says `filling` at 80 %
   of the queue's bound and `dropped` when a full queue lost its oldest. A

@@ -312,8 +312,10 @@ struct Parked {
     consumer: Option<String>,
     // An emit a stream refused: its replay is for every reader of the subject.
     emit: bool,
-    // The payload was cut to fit the letter: it can be read, not replayed.
+    // The letter does not hold the message whole: it can be read, not replayed.
     cut: bool,
+    // It never held it: the source left the message where it came from.
+    unkept: bool,
     // The key, headers, time and id the message came with (ADR-0042).
     carried: vejas_connector::Envelope,
 }
@@ -333,17 +335,18 @@ fn parked(says: &Value) -> Result<Parked, String> {
         consumer: says["consumer"].as_str().map(str::to_string),
         emit: says["emit"].as_bool().unwrap_or(false),
         cut: says["cut"].as_bool().unwrap_or(false),
+        unkept: says["from"].is_object(),
         carried: vejas_connector::Envelope::from_kept(&says["carried"]),
     })
 }
 
 /// Why a letter cannot be replayed as it is, when it cannot.
 fn not_replayable(letter: &Parked, seq: u64, units: &HashSet<String>) -> Option<String> {
-    let Parked { subject, payload, original, unit, emit, cut, .. } = letter;
+    let Parked { subject, payload, original, unit, emit, cut, unkept, .. } = letter;
     if subject.is_empty() {
         return Some(format!("seq {seq}: the letter names no subject. Discard it."));
     }
-    if *cut && payload.is_empty() {
+    if *unkept && payload.is_empty() {
         // a message the bus refused for good at a source: the broker
         // kept it, in the dead-letter exchange of its queue if it has one
         return Some(format!(
@@ -356,7 +359,7 @@ fn not_replayable(letter: &Parked, seq: u64, units: &HashSet<String>) -> Option<
             None => String::new(),
         };
         return Some(format!(
-            "seq {seq}: the letter holds only the start of a payload too large to keep whole, so a replay would send another event.{kept} Discard the letter."
+            "seq {seq}: the letter holds only a part of a message too large to keep whole, so a replay would send another event.{kept} Discard the letter."
         ));
     }
     // An emit a stream refused is for every reader of its subject: no unit

@@ -182,7 +182,7 @@ mod tests {
             created: Some(1),
             first_stored: None,
         };
-        bus::Fill { state, bytes, max_msgs: Some(100), max_bytes: Some(1000) }
+        bus::Fill { state, bytes, max_msgs: Some(100), max_bytes: Some(1000), max_msg_size: None }
     }
 
     #[test]

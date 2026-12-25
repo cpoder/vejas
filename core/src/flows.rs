@@ -422,7 +422,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             let dead = dead_letter(&unit, &owed, &msg, mark, 1, &err, &carried);
                             let said = match &dead {
                                 Ok(()) => format!("{err} — dead-lettered"),
-                                Err(de) => format!("{err}, and its dead letter failed: {de}; it waits in hand"),
+                                Err(de) => unwritten(&err, de),
                             };
                             record_trace(&handle.spec.name, &msg.subject, false,
                                 Some(said), vec![], prev, None, Some(&hop), msg.delivery());
@@ -649,7 +649,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                     }
                                     Err(de) => {
                                         record_trace(&handle.spec.name, &msg.subject, false,
-                                            Some(format!("{e}, and its dead letter failed: {de}; it waits in hand")),
+                                            Some(unwritten(&e, &de)),
                                             vec![], String::new(), Some((&msg.data, &event)), Some(&hop), msg.delivery());
                                         counted.ended(&msg, runs, left);
                                         refused = Some(de);

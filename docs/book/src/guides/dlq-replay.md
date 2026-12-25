@@ -120,9 +120,11 @@ not replayed.
 
 A flow that the queue refuses a letter keeps the message in hand: in progress
 on the bus, not run again, and given to no other instance. It goes on with the
-messages behind. The oldest letter is tried again after 1 s, then 2, 4 and so
-on up to 30 s; once the queue takes one, the others are written at once, first
-to last, and their messages acked. Its run counts as failed once.
+messages behind. The letters that wait are tried again after 1 s, first to
+last, then 2, 4 and so on up to 30 s while the queue takes none. One that it
+refuses alone, for its size, stops none of the others. Once a letter is written
+its message is acked, and its trace gets a hop with `vejas.dlq`. Its run counts
+as failed once.
 
 The flow keeps 64 messages or 16 MB at most. At that bound it asks for no more
 messages until the queue takes a letter. While letters wait, `last_error` says
@@ -137,18 +139,21 @@ with letters in hand takes no new message until they are written.
 A detect unit keeps its letters the same way (with state), or gives the message
 back for the pause (without). A sink keeps its one message in hand.
 
-A letter is made to fit the server's limit: its payload is cut first, then the
-key and headers that came with the message go, then its error is cut to 1 KB.
-Such a letter says `cut`: it is read, not replayed.
+A letter is made to fit the server's limit for a message, or the queue's own
+(`max_msg_size` of its stream) when that is smaller. A long error is cut
+first. When the letter still does not fit it says `cut`: it is read, not
+replayed. The key and headers that came with the message go if the payload is
+then whole, or if they take over an eighth of the limit, then the payload keeps
+its beginning.
 
 ## What a letter keeps
 
 A letter holds the message as it came. `first_seen` is when the stream
 stored it, `dead_at` when it became a letter. `carried` holds its key, time,
-id and headers; a header given several times reads joined in
+id and headers, as a flow reads them in `envelope` (64 headers and 16 KB at
+most); a header given several times reads joined in
 `carried.headers`, and `carried.repeats` holds each value. `tracestate` is
-kept beside `traceparent`. A letter too large with one of the two trace
-fields goes without it.
+kept beside `traceparent`. A letter too large goes without its `tracestate`.
 
 A payload that is not UTF-8 text is held whole in `payload_base64`, beside
 `payload`, the text one can read. When both do not fit, `payload` keeps its

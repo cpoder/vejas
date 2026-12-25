@@ -9,6 +9,9 @@ pub(crate) fn refusal_pause(tries: u32) -> Duration {
     Duration::from_secs(1u64 << tries.saturating_sub(1).min(5)).min(Duration::from_secs(30))
 }
 
+/// How long the letters behind a refused one are tried for, in one turn.
+const TURN: Duration = Duration::from_secs(1);
+
 /// The letters that wait, each a `K`, in the stream's order.
 pub(crate) struct Letters<K> {
     kept: BTreeMap<MessageMark, K>,
@@ -71,20 +74,27 @@ impl<K> Letters<K> {
     }
 
     /// Give each letter that waits to `write`, in the stream's order: one that
-    /// it takes is kept no longer. It stops at the first the queue refuses,
-    /// with its words.
+    /// it takes is kept no longer. One that the queue refuses waits, and those
+    /// behind it are tried all the same, for what is refused may be that letter
+    /// alone. A queue that does not answer is asked no more in this turn. What
+    /// it says of the first refused, when some are.
     pub(crate) fn write_each(&mut self, mut write: impl FnMut(MessageMark, &mut K) -> Result<(), String>) -> Result<(), String> {
-        while let Some(mut first) = self.kept.first_entry() {
-            let mark = *first.key();
-            if let Err(refusal) = write(mark, first.get_mut()) {
-                self.put_off();
-                return Err(refusal);
+        let (began, before) = (Instant::now(), self.kept.len());
+        let mut refused = None;
+        self.kept.retain(|mark, letter| {
+            if refused.is_some() && began.elapsed() >= TURN {
+                return true;
             }
-            first.remove();
+            write(*mark, letter).map_err(|refusal| refused.get_or_insert(refusal)).is_err()
+        });
+        // a queue that takes letters is asked again soon
+        if self.kept.len() < before {
+            self.tries = 0;
         }
-        self.tries = 0;
         self.next = None;
-        Ok(())
+        let Some(refusal) = refused else { return Ok(()) };
+        self.put_off();
+        Err(refusal)
     }
 
     /// Every letter that waits, the oldest first.
@@ -114,25 +124,44 @@ mod tests {
     }
 
     #[test]
-    fn letters_are_written_first_to_last_up_to_the_first_refused() {
+    fn letters_are_written_first_to_last_and_one_refused_stops_no_other() {
         let mark = |seq| MessageMark { seq, stored: None };
         let mut letters = Letters::default();
-        for seq in [3, 1, 2] {
+        for seq in [3, 1, 4, 2] {
             letters.keep(mark(seq), seq);
         }
         assert!(!letters.due() && letters.wait().is_some());
+        // a queue that takes none is asked less and less often
+        assert_eq!(letters.write_each(|_, seq| Err(format!("full {seq}"))), Err("full 1".to_string()));
+        assert_eq!((letters.len(), letters.pause().as_secs()), (4, 2));
+        // one that takes some, soon again
         let mut written = Vec::new();
         let refused = letters.write_each(|_, &mut seq| {
-            if seq == 3 {
-                return Err("full".to_string());
+            if seq == 2 {
+                return Err("too large".to_string());
             }
             written.push(seq);
             Ok(())
         });
-        assert_eq!((refused, written, letters.len()), (Err("full".to_string()), vec![1, 2], 1));
-        assert_eq!(letters.pause().as_secs(), 2);
+        assert_eq!((refused, written, letters.len()), (Err("too large".to_string()), vec![1, 3, 4], 1));
+        assert_eq!(letters.pause().as_secs(), 1);
         assert_eq!(letters.write_each(|_, _| Ok(())), Ok(()));
         assert!(letters.is_empty() && letters.wait().is_none());
         assert_eq!(letters.pause().as_secs(), 1);
+    }
+
+    #[test]
+    fn a_queue_that_does_not_answer_is_asked_once_a_turn() {
+        let mut letters = Letters::default();
+        for seq in 1..=3 {
+            letters.keep(MessageMark { seq, stored: None }, ());
+        }
+        let mut asked = 0;
+        let refused = letters.write_each(|_, _| {
+            asked += 1;
+            thread::sleep(TURN);
+            Err("no answer".to_string())
+        });
+        assert_eq!((refused, asked, letters.len()), (Err("no answer".to_string()), 1, 3));
     }
 }
