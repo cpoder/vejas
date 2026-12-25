@@ -15,8 +15,8 @@ vejas-runtime check my-root
 ```
 
 Each refused file is a line that says why. Correct a copy and keep the files
-of 0.8.0: [the way back](#the-way-back) wants them. Set `VEJAS_SUBJECT_ROOT` for the command when yours is not `vx`. `check`
-does not read the runtime's environment: see the settings under
+of 0.8.0: [the way back](#the-way-back) wants them. Set `VEJAS_SUBJECT_ROOT`
+for the command when yours is not `vx`. `check` does not read the runtime's environment: see the settings under
 [Flows and connectors](#flows-and-connectors).
 
 A NATS user with a publish allow-list needs more subjects than with 0.8.0. Add
@@ -132,7 +132,7 @@ Stop every 0.8.0 instance before the first new one starts.
   give one match more or one less.
 - An absence that was open waits for its whole `within` again, once.
 - A deployment whose stream is not `VEJAS` does not take over the detect state
-  ([several runtimes](../concepts/detects.md#several-runtimes)).
+  of 0.8.0 ([several runtimes](../concepts/detects.md#several-runtimes)).
 - A poll or a timer waits for its turn
   ([schedule](../concepts/connectors.md#the-schedule-of-a-poll-and-of-a-timer)).
 - In a cluster, a version promoted with 0.8.0 stops running: promote it again
