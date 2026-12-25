@@ -260,6 +260,14 @@ lim=$(nats -s $URL stream info VEJAS --json 2>/dev/null | python3 -c 'import jso
 [ "$lim" = "7200000000000 12345" ] && ok "a new age changes the age only: 2 h, max_msgs still 12345" || ko "VEJAS max_age and max_msgs are $lim"
 c=$(call "http://127.0.0.1:8793/metrics"); [ "$c" = "200" ] && ok "GET /metrics: 200" || ko "GET /metrics answered $c"
 c=$(call "http://127.0.0.1:8793/"); grep -q "const PUBLIC = 'false' === 'true'" "$S/body" && ok "the page carries no read-only flag" || ko "the flag is wrong ($c)"
+kill $RT2; wait $RT2 2>/dev/null; RT2=
+
+echo "── a mode that is neither on nor off: on, and the log says why"
+NATS_URL=$URL VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1:8793 VEJAS_PUBLIC=maybe "$BIN" > "$S/rt2.log" 2>&1 & RT2=$!
+for _ in $(seq 1 100); do curl -sf -o /dev/null "http://127.0.0.1:8793/healthz" && break; sleep 0.1; done
+c=$(call "http://127.0.0.1:8793/healthz"); [ "$c" = "200" ] && ok "it serves: GET /healthz 200" || ko "GET /healthz answered $c: $(tail -3 "$S/rt2.log")"
+c=$(call "http://127.0.0.1:8793/metrics"); refused "$c" && ok "the mode is on: GET /metrics 404" || ko "GET /metrics answered $c"
+grep -qF 'VEJAS_PUBLIC="maybe" is neither on nor off; on' "$S/rt2.log" && ok "the log says why" || ko "no line about the value: $(head -5 "$S/rt2.log")"
 
 echo
 [ $fail = 0 ] && echo "PUBLIC MODE HOLDS" || { echo "PUBLIC MODE BROKEN"; tail -20 "$S/rt.log"; }

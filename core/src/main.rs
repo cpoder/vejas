@@ -172,6 +172,9 @@ fn log_line(line: &str) -> String {
 fn main() {
     // before the first line: the log is masked as the trace record is
     vejas_connector::said::mask_with(log_line);
+    // read before anything else writes a line: a line written by the masks'
+    // own first reading of it would be withheld
+    public::on();
     // before anything starts: no child yet, and no credential read
     #[cfg(target_os = "linux")]
     not_dumpable();
