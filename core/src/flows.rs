@@ -371,15 +371,14 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             // — publish before ack, nak if the DLQ write fails.
                             let err = format!("bad json: {e}");
                             eprintln!("[vejas] {}: {err}", handle.spec.name);
-                            let delivered =
-                                msg.delivery().map(|i| i.delivered).unwrap_or(1);
                             let prev: String =
                                 String::from_utf8_lossy(&msg.data).chars().take(160).collect();
                             metrics::observe(&handle.spec.name, false, 0, 0.0);
                             let dead = connectors::to_dlq(&js, &connectors::Died {
                                 unit: &handle.spec.name,
                                 subject: &msg.subject,
-                                attempts: delivered,
+                                // tried this once: no later try can read it
+                                attempts: 1,
                                 error: &err,
                                 payload: &msg.data,
                                 version: &flow_version,

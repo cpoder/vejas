@@ -21,6 +21,8 @@
 #                    away for longer than the ack wait: the flow holds it
 #                    again each time, writes no letter, and it is out once
 #                    when the system answers
+#   R7 not JSON      a message that was delivered before and is not JSON: a
+#                    letter with attempts 1
 #
 # Throwaway nats(-js)+runtime+system on their own ports; teardown by captured
 # PID.
@@ -177,7 +179,7 @@ ask STREAM.INFO.TRUNS_DLQ | python3 -c 'import json,sys; sys.exit(0 if json.load
   || bad "a letter before the sixth run ended"
 start_rt
 eventually 60 has_letter flow:pay && ok "a dead letter" || bad "no letter"
-letter flow:pay | matches -F '5 at least 5 runs of it began, and the last did not end' && ok "it says what is known" || bad "letter: $(letter flow:pay)"
+letter flow:pay | matches -F '5 at least 5 runs of it began, and the last did not end' && letter flow:pay | matches -F 'look for its output before you replay it' && ok "it says what is known" || bad "letter: $(letter flow:pay)"
 eventually 30 is_stored vxr.paid 3 && ok "the orders behind it are out" || bad "paid: $(stored vxr.paid)"
 [ "$(called /pay/stuck)" = 6 ] && ok "not run again" || bad "$(called /pay/stuck) runs"
 [ "$(called /pay/second)" = 1 ] && [ "$(called /pay/third)" = 1 ] && ok "once each" || bad "second or third ran twice"
@@ -210,6 +212,15 @@ eventually 30 is_status ship held && ok "held again once the bus is back" || bad
 rm "$DOWN"
 eventually 30 is_stored vxr.shipped 1 && ok "out once the system answers" || bad "shipped: $(stored vxr.shipped)"
 [ -z "$(letter flow:ship)" ] && ok "no letter" || bad "letter: $(letter flow:ship)"
+
+echo "R7 not JSON"
+kill_rt
+pub vxr.in 'not json'
+# a delivery that no run followed
+"$NATS" -s "$URL" consumer next TRUNS flow_once --no-ack > /dev/null 2>&1 || bad "not delivered"
+start_rt
+eventually 30 has_letter flow:once || bad "no letter"
+letter flow:once | matches '^1 bad json' && ok "attempts 1" || bad "letter: $(letter flow:once)"
 
 [ "$fail" = 0 ] && echo "PASS flow-runs" || echo "FAIL flow-runs"
 exit "$fail"

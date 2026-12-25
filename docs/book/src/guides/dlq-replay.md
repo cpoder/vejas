@@ -42,11 +42,14 @@ acknowledged. The five tries, `ATTEMPTS`, the delivery a `catch` waits for and
 the letter's `attempts` go by that count. After five runs marked, with the
 message still there, the flow writes its letter without running it:
 `at least 5 runs of it began, and the last did not end: the process stopped, or
-was stopped, during it`. This is what becomes of a message whose run ends the
-process, for want of memory for instance. The run of a first delivery is marked
-only when it fails, so the process may stop six times on one message before it
-is a letter. Meanwhile its flow waits, as the message comes back first and runs
-alone, while the other flows run. A run that a stop cuts
+was stopped, during it, or its instance lost the bus: look for its output before
+you replay it`. This is what becomes of a message whose run ends the process,
+for want of memory for instance. The run of a first delivery is marked only when
+it fails, so the process may stop six times on one message before it is a
+letter. A flow that takes one message at a time across instances waits
+meanwhile, as the message comes back first and runs alone. Any other flow goes
+on with the messages behind, and runs it again, alone, when it comes back after
+its ack wait. The other flows run. A run that a stop cuts
 (`VEJAS_STOP_SECS`) began, and counts. A message held while a system is down
 counts no run for its hold. A message that is in the middle of its run when
 another one ends the process counts that run too; its letter can be replayed.
