@@ -292,6 +292,7 @@ impl Meter {
     }
 
     /// The run ended: what it added to the process's count is given back.
+    #[inline]
     pub fn release(&mut self) {
         if self.shared > 0 {
             self.pool.give(std::mem::take(&mut self.shared));
@@ -300,11 +301,20 @@ impl Meter {
 
     /// The process's count follows the run's `held`: refused when more would
     /// take what the runs hold together past its bound.
+    #[inline]
     fn share(&mut self, held: usize) -> Result<(), String> {
         let step = held & !(SHARED_STEP - 1);
+        if step == self.shared {
+            return Ok(());
+        }
+        self.reshare(step)
+    }
+
+    #[cold]
+    fn reshare(&mut self, step: usize) -> Result<(), String> {
         if step < self.shared {
             self.pool.give(self.shared - step);
-        } else if step > self.shared && !self.pool.take(step - self.shared) {
+        } else if !self.pool.take(step - self.shared) {
             let _ = CROWDED.try_with(|crowded| crowded.set(true));
             let max = self.pool.max() >> 20;
             return Err(self.refuse(format!(

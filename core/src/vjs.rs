@@ -3950,6 +3950,7 @@ pub fn run_with(prog: &Program, event: &Value, given: Map<String, Value>, engine
 }
 
 /// A run on the engine's meter as it stands.
+#[inline]
 fn run_on(prog: &Program, event: &Value, given: Map<String, Value>, engine: &mut Engine) -> Result<Ctx, String> {
     let mut vars = Map::new();
     if let Value::Object(obj) = event {
