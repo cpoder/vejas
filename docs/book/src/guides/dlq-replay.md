@@ -131,10 +131,11 @@ messages until the queue takes a letter. While letters wait, `last_error` says
 why the oldest died, what the queue answers, when it is tried next and how many
 wait, and the log says it at the first refusal, then every minute at most. A
 stop of the flow or of the runtime gives the messages back: whoever reads them
-next runs each once more, and writes its letter. A flow that
-[holds](../concepts/flows.md) writes them meanwhile. After a hold its consumer
-takes one message at a time, so that a flow with letters in hand takes no new
-message until they are written.
+next runs each once more, and writes its letter. A flow that holds writes them
+meanwhile. One that calls a service that holds takes
+[one message at a time](../concepts/composition.md#while-a-system-is-down-the-hold), as
+any flow does after a hold: with a letter in hand it takes no new message until
+that letter is written.
 
 A detect unit keeps its letters the same way (with state), or gives the message
 back for the pause (without). A sink keeps its one message in hand.
@@ -238,7 +239,8 @@ runtime looks at it every 30 s and says two things on the same subject:
 after the queue went under 70 %. `dropped` counts the letters a full queue
 dropped since it was last said, at most every ten minutes; letters that a purge
 or a replay of this runtime took away are not counted. Each has a
-`Nats-Msg-Id`, so that several instances leave one `filling` on the stream.
+`Nats-Msg-Id`, so that several instances leave one `filling` on the stream. An
+instance that starts later says it again while the queue is over 80 %.
 
 [`dlq_webhook.vjs.example`](https://github.com/cpoder/vejas/blob/master/docs/examples/dlq_webhook.vjs.example)
 posts the event to a URL: a chat channel, or a runner that starts your agent

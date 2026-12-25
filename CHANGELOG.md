@@ -433,7 +433,9 @@ the demo, of the book and of the e2e suites give the results they gave.
   text is held whole in `payload_base64` and replayed byte for byte;
   `GET /dlq`, `vejas_dlq` and the panel show its length in `bytes`. A letter
   keeps when the stream stored the message (`first_seen`), its `tracestate`
-  and each value of a header given several times.
+  and each value of a header given several times. A letter that an earlier
+  version wrote of such a payload holds U+FFFD in place of its bytes, and is
+  replayed with it.
 - **A replay is the same event, once.** A flow reads the same `envelope.id`
   as at the first delivery. The stream keeps one of two replays of a letter
   sent within its duplicate window, and a letter that was sent again but
