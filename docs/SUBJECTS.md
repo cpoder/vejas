@@ -96,10 +96,12 @@ letters (`<stream>_DLQ`, ADR-0015), `vxaudit.>` for the promote audit trail
 
 ## Durable consumers
 
-A flow, a sink, `kafka-out` and a detect unit without state read the bus
-stream through durable consumers that the instances of a deployment share.
-An instance never changes what one of them reads, so two versions of a unit,
-as a rolling deploy runs them, each read their own subjects.
+The runtime's flows, sinks, `kafka-out` and detect units without state read
+the bus stream through durable consumers that the instances of a deployment
+share. An instance never changes what one of them reads, so two versions of a
+unit, as a rolling deploy runs them, each read their own subjects. (The sinks
+of the AMQP and IBM MQ bridges, processes of their own, give their durable the
+subject of the day.)
 
 - A unit's own durable is its name with `_` for `:` and `.` (and for `-`, a
   connector's): `flow_orders`, `detect_shop_pairs`, `connector_crm_out`. It
@@ -110,18 +112,25 @@ as a rolling deploy runs them, each read their own subjects.
   `flow-orders-b3011a2e0b62`). It starts after where the unit stands. That is
   asked for each part of the subject that a durable of the unit reads, a
   wildcard included: a part is read as far as the furthest of the durables
-  that read all of it, which is the stream's end for one that was asked for
-  messages and has nothing left, else its last ack. The new durable starts
+  that read all of it, which is the stream's end for one that has nothing left
+  and was asked for messages or made 30 seconds ago or more, else its last ack
+  (or where it was made, if it acked nothing). The new durable starts
   after the part that is read the least, or after the furthest of all the
   unit's durables when none reads any of the subject. Its metadata names the
   unit (`vejas_unit`, NATS 2.10 or newer).
 - A durable whose subject the unit does not read any more keeps its place,
   and a unit that reads that subject again goes on from there. The log says
-  so at a start of a version that reads a durable of a subject, when no
-  instance pulls on the one that is kept. After going back to the first
-  version, which reads the unit's own durable alone, `nats consumer ls
-  <stream>` shows what is left of the other. `nats consumer rm <stream>
-  <name>` forgets it.
+  so at a start of a version that reads a durable of a subject, when no pull
+  waits on the one that is kept and nothing was delivered nor acked there for
+  a minute. After going back to the first version, which reads the unit's own
+  durable alone, `nats consumer ls <stream>` shows what is left of the other.
+  `nats consumer rm <stream> <name>` forgets it, once no instance runs the
+  version that reads it. A detect unit with state deletes the durables of the
+  version without, and the places kept with them.
+- A durable that is removed by hand is made again by the rule above: when
+  another durable of the unit is read to the end, at the stream's end, so what
+  came on its subject in between is read by nobody. To have a flow or a sink
+  read its subjects again, stop it and remove all its durables.
 
 A NATS user with a publish allow-list needs, for these units (`<stream>` is
 `VEJAS` by default): `$JS.API.CONSUMER.INFO.<stream>.*`,

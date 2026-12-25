@@ -348,16 +348,19 @@ the demo, of the book and of the e2e suites give the results they gave.
   reads, `<kind>-<name>-<12 hex>` (`flow-orders-b3011a2e0b62`), which starts
   after where the unit stands. A durable whose subject a version does not read
   keeps its place, the log says so at a start of the version that reads a
-  durable of a subject, and a version put back goes on from there;
+  durable of a subject once nothing was read there for a minute, and a version
+  put back goes on from there;
   `nats consumer rm` forgets it. So a unit that comes back to a subject after
   a month reads that month. A unit whose subjects do not change reads what it
   read, through the same durable. A replay of a dead letter asks which
   subjects the unit reads now. `e2e/subject-change.sh` runs it.
-- **Breaking, for a NATS user with a list of permissions**: a unit whose
-  subjects change makes a consumer of another name and asks for the names of
-  the stream's consumers. Give it `$JS.API.CONSUMER.NAMES.<stream>`, and the
-  create, info and pull requests and the acks of any consumer of the bus
-  stream (`docs/SUBJECTS.md`).
+- **Breaking, for a NATS user with a list of permissions**: a new flow or
+  sink, and a unit whose subjects change, ask where the stream ends
+  (`$JS.API.STREAM.INFO.<stream>`). A unit whose subjects change makes a
+  consumer of another name and asks for the names of the stream's consumers
+  (`$JS.API.CONSUMER.NAMES.<stream>`). Give it those, and the create, info and
+  pull requests and the acks of any consumer of the bus stream
+  (`docs/SUBJECTS.md`).
 - **Breaking: two event types of a detect unit on overlapping subjects do not
   load.** `vpl-check` and the start name both types and both subjects. Read
   them as one type and tell them apart with `.where()`. One type on two
