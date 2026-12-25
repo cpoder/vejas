@@ -38,6 +38,10 @@ long-running command, as in `CMD = "exec kcat …"`, is still a good habit,
 since it spares a shell that only waits, but the stop no longer needs it
 to reach the program.
 
+A command that leaves processes behind wants an init in a container
+(`docker run --init`, or `init: true` in Compose): the runtime reaps those of a
+group it stops, and no others.
+
 What a stop does not reach:
 
 - A `kill -9` of the runtime stops no command. They run on, as they did

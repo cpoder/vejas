@@ -7,11 +7,11 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Output};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
 use nix::sys::signal::{killpg, Signal};
-use nix::sys::wait::{waitid, Id, WaitPidFlag, WaitStatus};
+use nix::sys::wait::{waitid, waitpid, Id, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
 
 /// The variables of the runtime's own that hold a credential, or may hold one
@@ -130,6 +130,23 @@ fn kill_group(id: u32) {
     let _ = killpg(Pid::from_raw(id as i32), Signal::SIGKILL);
 }
 
+/// Reap what a killed group left to this process: where the runtime is the
+/// first one of its container, with no init, the processes the shell had
+/// started become its children, and would stay dead and listed. Where an init
+/// has them there is none to wait for. It takes no other group's processes.
+fn reap_orphans(group: u32) {
+    let group = Pid::from_raw(-(group as i32));
+    let until = Instant::now() + Duration::from_millis(200);
+    loop {
+        match waitpid(group, Some(WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::StillAlive) if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+            Ok(WaitStatus::StillAlive) => break,
+            Ok(_) | Err(Errno::EINTR) => {}
+            Err(_) => break,
+        }
+    }
+}
+
 /// A command `shell` started. `stop`, or a drop, kills its whole group and
 /// then reaps the shell, and the runtime's stop kills the groups still
 /// there (`stop_commands`).
@@ -196,6 +213,7 @@ impl Group {
         if self.status.is_none() {
             kill_group(self.child.id());
             let _ = self.reap();
+            reap_orphans(self.child.id());
         }
     }
 
