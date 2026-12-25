@@ -74,6 +74,11 @@ fn decimal(n: &Number) -> Option<(i128, u32)> {
 /// The number that is `m / 10^k`: an integer when it is whole and fits one,
 /// else the nearest float.
 fn of_decimal(mut m: i128, mut k: u32) -> Value {
+    // the usual case, without the arithmetic of `i128`: one division rounds
+    // once, and a whole quotient is an integer
+    if k > 0 && (k as usize) < TENS.len() && m.unsigned_abs() < EXACT {
+        return num(m as i64 as f64 / TENS[k as usize]);
+    }
     while k > 0 && m % 10 == 0 {
         m /= 10;
         k -= 1;
@@ -81,8 +86,6 @@ fn of_decimal(mut m: i128, mut k: u32) -> Value {
     if k == 0 {
         let whole = i64::try_from(m).map(Value::from).or_else(|_| u64::try_from(m).map(Value::from));
         whole.unwrap_or_else(|_| num(m as f64))
-    } else if m.unsigned_abs() < EXACT && (k as usize) < TENS.len() {
-        num(m as f64 / TENS[k as usize])
     } else {
         format!("{m}e-{k}").parse().map(num).unwrap_or(Value::Null)
     }
@@ -91,7 +94,7 @@ fn of_decimal(mut m: i128, mut k: u32) -> Value {
 /// `a` and `b` over one power of ten.
 fn aligned(a: (i128, u32), b: (i128, u32)) -> Option<(i128, i128, u32)> {
     let k = a.1.max(b.1);
-    let at = |(m, from): (i128, u32)| m.checked_mul(10i128.checked_pow(k - from)?);
+    let at = |(m, from): (i128, u32)| if from == k { Some(m) } else { m.checked_mul(10i128.checked_pow(k - from)?) };
     Some((at(a)?, at(b)?, k))
 }
 
@@ -100,6 +103,18 @@ fn aligned(a: (i128, u32), b: (i128, u32)) -> Option<(i128, i128, u32)> {
 pub fn compute(op: &BinOp, a: &Number, b: &Number) -> Value {
     if matches!(op, BinOp::Div) && float(b) == 0.0 {
         return Value::Null;
+    }
+    // two integers whose result fits, the other usual case
+    if let (Some(a), Some(b)) = (a.as_i64(), b.as_i64()) {
+        let whole = match op {
+            BinOp::Add => a.checked_add(b),
+            BinOp::Sub => a.checked_sub(b),
+            BinOp::Mul => a.checked_mul(b),
+            _ => None,
+        };
+        if let Some(whole) = whole {
+            return whole.into();
+        }
     }
     let exact = decimal(a).zip(decimal(b)).and_then(|(a, b)| match op {
         BinOp::Add => aligned(a, b).and_then(|(a, b, k)| Some(of_decimal(a.checked_add(b)?, k))),
