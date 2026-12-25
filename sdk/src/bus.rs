@@ -2407,6 +2407,16 @@ impl JetStream {
         self.store(subject, None, Bytes::copy_from_slice(payload.as_ref()))
     }
 
+    /// [`JetStream::publish`], telling an answer of the stream that did not
+    /// come, true beside the error, from one that says it is not stored.
+    pub fn publish_or_unheard(&self, subject: &str, payload: &[u8]) -> Result<(), (String, bool)> {
+        within_length(subject).map_err(|error| (error, false))?;
+        match self.store_answered(subject, None, Bytes::copy_from_slice(payload)) {
+            Ok(_) => Ok(()),
+            Err(e) => Err((e.to_string(), e.kind() == jetstream::context::PublishErrorKind::TimedOut)),
+        }
+    }
+
     /// The same, carrying the trace it belongs to (ADR-0034).
     pub fn publish_traced(
         &self,

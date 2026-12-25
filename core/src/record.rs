@@ -37,13 +37,14 @@ use crate::metrics::{self, json_string, Attr, Span};
 use crate::vjs::{Step, Steps, What};
 use aho_corasick::AhoCorasick;
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use vejas_connector::names::{self, Record};
 use vejas_connector::Envelope;
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
@@ -166,8 +167,12 @@ impl<'a> Subjects<'a> {
 /// The distinct subjects a record lists, at most; `vejas.emits` keeps the count.
 /// A fan-out of thousands would otherwise make a record too big to publish.
 const EMITS_MAX: usize = 100;
-/// The most hops one read returns: a guard against a runaway trace.
-const READ_MAX: usize = 10_000;
+/// What one view of a trace reads of it at most, hops and time: the trace's
+/// own messages, so a long one costs its own size.
+const READ_MAX: u64 = 50_000;
+const READ_WITHIN: Duration = Duration::from_secs(5);
+/// A hop's record at most: past it, parts are left out ([`CUT_ORDER`]).
+const HOP_MAX: usize = 256 * 1024;
 /// How many of the latest hops a search looks through, at most.
 pub const SEARCH_WINDOW: u64 = 50_000;
 pub(crate) const MASKED: &str = "<masked>";
@@ -616,18 +621,24 @@ fn publish(
         }
     }
     let Some((subject, bytes)) = last else { return Ok(()) };
-    let sent = batch.confirm();
-    match js.publish(&subject, &bytes) {
-        Ok(_) => {
-            let before = if sent.is_ok() { held } else { 0 };
-            KEPT.fetch_add(before + 1, Ordering::Relaxed);
-            DROPPED_PUBLISH.fetch_add(held - before, Ordering::Relaxed);
-            Ok(())
-        }
-        Err(e) => {
-            DROPPED_PUBLISH.fetch_add(held + 1, Ordering::Relaxed);
-            Err(e)
-        }
+    let sent = batch.confirm().is_ok();
+    let last = js.publish_or_unheard(&subject, &bytes);
+    let (kept, dropped) = counted(held, sent, last.as_ref().map_err(|(_, unheard)| *unheard));
+    KEPT.fetch_add(kept, Ordering::Relaxed);
+    DROPPED_PUBLISH.fetch_add(dropped, Ordering::Relaxed);
+    last.map_err(|(e, _)| e)
+}
+
+/// The records of a batch kept and dropped: `held` went before the barrier,
+/// which `sent` says held, and `last` is the stream's word on the one after
+/// them, an error saying whether no answer came. That answer alone missing
+/// loses none of the others from the count.
+fn counted(held: u64, sent: bool, last: Result<&(), bool>) -> (u64, u64) {
+    match last {
+        Ok(()) if sent => (held + 1, 0),
+        Ok(()) => (1, held),
+        Err(true) if sent => (held, 1),
+        Err(_) => (0, held + 1),
     }
 }
 
@@ -642,15 +653,25 @@ fn ensure(js: &bus::JetStream, wanted: &mut bus::StreamConfig, say: bool) -> boo
             return false;
         }
     }
-    match js.put_stream(wanted) {
-        Ok(()) => true,
+    let made = match js.put_stream(wanted) {
+        Ok(()) => None,
         Err(e) => {
+            let there = js.stream_state(&wanted.name).is_ok();
+            let why = format!(
+                "stream {}: {e} (it asks for {} MB, as VEJAS_TRACES_MAX_BYTES says)",
+                wanted.name,
+                wanted.max_bytes / (1024 * 1024)
+            );
             if say {
-                eprintln!("[vejas] trace record: stream {}: {e}", wanted.name);
+                let lost = if there { "" } else { "; the trace record is not kept" };
+                eprintln!("[vejas] trace record: {why}{lost}");
             }
-            js.stream_state(&wanted.name).is_ok()
+            (!there).then_some(why)
         }
-    }
+    };
+    let ready = made.is_none();
+    *NOT_KEPT.lock().unwrap_or_else(PoisonError::into_inner) = made;
+    ready
 }
 
 /// A key and what separates it from its value, in the shapes a text gives
@@ -3762,8 +3783,24 @@ impl Exported {
     }
 }
 
+/// What a record past [`HOP_MAX`] leaves out, the first first, until it fits.
+const CUT_ORDER: [&str; 5] = ["emit_options", "emits", "envelope", "input", "steps"];
+
+/// One record, [`HOP_MAX`] bytes at most as far as its parts allow: it says
+/// in `cut` which were left out.
 fn render(span: &Span, extras: &Extras, scrub: &Scrub) -> String {
-    let mut out = String::with_capacity(512 + extras.weight());
+    let mut out = render_without(span, extras, scrub, &[]);
+    let mut cut = 1;
+    while out.len() > HOP_MAX && cut <= CUT_ORDER.len() {
+        out = render_without(span, extras, scrub, &CUT_ORDER[..cut]);
+        cut += 1;
+    }
+    out
+}
+
+fn render_without(span: &Span, extras: &Extras, scrub: &Scrub, cut: &[&str]) -> String {
+    let kept = |part: &str| !cut.contains(&part);
+    let mut out = String::with_capacity(512 + if cut.is_empty() { extras.weight() } else { 0 });
     let mut subjects = Subjects::default();
     let _ = write!(
         out,
@@ -3799,7 +3836,7 @@ fn render(span: &Span, extras: &Extras, scrub: &Scrub) -> String {
         None => out.push_str("null"),
     }
     out.push_str(r#","emits":["#);
-    for (i, subject) in distinct(&extras.emits).enumerate() {
+    for (i, subject) in distinct(&extras.emits).enumerate().take(if kept("emits") { EMITS_MAX } else { 0 }) {
         if i > 0 {
             out.push(',');
         }
@@ -3811,8 +3848,8 @@ fn render(span: &Span, extras: &Extras, scrub: &Scrub) -> String {
         None => out.push_str("null"),
     }
     out.push_str(r#","attributes":{"#);
-    let kept = span.attrs.iter().filter(|(key, value)| keeps(scrub, key, value));
-    for (i, (key, value)) in kept.enumerate() {
+    let attrs = span.attrs.iter().filter(|(key, value)| keeps(scrub, key, value));
+    for (i, (key, value)) in attrs.enumerate() {
         if i > 0 {
             out.push(',');
         }
@@ -3825,27 +3862,44 @@ fn render(span: &Span, extras: &Extras, scrub: &Scrub) -> String {
         }
     }
     out.push('}');
-    if let Some(steps) = &extras.steps {
+    if let Some(steps) = extras.steps.as_ref().filter(|_| kept("steps")) {
         write_steps(&mut out, steps, scrub, &mut subjects);
         write_services(&mut out, steps.services());
     }
-    if let Some(input) = &extras.input {
+    if let Some(input) = extras.input.as_ref().filter(|_| kept("input")) {
         out.push_str(r#","input":"#);
         payload(&mut out, input, scrub);
     }
     // what a key or a header holds is the event's text, which a public
     // record keeps none of (ADR-0041)
     if scrub.public.is_none() {
-        if let Some(options) = &extras.options {
+        if let Some(options) = extras.options.as_ref().filter(|_| kept("emit_options")) {
             write_options(&mut out, options, &span.name, scrub);
         }
-        if let Some(envelope) = extras.envelope.as_ref().filter(|e| !e.is_empty()) {
+        if let Some(envelope) = extras.envelope.as_ref().filter(|e| !e.is_empty() && kept("envelope")) {
             out.push_str(r#","envelope":"#);
             write_shown(&mut out, &headers_masked(envelope.to_kept()), scrub);
         }
     }
     if scrub.public.is_some() {
         out.push_str(r#","public":true"#);
+    }
+    if !cut.is_empty() {
+        let there = |part: &&&str| match **part {
+            "emit_options" => extras.options.is_some(),
+            "emits" => !extras.emits.is_empty(),
+            "envelope" => extras.envelope.is_some(),
+            "input" => extras.input.is_some(),
+            _ => extras.steps.is_some(),
+        };
+        out.push_str(r#","cut":["#);
+        for (i, part) in cut.iter().filter(there).enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            json_string(&mut out, part);
+        }
+        out.push(']');
     }
     out.push('}');
     out
@@ -4070,12 +4124,108 @@ pub fn trace_key(id: &str) -> Option<String> {
     (hex && id.bytes().any(|b| b != b'0')).then_some(id)
 }
 
-/// Every recorded hop of one trace, in the order they started. An unknown id
-/// gives an empty list.
-pub fn read(js: &bus::JetStream, trace_id: &str) -> Result<Vec<Value>, String> {
+/// What one view of a trace gives.
+pub struct Trace {
+    /// The hops shown, in the order they started.
+    pub hops: Vec<Value>,
+    pub in_record: u64,
+    /// Those that failed, shown or not, among the hops read.
+    pub failed: u64,
+    /// How many hops were read, when the view stopped before the trace's end.
+    pub read: Option<u64>,
+}
+
+/// The first and the last of what is put in, by key, `most` in all: what is
+/// between them is dropped as it comes.
+struct Ends<T> {
+    most: usize,
+    first: BTreeMap<(u64, u64), T>,
+    last: BTreeMap<(u64, u64), T>,
+}
+
+impl<T> Ends<T> {
+    fn new(most: usize) -> Ends<T> {
+        Ends { most, first: BTreeMap::new(), last: BTreeMap::new() }
+    }
+
+    fn put(&mut self, key: (u64, u64), value: T) {
+        self.first.insert(key, value);
+        if self.first.len() > self.most.div_ceil(2) {
+            let Some((key, value)) = self.first.pop_last() else { return };
+            self.last.insert(key, value);
+            if self.last.len() > self.most / 2 {
+                self.last.pop_first();
+            }
+        }
+    }
+
+    /// The first and the last `n` of them, `most` at most.
+    fn take(mut self, n: usize) -> Vec<((u64, u64), T)> {
+        self.first.append(&mut self.last);
+        let mut all: Vec<_> = self.first.into_iter().collect();
+        if all.len() > n {
+            all.drain(n.div_ceil(2)..all.len() - n / 2);
+        }
+        all
+    }
+}
+
+/// The hops of a trace as they are read: `most` are kept, those that failed
+/// before the others.
+struct Picked {
+    most: usize,
+    hops: u64,
+    failed: u64,
+    bad: Ends<Vec<u8>>,
+    good: Ends<Vec<u8>>,
+}
+
+/// What [`Picked`] reads of a record: a record is data anyone on the bus
+/// could write, so each field is taken as it comes.
+#[derive(Deserialize)]
+struct Head {
+    ok: Option<Value>,
+    start_us: Option<Value>,
+    public: Option<Value>,
+}
+
+impl Picked {
+    fn new(most: usize) -> Picked {
+        Picked { most, hops: 0, failed: 0, bad: Ends::new(most), good: Ends::new(most) }
+    }
+
+    fn put(&mut self, record: &[u8], public: bool) {
+        let Ok(head) = serde_json::from_slice::<Head>(record) else { return };
+        if public && head.public != Some(Value::Bool(true)) {
+            return;
+        }
+        let key = (head.start_us.and_then(|v| v.as_u64()).unwrap_or(0), self.hops);
+        self.hops += 1;
+        if head.ok == Some(Value::Bool(false)) {
+            self.failed += 1;
+            self.bad.put(key, record.to_vec());
+        } else {
+            self.good.put(key, record.to_vec());
+        }
+    }
+
+    /// The records shown, in the order of their times.
+    fn shown(self) -> Vec<Vec<u8>> {
+        let mut shown = self.bad.take(self.most);
+        shown.extend(self.good.take(self.most - shown.len()));
+        shown.sort_by_key(|(key, _)| *key);
+        shown.into_iter().map(|(_, record)| record).collect()
+    }
+}
+
+/// The recorded hops of one trace, `most` at most: those that failed, then
+/// the first and the last ones. An unknown id gives none.
+pub fn read(js: &bus::JetStream, trace_id: &str, most: usize) -> Result<Trace, String> {
     let key = trace_key(trace_id).ok_or("a trace id is 32 hexadecimal digits")?;
     let name = names::stream_of(js, kind())?;
-    let mut hops = Vec::new();
+    let mut picked = Picked::new(most);
+    let public = crate::public::on();
+    let (began, mut read, mut unread) = (Instant::now(), 0u64, 0u64);
     for filter in names::here().filters(kind()) {
         let filter = filter.replace('>', &key);
         let sub = js.pull_ephemeral(
@@ -4086,24 +4236,40 @@ pub fn read(js: &bus::JetStream, trace_id: &str) -> Result<Vec<Value>, String> {
                 inactive_threshold: Duration::from_secs(30),
             },
         )?;
+        // how many of the trace are behind the last one read
+        let mut behind = 0;
         loop {
             let round: Vec<bus::Message> = sub.round()?.collect();
             if round.is_empty() {
                 break;
             }
-            let read = round.iter().filter_map(|m| serde_json::from_slice::<Value>(&m.data).ok());
-            let scrub = shown().again();
-            hops.extend(read.filter(shown_to_the_public).map(|mut hop| {
-                masked_now(&mut hop, &scrub);
-                hop
-            }));
-            if hops.len() >= READ_MAX {
+            for message in &round {
+                behind = message.delivery().map_or(0, |d| d.more);
+                read += 1;
+                picked.put(&message.data, public);
+            }
+            if behind == 0 || read >= READ_MAX || began.elapsed() >= READ_WITHIN {
                 break;
             }
         }
+        unread += behind;
     }
-    hops.sort_by_key(|h| h["start_us"].as_u64().unwrap_or(0));
-    Ok(hops)
+    let (in_record, failed) = (picked.hops + unread, picked.failed);
+    let scrub = shown().again();
+    let hops = picked.shown().into_iter().filter_map(|record| {
+        let mut hop = serde_json::from_slice::<Value>(&record).ok()?;
+        masked_now(&mut hop, &scrub);
+        Some(hop)
+    });
+    Ok(Trace { hops: hops.collect(), in_record, failed, read: (unread > 0).then_some(read) })
+}
+
+/// Why the record is not kept, while its stream cannot be made.
+static NOT_KEPT: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn not_kept() -> Option<String> {
+    let why = NOT_KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone()?;
+    Some(format!("the trace record is not kept: {why}"))
 }
 
 /// The traces with a hop that mentions `needle` in its payload, subject, unit,
@@ -6854,5 +7020,67 @@ mod tests {
         assert_eq!(metrics::rendered(&lost, || -> u8 { panic!("a test's own") }), None);
         assert_eq!(metrics::rendered(&lost, || 2), Some(2));
         assert_eq!(lost.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_long_trace_shows_its_failures_then_its_first_and_last_hops() {
+        let mut picked = Picked::new(10);
+        for n in 0..1000u64 {
+            // read in an order that is not that of their times
+            let at = (n * 7) % 1000;
+            picked.put(&serde_json::to_vec(&json!({"start_us": at, "ok": !matches!(at, 500 | 501)})).unwrap(), false);
+        }
+        picked.put(b"not a record", false);
+        assert_eq!((picked.hops, picked.failed), (1000, 2));
+        let times: Vec<u64> = picked
+            .shown()
+            .iter()
+            .map(|r| serde_json::from_slice::<Value>(r).unwrap()["start_us"].as_u64().unwrap())
+            .collect();
+        assert_eq!(times, [0, 1, 2, 3, 500, 501, 996, 997, 998, 999]);
+    }
+
+    #[test]
+    fn more_failures_than_a_view_holds_show_the_first_and_the_last() {
+        let mut picked = Picked::new(4);
+        for at in 0..100u64 {
+            picked.put(&serde_json::to_vec(&json!({"start_us": at, "ok": at < 10})).unwrap(), false);
+        }
+        assert_eq!((picked.hops, picked.failed, picked.shown().len()), (100, 90, 4));
+        let mut few = Picked::new(4);
+        few.put(br#"{"start_us":1}"#, false);
+        few.put(br#"{"start_us":2,"public":true}"#, true);
+        assert_eq!((few.hops, few.shown().len()), (2, 2));
+    }
+
+    #[test]
+    fn a_record_past_its_size_leaves_parts_out_and_says_which() {
+        let emits: Vec<String> = (0..100).map(|n| format!("vx.out.{n}")).collect();
+        let envelope = Envelope { key: Some("k".repeat(9000)), ..Envelope::default() };
+        let options = EmitOptions {
+            ids: None,
+            numbers: Vec::new(),
+            hashes: Vec::new(),
+            duplicates: Vec::new(),
+            count: 100,
+            options: (0..100).map(|n| (n, envelope.clone())).collect(),
+        };
+        let extras = Extras::new().emits(emits.clone()).options(Some(options)).input(b"{}");
+        let line = render(&span(), &extras, &scrub(&[]));
+        assert!(line.len() <= HOP_MAX, "{}", line.len());
+        let hop: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(hop["cut"], json!(["emit_options"]));
+        assert_eq!(hop["emits"].as_array().map(Vec::len), Some(100));
+        assert!(hop.get("emit_options").is_none());
+        assert!(rendered(&span(), Extras::new().emits(emits), &[]).get("cut").is_none());
+    }
+
+    #[test]
+    fn a_missing_last_answer_loses_no_other_record_of_the_count() {
+        assert_eq!(counted(9, true, Ok(&())), (10, 0));
+        assert_eq!(counted(9, false, Ok(&())), (1, 9));
+        assert_eq!(counted(9, true, Err(true)), (9, 1));
+        assert_eq!(counted(9, false, Err(true)), (0, 10));
+        assert_eq!(counted(9, true, Err(false)), (0, 10));
     }
 }

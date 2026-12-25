@@ -2116,7 +2116,7 @@ async function toggleTrace(btn) {
   try {
     const r = await fetch('/traces/' + enc(id));
     if (!r.ok) { box.innerHTML = `<p class="muted">${esc(said(await r.text()))}</p>${ring.length ? ringHtml(ring) : ''}`; return; }
-    box.innerHTML = traceHtml((await r.json()).hops || [], ring);
+    box.innerHTML = traceHtml(await r.json(), ring);
     box.dataset.loaded = '1';
   } catch (e) { box.innerHTML = `<p class="bad">${esc(e.message)}</p>`; }
 }
@@ -2124,11 +2124,14 @@ const goldenBtn = (unit, seq) => String(unit).startsWith('flow:') && seq != null
   ? `<button class="btn small quiet" type="button" data-act="golden" data-flow="${esc(unit)}" data-seq="${Number(seq)}" title="Keep this real event and what the flow made of it as a test (tests/vjs)">${icon('star')}Save as a test</button>` : '';
 // One event end to end, from the trace record (ADR-0034): every hop it went
 // through, in the order they started. Payloads are masked server-side.
-function traceHtml(hops, ring) {
+function traceHtml(view, ring) {
+  const hops = view.hops || [];
   if (!hops.length) return '<p class="muted">The trace record holds no hop for this event.</p>';
+  const left = Number(view.not_shown) || 0;
+  const partly = left ? `<p class="muted">${plural(left, 'hop')} of ${Number(view.hops_in_record)} not shown: a long trace shows those that failed, then the first and the last ones.${view.read ? ` ${Number(view.read)} hops were read.` : ''}</p>` : '';
   const t0 = hops[0].start_us, depth = {};
   for (const h of hops) depth[h.span_id] = h.parent_id in depth ? depth[h.parent_id] + 1 : 0;
-  return hops.map(h => {
+  return partly + hops.map(h => {
     const a = h.attributes || {};
     // a record is data anyone on the bus could write: shapes are checked
     const emits = Array.isArray(h.emits) ? h.emits : [];
@@ -2163,7 +2166,7 @@ function traceHtml(hops, ring) {
       <span class="at num">+${((h.start_us - t0) / 1000).toFixed(1)} ms</span>
       <div class="who">${icon(h.ok ? 'check' : 'x', h.ok ? 'ok-i' : 'err-i')}${unitHtml(h.unit)}${h.subject ? ` on <span class="subject">${esc(h.subject)}</span>` : ''}${attempt}${version}</div>
       <span class="took num">${(h.duration_us / 1000).toFixed(1)} ms</span>
-      <div class="what">${outcome}${answer}${kept}</div>
+      <div class="what">${outcome}${answer}${kept}${Array.isArray(h.cut) ? ` <span class="muted">Too large to keep whole, left out: ${esc(h.cut.join(', '))}.</span>` : ''}</div>
       <div class="extra">${input}${stepsHtml}${h.ok ? goldenBtn(h.unit, seq) : ''}</div>
     </div>`;
   }).join('');

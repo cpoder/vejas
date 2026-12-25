@@ -124,6 +124,12 @@ pub(crate) fn letter_shown(seq: u64, mut says: Value, scrub: &record::Shown) -> 
     let long = payload.is_some_and(|text| text.len() > record::INPUT_MAX);
     let cut = long || fields.get("cut") == Some(&Value::Bool(true));
     let mut shown = as_shown_with(says, scrub);
+    // the trace's id beside its `traceparent`, as `vejas_trace` takes it: of
+    // the one shown, so that it names nothing the other does not
+    let carried = shown["traceparent"].as_str().and_then(|tp| trace::Context::parse(tp, None));
+    if let (Some(carried), Some(fields)) = (carried, shown.as_object_mut()) {
+        fields.insert("trace_id".into(), format!("{:032x}", carried.trace_id).into());
+    }
     if !pieces.is_empty() {
         let held = scrub.only(&pieces);
         let fields = shown.as_object_mut()?;
