@@ -105,7 +105,8 @@ subject of the day.)
 
 - A unit's own durable is its name with `_` for `:` and `.` (and for `-`, a
   connector's): `flow_orders`, `detect_shop_pairs`, `connector_crm_out`. It
-  is made at the unit's first start and reads what the unit read then.
+  is made when the unit has no durable on the bus, one for all the subjects
+  the unit reads then.
 - A subject that none of the unit's durables reads gets one of its own,
   `<kind>-<name>-<12 hex>`: the kind and name of the durable above, then the
   low 48 bits of the FNV-1a of the subject (`flow_orders` reading `vx.a`:

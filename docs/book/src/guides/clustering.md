@@ -120,8 +120,8 @@ reads it. A detect unit with state deletes the durables of the version
 without, and the places kept with them. A durable removed by hand is made
 again, at the stream's end when another of the unit is read to the end
 ([Durable consumers](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#durable-consumers)).
-A durable that an earlier release made
-for several `.from()`s is read only by a version that reads them all. A version
+A durable made for several `.from()`s, at a unit's first start or by an earlier
+release, is read only by a version that reads them all. A version
 that reads fewer has a durable of its own for each, and what both versions read
 is judged by both while they run side by side. The same holds for a subject
 and a wildcard: while a version that reads `vx.in.a` and one that reads

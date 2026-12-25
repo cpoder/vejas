@@ -123,11 +123,12 @@ pub fn read_to<'a>(wanted: &str, consumers: impl Iterator<Item = (&'a [String], 
     parts.filter_map(of_part).min()
 }
 
-/// A consumer to make, for one subject.
+/// A consumer to make.
 #[derive(Debug, PartialEq, Eq)]
 struct Make {
     name: String,
-    subject: String,
+    /// One, but for a unit that has nothing on the bus: all it reads.
+    subjects: Vec<String>,
     /// The first sequence it is given; None, the stream's first message.
     from: Option<u64>,
 }
@@ -146,8 +147,8 @@ struct Choice {
 /// or by all of its consumers when none reads anything of it: the furthest of
 /// them. One that was asked for messages and has nothing left read to the
 /// stream's end, `last_seq`, another to its ack floor. And no earlier than
-/// `start`. A unit that has none starts at `start`, and its first is its own
-/// durable.
+/// `start`. A unit that has none gets one, its own durable, which reads all of
+/// `wanted` from `start`.
 fn choose(durable: &str, wanted: &[String], there: &BTreeMap<String, There>, last_seq: u64, start: Option<u64>) -> Choice {
     let own = there.get(durable).filter(|own| !own.filters.is_empty() && own.filters.iter().all(|f| wanted.contains(f)));
     let from = |subject: &String| {
@@ -160,6 +161,11 @@ fn choose(durable: &str, wanted: &[String], there: &BTreeMap<String, There>, las
         stands.map(|seq| seq + 1).max(start)
     };
     let mut choice = Choice::default();
+    if there.is_empty() && !wanted.is_empty() {
+        choice.read.push(durable.to_string());
+        choice.make.push(Make { name: durable.to_string(), subjects: wanted.to_vec(), from: start });
+        return choice;
+    }
     for subject in wanted {
         let name = if own.is_some_and(|own| own.filters.contains(subject)) {
             durable.to_string()
@@ -168,8 +174,7 @@ fn choose(durable: &str, wanted: &[String], there: &BTreeMap<String, There>, las
             if there.contains_key(&name) {
                 name
             } else {
-                let name = if there.is_empty() && choice.make.is_empty() { durable.to_string() } else { name };
-                choice.make.push(Make { name: name.clone(), subject: subject.clone(), from: from(subject) });
+                choice.make.push(Make { name: name.clone(), subjects: vec![subject.clone()], from: from(subject) });
                 name
             }
         };
@@ -217,8 +222,8 @@ pub fn shared(
         ask(&mut there, durable)?;
         let mut choice = choose(durable, wanted, &there, 0, None);
         if !choice.make.is_empty() {
-            for make in &choice.make {
-                ask(&mut there, &of_subject(durable, &make.subject))?;
+            for subject in choice.make.iter().flat_map(|make| &make.subjects) {
+                ask(&mut there, &of_subject(durable, subject))?;
             }
             choice = choose(durable, wanted, &there, 0, None);
         }
@@ -239,8 +244,7 @@ pub fn shared(
         let mut taken = false;
         for make in &choice.make {
             let metadata: &[(&str, &str)] = if make.name == durable { &[] } else { &[("vejas_unit", unit)] };
-            let filter = std::slice::from_ref(&make.subject);
-            if let Err(e) = js.create_new_consumer(stream, &make.name, filter, ack_wait, make.from, max_ack_pending, metadata) {
+            if let Err(e) = js.create_new_consumer(stream, &make.name, &make.subjects, ack_wait, make.from, max_ack_pending, metadata) {
                 // a server that refuses one that is there has it; the next
                 // turn finds it
                 if js.consumer_info_if_any(stream, &make.name)?.is_none() {
@@ -251,7 +255,8 @@ pub fn shared(
             }
             if make.name != durable {
                 let from = make.from.unwrap_or(1);
-                eprintln!("[vejas] {unit}: reads {} through {}, a consumer of its own, from stream seq {from}", make.subject, make.name);
+                let subjects = make.subjects.join(", ");
+                eprintln!("[vejas] {unit}: reads {subjects} through {}, a consumer of its own, from stream seq {from}", make.name);
             }
         }
         if taken {
@@ -371,7 +376,7 @@ mod tests {
     }
 
     fn make(name: &str, subject: &str, from: Option<u64>) -> Make {
-        Make { name: name.into(), subject: subject.into(), from }
+        Make { name: name.into(), subjects: subject.split(' ').map(str::to_string).collect(), from }
     }
 
     #[test]
@@ -454,14 +459,9 @@ mod tests {
         type Row<'a> = (&'a str, Vec<(&'a str, &'a [&'a str], u64, u64)>, &'a [&'a str], Option<u64>, Vec<&'a str>, Vec<Make>);
         let rows: Vec<Row> = vec![
             ("a new unit reads from the beginning", vec![], &["vx.a"], None, vec![d], vec![make(d, "vx.a", None)]),
-            (
-                "a new unit of two subjects",
-                vec![],
-                &["vx.a", "vx.b"],
-                None,
-                vec![d, b],
-                vec![make(d, "vx.a", None), make(b, "vx.b", None)],
-            ),
+            ("a new unit of two subjects reads them through one", vec![], &["vx.a", "vx.b"], None, vec![d], vec![make(d, "vx.a vx.b", None)]),
+            ("the same after a version with state", vec![], &["vx.a", "vx.b"], Some(40), vec![d], vec![make(d, "vx.a vx.b", Some(40))]),
+            ("a unit that reads nothing makes none", vec![], &[], None, vec![], vec![]),
             ("after what a version with state read", vec![], &["vx.a"], Some(40), vec![d], vec![make(d, "vx.a", Some(40))]),
             ("its durable, as it is", vec![(d, &["vx.a"], 3, 9)], &["vx.a"], None, vec![d], vec![]),
             ("its durable of several subjects", vec![(d, &["vx.a", "vx.b"], 3, 9)], &["vx.a", "vx.b"], None, vec![d], vec![]),
