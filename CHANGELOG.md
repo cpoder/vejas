@@ -586,6 +586,19 @@ e2e suites give the results they gave.
   unit whose subjects do not change reads what it read, through the same
   durable. A replay of a dead letter asks which subjects the unit reads now.
   `e2e/subject-change.sh` runs it.
+- **Breaking: a unit that is new on the bus starts with what comes next**
+  (ADR-0047). A flow, a sink or a rule that is added reads what is published
+  from the load of its file on, not what the stream holds; the log and
+  `older_left` in `/topology` say how many older messages are there, and
+  `POST /units/start` gives them from the first message, a sequence or a time.
+  Whoever adds an output to catch up on the past asks for it, and so does a
+  script that publishes before its unit is there. A renamed file whose text is
+  the same goes on where it stopped; consumers made by 0.8.0 say no text until
+  their unit has started once, so upgrade first and rename after. A NATS user
+  with a list of permissions also gives `$JS.API.CONSUMER.CREATE.<stream>`,
+  `$JS.API.CONSUMER.LIST.<stream>` and `$JS.API.CONSUMER.DELETE.<stream>.*`.
+- **Breaking, the connector crate: `Ctx` has the field `load`**
+  (`durable::Load`).
 - **Breaking, for a NATS user with a list of permissions**: a new flow or
   sink, and a unit whose subjects change, ask where the stream ends
   (`$JS.API.STREAM.INFO.<stream>`). A unit whose subjects change makes a

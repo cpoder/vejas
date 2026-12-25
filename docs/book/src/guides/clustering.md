@@ -134,6 +134,14 @@ sink's system gets the message twice, and a service is called by each. A new
 durable starts after the part of its subject that is read the least, so
 messages of a part read further are read again.
 
+**A deploy that renames a file.** The first instance with the new name starts
+where the old one stands ([durable
+consumers](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#durable-consumers)).
+While an instance still runs the old files, its consumer stays, and both names
+run what comes, each message once for each name. Once every instance runs the
+new files, remove the old consumer with the `nats consumer rm` that the log
+gives.
+
 **A rolling upgrade from an earlier release:** finish it before a subject
 changes. An earlier release changes a unit's shared durable to its own
 subject, and what comes on the other subject in between is read by nobody. An

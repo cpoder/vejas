@@ -280,7 +280,12 @@ pub fn starts_at(js: &JetStream, stream: &str, at: Instant) -> Result<u64, Strin
     let after = match loaded {
         Some(loaded) => js
             .last_stored_by(stream, i64::try_from(loaded.as_nanos()).unwrap_or(i64::MAX))
-            .map_err(|e| format!("where the bus stream {stream} stood as the unit was loaded cannot be told: {e}"))?,
+            .map_err(|e| {
+                format!(
+                    "where the bus stream {stream} stood as the unit was loaded cannot be told: {e} (give the permission \
+                     to publish to $JS.API.CONSUMER.CREATE.{stream})"
+                )
+            })?,
         None => js.stream_state(stream)?.last_seq,
     };
     Ok(after + 1)

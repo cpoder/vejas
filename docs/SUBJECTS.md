@@ -107,6 +107,21 @@ subject of the day.)
   connector's): `flow_orders`, `detect_shop_pairs`, `connector_crm_out`. It
   is made when the unit has no durable on the bus, one for all the subjects
   the unit reads then.
+- **A unit that is new on the bus starts with what comes next** (ADR-0047):
+  the messages stored after its file was loaded, at the start of the process
+  or by the reload that brought it, by the bus's clock. All the units of one
+  load share that moment. A bridge: from the start of its program. The log
+  says once how many older messages are there, `GET /topology` gives the
+  count as `older_left`, and `POST /units/start` gives them.
+- **A renamed file goes on** where the old one stopped. A durable of a flow, a
+  sink or a detect unit without state says in its metadata (`vejas_text`) a
+  digest of the file without its comment lines and blank lines, then the
+  unit's name. A new unit with that text and those subjects, whose former
+  unit no file gives, looks at its durable for 3 s at most, starts where it
+  stands, and deletes it when nobody read it meanwhile. When another instance
+  still does, it stays: both read what comes until that instance runs the new
+  files, and the log gives the `nats consumer rm` that ends it. A detect unit
+  with state does not go on: it is new.
 - A subject that none of the unit's durables reads gets one of its own,
   `<kind>-<name>-<12 hex>`: the kind and name of the durable above, then the
   low 48 bits of the FNV-1a of the subject (`flow_orders` reading `vx.a`:
@@ -133,16 +148,26 @@ subject of the day.)
   pull waits on the own one and nothing was delivered nor acked there for a
   minute. Then each of its subjects has a durable of its own, the one that is
   there or a new one that starts by the rule above, and the own one is kept.
-- A durable that is removed by hand is made again by the rule above: when
+- A durable that is removed by hand is made again by the rules above: when
   another durable of the unit is read to the end, at the stream's end, so what
-  came on its subject in between is read by nobody. To have a flow or a sink
-  read its subjects again, stop it and remove all its durables.
+  came on its subject in between is read by nobody; when the unit has no other,
+  from the moment the unit was loaded.
+- **To have a flow, a sink or a detect unit without state read its subjects
+  again**, ask `POST /units/start` with `{"unit": "flow:orders", "from":
+  "first"}`, or `{"seq": 900}` or `{"time": "2026-12-01T00:00:00Z"}` for
+  `from`. Its durables are deleted and its own is made from there, with all
+  their subjects. What runs finds its consumer gone and binds the new one. A
+  sink that holds still sends what it has in hand, and may send it again. A
+  bridge's sink is named `connector:<durable>`.
 
 A NATS user with a publish allow-list needs, for these units (`<stream>` is
 `VEJAS` by default): `$JS.API.CONSUMER.INFO.<stream>.*`,
 `$JS.API.CONSUMER.DURABLE.CREATE.<stream>.*`,
 `$JS.API.CONSUMER.MSG.NEXT.<stream>.*`, `$JS.ACK.<stream>.*.>`,
-`$JS.API.STREAM.INFO.<stream>` and `$JS.API.CONSUMER.NAMES.<stream>`.
+`$JS.API.STREAM.INFO.<stream>` and `$JS.API.CONSUMER.NAMES.<stream>`. A unit
+that is new on the bus needs `$JS.API.CONSUMER.CREATE.<stream>`, without which
+it does not start and says so. A rename and `POST /units/start` need
+`$JS.API.CONSUMER.LIST.<stream>` and `$JS.API.CONSUMER.DELETE.<stream>.*`.
 Without the last one a unit reads as if it had no durable of a subject beside
 its own, and says so once. A rule of permissions cannot name the durables of
 one unit alone: their names differ in one token.

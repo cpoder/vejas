@@ -38,7 +38,7 @@ is given as its start.
 | Header | On | Purpose |
 |---|---|---|
 | `Authorization: Bearer <token>` | every mutating route, and `/mcp` | Write protection, when `VEJAS_TOKEN` is set. `/mcp` takes `VEJAS_TOKEN` or `VEJAS_AGENT_TOKEN`, and in governed mode `VEJAS_AGENT_TOKEN` alone. |
-| `X-Approval-Token: <token>` | `/proposals/{id}/approve\|reject`; in governed mode `/dlq/replay\|purge`, `/hold/release\|probe`, `/connectors/test` | The human approval credential, distinct from `VEJAS_TOKEN` (ADR-0024). |
+| `X-Approval-Token: <token>` | `/proposals/{id}/approve\|reject`; in governed mode `/dlq/replay\|purge`, `/units/start`, `/hold/release\|probe`, `/connectors/test` | The human approval credential, distinct from `VEJAS_TOKEN` (ADR-0024). |
 | `X-Vejas-Actor: <id>` | any mutating route | *Optional.* Records **who** made the change in the audit trail, on a request that also carries `Authorization: Bearer <VEJAS_TOKEN>`, the credential the enterprise auth proxy holds; it sets the header after authenticating a user (ADR-0030, ADR-0045 point 6). Without that credential, or without the header, the actor is `panel`. Trimmed, capped at 128 chars. |
 
 ## What a write is held to
@@ -119,6 +119,7 @@ read the versions yet answers 503 with `Retry-After: 1` and
 |---|---|
 | `GET /dlq` | Dead letters with death envelopes (version-tagged), newest first, each with its `traceparent` and, beside it, the `trace_id` that `/traces` takes. A payload that is not text shows its length in `bytes`. |
 | `POST /dlq/replay` · `POST /dlq/purge` | Explicit replay / purge (ADR-0015), audited. The body is exactly one of `{"seq": 5}`, `{"unit": "flow:orders"}` or `{"all": true}`; anything else is 400. A replay goes to the unit whose letter it is, and no other consumer of its subject runs it; a letter that no unit would take (its unit removed, or reading another subject now) stays, and `errors` says why. In governed mode they want `X-Approval-Token`. |
+| `POST /units/start` | Give a flow, a sink or a detect unit without state what its subjects hold from a place on (ADR-0047): `{"unit": "flow:orders", "from": "first"}`, or `{"seq": 900}` or `{"time": "2026-12-01T00:00:00Z"}` for `from`. Answers `{"ok": true, "unit": …, "from": <seq>, "messages": <how many wait>}`. 404 when the unit has no consumer, 409 for a unit with state, 422 for any other `from` or a sequence past the stream's end. Audited; in governed mode a person's, as a replay of dead letters. |
 | `POST /hold/release` · `POST /hold/probe` | On a flow or a sink that holds its message while a system is down (`{"unit": "flow:pay"}`, `{"unit": "connector:crm_out"}`; ADR-0040): let go of the message, which its catch or the dead letters take, or try now. Audited, and answered once the unit took it. 409 when it holds nothing on this instance. In governed mode they want `X-Approval-Token`. |
 
 ## Versions, time-travel, canary (ADR-0021)
