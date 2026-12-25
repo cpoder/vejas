@@ -26,6 +26,15 @@ percent-encoding = "2"
 # the tree, as rustls's crypto provider.
 ring = "0.17"
 
+[dev-dependencies]
+# The reading of AMQP's values, for the tests of the patch below.
+amq-protocol-types = "1.2"
+
+# amiquip's reading of AMQP, with strings that are no UTF-8 read as bytes
+# (third_party/amq-protocol-types/README.md).
+[patch.crates-io]
+amq-protocol-types = { path = "../../third_party/amq-protocol-types" }
+
 [[bin]]
 name = "vejas-amqp"
 path = "src/main.rs"

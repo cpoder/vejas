@@ -1,0 +1,15 @@
+[package]
+name = "mq-stand-in"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "A stand-in for the IBM MQ client library, for the connector's tests: the eight calls it loads, over queues in a folder. Never shipped."
+
+[lib]
+name = "mq_stand_in"
+crate-type = ["cdylib"]
+
+[dependencies]
+
+[workspace]

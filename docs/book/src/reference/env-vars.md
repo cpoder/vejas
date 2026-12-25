@@ -158,7 +158,12 @@ Each first-class connector binary reads its own `VEJAS_<NAME>_*` family plus
 [`docs/examples/connectors/`](https://github.com/cpoder/vejas/tree/master/docs/examples/connectors)
 are the authoritative, linted reference for: **IBM MQ** (`VEJAS_MQ_*`, plus
 `VEJAS_MQ_LIB` to point at the redistributable client and `VEJAS_MQ_USER` /
-`VEJAS_MQ_PASSWORD` for MQCSP auth), **AMQP/RabbitMQ** (`VEJAS_AMQP_*`,
+`VEJAS_MQ_PASSWORD` for MQCSP auth, set both or neither;
+`VEJAS_MQ_DURABLE`, required for a sink, the name of its place on the bus, one
+for each sink; `VEJAS_MQ_DEDUP_FIELD` for the body field that gives a put its
+CorrelId; `VEJAS_MQ_DEDUPE_MESSAGE_ID=1` for a source that gives the bus
+`mq:<unit>:<queue>:<hex message id>` as the id; it and `VEJAS_MQ_COMPETING` take
+`1`, `true`, `0` or `false`, and another value stops the start), **AMQP/RabbitMQ** (`VEJAS_AMQP_*`,
 TLS via `VEJAS_AMQP_TLS_CA` / `VEJAS_AMQP_TLS_SERVER_NAME`;
 `VEJAS_AMQP_URL`, `amqp[s]://user:password@host:port/vhost`, user,
 password and vhost percent-decoded, with the parameters `heartbeat`,
@@ -172,4 +177,5 @@ for a source that gives the bus `amqp:<unit>:<queue>:<message_id>` as the
 id, ADR-0043; those two and `VEJAS_AMQP_COMPETING` take `1`, `true`, `0` or
 `false`, and another value stops the start; `VEJAS_AMQP_UNIT` for the unit, `connector:<durable>` for a
 sink and `connector:<subject>` for a source by default), **SAP**
-(`SAP_*`), and **Salesforce** (`SF_*`).
+(`SAP_*`), and **Salesforce** (`SF_*`, listed on the page
+[Salesforce](../connectors/salesforce.md)).

@@ -37,6 +37,7 @@
 - [Brokers: Kafka, MQTT, AMQP, IBM MQ](connectors/brokers.md)
 - [Exec bridges](connectors/exec.md)
 - [SAP](connectors/sap.md)
+- [Salesforce](connectors/salesforce.md)
 
 # Reference
 

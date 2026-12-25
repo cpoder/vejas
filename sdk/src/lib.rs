@@ -71,6 +71,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
+pub use bridge::{secrets_of, store_fitted, Gave, Stores};
 pub use envelope::{Carries, Envelope, Sends};
 pub use hop::{answer_text, held as held_hop, publish, publish_answered, publish_with, summarize, trace_preview, HopEvent, Host};
 pub use sink::{Failed, Settled, Taken, UntilTold};
