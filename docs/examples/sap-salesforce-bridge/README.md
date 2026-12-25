@@ -3,8 +3,9 @@
 Two heavyweight enterprise systems, two different paradigms — SAP **IDoc** (over
 transactional RFC) and Salesforce **Bulk API 2.0** — wired together in **both
 directions**, streaming, entirely through Vejas flows on NATS. All native Rust
-(no JVM, no Python), validated live against a real SAP NetWeaver AS ABAP system
-and a real Salesforce Developer org.
+(no JVM, no Python). An earlier version of the two connectors was run against a
+real SAP NetWeaver AS ABAP system and a real Salesforce Developer org; this one
+is tested against stand-ins of both.
 
 The point: the connectors are dumb pipes to each system; the **integration logic
 lives in two small VejasScript flows** — the business surface a domain expert can
@@ -35,7 +36,8 @@ read and correct.
 
 **SF → SAP** (`sf_to_sap_idoc.vjs`): the Salesforce export gives one account per
 message, each run every row of its query (the accounts changed since the start of
-yesterday, so an account comes more than once); the flow maps each to an `IDOC_INBOUND_ASYNCHRONOUS` request; the SAP
+yesterday, so an account comes more than once); the flow takes each change once
+(`seen`, `remember`) and maps it to an `IDOC_INBOUND_ASYNCHRONOUS` request; the SAP
 sink sends it in over tRFC (exactly-once, dedup by transaction id).
 
 **SAP → SF** (`sap_idoc_to_sf.vjs`): SAP pushes an inbound IDoc with many account

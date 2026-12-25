@@ -6,5 +6,5 @@
 driver "exec-source"
 SUBJECT = "vx.sf.accounts"
 CMD = "/opt/vejas/vejas-salesforce"
-ENV = {SF_LOGIN_URL: "https://YOURORG.my.salesforce.com", SF_GRANT_TYPE: "client_credentials", SF_CLIENT_ID: "3MVG9...consumer_key", SF_CLIENT_SECRET: secret("sf/client_secret"), SF_QUERY: "SELECT Id, Name FROM Account WHERE SystemModstamp >= YESTERDAY", SF_API_VERSION: "v60.0"}
+ENV = {SF_LOGIN_URL: "https://YOURORG.my.salesforce.com", SF_GRANT_TYPE: "client_credentials", SF_CLIENT_ID: "3MVG9...consumer_key", SF_CLIENT_SECRET: secret("sf/client_secret"), SF_QUERY: "SELECT Id, Name, SystemModstamp FROM Account WHERE SystemModstamp >= YESTERDAY", SF_API_VERSION: "v60.0"}
 INTERVAL_SECS = 3600
