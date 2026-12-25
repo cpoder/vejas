@@ -21,7 +21,7 @@ pub(crate) fn shown_emits(
     envelope: Option<&Value>,
 ) -> Result<Vec<Value>, String> {
     let prog = flow.prog.clone()?;
-    let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(path));
+    let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(root, path));
     let ctx = vjs::run_with(&prog, input, envelope_given(&prog, envelope, true), &mut engine)?;
     Ok(ctx.shown_emits())
 }
@@ -51,6 +51,7 @@ pub(crate) struct ApiRoute {
     method: String,
     segs: Vec<Seg>,
     file: String,
+    pkg: String,
     summary: String,
     op_id: String,
     /// Optional typed schemas (field -> type name) from API_REQUEST / API_RESPONSE.
@@ -87,7 +88,7 @@ impl ApiRoute {
         let path = Path::new(&self.file);
         let in_services = path.parent().and_then(Path::file_name).is_some_and(|dir| dir == "services");
         let kind = if in_services { "service" } else { "flow" };
-        match pkg_of_path(path).as_str() {
+        match self.pkg.as_str() {
             "default" => format!("{kind}:{}", self.op_id),
             pkg => format!("{kind}:{pkg}:{}", self.op_id),
         }
@@ -136,7 +137,7 @@ pub(crate) fn routes_of(
     read: impl Fn(&Path) -> Result<Arc<versions::Running>, String>,
 ) -> (Vec<ApiRoute>, BTreeMap<PathBuf, String>) {
     let mut out: Vec<ApiRoute> = Vec::new();
-    for (path, _pkg) in files {
+    for (path, pkg) in files {
         let Ok(flow) = read(path) else { continue };
         let Ok(prog) = &flow.prog else { continue };
         let Some(spec) = prog.api.clone() else { continue };
@@ -147,6 +148,7 @@ pub(crate) fn routes_of(
             method,
             segs,
             file: path.display().to_string(),
+            pkg: pkg.clone(),
             summary: prog.tool.clone().unwrap_or_else(|| stem.clone()),
             op_id: stem,
             req_schema: literal("API_REQUEST"),
@@ -436,7 +438,6 @@ const API_RUN_TIME: Duration = Duration::from_secs(60);
 /// Run an API flow on the request event; map its `respond` to (status, body).
 /// `flow` is the source its route was read from (`match_api_route`).
 pub(crate) fn run_api_flow(
-    registry: &Registry,
     root: &Path,
     file: &str,
     flow: &versions::Running,
@@ -449,7 +450,7 @@ pub(crate) fn run_api_flow(
     // business outcome, so the flow still counts as processed.
     // resolved once: each resolution canonicalizes twice
     let path = guard_path(root, file);
-    let unit = path.as_deref().map(flow_proc_name).unwrap_or_else(|| file.to_string());
+    let unit = path.as_deref().map(|path| flow_proc_name(root, path)).unwrap_or_else(|| file.to_string());
     // The request's trace, honoured when it carries one (ADR-0034): the flow's
     // span hangs under the caller's, and its emits carry the trace on.
     let hop = trace::Hop::begin(incoming);
@@ -492,7 +493,7 @@ pub(crate) fn run_api_flow(
         // path parameters are variables, over the body's fields of the same name
         let mut given = call.params;
         given.insert("request".into(), request);
-        let mut engine = vjs::Engine::live(root.to_path_buf(), pkg_of_path(path));
+        let mut engine = vjs::Engine::live(root.to_path_buf(), pkg_of_path(root, path));
         engine.allow(budget::run_time().min(API_RUN_TIME));
         engine.trace_under(traced.then_some(&hop));
         engine.carry(Some(hop.context()));
@@ -552,22 +553,25 @@ pub(crate) fn run_api_flow(
         _ => 0,
     };
     metrics::observe(&unit, !failed, emits, t0.elapsed().as_secs_f64());
-    // what failed is said to who runs the flow: on the log and in its state
+    // what failed is said to who runs the flow: on the log, and on the run's
+    // hop, in the ring and in the unit's health
     let error = match (&result, &unsent) {
-        (Err(e), _) if !not_json && !refused => Some(e.as_str()),
+        (Err(e), _) if !not_json => Some(e.as_str()),
         (_, Some(u)) => Some(u.error()),
         _ => None,
     };
-    if let Some(e) = error {
+    // a flow refused at load is said by its supervision
+    if let Some(e) = error.filter(|_| !refused) {
         eprintln!("[vejas] {unit}: {e}");
-        if let Some(handle) = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&unit) {
-            set_state(handle, |st| {
-                // a unit that is parked keeps why
-                if st.status != "failed" {
-                    st.last_error = Some(e.to_string());
-                }
-            });
-        }
+    }
+    // a body that is not JSON ran nothing
+    if !not_json {
+        let subjects = match &result {
+            Ok(ctx) => ctx.emits.iter().map(|(subject, _)| subject.clone()).collect(),
+            Err(_) => Vec::new(),
+        };
+        let subject = format!("{method} {route}");
+        record_trace(&unit, &subject, !failed, error.map(str::to_string), subjects, String::new(), None, Some(&hop), None);
     }
     let told = |e: &str| json!({"error": record::shown().error(e)}).to_string();
     let (code, body) = match (&result, &unsent) {

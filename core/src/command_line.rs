@@ -210,7 +210,8 @@ fn check(files: &[PathBuf], verdict: fn(&Path, &str) -> Result<Vec<String>, Stri
 /// The verdict on a script, and its warnings.
 fn check_script(file: &Path, src: &str) -> Result<Vec<String>, String> {
     let prog = vjs::parse(src)?;
-    let (project, pkg) = (project_of(file), pkg_of_path(file));
+    let project = project_of(file);
+    let pkg = pkg_of_path(&project, file);
     // the arguments of its invokes, against the services of its project
     let mut engine = vjs::Engine::shadow(project.clone(), pkg.clone());
     let problems = engine.check_invokes(&prog);
@@ -237,7 +238,7 @@ fn json_of(file: &Path) -> Result<Value, String> {
 fn vjs_run(flow: &Path, input: &Path) -> Result<i32, String> {
     let prog = vjs::parse(&text_of(flow)?).map_err(|e| format!("{}: {e}", flow.display()))?;
     let event = json_of(input)?;
-    let ctx = vjs::run(&prog, &event, &mut vjs::Engine::live(vejas_root(), pkg_of_path(flow)))?;
+    let ctx = vjs::run(&prog, &event, &mut vjs::Engine::live(vejas_root(), pkg_of_path(&project_of(flow), flow)))?;
     for (n, (s, p)) in ctx.emits.iter().enumerate() {
         match ctx.options_of(n) {
             Some(options) => println!("emit {s} {p} {}", options.to_kept()),
@@ -292,7 +293,7 @@ fn run_case(case: &Path) -> Result<(), String> {
         None => case["input"].clone(),
     };
     let run = fs::read_to_string(flow).map_err(|e| e.to_string()).and_then(|src| vjs::parse(&src)).and_then(|prog| {
-        let mut engine = vjs::Engine::shadow(vejas_root(), pkg_of_path(Path::new(flow)));
+        let mut engine = vjs::Engine::shadow(vejas_root(), pkg_of_path(&project_of(Path::new(flow)), Path::new(flow)));
         let given = envelope_given(&prog, case.get("envelope"), true);
         vjs::run_with(&prog, &input, given, &mut engine).map(|ctx| Value::Array(ctx.shown_emits()))
     });

@@ -18,8 +18,10 @@ impl Host for Runtime {
 
     fn hop(&self, hop: HopEvent<'_>) {
         let ok = hop.error.is_none();
-        if let Some(latency) = hop.latency {
-            metrics::observe(hop.unit, ok, 0, latency.as_secs_f64());
+        match hop.latency {
+            Some(latency) => metrics::observe(hop.unit, ok, 0, latency.as_secs_f64()),
+            None if hop.delivery.is_none() => metrics::count(hop.unit, ok),
+            None => {}
         }
         if hop.dead_lettered {
             metrics::inc_dead_letter(hop.unit);
@@ -110,7 +112,9 @@ mod tests {
         assert_eq!(e["error"], Value::Null);
         assert_eq!(e["emits"], serde_json::json!(["vx.hp.in"]));
         assert_eq!(e["response"], "accepted");
-        // A source's publish is no delivery: no latency, so nothing observed.
-        assert!(!metrics::render(&[]).contains("unit=\"connector:host_probe_source\""));
+        // A source's publish is no delivery: counted, with no duration.
+        let text = metrics::render(&[]);
+        assert!(text.contains("vejas_events_processed_total{unit=\"connector:host_probe_source\",result=\"ok\"} 1"));
+        assert!(!text.contains("vejas_event_duration_seconds_count{unit=\"connector:host_probe_source\""));
     }
 }

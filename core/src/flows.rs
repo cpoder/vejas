@@ -9,6 +9,7 @@ pub(crate) use hold::*;
 pub(crate) use runs::*;
 pub(crate) use settle::*;
 use vejas_connector::hold::{self as holds, Ended, Holder, HoldNote, Place};
+use vejas_connector::Host as _;
 pub(crate) use vejas_connector::pull::Settled;
 
 /// Native VejasScript flow: NATS pull consumer + in-process interpreter.
@@ -24,6 +25,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
         if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
             break;
         }
+        health::run_starts(&handle.spec.name);
         let began = Instant::now();
         // A panic put on a message, and what gives that message back.
         let mut on_message = false;
@@ -86,7 +88,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     eprintln!("[vejas] {}: {why}", handle.spec.name);
                     set_state(&handle, |st| {
                         st.status = "failed".into();
-                        st.last_error = Some(why.clone());
+                        st.last_error.say(Some(why.clone()));
                     });
                     while RUNNING.load(Ordering::SeqCst) && !handle.stop.load(Ordering::SeqCst) {
                         thread::sleep(Duration::from_millis(200));
@@ -102,7 +104,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             let takes_envelope = prog.reads_var("envelope");
             // A flow whose emits set what a sink of this runtime has no place
             // for does not start (ADR-0043, point 3).
-            refuse_what_no_sink_carries(&prog, &root, &pkg_of_path(&handle.spec.path))?;
+            refuse_what_no_sink_carries(&prog, &root, &handle.spec.pkg)?;
             // the version (content hash of the effective source) this flow runs —
             // tags any message it dead-letters (ADR-0021).
             let flow_version: Arc<str> = versions::hash_content(&src).into();
@@ -119,7 +121,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     set_state(&handle, |st| {
                         st.status = format!("serving ({how})");
                         st.started_at = Some(now_secs());
-                        st.last_error = None;
+                        st.last_error.say(None);
                     });
                     while RUNNING.load(Ordering::SeqCst) && !handle.stop.load(Ordering::SeqCst) {
                         thread::sleep(Duration::from_millis(200));
@@ -165,7 +167,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             set_state(&handle, |st| {
                 st.status = "running".into();
                 st.started_at = Some(now_secs());
-                st.last_error = None;
+                st.last_error.say(None);
                 st.reads = vec![source.clone()];
             });
             eprintln!(
@@ -240,12 +242,17 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             }
             // What the flow keeps in progress (`Keeping`).
             let mut keeping = Keeping::default();
+            // whether the runs had no room for its last message
+            let mut no_room = false;
             let mut round = sub.round_of(if one_by_one { 1 } else { bus::PULL_BATCH })?;
             'rounds: loop {
                 if !alive() {
                     // no message of this round is read yet
                     give_back_at_a_stop(None, &mut round, None);
                     break;
+                }
+                if let Some(why) = sub.refusal_news() {
+                    shown.trouble(&handle.spec.name, "pulls", why.as_deref());
                 }
                 engine.refresh(SERVICES_FRESH); // pick up live service edits
                 let round_t0 = Instant::now();
@@ -522,6 +529,10 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             }
                         }
                     }
+                    if no_room && !budget::crowded() {
+                        no_room = false;
+                        health::trouble(&handle.spec.name, "room", None);
+                    }
                     match outcome {
                         Ok(mut ctx) => {
                             ran.push(Ran {
@@ -563,7 +574,8 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             } else {
                                 keeping.forget();
                             }
-                            set_state(&handle, |st| st.last_error = Some(e));
+                            no_room = true;
+                            health::trouble(&handle.spec.name, "room", Some(&e));
                         }
                         Err(e) => {
                             eprintln!("[vejas] {}: {e}", handle.spec.name);
@@ -626,7 +638,6 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                 };
                                 record::end(span.failed(e.clone()), record::Extras::new().input(&msg.data).steps(steps));
                             }
-                            set_state(&handle, |st| st.last_error = Some(e));
                         }
                     }
                     // Run alone: its emits confirmed and its message acked now,
@@ -722,7 +733,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
         set_state(&handle, |st| {
             st.status = "restarting".into();
             st.restarts += 1;
-            st.last_error = Some(failure);
+            st.last_error.say(Some(failure));
         });
         // a flow that ran a while since its last start starts again soon
         delay = after_a_run(delay, began.elapsed());
@@ -910,7 +921,7 @@ pub(crate) fn refuse_what_no_sink_carries(prog: &vjs::Program, root: &Path, pkg:
 pub(crate) fn api_flow_refused(prog: &vjs::Program, root: &Path, path: &Path, version: &str) -> Result<(), String> {
     if cfg!(test) {
         // a test writes its project and asks at once
-        return refuse_what_no_sink_carries(prog, root, &pkg_of_path(path));
+        return refuse_what_no_sink_carries(prog, root, &pkg_of_path(root, path));
     }
     type Said = HashMap<(PathBuf, String), (Instant, Result<(), String>)>;
     static SAID: OnceLock<Mutex<Said>> = OnceLock::new();
@@ -921,7 +932,7 @@ pub(crate) fn api_flow_refused(prog: &vjs::Program, root: &Path, path: &Path, ve
             return verdict.clone();
         }
     }
-    let verdict = refuse_what_no_sink_carries(prog, root, &pkg_of_path(path));
+    let verdict = refuse_what_no_sink_carries(prog, root, &pkg_of_path(root, path));
     let mut said = said.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     said.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(1));
     said.insert(key, (Instant::now(), verdict.clone()));

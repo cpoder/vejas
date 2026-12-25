@@ -113,11 +113,7 @@ impl Books {
         match &taken {
             Ok(()) => {
                 if self.refused > 1 {
-                    set_state(handle, |st| {
-                        if st.last_error.as_deref().is_some_and(|e| e.starts_with(SAID)) {
-                            st.last_error = None;
-                        }
-                    });
+                    health::trouble(&handle.spec.name, "snapshots", None);
                 }
                 self.refused = 0;
                 self.messages = 0;
@@ -129,7 +125,7 @@ impl Books {
                 self.refused += 1;
                 if self.refused > 1 {
                     let said = format!("{SAID}{e}: {} in a row, a restart replays what came since the last one taken", self.refused);
-                    set_state(handle, |st| st.last_error = Some(said));
+                    health::trouble(&handle.spec.name, "snapshots", Some(&said));
                 }
             }
         }
@@ -336,16 +332,12 @@ pub(super) fn turns(
                         }
                         if timers_failed {
                             timers_failed = false;
-                            set_state(&handle, |st| {
-                                if st.last_error.as_deref().is_some_and(|e| e.starts_with("timers: ")) {
-                                    st.last_error = None;
-                                }
-                            });
+                            health::trouble(&handle.spec.name, "timers", None);
                         }
                     }
                     Err(e) => {
                         eprintln!("[vejas] {}: timers at {}: {e}", handle.spec.name, now.to_rfc3339());
-                        set_state(&handle, |st| st.last_error = Some(format!("timers: {e}")));
+                        health::trouble(&handle.spec.name, "timers", Some(&format!("timers: {e}")));
                         timers_failed = true;
                     }
                 }

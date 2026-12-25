@@ -60,7 +60,7 @@ pub(crate) fn tools_in(root: &Path, read: impl Fn(&Path) -> Result<Arc<versions:
 /// with, when it has some.
 pub(crate) fn warned(mut answer: Value, root: &Path, file: &str, src: &str) -> Value {
     if let Ok(prog) = vjs::parse(src) {
-        let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(Path::new(file)));
+        let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(root, Path::new(file)));
         let warnings = [engine.kept_constants(&prog), prog.warnings].concat();
         if !warnings.is_empty() {
             answer["warnings"] = json!(warnings);
@@ -158,7 +158,7 @@ pub(crate) fn builtin_tools(with_agent: bool) -> Vec<Value> {
         json!({"type": "object", "properties": props, "required": req})
     };
     let mut tools = vec![
-        json!({"name": "vejas_topology", "description": "List running flows, connectors and detect units with their status. A flow or a sink that holds its message while a system is down has its `hold`: the service, since when, the last error, the probes, the next one, the messages behind (ADR-0040). A detect unit has the consumer it reads, which a unit with state names after its holding of its lease; its status says `standby` while another instance holds that lease (ADR-0020), and `held_by` names that instance, for a singleton source too. A unit that a reload or a restart starts says `waiting`, with since when, until the run it replaces has ended: it takes nothing meanwhile.", "inputSchema": obj(json!({}), vec![])}),
+        json!({"name": "vejas_topology", "description": "List running flows, connectors and detect units with their status. Each unit has its `health` (`ok`, `failing`, `held`, `waiting`, `standby`, `stopped`), `failures` in a row, `failing_since`, `last_error_at`, `last_ok_at` and `last_error`, null once it works again. A flow or a sink that holds its message while a system is down has its `hold`: the service, since when, the last error, the probes, the next one, the messages behind (ADR-0040). A detect unit has the consumer it reads, which a unit with state names after its holding of its lease; its status says `standby` while another instance holds that lease (ADR-0020), and `held_by` names that instance, for a singleton source too. A unit that a reload or a restart starts says `waiting`, with since when, until the run it replaces has ended: it takes nothing meanwhile.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_graph", "description": "The pipeline graph: sources, flows, composed services, destinations, connectors.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_surface", "description": "The business surface of every flow: mappings, transcoding tables, constants.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_language", "description": "The VejasScript reference: grammar, builtins, and the rules for flow files and connector manifests. Read this before writing any .vjs.", "inputSchema": obj(json!({}), vec![])}),
@@ -257,7 +257,7 @@ pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Valu
             } else {
                 return Err("only .vjs or .json files".into());
             }
-            fs::write(&path, content).map_err(|e| e.to_string())?;
+            write_unit(root, &path, content)?;
             let (_, started, stopped) = reload(registry, root);
             let answer = json!({"ok": true, "started": started, "stopped": stopped});
             text(if p.ends_with(".vjs") { warned(answer, root, p, content) } else { answer }.to_string())

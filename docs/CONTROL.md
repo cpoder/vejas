@@ -64,7 +64,7 @@ it changes nothing in the payloads below.)
 Request (hub → `vxc.<tenant>.cmd`):
 
 ```json
-{ "id": "<hub-generated id>", "cmd": "<name>", "args": { } }
+{ "id": "<hub-generated id, a text or a number>", "cmd": "<name>", "args": { } }
 ```
 
 Reply (same NATS request/reply exchange):
@@ -90,7 +90,7 @@ authentication.
 | Tier | `cmd` | `args` | `result` |
 |---|---|---|---|
 | 1 telemetry | `ping` | — | `{pong: true, ts, runtime_version, bundle}` |
-| 1 telemetry | `status` | — | topology (units, statuses, restarts, last_error), versions, secret references with resolve-status (**statuses only, never values**), pending proposal count |
+| 1 telemetry | `status` | — | topology (flows, connectors and rules: statuses, health, restarts, last_error and its time), versions, secret references with resolve-status (**statuses only, never values**), pending proposal count |
 | 1 telemetry | `events` | `{unit?, n?}` | trace-ring excerpt (same shape as `GET /events`) |
 | 1 telemetry | `probe` | `{file}` | connector test verdict (same as `POST /connectors/test`) |
 | 2 operations | `reload` | — | `{total, started, stopped}` |
@@ -133,9 +133,14 @@ Every `STATUS_SECS` on `vxc.<tenant>.status`:
 
 ```json
 { "ts": "…", "tenant": "…", "bundle": "<REVISION>", "runtime_version": "…",
-  "units": [{"name": "…", "status": "…", "restarts": 0, "last_error": null}],
+  "units": [{"name": "…", "status": "…", "health": "ok", "restarts": 0,
+             "last_error": null, "last_error_at": null}],
   "pending_proposals": 0 }
 ```
+
+`health` is the unit's word, as `/topology` gives it. `pending_proposals` is
+the number of proposals that wait for a decision, `null` when the queue does
+not open.
 
 `last_error` is nullable, truncated to ~200 characters — it is what a fleet
 page displays continuously ("collector X: unit y failing") without issuing an

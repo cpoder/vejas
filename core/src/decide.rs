@@ -698,7 +698,7 @@ pub(crate) fn apply_approved(
     let result = if versioned {
         let rel = target.rel.as_deref().ok_or("clustered: a proposal takes a flow's file")?;
         let store = versions::open_store(js)?;
-        let unit = flow_proc_name(&target.path);
+        let unit = flow_proc_name(root, &target.path);
         let parent = versions::hash_content(&target.file_src);
         // over the version the change was read against: of two approvals of
         // one flow on two instances, one writes (ADR-0045 point 6)

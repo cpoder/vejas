@@ -48,6 +48,7 @@ pub fn record_trace_full(
         Some(hop) => (Some(hop.trace_hex()), Some(format!("{:016x}", hop.span_id))),
         None => (None, None),
     };
+    health::event(unit, ok, error.as_deref());
     let seq = TRACE_SEQ.fetch_add(1, Ordering::SeqCst);
     let mut map = TRACES.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let ring = map.entry(unit.to_string()).or_default();

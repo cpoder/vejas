@@ -59,11 +59,12 @@ version() {
 source "$a"
 emit "vx.out", {from: "$from", n: event.n}
 VJS
+  # one write a message: the two instances append to one file
   cat > "$ws/connectors/out.vjs" <<VJS
 # connector: out
 driver "exec-sink"
 SUBJECT = "$sink"
-CMD = "cat >> $WORK/sink.txt; echo >> $WORK/sink.txt"
+CMD = "echo \"\$(cat)\" >> $WORK/sink.txt"
 VJS
   { cat <<VPL
 connector Bus = nats (

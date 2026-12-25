@@ -19,11 +19,11 @@ pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
             "status": st.status,
             "restarts": st.restarts,
             "started_at": st.started_at,
-            "last_error": st.last_error,
             "hold": st.hold,
             // a unit started takes nothing until the run it replaces has ended
             "waiting": st.waiting.map(|since| json!({"reason": "the run it replaces has not ended", "since": since})),
         });
+        say_health(&mut entry, health::view(&handle.spec.name, &st.status, &st.last_error));
         // what the engine lost without an error, since the process started
         if let Some(total) = matches!(handle.spec.kind, Kind::Detect).then(|| metrics::losses(&handle.spec.name)).flatten() {
             entry["losses"] = losses_json(&total);
@@ -56,6 +56,16 @@ pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
         }
     }
     json!({ "flows": flows, "connectors": connectors, "detects": detects })
+}
+
+/// The unit's health beside its status (`health`).
+fn say_health(entry: &mut Value, unit: health::View) {
+    entry["health"] = json!(unit.health);
+    entry["failures"] = json!(unit.failures);
+    entry["failing_since"] = json!(unit.failing_since);
+    entry["last_error_at"] = json!(unit.last_error_at);
+    entry["last_ok_at"] = json!(unit.last_ok_at);
+    entry["last_error"] = json!(unit.last_error);
 }
 
 /// `version`, the one that runs, and `waits`, one made from another file
@@ -414,7 +424,7 @@ pub(crate) fn shape_json(root: &Path, file: &str) -> Result<String, String> {
     let (src, prog) = (&flow.src, flow.prog.clone()?);
     // what each service invoked as a statement makes, resolved as a run would
     // resolve it: a call inside an expression merges nothing into the pipeline
-    let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(&path));
+    let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(root, &path));
     let services: Vec<(String, Vec<String>)> = prog
         .statement_invokes()
         .into_iter()
@@ -440,7 +450,7 @@ pub(crate) fn preview_json(root: &Path, file: &str) -> Result<String, String> {
     )
     .map_err(|e| format!("fixture: {e}"))?;
     // package context: services resolve relative to the file's package
-    let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(&path));
+    let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(root, &path));
     // a fixture is an event: the envelope it is given is an empty one
     let (emits, error, pipeline) = match vjs::run_with(&prog, &event, envelope_given(&prog, None, true), &mut engine) {
         Ok(ctx) => {

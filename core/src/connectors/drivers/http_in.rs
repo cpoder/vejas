@@ -368,6 +368,10 @@ fn handle_http_in(
                 }
             }
         };
+        // the caller's fault: counted, and no failure of the unit
+        if code.starts_with('4') {
+            crate::metrics::inc_refused(name, &code[..3]);
+        }
         // One buffer, one write: with TCP_NODELAY `write!` puts each piece of the
         // format string in a segment of its own.
         let response = format!(

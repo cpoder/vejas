@@ -4,6 +4,7 @@ use vejas_connector::hold::{Acts, Held};
 use vejas_connector::{HopEvent, Host};
 
 use super::*;
+use std::path::Component;
 
 #[derive(Clone, PartialEq)]
 pub(crate) enum Kind {
@@ -27,7 +28,9 @@ pub(crate) struct ProcState {
     pub(crate) status: String,
     pub(crate) restarts: u64,
     pub(crate) started_at: Option<u64>,
-    pub(crate) last_error: Option<String>,
+    /// What the supervision says; the rest of a unit's health is
+    /// [`health`]'s.
+    pub(crate) last_error: health::Supervision,
     /// While a flow or a sink holds its message because a system is down
     /// (ADR-0040): the service, since when, the last error, the probes, the
     /// next one.
@@ -207,10 +210,8 @@ pub(crate) struct UnitHost {
     running: String,
     /// The probes of the hold shown now, as last counted.
     probes: AtomicU64,
-    /// Its status and last error from before it waits.
-    before: Mutex<Option<(String, Option<String>)>>,
-    /// The last error it shows for a trouble of its own.
-    trouble: Mutex<Option<String>>,
+    /// Its status from before it waits.
+    before: Mutex<Option<String>>,
     /// The digest of its manifest ([`Host::manifest`]).
     manifest: String,
 }
@@ -222,7 +223,6 @@ impl UnitHost {
             running: running.into(),
             probes: AtomicU64::new(0),
             before: Mutex::default(),
-            trouble: Mutex::default(),
             manifest: String::new(),
         }
     }
@@ -252,33 +252,26 @@ impl Host for UnitHost {
             } else {
                 st.status = "held".into();
                 st.hold = Some(held.doc());
-                st.last_error = Some(held.last_error.clone());
             }
         });
+        health::trouble(unit, "hold", (!held.over).then_some(held.last_error.as_str()));
     }
 
-    fn waits(&self, _: &str, why: Option<&str>) {
+    fn waits(&self, unit: &str, why: Option<&str>) {
+        health::trouble(unit, "waits", why);
         let mut before = self.before.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         set_state(&self.handle, |st| {
-            if let Some(why) = why {
-                before.get_or_insert_with(|| (st.status.clone(), st.last_error.clone()));
-                (st.status, st.last_error) = ("waiting".into(), Some(why.into()));
+            if why.is_some() {
+                before.get_or_insert_with(|| st.status.clone());
+                st.status = "waiting".into();
             } else if let Some(before) = before.take() {
-                (st.status, st.last_error) = before;
+                st.status = before;
             }
         });
     }
 
-    fn trouble(&self, _: &str, why: Option<&str>) {
-        let mut shown = self.trouble.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        set_state(&self.handle, |st| {
-            if let Some(why) = why {
-                st.last_error = Some(why.into());
-            } else if st.last_error == *shown {
-                st.last_error = None;
-            }
-        });
-        *shown = why.map(Into::into);
+    fn trouble(&self, unit: &str, key: &str, why: Option<&str>) {
+        health::trouble(unit, key, why)
     }
 
     fn manifest(&self) -> &str {
@@ -475,38 +468,95 @@ pub(crate) fn sleep_unless_stopped(handle: &Handle, pause: Duration) {
 }
 
 /// The root of the project the process works on: VEJAS_ROOT, else the current
-/// folder.
+/// folder. Cleaned, so that each path the runtime shows under it is one that
+/// `guard_path` takes back.
 pub(crate) fn vejas_root() -> PathBuf {
-    PathBuf::from(env::var("VEJAS_ROOT").unwrap_or_else(|_| ".".into()))
+    clean_root(&env::var("VEJAS_ROOT").unwrap_or_else(|_| ".".into()))
 }
 
-/// The project a script is in: the folder that holds its `flows/` or
-/// `services/`, or the `packages/` its package is in; else [`vejas_root`].
+/// `root` without its `.` parts: `./my-root/` is `my-root`, and nothing is `.`.
+pub(crate) fn clean_root(root: &str) -> PathBuf {
+    let root: PathBuf = Path::new(root).components().filter(|part| *part != Component::CurDir).collect();
+    if root.as_os_str().is_empty() {
+        return PathBuf::from(".");
+    }
+    root
+}
+
+/// The project a script is in, [`vejas_root`] when nothing says.
 pub(crate) fn project_of(path: &Path) -> PathBuf {
-    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let set = env::var("VEJAS_ROOT").is_ok_and(|root| !root.is_empty());
+    project_in(set.then(vejas_root).as_deref(), path).unwrap_or_else(vejas_root)
+}
+
+/// The project a script is in, for the root that is set: that root when the
+/// script lies in it as a unit's file does, else the folder that holds its
+/// `flows/` or `services/`, or the `packages/` its package is in. The path is
+/// read as it is written first, as the runtime reads the files of its root,
+/// then with its links followed.
+pub(crate) fn project_in(root: Option<&Path>, path: &Path) -> Option<PathBuf> {
+    let followed = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    // after a link, `..` leads elsewhere than its text says
+    let written = match holds_parent(path) {
+        false => std::path::absolute(path).unwrap_or_else(|_| followed.clone()),
+        true => followed.clone(),
+    };
+    // a root may itself be in a folder named `packages`
+    if let Some(root) = root {
+        let holds = |root: &PathBuf, path: &Path| {
+            path.strip_prefix(root).is_ok_and(|inner| in_unit_dir(inner, "flows") || in_unit_dir(inner, "services"))
+        };
+        let as_written = std::path::absolute(root).ok().filter(|root| holds(root, &written));
+        if let Some(root) = as_written.or_else(|| root.canonicalize().ok().filter(|root| holds(root, &followed))) {
+            return Some(root);
+        }
+    }
+    holder_of(&written).or_else(|| holder_of(&followed))
+}
+
+/// The project the names in a path give.
+fn holder_of(path: &Path) -> Option<PathBuf> {
     let scripts = path
         .ancestors()
         .skip(1)
         .find(|dir| matches!(dir.file_name().and_then(|n| n.to_str()), Some("flows" | "services")));
-    match scripts.and_then(Path::parent) {
-        Some(holder) => match holder.parent() {
-            Some(packages) if packages.file_name().is_some_and(|n| n == "packages") => {
-                packages.parent().unwrap_or(holder).to_path_buf()
-            }
-            _ => holder.to_path_buf(),
-        },
-        None => vejas_root(),
-    }
+    scripts.and_then(Path::parent).map(|holder| match holder.parent() {
+        Some(packages) if packages.file_name().is_some_and(|n| n == "packages") => {
+            packages.parent().unwrap_or(holder).to_path_buf()
+        }
+        _ => holder.to_path_buf(),
+    })
 }
 
-pub(crate) fn pkg_of_path(path: &Path) -> String {
-    let s = path.display().to_string();
-    if let Some(rest) = s.split("packages/").nth(1) {
-        if let Some(pkg) = rest.split('/').next() {
-            return pkg.to_string();
-        }
+fn holds_parent(path: &Path) -> bool {
+    path.components().any(|part| part == Component::ParentDir)
+}
+
+/// The package of a file of the project at `root`: `<pkg>` when its path from
+/// the root is `packages/<pkg>/…`, else `default`. A relative path that is not
+/// found under the root is read as one from it.
+pub(crate) fn pkg_of_path(root: &Path, path: &Path) -> String {
+    let under = |root: &Path, path: &Path| {
+        path.strip_prefix(root).ok().filter(|inner| !holds_parent(inner)).map(Path::to_path_buf)
+    };
+    let inner = under(root, path)
+        .or_else(|| under(&std::path::absolute(root).ok()?, &std::path::absolute(path).ok()?))
+        .or_else(|| {
+            let follow = path.is_absolute() || holds_parent(path);
+            follow.then(|| under(&root.canonicalize().ok()?, &path.canonicalize().ok()?)).flatten()
+        });
+    let inner = inner.as_deref().unwrap_or(path);
+    package_in(inner).map_or_else(|| "default".to_string(), |pkg| pkg.to_string_lossy().into_owned())
+}
+
+/// The package a path from the project's root lies in: the one reader of
+/// `packages/<pkg>/` in a path.
+pub(crate) fn package_in(inner: &Path) -> Option<&std::ffi::OsStr> {
+    let mut parts = inner.components().filter(|part| *part != Component::CurDir);
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(Component::Normal(first)), Some(Component::Normal(pkg)), Some(_)) if first == "packages" => Some(pkg),
+        _ => None,
     }
-    "default".to_string()
 }
 
 /// Run one supervised attempt with its panics caught. Each unit's supervisor is
@@ -704,7 +754,7 @@ pub(crate) fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
             status: "starting".into(),
             restarts: 0,
             started_at: None,
-            last_error: None,
+            last_error: Default::default(),
             hold: None,
             consumer: None,
             reads: Vec::new(),
@@ -742,7 +792,7 @@ pub(crate) fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
         eprintln!("[vejas] {}: cannot start its thread: {e}", supervised.spec.name);
         set_state(&supervised, |st| {
             st.status = "failed".into();
-            st.last_error = Some(format!("cannot start its thread: {e}"));
+            st.last_error.say(Some(format!("cannot start its thread: {e}")));
         });
     }
 }
@@ -800,13 +850,16 @@ pub(crate) fn after_the_runs_it_replaces(handle: &Handle, before: &[Arc<Handle>]
 /// A unit refused at load: listed with why, and never run. The run it
 /// replaces is stopped ([`replace`]).
 pub(crate) fn refuse_proc(registry: &Registry, spec: Spec, why: String) {
+    health::run_starts(&spec.name);
+    let mut said = health::Supervision::default();
+    said.say(Some(why));
     let handle = Arc::new(Handle {
         spec,
         state: Mutex::new(ProcState {
             status: "failed".into(),
             restarts: 0,
             started_at: None,
-            last_error: Some(why),
+            last_error: said,
             hold: None,
             consumer: None,
             reads: Vec::new(),
@@ -832,6 +885,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
         if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
             break;
         }
+        health::run_starts(&handle.spec.name);
         let began = Instant::now();
         let attempt = contained(|| -> Result<(), String> {
             let src = fs::read_to_string(&handle.spec.path).map_err(|e| e.to_string())?;
@@ -869,7 +923,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
             set_state(&handle, |st| {
                 st.status = status.clone();
                 st.started_at = Some(now_secs());
-                st.last_error = None;
+                st.last_error.say(None);
             });
             // wire this connector's stop flag to the shared running signal
             let running = stop.clone();
@@ -949,7 +1003,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                 set_state(&handle, |st| {
                     st.status = "restarting".into();
                     st.restarts += 1;
-                    st.last_error = Some(e);
+                    st.last_error.say(Some(e));
                 });
                 if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
                     break;
@@ -978,7 +1032,7 @@ fn evict_waiting(registry: &Registry, root: &Path, js: &bus::JetStream, store: &
     });
     let after = versions::evict_after(cluster::clustered());
     for (file, revision) in waiting.due(seen.collect(), Instant::now(), after) {
-        let unit = flow_proc_name(&root.join(&file));
+        let unit = flow_proc_name(root, &root.join(&file));
         let Ok(baseline) = fs::read_to_string(root.join(&file)) else { continue };
         let Ok((_, versions::Outcome::Stale { parent, baseline, revision: now }, _)) =
             versions::resolve_source_at(store, &file, &baseline)
@@ -1398,7 +1452,7 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
         reg.iter()
             .map(|(n, h)| {
                 let state = h.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let refused = state.last_error.clone().filter(|why| why.starts_with("its route, "));
+                let refused = state.last_error.text().filter(|why| why.starts_with("its route, ")).map(String::from);
                 (n.clone(), (h.stop.load(Ordering::SeqCst), h.spec.mtime, refused))
             })
             .collect()
@@ -1418,7 +1472,7 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
                         if !handle.stop.swap(true, Ordering::SeqCst) {
                             stopped += 1;
                         }
-                        handle.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).last_error.as_deref() == Some(why.as_str())
+                        handle.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).last_error.text() == Some(why.as_str())
                     }
                     None => false,
                 }

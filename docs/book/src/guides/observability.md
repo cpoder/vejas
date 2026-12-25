@@ -321,9 +321,8 @@ The runtime's log is masked the same way, line by line, and so are the
 `last_error` a dead letter keeps (4 KB at most; its payload stays whole, for
 the replay) and an answer that says an error. What an `api` flow answers with
 `respond` is the flow's and is left as it is. One thing on the log is not the
-runtime's line: what the command of an `exec-stream-source` or an `exec-rpc`
-writes on its standard error goes there as the command writes it. So
-does the message of a panic.
+runtime's line: what the command of an `exec-rpc` writes on its standard error
+goes there as the command writes it. So does the message of a panic.
 
 The runtime's other answers about the bus are masked the same way before
 they leave it: the events of Activity and `/events`, dead letters, a unit's
@@ -412,6 +411,44 @@ landed.
 ## Health and failures
 
 - `GET /healthz` — liveness for a load balancer or k8s probe.
+- `GET /topology` gives each unit its `health`:
+
+  | `health` | The unit |
+  |---|---|
+  | `ok` | works: an `mqtt-in` as soon as it is subscribed again, an `exec-stream-source` once its command has run for a minute, with or without a message |
+  | `failing` | its last event or turn failed, or it has a trouble that lasts |
+  | `held` | holds its message while a system is down |
+  | `waiting` | waits for the bus, or for what stands before its next message |
+  | `standby` | another instance holds its lease |
+  | `stopped` | was refused, is restarting or has ended |
+
+  Beside it: `failures` in a row, `failing_since`, `last_error_at`,
+  `last_ok_at`, and `last_error`, which is null once the unit works again.
+  `status` says what the unit is doing.
+- `vejas_unit_failing{unit,kind}` is 1 while a unit is `failing`, `held` or
+  `waiting`, and `vejas_unit_up{unit,kind}` 0 while it is `stopped`. `kind` is `flow`,
+  `connector` or `detect`. These two rules cover every unit:
+
+  ```yaml
+  groups:
+    - name: vejas
+      rules:
+        - alert: VejasUnitFailing
+          expr: vejas_unit_failing == 1
+          for: 5m
+          annotations:
+            summary: "{{ $labels.unit }} does not get on with its messages"
+        - alert: VejasUnitStopped
+          expr: vejas_unit_up == 0
+          for: 2m
+          annotations:
+            summary: "{{ $labels.unit }} is stopped"
+  ```
+
+- A source's events count in `vejas_events_processed_total{unit,result}`,
+  with no duration. A request that `http-in` refuses with a 4xx is the
+  caller's fault: it is counted in
+  `vejas_requests_refused_total{unit,status}`, and the unit does not fail.
 - Anything that *failed* past its retries is not lost — it is parked with a
   verdict in the [DLQ](dlq-replay.md), which is its own inspectable surface.
 

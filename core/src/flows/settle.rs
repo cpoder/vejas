@@ -63,7 +63,9 @@ pub(crate) fn settle(ran: Vec<Ran>, confirmed: &Result<bus::Answered, String>, u
             unit.memory.release(&run.marks);
             if let Err(e) = &remembered {
                 eprintln!("[vejas] {name}: remember: {e}");
-                set_state(unit.handle, |st| st.last_error = Some(format!("remember: {e}")));
+                health::trouble(name, "memory", Some(&format!("remember: {e}")));
+            } else if !run.marks.is_empty() {
+                health::trouble(name, "memory", None);
             }
             // a mark that was not written is in the record, sampled or not,
             // as a failed run is, and so is an emit dropped for a duplicate
@@ -105,7 +107,6 @@ pub(crate) fn settle(ran: Vec<Ran>, confirmed: &Result<bus::Answered, String>, u
         let mut again = false;
         if confirmed.is_ok() || never {
             eprintln!("[vejas] {name}: {error}");
-            set_state(unit.handle, |st| st.last_error = Some(error.clone()));
             if lasting || run.runs >= MAX_DELIVERIES {
                 let carried = run.hop.context();
                 match dead_letter(unit, msg, run.mark, run.runs, &error, &carried) {
@@ -282,7 +283,7 @@ fn letter_unrun(
                 metrics::observe(name, false, 0, 0.0);
             }
             eprintln!("[vejas] {name}: stream seq {seq}: {err}: a dead letter");
-            set_state(unit.handle, |st| st.last_error = Some(err.clone()));
+            health::trouble(name, "letters", None);
             let _ = msg.ack();
             settled.add(msg);
             unit.runs.acked(std::slice::from_ref(msg));
@@ -293,7 +294,7 @@ fn letter_unrun(
             let pause = Duration::from_secs(1u64 << (tries - 1).min(5)).min(Duration::from_secs(30));
             let said = format!("{err}, and its dead letter failed: {de}; it is tried again in {} s", pause.as_secs());
             eprintln!("[vejas] {name}: stream seq {seq}: {said}");
-            set_state(unit.handle, |st| st.last_error = Some(said.clone()));
+            health::trouble(name, "letters", Some(&said));
             let _ = msg.nak_after(pause);
             if tries == 1 {
                 metrics::observe(name, false, 0, 0.0);

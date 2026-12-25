@@ -274,6 +274,9 @@ the demo, of the book and of the e2e suites give the results they gave.
   the 30 s. To keep every message moving, give the unit
   `WHEN_DOWN = "dead-letter"`, or give a service a `RETRY_ON` of its own,
   which lists what may change in place of the defaults.
+- **Breaking: a Vault reference holds no `..`, `#`, `?`, `%` nor control
+  character.** Such a reference is refused, with its name. Rename the path or
+  the key in Vault and in the `secret()` that reads it.
 - **Breaking: an empty secret is missing**, in the environment, the file and
   Vault. Set a value, or remove the `secret()` that reads it.
 - **Breaking: two references that read one environment variable are both an
@@ -553,6 +556,21 @@ the demo, of the book and of the e2e suites give the results they gave.
   says its hold the same way after two seconds, and a release makes a dead
   letter of the first message it holds. `e2e/sink-holds.sh` runs all this
   against systems that are down, slow or wrong.
+- **A unit that fails says so, and says when it works again.** `/topology`
+  and `vejas_topology` give each unit its `health` (`ok`, `failing`, `held`,
+  `waiting`, `standby`, `stopped`), `failures` in a row, `failing_since`,
+  `last_error_at` and `last_ok_at`, and `last_error` is null once the unit
+  works again: a client that read an old error there reads `last_error_at`
+  and the events. An `api` flow's run, a rule's message that is not JSON and
+  the alerts of its timers are in `/events`. An `exec-stream-source` command
+  that ends with a status other than 0 is a failure of its unit, and what it
+  writes on its standard error is masked in the log. `/metrics` gives
+  `vejas_unit_failing` (1 while a unit is `failing`, `held` or `waiting`),
+  `vejas_unit_up` and `vejas_requests_refused_total`, counts rules apart from
+  flows in `vejas_units`, and counts a source's events in
+  `vejas_events_processed_total`. The control channel's `status` lists rules,
+  gives the number of proposals that wait, and gives back the request's id, a
+  text or a number.
 - **What a sink has in hand is its own until it is settled.** Its messages
   are kept in progress on the bus however long its system takes, and no other
   instance is given one meanwhile. A stop, a reload or a failure gives back at
@@ -737,6 +755,13 @@ the demo, of the book and of the e2e suites give the results they gave.
   stored it**, the same at each reading. One stamped later than that is read
   at the time the bus stored it. More than a minute ahead, it counts in the
   new loss kind `times_ahead`.
+- **Breaking: in a detect unit, one message is one event.** A payload that is
+  JSON and no object, an array, a text, a number, a boolean or `null`, is a
+  dead letter at once. A source that sends its events in batches goes through
+  a flow that emits one message an event: the detects page shows one, and
+  what an alert holds, for a rule on another rule's alerts.
+- **A unit whose pulls the bus refuses says so** in its `last_error`: a
+  detect, a flow or a sink whose NATS user may not ask for messages.
 - **The Varpulis engine moves to 7a59f22a.** It refuses at load some rules
   that the one before took: run `vejas-runtime vpl-check` on each detect
   before upgrading. It counts eight new kinds of loss, which the detects page
@@ -1602,6 +1627,14 @@ the demo, of the book and of the e2e suites give the results they gave.
   stream, does. A stateless unit, a flow and a sink make their consumer
   again from the stream's first message, so what the stream still holds is
   read again, and a sink sends again what it sent.
+- **A project under a folder named `packages/`** is read as any other: the
+  package of a file is what its path from the project's root says. For the
+  command line it sets `VEJAS_ROOT`.
+- **A relative `VEJAS_ROOT`** such as `./my-root` works from the panel and the
+  API: each path the runtime shows is one it takes back.
+- **The first file of a new folder** is written by `/file/set` and
+  `vejas_write_flow`: `flows/`, `services/` or `connectors/`, at the root or
+  in a package that is there.
 - **A detect unit takes its last snapshot as it stops.** A clean stop was
   to take a snapshot at what the unit acked, so that the next start would
   replay none of it. The unit's reader usually ended first, and the unit

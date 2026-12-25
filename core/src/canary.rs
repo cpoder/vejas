@@ -350,8 +350,8 @@ pub(crate) fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Resu
     code_within("the candidate", candidate_src)?;
     let (path, rel) = flow_source(root, file, "the canary")?;
     let effective = versions::running(root, &path)?;
-    let unit = flow_proc_name(&path);
-    let pkg = pkg_of_path(&path);
+    let unit = flow_proc_name(root, &path);
+    let pkg = pkg_of_path(root, &path);
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
     let current = effective.prog.clone()?;
@@ -519,7 +519,7 @@ pub(crate) fn lost_its_reader(running: &AtomicBool, stop_reason: &Mutex<Option<S
 /// text (`canary_status`).
 pub(crate) fn canary_read(root: &Path, file: &str) -> Result<String, String> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
-    let unit = flow_proc_name(&path);
+    let unit = flow_proc_name(root, &path);
     Ok(canary_status(canaries(), &unit, &record::shown(), budget::SHOWN))
 }
 
@@ -556,7 +556,7 @@ pub(crate) fn canary_status(all: &Mutex<Canaries>, unit: &str, scrub: &record::S
 /// final read until replaced).
 pub(crate) fn canary_stop(root: &Path, file: &str) -> Result<Value, String> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
-    let unit = flow_proc_name(&path);
+    let unit = flow_proc_name(root, &path);
     let all = canaries().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     match all.by_flow.get(&unit) {
         Some(c) => {

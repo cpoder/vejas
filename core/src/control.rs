@@ -74,7 +74,7 @@ fn supervise(registry: Registry, root: PathBuf, tenant: String) {
                         let req: Value = serde_json::from_slice(&msg.data).unwrap_or(Value::Null);
                         let (reply, summary) = dispatch(&registry, &root, &req);
                         let ok = reply["ok"].as_bool().unwrap_or(false);
-                        let id = req["id"].as_str().unwrap_or("");
+                        let id = id_of(&req);
                         let cmd = req["cmd"].as_str().unwrap_or("?");
                         // audit twice: the local ring (panel) and the hub
                         crate::record_trace_full(
@@ -108,12 +108,14 @@ fn status_payload(registry: &Registry, root: &std::path::Path, tenant: &str) -> 
     // a unit's last error, masked as the panel and the agents read it
     let topo = crate::as_shown(crate::topology_json(registry, root));
     let mut units = Vec::new();
-    for pool in ["flows", "connectors"] {
+    for pool in ["flows", "connectors", "detects"] {
         for u in topo[pool].as_array().cloned().unwrap_or_default() {
             units.push(json!({
                 "name": u["name"],
                 "status": u["status"],
                 "restarts": u["restarts"],
+                "health": u["health"],
+                "last_error_at": u["last_error_at"],
                 "last_error": u["last_error"].as_str().map(|e| e.chars().take(200).collect::<String>()),
             }));
         }
@@ -124,8 +126,25 @@ fn status_payload(registry: &Registry, root: &std::path::Path, tenant: &str) -> 
         "bundle": env::var("VEJAS_BUNDLE").ok(),
         "runtime_version": env!("CARGO_PKG_VERSION"),
         "units": units,
-        "pending_proposals": 0, // proposals are v2; the field is contractual
+        "pending_proposals": pending_proposals(),
     })
+}
+
+/// How many proposals wait for a decision, or None when the queue does not
+/// open.
+fn pending_proposals() -> Option<usize> {
+    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let store = crate::proposals::open_store(&crate::bus::connect(&url).ok()?.jetstream())?;
+    let listed = crate::proposals::list(&store).ok()?;
+    Some(listed.iter().filter(|stored| stored.status() == "pending").count())
+}
+
+/// The request's id, a number or a text, as its reply gives it back.
+fn id_of(req: &Value) -> Value {
+    match &req["id"] {
+        id @ (Value::String(_) | Value::Number(_)) => id.clone(),
+        _ => "".into(),
+    }
 }
 
 /// Execute one request against the CLOSED v1 allowlist. Returns the reply
@@ -142,7 +161,7 @@ fn answer(registry: &Registry, root: &std::path::Path, req: &Value, reload: Relo
     match crate::caught(|| Ok(run(registry, root, req, reload))).and_then(|reply| reply) {
         Ok(reply) => reply,
         Err(why) => {
-            let id = req["id"].as_str().unwrap_or("");
+            let id = id_of(req);
             let cmd = req["cmd"].as_str().unwrap_or("");
             let error = format!("{cmd} failed: {why}");
             let summary = error.chars().take(120).collect::<String>();
@@ -155,7 +174,7 @@ fn answer(registry: &Registry, root: &std::path::Path, req: &Value, reload: Relo
 type Reload = fn(&Registry, &std::path::Path) -> crate::Counts;
 
 fn run(registry: &Registry, root: &std::path::Path, req: &Value, reload: Reload) -> (Value, String) {
-    let id = req["id"].as_str().unwrap_or("");
+    let id = id_of(req);
     let cmd = req["cmd"].as_str().unwrap_or("");
     let args = &req["args"];
     let done = |result: Value, summary: String| {
@@ -260,7 +279,11 @@ mod tests {
                 status: "running (sink)".into(),
                 restarts: 1,
                 started_at: None,
-                last_error: Some("POST https://hooks.example/ctl-s3cr3t-HANDED-9931 failed: 500".into()),
+                last_error: {
+                    let mut said = crate::health::Supervision::default();
+                    said.say(Some("POST https://hooks.example/ctl-s3cr3t-HANDED-9931 failed: 500".into()));
+                    said
+                },
                 hold: None,
                 consumer: None,
                 reads: Vec::new(),
@@ -285,6 +308,7 @@ mod tests {
         assert_eq!(r["ok"], true);
         assert_eq!(r["result"]["pong"], true);
         assert_eq!(r["id"], "1");
+        assert_eq!(dispatch(&reg, &root, &json!({"id": 9, "cmd": "ping"})).0["id"], 9);
         assert_eq!(s, "pong");
         // the allowlist is closed
         let (r, _) = dispatch(&reg, &root, &json!({"id": "2", "cmd": "set_secret"}));

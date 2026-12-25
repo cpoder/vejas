@@ -391,7 +391,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 };
                 let call = ApiCall { body, params, headers, request: given, recorded_path };
                 let incoming = request_trace(&request);
-                let (code, out) = run_api_flow(&registry, &root, &file, &flow, call, &m, incoming);
+                let (code, out) = run_api_flow(&root, &file, &flow, call, &m, incoming);
                 if code == 503 && budget::crowded() {
                     return again(request, out);
                 }
@@ -514,7 +514,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             // Prometheus exposition. Gauges (unit/kind/restarts) come live from
             // the supervision registry; counters & histograms from the metrics
             // module accumulated on the flow hot path.
-            let gauges: Vec<(String, String, u64)> = {
+            let gauges: Vec<metrics::Gauge> = {
                 let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 reg.values()
                     .map(|h| {
@@ -523,8 +523,9 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                             Kind::Flow => "flow",
                             Kind::Detect => "detect",
                         };
-                        let restarts = h.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).restarts;
-                        (h.spec.name.clone(), kind.to_string(), restarts)
+                        let st = h.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let health = health::view(&h.spec.name, &st.status, &st.last_error).health;
+                        metrics::Gauge { unit: h.spec.name.clone(), kind, restarts: st.restarts, health }
                     })
                     .collect()
             };
@@ -759,8 +760,8 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                     return respond(request, 422, e, "text/plain");
                 }
             }
-            if let Err(e) = fs::write(&p, content) {
-                return respond(request, 500, e.to_string(), "text/plain");
+            if let Err(Refused(code, e)) = write_unit(&root, &p, content) {
+                return respond(request, code, e, "text/plain");
             }
             let (_, started, stopped) = reload(&registry, &root);
             let answer = json!({"ok": true, "started": started, "stopped": stopped});
@@ -795,7 +796,8 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             else {
                 return respond(request, 400, "need file+content".into(), "text/plain");
             };
-            let Some(p) = guard_path(&root, file) else {
+            // a fixture goes beside a file: no folder of the file's is made
+            let Some(p) = guard_path(&root, file).filter(|p| p.parent().is_some_and(Path::is_dir)) else {
                 return respond(request, 400, "path not allowed".into(), "text/plain");
             };
             if serde_json::from_str::<Value>(content).is_err() {

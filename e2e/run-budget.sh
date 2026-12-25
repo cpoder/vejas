@@ -617,6 +617,11 @@ nats -s "$URL" sub 'vx.>' > "$S/heard" 2>&1 & NP="$NP $!"
 heard(){ grep -c "Received on \"$1" "$S/heard"; }
 until_true(){ for _ in $(seq 300); do eval "$1" && return 0; sleep 0.1; done; return 1; }
 topology(){ curl -s -m 10 -H "Authorization: Bearer $OPER" "$H/topology"; }
+# a unit's health and the first three words of its last error
+health_of(){ topology | python3 -I -c '
+import json, sys
+unit = next(u for l in json.load(sys.stdin).values() if isinstance(l, list) for u in l if u.get("name") == sys.argv[1])
+print(unit["health"], *(unit["last_error"] or "none").split()[:3])' "$1"; }
 metric(){ curl -s -m 10 -H "Authorization: Bearer $OPER" "$H/metrics" | awk -v m="$1" '$1 == m {print $2}'; }
 page(){ curl -s -m 30 -D "$S/page.head" -o "$S/page.out" -w "%{http_code}" "$H/api/full"; }
 until_true '[ "$(topology | grep -o running | wc -l)" -ge 4 ] && grep -q Subscribing "$S/heard"' \
@@ -641,6 +646,8 @@ until_true 'call vejas_canary_status "$(args "{\"file\": \"flows/shown.vjs\"}")"
 said | matches '"changed":0.*"not_recorded":1' \
   && ok "the canary leaves the event out: not_recorded 1, changed 0" || ko "the canary with the runs full: $(said | head -c 300)"
 pub plain; until_true 'grep -q "flow:plain: the runs hold" "$S/rt.log"' || ko "plain was not refused"
+until_true '[ "$(health_of flow:plain)" = "failing the runs hold" ]' \
+  && ok "a flow whose message finds no room is failing, and says why" || ko "flow:plain is $(health_of flow:plain)"
 C=$(curl -s -m 30 -o "$S/release.out" -w "%{http_code}" -X POST -H "Authorization: Bearer $OPER" \
   -d '{"unit": "flow:victim"}' "$H/hold/release")
 sleep 1.5
@@ -655,6 +662,8 @@ until_true '[ "$(heard vx.full.caught)" = 1 ]' \
 until_true '[ "$(heard vx.full.passed)" = 1 ]' && [ "$(heard vx.dlq)" = 0 ] \
   && ok "the message that came back passes, with no try counted" \
   || ko "plain: passed $(heard vx.full.passed), dead letters $(heard vx.dlq)"
+until_true '[ "$(health_of flow:plain)" = "ok none" ]' \
+  && ok "the flow is ok again, with no last error" || ko "flow:plain is $(health_of flow:plain)"
 C=$(page); [ "$C" = 200 ] && ok "the same request a moment later: 200" || ko "the api flow once there is room: $C"
 [ "$(metric vejas_runs_refused_total)" -ge 4 ] 2>/dev/null \
   && ok "vejas_runs_refused_total counts the refusals" || ko "vejas_runs_refused_total: $(metric vejas_runs_refused_total)"
