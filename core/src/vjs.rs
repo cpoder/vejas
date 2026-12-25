@@ -6664,7 +6664,8 @@ HEADERS = {Authorization: f"Bearer {secret("orders/token")}"}
         for (caller, call) in [("default", "invoke n:outer(v: 9)\n"), ("n", "invoke inner(a: 1)\n")] {
             let mut engine = Engine::live(root.clone(), caller.into());
             let err = run(&parse(call).unwrap(), &json!({}), &mut engine).err().expect("refused");
-            assert!(err.contains("packages/n/package.vjs: ENABLED is true or false, not 1"), "{err}");
+            let said = "packages/n/package.vjs: ENABLED is true or false, not 1";
+            assert_eq!(err.find(said).map(|_| ()), Some(()), "{err}");
         }
         let _ = std::fs::remove_dir_all(&root);
     }
