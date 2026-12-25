@@ -120,7 +120,9 @@ emit "vx.orders.ready", {id: data.orderId, state: o.body.status}
   and says why. A replay, time travel and the canary leave out an event whose
   two runs reach the same call, and count it as `not_recorded`. A candidate
   that calls with other arguments, calls another service or fails before
-  its call has changed what the event does, and counts as changed. Reading the answers
+  its call has changed what the event does, and counts as changed. An
+  event whose two runs both fail sends nothing either way: it does not count as
+  changed, and its results keep both errors. Reading the answers
   recorded with the event instead is the next step of ADR-0032.
 - A run refused because the runs together hold all they may
   (`VEJAS_RUNS_MAX_BYTES`) says nothing of the flow. A preview,

@@ -652,17 +652,21 @@ e2e suites give the results they gave.
     `(total ?? 0) > LIMIT`, `subtotal + (shipping ?? 0)`, `n = (n ?? 0) + 1`.
   - `for` and a filter take a list or null. One line sent alone is written as a
     list by its sender, or wrapped by the flow: `[lines]`.
-  - In a filter a name in lower case is the item's own field, null when it has
-    none: write `event.status` for the event's, and an UPPERCASE name or a path
-    (`line.sku`) for a value of the flow. A name the flow sets, written alone
-    in a filter, and one name on both sides of a comparison, do not load.
+  - In a filter a name is the item's own field, null when it has none: a value
+    of the flow is a path (`event.status`, `line.sku`) or an UPPERCASE name. A
+    name that could be both does not load (`lines[qty > min]` after `min = 5`,
+    one name on both sides of a comparison) or fails the run (a name that no
+    item has and that the event has), and the error says what to write.
   - A list takes a whole number between its brackets, or a condition:
     `orders[paid]` with no number in `paid` fails the run, and
     `orders[paid == true]` is the filter.
   - A function given a value of another kind fails: `replace` of a number is
-    written `replace(str(price), …)`. `str(null)` is null, no longer `""`.
+    written `replace(str(price), …)`.
+  - An error quotes a text when it reads as an amount or a date, and gives any
+    other by its size. An error of a service names it.
   - An `emit` of a name or a path that is null fails: write `v ?? null` to
     publish null.
+  - A replay or a canary counts an event whose two runs both fail as unchanged.
   - `True`, `False`, `None` and a function that does not exist do not load, and
     `check` refuses an argument of `invoke` that the service never reads.
 - **Breaking: `http-in` answers 411 to a `POST /ingest/…` without a

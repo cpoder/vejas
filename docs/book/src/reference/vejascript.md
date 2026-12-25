@@ -15,7 +15,7 @@ VejasScript in 20 lines:
   code = SEVERITY_CODES[priority] ?? "P3"
   email = lower(requester?.email)    <- builtins: upper lower trim len str num split join replace round abs base64; ?. is null-safe
   ids = orders[].id                  <- array projection
-  big = orders[total > 100]          <- filtering: a lower-case name here is the item's field
+  big = orders[total > 100]          <- filtering: a name here is the item's field
   out = out + [{sku: l.sku}]         <- array concatenation builds lists inside a for
   fact = {source: "graph", in: 2}    <- doc keys and .field names may be ANY word, keywords included
   invoke format_alert(sev: code)     <- compose a service from services/<name>.vjs; its outputs MERGE into this pipeline
@@ -53,9 +53,9 @@ Rules:
 - `not` takes a whole comparison: `not x in LIST` is `not (x in LIST)`. Two comparisons do not follow each other: write `0 < x and x < 10`.
 - `??` beside a comparison or arithmetic takes parentheses: `(a ?? 0) > 5`.
 - `<`, `<=`, `>`, `>=` compare two numbers or two texts; `-`, `*`, `/`, `round`, `abs` take numbers, and a division by zero fails; `+` adds two numbers, joins two lists and, with a text, makes a text, where a missing value is nothing. Anything else fails the run and names the operation and its values: `??` says what a missing value is worth, `(total ?? 0) > LIMIT`. `==`, `!=` and `in` never fail: ask `x == null`.
-- `for` and a filter take a list, or null (no turn, an empty list). In a filter a name in lower case is the item's own field, null when the item has none: the event's is `event.status`, and a value of the flow is an UPPERCASE name or a path it sets (`line.sku`).
+- `for` and a filter take a list, or null (no turn, an empty list). In a filter a name is the item's own field, null when the item has none: a value of the flow is a path (`event.status`, `line.sku`) or an UPPERCASE name.
 - A list takes a whole number between its brackets, or a condition: `lines[1]`, `orders[paid == true]`. A document read by a key it lacks, or by null, gives null: `LABELS[status] ?? "?"`.
-- A function given a value of another kind fails (`str(…)` makes a text); null in gives null out, and `len(null)` is 0. An `emit` of a name or a path that is null fails: write `v ?? null` where null is meant.
+- A function given a value of another kind fails (`str(…)` makes a text); null in gives null out (`str(null)` is `""`), and `len(null)` is 0. An `emit` of a name or a path that is null fails: write `v ?? null` where null is meant.
 - A number is computed as on paper: `0.1 + 0.2` is `0.3`, `round(1.005, 2)` is `1.01`, and `0.0` and `0` are one number. An integer keeps all its digits, from -9223372036854775808 to 18446744073709551615, and a table is read by a number as by its text: `LABELS[404]`, `404 in LABELS`. A float of 16 digits or more is rounded to binary, and so is an integer beyond those bounds that an event brings: send a longer one as a text.
 - A flow file's first line is `# flow: <snake_case_name>`; it lives under flows/ (or packages/<pkg>/flows/).
 - Its sample input lives at flows/fixtures/<flow>.json (or packages/<pkg>/fixtures/) — one JSON event.
@@ -135,13 +135,15 @@ f-string holds one expression.
 | `join` | a list and a text; null gives null | the run fails |
 | `len` | a text, a list or a document; 0 for null | the run fails |
 | `num` | a number, a text or a boolean; null, or a text that is no number, gives null | the run fails |
-| `str` `base64` | anything; null gives null | |
+| `str` | anything; null is `""`, a text | |
+| `base64` | anything; null gives null | |
 
 The error is one of the run's, as any other: `catch` takes it, the message
 comes back, then it is a dead letter. It gives the line, the operation as the
 file writes it and its values, `cannot compare null with 0: total_eur >= MIN_TOTAL_EUR`;
-a text read from a field whose name reads as a credential is given by its size
-alone. `??` says what a missing value is worth: `(total ?? 0) > LIMIT`.
+a text is quoted when it reads as an amount or a date; any other is given by
+its size, as is all that a credential's name holds. An error of a service names
+it. `??` says what a missing value is worth: `(total ?? 0) > LIMIT`.
 
 A list takes a whole number between its brackets, or a condition. `lines[1.0]`
 is the second item, a place past the end is null, and anything else (null, a
@@ -149,11 +151,26 @@ boolean, a text, `1.5`) fails the run: `orders[paid]: paid is null, and a list
 takes a whole number or a condition (orders[paid == true])`. A document read by
 a key that it lacks, or by null, gives null: `LABELS[status] ?? "?"` asks.
 
-In a filter, a name in lower case is the item's own field, and null when the
-item has none. The event's field is `event.status`; a value of the flow is an
-UPPERCASE name, or a path from a name that the flow sets (`line.sku`). Refused
-when the file loads: a name that the flow sets, written alone (`lines[qty > min]`
-after `min = …`), and one name on both sides (`prices[sku == sku]`).
+In a filter a name is the item's own field, and null when the item has none. A
+value of the flow is a path, `event.status` or `line.sku`, or an UPPERCASE name
+that the flow sets, `LIMIT`. A name that could be both is not guessed:
+
+| written | |
+|---|---|
+| `lines[qty > min]` after `min = 5` | does not load: write `MIN = 5`, or a path (`limits.min`) |
+| `prices[sku == sku]` | does not load: write `prices[sku == line.sku]` |
+| `prices[sku == wanted]`, no price has a field `wanted` and the event has one | fails the run: write `event.wanted`, or `request.params.wanted` for a path parameter |
+| `lines[qty > LIMIT]`, `lines[sku == cfg.sku]` after `invoke limits()`, which gives `LIMIT` and `cfg` | read what the service gave |
+| `logs[event == "login"]`, `logs[request.status == 500]`, the logs having those fields | read the item's |
+| `lines[sku == event.sku]`, and a line has a field `event` | fails the run: write `e = event` before the filter, then `e.sku` |
+
+A name that an `invoke` gave and that the items have too is the item's where
+nothing of the item is compared with it (`ITEMS[WERKS == "1000"]`), and fails
+the run beside an item's field (`lines[qty > LIMIT]`, the lines having a field
+`LIMIT`).
+
+In a filter written inside another, the fields of the outer item are read with a
+`for`.
 
 `emit` of a payload written as a name or a path that is null fails; `event`
 goes on as it came, and `null` or `v ?? null` are published. `True`, `False`,
