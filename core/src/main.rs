@@ -85,6 +85,7 @@ mod api;
 mod mcp;
 mod http;
 mod rollback;
+mod workspace;
 use units::*;
 use events::*;
 use travel::*;

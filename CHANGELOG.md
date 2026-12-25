@@ -175,6 +175,15 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   a part it cannot send names it on its hop (`vejas.not_sent`, `not sent: …`
   in `/events`) and once on the log. The IBM MQ bridge puts the body alone
   for now, and says so.
+- **`vejas-runtime check [<dir>]` reads a whole workspace**, `VEJAS_ROOT` or
+  else the current folder, with no bus and no secret: each flow, service,
+  connector manifest, `package.vjs`, detect and JSON file as the runtime
+  would load it, those of a disabled package too, and what shows only when
+  they are read together (an `invoke` of a service that is not there or not
+  exported, two units on one durable consumer, a route written twice). One
+  line a problem, `<file>:<line>: <reason>`, then the count; it ends with 1
+  when a file is refused and 2 for a folder that cannot be read. Before an
+  upgrade, run it with the new image on the workspace.
 - **The trace record shows them**: `emit_options` lists each emit's id, key,
   headers and time, `envelope` what the message carried, masked as the
   payload is and, by its name, as a request's header is (`Authorization`,
@@ -653,6 +662,18 @@ the demo, of the book and of the e2e suites give the results they gave.
   so. A token that the runtime refuses is forgotten and asked again, in a
   field that hides it, and what was typed stays. Above the dead letters, one
   line says that their queue is nearly full, once `/topology` gives its size.
+- **The panel keeps what a value was, and saves over what it read.** A list
+  is typed on one line only when its items are all texts or all numbers, none
+  empty, with a comma, a line break or a space at an end; any other list shows
+  one item a line and is changed in the code. A mapping's value keeps its type,
+  and a `|` in a text is a character: a list of paths is typed with commas.
+  **Save the code** says when the file changed since it was read, shows on
+  request what saving over it would change, and writes over it only on
+  **Save over it**. In governed mode the button that changes a value reads
+  **Propose this change** and puts the proposal in the queue, through the new
+  `POST /proposals`, which takes what `vejas_propose` takes, with the write
+  token. On a narrow screen a value stands under its name, and its editor
+  stays in its card.
 - **What a sink has in hand is its own until it is settled.** Its messages
   are kept in progress on the bus however long its system takes, and no other
   instance is given one meanwhile. A stop, a reload or a failure gives back at
@@ -739,8 +760,9 @@ the demo, of the book and of the e2e suites give the results they gave.
 - **A request for messages brings 64 messages or 2 MiB at most**, a larger
   message by itself, so that units that read large messages at once stay
   within what the bus server may have on the way to a connection
-  (`max_pending`). A shadow replay and a time travel compare every event they
-  counted, also when the connection closes meanwhile, or end with an error.
+  (`max_pending`). A sink that sends in batches asks again until its batch is
+  full. A shadow replay and a time travel compare every event they counted,
+  also when the connection closes meanwhile, or end with an error.
 - **A unit has one request for messages on the bus at a time**, and a flow that
   calls no system a second one, for the round after (ADR-0035, amendment of
   2026-12-24). That holds when the bus stalls too: as it goes on, a sink, a
@@ -1685,12 +1707,13 @@ the demo, of the book and of the e2e suites give the results they gave.
   whatever its answer.
 - **Two units whose names give the same durable are not loaded.**
   `detect:pkg:x` and `detect:pkg_x` both read `detect_pkg_x`, as do two
-  flows named so: each took part of the other's messages. Neither is
-  loaded now when both read the bus, a flow with a `source` or a detect
-  unit with a `.from()`; `/topology` lists each as `failed`, with why, and
-  the log says it once. A flow not loaded serves no api route and no
-  tool. A flow that only answers its api, or a detect unit of timers
-  alone, reads no durable, and runs as before.
+  flows named so, and two sinks named `to-erp` and `to_erp`: each took part
+  of the other's messages. Neither is loaded now when both read the bus, a
+  flow with a `source`, a detect unit with a `.from()` or a sink;
+  `/topology` lists each as `failed`, with why, and the log says it once. A
+  flow not loaded serves no api route and no tool. A flow that only answers
+  its api, a detect unit of timers alone, or a source, reads no durable, and
+  runs as before.
 - **A detect unit that starts without a snapshot to restore keeps its
   place in the stream.** A unit with state that has no snapshot of its
   version to restore (on its first start with a new version, or when its

@@ -634,6 +634,10 @@ When the lease bucket is deleted while no runtime holds the unit's key, the
 runtime that stands by says so on its log and makes the bucket again, then
 takes the key.
 
+Before any upgrade,
+[check the workspace with the new image](../reference/command-line.md#checking-a-workspace):
+it says which units the new version refuses.
+
 To upgrade runtimes from a release before units with state took a lease,
 stop every runtime of the earlier release before the first upgraded one
 starts. An earlier release runs the unit on its durable, with no lease; an

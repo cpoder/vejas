@@ -149,6 +149,9 @@ HEALTH_URL = "https://crm.example/health"
   the bus until each is settled, so no other instance is given one, however
   long the system takes. An instance that dies gives them back after the ack
   wait (`VEJAS_ACK_WAIT_SECS`): the messages that follow them go out first.
+- **Its name is its place on the bus.** Two sinks named `to-erp` and `to_erp`
+  would read one durable consumer, and each send part of the other's messages:
+  neither is loaded, and `/topology` says why. Rename one of the two files.
 - **The bus away, nothing is sent.** A message sent then could not be acked,
   and the bus would give it again. The sink waits: its `status` is `waiting`,
   `last_error` says why, and it goes on once the connection is back. When the

@@ -57,7 +57,7 @@
 //!
 //! **Memory, per unit.** A batch is BATCH messages at most, and its rounds
 //! stop taking more once its payloads reach 16 MiB: the batch holds at most
-//! 16 MiB plus one round, 64 messages of the bus's largest. Its records are
+//! 16 MiB plus one round, 4 MiB or one larger message. Its records are
 //! a copy of it, and each request in flight copies its records once more,
 //! 1 MB of them at most unless one record is larger alone.
 
