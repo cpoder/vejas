@@ -119,8 +119,8 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
   window ends even if the source never speaks again. A stream whose events
   arrive late declares `.watermark(out_of_order: 30s)` to hold its windows
   that much longer. The grace also bounds what a sequence
-  keeps for a later step while the source of an earlier one says nothing
-  (`late_runs_cut`, below): it lets go of it at the next event once that
+  keeps for a later step or an absence while the source of an earlier one says
+  nothing (`late_runs_cut`, below): it lets go of it at the next event once that
   source is past the grace, and with 0 keeps it until the source speaks.
   With ten sequences waiting on one silent source, 100,000 small events of
   the other took about 25 MB of memory and a snapshot of 2.4 MB.
@@ -281,8 +281,8 @@ event has its own time, and what becomes of it depends on the rule.
 
 | The rule | An event that comes behind the others |
 |---|---|
-| A sequence whose steps each take one event, `A -> B` | counts as if it had come on time, whichever source lags |
-| A sequence with `NOT`, `all`, `and` or `or` | counts in the sequences that are open when it comes; a later step that was read before it is not looked for again, and no counter says so: see *An absence* below |
+| A sequence whose steps each take one event, `A -> B`, and absences at its end, `A -> NOT B` | counts as if it had come on time, whichever source lags |
+| A sequence with a `NOT` between two steps, `all`, `and` or `or` | what was read before the event that opens it does not count for it, and no counter says so |
 | A window with an `.aggregate()` | counts while its window is open; after that it is dropped, and counted in `late_events` |
 | A `join()` | finds the other side while the window and its `lag:` hold it ([Joins](#joins)) |
 
@@ -303,17 +303,23 @@ stream Brute = Failed
 Every window then waits fifteen minutes more, for the sources that are on time
 too: its alert comes that much later.
 
-- **An absence.** `Order -> NOT Ack` is raised for an order that is read after
-  its ack. It is right when the acks lag, as it waits for them. Where the orders
-  can lag behind the acks, write it as an outer join, whose `lag:` says by how
-  much:
+- **An absence.** `Order -> NOT Ack` is raised for the orders that no ack
+  answers, and for no other, whichever of the two lags. An ack that is read
+  first waits for its order as long as the orders' source has not passed it:
+  10,000 acks at most (past that, `late_runs_cut`), and as long as that source
+  is not silent for more than the grace. Where the orders can be cut off for
+  longer, or one subject carries several sites of which one lags, give the
+  stream of the orders a `.watermark()` as long: it keeps the acks for them and
+  delays no alert.
 
   ```vpl
-  stream Unanswered = left_join(Order, Ack)
-      .on(Order.id == Ack.id)
-      .window(10m, lag: 15m)
-      .where(Ack.id is null)
-      .emit(rule: "order_unanswered", id: Order.id)
+  stream Orders = Order
+      .watermark(out_of_order: 15m)
+
+  pattern Unanswered = Orders as o -> NOT Ack where id == o.id within 10m
+
+  stream Alerts = Unanswered
+      .emit(rule: "order_unanswered", id: o.id)
       .to(Bus, topic: "vx.alerts.unanswered")
   ```
 
@@ -321,8 +327,9 @@ too: its alert comes that much later.
   the time of its type moves on with the bus's clock, so the windows of the
   cut close, and what the source sends once it is back is late for them. Set
   a grace longer than the cuts you expect: it holds for every unit of the
-  runtime, and delays by as much what waits for a silent source. Or give the
-  rule a `.watermark()` as long.
+  runtime, and delays by as much what waits for a silent source. Or give a
+  rule with a window a `.watermark()` as long; for a sequence or an absence,
+  see above.
 - **A Kafka topic of several partitions.** `kafka-in` reads them side by side
   onto one subject. In a backlog, one can be ahead of another by as much time
   as the backlog holds. `START = "latest"` leaves the history out at the first
@@ -1111,7 +1118,7 @@ What a join holds is part of the unit's state: its snapshot keeps it across a
 restart. It holds 1 000 events of one key at most for each source, and the
 earliest leave first, counted in `join_events_evicted`. `left_join`,
 `right_join` and `full_join` also give an event that found no match, once none
-can come ([the engine's reference](https://github.com/varpulis/varpulis/blob/59a5104ded604aad7c0097ddf718ffe793559079/docs/reference/joins.md#outer-joins)).
+can come ([the engine's reference](https://github.com/varpulis/varpulis/blob/441a430f4ad144877f251d901990144ace66dc0e/docs/reference/joins.md#outer-joins)).
 
 Write a sequence instead when the order of the two events matters, or when
 each `A` that waits must give its own result.

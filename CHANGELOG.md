@@ -1013,13 +1013,14 @@ e2e suites give the results they gave.
   that the one before took: run `vejas-runtime vpl-check` on each detect
   before upgrading. It counts eight new kinds of loss, which the detects page
   lists with the others.
-- **Breaking: the Varpulis engine moves to 59a5104d: a duration and a date
+- **Breaking: the Varpulis engine moves to 441a430f: a duration and a date
   leave a detect as milliseconds.** In an alert's payload a duration is its
   number of milliseconds, where it was nanoseconds, and a date is its
   milliseconds since 1970: whatever reads one has to change, a division by
   1,000,000 first of all. In a rule, a number or a text beside a duration or
   a date is read as one, and a few such operations are refused at load
-  (E062). A new loss kind, `late_runs_cut`.
+  (E062). A new loss kind, `late_runs_cut`. A rule that ends with a `NOT` no
+  longer raises what was answered by an event read earlier.
 - **A detect unit whose file is refused at load is stopped until the file has
   other text**, with the status `failed` and the refusal in its `last_error`.
   It is not started again meanwhile, and keeps its snapshot.
@@ -1087,14 +1088,14 @@ e2e suites give the results they gave.
   refuses, one that is damaged or gone from the store, or a store that holds
   none of a unit that read the stream. The unit publishes nothing of what it
   reads again, and goes on from the last message it had read. It reads back
-  from the last message of its own topics by the longest `within` or join window of its rule, plus
-  `VEJAS_IDLE_CLOSE_SECS`, plus one hour for events that come late: keep the
-  stream (`VEJAS_STREAM_MAX_AGE_SECS`) longer than that. A unit that holds a
-  window, a `timer()`, a pattern without a `within`, a trend or `.stnm()`
-  starts again without what it held, counted in `streams_reset`. `/topology`
-  says `rebuilding` meanwhile, with how far the unit is, and
-  `vejas_detect_rebuilt_total{unit}` counts it. Such a start, and one that
-  finds the bus stream cut back, asks for
+  from the last message of its own topics by the longest `within` or join
+  window of its rule, plus `VEJAS_IDLE_CLOSE_SECS`, plus one hour for events
+  that come late: keep the stream (`VEJAS_STREAM_MAX_AGE_SECS`) longer than
+  that. A unit that holds a window, a `timer()`, a pattern without a `within`,
+  a trend or `.stnm()` starts again without what it held, counted in
+  `streams_reset`. `/topology` says `rebuilding` meanwhile, with how far the
+  unit is, and `vejas_detect_rebuilt_total{unit}` counts it. Such a start, and
+  one that finds the bus stream cut back, asks for
   `$JS.API.CONSUMER.CREATE.<stream>`: add it to the publish allow-list of a
   NATS user that has one. `e2e/detect-lease-bucket.sh` and
   `e2e/detect-poison.sh` take a unit through it.

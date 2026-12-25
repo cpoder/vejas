@@ -180,9 +180,9 @@ impl Past<'_> {
         self.js.pull_ephemeral(self.stream, &bus::EphemeralConfig { filters: self.filters, start, inactive_threshold: self.kept })
     }
 
-    /// The messages from the sequence `start` up to the sequence `to`, each once and in the
-    /// order of the stream, given to `take` until it answers false or fails,
-    /// or the read does not go on.
+    /// The messages from the sequence `start` up to the sequence `to`, each
+    /// once and in the order of the stream, given to `take` until it answers
+    /// false or fails, or the read does not go on.
     pub fn up_to(
         &self,
         start: u64,
