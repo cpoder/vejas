@@ -8,8 +8,10 @@ and serves them as *the surface*:
 
 - the panel shows them as editable values and tables next to live sample
   events;
-- editing writes back **literally** (span-exact, no reformatting), audits
-  the change, and restarts just that unit;
+- editing writes back **literally** (span-exact, no reformatting): the text
+  of the value chosen and nothing else, so comments and commas stay. It
+  audits the change and restarts just that unit. An edit to the value that
+  is there already writes nothing;
 - credential-shaped keys are masked and must be `secret()` references — the
   same single-sourced pattern gates CI, the panel, and generation.
 

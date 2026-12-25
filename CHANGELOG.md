@@ -1074,6 +1074,20 @@ the demo, of the book and of the e2e suites give the results they gave.
   before upgrading: the versions your cluster holds for `api` and `tool`
   flows. To have such a flow answer as its file says, promote the file's
   value again, or change the file through git.
+- **Breaking: an edit of a literal changes the value that was chosen, and
+  nothing else** (`/surface/set`, `/surface/replay`, `/surface/rollback`,
+  their MCP tools and `set_literal` proposals). No `key` is the whole
+  constant. A `key` is the row of that name, whatever the name, `-` and the
+  empty one included; else the rule `<row>/map/<field>` of a row's mapping;
+  else `-` and the empty key are the whole constant, and any other key is a
+  new row. A key with `/map/` that names no rule is refused. The text of the
+  value alone is rewritten: comments and commas stay. An edit to the value
+  that is there already writes nothing and answers
+  `{"ok": true, "unchanged": true}`. The audit names a whole constant with
+  `"key": null`: a script that filters the audit on `"-"` takes null too.
+- **The rules view names each statement of a branch that acts**: `invoke
+  refund`, `remember`, and an emit with what its options set, as in
+  `→ vx.big.out (key, headers)`, or `(options)` when the code computes them.
 - **A version promoted in a cluster before this release stops running at
   the upgrade** (ADR-0021, amended). A version's key came from its flow's
   name and is now the flow's file path, hashed. The version watch evicts
