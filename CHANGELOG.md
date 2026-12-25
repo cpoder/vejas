@@ -107,6 +107,13 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `{"ok": true, "unchanged": true}`. The audit and the answers of an edit and
   of a rollback name a whole constant with `"key": null`: a script that filters
   on `"-"` takes null too.
+- **Breaking: a request that changes a value holds the fields that the route
+  reads, and no other** (`/surface/set`, `/surface/replay`,
+  `/surface/rollback`, their MCP tools and `set_literal` proposals). `file` and
+  `name` are wanted, `value` too except by a rollback, and null, written, is a
+  value. A field that is wanted and absent, or that the route does not know, is
+  refused by name (422, or the tool's error). What to change: send `file`,
+  `name`, `key`, `value`, and `n` to a replay; remove any other field.
 - **The rules view names each statement of a branch that acts**: `invoke
   refund`, `remember`, and an emit with what its options set, as in
   `→ vx.big.out (key, headers)`, or `(options)` when the code computes them.
@@ -360,6 +367,21 @@ the demo, of the book and of the e2e suites give the results they gave.
   that reads one: not JSON, cut, too long or too slow. An empty body is no
   body. Time travel and the canary need `candidate`, a golden case `flow`
   and `seq`.
+- **Breaking: a request whose body ends before its `Content-Length` is a 400**
+  (`the body ended before its Content-Length`), and its flow does not run.
+  What to change: a client sends the length of what it sends.
+- **The API reads a request as HTTP writes it.** `Connection: Upgrade` changes
+  nothing, so a client that asks for HTTP/2 on a clear connection, as Java's
+  `HttpClient` does, is answered in HTTP/1.1. A header value past ASCII is read
+  as Latin-1; a raw byte past ASCII in the request line, or a line of the head
+  that begins with a space or a tab, is a 400. The scheme of `Authorization` is
+  read whatever its case. `GET /mcp` and `DELETE /mcp` answer 405 with
+  `Allow: POST`. A query parameter has all its percent escapes read, so a file
+  whose name holds an accent or a space opens in the panel; one that is no
+  escape, or gives no UTF-8 text, is a 400.
+- **The agent program has five minutes to answer** `/flows/new`,
+  `/connectors/new` and their tools. Past them it is stopped with everything it
+  started, and the answer says so.
 - **Breaking: an `api` flow answers once.** `respond` does not end a run, and
   a second `respond` in one run fails it: nothing it emitted leaves. One in a
   `try` that failed is undone with the `try`. At load, a `respond` that a run

@@ -11,6 +11,21 @@ A route that reads a JSON body answers 400, with the reason, to one that is
 not JSON, is cut, too long or too slow. An empty body is no body. Time travel
 and the canary need `candidate`, a golden case `flow` and `seq`.
 
+## What is refused before a route reads it
+
+| Request | Answer |
+|---|---|
+| A body that ends before its `Content-Length` | 400, `the body ended before its Content-Length`: nothing runs |
+| A request line with a byte past ASCII, or that is not `METHOD target HTTP/x.y` | 400 |
+| A line of the head that begins with a space or a tab (a folded header), or a header that is not `name: value` | 400 |
+| A query parameter with a `%` that two hex digits do not follow, or escapes that give no UTF-8 text (the built-in routes, not `/api/…`) | 400 |
+| `GET /mcp`, `DELETE /mcp` | 405, with `Allow: POST` |
+
+A header value holds the bytes it was sent: past ASCII they are read as
+Latin-1. `Connection: Upgrade` changes nothing: nothing is upgraded, and the
+request is answered in HTTP/1.1. The scheme of `Authorization` (`Bearer`) is
+read whatever its case.
+
 What the API gives of the bus (`/events`, `/dlq`, the last errors in
 `/topology`, shadow replays, time travel and canary results, the evidence of
 proposals, `/connectors/test`) is masked as the trace record is:
@@ -61,7 +76,7 @@ read the versions yet answers 503 with `Retry-After: 1` and
 | `POST /surface/set` | Edit one literal through the product write path (targeted restart): `{"file", "name", "key", "value"}`, with `key` as below. In a cluster it writes the flow's version over the entry it read: 422 when another write came since, 503 when the bus did not answer the write, which can land later (read the flow's version before promoting again). Without a cluster it writes the file, or a version when the flow runs one. The answer is `{"ok": true, "file", "name", "key"}`, `key` null for the whole constant, or `{"ok": true, "unchanged": true}` when the value is there already and nothing was written. |
 | `GET /fixture` · `POST /fixture/set` | Per-flow test fixtures. |
 | `GET /preview?file=<path>` | Run a flow against its fixture without publishing. |
-| `POST /flows/new` · `POST /connectors/new` | Create from the panel/agent. |
+| `POST /flows/new` · `POST /connectors/new` | Create from the panel/agent. The agent program has 5 minutes to answer: past them it is stopped with all it started, and the answer (422) says so. |
 | `POST /connectors/test` | Connector probe: reaches the system with the real secrets, and some probes act there (an `http-out` probe POSTs its `TEST_BODY`, an exec probe runs its `CMD`). In governed mode it wants `X-Approval-Token`. |
 | `POST /reload` | Reload units after out-of-band file changes. |
 
@@ -89,6 +104,12 @@ else `-` or the empty key, the whole constant; else a new row of the table.
 A key with `/map/` that names no rule is refused, and so is a `key` that is
 neither a text nor null. Only the text of that
 value is rewritten.
+
+`/surface/set`, `/surface/replay` and `/surface/rollback`, their MCP tools and
+a `set_literal` proposal read `file`, `name`, `key` and `value` (a rollback no
+`value`, a replay `n` too). `file` and `name` are wanted, and `value` where it
+is read: null, written, is a value. A field that is wanted and absent, or that
+is not of these, is refused by name: 422, or the tool's error.
 
 ## Governance (ADR-0024)
 

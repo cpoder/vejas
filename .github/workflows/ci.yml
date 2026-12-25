@@ -336,6 +336,8 @@ jobs:
         run: e2e/http-in-bound.sh
       - name: The panel and api server bounds every client (body, time, connections)
         run: e2e/http-limits.sh
+      - name: The API reads each request whole, and says what it does not read
+        run: e2e/api-requests.sh
       - name: A request that fails ends that request alone (a dead letter past the masks' bound, a TE header whose weights are not numbers)
         run: e2e/http-contained.sh
       - name: The server keeps accepting connections when it runs out of file descriptors
