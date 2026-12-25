@@ -129,6 +129,7 @@ Look at these yourself:
 - `not a in B` is now `not (a in B)`, `[]` goes one level into lists of lists, `[1 -1]` is a subtraction, and a constant has its value everywhere: [expressions](../reference/vejascript.md#how-an-expression-is-read).
 - An `api` flow answers once, and one that reaches no `respond` answers 202 without its emits: [APIs](expose-an-api.md#sync-a-flow-that-is-an-api).
 - A sink now waits while its system is down, and `http-out` and `slack-out` wait 30 s for an answer: [sinks](../concepts/connectors.md#while-its-system-is-down-a-sink-holds).
+- In a URL's user and password, a `%` followed by two hexadecimal digits is an escape: write `%25` for a `%` that is meant.
 - Exec commands have time limits, meaningful exit statuses 65, 75 and 77, a ready line, and no longer inherit `NATS_URL`: [exec bridges](../connectors/exec.md).
 - SAP needs `CONFIRM = true` and another sink command: [SAP](../connectors/sap.md). Salesforce needs `SF_OPERATION` and gives typed values: [Salesforce](../connectors/salesforce.md).
 - AMQP and IBM MQ want their queue or durable named, and `mqtt-out` adds the instance to its client id in a cluster: [brokers](../connectors/brokers.md).
@@ -137,11 +138,13 @@ Look at these yourself:
 - A credential written out as a text is refused at `/provision` and at every door that writes a file: give it with `secret()` ([secrets](../concepts/secrets.md#at-the-doors-that-write)).
 - A package called `default` is refused: rename its folder ([packages](../concepts/composition.md#across-packages-exports)).
 - `/graph` names a connector of a package `acme:out`, and gives its `file` ([HTTP API](../reference/http-api.md)).
+- A `VEJAS_HTTP_ADDR` that cannot be listened on, such as one with no port or a port the user may not take, stops the start.
 - A number in the environment that is out of bounds stops the start: [bounds](../reference/env-vars.md#numbers-and-their-bounds). `VEJAS_CLUSTER` and `VEJAS_REQUIRE_APPROVAL` take `1`, `true`, `0` or `false`.
 - A runtime that listens on `127.0.0.1` behind a proxy of the same machine: add the name the proxy serves to `VEJAS_HOSTS`, and have it pass `Host` on (nginx: `proxy_set_header Host $host;`), which an `api` flow that other sites' pages call needs: [names and pages](../reference/http-api.md#names-and-pages).
 - `VEJAS_TOKEN` set to nothing refuses the start.
 - Governed mode needs two different tokens, the agent has its own, and an approval names the change it read: [governed mode](governed-mode.md).
 - A replay or a purge of dead letters says which: [dead letters](dlq-replay.md#seeing-and-replaying).
+- A rollback writes nothing when a deploy or an edit of the file changed the value since the promote: [promote and roll back](change-safely.md#promote-and-roll-back).
 - `vejas-runtime` with an argument it does not know ends with status 2: [command line](../reference/command-line.md).
 - A program that calls the HTTP API or the MCP tools sends only the fields a route reads: [HTTP API](../reference/http-api.md#what-a-write-is-held-to).
 
@@ -161,6 +164,7 @@ Stop every 0.8.0 instance before the first new one starts.
 - A sequence that was open and had taken an event out of the order of time can
   give one match more or one less.
 - An absence that was open waits for its whole `within` again, once.
+- An alert that 0.8.0 raised within the seconds before its stop can be stored a second time by the new version, since 0.8.0 gave its alerts no id.
 - A deployment whose stream is not `VEJAS` does not take over the detect state
   of 0.8.0 ([several runtimes](../concepts/detects.md#several-runtimes)).
 - A poll or a timer waits for its turn

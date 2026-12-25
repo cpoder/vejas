@@ -1164,7 +1164,8 @@ fn export(agent: &ureq::Agent, config: &ExportConfig, body: &str) -> Result<u64,
     const ATTEMPTS: u32 = 4;
     let mut backoff = Duration::from_millis(500);
     for attempt in 1..=ATTEMPTS {
-        let mut request = agent.post(&config.url).set("content-type", "application/json");
+        let request = agent.post(&config.url).set("content-type", "application/json");
+        let mut request = crate::connectors::authorized(request, &config.url, &config.headers);
         for (k, v) in &config.headers {
             request = request.set(k, v);
         }

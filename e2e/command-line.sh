@@ -142,5 +142,11 @@ refused '`--port` is no option of vejas-runtime' --port 8686
 refused 'argument 1 of vejas-runtime is empty' ""
 refused 'argument 2 of vejas-runtime is empty' vjs-check ""
 
+# an address that no later try gives ends the start, before the bus is asked
+(cd "$P" && NATS_URL=nats://127.0.0.1:$BUS VEJAS_HTTP_ADDR=127.0.0.1 VEJAS_ROOT=. timeout -k 5 10 "$BIN") > "$S/out" 2> "$S/err"
+code=$?
+[ $code = 1 ] && holds "$S/err" 'cannot listen on 127.0.0.1: ' && ok "an address with no port: 1" \
+  || ko "an address with no port: status $code: $(head -c 300 "$S/err")"
+
 [ $fail -eq 0 ] && echo "THE COMMAND LINE DOES WHAT IT IS TOLD, OR SAYS WHAT IT DID NOT UNDERSTAND" || echo "THE COMMAND LINE IS WRONG: do not ship"
 exit $fail

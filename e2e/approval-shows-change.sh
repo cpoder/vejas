@@ -964,6 +964,15 @@ OUT=$(mcp vejas_set_secret '{"ref": "crm/other", "value": "made-up-value-2"}')
 row "vejas_set_secret" "$([ "${OUT%% *}" = OK ] && echo 200)" secret-set crm/other - "mcp name alone"
 OUT=$(mcp vejas_provision '{"template": "shop", "tenant_slug": "globex"}')
 row "vejas_provision" "$([ "${OUT%% *}" = OK ] && echo 200)" provisioned packages/globex/flows/hi.vjs "$(sed 's/${tenant_slug}/globex/g' "$R/templates/shop/flows/hi.vjs")"$'\n' "mcp hash and size"
+C=$(post /surface/set '{"file": "flows/over.vjs", "name": "LEVEL", "value": 7}')
+[ "$C" = 200 ] || ko "the promote before the deploy: $C $(head -c 200 "$S/body")"
+DEPLOYED=${ONE/LEVEL = 1/LEVEL = 21}
+printf '%s' "$DEPLOYED" > "$R/flows/over.vjs"
+C=$(post /reload '{}')
+[ "$C" = 200 ] || ko "the reload of the deployed file: $C $(head -c 200 "$S/body")"
+C=$(post /surface/rollback '{"file": "flows/over.vjs", "name": "LEVEL"}')
+[ "$C" = 422 ] && grep -q 'no promote of it wrote' "$S/body" && [ "$(cat "$R/flows/over.vjs")" = "${DEPLOYED%$'\n'}" ] \
+  && ok "a rollback over a deployed value writes nothing" || ko "a rollback over a deployed value: $C $(head -c 200 "$S/body")"
 audit | matches 'made-up-value' && ko "the audit holds a secret's value" || ok "the audit holds no secret's value"
 
 [ $fail -eq 0 ] && echo "AN APPROVAL WRITES THE CHANGE SHOWN" || echo "APPROVAL SCREEN REGRESSION — do not ship"

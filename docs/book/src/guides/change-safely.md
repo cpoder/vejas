@@ -41,8 +41,12 @@ is a change of its own. To undo it, approve the version before it, or edit
 the file.
 
 A step that is undone already, its value of before being what the flow holds,
-is passed over, and the one before it is taken back. A rollback reads the
-last 500 audit records of the flow, and says so when it finds nothing in them.
+is passed over, and the one before it is taken back. A rollback takes back a
+promote only while the flow holds what it wrote. When a deploy or an edit of
+the file changed the value since, it says so and writes nothing.
+
+A rollback reads the last 500 audit records of the flow, and says so when it
+finds nothing in them.
 
 A rollback puts back no value recorded before a later write of the whole
 file (the file editor, `vejas_write_flow`, a provisioning, an approved
