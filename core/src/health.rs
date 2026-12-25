@@ -31,7 +31,9 @@ pub(crate) struct Supervision(Option<(String, u64)>);
 
 impl Supervision {
     pub(crate) fn say(&mut self, why: Option<String>) {
-        self.0 = why.map(|why| (why, now_secs()));
+        // a reason said again keeps the time it was first said
+        let kept = self.0.take().filter(|(said, _)| why.as_ref() == Some(said));
+        self.0 = kept.or_else(|| why.map(|why| (why, now_secs())));
     }
 
     pub(crate) fn text(&self) -> Option<&str> {
@@ -212,6 +214,9 @@ pub(crate) fn view_at(name: &str, status: &str, supervision: &Supervision, away:
         if unit.runs.is_some_and(|began| now.saturating_duration_since(began) >= WORKS_AFTER) {
             unit.attempt = None;
         }
+        // a sink that holds its message stays held while it waits for the bus
+        let held = away.is_some() && status == "waiting" && unit.troubles.iter().any(|t| t.key == "hold");
+        let status = if held { "held" } else { status };
         // an `api` flow ("serving") tells its callers itself; a unit that
         // already waits for the bus says it with the same words as the others
         let away = away.filter(|_| match status.split_whitespace().next().unwrap_or_default() {
@@ -336,6 +341,9 @@ mod tests {
         }
         trouble(name, "waits", Some("nothing is sent"));
         assert_eq!(shown(name, "waiting", Some(7), 0), waits);
+        trouble(name, "hold", Some("its system is down"));
+        assert_eq!(shown(name, "waiting", Some(7), 0).0, "held");
+        trouble(name, "hold", None);
         // the oldest of what holds it
         event(name, false, Some("one"));
         let since = shown(name, "running", None, 0).2.expect("failing");
