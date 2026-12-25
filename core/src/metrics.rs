@@ -33,6 +33,8 @@ struct Unit {
     /// Requests an http-in connector refused for their signature, by
     /// `signature::REASONS`.
     signature_failures: [u64; 4],
+    /// Requests an http-in connector answered with a 4xx, by status.
+    refused: Vec<(String, u64)>,
     /// Pull rounds the consumer loop made, and messages they returned.
     /// `messages / rounds` is the mean batch: the number that says whether a
     /// unit is paying one pull round-trip per message or per sixty-four.
@@ -162,6 +164,18 @@ pub fn observe(unit: &str, ok: bool, emits: u64, secs: f64) {
         if secs <= *bound {
             u.buckets[i] += 1;
         }
+    }
+}
+
+/// A hop that is no delivery, a source's: it counts as a processed event,
+/// with no duration.
+pub fn count(unit: &str, ok: bool) {
+    let mut map = units();
+    let u = map.entry(unit.to_string()).or_default();
+    if ok {
+        u.ok += 1;
+    } else {
+        u.err += 1;
     }
 }
 
@@ -399,6 +413,16 @@ pub fn inc_http_failed() {
     HTTP_REQUESTS_FAILED.fetch_add(1, Ordering::Relaxed);
 }
 
+/// A request an http-in connector refused, by the status of its answer.
+pub fn inc_refused(unit: &str, status: &str) {
+    let mut map = units();
+    let refused = &mut map.entry(unit.to_string()).or_default().refused;
+    match refused.iter_mut().find(|(known, _)| known == status) {
+        Some((_, n)) => *n += 1,
+        None => refused.push((status.to_string(), 1)),
+    }
+}
+
 /// A request an http-in connector refused for its signature (ADR-0037), by its
 /// reason, one of `signature::REASONS`.
 pub fn inc_signature_failure(unit: &str, reason: &str) {
@@ -429,31 +453,47 @@ fn esc(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
 
+/// What `/metrics` says of a unit of the registry.
+pub struct Gauge {
+    pub unit: String,
+    /// `flow`, `connector` or `detect`.
+    pub kind: &'static str,
+    pub restarts: u64,
+    /// Its word ([`crate::health`]).
+    pub health: &'static str,
+}
+
 /// Render the full Prometheus text exposition. `gauges` are process-supervision
-/// facts pulled live from the registry: (unit, kind, restarts).
-pub fn render(gauges: &[(String, String, u64)]) -> String {
+/// facts pulled live from the registry.
+pub fn render(gauges: &[Gauge]) -> String {
     let map = units();
     let mut out = String::with_capacity(4096);
 
     out.push_str("# HELP vejas_up 1 while the runtime is serving.\n");
     out.push_str("# TYPE vejas_up gauge\nvejas_up 1\n");
 
-    let mut flows = 0u64;
-    let mut connectors = 0u64;
-    for (_, kind, _) in gauges {
-        match kind.as_str() {
-            "connector" => connectors += 1,
-            _ => flows += 1,
-        }
-    }
     out.push_str("# HELP vejas_units Supervised units by kind.\n");
     out.push_str("# TYPE vejas_units gauge\n");
-    out.push_str(&format!("vejas_units{{kind=\"flow\"}} {flows}\n"));
-    out.push_str(&format!("vejas_units{{kind=\"connector\"}} {connectors}\n"));
+    for kind in ["flow", "connector", "detect"] {
+        let n = gauges.iter().filter(|g| g.kind == kind).count();
+        out.push_str(&format!("vejas_units{{kind=\"{kind}\"}} {n}\n"));
+    }
+
+    type Said = (&'static str, &'static str, fn(&str) -> bool);
+    let said: [Said; 2] = [
+        ("vejas_unit_failing", "1 while the unit is failing, held or waiting.", |h| matches!(h, "failing" | "held" | "waiting")),
+        ("vejas_unit_up", "0 while the unit is stopped: refused, restarting or ended.", |h| h != "stopped"),
+    ];
+    for (name, help, is) in said {
+        out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n"));
+        for g in gauges {
+            out.push_str(&format!("{name}{{unit=\"{}\",kind=\"{}\"}} {}\n", esc(&g.unit), g.kind, u8::from(is(g.health))));
+        }
+    }
 
     out.push_str("# HELP vejas_flow_restarts Supervisor restarts of a unit since it was (re)loaded.\n");
     out.push_str("# TYPE vejas_flow_restarts gauge\n");
-    for (unit, _, restarts) in gauges {
+    for Gauge { unit, restarts, .. } in gauges {
         out.push_str(&format!(
             "vejas_flow_restarts{{unit=\"{}\"}} {restarts}\n",
             esc(unit)
@@ -596,6 +636,13 @@ pub fn render(gauges: &[(String, String, u64)]) -> String {
     out.push_str("# HELP vejas_http_requests_failed_total Requests of the panel and API server whose handling stopped on an error of the runtime's own: each is answered 500 when it was not answered yet, and has a line in the log.\n");
     out.push_str("# TYPE vejas_http_requests_failed_total counter\n");
     out.push_str(&format!("vejas_http_requests_failed_total {}\n", HTTP_REQUESTS_FAILED.load(Ordering::Relaxed)));
+    out.push_str("# HELP vejas_requests_refused_total Requests an http-in connector refused, by the status it answered.\n");
+    out.push_str("# TYPE vejas_requests_refused_total counter\n");
+    for (unit, u) in map.iter() {
+        for (status, n) in &u.refused {
+            out.push_str(&format!("vejas_requests_refused_total{{unit=\"{}\",status=\"{status}\"}} {n}\n", esc(unit)));
+        }
+    }
     out.push_str("# HELP vejas_signature_failures_total Requests an http-in connector refused for their signature, by reason.\n");
     out.push_str("# TYPE vejas_signature_failures_total counter\n");
     for (unit, u) in map.iter() {
@@ -677,7 +724,7 @@ pub fn render(gauges: &[(String, String, u64)]) -> String {
 
     out.push_str("# HELP vejas_event_duration_seconds In-process per-event processing time.\n");
     out.push_str("# TYPE vejas_event_duration_seconds histogram\n");
-    for (unit, u) in map.iter() {
+    for (unit, u) in map.iter().filter(|(_, u)| u.count > 0) {
         let e = esc(unit);
         // `observe` already stores each bucket cumulatively (it bumps every bound
         // ≥ the sample), so buckets[i] is the Prometheus `le` count directly.
@@ -1392,7 +1439,9 @@ mod tests {
         inc_dead_letter("flow:t");
         inc_rejected("flow:t");
         inc_emit_duplicates("flow:t", 2);
-        let text = render(&[("flow:t".into(), "flow".into(), 1)]);
+        let text = render(&[Gauge { unit: "flow:t".into(), kind: "flow", restarts: 1, health: "ok" }]);
+        let waits = render(&[Gauge { unit: "detect:w".into(), kind: "detect", restarts: 0, health: "waiting" }]);
+        assert!(waits.contains("vejas_unit_failing{unit=\"detect:w\",kind=\"detect\"} 1"), "{waits}");
         assert!(text.contains("vejas_emit_duplicates_total{flow=\"flow:t\"} 2"), "{text}");
         assert!(text.contains("vejas_flow_panics_total{unit=\"flow:t\"} 0"), "a flow shows its panics, none");
         inc_flow_panic("flow:panics_t");

@@ -324,7 +324,7 @@ impl Ctx {
 fn pulls<'p>(ctx: &'p Ctx, sub: &'p bus::Puller) -> impl FnMut(bool, usize) -> Result<bus::Round<'p>, String> {
     move |first, want| {
         if let Some(why) = sub.refusal_news() {
-            ctx.host.trouble(&ctx.name, why.as_deref());
+            ctx.host.trouble(&ctx.name, "pulls", why.as_deref());
         }
         if first { sub.round_of(want) } else { sub.round_within(want, MORE_WITHIN) }
     }

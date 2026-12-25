@@ -1,8 +1,10 @@
 //! The exec drivers: exec-source, exec-sink and exec-stream-source (`exec-rpc`
 //! is in `exec_rpc`).
 
+use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,6 +14,7 @@ use vejas_connector::{answer_text, Carries, Envelope, Failed, HopEvent};
 use vejas_connector::offsets::{offset_get, offset_put, open_offset_store};
 
 use crate::bus;
+use crate::health;
 use crate::connectors::drivers::lines::{self, Line};
 use crate::connectors::process::{last_of, shell, Group};
 use crate::connectors::schedule::{publish_waiting, First, Schedule, Through};
@@ -113,6 +116,38 @@ const CLOSING: Duration = Duration::from_secs(5);
 const LEFT_BEHIND: Duration = Duration::from_secs(1);
 /// How often a source looks at its stop flag while its command says nothing.
 const LOOK: Duration = Duration::from_millis(250);
+
+/// How long a command of a stream source runs without ending before it is
+/// taken to work, whether it prints or not.
+const WORKS_AFTER: Duration = Duration::from_secs(60);
+
+/// A command of a source that runs on: once it has run `after`, it ends the
+/// row of the unit's failures, unless the unit failed at something since it
+/// was started.
+struct RunsOn {
+    since: Instant,
+    after: Duration,
+    errors: u64,
+    said: bool,
+}
+
+impl RunsOn {
+    fn begin(unit: &str, after: Duration) -> Self {
+        RunsOn { since: Instant::now(), after, errors: health::errors(unit), said: false }
+    }
+
+    fn look(&mut self, unit: &str) {
+        if !self.said && self.since.elapsed() >= self.after {
+            self.said = true;
+            health::turn_ended(unit, self.errors);
+        }
+    }
+
+    /// The command ended well.
+    fn ended_well(&self, unit: &str) {
+        health::turn_ended(unit, self.errors);
+    }
+}
 
 /// How the run of a source's command ended.
 enum Ran {
@@ -216,6 +251,55 @@ fn errors_of(child: &mut Group) -> Receiver<Vec<u8>> {
     errors
 }
 
+/// Why a command that ended badly did: what it said on its standard error, or
+/// how it ended when it said nothing.
+fn ended_badly(status: Option<ExitStatus>, stderr: &[u8]) -> String {
+    let err = said(stderr);
+    match status {
+        Some(status) if err.is_empty() => status.to_string(),
+        _ => err,
+    }
+}
+
+/// The standard error of a command that runs on: each line goes to the log as
+/// it comes, and the end of it is kept for the error.
+struct PassedOn {
+    end: Arc<Mutex<Vec<u8>>>,
+    closed: Receiver<()>,
+}
+
+impl PassedOn {
+    /// What the command wrote last, once it has closed its standard error: one
+    /// that a program it left holds open is waited for [`CLOSING`].
+    fn read(&self) -> Vec<u8> {
+        let _ = self.closed.recv_timeout(CLOSING);
+        self.end.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+}
+
+fn passed_on(child: &mut Group) -> PassedOn {
+    let end = Arc::new(Mutex::new(Vec::new()));
+    let (close, closed) = sync_channel(1);
+    if let Some(pipe) = child.child().stderr.take() {
+        let end = end.clone();
+        thread::spawn(move || {
+            let (mut pipe, mut line) = (BufReader::new(pipe), Vec::new());
+            // a line is read in parts past READ_TO_SAY: nothing is held whole
+            while matches!((&mut pipe).take(READ_TO_SAY as u64).read_until(b'\n', &mut line), Ok(1..)) {
+                eprintln!("{}", String::from_utf8_lossy(&line).trim_end());
+                let mut end = end.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                end.append(&mut line);
+                if end.len() > 2 * READ_TO_SAY {
+                    let past = end.len() - READ_TO_SAY;
+                    end.drain(..past);
+                }
+            }
+            let _ = close.send(());
+        });
+    }
+    PassedOn { end, closed }
+}
+
 /// Put one record of a source on the bus. While the bus does not take it and
 /// may later, it is tried again, and the source reads nothing more. One that
 /// the bus takes at no later try is a dead letter.
@@ -288,7 +372,7 @@ fn kept(
         if !std::mem::replace(&mut troubled, true) {
             let why = format!("{why}; its dead letter is refused ({error}) and is tried again");
             eprintln!("[{}] {why}", ctx.name);
-            ctx.host.trouble(&ctx.name, Some(&why));
+            ctx.host.trouble(&ctx.name, "letter", Some(&why));
         }
         if !ctx.pause(pause) {
             break false;
@@ -296,7 +380,7 @@ fn kept(
         pause = (pause * 2).min(Duration::from_secs(30));
     };
     if troubled {
-        ctx.host.trouble(&ctx.name, None);
+        ctx.host.trouble(&ctx.name, "letter", None);
     }
     if lettered {
         eprintln!("[{}] {why}: it is a dead letter", ctx.name);
@@ -336,7 +420,7 @@ fn commit(ctx: &Ctx, store: &bus::Kv, key: &str, pending: &Option<String>, commi
             *committed = pending.clone();
             if std::mem::take(failed) > 0 {
                 eprintln!("[{}] the offsets are stored again", ctx.name);
-                ctx.host.trouble(&ctx.name, None);
+                ctx.host.trouble(&ctx.name, "offsets", None);
             }
         }
         Err(e) => {
@@ -345,7 +429,7 @@ fn commit(ctx: &Ctx, store: &bus::Kv, key: &str, pending: &Option<String>, commi
             if failed.is_power_of_two() {
                 eprintln!("[{}] {why}", ctx.name);
             }
-            ctx.host.trouble(&ctx.name, Some(&why));
+            ctx.host.trouble(&ctx.name, "offsets", Some(&why));
         }
     }
 }
@@ -389,12 +473,7 @@ impl Driver for ExecSource {
             } else if status.is_some_and(|status| status.success()) {
                 None
             } else {
-                let err = said(&errors.recv_timeout(CLOSING).unwrap_or_default());
-                // one that says nothing is named by how it ended
-                Some(match status {
-                    Some(status) if err.is_empty() => status.to_string(),
-                    _ => err,
-                })
+                Some(ended_badly(status, &errors.recv_timeout(CLOSING).unwrap_or_default()))
             };
             if let Some(err) = failure {
                 eprintln!("[{}] exec: {err}", ctx.name);
@@ -594,10 +673,13 @@ impl Driver for ExecStreamSource {
                 shell(&cmd)
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::inherit()) // child status/errors flow to our logs
+                    .stderr(Stdio::piped())
                     .envs(run_env.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
             )
             .map_err(|e| e.to_string())?;
+
+            let errors = passed_on(&mut child);
+            let mut runs_on = RunsOn::begin(&ctx.name, WORKS_AFTER);
 
             // per-run offset state: advanced in memory per record, flushed to KV on
             // the cadence below and at drain (never per record).
@@ -608,6 +690,7 @@ impl Driver for ExecStreamSource {
             let mut committed: Option<String> = None;
             let mut last_commit = Instant::now();
             let ran = follow(ctx, &mut child, most, None, |line| {
+                runs_on.look(&ctx.name);
                 // cadence-based offset commit — keeps the KV put out of the per-record path
                 if last_commit.elapsed() >= commit_every {
                     if let (Some(store), Some(key)) = (&offset_store, &offset_kv) {
@@ -624,7 +707,7 @@ impl Driver for ExecStreamSource {
                         "a record has no offset in its field {offset_field}, a whole number or a text: the offset does not move with it"
                     );
                     eprintln!("[{}] {why}", ctx.name);
-                    ctx.host.trouble(&ctx.name, Some(&why));
+                    ctx.host.trouble(&ctx.name, "offset_field", Some(&why));
                 }
                 if let Some((at, _)) = &offset {
                     if previous.as_ref() == Some(at) && !std::mem::replace(&mut shared_offset_said, true) {
@@ -661,6 +744,10 @@ impl Driver for ExecStreamSource {
                 ctx.name,
                 status.and_then(|s| s.code())
             );
+            match status {
+                Some(status) if status.success() => runs_on.ended_well(&ctx.name),
+                status => ctx.failed(&subject, format!("exec: {}", ended_badly(status, &errors.read()))),
+            }
             let mut slept = 0;
             while slept < restart * 1000 && ctx.alive() {
                 thread::sleep(Duration::from_millis(200));
@@ -746,6 +833,30 @@ mod tests {
         })
         .unwrap();
         (taken, ran)
+    }
+
+    /// A source whose command was started again and prints nothing: it works
+    /// once it has run long enough, not before.
+    #[test]
+    fn a_command_that_runs_on_ends_the_row_of_failures() {
+        let unit = "connector:runs_on";
+        let health = || health::view(unit, "running", &Default::default()).health;
+        health::event(unit, false, Some("exec: exit Some(3)"));
+        let ctx = ctx(serde_json::json!({}));
+        ctx.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        let run = |after: Duration| {
+            let mut child = Group::spawn(shell("sleep 0.7").stdout(Stdio::piped())).unwrap();
+            let mut runs_on = RunsOn::begin(unit, after);
+            follow(&ctx, &mut child, 64, None, |_| {
+                runs_on.look(unit);
+                true
+            })
+            .unwrap();
+        };
+        run(A_MINUTE);
+        assert_eq!(health(), "failing");
+        run(Duration::from_millis(300));
+        assert_eq!(health(), "ok");
     }
 
     #[test]

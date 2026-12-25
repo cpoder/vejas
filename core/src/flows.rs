@@ -25,6 +25,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
         if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
             break;
         }
+        health::run_starts(&handle.spec.name);
         let began = Instant::now();
         // A panic put on a message, and what gives that message back.
         let mut on_message = false;
@@ -87,7 +88,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     eprintln!("[vejas] {}: {why}", handle.spec.name);
                     set_state(&handle, |st| {
                         st.status = "failed".into();
-                        st.last_error = Some(why.clone());
+                        st.last_error.say(Some(why.clone()));
                     });
                     while RUNNING.load(Ordering::SeqCst) && !handle.stop.load(Ordering::SeqCst) {
                         thread::sleep(Duration::from_millis(200));
@@ -120,7 +121,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     set_state(&handle, |st| {
                         st.status = format!("serving ({how})");
                         st.started_at = Some(now_secs());
-                        st.last_error = None;
+                        st.last_error.say(None);
                     });
                     while RUNNING.load(Ordering::SeqCst) && !handle.stop.load(Ordering::SeqCst) {
                         thread::sleep(Duration::from_millis(200));
@@ -165,7 +166,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             set_state(&handle, |st| {
                 st.status = "running".into();
                 st.started_at = Some(now_secs());
-                st.last_error = None;
+                st.last_error.say(None);
                 st.reads = vec![source.clone()];
             });
             eprintln!(
@@ -248,7 +249,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     break;
                 }
                 if let Some(why) = sub.refusal_news() {
-                    shown.trouble(&handle.spec.name, why.as_deref());
+                    shown.trouble(&handle.spec.name, "pulls", why.as_deref());
                 }
                 engine.refresh(SERVICES_FRESH); // pick up live service edits
                 let round_t0 = Instant::now();
@@ -615,7 +616,6 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                 };
                                 record::end(span.failed(e.clone()), record::Extras::new().input(&msg.data).steps(steps));
                             }
-                            set_state(&handle, |st| st.last_error = Some(e));
                         }
                     }
                     // Run alone: its emits confirmed and its message acked now,
@@ -711,7 +711,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
         set_state(&handle, |st| {
             st.status = "restarting".into();
             st.restarts += 1;
-            st.last_error = Some(failure);
+            st.last_error.say(Some(failure));
         });
         // a flow that ran a while since its last start starts again soon
         delay = after_a_run(delay, began.elapsed());

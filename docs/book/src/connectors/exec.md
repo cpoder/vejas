@@ -114,8 +114,10 @@ program behind to print the records has to `wait` for it, or `exec` it.
 
 A command that ends, or fails, is started again after `RESTART_SECS` (2), and
 resumes at the last committed offset with `OFFSET_KV`. What it writes on its
-standard error goes to the runtime's log as it is, and so does the status it
-ended with.
+standard error goes to the runtime's log line by line, masked as the rest of
+the log is, and so does the status it ended with. A command that ends with a
+status other than 0 is a failure of the unit: its error is the end of what it
+wrote there.
 
 ## Offsets
 

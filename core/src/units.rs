@@ -28,7 +28,9 @@ pub(crate) struct ProcState {
     pub(crate) status: String,
     pub(crate) restarts: u64,
     pub(crate) started_at: Option<u64>,
-    pub(crate) last_error: Option<String>,
+    /// What the supervision says; the rest of a unit's health is
+    /// [`health`]'s.
+    pub(crate) last_error: health::Supervision,
     /// While a flow or a sink holds its message because a system is down
     /// (ADR-0040): the service, since when, the last error, the probes, the
     /// next one.
@@ -208,10 +210,8 @@ pub(crate) struct UnitHost {
     running: String,
     /// The probes of the hold shown now, as last counted.
     probes: AtomicU64,
-    /// Its status and last error from before it waits.
-    before: Mutex<Option<(String, Option<String>)>>,
-    /// The last error it shows for a trouble of its own.
-    trouble: Mutex<Option<String>>,
+    /// Its status from before it waits.
+    before: Mutex<Option<String>>,
     /// The digest of its manifest ([`Host::manifest`]).
     manifest: String,
 }
@@ -223,7 +223,6 @@ impl UnitHost {
             running: running.into(),
             probes: AtomicU64::new(0),
             before: Mutex::default(),
-            trouble: Mutex::default(),
             manifest: String::new(),
         }
     }
@@ -253,33 +252,26 @@ impl Host for UnitHost {
             } else {
                 st.status = "held".into();
                 st.hold = Some(held.doc());
-                st.last_error = Some(held.last_error.clone());
             }
         });
+        health::trouble(unit, "hold", (!held.over).then_some(held.last_error.as_str()));
     }
 
-    fn waits(&self, _: &str, why: Option<&str>) {
+    fn waits(&self, unit: &str, why: Option<&str>) {
+        health::trouble(unit, "waits", why);
         let mut before = self.before.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         set_state(&self.handle, |st| {
-            if let Some(why) = why {
-                before.get_or_insert_with(|| (st.status.clone(), st.last_error.clone()));
-                (st.status, st.last_error) = ("waiting".into(), Some(why.into()));
+            if why.is_some() {
+                before.get_or_insert_with(|| st.status.clone());
+                st.status = "waiting".into();
             } else if let Some(before) = before.take() {
-                (st.status, st.last_error) = before;
+                st.status = before;
             }
         });
     }
 
-    fn trouble(&self, _: &str, why: Option<&str>) {
-        let mut shown = self.trouble.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        set_state(&self.handle, |st| {
-            if let Some(why) = why {
-                st.last_error = Some(why.into());
-            } else if st.last_error == *shown {
-                st.last_error = None;
-            }
-        });
-        *shown = why.map(Into::into);
+    fn trouble(&self, unit: &str, key: &str, why: Option<&str>) {
+        health::trouble(unit, key, why)
     }
 
     fn manifest(&self) -> &str {
@@ -762,7 +754,7 @@ pub(crate) fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
             status: "starting".into(),
             restarts: 0,
             started_at: None,
-            last_error: None,
+            last_error: Default::default(),
             hold: None,
             consumer: None,
             reads: Vec::new(),
@@ -800,7 +792,7 @@ pub(crate) fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
         eprintln!("[vejas] {}: cannot start its thread: {e}", supervised.spec.name);
         set_state(&supervised, |st| {
             st.status = "failed".into();
-            st.last_error = Some(format!("cannot start its thread: {e}"));
+            st.last_error.say(Some(format!("cannot start its thread: {e}")));
         });
     }
 }
@@ -858,13 +850,16 @@ pub(crate) fn after_the_runs_it_replaces(handle: &Handle, before: &[Arc<Handle>]
 /// A unit refused at load: listed with why, and never run. The run it
 /// replaces is stopped ([`replace`]).
 pub(crate) fn refuse_proc(registry: &Registry, spec: Spec, why: String) {
+    health::run_starts(&spec.name);
+    let mut said = health::Supervision::default();
+    said.say(Some(why));
     let handle = Arc::new(Handle {
         spec,
         state: Mutex::new(ProcState {
             status: "failed".into(),
             restarts: 0,
             started_at: None,
-            last_error: Some(why),
+            last_error: said,
             hold: None,
             consumer: None,
             reads: Vec::new(),
@@ -890,6 +885,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
         if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
             break;
         }
+        health::run_starts(&handle.spec.name);
         let began = Instant::now();
         let attempt = contained(|| -> Result<(), String> {
             let src = fs::read_to_string(&handle.spec.path).map_err(|e| e.to_string())?;
@@ -927,7 +923,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
             set_state(&handle, |st| {
                 st.status = status.clone();
                 st.started_at = Some(now_secs());
-                st.last_error = None;
+                st.last_error.say(None);
             });
             // wire this connector's stop flag to the shared running signal
             let running = stop.clone();
@@ -1007,7 +1003,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                 set_state(&handle, |st| {
                     st.status = "restarting".into();
                     st.restarts += 1;
-                    st.last_error = Some(e);
+                    st.last_error.say(Some(e));
                 });
                 if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
                     break;
@@ -1456,7 +1452,7 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
         reg.iter()
             .map(|(n, h)| {
                 let state = h.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let refused = state.last_error.clone().filter(|why| why.starts_with("its route, "));
+                let refused = state.last_error.text().filter(|why| why.starts_with("its route, ")).map(String::from);
                 (n.clone(), (h.stop.load(Ordering::SeqCst), h.spec.mtime, refused))
             })
             .collect()
@@ -1476,7 +1472,7 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
                         if !handle.stop.swap(true, Ordering::SeqCst) {
                             stopped += 1;
                         }
-                        handle.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).last_error.as_deref() == Some(why.as_str())
+                        handle.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).last_error.text() == Some(why.as_str())
                     }
                     None => false,
                 }

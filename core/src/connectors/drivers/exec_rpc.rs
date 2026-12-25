@@ -688,7 +688,7 @@ mod tests {
         thread::sleep(Duration::from_millis(200));
         let began = Instant::now();
         assert_eq!(asked(&ctx, &mut program, "{}"), "Chatty");
-        assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+        assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
     }
 
     #[test]

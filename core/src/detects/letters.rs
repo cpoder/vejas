@@ -97,12 +97,11 @@ impl Letters {
             let _ = kept.msg.ack();
             guard.lettered(mark, kept.taken_in);
             eprintln!("[vejas] {name}: stream seq {}: {}: a dead letter, now that the queue takes it", mark.seq, kept.err);
-            let err = kept.err.clone();
-            set_state(handle, |st| st.last_error = Some(err));
             self.kept.pop_first();
         }
         self.tries = 0;
         self.next = None;
+        health::trouble(name, "letters", None);
         Ok(())
     }
 
@@ -130,7 +129,7 @@ impl Letters {
             n => format!(" ({n} more letter(s) wait behind it)"),
         };
         eprintln!("[vejas] {}: stream seq {}: {said}{more}", unit.handle.spec.name, mark.seq);
-        set_state(unit.handle, |st| st.last_error = Some(said));
+        health::trouble(&unit.handle.spec.name, "letters", Some(&said));
     }
 }
 

@@ -846,6 +846,15 @@ eventually 20 both && ok "orders 95 and 96 alerted once each: nothing lost" \
   || bad "order 95 alerted $(alerted 95) times, 96 $(alerted 96)"
 eventually 10 running detect:big && ok "the unit runs" || bad "detect:big is $(status_of detect:big)"
 eventually 10 settled detect:big && ok "every message is acked" || bad "the consumer of detect:big: $(consumer detect:big)"
+# health_of UNIT: its health and its last_error in /topology
+health_of() {
+  curl -s "$API/topology" | python3 -c "
+import json, sys
+d = {u['name']: u for u in json.load(sys.stdin)['detects']}
+print(d.get('$1', {}).get('health'), d.get('$1', {}).get('last_error'))" 2>/dev/null
+}
+healthy() { [ "$(health_of "$1")" = "ok None" ]; }
+eventually 10 healthy detect:big && ok "its health is ok: the row was the run's before" || bad "detect:big: $(health_of detect:big)"
 
 echo "P10 a silence before a payload that is not an event"
 stop_rt

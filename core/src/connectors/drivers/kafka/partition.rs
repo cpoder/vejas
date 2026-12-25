@@ -349,8 +349,10 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<b
         metrics::kafka(&task.unit.name, |k| {
             k.lag.insert(held.part, lag.max(0));
         });
+        let errors = crate::health::errors(&task.unit.name);
         if raw.is_empty() {
             task.health.was_read();
+            crate::health::turn_ended(&task.unit.name, errors);
             continue;
         }
         let published = under_permit(super::decodes(), &mut stop, task.publish(raw, skips, next)).await;
@@ -359,6 +361,9 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<b
         };
         skips = kept;
         task.count(tally);
+        if matches!(outcome, Outcome::Done { .. } | Outcome::Again { .. }) {
+            crate::health::turn_ended(&task.unit.name, errors);
+        }
         match &outcome {
             Outcome::Failed { .. } => {}
             // not read further: said by the unit once it lasts

@@ -205,8 +205,8 @@ fn wait_at(unit: &Attempt, msg: &bus::Message, seq: u64) {
     metrics::inc_breaker_trip(&handle.spec.name);
     set_state(&handle, |st| {
         st.status = "waiting".into();
-        st.last_error = Some(said.clone());
     });
+    health::trouble(&handle.spec.name, "row", Some(&said));
     // seen as a flow's hold is: the gauge, and the event
     let since = now_secs();
     metrics::set_held(&handle.spec.name, "", true);
@@ -277,7 +277,6 @@ fn letter_of_a_panic(
     }
     record_trace(&handle.spec.name, &msg.subject, false, Some(format!("{err} — dead-lettered")),
         vec![], connectors::trace_preview(&msg.data), None, Some(&hop), msg.delivery());
-    set_state(&handle, |st| st.last_error = Some(err));
     // its ack, below, is one a snapshot has to stand for
     at.pass(mark);
     if store.is_some() {
@@ -319,7 +318,6 @@ fn snapshot_before(
         let mut tries: u32 = 0;
         let mut pause = Duration::from_secs(1);
         let waited = Instant::now();
-        let before = handle.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).last_error.clone();
         loop {
             let blocked = match at.letters.write(unit, begun, guard) {
                 Err(refusal) => Some(format!(
@@ -340,10 +338,8 @@ fn snapshot_before(
                 pause.as_secs()
             );
             eprintln!("[vejas] {}: {said}", handle.spec.name);
-            set_state(&handle, |st| {
-                st.status = "waiting".into();
-                st.last_error = Some(said.clone());
-            });
+            set_state(&handle, |st| st.status = "waiting".into());
+            health::trouble(&handle.spec.name, "replay", Some(&said));
             reader_waits.store(true, Ordering::SeqCst);
             let until = Instant::now() + pause;
             while Instant::now() < until {
@@ -369,10 +365,8 @@ fn snapshot_before(
                 handle.spec.name,
                 waited.elapsed().as_secs()
             );
-            set_state(&handle, |st| {
-                st.status = "running".into();
-                st.last_error = before.clone();
-            });
+            set_state(&handle, |st| st.status = "running".into());
+            health::trouble(&handle.spec.name, "replay", None);
         }
     }
     Ok(None)
@@ -424,6 +418,7 @@ fn letter(
                 guard.lettered(mark, taken_in);
             }
             let _ = msg.ack();
+            health::trouble(name, "letters", None);
             true
         }
         Err(refusal) if stateful => {
@@ -435,7 +430,7 @@ fn letter(
             let pause = refusal_pause(u32::try_from(delivered).unwrap_or(u32::MAX));
             let said = format!("{err}, and its dead letter failed: {refusal}; it is tried again in {} s", pause.as_secs());
             eprintln!("[vejas] {name}: stream seq {}: {said}", mark.seq);
-            set_state(handle, |st| st.last_error = Some(said));
+            health::trouble(name, "letters", Some(&said));
             let _ = msg.nak_after(pause);
             false
         }
@@ -470,7 +465,10 @@ fn not_an_event(
     let span = observing.then(|| {
         (hop_span(&hop, &handle.spec.name, &code_file, &msg, &version, None, start_nanos), record::Extras::new().input(&msg.data))
     });
+    let (subject, preview, delivery) = (msg.subject.clone(), connectors::trace_preview(&msg.data), msg.delivery());
     let dead = letter(unit, begun, msg, mark, &err, carried, true, at, guard);
+    let said = if dead { format!("{err} — dead-lettered") } else { err.clone() };
+    record_trace(&handle.spec.name, &subject, false, Some(said), vec![], preview, None, Some(hop), delivery);
     if let Some((span, extras)) = span {
         record::end(if dead { span.attr("vejas.dlq", true) } else { span }.failed(err), extras);
     }
@@ -505,7 +503,6 @@ fn engine_failed(
     }
     record_trace(&handle.spec.name, &msg.subject, false, Some(format!("{err} — dead-lettered at once: the engine has taken it in")),
         vec![], connectors::trace_preview(&msg.data), None, Some(&hop), msg.delivery());
-    set_state(&handle, |st| st.last_error = Some(err.clone()));
     // A replay feeds it again, so that the state rebuilt
     // holds it as the state before did; its letter is
     // written once.
@@ -570,9 +567,6 @@ fn settle(
                 None => record::end(span, extras),
                 Some(e) => record::end(span.attr("vejas.dlq", true).failed(e.clone()), extras),
             }
-        }
-        if let Some(e) = &said {
-            set_state(&handle, |st| st.last_error = Some(e.clone()));
         }
         record_trace(&handle.spec.name, &a.msg.subject, said.is_none(), said, a.held.subjects,
             connectors::trace_preview(&a.msg.data), None, Some(&a.hop), a.msg.delivery());

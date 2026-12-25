@@ -375,7 +375,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 };
                 let call = ApiCall { body, params, headers, request: given, recorded_path };
                 let incoming = request_trace(&request);
-                let (code, out) = run_api_flow(&registry, &root, &file, &flow, call, &m, incoming);
+                let (code, out) = run_api_flow(&root, &file, &flow, call, &m, incoming);
                 answer(request, code, out, "application/json")
             }
             Ok(None) => respond(
@@ -495,7 +495,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             // Prometheus exposition. Gauges (unit/kind/restarts) come live from
             // the supervision registry; counters & histograms from the metrics
             // module accumulated on the flow hot path.
-            let gauges: Vec<(String, String, u64)> = {
+            let gauges: Vec<metrics::Gauge> = {
                 let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 reg.values()
                     .map(|h| {
@@ -504,8 +504,9 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                             Kind::Flow => "flow",
                             Kind::Detect => "detect",
                         };
-                        let restarts = h.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).restarts;
-                        (h.spec.name.clone(), kind.to_string(), restarts)
+                        let st = h.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let health = health::view(&h.spec.name, &st.status, &st.last_error).health;
+                        metrics::Gauge { unit: h.spec.name.clone(), kind, restarts: st.restarts, health }
                     })
                     .collect()
             };

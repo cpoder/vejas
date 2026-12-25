@@ -141,7 +141,7 @@ fn state(status: &str) -> ProcState {
         status: status.into(),
         restarts: 0,
         started_at: None,
-        last_error: None,
+        last_error: Default::default(),
         hold: None,
         consumer: None,
         reads: Vec::new(),
@@ -186,8 +186,8 @@ fn temp_root(what: &str) -> PathBuf {
     root
 }
 
-/// A unit that waits for the bus says why, whatever it says first, and is
-/// shown as it was once it waits no more: running, or held.
+/// A unit that waits for the bus says why, and is shown as it was once it
+/// waits no more: running, or held.
 #[test]
 fn a_unit_that_waits_for_the_bus_says_why_and_then_is_as_it_was() {
     use vejas_connector::Host as _;
@@ -197,50 +197,45 @@ fn a_unit_that_waits_for_the_bus_says_why_and_then_is_as_it_was() {
     let host = UnitHost::of(&handle, "running (sink)");
     let shown = || {
         let st = handle.state.lock().unwrap();
-        (st.status.clone(), st.last_error.clone().unwrap_or_default())
+        let view = health::view(&handle.spec.name, &st.status, &st.last_error);
+        (st.status.clone(), view.last_error.unwrap_or_default())
     };
     let is = |status: &str, last_error: &str| assert_eq!(shown(), (status.to_string(), last_error.to_string()));
-    for (status, last_error) in [("running (sink)", ""), ("held", "HTTP 503")] {
-        set_state(&handle, |st| {
-            st.status = status.into();
-            st.last_error = (!last_error.is_empty()).then(|| last_error.to_string());
-        });
+    for status in ["running (sink)", "held"] {
+        set_state(&handle, |st| st.status = status.into());
         for why in ["the bus is away", "still"] {
             host.waits("connector:waits1", Some(why));
             is("waiting", why);
         }
         for _ in 0..2 {
             host.waits("connector:waits1", None);
-            is(status, last_error);
+            is(status, "");
         }
     }
 }
 
-/// A trouble is the unit's last error, its status as it was; once over, that
-/// error is cleared, and no other one.
+/// Troubles are kept by key, the status as it was: the oldest is the unit's
+/// last error, and each is over by itself.
 #[test]
-fn a_units_trouble_is_its_last_error_and_clears_only_itself() {
+fn a_units_troubles_are_each_over_by_themselves() {
     use vejas_connector::Host as _;
     let root = temp_root("trouble");
     let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
     let (handle, _ends) = running(&registry, missing(&root, "connector:trouble1", Kind::Connector));
     let host = UnitHost::of(&handle, "running");
-    set_state(&handle, |st| st.status = "running".into());
     let shown = || {
         let st = handle.state.lock().unwrap();
-        (st.status.clone(), st.last_error.clone())
+        let view = health::view(&handle.spec.name, &st.status, &st.last_error);
+        (view.health, view.last_error)
     };
-    let is = |last_error: Option<&str>| assert_eq!(shown(), ("running".to_string(), last_error.map(String::from)));
-    for why in ["partition 1 is not read: no leader", "partition 0 is not read: refused"] {
-        host.trouble("connector:trouble1", Some(why));
-        is(Some(why));
-    }
-    host.trouble("connector:trouble1", None);
-    is(None);
-    host.trouble("connector:trouble1", Some("partition 1 is not read: no leader"));
-    set_state(&handle, |st| st.last_error = Some("something else".into()));
-    host.trouble("connector:trouble1", None);
-    is(Some("something else"));
+    let is = |health: &str, last_error: Option<&str>| assert_eq!(shown(), (health, last_error.map(String::from)));
+    host.trouble("connector:trouble1", "offsets", Some("the offset is not stored"));
+    host.trouble("connector:trouble1", "letter", Some("the letter is refused"));
+    is("failing", Some("the offset is not stored"));
+    host.trouble("connector:trouble1", "offsets", None);
+    is("failing", Some("the letter is refused"));
+    host.trouble("connector:trouble1", "letter", None);
+    is("ok", None);
 }
 
 /// A start returns at once and stops the run it replaces. Its unit takes

@@ -72,6 +72,7 @@ mod decide;
 mod access;
 mod panel;
 mod flows;
+mod health;
 mod guard;
 mod detects;
 mod topology;

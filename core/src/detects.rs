@@ -362,6 +362,9 @@ impl Unprompted {
         } else {
             metrics::observe_tick_emits(name, self.raised);
         }
+        // its alerts are a hop of the unit, in the ring as a message's are
+        let subject = self.held.subjects.first().map_or("", String::as_str);
+        record_trace(name, subject, lost.is_none(), lost.clone(), self.held.subjects.clone(), String::new(), None, Some(&self.hop), None);
         // Copies are in the record, sampled or not, as a flow's are.
         if !metrics::wants(self.hop.sampled, lost.is_some() || !copies.is_empty()) {
             return;
@@ -540,6 +543,7 @@ pub(crate) fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
         if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
             break;
         }
+        health::run_starts(&handle.spec.name);
         let began = Instant::now();
         // A panic put on a message, and what gives that message back.
         let mut on_message = false;
@@ -575,7 +579,7 @@ pub(crate) fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
         set_state(&handle, |st| {
             st.status = "restarting".into();
             st.restarts += 1;
-            st.last_error = Some(failure);
+            st.last_error.say(Some(failure));
         });
         // a batch the bus did not confirm starts the unit again: one
         // that ran a while since its last start starts again soon, and so

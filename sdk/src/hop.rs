@@ -33,10 +33,10 @@ pub trait Host: Send + Sync {
     /// once it does no more: it is shown as it was before. Default: nothing
     /// is shown.
     fn waits(&self, _unit: &str, _why: Option<&str>) {}
-    /// Say what `unit` cannot do while it goes on with the rest, as its last
-    /// error; None once it can: that error is cleared if it is still the one
-    /// said here. Default: nothing is shown.
-    fn trouble(&self, _unit: &str, _why: Option<&str>) {}
+    /// Say what `unit` cannot do while it goes on with the rest, under a
+    /// `key` of its own; None once it can. Each lasts until it is said to be
+    /// over, or until the unit's run ends. Default: nothing is shown.
+    fn trouble(&self, _unit: &str, _key: &str, _why: Option<&str>) {}
     /// The subjects that `unit` reads, as it starts to. Default: nothing is
     /// kept.
     fn reads(&self, _unit: &str, _subjects: &[String]) {}
