@@ -544,8 +544,9 @@ struct Looked {
 
 #[derive(Clone, Debug, PartialEq, PartialOrd)]
 enum Look {
-    /// An item's name that is the flow's where an `invoke` merged it.
-    Merged,
+    /// An item's name that is the flow's where an `invoke` merged it and the
+    /// list does not have it, with the first field read from it.
+    Merged(Option<String>),
     /// A name of the flow that is an item's where the list has it, with the
     /// first field read from it.
     Flows(Option<String>),
@@ -2618,7 +2619,8 @@ fn settle<'a>(cond: &Expr, scope: &'a Scope, set: &HashMap<&str, usize>) -> Resu
         let of_it = || names.iter().filter(|n| n.name == name && !flows(n));
         let looked = |look, mates| Looked { name: name.clone(), look, mates };
         if is_upper_name(name) || of_it().all(|n| n.path) {
-            whose.looked.push(looked(Look::Merged, Vec::new()));
+            let after = of_it().find_map(|n| n.after).map(String::from);
+            whose.looked.push(looked(Look::Merged(after), of_it().flat_map(mates).collect()));
         }
         let mates: Vec<String> = of_it().flat_map(mates).collect();
         if !mates.is_empty() {
@@ -2645,7 +2647,7 @@ fn settle_filters(stmts: &Block) -> Result<bool, String> {
     walk(stmts, &mut |node| match node {
         Node::Stmt(Stmt::InvokeMerge(..)) => merges = true,
         Node::Expr(Expr::Filter(_, cond, scope)) if refused.is_none() => match settle(cond, scope, &set) {
-            Ok(whose) => reads |= whose.looked.iter().any(|l| l.look == Look::Merged),
+            Ok(whose) => reads |= whose.looked.iter().any(|l| matches!(l.look, Look::Merged(_))),
             Err(why) => refused = Some(why),
         },
         _ => {}
@@ -5010,12 +5012,20 @@ fn names_of_run<'w>(whose: &'w Whose, items: &[Value], at: &At, ctx: &Ctx) -> Re
         return Ok(names);
     }
     let listed = |name: &str| items.iter().any(|item| item.get(name).is_some());
+    let merged = |name: &str| ctx.merged.as_ref().is_some_and(|merged| merged.contains(name));
+    // what an `invoke` merged and no item has is the flow's, before any other
+    // name is looked at
+    for Looked { name, look, .. } in &whose.looked {
+        if matches!(look, Look::Merged(_)) && merged(name) && !listed(name) {
+            names.to_mut().retain(|n| n != name);
+        }
+    }
     for Looked { name, look, mates } in &whose.looked {
         let beside = mates.iter().any(|mate| names.contains(mate));
         match look {
-            Look::Merged => {
-                if ctx.merged.as_ref().is_some_and(|merged| merged.contains(name)) {
-                    names.to_mut().retain(|n| n != name);
+            Look::Merged(after) => {
+                if beside && merged(name) && listed(name) {
+                    return Err(taken_twice(name, after.as_deref(), at));
                 }
             }
             Look::Flows(after) => {
@@ -5041,9 +5051,10 @@ fn names_of_run<'w>(whose: &'w Whose, items: &[Value], at: &At, ctx: &Ctx) -> Re
 #[cold]
 #[inline(never)]
 fn taken_twice(name: &str, after: Option<&str>, at: &At) -> String {
-    let write = if is_run_name(name) {
+    let write = if is_run_name(name) || !is_upper_name(name) {
         let after = after.map_or("[…]".to_string(), |field| format!(".{field}"));
-        format!("for the flow's write e = {name} before the filter, then e{after}")
+        let short = name.chars().next().unwrap_or('x');
+        format!("for the flow's write {short} = {name} before the filter, then {short}{after}")
     } else {
         format!("give the flow's {name} another name")
     };
@@ -6672,6 +6683,7 @@ end\n";
         std::fs::create_dir_all(root.join("services")).unwrap();
         std::fs::write(root.join("services/ctx.vjs"), "cfg = {sku: \"a\"}\nLIMIT = 1\nwanted = \"a\"\n").unwrap();
         std::fs::write(root.join("services/pick.vjs"), "r = lines[sku == wanted]\n").unwrap();
+        std::fs::write(root.join("services/plant.vjs"), "WERKS = \"2000\"\n").unwrap();
         let (a, b) = (json!({"sku": "a", "qty": 1}), json!({"sku": "b", "qty": 5}));
         let lines = || json!({"lines": [a, b]});
         let with = |more: Value| {
@@ -6706,6 +6718,9 @@ end\n";
             (lines(), "out = invoke pick(lines: lines, wanted: \"a\")", Fails("service pick, line 1: wanted is the item's field in a filter, and no item has one; for the event's write event.wanted: ")),
             (lines(), "invoke ctx()\nout = lines[sku == cfg.sku]", Gives(json!([a]))),
             (lines(), "invoke ctx()\nout = lines[qty > LIMIT]", Gives(json!([b]))),
+            (items.clone(), "invoke plant()\nout = ITEMS[WERKS == \"1000\"]", Gives(json!([{"WERKS": "1000", "MENGE": 1}]))),
+            (json!({"lines": [{"sku": "a", "cfg": 1}]}), "invoke ctx()\nout = lines[sku == cfg.sku]", Fails("line 2: cfg is a field of the items too; for the flow's write c = cfg before the filter, then c.sku: lines[sku == cfg.sku]")),
+            (json!({"lines": [{"sku": "a", "LIMIT": 3}]}), "invoke ctx()\nout = lines[qty > LIMIT]", Fails("line 2: LIMIT is a field of the items too; give the flow's LIMIT another name: lines[qty > LIMIT]")),
             (lines(), "invoke ctx()\nout = lines[sku == wanted]", Fails("line 2: wanted is the item's field in a filter, and no item has one; for the flow's write a path from a name it sets, as line.wanted: ")),
             (json!({"lines": [{"sku": "a", "event": 1}, b], "sku": "a"}), "out = lines[sku == event.sku]", Fails("line 1: event is a field of the items too; for the flow's write e = event before the filter, then e.sku: lines[sku == event.sku]")),
             (json!({"lines": [{"sku": "a", "LIMIT": 3}]}), "LIMIT = 0\nout = lines[qty > LIMIT]", Fails("line 2: LIMIT is a field of the items too; give the flow's LIMIT another name: ")),
