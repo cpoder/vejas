@@ -338,8 +338,9 @@ unit says how far it read:
 
 - *Where from.* The engine says how far back its rule reaches
   (`Program::reach`): the longest `within` or join window. The unit reads what
-  the stream stored since the message it stood at, less that length, less the
-  idle grace, less one hour for events that come late. The engine judges how
+  the stream stored since its own last message at or before the one it stood
+  at, less that length, less the idle grace, less one hour for events that come
+  late. A reader starts at a sequence, never at a time. The engine judges how
   late an event is, and how long a source has been silent, by that source's
   last events, however old. So the last hour of each source before that point
   is read too, and the first event of all. Without an idle grace, a silent
@@ -349,8 +350,11 @@ unit says how far it read:
   at. What the engine gives is dropped: it was published when the messages
   were read first. At the end the engine is told the time that it had been told
   last, which the snapshot's description says, so that what silence had closed
-  is closed. Where that is not said, it is a minute before the snapshot was
-  taken, and with no snapshot at all, nothing is told. The unit then takes a
+  is closed. A snapshot always says it, also when its engine had been told
+  nothing. For one of an earlier release, which does not say, it is a minute
+  before the snapshot was taken, if the unit had read by then all that was
+  stored for it. It is never past the arrival of the first message still to be
+  read. With no snapshot at all, nothing is told. The unit then takes a
   snapshot, before it reads on.
 - *When not.* A rule with no such length (a window, a timer, a pattern without
   `within`, a trend) and a stream made again or cut back: the unit starts after

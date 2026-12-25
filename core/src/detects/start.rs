@@ -325,7 +325,6 @@ fn place(
     from: &mut Restored,
     Now { state: now, connection }: Now,
     theirs: &[UnitConsumer],
-    consumer: &str,
     losses: &mut LossWatch,
     guard: &mut PanicGuard,
 ) -> Result<Place, String> {
@@ -386,7 +385,7 @@ fn place(
         }
         Ground::CutBack(took) => {
             let last = js
-                .last_stored_by(stream, consumer, took)
+                .last_stored_by(stream, took)
                 .map_err(|e| format!("where the bus stream {stream} goes on after what the unit read cannot be told: {e}"))?;
             eprintln!(
                 "[vejas] {name}: the bus stream {stream} lost the message the unit stands at, seq {}, and gives its \
@@ -473,7 +472,7 @@ pub(super) fn placed(unit: &Attempt, from: &mut Restored, losses: &mut LossWatch
     };
     let theirs = readers(unit)?;
     let place = match from.now {
-        Some(now) => place(unit, from, now, &theirs, &consumer, losses, guard)?,
+        Some(now) => place(unit, from, now, &theirs, losses, guard)?,
         None => Place::default(),
     };
     Ok(Placed { place, consumer, theirs })
