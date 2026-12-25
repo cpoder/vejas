@@ -94,6 +94,22 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `payload.candidate` with the values the change masks read as `<masked>`;
   the queue keeps it whole. A client that read the candidate back to submit it
   again keeps its own copy.
+- **Breaking: an edit of a literal changes the value that was chosen, and
+  nothing else** (`/surface/set`, `/surface/replay`, `/surface/rollback`,
+  their MCP tools and `set_literal` proposals). No `key` is the whole
+  constant. A `key` is the row of that name, whatever the name, `-` and the
+  empty one included; else the rule `<row>/map/<field>` of a row's mapping;
+  else `-` and the empty key are the whole constant, and any other key is a
+  new row. A key with `/map/` that names no rule is refused, and so is a `key` that
+  is neither a text nor null. The text of the
+  value alone is rewritten: comments and commas stay. An edit to the value
+  that is there already writes nothing and answers
+  `{"ok": true, "unchanged": true}`. The audit and the answers of an edit and
+  of a rollback name a whole constant with `"key": null`: a script that filters
+  on `"-"` takes null too.
+- **The rules view names each statement of a branch that acts**: `invoke
+  refund`, `remember`, and an emit with what its options set, as in
+  `→ vx.big.out (key, headers)`, or `(options)` when the code computes them.
 - **An emit carries a key, headers and a time** (ADR-0042):
   `emit "vx.out", body, {key: id, headers: {eventType: "x"}, time: at}`. The
   time is milliseconds or an RFC 3339 text with its offset. A literal options

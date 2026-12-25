@@ -32,7 +32,8 @@ pub(crate) struct Back {
 /// The literal a rollback is asked for, and what the flow runs.
 pub(crate) struct Asked<'a> {
     pub(crate) name: &'a str,
-    pub(crate) key: &'a str,
+    /// The edit's key, read as an edit reads it (`vjs::Part::of`).
+    pub(crate) key: Option<&'a str>,
     /// Whether a record that names this file, or none, is of the flow asked.
     pub(crate) of_file: &'a dyn Fn(Option<&str>) -> bool,
     pub(crate) on_file: &'a str,
@@ -69,6 +70,9 @@ pub(crate) fn named_file(named: &str, here: impl Fn(&str) -> bool) -> Option<Str
 fn standing<'a>(records: &'a [Value], asked: &Asked) -> Vec<&'a Value> {
     let mut standing: Vec<&Value> = Vec::new();
     let now = versions::hash_content(asked.on_file);
+    // a record's key and the one asked, both read against the constant as it is
+    let table = vjs::get_literal(asked.runs, asked.name, None).unwrap_or(Value::Null);
+    let part = vjs::Part::of(&table, asked.key);
     for record in records {
         // an intent says what a change meant to write, which may never land
         if record["kind"] == PROMOTE_INTENT {
@@ -86,7 +90,9 @@ fn standing<'a>(records: &'a [Value], asked: &Asked) -> Vec<&'a Value> {
             standing.clear();
             continue;
         }
-        let ours = record["name"] == asked.name && record["key"] == asked.key && (asked.of_file)(file);
+        let ours = record["name"] == asked.name
+            && vjs::Part::of(&table, record["key"].as_str()) == part
+            && (asked.of_file)(file);
         if !ours {
             continue;
         }
@@ -117,8 +123,9 @@ fn standing<'a>(records: &'a [Value], asked: &Asked) -> Vec<&'a Value> {
 /// those before the last `READ` are not looked at.
 pub(crate) fn rolled_back(records: &[Value], asked: &Asked) -> Result<Back, String> {
     let Asked { name, key, on_file, runs, versioned, .. } = *asked;
-    let whole = key.is_empty() || key == "-";
-    let what = if whole { name.to_string() } else { format!("{name}[{key}]") };
+    let audit = vjs::audit_key(runs, name, key);
+    let row = audit.as_str();
+    let what = row.map_or_else(|| name.to_string(), |row| format!("{name}[{row}]"));
     let older = records.len().saturating_sub(READ);
     let mut standing = standing(&records[older..], asked);
     if standing.is_empty() {
@@ -132,15 +139,15 @@ pub(crate) fn rolled_back(records: &[Value], asked: &Asked) -> Result<Back, Stri
         let Some(target) = standing.pop() else {
             return Err(format!("{what} already holds the value of before its last promote: nothing was written"));
         };
-        let restored = if target["absent"] == true && !whole {
+        let restored = if target["absent"] == true && row.is_some() {
             None
         } else {
-            Some(restorable(target, name, key).or_else(|why| {
+            Some(restorable(target, name, row).or_else(|why| {
                 // a value the audit did not keep is the file's where a version
                 // has no older step and the file's reads the same to the audit
                 let kept = |value: &Value| {
                     let pair = paired(runs, name, key) || paired(on_file, name, key);
-                    masked(&json!({"name": name, "key": key, "before": value, "pair": pair}))["before"] == target["before"]
+                    masked(&json!({"name": name, "key": audit, "before": value, "pair": pair}))["before"] == target["before"]
                 };
                 vjs::get_literal(on_file, name, key).filter(|value| versioned && standing.is_empty() && kept(value)).ok_or(why)
             })?)
@@ -149,10 +156,10 @@ pub(crate) fn rolled_back(records: &[Value], asked: &Asked) -> Result<Back, Stri
             break (target, restored);
         }
     };
-    let mut source = match &restored {
-        Some(value) => vjs::set_literal(runs, name, key, value)?,
-        None if whole => return Err(format!("{what} is not in the file any more: change the flow itself")),
-        None => vjs::remove_key(runs, name, key)?,
+    let mut source = match (&restored, key) {
+        (Some(value), _) => vjs::set_literal(runs, name, key, value)?,
+        (None, Some(key)) if row.is_some() => vjs::remove_key(runs, name, key)?,
+        (None, _) => return Err(format!("{what} is not in the file any more: change the flow itself")),
     };
     // the version differs from its file by this literal alone
     let only_this = || match &was {
@@ -204,7 +211,7 @@ mod tests {
 
     fn back(records: &[Value], on_file: &str, runs: &str, versioned: bool, alone: bool) -> Result<Back, String> {
         let of_file = move |file: Option<&str>| file.map_or(alone, |file| file == FILE);
-        rolled_back(records, &Asked { name: "PRICE", key: "-", of_file: &of_file, on_file, runs, versioned })
+        rolled_back(records, &Asked { name: "PRICE", key: None, of_file: &of_file, on_file, runs, versioned })
     }
 
     #[test]
@@ -212,6 +219,11 @@ mod tests {
         let other_file = with(promote(100, 200), "file", json!("services/price.vjs"));
         let intent = with(promote(3, 4), "kind", json!(PROMOTE_INTENT));
         let superseded = json!({"kind": "overlay-evicted", "reason": "superseded", "file": FILE});
+        // the whole constant as a record names it now; `-` is an earlier release's
+        let null = |mut record: Value| {
+            record["key"] = Value::Null;
+            record
+        };
         // records, what the flow holds, what comes back
         let rows: Vec<(Vec<Value>, u32, Option<u32>)> = vec![
             (vec![promote(1, 2), promote(2, 3)], 3, Some(2)),
@@ -232,6 +244,8 @@ mod tests {
             (vec![promote(1, 2), superseded.clone()], 9, None),
             (vec![promote(1, 2), superseded, promote(9, 7)], 7, Some(9)),
             (vec![], 1, None),
+            (vec![promote(1, 2), null(promote(2, 3))], 3, Some(2)),
+            (vec![promote(1, 2), null(promote(2, 3)), null(rollback(3, 2))], 2, Some(1)),
         ];
         for (records, holds, gives) in rows {
             let got = back(&records, &price(holds), &price(holds), false, true);
@@ -243,6 +257,33 @@ mod tests {
         // a record without a file, where another file has the flow's name
         let unnamed = [with(promote(1, 2), "file", Value::Null)];
         assert!(back(&unnamed, &price(2), &price(2), false, false).is_err());
+    }
+
+    #[test]
+    fn a_record_s_key_is_read_as_an_edit_s_is() {
+        let of_file = |_: Option<&str>| true;
+        let rolled = |name, key, runs: &str, records: &[Value]| {
+            let asked = Asked { name, key, of_file: &of_file, on_file: runs, runs, versioned: false };
+            rolled_back(records, &asked).map(|back| back.source)
+        };
+        let record = |name: &str, key: Value, before: Value, after: Value| {
+            json!({"name": name, "key": key, "before": before, "after": after})
+        };
+        // a table that has a row `-`: `-` is that row, and null the whole
+        let runs = "T = {\"-\": 2}\n";
+        let records = [
+            record("T", json!("-"), json!(1), json!(2)),
+            record("T", Value::Null, json!({"-": 9}), json!({"-": 2})),
+        ];
+        assert_eq!(rolled("T", Some("-"), runs, &records).unwrap(), "T = {\"-\": 1}\n");
+        assert_eq!(rolled("T", None, runs, &records).unwrap(), "T = {\"-\":9}\n");
+        // a rule of a mapping
+        let runs = "M = {lines: {map: {sku: \"b\", qty: \"n\"}}} # map\n";
+        let records = [record("M", json!("lines/map/sku"), json!("a"), json!("b"))];
+        let gives = "M = {lines: {map: {sku: \"a\", qty: \"n\"}}} # map\n";
+        assert_eq!(rolled("M", Some("lines/map/sku"), runs, &records).unwrap(), gives);
+        assert!(rolled("M", Some("lines/map/qty"), runs, &records).is_err());
+        assert!(rolled("M", None, runs, &records).is_err());
     }
 
     #[test]
@@ -313,7 +354,7 @@ mod tests {
         // a promote, a rollback and an eviction recorded on another root
         let whole = |record: Value| with(record, "file", json!("/srv/b/flows/price.vjs"));
         let of_file = |named: Option<&str>| named.is_some_and(|named| named_file(named, here).as_deref() == Some(FILE));
-        let asked = Asked { name: "PRICE", key: "-", of_file: &of_file, on_file: &price(10), runs: &price(25), versioned: true };
+        let asked = Asked { name: "PRICE", key: None, of_file: &of_file, on_file: &price(10), runs: &price(25), versioned: true };
         let mut records = vec![whole(promote(10, 25)), whole(promote(25, 30)), whole(rollback(30, 25))];
         assert_eq!(rolled_back(&records, &asked).unwrap().restored, Some(json!(10)));
         records.push(whole(json!({"kind": "overlay-evicted", "file": FILE})));
@@ -367,13 +408,13 @@ mod tests {
         let (on_file, runs) = (row("kv-file"), row("kv-new"));
         let (before, after) = (json!("kv-file"), json!("kv-new"));
         let promote = Promote {
-            file: FILE, name: "ROW", key: "value", before: Some(&before), after: &after, actor: "panel",
-            parent: None, takes_back: None, pair: paired(&runs, "ROW", "value"),
+            file: FILE, name: "ROW", key: &json!("value"), before: Some(&before), after: &after, actor: "panel",
+            parent: None, takes_back: None, pair: paired(&runs, "ROW", Some("value")),
         };
         let record = masked(&promote.record("flow:price"));
         assert!(!record.to_string().contains("kv-"), "{record}");
         let of_file = |_: Option<&str>| true;
-        let asked = Asked { name: "ROW", key: "value", of_file: &of_file, on_file: &on_file, runs: &runs, versioned: true };
+        let asked = Asked { name: "ROW", key: Some("value"), of_file: &of_file, on_file: &on_file, runs: &runs, versioned: true };
         let got = rolled_back(&[record], &asked).unwrap();
         assert_eq!((got.restored, got.source, got.gives_file), (Some(before), on_file.clone(), true));
     }
@@ -411,12 +452,15 @@ mod tests {
         for (before, after) in [
             ("C = {\"high\": \"P1\"}\n", "C = {\"high\": \"P1\", \"low\": \"P2\"}\n"),
             ("C = {}\n", "C = {\"low\": \"P2\"}\n"),
-            ("C = {\n  \"high\": \"P1\" # first\n}\n", "C = {\n  \"high\": \"P1\" # first\n, \"low\": \"P2\"}\n"),
+            ("C = {\n  \"high\": \"P1\" # first\n}\n", "C = {\n  \"high\": \"P1\", # first\n  \"low\": \"P2\"\n}\n"),
+            // rows that end with a comma, and lines that end with CRLF
+            ("C = {\n  \"high\": \"P1\",\n}\n", "C = {\n  \"high\": \"P1\",\n  \"low\": \"P2\",\n}\n"),
+            ("C = {\r\n  \"high\": \"P1\"\r\n}\r\n", "C = {\r\n  \"high\": \"P1\",\r\n  \"low\": \"P2\"\r\n}\r\n"),
         ] {
-            assert_eq!(vjs::set_literal(before, "C", "low", &json!("P2")).unwrap(), after);
+            assert_eq!(vjs::set_literal(before, "C", Some("low"), &json!("P2")).unwrap(), after);
             let records = [json!({"name": "C", "key": "low", "file": FILE, "before": null, "absent": true, "after": "P2"})];
             let of_file = |_: Option<&str>| true;
-            let asked = Asked { name: "C", key: "low", of_file: &of_file, on_file: after, runs: after, versioned: false };
+            let asked = Asked { name: "C", key: Some("low"), of_file: &of_file, on_file: after, runs: after, versioned: false };
             let got = rolled_back(&records, &asked).unwrap();
             assert_eq!((got.source.as_str(), got.restored), (before, None));
         }
@@ -424,7 +468,7 @@ mod tests {
         let held = "C = {\"low\": \"P2\"}\n";
         let records = [json!({"name": "C", "key": "low", "file": FILE, "before": null, "after": "P2"})];
         let of_file = |_: Option<&str>| true;
-        let asked = Asked { name: "C", key: "low", of_file: &of_file, on_file: held, runs: held, versioned: false };
+        let asked = Asked { name: "C", key: Some("low"), of_file: &of_file, on_file: held, runs: held, versioned: false };
         assert_eq!(rolled_back(&records, &asked).unwrap().source, "C = {\"low\": null}\n");
         // an entry taken out of the middle of a table leaves the others
         let table = "C = {\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": 3\n}\n";
@@ -432,6 +476,12 @@ mod tests {
         assert_eq!(vjs::remove_key(table, "C", "a").unwrap(), "C = {\n  \"b\": 2,\n  \"c\": 3\n}\n");
         assert_eq!(vjs::remove_key("C = {\"a\": {\"x\": 1}, \"b\": 2}\n", "C", "a").unwrap(), "C = {\"b\": 2}\n");
         assert_eq!(vjs::remove_key(table, "C", "z").unwrap(), table);
+        // `-` is a row when the table has one
+        assert_eq!(vjs::remove_key("C = {\"-\": 1, \"b\": 2}\n", "C", "-").unwrap(), "C = {\"b\": 2}\n");
+        assert_eq!(vjs::remove_key(table, "C", "-").unwrap(), table);
+        // a promote adds no rule of a mapping: none is taken out
+        let mapping = "M = {lines: {map: {sku: \"a\"}}}\n";
+        assert_eq!(vjs::remove_key(mapping, "M", "lines/map/sku").unwrap(), mapping);
     }
 
     #[test]

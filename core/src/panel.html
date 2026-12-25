@@ -1447,8 +1447,12 @@ function stopCalls(f, shape, ctx) {
 }
 
 function thenHtml(then) {
-  const acts = (then || []).map(a => a.startsWith('→ ') ? `it sends to <span class="subject out">${esc(a.slice(2))}</span>`
-    : a.startsWith('respond') ? `it answers ${esc(a.slice(7).trim() || 'the caller')}` : esc(a));
+  // an emit's sentence may end with what its options set: "→ vx.out (key)"
+  const sent = a => { const [, subject, options = ''] = /^→ (\S*)(.*)$/.exec(a); return `it sends to <span class="subject out">${esc(subject)}</span>${esc(options)}`; };
+  const acts = (then || []).map(a => a.startsWith('→ ') ? sent(a)
+    : a.startsWith('respond') ? `it answers ${esc(a.slice(7).trim() || 'the caller')}`
+    : a.startsWith('invoke ') ? `it calls <span class="subject">${esc(a.slice(7))}</span>`
+    : a === 'remember' ? 'it remembers a value' : esc(a));
   return orList(acts, 'and') + '.';
 }
 function stopChecks(shape, ctx) {
@@ -1617,7 +1621,7 @@ function buildEditor(ctx, e) {
     grid.innerHTML = `<code class="ro" title="A list of entries: change it in the code">${esc(secret ? 'hidden' : trunc(maskDeep(v), 120))}</code>`;
   } else {
     grid.className = 'pairs single';
-    addField(null, '-', v, Array.isArray(v) ? 'list' : 'value');
+    addField(null, null, v, Array.isArray(v) ? 'list' : 'value');
   }
   box.appendChild(grid);
   const result = document.createElement('div'); result.className = 'result'; result.hidden = true;

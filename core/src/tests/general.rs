@@ -493,7 +493,7 @@ fn replay_literal_diffs_on_traced_events() {
     .unwrap();
     record_trace("flow:replay_probe", "vx.rp.test", true, None, vec!["vx.out".into()], "{}".into(), Some(json!({"amount": 700})), None, None);
     record_trace("flow:replay_probe", "vx.rp.test", true, None, vec![], "{}".into(), Some(json!({"amount": 300})), None, None);
-    let diff = read_back(replay_literal(&root, "flows/replay_probe.vjs", "TH", "-", &json!(200), 20).unwrap());
+    let diff = read_back(replay_literal(&root, "flows/replay_probe.vjs", "TH", None, &json!(200), 20).unwrap());
     assert_eq!(diff["events"], 2);
     // 700 emitted before and after; 300 emits only after the change
     assert_eq!(diff["changed"], 1);
@@ -606,7 +606,7 @@ fn a_replay_leaves_out_the_events_whose_calls_are_not_recorded() {
     .unwrap();
     record_trace("flow:replay_calls", "vx.rc.test", true, None, vec![], "{}".into(), Some(json!({"id": "A"})), None, None);
     record_trace("flow:replay_calls", "vx.rc.test", true, None, vec![], "{}".into(), Some(json!({"id": "B"})), None, None);
-    let diff = read_back(replay_literal(&root, "flows/replay_calls.vjs", "LIMIT", "-", &json!(10), 20).unwrap());
+    let diff = read_back(replay_literal(&root, "flows/replay_calls.vjs", "LIMIT", None, &json!(10), 20).unwrap());
     // two refusals of the same call do not read as "unchanged"
     assert_eq!((&diff["events"], &diff["changed"], &diff["not_recorded"]), (&json!(2), &json!(0), &json!(2)), "{diff}");
     assert_eq!(diff["results"][0]["before"]["not_recorded"], "get_limit(id: \"B\")");
@@ -617,7 +617,7 @@ fn a_replay_leaves_out_the_events_whose_calls_are_not_recorded() {
     )
     .unwrap();
     record_trace("flow:replay_args", "vx.ra.test", true, None, vec![], "{}".into(), Some(json!({"id": "A"})), None, None);
-    let diff = read_back(replay_literal(&root, "flows/replay_args.vjs", "PREFIX", "-", &json!("X-"), 20).unwrap());
+    let diff = read_back(replay_literal(&root, "flows/replay_args.vjs", "PREFIX", None, &json!("X-"), 20).unwrap());
     assert_eq!((&diff["events"], &diff["changed"], &diff["not_recorded"]), (&json!(1), &json!(1), &json!(0)), "{diff}");
     // and one that fails before its call, or calls another service
     let call = |c: &str| json!({"emits": [], "error": "e", "not_recorded": c});
@@ -954,7 +954,7 @@ fn a_shadow_run_never_reads_a_credential_of_a_real_event() {
     .unwrap();
     let event = json!({"n": 5, "password": "pw-rename-7731", "headers": [{"name": "Authorization", "value": "Bearer rn-55"}]});
     record_trace("flow:rename_probe", "vx.rn.test", true, None, vec![], "{}".into(), Some(event), None, None);
-    let diff = read_back(replay_literal(&root, "flows/rename_probe.vjs", "TH", "-", &json!(2), 20).unwrap());
+    let diff = read_back(replay_literal(&root, "flows/rename_probe.vjs", "TH", None, &json!(2), 20).unwrap());
     let shown = diff.to_string();
     // a name no mask reads would carry it out: it never enters the run
     assert!(!shown.contains("pw-rename-7731") && !shown.contains("rn-55"), "{shown}");
@@ -973,7 +973,7 @@ fn a_replay_reads_flags_and_numbers_and_names_what_it_did_not_see() {
         std::fs::write(root.join("flows").join(format!("{name}.vjs")), src).unwrap();
         let event = json!({"id": 4, "amount": 30, "password_expired": true, "auth_level": 30, "auth_type": "sso"});
         record_trace(&format!("flow:{name}"), &format!("vx.{name}.test"), true, None, vec![], "{}".into(), Some(event), None, None);
-        read_back(replay_literal(&root, &format!("flows/{name}.vjs"), "TH", "-", &json!(50), 20).unwrap())
+        read_back(replay_literal(&root, &format!("flows/{name}.vjs"), "TH", None, &json!(50), 20).unwrap())
     };
     // a flag named like a credential and a plain number: read as live, so
     // event 4, sent with TH = 10, would not be with TH = 50

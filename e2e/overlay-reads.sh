@@ -168,6 +168,12 @@ audited(){
 
 start
 
+echo "── a key that is neither a text nor null edits nothing"
+for route in set replay rollback; do
+  C=$(post -d '{"file":"flows/route.vjs","name":"LEVEL","key":5,"value":9}' "$H/surface/$route")
+  [ "$C" = 422 ] && ok "POST /surface/$route with a number for key: refused ($C)" || ko "POST /surface/$route with a number for key: $C"
+done
+
 echo "── H4: a change proposed for a flow's fixture leaves the flow's promoted version"
 route_promoted || ko "flow:route never ran its promoted version"
 OUT=$(mcp vejas_propose '{"kind":"set_literal","payload":{"file":"flows/fixtures/route.json","name":"LEVEL","key":"-","value":9}}')

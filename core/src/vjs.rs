@@ -100,6 +100,8 @@ pub enum FPart {
 pub struct Spanned {
     pub tok: Tok,
     pub pos: usize,
+    /// The byte past its last.
+    pub end: usize,
 }
 
 fn err_at(pos: usize, src: &str, msg: &str) -> String {
@@ -142,7 +144,7 @@ fn lex_from(src: &str, from: usize, within: usize) -> Result<Vec<Spanned>, Strin
         match c {
             ' ' | '\t' | '\r' => i += 1,
             '\n' => {
-                out.push(Spanned { tok: Tok::Newline, pos: i });
+                out.push(Spanned { tok: Tok::Newline, pos: i, end: i + 1 });
                 i += 1;
             }
             '#' => {
@@ -152,17 +154,17 @@ fn lex_from(src: &str, from: usize, within: usize) -> Result<Vec<Spanned>, Strin
             }
             '"' => {
                 let (s, ni) = lex_string(src, i)?;
-                out.push(Spanned { tok: Tok::Str(s), pos: i });
+                out.push(Spanned { tok: Tok::Str(s), pos: i, end: ni });
                 i = ni;
             }
             'f' if i + 1 < b.len() && b[i + 1] == b'"' => {
                 let (parts, ni) = lex_fstring(src, i + 1, within)?;
-                out.push(Spanned { tok: Tok::FStr(parts), pos: i });
+                out.push(Spanned { tok: Tok::FStr(parts), pos: i, end: ni });
                 i = ni;
             }
             '0'..='9' => {
                 let (tok, end) = lex_number(src, i)?;
-                out.push(Spanned { tok, pos: i });
+                out.push(Spanned { tok, pos: i, end });
                 i = end;
             }
             'a'..='z' | 'A'..='Z' | '_' => {
@@ -193,7 +195,7 @@ fn lex_from(src: &str, from: usize, within: usize) -> Result<Vec<Spanned>, Strin
                     "null" => Tok::Null,
                     _ => Tok::Ident(w.to_string()),
                 };
-                out.push(Spanned { tok, pos: start });
+                out.push(Spanned { tok, pos: start, end: i });
             }
             _ => {
                 // `get`: a character of several bytes has no boundary at `i + 2`
@@ -228,12 +230,12 @@ fn lex_from(src: &str, from: usize, within: usize) -> Result<Vec<Spanned>, Strin
                         }
                     },
                 };
-                out.push(Spanned { tok, pos: i });
+                out.push(Spanned { tok, pos: i, end: i + len });
                 i += len;
             }
         }
     }
-    out.push(Spanned { tok: Tok::Newline, pos: b.len() });
+    out.push(Spanned { tok: Tok::Newline, pos: b.len(), end: b.len() });
     Ok(out)
 }
 
@@ -686,31 +688,63 @@ fn resolve_subject(subject: &Expr, surface: &[SurfaceEntry]) -> Option<String> {
     }
 }
 
-/// The action a projectable arm performs: its emit subjects (and `respond`),
-/// rendered only when each subject is statically resolvable (a literal or a
-/// surface string constant) and the body has no nested control flow. Pure
-/// assignments before the emit are internal plumbing and allowed. None means the
-/// body is not a simple action → the arm is RAW.
+/// What a projectable arm does, a sentence for each statement that acts: its
+/// emits, with what their options set, `respond`, `remember` and each service
+/// it invokes. An emit subject must be statically resolvable (a literal or a
+/// surface string constant) and the body has no nested control flow; None means
+/// the arm is RAW. Assignments that only compute are not shown.
 fn render_action(body: &[Stmt], surface: &[SurfaceEntry]) -> Option<Vec<String>> {
     let mut acts = Vec::new();
     for st in body {
+        // nested control flow makes the arm advanced → RAW
+        if matches!(st, Stmt::If(..) | Stmt::For(..) | Stmt::Try(..)) {
+            return None;
+        }
+        // a call of a service acts, wherever the statement writes it
+        walk(std::slice::from_ref(st), &mut |node| {
+            if let Node::Expr(Expr::Invoke(name, _)) | Node::Stmt(Stmt::InvokeMerge(name, _)) = node {
+                acts.push(format!("invoke {name}"));
+            }
+        });
         match st {
             // a dynamic subject is not exactly renderable
-            Stmt::Emit(subject, _, _) => acts.push(format!("→ {}", resolve_subject(subject, surface)?)),
+            Stmt::Emit(subject, _, options) => {
+                let subject = resolve_subject(subject, surface)?;
+                acts.push(format!("→ {subject}{}", options.as_ref().map(options_shown).unwrap_or_default()));
+            }
             Stmt::Respond(status, _) => acts.push(match status {
                 Expr::Lit(v) => format!("respond {v}"),
                 _ => "respond".to_string(),
             }),
-            // assignments are internal plumbing — allowed, not shown
-            Stmt::Assign(_, _) | Stmt::InvokeMerge(_, _) | Stmt::Remember(..) => {}
-            // nested control flow makes the arm advanced → RAW
-            Stmt::If(..) | Stmt::For(..) | Stmt::Try(..) => return None,
+            Stmt::Remember(..) => acts.push("remember".to_string()),
+            _ => {}
         }
     }
     if acts.is_empty() {
         None // no visible action to project
     } else {
         Some(acts)
+    }
+}
+
+/// What an emit's options set, in brackets after its subject: the names when
+/// the code writes them, `(options)` when it computes the whole.
+fn options_shown(options: &Expr) -> String {
+    let unset = |v: &Value| v.is_null() || v.as_object().is_some_and(Map::is_empty);
+    let names: Vec<&str> = match options {
+        Expr::Lit(Value::Null) => Vec::new(),
+        Expr::Lit(Value::Object(set)) => set.iter().filter(|(_, v)| !unset(v)).map(|(n, _)| n.as_str()).collect(),
+        Expr::Doc(fields) => fields
+            .iter()
+            .filter(|(_, e)| !matches!(e, Expr::Lit(v) if unset(v)) && !matches!(e, Expr::Doc(d) if d.is_empty()))
+            .map(|(n, _)| n.as_str())
+            .collect(),
+        _ => return " (options)".to_string(),
+    };
+    if names.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", names.join(", "))
     }
 }
 
@@ -1391,6 +1425,10 @@ impl<'a> Parser<'a> {
     fn err(&self, msg: &str) -> String {
         err_at(self.pos(), self.src, msg)
     }
+    /// Where the token just read ends.
+    fn read_to(&self) -> usize {
+        self.toks[self.i - 1].end
+    }
     /// An error on the line of the token just read.
     fn err_before(&self, msg: &str) -> String {
         err_at(self.toks[self.i - 1].pos, self.src, msg)
@@ -1740,11 +1778,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse a pure literal, returning (value, doc entry spans, end byte).
-    /// The end byte is the position of the token FOLLOWING the literal, so
-    /// spans are trimmed to the literal's own text by the caller using the
-    /// recorded positions of the next token; for in-place editing this is
-    /// good enough because we splice [start..end_of_literal_token_next).
+    /// Parse a pure literal, returning (value, doc entry spans, end byte):
+    /// the byte past its last token.
     fn literal_value(&mut self) -> Result<(Value, Vec<(String, (usize, usize))>, usize), String> {
         self.deeper(Self::literal_here)
     }
@@ -1759,12 +1794,12 @@ impl<'a> Parser<'a> {
                     Tok::False => Value::Bool(false),
                     _ => Value::Null,
                 };
-                Ok((v, vec![], self.pos()))
+                Ok((v, vec![], self.read_to()))
             }
             Tok::BadNum(why) => Err(self.err_before(&why)),
             Tok::Minus => match self.next() {
                 Tok::BadNum(why) => Err(self.err_before(&why)),
-                Tok::Num(n) => Ok((num(-n), vec![], self.pos())),
+                Tok::Num(n) => Ok((num(-n), vec![], self.read_to())),
                 _ => Err(self.err("expected number")),
             },
             Tok::LBrack => {
@@ -1776,7 +1811,7 @@ impl<'a> Parser<'a> {
                     self.separator(Tok::RBrack, true)?;
                 }
                 self.next();
-                Ok((Value::Array(items), vec![], self.pos()))
+                Ok((Value::Array(items), vec![], self.read_to()))
             }
             Tok::LBrace => {
                 let mut map = Map::new();
@@ -1790,16 +1825,13 @@ impl<'a> Parser<'a> {
                     }
                     self.eat(Tok::Colon, ":")?;
                     let vstart = self.pos();
-                    let (v, _, _) = self.literal_value()?;
-                    // the value's text ends where the *current* token starts,
-                    // trimmed of trailing whitespace/comma by the splicer
-                    let vend = self.pos();
+                    let (v, _, vend) = self.literal_value()?;
                     spans.push((key.clone(), (vstart, vend)));
                     map.insert(key, v);
                     self.separator(Tok::RBrace, true)?;
                 }
                 self.next();
-                Ok((Value::Object(map), spans, self.pos()))
+                Ok((Value::Object(map), spans, self.read_to()))
             }
             _ => Err(self.err("not a literal")),
         }
@@ -4738,9 +4770,6 @@ fn text_ref<'v>(v: &'v Value, meter: &mut crate::budget::Meter) -> Result<std::b
     })
 }
 
-/// A function of the language, on its arguments where they are. What it
-/// builds is checked against the budget of one value before it is built,
-/// from what it is given (`budget::VALUE`).
 /// The arguments each function takes: its name, the fewest, the most. `seen`
 /// and `secret` are read in `eval`, the others in `builtin`.
 const ARITY: [(&str, usize, usize); 14] = [
@@ -4773,6 +4802,9 @@ fn arity_refusal(name: &str, given: usize) -> Option<String> {
     Some(format!("`{name}` takes {takes}, and has {given}"))
 }
 
+/// A function of the language, on its arguments where they are. What it
+/// builds is checked against the budget of one value before it is built,
+/// from what it is given (`budget::VALUE`).
 fn builtin(name: &str, args: &[&Value], meter: &mut crate::budget::Meter) -> Result<Value, String> {
     let arg = |i: usize| args.get(i).copied().unwrap_or(&NULL);
     Ok(match name {
@@ -4895,101 +4927,178 @@ fn builtin(name: &str, args: &[&Value], meter: &mut crate::budget::Meter) -> Res
 
 // ───────────────────────────── editing ─────────────────────────────
 
-/// Rewrite one surface literal in place (whole constant with key "-", or one
-/// entry of a top-level doc literal). The result must re-parse.
-/// The current value of a business-surface literal — the whole constant when
-/// `key` is empty/"-", or one table entry. Returns None if the literal or key is
-/// absent. Used to capture the `before` value for the promote audit trail
-/// (ADR-0018) and to recover the previous value on rollback.
-pub fn get_literal(src: &str, name: &str, key: &str) -> Option<Value> {
-    let prog = parse(src).ok()?;
-    let entry = prog.surface.iter().find(|e| e.name == name)?;
-    if key.is_empty() || key == "-" {
-        Some(entry.value.clone())
-    } else {
-        entry.value.get(key).cloned()
+/// The `key` of an edit as a request gives it: absent or null is none. Any
+/// other value but a text is refused, never read as none.
+pub fn edit_key(key: &Value) -> Result<Option<&str>, String> {
+    match key {
+        Value::Null => Ok(None),
+        Value::String(key) => Ok(Some(key)),
+        _ => Err("`key` is a row's name in quotes, or null for the whole constant".into()),
     }
 }
 
-pub fn set_literal(src: &str, name: &str, key: &str, new_value: &Value) -> Result<String, String> {
+/// Which value of a constant an edit is of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part<'a> {
+    Whole,
+    /// A row of a table, one it has or a new one.
+    Row(&'a str),
+    /// A row of the mapping that a row of the table holds.
+    Rule(&'a str, &'a str),
+}
+
+impl<'a> Part<'a> {
+    /// The one reading of an edit's `key` against the constant's value. No
+    /// key is the whole constant. A key is the row of that name, else the
+    /// rule `<row>/map/<field>`. Else `-` and the empty key are the whole
+    /// constant, and any other key is a new row.
+    pub fn of(value: &Value, key: Option<&'a str>) -> Result<Part<'a>, String> {
+        let Some(key) = key else { return Ok(Part::Whole) };
+        if value.get(key).is_some() {
+            return Ok(Part::Row(key));
+        }
+        for (at, between) in key.match_indices("/map/") {
+            let (row, field) = (&key[..at], &key[at + between.len()..]);
+            if value[row]["map"].get(field).is_some() {
+                return Ok(Part::Rule(row, field));
+            }
+        }
+        if key.is_empty() || key == "-" {
+            return Ok(Part::Whole);
+        }
+        match key.split_once("/map/") {
+            Some((row, field)) => Err(format!("no rule {field:?} in the mapping of {row:?}")),
+            None => Ok(Part::Row(key)),
+        }
+    }
+
+    /// The value it names, None for a row that is not there.
+    fn value_in<'v>(&self, value: &'v Value) -> Option<&'v Value> {
+        match self {
+            Part::Whole => Some(value),
+            Part::Row(row) => value.get(row),
+            Part::Rule(row, field) => value[*row]["map"].get(field),
+        }
+    }
+}
+
+/// The current value a `key` names in a business-surface literal, None when
+/// the literal or the value is absent.
+pub fn get_literal(src: &str, name: &str, key: Option<&str>) -> Option<Value> {
+    let prog = parse(src).ok()?;
+    let entry = prog.surface.iter().find(|e| e.name == name)?;
+    Part::of(&entry.value, key).ok()?.value_in(&entry.value).cloned()
+}
+
+/// The `key` the audit records for an edit of `src`: null for the whole
+/// constant, however it was asked.
+pub fn audit_key(src: &str, name: &str, key: Option<&str>) -> Value {
+    let prog = parse(src).ok();
+    let held = prog.iter().flat_map(|p| &p.surface).find(|e| e.name == name);
+    match held.map(|e| Part::of(&e.value, key)) {
+        Some(Ok(Part::Whole)) => Value::Null,
+        _ => key.into(),
+    }
+}
+
+/// The entries of the table written at `at`, each with where its value stands.
+fn entries_at(src: &str, toks: &[Spanned], at: usize) -> Result<Vec<(String, (usize, usize))>, String> {
+    let i = toks.binary_search_by_key(&at, |t| t.pos).map_err(|_| "malformed table literal")?;
+    let mut p = Parser { toks, i, src, newlines: &[], windows: Vec::new(), assigned: HashMap::new(), depth: 0 };
+    Ok(p.literal_value()?.1)
+}
+
+/// Where the text of the value `part` names stands, None for a row that is
+/// not there.
+fn span_of(src: &str, toks: &[Spanned], entry: &SurfaceEntry, part: Part) -> Result<Option<(usize, usize)>, String> {
+    let find = |entries: &[(String, (usize, usize))], key: &str| entries.iter().find(|(k, _)| k == key).map(|(_, at)| *at);
+    Ok(match part {
+        Part::Whole => Some(entry.value_span),
+        Part::Row(row) => find(&entry.entry_spans, row),
+        Part::Rule(row, field) => {
+            let mut at = find(&entry.entry_spans, row);
+            for key in ["map", field] {
+                let Some((start, _)) = at else { break };
+                at = find(&entries_at(src, toks, start)?, key);
+            }
+            at
+        }
+    })
+}
+
+/// Rewrite one value of a business-surface literal in place, the one `key`
+/// names (`Part::of`): its own text and nothing else. A value that is there
+/// already leaves the source as it is. The result must re-parse.
+pub fn set_literal(src: &str, name: &str, key: Option<&str>, new_value: &Value) -> Result<String, String> {
     let prog = parse(src)?;
     let entry = prog
         .surface
         .iter()
         .find(|e| e.name == name)
         .ok_or_else(|| format!("no literal assignment {name:?}"))?;
-    let span = if key.is_empty() || key == "-" {
-        Some(entry.value_span)
-    } else {
-        entry
-            .entry_spans
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, span)| *span)
-    };
-    if let Some((start, end)) = span {
-        // Replace an existing value (whole constant, or one table entry).
-        // spans end at the NEXT token's start; trim only trailing whitespace so
-        // we replace exactly the literal's own text (separators are next tokens,
-        // therefore already excluded)
-        let mut end = end.min(src.len());
-        while end > start {
-            let c = src.as_bytes()[end - 1] as char;
-            if c == ' ' || c == '\t' || c == '\r' {
-                end -= 1;
-            } else {
-                break;
-            }
+    let part = Part::of(&entry.value, key)?;
+    let toks = lex(src)?;
+    let span = span_of(src, &toks, entry, part)?;
+    let rendered = serde_json::to_string(new_value).map_err(|e| e.to_string())?;
+    let out = match (span, part) {
+        (Some((start, end)), _) => format!("{}{rendered}{}", &src[..start], &src[end..]),
+        // A new row of a table is data, not structure (N1, ADR-0019): the
+        // expert adds it without an agent. Only a table can gain a key.
+        (None, Part::Row(row)) if entry.value.is_object() => {
+            let row = format!("{}: {rendered}", Value::from(row));
+            add_row(src, &toks, entry, &row)?
         }
-        let rendered = serde_json::to_string(new_value).map_err(|e| e.to_string())?;
-        let mut out = String::with_capacity(src.len() + rendered.len());
-        out.push_str(&src[..start]);
-        out.push_str(&rendered);
-        out.push_str(&src[end..]);
-        parse(&out)?;
-        return Ok(out);
-    }
-    // The key does not exist yet. Adding an entry to an existing table is a
-    // DATA extension (N1, ADR-0019) — a new transcoding row, not a structural
-    // change — so the expert does it from the panel without an agent. Only a
-    // dict/table can gain a key; a constant or list cannot.
-    let obj = entry
-        .value
-        .as_object()
-        .ok_or_else(|| format!("{name} has no key {key:?} and is not a table — cannot add a key"))?;
-    // The table's own closing brace is its last `}` token: a brace in one of
-    // its strings, or in a comment after it, is no token.
-    let (vstart, vend) = entry.value_span;
-    let close = lex(src)?
-        .iter()
-        .filter(|t| (vstart..vend).contains(&t.pos) && matches!(t.tok, Tok::RBrace))
-        .map(|t| t.pos)
-        .last()
-        .ok_or_else(|| format!("{name}: malformed table literal"))?;
-    let k = serde_json::to_string(&Value::String(key.to_string())).unwrap();
-    let v = serde_json::to_string(new_value).map_err(|e| e.to_string())?;
-    // span-exact insert before the closing brace; no leading comma into an empty {}
-    let insertion = if obj.is_empty() {
-        format!("{k}: {v}")
-    } else {
-        format!(", {k}: {v}")
+        _ => return Err(format!("{name} has no key {:?} and is not a table: cannot add a key", key.unwrap_or_default())),
     };
-    let mut out = String::with_capacity(src.len() + insertion.len());
-    out.push_str(&src[..close]);
-    out.push_str(&insertion);
-    out.push_str(&src[close..]);
-    parse(&out)?;
+    let after = parse(&out)?;
+    let now = after.surface.iter().find(|e| e.name == name).and_then(|e| part.value_in(&e.value));
+    // as the runtime reads them: `1.50` over `1.5` changes nothing
+    if now.is_some() && now == part.value_in(&entry.value) {
+        return Ok(src.to_string());
+    }
     Ok(out)
 }
 
-/// Take the entry `key` out of the table `name`, with the comma that parted it
-/// from the others: the source as it was before a promote added that key. A
-/// source that has no such entry is returned as it is.
+/// `src` with `row` after the last row of the table: on a line of its own with
+/// that row's indentation when it begins a line, else beside it.
+fn add_row(src: &str, toks: &[Spanned], entry: &SurfaceEntry, row: &str) -> Result<String, String> {
+    let Some(&(_, (start, end))) = entry.entry_spans.last() else {
+        // an empty table: before its closing brace
+        let close = entry.value_span.1 - 1;
+        return Ok(format!("{}{row}{}", &src[..close], &src[close..]));
+    };
+    // the row's key stands two tokens before its value: key, colon
+    let value = toks.binary_search_by_key(&start, |t| t.pos).ok().filter(|&i| i >= 2);
+    let key = toks[value.ok_or("malformed table literal")? - 2].pos;
+    let indent = &src[src[..key].rfind('\n').map_or(0, |at| at + 1)..key];
+    let next = toks.iter().find(|t| t.pos >= end && t.tok != Tok::Newline);
+    let comma = next.filter(|t| t.tok == Tok::Comma);
+    let after = comma.map_or(end, |t| t.end);
+    let out = if !indent.trim().is_empty() {
+        let before = if comma.is_some() { " " } else { ", " };
+        format!("{}{before}{row}{}", &src[..after], &src[after..])
+    } else {
+        // past a comment that stands beside the last row
+        let line = src[after..].split('\n').next().unwrap_or("");
+        let rest = line.trim();
+        let at = if rest.is_empty() || rest.starts_with('#') { after + line.trim_end_matches('\r').len() } else { after };
+        let newline = if src.contains("\r\n") { "\r\n" } else { "\n" };
+        // a table whose rows end with a comma keeps to it
+        let (sep, trail) = if comma.is_some() { ("", ",") } else { (",", "") };
+        format!("{}{sep}{}{newline}{indent}{row}{trail}{}", &src[..after], &src[after..at], &src[at..])
+    };
+    Ok(out)
+}
+
+/// Take the row that `key` names (`Part::of`) out of the table `name`, with
+/// the comma that parted it from the others: the source as it was before a
+/// promote added that row. A promote adds no rule of a mapping, so none is
+/// taken out. A source that has no such row is returned as it is.
 pub fn remove_key(src: &str, name: &str, key: &str) -> Result<String, String> {
     let prog = parse(src)?;
     let entry = prog.surface.iter().find(|e| e.name == name).ok_or_else(|| format!("no literal assignment {name:?}"))?;
-    let Some(&(_, (start, end))) = entry.entry_spans.iter().find(|(k, _)| k == key) else { return Ok(src.to_string()) };
-    let end = start + src[start..end.min(src.len())].trim_end().len();
+    let Part::Row(row) = Part::of(&entry.value, Some(key))? else { return Ok(src.to_string()) };
+    let Some(&(_, (start, end))) = entry.entry_spans.iter().find(|(k, _)| k == row) else { return Ok(src.to_string()) };
     let tokens = lex(src)?;
     let significant = |t: &&Spanned| !matches!(t.tok, Tok::Newline);
     let mut back = tokens.iter().rev().filter(significant).filter(|t| t.pos < start);
@@ -5041,10 +5150,6 @@ mod tests {
         run(&prog, &event, &mut engine).map(|c| c.emits)
     }
 
-    /// Each text that is not read to its end, or has two readings, with the
-    /// line of its error and words of it.
-    /// Each function says how many arguments it takes, and takes that many:
-    /// none of them is unknown to the run.
     #[test]
     fn a_service_that_gives_a_constant_of_the_flow_is_a_warning() {
         let dir = std::env::temp_dir().join(format!("vejas-kept-{}", std::process::id()));
@@ -5061,6 +5166,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Each function says how many arguments it takes, and takes that many:
+    /// none of them is unknown to the run.
     #[test]
     fn a_call_has_the_arguments_its_function_takes() {
         let call = |name: &str, n: usize| parse(&format!("x = 1\ny = {name}({})", vec!["x"; n].join(", ")));
@@ -5079,6 +5186,8 @@ mod tests {
         assert!(call("unheard_of", 4).is_ok());
     }
 
+    /// Each text that is not read to its end, or has two readings, with the
+    /// line of its error and words of it.
     #[test]
     fn what_would_be_read_in_part_is_refused_with_its_line() {
         // a number as JSON writes one, and items parted by a line break
@@ -5688,29 +5797,171 @@ end\n";
     }
 
     #[test]
+    fn an_edit_changes_the_value_chosen_and_nothing_else() {
+        let rows: &[(&str, Option<&str>, Value, &str)] = &[
+            // the whole constant, its comment beside it
+            ("N = 100  # euros\n", None, json!(200), "N = 200  # euros\n"),
+            ("N = -1.5 # low\n", Some("-"), json!(2), "N = 2 # low\n"),
+            ("N = 1\n# below\n", Some(""), json!(2), "N = 2\n# below\n"),
+            ("L = [\n  \"a\",  # first\n]  # all\n", None, json!(["b"]), "L = [\"b\"]  # all\n"),
+            ("T = {a: 1}\n", None, json!({}), "T = {}\n"),
+            // a row, the last one with its comment
+            ("T = {\n  a: 1,  # one\n  b: 2   # two\n}\n", Some("b"), json!(3), "T = {\n  a: 1,  # one\n  b: 3   # two\n}\n"),
+            // rows named `-` and empty
+            (r#"T = {"-": "none", "": "empty"}"#, Some("-"), json!("P9"), r#"T = {"-": "P9", "": "empty"}"#),
+            (r#"T = {"-": "none", "": "empty"}"#, Some(""), json!("P9"), r#"T = {"-": "none", "": "P9"}"#),
+            (r#"T = {"a/map/b": 1}"#, Some("a/map/b"), json!(2), r#"T = {"a/map/b": 2}"#),
+            // a rule of a mapping
+            (
+                "M = {id: \"n\", lines: {each: \"items\", map: {sku: \"art\",  # code\n  qty: \"q\"}}}\n",
+                Some("lines/map/sku"),
+                json!("code"),
+                "M = {id: \"n\", lines: {each: \"items\", map: {sku: \"code\",  # code\n  qty: \"q\"}}}\n",
+            ),
+            // a new row
+            ("T = {a: 1}  # t\n", Some("b"), json!(2), "T = {a: 1, \"b\": 2}  # t\n"),
+            ("T = {a: 1, }\n", Some("b"), json!(2), "T = {a: 1, \"b\": 2 }\n"),
+            ("T = {}\n", Some("b"), json!(2), "T = {\"b\": 2}\n"),
+            ("T = {\n  a: 1, b: 2\n}\n", Some("c"), json!(3), "T = {\n  a: 1, b: 2, \"c\": 3\n}\n"),
+            ("T = {\n    a: 1,\n    b: 2  # two\n}\n", Some("c"), json!(3), "T = {\n    a: 1,\n    b: 2,  # two\n    \"c\": 3\n}\n"),
+            ("T = {\n  a: 1,\n  b: 2,  # two\n}\n", Some("c"), json!(3), "T = {\n  a: 1,\n  b: 2,  # two\n  \"c\": 3,\n}\n"),
+            ("T = {\n\ta: {\n\t\tx: 1\n\t}\n}\n", Some("c"), json!(3), "T = {\n\ta: {\n\t\tx: 1\n\t},\n\t\"c\": 3\n}\n"),
+            ("T = {\r\n  a: 1  # one\r\n}\r\n", Some("c"), json!(3), "T = {\r\n  a: 1,  # one\r\n  \"c\": 3\r\n}\r\n"),
+            ("T = {\n  a: 1,\n  b: 2}  # t\n", Some("c"), json!(3), "T = {\n  a: 1,\n  b: 2,\n  \"c\": 3}  # t\n"),
+            // a value that is there already, however it is written
+            ("N = 1.50\n", None, json!(1.5), "N = 1.50\n"),
+            ("T = {a: \"x\"}\n", Some("a"), json!("x"), "T = {a: \"x\"}\n"),
+            ("T = {a: {b: 1}}\n", Some("a"), json!({"b": 1}), "T = {a: {b: 1}}\n"),
+        ];
+        for (src, key, value, out) in rows {
+            let name = &src[..1];
+            assert_eq!(set_literal(src, name, *key, value).as_deref(), Ok(*out), "{src:?} {key:?}");
+            assert_eq!(get_literal(out, name, *key).as_ref().and_then(Value::as_f64), value.as_f64(), "{out:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_names_one_value_or_is_refused() {
+        let table = json!({"-": 1, "lines": {"map": {"sku": "a"}}, "x/map/y": 2});
+        assert_eq!(Part::of(&table, None), Ok(Part::Whole));
+        assert_eq!(Part::of(&table, Some("-")), Ok(Part::Row("-")));
+        assert_eq!(Part::of(&table, Some("")), Ok(Part::Whole));
+        assert_eq!(Part::of(&table, Some("x/map/y")), Ok(Part::Row("x/map/y")));
+        assert_eq!(Part::of(&table, Some("lines/map/sku")), Ok(Part::Rule("lines", "sku")));
+        assert_eq!(Part::of(&table, Some("new")), Ok(Part::Row("new")));
+        assert_eq!(Part::of(&json!(1), Some("-")), Ok(Part::Whole));
+        let refused = r#"no rule "qty" in the mapping of "lines""#.to_string();
+        assert_eq!(set_literal("M = {lines: {map: {sku: \"a\"}}}\n", "M", Some("lines/map/qty"), &json!(1)), Err(refused));
+        assert!(set_literal("N = 5\n", "N", Some("k"), &json!(1)).unwrap_err().contains("not a table"));
+        // the audit names the whole constant by null, however it was asked
+        assert_eq!(audit_key("N = 5\n", "N", Some("-")), Value::Null);
+        assert_eq!(audit_key("N = 5\n", "N", None), Value::Null);
+        assert_eq!(audit_key("T = {\"-\": 1}\n", "T", Some("-")), json!("-"));
+    }
+
+    /// Every value of every constant of every `.vjs` of the repository takes
+    /// a new value and back: each edit changes the text of that value alone,
+    /// so the way back gives the file as it was, byte for byte, wherever the
+    /// file writes the value as JSON does.
+    #[test]
+    fn every_value_of_the_repository_is_edited_and_put_back() {
+        fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let (path, name) = (entry.path(), entry.file_name());
+                let skipped = ["target", "node_modules", "third_party", ".git"];
+                if entry.file_type().is_ok_and(|t| t.is_dir()) && !skipped.iter().any(|s| name == *s) {
+                    files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "vjs") {
+                    out.push(path);
+                }
+            }
+        }
+        /// Other values of the same kind: a constant may be a subject or a
+        /// window, which not every text is.
+        fn others(old: &Value) -> [Value; 2] {
+            match old {
+                Value::String(s) => [json!(format!("{s}x")), json!(format!("1{s}"))],
+                Value::Number(n) => [json!(n.as_f64().unwrap() + 1.0), json!(1)],
+                Value::Bool(b) => [json!(!b), json!(!b)],
+                _ => [json!([old]), json!({"other": old})],
+            }
+        }
+        let mut paths = Vec::new();
+        files(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".."), &mut paths);
+        let (mut edited, mut same) = (0, 0);
+        for path in paths {
+            let src = std::fs::read_to_string(&path).unwrap();
+            let Ok(prog) = parse(&src) else { continue };
+            let toks = lex(&src).unwrap();
+            for entry in &prog.surface {
+                let mut keys = vec![None];
+                for (row, value) in entry.value.as_object().into_iter().flatten() {
+                    keys.push(Some(row.clone()));
+                    let rules = value["map"].as_object().into_iter().flatten();
+                    keys.extend(rules.map(|(field, _)| Some(format!("{row}/map/{field}"))));
+                }
+                for key in keys {
+                    let (name, key) = (entry.name.as_str(), key.as_deref());
+                    let at = format!("{} {name} {key:?}", path.display());
+                    let old = get_literal(&src, name, key).expect("a value");
+                    let part = Part::of(&entry.value, key).unwrap();
+                    let (from, to) = span_of(&src, &toks, entry, part).unwrap().expect("a span");
+                    let with = |v: &Value| format!("{}{v}{}", &src[..from], &src[to..]);
+                    let (new, edit) = others(&old)
+                        .into_iter()
+                        .find_map(|v| set_literal(&src, name, key, &v).ok().map(|out| (v, out)))
+                        .unwrap_or_else(|| panic!("{at}: no other value loads"));
+                    assert_eq!(edit, with(&new), "{at}");
+                    let back = set_literal(&edit, name, key, &old).expect("edits back");
+                    assert_eq!(back, with(&old), "{at}");
+                    same += usize::from(back == src);
+                    edited += 1;
+                }
+            }
+        }
+        println!("{same} of {edited} values put back byte for byte");
+        assert!(edited > 50 && same * 2 > edited, "{same} of {edited}");
+    }
+
+    #[test]
+    fn a_branch_names_each_statement_that_acts() {
+        let src = "OUT = \"vx.big.out\"\nif n > 1:\n  invoke refund(id: id)\n  remember id for \"30d\"\n  r = invoke score(id: id)\n  n = 1\n  emit OUT, {id: id}, {key: id, headers: {\"X-A\": \"y\"}}\nelif n > 2:\n  emit OUT, {}, opts\nelif n > 3:\n  emit OUT, {}, {key: null, headers: {}}\nend\n";
+        let prog = parse(src).unwrap();
+        let then: Vec<Value> = flow_rules(&prog, src, &prog.surface).iter().map(|r| r["then"].clone()).collect();
+        assert_eq!(
+            then,
+            [
+                json!(["invoke refund", "remember", "invoke score", "→ vx.big.out (key, headers)"]),
+                json!(["→ vx.big.out (options)"]),
+                json!(["→ vx.big.out"]),
+            ]
+        );
+    }
+
+    #[test]
     fn set_literal_constant_and_table_entry_and_list() {
         let src = "T = {\"haute\": \"P2\", \"basse\": \"P4\"}\nN = 250\nL = [\"P1\", \"P2\"]\nemit \"vx.t\", {n: N}\n";
-        let s1 = set_literal(src, "N", "-", &json!(999)).unwrap();
+        let s1 = set_literal(src, "N", None, &json!(999)).unwrap();
         assert!(s1.contains("N = 999"));
-        let s2 = set_literal(&s1, "T", "haute", &json!("P9")).unwrap();
+        let s2 = set_literal(&s1, "T", Some("haute"), &json!("P9")).unwrap();
         assert!(s2.contains("\"haute\": \"P9\""));
         assert!(s2.contains("\"basse\": \"P4\""));
-        let s3 = set_literal(&s2, "L", "-", &json!(["P1"])).unwrap();
+        let s3 = set_literal(&s2, "L", None, &json!(["P1"])).unwrap();
         assert!(s3.contains("L = [\"P1\"]"));
         // and the result still runs
         let emits = eval_flow(&s3, json!({})).unwrap();
         assert_eq!(emits[0].1["n"], 999);
         // Adding a NEW key to an existing table is a data extension (N1): it
         // inserts span-exact and still parses/runs.
-        let s4 = set_literal(&s2, "T", "bloquante", &json!("P1")).unwrap();
+        let s4 = set_literal(&s2, "T", Some("bloquante"), &json!("P1")).unwrap();
         assert!(s4.contains("\"bloquante\": \"P1\""));
         assert!(s4.contains("\"haute\": \"P9\"")); // existing entries intact
         eval_flow(&s4, json!({})).unwrap();
         // …but only a table can gain a key — a constant or a list cannot, and a
         // missing literal is still an error.
-        assert!(set_literal(src, "N", "bloquante", &json!("x")).is_err());
-        assert!(set_literal(src, "L", "bloquante", &json!("x")).is_err());
-        assert!(set_literal(src, "NOPE", "-", &json!(1)).is_err());
+        assert!(set_literal(src, "N", Some("bloquante"), &json!("x")).is_err());
+        assert!(set_literal(src, "L", Some("bloquante"), &json!("x")).is_err());
+        assert!(set_literal(src, "NOPE", None, &json!(1)).is_err());
     }
 
     /// A JSON escape spelled out: a backslash, a u, four hex digits.
@@ -5732,12 +5983,12 @@ end\n";
     fn a_table_gains_a_key_whatever_its_text_holds() {
         // an escape JSON does not read, bare keys, and a brace in a comment after it
         let src = "T = {\"a\": \"x\\{y\", b: \"}\"}  # rows like {a: b}\n";
-        let out = set_literal(src, "T", "c", &json!("z")).unwrap();
-        assert_eq!(get_literal(&out, "T", "-").unwrap(), json!({"a": "x{y", "b": "}", "c": "z"}));
+        let out = set_literal(src, "T", Some("c"), &json!("z")).unwrap();
+        assert_eq!(get_literal(&out, "T", None).unwrap(), json!({"a": "x{y", "b": "}", "c": "z"}));
         assert!(out.ends_with("# rows like {a: b}\n"), "{out}");
-        let empty = set_literal("T = {}\n", "T", "k", &json!(1)).unwrap();
-        assert_eq!(get_literal(&empty, "T", "-").unwrap(), json!({"k": 1}));
-        assert!(set_literal("N = 5\n", "N", "k", &json!(1)).unwrap_err().contains("not a table"));
+        let empty = set_literal("T = {}\n", "T", Some("k"), &json!(1)).unwrap();
+        assert_eq!(get_literal(&empty, "T", None).unwrap(), json!({"k": 1}));
+        assert!(set_literal("N = 5\n", "N", Some("k"), &json!(1)).unwrap_err().contains("not a table"));
     }
 
     #[test]
@@ -5745,7 +5996,7 @@ end\n";
         // `set_literal` writes JSON: a CR, a control character, a quote and a
         // backslash come back as they were set, not as their letter.
         for v in ["a\r\nb", "\u{1}bell", "say \"hi\"", "back\\slash", "tab\there", "é😀"] {
-            let src = set_literal("V = \"x\"\nemit \"vx.t\", {v: V}\n", "V", "-", &json!(v)).unwrap();
+            let src = set_literal("V = \"x\"\nemit \"vx.t\", {v: V}\n", "V", None, &json!(v)).unwrap();
             assert_eq!(one_emit(&src, json!({}))["v"], v, "{src}");
         }
         // JSON's escapes written by hand, in a string and in an f-string.
