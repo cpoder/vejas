@@ -393,7 +393,7 @@ fn letter(
     let delivered = msg.delivery().map_or(1, |d| d.delivered);
     // Others wait for the queue: it takes them in the stream's order.
     if !at.letters.is_empty() {
-        at.letters.keep(mark, msg, err.to_string(), carried.clone(), taken_in);
+        at.letters.owe(mark, msg, err.to_string(), carried.clone(), taken_in);
         return false;
     }
     let written = letter_once(js, &connectors::Died {
@@ -422,7 +422,7 @@ fn letter(
             true
         }
         Err(refusal) if stateful => {
-            at.letters.keep(mark, msg, err.to_string(), carried.clone(), taken_in);
+            at.letters.owe(mark, msg, err.to_string(), carried.clone(), taken_in);
             at.letters.say(unit, &refusal);
             false
         }
