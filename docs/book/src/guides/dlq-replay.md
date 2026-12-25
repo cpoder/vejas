@@ -183,6 +183,15 @@ there. A letter written by an earlier version has no `masked`.
   in `<stream>_AUDIT` with the actor and the count; a replay's record says in
   `died_under` how many of its letters died under each version, for those that
   have one (a sink's letter has none).
+- A replay of several letters, and a purge that takes them one by one (a unit
+  whose letters share a subject with another's), write two records: one with
+  `"state": "begun"` and `letters`, how many were chosen, before the first
+  letter, and one with `"state": "done"` and `count` at the end. A runtime that
+  is told to stop ends the replay at the letter it is at: the record says
+  `done` with what was sent, the answer says in `left` how many it did not
+  take, and they stay. A `begun` with no `done` after it is a runtime that was
+  killed, or that lost the bus: what it sent is no longer in the queue, and the
+  rest still is, so compare `letters` with what the queue holds.
 - A request names its letters with exactly one of `{"seq": 5}` (one letter),
   `{"unit": "flow:orders"}` (a unit's) or `{"all": true}`. Anything else is
   refused: 400 on the routes, an error from the tools.

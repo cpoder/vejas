@@ -31,9 +31,12 @@ pick two zone; pick five zone
 
 nats-server -js -sd "$S/n" -a 127.0.0.1 -p "$PORT" > /dev/null 2>&1 & NP=$!
 for _ in $(seq 1 50); do nats -s $URL server check connection > /dev/null 2>&1 && break; sleep 0.1; done
-NATS_URL=$URL VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1:$HTTP VEJAS_ACK_WAIT_SECS=1 \
-  "$BIN" > "$S/rt.log" 2>&1 & RT=$!
-for _ in $(seq 1 100); do curl -sf -o /dev/null "$H/healthz" && break; sleep 0.1; done
+start(){
+  NATS_URL=$URL VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1:$HTTP VEJAS_ACK_WAIT_SECS=1 \
+    "$BIN" >> "$S/rt.log" 2>&1 & RT=$!
+  for _ in $(seq 1 100); do curl -sf -o /dev/null "$H/healthz" && break; sleep 0.1; done
+}
+start
 for unit in raw once two five; do
   for _ in $(seq 1 100); do nats -s $URL consumer info VEJAS flow_$unit > /dev/null 2>&1 && break; sleep 0.1; done
 done
@@ -124,6 +127,62 @@ post /dlq/purge "{\"unit\":\"flow:many\",\"up_to\":$((FIRST + 12))}" | matches '
 nats -s $URL pub vxdlq.flow_many "$letter" > /dev/null 2>&1
 post /dlq/purge "{\"all\":true,\"up_to\":$NEWEST}" | matches '"purged":237' && ok "a purge of all leaves what came since" || ko "the purge of all: $(counts)"
 [ "$(counts)" = "1 1" ] && ok "the letter that came since stays" || ko "listed and held: $(counts)"
+
+echo "── a canary leaves out the replay of another unit's letter"
+post /dlq/purge '{"all":true}' > /dev/null
+printf '# flow: other\nsource "vx.many.in"\nemit "vx.other.out", {n: n}\n' > "$R/flows/other.vjs"; reload
+for _ in $(seq 1 100); do nats -s $URL consumer info VEJAS flow_other > /dev/null 2>&1 && break; sleep 0.1; done
+nats -s $URL pub vxdlq.flow_other '{"unit":"flow:other","original_subject":"vx.many.in","payload":"{\"n\":2}","last_error":"x"}' > /dev/null 2>&1
+post /surface/canary/start '{"file":"flows/many.vjs","candidate":"source \"vx.many.in\"\nemit \"vx.many.out\", {n: n}\n"}' > "$S/canary"
+sleep 1
+post /dlq/replay '{"unit":"flow:other"}' | matches '"replayed":1' && ok "the other unit's letter goes back" || ko "not replayed"
+nats -s $URL pub vx.many.in '{"n":3}' > /dev/null 2>&1
+seen(){ curl -s -m 5 "$H/surface/canary?file=flows/many.vjs" | python3 -c 'import json,sys; print(json.load(sys.stdin)["events"])'; }
+for _ in $(seq 1 100); do [ "$(seen)" -ge 1 ] && break; sleep 0.1; done
+sleep 1
+[ "$(seen)" = "1" ] && ok "the canary counts the one event its flow runs" || ko "the canary counts $(seen): $(cat "$S/canary")"
+post /surface/canary/stop '{"file":"flows/many.vjs"}' > /dev/null
+
+echo "── a replay that is cut leaves its trace"
+# the audit's last records of the letters, one line each: state, letters, count
+audit_last(){ python3 - "$PORT" "$1" <<'PY'
+import base64, json, subprocess, sys
+url = "nats://127.0.0.1:" + sys.argv[1]
+def ask(body):
+    out = subprocess.run(["nats", "-s", url, "req", "$JS.API.STREAM.MSG.GET.VEJAS_AUDIT", body, "--raw"], capture_output=True, text=True).stdout
+    return json.loads(out).get("message")
+info = json.loads(subprocess.run(["nats", "-s", url, "stream", "info", "VEJAS_AUDIT", "--json"], capture_output=True, text=True).stdout)
+last, found = info["state"]["last_seq"], []
+for seq in range(last, 0, -1):
+    message = ask(json.dumps({"seq": seq}))
+    record = message and json.loads(base64.b64decode(message["data"]))
+    if record and record.get("kind") == "dlq-replay":
+        found.append(record)
+    if len(found) == int(sys.argv[2]):
+        break
+for r in reversed(found):
+    print(r.get("state"), r.get("letters", "-"), r.get("count", "-"))
+PY
+}
+# 1,000 letters, a replay of all, and the runtime told to go while it sends
+cut(){
+  post /dlq/purge '{"all":true}' > /dev/null
+  nats -s $URL pub --count 1000 vxdlq.flow_many "$letter" > /dev/null 2>&1
+  post /dlq/replay '{"all":true}' > "$S/cut" & C=$!
+  for _ in $(seq 1 500); do [ "$(seq_at messages)" -lt 990 ] && break; done
+  kill "$1" $RT; wait $RT 2>/dev/null; wait $C
+  LEFT=$(seq_at messages)
+}
+cut -TERM
+GOT=$(audit_last 2 | tr '\n' ' ')
+[ "$LEFT" -gt 0 ] && [ "$GOT" = "begun 1000 - done - $((1000 - LEFT)) " ] \
+  && ok "told to stop: begun, then done with the $((1000 - LEFT)) sent" || ko "$LEFT left, the audit: $GOT"
+matches "\"left\":$LEFT" < "$S/cut" && ok "and the answer says how many are left" || ko "answer: $(head -c 200 "$S/cut")"
+start
+cut -KILL
+GOT=$(audit_last 1)
+[ "$LEFT" -gt 0 ] && [ "$GOT" = "begun 1000 -" ] && ok "killed: begun alone, $LEFT letters left" || ko "$LEFT left, the audit: $GOT"
+start
 
 [ $fail -eq 0 ] && echo "PASS" || { echo "FAIL"; tail -20 "$S/rt.log"; }
 exit $fail

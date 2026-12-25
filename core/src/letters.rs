@@ -286,27 +286,18 @@ impl Asked {
     }
 }
 
-/// Record a replay or a purge: one summary per call, best-effort like the
-/// live-promote path. A purge in particular leaves no other trace.
-/// `died_under`: how many of the letters replayed died under each version.
-fn dlq_audit(
-    js: &bus::JetStream,
-    kind: &str,
-    actor: &str,
-    asked: &Asked,
-    count: u64,
-    died_under: Option<&BTreeMap<String, u64>>,
-) {
+/// Record a replay or a purge, best-effort like the live-promote path: a purge
+/// in particular leaves no other trace. `said` is what became of the letters.
+/// What takes them one by one records that it begins, with how many it chose,
+/// and what it did once it ends: a process that is killed leaves the first.
+fn dlq_audit(js: &bus::JetStream, kind: &str, actor: &str, asked: &Asked, said: Value) {
     let unit = asked.unit();
-    let mut record = json!({
-        "ts": now_secs(), "actor": actor, "kind": kind,
-        "unit": unit, "seq": asked.seq(), "count": count,
-    });
+    let mut record = json!({"ts": now_secs(), "actor": actor, "kind": kind, "unit": unit, "seq": asked.seq()});
     if let Some(up_to) = asked.up_to() {
         record["up_to"] = json!(up_to);
     }
-    if let Some(died_under) = died_under.filter(|versions| !versions.is_empty()) {
-        record["died_under"] = json!(died_under);
+    if let (Some(record), Value::Object(said)) = (record.as_object_mut(), said) {
+        record.extend(said);
     }
     if let Err(e) = connectors::to_audit(js, unit.unwrap_or("dlq"), &record) {
         eprintln!("[vejas] {kind}: audit not written: {e}");
@@ -466,7 +457,18 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
     let stream = names::here().stream.as_str();
     // the subjects of each unit's consumers, read once
     let mut theirs: HashMap<String, Result<Vec<String>, String>> = HashMap::new();
-    for s in order {
+    let many = asked.seq().is_none();
+    if many {
+        dlq_audit(&js, "dlq-replay", actor, asked, json!({"state": "begun", "letters": order.len()}));
+    }
+    // the process waits for the replay to say where it ended
+    let _owing = Owing::new("dlq:replay");
+    let mut left = 0;
+    for (at, &s) in order.iter().enumerate() {
+        if !RUNNING.load(Ordering::SeqCst) {
+            left = order.len() - at;
+            break;
+        }
         let found = match letter_at(&js, letters, &filters, s) {
             Ok(Some(found)) => found,
             Ok(None) if asked.seq().is_some() => return Err(format!("no letter at seq {s}")),
@@ -562,8 +564,19 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
             Err(e) => errs.push(format!("seq {s}: {e}")),
         }
     }
-    dlq_audit(&js, "dlq-replay", actor, asked, n, Some(&died_under));
-    Ok(json!({"replayed": n, "errors": errs}))
+    let mut said = json!({"count": n});
+    if many {
+        said["state"] = "done".into();
+    }
+    if !died_under.is_empty() {
+        said["died_under"] = json!(died_under);
+    }
+    dlq_audit(&js, "dlq-replay", actor, asked, said);
+    let mut answer = json!({"replayed": n, "errors": errs});
+    if left > 0 {
+        answer["left"] = left.into();
+    }
+    Ok(answer)
 }
 
 /// Delete a letter that was replayed or discarded: the queue did not drop it.
@@ -598,6 +611,7 @@ pub(crate) fn dlq_purge(root: &Path, asked: &Asked, actor: &str) -> Result<Value
         Asked::One(_) => false,
     };
     let mut n = 0u64;
+    let mut one_by_one = false;
     if by_subject {
         // a purge is told the first sequence to keep
         let keep_from = asked.up_to().map(|up_to| up_to.saturating_add(1));
@@ -612,13 +626,21 @@ pub(crate) fn dlq_purge(root: &Path, asked: &Asked, actor: &str) -> Result<Value
         n = 1;
     } else {
         let last = asked.until(js.stream_state(stream)?.last_seq);
+        let mut chosen = Vec::new();
         each_letter(&js, stream, &filters, 1, last, |letter| {
-            if letter.says["unit"].as_str() == asked.unit() && take_away(&js, stream, letter.seq).is_ok() {
-                n += 1;
+            if letter.says["unit"].as_str() == asked.unit() {
+                chosen.push(letter.seq);
             }
         })?;
+        one_by_one = true;
+        dlq_audit(&js, "dlq-purge", actor, asked, json!({"state": "begun", "letters": chosen.len()}));
+        n = chosen.into_iter().filter(|&seq| take_away(&js, stream, seq).is_ok()).count() as u64;
     }
-    dlq_audit(&js, "dlq-purge", actor, asked, n, None);
+    let mut said = json!({"count": n});
+    if one_by_one {
+        said["state"] = "done".into();
+    }
+    dlq_audit(&js, "dlq-purge", actor, asked, said);
     Ok(json!({"purged": n}))
 }
 
