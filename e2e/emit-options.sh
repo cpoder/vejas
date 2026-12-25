@@ -122,12 +122,20 @@ sink = next(h for h in hops if h["unit"] == "connector:to_exec")
 assert sink["envelope"]["id"] == opt["id"], sink
 PY
 
+# The consumer of a flow made anew, to read all that the stream holds: a flow
+# whose consumer is only removed is new on the bus, and reads what comes next.
+reset(){ # flow, subject
+  nats -s $URL consumer rm VEJAS "flow_$1" -f > /dev/null 2>&1 \
+    && nats -s $URL consumer add VEJAS "flow_$1" --filter "$2" --pull --deliver all --ack explicit --defaults > /dev/null 2>&1 \
+    || ko "could not reset flow_$1"
+}
+
 echo "── a restart that runs the same messages again stores none twice"
 [ "$(curl -s -o /dev/null -w '%{http_code}' "$H/traces/$TID2")" = 404 ] \
   && ok "a hop the sampler dropped, that went well, is not in the record" || ko "$TID2: $(curl -s "$H/traces/$TID2" | cut -c1-300)"
 OUT=$(stored vx.e2e.out); SEEN=$(stored vx.e2e.seen)
 stop
-nats -s $URL consumer rm VEJAS flow_route -f > /dev/null 2>&1 || ko "could not reset flow_route"
+reset route vx.e2e.in
 start env
 ran_again(){  # the new consumer took the 5 messages and acked them all
   nats -s $URL consumer info VEJAS flow_route --json 2>/dev/null | python3 -c 'import json,sys
@@ -170,7 +178,7 @@ PY
 
 echo "── the same restart with VEJAS_EMIT_IDS=off stores them again"
 stop
-nats -s $URL consumer rm VEJAS flow_route -f > /dev/null 2>&1
+reset route vx.e2e.in
 start env VEJAS_EMIT_IDS=off
 waitfor vx.e2e.out $((OUT * 2)) && ok "without ids, vx.e2e.out doubles: $(stored vx.e2e.out)" || ko "vx.e2e.out: $(stored vx.e2e.out)"
 stop
@@ -206,7 +214,7 @@ until nats -s $URL consumer info VEJAS flow_quote > /dev/null 2>&1; do sleep 0.1
 nats -s $URL pub vx.e2e.quote '{"id":"q-1"}' > /dev/null 2>&1
 waitfor vx.e2e.failed 1 || ko "the first run did not emit failed"
 stop
-nats -s $URL consumer rm VEJAS flow_quote -f > /dev/null 2>&1 || ko "could not reset flow_quote"
+reset quote vx.e2e.quote
 start env
 waitfor vx.e2e.charge 1
 sleep 1

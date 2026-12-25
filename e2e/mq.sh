@@ -54,6 +54,13 @@ bridge(){ # row, name, then env assignments: one bridge, its log in $S/<name>.lo
     "$BIN" > "$S/$name.log" 2>&1 &
   PID[$name]=$!; PIDS="$PIDS $!"
 }
+# The durable that the sink of vx.mq.<row> left when it ran before: it reads
+# what was published since, where a sink that is new on the bus reads what
+# comes from its start on.
+ran_before(){
+  nats -s "$URL" consumer add VEJAS "mq_$1" --filter "vx.mq.$1" --pull --deliver all --ack explicit --defaults > /dev/null \
+    || ko "no durable mq_$1"
+}
 sink(){ # row, then env assignments: the sink of vx.mq.<row>
   local row=$1; shift
   bridge "$row" "$row" VEJAS_MQ_MODE=sink VEJAS_MQ_SUBJECT="vx.mq.$row" VEJAS_MQ_DURABLE="mq_$row" "$@"
@@ -126,6 +133,7 @@ for _ in $(seq 1 50); do nats -s $URL server check connection > /dev/null 2>&1 &
 nats -s $URL stream add VEJAS --subjects 'vx.>' --defaults > /dev/null || { echo "no VEJAS stream"; exit 1; }
 
 echo "a) a queue manager that restarts during a batch"
+ran_before a
 publish vx.mq.a 13
 faults a "restart put 4"
 sink a
@@ -134,6 +142,7 @@ if [ "$(numbers a)" = "$ALL13" ]; then ok "13 of 13 on the queue, none twice"; e
 stop a
 
 echo "b) a commit that answers 2003 with a warning"
+ran_before b
 publish vx.mq.b 13
 faults b "fail cmit 1 1 2003"
 sink b
@@ -142,6 +151,7 @@ if [ "$(numbers b)" = "$ALL13" ]; then ok "13 of 13 on the queue, none twice"; e
 stop b
 
 echo "c) a full queue, emptied later"
+ran_before c
 faults c "full Q 2"
 publish vx.mq.c 5
 sink c
@@ -154,6 +164,7 @@ if [ "$first, $(numbers c)" = "[1, 2], [3, 4, 5]" ]; then ok "all 5 delivered"; 
 stop c
 
 echo "d) a message over the queue's length among nine others"
+ran_before d
 faults d "maxlen 100"
 publish vx.mq.d 4
 nats -s $URL pub vx.mq.d "{\"n\":99,\"pad\":\"$(printf 'x%.0s' $(seq 1 200))\"}" > /dev/null 2>&1
@@ -165,6 +176,7 @@ if letters 2030; then ok "a dead letter names 2030"; else ko "no dead letter nam
 stop d
 
 echo "e) a restart of the queue manager after the sink"
+ran_before e
 publish vx.mq.e 5
 sink e
 queued e 5 100; stop e
@@ -172,6 +184,7 @@ mq e restart Q
 if [ "$(count e Q)" = 5 ]; then ok "all 5 are there"; else ko "there after the restart: $(count e Q) of 5"; fi
 
 echo "f) the sink's text"
+ran_before f
 nats -s $URL pub vx.mq.f '{"name":"René","amount":"12,50 £"}' > /dev/null 2>&1
 sink f
 queued f 1 100
@@ -185,6 +198,7 @@ if mq f list Q | is 'm[1]["format"]=="" and m[1]["hex"]=="fffe0001"'; then ok "o
 stop f
 
 echo "g) the ids a sink sets"
+ran_before g
 CORREL=$(printf 'ab%.0s' $(seq 1 24))
 nats -s $URL pub vx.mq.g -H "Nats-Msg-Id:order-7" -H "mq-correlation-id:$CORREL" -H "mq-reply-to-queue:REPLIES@QM2" '{"order":"7"}' > /dev/null 2>&1
 sink g VEJAS_MQ_DEDUP_FIELD=order
@@ -247,6 +261,7 @@ stop j1; stop j2
 
 echo "k) a stop during a batch and during a hold"
 faults k1 "slow put 200"
+ran_before k1
 publish vx.mq.k1 13
 sink k1
 for _ in $(seq 1 100); do [ "$(grep -c '^put ' "$S/k1/calls" 2>/dev/null)" -ge 3 ] 2>/dev/null && break; sleep 0.1; done
@@ -258,6 +273,7 @@ queued k1 13 100; sleep 1
 if [ $code = 0 ] && [ "$done_" -gt 0 ] && [ "$done_" -lt 13 ] && [ "$(numbers k1)" = "$ALL13" ]; then ok "stopped with $done_ put; the rest once, after a restart"; else ko "exit $code with $done_ put, then: $(numbers k1)"; fi
 stop k1
 faults k2 "full Q 0"
+ran_before k2
 publish vx.mq.k2 3
 sink k2
 said k2 "held|holds" 100
