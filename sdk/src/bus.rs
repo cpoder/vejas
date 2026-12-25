@@ -1658,6 +1658,9 @@ pub struct Puller {
     /// The stream and name of an ephemeral consumer, deleted with this handle.
     owned: Option<(String, String)>,
     js: JetStream,
+    /// Of a consumer made by [`JetStream::pull_ephemeral`]: how many messages
+    /// of its filter the stream held from its start as it was made.
+    pending: u64,
 }
 
 /// A pull request, as its puller knows it.
@@ -1683,6 +1686,10 @@ impl Asked {
 }
 
 impl Puller {
+    pub fn pending(&self) -> u64 {
+        self.pending
+    }
+
     /// Send one pull request and return its round. The request leaves now, and
     /// the messages come back one by one as they arrive.
     ///
@@ -3014,7 +3021,9 @@ impl JetStream {
             .as_str()
             .ok_or("the server named no consumer")?
             .to_string();
-        self.puller(stream, &name, Some((stream.to_string(), name.clone())))
+        let mut puller = self.puller(stream, &name, Some((stream.to_string(), name.clone())))?;
+        puller.pending = info["num_pending"].as_u64().unwrap_or(0);
+        Ok(puller)
     }
 
     fn puller(
@@ -3037,6 +3046,7 @@ impl JetStream {
             ended: Cell::new(0),
             link: shared.link.clone(),
             owned,
+            pending: 0,
             js: self.clone(),
         })
     }

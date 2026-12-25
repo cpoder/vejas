@@ -47,6 +47,9 @@ jobs:
       - name: An object store lists its objects with their metadata and deletes one, against a real server (a detect unit's snapshots, where each stands)
         run: cargo test --manifest-path sdk/Cargo.toml objects_ -- --ignored
 
+      - name: The last records of a subject are found however many of others came after them, against a real server (ADR-0018)
+        run: cargo test --manifest-path sdk/Cargo.toml the_last_records -- --ignored
+
       - name: A bus of its own closes its connection once nothing holds it, against a real server
         run: cargo test --manifest-path sdk/Cargo.toml closes_its_connection -- --ignored
 
