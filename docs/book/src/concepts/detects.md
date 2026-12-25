@@ -499,7 +499,10 @@ restored, as the state of one program is not the state of another: the unit
 starts empty after it, and each stream that both versions keep state for
 starts again without what it held, counted in `streams_reset` (below). So a
 rule that is edited, then put back as it was, reads nothing again that the
-edited one read, and raises nothing again that it raised. A unit of
+edited one read, and raises nothing again that it raised. A version without
+state in between counts too: where it read further than that snapshot on a
+subject the rule reads, the rule put back starts after what that one read,
+without what it held before. A unit of
 timers alone reads no stream: the last snapshot of its own version decides,
 and its schedule goes on from there. A **stateless** detection (a threshold,
 a filter) keeps no snapshot and resumes at its ack floor, as a flow does.
@@ -785,7 +788,8 @@ A deployment whose stream has another name than `VEJAS` does not take the
 detect snapshots that 0.8.0 stored: they name no stream. A sequence open at
 the upgrade is not finished there.
 
-When the snapshot that 0.8.0 stored cannot be put back, the upgraded unit
+When the snapshot that 0.8.0 stored cannot be put back, or is that of a rule
+with a join, of which 0.8.0 kept nothing, the upgraded unit
 [reads its state again](#when-a-snapshot-cannot-be-put-back) from the stream.
 The alerts of 0.8.0 have no ids to tell a copy by: one that silence raised in
 the minute before that snapshot, or since the last message that the unit read
@@ -1045,6 +1049,9 @@ as `vejas_detect_losses_total{unit, kind}` and under `losses` in
 - `closure_events_unasked`: events a closure (`all B as b`) took past the
   20 it lists, where a later step or a condition asks each of its events:
   the match each would have given does not come.
+  Where nothing asks each of them, a closure still lists its first 20 events:
+  the matches of those past them do not come and nothing counts them. The
+  check says it (W003), and so does the unit's log as it loads.
 - `late_runs_cut`: open sequences that may miss an event which had left for
   want of room. A sequence keeps what it has read for a later step until the
   sources of the steps before have caught up: about 100,000 events for a

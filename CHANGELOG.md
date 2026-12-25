@@ -1149,6 +1149,14 @@ e2e suites give the results they gave.
   before those of another stream of its name. A snapshot that 0.8.0 took after
   those of this release, on a runtime put back to it, decides once this release
   runs again. A unit of timers alone restores the last snapshot of its version.
+- **A rule put back starts after what a version without state read.** Where a
+  rule was edited to one without state, then put back, and that version read
+  further than the rule's last snapshot, the rule starts after it, without
+  what it held, counted in `streams_reset`: what was raised meanwhile is not
+  raised again. The snapshot that 0.8.0 stored of a rule with a join is read
+  again from the stream, as 0.8.0 kept nothing of a join. A unit also logs
+  the engine's warnings as it loads a text, and a unit without state says
+  when it cannot ask whether a version with state ran before it.
 - **A detect unit takes a snapshot whenever its state moved**, by a message,
   a timer or a window that silence closed, every `VEJAS_SNAPSHOT_SECS` or
   `VEJAS_SNAPSHOT_ACKS`, and as it stops: a restart raises none again of what

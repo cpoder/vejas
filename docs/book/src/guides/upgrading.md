@@ -81,7 +81,8 @@ These rules load, and give other results than with 0.8.0.
   counted in `late_events`. `.watermark(out_of_order: 30s)` waits longer
   ([sources that lag](../concepts/detects.md#sources-that-lag-sources-that-catch-up)).
 - **A `join()` gives its results**: check what reads them
-  ([Joins](../concepts/detects.md#joins)).
+  ([Joins](../concepts/detects.md#joins)). So does an absence in the middle of
+  a sequence (`A -> NOT B -> C`).
 - **One message is one event.** An array is a dead letter: a flow splits a
   batch ([the contract](../concepts/detects.md#the-contract)).
 - **The default subject of a packaged rule names its package**:
@@ -136,7 +137,8 @@ Stop every 0.8.0 instance before the first new one starts.
 
 - **A detect takes up the state that 0.8.0 saved**: a sequence that was open
   can close. A rule that you edited, to pass `check` for example, starts again
-  without what it held, counted in `streams_reset`.
+  without what it held, counted in `streams_reset`. A rule with a join is read
+  again from the stream, as 0.8.0 kept nothing of a join.
 - When the saved state cannot be put back, the unit reads it again from the
   stream
   ([when a snapshot cannot be put back](../concepts/detects.md#when-a-snapshot-cannot-be-put-back)).

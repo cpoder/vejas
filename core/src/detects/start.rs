@@ -157,6 +157,14 @@ pub(super) fn restore(
                     losses.reset(&handle.spec.name, 1, js, subj_root);
                 }
             }
+            Ok(Some(snap)) if ours && saved_without_joins(snap.told, program) => {
+                lost = Some(Lost {
+                    why: format!("its snapshot (stream seq {}): 0.8.0 kept nothing of a join", snap.seq),
+                    streams: reset_streams(&snap.state, program).max(1),
+                    taken_at: Some(snap.taken_at),
+                    told: None,
+                });
+            }
             Ok(Some(snap)) if ours => {
                 let mark = SnapshotMark::of(&snap);
                 let back = if guard.drops(&mark) {
@@ -716,7 +724,15 @@ fn kept_from(unit: &Attempt, theirs: &[UnitConsumer]) -> Result<Option<u64>, Str
     // the snapshots a version with state left of the stream as
     // it is now, which a stateless unit reads none of otherwise
     let now = js.stream_state(&stream).ok().and_then(|st| st.created);
-    let kept = js.stream_state_if_any(&format!("OBJ_{}", vejas_connector::names::here().detect_state)).ok().flatten().is_some();
+    let store = format!("OBJ_{}", vejas_connector::names::here().detect_state);
+    let kept = js.stream_state_if_any(&store).map(|there| there.is_some()).unwrap_or_else(|e| {
+        eprintln!(
+            "[vejas] {}: whether a version with state ran before it cannot be told ({e}): it starts as one that is \
+             new on the bus (give the permission to publish to $JS.API.STREAM.INFO.{store})",
+            handle.spec.name
+        );
+        false
+    });
     // one that a release before left is taken as the store opens
     let heads = match kept || vejas_connector::carry::ran_before(&js)? {
         true => connectors::snapshot_heads(&connectors::open_state_store(&js)?, &handle.spec.name)?,

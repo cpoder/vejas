@@ -804,6 +804,13 @@ pub(crate) fn reset_streams(old: &[u8], program: &varpulis_engine::Program) -> u
     }
 }
 
+/// Whether a snapshot holds the joins of `program` empty: v0.8.0 fed none, and
+/// its snapshots do not say what their engine had been told.
+pub(crate) fn saved_without_joins(told: Option<i64>, program: &varpulis_engine::Program) -> bool {
+    let join = |node: &varpulis_engine::GraphNode| node.config["source_type"] == "join";
+    told.is_none() && program.graph().map_or(true, |graph| graph.nodes.iter().any(join))
+}
+
 /// `VEJAS_DETECT_MAX_RUNS`: how many runs a pattern of a detect unit keeps
 /// open at once (per partition for a partitioned one). Unset, the engine's
 /// default (10 000) holds. Past it, new runs are not opened and are counted
@@ -1017,6 +1024,30 @@ pub(crate) fn unit_consumers(all: &[Value], unit: &str, durable: &str) -> Vec<Un
         .collect();
     owned.sort_by(|a, b| (b.created, &b.name).cmp(&(a.created, &a.name)));
     owned
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::{compile_detect, saved_without_joins};
+
+    #[test]
+    fn a_join_saved_by_0_8_0_is_told_from_what_this_version_saves() {
+        let head = "connector Bus = nats(url: \"x\")\nevent A:\n    id: str\nevent B:\n    id: str\n\
+                    stream As = A\n    .from(Bus, topic: \"vx.a\")\nstream Bs = B\n    .from(Bus, topic: \"vx.b\")\n";
+        let rule = |body: &str| compile_detect(&format!("{head}{body}    .emit(i: As.id)\n    .to(Bus, topic: \"vx.out\")\n")).unwrap();
+        let join = |how: &str| rule(&format!("stream S = {how}(As, Bs)\n    .on(As.id == Bs.id)\n    .window(1m)\n"));
+        let none = compile_detect(head).unwrap();
+        let rows = [
+            ("a join of 0.8.0", join("join"), None, true),
+            ("a left_join of 0.8.0", join("left_join"), None, true),
+            ("no join, 0.8.0", none, None, false),
+            ("a join of this version, told nothing", join("join"), Some(0), false),
+            ("a join of this version", join("left_join"), Some(7), false),
+        ];
+        for (what, program, told, reads_again) in rows {
+            assert_eq!(saved_without_joins(told, &program), reads_again, "{what}");
+        }
+    }
 }
 
 #[cfg(test)]

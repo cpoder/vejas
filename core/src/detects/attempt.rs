@@ -52,7 +52,12 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
     }
     let mut losses = LossWatch::new(&handle.spec.name);
     let version: Arc<str> = versions::hash_content(&src).into();
-    guard.begin(&version);
+    // what the engine warns of is said once for each text the unit loads
+    if guard.begin(&version) {
+        for warning in program.warnings() {
+            eprintln!("[vejas] {}: {}", handle.spec.name, warning.replace('\n', " "));
+        }
+    }
     let code_file: Arc<str> = relative_to(&root, &handle.spec.path).into();
     let mut sources: Vec<(String, String)> = Vec::new();
     for b in program.sources() {
