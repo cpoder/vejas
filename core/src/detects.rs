@@ -626,6 +626,8 @@ pub(crate) fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                 {
                     thread::sleep(Duration::from_millis(500));
                 }
+                // the new text is loaded now
+                *handle.loaded.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
                 delay = Duration::from_secs(1);
                 continue 'outer;
             }

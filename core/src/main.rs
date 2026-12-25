@@ -188,6 +188,7 @@ fn versions_read(most: Duration) {
 }
 
 fn main() {
+    std::sync::LazyLock::force(&STARTED);
     // before the first line: the log is masked as the trace record is
     vejas_connector::said::mask_with(log_line);
     // and a dead letter keeps where its payload held a secret

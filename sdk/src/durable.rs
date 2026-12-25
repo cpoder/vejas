@@ -16,7 +16,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -210,6 +210,65 @@ fn choose(durable: &str, wanted: &[String], there: &BTreeMap<String, There>, las
     choice
 }
 
+/// How many older messages each unit that was new on the bus left unread.
+static LEFT: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+fn left() -> std::sync::MutexGuard<'static, BTreeMap<String, u64>> {
+    LEFT.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The older messages that `unit` does not read, when it was new on the bus
+/// in this process.
+pub fn older_left(unit: &str) -> Option<u64> {
+    left().get(unit).copied()
+}
+
+/// `unit` was given its past: nothing is left of it to show.
+pub fn forget_older(unit: &str) {
+    left().remove(unit);
+}
+
+/// The first sequence of `stream` that a unit which is new on the bus reads:
+/// after the last message stored when it was loaded, `at`, by the bus's clock.
+/// A server that says no time: after the last one stored now.
+pub fn starts_at(js: &JetStream, stream: &str, at: Instant) -> Result<u64, String> {
+    let clock = js.stream_clock(stream)?;
+    let loaded = clock.and_then(|now| now.checked_sub(at.elapsed())?.duration_since(std::time::UNIX_EPOCH).ok());
+    let after = match loaded {
+        Some(loaded) => js
+            .last_stored_by(stream, i64::try_from(loaded.as_nanos()).unwrap_or(i64::MAX))
+            .map_err(|e| format!("where the bus stream {stream} stood as the unit was loaded cannot be told: {e}"))?,
+        None => js.stream_state(stream)?.last_seq,
+    };
+    Ok(after + 1)
+}
+
+/// Say that `unit`, new on the bus, reads `subjects` from `from` through
+/// `consumer`, when something older is there; `also` ends the line.
+pub fn say_new(js: &JetStream, stream: &str, unit: &str, consumer: &str, subjects: &[String], from: u64, also: &str) {
+    let has = |info: Result<Value, String>| info.ok().and_then(|info| info["num_pending"].as_u64());
+    let mut older = None;
+    // what is published between the two counts is not older: they are taken
+    // again when the unit's own moved
+    for _ in 0..3 {
+        let before = has(js.consumer_info(stream, consumer));
+        let all = js.pending_from_first(stream, subjects);
+        let own = has(js.consumer_info(stream, consumer));
+        older = all.ok().zip(own).map(|(all, own)| all.saturating_sub(own));
+        if before == own {
+            break;
+        }
+    }
+    let Some(older) = older.filter(|&older| older > 0) else { return };
+    left().insert(unit.to_string(), older);
+    let (there, them) = if older == 1 { ("message is", "it") } else { ("messages are", "them") };
+    eprintln!(
+        "[vejas] {unit} is new on the bus: it reads {} from stream seq {from} on. {older} older {there} there, \
+         which it does not read: POST /units/start {{\"unit\": \"{unit}\", \"from\": \"first\"}} gives {them}{also}",
+        subjects.join(", ")
+    );
+}
+
 /// What a unit was told once: the permission it lacks.
 static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
@@ -218,7 +277,8 @@ static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// Those that are not there are made, with `ack_wait` (zero: the server's)
 /// and `max_ack_pending` (None: the server's). `start` is asked only when one
 /// is to be made: the first sequence that the unit has not read by another
-/// account, a rule's snapshots.
+/// account, a rule's snapshots. A unit that has nothing on the bus, and no
+/// such account, starts with what was stored after it was loaded, `loaded`.
 ///
 /// A bus that does not answer is an error: nothing is made of a consumer
 /// that was not heard of.
@@ -232,6 +292,7 @@ pub fn shared(
     ack_wait: Duration,
     max_ack_pending: Option<i64>,
     start: &dyn Fn() -> Result<Option<u64>, String>,
+    loaded: Instant,
 ) -> Result<Vec<String>, String> {
     let ask = |there: &mut BTreeMap<String, There>, name: &str| -> Result<(), String> {
         match js.consumer_info_if_any(stream, name)? {
@@ -262,6 +323,8 @@ pub fn shared(
                 ask(&mut there, name)?;
             }
         }
+        // where the unit starts when it is new on the bus
+        let mut new = None;
         let mut choice = choose(durable, wanted, &there, 0, None);
         if !several && !choice.make.is_empty() {
             for subject in choice.make.iter().flat_map(|make| &make.subjects) {
@@ -277,7 +340,12 @@ pub fn shared(
             for name in &names {
                 ask(&mut there, name)?;
             }
-            choice = choose(durable, wanted, &there, last_seq, start()?);
+            let mut start = start()?;
+            if start.is_none() && there.is_empty() {
+                new = Some(starts_at(js, stream, loaded)?);
+                start = new;
+            }
+            choice = choose(durable, wanted, &there, last_seq, start);
         }
         let mut taken = false;
         for make in &choice.make {
@@ -299,6 +367,9 @@ pub fn shared(
         }
         if taken {
             continue;
+        }
+        if let Some(from) = new {
+            say_new(js, stream, unit, durable, wanted, from, "");
         }
         for name in &choice.read {
             let Some(there) = there.get(name) else { continue };
@@ -675,12 +746,38 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn consumer_of_a_new_unit_reads_what_is_stored_after_its_load() {
+        let server = bus::live::Server::start();
+        let js = bus::connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&bus::StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        let publish = |subject: &str| js.publish(subject, "x".to_string()).unwrap();
+        // nothing stored: nothing older
+        assert_eq!(starts_at(&js, "T", Instant::now()).unwrap(), 1);
+        publish("t.a");
+        publish("t.other");
+        publish("t.a");
+        std::thread::sleep(Duration::from_millis(100));
+        let loaded = Instant::now();
+        std::thread::sleep(Duration::from_millis(100));
+        publish("t.a");
+        assert_eq!(starts_at(&js, "T", loaded).unwrap(), 4, "the last one before the load, and the first after");
+        let reads = || shared(&js, "T", "flow:new_t", "flow_new_t", &texts(&["t.a"]), Duration::ZERO, None, &|| Ok(None), loaded).unwrap();
+        let given = || js.consumer_info("T", "flow_new_t").unwrap()["num_pending"].as_u64();
+        assert_eq!((reads(), given(), older_left("flow:new_t")), (texts(&["flow_new_t"]), Some(1), Some(2)));
+        // removed by hand: made again by the same rule
+        js.delete_consumer("T", "flow_new_t").unwrap();
+        assert_eq!((reads(), given()), (texts(&["flow_new_t"]), Some(1)));
+    }
+
+    #[test]
+    #[ignore]
     fn consumer_of_a_version_put_back_reads_on_where_the_other_one_stopped() {
         let server = bus::live::Server::start();
         let js = bus::connect(&server.url()).unwrap().jetstream();
         js.add_stream(&bus::StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
         let (d, ab, a) = ("flow_u", texts(&["t.a", "t.b"]), texts(&["t.a"]));
-        let reads = |wanted: &[String]| shared(&js, "T", "u", d, wanted, Duration::ZERO, None, &|| Ok(None)).unwrap();
+        let loaded = Instant::now();
+        let reads = |wanted: &[String]| shared(&js, "T", "u", d, wanted, Duration::ZERO, None, &|| Ok(None), loaded).unwrap();
         let publish = |n: &str| {
             for subject in ["t.a", "t.b"] {
                 js.publish(subject, format!("{subject} {n}")).unwrap();

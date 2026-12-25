@@ -336,6 +336,12 @@ fn place(
     // it is further than the snapshot: a holder that lost its lease leaves its
     // consumer to tell it, and what was read before it is not read again.
     let floor = got_to(theirs, unit.filters).filter(|&floor| floor > 0 && !from.restored);
+    // a unit that is new on the bus stands after what was stored before it
+    // was loaded
+    let floor = match new_on_bus(from, theirs) {
+        true => Some(durable::starts_at(js, stream, handle.loaded())? - 1),
+        false => floor,
+    };
     // What a version with state read is in its snapshot, and there is none. A
     // durable that does not say whose it was, as those of v0.8.0, can be of a
     // version without state, which held nothing.
@@ -423,6 +429,11 @@ fn place(
     })
 }
 
+/// A unit that has no consumer and no snapshot.
+fn new_on_bus(from: &Restored, theirs: &[UnitConsumer]) -> bool {
+    from.none && from.stand.is_none() && theirs.is_empty()
+}
+
 /// Where the readers of a unit got to: how far each subject is read, part by
 /// part ([`durable::read_to`]). A part read to the end says nothing. The
 /// lowest of the others, and the furthest floor of all when none says
@@ -461,6 +472,8 @@ pub(super) struct Placed {
     consumer: String,
     /// Those it read, of any holding and version ([`readers`]).
     theirs: Vec<UnitConsumer>,
+    /// It had nothing on the bus: no consumer, no snapshot.
+    new: bool,
 }
 
 /// Find where the unit begins, and what it held there that nothing gives back
@@ -471,11 +484,12 @@ pub(super) fn placed(unit: &Attempt, from: &mut Restored, losses: &mut LossWatch
         None => unit.durable.clone(),
     };
     let theirs = readers(unit)?;
+    let new = new_on_bus(from, &theirs);
     let place = match from.now {
         Some(now) => place(unit, from, now, &theirs, losses, guard)?,
         None => Place::default(),
     };
-    Ok(Placed { place, consumer, theirs })
+    Ok(Placed { place, consumer, theirs, new })
 }
 
 /// Make the consumer of a unit with state where its engine stands and delete
@@ -485,7 +499,7 @@ pub(super) fn placed(unit: &Attempt, from: &mut Restored, losses: &mut LossWatch
 pub(super) fn begin(
     unit: &Attempt,
     from: &Restored,
-    Placed { mut place, mut consumer, theirs }: Placed,
+    Placed { mut place, mut consumer, theirs, new }: Placed,
     program: &varpulis_engine::Program,
     guard: &mut PanicGuard,
 ) -> Result<Option<Begun>, String> {
@@ -556,7 +570,7 @@ pub(super) fn begin(
     } else {
         let start = || kept_from(unit, &theirs);
         let name = &handle.spec.name;
-        read = durable::shared(js, stream, name, durable, filters, connectors::ack_wait(), None, &start)?;
+        read = durable::shared(js, stream, name, durable, filters, connectors::ack_wait(), None, &start, handle.loaded())?;
         consumer = read.first().cloned().ok_or("no subject to read")?;
     }
     // The unit's other consumers go, now that this attempt's holds
@@ -609,6 +623,9 @@ pub(super) fn begin(
             }
             Err(e) => eprintln!("[vejas] {}: first snapshot: {e}", handle.spec.name),
         }
+    }
+    if new && stateful && consumes {
+        durable::say_new(js, stream, &handle.spec.name, &consumer, filters, place.stand.seq + 1, "");
     }
     Ok(Some(Begun { consumer, read, checked_on: Arc::new(AtomicU64::new(place.connection)), place, owes }))
 }
@@ -663,7 +680,9 @@ fn kept_from(unit: &Attempt, theirs: &[UnitConsumer]) -> Result<Option<u64>, Str
     // what the durables without a holding have read is for the choice of
     // the consumers to say, subject by subject
     let acked = theirs.iter().filter(|c| c.holding.is_some()).map(|c| c.floor).filter(|&floor| floor > 0);
-    Ok(connectors::furthest_seq(&heads, now).into_iter().chain(acked).max().map(|seq| seq + 1))
+    let read = connectors::furthest_seq(&heads, now).into_iter().chain(acked).max().map(|seq| seq + 1);
+    // a holding's consumer that acked nothing: all it reads is still to be read
+    Ok(read.or_else(|| theirs.iter().any(|c| c.holding.is_some()).then_some(1)))
 }
 
 #[cfg(test)]

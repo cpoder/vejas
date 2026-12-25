@@ -79,6 +79,8 @@ pub(crate) struct Handle {
     pub(crate) exited: Exited,
     /// Which version a flow read, for the watch of the versions.
     pub(crate) version: Mutex<VersionSeen>,
+    /// When the unit's file was loaded ([`load_moment`]).
+    pub(crate) loaded: Mutex<Instant>,
 }
 
 /// The entry of its flow's file in VEJAS_VERSIONS, as a unit and the watch
@@ -94,7 +96,22 @@ pub(crate) struct VersionSeen {
     told: Option<u64>,
 }
 
+/// The start of the process.
+pub(crate) static STARTED: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+
+/// When the files were last loaded: all the units of one load share it, so
+/// that each reads what the others publish.
+static LOADED: Mutex<Option<Instant>> = Mutex::new(None);
+
+pub(crate) fn load_moment() -> Instant {
+    LOADED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).unwrap_or(*STARTED)
+}
+
 impl Handle {
+    pub(crate) fn loaded(&self) -> Instant {
+        *self.loaded.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn version_seen(&self) -> std::sync::MutexGuard<'_, VersionSeen> {
         self.version.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -852,6 +869,14 @@ pub(crate) fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
     if put_back {
         health::forget(&spec.name);
     }
+    // a unit started again with the same file keeps the moment it was loaded
+    let loaded = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&spec.name)
+        .filter(|before| !before.removed.load(Ordering::SeqCst) && !before.stop.load(Ordering::SeqCst) && before.spec.mtime == spec.mtime)
+        .map(|before| before.loaded())
+        .unwrap_or_else(load_moment);
     let handle = Arc::new(Handle {
         spec: spec.clone(),
         state: Mutex::new(ProcState {
@@ -870,6 +895,7 @@ pub(crate) fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
         acts: Arc::default(),
         exited: Exited::default(),
         version: Mutex::default(),
+        loaded: Mutex::new(loaded),
     });
     replace(registry, &handle);
     // The supervisors stopped so far that read the unit's durable consumer:
@@ -981,6 +1007,7 @@ pub(crate) fn refuse_proc(registry: &Registry, spec: Spec, why: String) {
         acts: Arc::default(),
         exited: Exited::already(),
         version: Mutex::default(),
+        loaded: Mutex::new(load_moment()),
     });
     replace(registry, &handle);
 }
@@ -1053,6 +1080,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                 acts: handle.acts.clone(),
                 health,
                 durable_as: None,
+                loaded: handle.loaded(),
             };
             // Singleton sources run on exactly one instance (ADR-0020): stand by
             // until this instance holds the lease, then run. The lease is
@@ -1608,7 +1636,9 @@ pub(crate) fn not_reloaded(registry: &Registry, root: &Path) -> Vec<String> {
 /// started takes nothing until the runs it replaces have ended
 /// ([`after_the_runs_it_replaces`]).
 pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
-    RELOADED.fetch_add(1, Ordering::SeqCst);
+    // the first load is the start of the process
+    let first = RELOADED.fetch_add(1, Ordering::SeqCst) == 0;
+    *LOADED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(if first { *STARTED } else { Instant::now() });
     // before any unit starts: a reference that clashes resolves for none
     know_secrets(root);
     let not_running = packages_not_running(root);

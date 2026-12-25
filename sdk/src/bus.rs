@@ -2973,14 +2973,34 @@ impl JetStream {
             "opt_start_time": start,
             "inactive_threshold": Duration::from_secs(5).as_nanos() as u64,
         });
+        let made = self.ask_of_a_consumer(stream, config)?;
+        made["delivered"]["stream_seq"]
+            .as_u64()
+            .ok_or_else(|| format!("the server does not say where a consumer that starts at {start} is"))
+    }
+
+    /// How many messages of `filters` the stream holds: what a consumer of
+    /// them from the first message has to give.
+    pub(crate) fn pending_from_first(&self, stream: &str, filters: &[String]) -> Result<u64, String> {
+        let config = json!({
+            "ack_policy": "none",
+            "deliver_policy": "all",
+            "filter_subjects": filters,
+            "inactive_threshold": Duration::from_secs(5).as_nanos() as u64,
+        });
+        let made = self.ask_of_a_consumer(stream, config)?;
+        Ok(made["num_pending"].as_u64().unwrap_or(0))
+    }
+
+    /// What the server says of a consumer of `config` as it is made; it is
+    /// deleted at once.
+    fn ask_of_a_consumer(&self, stream: &str, config: Value) -> Result<Value, String> {
         let body = json!({ "stream_name": stream, "config": config }).to_string();
         let made = self.api(format!("CONSUMER.CREATE.{stream}"), body.into())?;
         if let Some(name) = made["name"].as_str() {
             let _ = self.delete_consumer(stream, name);
         }
-        made["delivered"]["stream_seq"]
-            .as_u64()
-            .ok_or_else(|| format!("the server does not say where a consumer that starts at {start} is"))
+        Ok(made)
     }
 
     pub fn delete_message(&self, stream: &str, sequence: u64) -> Result<(), String> {

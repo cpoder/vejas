@@ -602,6 +602,7 @@ pub(crate) fn probe_connector(root: &Path, file: &str) -> Value {
             acts: Arc::default(),
             health: None,
             durable_as: None,
+            loaded: std::time::Instant::now(),
         };
         driver.probe(&ctx)
     })();

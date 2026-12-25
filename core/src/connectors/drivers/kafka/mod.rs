@@ -936,6 +936,7 @@ mod tests {
             acts: Default::default(),
             health: None,
             durable_as: None,
+            loaded: std::time::Instant::now(),
         })
     }
 
