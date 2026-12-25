@@ -123,7 +123,7 @@ const IDLE_WAIT: Duration = Duration::from_millis(250);
 const RETRY: Duration = Duration::from_secs(5);
 /// A payload or an answer over this size is kept as its size and the start of
 /// its scrubbed text; the hot path copies no more of it than this.
-const INPUT_MAX: usize = 16 * 1024;
+pub(crate) const INPUT_MAX: usize = 16 * 1024;
 const PREVIEW_MAX: usize = 2048;
 /// Errors and answers longer than this are cut, once scrubbed.
 const TEXT_MAX: usize = 2048;
@@ -3484,6 +3484,12 @@ impl Shown {
     /// first time.
     pub fn again(&self) -> Shown {
         Shown(Arc::new(Scrub { names: false, ..(*self.0).clone() }))
+    }
+
+    /// Masks that know `values` alone, for what the masks of now wrote: what a
+    /// dead letter held when it was parked.
+    pub fn of(values: &[String]) -> Shown {
+        Shown(Arc::new(Scrub { vault: Arc::new(Vault::of(values)), names: false, ..Scrub::new() }))
     }
 
     /// What a dead letter kept of its message beside the payload (its key,
