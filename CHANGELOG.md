@@ -274,7 +274,8 @@ the demo, of the book and of the e2e suites give the results they gave.
   masked. A command that closed its output and runs on is stopped after 5 s.
   An offset that is a text is committed as it is: such a command is given the
   last record's own offset and must start after it. An offset that cannot be
-  read is an error of the unit, which is started again.
+  read is an error of the unit, which is started again. Each record needs an
+  offset of its own: two in a row with one are named on the log.
 - **Breaking: `exec-source` ends a command after `TIMEOUT_SECS`**, 1 hour by
   default, its whole process group. Give a command that takes longer a higher
   value.

@@ -103,9 +103,22 @@ next record. The offset is the field `OFFSET_FIELD` (`offset`) of the record:
 
 - a whole number is committed as the number after it, which the command is
   given as `$OFFSET` to start at;
-- a text, a cursor or a date for one, is committed as it is. The command is
-  given the offset of the last record itself, and must start after it. A text
-  of more than 4096 bytes is not taken for an offset.
+- a text, a cursor for one, is committed as it is. The command is given the
+  offset of the last record itself, and must start after it. A text of more
+  than 4096 bytes is not taken for an offset.
+
+Each record has an offset of its own, after the one before it. Two records
+with one offset are one place: a stop between them would lose the second, and
+the log says so, once a start, when a record has the offset of the record
+before it. For rows with a date, print the date and the row's key together
+and list what comes after both, or start at the date (`>=`) and take the
+repeats. With `psql -v offset="$OFFSET"` and `OFFSET_START =
+"1970-01-01T00:00:00 0"`:
+
+```sql
+SELECT to_char(paid_at, 'YYYY-MM-DD"T"HH24:MI:SS.US') || ' ' || id AS "offset", amount FROM orders
+WHERE (paid_at, id) > (split_part(:'offset', ' ', 1)::timestamp, split_part(:'offset', ' ', 2)::bigint) ORDER BY paid_at, id;
+```
 
 A record with no such field, or with another kind of value in it, moves no
 offset. The first one of a run is said on the log and as the unit's

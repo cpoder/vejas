@@ -529,6 +529,7 @@ impl Driver for ExecStreamSource {
         let most = longest_line(&js);
         let mut skipped = Skipped::default();
         let mut no_offset_said = false;
+        let mut shared_offset_said = false;
 
         while ctx.alive() {
             // resume from the last committed offset (or OFFSET_START on first run)
@@ -555,6 +556,9 @@ impl Driver for ExecStreamSource {
             // per-run offset state: advanced in memory per record, flushed to KV on
             // the cadence below and at drain (never per record).
             let mut pending: Option<String> = None;
+            // of this run: a command that starts at its offset prints the last
+            // record of the run before again
+            let mut previous: Option<String> = None;
             let mut committed: Option<String> = None;
             let mut last_commit = Instant::now();
             let ran = follow(ctx, &mut child, most, None, |line| {
@@ -575,6 +579,17 @@ impl Driver for ExecStreamSource {
                     );
                     eprintln!("[{}] {why}", ctx.name);
                     ctx.host.trouble(&ctx.name, Some(&why));
+                }
+                if let Some((at, _)) = &offset {
+                    if previous.as_ref() == Some(at) && !std::mem::replace(&mut shared_offset_said, true) {
+                        eprintln!(
+                            "[{}] two records have the offset \"{}\": a command that starts after it loses the second \
+                             at a stop. Give each record its own, or start at it",
+                            ctx.name,
+                            excerpt(at.as_bytes(), false)
+                        );
+                    }
+                    previous = Some(at.clone());
                 }
                 let comes_again = resumed || committed.is_some();
                 let at = offset.as_ref().map(|(at, _)| at.as_str());
