@@ -149,6 +149,21 @@ impl Again<'_> {
     }
 }
 
+/// The time a rebuilt engine is told, in the bus's nanoseconds: what the
+/// snapshot says that its engine had been told (`said`). A snapshot that does
+/// not say was taken at `taken_at`, and its engine had been told [`UNTOLD`]
+/// less if the unit had read by then all that was stored for it:
+/// `after_snapshot` is when its first message after the snapshot's own
+/// sequence arrived. Never past `unread`, when the first message that is still
+/// to be read arrived.
+fn told(said: Option<i64>, taken_at: Option<i64>, after_snapshot: Option<i64>, unread: Option<i64>) -> Option<i64> {
+    let by_then = taken_at
+        .map(|taken_at| taken_at.saturating_sub(nanos(UNTOLD)))
+        .filter(|&by| after_snapshot.is_none_or(|next| next >= by));
+    let told = said.or(by_then)?;
+    Some(unread.map_or(told, |unread| told.min(unread)))
+}
+
 /// Read again what the unit's engine lost, up to where it stands. What cannot
 /// be had so is said, and counted. An end when the unit stops, or loses its
 /// lease, meanwhile: nothing was stored or changed.
@@ -219,7 +234,17 @@ pub(super) fn rebuild(
     }
     // What silence had closed closes, and what it closes next is named after
     // the last message fed, as it would have been.
-    let told = of_snapshot.or(taken_at.map(|taken_at| taken_at.saturating_sub(nanos(UNTOLD)))).filter(|_| grace.is_some());
+    let told = match grace {
+        Some(_) => {
+            let arrived = |after| Ok::<_, String>(next_message(js, stream, filters, after)?.and_then(|next| next.mark.stored));
+            let after_snapshot = match of_snapshot {
+                None => arrived(from.stand.map_or(to, |stand| stand.seq))?,
+                Some(_) => None,
+            };
+            self::told(of_snapshot, taken_at, after_snapshot, arrived(to)?)
+        }
+        None => None,
+    };
     if let Some(told) = told {
         program.tick_at(DateTime::from_timestamp_nanos(told)).map_err(|e| format!("tick: {e}"))?;
     }
@@ -258,6 +283,23 @@ mod tests {
         ];
         for (what, reach, grace, stored, now, want) in rows {
             assert_eq!(since(reach, grace, stored, &now), want, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_rebuilt_engine_is_told_what_it_had_been_told() {
+        let (taken, told_then) = (Some(10 * HOUR), Some(10 * HOUR - 60 * SEC));
+        let rows = [
+            ("the snapshot says it", Some(HOUR), taken, Some(2 * HOUR), None, Some(HOUR)),
+            ("it does not, and all was read", None, taken, None, None, told_then),
+            ("what came after it arrived later", None, taken, told_then, None, told_then),
+            ("it was still in a backlog", None, taken, Some(9 * HOUR), None, None),
+            ("no snapshot", None, None, None, Some(HOUR), None),
+            ("a message still to be read", Some(8 * HOUR), taken, None, Some(7 * HOUR), Some(7 * HOUR)),
+            ("one that arrived later", None, taken, None, Some(11 * HOUR), told_then),
+        ];
+        for (what, said, taken_at, after_snapshot, unread, want) in rows {
+            assert_eq!(told(said, taken_at, after_snapshot, unread), want, "{what}");
         }
     }
 
