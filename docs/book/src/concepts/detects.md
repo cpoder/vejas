@@ -958,6 +958,11 @@ as `vejas_detect_losses_total{unit, kind}` and under `losses` in
 - `closure_events_unasked`: events a closure (`all B as b`) took past the
   20 it lists, where a later step or a condition asks each of its events:
   the match each would have given does not come.
+- `late_runs_cut`: open sequences that may miss an event which had left for
+  want of room. A sequence keeps what it has read for a later step until the
+  sources of the steps before have caught up: about 100,000 events for a
+  program and 10,000 for a step, the earliest leaving first. Counted when a
+  sequence takes an event stamped before one that left.
 
 The totals count since the runtime started and do not go back when a unit
 restarts or reloads. Every kind but `filters_without_value`,
