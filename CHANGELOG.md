@@ -472,6 +472,11 @@ e2e suites give the results they gave.
 - **Breaking: a request whose body ends before its `Content-Length` is a 400**
   (`the body ended before its Content-Length`), and its flow does not run.
   What to change: a client sends the length of what it sends.
+- **Breaking: the runtime takes its HTTP address when it is free.** An
+  address that another process holds at the start, or that is not there yet,
+  is tried again every second. A `VEJAS_HTTP_ADDR` that does not parse, or
+  that the runtime may not take, stops the start with status 1: give it a
+  host and a port that the runtime's user may listen on.
 - **The API reads a request as HTTP writes it.** `Connection: Upgrade` changes
   nothing, so a client that asks for HTTP/2 on a clear connection, as Java's
   `HttpClient` does, is answered in HTTP/1.1. A header value past ASCII is read

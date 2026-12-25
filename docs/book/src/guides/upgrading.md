@@ -118,6 +118,7 @@ Look at these yourself:
 - A credential written out as a text is refused at `/provision` and at every door that writes a file: give it with `secret()` ([secrets](../concepts/secrets.md#at-the-doors-that-write)).
 - A package called `default` is refused: rename its folder ([packages](../concepts/composition.md#across-packages-exports)).
 - `/graph` names a connector of a package `acme:out`, and gives its `file` ([HTTP API](../reference/http-api.md)).
+- A `VEJAS_HTTP_ADDR` that cannot be listened on, such as one with no port or a port the user may not take, stops the start.
 - A number in the environment that is out of bounds stops the start: [bounds](../reference/env-vars.md#numbers-and-their-bounds). `VEJAS_CLUSTER` and `VEJAS_REQUIRE_APPROVAL` take `1`, `true`, `0` or `false`.
 - A runtime that listens on `127.0.0.1` behind a proxy of the same machine: add the name the proxy serves to `VEJAS_HOSTS`, and have it pass `Host` on (nginx: `proxy_set_header Host $host;`), which an `api` flow that other sites' pages call needs: [names and pages](../reference/http-api.md#names-and-pages).
 - `VEJAS_TOKEN` set to nothing refuses the start.

@@ -239,6 +239,10 @@ fn main() {
         );
         std::process::exit(1);
     }
+    if let Some(why) = wrong_address(&addr) {
+        eprintln!("[vejas] {why}");
+        std::process::exit(1);
+    }
     let hosts = env::var_os("VEJAS_HOSTS").unwrap_or_default();
     match pages::hosts_of(&hosts.to_string_lossy()) {
         Ok(hosts) => pages::listens(&addr, hosts),
