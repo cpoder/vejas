@@ -754,6 +754,10 @@ fn close(org: &mut Org, id: &str, until: Instant) -> Result<(), Fail> {
             return Ok(());
         };
         if !e.lost {
+            // A closing that was not answered may have been taken since.
+            if tried > 1 && org.job("ingest", id, four_tries())?["state"] != "Open" {
+                return Ok(());
+            }
             let _ = org.set_state("ingest", id, "Aborted", once());
             return Err(e);
         }
@@ -781,9 +785,12 @@ fn outcome(org: &mut Org, set: &Ingest, id: &str, job: &Value, cols: &[String], 
     let processed = job["numberRecordsProcessed"].as_u64().unwrap_or(0);
     let failed = job["numberRecordsFailed"].as_u64().unwrap_or(0);
     let done = state == "JobComplete";
+    let all = || {
+        Outcome::All(json!({"ok": true, "job": id, "object": set.object, "operation": set.operation,
+            "records": total, "processed": processed, "failed": 0, "succeeded": processed}))
+    };
     if done && failed == 0 {
-        return Ok(Outcome::All(json!({"ok": true, "job": id, "object": set.object, "operation": set.operation,
-            "records": total, "processed": processed, "failed": 0, "succeeded": processed})));
+        return Ok(all());
     }
     let ended = job["timed_out"].as_str().map(str::to_string).unwrap_or_else(|| {
         let message = job["errorMessage"].as_str().unwrap_or("");
@@ -817,6 +824,10 @@ fn outcome(org: &mut Org, set: &Ingest, id: &str, job: &Value, cols: &[String], 
     }
     if refused.len() as u64 == total {
         return Err(fail(1, format!("every row is refused: {}", reasons(&refused))));
+    }
+    // A job that was aborted once all its rows were taken.
+    if refused.is_empty() {
+        return Ok(all());
     }
     Ok(Outcome::Part(refused))
 }
@@ -941,7 +952,7 @@ fn types(org: &mut Org, object_name: &str, columns: &[String], until: Instant) -
             return Ok(doc.clone());
         }
         let what = format!("the describe of {name}");
-        let r = org.call(&what, "GET", &format!("sobjects/{}/describe", enc(name)), None, true, while_the_job_lasts(until))?;
+        let r = org.call(&what, "GET", &format!("sobjects/{}/describe", enc(name)), None, false, while_the_job_lasts(until))?;
         let doc = object(&what, &r.body)?;
         read.insert(name.to_string(), doc.clone());
         Ok(doc)
