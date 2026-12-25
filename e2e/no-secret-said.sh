@@ -141,7 +141,7 @@ for name in FLOW_FIELD FLOW_SUBJECT FLOW_TIME CRM_KEY ERP_KEY SINK_KEY DB_PASS A
 done
 start
 curl -s "$H/dlq" > "$S/dlq-again"
-matches -F 'sent with <secret>' < "$S/dlq-again" && ok "the letter is cut where it held a secret" \
+matches -F 'sent with <secret>' < "$S/dlq-again" && ok "what the letter held is taken out of what is shown" \
   || ko "the letter after the rotation: $(grep -o '.\{0,40\}m5.\{0,80\}' "$S/dlq-again" | head -c 400)"
 curl -s "$H/events" >> "$S/dlq-again"
 curl -s "$H/traces?search=m5" >> "$S/dlq-again"

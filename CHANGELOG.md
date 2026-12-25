@@ -1456,9 +1456,15 @@ the demo, of the book and of the e2e suites give the results they gave.
   credentials are masked too: its tokens, `VAULT_TOKEN`, the passwords of the
   bus, AMQP and MQ, the key of `SLACK_WEBHOOK_URL` and the exporter's key. A
   trace is masked again as it is read. A dead letter keeps in `masked` the
-  places of its payload that held a secret, and is cut there when shown, after
-  a rotation too. A text with `%XX` and another kind of escape is also read
-  without its `%XX`.
+  places of its payload that held a secret, and what is there is taken out of
+  what is shown, after a rotation too. Its headers and key are masked with the
+  values known when they are shown, and a letter replayed after a rotation and
+  a restart runs again as its message was, so its new run, its trace and a
+  letter it may leave show the former value. A runtime credential that is a
+  plain word (`root`, `nats`) is taken out wherever that word stands alone:
+  give it a value of its own. A cut text or an error that ends in the first
+  word of a value (`write` of `write-…`) keeps that word. A text with `%XX`
+  and another kind of escape is also read without its `%XX`.
 - **The masks take a short word or number out where it stands alone.** A
   value the store handed out that is fewer than 12 characters of letters of
   one case (a capital first or not) or of digits alone, such as `user` or

@@ -52,14 +52,19 @@ the paths, or one that has expired, keeps those surfaces at `503`.
 The runtime's own credentials are masked too: `VEJAS_TOKEN`, the approval
 token, the agent's, `VAULT_TOKEN`, `VEJAS_MQ_PASSWORD`, the password or token
 in `NATS_URL`, the password in `VEJAS_AMQP_URL`, what follows the host in
-`SLACK_WEBHOOK_URL`, and a key in the OTLP exporter's headers.
+`SLACK_WEBHOOK_URL`, and a key in the OTLP exporter's headers. One that is a
+plain word (`root`, `nats`) is taken out wherever that word stands alone:
+give it a value of its own.
 
 **A value that was rotated away** is known to no process once the runtime
-restarts. A dead letter remembers where its payload held a secret, and is cut
-there whenever it is shown (see [DLQ](../guides/dlq-replay.md)). A message of
-the stream itself carries no such mark: a value rotated away can be read in
-older messages, by a time travel after a restart, until the stream drops
-them.
+restarts. A dead letter remembers where its payload held a secret, and what is
+there is taken out of what is shown (see [DLQ](../guides/dlq-replay.md)). Its
+headers and its key are masked with the values known when they are shown. A
+letter that is replayed after a rotation and a restart runs again as its
+message was, so the new run, its trace and a letter it may leave show the
+former value, as a time travel does. A message of the stream itself carries no
+such mark: a value rotated away can be read in older messages, by a time
+travel after a restart, until the stream drops them.
 
 **A value that changes in the store is used within 30 seconds**, or at once
 when a system refuses a credential: on a 401, 403 or 407 the store is read

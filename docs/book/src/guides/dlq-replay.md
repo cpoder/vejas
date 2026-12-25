@@ -134,9 +134,10 @@ leaves `payload_base64` out and says its length in `bytes`.
 
 A payload is kept whole, for the replay, a secret it holds included. The
 letter also keeps where: `masked` is `[[start, length], …]`, in characters of
-`payload`, or `"whole"` past 64 places. What shows the letter cuts there
-first, then masks with the values known by then, so that a secret rotated
-since stays hidden. A letter written by an earlier version has no `masked`.
+`payload`, or `"whole"` past 64 places. What shows the letter masks it with
+the values known by then, then takes what those places hold out of its payload
+and of what it carried beside it, so that a secret rotated since stays hidden
+there. A letter written by an earlier version has no `masked`.
 
 ## Seeing and replaying
 

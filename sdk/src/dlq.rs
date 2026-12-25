@@ -274,7 +274,8 @@ pub fn places_with(find: Places) {
 
 /// The field `masked` of a letter: where its payload held a secret when it was
 /// parked, `[[start, length], …]` in characters, or `"whole"`. Whoever shows
-/// the letter cuts there, whether or not it still knows the value.
+/// the letter takes what is there out of what it shows, whether or not it still
+/// knows the value.
 fn places_kept(payload: &str, places: &[(usize, usize)]) -> Option<Value> {
     if places.is_empty() {
         return None;
