@@ -216,8 +216,6 @@ pub(crate) fn checked_edit(root: &Path, path: &Path, before: &str, after: &str, 
 struct Written<'a> {
     /// `API_TOKEN`, or `HEADERS.Authorization`.
     at: String,
-    /// The name itself: `Authorization`.
-    name: &'a str,
     value: &'a str,
 }
 
@@ -225,17 +223,17 @@ struct Written<'a> {
 /// itself or under a key at any depth of one. A constant of test data, a body
 /// or a payload, is left out, as a recipe's admission leaves it out.
 fn credentials_written(prog: &vjs::Program) -> Vec<Written<'_>> {
-    fn walk<'a>(at: String, name: &'a str, hides: bool, value: &'a Value, out: &mut Vec<Written<'a>>) {
+    fn walk<'a>(at: String, hides: bool, value: &'a Value, out: &mut Vec<Written<'a>>) {
         match value {
-            Value::String(text) if hides && !text.is_empty() => out.push(Written { at, name, value: text }),
+            Value::String(text) if hides && !text.is_empty() => out.push(Written { at, value: text }),
             Value::Object(table) => {
                 for (key, value) in table {
-                    walk(format!("{at}.{key}"), key, record::key_hides(key), value, out);
+                    walk(format!("{at}.{key}"), record::key_hides(key), value, out);
                 }
             }
             Value::Array(items) => {
                 for (n, value) in items.iter().enumerate() {
-                    walk(format!("{at}.{n}"), name, false, value, out);
+                    walk(format!("{at}.{n}"), false, value, out);
                 }
             }
             _ => {}
@@ -245,21 +243,21 @@ fn credentials_written(prog: &vjs::Program) -> Vec<Written<'_>> {
     for entry in &prog.surface {
         let name = entry.name.as_str();
         if !name.contains("BODY") && !name.contains("PAYLOAD") {
-            walk(name.to_string(), name, record::key_hides(name), &entry.value, &mut out);
+            walk(name.to_string(), record::key_hides(name), &entry.value, &mut out);
         }
     }
     out
 }
 
-/// What is said of each, never with its value.
+/// What is said of each, never with its value. No name stands before a `=` or a
+/// `:`, which the masks would read as a pair.
 fn credential_words(written: &[Written]) -> Vec<String> {
     written
         .iter()
-        .map(|Written { at, name, .. }| {
-            let write = if at == name { format!("{name} = ") } else { format!("{name}: ") };
+        .map(|Written { at, .. }| {
             format!(
                 "{at} reads as a credential, and a file never holds one: store it (POST /secrets/set, \
-                 vejas_set_secret) and write {write}secret(\"path/key\")"
+                 vejas_set_secret) and give secret(\"path/key\") in its place"
             )
         })
         .collect()
@@ -1063,8 +1061,9 @@ mod tests {
         // a constant and a key, each said without its value
         let why = write(&src("\"made-up-plain-1\"", "\"made-up-plain-2\"", "a")).unwrap_err();
         assert!(why.starts_with("API_TOKEN reads as a credential, and a file never holds one: "), "{why}");
-        assert!(why.contains("write API_TOKEN = secret(\"path/key\")\nHEADERS.Authorization reads as "), "{why}");
-        assert!(why.ends_with("write Authorization: secret(\"path/key\")"), "{why}");
+        assert!(why.contains("give secret(\"path/key\") in its place\nHEADERS.Authorization reads as "), "{why}");
+        // the masks of what is said leave the words whole
+        assert_eq!(record::shown().text(&why, false), why);
         assert!(!why.contains("made-up"), "{why}");
         assert!(!path.exists());
         // an empty text, a number, a boolean, null, and test data are left

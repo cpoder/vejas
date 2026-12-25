@@ -783,7 +783,7 @@ mod template_tests {
         assert_eq!(
             why,
             "flows/a.vjs: TOKEN reads as a credential, and a file never holds one: store it (POST /secrets/set, \
-             vejas_set_secret) and write TOKEN = secret(\"path/key\")"
+             vejas_set_secret) and give secret(\"path/key\") in its place"
         );
         fs::write(root.join("templates/t/flows/a.vjs"), src("secret(\"${tenant_slug}/token\")")).unwrap();
         assert!(made(&root, json!({})).unwrap().contains("secret(\"acme/token\")"));
