@@ -135,6 +135,20 @@ in CI (a lightweight RabbitMQ container, like mosquitto for MQTT) is the peer's 
   One published before it and not confirmed yet is delivered twice, with the
   same `message_id` (at-least-once).
 
+## Amendment (2026-12-25): the source
+
+- The queue is its owner's: the source declares it passively and makes none.
+  Quorum queues and queues with arguments are read.
+- It takes 64 messages before it acks them. A message the bus may take later
+  stays in hand, so the queue's order holds: it is tried again, and no `nack`
+  is sent. At a stop the connection closes and the broker puts back what was
+  not acked, where it was.
+- AMQP's strings are bytes, and `amq-protocol-types` reads them as UTF-8 only.
+  A patched copy (`third_party/amq-protocol-types`) reads any other as `hex:`
+  and its bytes, so that everything behind it is read at its place.
+- The properties are headers on the bus, and a sink sends those a flow set as
+  properties (ADR-0042, ADR-0043). `amqp-user-id` is a source's only.
+
 ## Open questions (for review / the build)
 
 1. ~~The rustls-`IoStream` adapter — confirm the `Evented` delegation drives

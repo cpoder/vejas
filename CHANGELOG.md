@@ -719,6 +719,19 @@ the demo, of the book and of the e2e suites give the results they gave.
   or a `VEJAS_AMQP_COMPETING`, `_KEY_ROUTES` or `_DEDUPE_MESSAGE_ID` other
   than `1`, `true`, `0` or `false`, stops the start; `VEJAS_AMQP_WAIT_SECS`
   and `VEJAS_MQ_WAIT_SECS` take 1 to 3600 and nothing else.
+- **Breaking: the AMQP source reads a queue as its owner made it, in order,
+  with all that a message says.** It declares the queue passively: it makes
+  none, so a queue that is not there stops the start, and quorum queues and
+  queues with arguments are read. `VEJAS_AMQP_QUEUE` is required for a source.
+  It takes 64 messages at most before it acks them. A message the bus may take
+  later stays in hand and is tried again, and nothing behind it goes before
+  it. The properties (`content-type`, `content-encoding`, the `amqp-*` names)
+  go on the bus as headers, and a sink sends those a flow sets as properties;
+  decimals, lists, tables and bytes in application headers go too, and a
+  string that is not UTF-8 is read as `hex:` and its bytes. A source that
+  takes over a lease while the broker is down tries again instead of ending.
+  What changes: make the queues before the sources start; a flow that reads
+  `envelope.headers` now finds the properties among them.
 - **A flow that holds gives back in order what it took behind the message.**
   A flow that calls no system takes its messages in rounds. When it holds in
   one, on a call an edit just gave it or after dead letters in a row, it first

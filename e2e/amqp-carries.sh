@@ -29,8 +29,15 @@
 #  i) a message the bus can never store, over the server's limit or over a
 #     stream's own, goes to the queue's dead-letter exchange without a
 #     requeue and is a dead letter without its body; the next one is stored;
-#  j) a full stream: the message goes back to the queue after a pause that
-#     doubles, and is stored once the stream has room.
+#  j) a full stream: the message stays in hand, is tried again after a pause
+#     that doubles, and is stored once the stream has room.
+# And what a source reads:
+#  q) 200 messages while the stream refuses for a while: all of them, in order,
+#     none twice;
+#  r) a binary correlation_id among eight messages: all eight, and what is
+#     behind it is read at its place;
+#  s) a quorum queue and a queue with a TTL, as their owner made them;
+#  t) a queue that is not there stops the start, and is not made.
 #   e2e/amqp-carries.sh    (needs docker, nats-server and the nats CLI;
 #                           AMQP_BIN names the binary)
 set -uo pipefail
@@ -86,6 +93,50 @@ queued(){ # queue: how many messages RabbitMQ holds on it
 }
 waitqueued(){ # queue, count: at least that many are queued within 20 s
   for _ in $(seq 1 100); do [ "$(queued "$1")" -ge "$2" ] 2>/dev/null && return 0; sleep 0.2; done; return 1
+}
+publish(){ # queue, then a Python list of (body, properties): publish them
+  python3 - "$RPORT" "$1" "$2" <<'PY'
+import socket, struct, sys
+port, queue, messages = int(sys.argv[1]), sys.argv[2], eval(sys.argv[3])
+short = lambda b: bytes([len(b)]) + b
+sock = socket.create_connection(("127.0.0.1", port), timeout=20)
+read = sock.makefile("rb")
+def send(kind, channel, payload):
+    sock.sendall(struct.pack(">BHI", kind, channel, len(payload)) + payload + b"\xce")
+def method(channel, cls, mid, args=b""):
+    send(1, channel, struct.pack(">HH", cls, mid) + args)
+def expect(cls, mid):
+    kind, _, size = struct.unpack(">BHI", read.read(7))
+    got = struct.unpack(">HH", read.read(size + 1)[:4])
+    assert (kind, got) == (1, (cls, mid)), (kind, got)
+sock.sendall(b"AMQP\0\0\x09\1")
+expect(10, 10)
+method(0, 10, 11, struct.pack(">I", 0) + short(b"PLAIN") + struct.pack(">I", 12) + b"\0guest\0guest" + short(b"en_US"))
+expect(10, 30)
+method(0, 10, 31, struct.pack(">HIH", 1, 131072, 0))
+method(0, 10, 40, short(b"/") + short(b"") + b"\0")
+expect(10, 41)
+method(1, 20, 10, short(b""))
+expect(20, 11)
+method(1, 85, 10, b"\0")
+expect(85, 11)
+# the properties of this script, by their bit, in the order of the frame
+bits = {"correlation_id": 10, "message_id": 7, "timestamp": 6, "type": 5}
+for body, properties in messages:
+    body = body.encode()
+    flags, values = 1 << 12, b"\2"
+    for name, bit in bits.items():
+        if name in properties:
+            flags |= 1 << bit
+            value = properties[name]
+            values += struct.pack(">Q", value) if name == "timestamp" else short(value)
+    method(1, 60, 40, b"\0\0" + short(b"") + short(queue.encode()) + b"\0")
+    send(2, 1, struct.pack(">HHQH", 60, 0, len(body), flags) + values)
+    send(3, 1, body)
+    expect(60, 80)
+method(0, 10, 50, struct.pack(">H", 200) + short(b"") + struct.pack(">HH", 0, 0))
+expect(10, 51)
+PY
 }
 get(){ # stream, subject filter: each message as {subject, headers, body}, one per line (ON: the bus)
   python3 - "${ON:-$URL}" "$1" "$2" <<'PY'
@@ -170,7 +221,11 @@ cat > "$S/defs.json" <<'JSON'
   {"name": "e2e.tls", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}},
   {"name": "e2e.ten", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}},
   {"name": "e2e.one", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}},
-  {"name": "e2e.two", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}}],
+  {"name": "e2e.two", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}},
+  {"name": "e2e.order", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}},
+  {"name": "e2e.binary", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}},
+  {"name": "e2e.quorum", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {"x-queue-type": "quorum"}},
+  {"name": "e2e.ttl", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {"x-message-ttl": 3600000}}],
  "exchanges": [
   {"name": "e2e.routes", "vhost": "/", "type": "direct", "durable": true, "auto_delete": false, "internal": false, "arguments": {}},
   {"name": "e2e.dlx", "vhost": "/", "type": "fanout", "durable": true, "auto_delete": false, "internal": false, "arguments": {}}],
@@ -396,17 +451,17 @@ else
   ko "vx.e2e.big holds $(ON=$SURL stored vx.e2e.big), vs.e2e.small $(ON=$SURL IN=SMALL stored vs.e2e.small)"
 fi
 
-echo "── j) a full stream: the message goes back to the queue after a pause that doubles, then is stored"
+echo "── j) a full stream: the message stays in hand, is tried again after a pause that doubles, then is stored"
 nats -s $SURL pub vf.e2e.full 'already here' > /dev/null 2>&1
 nats -s $URL pub vx.e2e.feed.full '{"j":1}' > /dev/null 2>&1
 sleep 4
-pauses=$(grep -o "the bus did not take it (maximum messages exceeded.*it goes back to the queue, and comes again in [0-9.]*s" "$S/full.log" \
+pauses=$(grep -o "the bus did not take it (maximum messages exceeded.*it stays in hand, nothing behind it goes before it, and it is tried again in [0-9.]*s" "$S/full.log" \
   | grep -o "[0-9.]*s$" | tr '\n' ' ')
 case "$pauses" in
-  "0.5s 1.0s 2.0s " | "0.5s 1.0s 2.0s 4.0s ") ok "refused and sent back after pauses of $pauses" ;;
+  "0.5s 1.0s 2.0s " | "0.5s 1.0s 2.0s 4.0s ") ok "refused and tried again after pauses of $pauses" ;;
   *) ko "the pauses were: ${pauses:-none}; full: $(grep -v '^$' "$S/full.log" | tail -2)" ;;
 esac
-[ "$(queued e2e.full)" = 1 ] && ok "the message is still in RabbitMQ" || ko "e2e.full holds $(queued e2e.full)"
+[ "$(queued e2e.full)" = 1 ] && ok "the message is still RabbitMQ's, not acked" || ko "e2e.full holds $(queued e2e.full)"
 nats -s $SURL stream purge FULL -f > /dev/null 2>&1
 if ON=$SURL IN=FULL waitfor vf.e2e.full 1 200 && ON=$SURL get FULL vf.e2e.full | matches '"body": "{\\"j\\":1}"'; then
   ok "once the stream had room, the message is stored"
@@ -563,6 +618,51 @@ keep=$(queued e2e.keep)
   && ok "the queues hold what the sinks delivered" || ko "e2e.keep holds $(queued e2e.keep), e2e.one $(queued e2e.one)"
 nats -s $URL pub vx.e2e.keep '{"c":5}' > /dev/null 2>&1
 waitqueued e2e.keep $((keep + 1)) && ok "a sink goes on after the restart" || ko "e2e.keep holds $(queued e2e.keep); keep: $(tail -4 "$S/keep.log")"
+
+echo "── q) 200 messages while the stream refuses for a while: in order, none twice"
+nats -s $SURL stream add ORDER --subjects 'vo.>' --max-msgs 50 --discard new --defaults > /dev/null || ko "no ORDER stream"
+publish e2e.order '[("{\"q\":%d}" % n, {}) for n in range(1, 201)]' || ko "the 200 messages were not published"
+bridge order NATS_URL=$SURL VEJAS_SUBJECT_ROOT=vo VEJAS_AMQP_MODE=source VEJAS_AMQP_QUEUE=e2e.order VEJAS_AMQP_SUBJECT=vo.e2e.order
+for _ in $(seq 1 100); do grep -q "it stays in hand" "$S/order.log" && break; sleep 0.1; done
+sleep 1
+nats -s $SURL stream edit ORDER --max-msgs=-1 -f > /dev/null 2>&1 || ko "ORDER was not edited"
+ON=$SURL IN=ORDER waitfor vo.e2e.order 200 200; sleep 1
+ON=$SURL get ORDER vo.e2e.order > "$S/order.jsonl"
+python3 - "$S/order.jsonl" <<'PY' && grep -q "it stays in hand" "$S/order.log" && [ "$(queued e2e.order)" = 0 ] \
+  && ok "the 200 are stored in the queue's order, none twice" || ko "order: $(wc -l < "$S/order.jsonl") stored, $(queued e2e.order) queued; $(grep -v '^$' "$S/order.log" | tail -2 | cut -c1-240)"
+import json, sys
+got = [json.loads(json.loads(line)["body"])["q"] for line in open(sys.argv[1])]
+assert got == list(range(1, 201)), (len(got), got[:60])
+PY
+
+echo "── r) a binary correlation_id among eight: all eight, each property at its place"
+publish e2e.binary '[("{\"r\":%d}" % n, {"correlation_id": bytes.fromhex("9f1c2e4a7b3d4c558e21f0a1b2c3d4e5"), "message_id": b"m-5", "timestamp": 1797900000, "type": b"order.created"} if n == 5 else {}) for n in range(1, 9)]' \
+  || ko "the 8 messages were not published"
+bridge binary VEJAS_AMQP_MODE=source VEJAS_AMQP_QUEUE=e2e.binary VEJAS_AMQP_SUBJECT=vx.e2e.binary
+waitfor vx.e2e.binary 8 200
+get VEJAS vx.e2e.binary > "$S/binary.jsonl"
+python3 - "$S/binary.jsonl" <<'PY' && ok "the eight are stored, the binary one as hex: with its time and type" || ko "binary: $(cut -c1-300 "$S/binary.jsonl"); $(grep -v '^$' "$S/binary.log" | tail -2 | cut -c1-240)"
+import json, sys
+got = {json.loads(m["body"])["r"]: m["headers"] for m in map(json.loads, open(sys.argv[1]))}
+assert sorted(got) == list(range(1, 9)), sorted(got)
+assert got[5]["amqp-correlation-id"] == "hex:9f1c2e4a7b3d4c558e21f0a1b2c3d4e5", got[5]
+assert got[5]["amqp-type"] == "order.created" and got[5]["Vejas-Time"] == "1797900000000", got[5]
+PY
+
+echo "── s) a quorum queue and a queue with a TTL, as their owner made them"
+for q in quorum ttl; do
+  publish e2e.$q "[('{\"s\":\"$q\"}', {})]" || ko "nothing published on e2e.$q"
+  bridge $q VEJAS_AMQP_MODE=source VEJAS_AMQP_QUEUE=e2e.$q VEJAS_AMQP_SUBJECT=vx.e2e.$q
+done
+waitfor vx.e2e.quorum 1 200 && waitfor vx.e2e.ttl 1 200 \
+  && ok "both are read" || ko "quorum: $(tail -3 "$S/quorum.log"); ttl: $(tail -3 "$S/ttl.log")"
+
+echo "── t) a queue that is not there stops the start, and is not made"
+timeout 20 env NATS_URL=$URL VEJAS_AMQP_URL=$AURL VEJAS_AMQP_MODE=source VEJAS_AMQP_QUEUE=e2e.nothere \
+  VEJAS_AMQP_SUBJECT=vx.e2e.nothere "$BIN" > "$S/nothere.log" 2>&1
+code=$?
+[ $code = 1 ] && grep -q 'cannot read the queue "e2e.nothere", which its owner makes' "$S/nothere.log" && [ -z "$(queued e2e.nothere)" ] \
+  && ok "exit 1 with the queue's name, and no queue of that name" || ko "exit $code: $(tail -3 "$S/nothere.log")"
 
 dead=""; for b in "${!PID[@]}"; do alive "$b" || dead="$dead $b"; done
 [ -z "$dead" ] && ok "every bridge lives on" || ko "these bridges died:$dead"
