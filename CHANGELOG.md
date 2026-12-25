@@ -628,6 +628,17 @@ e2e suites give the results they gave.
     default in lower case (`priority = "P3"`, the service giving `priority`).
     `vjs-check`, the load of the flow and `vejas_write_flow` name each such
     flow, service and constant.
+- **Breaking: VejasScript computes numbers as they are written.**
+  `0.1 + 0.2` is `0.3`, `num("19.99") * 100` is `1999` and `round(1.005, 2)`
+  is `1.01`. An integer keeps all its digits, up to 18446744073709551615, in
+  a constant, in `num("…")`, in arithmetic and in a comparison. `0.0` and `0`
+  are one number in `==`, `!=`, `in` and a filter. A table is read by a number
+  as by its text (`LABELS[404]`, `404 in LABELS`). A float of 16 digits or
+  more, and an integer above that bound that an event brings, are rounded to
+  binary.
+  What to change: an integer literal that no number keeps is refused at load,
+  so write it as a text. `seen` and `remember` take `5` and `5.0` as one key,
+  `5`: a value remembered as `5.0` is seen once more.
 - **Breaking: a run fails on a field set in a value that has none**
   (`customer.email = x` where `customer` is a text, a number, a boolean or a
   list), and on an index that is a boolean, a list or a doc (`orders[x]`).

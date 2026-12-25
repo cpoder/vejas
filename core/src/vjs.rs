@@ -27,6 +27,7 @@
 // service starts with exactly its named arguments as pipeline and returns
 // its whole final pipeline.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -35,6 +36,9 @@ use serde_json::{json, Map, Number, Value};
 use vejas_connector::pull::subject_matches;
 use vejas_connector::subject;
 
+mod numbers;
+use numbers::num;
+
 // ───────────────────────────── lexer ─────────────────────────────
 
 #[derive(Clone, Debug, PartialEq)]
@@ -42,7 +46,7 @@ pub enum Tok {
     Ident(String),
     Str(String),
     FStr(Vec<FPart>),
-    Num(f64),
+    Num(Number),
     /// A number that something touches, and what to write: the parser refuses
     /// it where it meets it, and a reader of tokens takes it for a number.
     BadNum(String),
@@ -257,10 +261,19 @@ fn lex_number(src: &str, start: usize) -> Result<(Tok, usize), String> {
             end = run(digits, |c| c.is_ascii_digit());
         }
     }
-    let n = src[start..end].parse::<f64>().ok().filter(|n| n.is_finite()).ok_or_else(|| err_at(start, src, "bad number"))?;
+    let text = &src[start..end];
+    // an integer keeps its digits; a point or an exponent makes a float
+    let n = if text.bytes().all(|c| c.is_ascii_digit()) {
+        numbers::integer(text)
+    } else {
+        match text.parse::<f64>().map(num) {
+            Ok(Value::Number(n)) => Some(n),
+            _ => return Err(err_at(start, src, "bad number")),
+        }
+    };
     let touched = run(end, |c| c.is_ascii_alphanumeric() || c == b'_');
     let why = match b.get(end) {
-        _ if touched == end => return Ok((Tok::Num(n), end)),
+        _ if touched == end => return Ok((n.map_or_else(|| Tok::BadNum(numbers::too_long(text)), Tok::Num), end)),
         Some(b'_') => {
             let whole = src[start..run(end, |c| c.is_ascii_digit() || c == b'_' || c == b'.')].replace('_', "");
             format!("a number holds no `_`: write `{whole}`")
@@ -1850,7 +1863,7 @@ impl<'a> Parser<'a> {
             Tok::Str(_) | Tok::Num(_) | Tok::True | Tok::False | Tok::Null => {
                 let v = match &self.toks[self.i - 1].tok {
                     Tok::Str(s) => Value::String(s.clone()),
-                    Tok::Num(n) => num(*n),
+                    Tok::Num(n) => Value::Number(n.clone()),
                     Tok::True => Value::Bool(true),
                     Tok::False => Value::Bool(false),
                     _ => Value::Null,
@@ -1860,7 +1873,10 @@ impl<'a> Parser<'a> {
             Tok::BadNum(why) => Err(self.err_before(&why)),
             Tok::Minus => match self.next() {
                 Tok::BadNum(why) => Err(self.err_before(&why)),
-                Tok::Num(n) => Ok((num(-n), vec![], self.read_to())),
+                Tok::Num(n) => match numbers::minus_refusal(&n) {
+                    Some(why) => Err(self.err_before(&why)),
+                    None => Ok((numbers::neg(&n), vec![], self.read_to())),
+                },
                 _ => Err(self.err("expected number")),
             },
             Tok::LBrack => {
@@ -2118,7 +2134,7 @@ impl<'a> Parser<'a> {
 
     fn expr_here(&mut self, min_bp: u8) -> Result<(Expr, usize), String> {
         let (mut lhs, mut depth) = match self.next() {
-            Tok::Num(n) => (Expr::Lit(num(n)), 1),
+            Tok::Num(n) => (Expr::Lit(Value::Number(n)), 1),
             Tok::BadNum(why) => return Err(self.err_before(&why)),
             Tok::Str(s) => (Expr::Lit(Value::String(s)), 1),
             Tok::True => (Expr::Lit(Value::Bool(true)), 1),
@@ -2160,6 +2176,11 @@ impl<'a> Parser<'a> {
                 (Expr::Unary(UnOp::Not, Box::new(expr)), depth + 1)
             }
             Tok::Minus => {
+                if let Tok::Num(n) = self.peek() {
+                    if let Some(why) = numbers::minus_refusal(n) {
+                        return Err(self.err_before(&why));
+                    }
+                }
                 let (expr, depth) = self.expr_deep(UNARY)?;
                 (Expr::Unary(UnOp::Neg, Box::new(expr)), depth + 1)
             }
@@ -2668,14 +2689,6 @@ pub fn parse(src: &str) -> Result<Program, String> {
 
 // ───────────────────────────── eval ─────────────────────────────
 
-fn num(n: f64) -> Value {
-    if n.fract() == 0.0 && n.abs() < 9e15 {
-        Value::Number(Number::from(n as i64))
-    } else {
-        Number::from_f64(n).map(Value::Number).unwrap_or(Value::Null)
-    }
-}
-
 fn truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
@@ -2802,6 +2815,7 @@ pub fn window_of(text: &str) -> Result<std::time::Duration, String> {
 fn key_of(value: Value, what: &str, meter: &mut crate::budget::Meter) -> Result<String, String> {
     match value {
         Value::Null => Err(format!("{what} takes a key, and this one is null")),
+        Value::Number(n) => Ok(numbers::key(&n)),
         other => text_of(other, meter),
     }
 }
@@ -4498,9 +4512,9 @@ fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, Stri
             let v = v.get(&ctx.vars);
             match op {
                 UnOp::Not => Value::Bool(!truthy(v)),
-                UnOp::Neg => match v.as_f64() {
-                    Some(f) => num(-f),
-                    None => Value::Null,
+                UnOp::Neg => match v {
+                    Value::Number(n) => numbers::neg(n),
+                    _ => Value::Null,
                 },
             }
         }
@@ -4538,9 +4552,7 @@ fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, Stri
                 }
                 BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                     let ord = match (lv, rv) {
-                        (Value::Number(a), Value::Number(b)) => a
-                            .as_f64()
-                            .and_then(|x| b.as_f64().and_then(|y| x.partial_cmp(&y))),
+                        (Value::Number(a), Value::Number(b)) => numbers::order(a, b),
                         (Value::String(a), Value::String(b)) => {
                             meter.walk(a.len().min(b.len()))?;
                             Some(a.cmp(b))
@@ -4574,27 +4586,19 @@ fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, Stri
                         }
                         _ => Value::Bool(false),
                     },
-                    Value::Object(o) => match lv {
-                        Value::String(k) => {
-                            meter.walk(lookup_walk(k, o.len()))?;
-                            Value::Bool(o.contains_key(k))
-                        }
-                        _ => Value::Bool(false),
-                    },
+                    Value::Object(o) => {
+                        let k = match lv {
+                            Value::String(k) => Cow::Borrowed(k),
+                            Value::Number(n) => Cow::Owned(numbers::key(n)),
+                            _ => return Ok(Value::Bool(false)),
+                        };
+                        meter.walk(lookup_walk(&k, o.len()))?;
+                        Value::Bool(o.contains_key(k.as_str()))
+                    }
                     _ => Value::Bool(false),
                 },
-                BinOp::Sub | BinOp::Mul | BinOp::Div => match (lv.as_f64(), rv.as_f64()) {
-                    (Some(a), Some(b)) => match op {
-                        BinOp::Sub => num(a - b),
-                        BinOp::Mul => num(a * b),
-                        _ => {
-                            if b == 0.0 {
-                                Value::Null
-                            } else {
-                                num(a / b)
-                            }
-                        }
-                    },
+                BinOp::Sub | BinOp::Mul | BinOp::Div => match (lv, rv) {
+                    (Value::Number(a), Value::Number(b)) => numbers::compute(op, a, b),
                     _ => Value::Null,
                 },
                 _ => unreachable!(),
@@ -4740,6 +4744,7 @@ fn read_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Read, Strin
                 Read::At(name, mut path) => {
                     let seg = match (walk_to(&name, &path, ctx, engine)?, &k) {
                         (Some(Value::Object(_)), Value::String(s)) => Some(Seg::Key(s.clone())),
+                        (Some(Value::Object(_)), Value::Number(n)) => Some(Seg::Key(numbers::key(n))),
                         (Some(Value::Array(_)), Value::Number(n)) => item(n).map(Seg::Item),
                         _ => None,
                     };
@@ -4753,6 +4758,7 @@ fn read_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Read, Strin
                 }
                 Read::Got(b) => Read::Got(match (b, &k) {
                     (Value::Object(mut o), Value::String(s)) => o.remove(s).unwrap_or(Value::Null),
+                    (Value::Object(mut o), Value::Number(n)) => o.remove(&numbers::key(n)).unwrap_or(Value::Null),
                     (Value::Array(mut a), Value::Number(n)) => match item(n) {
                         Some(i) if i < a.len() => a.swap_remove(i),
                         _ => Value::Null,
@@ -4870,6 +4876,7 @@ fn equal(a: &Value, b: &Value, walked: &mut usize) -> bool {
             }
             x == y
         }
+        (Value::Number(x), Value::Number(y)) => numbers::order(x, y) == Some(std::cmp::Ordering::Equal),
         _ => a == b,
     }
 }
@@ -4909,7 +4916,7 @@ const CASED: usize = 256;
 /// together as text.
 fn add(l: Value, r: Value, meter: &mut crate::budget::Meter) -> Result<Value, String> {
     Ok(match (l, r) {
-        (Value::Number(a), Value::Number(b)) => num(a.as_f64().unwrap_or(0.0) + b.as_f64().unwrap_or(0.0)),
+        (Value::Number(a), Value::Number(b)) => numbers::compute(&BinOp::Add, &a, &b),
         (Value::Array(mut a), Value::Array(b)) => {
             // array concatenation: how lists are built in a loop
             a.extend(b);
@@ -4930,7 +4937,6 @@ fn add(l: Value, r: Value, meter: &mut crate::budget::Meter) -> Result<Value, St
 /// A value as text, as `text_of` gives it, read where it is: a text is
 /// not copied.
 fn text_ref<'v>(v: &'v Value, meter: &mut crate::budget::Meter) -> Result<std::borrow::Cow<'v, str>, String> {
-    use std::borrow::Cow;
     Ok(match v {
         Value::Null => Cow::Borrowed(""),
         Value::String(s) => Cow::Borrowed(s),
@@ -5017,7 +5023,13 @@ fn builtin(name: &str, args: &[&Value], meter: &mut crate::budget::Meter) -> Res
         "str" => Value::String(text_ref(arg(0), meter)?.into_owned()),
         "num" => match arg(0) {
             Value::Number(n) => Value::Number(n.clone()),
-            Value::String(s) => trimmed(s, meter)?.parse::<f64>().map(num).unwrap_or(Value::Null),
+            Value::String(s) => {
+                let text = trimmed(s, meter)?;
+                match numbers::integer(text) {
+                    Some(n) => Value::Number(n),
+                    None => text.parse::<f64>().map(num).unwrap_or(Value::Null),
+                }
+            }
             Value::Bool(b) => num(if *b { 1.0 } else { 0.0 }),
             _ => Value::Null,
         },
@@ -5064,15 +5076,14 @@ fn builtin(name: &str, args: &[&Value], meter: &mut crate::budget::Meter) -> Res
             }
             _ => Value::Null,
         },
-        "round" => match (arg(0).as_f64(), arg(1).as_f64()) {
-            (Some(v), Some(d)) => {
-                let f = 10f64.powi(d as i32);
-                num((v * f).round() / f)
-            }
-            (Some(v), None) => num(v.round()),
+        "round" => match arg(0) {
+            Value::Number(n) => numbers::round(n, arg(1).as_f64().map_or(0, |places| places as i32)),
             _ => Value::Null,
         },
-        "abs" => arg(0).as_f64().map(|f| num(f.abs())).unwrap_or(Value::Null),
+        "abs" => match arg(0) {
+            Value::Number(n) => numbers::abs(n),
+            _ => Value::Null,
+        },
         // The base64 of a text's UTF-8 bytes (ADR-0039): a value that is not
         // a string is read as `str` gives it, and null stays null.
         "base64" => match arg(0) {
@@ -5795,6 +5806,46 @@ end\n";
         assert_eq!(shape["sends"][0]["whole"], "event");
     }
 
+    #[test]
+    fn a_flow_computes_numbers_as_they_are_written() {
+        let event = json!({
+            "id": 1234567890123456789u64, "total": 100.0, "qty": 0.0, "code": 404, "one": 1.0,
+            "lines": [{"sku": "A", "qty": 0.0}, {"sku": "B", "qty": 2}],
+        });
+        let rows: &[(&str, Value)] = &[
+            ("out = [0.1 + 0.2, num(\"19.99\") * 100, round(1.005, 2), 1.1 - 1]", json!([0.3, 1999, 1.01, 0.1])),
+            ("out = [qty == 0, qty != 0, total == 100, num(total) == 100]", json!([true, false, true, true])),
+            ("out = [one in [1, 2], 1 in [one], [one] == [1], {a: one} == {a: 1}]", json!([true, true, true, true])),
+            ("out = lines[qty == 0].sku", json!(["A"])),
+            (
+                "ID = 1234567890123456789\nout = [id == ID, id == ID + 1, id + 0, num(\"1234567890123456789\"), abs(id), round(id), id > ID - 1]",
+                json!([true, false, 1234567890123456789u64, 1234567890123456789u64, 1234567890123456789u64, 1234567890123456789u64, true]),
+            ),
+            ("out = [18446744073709551615, -9223372036854775808]", json!([u64::MAX, i64::MIN])),
+            ("LEAST = -9223372036854775808\nout = [LEAST, -LEAST]", json!([i64::MIN, 9223372036854775808u64])),
+            ("out = [num(\"-9223372036854775808\"), num(\"18446744073709551616\")]", json!([i64::MIN, 18446744073709551616.0])),
+            ("L = {\"404\": \"not found\"}\nout = [L[code], L[404.0], 404 in L, code in L, 405 in L]", json!(["not found", "not found", true, true, false])),
+            ("t = {\"404\": {a: 1}}\nout = [t[code].a, {\"1\": 2}[one]]", json!([1, 2])),
+            ("out = [str(total), f\"{total}\", str(total + 0)]", json!(["100.0", "100.0", "100"])),
+        ];
+        for (src, out) in rows {
+            assert_eq!(value_of(src, &event).as_ref(), Ok(out), "{src}");
+        }
+        // an emit carries the digits, and what a flow passes on is not touched
+        let out = one_emit("emit \"vx.t\", {id: id + 1, total: total}", event);
+        assert_eq!(out.to_string(), r#"{"id":1234567890123456790,"total":100.0}"#);
+        // an integer that no number keeps does not load
+        for (src, digits) in [
+            ("x = 18446744073709551616", "18446744073709551616"),
+            ("x = -9223372036854775809", "-9223372036854775809"),
+            ("LIMIT = -9223372036854775809", "-9223372036854775809"),
+            ("x = f\"{ 100000000000000000000 }\"", "100000000000000000000"),
+        ] {
+            let refused = parse(src).err().unwrap_or_default();
+            assert!(refused.contains(&format!("{digits} has more digits than a number keeps: write it as a text")), "{src}: {refused}");
+        }
+    }
+
     fn one_emit(src: &str, event: Value) -> Value {
         let emits = eval_flow(src, event).expect("run");
         assert_eq!(emits.len(), 1, "expected exactly one emit");
@@ -6254,6 +6305,16 @@ HEADERS = {Authorization: f"Bearer {secret("orders/token")}"}
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Err(format!("no secret {reference}"))
         }
+    }
+
+    #[test]
+    fn an_id_of_19_digits_goes_into_a_url_whole() {
+        let (url, seen) = system(|_| (200, "{}", 0));
+        let prog = parse("o = invoke get_order(id: event.id + 0)\n").unwrap();
+        let root = declared("digits", &url, "");
+        run(&prog, &json!({"id": 1234567890123456789u64}), &mut live(root)).unwrap();
+        let sent = seen.lock().unwrap()[0].clone();
+        assert!(sent.starts_with("get /orders/1234567890123456789\n"), "{sent}");
     }
 
     #[test]

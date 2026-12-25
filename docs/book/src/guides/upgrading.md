@@ -109,6 +109,7 @@ Look at these yourself:
 - Exec commands have time limits, meaningful exit statuses 65, 75 and 77, a ready line, and no longer inherit `NATS_URL`: [exec bridges](../connectors/exec.md).
 - SAP needs `CONFIRM = true` and another sink command: [SAP](../connectors/sap.md). Salesforce needs `SF_OPERATION` and gives typed values: [Salesforce](../connectors/salesforce.md).
 - AMQP and IBM MQ want their queue or durable named, and `mqtt-out` adds the instance to its client id in a cluster: [brokers](../connectors/brokers.md).
+- Numbers compute as they are written, `0.0` is equal to `0`, a number reads a table, and `seen` takes `5.0` as `5`: [expressions](../reference/vejascript.md).
 - An empty secret is missing: [secrets](../concepts/secrets.md).
 - A number in the environment that is out of bounds stops the start: [bounds](../reference/env-vars.md#numbers-and-their-bounds). `VEJAS_CLUSTER` and `VEJAS_REQUIRE_APPROVAL` take `1`, `true`, `0` or `false`.
 - Governed mode needs two different tokens, the agent has its own, and an approval names the change it read: [governed mode](governed-mode.md).
