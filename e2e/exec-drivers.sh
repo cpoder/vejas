@@ -4,7 +4,8 @@
 # each record is on the bus, once and in order. Ten callers of an exec-rpc
 # program that also prints lines of its own each get their own answer. A
 # reload in the middle: each caller that waits is told. A sink's command that
-# ends with 65, 75 or 77, or says the part of a message that is left. A source
+# ends with 65, 75 or 77, or says the part of a message that is left. A sink's
+# command has its whole message though the runtime is killed -9. A source
 # whose command is told what the bus has (CONFIRM), with the bus stopped, a
 # SIGTERM and a kill -9. A command that ends with 77. A request that comes too
 # late.
@@ -192,6 +193,20 @@ CODE=$(post /dlq/replay '{"unit":"connector:part"}')
 [ "$CODE" = 200 ] && until_count part " $REST" 1 && [ "$(cut -d' ' -f1 "$S/runs.part" | sort -u | wc -l)" = 2 ] \
   && ok "its replay gives the command the rest alone, under another VEJAS_MESSAGE" || ko "replay $CODE: $(cat "$S/runs.part")"
 for name in dataerr tempfail noperm part; do rm "${C:?}/$name.vjs"; done; reload
+
+echo "== a sink's command and a kill -9 of the runtime"
+# waits before it reads, then writes down the size of what it read
+printf '# connector: whole\ndriver "exec-sink"\nCMD = "echo >> %s; sleep 1; wc -c >> %s"\nSUBJECT = "vx.whole"\n' \
+  "$S/began" "$S/sizes" > "$C/whole.vjs"
+: > "$S/began"; : > "$S/sizes"
+reload
+for _ in 1 2 3; do head -c 200000 /dev/zero | tr '\0' x | nats -s "$URL" pub vx.whole --force-stdin > /dev/null 2>&1; done
+for _ in $(seq 80); do [ -s "$S/began" ] && break; sleep 0.1; done
+kill -9 "$RT"; wait "$RT" 2>/dev/null; RT=""
+for _ in $(seq 80); do [ "$(wc -l < "$S/sizes")" -ge "$(wc -l < "$S/began")" ] && break; sleep 0.1; done
+SIZES=$(tr '\n' ' ' < "$S/sizes")
+[[ $SIZES =~ ^(200000\ )+$ ]] && ok "the command that ran on has its 200000 bytes" || ko "sizes read by the command: ${SIZES:-none}"
+rm "${C:?}/whole.vjs"; start
 
 echo "== a command that is told what the bus has"
 # prints the records it was not told of, keeps count of those it was, and when

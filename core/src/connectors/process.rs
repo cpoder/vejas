@@ -2,8 +2,13 @@
 //! credentials, in a process group of its own that a stop kills whole.
 
 use std::collections::BTreeSet;
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, Read, Seek, Write};
 use std::os::unix::process::CommandExt;
+#[cfg(not(target_os = "linux"))]
+use std::os::unix::fs::OpenOptionsExt;
+#[cfg(not(target_os = "linux"))]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Mutex, OnceLock};
@@ -227,7 +232,41 @@ impl Group {
     }
 }
 
-/// What `Group::fed` keeps of each output of its command: its callers read no
+/// The standard input of a command that must end: `data` in a file that has no
+/// name, written whole before the command starts and read from its beginning.
+/// However the runtime ends, the command has all of it.
+pub(super) fn input(data: &[u8]) -> io::Result<Stdio> {
+    let mut file = unnamed()?;
+    file.write_all(data)?;
+    file.rewind()?;
+    Ok(file.into())
+}
+
+/// A file in memory. A system may refuse one that could be executed
+/// (`vm.memfd_noexec`): it is then asked for one that cannot.
+#[cfg(target_os = "linux")]
+fn unnamed() -> io::Result<File> {
+    use nix::sys::memfd::{memfd_create, MFdFlags};
+    let made = |flags| memfd_create(c"vejas-input", MFdFlags::MFD_CLOEXEC | flags);
+    let file = match made(MFdFlags::empty()) {
+        Err(Errno::EACCES) => made(MFdFlags::from_bits_retain(libc::MFD_NOEXEC_SEAL)),
+        file => file,
+    };
+    Ok(file?.into())
+}
+
+/// A file of the temporary folder, removed as soon as it is open.
+#[cfg(not(target_os = "linux"))]
+fn unnamed() -> io::Result<File> {
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    let n = MADE.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("vejas-input-{}-{n}", std::process::id()));
+    let file = File::options().read(true).write(true).create_new(true).mode(0o600).open(&path)?;
+    std::fs::remove_file(&path)?;
+    Ok(file)
+}
+
+/// What `Group::output` keeps of each output of its command: its callers read no
 /// more, however much the command writes.
 pub(super) const KEPT: usize = 64 << 10;
 
@@ -258,24 +297,16 @@ fn first_of(mut pipe: impl Read, kept: usize) -> io::Result<Vec<u8>> {
 }
 
 impl Group {
-    /// The output and the status of a command that is fed `input` and must
-    /// end: past `within`, its whole group is killed. The input is written while
-    /// the output is read, so that a command may write what it reads. Beside
-    /// the output: how the writing went, and whether the time ran out. Both
-    /// outputs are read to their end; of stdout the first `kept` bytes are
-    /// returned, of stderr the last `KEPT`. No thread outlives the call.
-    pub(super) fn fed(
-        mut self,
-        input: &[u8],
-        within: Duration,
-        kept: usize,
-    ) -> io::Result<(Output, io::Result<()>, bool)> {
+    /// The output and the status of a command that must end: past `within`,
+    /// its whole group is killed, and the flag says so. Both outputs are read
+    /// to their end; of stdout the first `kept` bytes are returned, of stderr
+    /// the last `KEPT`. No thread outlives the call.
+    pub(super) fn output(mut self, within: Duration, kept: usize) -> io::Result<(Output, bool)> {
         let id = self.child.id();
-        let stdin = self.child.stdin.take();
         let stderr = self.child.stderr.take();
         let stdout = self.child.stdout.take();
         let (ended, runs) = mpsc::channel::<()>();
-        let (out, err, written, late) = std::thread::scope(|scope| {
+        let (out, err, late) = std::thread::scope(|scope| {
             // a thread that waits for the time, so that a command that ends
             // at once costs no wait. It is joined before the shell is reaped:
             // the id it kills is still this group's.
@@ -286,30 +317,27 @@ impl Group {
                 }
                 late
             });
-            // a thread to write and one to read the errors: a command may
-            // fill any of its three pipes before it goes on with another
-            let writer = scope.spawn(move || stdin.map_or(Ok(()), |mut pipe| pipe.write_all(input)));
+            // one to read the errors: a command may fill either of its pipes
+            // before it goes on with the other
             let errors = scope.spawn(move || stderr.map_or_else(Vec::new, |pipe| last_of(pipe, KEPT)));
             let out = stdout.map_or_else(|| Ok(Vec::new()), |pipe| first_of(pipe, kept));
-            let written = writer.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
             let err = errors.join().unwrap_or_default();
             self.until_ended();
             drop(ended);
-            (out, err, written, timer.join().unwrap_or(false))
+            (out, err, timer.join().unwrap_or(false))
         });
         let out = out?;
         let status = self.wait()?;
-        Ok((Output { status, stdout: out, stderr: err }, written, late))
+        Ok((Output { status, stdout: out, stderr: err }, late))
     }
 }
 
 /// A program that is run as it is, with no shell: in a group of its own, with
 /// nothing to read, to its end or for `within`, past which the whole group is
-/// killed. Its output as `Group::fed` returns it, and whether the time ran out.
+/// killed. Its output as `Group::output` returns it, and whether the time ran out.
 pub fn output_within(command: &mut Command, within: Duration, kept: usize) -> io::Result<(Output, bool)> {
     command.process_group(0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let (out, _, late) = Group::spawn(command)?.fed(b"", within, kept)?;
-    Ok((out, late))
+    Group::spawn(command)?.output(within, kept)
 }
 
 impl Drop for Group {
@@ -380,13 +408,27 @@ mod tests {
     }
 
     #[test]
-    fn of_a_command_that_is_fed_little_is_kept_however_much_it_writes() {
+    fn little_is_kept_of_what_a_command_writes_however_much() {
         let mut command = shell("echo first; head -c 1000000 /dev/zero; { head -c 1000000 /dev/zero; echo last; } >&2");
-        let group = Group::spawn(command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
-        let (out, written, late) = group.fed(b"", Duration::from_secs(60), KEPT).unwrap();
-        assert!(out.status.success() && written.is_ok() && !late);
+        let (out, late) = output_within(&mut command, Duration::from_secs(60), KEPT).unwrap();
+        assert!(out.status.success() && !late);
         assert_eq!((out.stdout.len(), out.stderr.len()), (KEPT, KEPT));
         assert!(out.stdout.starts_with(b"first\n") && out.stderr.ends_with(b"last\n"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_command_has_its_whole_input_from_its_start() {
+        let body: Vec<u8> = (0..1 << 20).map(|i| (i % 251) as u8).collect();
+        let twice = [&body[..], &body].concat();
+        for (cmd, data, out) in [
+            ("sleep 0.2; cat", &body[..], &body[..]),
+            ("cat /dev/stdin; cat /dev/stdin", &body[..], &twice[..]),
+            ("cat", &b""[..], &b""[..]),
+        ] {
+            let got = shell(cmd).stdin(input(data).unwrap()).output().unwrap();
+            assert!(got.status.success() && got.stdout == out, "{cmd}: {} bytes, {}", got.stdout.len(), got.status);
+        }
     }
 
     #[test]
