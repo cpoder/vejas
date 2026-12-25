@@ -2,10 +2,12 @@
 # A unit that fails says so, and says when it works again: a flow, an api flow,
 # a sink, a poll, a command, a rule and an MQTT source are each made to fail,
 # then to work again. For each: the word of its health and its last error in
-# /topology, the error in /events, and the gauge in /metrics.
+# /topology, the error in /events, and the gauge in /metrics. Then: a removed
+# flow leaves every list, a kafka-in with no broker is never `ok`, and with the
+# bus stopped each unit waits for it.
 #   e2e/unit-health.sh            (needs nats-server, the nats CLI, jq, docker)
 #   BIN=path/to/vejas-runtime e2e/unit-health.sh
-#   NATS_PORT HTTP_PORT SYSTEM_PORT BROKER_PORT: other ports than the usual ones
+#   NATS_PORT HTTP_PORT SYSTEM_PORT BROKER_PORT CLOSED_PORT: other ports than the usual ones
 set -uo pipefail
 cd "$(dirname "$0")/.."
 . e2e/lib.sh
@@ -14,12 +16,13 @@ BIN="${BIN:-$PWD/core/target/release/vejas-runtime}"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 NATS_PORT="${NATS_PORT:-28910}"; HTTP_PORT="${HTTP_PORT:-28920}"
 SYSTEM_PORT="${SYSTEM_PORT:-28930}"; BROKER_PORT="${BROKER_PORT:-28940}"
-ports_free "$NATS_PORT" "$HTTP_PORT" "$SYSTEM_PORT" "$BROKER_PORT" || exit 1
+CLOSED_PORT="${CLOSED_PORT:-28950}"
+ports_free "$NATS_PORT" "$HTTP_PORT" "$SYSTEM_PORT" "$BROKER_PORT" "$CLOSED_PORT" || exit 1
 export MOSQ_NAME="mosq-health-$BROKER_PORT"
 URL="nats://127.0.0.1:$NATS_PORT"; H="http://127.0.0.1:$HTTP_PORT"
 S=$(mktemp -d); R=$(mktemp -d)
-NP=""; RT=""; SYS=""
-trap '{ kill $RT $SYS $NP; wait; } 2>/dev/null; e2e/admission/brokers/mosquitto.sh stop "$BROKER_PORT"; rm -rf "$S" "$R"' EXIT
+NP=""; RT=""; SYS=""; WATCH=""
+trap '{ kill $WATCH $RT $SYS $NP; wait; } 2>/dev/null; e2e/admission/brokers/mosquitto.sh stop "$BROKER_PORT"; rm -rf "$S" "$R"' EXIT
 
 fail=0
 ok(){ echo "  ✓ $1"; }
@@ -80,6 +83,8 @@ printf 'driver "http-poll"\nURL = "http://127.0.0.1:%s/"\nSUBJECT = "vx.h.polled
 # it says nothing: a turn that ends well ends the row all the same
 printf 'driver "exec-source"\nCMD = "test ! -e %s/broken || { echo login refused >&2; exit 3; }"\nSUBJECT = "vx.h.command"\nINTERVAL_SECS = 1\n' "$S" > "$R/connectors/command.vjs"
 printf 'driver "mqtt-in"\nBROKER = "127.0.0.1:%s"\nTOPIC = "h/#"\nSUBJECT = "vx.h.mqtt"\nQOS = 1\nCLIENT_ID = "e2e-health"\n' "$BROKER_PORT" > "$R/connectors/sensor.vjs"
+# no broker listens there
+printf 'driver "kafka-in"\nBROKERS = "127.0.0.1:%s"\nTOPIC = "h"\nSUBJECT = "vx.h.kafka"\n' "$CLOSED_PORT" > "$R/connectors/events.vjs"
 cat > "$R/detects/orders.vpl" <<'VPL'
 connector Bus = nats (
     url: "ignored-by-vejas: the bus is NATS_URL"
@@ -100,6 +105,11 @@ for _ in $(seq 1 100); do nats -s "$URL" server check connection > /dev/null 2>&
 NATS_URL="$URL" VEJAS_ROOT="$R" VEJAS_HTTP_ADDR="127.0.0.1:$HTTP_PORT" "$BIN" > "$S/rt.log" 2>&1 & RT=$!
 # its memory's bucket takes no value of a mark's size: each mark is refused
 nats -s "$URL" kv add "VEJAS_SEEN_flow_keeps_$(printf flow:keeps | sha256sum | cut -c1-8)" --max-value-size=1 > /dev/null || ko "no bucket for flow:keeps"
+# every word of the kafka-in unit once its first attempt has failed
+(
+  until [ "$(field connector:events 'restarts > 0' 2>/dev/null)" = true ]; do sleep 0.2; done
+  while :; do field connector:events health 2>/dev/null; sleep 0.2; done
+) > "$S/kafka-words" & WATCH=$!
 for unit in flow:copy flow:keeps detect:orders; do
   until_is 20 running field "$unit" status || ko "$unit does not run"
 done
@@ -155,6 +165,55 @@ else
 fi
 
 [ "$(gauge vejas_unit_up connector:poll)" = 1 ] && ok "a unit that runs is up" || ko "vejas_unit_up"
+
+echo "== a removed flow"
+publish vx.h.in 'not json'
+until_is 15 failing field flow:copy health || ko "flow:copy does not fail"
+mv "$R/flows/copy.vjs" "$S/copy.vjs"
+curl -sf -m 5 -X POST "$H/reload" > /dev/null || ko "the reload"
+if until_is 10 "" field flow:copy name && [ -z "$(gauge vejas_unit_up flow:copy)" ]; then
+  ok "flow:copy is in no list"
+else
+  ko "flow:copy is still listed: $(field flow:copy health)"
+fi
+mv "$S/copy.vjs" "$R/flows/copy.vjs"
+curl -sf -m 5 -X POST "$H/reload" > /dev/null || ko "the reload"
+if until_is 10 ok field flow:copy health && [ "$(field flow:copy 'failures == 0 and .last_error == null and .last_error_at == null and .last_ok_at == null')" = true ]; then
+  ok "flow:copy put back has no past"
+else
+  ko "flow:copy put back: $(field flow:copy health), $(field flow:copy last_error)"
+fi
+
+echo "== a kafka-in with no broker"
+until_is 40 true field connector:events 'restarts >= 3' || ko "connector:events: $(field connector:events restarts) attempts failed"
+kill "$WATCH" 2>/dev/null; WATCH=""
+if [ -s "$S/kafka-words" ] && ! matches -x ok < "$S/kafka-words"; then
+  ok "connector:events is never ok"
+else
+  ko "connector:events: $(sort "$S/kafka-words" | uniq -c | tr '\n' ' ')"
+fi
+
+echo "== the bus is stopped"
+waiting="flow:copy detect:orders connector:deliver connector:poll connector:command connector:sensor"
+kill "$NP"; wait "$NP" 2>/dev/null
+for unit in $waiting; do
+  if until_is 6 waiting field "$unit" health && field "$unit" last_error | matches -F "the connection to the bus is down" &&
+    [ "$(field "$unit" 'failing_since != null')" = true ]; then
+    ok "$unit waits for the bus"
+  else
+    ko "$unit with the bus stopped: $(field "$unit" health), $(field "$unit" last_error)"
+  fi
+done
+bus() { curl -sf -m 2 "$H/topology" | jq -r .bus.connected; }
+[ "$(bus)" = false ] && [ "$(curl -sf -m 2 "$H/metrics" | grep '^vejas_bus_connected ')" = "vejas_bus_connected 0" ] &&
+  [ "$(field flow:answer health)" = ok ] && ok "the runtime says that the bus is away" || ko "the bus is away: $(bus)"
+sleep 2
+nats-server -js -sd "$S/nats" -a 127.0.0.1 -p "$NATS_PORT" >> "$S/nats-server.log" 2>&1 & NP=$!
+back=$SECONDS
+for unit in $waiting; do
+  until_is 10 ok field "$unit" health || ko "$unit after the bus is back: $(field "$unit" health), $(field "$unit" last_error)"
+done
+[ $((SECONDS - back)) -le 10 ] && [ "$(bus)" = true ] && ok "each is ok again" || ko "ok again after $((SECONDS - back)) s"
 
 [ "$fail" = 0 ] || { echo "--- runtime"; tail -40 "$S/rt.log"; }
 exit $fail

@@ -612,7 +612,13 @@ the demo, of the book and of the e2e suites give the results they gave.
   flows in `vejas_units`, and counts a source's events in
   `vejas_events_processed_total`. The control channel's `status` lists rules,
   gives the number of proposals that wait, and gives back the request's id, a
-  text or a number.
+  text or a number. While the bus is away a unit that needs it is `waiting`,
+  since the bus went away, and `/topology` and the status push say
+  `bus: {connected, since}`, with the gauge `vejas_bus_connected`. A connector
+  whose run ended with an error stays `failing` until a run works, and a
+  trouble of one message or record ends by itself after a minute. A unit whose
+  file is gone, or whose package is switched off, is in no list once its run
+  has ended. The panel says once that the bus does not answer.
 - **The panel says which unit does not work, and when it hears nothing.** The
   rail counts flows, connectors and rules that work and names the others,
   worst first, each a link to its page; rules are listed and drawn on the map.

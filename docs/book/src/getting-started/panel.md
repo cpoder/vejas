@@ -33,6 +33,12 @@ under it, worst first (`stopped`, `held`, `waiting`, `failing`, see
 [observability](../guides/observability.md)), each with the first line of its
 error and its age, and a link to its page.
 
+While the bus is away the menu says it once, "The bus does not answer since
+10:02", and does not name the units that only wait for it. Those that are
+stopped or held for another reason stay named. The page of a waiting unit says
+that the connection to the bus is down. A unit that was removed leaves the
+panel once its run has ended.
+
 When the runtime gives no answer twice in a row, a band at the top says since
 when, and what is shown is greyed. The page asks again every 5 seconds, then
 every 15, until it answers. When the bus does not answer, **To review** says so
