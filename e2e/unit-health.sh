@@ -73,6 +73,7 @@ http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_foreve
 
 mkdir -p "$R/flows" "$R/connectors" "$R/detects"
 printf 'source "vx.h.in"\nemit "vx.h.done", event\n' > "$R/flows/copy.vjs"
+printf 'source "vx.h.keep"\nremember "k" for "1h"\n' > "$R/flows/keeps.vjs"
 printf 'api "POST /answer"\nrespond event.status, {}\n' > "$R/flows/answer.vjs"
 printf 'driver "http-out"\nSUBJECT = "vx.h.out"\nURL = "http://127.0.0.1:%s/"\n' "$SYSTEM_PORT" > "$R/connectors/deliver.vjs"
 printf 'driver "http-poll"\nURL = "http://127.0.0.1:%s/"\nSUBJECT = "vx.h.polled"\nINTERVAL_SECS = 1\n' "$SYSTEM_PORT" > "$R/connectors/poll.vjs"
@@ -97,7 +98,9 @@ e2e/admission/brokers/mosquitto.sh start "$BROKER_PORT" > /dev/null || { echo "n
 nats-server -js -sd "$S/nats" -a 127.0.0.1 -p "$NATS_PORT" > "$S/nats-server.log" 2>&1 & NP=$!
 for _ in $(seq 1 100); do nats -s "$URL" server check connection > /dev/null 2>&1 && break; sleep 0.1; done
 NATS_URL="$URL" VEJAS_ROOT="$R" VEJAS_HTTP_ADDR="127.0.0.1:$HTTP_PORT" "$BIN" > "$S/rt.log" 2>&1 & RT=$!
-for unit in flow:copy detect:orders; do
+# its memory's bucket takes no value of a mark's size: each mark is refused
+nats -s "$URL" kv add "VEJAS_SEEN_flow_keeps_$(printf flow:keeps | sha256sum | cut -c1-8)" --max-value-size=1 > /dev/null || ko "no bucket for flow:keeps"
+for unit in flow:copy flow:keeps detect:orders; do
   until_is 20 running field "$unit" status || ko "$unit does not run"
 done
 for _ in $(seq 1 100); do grep -q "mqtt subscribed" "$S/rt.log" && break; sleep 0.1; done
@@ -134,6 +137,21 @@ docker exec -i "$MOSQ_NAME" mosquitto_pub -p "$BROKER_PORT" -q 1 -t h/a -m '{"n"
 for unit in flow:copy flow:answer detect:orders connector:deliver connector:poll connector:command connector:sensor; do
   works "$unit"
 done
+
+echo "== a new version of a flow"
+publish vx.h.keep '{"n":1}'
+if until_is 15 failing field flow:keeps health && field flow:keeps last_error | matches -F "remember: "; then
+  ok "flow:keeps says that its mark is not stored"
+else
+  ko "flow:keeps: $(field flow:keeps health), $(field flow:keeps last_error)"
+fi
+printf 'source "vx.h.keep"\nemit "vx.h.kept", event\n' > "$R/flows/keeps.vjs"
+curl -sf -m 5 -X POST "$H/reload" > /dev/null || ko "the reload"
+if until_is 20 ok field flow:keeps health && [ "$(field flow:keeps last_error)" = null ]; then
+  ok "flow:keeps started again is ok, with no last error"
+else
+  ko "flow:keeps started again: $(field flow:keeps health), $(field flow:keeps last_error)"
+fi
 
 [ "$(gauge vejas_unit_up connector:poll)" = 1 ] && ok "a unit that runs is up" || ko "vejas_unit_up"
 

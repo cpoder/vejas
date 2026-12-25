@@ -543,6 +543,7 @@ pub(crate) fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
         if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
             break;
         }
+        health::run_starts(&handle.spec.name);
         let began = Instant::now();
         // A panic put on a message, and what gives that message back.
         let mut on_message = false;
