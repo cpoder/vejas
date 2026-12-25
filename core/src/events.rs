@@ -18,7 +18,7 @@ const PER_UNIT: usize = 50;
 pub(crate) const RING_BYTES: usize = 32 << 20;
 
 /// An event of more than this is not kept: its entry says where the stream
-/// holds it. A smaller bound under a small ring (`Ring::whole`).
+/// holds it. A smaller bound under a small ring (`whole_under`).
 pub(crate) const EVENT_WHOLE: usize = 256 << 10;
 
 /// One hop of one unit.
@@ -30,6 +30,8 @@ pub(crate) struct Entry {
     error: Option<String>,
     emits: Vec<String>,
     preview: String,
+    /// The preview of a kept event, derived at the first read that shows it.
+    derived: OnceLock<String>,
     response: Option<String>,
     pub(crate) trace_id: Option<String>,
     span_id: Option<String>,
@@ -52,7 +54,9 @@ impl Entry {
     /// Its preview: the one given, or the start of the event it keeps.
     pub(crate) fn preview(&self) -> String {
         match &self.event {
-            Event::Kept(data) if self.preview.is_empty() => preview_of(Message::of(data).event()),
+            Event::Kept(data) if self.preview.is_empty() => {
+                self.derived.get_or_init(|| preview_of(Message::of(data).event())).clone()
+            }
             _ => self.preview.clone(),
         }
     }
@@ -142,12 +146,6 @@ impl Ring {
         Ring { units: HashMap::new(), bytes: 0, max }
     }
 
-    /// The most bytes an entry keeps of its event, and of the subjects it
-    /// emitted: `EVENT_WHOLE`, less when a unit's share is small.
-    fn whole(&self) -> usize {
-        EVENT_WHOLE.min(self.max / 8 / 4)
-    }
-
     /// Keep `entry` last in the ring of `unit`. The unit lets its oldest go
     /// past its count or its share; past the total, the unit that holds the
     /// most lets its oldest go.
@@ -190,16 +188,28 @@ impl UnitRing {
     }
 }
 
+/// What the rings of the process hold at most.
+fn ring_max() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        let set = env::var("VEJAS_EVENTS_MAX_BYTES").ok().and_then(|v| v.trim().parse().ok());
+        set.filter(|&n| n > 0).unwrap_or(RING_BYTES)
+    })
+}
+
+/// The most bytes an entry keeps of its event, and of the subjects it emitted,
+/// under a ring of `max`: `EVENT_WHOLE`, less when a unit's share is small.
+fn whole_under(max: usize) -> usize {
+    EVENT_WHOLE.min(max / 8 / 4)
+}
+
 static TRACES: OnceLock<Mutex<Ring>> = OnceLock::new();
 pub(crate) static TRACE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The ring, locked. Every message's hop waits on this lock.
 pub(crate) fn ring() -> std::sync::MutexGuard<'static, Ring> {
     TRACES
-        .get_or_init(|| {
-            let max = env::var("VEJAS_EVENTS_MAX_BYTES").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0);
-            Mutex::new(Ring::new(max.unwrap_or(RING_BYTES)))
-        })
+        .get_or_init(|| Mutex::new(Ring::new(ring_max())))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -281,8 +291,8 @@ pub fn record_trace_full(
     };
     health::event(unit, ok, error.as_deref());
     let seq = TRACE_SEQ.fetch_add(1, Ordering::SeqCst);
-    // the copy is made before the lock is taken for the second time
-    let whole = ring().whole();
+    // what is copied, and cut, before the lock is taken
+    let whole = whole_under(ring_max());
     let (event, preview) = match event {
         None => (Event::None, preview),
         Some((data, _)) if data.len() <= whole => (Event::Kept(data.into()), preview),
@@ -297,6 +307,7 @@ pub fn record_trace_full(
         error: error.map(|e| cut_to(e, whole / 4)),
         emits: first_of(emits, whole),
         preview,
+        derived: OnceLock::new(),
         response: response.map(|r| cut_to(r, whole / 4)),
         trace_id,
         span_id,
@@ -765,6 +776,7 @@ mod tests {
             error: None,
             emits,
             preview: String::new(),
+            derived: OnceLock::new(),
             response: None,
             trace_id: None,
             span_id: None,
