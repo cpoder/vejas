@@ -487,6 +487,10 @@ the demo, of the book and of the e2e suites give the results they gave.
   ends its pull requests on the bus, in three quarters of a second at most.
   The messages behind then go back first to last, for the next that asks, this
   instance or another (ADR-0040).
+- **A flow holds again after the bus was out of reach.** A hold that the bus
+  is away from for most of an ack wait ends, and the bus gives its message
+  again. The flow keeps that message and those after it in progress, and holds
+  them while their system is down (ADR-0040).
 - **A flow keeps the message it calls a system for, however long the call
   takes.** A flow that takes its messages one by one says that the one it runs
   is in progress, so a call may last longer than `VEJAS_ACK_WAIT_SECS`, and a

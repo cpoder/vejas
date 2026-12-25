@@ -229,9 +229,9 @@ impl Keeping {
 
     /// Say nothing more of what is kept: it is the flow's no more.
     pub(crate) fn forget(&mut self) {
-        self.now = None;
+        let now = self.now.take();
         let ran = std::mem::take(&mut self.ran);
-        self.let_go(ran);
+        self.let_go(now.into_iter().chain(ran));
     }
 }
 
@@ -366,4 +366,53 @@ pub(crate) fn in_a_row_event(js: &bus::JetStream, subj_root: &str, unit: &str, t
         over: false,
     };
     held.announce(js, subj_root, unit, transition);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    use super::*;
+
+    /// `cargo test flows::hold -- --ignored`: a `nats-server` of its own, on a
+    /// port that it chooses.
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_message_kept_after_one_that_was_lost_is_the_flows() {
+        std::env::set_var("VEJAS_ACK_WAIT_SECS", "1");
+        let store = std::env::temp_dir().join(format!("vejas-keeping-{}", std::process::id()));
+        let mut server = Command::new("nats-server")
+            .args(["-js", "-a", "127.0.0.1", "-p", "-1", "-sd"])
+            .arg(&store)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("nats-server on PATH");
+        let mut log = BufReader::new(server.stderr.take().unwrap()).lines().map_while(Result::ok);
+        let port: u16 = log
+            .by_ref()
+            .find_map(|l| l.split("Listening for client connections on ").nth(1)?.rsplit(':').next()?.trim().parse().ok())
+            .expect("the port nats-server listens on");
+        log.by_ref().find(|l| l.contains("Server is ready")).expect("nats-server ready");
+        std::thread::spawn(move || log.count());
+        let js = bus::connect(&format!("nats://127.0.0.1:{port}")).unwrap().jetstream();
+        js.add_stream(&bus::StreamConfig::bus("T", "vx")).unwrap();
+        js.publish("vx.in", "{}").unwrap();
+        let source = ["vx.in".to_string()];
+        js.create_pull_consumer_with("T", "keeping", &source, connectors::ack_wait(), None, None).unwrap();
+        let sub = js.pull_durable("T", "keeping", Some("vx.in")).unwrap();
+        let msg = sub.round_of(1).unwrap().next().unwrap();
+
+        let mut keeping = Keeping::default();
+        keeping.hold(&msg);
+        let _ = server.kill();
+        let _ = server.wait();
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(!keeping.ours(), "the bus was not heard from for an ack wait");
+        keeping.forget();
+        keeping.run(&msg);
+        assert!(keeping.ours());
+        let _ = std::fs::remove_dir_all(&store);
+    }
 }

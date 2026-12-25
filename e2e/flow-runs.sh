@@ -16,6 +16,10 @@
 #                    is not
 #   R5 window        the stream the runtime made drops copies for two minutes,
 #                    with an ack wait of 2 s
+#   R6 a hold        the bus is away for longer than the ack wait while a
+#                    message is held for a system that is down: the flow
+#                    holds it again, and it is out once when the system
+#                    answers
 #
 # Throwaway nats(-js)+runtime+system on their own ports; teardown by captured
 # PID.
@@ -49,9 +53,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# the system: /pay/stuck answers after a minute, /busy/* answers 503
-python3 - "$SYS_P" "$CALLS" <<'PY' &
-import sys, time
+# the system: /pay/stuck answers after a minute, /busy/* answers 503, and so
+# does /down/* while the file $DOWN is there
+DOWN="$WORK/down"
+python3 - "$SYS_P" "$CALLS" "$DOWN" <<'PY' &
+import os, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 class H(BaseHTTPRequestHandler):
     def do_POST(self):
@@ -60,7 +66,8 @@ class H(BaseHTTPRequestHandler):
             f.write(self.path + "\n")
         if self.path == "/pay/stuck":
             time.sleep(60)
-        self.send_response(503 if self.path.startswith("/busy") else 200)
+        down = self.path.startswith("/down") and os.path.exists(sys.argv[3])
+        self.send_response(503 if down or self.path.startswith("/busy") else 200)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", "2")
         self.end_headers()
@@ -76,12 +83,16 @@ service() { # NAME PATH SETTINGS
 }
 service pay pay ''
 service busy busy 'ATTEMPTS = 2\nDELAY_MS = 100\nWHEN_DOWN = "dead-letter"\n'
+service down down 'ATTEMPTS = 2\nDELAY_MS = 100\nPROBE_MAX_MS = 500\n'
+printf 'source "vxr.ship"\nr = invoke down(id: id)\nemit "vxr.shipped", {id: id}\n' > "$ROOT/flows/ship.vjs"
 printf 'source "vxr.orders"\nr = invoke pay(id: id)\nemit "vxr.paid", {id: id}\n' > "$ROOT/flows/pay.vjs"
 printf '# 0\nsource "vxr.quotes"\nr = invoke busy(id: id)\nemit "vxr.quoted", {id: id}\n' > "$ROOT/flows/quote.vjs"
 printf 'source "vxr.in"\nif seen(key):\n  emit "vxr.again", {key: key}\nelse:\n  emit "vxr.new", {key: key}\n  remember key for "1h"\nend\n' > "$ROOT/flows/once.vjs"
 
-"$NATSD" -js -sd "$WORK/js" -a 127.0.0.1 -p "$NATS_P" > /dev/null 2>&1 & NATS_PID=$!
-sleep 0.5
+start_nats() {
+  "$NATSD" -js -sd "$WORK/js" -a 127.0.0.1 -p "$NATS_P" > /dev/null 2>&1 & NATS_PID=$!
+  sleep 0.5
+}
 start_rt() {
   env VEJAS_ROOT="$ROOT" NATS_URL="$URL" VEJAS_STREAM=TRUNS VEJAS_SUBJECT_ROOT=vxr \
     VEJAS_HTTP_ADDR="127.0.0.1:$HTTP_P" VEJAS_ACK_WAIT_SECS=2 "$BIN" >> "$WORK/rt.log" 2>&1 &
@@ -118,6 +129,8 @@ for l in json.load(sys.stdin)["dead_letters"]:
         print(l["attempts"], l["last_error"])' "$1"
 }
 has_letter() { [ -n "$(letter "$1")" ]; }
+
+start_nats
 
 echo "R1 nothing kept"
 start_rt
@@ -169,6 +182,25 @@ eventually 30 is_stored vxr.paid 3 && ok "the orders behind it are out" || bad "
 [ "$(called /pay/second)" = 1 ] && [ "$(called /pay/third)" = 1 ] && ok "once each" || bad "second or third ran twice"
 no_mark() { "$NATS" -s "$URL" kv ls TRUNS_RUNS 2>&1 | matches -F 'No keys found'; }
 eventually 10 no_mark && ok "its mark is gone" || bad "a mark stays: $("$NATS" -s "$URL" kv ls TRUNS_RUNS 2>&1)"
+
+echo "R6 a hold"
+# the status of a flow, as /topology says it
+status() {
+  curl -s -m 5 "$API/topology" | python3 -c '
+import json, sys
+print(next(f["status"] for f in json.load(sys.stdin)["flows"] if f["name"] == sys.argv[1]))' "$1"
+}
+is_status() { [ "$(status "$1")" = "$2" ]; }
+: > "$DOWN"
+pub vxr.ship '{"id":"parcel"}'
+eventually 30 is_status ship held && ok "held" || bad "ship: $(status ship)"
+kill "$NATS_PID"; wait "$NATS_PID" 2>/dev/null
+sleep 3
+start_nats
+eventually 30 is_status ship held && ok "held again once the bus is back" || bad "ship: $(status ship)"
+rm "$DOWN"
+eventually 30 is_stored vxr.shipped 1 && ok "out once the system answers" || bad "shipped: $(stored vxr.shipped)"
+[ -z "$(letter flow:ship)" ] && ok "no letter" || bad "letter: $(letter flow:ship)"
 
 [ "$fail" = 0 ] && echo "PASS flow-runs" || echo "FAIL flow-runs"
 exit "$fail"
