@@ -196,8 +196,7 @@ pub(crate) fn forget(name: &str) {
 
 /// Since when the bus is away. It waits for nothing.
 pub(crate) fn bus_away() -> Option<u64> {
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
-    bus::away_since(&url)
+    bus::away_since(&vejas_connector::bus_url!())
 }
 
 /// A unit's health as `/topology` and `/metrics` give it.
