@@ -275,7 +275,9 @@ the demo, of the book and of the e2e suites give the results they gave.
   An offset that is a text is committed as it is: such a command is given the
   last record's own offset and must start after it. An offset that cannot be
   read is an error of the unit, which is started again. Each record needs an
-  offset of its own: two in a row with one are named on the log.
+  offset of its own: two in a row with one are named on the log. A stop of the
+  runtime waits for a record that the bus has not taken, and an offset that is
+  not stored is said.
 - **Breaking: `exec-source` ends a command after `TIMEOUT_SECS`**, 1 hour by
   default, its whole process group. Give a command that takes longer a higher
   value.

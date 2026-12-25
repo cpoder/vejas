@@ -17,6 +17,7 @@ use crate::connectors::drivers::lines::{self, Line};
 use crate::connectors::process::{shell, Group};
 use crate::connectors::schedule::{publish_waiting, First, Schedule, Through};
 use crate::connectors::{emit_to_dlq, Ctx, Died, Driver};
+use crate::units::Owing;
 
 //
 // The hot-add extension path for NEW connector types without recompiling the
@@ -226,12 +227,25 @@ fn kept(
     offset: Option<&str>,
     comes_again: bool,
 ) -> bool {
+    // a record the bus has not taken is owed an end: a stop of the process
+    // waits for it
+    let _owing = Owing::new(&ctx.name);
     let envelope = Envelope::default();
     let (why, waiting) = match publish_waiting(ctx, js, subject, record, &envelope, Duration::from_secs(1)) {
         Through::Stored => return true,
         Through::Refused(error) => (format!("publish to {subject}: {error}; the bus takes this record at no later try"), false),
         Through::Stopped(_) if comes_again => return false,
-        Through::Stopped(error) => (format!("publish to {subject}: {error}; the source was stopped while the record waited"), true),
+        Through::Stopped(error) => {
+            // said before the letter is tried, so that it is there whatever
+            // the bus does
+            eprintln!(
+                "[{}] the source was stopped while a record waited{}: {}",
+                ctx.name,
+                offset.map_or(String::new(), |offset| format!(", its offset is {}", excerpt(offset.as_bytes(), false))),
+                excerpt(record, false)
+            );
+            (format!("publish to {subject}: {error}; the source was stopped while the record waited"), true)
+        }
     };
     let from: Vec<(&str, &str)> = offset.map(|offset| ("offset", offset)).into_iter().collect();
     let mut pause = Duration::from_secs(1);
@@ -308,11 +322,25 @@ fn offsets_of(field: Option<&Value>) -> Option<(String, String)> {
 }
 
 /// Commit `pending` if the bus does not hold it yet. One that is not stored
-/// is tried again at the next commit.
-fn commit(store: &bus::Kv, key: &str, pending: &Option<String>, committed: &mut Option<String>) {
-    if let Some(offset) = pending.as_ref().filter(|_| pending != committed) {
-        if offset_put(store, key, offset).is_ok() {
+/// is tried again at the next commit, and is said at the first try, the
+/// second, the fourth and so on; `failed` counts them.
+fn commit(ctx: &Ctx, store: &bus::Kv, key: &str, pending: &Option<String>, committed: &mut Option<String>, failed: &mut u64) {
+    let Some(offset) = pending.as_ref().filter(|_| pending != committed) else { return };
+    match offset_put(store, key, offset) {
+        Ok(()) => {
             *committed = pending.clone();
+            if std::mem::take(failed) > 0 {
+                eprintln!("[{}] the offsets are stored again", ctx.name);
+                ctx.host.trouble(&ctx.name, None);
+            }
+        }
+        Err(e) => {
+            let why = format!("the offset is not stored ({e}): a restart would read again from the last one that was");
+            *failed += 1;
+            if failed.is_power_of_two() {
+                eprintln!("[{}] {why}", ctx.name);
+            }
+            ctx.host.trouble(&ctx.name, Some(&why));
         }
     }
 }
@@ -530,6 +558,7 @@ impl Driver for ExecStreamSource {
         let mut skipped = Skipped::default();
         let mut no_offset_said = false;
         let mut shared_offset_said = false;
+        let mut unstored = 0;
 
         while ctx.alive() {
             // resume from the last committed offset (or OFFSET_START on first run)
@@ -565,7 +594,7 @@ impl Driver for ExecStreamSource {
                 // cadence-based offset commit — keeps the KV put out of the per-record path
                 if last_commit.elapsed() >= commit_every {
                     if let (Some(store), Some(key)) = (&offset_store, &offset_kv) {
-                        commit(store, key, &pending, &mut committed);
+                        commit(ctx, store, key, &pending, &mut committed, &mut unstored);
                     }
                     last_commit = Instant::now();
                 }
@@ -606,7 +635,7 @@ impl Driver for ExecStreamSource {
             // drain/exit: flush the last published offset so a restart resumes
             // correctly — never lose acked progress.
             if let (Some(store), Some(key)) = (&offset_store, &offset_kv) {
-                commit(store, key, &pending, &mut committed);
+                commit(ctx, store, key, &pending, &mut committed, &mut unstored);
             }
 
             let Ran::Ended(status, _) = ran else { return Ok(()) };

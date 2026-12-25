@@ -61,10 +61,11 @@ on. A line is too long past 8 MiB, or past the largest message the server
 takes if that is more.
 
 A record that a command printed is on the bus, or is a dead letter, or
-comes again. One case is outside this: without `OFFSET_KV`, the lines that
-the command of an `exec-stream-source` had printed and that the source had
-not read yet are gone at a stop or a crash. Give it offsets to have them
-again.
+comes again. Only what the command prints again comes again: at a stop or a
+crash, the lines it had printed and that the source had not read or published
+are gone for an `exec-stream-source` without `OFFSET_KV`, which offsets
+prevent, and for a command that does not print the same lines again, one
+that empties a queue for instance.
 
 - While the bus does not take a record and may later (no answer, no leader,
   a full stream or account), the source tries it again after 1 s, 2 s, 4 s,
@@ -74,8 +75,9 @@ again.
   sealed stream, is a dead letter with the reason, and its offset when it has
   one. The letter keeps what fits of the record, to be read; it cannot be
   replayed. The source goes on.
-- A stop while a record waits ends the run. With offsets, the record is not
-  committed and the command prints it again. Without, it is a dead letter,
+- A stop while a record waits ends the run, and the stop of the runtime
+  waits for it, `VEJAS_STOP_SECS` at most. With offsets, the record is not
+  committed and the command prints it again. Without, the log names it and it is a dead letter,
   which a replay publishes; if the bus takes no letter either, the log names
   the record.
 
@@ -124,7 +126,10 @@ A record with no such field, or with another kind of value in it, moves no
 offset. The first one of a run is said on the log and as the unit's
 `last_error`. Before the first commit the command is given `OFFSET_START`
 (`end`). An offset that cannot be read is an error of the unit, which is
-started again: it never starts at `OFFSET_START` for that.
+started again: it never starts at `OFFSET_START` for that. An offset that was
+removed is one that was never committed: the command is given
+`OFFSET_START`. An offset that the bus does not store is said on the log and
+as `last_error` while the source goes on.
 
 ## The program of `exec-rpc`
 
