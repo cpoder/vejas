@@ -30,7 +30,7 @@ pub(crate) static HTTP_RPC: LazyLock<Vec<Setting>> = LazyLock::new(|| {
         setting("HEADERS", Kind::Fields, "the headers of the request: credentials go here, with secret()"),
         whole("TIMEOUT_MS", 1, DAY_MS, TIMEOUT_MS, "how long a call waits for its answer"),
         setting("ANSWERS", Kind::Statuses, "the statuses that are an answer; 200 to 299 when unset"),
-        setting("RETRY_ON", Kind::Statuses, "the statuses a later delivery may pass; 401, 407, 429 and 500 and over when unset"),
+        setting("RETRY_ON", Kind::Statuses, "the statuses a later delivery may pass, in place of 401, 407, 429 and 500 and over"),
     ];
     joined(&[&own, HOLD])
 });
