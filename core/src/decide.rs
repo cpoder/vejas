@@ -803,12 +803,28 @@ impl From<&str> for Refused {
     }
 }
 
+/// What an approval answers while a file that changed on the disk waits for a
+/// reload: ten units at most by name.
+fn unreloaded(names: &[String]) -> String {
+    let more = match names.len().saturating_sub(10) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    format!(
+        "files changed on the disk that no reload took yet, and approving would run them too: {}{more}. \
+         Reload (POST /reload), then read the change again",
+        names[..names.len().min(10)].join(", ")
+    )
+}
+
 /// Approve or reject a proposal (ADR-0024). An approval names the change the
 /// person read, `shown`, the SHA-256 of its text (`review`). It re-checks at
 /// execution: the rules, the baseline (TOCTOU: a race with a deploy or a
 /// promote resolves to `expired`, never to landing a change the evidence
 /// never saw), and the change approving makes now against the one shown. A
-/// mismatch expires the proposal, audited. Then it claims the proposal, moving
+/// mismatch expires the proposal, audited. While a file that changed on the
+/// disk waits for a reload ([`not_reloaded`]), the approval is refused (409)
+/// and the proposal stays pending. Then it claims the proposal, moving
 /// it to `approving` by a compare-and-set on the revision the checks read
 /// (ADR-0045 point 6): of two approvals, on this instance or another, one
 /// claims it and the other is refused with what it became. The claim names the
@@ -918,11 +934,21 @@ pub(crate) fn decide_proposal(
     if let Err(why) = change_checked(root, &target.path, &kind, &read.record["payload"], &target.before, &after) {
         return Err(left_open(&store, &read, &why));
     }
+    let writes = if clustered || target.runs_version { "version" } else { "file" };
+    // writing a file reloads, and a reload takes every file that changed: none
+    // but the change read may wait for one
+    let mut waiting = RELOADS.alone(|| not_reloaded(registry, root));
+    if writes == "version" {
+        let unit = flow_proc_name(root, &target.path);
+        waiting.retain(|name| *name == unit);
+    }
+    if !waiting.is_empty() {
+        return Err(Refused(409, unreloaded(&waiting)));
+    }
     // what it writes, audited before anything is written, and named by the
     // write that claims the proposal: the audit outlives the queue. When the
     // audit refuses the record, nothing moves
     let applies = versions::hash_content(&after);
-    let writes = if clustered || target.runs_version { "version" } else { "file" };
     let write = proposals::write_id();
     let intent = json!({
         "ts": now_secs(), "actor": decided_by, "kind": "proposal-approving", "proposal": id, "write": write,

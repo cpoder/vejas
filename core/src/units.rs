@@ -1581,6 +1581,28 @@ pub(crate) fn reload(registry: &Registry, root: &Path) -> Counts {
     RELOADS.reload(|| reload_now(registry, root))
 }
 
+/// The units a reload would start, start again or stop, by name: where the
+/// files are not what runs.
+pub(crate) fn not_reloaded(registry: &Registry, root: &Path) -> Vec<String> {
+    let not_running = packages_not_running(root);
+    let all = scan_packages(root, &not_running);
+    let not_loaded = unloaded(&all, &not_running);
+    // of two files that give one name, the last is kept, as a reload does
+    let wanted: HashMap<String, Spec> = all.into_iter().map(|spec| (spec.name.clone(), spec)).collect();
+    let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let runs_as_is = |spec: &&Spec| {
+        reg.get(&spec.name).is_some_and(|handle| {
+            !handle.removed.load(Ordering::SeqCst)
+                && handle.spec.mtime == spec.mtime
+                && handle.stop.load(Ordering::SeqCst) == not_loaded.contains_key(&spec.name)
+        })
+    };
+    let changed = wanted.values().filter(|spec| !runs_as_is(spec)).map(|spec| &spec.name);
+    let gone = reg.iter().filter(|(name, handle)| !wanted.contains_key(*name) && !handle.removed.load(Ordering::SeqCst));
+    let names: std::collections::BTreeSet<String> = changed.chain(gone.map(|(name, _)| name)).cloned().collect();
+    names.into_iter().collect()
+}
+
 /// Run the units the files give: a new unit, or one whose file changed,
 /// starts, and a unit whose file is gone stops. It waits on no run: a unit
 /// started takes nothing until the runs it replaces have ended

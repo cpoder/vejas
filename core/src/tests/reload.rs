@@ -486,3 +486,36 @@ fn a_helper_thread_has_ended_once_its_attempt_lets_it_go() {
     assert!(stop.load(Ordering::SeqCst), "told to stop");
     assert_eq!(pulls.load(Ordering::SeqCst), 1, "its last round has ended");
 }
+
+/// The units whose file is not what runs: a file changed, a new one and one
+/// gone, and neither a file as loaded nor a refused one.
+#[test]
+fn not_reloaded_names_what_a_reload_would_take() {
+    let root = std::env::temp_dir().join(format!("vejas-not-reloaded-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let write = |rel: &str, text: &str| {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    for rel in ["flows/a.vjs", "flows/b.vjs", "flows/kept.vjs", "packages/bad/flows/c.vjs"] {
+        write(rel, "source \"vx.in\"\n");
+    }
+    write("packages/bad/package.vjs", "enabled = (\n");
+    // as after a reload, with no thread: each unit loaded, the refused one stopped
+    let registry = Registry::default();
+    for spec in scan_all(&root) {
+        refuse_proc(&registry, spec, "as loaded".into());
+    }
+    for (name, handle) in registry.lock().unwrap().iter() {
+        handle.stop.store(name == "flow:bad:c", Ordering::SeqCst);
+    }
+    assert_eq!(not_reloaded(&registry, &root), Vec::<String>::new());
+
+    let later = std::time::SystemTime::now() + Duration::from_secs(5);
+    fs::File::options().write(true).open(root.join("flows/a.vjs")).unwrap().set_modified(later).unwrap();
+    fs::remove_file(root.join("flows/b.vjs")).unwrap();
+    write("flows/d.vjs", "source \"vx.in\"\n");
+    assert_eq!(not_reloaded(&registry, &root), ["flow:a", "flow:b", "flow:d"]);
+    fs::remove_dir_all(&root).unwrap();
+}

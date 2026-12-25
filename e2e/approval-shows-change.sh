@@ -34,6 +34,9 @@
 #     is kept under the file's name and takes its lock; one kept under another
 #     name expires when listed; a flow file that is a link stays a link, and
 #     approving writes the file it leads to; a link out of the root is refused;
+#   - while a file that changed on the disk waits for a reload, its own or
+#     another's, an approval is refused (409), /topology names the unit and the
+#     flow runs what it ran; after a reload the same proposal is approved;
 #   - a file moved after the proposal was made: approving it is refused, and
 #     the proposal expires, audited;
 #   - a proposal kept from before proposals carried their change expires,
@@ -513,8 +516,63 @@ cmp -s "$R/flows/route.vjs" "$S/route.vjs" && ok "the file holds the candidate, 
 audit | grep '"proposal-approved"' | grep "\"$ID\"" | matches '"diff_sha256"' \
   && ok "the approval's audit record names the SHA-256" || ko "the approval's audit record: $(audit | grep "\"$ID\"" | head -c 300)"
 
+reload(){ curl -s -o /dev/null -X POST -H "Authorization: Bearer $OPER" "$H/reload"; }
+# the units whose file is not what runs, as /topology names them
+waiting(){ curl -s -H "Authorization: Bearer $OPER" "$H/topology" | python3 -c 'import json, sys; print(",".join(json.load(sys.stdin)["not_reloaded"]))'; }
+# the sequence and the data of the last message flow:race emitted
+last_out(){
+  nats -s "$NATS" stream get VEJAS --last-for vx.race.out --json 2>/dev/null | python3 -c 'import base64, json, sys
+m = json.load(sys.stdin)
+print(m["seq"], json.dumps(json.loads(base64.b64decode(m["data"])), sort_keys=True))' 2>/dev/null
+}
+# what flow:race emits now, for a message of its own
+emits(){
+  local before now _
+  before=$(last_out)
+  nats -s "$NATS" pub vx.race.in '{}' > /dev/null 2>&1
+  for _ in $(seq 100); do
+    now=$(last_out)
+    [ "$now" != "$before" ] && { echo "${now#* }"; return; }
+    sleep 0.1
+  done
+  echo nothing
+}
+# an approval while a file waits for a reload, then after one: the unit that
+# waits, the proposal's id and the SHA-256 of its change
+held(){
+  local ran c
+  ran=$(emits)
+  cp "$R/flows/race.vjs" "$S/race.held"
+  c=$(approve "$2" "{\"diff_sha256\":\"$3\"}")
+  [ "$c" = 409 ] && grep -q "approving would run them too: $1\. Reload (POST /reload)" "$S/body" \
+    && ok "$1 changed: refused ($c), and named" || ko "approving while $1 waits: $c $(head -c 300 "$S/body")"
+  [ "$(waiting)" = "$1" ] && ok "/topology names it" || ko "/topology says $(waiting) waits"
+  [ "$(emits)" = "$ran" ] && cmp -s "$R/flows/race.vjs" "$S/race.held" \
+    && ok "nothing is written, and flow:race runs what it ran" || ko "flow:race ran $ran, and now $(emits)"
+  [ "$(fetch "$2")" = pending ] && ok "the proposal stays pending" || ko "the proposal is $(fetch "$2")"
+  reload
+  c=$(approve "$2" "{\"diff_sha256\":\"$3\"}")
+  [ "$c" = 200 ] && [ -z "$(waiting)" ] && ok "approved after a reload ($c)" || ko "after a reload: $c $(head -c 300 "$S/body")"
+}
+# the id of a proposal of flow:race's LEVEL into ID, the SHA-256 of its change into SHA
+level(){
+  ID=$(id_of "$(mcp vejas_propose "$(literal flows/race.vjs LEVEL - "$1")")")
+  fetch "$ID" > /dev/null
+  SHA=$(sha_of "$S/p.json")
+}
+
+echo "── a file changed on the disk and not reloaded: no approval runs it"
+sed -i 's/^LABEL = "plain"$/LABEL = "deployed"/' "$R/flows/race.vjs"
+level 7
+held flow:race "$ID" "$SHA"
+[ "$(emits)" = '{"label": "deployed", "level": 7}' ] && ok "the reload and the approval run both" || ko "flow:race emits $(emits)"
+level 8
+echo '# deployed' >> "$R/flows/over.vjs"
+held flow:over "$ID" "$SHA"
+
 echo "── the panel proposes over HTTP what vejas_propose takes, and a person approves it"
 printf '# flow: asked\nsource "vx.asked.in"\nLIMIT = 500\nemit "vx.asked.out", {limit: LIMIT}\n' > "$R/flows/asked.vjs"
+reload
 # curl's options: the headers, then the body
 ask(){ curl -s -o "$S/body" -w "%{http_code}" -X POST "${J[@]}" "$@" "$H/proposals"; }
 ASKED='{"kind":"set_literal","payload":{"file":"flows/asked.vjs","name":"LIMIT","key":null,"value":700}}'
