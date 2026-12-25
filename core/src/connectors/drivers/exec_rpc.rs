@@ -27,6 +27,10 @@ use crate::units::Owing;
 const TIMEOUT_MS: u64 = 30_000;
 const READY_MS: u64 = 5_000;
 
+/// Up to what a program that had said nothing when a request was late is given
+/// to say it is ready, at its next start.
+const READY_MOST: Duration = Duration::from_secs(60);
+
 /// How long a wait goes without a look at the stop flag and at the program.
 const LOOK: Duration = Duration::from_millis(250);
 
@@ -109,6 +113,8 @@ struct Program {
     /// Whether its ready line may still come: its first line, when that is no
     /// JSON or has `ready` true.
     first: bool,
+    /// Whether it has written anything since its start.
+    heard: bool,
     /// The lines that answered no request: the first one is named on the log,
     /// the others are counted until the program is let go.
     unasked: u64,
@@ -156,6 +162,7 @@ impl Program {
             cutter: Cutter::new(most),
             stale: false,
             first: true,
+            heard: false,
             unasked: 0,
             said: String::new(),
             name: name.to_string(),
@@ -189,6 +196,7 @@ impl Program {
         }
         match out.read(&mut self.chunk) {
             Ok(n) if n > 0 => {
+                self.heard = true;
                 (self.at, self.read) = (0, n);
                 return n;
             }
@@ -319,7 +327,12 @@ impl Program {
     /// Why a program gave no answer, as its caller is told.
     fn why(&mut self, silent: &Silent, within: Duration) -> String {
         match silent {
-            Silent::Late => format!("no answer within {} s", within.as_secs_f64()),
+            Silent::Late if self.heard => format!("no answer within {} s", within.as_secs_f64()),
+            Silent::Late => format!(
+                "no answer within {} s, and the command had said nothing since its start (READY_MS is how long its \
+                 ready line is awaited)",
+                within.as_secs_f64()
+            ),
             Silent::Ended => {
                 // a moment for the status of one that closed its output first
                 let until = Instant::now() + LOOK;
@@ -340,15 +353,21 @@ impl Program {
     }
 }
 
-/// A program that is ready, or served without saying so. None: the unit is to
-/// stop.
-fn started(ctx: &Ctx, settings: &Settings, most: usize) -> Result<Option<Program>, String> {
+/// The time a silent program is given at its next start: twice as long, up to
+/// `READY_MOST`, or what the manifest says if that is more.
+fn longer(ready: Duration) -> Duration {
+    (ready.max(Duration::from_millis(READY_MS)) * 2).min(READY_MOST).max(ready)
+}
+
+/// A program that is ready, or served without saying so after `within`. None:
+/// the unit is to stop.
+fn started(ctx: &Ctx, settings: &Settings, within: Duration, most: usize) -> Result<Option<Program>, String> {
     let mut program = Program::start(&ctx.name, settings, most)?;
-    match program.ready(ctx, settings.ready) {
+    match program.ready(ctx, within) {
         Ok(()) => Ok(Some(program)),
         Err(Silent::Stopped) => Ok(None),
         Err(silent) => {
-            let why = program.why(&silent, settings.ready);
+            let why = program.why(&silent, within);
             let said = std::mem::take(&mut program.said);
             Err(if said.is_empty() { why } else { format!("{why}, after: {said}") })
         }
@@ -393,6 +412,7 @@ fn serve(
     sub: &mut bus::Subscription,
     mut program: Program,
 ) -> Result<(), String> {
+    let mut ready = settings.ready;
     while ctx.alive() {
         let Ok(msg) = sub.next_timeout(Duration::from_millis(300)) else {
             // Idle timeout: notice if the child died so we restart.
@@ -435,9 +455,13 @@ fn serve(
                     Silent::Chatty => continue,
                     Silent::Late | Silent::Ended => {}
                 }
+                // one still starting is not to be stopped again at the same point
+                if matches!(silent, Silent::Late) && !program.heard {
+                    ready = longer(ready);
+                }
                 // what it would say next answers the request it left
                 drop(program);
-                let Some(next) = started(ctx, &settings, most)? else { break };
+                let Some(next) = started(ctx, settings, ready, most)? else { break };
                 program = next;
             }
         }
@@ -489,7 +513,7 @@ impl Driver for ExecRpc {
         // an answer is one message: no longer line is held
         let most = nc.jetstream().max_payload();
 
-        let Some(program) = started(ctx, &settings, most)? else { return Ok(()) };
+        let Some(program) = started(ctx, &settings, settings.ready, most)? else { return Ok(()) };
         eprintln!("[{}] exec-rpc: `{}` serving {subject}", ctx.name, settings.cmd);
 
         // Queue group (not a plain subscribe) so N clustered instances share the
@@ -510,7 +534,7 @@ impl Driver for ExecRpc {
     fn probe(&self, ctx: &Ctx) -> Result<String, String> {
         let settings = Settings::of(ctx)?;
         let most = bus::connect(&ctx.nats_url).map_or(PROBE_LINE, |nc| nc.jetstream().max_payload());
-        let mut program = started(ctx, &settings, most)?.ok_or("the connector is stopped")?;
+        let mut program = started(ctx, &settings, settings.ready, most)?.ok_or("the connector is stopped")?;
         let answer = program.ask(ctx, b"{\"op\":\"ping\"}\n".to_vec(), settings.within);
         let line = match answer {
             Ok(Line::Whole(line)) => line,
@@ -562,7 +586,7 @@ mod tests {
             within: Duration::from_secs(5),
             ready: Duration::from_millis(ready_ms),
         };
-        started(ctx, &settings, most).unwrap().unwrap()
+        started(ctx, &settings, settings.ready, most).unwrap().unwrap()
     }
 
     fn asked(ctx: &Ctx, program: &mut Program, request: &str) -> String {
@@ -682,10 +706,20 @@ mod tests {
     }
 
     #[test]
+    fn a_silent_program_is_given_longer_at_its_next_start() {
+        let secs = Duration::from_secs;
+        let starts: Vec<_> = std::iter::successors(Some(secs(5)), |ready| Some(longer(*ready))).take(6).collect();
+        assert_eq!(starts, [5, 10, 20, 40, 60, 60].map(secs));
+        assert_eq!(longer(Duration::ZERO), secs(10));
+        assert_eq!(longer(secs(90)), secs(90));
+    }
+
+    #[test]
     fn a_probe_of_a_program_that_never_answers_ends() {
         let ctx = ctx(json!({"CMD": "sleep 30", "READY_MS": 100, "TIMEOUT_MS": 200}));
         let began = Instant::now();
-        assert_eq!(ExecRpc.probe(&ctx).unwrap_err(), "ping failed: no answer within 0.2 s");
+        let why = ExecRpc.probe(&ctx).unwrap_err();
+        assert!(why.starts_with("ping failed: no answer within 0.2 s, and the command had said nothing"), "{why}");
         assert!(began.elapsed() < Duration::from_secs(5));
     }
 }

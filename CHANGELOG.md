@@ -282,12 +282,20 @@ the demo, of the book and of the e2e suites give the results they gave.
 - **Changed: `exec-source` keeps its schedule on the bus**, as a poll does: a
   restart waits for the unit's turn. Edit its manifest, a comment is enough,
   to have it run at once.
+- **Breaking: the first line of an `exec-rpc` program is its ready line only
+  if it is not JSON or has `"ready": true`.** A program that says
+  `{"status": "connected"}` when it is ready has to say
+  `{"status": "connected", "ready": true}`, or a line that is not JSON.
+- **Breaking: the start and the answers of an `exec-rpc` program have a time.**
+  Requests are served once the ready line came, or after `READY_MS` (5000),
+  and a program that has not answered after `TIMEOUT_MS` (30000) is stopped
+  and started again.
 - **Changed: each caller of `exec-rpc` gets the answer to its own request.** A
   request is read as JSON and written on one line; one that is not JSON is
-  answered `{"error": …}` and not given to the program. An answer is waited
-  for `TIMEOUT_MS` (30000): a program that is late, or ends, is stopped and
-  started again, and its caller is answered an error. The ready line is
-  optional and awaited `READY_MS` (5000). An answer larger than the bus takes
+  answered `{"error": …}` and not given to the program. When a program is
+  late, or ends, its caller is answered an error, and so are the callers that
+  wait when the connector stops. The ready line is optional. An answer larger
+  than the bus takes
   is answered an error. A line that no request is waiting for is dropped; the
   first one of each start is named on the log. The connector's test has the same bounds.
 - **Breaking: the command of an exec driver no longer inherits `NATS_URL`,

@@ -152,7 +152,9 @@ for line in sys.stdin:
   never taken for an answer. It is
   awaited `READY_MS` (5000), after which requests are served all the same.
   A program that takes longer to start spends the rest of its start within a
-  request's `TIMEOUT_MS`: raise `READY_MS` for it.
+  request's `TIMEOUT_MS`. If it had said nothing at all when that request is
+  late, its next start is given twice the time, up to a minute: a program
+  that takes up to a minute and a half to start is served with no setting.
   Instances of a cluster serve their share once their program is ready.
 - **A request** is JSON. It is written on one line: line breaks between its
   values become spaces. One that is not JSON, an empty one among them, is
