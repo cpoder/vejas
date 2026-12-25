@@ -950,7 +950,8 @@ fn evict_waiting(registry: &Registry, root: &Path, js: &bus::JetStream, store: &
         let waits = versions::said_of(root, path).ok()?.1?;
         Some((unit_rel(root, path)?, waits.revision))
     });
-    for (file, revision) in waiting.due(seen.collect(), Instant::now(), versions::EVICT_AFTER) {
+    let after = versions::evict_after(cluster::clustered());
+    for (file, revision) in waiting.due(seen.collect(), Instant::now(), after) {
         let unit = flow_proc_name(&root.join(&file));
         let Ok(baseline) = fs::read_to_string(root.join(&file)) else { continue };
         let Ok((_, versions::Outcome::Stale { parent, baseline, revision: now }, _)) =

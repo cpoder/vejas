@@ -16,7 +16,7 @@
 //! Reading a source changes nothing. `resolve_source` gives the overlay when it
 //! forked from the file it is handed, and the file otherwise; it deletes
 //! nothing. The version watch evicts a stale one once an instance has seen it
-//! wait for `EVICT_AFTER` (`evict`), on the revision it read, and audits it. It
+//! wait for `evict_after` (`evict`), on the revision it read, and audits it. It
 //! evicts an entry that is not the overlay of the file its key names
 //! (`evict_foreign`): the keys of an earlier release, once, at the
 //! changeover.
@@ -501,7 +501,13 @@ fn resolved(record: &Value, revision: u64, baseline: &str) -> (String, Outcome) 
 /// How long an instance sees a version wait, without a break, before it
 /// evicts it: in a deploy that replaces the instances one by one, the older
 /// ones are gone by then.
-pub const EVICT_AFTER: Duration = Duration::from_secs(600);
+const EVICT_AFTER: Duration = Duration::from_secs(600);
+
+/// How long a version waits before it is evicted. Without a cluster there is
+/// one instance and its file is the file: the version goes at once.
+pub fn evict_after(clustered: bool) -> Duration {
+    if clustered { EVICT_AFTER } else { Duration::ZERO }
+}
 
 /// Since when this instance has seen each file's version wait. Kept in memory:
 /// a restart counts again.
@@ -1062,6 +1068,9 @@ mod tests {
         assert!(at(11, &[("a", 3), ("b", 2)]).is_empty());
         assert!(at(20, &[("a", 3), ("b", 2)]).is_empty());
         assert_eq!(at(21, &[("a", 3), ("b", 2)]), ["a", "b"]);
+        // without a cluster, at once
+        assert_eq!((evict_after(true), evict_after(false)), (Duration::from_secs(600), Duration::ZERO));
+        assert_eq!(Waiting::default().due(vec![("a".into(), 1)], start, evict_after(false)).len(), 1);
     }
 
     #[test]
