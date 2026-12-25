@@ -374,6 +374,17 @@ the demo, of the book and of the e2e suites give the results they gave.
   Also: a `0` for a time or a count that needs one at least is refused;
   `ALLOW = []` allows no subject; `"true"` and `"false"` as texts are read as
   the switches they write (`TLS`, `ENVELOPE`).
+- **Breaking: a number of the environment has bounds, and the start refuses
+  one out of them.** A value that is no number, or out of the bounds that
+  [the environment variables](docs/book/src/reference/env-vars.md#numbers-and-their-bounds)
+  give, ends the runtime, or the MQ or AMQP bridge, with the variable's name.
+  No value, or an empty one, is the value unless set. A variable that begins
+  with `VEJAS_` and is within two letters of a name the runtime reads is named
+  on the log. What to change: give each variable a number within its bounds.
+  Among them: a time in seconds is at most a year (31536000), a stream's age
+  limit included; `VEJAS_ACK_WAIT_SECS` is from 0.1 to 86400, so leave it
+  unset for the server's 30 s; a `VEJAS_HTTP_*` value past its most is no
+  longer cut down to it.
 - **Breaking, the connector crate: `Driver` gives its `settings()`**, and
   `Config` holds them as `settings::read` gives them: `whole(key)` and
   `need(key)` in place of `u64_or`, `str_or`, `headers` and `env_vars`
@@ -424,6 +435,15 @@ the demo, of the book and of the e2e suites give the results they gave.
   run.** `ENABLED` is `true` or `false`; any other value, a manifest that does
   not parse or one that cannot be read refuses the package, and its units say
   why. What to change: write `ENABLED = true` or `ENABLED = false`.
+- **Breaking: `EXPORTS` is a list of texts, and a name close to a manifest's
+  two is refused.** Another kind of value, or `enabled`, `ENABLE` or `EXPORT`
+  in a `package.vjs`, refuses the package, and a call of one of its services
+  fails with the manifest's name. What to change: write `EXPORTS = ["a", "b"]`,
+  and spell the two names as they are.
+- **Breaking: a template is read inside its own folder.** A link in
+  `templates/<name>/` that leads out of it is not followed, and a folder is
+  gone into once. What to change: copy into the template what such a link
+  pointed at.
 - **Breaking: one route, one flow.** Of two routes that match a path, a
   literal segment wins over a parameter, from the left. Of two files with one
   verb and one shape, the first in the order of the files keeps the route and
