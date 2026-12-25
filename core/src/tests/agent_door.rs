@@ -22,7 +22,7 @@ fn in_governed_mode_mcp_takes_the_agents_credential_alone() {
     for given in [Some("human"), Some("agent "), None] {
         let (code, why) = governed(Some("agent"), given).unwrap_err();
         assert_eq!(code, 401, "{given:?}");
-        assert!(why.contains("<VEJAS_AGENT_TOKEN>"), "{why}");
+        assert!(why.contains("send VEJAS_AGENT_TOKEN as a bearer token"), "{why}");
     }
     // without the agent's credential, /mcp is closed, and says why
     for given in [Some("operator"), Some("agent"), None] {
