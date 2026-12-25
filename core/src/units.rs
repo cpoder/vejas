@@ -1169,7 +1169,9 @@ fn evict_waiting(registry: &Registry, root: &Path, js: &bus::JetStream, store: &
                 "unit": unit, "kind": "overlay-evicted", "reason": "superseded",
                 "file": file, "parent": parent, "baseline": baseline, "instance": lease::instance_id(),
             });
-            let _ = connectors::to_audit(js, &unit, &record);
+            if let Err(why) = connectors::to_audit(js, &unit, &record) {
+                audit_unwritten(&unit, &record, &why);
+            }
         }
     }
 }
@@ -1266,7 +1268,9 @@ pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
                 if let [file] = flow_files(&registry, &root, &unit).as_slice() {
                     record["file"] = json!(file);
                 }
-                let _ = connectors::to_audit(&js, &unit, &record);
+                if let Err(why) = connectors::to_audit(&js, &unit, &record) {
+                    audit_unwritten(&unit, &record, &why);
+                }
                 continue;
             }
             // map the key back to the flow whose file it names and restart it

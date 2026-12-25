@@ -380,8 +380,13 @@ fn record_door(unit: &str, record: &Value) {
         .map_err(|e| format!("NATS unreachable: {e}"))
         .and_then(|bus| connectors::to_audit(&bus.jetstream(), unit, record));
     if let Err(e) = written {
-        eprintln!("[vejas] audit: the {} record of {unit} was not written: {e}", record["kind"].as_str().unwrap_or("?"));
+        audit_unwritten(unit, record, &e);
     }
+}
+
+/// The log's line for a record the audit did not take.
+pub(crate) fn audit_unwritten(unit: &str, record: &Value, why: &str) {
+    eprintln!("[vejas] audit: the {} record of {unit} was not written: {why}", record["kind"].as_str().unwrap_or("?"));
 }
 
 /// What a door that changes a value, or tries a change, takes: the fields it
