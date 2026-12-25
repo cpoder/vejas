@@ -155,6 +155,8 @@ fn reads_as_credential(name: &str) -> bool {
 pub struct Missing {
     pub error: String,
     pub later: bool,
+    /// The store answered that the token may not read this path (Vault's 403).
+    pub refused: bool,
 }
 
 /// What a store says of a set it made: nothing, or what it could not do once
@@ -170,7 +172,7 @@ pub trait SecretStore: Send + Sync {
     /// The same, saying whether a later read may give it (ADR-0039): a store
     /// that can tell a read that failed from an answer says so.
     fn read(&self, reference: &str) -> Result<String, Missing> {
-        self.get(reference).map_err(|error| Missing { error, later: false })
+        self.get(reference).map_err(|error| Missing { error, later: false, refused: false })
     }
     /// Write a secret (rotation included). Write-only: a value that enters
     /// here is never rendered back by any surface. Backends that cannot
@@ -586,7 +588,7 @@ pub fn handed_out_generation() -> u64 {
 /// a boolean as its text. Empty is missing (`absent`); an object, a list or
 /// null is an error that names what holds it.
 fn held_text(held: Option<&Value>, at: impl Fn() -> String, absent: impl Fn() -> String) -> Result<String, Missing> {
-    let not_a_text = |what: &str| Err(Missing { error: format!("{} is {what}, not a text", at()), later: false });
+    let not_a_text = |what: &str| Err(Missing { error: format!("{} is {what}, not a text", at()), later: false, refused: false });
     match held {
         Some(Value::String(text)) if !text.is_empty() => Ok(text.clone()),
         Some(Value::Number(number)) => Ok(number.to_string()),
@@ -594,7 +596,7 @@ fn held_text(held: Option<&Value>, at: impl Fn() -> String, absent: impl Fn() ->
         Some(Value::Object(_)) => not_a_text("an object"),
         Some(Value::Array(_)) => not_a_text("a list"),
         Some(Value::Null) => not_a_text("null"),
-        Some(Value::String(_)) | None => Err(Missing { error: absent(), later: false }),
+        Some(Value::String(_)) | None => Err(Missing { error: absent(), later: false, refused: false }),
     }
 }
 
@@ -956,7 +958,7 @@ impl SecretStore for FileStore {
         references
             .iter()
             .map(|reference| {
-                let map = file.as_ref().map_err(|error| Missing { error: error.clone(), later: true })?;
+                let map = file.as_ref().map_err(|error| Missing { error: error.clone(), later: true, refused: false })?;
                 held_text(
                     map.get(*reference),
                     || format!("secret {reference:?} in {}", self.path.display()),
@@ -1036,25 +1038,36 @@ impl VaultStore {
 impl VaultStore {
     /// What Vault holds at a path, null when it says it has none. An error is
     /// no answer (a sealed or busy Vault, a refused token, a body that is not
-    /// Vault's), with whether Vault was not reached at all.
-    fn path(&self, path: &str) -> Result<Value, (String, bool)> {
+    /// Vault's), with how it failed.
+    fn path(&self, path: &str) -> Result<Value, (String, NoAnswer)> {
         let url = format!("{}/v1/{}/data/{}", self.addr, self.mount, path);
         // argv-safe: the token rides in an in-memory ureq header, never on argv
         let headers = [("X-Vault-Token".to_string(), self.token.clone())];
         let (code, body) = crate::connectors::http_request("GET", &url, &headers, None)
-            .map_err(|e| (format!("vault: {e}"), true))?;
+            .map_err(|e| (format!("vault: {e}"), NoAnswer::Unreached))?;
         match code {
             200..=299 => {
-                let mut read: Value = serde_json::from_slice(&body).map_err(|e| (format!("vault: bad response: {e}"), false))?;
+                let mut read: Value = serde_json::from_slice(&body).map_err(|e| (format!("vault: bad response: {e}"), NoAnswer::Other))?;
                 match read["data"]["data"].take() {
                     data @ Value::Object(_) => Ok(data),
-                    _ => Err((format!("vault: bad response reading {path:?}"), false)),
+                    _ => Err((format!("vault: bad response reading {path:?}"), NoAnswer::Other)),
                 }
             }
             404 if vaults_own_404(&body).is_some() => Ok(Value::Null),
-            _ => Err((vault_refused(code, "reading", path), false)),
+            403 => Err((vault_refused(code, "reading", path), NoAnswer::Refused)),
+            _ => Err((vault_refused(code, "reading", path), NoAnswer::Other)),
         }
     }
+}
+
+/// How a read of a path had no answer.
+#[derive(Clone, Copy, PartialEq)]
+enum NoAnswer {
+    /// Vault was not reached.
+    Unreached,
+    /// It says the token may not read the path.
+    Refused,
+    Other,
 }
 
 /// A 404 as Vault says it: nothing at the path, or its last version deleted.
@@ -1080,7 +1093,7 @@ impl SecretStore for VaultStore {
     }
     /// One request for each path, whatever the keys read at it.
     fn read_many(&self, references: &[&str]) -> Vec<Result<String, Missing>> {
-        let mut paths: HashMap<&str, Result<Value, String>> = HashMap::new();
+        let mut paths: HashMap<&str, Result<Value, (String, bool)>> = HashMap::new();
         // why Vault was not reached: its other paths are not asked for
         let mut unreached: Option<String> = None;
         references
@@ -1088,17 +1101,22 @@ impl SecretStore for VaultStore {
             .map(|reference| {
                 let (path, key) = reference
                     .rsplit_once('/')
-                    .ok_or_else(|| Missing { error: format!("secret ref {reference:?} must be path/key"), later: false })?;
+                    .ok_or_else(|| {
+                        let error = format!("secret ref {reference:?} must be path/key");
+                        Missing { error, later: false, refused: false }
+                    })?;
                 let held = paths.entry(path).or_insert_with(|| match &unreached {
-                    Some(why) => Err(why.clone()),
-                    None => self.path(path).map_err(|(why, not_reached)| {
-                        if not_reached {
+                    Some(why) => Err((why.clone(), false)),
+                    None => self.path(path).map_err(|(why, how)| {
+                        if how == NoAnswer::Unreached {
                             unreached = Some(why.clone());
                         }
-                        why
+                        (why, how == NoAnswer::Refused)
                     }),
                 });
-                let data = held.as_ref().map_err(|why| Missing { error: why.clone(), later: true })?;
+                let data = held.as_ref().map_err(|(why, refused)| {
+                    Missing { error: why.clone(), later: true, refused: *refused }
+                })?;
                 held_text(
                     data.get(key),
                     || format!("secret key {key:?} at {path:?}"),
@@ -1341,6 +1359,7 @@ mod tests {
             let (vault, served) = fake_vault(vec![answer(status, body)]);
             let missing = vault.read("kv/app/token").err().expect("no secret");
             assert_eq!(missing.later, later, "{status}: {}", missing.error);
+            assert_eq!(missing.refused, status.starts_with("403"), "{status}");
             served.join().unwrap();
         }
         let vault = VaultStore { addr: "http://127.0.0.1:9".into(), token: "t".into(), mount: "secret".into() };
