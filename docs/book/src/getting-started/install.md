@@ -18,8 +18,11 @@ docker run --rm --network none -v "$PWD/my-root:/w:ro" \
     ghcr.io/cpoder/vejas-runtime:latest vejas-runtime check /w
 ```
 
-Beside a NATS with JetStream on, that image is the whole runtime: mount your
-root, point `NATS_URL` at the bus, publish the ports.
+Beside a NATS with JetStream on (nats-server 2.10.25 or newer: an older one
+can pass over dead letters that it holds), that image is the whole runtime:
+mount your root, point `NATS_URL` at the bus, publish the ports. Everything a deployment
+must not lose is on the bus, so give that server a directory or a volume that
+stays ([what the bus keeps](../concepts/bus.md#what-the-bus-keeps)).
 
 ```bash
 docker run --rm -v "$PWD/my-root:/root" -e VEJAS_ROOT=/root \
@@ -45,6 +48,10 @@ This one runs the last release's image, so the first start takes seconds.
 `docker compose up --build` builds the image from the checkout instead, so it
 follows your working tree.
 
+What the bus keeps is in the volume `bus`: `docker compose down` leaves it, and
+`docker compose down -v` removes it. Coming from the file of 0.8.0, move it
+[first](../guides/upgrading.md#the-bus-of-docker-composeyml).
+
 The panel is at <http://localhost:8686>. The webhook entry listens on
 `:8787` — `POST /ingest/<subject>` publishes the JSON body on the bus.
 
@@ -52,7 +59,8 @@ The panel is at <http://localhost:8686>. The webhook entry listens on
 
 ```bash
 cargo build --release --manifest-path core/Cargo.toml
-nats-server -js &          # the only dependency
+# nats-server 2.10.25 or newer
+nats-server -js -sd ./bus &   # the only dependency, and where it keeps its data
 VEJAS_ROOT=./my-root core/target/release/vejas-runtime
 ```
 

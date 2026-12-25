@@ -664,10 +664,10 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
         }
         // a public runtime makes no stream to answer a read: none yet is none
         (tiny_http::Method::Get, "/dlq") if public::on() && !dlq_exists() => {
-            respond(request, 200, json!({"dead_letters": []}).to_string(), "application/json")
+            respond(request, 200, json!({"dead_letters": [], "letters": 0}).to_string(), "application/json")
         }
         (tiny_http::Method::Get, "/dlq") => match dlq_list(if public::on() { public::DEAD_LETTERS_SHOWN } else { 200 }) {
-            Ok(l) => respond(request, 200, json!({"dead_letters": l}).to_string(), "application/json"),
+            Ok((l, letters)) => respond(request, 200, json!({"dead_letters": l, "letters": letters}).to_string(), "application/json"),
             Err(e) => respond(request, 500, e, "text/plain"),
         },
         (tiny_http::Method::Post, "/dlq/replay") => {
@@ -1182,6 +1182,18 @@ fn of_the_code(root: &Path, json: String) -> String {
     serde_json::from_str(&json).map(|v| shown_paths(root, v).to_string()).unwrap_or_default()
 }
 
+/// An address that a later try may give: another process still holds it, or
+/// its network is not up yet.
+fn comes_later(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::AddrNotAvailable)
+}
+
+/// Why `addr` is none to serve on, now or later: asked as the runtime starts.
+pub(crate) fn wrong_address(addr: &str) -> Option<String> {
+    let e = std::net::TcpListener::bind(addr).err().filter(|e| !comes_later(e))?;
+    Some(format!("cannot listen on {addr}: {e}"))
+}
+
 pub(crate) fn serve_http(registry: Registry, root: PathBuf, addr: String) {
     let open_files = open_files_limit();
     let limits = http_limits(|k| env::var(k).ok(), open_files);
@@ -1195,14 +1207,26 @@ pub(crate) fn serve_http(registry: Registry, root: PathBuf, addr: String) {
         );
     }
     let per_address = limits.max_connections_per_address;
-    let server = match tiny_http::ConfigListenAddr::from_socket_addrs(addr.as_str())
-        .map_err(Into::into)
-        .and_then(|listen| tiny_http::Server::new(tiny_http::ServerConfig { addr: listen, ssl: None, limits }))
-    {
-        Ok(server) => server,
-        Err(err) => {
-            eprintln!("[vejas] cannot bind {addr}: {err}");
-            return;
+    let mut said = false;
+    let server = loop {
+        let made = tiny_http::ConfigListenAddr::from_socket_addrs(addr.as_str()).map_err(Into::into).and_then(|listen| {
+            tiny_http::Server::new(tiny_http::ServerConfig { addr: listen, ssl: None, limits: limits.clone() })
+        });
+        match made {
+            Ok(server) => break server,
+            Err(err) if err.downcast_ref::<std::io::Error>().is_some_and(comes_later) => {
+                if !std::mem::replace(&mut said, true) {
+                    eprintln!("[vejas] cannot listen on {addr}: {err}; tried again every second");
+                }
+                thread::sleep(Duration::from_secs(1));
+                if !RUNNING.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+            }
+            Err(err) => {
+                eprintln!("[vejas] cannot listen on {addr}: {err}");
+                return;
+            }
         }
     };
     if write_token().is_none() && beyond_loopback(&addr) && !public::on() {

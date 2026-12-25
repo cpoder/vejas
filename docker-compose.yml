@@ -2,7 +2,11 @@
 services:
   nats:
     image: nats:2.10-alpine
-    command: ["-js"]
+    # what the bus keeps is in the volume `bus`: `docker compose down` leaves it,
+    # `down -v` removes it (docs/book/src/concepts/bus.md)
+    command: ["-js", "-sd", "/data"]
+    volumes:
+      - bus:/data
     ports:
       - "4222:4222"
 
@@ -34,3 +38,6 @@ services:
       - ./connectors:/app/connectors
     depends_on:
       - nats
+
+volumes:
+  bus:

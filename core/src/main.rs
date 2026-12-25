@@ -50,6 +50,7 @@ mod secrets;
 mod signature;
 mod versions;
 mod vjs;
+mod waiting;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -103,6 +104,7 @@ use provision::*;
 use letters::*;
 use owed::*;
 use dlq_gauge::*;
+use waiting::*;
 use traces::*;
 use api::*;
 use mcp::*;
@@ -238,6 +240,10 @@ fn main() {
             "[vejas] VEJAS_TOKEN is set and holds nothing, which would leave every write open: \
              give it a value, or leave it out"
         );
+        std::process::exit(1);
+    }
+    if let Some(why) = wrong_address(&addr) {
+        eprintln!("[vejas] {why}");
         std::process::exit(1);
     }
     let hosts = env::var_os("VEJAS_HOSTS").unwrap_or_default();
@@ -394,6 +400,10 @@ fn main() {
     }
 
     background("dead-letter-queue", watch_dead_letter_queue);
+    {
+        let registry = registry.clone();
+        background("what-waits", move || watch_what_waits(&registry));
+    }
 
     // the proposal queue's bounds, then its records past their wait (ADR-0045
     // point 8); a public runtime takes no proposal
@@ -408,7 +418,17 @@ fn main() {
         thread::spawn(move || serve_http(registry, root, addr));
     }
 
+    let mut server_judged = false;
     while RUNNING.load(Ordering::SeqCst) {
+        // once, as soon as the bus says which server it is
+        if !server_judged {
+            if let Some(version) = bus::server_version(&vejas_connector::bus_url!()) {
+                server_judged = true;
+                if let Some(line) = health::server_too_old(&version) {
+                    eprintln!("{line}");
+                }
+            }
+        }
         thread::sleep(Duration::from_millis(300));
         // what large messages left with the allocator, once they have passed
         if vejas_connector::large::due() {

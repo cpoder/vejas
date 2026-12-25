@@ -64,7 +64,8 @@ token endpoint's takes 64 KiB.
 A sink does what a flow does while a system it calls is down
 ([the hold](composition.md#while-a-system-is-down-the-hold), ADR-0040): it
 keeps its message, tries again until the system answers, and goes on in
-order. The messages behind it wait on the bus. What a sink does with a
+order. The messages behind it wait on the bus, as long as the stream keeps them
+([its limits](../guides/observability.md#what-waits-near-the-streams-limits)). What a sink does with a
 message depends on what its system said of it:
 
 | What the system said | What the sink does |
@@ -230,7 +231,7 @@ its protocol has a place, and says where it has none:
 
 | Connector | Key | Headers | Time | Emit id |
 |---|---|---|---|---|
-| `http-out` | no | request headers (the manifest's `HEADERS` win, and a URL's user and password count as its `Authorization`; `Host`, `Content-Length`, `Expect` and the hop-by-hop headers never come from a message, nor one whose name reads as a credential unless `FORWARD_HEADERS` names it, and a header it leaves out is refused at load when a flow names it, else named on the hop and once on the log; a value that is not ASCII is a dead letter at once) | no | no |
+| `http-out` | no | request headers (the manifest's `HEADERS` win; a user and a password in the URL are sent as `Authorization`, each read without its percent escapes: `p%40ss` is `p@ss`; `Host`, `Content-Length`, `Expect` and the hop-by-hop headers never come from a message, nor one whose name reads as a credential unless `FORWARD_HEADERS` names it, and a header it leaves out is refused at load when a flow names it, else named on the hop and once on the log; a value that is not ASCII is a dead letter at once) | no | no |
 | `exec-sink` | `VEJAS_KEY` | `VEJAS_HEADERS`, a JSON doc | `VEJAS_TIME`, ms | `VEJAS_EMIT_ID` |
 | `mqtt-out`, `slack-out` | no | no | no | no |
 | AMQP (standalone) | the routing key, with `VEJAS_AMQP_KEY_ROUTES=1` on the exchange `VEJAS_AMQP_EXCHANGE` names, published as mandatory | application headers | `timestamp`, seconds, from 1970 | `message_id`, its SHA-256 past 255 bytes |
@@ -435,7 +436,7 @@ its URL names are its own.
 | `TOPIC` | a text | needed | the topic |
 | `SUBJECT` | a text | needed | the subject on this side |
 | `QOS` | a whole number, 0 to 1 | `1` | the quality of service |
-| `CLIENT_ID` | a text |  | vejas-<unit> when unset; in a cluster a sink adds its instance's name |
+| `CLIENT_ID` | a text |  | `vejas-` and the unit's name when unset; in a cluster a sink adds its instance's name |
 | `USERNAME` | a text |  | the user |
 | `PASSWORD` | a text |  | its password, given with secret() |
 | `KEEPALIVE_SECS` | a whole number, 1 to 65535 | `30` | the keepalive of the session |
@@ -449,7 +450,7 @@ its URL names are its own.
 | `TOPIC` | a text | needed | the topic |
 | `SUBJECT` | a text | needed | the subject on this side |
 | `QOS` | a whole number, 0 to 1 | `1` | the quality of service |
-| `CLIENT_ID` | a text |  | vejas-<unit> when unset; in a cluster a sink adds its instance's name |
+| `CLIENT_ID` | a text |  | `vejas-` and the unit's name when unset; in a cluster a sink adds its instance's name |
 | `USERNAME` | a text |  | the user |
 | `PASSWORD` | a text |  | its password, given with secret() |
 | `KEEPALIVE_SECS` | a whole number, 1 to 65535 | `30` | the keepalive of the session |

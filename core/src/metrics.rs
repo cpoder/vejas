@@ -693,6 +693,7 @@ pub fn render(gauges: &[Gauge]) -> String {
     }
 
     crate::queue_metrics(&mut out, esc);
+    crate::waiting_metrics(&mut out, esc);
 
     out.push_str("# HELP vejas_emit_duplicates_total Emits of a flow, or alerts of a detect unit, that the stream dropped for a duplicate of one it holds, by their id (ADR-0043).\n");
     out.push_str("# TYPE vejas_emit_duplicates_total counter\n");
@@ -1164,7 +1165,8 @@ fn export(agent: &ureq::Agent, config: &ExportConfig, body: &str) -> Result<u64,
     const ATTEMPTS: u32 = 4;
     let mut backoff = Duration::from_millis(500);
     for attempt in 1..=ATTEMPTS {
-        let mut request = agent.post(&config.url).set("content-type", "application/json");
+        let request = agent.post(&config.url).set("content-type", "application/json");
+        let mut request = crate::connectors::authorized(request, &config.url, &config.headers);
         for (k, v) in &config.headers {
             request = request.set(k, v);
         }

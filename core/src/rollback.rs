@@ -155,6 +155,9 @@ pub(crate) fn rolled_back(records: &[Value], asked: &Asked) -> Result<Back, Stri
         return Err(format!("nothing to roll back: the audit holds no earlier promote of {what} that still stands{among}"));
     }
     let was = vjs::get_literal(runs, name, key);
+    let pair = paired(runs, name, key) || paired(on_file, name, key);
+    // what the audit would keep of a value, to compare it with what it kept
+    let kept = |field: &str, value: &Value| masked(&json!({"name": name, "key": audit, field: value, "pair": pair}))[field].clone();
     // a promote whose value of before the flow holds is undone already: the
     // one before it is taken back. A value the audit did not keep is no guess.
     let (target, restored) = loop {
@@ -170,16 +173,25 @@ pub(crate) fn rolled_back(records: &[Value], asked: &Asked) -> Result<Back, Stri
             Some(restorable(target, name, row).or_else(|why| {
                 // a value the audit did not keep is the file's where a version
                 // has no older step and the file's reads the same to the audit
-                let kept = |value: &Value| {
-                    let pair = paired(runs, name, key) || paired(on_file, name, key);
-                    masked(&json!({"name": name, "key": audit, "before": value, "pair": pair}))["before"] == target["before"]
-                };
-                vjs::get_literal(on_file, name, key).filter(|value| versioned && standing.is_empty() && kept(value)).ok_or(why)
+                let same = |value: &Value| kept("before", value) == target["before"];
+                vjs::get_literal(on_file, name, key).filter(|value| versioned && standing.is_empty() && same(value)).ok_or(why)
             })?)
         };
-        if was != restored {
+        let undone = match (&was, &restored) {
+            (Some(was), Some(restored)) => vjs::same(was, restored),
+            (was, restored) => was.is_none() && restored.is_none(),
+        };
+        if undone {
+            continue;
+        }
+        // only what this promote wrote is taken back
+        if was.as_ref().is_some_and(|was| vjs::same(&kept("after", was), &target["after"])) {
             break (target, restored);
         }
+        return Err(format!(
+            "nothing to roll back: {what} holds a value that no promote of it wrote: the file changed since \
+             (a deploy, an edit on the disk). Promote the value you want"
+        ));
     };
     let mut source = match (&restored, key) {
         (Some(value), _) => vjs::set_literal(runs, name, key, value)?,
@@ -461,9 +473,48 @@ mod tests {
     }
 
     #[test]
-    fn a_value_edited_by_hand_since_is_what_was() {
-        let got = back(&[promote(1, 2)], &price(40), &price(40), false, true).unwrap();
-        assert_eq!((got.restored, got.was, got.source), (Some(json!(1)), Some(json!(40)), price(1)));
+    fn a_value_that_no_promote_wrote_is_left() {
+        let refused = "nothing to roll back: PRICE holds a value that no promote of it wrote";
+        for versioned in [false, true] {
+            let why = back(&[promote(1, 2)], &price(40), &price(40), versioned, true).unwrap_err();
+            assert!(why.starts_with(refused), "{why}");
+        }
+        // a deploy's value between two promotes: the newer is taken back, and
+        // the older one's value was never put in place of the deploy's
+        let records = [promote(1, 2), promote(7, 8), rollback(8, 7)];
+        let why = back(&records, &price(7), &price(7), false, true).unwrap_err();
+        assert!(why.starts_with(refused), "{why}");
+    }
+
+    #[test]
+    fn a_deploy_that_keeps_the_promoted_value_is_taken_back() {
+        let deployed = format!("{}# deployed\n", price(2));
+        let got = back(&[promote(1, 2)], &deployed, &deployed, false, true).unwrap();
+        assert_eq!((got.restored, got.was), (Some(json!(1)), Some(json!(2))));
+        // two numbers are one by their value
+        let got = back(&[promote(1, 2)], "PRICE = 2.0\n", "PRICE = 2.0\n", false, true).unwrap();
+        assert_eq!(got.restored, Some(json!(1)));
+    }
+
+    #[test]
+    fn a_masked_value_is_compared_as_the_audit_keeps_it() {
+        let url = |user: &str| format!("PRICE = \"postgres://{user}:pw@db/x\"\n");
+        let record = json!({"file": FILE, "name": "PRICE", "key": "-", "before": 1,
+            "after": "postgres://ann:<masked>@db/x", "masked": ["after"]});
+        assert_eq!(back(&[record.clone()], &url("ann"), &url("ann"), false, true).unwrap().restored, Some(json!(1)));
+        assert!(back(&[record], &url("bob"), &url("bob"), false, true).is_err());
+    }
+
+    #[test]
+    fn a_row_whose_whole_table_was_promoted_since_is_left() {
+        let runs = "T = {\"a\": 3}\n";
+        let records = [
+            json!({"name": "T", "key": "a", "before": 1, "after": 2}),
+            json!({"name": "T", "key": null, "before": {"a": 2}, "after": {"a": 3}}),
+        ];
+        let of_file = |_: Option<&str>| true;
+        let asked = Asked { name: "T", key: Some("a"), of_file: &of_file, on_file: runs, runs, versioned: false };
+        assert!(rolled_back(&records, &asked).unwrap_err().contains("no promote of it wrote"));
     }
 
     #[test]
@@ -537,7 +588,7 @@ mod tests {
         // a version's last step takes the file's value, when it reads the same
         let runs = "PRICE = 2\n";
         let at = |user: &str| format!("PRICE = \"postgres://{user}:pw@db/x\"\n");
-        let kept = json!({"file": FILE, "name": "PRICE", "key": "-", "before": "postgres://ann:<masked>@db/x", "masked": ["before"]});
+        let kept = json!({"file": FILE, "name": "PRICE", "key": "-", "before": "postgres://ann:<masked>@db/x", "after": 2, "masked": ["before"]});
         assert!(back(&[kept.clone()], &at("ann"), runs, true, true).unwrap().gives_file);
         for (file, versioned) in [(at("bob"), true), (at("ann"), false), ("PRICE = 1\n".to_string(), true)] {
             let why = back(&[kept.clone()], &file, runs, versioned, true).unwrap_err();

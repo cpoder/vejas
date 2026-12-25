@@ -294,13 +294,14 @@ const baseName = f => String(f).split('/').pop();
 const unitLink = u => esc(u || '');
 const enc = encodeURIComponent;
 const SENT = [];
-const send = async url => { SENT.push(url); return {ok: true, status: 200, json: async () => ({}), text: async () => ''}; };
-const toast = () => {};
+const BODIES = [], ASKED = [], TOASTS = [], ANSWER = {};
+const send = async (url, body) => { SENT.push(url); BODIES.push(body); return {ok: true, status: 200, json: async () => ANSWER, text: async () => ''}; };
+const toast = said => TOASTS.push(said);
 const fail = () => {};
 const holdPlace = () => () => {};
 const loadCore = async () => {};
 const pollReview = async () => {};
-const confirm = () => true;'''
+const confirm = q => { ASKED.push(q); return true; };'''
 open(sys.argv[3], "w", encoding="utf-8").write("\n".join(helpers + masks + lines[start:end] + [stand_ins] + lines[page_start:page_end]))
 PY
 cat > "$S/run.js" <<'JS'
@@ -414,7 +415,7 @@ const fs = require('fs');
 const code = fs.readFileSync(process.argv[2], 'utf8');
 const A = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
 const page = new Function(code + `
-return {reviewRefresh, askApprove, dlqAsk, S, ELS, SENT,
+return {reviewRefresh, askApprove, dlqAsk, S, ELS, SENT, BODIES, ASKED, TOASTS, ANSWER,
   state: () => ({REVIEW, CONFIRM}), setRead: v => { REVIEW_READ = v; }, setToken: v => { approvalToken = v; }};`)();
 const el = () => ({innerHTML: '', hidden: true, disabled: true, addEventListener() {}, focus() {}});
 for (const sel of ['#review-body', '#review-new', '#confirm', '#approval-token', '[data-act="approve-confirm"]']) page.ELS[sel] = el();
@@ -451,8 +452,34 @@ const dlAfterShow = page.SENT.length;
 now += 1500;
 page.dlqAsk(replay, {detail: 1});
 const dlLater = page.SENT.length;
+// a queue that holds more than its list: 1,000 letters, the newest 200 listed
+const after = () => new Promise(done => setImmediate(done));
+const all = path => ({dataset: {path}});
+const listed = () => Array.from({length: 200}, (_, i) => dl(1000 - i));
+(async () => {
+Object.assign(page.S, {proposals: [], dlq: listed(), letters: 1000});
+page.state().REVIEW.read = false;              // drawn as when the page opens
+page.reviewRefresh(true);
+const big = page.ELS['#review-body'].innerHTML;
+Object.assign(page.S, {dlq: [dl(1001), ...listed().slice(0, 199)], letters: 1001});   // one more arrives
+now += 5000;
+page.reviewRefresh(false);
+const arrived = page.ELS['#review-new'].innerHTML, oldestKept = page.state().REVIEW.dlq.has(801);
+page.ANSWER.purged = 1000;
+page.dlqAsk(all('/dlq/purge'), {detail: 1});
+await after();
+const purge = {asked: page.ASKED.at(-1), body: page.BODIES.at(-1), said: page.TOASTS.at(-1)};
+Object.assign(page.S, {dlq: listed(), letters: 1000});
+page.reviewRefresh(true);
+Object.assign(page.ANSWER, {replayed: 990, errors: ['seq 1: stays']});
+now += 5000;
+page.dlqAsk(all('/dlq/replay'), {detail: 1});
+await after();
+const replayAll = {asked: page.ASKED.at(-1), body: page.BODIES.at(-1), said: page.TOASTS.at(-1)};
 const at = key => shown.indexOf(`data-key="${key}"`);
 process.stdout.write(JSON.stringify({
+  big_count: big.includes('<span class="count">1,000</span>'), big_line: big.includes('The newest 200 of 1,000 are below.'),
+  big_buttons: big.includes('Replay all 1,000</button>') && big.includes('Discard all 1,000</button>'), arrived, oldestKept, purge, replayAll,
   card_id: drawn.includes(`data-key="p-${A.id}"`) && drawn.includes(`<code>${A.id}</code>`),
   early, dl_early: dlEarly,
   poll_same: polled === drawn, banner,
@@ -460,6 +487,7 @@ process.stdout.write(JSON.stringify({
   order: [at(`p-${A.id}`), at('dl-7'), at(`p-${B.id}`), at('dl-8'), at('decided')],
   dl_after_show: dlAfterShow, dl_later: dlLater,
 }));
+})();
 JS
 if node "$S/page_run.js" "$S/page.js" "$S/p.json" > "$S/page.json" 2> "$S/page.err"; then
   python3 - "$S/page.json" <<'PY' > "$S/page.out"
@@ -481,6 +509,16 @@ checks = [
      f"after show, where the cards are: {r['order']}"),
     (r["dl_after_show"] == 0 and r["dl_later"] == 1, "a dead letter's Replay within a second of show does nothing, and acts after it",
      f"replays sent: {r['dl_after_show']} within a second of show, {r['dl_later']} after"),
+    (r["big_count"] and r["big_line"] and r["big_buttons"],
+     "of 1,000 letters, 200 listed: the count, the line above them and both buttons say 1,000",
+     f"count {r['big_count']}, line {r['big_line']}, buttons {r['big_buttons']}"),
+    ("1 new: show" in r["arrived"] and r["oldestKept"], "a letter that arrives is new, and the oldest one listed is not called handled", f"the banner reads {r['arrived']!r}, the oldest is still there: {r['oldestKept']}"),
+    (r["purge"] == {"asked": "Discard 1,000 dead letters for good? 800 of them are not on this page.",
+                    "body": {"all": True, "up_to": 1000}, "said": "1,000 discarded."},
+     "Discard all asks with both numbers, stops at the newest letter drawn, and says how many went", f"{r['purge']}"),
+    (r["replayAll"] == {"asked": "Replay 1,000 dead letters? 800 of them are not on this page.",
+                        "body": {"all": True, "up_to": 1000}, "said": "990 replayed. seq 1: stays"},
+     "Replay all asks when some are not on the page, and says how many went", f"{r['replayAll']}"),
 ]
 for good, yes, no in checks:
     print(("ok " + yes) if good else ("ko " + no))
@@ -964,6 +1002,15 @@ OUT=$(mcp vejas_set_secret '{"ref": "crm/other", "value": "made-up-value-2"}')
 row "vejas_set_secret" "$([ "${OUT%% *}" = OK ] && echo 200)" secret-set crm/other - "mcp name alone"
 OUT=$(mcp vejas_provision '{"template": "shop", "tenant_slug": "globex"}')
 row "vejas_provision" "$([ "${OUT%% *}" = OK ] && echo 200)" provisioned packages/globex/flows/hi.vjs "$(sed 's/${tenant_slug}/globex/g' "$R/templates/shop/flows/hi.vjs")"$'\n' "mcp hash and size"
+C=$(post /surface/set '{"file": "flows/over.vjs", "name": "LEVEL", "value": 7}')
+[ "$C" = 200 ] || ko "the promote before the deploy: $C $(head -c 200 "$S/body")"
+DEPLOYED=${ONE/LEVEL = 1/LEVEL = 21}
+printf '%s' "$DEPLOYED" > "$R/flows/over.vjs"
+C=$(post /reload '{}')
+[ "$C" = 200 ] || ko "the reload of the deployed file: $C $(head -c 200 "$S/body")"
+C=$(post /surface/rollback '{"file": "flows/over.vjs", "name": "LEVEL"}')
+[ "$C" = 422 ] && grep -q 'no promote of it wrote' "$S/body" && [ "$(cat "$R/flows/over.vjs")" = "${DEPLOYED%$'\n'}" ] \
+  && ok "a rollback over a deployed value writes nothing" || ko "a rollback over a deployed value: $C $(head -c 200 "$S/body")"
 audit | matches 'made-up-value' && ko "the audit holds a secret's value" || ok "the audit holds no secret's value"
 
 [ $fail -eq 0 ] && echo "AN APPROVAL WRITES THE CHANGE SHOWN" || echo "APPROVAL SCREEN REGRESSION — do not ship"

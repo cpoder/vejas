@@ -1,0 +1,358 @@
+//! What waits near a limit of the stream, and what the stream let go of before
+//! a unit was given it: one thread looks at the units' durable consumers, when
+//! the stream has a limit. What it sees is on the log, on `<root>.dlq.events`,
+//! in `/metrics` and in the topology.
+
+use super::*;
+use std::sync::MutexGuard;
+use vejas_connector::clock::iso8601_utc;
+use vejas_connector::durable::is_of_subject;
+use vejas_connector::names;
+
+const LOOK_EVERY: Duration = Duration::from_secs(30);
+/// How often at most a unit's loss is said while it goes on.
+const SAY_EVERY: Duration = Duration::from_secs(600);
+
+/// What the looks keep. None while the stream has no limit.
+static SEEN: Mutex<Option<Looks>> = Mutex::new(None);
+
+fn seen() -> MutexGuard<'static, Option<Looks>> {
+    SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A durable consumer of the stream, as one look read it. Times are when the
+/// stream stored a message, in nanoseconds since 1970.
+struct Consumer {
+    name: String,
+    unit: String,
+    /// The last sequence it was given, or starts after.
+    given: u64,
+    /// The oldest message that waits for it.
+    since: Option<i64>,
+    /// The first it was not given yet, where the looks say what goes.
+    undelivered: Option<(u64, i64)>,
+}
+
+#[derive(Default)]
+struct Unit {
+    since: Option<i64>,
+    /// Said to have waited long, and something still does.
+    long: bool,
+    /// The last loss seen: the first and last time it is certain of.
+    let_go: Option<(i64, i64)>,
+    looks_that_saw: u64,
+    unsaid: Option<(i64, i64)>,
+    said: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Looks {
+    created: Option<i64>,
+    /// Each consumer's first message not given, as the last look read it.
+    undelivered: BTreeMap<String, (u64, i64)>,
+    units: BTreeMap<String, Unit>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Event {
+    Waiting { unit: String, since: i64 },
+    LetGo { unit: String, from: i64, to: i64 },
+}
+
+impl Looks {
+    /// Take in what the stream and its consumers are now, and give what there
+    /// is to say.
+    fn look(&mut self, stream: &bus::StreamState, read: &[Consumer], now: i64, at: Instant) -> Vec<Event> {
+        // the sequences of a stream made again say nothing of this one
+        if self.created != stream.created {
+            self.undelivered.clear();
+            self.created = stream.created;
+        }
+        let before = std::mem::take(&mut self.undelivered);
+        self.units.values_mut().for_each(|unit| unit.since = None);
+        for consumer in read {
+            let unit = self.units.entry(consumer.unit.clone()).or_default();
+            unit.since = unit.since.into_iter().chain(consumer.since).min();
+            if let Some(&(seq, stored)) = before.get(&consumer.name) {
+                if seq < stream.first_seq && seq > consumer.given {
+                    let to = stream.first_stored.map_or(stored, |first| first.max(stored));
+                    unit.let_go = Some((stored, to));
+                    unit.looks_that_saw += 1;
+                    let (from, until) = unit.unsaid.unwrap_or((stored, to));
+                    unit.unsaid = Some((from.min(stored), until.max(to)));
+                }
+            }
+            if let Some(next) = consumer.undelivered {
+                self.undelivered.insert(consumer.name.clone(), next);
+            }
+        }
+        self.units.retain(|name, unit| unit.looks_that_saw > 0 || read.iter().any(|c| &c.unit == name));
+        let half = i64::try_from(stream.max_age.as_nanos() / 2).unwrap_or(i64::MAX);
+        let mut events = Vec::new();
+        for (name, unit) in &mut self.units {
+            let long = unit.since.filter(|&since| half > 0 && now.saturating_sub(since) > half);
+            if let Some(since) = long.filter(|_| !unit.long) {
+                events.push(Event::Waiting { unit: name.clone(), since });
+            }
+            unit.long = long.is_some();
+            if unit.said.is_none_or(|said| at.saturating_duration_since(said) >= SAY_EVERY) {
+                if let Some((from, to)) = unit.unsaid.take() {
+                    events.push(Event::LetGo { unit: name.clone(), from, to });
+                    unit.said = Some(at);
+                }
+            }
+        }
+        events
+    }
+}
+
+fn iso(nanos: i64) -> String {
+    iso8601_utc(u64::try_from(nanos / 1_000_000_000).unwrap_or(0))
+}
+
+/// The unit of each consumer in `all`: None for the consumer of a holding that
+/// another one replaced, which nobody reads.
+fn units_of(all: &[Value], declared: &[(String, String)]) -> HashMap<String, Option<String>> {
+    let mut of = HashMap::new();
+    for (unit, durable) in declared {
+        let mine = unit_consumers(all, unit, durable);
+        let newest = mine.iter().find(|c| c.holding.is_some()).map(|c| c.name.clone());
+        for consumer in mine {
+            let read = consumer.holding.is_none() || Some(&consumer.name) == newest.as_ref();
+            of.insert(consumer.name, read.then(|| unit.clone()));
+        }
+    }
+    of
+}
+
+/// The durable consumers of `stream`, with what waits for each.
+fn read(js: &bus::JetStream, stream: &str, registry: &Registry) -> Result<Vec<Consumer>, String> {
+    let all = js.consumers(stream)?;
+    let declared: Vec<(String, String)> = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+        .filter(|handle| !handle.removed.load(Ordering::SeqCst))
+        .map(|handle| (handle.spec.name.clone(), reads(&handle.spec)))
+        .collect();
+    let of = units_of(&all, &declared);
+    let mut read = Vec::new();
+    for info in all.iter().filter(|info| info["config"]["durable_name"].is_string()) {
+        let Some(name) = info["name"].as_str() else { continue };
+        let unit = match of.get(name) {
+            Some(Some(unit)) => unit.clone(),
+            Some(None) => continue,
+            None => name.to_string(),
+        };
+        let count = |value: &Value| value.as_u64().unwrap_or(0);
+        let floor = bus::consumer_floor(info);
+        // a replicated consumer may not say what is below its start
+        let given = count(&info["delivered"]["stream_seq"])
+            .max(floor)
+            .max(count(&info["config"]["opt_start_seq"]).saturating_sub(1));
+        let pending = count(&info["num_pending"]);
+        let mut filters = bus::filters_of(&info["config"]);
+        if filters.is_empty() {
+            filters.push(">".to_string());
+        }
+        let first_after = |seq: u64| -> Result<Option<(u64, i64)>, String> {
+            let mut first: Option<(u64, i64)> = None;
+            for filter in &filters {
+                if let Some(message) = js.next_message(stream, filter, seq.saturating_add(1))? {
+                    let found = message.stored.map(|stored| (message.sequence, stored));
+                    first = first.into_iter().chain(found).min();
+                }
+            }
+            Ok(first)
+        };
+        let waits = pending > 0 || count(&info["num_ack_pending"]) > 0;
+        let since = if waits { first_after(floor)?.map(|(_, stored)| stored) } else { None };
+        // A detect unit with state names itself on its consumers, which are not
+        // those of a subject: its reader says what it lost
+        let own_words = unit.starts_with("detect:")
+            && info["config"]["metadata"]["vejas_unit"].is_string()
+            && !is_of_subject(&durable_of(&Kind::Detect, &unit), name);
+        let undelivered = if pending > 0 && !own_words { first_after(given)? } else { None };
+        read.push(Consumer { name: name.to_string(), unit, given, since, undelivered });
+    }
+    Ok(read)
+}
+
+/// Say an event: a line, and the event on `<root>.dlq.events`.
+fn say(js: &bus::JetStream, stream: &str, state: &bus::StreamState, event: Event) {
+    let age = state.max_age.as_secs();
+    let mut said = json!({"ts": now_secs()});
+    let (transition, unit, first) = match event {
+        Event::Waiting { unit, since } => {
+            let goes = iso(since.saturating_add(i64::try_from(state.max_age.as_nanos()).unwrap_or(i64::MAX)));
+            eprintln!(
+                "[vejas] {unit}: its oldest message waits since {}; the stream, which keeps a message for {age} s, lets go of it at {goes}",
+                iso(since)
+            );
+            said["since"] = iso(since).into();
+            said["gone_at"] = goes.into();
+            ("waiting", unit, since)
+        }
+        Event::LetGo { unit, from, to } => {
+            eprintln!(
+                "[vejas] {unit}: the stream let go of messages that waited for it, stored from {} to {}: they are lost to it",
+                iso(from),
+                iso(to)
+            );
+            said["from"] = iso(from).into();
+            said["to"] = iso(to).into();
+            ("let_go", unit, from)
+        }
+    };
+    let id = format!("{stream}:{}:{transition}:{unit}:{first}", state.created.unwrap_or(0));
+    said["transition"] = transition.into();
+    said["unit"] = unit.into();
+    let envelope = vejas_connector::Envelope { id: Some(id), ..Default::default() };
+    let subject = format!("{}.dlq.events", names::here().root);
+    if let Err(refused) = js.publish_carrying(&subject, serde_json::to_vec(&said).unwrap_or_default(), &envelope) {
+        eprintln!("[vejas] the {transition} event not published: {}", refused.error);
+    }
+}
+
+/// The time between two looks: a tenth of the age limit when that is less than
+/// [`LOOK_EVERY`], one second at least.
+fn every(max_age: Duration) -> Duration {
+    match max_age.is_zero() {
+        true => LOOK_EVERY,
+        false => (max_age / 10).clamp(Duration::from_secs(1), LOOK_EVERY),
+    }
+}
+
+/// The thread: a look at once, then every [`every`].
+pub(crate) fn watch_what_waits(registry: &Registry) {
+    let url = vejas_connector::bus_url!();
+    let stream = &names::here().stream;
+    let mut js = None;
+    // the units make the stream as they start: until it is seen, look again soon
+    let mut pause = Duration::from_secs(1);
+    while RUNNING.load(Ordering::SeqCst) {
+        if js.is_none() {
+            js = bus::connect(&url).ok().map(|bus| bus.jetstream());
+        }
+        // a bus that does not answer leaves what was seen last
+        if let Some(js) = &js {
+            if let Ok(Some(fill)) = js.stream_fill(stream) {
+                let state = fill.state;
+                pause = every(state.max_age);
+                if state.max_age.is_zero() && fill.max_msgs.is_none() && fill.max_bytes.is_none() {
+                    *seen() = None;
+                } else if let Ok(consumers) = read(js, stream, registry) {
+                    let now = i64::try_from(vejas_connector::span::now_nanos()).unwrap_or(i64::MAX);
+                    let events = seen().get_or_insert_with(Looks::default).look(&state, &consumers, now, Instant::now());
+                    for event in events {
+                        say(js, stream, &state, event);
+                    }
+                }
+            }
+        }
+        let next = Instant::now() + pause;
+        while Instant::now() < next && RUNNING.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+/// What the topology says on a unit: nothing while the stream has no limit.
+pub(crate) fn say_what_waits(entry: &mut Value, name: &str) {
+    if let Some(looks) = &*seen() {
+        let unit = looks.units.get(name);
+        entry["waits_since"] = json!(unit.and_then(|u| u.since).map(iso));
+        entry["let_go"] = json!(unit.and_then(|u| u.let_go).map(|(from, to)| json!({"from": iso(from), "to": iso(to)})));
+    }
+}
+
+/// The units' lines of `/metrics`.
+pub(crate) fn waiting_metrics(out: &mut String, esc: impl Fn(&str) -> String) {
+    let Some(looks) = &*seen() else { return };
+    let now = i64::try_from(vejas_connector::span::now_nanos()).unwrap_or(i64::MAX);
+    out.push_str("# HELP vejas_unit_oldest_waiting_seconds How long the oldest message that waits for a unit has been in the stream.\n");
+    out.push_str("# TYPE vejas_unit_oldest_waiting_seconds gauge\n");
+    for (name, unit) in &looks.units {
+        let waited = unit.since.map_or(0, |since| now.saturating_sub(since).max(0) / 1_000_000_000);
+        out.push_str(&format!("vejas_unit_oldest_waiting_seconds{{unit=\"{}\"}} {waited}\n", esc(name)));
+    }
+    out.push_str("# HELP vejas_unit_unread_let_go_total Looks that saw the stream let go of messages that a unit was not given: at least one loss each.\n");
+    out.push_str("# TYPE vejas_unit_unread_let_go_total counter\n");
+    for (name, unit) in &looks.units {
+        out.push_str(&format!("vejas_unit_unread_let_go_total{{unit=\"{}\"}} {}\n", esc(name), unit.looks_that_saw));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S: i64 = 1_000_000_000;
+
+    fn stream(first_seq: u64, first_stored: Option<i64>, age: u64) -> bus::StreamState {
+        bus::StreamState {
+            first_seq,
+            last_seq: 100,
+            messages: 0,
+            consumers: 1,
+            max_age: Duration::from_secs(age),
+            created: Some(1),
+            first_stored,
+        }
+    }
+
+    /// A consumer that was given up to `given`, with the message `next`, stored
+    /// at that many seconds, waiting undelivered.
+    fn consumer(given: u64, next: Option<(u64, i64)>) -> [Consumer; 1] {
+        let undelivered = next.map(|(seq, at)| (seq, at * S));
+        let since = undelivered.map(|(_, at)| at);
+        [Consumer { name: "flow_a".into(), unit: "flow:a".into(), given, since, undelivered }]
+    }
+
+    #[test]
+    fn what_waits_more_than_half_the_age_limit_is_said_once() {
+        let (mut looks, at) = (Looks::default(), Instant::now());
+        let state = stream(1, Some(0), 100);
+        assert_eq!(looks.look(&state, &consumer(0, None), 60 * S, at), []);
+        assert_eq!(looks.look(&state, &consumer(0, Some((1, 20))), 60 * S, at), []);
+        let waits = [Event::Waiting { unit: "flow:a".into(), since: 20 * S }];
+        assert_eq!(looks.look(&state, &consumer(0, Some((1, 20))), 71 * S, at), waits);
+        assert_eq!(looks.look(&state, &consumer(0, Some((2, 20))), 72 * S, at), []);
+        // nothing waits that long any more, then something does again
+        assert_eq!(looks.look(&state, &consumer(2, None), 73 * S, at), []);
+        assert_eq!(looks.look(&state, &consumer(0, Some((3, 20))), 74 * S, at).len(), 1);
+    }
+
+    #[test]
+    fn what_goes_undelivered_is_said_at_once_and_every_ten_minutes_at_most() {
+        let (mut looks, at) = (Looks::default(), Instant::now());
+        // a limit in messages, with no age
+        looks.look(&stream(1, Some(10 * S), 0), &consumer(0, Some((1, 10))), 0, at);
+        let lost = |from, to| Event::LetGo { unit: "flow:a".into(), from: from * S, to: to * S };
+        assert_eq!(looks.look(&stream(5, Some(14 * S), 0), &consumer(0, Some((5, 14))), 0, at), [lost(10, 14)]);
+        assert_eq!(looks.look(&stream(7, Some(16 * S), 0), &consumer(0, Some((7, 16))), 0, at), []);
+        // nothing left in the stream: certain of the one seen alone
+        assert_eq!(looks.look(&stream(101, None, 0), &consumer(0, None), 0, at), []);
+        assert_eq!(looks.look(&stream(101, None, 0), &consumer(0, None), 0, at + SAY_EVERY), [lost(14, 16)]);
+        let unit = &looks.units["flow:a"];
+        assert_eq!((unit.looks_that_saw, unit.let_go), (3, Some((16 * S, 16 * S))));
+    }
+
+    #[test]
+    fn a_message_given_between_two_looks_or_a_stream_made_again_is_no_loss() {
+        let (mut looks, at) = (Looks::default(), Instant::now());
+        looks.look(&stream(1, Some(0), 100), &consumer(0, Some((3, 1))), 0, at);
+        // given, then gone: the unit has it
+        assert_eq!(looks.look(&stream(4, None, 100), &consumer(3, Some((4, 2))), 0, at), []);
+        let again = bus::StreamState { created: Some(2), ..stream(9, None, 100) };
+        assert_eq!(looks.look(&again, &consumer(0, None), 0, at), []);
+        assert_eq!(looks.units["flow:a"].looks_that_saw, 0);
+    }
+
+    #[test]
+    fn the_time_between_looks_follows_a_short_age_limit() {
+        for (age, seconds) in [(0, 30), (6, 1), (100, 10), (604_800, 30)] {
+            assert_eq!(every(Duration::from_secs(age)), Duration::from_secs(seconds), "age {age}");
+        }
+    }
+}

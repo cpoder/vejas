@@ -10,6 +10,7 @@ pub(super) fn feed(
     unit: &Attempt,
     begun: &Begun,
     batch: Vec<bus::Message>,
+    carry: &mut std::collections::VecDeque<bus::Message>,
     round_t0: Instant,
     outbox: &mut bus::Batch,
     at: &mut Books,
@@ -24,13 +25,17 @@ pub(super) fn feed(
     // those of silence, before a message.
     let mut alerted: Vec<Alerted> = Vec::new();
     let mut silences: Vec<Unprompted> = Vec::new();
-    for msg in batch {
+    // What is not fed because the unit ends here, in order.
+    let mut unfed: Vec<bus::Message> = Vec::new();
+    let mut batch = batch.into_iter();
+    while let Some(msg) = batch.next() {
         // On a stop, or once the lease is lost, what was
         // fed is settled below and the rest is not fed:
         // un-acked, it is delivered again to whoever reads
         // the consumer next, and the last snapshot stands
         // for what was fed.
         if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) || lease_lost() {
+            unfed.push(msg);
             break;
         }
         let mark = MessageMark::of(&msg);
@@ -81,6 +86,7 @@ pub(super) fn feed(
             wait_at(unit, &msg, seq);
             // the top of the loop stops, or stands by: the
             // message is not acked, and the next start has it
+            unfed.push(msg);
             break;
         }
         if panics >= PanicGuard::LIMIT {
@@ -145,6 +151,9 @@ pub(super) fn feed(
         }
     }
     settle(unit, alerted, silences, to_ack, round_t0, outbox)?;
+    for msg in unfed.into_iter().chain(batch).rev() {
+        carry.push_front(msg);
+    }
     Ok(None)
 }
 

@@ -63,15 +63,15 @@ fails when they drift apart (`the_book_lists_the_tools_agents_see`).
 
 ## `vejas_topology`
 
-List running flows, connectors and detect units with their status. Each unit has its `health` (`ok`, `failing`, `held`, `waiting`, `standby`, `stopped`), `failures` in a row, `failing_since`, `last_error_at`, `last_ok_at` and `last_error`, null once it works again. `bus` says whether the connection to the bus is up (`connected`) and, when it is not, `since` when and why the last try failed (`error`). A flow or a sink that holds its message while a system is down has its `hold`: the service, since when, the last error, the probes, the next one, the messages behind (ADR-0040). A detect unit has the consumer it reads, which a unit with state names after its holding of its lease; its status says `standby` while another instance holds that lease (ADR-0020), and `held_by` names that instance, for a singleton source too. A unit that a reload or a restart starts says `waiting`, with since when, until the run it replaces has ended: it takes nothing meanwhile. `dead_letters` says how full the dead-letter queue is: `letters`, `limit` and `oldest`, when its first was stored.
+List running flows, connectors and detect units with their status. Each unit has its `health` (`ok`, `failing`, `held`, `waiting`, `standby`, `stopped`), `failures` in a row, `failing_since`, `last_error_at`, `last_ok_at` and `last_error`, null once it works again. `bus` says whether the connection to the bus is up (`connected`), which nats-server it is (`server`, its version) and, when it is not, `since` when and why the last try failed (`error`). A flow or a sink that holds its message while a system is down has its `hold`: the service, since when, the last error, the probes, the next one, the messages behind (ADR-0040). A detect unit has the consumer it reads, which a unit with state names after its holding of its lease; its status says `standby` while another instance holds that lease (ADR-0020), and `held_by` names that instance, for a singleton source too. A unit that a reload or a restart starts says `waiting`, with since when, until the run it replaces has ended: it takes nothing meanwhile. `dead_letters` says how full the dead-letter queue is: `letters`, `limit` and `oldest`, when its first was stored.
 
 ## `vejas_graph`
 
-The pipeline graph: sources, flows, composed services, destinations, connectors. A connector has the name of its unit without `connector:` (`out`, or `acme:out` in the package `acme`) and its `file` from the root.
+The pipeline graph: sources, flows, composed services, destinations, connectors. A connector has the name of its unit without `connector:` (`out`, or `acme:out` in the package `acme`) and its `file` from the root. It shows the files of every package, whether or not they run: `vejas_topology` says which do.
 
 ## `vejas_surface`
 
-The business surface of every flow: mappings, transcoding tables, constants.
+The business surface of every flow: mappings, transcoding tables, constants. It shows the files of every package, whether or not they run: `vejas_topology` says which do.
 
 ## `vejas_language`
 
@@ -183,15 +183,15 @@ What happened to one business event, end to end, from the trace record (ADR-0034
 
 ## `vejas_dlq`
 
-List dead letters — poison messages parked in the DLQ (ADR-0015) instead of dropped: unit, original subject, attempts, last error, payload, each with a `seq` for replay/purge, and a `trace_id` for `vejas_trace`. Newest first, at most 200; a payload past 16 KB is cut there, and one that is not text shows its length in `bytes`.
+List dead letters — poison messages parked in the DLQ (ADR-0015) instead of dropped: unit, original subject, attempts, last error, payload, each with a `seq` for replay/purge, and a `trace_id` for `vejas_trace`. Newest first, 100 unless `limit` says, at most 200; `letters` is how many the queue holds. A payload past 16 KB is cut there, and one that is not text shows its length in `bytes`.
 
 ## `vejas_dlq_replay`
 
-Replay dead letters — re-inject each to its ORIGINAL subject, for the unit it died in alone (no other consumer of the subject runs it), so the (now corrected) flow reprocesses it, then remove it from the DLQ. The letter of an alert a stream refused (`emit`) goes to its subject for every reader. A letter that no unit would take (its unit removed, or reading another subject now) stays, and `errors` says why, as does one whose payload was cut to fit (`cut`). Name them with exactly one of `seq` (one letter), `unit` (a unit's) or `all: true`; several go back in the order their events came on the bus. Do this AFTER fixing the cause (vejas_set_literal, previewed with vejas_replay_literal). Refused in governed mode: a human replays them in the panel, after approving the fix.
+Replay dead letters — re-inject each to its ORIGINAL subject, for the unit it died in alone (no other consumer of the subject runs it), so the (now corrected) flow reprocesses it, then remove it from the DLQ. The letter of an alert a stream refused (`emit`) goes to its subject for every reader. A letter that no unit would take (its unit removed, or reading another subject now) stays, and `errors` says why, as does one whose payload was cut to fit (`cut`). Name them with exactly one of `seq` (one letter), `unit` (a unit's) or `all: true`; several go back in the order their events came on the bus. `unit` and `all` take `up_to`, the last sequence to touch: a letter after it stays. Do this AFTER fixing the cause (vejas_set_literal, previewed with vejas_replay_literal). Refused in governed mode: a human replays them in the panel, after approving the fix.
 
 ## `vejas_dlq_purge`
 
-Discard dead letters without replaying. Name them with exactly one of `seq` (one letter), `unit` (a unit's) or `all: true`. Refused in governed mode: a human discards them in the panel.
+Discard dead letters without replaying. Name them with exactly one of `seq` (one letter), `unit` (a unit's) or `all: true`. `unit` and `all` take `up_to`, the last sequence to touch: a letter after it stays. Refused in governed mode: a human discards them in the panel.
 
 ## `vejas_new_flow`
 

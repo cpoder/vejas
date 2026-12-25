@@ -84,7 +84,7 @@ made again`, makes it again, and takes the key.
 
 Because every publish is confirmed by JetStream **before** the source acks
 its input, a killed instance loses nothing — the message redelivers to a
-survivor. When the server that leads a stream dies, the stream has no leader
+survivor, as long as the stream keeps it ([its limits](observability.md#what-waits-near-the-streams-limits)). When the server that leads a stream dies, the stream has no leader
 until another is elected: an emit or an alert for it is tried again until the
 stream has stored it.
 
@@ -105,6 +105,9 @@ at once, and the instance exits. It waits `VEJAS_STOP_SECS` at most (5 by
 default), then names each unit still running. Give the orchestrator's own
 delay (`docker stop -t`, `terminationGracePeriodSeconds`) at least 5 s more
 than `VEJAS_STOP_SECS`. A second `SIGTERM` or `SIGINT` changes nothing.
+
+A reload is for the instance that is asked: a deploy that changes files
+without restarting the instances sends `POST /reload` to each of them.
 
 **A deploy that changes what a unit reads** (a flow's `source`, a sink's
 `SUBJECT`, the `.from()`s of a detect unit without state). The two versions

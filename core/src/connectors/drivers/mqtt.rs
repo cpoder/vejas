@@ -193,7 +193,7 @@ const BROKER_SETTINGS: &[Setting] = &[
     needed("TOPIC", "the topic"),
     needed("SUBJECT", "the subject on this side"),
     whole("QOS", 0, 1, 1, "the quality of service"),
-    text("CLIENT_ID", "vejas-<unit> when unset; in a cluster a sink adds its instance's name"),
+    text("CLIENT_ID", "`vejas-` and the unit's name when unset; in a cluster a sink adds its instance's name"),
     text("USERNAME", "the user"),
     text("PASSWORD", "its password, given with secret()"),
     whole("KEEPALIVE_SECS", 1, 65_535, 30, "the keepalive of the session"),
