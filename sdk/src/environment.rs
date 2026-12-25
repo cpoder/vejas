@@ -337,7 +337,7 @@ mod tests {
     }
 
     /// What the runtime and the kit read is a number of the table or a text of
-    /// the list.
+    /// the list, and `NATS_URL` is read in one place.
     #[test]
     fn every_variable_read_is_a_number_of_the_table_or_a_text() {
         // a stream a test names, and what a standalone connector reads
@@ -353,6 +353,7 @@ mod tests {
             let read = ["env::var(\"", "env::var_os(\""].iter().flat_map(|call| code.split(call).skip(1));
             for name in read.filter_map(|after| after.split('"').next()) {
                 assert!(known(name) || name.starts_with("VEJAS_TEST_"), "{file} reads {name}: a number of the table, or a text of the list?");
+                assert!(name != "NATS_URL" || file.ends_with("names.rs"), "{file}: the bus is read by bus_url!()");
             }
             // and the names given to a reader that is handed one
             for name in code.split('"') {

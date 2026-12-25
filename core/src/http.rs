@@ -991,7 +991,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
 /// once NATS answers. Only that limit changes on a stream that exists: its
 /// other limits stay as they were set.
 pub(crate) fn stream_retention() {
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let here = names::here();
     let (name, config) = (&here.stream, bus::StreamConfig::bus(&here.stream, &here.root));
     while RUNNING.load(Ordering::SeqCst) {

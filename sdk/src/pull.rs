@@ -293,7 +293,7 @@ mod tests {
     #[test]
     #[ignore]
     fn confirmed_publish_persists_or_errors() {
-        let url = std::env::var("NATS_URL").unwrap_or_else(|_| "127.0.0.1:4222".into());
+        let url = crate::bus_url!();
         let js = bus::connect(&url).expect("connect").jetstream();
         let pid = std::process::id();
         let stream = format!("PBFAST_{pid}");
@@ -332,7 +332,7 @@ mod tests {
     #[test]
     #[ignore]
     fn fetch_round_latency_probe() {
-        let url = std::env::var("NATS_URL").unwrap_or_else(|_| "127.0.0.1:4222".into());
+        let url = crate::bus_url!();
         let nc = bus::connect(&url).expect("connect nats");
         let js = nc.jetstream();
         let pid = std::process::id();

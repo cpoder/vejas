@@ -441,7 +441,7 @@ pub(crate) fn probe_connector(root: &Path, file: &str) -> Value {
         let name = if pkg == "default" { format!("connector:{stem}") } else { format!("connector:{pkg}:{stem}") };
         let ctx = connectors::Ctx {
             name,
-            nats_url: env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into()),
+            nats_url: vejas_connector::bus_url!(),
             stream: String::new(),
             subj_root: vejas_connector::names::here().root.clone(),
             config,
@@ -536,7 +536,7 @@ pub(crate) fn sap_subject(root: &Path) -> Result<String, String> {
 /// reach the live SAP without holding any state here.
 pub(crate) fn sap_rpc_request(root: &Path, op: &Value) -> Result<Value, String> {
     let subject = sap_subject(root)?;
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let nc = bus::connect(&url)?;
     let payload = serde_json::to_vec(op).map_err(|e| e.to_string())?;
     let msg = nc

@@ -876,7 +876,7 @@ pub(crate) fn refuse_proc(registry: &Registry, spec: Spec, why: String) {
 /// Native connector instance: a manifest (`driver "..."` + literal config) run
 /// by a compiled-in driver, restarted with backoff on error / file change.
 pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let stream = vejas_connector::names::here().stream.clone();
     let subj_root = vejas_connector::names::here().root.clone();
     let mut delay = Duration::from_secs(1);
@@ -1061,7 +1061,7 @@ fn evict_waiting(registry: &Registry, root: &Path, js: &bus::JetStream, store: &
 /// fills it again. The watch is opened again too when the bucket was deleted
 /// and made again, which it does not see by itself for a while, or ever.
 pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let mut former = None;
     let mut waiting = versions::Waiting::default();
     while RUNNING.load(Ordering::SeqCst) {

@@ -352,7 +352,7 @@ pub(crate) fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Resu
     let effective = versions::running(root, &path)?;
     let unit = flow_proc_name(root, &path);
     let pkg = pkg_of_path(root, &path);
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
     let current = effective.prog.clone()?;
     let candidate = vjs::parse(candidate_src)?;

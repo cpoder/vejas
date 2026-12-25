@@ -515,7 +515,7 @@ pub(crate) fn time_hint(time: Option<&str>, source: Option<&str>) -> varpulis_en
 /// on it makes it a dead letter; two on the restore of a snapshot drop it
 /// ([`PanicGuard`], ADR-0015 Amendment D).
 pub(crate) fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let stream = vejas_connector::names::here().stream.clone();
     let subj_root = vejas_connector::names::here().root.clone();
     // Snapshot cadence (ADR-0031 point 4): whichever comes first, at a batch

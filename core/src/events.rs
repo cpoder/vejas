@@ -69,7 +69,7 @@ impl Entry {
                 if self.delivery.is_none() {
                     return Err("event 0 is no longer on the stream".into());
                 }
-                let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+                let url = vejas_connector::bus_url!();
                 let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
                 Ok(Some(self.read_on(&js, &vejas_connector::names::here().stream)?.into()))
             }

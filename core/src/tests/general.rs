@@ -1426,3 +1426,10 @@ fn a_reader_with_its_own_refusal_takes_the_bounds_of_the_table() {
         assert!(!takes(least - 1) && !takes(most + 1), "{name}");
     }
 }
+
+#[test]
+fn a_unit_tests_bus_is_a_closed_port() {
+    if env::var_os("NATS_URL").is_none() {
+        assert_eq!(vejas_connector::bus_url!(), "nats://127.0.0.1:1");
+    }
+}

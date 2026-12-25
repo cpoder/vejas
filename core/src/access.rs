@@ -515,7 +515,7 @@ pub(crate) fn hold_act(registry: &Registry, unit: Option<&str>, release: bool, a
         "ts": now_secs(), "actor": actor, "kind": kind, "unit": unit,
         "service": hold["service"], "subject": hold["subject"],
     });
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let audited = bus::connect(&url).and_then(|nc| connectors::to_audit(&nc.jetstream(), unit, &record));
     if let Err(e) = audited {
         eprintln!("[vejas] {kind}: audit not written: {e}");

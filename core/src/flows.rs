@@ -16,7 +16,7 @@ pub(crate) use vejas_connector::pull::Settled;
 
 /// Native VejasScript flow: NATS pull consumer + in-process interpreter.
 pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let stream = vejas_connector::names::here().stream.clone();
     let subj_root = vejas_connector::names::here().root.clone();
     let mut delay = Duration::from_secs(1);
