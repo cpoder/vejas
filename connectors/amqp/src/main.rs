@@ -43,7 +43,7 @@
 //!   both stored, as is a message that comes back from a sink with the id of
 //!   the emit it was.
 //! - VEJAS_AMQP_UNIT: the bridge's name on the bus. A sink files its dead
-//!   letters under it, in VEJAS_DLQ, and takes their replays; a source puts it
+//!   letters under it, in <stream>_DLQ, and takes their replays; a source puts it
 //!   in its ids, so that two bridges that read copies of one message into the
 //!   bus store both. Default: `connector:<VEJAS_AMQP_DURABLE>` for a sink,
 //!   `connector:<VEJAS_AMQP_SUBJECT>` for a source.
@@ -285,6 +285,17 @@ fn dedupe_id(unit: &str, queue: &str, message_id: &str) -> String {
 /// after its durable consumer, a source after the subject it writes.
 fn unit_of(named: Option<String>, sink: bool, durable: &str, subject: &str) -> String {
     named.unwrap_or_else(|| format!("connector:{}", if sink { durable } else { subject }))
+}
+
+/// The key of a source's lease, and the one 0.8.0 held for its queue. The
+/// broker's address is not in it: the instances of one bridge may each reach
+/// another node of a cluster. The vhost is.
+fn lease_keys(queue: &str, unit: &str, url: &str) -> (String, String) {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let hostpart = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
+    let vhost = hostpart.split_once('/').map_or("", |(_, path)| path.split('?').next().unwrap_or_default());
+    let vhost = if vhost.is_empty() { "/" } else { vhost };
+    (lease::bridge_key("amqp", queue, unit, vhost), lease::queue_key("amqp", queue))
 }
 
 /// What a sink sends beside a body: the headers a flow set, the time, the id,
@@ -830,6 +841,10 @@ fn main() {
         eprintln!("[vejas-amqp] {why}");
         std::process::exit(2);
     }
+    if let Err(why) = names::here().check() {
+        eprintln!("[vejas-amqp] {why}");
+        std::process::exit(2);
+    }
     install_signals();
     let sink = match env("VEJAS_AMQP_MODE").as_deref() {
         Some("sink") => true,
@@ -915,9 +930,9 @@ fn source_mode(js: &bus::JetStream, url: &str, source: &SourceSettings, competin
     if competing {
         return keep_open(url, &alive, |channel| run_source_amqp(channel, js, source, &mut tally, &alive));
     }
-    let key = lease::queue_key("amqp", &source.queue);
+    let (key, former) = lease_keys(&source.queue, &source.unit, url);
     loop {
-        let held = match lease::stand_by(js, &key, "vejas-amqp", alive) {
+        let held = match lease::stand_by_after(js, &key, &former, "vejas-amqp", alive) {
             Some(lease::Singleton::Leased(held)) => Some(held),
             Some(lease::Singleton::Unleased) => None,
             None => {
@@ -1619,6 +1634,18 @@ mod tests {
             dedupe_id(&unit_of(None, false, "d", "vx.site_a.orders"), "orders", "m-1"),
             dedupe_id(&unit_of(None, false, "d", "vx.site_b.orders"), "orders", "m-1")
         );
+    }
+
+    #[test]
+    fn bridges_of_two_vhosts_or_two_subjects_have_leases_of_their_own() {
+        let key = |queue: &str, unit: &str, url: &str| lease_keys(queue, unit, url).0;
+        let one = key("orders", "connector:vx.orders", "amqp://u:p@a:5672");
+        // the same bridge through another node of its cluster
+        assert_eq!(one, key("orders", "connector:vx.orders", "amqps://u:p@b/"));
+        assert_ne!(one, key("orders", "connector:vx.orders", "amqp://u:p@a:5672/tenant_b"));
+        assert_ne!(one, key("orders", "connector:vx.eu.orders", "amqp://u:p@a:5672"));
+        assert_ne!(key("eu.orders", "connector:mine", "amqp://a"), key("eu-orders", "connector:mine", "amqp://a"));
+        assert_eq!(lease_keys("eu.orders", "connector:mine", "amqp://a").1, "amqp_source_eu_orders");
     }
 
     #[test]

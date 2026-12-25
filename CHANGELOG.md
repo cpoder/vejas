@@ -399,6 +399,53 @@ the demo, of the book and of the e2e suites give the results they gave.
   another root sets `VEJAS_SUBJECT_ROOT` for `vjs-check` and `vpl-check`.
 - `vjs-check` and the unit's log warn of an `emit` that the flow's own
   `source` matches.
+- **Breaking: VejasScript refuses what it would read in part.** A flow, a
+  service or a connector manifest with one of these does not load, and the
+  error names the line and what to write:
+  - something after the value of an f-string's hole: `{total:.2f}`,
+    `{first last}`, `{a if b else c}`;
+  - a letter or `_` that touches a number: `1_000` is written `1000`, and
+    `5m` or `10ms` as a text (`"5m"`);
+  - two items of a list, a document or the arguments of a function or of an
+    `invoke` with no comma between them (in a list and a document a line break
+    does);
+  - a function given more or fewer arguments than it takes: `upper(a, b)`;
+  - an argument given twice to an `invoke`, or one named `event`: write
+    `order: event`;
+  - `??` with a comparison or arithmetic on its right, or a comparison on its
+    left, without parentheses: write `(a ?? 0) > 5` or `a ?? (0 > 5)`;
+  - two comparisons in a row: write `0 < x and x < 10`, or put the first in
+    parentheses, `(x in LIST) == false`;
+  - a second `else:`, or an `elif` after the `else:`;
+  - a second `source`, `api`, `tool` or `driver` line;
+  - a constant written twice or given a value above its line, or a key
+    written twice in one document.
+
+  To find them, run the new runtime's `vjs-check <file>` (its image, or its
+  binary beside the one that runs) on each `.vjs` of the project before the
+  upgrade. In a cluster a promoted version is a text too: promote it again, or
+  look at `/topology` after the upgrade.
+- **Breaking: five readings give another value.**
+  - `not` takes the whole comparison (`not x in LIST` is `not (x in LIST)`,
+    `not a == b` is `not (a == b)`, `not a ?? b` is `not (a ?? b)`), with the
+    arithmetic in it (`not a + 1` is `not (a + 1)`). Write `(not x) in LIST`
+    where that was meant.
+  - `[]` and a filter on a list of lists go one level in:
+    `orders[].lines[].sku` is the list of the skus.
+  - `[1 -1]` is a subtraction wherever it stands, so `[0]`, also where a
+    constant was written so: write `[1, -1]`.
+  - The constants of a file are set before its first line runs, so one used
+    above its line has its value, and an event's field of that name does not
+    take its place.
+  - An `invoke` never writes over a constant of the file that calls it. A flow
+    that gives a default as a constant and takes the value from a service
+    writes `o = invoke prioritize(…)` and reads `o.PRIORITY`, or writes the
+    default in lower case (`priority = "P3"`, the service giving `priority`).
+    `vjs-check`, the load of the flow and `vejas_write_flow` name each such
+    flow, service and constant.
+- **Breaking: a run fails on a field set in a value that has none**
+  (`customer.email = x` where `customer` is a text, a number, a boolean or a
+  list), and on an index that is a boolean, a list or a doc (`orders[x]`).
 - **Breaking: `http-in` answers 411 to a `POST /ingest/…` without a
   `Content-Length`** (RFC 9112 reads such a request as one with no body).
   A client that sends a body sends its length.
@@ -700,7 +747,9 @@ the demo, of the book and of the e2e suites give the results they gave.
     name copies the current value of every key of the offsets, versions,
     proposals and remembered keys it kept under the `VEJAS_` names, and the
     detect snapshots of its own stream. It does so when its own stream holds a
-    message or a consumer. Leases are not copied. A deployment that shared its
+    message or a consumer. A detect snapshot that 0.8.0 took names no stream,
+    so it is not copied: a sequence open at the upgrade is not finished there.
+    Leases are not copied. A deployment that shared its
     buckets with another one takes the versions, proposals and remembered keys
     of both with it; the ones of units it does not have change nothing.
   - A `VEJAS_DLQ`, `VEJAS_AUDIT` or `VEJAS_TRACES` stream that holds the
@@ -716,13 +765,23 @@ the demo, of the book and of the e2e suites give the results they gave.
     `$JS.API.STREAM.INFO.KV_<stream>_LEASES`, …), with `<root>dlq.>`,
     `<root>audit.>` and `<root>trace.>`. Those on the `VEJAS_` names stay: the
     copy reads them, and the runtime asks which stream holds its records.
+  - A stream keeps the subjects of a root it had before. To remove them, list
+    every subject it has to keep:
+    `nats stream edit <stream> --subjects <subject>,<subject>`.
   - A stream name that holds anything but letters, digits, `-` and `_` stops
-    the runtime at its start.
+    the runtime, and the AMQP and IBM MQ bridges, at their start.
 - **Breaking: the default subject of a packaged rule names its package.** It
   is `<root>.detect.<package>.<unit>.<stream>`; a rule outside a package keeps
   `<root>.detect.<unit>.<stream>`. To keep a subject, name it with `.to()`.
 - `/topology` gives `held_by`, the instance that holds the lease, for a unit
   that stands by, and the panel shows it beside the status.
+- **The AMQP and IBM MQ sources take a lease of their own each.** Its key
+  names the queue, the bridge's name on the bus (`connector:<subject>`, or
+  `VEJAS_AMQP_UNIT`) and the vhost or the queue manager, so bridges whose
+  queues have the same name each read theirs. A bridge stands by while an
+  instance of an earlier version holds its queue, and says so: upgrade or
+  stop every instance of the earlier version. To go back, stop every instance
+  of this version first.
 - **A detect unit with state runs under a lease** (ADR-0020, amendment of
   2026-12-10). Runtimes on one bus can run the same detect units: one runs
   each unit with state, and the others stand by (`standby` in
