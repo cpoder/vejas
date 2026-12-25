@@ -27,6 +27,8 @@ pub(crate) struct Holding<'a> {
     pub(crate) mark: MessageMark,
     /// What keeps the held message: each rerun is busy.
     pub(crate) hand: &'a InHand,
+    /// Which run of the message the hold began in (`Runs`): a hold is one.
+    pub(crate) runs: i64,
     /// The failure it holds on: what the held service answers with once a
     /// person releases the message.
     pub(crate) last: connectors::answer::Failure,
@@ -58,7 +60,7 @@ impl Holding<'_> {
         let busy = self.hand.busy();
         self.guard.take(self.mark, Some(self.msg.keeper()));
         self.engine.record_steps(record::on());
-        self.engine.delivered(Some(self.msg.delivery().map(|d| d.delivered).unwrap_or(1)));
+        self.engine.delivered(Some(self.runs));
         let outcome = run_into(self.prog, self.event, self.engine, self.batch, self.carried, self.emitting);
         if self.traced {
             for invoked in self.engine.take_spans() {
@@ -227,9 +229,9 @@ impl Keeping {
 
     /// Say nothing more of what is kept: it is the flow's no more.
     pub(crate) fn forget(&mut self) {
-        self.now = None;
+        let now = self.now.take();
         let ran = std::mem::take(&mut self.ran);
-        self.let_go(ran);
+        self.let_go(now.into_iter().chain(ran));
     }
 }
 
@@ -363,4 +365,87 @@ pub(crate) fn in_a_row_event(js: &bus::JetStream, subj_root: &str, unit: &str, t
         over: false,
     };
     held.announce(js, subj_root, unit, transition);
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// A `nats-server` of the test's own, on a port that it chooses, with the
+    /// stream `T` of `vx.>` and one message in it.
+    pub(crate) struct Server {
+        child: Child,
+        store: std::path::PathBuf,
+        pub(crate) js: bus::JetStream,
+    }
+
+    impl Server {
+        pub(crate) fn start() -> Server {
+            static STARTED: AtomicUsize = AtomicUsize::new(0);
+            let nth = STARTED.fetch_add(1, Ordering::Relaxed);
+            let store = std::env::temp_dir().join(format!("vejas-flows-{}-{nth}", std::process::id()));
+            let mut child = Command::new("nats-server")
+                .args(["-js", "-a", "127.0.0.1", "-p", "-1", "-sd"])
+                .arg(&store)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("nats-server on PATH");
+            let mut log = BufReader::new(child.stderr.take().unwrap()).lines().map_while(Result::ok);
+            let port: u16 = log
+                .by_ref()
+                .find_map(|l| l.split("Listening for client connections on ").nth(1)?.rsplit(':').next()?.trim().parse().ok())
+                .expect("the port nats-server listens on");
+            log.by_ref().find(|l| l.contains("Server is ready")).expect("nats-server ready");
+            // read to the end, so that the server never waits on a full pipe
+            std::thread::spawn(move || log.count());
+            let js = bus::connect(&format!("nats://127.0.0.1:{port}")).unwrap().jetstream();
+            js.add_stream(&bus::StreamConfig::bus("T", "vx")).unwrap();
+            js.publish("vx.in", "{}").unwrap();
+            Server { child, store, js }
+        }
+
+        /// The message, given by the durable consumer `durable`.
+        pub(crate) fn message(&self, durable: &str) -> bus::Message {
+            let source = ["vx.in".to_string()];
+            self.js.create_pull_consumer_with("T", durable, &source, connectors::ack_wait(), None, None).unwrap();
+            let sub = self.js.pull_durable("T", durable, Some("vx.in")).unwrap();
+            let msg = sub.round_of(1).unwrap().next().unwrap();
+            msg
+        }
+
+        fn kill(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.kill();
+            let _ = std::fs::remove_dir_all(&self.store);
+        }
+    }
+
+    /// `cargo test flows:: -- --ignored`.
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_message_kept_after_one_that_was_lost_is_the_flows() {
+        std::env::set_var("VEJAS_ACK_WAIT_SECS", "1");
+        let mut server = Server::start();
+        let msg = server.message("keeping");
+
+        let mut keeping = Keeping::default();
+        keeping.hold(&msg);
+        server.kill();
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(!keeping.ours(), "the bus was not heard from for an ack wait");
+        keeping.forget();
+        keeping.run(&msg);
+        assert!(keeping.ours());
+    }
 }

@@ -30,9 +30,34 @@ dead letter at the first delivery.
 
 Some emits get no answer at all, as on a subject that the runtime's bus user
 may not publish on. Their message comes back, runs alone from then on, and at
-its fifth delivery it is a dead letter: `its emits were never confirmed: …`.
+its fifth run it is a dead letter: `its emits were never confirmed: …`.
 When that letter is not stored either, the bus is what does not answer, and
 the message comes back.
+
+A flow counts the runs of a message, not its deliveries: a message given back
+by a reload or a stop was delivered and never ran. A message that comes back
+gets a mark before its run, in the bucket `<stream>_RUNS`, kept 7 days at
+most: how many runs of it began. The mark goes once the message is
+acknowledged. The five tries, `ATTEMPTS`, the delivery a `catch` waits for and
+the letter's `attempts` go by that count. After five runs marked, with the
+message still there, the flow writes its letter without running it:
+`at least 5 runs of it began, and the last did not end: the process stopped, or
+was stopped, during it, or its instance lost the bus: look for its output before
+you replay it`. This is what becomes of a message whose run ends the process,
+for want of memory for instance. The run of a first delivery is marked only when
+it fails, so the process may stop six times on one message before it is a
+letter. A flow that takes one message at a time across instances waits
+meanwhile, as the message comes back first and runs alone. Any other flow goes
+on with the messages behind, and runs it again, alone, when it comes back after
+its ack wait. The other flows run. A run that a stop cuts
+(`VEJAS_STOP_SECS`) began, and counts. A message held while a system is down
+counts no run for its hold. A message that is in the middle of its run when
+another one ends the process counts that run too; its letter can be replayed.
+When the bucket does not answer, or refuses, the message waits 2 s at most for
+it, and the bucket is then left alone for 30 s: messages run and are counted by
+their deliveries meanwhile. A NATS user with a list of permissions needs
+`$KV.<stream>_RUNS.>` and `$JS.API.*` on `KV_<stream>_RUNS`. Sinks count
+deliveries.
 
 A run that fails without returning an error starts the flow again a second
 later (ADR-0015, Amendment E), and the message comes back at once, behind
@@ -44,11 +69,10 @@ its next delivery, with `attempts: 2` and `the flow panicked on it 2 times`
 in its error, and the flow goes on with the next message. The flow knows a
 message by its stream sequence and the time the stream stored it, so a
 stream made again inherits no failure, and it counts up to 16 failing
-messages at a time, each on its own. The letter carries a fixed
-`Nats-Msg-Id`, made of the flow, the version and the message's stream,
-sequence and stored time, so that a runtime stopped between the letter and
-its ack writes no second one within the queue's duplicate window
-(2 minutes). A letter the queue refuses is tried again 1 s later, then 2,
+messages at a time, each on its own. Every letter of a flow carries a fixed
+`Nats-Msg-Id`, made of the consumer that gave the message (named after the
+flow), the version and the message's stream, sequence and stored time, so that a runtime stopped between a letter and its
+ack writes no second one within the queue's duplicate window (2 minutes). A letter the queue refuses is tried again 1 s later, then 2,
 4 and so on up to 30 s, and its run counts as failed once. The flow keeps
 the messages in memory: a new version, a reload of the flow, or a restart
 of the runtime gives each two tries of its own. `last_error` says when a

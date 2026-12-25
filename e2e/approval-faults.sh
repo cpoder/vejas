@@ -90,6 +90,8 @@ for _ in $(seq 100); do
 done
 [ -n "$NATS_PORT" ] || { echo "nats-server never said its port" >&2; exit 1; }
 NATS="nats://127.0.0.1:$NATS_PORT"
+# not for a command left running: `N … &` is a shell around it, and to kill that
+# shell leaves the command
 N(){ nats -s "$NATS" "$@"; }
 
 # the proxy v reaches the server through, and what it does from now on
@@ -110,8 +112,8 @@ held(){ N stream info VEJAS_AUDIT --json | python3 -c 'import json, sys; print(j
 # from the start: a record the stream refuses reaches a plain subscriber of
 # its subject all the same, and is not in the audit
 N stream add VEJAS_AUDIT --subjects 'vxaudit.>' --max-msgs 1000000 --discard old --defaults > /dev/null
-N sub "vxaudit.>" --stream VEJAS_AUDIT --all --raw > "$S/audits" 2> /dev/null & SUB=$!
-N sub "vx.proposals.events" --raw > "$S/events" 2> /dev/null & EV=$!
+nats -s "$NATS" sub "vxaudit.>" --stream VEJAS_AUDIT --all --raw > "$S/audits" 2> /dev/null & SUB=$!
+nats -s "$NATS" sub "vx.proposals.events" --raw > "$S/events" 2> /dev/null & EV=$!
 for _ in $(seq 100); do
   N pub vxaudit.proposals '{"probe":true}' > /dev/null 2>&1
   grep -q probe "$S/audits" && break

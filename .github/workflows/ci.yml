@@ -47,6 +47,9 @@ jobs:
       - name: An object store lists its objects with their metadata and deletes one, against a real server (a detect unit's snapshots, where each stands)
         run: cargo test --manifest-path sdk/Cargo.toml objects_ -- --ignored
 
+      - name: The last records of a subject are found however many of others came after them, against a real server (ADR-0018)
+        run: cargo test --manifest-path sdk/Cargo.toml the_last_records -- --ignored
+
       - name: A bus of its own closes its connection once nothing holds it, against a real server
         run: cargo test --manifest-path sdk/Cargo.toml closes_its_connection -- --ignored
 
@@ -131,6 +134,9 @@ jobs:
 
       - name: http-in over a socket, each test with a real server of its own
         run: cargo test --manifest-path core/Cargo.toml http_in::tests -- --ignored
+
+      - name: What a flow keeps of a message on the bus, against a real server (ADR-0015, ADR-0040)
+        run: "cargo test --manifest-path core/Cargo.toml flows:: -- --ignored --test-threads=1"
 
       - name: The vendored tiny_http's own tests (third_party/tiny_http/README.md)
         run: cargo test --lib --manifest-path third_party/tiny_http/Cargo.toml
@@ -360,6 +366,8 @@ jobs:
         run: e2e/public-mode.sh
       - name: A flow holds its source while a system is down (ADR-0040)
         run: e2e/flow-holds.sh
+      - name: The runs of a flow's message are counted, and one that ends the process becomes a dead letter (ADR-0015)
+        run: e2e/flow-runs.sh
       - name: A sink holds its messages while its system is down (ADR-0040)
         run: e2e/sink-holds.sh
       - name: Two versions of a unit each read their own subjects, and lose none (ADR-0020)
