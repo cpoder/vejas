@@ -213,7 +213,6 @@ pub(super) fn rebuild(
     eprintln!("[vejas] {name}: {why}: the unit reads {stream} again, {at}, up to seq {to}, and publishes nothing of it");
     if !whole {
         eprintln!("[vejas] {name}: {stream} let go of what came before seq {}: what the unit held of that is lost", now.first_seq);
-        losses.reset(name, streams.max(1), js, subj_root);
     }
     let say = |read: u64, at: u64| {
         set_state(handle, |st| (st.status, st.rebuilding) = ("rebuilding".into(), Rebuilding { read, at, to }));
@@ -239,6 +238,10 @@ pub(super) fn rebuild(
     })?;
     if !goes_on() {
         return Ok(Some(if lost_lease() { Ended::LeaseLost } else { Ended::Stopped }));
+    }
+    // counted once: a start that ends before this reads again
+    if !whole {
+        losses.reset(name, streams.max(1), js, subj_root);
     }
     // What silence had closed closes, and what it closes next is named after
     // the last message fed, as it would have been.
