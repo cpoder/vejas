@@ -407,6 +407,7 @@ its URL names are its own.
 | `SUBJECT` | a text | needed | where each line is published |
 | `ENV` | a map of texts, numbers and booleans |  | handed to CMD's environment, never to its arguments |
 | `RESTART_SECS` | a whole number, 1 to 31536000 | `2` | the wait before CMD is started again |
+| `CONFIRM` | true or false | `false` | CMD is told of each line it prints, on its standard input, once the bus has it |
 | `OFFSET_KV` | a text |  | the key its offset is kept under: CMD is then given $OFFSET at each start |
 | `OFFSET_FIELD` | a text | `offset` | the field of a record that says its offset |
 | `OFFSET_START` | a text | `end` | $OFFSET at the first start |

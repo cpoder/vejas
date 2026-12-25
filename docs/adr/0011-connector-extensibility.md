@@ -91,3 +91,21 @@ required — and once `wasi-http` (or the needed WASI capability) is sufficient.
   supported (SUBJECTS.md) and still valid; the `exec` drivers add supervision
   and a declarative manifest so an external connector is a first-class,
   hot-addable citizen rather than an out-of-band process.
+
+## Amendment (2026-12-25): a command says more than 0 or not 0, and is told
+
+A program behind an exec driver often knows more than whether it succeeded.
+The protocol stays standard input, standard output and an exit status, for a
+program in any language.
+
+- A sink's command says by its status, after `sysexits.h`, whose fault a
+  failure is (65, 75, 77), and with 65 may say what is left of a message it
+  took in part: `{"rest": …}`, which the dead letter then holds.
+- A sink's command is given `VEJAS_MESSAGE`, its message's place in the stream.
+- With `CONFIRM`, a stream source writes one answer a line on its command's
+  standard input. The pipe closing says that what has no answer was not taken,
+  however the runtime ended.
+- A command that runs on and ends with 77 is left 10 minutes, or until a
+  reload.
+- A request says until when its caller waits (`Vejas-Expires`), and
+  `exec-rpc` does not run one that comes later.
