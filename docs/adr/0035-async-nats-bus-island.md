@@ -304,3 +304,22 @@ So a sink, a detect unit or a bridge has one request at the server at a time,
 through a stall too. The messages it has not asked for stay with the server,
 which gives them to the instance that asks next. A flow that calls no system
 keeps its second request, for the round after the one it works through.
+
+## Amendment, 2026-12-25: a request is bounded in bytes
+
+The server holds what a connection has not read yet, up to its `max_pending`
+(64 MiB by default), and closes the connection past it. Every unit shares one
+connection, so the requests that are out together must not bring more. A
+request for several messages brings 2 MiB at most, and so does the request sent
+behind it: sixteen units that read large messages at the same instant stay
+within the default. A message larger than 2 MiB, which a server takes only with
+a `max_payload` above its default, ends the requests that are out before it, and
+is then asked for by itself, behind them.
+
+A read of the past (a shadow replay, a time travel, the audit) goes through a
+consumer that takes no acks: the server sends each message once, and what a
+closed connection had on its way does not come again. The read follows the
+consumer's own count of its deliveries. When one is missing, or none comes while
+the server says that more are left, it starts a new consumer behind the last
+message it took. Eight tries without one message end it with an error, so a read
+that is not whole says so.
