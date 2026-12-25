@@ -177,8 +177,18 @@ fn ttl() -> Duration {
     Duration::from_secs(secs)
 }
 
-/// The key of a standalone connector's source on a queue (ADR-0023,
-/// ADR-0026): `queue_key("mq", "DEV.QUEUE.1")` is `mq_source_DEV_QUEUE_1`.
+/// The key of a standalone connector's source (ADR-0023, ADR-0026): its
+/// queue, the bridge's name on the bus, and the space the broker keeps the
+/// queue in (a vhost, a queue manager). Each is written in full ([`token`]),
+/// so two bridges that differ in one of them never give one key, and the
+/// instances of one bridge always do.
+pub fn bridge_key(connector: &str, queue: &str, name: &str, space: &str) -> String {
+    format!("{connector}_source_{}/{}/{}", token(queue), token(name), token(space))
+}
+
+/// The key 0.8.0 held a source under, the queue alone:
+/// `queue_key("mq", "DEV.QUEUE.1")` is `mq_source_DEV_QUEUE_1`. It is read,
+/// never taken ([`stand_by_after`]).
 pub fn queue_key(connector: &str, queue: &str) -> String {
     let queue: String = queue
         .chars()
@@ -294,23 +304,54 @@ pub enum Singleton {
 /// second. None if `alive` goes false first (asked to stop while standing
 /// by). `who` is the name the log lines start with (`vejas`, `vejas-mq`).
 pub fn stand_by(js: &bus::JetStream, key: &str, who: &str, alive: impl Fn() -> bool) -> Option<Singleton> {
-    stand_by_as(js, key, who, instance_id(), clustered(), alive)
+    stand_by_as(js, key, None, who, instance_id(), clustered(), alive)
+}
+
+/// [`stand_by`], once no instance holds `former`, the key the same work was
+/// under before: a holder of it is an older release at that work, and two
+/// would run it.
+pub fn stand_by_after(js: &bus::JetStream, key: &str, former: &str, who: &str, alive: impl Fn() -> bool) -> Option<Singleton> {
+    stand_by_as(js, key, Some(former), who, instance_id(), clustered(), alive)
 }
 
 fn stand_by_as(
     js: &bus::JetStream,
     key: &str,
+    mut former: Option<&str>,
     who: &str,
     id: &str,
     clustered: bool,
     alive: impl Fn() -> bool,
 ) -> Option<Singleton> {
+    let mut said = false;
     loop {
         let bucket = open_for(js, key, who, clustered, &alive)?;
         let bucket = match bucket {
             Some(bucket) => bucket,
             None => return Some(Singleton::Unleased),
         };
+        if let Some(old) = former {
+            match bucket.kv.get(old) {
+                Ok(None) => former = None,
+                held => {
+                    if let (Ok(Some(holder)), false) = (held, said) {
+                        said = true;
+                        eprintln!(
+                            "[{who}] lease {key}: an instance of an older release holds {old} ({}), so this one stands by until it is free",
+                            String::from_utf8_lossy(&holder)
+                        );
+                    }
+                    let again = Instant::now() + RETRY;
+                    while Instant::now() < again {
+                        if !alive() {
+                            return None;
+                        }
+                        thread::sleep(TICK);
+                    }
+                    continue;
+                }
+            }
+        }
         match take_as(&bucket, key, who, id, &alive) {
             Acquired::Held(lease) => return Some(Singleton::Leased(lease)),
             Acquired::Stopped => return None,
@@ -2042,6 +2083,29 @@ mod tests {
         assert_ne!(c.holding(), first);
     }
 
+    /// A bridge that was running goes on where it was: while an instance of
+    /// an older release holds the queue's key, the new one stands by, and it
+    /// takes its own key once that one is free.
+    #[test]
+    #[ignore]
+    fn a_bridge_waits_for_the_holder_of_its_former_key() {
+        let server = Server::start();
+        let bucket = bucket(&server, 2);
+        let former = queue_key("mq", "DEV.QUEUE.1");
+        let key = bridge_key("mq", "DEV.QUEUE.1", "connector:vx.orders", "QM1");
+        let old = acquire_as(&bucket, &former, "test", "old", || true).expect("the older one holds it");
+        let js = bus::connect(&server.url()).unwrap().jetstream();
+        let until = Instant::now() + Duration::from_millis(2500);
+        let new = stand_by_as(&js, &key, Some(&former), "test", "new", true, || Instant::now() < until);
+        assert!(new.is_none() && holder(&bucket, &key).is_none(), "the new one took nothing");
+        drop(old);
+        let until = Instant::now() + Duration::from_secs(10);
+        let new = stand_by_as(&js, &key, Some(&former), "test", "new", true, || Instant::now() < until);
+        assert!(matches!(new, Some(Singleton::Leased(_))), "the new one holds its own key");
+        assert_eq!(holder(&bucket, &key).as_deref(), Some("new"));
+        assert!(holder(&bucket, &former).is_none(), "the former key is not taken again");
+    }
+
     /// A holder whose thread stalled past its deadline finds its lease lost
     /// at its next fence, though its key is still there to renew: past the
     /// deadline another instance may hold the key, in a bucket made again
@@ -2083,7 +2147,7 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_secs(10)).expect("the wait ends"), "it ends on the bucket gone");
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            let _ = tx.send(matches!(stand_by_as(&js, "unit_g", "test", "B", true, || true), Some(Singleton::Leased(_))));
+            let _ = tx.send(matches!(stand_by_as(&js, "unit_g", None, "test", "B", true, || true), Some(Singleton::Leased(_))));
         });
         assert!(rx.recv_timeout(Duration::from_secs(10)).expect("a stand-by ends"), "the lease is taken in the bucket made again");
     }
@@ -2747,11 +2811,11 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let clustered = {
             let (js, stop) = (js.clone(), stop.clone());
-            thread::spawn(move || stand_by_as(&js, "solo", "test", "B", true, || !stop.load(Ordering::SeqCst)))
+            thread::spawn(move || stand_by_as(&js, "solo", None, "test", "B", true, || !stop.load(Ordering::SeqCst)))
         };
         let alone = {
             let js = js.clone();
-            thread::spawn(move || stand_by_as(&js, "solo_alone", "test", "C", false, || true))
+            thread::spawn(move || stand_by_as(&js, "solo_alone", None, "test", "C", false, || true))
         };
         let alone = alone.join().unwrap();
         assert!(matches!(alone, Some(Singleton::Unleased)), "alone, a failed open runs unleased");
