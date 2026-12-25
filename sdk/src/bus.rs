@@ -2863,16 +2863,36 @@ impl JetStream {
     }
 
     /// The names of the consumers of `stream`, None when the server refused
-    /// the permission to ask for them.
+    /// the permission to ask for them. Once refused, it is not asked again in
+    /// this process.
     pub(crate) fn consumer_names(&self, stream: &str) -> Result<Option<Vec<String>>, String> {
         let mut all: Vec<String> = Vec::new();
+        let subject = format!("$JS.API.CONSUMER.NAMES.{stream}");
+        let link = &self.shared().link;
         loop {
-            let verb = format!("CONSUMER.NAMES.{stream}");
+            if link.refused(&subject) {
+                return Ok(None);
+            }
             let body = json!({ "offset": all.len() }).to_string();
-            let page = match self.api(verb.clone(), body.into()) {
-                Ok(page) => page,
-                Err(_) if self.shared().link.refused(&format!("$JS.API.{verb}")) => return Ok(None),
-                Err(e) => return Err(format!("the consumers of {stream} cannot be listed: {e}")),
+            // a refused request gets no answer: the refusal is heard on the
+            // connection, and ends the wait
+            let reply = wait(async {
+                let request = link.client.request(subject.clone(), body.into());
+                tokio::pin!(request);
+                loop {
+                    match timeout(Duration::from_millis(10), &mut request).await {
+                        Ok(reply) => break Some(reply),
+                        Err(_) if link.refused(&subject) => break None,
+                        Err(_) => {}
+                    }
+                }
+            });
+            let page = match reply.map(|reply| reply.map(|reply| answer_of(&reply.payload))) {
+                Some(Ok(Ok(page))) => page,
+                None => return Ok(None),
+                Some(_) if link.refused(&subject) => return Ok(None),
+                Some(Ok(Err((_, e)))) => return Err(format!("the consumers of {stream} cannot be listed: {e}")),
+                Some(Err(e)) => return Err(format!("the consumers of {stream} cannot be listed: {e}")),
             };
             let got = page["consumers"].as_array().map(Vec::as_slice).unwrap_or_default();
             all.extend(got.iter().filter_map(|name| name.as_str().map(str::to_string)));
@@ -3413,6 +3433,13 @@ fn utc(text: &str) -> Option<std::time::SystemTime> {
     let days = u64::try_from(era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468).ok()?;
     let nanos = format!("{fraction:0<9}")[..9].parse::<u32>().ok()?;
     Some(std::time::UNIX_EPOCH + Duration::new(days * 86_400 + hour * 3_600 + minute * 60 + second, nanos))
+}
+
+/// How long before the server answered `info` the time `at` was, one of those
+/// the answer holds. None without it, or without the time of the answer.
+pub(crate) fn age(info: &Value, at: &Value) -> Option<Duration> {
+    let at = utc(at.as_str()?)?;
+    Some(utc(info["ts"].as_str()?)?.duration_since(at).unwrap_or_default())
 }
 
 /// A time the server stamped, in nanoseconds since the epoch.

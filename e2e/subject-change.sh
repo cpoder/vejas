@@ -13,6 +13,9 @@
 #   6  the flow reads vx.in.a, then vx.in.*, with messages of vx.in.a stored
 #      while both are down: none is lost, though another of its durables is
 #      read to the end
+#   7  a durable is given another subject under a running flow and sink, as an
+#      earlier release beside them does: the message is given back, and each
+#      starts again with a durable that reads its own
 #
 # Throwaway nats(-js)+runtimes on their own ports; teardown by captured PID.
 #   VEJAS_BIN=core/target/debug/vejas-runtime e2e/subject-change.sh
@@ -192,6 +195,8 @@ echo "3 both run the second version"
 restart B 2
 publish 41 60 $EVERY
 check 30 vx.b 21-60; check 30 vx.s2 21-60; check 30 vx.dns 21-60; check 30 vx.fw 1-60
+# a place is said once nothing was delivered nor acked there for a minute
+sleep 61
 : > "$WORK/A.log"
 restart A 2
 for unit in flow:route:vx.a:flow_route connector:out:vx.s1:connector_out; do
@@ -246,7 +251,32 @@ start A; start B
 publish 26 30 vx.in.a
 check 30 vx.in.a 1-30
 
-echo "7 two event types on one subject are refused, with both"
+echo "7 a durable is given another subject under a running flow and sink"
+stop A; stop B
+for c in $(n consumer ls VEJAS --names); do n consumer rm VEJAS "$c" -f > /dev/null; done
+version A 1; : > "$WORK/A.log"; start A
+# retarget DURABLE: the durable reads vx.other from now on
+retarget() {
+  local config
+  config=$(n consumer info VEJAS "$1" --json | python3 -c '
+import json, sys
+config = json.load(sys.stdin)["config"]
+config["filter_subject"] = "vx.other"
+config.pop("filter_subjects", None)
+print(json.dumps({"stream_name": "VEJAS", "config": config}))')
+  n req "\$JS.API.CONSUMER.DURABLE.CREATE.VEJAS.$1" "$config" | matches -F '"vx.other"' || bad "$1 was not given vx.other"
+}
+retarget flow_route; retarget connector_out
+publish 201 201 vx.other
+for line in "received vx.other, which this flow does not read (vx.a)" "received vx.other, which this sink does not read (vx.s1)"; do
+  await 30 grep -F "$line" "$WORK/A.log" && ok "$line" || bad "A's log has no line: $line"
+done
+publish 202 203 vx.a vx.s1
+given() { taken | awk -v s="$1" '$1 == s && ($2 == 202 || $2 == 203)' | sort -u | grep -c .; }
+both() { [ "$(given vx.a)" = 2 ] && [ "$(given vx.s1)" = 2 ]; }
+await 40 both && ok "the flow and the sink go on with their own subjects" || bad "202 and 203 taken: $(given vx.a) of the flow, $(given vx.s1) of the sink"
+
+echo "8 two event types on one subject are refused, with both"
 cat > "$WORK/twice.vpl" <<'VPL'
 connector Bus = nats (url: "ignored")
 event Login:

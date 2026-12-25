@@ -24,6 +24,14 @@ use crate::subject;
 const SERVER_ACK_WAIT: Duration = Duration::from_secs(30);
 const SERVER_MAX_ACK_PENDING: i64 = 1000;
 
+/// A durable made less than this ago may be one that another instance is about
+/// to pull on.
+const MADE_LATELY: Duration = Duration::from_secs(30);
+
+/// Nothing delivered nor acked for this long, and no pull waiting: no instance
+/// is taken to read the durable.
+const QUIET: Duration = Duration::from_secs(60);
+
 /// The durable that reads `subject` alone for the unit whose own durable is
 /// `durable`: `flow_orders` gives `flow-orders-` and the low 48 bits of the
 /// FNV-1a of the subject. No unit's own durable begins so.
@@ -54,8 +62,9 @@ struct There {
     left: u64,
     /// Whether a pull waits on it.
     pulled: bool,
-    /// Whether a message was ever asked of it: one that an instance has just
-    /// made has nothing left of a quiet subject, and has read none of it.
+    /// Whether a message was ever asked of it, or it was made long enough ago
+    /// for one to have been: one that an instance has just made has nothing
+    /// left of a quiet subject, and has read none of it.
     asked: bool,
     config: Value,
 }
@@ -63,7 +72,10 @@ struct There {
 impl There {
     fn of(info: &Value) -> There {
         let count = |field: &str| info[field].as_u64().unwrap_or(0);
-        let floor = bus::consumer_floor(info);
+        // a replicated consumer says it delivered nothing, not even the
+        // messages before the one it was made at
+        let made_at = info["config"]["opt_start_seq"].as_u64().unwrap_or(0).saturating_sub(1);
+        let floor = bus::consumer_floor(info).max(made_at);
         let delivered = |field: &str| info["delivered"][field].as_u64().unwrap_or(0);
         let pulled = count("num_waiting") > 0;
         There {
@@ -71,11 +83,21 @@ impl There {
             floor,
             left: count("num_pending") + count("num_ack_pending"),
             pulled,
-            // an empty pull moves what it delivered to the stream's end
-            asked: pulled || delivered("consumer_seq") > 0 || delivered("stream_seq") > floor,
+            // an empty pull moves what it delivered to the stream's end, on
+            // one server; on a replicated consumer only its age tells
+            asked: pulled
+                || delivered("consumer_seq") > 0
+                || delivered("stream_seq") > floor
+                || bus::age(info, &info["created"]).is_some_and(|age| age >= MADE_LATELY),
             config: info["config"].clone(),
         }
     }
+}
+
+/// Whether nothing was delivered nor acked by the consumer `info` describes
+/// for [`QUIET`].
+fn quiet(info: &Value) -> bool {
+    ["delivered", "ack_floor"].iter().all(|of| bus::age(info, &info[of]["last_active"]).is_none_or(|age| age >= QUIET))
 }
 
 /// How far a consumer read what it reads: all of it, or up to a sequence.
@@ -301,8 +323,8 @@ fn say_refused(unit: &str, stream: &str) {
 }
 
 /// Say each place that is kept for a subject which this version does not
-/// read, and that no instance pulls on: the version that read it goes on from
-/// there.
+/// read, and that no instance reads (no pull waits on it and it is [`quiet`]):
+/// the version that read it goes on from there.
 fn say_left(js: &JetStream, stream: &str, unit: &str, durable: &str, wanted: &[String], read: &[String]) {
     // what cannot be listed is not said: nothing depends on it
     let Ok(Some(all)) = js.consumer_names(stream) else { return };
@@ -310,7 +332,7 @@ fn say_left(js: &JetStream, stream: &str, unit: &str, durable: &str, wanted: &[S
         let Ok(Some(info)) = js.consumer_info_if_any(stream, name) else { continue };
         let there = There::of(&info);
         let not_read: Vec<&str> = there.filters.iter().filter(|f| !wanted.contains(f)).map(String::as_str).collect();
-        if there.pulled || not_read.is_empty() {
+        if there.pulled || not_read.is_empty() || !quiet(&info) {
             continue;
         }
         let left = match there.left {
@@ -319,7 +341,7 @@ fn say_left(js: &JetStream, stream: &str, unit: &str, durable: &str, wanted: &[S
         };
         eprintln!(
             "[vejas] {unit}: its place on {} is kept ({left} after it): the version that read it goes on from there; \
-             nats consumer rm {stream} {name} forgets it",
+             nats consumer rm {stream} {name} forgets it, once no instance runs that version",
             not_read.join(", ")
         );
     }
@@ -381,6 +403,39 @@ mod tests {
         ] {
             assert_eq!(There::of(&info).asked, asked, "{what}");
         }
+    }
+
+    /// What nats-server 2.10.24 answered for a durable of a quiet subject,
+    /// made seconds before and pulled on once: on one server, and on three.
+    const ONE_SERVER: &str = r#"{"created": "2026-12-25T01:26:25.332200442Z", "ts": "2026-12-25T01:26:29.52555969Z",
+        "config": {"deliver_policy": "all"}, "delivered": {"consumer_seq": 0, "stream_seq": 3},
+        "ack_floor": {"consumer_seq": 0, "stream_seq": 0}, "num_waiting": 0, "num_pending": 0}"#;
+    const THREE_SERVERS: &str = r#"{"created": "2026-12-25T01:26:32.386872825Z", "ts": "2026-12-25T01:26:37.523687065Z",
+        "config": {"deliver_policy": "all"}, "delivered": {"consumer_seq": 0, "stream_seq": 0},
+        "ack_floor": {"consumer_seq": 0, "stream_seq": 0}, "num_waiting": 0, "num_pending": 0}"#;
+
+    #[test]
+    fn a_consumer_made_a_while_ago_was_asked_and_stands_where_it_was_made() {
+        let answer = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+        assert!(There::of(&answer(ONE_SERVER)).asked);
+        let mut three = answer(THREE_SERVERS);
+        assert!(!There::of(&three).asked, "made 5 s before the answer");
+        three["ts"] = json!("2026-12-25T01:27:02.4Z");
+        assert!(There::of(&three).asked, "30 s after it was made");
+        three["config"] = json!({"deliver_policy": "by_start_sequence", "opt_start_seq": 3});
+        assert_eq!(There::of(&three).floor, 2, "made at 3, nothing delivered");
+    }
+
+    #[test]
+    fn a_consumer_is_quiet_a_minute_after_its_last_delivery_and_ack() {
+        let info = |delivered: &str, acked: &str| {
+            json!({"ts": "2026-12-25T01:30:00Z", "delivered": {"last_active": delivered}, "ack_floor": {"last_active": acked}})
+        };
+        let (long_ago, lately) = ("2026-12-25T01:29:00Z", "2026-12-25T01:29:30.5Z");
+        assert!(quiet(&info(long_ago, long_ago)));
+        assert!(!quiet(&info(lately, long_ago)));
+        assert!(!quiet(&info(long_ago, lately)));
+        assert!(quiet(&json!({"ts": "2026-12-25T01:30:00Z", "delivered": {}, "ack_floor": {}})), "it never delivered");
     }
 
     #[test]
