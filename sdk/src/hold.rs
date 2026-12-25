@@ -196,7 +196,7 @@ impl Held {
         let mut doc = json!({
             "service": self.service, "since": self.since, "last_error": self.last_error,
             "behind": self.behind, "subject": self.on.subject, "stream_seq": self.on.stream_seq,
-            "generation": self.generation,
+            "generation": self.generation, "trace_id": format!("{:032x}", self.on.trace.trace_id),
         });
         match self.in_a_row {
             Some(n) => doc["in_a_row"] = n.into(),
@@ -474,6 +474,13 @@ impl HoldNote {
             .attr("vejas.hold.tries", self.tries)
             .attr("vejas.hold.probes", self.probes)
     }
+}
+
+/// The span of the hop that a held message has from the start of its hold,
+/// beside the one its run ends with: failed, and marked `vejas.hold`. Its
+/// place is a child of the message's hop ([`trace::Context::child`]).
+pub fn held_span(span: Span, why: &str) -> Span {
+    span.attr("vejas.hold", true).failed(why)
 }
 
 // ───────────────────────── holding ─────────────────────────

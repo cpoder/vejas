@@ -32,6 +32,7 @@ pub(crate) struct Holding<'a> {
     /// The failure it holds on: what the held service answers with once a
     /// person releases the message.
     pub(crate) last: connectors::answer::Failure,
+    pub(crate) flow: &'a Unit<'a>,
 }
 
 /// The run that ended a hold: it passed, or it failed.
@@ -117,9 +118,19 @@ impl Again for Holding<'_> {
 
     fn held(&mut self, hold: &Held) {
         let service = hold.service.as_deref().unwrap_or_default();
-        record_trace(self.unit, &self.msg.subject, false,
-            Some(format!("{}, held while {service} is down", hold.last_error)),
-            vec![], String::new(), Some((&self.msg.data, &self.event)), None, self.msg.delivery());
+        let why = format!("{}, held while {service} is down", hold.last_error);
+        held_hop(self.flow, self.msg, &self.carried.child(), why, String::new(), Some((&self.msg.data, self.event)));
+    }
+}
+
+/// A held message has a hop of its own from the start of its hold (ADR-0040),
+/// failed and marked `vejas.hold`: in the events ring and in the record.
+fn held_hop(flow: &Unit, msg: &bus::Message, hop: &trace::Hop, why: String, preview: String, event: Option<Processed>) {
+    let name = &flow.handle.spec.name;
+    record_trace(name, &msg.subject, false, Some(why.clone()), vec![], preview, event, Some(hop), msg.delivery());
+    if metrics::observing() {
+        let span = hop_span(hop, name, flow.file, msg, flow.version, flow.overlay_of, metrics::now_nanos());
+        record::end(vejas_connector::hold::held_span(span, &why), record::Extras::new().input(&msg.data));
     }
 }
 
@@ -315,7 +326,7 @@ pub(crate) fn give_back_at_a_stop(hand: Option<&bus::Message>, round: &mut bus::
 /// reload, or the runtime's) or a person's release (point 5): true for a
 /// release, false once the holder is not alive. A probe asked for is taken,
 /// and probes nothing.
-pub(crate) fn hold_in_a_row(holder: &Holder, msg: &bus::Message, seq: u64) -> bool {
+pub(crate) fn hold_in_a_row(holder: &Holder, flow: &Unit, msg: &bus::Message, seq: u64) -> bool {
     let name = holder.name;
     let said = format!(
         "stream seq {seq}: the last {} messages the flow took in failed in a row, twice each, and are dead letters, \
@@ -325,7 +336,9 @@ pub(crate) fn hold_in_a_row(holder: &Holder, msg: &bus::Message, seq: u64) -> bo
         MessageGuard::IN_A_ROW
     );
     metrics::inc_breaker_trip(name);
-    let on = held_on(msg, &trace::Hop::begin(trace::of(msg)).context());
+    let hop = trace::Hop::of(msg);
+    let on = held_on(msg, &hop.context());
+    held_hop(flow, msg, &hop, said.clone(), connectors::trace_preview(&msg.data), None);
     let mut hold = Hold::of(holder, None, &said, None, on);
     hold.state.in_a_row = Some(MessageGuard::IN_A_ROW);
     hold.say();
@@ -354,7 +367,7 @@ pub(crate) fn hold_in_a_row(holder: &Holder, msg: &bus::Message, seq: u64) -> bo
 /// as a flow's hold is announced: `held` as it stops, then `stopped`. No
 /// system is down: `service` is null, and `in_a_row` says why.
 pub(crate) fn in_a_row_event(js: &bus::JetStream, subj_root: &str, unit: &str, transition: &str, msg: &bus::Message, seq: u64, since: u64) {
-    let carried = trace::Hop::begin(trace::of(msg)).context();
+    let carried = trace::Hop::of(msg).context();
     let held = Held {
         service: None,
         since,

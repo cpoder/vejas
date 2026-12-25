@@ -72,7 +72,7 @@ pub(super) fn feed(
         let t0 = Instant::now();
         // The hop continues the trace of the message that closed
         // or fed a window; what it emits carries it on (ADR-0034).
-        let hop = trace::Hop::begin(trace::of(&msg));
+        let hop = trace::Hop::of(&msg);
         let carried = hop.context();
         let observing = metrics::observing();
         let start_nanos = metrics::now_nanos();
@@ -192,7 +192,7 @@ fn not_one_event(data: &[u8]) -> Option<String> {
 /// reload starts it again with a guard of its own, or
 /// it stops (ADR-0015, Amendment E).
 fn wait_at(unit: &Attempt, msg: &bus::Message, seq: u64) {
-    let Attempt { handle, js, subj_root, lease, reader_waits, .. } = *unit;
+    let Attempt { handle, js, subj_root, lease, reader_waits, version, code_file, .. } = *unit;
     let lease_lost = || lease.as_ref().is_some_and(|held| held.lost());
     let said = format!(
         "stream seq {seq}: the last {} messages the engine took in failed in a row, twice \
@@ -211,6 +211,14 @@ fn wait_at(unit: &Attempt, msg: &bus::Message, seq: u64) {
     let since = now_secs();
     metrics::set_held(&handle.spec.name, "", true);
     in_a_row_event(&js, &subj_root, &handle.spec.name, "held", &msg, seq, since);
+    // the message's hop, as a held one has (ADR-0040)
+    let hop = trace::Hop::of(msg);
+    let preview = connectors::trace_preview(&msg.data);
+    record_trace(&handle.spec.name, &msg.subject, false, Some(said.clone()), vec![], preview, None, Some(&hop), msg.delivery());
+    if metrics::observing() {
+        let span = hop_span(&hop, &handle.spec.name, &code_file, msg, &version, None, metrics::now_nanos());
+        record::end(vejas_connector::hold::held_span(span, &said), record::Extras::new().input(&msg.data));
+    }
     reader_waits.store(true, Ordering::SeqCst);
     while RUNNING.load(Ordering::SeqCst) && !handle.stop.load(Ordering::SeqCst) && !lease_lost() {
         thread::sleep(Duration::from_millis(100));
@@ -539,6 +547,7 @@ fn settle(
             for a in &alerted {
                 if a.observing {
                     let span = hop_span(&a.hop, &handle.spec.name, &code_file, &a.msg, &version, None, a.start_nanos);
+                    let span = own_time(span, a.secs, false);
                     record::end(span.failed(e.clone()), record::Extras::new().input(&a.msg.data));
                 }
                 record_trace(&handle.spec.name, &a.msg.subject, false, Some(e.clone()), vec![],
@@ -558,8 +567,8 @@ fn settle(
         // raised them. In the record, sampled or not, as a flow's are.
         let copies = confirmed.copies(&a.emits);
         if a.observing && (a.hop.sampled || said.is_some() || !copies.is_empty()) {
-            let span = hop_span(&a.hop, &handle.spec.name, &code_file, &a.msg, &version, None, a.start_nanos)
-                .attr("vejas.emits", stored);
+            let span = hop_span(&a.hop, &handle.spec.name, &code_file, &a.msg, &version, None, a.start_nanos);
+            let span = own_time(span, a.secs, true).attr("vejas.emits", stored);
             let span = if copies.is_empty() { span } else { span.attr("vejas.emit.duplicates", copies.len() as i64) };
             let options = a.held.options(copies);
             let extras = record::Extras::new().emits(a.held.subjects.clone()).input(&a.msg.data).options(options);

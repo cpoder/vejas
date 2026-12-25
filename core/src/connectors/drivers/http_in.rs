@@ -334,10 +334,12 @@ fn handle_http_in(
                             None => {
                                 let subject = format!("{subj_root}.{suffix}");
                                 // A caller that traces sends its context; the event's trace
-                                // then starts in the caller's (ADR-0034).
-                                let incoming = header_value(&head, trace::TRACEPARENT).and_then(|tp| {
-                                    trace::Context::parse(tp, header_value(&head, trace::TRACESTATE))
-                                });
+                                // then starts in the caller's (ADR-0034). One the
+                                // caller did not sample is sampled as this runtime
+                                // samples: its record is not the caller's to choose.
+                                let incoming = header_value(&head, trace::TRACEPARENT)
+                                    .and_then(|tp| trace::Context::parse(tp, header_value(&head, trace::TRACESTATE)))
+                                    .map(|caller| if caller.sampled { caller } else { caller.sampled_here() });
                                 let mut envelope = request_envelope(&head, wanted);
                                 // The request's headers give way to its body, as the trace
                                 // does: a body that fits the bus alone goes without them,
