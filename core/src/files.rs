@@ -167,15 +167,18 @@ pub(crate) fn set_literal_now(
     }
     let path = guard_path(root, file).ok_or_else(|| Refused(400, "path not allowed".into()))?;
     let src = fs::read_to_string(&path).map_err(|e| Refused(500, e.to_string()))?;
-    let before = vjs::get_literal(&src, name, key).unwrap_or(Value::Null);
+    let before = vjs::get_literal(&src, name, key);
     let new_src = vjs::set_literal(&src, name, key, value)?;
     if new_src == src {
         return Ok(unchanged());
     }
     let key = vjs::audit_key(&src, name, key);
     code_within("the patched flow", &new_src)?;
-    fs::write(&path, new_src).map_err(|e| Refused(500, e.to_string()))?;
-    record_promote(root, file, name, &key, &before, value, actor);
+    let rel = unit_rel(root, &path).ok_or("path not allowed")?;
+    fs::write(&path, &new_src).map_err(|e| Refused(500, e.to_string()))?;
+    let pair = paired(&new_src, name, key.as_str());
+    let promote = Promote { file: &rel, name, key: &key, before: before.as_ref(), after: value, actor, parent: None, takes_back: None, pair };
+    record_promote(root, &promote, None);
     let _ = reload(registry, root);
     Ok(json!({"ok": true, "file": file, "name": name, "key": key}))
 }
@@ -215,42 +218,111 @@ fn promote_version(
     let baseline = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let unit = flow_proc_name(&path);
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
-    let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
-    let store = versions::open_store(&js)?;
+    let unwritten = |why: String| Refused(503, format!("the promote wrote nothing: {why}"));
+    let js = bus::connect(&url).map_err(|e| unwritten(format!("NATS unreachable: {e}")))?.jetstream();
+    let store = versions::open_store(&js).map_err(unwritten)?;
     // current effective source: a prior overlay if valid, else the baseline,
     // and the entry read, which the write expects
     let (current, _, at) = versions::resolve_source_at(&store, &rel, &baseline)
-        .map_err(|e| Refused(503, format!("the promote wrote nothing: {e}")))?;
-    let before = vjs::get_literal(&current, name, key).unwrap_or(Value::Null);
+        .map_err(unwritten)?;
+    let before = vjs::get_literal(&current, name, key);
     let new_src = vjs::set_literal(&current, name, key, value)?;
     if new_src == current {
         return Ok(unchanged());
     }
     let key = vjs::audit_key(&current, name, key);
     code_within("the patched flow", &new_src)?;
-    // overlays always fork from the GIT baseline, so a deploy that moves the
-    // baseline evicts the whole overlay chain (the flow's supervisor does). A
-    // stale overlay is replaced here, and stays in the bucket's history.
     let parent = versions::hash_content(&baseline);
+    let pair = paired(&new_src, name, key.as_str());
+    let promote = Promote { file: &rel, name, key: &key, before: before.as_ref(), after: value, actor, parent: Some(&parent), takes_back: None, pair };
+    write_version(&js, &store, &rel, &unit, &baseline, &new_src, at, &promote)?;
+    record_promote(root, &promote, None);
+    Ok(json!({"ok": true, "versioned": true, "flow": unit, "parent": parent}))
+}
+
+/// One change of a literal, as the audit is told of it.
+pub(crate) struct Promote<'a> {
+    /// The flow's path from the root (`unit_rel`), whatever the caller sent:
+    /// every instance of a cluster reads it, whatever its own root.
+    pub(crate) file: &'a str,
+    pub(crate) name: &'a str,
+    /// As `vjs::audit_key` gives it: null for the whole constant.
+    pub(crate) key: &'a Value,
+    /// None where there was no value: the promote added the key.
+    pub(crate) before: Option<&'a Value>,
+    pub(crate) after: &'a Value,
+    pub(crate) actor: &'a str,
+    /// The hash of the file a change made as a version was made from, None
+    /// for a change of the file.
+    pub(crate) parent: Option<&'a str>,
+    /// For a rollback, the time of the promote it takes back.
+    pub(crate) takes_back: Option<&'a Value>,
+    /// `paired`, in the source written: the audit's masks then keep neither value.
+    pub(crate) pair: bool,
+}
+
+impl Promote<'_> {
+    pub(crate) fn record(&self, unit: &str) -> Value {
+        let mut record = json!({
+            "ts": now_secs(), "actor": self.actor, "unit": unit,
+            "file": self.file, "name": self.name, "key": self.key,
+            "before": self.before, "after": self.after, "pair": self.pair,
+        });
+        if self.before.is_none() {
+            record["absent"] = json!(true);
+        }
+        if let Some(parent) = self.parent {
+            record["parent"] = json!(parent);
+        }
+        if let Some(ts) = self.takes_back {
+            record["rolled_back_promote_ts"] = ts.clone();
+        }
+        record
+    }
+}
+
+/// What a change of a version writes, audited before it writes (ADR-0018,
+/// ADR-0045 point 8): a version that lands after its answer was lost, or never
+/// came, is named. When the audit refuses the record, nothing is written.
+fn intend(js: &bus::JetStream, unit: &str, promote: &Promote, hash: &str, at: Option<u64>) -> Result<(), Refused> {
+    let mut intent = promote.record(unit);
+    intent["kind"] = json!(PROMOTE_INTENT);
+    intent["version"] = json!(hash);
+    intent["version_at"] = json!(at);
+    connectors::to_audit(js, unit, &intent).map_err(|e| {
+        let Promote { name, file, .. } = promote;
+        eprintln!("[vejas] promote of {name} in {file}: the audit refused its record ({e}): nothing was written");
+        Refused(503, format!("the promote wrote nothing: the audit refused its record ({e})"))
+    })
+}
+
+/// Write `source` as the version of the flow's file `rel`, over the entry
+/// read at `at`.
+#[allow(clippy::too_many_arguments)]
+fn write_version(
+    js: &bus::JetStream,
+    store: &bus::Kv,
+    rel: &str,
+    unit: &str,
+    baseline: &str,
+    source: &str,
+    at: Option<u64>,
+    promote: &Promote,
+) -> Result<(), Refused> {
+    // overlays always fork from the GIT baseline, so a deploy that moves the
+    // baseline evicts the whole overlay chain. A stale overlay is replaced
+    // here, and stays in the bucket's history.
+    let parent = versions::hash_content(baseline);
     // over the entry read: of a promote and another write of the flow's
     // version made against one read, on any instance, one is written
     // (ADR-0045 point 6)
-    let record = versions::version_record(&rel, &unit, &new_src, &parent, actor, now_secs());
-    // what it writes, audited before it writes (ADR-0018, ADR-0045 point 8):
-    // a version that lands after its answer was lost, or never came, is
-    // named. When the audit refuses the record, nothing is written
-    let intent = json!({
-        "ts": now_secs(), "actor": actor, "unit": unit, "kind": PROMOTE_INTENT, "file": file, "name": name,
-        "key": key, "before": before, "after": value, "version": record["hash"], "version_at": at,
-    });
-    if let Err(e) = connectors::to_audit(&js, &unit, &intent) {
-        eprintln!("[vejas] promote of {name} in {file}: the audit refused its record ({e}): nothing was written");
-        return Err(Refused(503, format!("the promote wrote nothing: the audit refused its record ({e})")));
-    }
-    match versions::put_version_if(&store, &record, at) {
-        Ok(revision) => versions::wrote(&rel, &record, revision),
+    let record = versions::version_record(rel, unit, source, &parent, promote.actor, now_secs());
+    intend(js, unit, promote, record["hash"].as_str().unwrap_or("?"), at)?;
+    match versions::put_version_if(store, &record, at) {
+        Ok(revision) => versions::wrote(rel, &record, revision),
         // the version may land still, later: neither refused nor written
         Err(versions::NotWritten::Unanswered(e)) => {
+            let Promote { name, file, .. } = promote;
             eprintln!("[vejas] promote of {name} in {file}: {e}");
             return Err(Refused(503, format!(
                 "the promote was sent, and {e}. The audit names it ({PROMOTE_INTENT}, version {}): read the \
@@ -260,14 +332,13 @@ fn promote_version(
         }
         Err(versions::NotWritten::Refused(e)) => return Err(e.into()),
     }
-    record_promote(root, file, name, &key, &before, value, actor);
-    Ok(json!({"ok": true, "versioned": true, "flow": unit, "parent": parent}))
+    Ok(())
 }
 
 /// The kind of the audit record a promote writes before its version
 /// (`promote_version`): what it means to write, which may never land. A
-/// rollback restores what a promote that landed replaced, so it reads past
-/// these (`last_promote`).
+/// rollback takes back a promote that landed, so it reads past these
+/// (`rollback::rolled_back`).
 pub(crate) const PROMOTE_INTENT: &str = "promote-intent";
 
 /// One decision on a file at a time (ADR-0024): an approval holds it from the
@@ -320,6 +391,13 @@ pub(crate) fn effective_source_hash(
 /// source. A proposal's change is computed from no larger a source.
 pub(crate) const CODE_MAX: usize = review::MAX_SOURCE;
 
+/// Whether the entry `key` of the table `name` in `src` is the value of a pair
+/// that names a credential, `{name: "DB_PASSWORD", value: …}`: the entry's own
+/// name says nothing of it.
+pub(crate) fn paired(src: &str, name: &str, key: Option<&str>) -> bool {
+    key.is_some_and(record::pair_value) && matches!(vjs::get_literal(src, name, None), Some(Value::Object(table)) if record::pair_named(&table))
+}
+
 /// Append a promote that was written to the audit trail (ADR-0018): file,
 /// name, key, before → after, actor, ts. Best effort: a record VEJAS_AUDIT
 /// does not take here is logged, and the promote stands. On one instance a
@@ -328,17 +406,10 @@ pub(crate) const CODE_MAX: usize = review::MAX_SOURCE;
 /// promote named its version in the audit before writing it
 /// (`promote-intent`, `promote_version`), and wrote nothing when the audit
 /// refused that record (ADR-0018, amended 2026-12-04).
-pub(crate) fn record_promote(
-    root: &Path,
-    file: &str,
-    name: &str,
-    key: &Value,
-    before: &Value,
-    after: &Value,
-    actor: &str,
-) {
-    let Some(path) = guard_path(root, file) else { return };
+pub(crate) fn record_promote(root: &Path, promote: &Promote, kind: Option<&str>) {
+    let Some(path) = guard_path(root, promote.file) else { return };
     let unit = flow_proc_name(&path);
+    let name = promote.name;
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let Ok(bus) = bus::connect(&url) else {
         eprintln!(
@@ -348,70 +419,127 @@ pub(crate) fn record_promote(
         return;
     };
     let js = bus.jetstream();
-    let record = json!({
-        "ts": now_secs(), "actor": actor, "unit": unit,
-        "file": file, "name": name, "key": key,
-        "before": before, "after": after,
-    });
+    let mut record = promote.record(&unit);
+    if let Some(kind) = kind {
+        record["kind"] = json!(kind);
+    }
     if let Err(e) = connectors::to_audit(&js, &unit, &record) {
         eprintln!("[vejas] audit: promote of {name} not recorded: {e}");
     }
 }
 
-/// Roll a literal back to the value it held before its most recent promote
-/// (ADR-0018). Rollback is itself a promote — to the recorded previous value —
-/// so it is forward-only (never rewrites the trail), reuses the same write +
-/// reload + audit path, and can be previewed with the same shadow-replay rail.
-/// The caller reloads after this returns. Writes the file; returns what it did.
+/// Roll a literal back to the value it held before the newest promote that
+/// still stands (ADR-0018, `rollback::rolled_back`). A rollback is itself a
+/// promote, audited, to that value: a version in a cluster and where the flow
+/// runs one, else the file, which is then reloaded.
 pub(crate) fn rollback_literal(
+    registry: &Registry,
     root: &Path,
     file: &str,
     name: &str,
     key: Option<&str>,
     actor: &str,
-) -> Result<Value, String> {
+) -> Result<Value, Refused> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
+    let rel = unit_rel(root, &path).ok_or("path not allowed")?;
     let unit = flow_proc_name(&path);
+    let versioned = cluster::clustered() || flow_runs_version(root, file);
+    if versioned {
+        overlay_refusal(root, file)?;
+    }
+    // one rollback or approval of a file at a time on this instance
+    let lock = decision_lock(root, file);
+    let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
-    let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
-    let records = connectors::audit_recent(&js, &unit, 500)?;
-    let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let table = vjs::get_literal(&src, name, None).unwrap_or(Value::Null);
-    let target = last_promote(&records, name, &table, key).ok_or("no audit record to roll back for this literal")?;
-    let restore = restorable(target, name, key.unwrap_or("-"))?;
-    let current = vjs::get_literal(&src, name, key).unwrap_or(Value::Null);
-    let new_src = vjs::set_literal(&src, name, key, &restore)?;
-    let key = vjs::audit_key(&src, name, key);
-    code_within("the patched flow", &new_src)?;
-    fs::write(&path, new_src).map_err(|e| e.to_string())?;
-    record_promote(root, file, name, &key, &current, &restore, actor);
-    Ok(json!({
-        "ok": true, "file": file, "name": name, "key": key,
-        "restored": restore, "was": current,
-        "rolled_back_promote_ts": target["ts"], "actor": actor,
-    }))
+    let unwritten = |why: String| Refused(503, format!("the rollback wrote nothing: {why}"));
+    let js = bus::connect(&url).map_err(|e| unwritten(format!("NATS unreachable: {e}")))?.jetstream();
+    let on_file = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    // the version is read before the audit: a rollback made since is then
+    // either in the records, or refuses this write
+    let (store, runs, overlay, at) = if versioned {
+        let store = versions::open_store(&js).map_err(unwritten)?;
+        let (runs, outcome, at) = versions::resolve_source_at(&store, &rel, &on_file).map_err(unwritten)?;
+        if matches!(outcome, versions::Outcome::Stale { .. }) {
+            return Err(Refused(409, format!(
+                "the version of {rel} was made from another file than this instance's, and does not run here: \
+                 nothing was written. An instance that still has that file can roll it back; if none does, no \
+                 instance runs this version, as its file changed: promote the value"
+            )));
+        }
+        (Some(store), runs, matches!(outcome, versions::Outcome::Overlay), at)
+    } else {
+        (None, on_file.clone(), false, None)
+    };
+    // one more than are read, to say when there are more
+    let records = connectors::audit_recent(&js, &unit, rollback::READ + 1).map_err(unwritten)?;
+    let alone = !name_shared(root, &path);
+    let of_file = |named: Option<&str>| match named {
+        Some(named) => {
+            let here = |from_root: &str| guard_path(root, from_root).is_some_and(|path| path.is_file());
+            rollback::named_file(named, here).as_deref() == Some(rel.as_str())
+        }
+        None => alone,
+    };
+    let asked = rollback::Asked { name, key, of_file: &of_file, on_file: &on_file, runs: &runs, versioned: overlay };
+    let back = rollback::rolled_back(&records, &asked)?;
+    code_within("the patched flow", &back.source)?;
+    let after = back.restored.clone().unwrap_or(Value::Null);
+    // a rollback of a version is a change made as one, one of the file is not
+    let parent = store.is_some().then(|| versions::hash_content(&on_file));
+    let audit = vjs::audit_key(&runs, name, key);
+    let promote = Promote {
+        file: &rel, name, key: &audit, before: back.was.as_ref(), after: &after, actor,
+        parent: parent.as_deref(), takes_back: Some(&back.promote_ts),
+        // of the value taken out or of the one put back
+        pair: paired(&runs, name, key) || paired(&back.source, name, key),
+    };
+    match &store {
+        Some(store) if back.gives_file => {
+            intend(&js, &unit, &promote, parent.as_deref().unwrap_or_default(), at)?;
+            versions::withdraw(store, &rel, at.unwrap_or(0))
+                .map_err(|e| Refused(503, format!("the rollback is not known to be done: {e}")))?;
+        }
+        Some(store) => write_version(&js, store, &rel, &unit, &on_file, &back.source, at, &promote)?,
+        None => write_whole(&path, &back.source)?,
+    }
+    record_promote(root, &promote, Some(rollback::ROLLED_BACK));
+    if store.is_none() {
+        let _ = reload(registry, root);
+    }
+    let mut out = json!({
+        "ok": true, "file": file, "name": name, "key": audit,
+        "restored": after, "was": back.was,
+        "rolled_back_promote_ts": back.promote_ts, "actor": actor,
+    });
+    if back.restored.is_none() {
+        out["removed"] = json!(true);
+    }
+    if store.is_some() {
+        out["versioned"] = json!(true);
+    }
+    Ok(out)
+}
+
+/// Whether another file of the workspace gives the unit name `path` gives: an
+/// audit record that names no file is then not known to be of this one.
+fn name_shared(root: &Path, path: &Path) -> bool {
+    let (unit, Some(stem)) = (flow_proc_name(path), path.file_name()) else { return true };
+    let packages = fs::read_dir(root.join("packages")).into_iter().flatten().flatten().map(|entry| entry.path());
+    std::iter::once(root.to_path_buf())
+        .chain(packages)
+        .flat_map(|package| ["flows", "services", "connectors"].map(|dir| package.join(dir).join(stem)))
+        .any(|other| other != path && other.is_file() && flow_proc_name(&other) == unit)
 }
 
 /// The value a rollback of the promote `target` records puts back: its
-/// `before`, unless the audit did not keep it (`masked`).
-pub(crate) fn restorable(target: &Value, name: &str, key: &str) -> Result<Value, String> {
+/// `before`, unless the audit did not keep it (`masked`). `row` is None for
+/// the whole constant.
+pub(crate) fn restorable(target: &Value, name: &str, row: Option<&str>) -> Result<Value, String> {
     if target["masked"].as_array().is_some_and(|fields| fields.iter().any(|f| f == "before")) {
-        let what = if key.is_empty() || key == "-" { name } else { key };
-        return Err(format!("{what}: its former value was not kept, as it reads as a credential; set it by hand"));
+        let what = row.unwrap_or(name);
+        return Err(format!("the former value of {what} was not kept, as it reads as a credential; set it by hand"));
     }
     Ok(target["before"].clone())
-}
-
-/// The most recent promote of exactly this literal among a unit's audit
-/// records, newest last. A promote's intent (`PROMOTE_INTENT`) names a write
-/// that may never have landed: it is not one.
-/// `table` is the constant as it is now: each record's key is read against it
-/// as the one asked is (`vjs::Part::of`).
-pub(crate) fn last_promote<'a>(records: &'a [Value], name: &str, table: &Value, key: Option<&str>) -> Option<&'a Value> {
-    let asked = vjs::Part::of(table, key);
-    records.iter().rev().find(|r| {
-        r["name"] == name && r["kind"] != PROMOTE_INTENT && vjs::Part::of(table, r["key"].as_str()) == asked
-    })
 }
 
 pub(crate) fn fixture_path_for(flow_path: &Path) -> PathBuf {

@@ -904,7 +904,8 @@ fn what_pages_and_agents_are_shown_of_the_bus_is_masked() {
     let shown = replay.to_string();
     assert!(!shown.contains("t-998877") && !shown.contains("s-1"), "{shown}");
     assert_eq!(replay["results"][0]["before"]["emits"][0]["subject"], "vx.a");
-    // a proposal: its evidence is masked, the change it proposes is not
+    // a proposal: its evidence is masked, and its candidate where it gives a
+    // credential's name a string
     let candidate = "password = event.password\nemit \"vx.a\" { password }\n";
     let proposals = proposals_shown(vec![json!({"id": "p1", "kind": "version",
         "payload": {"file": "flows/a.vjs", "candidate": candidate},
@@ -912,6 +913,8 @@ fn what_pages_and_agents_are_shown_of_the_bus_is_masked() {
     assert!(!proposals[0]["evidence"].to_string().contains("pw-4455"), "{}", proposals[0]);
     assert_eq!(proposals[0]["payload"]["candidate"], candidate);
     assert_eq!(proposals[0]["id"], "p1");
+    let given = proposals_shown(vec![json!({"kind": "version", "payload": {"candidate": "apiToken = \"s-77\"\n"}})]);
+    assert_eq!(given[0]["payload"]["candidate"], "apiToken = <masked>\n");
 
     // a letter past 16 KB is shown as its start, as the record keeps one
     let big = format!(r#"{{"api_key":"k-998877","blob":"{}"}}"#, "x".repeat(40_000));

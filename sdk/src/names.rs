@@ -22,6 +22,8 @@ pub struct Names {
     pub proposals: String,
     /// The start of each flow's `remember` bucket.
     pub seen: String,
+    /// How many runs of a message that came back began (ADR-0015).
+    pub runs: String,
     pub dlq_root: String,
     pub audit_root: String,
     pub traces_root: String,
@@ -64,6 +66,7 @@ impl Names {
             versions: own("VERSIONS"),
             proposals: own("PROPOSALS"),
             seen: own("SEEN_"),
+            runs: own("RUNS"),
             dlq_root: beside(Record::Letters),
             audit_root: beside(Record::Audit),
             traces_root: beside(Record::Traces),
@@ -165,8 +168,9 @@ mod tests {
     #[test]
     fn the_default_names() {
         let n = Names::new(DEFAULT_STREAM, "vx");
-        let buckets = [&n.leases, &n.offsets, &n.detect_state, &n.versions, &n.proposals, &n.seen];
-        assert_eq!(buckets, ["VEJAS_LEASES", "VEJAS_OFFSETS", "VEJAS_DETECT_STATE", "VEJAS_VERSIONS", "VEJAS_PROPOSALS", "VEJAS_SEEN_"]);
+        let buckets = [&n.leases, &n.offsets, &n.detect_state, &n.versions, &n.proposals, &n.seen, &n.runs];
+        let named = ["VEJAS_LEASES", "VEJAS_OFFSETS", "VEJAS_DETECT_STATE", "VEJAS_VERSIONS", "VEJAS_PROPOSALS", "VEJAS_SEEN_", "VEJAS_RUNS"];
+        assert_eq!(buckets, named);
         let roots = [&n.dlq_root, &n.audit_root, &n.traces_root, &n.traces_public_root];
         assert_eq!(roots, ["vxdlq", "vxaudit", "vxtrace", "vxtrace_public"]);
         assert_eq!(n.filters(Record::Letters), ["vxdlq.>"]);
@@ -204,7 +208,7 @@ mod tests {
     #[test]
     fn only_this_file_writes_a_whole_name() {
         fn read(dir: &Path, found: &mut Vec<String>) {
-            let whole = ["LEASES\"", "OFFSETS\"", "DETECT_STATE\"", "VERSIONS\"", "PROPOSALS\"", "SEEN_", "DLQ\"", "AUDIT\"", "TRACES_PUBLIC\""];
+            let whole = ["LEASES\"", "OFFSETS\"", "DETECT_STATE\"", "VERSIONS\"", "PROPOSALS\"", "SEEN_", "RUNS\"", "DLQ\"", "AUDIT\"", "TRACES_PUBLIC\""];
             let mut literals: Vec<String> = whole.iter().map(|w| format!("\"VEJAS_{w}")).collect();
             literals.extend(["\"vxdlq", "\"vxaudit", "\"vxtrace"].map(String::from));
             for entry in std::fs::read_dir(dir).unwrap() {

@@ -1148,10 +1148,12 @@ impl Vault {
                 numbers,
             },
             Err(e) => {
-                eprintln!(
+                // as it is: every text is masked from here on, and the
+                // index's error names sizes alone
+                vejas_connector::said::unmasked(format_args!(
                     "[vejas] trace record: cannot index the values the secret stores handed out ({e}); \
                      records keep every string out"
-                );
+                ));
                 Vault::Unusable
             }
         }
@@ -3339,10 +3341,13 @@ pub struct Shown(Arc<Scrub>);
 pub fn shown() -> Shown {
     let mut scrub = SHOWN.get_or_init(|| Mutex::new(Arc::new(Scrub::new()))).lock().unwrap_or_else(PoisonError::into_inner);
     if scrub.generation != Some(crate::secrets::handed_out_generation()) {
-        let mut fresh = Scrub::new();
-        fresh.refresh();
-        fresh.learn_older_forms();
-        *scrub = Arc::new(fresh);
+        // under the lock: a line written meanwhile must not ask for the masks
+        vejas_connector::said::masking(|| {
+            let mut fresh = Scrub::new();
+            fresh.refresh();
+            fresh.learn_older_forms();
+            *scrub = Arc::new(fresh);
+        });
     }
     Shown(Arc::clone(&scrub))
 }

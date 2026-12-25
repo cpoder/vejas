@@ -2,7 +2,7 @@
 # Reads a Kafka topic onto the bus with kafka-in, the runtime's own Kafka
 # client (ADR-0044): no consumer group, no C library. The instances that run
 # it share the topic's partitions, each partition under a lease, and commit
-# each partition's offset in VEJAS_OFFSETS once the stream has confirmed the
+# each partition's offset in <stream>_OFFSETS once the stream has confirmed the
 # record: at-least-once, and a copy is dropped by the record's id. A batch
 # it cannot read becomes a dead letter with its offsets, and the batches
 # after it are read. The connector's test (the panel, POST /connectors/test)

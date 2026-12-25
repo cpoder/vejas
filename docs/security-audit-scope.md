@@ -115,7 +115,7 @@ pressure-test.
   Approve with no SHA-256 and with another one, change a masked value in the
   queue after it was shown, and approve two proposals of one file at once
   (`e2e/approval-shows-change.sh`).
-  Confirm the audit record (`VEJAS_AUDIT`) survives the proposal aging out of the KV
+  Confirm the audit record (`<stream>_AUDIT`) survives the proposal aging out of the KV
   queue. Call every built-in tool with the agent's token and confirm each
   answer matches the list. Present the agent's token on every route but
   `/mcp` (each must answer `403`), and `VEJAS_TOKEN` on governed `/mcp`

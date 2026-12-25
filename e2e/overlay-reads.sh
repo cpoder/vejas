@@ -13,12 +13,13 @@
 #     manifest or an answering service, nor a version that gives a file one;
 #     a pending proposal the rules refuse expires, audited, and is not
 #     applied;
-#   - a reader ignores a stale overlay and leaves it; the flow's supervisor
-#     evicts it when the flow starts on another file, and audits it;
+#   - a reader and a flow's start ignore a stale overlay and leave it; it
+#     waits, and is evicted only after ten minutes (a unit test's case);
 #   - an overlay's key is its file's path, hashed: two files never share one;
 #   - at the changeover, an overlay under an old key is evicted once, audited;
 #   - the trace view finds the code of the promoted version that ran;
-#   - an api flow answers with its promoted version, and /surface says it.
+#   - an api flow answers with its promoted version, and /surface says it;
+#   - a rollback takes back one promote at a time, to the file again.
 #   e2e/overlay-reads.sh         (needs nats-server and the nats CLI)
 #   BIN=path/to/vejas-runtime e2e/overlay-reads.sh
 set -uo pipefail
@@ -267,7 +268,7 @@ for _ in $(seq 12); do [ "$(asked)" = 4 ] && break; sleep 0.5; done
 [ "$(asked)" = 4 ] && ok "the api answers the version of the new bucket" \
   || ko "6 s after the promote into the new bucket the api answers '$(asked)'"
 
-echo "── a reader leaves a stale overlay; the flow's supervisor evicts it, audited"
+echo "── a stale overlay waits: neither a reader nor the flow's restart evicts it"
 route_promoted || ko "flow:route never ran its promoted version"
 flow flows/route.vjs route vx.ov.route.in vx.ov.route.out 5   # a deploy, not reloaded yet
 mcp vejas_time_travel '{"file":"flows/route.vjs","candidate":"source \"vx.ov.route.in\"\nemit \"vx.x\", {}\n","n":1}' > /dev/null
@@ -275,13 +276,25 @@ curl -s -o /dev/null "$H/proposals"
 [ "$(overlay_level flow:route)" = 2 ] && ok "time travel and GET /proposals leave the stale overlay" \
   || ko "a reader deleted the stale overlay of flow:route"
 curl -s -o /dev/null -X POST "$H/reload"
-if await_level vx.ov.route.in vx.ov.route.out 5 && [ -z "$(overlay_level flow:route)" ]; then
-  ok "the restarted flow runs its new file, and the overlay is evicted"
+if await_level vx.ov.route.in vx.ov.route.out 5 && [ "$(overlay_level flow:route)" = 2 ]; then
+  ok "the restarted flow runs its new file, and the overlay waits"
 else
   ko "after the reload flow:route emits '$(level vx.ov.route.in vx.ov.route.out)', its overlay holds '$(overlay_level flow:route)'"
 fi
-audited '"flow:route"' && ok "the eviction is audited" \
-  || ko "no audit record of the eviction"
+curl -s "$H/topology" | python3 -c 'import json, sys
+e = next(f for f in json.load(sys.stdin)["flows"] if f["name"] == "flow:route")
+sys.exit(0 if e["waits"] and not e["version"] else 1)' && ok "GET /topology says it waits" \
+  || ko "GET /topology does not say that flow:route's version waits"
+
+echo "── a rollback takes back one promote at a time"
+rollback(){ post -d '{"file":"flows/ask.vjs","name":"LEVEL","key":"-"}' "$H/surface/rollback"; }
+promote flows/ask.vjs 25 && promote flows/ask.vjs 30 || ko "a promote of flow:ask failed: $(head -c 200 "$S/body")"
+C=$(rollback); sleep 1
+[ "$C" = 200 ] && [ "$(asked)" = 25 ] && ok "the first rollback: the value of before" \
+  || ko "the first rollback answered $C $(head -c 200 "$S/body"), the api '$(asked)'"
+C=$(rollback); sleep 1
+[ "$C" = 200 ] && [ "$(asked)" = 4 ] && ok "the second: the one before it" \
+  || ko "the second rollback answered $C $(head -c 200 "$S/body"), the api '$(asked)'"
 
 echo "── the changeover: an overlay under an old key is evicted once, audited"
 kill $RT 2>/dev/null; wait $RT 2>/dev/null

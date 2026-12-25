@@ -37,6 +37,9 @@ pub(crate) struct ProcState {
     /// under another name. None while it stands by, and for a unit that
     /// reads none.
     pub(crate) consumer: Option<String>,
+    /// The subjects it reads, as it last started to: what a replay of its
+    /// dead letter asks. Empty until then.
+    pub(crate) reads: Vec<String>,
     /// Since when the unit waits for the run it replaces to end, before it
     /// takes anything ([`after_the_runs_it_replaces`]).
     pub(crate) waiting: Option<u64>,
@@ -165,9 +168,14 @@ pub(crate) fn supervisors() -> std::sync::MutexGuard<'static, BTreeMap<String, V
 /// reads none is known by it all the same: its supervisors run one at a
 /// time, as a reader's do.
 pub(crate) fn reads(spec: &Spec) -> String {
-    match spec.kind {
-        Kind::Flow | Kind::Detect => spec.name.replace([':', '.'], "_"),
-        Kind::Connector => spec.name.replace([':', '.', '-'], "_"),
+    durable_of(&spec.kind, &spec.name)
+}
+
+/// The durable of its own that the unit `name` of this kind has.
+pub(crate) fn durable_of(kind: &Kind, name: &str) -> String {
+    match kind {
+        Kind::Flow | Kind::Detect => name.replace([':', '.'], "_"),
+        Kind::Connector => name.replace([':', '.', '-'], "_"),
     }
 }
 
@@ -221,6 +229,10 @@ impl UnitHost {
 }
 
 impl Host for UnitHost {
+    fn reads(&self, _unit: &str, subjects: &[String]) {
+        set_state(&self.handle, |st| st.reads = subjects.to_vec());
+    }
+
     fn observing(&self) -> bool {
         connectors::host().observing()
     }
@@ -437,6 +449,16 @@ pub(crate) fn pause_after(handle: &Handle, on_message: bool, delay: &mut Duratio
     sleep_unless_stopped(handle, rest);
     if !on_message {
         *delay = (*delay * 2).min(Duration::from_secs(30));
+    }
+}
+
+/// The pause after an attempt that lasted `ran`, when `delay` is the next one
+/// of its backoff: one that ran a while starts again soon.
+pub(crate) fn after_a_run(delay: Duration, ran: Duration) -> Duration {
+    if ran >= Duration::from_secs(60) {
+        Duration::from_secs(1)
+    } else {
+        delay
     }
 }
 
@@ -685,6 +707,7 @@ pub(crate) fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
             last_error: None,
             hold: None,
             consumer: None,
+            reads: Vec::new(),
             waiting: None,
         }),
         stop: AtomicBool::new(false),
@@ -786,6 +809,7 @@ pub(crate) fn refuse_proc(registry: &Registry, spec: Spec, why: String) {
             last_error: Some(why),
             hold: None,
             consumer: None,
+            reads: Vec::new(),
             waiting: None,
         }),
         stop: AtomicBool::new(true),
@@ -808,6 +832,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
         if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
             break;
         }
+        let began = Instant::now();
         let attempt = contained(|| -> Result<(), String> {
             let src = fs::read_to_string(&handle.spec.path).map_err(|e| e.to_string())?;
             let prog = vjs::parse(&src)?;
@@ -929,12 +954,46 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                 if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
                     break;
                 }
+                delay = after_a_run(delay, began.elapsed());
                 sleep_unless_stopped(&handle, delay);
                 delay = (delay * 2).min(Duration::from_secs(30));
             }
         }
     }
     set_state(&handle, |st| st.status = "stopped".into());
+}
+
+/// Evict each flow's version that has waited long enough, and audit it
+/// (ADR-0018). The table says which wait; the bucket is read again before the
+/// delete.
+fn evict_waiting(registry: &Registry, root: &Path, js: &bus::JetStream, store: &bus::Kv, waiting: &mut versions::Waiting) {
+    let flows: Vec<(String, PathBuf)> = {
+        let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let flows = reg.values().filter(|handle| matches!(handle.spec.kind, Kind::Flow));
+        flows.map(|handle| (handle.spec.name.clone(), handle.spec.path.clone())).collect()
+    };
+    let seen = flows.iter().filter_map(|(_, path)| {
+        let waits = versions::said_of(root, path).ok()?.1?;
+        Some((unit_rel(root, path)?, waits.revision))
+    });
+    let after = versions::evict_after(cluster::clustered());
+    for (file, revision) in waiting.due(seen.collect(), Instant::now(), after) {
+        let unit = flow_proc_name(&root.join(&file));
+        let Ok(baseline) = fs::read_to_string(root.join(&file)) else { continue };
+        let Ok((_, versions::Outcome::Stale { parent, baseline, revision: now }, _)) =
+            versions::resolve_source_at(store, &file, &baseline)
+        else {
+            continue;
+        };
+        if now == revision && versions::evict(store, &file, &unit, revision, &parent, &baseline, now_secs()) {
+            let record = json!({
+                "ts": now_secs(), "actor": "eviction",
+                "unit": unit, "kind": "overlay-evicted", "reason": "superseded",
+                "file": file, "parent": parent, "baseline": baseline, "instance": lease::instance_id(),
+            });
+            let _ = connectors::to_audit(js, &unit, &record);
+        }
+    }
 }
 
 /// Watch VEJAS_VERSIONS for promotes/evictions, keep the table of what it
@@ -948,6 +1007,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
 pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let mut former = None;
+    let mut waiting = versions::Waiting::default();
     while RUNNING.load(Ordering::SeqCst) {
         let js = bus::connect(&url).ok().map(|bus| bus.jetstream());
         let Some((js, store)) = js.and_then(|js| versions::open_store(&js).ok().map(|store| (js, store))) else {
@@ -971,6 +1031,7 @@ pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
                 if store.made().is_ok_and(|now| now != made) {
                     break;
                 }
+                evict_waiting(&registry, &root, &js, &store, &mut waiting);
             }
             let change = match watch.next_change(Duration::from_millis(500)) {
                 Ok(change) => change,
@@ -1009,11 +1070,17 @@ pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
             // is the changeover (ADR-0021).
             if let Some(note) = versions::evict_foreign(&store, &key, now_secs()) {
                 let unit = note["flow"].as_str().unwrap_or("versions").to_string();
-                let _ = connectors::to_audit(&js, &unit, &json!({
+                let mut record = json!({
                     "ts": now_secs(), "actor": "eviction", "unit": unit,
                     "kind": "overlay-evicted", "reason": "changeover",
                     "key": key, "parent": note["parent"],
-                }));
+                });
+                // the entry is under the flow's name: its file is known when
+                // one flow alone has that name
+                if let [file] = flow_files(&registry, &root, &unit).as_slice() {
+                    record["file"] = json!(file);
+                }
+                let _ = connectors::to_audit(&js, &unit, &record);
                 continue;
             }
             // map the key back to the flow whose file it names and restart it
@@ -1036,6 +1103,15 @@ pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
         }
         thread::sleep(Duration::from_secs(1)); // watch ended: reconnect
     }
+}
+
+/// The files, from the root, of the flows named `unit`.
+fn flow_files(registry: &Registry, root: &Path, unit: &str) -> Vec<String> {
+    let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    reg.values()
+        .filter(|handle| matches!(handle.spec.kind, Kind::Flow) && handle.spec.name == unit)
+        .filter_map(|handle| unit_rel(root, &handle.spec.path))
+        .collect()
 }
 
 /// Start again each flow that read an entry of a bucket that is gone.

@@ -39,6 +39,46 @@ pub fn shown(subject: &str) -> String {
     format!("{:?}", &subject[..cut])
 }
 
+/// Whether every subject that `other` matches is one that `filter` matches.
+pub fn covers(filter: &str, other: &str) -> bool {
+    let mut other = other.split('.');
+    for token in filter.split('.') {
+        match (token, other.next()) {
+            (_, None) => return false,
+            (">", _) => return true,
+            ("*", Some(theirs)) if theirs != ">" => {}
+            (token, Some(theirs)) if token == theirs => {}
+            _ => return false,
+        }
+    }
+    other.next().is_none()
+}
+
+/// The filter of the subjects that both filters match, when there are any.
+pub fn meet(a: &str, b: &str) -> Option<String> {
+    let (mut a, mut b) = (a.split('.'), b.split('.'));
+    let mut both = Vec::new();
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => break,
+            (Some(">"), Some(token)) => {
+                both.push(token);
+                both.extend(b);
+                break;
+            }
+            (Some(token), Some(">")) => {
+                both.push(token);
+                both.extend(a);
+                break;
+            }
+            (Some(a), Some(b)) if a == b || b == "*" => both.push(a),
+            (Some("*"), Some(b)) => both.push(b),
+            _ => return None,
+        }
+    }
+    Some(both.join("."))
+}
+
 fn refused(subject: &str, why: &str) -> String {
     format!("{}: {why}", shown(subject))
 }
@@ -73,6 +113,29 @@ fn check(root: &str, subject: &str, wildcards: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_two_filters_both_match() {
+        let rows = [
+            ("vx.in.a", "vx.in.a", Some("vx.in.a")),
+            ("vx.in.a", "vx.in.*", Some("vx.in.a")),
+            ("vx.*.a", "vx.b.*", Some("vx.b.a")),
+            ("vx.*", "vx.*", Some("vx.*")),
+            ("vx.>", "vx.in.*", Some("vx.in.*")),
+            ("vx.>", "vx.a.>", Some("vx.a.>")),
+            ("vx.*.b", "vx.a.>", Some("vx.a.b")),
+            ("vx.in.a", "vx.in.b", None),
+            ("vx.a", "vx.a.b", None),
+            ("vx.a.>", "vx.a", None),
+            ("vx.*", "vx.a.b", None),
+        ];
+        for (a, b, both) in rows {
+            for (a, b) in [(a, b), (b, a)] {
+                assert_eq!(meet(a, b).as_deref(), both, "{a} {b}");
+                assert!(both.is_none_or(|both| covers(a, both) && covers(b, both)), "{a} {b}");
+            }
+        }
+    }
 
     #[test]
     fn what_is_published_and_what_is_read() {

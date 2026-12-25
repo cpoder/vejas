@@ -31,7 +31,7 @@ flows ([the certified catalog](../connectors/catalog.md)).
 
 `timer`, `http-poll`, `oauth-poll` and `exec-source` take turns, one every
 `INTERVAL_SECS`.
-The schedule is kept on the bus, in `VEJAS_OFFSETS` under `schedule.<unit>`,
+The schedule is kept on the bus, in `<stream>_OFFSETS` under `schedule.<unit>`,
 so it holds over a restart, and for the instance that takes over in a
 cluster.
 
@@ -46,7 +46,7 @@ cluster.
   an `exec-source` has ended. A run that ends
   before that, a token endpoint that refuses for one, takes the turn again.
 - A clock set back puts the next turn one interval away at most.
-- When `VEJAS_OFFSETS` does not answer, a start waits for it, 30 s at most,
+- When `<stream>_OFFSETS` does not answer, a start waits for it, 30 s at most,
   as for a bus that starts beside the runtime. Past that, and while the unit
   runs, the turns go on and the log says so once.
 
@@ -86,6 +86,9 @@ PROBE_MAX_MS = 60000
 HEALTH_URL = "https://crm.example/health"
 ```
 
+- **A `SUBJECT` that changes** is read through [another durable
+  consumer](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#durable-consumers);
+  the first keeps its place, and a manifest put back goes on from there.
 - **A refused credential** costs no message. On a 401, 403 or 407 the runtime
   reads its [secret store](secrets.md) at once, at most once every 5 seconds,
   and a sink whose secret changed starts again with it: what it had in hand

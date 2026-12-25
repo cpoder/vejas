@@ -263,6 +263,7 @@ mod tests {
                 last_error: Some("POST https://hooks.example/ctl-s3cr3t-HANDED-9931 failed: 500".into()),
                 hold: None,
                 consumer: None,
+                reads: Vec::new(),
                 waiting: None,
             }),
             stop: std::sync::atomic::AtomicBool::new(false),

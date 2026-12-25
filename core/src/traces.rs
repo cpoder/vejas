@@ -188,7 +188,7 @@ pub(crate) fn join_code(root: &Path, hop: &mut Value, sources: &mut Sources) {
                 if !readable {
                     continue;
                 }
-                scrub.text(&code, false)
+                public::unnamed(&scrub.text(&code, false)).into_owned()
             }
         };
         if sources.given + code.len() > JOIN_CODE_MAX {
