@@ -1,8 +1,10 @@
 //! The exec drivers: exec-source, exec-sink and exec-stream-source (`exec-rpc`
 //! is in `exec_rpc`).
 
+use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,6 +14,7 @@ use vejas_connector::{answer_text, Carries, Envelope, Failed, HopEvent};
 use vejas_connector::offsets::{offset_get, offset_put, open_offset_store};
 
 use crate::bus;
+use crate::health;
 use crate::connectors::drivers::lines::{self, Line};
 use crate::connectors::process::{last_of, shell, Group};
 use crate::connectors::schedule::{publish_waiting, First, Schedule, Through};
@@ -216,6 +219,55 @@ fn errors_of(child: &mut Group) -> Receiver<Vec<u8>> {
     errors
 }
 
+/// Why a command that ended badly did: what it said on its standard error, or
+/// how it ended when it said nothing.
+fn ended_badly(status: Option<ExitStatus>, stderr: &[u8]) -> String {
+    let err = said(stderr);
+    match status {
+        Some(status) if err.is_empty() => status.to_string(),
+        _ => err,
+    }
+}
+
+/// The standard error of a command that runs on: each line goes to the log as
+/// it comes, and the end of it is kept for the error.
+struct PassedOn {
+    end: Arc<Mutex<Vec<u8>>>,
+    closed: Receiver<()>,
+}
+
+impl PassedOn {
+    /// What the command wrote last, once it has closed its standard error: one
+    /// that a program it left holds open is waited for [`CLOSING`].
+    fn read(&self) -> Vec<u8> {
+        let _ = self.closed.recv_timeout(CLOSING);
+        self.end.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+}
+
+fn passed_on(child: &mut Group) -> PassedOn {
+    let end = Arc::new(Mutex::new(Vec::new()));
+    let (close, closed) = sync_channel(1);
+    if let Some(pipe) = child.child().stderr.take() {
+        let end = end.clone();
+        thread::spawn(move || {
+            let (mut pipe, mut line) = (BufReader::new(pipe), Vec::new());
+            // a line is read in parts past READ_TO_SAY: nothing is held whole
+            while matches!((&mut pipe).take(READ_TO_SAY as u64).read_until(b'\n', &mut line), Ok(1..)) {
+                eprintln!("{}", String::from_utf8_lossy(&line).trim_end());
+                let mut end = end.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                end.append(&mut line);
+                if end.len() > 2 * READ_TO_SAY {
+                    let past = end.len() - READ_TO_SAY;
+                    end.drain(..past);
+                }
+            }
+            let _ = close.send(());
+        });
+    }
+    PassedOn { end, closed }
+}
+
 /// Put one record of a source on the bus. While the bus does not take it and
 /// may later, it is tried again, and the source reads nothing more. One that
 /// the bus takes at no later try is a dead letter.
@@ -389,12 +441,7 @@ impl Driver for ExecSource {
             } else if status.is_some_and(|status| status.success()) {
                 None
             } else {
-                let err = said(&errors.recv_timeout(CLOSING).unwrap_or_default());
-                // one that says nothing is named by how it ended
-                Some(match status {
-                    Some(status) if err.is_empty() => status.to_string(),
-                    _ => err,
-                })
+                Some(ended_badly(status, &errors.recv_timeout(CLOSING).unwrap_or_default()))
             };
             if let Some(err) = failure {
                 eprintln!("[{}] exec: {err}", ctx.name);
@@ -594,10 +641,13 @@ impl Driver for ExecStreamSource {
                 shell(&cmd)
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::inherit()) // child status/errors flow to our logs
+                    .stderr(Stdio::piped())
                     .envs(run_env.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
             )
             .map_err(|e| e.to_string())?;
+
+            let errors = passed_on(&mut child);
+            let before = health::errors(&ctx.name);
 
             // per-run offset state: advanced in memory per record, flushed to KV on
             // the cadence below and at drain (never per record).
@@ -661,6 +711,10 @@ impl Driver for ExecStreamSource {
                 ctx.name,
                 status.and_then(|s| s.code())
             );
+            match status {
+                Some(status) if status.success() => health::turn_ended(&ctx.name, before),
+                status => ctx.failed(&subject, format!("exec: {}", ended_badly(status, &errors.read()))),
+            }
             let mut slept = 0;
             while slept < restart * 1000 && ctx.alive() {
                 thread::sleep(Duration::from_millis(200));

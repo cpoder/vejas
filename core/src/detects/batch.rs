@@ -443,7 +443,10 @@ fn not_an_event(
     let span = observing.then(|| {
         (hop_span(&hop, &handle.spec.name, &code_file, &msg, &version, None, start_nanos), record::Extras::new().input(&msg.data))
     });
+    let (subject, preview, delivery) = (msg.subject.clone(), connectors::trace_preview(&msg.data), msg.delivery());
     let dead = letter(unit, begun, msg, mark, &err, carried, true, at, guard);
+    let said = if dead { format!("{err} — dead-lettered") } else { err.clone() };
+    record_trace(&handle.spec.name, &subject, false, Some(said), vec![], preview, None, Some(hop), delivery);
     if let Some((span, extras)) = span {
         record::end(if dead { span.attr("vejas.dlq", true) } else { span }.failed(err), extras);
     }

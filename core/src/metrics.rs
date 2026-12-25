@@ -33,6 +33,8 @@ struct Unit {
     /// Requests an http-in connector refused for their signature, by
     /// `signature::REASONS`.
     signature_failures: [u64; 4],
+    /// Requests an http-in connector answered with a 4xx, by status.
+    refused: Vec<(String, u64)>,
     /// Pull rounds the consumer loop made, and messages they returned.
     /// `messages / rounds` is the mean batch: the number that says whether a
     /// unit is paying one pull round-trip per message or per sixty-four.
@@ -399,6 +401,16 @@ pub fn inc_http_failed() {
     HTTP_REQUESTS_FAILED.fetch_add(1, Ordering::Relaxed);
 }
 
+/// A request an http-in connector refused, by the status of its answer.
+pub fn inc_refused(unit: &str, status: &str) {
+    let mut map = units();
+    let refused = &mut map.entry(unit.to_string()).or_default().refused;
+    match refused.iter_mut().find(|(known, _)| known == status) {
+        Some((_, n)) => *n += 1,
+        None => refused.push((status.to_string(), 1)),
+    }
+}
+
 /// A request an http-in connector refused for its signature (ADR-0037), by its
 /// reason, one of `signature::REASONS`.
 pub fn inc_signature_failure(unit: &str, reason: &str) {
@@ -612,6 +624,13 @@ pub fn render(gauges: &[Gauge]) -> String {
     out.push_str("# HELP vejas_http_requests_failed_total Requests of the panel and API server whose handling stopped on an error of the runtime's own: each is answered 500 when it was not answered yet, and has a line in the log.\n");
     out.push_str("# TYPE vejas_http_requests_failed_total counter\n");
     out.push_str(&format!("vejas_http_requests_failed_total {}\n", HTTP_REQUESTS_FAILED.load(Ordering::Relaxed)));
+    out.push_str("# HELP vejas_requests_refused_total Requests an http-in connector refused, by the status it answered.\n");
+    out.push_str("# TYPE vejas_requests_refused_total counter\n");
+    for (unit, u) in map.iter() {
+        for (status, n) in &u.refused {
+            out.push_str(&format!("vejas_requests_refused_total{{unit=\"{}\",status=\"{status}\"}} {n}\n", esc(unit)));
+        }
+    }
     out.push_str("# HELP vejas_signature_failures_total Requests an http-in connector refused for their signature, by reason.\n");
     out.push_str("# TYPE vejas_signature_failures_total counter\n");
     for (unit, u) in map.iter() {

@@ -360,6 +360,9 @@ impl Unprompted {
         } else {
             metrics::observe_tick_emits(name, self.raised);
         }
+        // its alerts are a hop of the unit, in the ring as a message's are
+        let subject = self.held.subjects.first().map_or("", String::as_str);
+        record_trace(name, subject, lost.is_none(), lost.clone(), self.held.subjects.clone(), String::new(), None, Some(&self.hop), None);
         // Copies are in the record, sampled or not, as a flow's are.
         if !metrics::wants(self.hop.sampled, lost.is_some() || !copies.is_empty()) {
             return;

@@ -12,6 +12,7 @@ use vejas_connector::publish_answered;
 use crate::bus;
 use crate::connectors::drivers::key_token;
 use crate::connectors::Ctx;
+use crate::health;
 use crate::metrics::Kind;
 
 /// How long a start waits for the bucket of the schedules to answer: a bus
@@ -72,6 +73,8 @@ pub(super) struct Schedule<'a> {
     next: u64,
     /// The bus not answering is said once.
     said: bool,
+    /// The unit's failures as the turn started.
+    errors: u64,
 }
 
 impl<'a> Schedule<'a> {
@@ -85,6 +88,7 @@ impl<'a> Schedule<'a> {
             interval: interval_secs.max(1).saturating_mul(1000),
             next: 0,
             said: false,
+            errors: 0,
         };
         let until = Instant::now() + START_WAIT;
         let mut kept = schedule.kept();
@@ -114,6 +118,7 @@ impl<'a> Schedule<'a> {
             // a clock that was set back does not put the turn off
             self.next = self.next.min(now.saturating_add(self.interval));
             if now >= self.next {
+                self.errors = health::errors(&self.ctx.name);
                 return Some(self.next + (now - self.next) / self.interval * self.interval);
             }
             thread::sleep(Duration::from_millis((self.next - now).min(LOOK_MS)));
@@ -123,6 +128,7 @@ impl<'a> Schedule<'a> {
 
     /// The turn of `due` went through.
     pub(super) fn done(&mut self, due: u64) {
+        health::turn_ended(&self.ctx.name, self.errors);
         self.next = after(due, now_ms(), self.interval);
         self.keep(due);
     }

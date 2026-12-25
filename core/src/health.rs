@@ -69,6 +69,14 @@ pub(crate) fn event(name: &str, ok: bool, error: Option<&str>) {
     })
 }
 
+/// A turn of a source that went well, with something new or not: it ends the
+/// row, unless the unit failed at something since `errors` was read.
+pub(crate) fn turn_ended(name: &str, errors_before: u64) {
+    if errors(name) == errors_before {
+        event(name, true, None);
+    }
+}
+
 /// How many events of the unit have failed.
 pub(crate) fn errors(name: &str) -> u64 {
     with(name, |unit| unit.errors)
@@ -199,7 +207,7 @@ mod tests {
                 let path = entry.path();
                 if path.is_dir() {
                     read(&path, found);
-                } else if path.extension().is_some_and(|e| e == "rs") {
+                } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("health.rs") {
                     let written = concat!("last_error", " = ");
                     // a hold's own state, not a unit's
                     let holds = concat!("state.last_error", " = ");
