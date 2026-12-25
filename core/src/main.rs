@@ -182,6 +182,8 @@ fn versions_read(most: Duration) {
 fn main() {
     // before the first line: the log is masked as the trace record is
     vejas_connector::said::mask_with(log_line);
+    // and a dead letter keeps where its payload held a secret
+    vejas_connector::dlq::places_with(|text| record::shown().places(text));
     // read before anything else writes a line: a line written by the masks'
     // own first reading of it would be withheld
     public::on();

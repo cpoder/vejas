@@ -110,6 +110,13 @@ pub(crate) fn letter_shown(seq: u64, mut says: Value, scrub: &record::Shown) -> 
     if beginning {
         fields.insert("cut".into(), true.into());
     }
+    // where it held a secret when it was parked, whether or not the masks
+    // still know the value
+    if let Some(places) = fields.remove("masked") {
+        if let Some(Value::String(payload)) = fields.get_mut("payload") {
+            *payload = cut_places(payload, &places);
+        }
+    }
     let mut shown = as_shown_with(says, scrub);
     let fields = shown.as_object_mut()?;
     if beginning {
@@ -119,6 +126,34 @@ pub(crate) fn letter_shown(seq: u64, mut says: Value, scrub: &record::Shown) -> 
         fields.insert("bytes".into(), json!(bytes.len()));
     }
     Some(shown)
+}
+
+/// `text` without the characters a letter's field `masked` names
+/// (`vejas_connector::dlq`): each place reads `<secret>`, and `"whole"` is the
+/// text. A letter cut to fit holds its beginning alone, so a place may end
+/// past it.
+fn cut_places(text: &str, places: &Value) -> String {
+    if places.as_str() == Some("whole") {
+        return record::TAKEN_OUT.into();
+    }
+    let mut chars = text.chars();
+    let (mut out, mut at) = (String::new(), 0);
+    for place in places.as_array().into_iter().flatten() {
+        let (Some(start), Some(length)) = (place[0].as_u64(), place[1].as_u64()) else { continue };
+        let (start, length) = (start as usize, length as usize);
+        let Some(before) = start.checked_sub(at) else { continue };
+        out.extend(chars.by_ref().take(before));
+        if chars.as_str().is_empty() {
+            break;
+        }
+        out.push_str(record::TAKEN_OUT);
+        if length > 0 {
+            chars.nth(length - 1);
+        }
+        at = start.saturating_add(length);
+    }
+    out.push_str(chars.as_str());
+    out
 }
 
 /// List dead letters as they are shown, newest first (each carries its stream
@@ -597,6 +632,17 @@ pub(crate) fn golden_from_event(root: &Path, flow_unit: &str, seq: u64) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_letter_is_cut_where_it_says_it_held_a_secret() {
+        let payload = r#"{"a":"é0ld-v4lue","b":"0ld-v4lue"}"#;
+        let says = json!({"unit": "flow:a", "payload": payload, "masked": [[7, 9], [23, 9]]});
+        let shown = letter_shown(1, says, &record::shown()).unwrap();
+        assert_eq!(shown["payload"], r#"{"a":"é<secret>","b":"<secret>"}"#);
+        assert_eq!(shown.get("masked"), None);
+        assert_eq!(cut_places("abc", &json!("whole")), "<secret>");
+        assert_eq!(cut_places("abc", &json!([[2, 9], [5, 1], [0, 1], "x"])), "ab<secret>");
+    }
 
     #[test]
     fn a_unit_is_purged_by_its_subject_only_when_it_has_it_to_itself() {

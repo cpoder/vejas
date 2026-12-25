@@ -170,7 +170,7 @@ const READ_MAX: usize = 10_000;
 /// How many of the latest hops a search looks through, at most.
 pub const SEARCH_WINDOW: u64 = 50_000;
 pub(crate) const MASKED: &str = "<masked>";
-const TAKEN_OUT: &str = "<secret>";
+pub(crate) const TAKEN_OUT: &str = "<secret>";
 
 const DEFAULT_MAX_HOPS: i64 = 100_000;
 const DEFAULT_MAX_BYTES: i64 = 256 * 1024 * 1024;
@@ -3420,6 +3420,33 @@ impl Shown {
         let bytes = serde_json::to_vec(&v).unwrap_or_default();
         drop(v);
         shown_json_bytes(&self.0, bytes)
+    }
+
+    /// Where `text` holds a value the masks know, as it is or read from its
+    /// escapes: sorted byte ranges on character boundaries, none overlapping.
+    /// A plain word in a JSON text's key is left, as the record leaves a key.
+    pub fn places(&self, text: &str) -> Vec<(usize, usize)> {
+        let mut cuts = Vec::new();
+        match &*self.0.vault {
+            Vault::Empty => {}
+            Vault::Unusable => cuts.push(Cut { start: 0, end: text.len(), with: With::Secret }),
+            vault => vault.cuts(text, &readings(text.as_bytes()), false, With::Secret, &mut cuts),
+        }
+        let mut found: Vec<(usize, usize)> =
+            cuts.iter().map(|c| (floor_boundary(text, c.start), ceil_boundary(text, c.end))).collect();
+        found.retain(|&(start, end)| {
+            let after = text[end..].strip_prefix('"').is_some_and(|rest| rest.trim_start().starts_with(':'));
+            !(after && is_plain(&text.as_bytes()[start..end]))
+        });
+        found.sort_unstable();
+        found.dedup_by(|next, kept| {
+            let overlaps = next.0 < kept.1;
+            if overlaps {
+                kept.1 = kept.1.max(next.1);
+            }
+            overlaps
+        });
+        found
     }
 
     /// Which values handed out the masks know: a text masked before this
