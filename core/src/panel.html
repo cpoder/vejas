@@ -235,6 +235,7 @@
   .pairs .arrow { color: var(--ink3); display: grid; }
   .pairs .arrow svg.i { width: 15px; height: 15px; }
   .pairs code.ro { color: var(--ink2); }
+  code.ro.items { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
   .editor input { font: 600 13.5px var(--mono); padding: 4px 8px; border: 1px solid var(--line2); border-radius: 6px;
                   background: var(--surface); width: 100%; }
   .editor input:focus { outline: 2px solid var(--in); outline-offset: 0; }
@@ -258,13 +259,14 @@
   details.section > summary { cursor: pointer; }
   details.section > p { margin: 6px 0 12px; color: var(--ink2); }
   .count { font-size: 13px; font-weight: 700; color: var(--ink2); background: var(--sunk); border-radius: 999px; padding: 0 9px; }
-  .vals { display: grid; grid-template-columns: max-content max-content minmax(0, 1fr); column-gap: 22px;
+  .vals { display: grid; grid-template-columns: max-content fit-content(55%) minmax(0, 1fr); column-gap: 22px;
           background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 4px 18px;
           box-shadow: var(--shadow); }
   .vrow { display: contents; }
   .vrow > * { padding: 10px 0; border-top: 1px solid var(--line); min-width: 0; }
   .vals > .vrow:first-child > * { border-top: 0; }
   .vrow .k { font: 600 13.5px/22px var(--mono); }
+  .vrow .val { white-space: normal; text-align: left; overflow-wrap: anywhere; }
   .vrow .doc { color: var(--ink2); font-size: 14px; }
   .vals > .slot { grid-column: 1 / -1; padding-bottom: 8px; }
   textarea.code { width: 100%; min-height: 300px; font: 13px/1.6 var(--mono); border: 1px solid var(--line2);
@@ -474,6 +476,15 @@
     .row { grid-template-columns: 70px 20px minmax(0, 1fr); }
     .row .carried { grid-column: 3 / -1; }
   }
+  @media (max-width: 600px) { /* a value under its name, and what it is for under both */
+    .vals { grid-template-columns: minmax(0, 1fr); }
+    .vrow > * + * { border-top: 0; padding: 0 0 4px; }
+    .vrow > .k { padding-bottom: 4px; overflow-wrap: anywhere; }
+    .vrow > .doc { padding-bottom: 10px; }
+    .pairs { grid-template-columns: fit-content(45%) 16px minmax(0, 1fr); }
+    .pairs.single { grid-template-columns: minmax(0, 1fr); }
+    .pairs .from { overflow-wrap: anywhere; }
+  }
   @media (prefers-reduced-motion: reduce) {
     * { transition: none !important; }
   }
@@ -629,7 +640,10 @@ async function post(url, payload) {
     if (!writeToken) throw new Error('No write token: nothing was changed.');
     res = await send(url, payload);
   }
-  if (!res.ok) throw new Error(said(await res.text()));
+  if (!res.ok) {
+    const text = await res.text();
+    throw Object.assign(new Error(said(text)), {status: res.status, text});
+  }
   return res;
 }
 const setLiteral = (file, name, key, value) => post('/surface/set', {file, name, key, value});
@@ -1668,8 +1682,8 @@ const vrow = (ctx, e) => `<div class="vrow" data-slot><span class="k">${esc(e.na
 // through the current and the changed code and returns both outputs. The person
 // sees what would change, then makes it live (write + reload) or undoes it. A
 // connector has no event stream to replay: its settings save and it restarts.
-const ruleToText = r => Array.isArray(r) ? r.join(' | ') : String(r);
-const textToRule = t => { const p = t.split('|').map(s => s.trim()).filter(Boolean); return p.length > 1 ? p : p[0] ?? ''; };
+// Values: what a field shows, and what is sent for what is typed there.
+// e2e/panel-values.sh runs from here to the end mark under node.
 const DECIMAL = /^-?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
 const parseConst = t => { const s = t.trim();
   if (s === 'true') return true; if (s === 'false') return false;
@@ -1688,6 +1702,36 @@ function parseLike(original, text) {
   if (typeof original === 'string') return text;
   return parseConst(text);
 }
+// A list goes on one line only when the line says it whole: all numbers, or all
+// texts that the cut at the commas gives back. An empty list says no type.
+const listOnOneLine = v => v.length > 0 && (v.every(x => typeof x === 'number')
+  || v.every(x => typeof x === 'string' && x !== '' && x === x.trim() && !/[,\n\r\p{Zl}\p{Zp}]/u.test(x)));
+const fieldText = v => Array.isArray(v) ? v.join(', ') : show(v);
+// What is typed, read by the type of the value it replaces.
+function typedValue(original, text) {
+  if (!Array.isArray(original)) return parseLike(original, text);
+  return text.split(',').map(s => s.trim()).filter(s => s !== '').map(s => parseLike(original[0], s));
+}
+// The lines of a value's editor, each with a field (`edit`) or read only. A list
+// is typed in as a whole value or as a rule of a mapping, never as a table's row.
+function editorLines(e) {
+  const v = e.value, mapping = e.kind === 'mapping';
+  const line = (label, key, val, list) => ({label, key, val,
+    edit: Array.isArray(val) ? list && listOnOneLine(val) : val === null || typeof val !== 'object'});
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return [line(null, null, v, true)];
+  return Object.entries(v).flatMap(([k, val]) =>
+    // a mapping target built for each element: its own rules
+    mapping && val && typeof val === 'object' && !Array.isArray(val)
+      ? Object.entries(val.map || {}).map(([sub, rule]) => line(`${k}.${sub}`, `${k}/map/${sub}`, rule, true))
+      : [line(k, k, val, mapping)]);
+}
+// A list shown read only: one item a line, each as the code writes it.
+function itemLines(items) {
+  const lines = items.slice(0, 20).map(x => trunc(JSON.stringify(x), 120));
+  if (items.length > 20) lines.push(`and ${items.length - 20} more`);
+  return lines.join('\n') || '[]';
+}
+// (end of values)
 function toggleEditor(btn) {
   const ctx = PAGE;
   if (!ctx) return;
@@ -1719,16 +1763,15 @@ function buildEditor(ctx, e) {
   const grid = document.createElement('div');
   const v = e.value, secret = isSecretKey(e.name);
   // `veiled`: the value of a pair that names a credential, {name: "Authorization", value: …}
-  const addField = (label, key, original, mode, veiled = false) => {
-    const text = mode === 'list' ? original.map(show).join(', ') : mode === 'rule' ? ruleToText(original) : show(original);
-    if (label != null) grid.insertAdjacentHTML('beforeend', `<span class="from">${esc(label)}</span><span class="arrow">${icon('chev')}</span>`);
+  const addField = (label, key, original, veiled) => {
+    const text = fieldText(original);
     const input = document.createElement('input');
     const hidden = secret || veiled || (label != null && secretPath(label));
     input.type = hidden ? 'password' : 'text';
     input.autocomplete = 'off'; input.spellcheck = false; input.value = text;
     input.setAttribute('aria-label', label != null ? `${e.name}, ${label}` : e.name);
     grid.appendChild(input);
-    const field = {key, original, mode, text, input, hidden};
+    const field = {key, original, text, input, hidden};
     fields.push(field);
     input.addEventListener('input', () => changed(field));
     input.addEventListener('keydown', ev => {
@@ -1736,28 +1779,18 @@ function buildEditor(ctx, e) {
       if (ev.key === 'Escape' && !input.readOnly) undo();
     });
   };
-  if (v && typeof v === 'object' && !Array.isArray(v)) {
-    grid.className = 'pairs';
-    for (const [k, val] of Object.entries(v)) {
-      if (e.kind === 'mapping' && val && typeof val === 'object' && !Array.isArray(val)) {
-        // a MAPPING target built for each element: its own rules
-        for (const [sub, rule] of Object.entries(val.map || {})) addField(`${k}.${sub}`, `${k}/map/${sub}`, rule, 'rule');
-      } else if (e.kind === 'mapping') {
-        addField(k, k, val, 'rule');
-      } else if (val !== null && typeof val === 'object') {
-        const ro = secret || isSecretKey(k) || pairValue(v, k) ? 'hidden' : trunc(maskDeep(val), 60);
-        grid.insertAdjacentHTML('beforeend', `<span class="from">${esc(k)}</span><span class="arrow">${icon('chev')}</span><code class="ro" title="A nested value: change it in the code">${esc(ro)}</code>`);
-      } else {
-        addField(k, k, val, 'value', pairValue(v, k));
-      }
-    }
-  } else if (Array.isArray(v) && v.some(x => x !== null && typeof x === 'object')) {
-    // a list of entries: a comma does not split it, and its keys can name a credential
-    grid.className = 'pairs single';
-    grid.innerHTML = `<code class="ro" title="A list of entries: change it in the code">${esc(secret ? 'hidden' : trunc(maskDeep(v), 120))}</code>`;
-  } else {
-    grid.className = 'pairs single';
-    addField(null, null, v, Array.isArray(v) ? 'list' : 'value');
+  // a list says why it takes no typing; a nested value says it on hover
+  const addReadOnly = (label, val, veiled) => {
+    const hidden = secret || veiled || (label != null && isSecretKey(label));
+    grid.insertAdjacentHTML('beforeend', Array.isArray(val)
+      ? `<div><code class="ro items">${esc(hidden ? 'hidden' : itemLines(maskDeep(val)))}</code><div class="muted">Change it in the code.</div></div>`
+      : `<code class="ro" title="A nested value: change it in the code">${esc(hidden ? 'hidden' : trunc(maskDeep(val), 60))}</code>`);
+  };
+  grid.className = v && typeof v === 'object' && !Array.isArray(v) ? 'pairs' : 'pairs single';
+  for (const {label, key, val, edit} of editorLines(e)) {
+    if (label != null) grid.insertAdjacentHTML('beforeend', `<span class="from">${esc(label)}</span><span class="arrow">${icon('chev')}</span>`);
+    const veiled = label != null && pairValue(v, label);
+    if (edit) addField(label, key, val, veiled); else addReadOnly(label, val, veiled);
   }
   box.appendChild(grid);
   const result = document.createElement('div'); result.className = 'result'; result.hidden = true;
@@ -1780,14 +1813,7 @@ function buildEditor(ctx, e) {
     f.input.readOnly = false;
     f.input.value = f.text; changed(f); f.input.focus();
   }
-  function value(f) {
-    if (f.mode === 'rule') return textToRule(f.input.value);
-    if (f.mode === 'list') {
-      const like = f.original.length ? f.original[0] : '';
-      return f.input.value.split(',').map(s => s.trim()).filter(s => s !== '').map(s => parseLike(like, s));
-    }
-    return parseLike(f.original, f.input.value);
-  }
+  const value = f => typedValue(f.original, f.input.value);
   function setBar(buttons, msg = '') {
     bar.innerHTML = '';
     for (const [label, cls, fn, ic] of buttons) {
@@ -1799,7 +1825,9 @@ function buildEditor(ctx, e) {
     bar.hidden = false;
   }
   function offerCheck() {
-    if (ctx.direct) setBar([['Save and restart', 'primary', makeLive], ['Undo', 'quiet', undo]], 'The connector restarts with the new value.');
+    // a proposal never changes a file that declares a driver
+    if (ctx.direct && GOVERNED) setBar([['Undo', 'quiet', undo]], 'In governed mode a setting is changed in the repository.');
+    else if (ctx.direct) setBar([['Save and restart', 'primary', makeLive], ['Undo', 'quiet', undo]], 'The connector restarts with the new value.');
     else setBar([['Check on recent events', 'primary', check, 'replay'], ['Undo', 'quiet', undo]]);
   }
   async function check(ev) {
@@ -1820,7 +1848,26 @@ function buildEditor(ctx, e) {
     result.innerHTML = res ? replayHtml(res, hide)
       : `<p><b>It could not be checked on recent events.</b> ${esc(String(error.message).slice(0, 300))}</p>`;
     result.hidden = false;
-    setBar([[res && res.events ? 'Make it live' : 'Make it live anyway', 'primary', makeLive], ['Undo', 'quiet', undo]]);
+    const go = GOVERNED ? ['Propose this change', 'primary', propose]
+      : [res && res.events ? 'Make it live' : 'Make it live anyway', 'primary', makeLive];
+    setBar([go, ['Undo', 'quiet', undo]]);
+  }
+  // governed mode: the change waits for a person's approval (ADR-0024)
+  async function propose(ev) {
+    const field = active;
+    if (!field) return;
+    if (field.input.value !== checked) return offerCheck();
+    let val;
+    try { val = value(field); } catch (err) { return fail(err); }
+    const btn = ev.currentTarget; btn.disabled = true;
+    try {
+      const payload = {file: ctx.file, name: e.name, key: field.key, value: val};
+      const {id} = await (await post('/proposals', {kind: 'set_literal', payload})).json();
+      await pollReview();  // so that the review page holds it
+      undo();              // the field shows what runs
+      result.innerHTML = `<p><b>Proposed.</b> It waits for approval. <a href="#/review?p=${esc(enc(id))}">See the proposal</a></p>`;
+      result.hidden = false;
+    } catch (err) { fail(err); btn.disabled = false; }
   }
   async function makeLive(ev) {
     const field = active;
@@ -1922,32 +1969,97 @@ function unseen(results) {
   return `<p class="muted">This check did not see ${listed}, which may hold ${one ? 'a credential' : 'credentials'}. A rule on ${one ? 'it' : 'them'} may go another way live.</p>`;
 }
 
+// What writing `after` over `before` takes out and puts in, as `changeHtml`
+// shows a change: three lines around, and where each part starts.
+function lineDiff(before, after) {
+  const a = before.split(/\r?\n/), b = after.split(/\r?\n/);
+  let head = 0, tail = 0;
+  while (head < a.length && head < b.length && a[head] === b[head]) head++;
+  while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
+  const x = a.slice(head, a.length - tail), y = b.slice(head, b.length - tail);
+  // the longest run of lines both keep; past 4 million pairs, all of x goes and all of y comes
+  const w = y.length + 1, dp = x.length * y.length <= 4e6 ? new Uint32Array((x.length + 1) * w) : null;
+  for (let i = x.length - 1; dp && i >= 0; i--) for (let j = y.length - 1; j >= 0; j--)
+    dp[i * w + j] = x[i] === y[j] ? dp[(i + 1) * w + j + 1] + 1 : Math.max(dp[(i + 1) * w + j], dp[i * w + j + 1]);
+  const all = a.slice(0, head).map(l => [' ', l]);
+  let i = 0, j = 0;
+  while (i < x.length || j < y.length) {
+    if (dp && i < x.length && j < y.length && x[i] === y[j]) { all.push([' ', x[i]]); i++; j++; }
+    else if (i < x.length && (!dp || j === y.length || dp[(i + 1) * w + j] >= dp[i * w + j + 1])) all.push(['-', x[i++]]);
+    else all.push(['+', y[j++]]);
+  }
+  for (const line of a.slice(a.length - tail)) all.push([' ', line]);
+  const near = new Set();
+  all.forEach(([op], k) => { if (op !== ' ') for (let d = -3; d <= 3; d++) near.add(k + d); });
+  const lines = [];
+  let at = 1, shown = -2; // the line of `before` that comes next
+  all.forEach(([op, text], k) => {
+    if (near.has(k)) {
+      if (shown !== k - 1) lines.push(['@', [` line ${at}`]]);
+      lines.push([op, [text]]);
+      shown = k;
+    }
+    if (op !== '+') at++;
+  });
+  return lines;
+}
+
 // The whole script, or a flow's sample event, in a plain editor.
 function fileEditor(kind, file, onClose) {
   const box = document.createElement('div');
   box.className = 'filebox';
   box.innerHTML = `<div class="filebar"></div><textarea class="code" spellcheck="false" aria-label="${kind === 'script' ? 'The code' : 'The sample event'}"></textarea>
     <div class="bar"><button class="btn primary" type="button">${kind === 'script' ? 'Save the code' : 'Save the sample'}</button><button class="btn quiet" type="button">Close</button>
-    <span class="msg">${kind === 'script' ? 'Saving reloads it at once.' : 'JSON, as the source would send it.'}</span></div>`;
+    <span class="msg">${kind === 'script' ? 'Saving reloads it at once.' : 'JSON, as the source would send it.'}</span></div><div class="result" role="alert" hidden></div>`;
   const [save, close] = $$('button', box), ta = $('textarea', box), path = $('.filebar', box);
   if (PUBLIC) { ta.readOnly = true; $('.msg', box).textContent = 'Read only.'; }
+  const clash = $('.result', box);
   let read; // the hash of the code as it was read: a save is over that text
+  save.disabled = kind === 'script'; // until there is a text to save over
   getJSON(kind === 'script' ? '/file?path=' + enc(file) : '/fixture?file=' + enc(file))
-    .then(d => { path.textContent = d.path; ta.value = d.content; read = d.hash; ta.focus(); })
+    .then(d => { path.textContent = d.path; ta.value = d.content; read = d.hash; save.disabled = false; ta.focus(); })
     .catch(fail);
-  save.addEventListener('click', async () => {
+  const write = async baseline => {
     if (kind !== 'script') {
       try { JSON.parse(ta.value); } catch (err) { return fail('The sample is not valid JSON: ' + err.message); }
     }
-    save.disabled = true;
+    save.disabled = true; clash.hidden = true;
     try {
-      if (kind === 'script') read = (await (await post('/file/set', {path: file, content: ta.value, baseline: read})).json()).hash;
+      if (kind === 'script') read = (await (await post('/file/set', {path: file, content: ta.value, baseline})).json()).hash;
       else await post('/fixture/set', {file, content: ta.value});
       toast(kind === 'script' ? 'Code saved and reloaded.' : 'Sample saved.');
       await loadCore();
       await render({keepScroll: true});
-    } catch (err) { fail(err); save.disabled = false; }
-  });
+    } catch (err) {
+      save.disabled = false;
+      if (kind === 'script' && err.status === 409 && parsed(err.text).hash) return changedSince();
+      fail(err);
+    }
+  };
+  // Somebody wrote the file since it was read. Theirs is written over only by a
+  // second click, on a button under what that click changes.
+  function changedSince(diff = '', hash) {
+    const drawnAt = Date.now();
+    clash.innerHTML = `<p><b>Somebody changed this file since you opened it.</b></p>${diff}<div class="bar">
+      <button class="btn small" type="button">${hash ? 'Save over it' : 'See the difference'}</button>
+      <button class="btn small quiet" type="button">Keep editing</button></div>`;
+    const [go, keep] = $$('button', clash);
+    go.addEventListener('click', ev => {
+      if (!hash) see();
+      else if (clickActs(ev.detail, Date.now(), [drawnAt])) write(hash);
+    });
+    keep.addEventListener('click', () => { clash.hidden = true; ta.focus(); });
+    clash.hidden = false;
+  }
+  async function see() {
+    try {
+      const d = await getJSON('/file?path=' + enc(file)), lines = lineDiff(d.content, ta.value);
+      changedSince(lines.length ? `<p>What saving over it would change:</p>${changeHtml(lines)}` : '<p>Your text is what the file says.</p>', d.hash);
+    } catch (err) { fail(err); }
+  }
+  save.addEventListener('click', () => write(read));
+  // the difference shown is no longer the one a click would write
+  ta.addEventListener('input', () => { clash.hidden = true; });
   close.addEventListener('click', onClose);
   return box;
 }
@@ -2389,6 +2501,9 @@ let REVIEW_READ = false;
 // Whether the runtime refused the queue to this page: in governed mode it is
 // read with the approval token, or VEJAS_TOKEN (ADR-0045 point 8).
 let QUEUE_LOCKED = false;
+// Whether the runtime is governed: it refused the queue once, which no other
+// runtime does. A value is then proposed, not written.
+let GOVERNED = false;
 // The approval the confirmation is bound to, taken at Approve's first click:
 // the id, the SHA-256 of the change the card showed, what it names, when it opened.
 let CONFIRM = null;
@@ -2397,12 +2512,17 @@ async function pageReview(view, r, hooks) {
   document.title = 'To review · Vejas';
   REVIEW = null; CONFIRM = null;
   view.innerHTML = `<div class="head"><h1>To review</h1></div>
-    <p class="lede">What needs a person: changes an agent proposes, and events that could not be handled.</p>
+    <p class="lede">What needs a person: proposed changes, and events that could not be handled.</p>
     <div id="review-held" role="alert"></div>
     <div id="review-body"></div>
     <div id="review-new" class="review-new" aria-live="polite"></div>
     <div id="confirm" class="confirm" role="dialog" aria-labelledby="confirm-title" hidden></div>`;
-  hooks.after = () => reviewRefresh(true);
+  hooks.after = () => {
+    reviewRefresh(true);
+    // a link to one proposal brings its card into view
+    const card = r.q.get('p') && $$('.prop').find(c => c.dataset.key === 'p-' + r.q.get('p'));
+    if (card) card.scrollIntoView({block: 'center'});
+  };
 }
 // A decided proposal in one line, keyed on its kind: what it changed, and how
 // many lines.
@@ -2493,11 +2613,11 @@ function reviewDraw(body) {
     return;
   }
   // what a person reads before deciding, and the token, where the first card is
-  const intro = `<p>An agent proposes, a person decides. Read the whole change before approving it: approving applies exactly the change shown, at once, and is refused if the file moved since. A proposal never changes a credential: a person changes one in the secret store or in the repository. Approving takes the approval token, which is not the agent's: the agent that proposed cannot approve itself.</p>
+  const intro = `<p>An agent or a person proposes, and a person decides. Read the whole change before approving it: approving applies exactly the change shown, at once, and is refused if the file moved since. A proposal never changes a credential: a person changes one in the secret store or in the repository. Approving takes the approval token, which is not the agent's: the agent that proposed cannot approve itself.</p>
       <div class="token"><label for="approval-token">Approval token</label><input type="password" id="approval-token" autocomplete="off" value="${esc(approvalToken)}"><span class="muted">Kept in this tab only, never stored.</span><span class="bad" id="token-why" role="alert"></span></div>`;
   let html = '';
   if (props) {
-    html += `<section class="section" style="margin-top:0"><h2>Changes proposed by agents <span class="count">${pending.length}</span></h2>
+    html += `<section class="section" style="margin-top:0"><h2>Proposed changes <span class="count">${pending.length}</span></h2>
       ${intro}
       ${QUEUE_LOCKED ? '<p class="bad">In governed mode the queue is read with the approval token: enter it above, then press Enter.</p>' : ''}
       ${cards.length ? `<div class="list">${cards.map(proposalCard).join('')}</div>`
@@ -2783,6 +2903,7 @@ async function pollReview() {
   try {
     const [d, q] = await Promise.all([fetch('/dlq'), PUBLIC ? null : fetch('/proposals', {headers: queueHeaders()})]);
     const locked = !!q && q.status === 401;
+    GOVERNED = GOVERNED || locked;
     // 503: the runtime says why it shows no letter yet, and the proposals are read
     const held = d.status === 503 ? said(await d.text()) : '';
     const refused = !d.ok && !held ? d : q && !locked && !q.ok ? q : null;
