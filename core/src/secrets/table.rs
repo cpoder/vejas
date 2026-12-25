@@ -256,9 +256,6 @@ impl Table {
                 groups.entry(group).or_default().push(reference.clone());
             }
         }
-        if groups.is_empty() {
-            return;
-        }
         let readers = groups.len().min(READERS);
         // the groups not taken yet, and those in a row without an answer
         let queue = Arc::new(Mutex::new((groups.into_values().collect::<VecDeque<_>>(), 0)));
@@ -273,6 +270,7 @@ impl Table {
                 state.readers += 1;
             }
         }
+        // another caller's round is waited for too: what it reads is as new
         drop(self.landed.wait_timeout_while(state, wait, |state| state.readers > 0));
     }
 

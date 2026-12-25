@@ -398,8 +398,6 @@ fn a_store_that_does_not_answer_is_waited_for_no_longer_than_asked() {
     table.first_round(Duration::from_millis(100));
     assert!(start.elapsed() < Duration::from_millis(500));
     assert_eq!(table.unanswered(), Some(String::new()));
-    table.first_round(Duration::from_secs(5));
-    assert_eq!(table.unanswered(), Some(String::new()), "asked for already: not waited for again");
     assert_eq!(says(&table, "app/a"), "first-value", "a run waits for the read under way");
     assert_eq!(table.unanswered(), None);
 }
@@ -415,4 +413,16 @@ fn a_refusal_is_no_answer() {
     vault.holds(r#"{"a":"first-value"}"#);
     later(&table);
     assert_eq!(table.unanswered(), None);
+}
+
+#[test]
+fn a_round_under_way_is_waited_for_by_whoever_asks_next() {
+    let vault = vault(Duration::from_millis(300));
+    vault.holds(r#"{"a":"first-value"}"#);
+    let table = Arc::new(vault.table());
+    table.declare(named(&["app/a"]));
+    table.first_round(Duration::ZERO);
+    table.first_round(Duration::from_secs(5));
+    assert_eq!(table.unanswered(), None);
+    assert_eq!(vault.asked(), 1);
 }

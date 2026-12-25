@@ -986,7 +986,10 @@ pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
                     break;
                 }
             }
-            let change = match watch.next_change(Duration::from_millis(500)) {
+            // until the table is filled, an empty bucket is said at once: a
+            // start waits for it
+            let most = Duration::from_millis(if filling.is_some() { 10 } else { 500 });
+            let change = match watch.next_change(most) {
                 Ok(change) => change,
                 Err(_) => break,
             };
