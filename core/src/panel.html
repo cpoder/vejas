@@ -630,7 +630,10 @@ async function post(url, payload) {
     if (!writeToken) throw new Error('No write token: nothing was changed.');
     res = await send(url, payload);
   }
-  if (!res.ok) throw new Error(said(await res.text()));
+  if (!res.ok) {
+    const text = await res.text();
+    throw Object.assign(new Error(said(text)), {status: res.status, text});
+  }
   return res;
 }
 const setLiteral = (file, name, key, value) => post('/surface/set', {file, name, key, value});
@@ -1927,32 +1930,97 @@ function unseen(results) {
   return `<p class="muted">This check did not see ${listed}, which may hold ${one ? 'a credential' : 'credentials'}. A rule on ${one ? 'it' : 'them'} may go another way live.</p>`;
 }
 
+// What writing `after` over `before` takes out and puts in, as `changeHtml`
+// shows a change: three lines around, and where each part starts.
+function lineDiff(before, after) {
+  const a = before.split(/\r?\n/), b = after.split(/\r?\n/);
+  let head = 0, tail = 0;
+  while (head < a.length && head < b.length && a[head] === b[head]) head++;
+  while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
+  const x = a.slice(head, a.length - tail), y = b.slice(head, b.length - tail);
+  // the longest run of lines both keep; past 4 million pairs, all of x goes and all of y comes
+  const w = y.length + 1, dp = x.length * y.length <= 4e6 ? new Uint32Array((x.length + 1) * w) : null;
+  for (let i = x.length - 1; dp && i >= 0; i--) for (let j = y.length - 1; j >= 0; j--)
+    dp[i * w + j] = x[i] === y[j] ? dp[(i + 1) * w + j + 1] + 1 : Math.max(dp[(i + 1) * w + j], dp[i * w + j + 1]);
+  const all = a.slice(0, head).map(l => [' ', l]);
+  let i = 0, j = 0;
+  while (i < x.length || j < y.length) {
+    if (dp && i < x.length && j < y.length && x[i] === y[j]) { all.push([' ', x[i]]); i++; j++; }
+    else if (i < x.length && (!dp || j === y.length || dp[(i + 1) * w + j] >= dp[i * w + j + 1])) all.push(['-', x[i++]]);
+    else all.push(['+', y[j++]]);
+  }
+  for (const line of a.slice(a.length - tail)) all.push([' ', line]);
+  const near = new Set();
+  all.forEach(([op], k) => { if (op !== ' ') for (let d = -3; d <= 3; d++) near.add(k + d); });
+  const lines = [];
+  let at = 1, shown = -2; // the line of `before` that comes next
+  all.forEach(([op, text], k) => {
+    if (near.has(k)) {
+      if (shown !== k - 1) lines.push(['@', [` line ${at}`]]);
+      lines.push([op, [text]]);
+      shown = k;
+    }
+    if (op !== '+') at++;
+  });
+  return lines;
+}
+
 // The whole script, or a flow's sample event, in a plain editor.
 function fileEditor(kind, file, onClose) {
   const box = document.createElement('div');
   box.className = 'filebox';
   box.innerHTML = `<div class="filebar"></div><textarea class="code" spellcheck="false" aria-label="${kind === 'script' ? 'The code' : 'The sample event'}"></textarea>
     <div class="bar"><button class="btn primary" type="button">${kind === 'script' ? 'Save the code' : 'Save the sample'}</button><button class="btn quiet" type="button">Close</button>
-    <span class="msg">${kind === 'script' ? 'Saving reloads it at once.' : 'JSON, as the source would send it.'}</span></div>`;
+    <span class="msg">${kind === 'script' ? 'Saving reloads it at once.' : 'JSON, as the source would send it.'}</span></div><div class="result" role="alert" hidden></div>`;
   const [save, close] = $$('button', box), ta = $('textarea', box), path = $('.filebar', box);
   if (PUBLIC) { ta.readOnly = true; $('.msg', box).textContent = 'Read only.'; }
+  const clash = $('.result', box);
   let read; // the hash of the code as it was read: a save is over that text
+  save.disabled = kind === 'script'; // until there is a text to save over
   getJSON(kind === 'script' ? '/file?path=' + enc(file) : '/fixture?file=' + enc(file))
-    .then(d => { path.textContent = d.path; ta.value = d.content; read = d.hash; ta.focus(); })
+    .then(d => { path.textContent = d.path; ta.value = d.content; read = d.hash; save.disabled = false; ta.focus(); })
     .catch(fail);
-  save.addEventListener('click', async () => {
+  const write = async baseline => {
     if (kind !== 'script') {
       try { JSON.parse(ta.value); } catch (err) { return fail('The sample is not valid JSON: ' + err.message); }
     }
-    save.disabled = true;
+    save.disabled = true; clash.hidden = true;
     try {
-      if (kind === 'script') read = (await (await post('/file/set', {path: file, content: ta.value, baseline: read})).json()).hash;
+      if (kind === 'script') read = (await (await post('/file/set', {path: file, content: ta.value, baseline})).json()).hash;
       else await post('/fixture/set', {file, content: ta.value});
       toast(kind === 'script' ? 'Code saved and reloaded.' : 'Sample saved.');
       await loadCore();
       await render({keepScroll: true});
-    } catch (err) { fail(err); save.disabled = false; }
-  });
+    } catch (err) {
+      save.disabled = false;
+      if (kind === 'script' && err.status === 409 && parsed(err.text).hash) return changedSince();
+      fail(err);
+    }
+  };
+  // Somebody wrote the file since it was read. Theirs is written over only by a
+  // second click, on a button under what that click changes.
+  function changedSince(diff = '', hash) {
+    const drawnAt = Date.now();
+    clash.innerHTML = `<p><b>Somebody changed this file since you opened it.</b></p>${diff}<div class="bar">
+      <button class="btn small" type="button">${hash ? 'Save over it' : 'See the difference'}</button>
+      <button class="btn small quiet" type="button">Keep editing</button></div>`;
+    const [go, keep] = $$('button', clash);
+    go.addEventListener('click', ev => {
+      if (!hash) see();
+      else if (clickActs(ev.detail, Date.now(), [drawnAt])) write(hash);
+    });
+    keep.addEventListener('click', () => { clash.hidden = true; ta.focus(); });
+    clash.hidden = false;
+  }
+  async function see() {
+    try {
+      const d = await getJSON('/file?path=' + enc(file)), lines = lineDiff(d.content, ta.value);
+      changedSince(lines.length ? `<p>What saving over it would change:</p>${changeHtml(lines)}` : '<p>Your text is what the file says.</p>', d.hash);
+    } catch (err) { fail(err); }
+  }
+  save.addEventListener('click', () => write(read));
+  // the difference shown is no longer the one a click would write
+  ta.addEventListener('input', () => { clash.hidden = true; });
   close.addEventListener('click', onClose);
   return box;
 }

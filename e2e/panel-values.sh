@@ -9,9 +9,10 @@ node - core/src/panel.html <<'JS'
 const page = require('fs').readFileSync(process.argv[2], 'utf8');
 const at = mark => { const i = page.indexOf(mark); if (i < 0) throw new Error('no ' + mark); return i; };
 const code = [/^const show = .*$/m, /^const trunc = .*$/m].map(re => re.exec(page)[0]).join('\n')
-  + '\n' + page.slice(at('// Values:'), at('// (end of values)'));
-const {editorLines, fieldText, typedValue, itemLines} =
-  new Function(code + '\nreturn {editorLines, fieldText, typedValue, itemLines};')();
+  + '\n' + page.slice(at('// Values:'), at('// (end of values)'))
+  + '\n' + /^function lineDiff[\s\S]*?\n}$/m.exec(page)[0];
+const {editorLines, fieldText, typedValue, itemLines, lineDiff} =
+  new Function(code + '\nreturn {editorLines, fieldText, typedValue, itemLines, lineDiff};')();
 
 let failed = 0;
 const is = (name, got, want) => {
@@ -62,5 +63,14 @@ is('a table: a list or a table in a row is changed in the code',
 
 is('a list read only: one item a line', itemLines(['Lyon, Rhône', '', ' Nice ']), '"Lyon, Rhône"\n""\n" Nice "');
 is('no item reads as no item', itemLines([]), '[]');
+
+// what saving over a file changes in it, as a review shows a change
+const diff = (before, after) => lineDiff(before, after).map(([op, [text]]) => op + text);
+const file = n => Array.from({length: n}, (_, i) => 'L' + (i + 1)).join('\n');
+is('a line changed, three around it', diff(file(9), file(9).replace('L5', 'five')),
+  ['@ line 2', ' L2', ' L3', ' L4', '-L5', '+five', ' L6', ' L7', ' L8']);
+is('two changes far apart: two parts', diff(file(20), 'new\n' + file(20).replace('\nL18', '')),
+  ['@ line 1', '+new', ' L1', ' L2', ' L3', '@ line 15', ' L15', ' L16', ' L17', '-L18', ' L19', ' L20']);
+is('the same text: no line', diff('a\nb', 'a\nb'), []);
 process.exit(failed);
 JS
