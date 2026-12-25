@@ -69,6 +69,16 @@ pub(crate) fn event(name: &str, ok: bool, error: Option<&str>) {
     })
 }
 
+/// What the last failure says now, `was` being what it said, when it is still
+/// that one.
+pub(crate) fn reworded(name: &str, was: &str, now: String) {
+    with(name, |unit| {
+        if unit.last_error.as_deref() == Some(was) {
+            unit.last_error = Some(now);
+        }
+    })
+}
+
 /// A turn of a source that went well, with something new or not: it ends the
 /// row, unless the unit failed at something since `errors` was read.
 pub(crate) fn turn_ended(name: &str, errors_before: u64) {

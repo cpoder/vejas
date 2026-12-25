@@ -2142,6 +2142,8 @@ pub struct Fill {
     /// The bounds, None where there is none.
     pub max_msgs: Option<u64>,
     pub max_bytes: Option<u64>,
+    /// Of one message, its headers included.
+    pub max_msg_size: Option<u64>,
 }
 
 /// A consumer's ack floor, as CONSUMER.INFO answers it: the stream sequence
@@ -2636,6 +2638,7 @@ impl JetStream {
                 bytes: info["state"]["bytes"].as_u64().unwrap_or(0),
                 max_msgs: info["config"]["max_msgs"].as_u64(),
                 max_bytes: info["config"]["max_bytes"].as_u64(),
+                max_msg_size: info["config"]["max_msg_size"].as_u64(),
             })),
             Err((Some(STREAM_NOT_FOUND), _)) => Ok(None),
             Err((_, what)) => Err(what),
