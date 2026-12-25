@@ -655,8 +655,10 @@ e2e suites give the results they gave.
   - In a filter a name in lower case is the item's own field, null when it has
     none: write `event.status` for the event's, and an UPPERCASE name or a path
     (`line.sku`) for a value of the flow. A name the flow sets, written alone
-    in a filter, one name on both sides of a comparison, and `list[name]` where
-    the flow sets no `name` (a table in capitals apart) do not load.
+    in a filter, and one name on both sides of a comparison, do not load.
+  - A list takes a whole number between its brackets, or a condition:
+    `orders[paid]` with no number in `paid` fails the run, and
+    `orders[paid == true]` is the filter.
   - A function given a value of another kind fails: `replace` of a number is
     written `replace(str(price), …)`. `str(null)` is null, no longer `""`.
   - An `emit` of a name or a path that is null fails: write `v ?? null` to

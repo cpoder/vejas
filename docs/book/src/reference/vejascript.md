@@ -54,6 +54,7 @@ Rules:
 - `??` beside a comparison or arithmetic takes parentheses: `(a ?? 0) > 5`.
 - `<`, `<=`, `>`, `>=` compare two numbers or two texts; `-`, `*`, `/`, `round`, `abs` take numbers, and a division by zero fails; `+` adds two numbers, joins two lists and, with a text, makes a text, where a missing value is nothing. Anything else fails the run and names the operation and its values: `??` says what a missing value is worth, `(total ?? 0) > LIMIT`. `==`, `!=` and `in` never fail: ask `x == null`.
 - `for` and a filter take a list, or null (no turn, an empty list). In a filter a name in lower case is the item's own field, null when the item has none: the event's is `event.status`, and a value of the flow is an UPPERCASE name or a path it sets (`line.sku`).
+- A list takes a whole number between its brackets, or a condition: `lines[1]`, `orders[paid == true]`. A document read by a key it lacks, or by null, gives null: `LABELS[status] ?? "?"`.
 - A function given a value of another kind fails (`str(…)` makes a text); null in gives null out, and `len(null)` is 0. An `emit` of a name or a path that is null fails: write `v ?? null` where null is meant.
 - A number is computed as on paper: `0.1 + 0.2` is `0.3`, `round(1.005, 2)` is `1.01`, and `0.0` and `0` are one number. An integer keeps all its digits, from -9223372036854775808 to 18446744073709551615, and a table is read by a number as by its text: `LABELS[404]`, `404 in LABELS`. A float of 16 digits or more is rounded to binary, and so is an integer beyond those bounds that an event brings: send a longer one as a text.
 - A flow file's first line is `# flow: <snake_case_name>`; it lives under flows/ (or packages/<pkg>/flows/).
@@ -119,7 +120,7 @@ f-string holds one expression.
   and an argument of `invoke` is given once.
 - `x.a = v` makes a document where `x` has no value or is null, and fails the
   run where `x` is a text, a number, a boolean or a list. An index is a number
-  or a text; a null index finds nothing.
+  or a text.
 
 ## What an operation takes
 
@@ -142,14 +143,17 @@ file writes it and its values, `cannot compare null with 0: total_eur >= MIN_TOT
 a text read from a field whose name reads as a credential is given by its size
 alone. `??` says what a missing value is worth: `(total ?? 0) > LIMIT`.
 
+A list takes a whole number between its brackets, or a condition. `lines[1.0]`
+is the second item, a place past the end is null, and anything else (null, a
+boolean, a text, `1.5`) fails the run: `orders[paid]: paid is null, and a list
+takes a whole number or a condition (orders[paid == true])`. A document read by
+a key that it lacks, or by null, gives null: `LABELS[status] ?? "?"` asks.
+
 In a filter, a name in lower case is the item's own field, and null when the
 item has none. The event's field is `event.status`; a value of the flow is an
 UPPERCASE name, or a path from a name that the flow sets (`line.sku`). Refused
 when the file loads: a name that the flow sets, written alone (`lines[qty > min]`
-after `min = …`); one name on both sides (`prices[sku == sku]`); and a bracket
-that holds a name alone which the flow does not set (`orders[paid]`: the filter
-is `orders[paid == true]`), but for a table written in capitals
-(`LABELS[status]`).
+after `min = …`), and one name on both sides (`prices[sku == sku]`).
 
 `emit` of a payload written as a name or a path that is null fails; `event`
 goes on as it came, and `null` or `v ?? null` are published. `True`, `False`,

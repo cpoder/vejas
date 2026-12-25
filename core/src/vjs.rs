@@ -446,7 +446,7 @@ pub enum Expr {
     Doc(Vec<(String, Expr)>),
     Array(Vec<Expr>),
     Field(Box<Expr>, String, bool),
-    Index(Box<Expr>, Box<Expr>),
+    Index(Box<Expr>, Box<Expr>, Box<Keyed>),
     Projection(Box<Expr>),
     Filter(Box<Expr>, Box<Expr>, Box<Scope>),
     Call(String, Vec<Expr>, At),
@@ -487,6 +487,13 @@ impl At {
     fn error(&self, what: impl std::fmt::Display) -> String {
         self.say(format_args!("{what}: {}", self.code()))
     }
+}
+
+/// Where the source writes a key in brackets: the whole, and the key.
+#[derive(Clone, Debug)]
+pub struct Keyed {
+    whole: At,
+    key: At,
 }
 
 /// What a filter keeps of its source: where its list is written, and the
@@ -669,7 +676,7 @@ fn render_atom(e: &Expr) -> Option<String> {
         Expr::Lit(v) => Some(v.to_string()),
         // plain field access only: an optional `?.` (flag = true) is "advanced".
         Expr::Field(b, name, false) => Some(format!("{}.{name}", render_atom(b)?)),
-        Expr::Index(b, idx) => Some(format!("{}[{}]", render_atom(b)?, render_atom(idx)?)),
+        Expr::Index(b, idx, _) => Some(format!("{}[{}]", render_atom(b)?, render_atom(idx)?)),
         _ => None,
     }
 }
@@ -705,7 +712,7 @@ fn collect_surface_refs(e: &Expr, surface: &HashMap<&str, &Value>, out: &mut Nam
         Expr::Field(b, _, _) | Expr::Projection(b) | Expr::Unary(_, b, _) => {
             collect_surface_refs(b, surface, out)
         }
-        Expr::Index(a, b) | Expr::Filter(a, b, _) | Expr::Bin(_, a, b, _) => {
+        Expr::Index(a, b, _) | Expr::Filter(a, b, _) | Expr::Bin(_, a, b, _) => {
             collect_surface_refs(a, surface, out);
             collect_surface_refs(b, surface, out);
         }
@@ -975,7 +982,7 @@ fn reads_of(e: &Expr, own: &HashSet<String>, item_keys: bool, out: &mut Names) {
         Expr::Doc(fields) => fields.iter().for_each(|(_, v)| reads_of(v, own, item_keys, out)),
         Expr::Array(items) => items.iter().for_each(|i| reads_of(i, own, item_keys, out)),
         Expr::Projection(b) | Expr::Unary(_, b, _) => reads_of(b, own, item_keys, out),
-        Expr::Index(a, b) | Expr::Bin(_, a, b, _) => {
+        Expr::Index(a, b, _) | Expr::Bin(_, a, b, _) => {
             reads_of(a, own, item_keys, out);
             reads_of(b, own, item_keys, out);
         }
@@ -1119,7 +1126,7 @@ fn reads_whole_event(e: &Expr) -> bool {
         Expr::Doc(pairs) | Expr::Invoke(_, pairs) => pairs.iter().any(|(_, e)| reads_whole_event(e)),
         Expr::Array(es) | Expr::Call(_, es, _) => es.iter().any(reads_whole_event),
         Expr::Field(base, _, _) => !matches!(**base, Expr::Var(_)) && reads_whole_event(base),
-        Expr::Index(a, b) | Expr::Filter(a, b, _) | Expr::Bin(_, a, b, _) => reads_whole_event(a) || reads_whole_event(b),
+        Expr::Index(a, b, _) | Expr::Filter(a, b, _) | Expr::Bin(_, a, b, _) => reads_whole_event(a) || reads_whole_event(b),
         Expr::Projection(b) | Expr::Unary(_, b, _) => reads_whole_event(b),
     }
 }
@@ -1481,15 +1488,11 @@ struct Parser<'a> {
     quiet: bool,
     /// The source, for what a program keeps of it.
     text: Arc<str>,
-    /// The names that the flow sets, on the second reading of a file whose
-    /// brackets need them.
+    /// The names that the flow sets, on the second reading of a file that
+    /// has a filter.
     flows: Option<Arc<HashSet<String>>>,
-    /// The brackets being read, one in another.
-    brackets: usize,
-    /// Whether a bracket holds a filter or a name alone.
-    scoped: bool,
-    /// The `{name}`s of the file's `api` path.
-    api_params: HashSet<String>,
+    /// Whether the file has a filter.
+    filters: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -1693,8 +1696,6 @@ impl<'a> Parser<'a> {
                 match self.next() {
                     Tok::Str(s) => {
                         check_api(&s).map_err(|e| self.err_on(at, &e))?;
-                        let braced = s.split('{').skip(1).filter_map(|part| part.split_once('}'));
-                        self.api_params.extend(braced.map(|(name, _)| name.to_string()));
                         api = Some(s)
                     }
                     _ => return Err(self.err("api expects a string like \"POST /orders\"")),
@@ -1824,7 +1825,7 @@ impl<'a> Parser<'a> {
                 Expr::Field(b, _, _) | Expr::Projection(b) | Expr::Unary(_, b, _) => {
                     walk_expr(b, ctx, out)
                 }
-                Expr::Index(a, b) | Expr::Filter(a, b, _) | Expr::Bin(_, a, b, _) => {
+                Expr::Index(a, b, _) | Expr::Filter(a, b, _) | Expr::Bin(_, a, b, _) => {
                     walk_expr(a, ctx, out);
                     walk_expr(b, ctx, out);
                 }
@@ -2225,9 +2226,7 @@ impl<'a> Parser<'a> {
                                 src: self.src,
                                 text: self.text.clone(),
                                 flows: self.flows.clone(),
-                                brackets: self.brackets,
-                                scoped: false,
-                                api_params: self.api_params.clone(),
+                                filters: false,
                                 newlines: self.newlines,
                                 windows: Vec::new(),
                                 assigned: HashMap::new(),
@@ -2235,7 +2234,7 @@ impl<'a> Parser<'a> {
                                 quiet: false,
                             };
                             let (expr, depth) = sub.expr_deep(0)?;
-                            self.scoped |= sub.scoped;
+                            self.filters |= sub.filters;
                             sub.skip_newlines();
                             if sub.i < sub.toks.len() {
                                 return Err(sub.err("a hole holds one expression: nothing follows it before the `}`"));
@@ -2366,10 +2365,9 @@ impl<'a> Parser<'a> {
                     } else {
                         // where the list is written, before the bracket
                         let list = At { src: self.text.clone(), start, end: self.toks[self.i - 2].end };
-                        let at = self.pos();
-                        self.brackets += 1;
+                        let key_at = self.pos();
                         let (inner, inner_depth) = self.expr_deep(0)?;
-                        self.brackets -= 1;
+                        let key_end = self.read_to();
                         self.eat(Tok::RBrack, "]")?;
                         let is_filter = matches!(
                             inner,
@@ -2388,15 +2386,13 @@ impl<'a> Parser<'a> {
                                 _
                             ) | Expr::Unary(UnOp::Not, ..)
                         );
-                        self.scoped |= is_filter || matches!(inner, Expr::Var(_));
+                        self.filters |= is_filter;
                         lhs = if is_filter {
-                            let items = self.item_names(&inner).map_err(|why| self.err_on(at, &why))?;
+                            let items = self.item_names(&inner).map_err(|why| self.err_on(key_at, &why))?;
                             Expr::Filter(Box::new(lhs), Box::new(inner), Box::new(Scope { list, items }))
                         } else {
-                            if let Expr::Var(name) = &inner {
-                                self.a_key_is_the_flows(&lhs, name).map_err(|why| self.err_on(at, &why))?;
-                            }
-                            Expr::Index(Box::new(lhs), Box::new(inner))
+                            let written = Keyed { whole: self.at(start), key: At { src: self.text.clone(), start: key_at, end: key_end } };
+                            Expr::Index(Box::new(lhs), Box::new(inner), Box::new(written))
                         };
                         depth = self.fits(depth.max(inner_depth) + 1)?;
                     }
@@ -2436,8 +2432,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// The names that are the flow's in a filter and as the key of a bracket,
-/// though no statement sets them.
+/// The names that are the flow's in a filter, though no statement sets them.
 fn given(name: &str) -> bool {
     is_upper_name(name) || name == "event" || name == "request"
 }
@@ -2455,23 +2450,6 @@ impl Parser<'_> {
             names.dedup();
         }
         Ok(names)
-    }
-
-    /// `list[name]` reads at the key that `name` holds: refused where the flow
-    /// has no such name, as a filter written short is. A table written in
-    /// capitals is read by a field of the event.
-    fn a_key_is_the_flows(&self, base: &Expr, name: &str) -> Result<(), String> {
-        let Some(flows) = &self.flows else { return Ok(()) };
-        let table = matches!(base, Expr::Var(table) if is_upper_name(table));
-        let param = self.api_params.contains(name);
-        if self.brackets > 0 || table || param || given(name) || flows.contains(name) {
-            return Ok(());
-        }
-        let base = render_atom(base).unwrap_or_else(|| "list".into());
-        Err(format!(
-            "`{base}[{name}]` reads what `{name}` holds, and the flow sets no `{name}`: \
-             write `{base}[{name} == true]` to filter, `{base}[event.{name}]` to read by the event's"
-        ))
     }
 }
 
@@ -2502,7 +2480,7 @@ fn item_names(e: &Expr, flows: &HashSet<String>, names: &mut Vec<String>) -> Res
         },
         // the name a path starts from may be the flow's: `line.sku`
         Expr::Field(base, _, _) | Expr::Projection(base) => root_names(base, flows, names)?,
-        Expr::Index(base, key) => {
+        Expr::Index(base, key, _) => {
             root_names(base, flows, names)?;
             item_names(key, flows, names)?;
         }
@@ -2629,7 +2607,7 @@ fn walk_expr<'a>(e: &'a Expr, see: &mut impl FnMut(Node<'a>)) {
         Expr::Doc(pairs) | Expr::Invoke(_, pairs) => pairs.iter().for_each(|(_, v)| walk_expr(v, see)),
         Expr::Array(es) | Expr::Call(_, es, _) => es.iter().for_each(|e| walk_expr(e, see)),
         Expr::Field(base, _, _) | Expr::Projection(base) | Expr::Unary(_, base, _) => walk_expr(base, see),
-        Expr::Index(a, b) | Expr::Filter(a, b, _) | Expr::Bin(_, a, b, _) => {
+        Expr::Index(a, b, _) | Expr::Filter(a, b, _) | Expr::Bin(_, a, b, _) => {
             walk_expr(a, see);
             walk_expr(b, see);
         }
@@ -2895,18 +2873,16 @@ pub fn parse(src: &str) -> Result<Program, String> {
             quiet: false,
             text: text.clone(),
             flows,
-            brackets: 0,
-            scoped: false,
-            api_params: HashSet::new(),
+            filters: false,
         };
-        p.program().map(|program| (program, p.scoped))
+        p.program().map(|program| (program, p.filters))
     };
-    let (program, scoped) = read(None)?;
-    if !scoped {
+    let (program, filters) = read(None)?;
+    if !filters {
         return Ok(program);
     }
-    // what a bracket means hangs on the names that the flow sets, which the
-    // whole file gives
+    // what a name means in a filter hangs on the names that the flow sets,
+    // which the whole file gives
     let flows = assignments(&program.stmts).into_keys().map(String::from).collect();
     read(Some(Arc::new(flows))).map(|(program, _)| program)
 }
@@ -3090,7 +3066,7 @@ fn open_path(expr: &Expr) -> bool {
     match expr {
         Expr::Var(name) => open(name),
         Expr::Field(base, name, _) => open(name) && open_path(base),
-        Expr::Index(base, key) => match &**key {
+        Expr::Index(base, key, _) => match &**key {
             Expr::Lit(Value::String(name)) => open(name) && open_path(base),
             Expr::Lit(Value::Number(_)) => open_path(base),
             _ => false,
@@ -5061,20 +5037,14 @@ fn read_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Read, Strin
                 other => return Err(format!("cannot read field {f:?} of {}", told(Some(base), &other))),
             }),
         },
-        Expr::Index(base, key) => {
+        Expr::Index(base, key, written) => {
             let b = read(base, ctx, engine)?;
             let k = eval(key, ctx, engine)?;
-            if matches!(k, Value::Bool(_) | Value::Array(_) | Value::Object(_)) {
-                return Err(format!("an index is a number or a text, this one is {}; to filter, write a comparison", told(Some(key), &k)));
-            }
-            let item = |n: &Number| usize::try_from(n.as_i64().unwrap_or(-1)).ok();
             match b {
                 Read::At(name, mut path) => {
-                    let seg = match (walk_to(&name, &path, ctx, engine)?, &k) {
-                        (Some(Value::Object(_)), Value::String(s)) => Some(Seg::Key(s.clone())),
-                        (Some(Value::Object(_)), Value::Number(n)) => Some(Seg::Key(numbers::key(n))),
-                        (Some(Value::Array(_)), Value::Number(n)) => item(n).map(Seg::Item),
-                        _ => None,
+                    let seg = match walk_to(&name, &path, ctx, engine)? {
+                        Some(Value::Array(_)) => Some(Seg::Item(place(key, &k, written)?)),
+                        found => field_key(key, &k)?.filter(|_| matches!(found, Some(Value::Object(_)))).map(Seg::Key),
                     };
                     match seg {
                         Some(seg) => {
@@ -5084,18 +5054,52 @@ fn read_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Read, Strin
                         None => Read::Got(Value::Null),
                     }
                 }
-                Read::Got(b) => Read::Got(match (b, &k) {
-                    (Value::Object(mut o), Value::String(s)) => o.remove(s).unwrap_or(Value::Null),
-                    (Value::Object(mut o), Value::Number(n)) => o.remove(&numbers::key(n)).unwrap_or(Value::Null),
-                    (Value::Array(mut a), Value::Number(n)) => match item(n) {
-                        Some(i) if i < a.len() => a.swap_remove(i),
-                        _ => Value::Null,
-                    },
+                Read::Got(Value::Array(mut a)) => {
+                    let i = place(key, &k, written)?;
+                    Read::Got(if i < a.len() { a.swap_remove(i) } else { Value::Null })
+                }
+                Read::Got(b) => Read::Got(match (field_key(key, &k)?, b) {
+                    (Some(k), Value::Object(mut o)) => o.remove(&k).unwrap_or(Value::Null),
                     _ => Value::Null,
                 }),
             }
         }
         _ => Read::Got(eval_here(e, ctx, engine)?),
+    })
+}
+
+/// The place in a list that the key `value` names: a whole number. A place
+/// before the first is past every list.
+fn place(key: &Expr, value: &Value, written: &Keyed) -> Result<usize, String> {
+    if let Some(n) = match value {
+        Value::Number(n) => numbers::whole(n),
+        _ => None,
+    } {
+        return Ok(usize::try_from(n).unwrap_or(usize::MAX));
+    }
+    Err(no_place(key, value, written))
+}
+
+#[cold]
+#[inline(never)]
+fn no_place(key: &Expr, value: &Value, written: &Keyed) -> String {
+    let (whole, name) = (written.whole.code(), written.key.code());
+    let example = match (key, whole.strip_suffix(&format!("[{name}]"))) {
+        (Expr::Var(_), Some(list)) => format!(" ({list}[{name} == true])"),
+        _ => String::new(),
+    };
+    let value = told(Some(key), value);
+    written.whole.say(format_args!("{whole}: {name} is {value}, and a list takes a whole number or a condition{example}"))
+}
+
+/// The key of a document that `value` names: none for null, which no
+/// document holds.
+fn field_key(key: &Expr, value: &Value) -> Result<Option<String>, String> {
+    Ok(match value {
+        Value::Null => None,
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(numbers::key(n)),
+        other => return Err(format!("an index is a number or a text, this one is {}; to filter, write a comparison", told(Some(key), other))),
     })
 }
 
@@ -5515,7 +5519,7 @@ pub fn audit_key(src: &str, name: &str, key: Option<&str>) -> Value {
 /// The entries of the table written at `at`, each with where its value stands.
 fn entries_at(src: &str, toks: &[Spanned], at: usize) -> Result<Vec<(String, (usize, usize))>, String> {
     let i = toks.binary_search_by_key(&at, |t| t.pos).map_err(|_| "malformed table literal")?;
-    let mut p = Parser { toks, i, src, newlines: &[], windows: Vec::new(), assigned: HashMap::new(), depth: 0, quiet: false, text: "".into(), flows: None, brackets: 0, scoped: false, api_params: HashSet::new() };
+    let mut p = Parser { toks, i, src, newlines: &[], windows: Vec::new(), assigned: HashMap::new(), depth: 0, quiet: false, text: "".into(), flows: None, filters: false };
     Ok(p.literal_value()?.1)
 }
 
@@ -5859,10 +5863,10 @@ mod tests {
             ("ok.email = 1", "ok is a boolean: ok.email cannot be set"),
             ("list.email = 1", "list is a list: list.email cannot be set"),
             ("doc.email.domain = 1", "doc.email is a text: doc.email.domain cannot be set"),
-            ("out = list[event.ok]", "an index is a number or a text, this one is true; to filter, write a comparison"),
-            ("out = list[event.list]", "this one is a list of 1"),
-            ("out = doc[event.doc]", "an index is a number or a text"),
-            ("out = missing[event.ok]", "this one is true"),
+            ("out = list[ok]", "list[ok]: ok is true, and a list takes a whole number or a condition (list[ok == true])"),
+            ("out = list[list]", "list is a list of 1, and a list takes"),
+            ("out = doc[doc]", "an index is a number or a text"),
+            ("out = missing[ok]", "this one is true"),
         ];
         for (src, words) in rows {
             let error = value_of(src, &event).expect_err(src);
@@ -6157,7 +6161,7 @@ end\n";
             ("LEAST = -9223372036854775808\nout = [LEAST, -LEAST]", json!([i64::MIN, 9223372036854775808u64])),
             ("out = [num(\"-9223372036854775808\"), num(\"18446744073709551616\")]", json!([i64::MIN, 18446744073709551616.0])),
             ("L = {\"404\": \"not found\"}\nout = [L[code], L[404.0], 404 in L, code in L, 405 in L]", json!(["not found", "not found", true, true, false])),
-            ("t = {\"404\": {a: 1}}\nout = [t[event.code].a, {\"1\": 2}[event.one]]", json!([1, 2])),
+            ("t = {\"404\": {a: 1}}\nout = [t[code].a, {\"1\": 2}[one]]", json!([1, 2])),
             ("out = [str(total), f\"{total}\", str(total + 0)]", json!(["100.0", "100.0", "100"])),
         ];
         for (src, out) in rows {
@@ -6321,6 +6325,9 @@ end\n";
             ("out = len(n)", "line 1: len: 5 is a number, not a text, a list or a document"),
             ("for line in doc:\nend", "line 1: for: doc is a document of 3 fields, not a list (one line alone: [doc])"),
             ("out = doc[a == 1]", "line 1: filter: doc is a document of 3 fields, not a list (one alone: [doc])"),
+            ("out = orders[paid]", "line 1: orders[paid]: paid is null, and a list takes a whole number or a condition (orders[paid == true])"),
+            ("out = 1\nout = orders[sku == \"A\"][text]", "line 2: orders[sku == \"A\"][text]: text is \"12.50\", and a list takes a whole number or a condition (orders[sku == \"A\"][text == true])"),
+            ("out = [1, 2][n / 4]", "line 1: [1, 2][n / 4]: n / 4 is 1.25, and a list takes a whole number or a condition"),
             ("emit \"vx.o\", ordr", "line 1: emit \"vx.o\": ordr is null"),
             ("emit \"vx.o\", doc.ordr", "line 1: emit \"vx.o\": doc.ordr is null"),
         ];
@@ -6352,7 +6359,12 @@ end\n";
             // the flow's values come back after the filter, as they were
             ("x = lines[status == sku]\nout = [status, sku, discount]", json!(["refused", "B", 10])),
             ("TABLE = {\"fr\": 1}\nout = TABLE[code]", json!(1)),
-            ("out = codes[event.code]", json!("France")),
+            ("t = {\"fr\": 1}\nout = t[code]", json!(1)),
+            ("out = codes[code]", json!("France")),
+            ("out = codes[absent] ?? \"?\"", json!("?")),
+            ("out = codes[\"de\"] ?? \"?\"", json!("?")),
+            ("out = rows[1.0]", json!(2)),
+            ("out = [rows[2], rows[-1], rows[99999999999999999999.0]]", json!([null, null, null])),
         ];
         for (src, value) in rows {
             assert_eq!(value_of(src, &event).as_ref(), Ok(value), "{src:?}");
@@ -6362,7 +6374,6 @@ end\n";
             ("for qty in rows:\n  out = lines[qty > 1]\nend", "line 2: qty in a filter"),
             ("sku = \"A\"\nout = lines[sku == sku]", "line 2: sku == sku compares a value with itself"),
             ("out = lines[sku == sku]", "line 1: sku == sku compares a value with itself"),
-            ("out = lines[discount]", "line 1: `lines[discount]` reads what `discount` holds, and the flow sets no `discount`"),
             ("out = True", "line 1: `True` is no value: write `true`"),
             ("out = None ?? 1", "line 1: `None` is no value: write `null`"),
             ("out = uper(sku)", "line 1: there is no function `uper`"),
@@ -8287,7 +8298,7 @@ mod read_tests {
                    d = {a: {b: [10, {c: \"x\"}]}, l: [{k: 1}, {k: 2}, {j: 3}], n: null, s: \"t\"}\n\
                    emit \"vx.out\", {\n\
                      field: d.a.b, item: d.a.b[1].c, key: d[\"s\"], each: d.l.k, missing: d.x.y, null_field: d.n.f,\n\
-                     safe: d.s?.f, past: d.a.b[5], negative: d.a.b[-1], not_a_key: d.a[0], half: d.a.b[0.5],\n\
+                     safe: d.s?.f, past: d.a.b[5], negative: d.a.b[-1], not_a_key: d.a[0],\n\
                      given: {a: {b: 2}}.a.b, given_item: [1, [2, 3]][1][0], given_each: [{k: 1}, 7].k,\n\
                      length: len(d.l), text: upper(d.s), has: \"t\" in d.s, same: d.a == {b: [10, {c: \"x\"}]},\n\
                      either: d.n ?? d.s, both: d.s and d.a.b[0], not: not d.n, f: f\"{d.s}-{d.a.b[0]}-{d.l[2]}\"\n\
@@ -8297,8 +8308,7 @@ mod read_tests {
             emits[0].1,
             json!({
                 "field": [10, {"c": "x"}], "item": "x", "key": "t", "each": [1, 2, null], "missing": null,
-                "null_field": null, "safe": null, "past": null, "negative": null, "not_a_key": null, "half": null,
-                "given": 2, "given_item": 2, "given_each": [1, null],
+                "null_field": null, "safe": null, "past": null, "negative": null, "not_a_key": null, "given": 2, "given_item": 2, "given_each": [1, null],
                 "length": 3, "text": "T", "has": true, "same": true,
                 "either": "t", "both": 10, "not": true, "f": "t-10-{\"j\":3}",
             })
@@ -8429,7 +8439,7 @@ mod budget_tests {
                 1,
             ),
             // each field of the read walks the key again, from the doc on
-            ("a path read", times(&format!("n = o[event.k]{}", ".a".repeat(16))), json!({"o": {&key: nested}, "k": key}), 16),
+            ("a path read", times(&format!("n = o[k]{}", ".a".repeat(16))), json!({"o": {&key: nested}, "k": key}), 16),
             // the filter writes `l`: nothing is known of the list it grows
             (
                 "a list grown after a write",
