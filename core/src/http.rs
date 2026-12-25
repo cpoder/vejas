@@ -280,16 +280,14 @@ macro_rules! body_of {
     };
 }
 
-pub(crate) fn qparam<'a>(url: &'a str, key: &str) -> Option<String> {
-    let q = url.split_once('?')?.1;
-    for pair in q.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == key {
-                return Some(v.replace("%2F", "/").replace("%2f", "/"));
-            }
-        }
-    }
-    None
+/// A parameter of the query, its percent escapes read.
+pub(crate) fn qparam(url: &str, key: &str) -> Option<String> {
+    query(url).find(|(k, _)| *k == key).and_then(|(_, v)| metrics::percent_decoded(v))
+}
+
+/// The query's parameters as they were sent.
+fn query(url: &str) -> impl Iterator<Item = (&str, &str)> {
+    url.split_once('?').into_iter().flat_map(|(_, q)| q.split('&')).filter_map(|pair| pair.split_once('='))
 }
 
 pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry, root: PathBuf) {
@@ -406,16 +404,23 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
         };
     }
 
+    // A parameter that cannot be read is refused, not looked up as it came.
+    if query(&url).any(|(_, v)| metrics::percent_decoded(v).is_none()) {
+        let why = "the query holds a % that begins no escape, or text that is not UTF-8";
+        return respond(request, 400, why.into(), "text/plain");
+    }
+
     // The trace record (ADR-0034, lot B): one trace by its id, or the traces a
     // search finds. Reads, open like /events and /dlq.
     if method == tiny_http::Method::Get {
         let found = if path_only == "/traces" {
-            Some(match qparam(&url, "search") {
+            // a `+` sent as such is a space, as a form writes it
+            Some(match qparam(&url.replace('+', " "), "search") {
                 Some(text) if public::on() && text.chars().count() > public::SEARCH_MAX_CHARS => {
                     Err((400, format!("a search is {} characters at most here", public::SEARCH_MAX_CHARS)))
                 }
                 Some(text) => trace_search(
-                    &metrics::percent_decode(&text.replace('+', " ")),
+                    &text,
                     qparam(&url, "limit")
                         .and_then(|l| l.parse().ok())
                         .unwrap_or(20)
@@ -558,7 +563,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
         }
         (tiny_http::Method::Get, "/events") => {
             // `flow%3Aorder_sync`, as a browser encodes it, is `flow:order_sync`
-            let flow = qparam(&url, "flow").map(|f| metrics::percent_decode(&f));
+            let flow = qparam(&url, "flow");
             let body = match flow.as_deref() {
                 Some(unit) if qparam(&url, "paths").as_deref() == Some("1") => events_with_paths_json(unit),
                 unit => events_json(unit),

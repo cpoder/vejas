@@ -393,15 +393,16 @@ pub(crate) fn queue_reader(request: &tiny_http::Request) -> bool {
 pub(crate) const QUEUE_CLOSED: &str = "unauthorized: in governed mode the proposal queue is read with \
     VEJAS_TOKEN, sent as a bearer token, or the approval token, sent in X-Approval-Token (ADR-0045)";
 
-/// Does the request carry a valid `Authorization: Bearer <token>`? Constant-time.
+/// Does the request carry a valid `Authorization: Bearer <token>`? The token
+/// is compared in constant time; the scheme's name is read whatever its case
+/// (RFC 9110, 11.1).
 pub(crate) fn bearer_authorized(request: &tiny_http::Request, token: &str) -> bool {
     request.headers().iter().any(|h| {
         h.field.equiv("authorization")
             && h.value
                 .as_str()
-                .strip_prefix("Bearer ")
-                .map(|t| ct_eq(t, token))
-                .unwrap_or(false)
+                .split_once(' ')
+                .is_some_and(|(scheme, t)| scheme.eq_ignore_ascii_case("bearer") && ct_eq(t, token))
     })
 }
 

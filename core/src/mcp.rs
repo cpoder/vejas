@@ -509,6 +509,13 @@ pub(crate) fn mcp_named(call: &Value) -> String {
 /// (ADR-0045 point 7).
 pub(crate) const MCP_BATCH_MAX: usize = 10;
 
+/// 405: `/mcp` takes a `POST`.
+fn post_alone(request: tiny_http::Request) {
+    let allow = tiny_http::Header::from_bytes(&b"Allow"[..], &b"POST"[..]).unwrap();
+    let answer = tiny_http::Response::from_string("/mcp takes POST").with_status_code(405).with_header(allow);
+    let _ = request.respond(answer);
+}
+
 /// `/mcp`: JSON-RPC 2.0, one call or a batch, behind its door (`mcp_door`).
 /// In governed mode a batch holds `MCP_BATCH_MAX` calls at most, and each call
 /// on the agent's credential, in every mode, counts against its rate
@@ -519,6 +526,10 @@ pub(crate) fn serve_mcp(mut request: tiny_http::Request, registry: &Registry, ro
         // no route, for the agent's credential as for any
         if agent_token().is_some_and(|t| bearer_authorized(&request, &t)) {
             agent_trace(&format!("{} /mcp", request.method()), AgentOutcome::Closed);
+        }
+        // a client that asks for a stream, or ends a session: there is neither
+        if matches!(request.method(), tiny_http::Method::Get | tiny_http::Method::Delete) {
+            return post_alone(request);
         }
         return respond(request, 404, "not found".into(), "text/plain");
     }

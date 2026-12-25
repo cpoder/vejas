@@ -943,22 +943,38 @@ fn shown(url: &str) -> String {
 }
 
 pub(crate) fn percent_decode(s: &str) -> String {
+    String::from_utf8_lossy(&unescaped(s).0).into_owned()
+}
+
+/// [`percent_decode`] where what cannot be read is refused: None for a `%`
+/// that two hex digits do not follow, or for bytes that are not UTF-8.
+pub(crate) fn percent_decoded(s: &str) -> Option<String> {
+    let (bytes, whole) = unescaped(s);
+    whole.then(|| String::from_utf8(bytes).ok()).flatten()
+}
+
+/// The bytes of `s` with its percent escapes read, and whether each `%` began
+/// one. One that did not stays as it is.
+fn unescaped(s: &str) -> (Vec<u8>, bool) {
     let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
+    let (mut i, mut whole) = (0, true);
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let (Some(hi), Some(lo)) = (hex(b[i + 1]), hex(b[i + 2])) {
-                out.push(hi << 4 | lo);
-                i += 3;
-                continue;
+        if b[i] == b'%' {
+            if i + 2 < b.len() {
+                if let (Some(hi), Some(lo)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                    out.push(hi << 4 | lo);
+                    i += 3;
+                    continue;
+                }
             }
+            whole = false;
         }
         out.push(b[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    (out, whole)
 }
 
 /// Spawn the exporter thread iff an OTLP endpoint is configured. Idempotent
@@ -1696,6 +1712,10 @@ mod tests {
         assert_eq!(rejected_spans(r#"{"partialSuccess":{}}"#), 0);
         assert_eq!(rejected_spans(""), 0);
         assert_eq!(percent_decode("a%2Cb%zz%4"), "a,b%zz%4");
+        assert_eq!(percent_decoded("caf%C3%A9%20%2525").as_deref(), Some("café %25"));
+        for unread in ["a%", "a%4", "%zz", "%E9"] {
+            assert_eq!(percent_decoded(unread), None, "{unread}");
+        }
     }
 
     #[test]
