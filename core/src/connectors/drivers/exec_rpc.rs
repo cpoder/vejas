@@ -211,7 +211,10 @@ impl Program {
                 Some(line) => return Ok(line),
                 None if self.fill(left.min(LOOK)) > 0 => {}
                 None if self.out.is_none() => {
-                    let last = self.cutter.end().filter(|_| !self.stale);
+                    // a blank one is no answer here either
+                    let last = self.cutter.end().filter(|last| {
+                        !self.stale && !matches!(last, Line::Whole(last) if last.trim_ascii().is_empty())
+                    });
                     return last.ok_or(Silent::Ended);
                 }
                 // one more look for what it wrote before it ended: a process it
@@ -624,6 +627,8 @@ mod tests {
             let mut last = program(&ctx, &format!("echo ready; read -r line; {last}; exit 0"), 2000);
             assert_eq!(asked(&ctx, &mut last, "1"), "{}");
         }
+        let mut blank = program(&ctx, "echo ready; read -r line; printf '  '", 2000);
+        assert_eq!(asked(&ctx, &mut blank, "1"), "Ended");
     }
 
     #[test]
