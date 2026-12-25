@@ -19,7 +19,29 @@ pub(crate) fn failed(request: tiny_http::Request, code: u16, why: String) {
     );
 }
 
+/// An answer of the runtime's own: one that says an error is masked as the
+/// trace record is.
 pub(crate) fn respond(request: tiny_http::Request, code: u16, body: String, ctype: &str) {
+    let body = if code >= 400 { refusal(body, ctype) } else { body };
+    answer(request, code, body, ctype)
+}
+
+/// A text, or the `error` of a document, as it is shown.
+fn refusal(body: String, ctype: &str) -> String {
+    if ctype.starts_with("text/") {
+        return record::shown().error(&body);
+    }
+    match serde_json::from_str::<Value>(&body) {
+        Ok(mut doc) if doc["error"].is_string() => {
+            doc["error"] = record::shown().error(doc["error"].as_str().unwrap_or_default()).into();
+            doc.to_string()
+        }
+        _ => body,
+    }
+}
+
+/// An answer as it is given: what an `api` flow answers is the flow's.
+fn answer(request: tiny_http::Request, code: u16, body: String, ctype: &str) {
     let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], ctype.as_bytes()).unwrap();
     let _ = request.respond(
         tiny_http::Response::from_string(body)
@@ -297,7 +319,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             return respond(
                 request,
                 401,
-                "unauthorized: set Authorization: Bearer <VEJAS_TOKEN>".into(),
+                "unauthorized: send VEJAS_TOKEN as a bearer token in the Authorization header".into(),
                 "text/plain",
             );
         }
@@ -329,7 +351,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                         return respond(
                             request,
                             401,
-                            "unauthorized: this endpoint writes to the bus; set Authorization: Bearer <VEJAS_TOKEN>".into(),
+                            "unauthorized: this endpoint writes to the bus; send VEJAS_TOKEN as a bearer token in the Authorization header".into(),
                             "text/plain",
                         );
                     }
@@ -353,8 +375,8 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 };
                 let call = ApiCall { body, params, headers, request: given, recorded_path };
                 let incoming = request_trace(&request);
-                let (code, out) = run_api_flow(&root, &file, &flow, call, &m, incoming);
-                respond(request, code, out, "application/json")
+                let (code, out) = run_api_flow(&registry, &root, &file, &flow, call, &m, incoming);
+                answer(request, code, out, "application/json")
             }
             Ok(None) => respond(
                 request,
@@ -1049,7 +1071,7 @@ pub(crate) fn serve_http(registry: Registry, root: PathBuf, addr: String) {
     };
     if write_token().is_none() && beyond_loopback(&addr) && !public::on() {
         eprintln!(
-            "[vejas] WARNING: {addr} with no VEJAS_TOKEN: whatever reaches this port can \
+            "[vejas] WARNING: {addr} with no VEJAS_TOKEN, so whatever reaches this port can \
              write flows and run commands (exec connectors). Set VEJAS_TOKEN, or publish \
              the port on localhost only."
         );

@@ -2372,7 +2372,8 @@ fn check_responds(block: &Block, mut answered: Option<u32>, warnings: &mut Vec<S
             Stmt::Respond(status, _) => {
                 if let Expr::Lit(status) = status {
                     if http_status(status).is_none() {
-                        return Err(format!("line {line}: {}", no_status(status)));
+                        // a literal of the file, quoted as its author wrote it
+                        return Err(format!("line {line}: {}", no_status(&status.to_string())));
                     }
                 }
                 if let Some(first) = just {
@@ -2490,6 +2491,8 @@ pub struct Engine {
     /// The first call a run that is shown could not make, its answer not
     /// recorded: that run's outputs say nothing of the flow's.
     unrecorded: Option<String>,
+    /// The arguments of a call a shown run is at whose text it may quote.
+    open_args: Vec<String>,
     /// Whether a run of this engine has called a system.
     called: bool,
     /// The delivery of the message the run takes, when a later one may
@@ -2561,12 +2564,57 @@ fn text_of(v: Value, meter: &mut crate::budget::Meter) -> Result<String, String>
     }
 }
 
-/// A value as an error names it: its JSON, cut past 120 bytes, so that an
-/// error never holds a whole value.
-fn brief(v: &Value) -> String {
-    match crate::budget::json_head(v, 120) {
-        (text, false) => text,
-        (text, true) => text + "…",
+/// The characters of a text that an error quotes, at most.
+const QUOTED: usize = 40;
+
+/// A value as an error tells it, `expr` being what gave it: a number, a
+/// boolean and null as they are; a text quoted when it was read by a path
+/// none of whose names reads as a credential's; else its size alone.
+fn told(expr: Option<&Expr>, v: &Value) -> String {
+    told_as(expr.is_some_and(open_path), v)
+}
+
+fn told_as(open: bool, v: &Value) -> String {
+    let sized = |what: &str, n: usize, unit: &str| format!("{what} of {n} {unit}{}", if n == 1 { "" } else { "s" });
+    match v {
+        Value::String(s) if open => {
+            // masked whole, then cut: a cut value is one no mask knows
+            let shown = crate::record::shown().text(s, false);
+            let mut head: String = shown.chars().take(QUOTED).collect();
+            if head.len() < shown.len() {
+                head.push('…');
+            }
+            Value::String(head).to_string()
+        }
+        Value::String(s) => sized("a text", s.chars().count(), "character"),
+        Value::Array(items) => format!("a list of {}", items.len()),
+        Value::Object(fields) => sized("a document", fields.len(), "field"),
+        other => other.to_string(),
+    }
+}
+
+/// Whether `expr` reads a value by names, `order.status` or
+/// `event["status"]`, none of which reads as a credential's.
+fn open_path(expr: &Expr) -> bool {
+    let open = |name: &str| !crate::record::key_hides(name);
+    match expr {
+        Expr::Var(name) => open(name),
+        Expr::Field(base, name, _) => open(name) && open_path(base),
+        Expr::Index(base, key) => match &**key {
+            Expr::Lit(Value::String(name)) => open(name) && open_path(base),
+            Expr::Lit(Value::Number(_)) => open_path(base),
+            _ => false,
+        },
+        Expr::Projection(base) => open_path(base),
+        _ => false,
+    }
+}
+
+/// The expression of a field, where a doc is written out.
+fn field_of<'e>(expr: Option<&'e Expr>, name: &str) -> Option<&'e Expr> {
+    match expr? {
+        Expr::Doc(fields) => fields.iter().rev().find(|(field, _)| field == name).map(|(_, v)| v),
+        _ => None,
     }
 }
 
@@ -2870,6 +2918,7 @@ impl Engine {
             carried: None,
             loaded_at: std::time::Instant::now(),
             unrecorded: None,
+            open_args: Vec::new(),
             called: false,
             delivery: None,
             memory: None,
@@ -2898,7 +2947,8 @@ impl Engine {
                 let settings: Vec<&str> = declared.settings.iter().map(String::as_str).collect();
                 crate::connectors::answer::fits(url, &given, &settings).map_err(|e| format!("{name}: {e}"))?;
             }
-            let mut call: String = args.iter().map(|(k, v)| format!("{k}: {}", brief(v))).collect::<Vec<_>>().join(", ");
+            let given = |(k, v): (&String, &Value)| format!("{k}: {}", told_as(self.open_args.contains(k), v));
+            let mut call: String = args.iter().map(given).collect::<Vec<_>>().join(", ");
             if call.len() > 200 {
                 let cut = (0..=200).rev().find(|&i| call.is_char_boundary(i)).unwrap_or(0);
                 call.truncate(cut);
@@ -3516,21 +3566,22 @@ fn check_literal_options(options: &Expr) -> Result<(), String> {
 /// The options an emit gives, as the run computed them: None for null or an
 /// empty doc, the reason when one cannot be used, which fails the run
 /// (ADR-0042, point 1).
-fn emit_options(options: Value) -> Result<Option<vejas_connector::Envelope>, String> {
+fn emit_options(expr: Option<&Expr>, options: Value) -> Result<Option<vejas_connector::Envelope>, String> {
     let fields = match options {
         Value::Null => return Ok(None),
         Value::Object(fields) => fields,
-        other => return Err(format!("an emit's options are a doc: {{key, headers, time}}, got {}", brief(&other))),
+        other => return Err(format!("an emit's options are a doc: {{key, headers, time}}, got {}", told(expr, &other))),
     };
     let mut envelope = vejas_connector::Envelope::default();
     for (name, value) in fields {
+        let expr = field_of(expr, &name);
         match name.as_str() {
             "key" => {
                 envelope.key = match value {
                     Value::Null => None,
                     Value::String(s) => Some(s),
                     n @ Value::Number(_) => Some(to_display(&n)),
-                    other => return Err(format!("an emit's key is a text, got {}", brief(&other))),
+                    other => return Err(format!("an emit's key is a text, got {}", told(expr, &other))),
                 }
             }
             "headers" => match value {
@@ -3541,12 +3592,12 @@ fn emit_options(options: Value) -> Result<Option<vejas_connector::Envelope>, Str
                             Value::Null => continue,
                             Value::String(s) => s,
                             v @ (Value::Number(_) | Value::Bool(_)) => to_display(&v),
-                            other => return Err(format!("the header {header:?} of an emit is a text, got {}", brief(&other))),
+                            other => return Err(format!("the header {header:?} of an emit is a text, got {}", told(field_of(expr, &header), &other))),
                         };
                         envelope.headers.push((header, value));
                     }
                 }
-                other => return Err(format!("an emit's headers are a doc of names and values, got {}", brief(&other))),
+                other => return Err(format!("an emit's headers are a doc of names and values, got {}", told(expr, &other))),
             },
             "time" => {
                 envelope.time = match value {
@@ -3559,9 +3610,9 @@ fn emit_options(options: Value) -> Result<Option<vejas_connector::Envelope>, Str
                         },
                     },
                     Value::String(t) => Some(vejas_connector::envelope::rfc3339_millis(&t).ok_or_else(|| {
-                        format!("an emit's time is milliseconds or an RFC 3339 text with its offset, not {t:?}")
+                        format!("an emit's time is milliseconds or an RFC 3339 text with its offset, not {}", told(expr, &Value::String(t.clone())))
                     })?),
-                    other => return Err(format!("an emit's time is milliseconds or an RFC 3339 text, got {}", brief(&other))),
+                    other => return Err(format!("an emit's time is milliseconds or an RFC 3339 text, got {}", told(expr, &other))),
                 }
             }
             other => return Err(format!("an emit's options take key, headers and time, not {other:?}")),
@@ -3671,6 +3722,18 @@ pub fn run_with(prog: &Program, event: &Value, given: Map<String, Value>, engine
     let mut ctx = Ctx::new(vars);
     exec_block(&prog.stmts, &mut ctx, engine)?;
     Ok(ctx)
+}
+
+fn invoke(name: &str, args: &[(String, Expr)], ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, String> {
+    let mut arg_map = Map::new();
+    for (k, e) in args {
+        arg_map.insert(k.clone(), eval(e, ctx, engine)?);
+    }
+    if engine.calls == Calls::Shown {
+        let open = args.iter().filter(|(k, e)| !crate::record::key_hides(k) && open_path(e));
+        engine.open_args = open.map(|(k, _)| k.clone()).collect();
+    }
+    run_service(name, arg_map, engine, ctx)
 }
 
 fn run_service(name: &str, args: Map<String, Value>, engine: &mut Engine, caller: &mut Ctx) -> Result<Value, String> {
@@ -3802,11 +3865,7 @@ fn exec_stmt(stmt: &Stmt, line: u32, step: Option<u64>, ctx: &mut Ctx, engine: &
             }
         }
         Stmt::InvokeMerge(name, args) => {
-            let mut arg_map = Map::new();
-            for (k, e) in args {
-                arg_map.insert(k.clone(), eval(e, ctx, engine)?);
-            }
-            let out = run_service(name, arg_map, engine, ctx)?;
+            let out = invoke(name, args, ctx, engine)?;
             if let Value::Object(o) = out {
                 for (k, v) in o {
                     ctx.set(k, v);
@@ -3840,14 +3899,14 @@ fn exec_stmt(stmt: &Stmt, line: u32, step: Option<u64>, ctx: &mut Ctx, engine: &
         Stmt::Emit(subj, payload, options) => {
             let s = match eval(subj, ctx, engine)? {
                 Value::String(s) => s,
-                other => return Err(format!("emit subject must be a string, got {}", brief(&other))),
+                other => return Err(format!("emit subject must be a string, got {}", told(Some(subj), &other))),
             };
             subject::own(subject::root(), &s).map_err(|e| format!("emit {e}"))?;
             let p = eval(payload, ctx, engine)?;
             // what the run emits is held, and sent as JSON, once it ends
             engine.meter.emit(&p)?;
             let options = match options {
-                Some(o) => emit_options(eval(o, ctx, engine)?)?,
+                Some(o) => emit_options(Some(o), eval(o, ctx, engine)?)?,
                 None => None,
             };
             engine.mark(step, |line| What::Emit(line, s.clone()));
@@ -3879,9 +3938,10 @@ fn exec_stmt(stmt: &Stmt, line: u32, step: Option<u64>, ctx: &mut Ctx, engine: &
         Stmt::Remember(key, window) => {
             let key = eval(key, ctx, engine)?;
             let key = key_of(key, "remember", &mut engine.meter)?;
+            let written = window;
             let window = match eval(window, ctx, engine)? {
                 Value::String(text) => window_of(&text)?,
-                other => return Err(format!("the window of remember is a duration, as \"7d\": got {}", brief(&other))),
+                other => return Err(format!("the window of remember is a duration, as \"7d\": got {}", told(Some(written), &other))),
             };
             ctx.marks.push((key, window));
         }
@@ -3892,7 +3952,7 @@ fn exec_stmt(stmt: &Stmt, line: u32, step: Option<u64>, ctx: &mut Ctx, engine: &
                 return Err(format!("line {line}: {}", answered_already(*first)));
             }
             let st = eval(status, ctx, engine)?;
-            let code = http_status(&st).ok_or_else(|| format!("line {line}: {}", no_status(&st)))?;
+            let code = http_status(&st).ok_or_else(|| format!("line {line}: {}", no_status(&told(Some(status), &st))))?;
             let b = eval(body, ctx, engine)?;
             // sent as JSON once the run ends
             engine.meter.json(&b)?;
@@ -3912,8 +3972,8 @@ fn http_status(status: &Value) -> Option<u16> {
     (n.fract() == 0.0 && (200.0..600.0).contains(&n)).then_some(n as u16)
 }
 
-fn no_status(status: &Value) -> String {
-    format!("respond: the status is {}: it is a whole number from 200 to 599", brief(status))
+fn no_status(status: &str) -> String {
+    format!("respond: the status is {status}: it is a whole number from 200 to 599")
 }
 
 fn answered_already(first: u32) -> String {
@@ -3979,13 +4039,7 @@ fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, Stri
             engine.meter.built(&list)?;
             list
         }
-        Expr::Invoke(name, args) => {
-            let mut arg_map = Map::new();
-            for (k, e) in args {
-                arg_map.insert(k.clone(), eval(e, ctx, engine)?);
-            }
-            run_service(name, arg_map, engine, ctx)?
-        }
+        Expr::Invoke(name, args) => invoke(name, args, ctx, engine)?,
         Expr::Field(..) | Expr::Index(..) | Expr::Projection(_) => read_here(e, ctx, engine)?.value(&ctx.vars),
         Expr::Filter(base, cond) => {
             let b = eval(base, ctx, engine)?;
@@ -4031,7 +4085,11 @@ fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, Stri
                     .first()
                     .and_then(|v| v.as_str())
                     .ok_or("secret() needs a string reference, e.g. secret(\"slack/webhook\")")?;
-                let value = engine.secrets.read(reference).map_err(|missing| {
+                let value = engine.secrets.read(reference).map_err(|mut missing| {
+                    // a visitor reads no name of a secret and no path of the host
+                    if crate::public::on() {
+                        missing.error = "a secret is not set".into();
+                    }
                     if !missing.later {
                         return missing.error;
                     }
@@ -4252,7 +4310,7 @@ fn read_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Read, Strin
                 }
                 Some(Value::Null) | None => Read::Got(Value::Null),
                 Some(_) if *safe => Read::Got(Value::Null),
-                Some(other) => return Err(format!("cannot read field {f:?} of {}", brief(other))),
+                Some(other) => return Err(format!("cannot read field {f:?} of {}", told(Some(base), other))),
             },
             Read::Got(b) => Read::Got(match b {
                 Value::Object(mut o) => o.remove(f).unwrap_or(Value::Null),
@@ -4267,7 +4325,7 @@ fn read_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Read, Strin
                 ),
                 Value::Null => Value::Null,
                 _ if *safe => Value::Null,
-                other => return Err(format!("cannot read field {f:?} of {}", brief(&other))),
+                other => return Err(format!("cannot read field {f:?} of {}", told(Some(base), &other))),
             }),
         },
         Expr::Index(base, key) => {
@@ -5313,6 +5371,34 @@ HEADERS = {Authorization: f"Bearer {secret("orders/token")}"}
     }
 
     #[test]
+    fn an_error_quotes_a_text_read_by_a_path_that_names_no_credential() {
+        let event = json!({
+            "status": "pending",
+            "password": "Kr41-told-0041-abcdefgh",
+            "note": "x".repeat(60),
+            "rows": [1, 2],
+            "doc": {"a": 1},
+        });
+        for (flow, told) in [
+            ("x = event.status.value", "\"pending\""),
+            ("x = event[\"status\"].value", "\"pending\""),
+            ("x = password.value", "a text of 23 characters"),
+            ("x = event[\"password\"].value", "a text of 23 characters"),
+            ("p = \"status\"\nx = event[p].value", "a text of 7 characters"),
+            ("x = lower(status).value", "a text of 7 characters"),
+            ("x = note.value", "\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…\""),
+            ("emit rows, {}", "a list of 2"),
+            ("emit doc, {}", "a document of 1 field"),
+            ("emit event.doc.a, {}", "1"),
+            ("emit \"vx.a\", {}, {key: rows}", "a list of 2"),
+            ("emit \"vx.a\", {}, {time: password}", "a text of 23 characters"),
+        ] {
+            let error = failed(run(&parse(&format!("{flow}\n")).unwrap(), &event, &mut Engine::shadow(".".into(), "default".into())));
+            assert!(error.ends_with(&format!(" {told}")), "{flow}: {error}");
+        }
+    }
+
+    #[test]
     fn a_run_that_is_shown_calls_no_system() {
         let (url, seen) = system(|_| (200, "{}", 0));
         let root = declared("shown", &url, "");
@@ -5777,7 +5863,11 @@ HEADERS = {Authorization: f"Bearer {secret("orders/token")}"}
         for status in [json!(null), json!(199), json!(600), json!(200.5), json!(-200), json!(65736), json!("ok"), json!(true), json!([200])] {
             assert_eq!(
                 run_with_status(status.clone()),
-                Err(format!("line 3: respond: the status is {status}: it is a whole number from 200 to 599")),
+                // a list is told by its size, not by what it holds
+                Err(format!(
+                    "line 3: respond: the status is {}: it is a whole number from 200 to 599",
+                    if status.is_array() { "a list of 1".into() } else { status.to_string() },
+                )),
             );
         }
         // `??` gives its right side for a null

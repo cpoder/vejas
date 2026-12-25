@@ -310,7 +310,7 @@ impl Driver for ExecSource {
         let interval = ctx.config.u64_or("INTERVAL_SECS", 10).max(1);
         let within = Duration::from_secs(ctx.config.whole("TIMEOUT_SECS", 3600, 1)?);
         let js = ctx.jetstream()?;
-        eprintln!("[{}] exec-source: `{cmd}` every {interval}s -> {subject}", ctx.name);
+        eprintln!("[{}] exec-source: {} every {interval}s -> {subject}", ctx.name, named(&cmd));
         let most = longest_line(&js);
         let mut skipped = Skipped::default();
         let mut schedule = Schedule::open(ctx, &js, interval, First::AtOnce);
@@ -405,6 +405,18 @@ impl Driver for ExecSink {
             }
             handed(&name, &mut child, data, within)
         })
+    }
+}
+
+/// A command as the log names it, at the start of its unit: its first word,
+/// and how many follow. What it is given may be a credential.
+fn named(cmd: &str) -> String {
+    let mut words = cmd.split_whitespace();
+    let first = words.next().unwrap_or_default();
+    match words.count() {
+        0 => format!("`{first}`"),
+        1 => format!("`{first}` and 1 more word"),
+        more => format!("`{first}` and {more} more words"),
     }
 }
 
@@ -503,7 +515,7 @@ impl Driver for ExecStreamSource {
         // widens to one interval — exactly a Kafka consumer's auto-commit-interval.
         let commit_every =
             Duration::from_millis(ctx.config.u64_or("OFFSET_COMMIT_MS", 100).max(1));
-        eprintln!("[{}] exec-stream-source: `{cmd}` -> {subject} (streaming)", ctx.name);
+        eprintln!("[{}] exec-stream-source: {} -> {subject} (streaming)", ctx.name, named(&cmd));
         let most = longest_line(&js);
         let mut skipped = Skipped::default();
         let mut no_offset_said = false;
@@ -631,7 +643,7 @@ impl Driver for ExecRpc {
         // so it isn't mistaken for a reply.
         let mut ready = String::new();
         stdout.read_line(&mut ready).map_err(|e| e.to_string())?;
-        eprintln!("[{}] exec-rpc: `{cmd}` serving {subject}", ctx.name);
+        eprintln!("[{}] exec-rpc: {} serving {subject}", ctx.name, named(&cmd));
 
         // Queue group (not a plain subscribe) so N clustered instances share the
         // requests — exactly one answers each, load-balanced (ADR-0020). Each
