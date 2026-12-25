@@ -48,8 +48,8 @@ pub(crate) use process::RUNTIME_CREDENTIALS;
 pub use process::{output_within, started_with_open_files, stop_commands, with_started_limits, without_runtime_credentials};
 pub use slot::Slot;
 pub use snapshots::{
-    furthest_seq, open_state_store, snapshot_get, snapshot_heads, snapshot_object, snapshot_prune, snapshot_put, Head, Position,
-    Snapshot,
+    furthest_seq, last_unread, open_state_store, snapshot_get, snapshot_heads, snapshot_object, snapshot_prune, snapshot_put, Head,
+    Position, Snapshot,
 };
 pub use vejas_connector::clock::iso8601_utc;
 pub use vejas_connector::dlq::{dlq_unit_token, emit_to_dlq, ensure_dlq_stream, to_dlq_once, Died};

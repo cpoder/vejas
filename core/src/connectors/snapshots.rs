@@ -35,6 +35,11 @@ pub struct Snapshot {
     /// what silence raises is named after it. A runtime of an earlier release
     /// leaves it aside.
     pub fed: Option<MessageMark>,
+    /// The latest time its engine was told, in nanoseconds since 1970 on the
+    /// bus's clock: that a message came, or that nothing had by then. 0 when
+    /// it was told nothing, as where silence closes nothing; None only in a
+    /// snapshot taken before snapshots said it.
+    pub told: Option<i64>,
     pub state: Vec<u8>,
 }
 
@@ -110,6 +115,8 @@ pub struct Head {
     /// When the stream stored the message at its sequence, if it says.
     pub stored: Option<i64>,
     pub taken_at: u64,
+    /// As [`Snapshot::told`].
+    pub told: Option<i64>,
     /// A start found its bytes gone (`detects::start::restore`): a listing
     /// does not tell.
     pub gone: bool,
@@ -139,6 +146,9 @@ fn metadata_of(snap: &Snapshot) -> Vec<(&'static str, String)> {
     if snap.era > 0 {
         metadata.push(("vejas_era", snap.era.to_string()));
     }
+    if let Some(told) = snap.told {
+        metadata.push(("vejas_told", told.to_string()));
+    }
     metadata
 }
 
@@ -146,8 +156,8 @@ fn metadata_of(snap: &Snapshot) -> Vec<(&'static str, String)> {
 /// not read as what it holds counts as missing, and the header is then read
 /// off the object's bytes: a stream it cannot read would stand before every
 /// other one. `vejas_stream_created` may be missing, as it is for a snapshot
-/// of no stream, and so may `vejas_stored` and `vejas_era`, as they are for
-/// one taken before snapshots said them.
+/// of no stream, and so may `vejas_stored`, `vejas_era` and `vejas_told`, as
+/// they are for one taken before snapshots said them.
 fn head_in(object: &str, metadata: &std::collections::HashMap<String, String>) -> Option<Head> {
     let stream_created = match metadata.get("vejas_stream_created") {
         Some(created) => Some(created.parse().ok()?),
@@ -158,12 +168,14 @@ fn head_in(object: &str, metadata: &std::collections::HashMap<String, String>) -
         None => None,
     };
     let era = metadata.get("vejas_era").map_or(Ok(0), |era| era.parse()).ok()?;
+    let told = metadata.get("vejas_told").map(|told| told.parse()).transpose().ok()?;
     Some(Head {
         object: object.to_string(),
         version: metadata.get("vejas_version")?.clone(),
         at: Position { stream_created, era, seq: metadata.get("vejas_seq")?.parse().ok()? },
         stored,
         taken_at: metadata.get("vejas_taken_at")?.parse().ok()?,
+        told,
         gone: false,
     })
 }
@@ -181,10 +193,11 @@ pub fn snapshot_put(
 }
 
 /// The snapshot stored under `object`, if there is one. One whose bytes are
-/// gone is told from a store that does not answer (`bus::Unread`).
+/// gone, or are no snapshot, is told from a store that does not answer
+/// (`bus::Unread`).
 pub fn snapshot_get(store: &bus::Objects, object: &str) -> Result<Option<Snapshot>, bus::Unread> {
     match store.get(object)? {
-        Some(bytes) => decode(&bytes).map(Some).map_err(bus::Unread::Failed),
+        Some(bytes) => decode(&bytes).map(Some).map_err(bus::Unread::Damaged),
         None => Ok(None),
     }
 }
@@ -206,7 +219,7 @@ pub fn snapshot_heads(store: &bus::Objects, unit: &str) -> Result<Vec<Head>, Str
             Ok(Some(bytes)) => decode(&bytes),
             // deleted since it was listed: nothing to place
             Ok(None) => continue,
-            Err(gone @ bus::Unread::Gone { .. }) => Err(gone.to_string()),
+            Err(unread) if unread.for_good() => Err(unread.to_string()),
             Err(e) => return Err(format!("snapshot get: {e}")),
         };
         match read {
@@ -216,6 +229,7 @@ pub fn snapshot_heads(store: &bus::Objects, unit: &str) -> Result<Vec<Head>, Str
                 stored: snap.stored,
                 version: snap.version,
                 taken_at: snap.taken_at,
+                told: snap.told,
                 gone: false,
             }),
             Err(why) => eprintln!(
@@ -226,6 +240,21 @@ pub fn snapshot_heads(store: &bus::Objects, unit: &str) -> Result<Vec<Head>, Str
         }
     }
     Ok(heads)
+}
+
+/// When the last snapshot of a unit was stored that no read gives any more,
+/// and whose metadata says no header, as those of v0.8.0: seconds since 1970.
+/// Nothing else says of such a one when its unit still ran.
+pub fn last_unread(store: &bus::Objects, unit: &str) -> Result<Option<u64>, String> {
+    let mut last = None;
+    for entry in store.list().map_err(|e| format!("snapshot list: {e}"))?.iter().filter(|entry| of_unit(unit, &entry.name)) {
+        match store.get(&entry.name) {
+            Err(unread) if unread.for_good() => last = last.max(entry.stored),
+            Err(e) => return Err(format!("snapshot get: {e}")),
+            Ok(_) => {}
+        }
+    }
+    Ok(last.and_then(|nanos| u64::try_from(nanos / 1_000_000_000).ok()))
 }
 
 /// The furthest sequence of the stream `stream_created` names that one of
@@ -314,6 +343,9 @@ fn encode(snap: &Snapshot) -> Vec<u8> {
     if let Some(fed) = snap.fed {
         header["fed"] = serde_json::json!({ "seq": fed.seq, "stored": fed.stored });
     }
+    if let Some(told) = snap.told {
+        header["told"] = told.into();
+    }
     let mut bytes = header.to_string().into_bytes();
     bytes.push(b'\n');
     bytes.extend_from_slice(&snap.state);
@@ -322,8 +354,9 @@ fn encode(snap: &Snapshot) -> Vec<u8> {
 
 /// A snapshot from what is stored. A header without `stream_created`, or
 /// without `stored`, of a snapshot taken before snapshots said it, reads as
-/// None, one without `era` as the first, one without `looked` as 0, and one
-/// without `fed` as one whose engine was fed the message at `seq`.
+/// None, and so does one without `told`, which every snapshot taken now says; one without `era` reads as the first,
+/// one without `looked` as 0, and one without `fed` as one whose engine was
+/// fed the message at `seq`.
 fn decode(bytes: &[u8]) -> Result<Snapshot, String> {
     let nl = bytes
         .iter()
@@ -340,6 +373,7 @@ fn decode(bytes: &[u8]) -> Result<Snapshot, String> {
         era: header["era"].as_u64().unwrap_or(0),
         looked: header["looked"].as_u64().unwrap_or(0),
         fed: header["fed"]["seq"].as_u64().map(|seq| MessageMark { seq, stored: header["fed"]["stored"].as_i64() }),
+        told: header["told"].as_i64(),
         state: bytes[nl + 1..].to_vec(),
     })
 }
@@ -359,6 +393,7 @@ mod tests {
             era: 2,
             looked: 57,
             fed: None,
+            told: Some(1_796_871_260_000_000_002),
             state: b"{\"sase_states\":{}}\nwith a newline".to_vec(),
         };
         let back = decode(&encode(&snap)).unwrap();
@@ -367,8 +402,9 @@ mod tests {
             ("v1", 31, 1_796_871_108, Some(1_796_871_108_037_928_507), snap.state.as_slice())
         );
         assert_eq!((back.stored, back.era, back.looked), (Some(1_796_871_200_000_000_001), 2, 57));
-        let none = Snapshot { stream_created: None, ..snap };
-        assert_eq!(decode(&encode(&none)).unwrap().stream_created, None);
+        assert_eq!(back.told, Some(1_796_871_260_000_000_002));
+        let none = decode(&encode(&Snapshot { stream_created: None, told: None, ..snap })).unwrap();
+        assert_eq!((none.stream_created, none.told), (None, None));
     }
 
     /// The header says the last message fed when the unit stands past it, and
@@ -385,6 +421,7 @@ mod tests {
             era: 2,
             looked: 57,
             fed,
+            told: None,
             state: b"{}".to_vec(),
         };
         let header = |snap: &Snapshot| -> serde_json::Map<String, Value> {
@@ -406,7 +443,7 @@ mod tests {
     }
 
     fn head(object: &str, version: &str, stream_created: Option<i64>, seq: u64) -> Head {
-        Head { object: object.into(), version: version.into(), at: Position { stream_created, era: 0, seq }, stored: None, taken_at: 0, gone: false }
+        Head { object: object.into(), version: version.into(), at: Position { stream_created, era: 0, seq }, stored: None, taken_at: 0, told: None, gone: false }
     }
 
     #[test]
@@ -438,11 +475,12 @@ mod tests {
             era: 0,
             looked: 0,
             fed: None,
+            told: Some(1_796_871_260_000_000_002),
             state: b"{}".to_vec(),
         };
         let metadata: std::collections::HashMap<String, String> =
             metadata_of(&snap).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-        assert_eq!(head_in("detect:seq/1-ab", &metadata), Some(Head { taken_at: 1_796_871_108, ..head("detect:seq/1-ab", "v1", Some(7), 31) }));
+        assert_eq!(head_in("detect:seq/1-ab", &metadata), Some(Head { taken_at: 1_796_871_108, told: snap.told, ..head("detect:seq/1-ab", "v1", Some(7), 31) }));
         let later = Snapshot { stored: Some(9), era: 3, state: b"{}".to_vec(), version: "v1".into(), ..snap };
         let metadata: std::collections::HashMap<String, String> =
             metadata_of(&later).into_iter().map(|(k, v)| (k.to_string(), v)).collect();

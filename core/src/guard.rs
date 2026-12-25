@@ -222,8 +222,10 @@ impl MessageGuard {
 /// After one panic on a message the engine is fed it once more, alone in its
 /// batch, once the messages before it are settled and, for a unit with
 /// state, a snapshot stands for them. After two it is not fed again: it is a
-/// dead letter. A snapshot whose restore panicked twice is dropped, as one of
-/// another version is.
+/// dead letter. A snapshot whose restore panicked twice is not restored
+/// again, and the state is rebuilt from the stream (`detects::rebuild`): a
+/// message the engine panics on as the rebuild feeds it is passed by the next
+/// one.
 ///
 /// The guard also keeps the messages a unit with a store wrote as dead
 /// letters since its last snapshot: a restart from an earlier snapshot
@@ -242,6 +244,11 @@ pub(crate) struct PanicGuard {
     pub(crate) restoring: Option<SnapshotMark>,
     /// The snapshot whose restore panicked, and how many times.
     bad_snapshot: Option<(SnapshotMark, u32)>,
+    /// The message that a rebuild of the state feeds now: set and cleared as
+    /// `restoring` is.
+    pub(crate) rebuilding: Option<MessageMark>,
+    /// Those the engine panicked on so: nothing else is held against them.
+    passed_over: std::collections::HashSet<MessageMark>,
     /// The messages of this version written as dead letters, until a
     /// snapshot stands for them, by stream sequence, each with the time the
     /// stream stored it and whether the engine took it in.
@@ -278,7 +285,9 @@ pub(crate) enum Blame {
     /// The restore of the snapshot standing for this sequence, for the
     /// `panics`-th time.
     Restore { seq: u64, panics: u32 },
-    /// Neither: a timer, a tick, a snapshot taken.
+    /// The message at this stream sequence, fed as the state is rebuilt.
+    Rebuild { seq: u64 },
+    /// None of these: a timer, a tick, a snapshot taken.
     Elsewhere,
 }
 
@@ -293,9 +302,11 @@ impl PanicGuard {
     pub(crate) fn begin(&mut self, version: &str) {
         if self.message.version != version {
             self.lettered.clear();
+            self.passed_over.clear();
         }
         self.message.begin(version);
         self.restoring = None;
+        self.rebuilding = None;
     }
 
     /// The message `mark` is a dead letter, and the engine took it in or not:
@@ -318,6 +329,12 @@ impl PanicGuard {
         self.lettered.get(&mark.seq) == Some(&(mark.stored, false))
     }
 
+    /// Whether a rebuild of the state leaves the message `mark` out: one that
+    /// the engine never took in, or panicked on in a rebuild.
+    pub(crate) fn passes_over(&self, mark: MessageMark) -> bool {
+        self.skips(mark) || self.passed_over.contains(&mark)
+    }
+
     /// A snapshot stands for every message up to `seq`: no restart replays
     /// them.
     pub(crate) fn snapshot_at(&mut self, seq: u64) {
@@ -328,6 +345,7 @@ impl PanicGuard {
     /// was, the dead letters' and the suspect's.
     pub(crate) fn stream_made_again(&mut self) {
         self.lettered.clear();
+        self.passed_over.clear();
         self.message.forget();
     }
 
@@ -367,6 +385,10 @@ impl PanicGuard {
             };
             return Blame::Restore { seq, panics };
         }
+        if let Some(mark) = self.rebuilding.take() {
+            self.passed_over.insert(mark);
+            return Blame::Rebuild { seq: mark.seq };
+        }
         Blame::Elsewhere
     }
 
@@ -396,7 +418,10 @@ impl Blame {
                 "panic restoring its snapshot (stream seq {seq}): {text}; it is restored once more after the restart"
             ),
             Blame::Restore { seq, .. } => {
-                format!("panic restoring its snapshot (stream seq {seq}), again: {text}; it is dropped at the restart")
+                format!("panic restoring its snapshot (stream seq {seq}), again: {text}; it is not restored again")
+            }
+            Blame::Rebuild { seq } => {
+                format!("panic on the message at stream seq {seq} as its state is rebuilt: {text}; the next rebuild passes it")
             }
             Blame::Elsewhere => format!("panic with no message and no snapshot in hand: {text}; it starts again"),
         }

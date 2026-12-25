@@ -288,8 +288,9 @@ in `detects/position.rs`, as functions that need no bus.
 - *The store.* A unit with state does not run without it: it would set aside
   what its snapshots hold, then find them at a later start and raise it all
   again. A snapshot whose bytes are gone (the description counts more parts
-  than the store holds) is dropped, counted and said; a store that does not
-  answer fails the attempt, which tries again.
+  than the store holds) is one that cannot be put back (amendment of
+  2026-12-25); a store that does not answer fails the attempt, which tries
+  again.
 - *The start's backlog* ends when the consumer holds nothing more, by what
   the server says of it, not when nothing comes for a while.
 - *Silence* is counted by the bus's clock. The engine is given each message
@@ -328,6 +329,40 @@ take the lost sequences. A stream cut back, for a start that has no snapshot
 to restore, as only a snapshot says when the message it stands at was
 stored. And, after a cut, messages stored by a server whose clock was set
 back: the stored times decide what is read again.
+
+**Amendment (2026-12-25): a state that cannot be put back.** The bus stream
+holds what a snapshot was made of. So a snapshot of the unit's version that the
+engine refuses, or fails on twice, or whose bytes are damaged or gone, does not
+stop the unit, and neither does a store that holds none while a consumer of the
+unit says how far it read:
+
+- *Where from.* The engine says how far back its rule reaches
+  (`Program::reach`): the longest `within` or join window. The unit reads what
+  the stream stored since its own last message at or before the one it stood
+  at, less that length, less the idle grace, less one hour for events that come
+  late. A reader starts at a sequence, never at a time. The engine judges how
+  late an event is, and how long a source has been silent, by that source's
+  last events, however old. So the last hour of each source before that point
+  is read too, and the first event of all. Without an idle grace, a silent
+  source holds the rule where it was: the unit counts from the source that has
+  been silent the longest.
+- *How.* A consumer of its own, with no acks, up to the message the unit stood
+  at. What the engine gives is dropped: it was published when the messages
+  were read first. At the end the engine is told the time that it had been told
+  last, which the snapshot's description says, so that what silence had closed
+  is closed. A snapshot always says it, also when its engine had been told
+  nothing. For one of an earlier release, which does not say, it is a minute
+  before the snapshot was taken, if the unit had read by then all that was
+  stored for it. It is never past the arrival of the first message still to be
+  read. With no snapshot at all, nothing is told. The unit then takes a
+  snapshot, before it reads on.
+- *When not.* A rule with no such length (a window, a timer, a pattern without
+  `within`, a trend) and a stream made again or cut back: the unit starts after
+  where it stood without what it held, and `streams_reset` counts it. A snapshot
+  of another version is not rebuilt either: the state of one program is not
+  that of another.
+- *What it costs.* Nothing for a start that restores. For one that rebuilds, a
+  read of the stream over that length, while the other units go on.
 
 ### Zero-downtime rolling restart
 

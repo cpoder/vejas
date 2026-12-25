@@ -1025,10 +1025,23 @@ the demo, of the book and of the e2e suites give the results they gave.
   `VEJAS_SNAPSHOT_ACKS`, and as it stops: a restart raises none again of what
   a quiet unit raised. A store that refuses a snapshot is tried again after
   `VEJAS_SNAPSHOT_SECS`, and from the second refusal in a row on `last_error`
-  says it. A snapshot whose bytes are gone from the store is dropped, said on
-  the log and counted in `streams_reset`, and so is a store that lost all the
-  snapshots of a unit that read the stream. A store that does not answer
-  within 10 s starts the unit again.
+  says it. A store that does not answer within 10 s starts the unit again.
+- **A detect unit whose snapshot cannot be put back reads its state again from
+  the stream** (ADR-0020, amendment of 2026-12-25): one that the engine
+  refuses, one that is damaged or gone from the store, or a store that holds
+  none of a unit that read the stream. The unit publishes nothing of what it
+  reads again, and goes on from the last message it had read. It reads back
+  from the last message of its own topics by the longest `within` or join window of its rule, plus
+  `VEJAS_IDLE_CLOSE_SECS`, plus one hour for events that come late: keep the
+  stream (`VEJAS_STREAM_MAX_AGE_SECS`) longer than that. A unit that holds a
+  window, a `timer()`, a pattern without a `within`, a trend or `.stnm()`
+  starts again without what it held, counted in `streams_reset`. `/topology`
+  says `rebuilding` meanwhile, with how far the unit is, and
+  `vejas_detect_rebuilt_total{unit}` counts it. Such a start, and one that
+  finds the bus stream cut back, asks for
+  `$JS.API.CONSUMER.CREATE.<stream>`: add it to the publish allow-list of a
+  NATS user that has one. `e2e/detect-lease-bucket.sh` and
+  `e2e/detect-poison.sh` take a unit through it.
 - **A dead letter that the queue refuses is tried again after 1 s, then 2, 4,
   and so on up to 30 s**, for a payload that is not an event and for an
   engine error. `last_error` says what the queue answered. A detect unit with
@@ -1904,8 +1917,8 @@ the demo, of the book and of the e2e suites give the results they gave.
   next message. The restart after the first failure can raise again the
   alerts of the messages acked since the last snapshot, as any restart can;
   the restart after the second failure feeds none of them again. A
-  snapshot the engine fails on twice as the unit restores it is dropped, as
-  one of another version is, and counted in `streams_reset`.
+  snapshot the engine fails on twice as the unit restores it is left aside,
+  and the unit reads its state again from the stream.
   `vejas_detect_panics_total` counts these failures. Each dead letter a
   detect unit writes for a message now carries a fixed `Nats-Msg-Id`, made
   of the unit, the version, and the message's stream, sequence and stored

@@ -144,8 +144,8 @@ a second failure on it, in the same version of the program, the message is
 not fed again: it is a dead letter, with `attempts: 2`, then a unit with
 state takes a snapshot that stands for it, then it is acked. A new version
 gets two tries of its own. A snapshot the engine fails on twice as the unit
-restores it is dropped, as a snapshot of another version is, and the streams
-it held count in `streams_reset`. A failure with neither a message nor a
+restores it is left aside, and the unit reads its state again from the stream
+(ADR-0020, amendment of 2026-12-25). A failure with neither a message nor a
 snapshot in hand keeps the unit's backoff. `vejas_detect_panics_total`
 counts them all.
 

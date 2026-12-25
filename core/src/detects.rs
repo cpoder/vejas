@@ -10,6 +10,7 @@ mod end;
 mod letters;
 mod position;
 mod reader;
+mod rebuild;
 mod silence;
 mod start;
 mod turn;
@@ -19,6 +20,7 @@ use end::*;
 use letters::*;
 use position::*;
 use reader::*;
+use rebuild::*;
 use silence::*;
 use start::*;
 use turn::*;
@@ -568,10 +570,14 @@ pub(crate) fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             Err(text) => {
                 // The guard reads what the engine was taking in: the next
                 // attempt feeds that message once more, or dead-letters it,
-                // or drops the snapshot.
+                // or passes it, or rebuilds the state without the snapshot.
                 metrics::inc_detect_panic(&handle.spec.name);
                 let blame = guard.panicked(&text);
-                on_message = matches!(blame, Blame::Message { panics, .. } if (1..=MessageGuard::LIMIT).contains(&panics));
+                on_message = match blame {
+                    Blame::Message { panics, .. } => (1..=MessageGuard::LIMIT).contains(&panics),
+                    Blame::Rebuild { .. } => true,
+                    Blame::Restore { .. } | Blame::Elsewhere => false,
+                };
                 give_back = guard.message.give_back();
                 eprintln!("[vejas] {}: {}", handle.spec.name, blame.said(&text));
                 format!("panic: {text}")
@@ -637,12 +643,19 @@ impl LossWatch {
         self.news(unit, said, js, subj_root);
     }
 
+    /// What the engine lost so far is counted already: it read again what the
+    /// unit had read (`detects::rebuild`).
+    fn starts_from(&mut self, program: &varpulis_engine::Program) {
+        self.last = program.losses();
+    }
+
     /// `streams` streams start again without what they held: the unit
-    /// dropped a snapshot of another version of its program, or one whose
-    /// restore panicked twice (`PanicGuard`). Or the unit found the bus
-    /// stream made again since its snapshot, counted once: it keeps its
-    /// state and reads the new stream from its first message, past what the
-    /// old one held after the snapshot.
+    /// dropped a snapshot of another version of its program, or one that its
+    /// engine does not take back and that the stream does not give back
+    /// either (`detects::rebuild`). Or the unit found the bus stream made
+    /// again since its snapshot, counted once: it keeps its state and reads
+    /// the new stream from its first message, past what the old one held
+    /// after the snapshot.
     fn reset(&mut self, unit: &str, streams: u64, js: &bus::JetStream, subj_root: &str) {
         let mut delta = metrics::Losses::default();
         delta.streams_reset = streams;
@@ -857,6 +870,8 @@ fn snapshot_unit(
         era: stand.era,
         looked: stand.read_to(),
         fed: stand.fed_before(),
+        // always said: 0 for nothing yet
+        told: Some(stand.told.unwrap_or(0)),
         state,
     };
     connectors::snapshot_put(&store.objects, &store.object, &snap)?;

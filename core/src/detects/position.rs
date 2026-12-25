@@ -59,11 +59,13 @@ pub(super) struct Stand {
     /// after that one. A dead letter that the engine never took, or what the
     /// stream let go, moves the unit past it.
     pub(super) fed: MessageMark,
+    /// The latest time its engine was told ([`connectors::Snapshot::told`]).
+    pub(super) told: Option<i64>,
 }
 
 impl Stand {
     pub(super) fn at(era: u64, seq: u64, stored: Option<i64>) -> Self {
-        Stand { era, seq, stored, latest: stored, looked: 0, fed: MessageMark { seq, stored } }
+        Stand { era, seq, stored, latest: stored, looked: 0, fed: MessageMark { seq, stored }, told: None }
     }
 
     /// The last message its engine was fed, when the unit stands past it: a
@@ -75,6 +77,11 @@ impl Stand {
     /// The same place, with what a snapshot says of the last message fed.
     pub(super) fn with_fed(self, before: Option<MessageMark>) -> Self {
         Stand { fed: before.unwrap_or(self.fed), ..self }
+    }
+
+    /// The same place, once its engine was told this time.
+    pub(super) fn told_by(self, told: Option<i64>) -> Self {
+        Stand { told: self.told.max(told), ..self }
     }
 
     /// The same place, with all that was for the unit read up to `seq`.
@@ -639,7 +646,7 @@ mod tests {
 
     fn head(object: &str, version: &str, era: u64, seq: u64, taken_at: u64) -> Head {
         let at = Position { stream_created: Some(7), era, seq };
-        Head { object: object.into(), version: version.into(), at, stored: None, taken_at, gone: false }
+        Head { object: object.into(), version: version.into(), at, stored: None, taken_at, told: None, gone: false }
     }
 
     /// The same, of the stream made at `created`, or of none it names.
