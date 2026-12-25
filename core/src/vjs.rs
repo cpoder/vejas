@@ -511,12 +511,46 @@ pub struct Keyed {
     key: At,
 }
 
-/// What a filter keeps of its source: where its list is written, and the
-/// names its condition reads from the item alone.
+/// What a filter keeps of its source: where its list, its condition and the
+/// whole are written, and whose its condition's names are, which the whole
+/// file settles once it is read.
 #[derive(Clone, Debug)]
 pub struct Scope {
     list: At,
+    key: At,
+    whole: At,
+    whose: std::sync::OnceLock<Whose>,
+}
+
+/// Whose the names of a filter's condition are.
+#[derive(Clone, Debug, Default)]
+struct Whose {
+    /// The names that are the items' fields, null for an item without one.
     items: Vec<String>,
+    /// The names that a run has to look at before the first item.
+    looked: Vec<Looked>,
+    /// The names of the filters written in the condition: an item that has
+    /// one gives it to them.
+    nested: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct Looked {
+    name: String,
+    look: Look,
+    /// The names that may be the items' and that the name is compared with.
+    mates: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, PartialOrd)]
+enum Look {
+    /// An item's name that is the flow's where an `invoke` merged it.
+    Merged,
+    /// A name of the flow that is an item's where the list has it, with the
+    /// first field read from it.
+    Flows(Option<String>),
+    /// An item's name that the run may have too.
+    Lacked,
 }
 
 #[derive(Clone, Debug)]
@@ -648,6 +682,9 @@ pub struct Program {
     pub secret_refs: Vec<(String, String)>,
     /// The names of `surface`, sorted: an `invoke` never writes over them.
     constants: Arc<[String]>,
+    /// Whether a run keeps the names that its `invoke` statements merge, for
+    /// a filter to read them.
+    keeps_merged: bool,
     /// Where each top-level statement that is no constant starts in the
     /// source, in their order.
     starts: Vec<usize>,
@@ -1503,11 +1540,6 @@ struct Parser<'a> {
     quiet: bool,
     /// The source, for what a program keeps of it.
     text: Arc<Source>,
-    /// The names that the flow sets, on the second reading of a file that
-    /// has a filter.
-    flows: Option<Arc<HashSet<String>>>,
-    /// Whether the file has a filter.
-    filters: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -1793,6 +1825,7 @@ impl<'a> Parser<'a> {
             warnings,
             secret_refs: Vec::new(),
             constants: Arc::default(),
+            keeps_merged: false,
             starts,
         };
         let mut names: Vec<String> = prog.surface.iter().map(|e| e.name.clone()).collect();
@@ -2240,8 +2273,6 @@ impl<'a> Parser<'a> {
                                 i: 0,
                                 src: self.src,
                                 text: self.text.clone(),
-                                flows: self.flows.clone(),
-                                filters: false,
                                 newlines: self.newlines,
                                 windows: Vec::new(),
                                 assigned: HashMap::new(),
@@ -2249,7 +2280,6 @@ impl<'a> Parser<'a> {
                                 quiet: false,
                             };
                             let (expr, depth) = sub.expr_deep(0)?;
-                            self.filters |= sub.filters;
                             sub.skip_newlines();
                             if sub.i < sub.toks.len() {
                                 return Err(sub.err("a hole holds one expression: nothing follows it before the `}`"));
@@ -2401,12 +2431,12 @@ impl<'a> Parser<'a> {
                                 _
                             ) | Expr::Unary(UnOp::Not, ..)
                         );
-                        self.filters |= is_filter;
+                        let key = At { src: self.text.clone(), start: key_at, end: key_end };
                         lhs = if is_filter {
-                            let items = self.item_names(&inner).map_err(|why| self.err_on(key_at, &why))?;
-                            Expr::Filter(Box::new(lhs), Box::new(inner), Box::new(Scope { list, items }))
+                            let scope = Scope { list, key, whole: self.at(start), whose: Default::default() };
+                            Expr::Filter(Box::new(lhs), Box::new(inner), Box::new(scope))
                         } else {
-                            let written = Keyed { whole: self.at(start), key: At { src: self.text.clone(), start: key_at, end: key_end } };
+                            let written = Keyed { whole: self.at(start), key };
                             Expr::Index(Box::new(lhs), Box::new(inner), Box::new(written))
                         };
                         depth = self.fits(depth.max(inner_depth) + 1)?;
@@ -2447,87 +2477,182 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// The names that are the flow's in a filter, though no statement sets them.
-fn given(name: &str) -> bool {
-    is_upper_name(name) || name == "event" || name == "request"
+/// A name as a condition writes it: alone, or the first of a path.
+struct Named<'a> {
+    name: &'a str,
+    path: bool,
+    /// The field read first from a path.
+    after: Option<&'a str>,
+    /// The names of the smallest comparison that holds it.
+    compared: Option<(usize, usize)>,
 }
 
-impl Parser<'_> {
-    /// The names that the condition of a filter reads from its items alone: a
-    /// name in lower case that the flow does not set. One that the flow sets
-    /// is refused where it is written alone, and so is one name compared with
-    /// itself. Nothing on the first reading of the file.
-    fn item_names(&self, cond: &Expr) -> Result<Vec<String>, String> {
-        let mut names = Vec::new();
-        if let Some(flows) = &self.flows {
-            item_names(cond, flows, &mut names)?;
-            names.sort_unstable();
-            names.dedup();
-        }
-        Ok(names)
-    }
-}
-
-fn item_names(e: &Expr, flows: &HashSet<String>, names: &mut Vec<String>) -> Result<(), String> {
+/// The names of a condition, and the filters written in it, whose conditions
+/// have names of their own.
+fn names_in<'a>(e: &'a Expr, names: &mut Vec<Named<'a>>, nested: &mut Vec<(&'a Expr, &'a Scope)>) -> Result<(), String> {
     match e {
-        Expr::Var(name) if given(name) => {}
-        Expr::Var(name) if flows.contains(name) => {
-            let upper = name.to_uppercase();
-            return Err(format!(
-                "{name} in a filter is the item's field, and the flow sets {name} too: write {upper} for a value \
-                 of the flow's own, a path from it as line.{name}, or event.{name} for the event's; for the item's \
-                 field, give the flow's value another name"
-            ));
-        }
-        Expr::Var(name) => names.push(name.clone()),
-        Expr::Bin(op, a, b, at) => match (&**a, &**b) {
-            (Expr::Var(a), Expr::Var(b)) if a == b && binary_compares(*op) => {
-                return Err(format!(
-                    "{} compares a value with itself: in a filter {a} is the item's field on both sides; \
-                     write event.{a} for the event's, or a path as line.{a} for the flow's",
-                    at.code()
-                ));
-            }
-            _ => {
-                item_names(a, flows, names)?;
-                item_names(b, flows, names)?;
-            }
-        },
-        // the name a path starts from may be the flow's: `line.sku`
-        Expr::Field(base, _, _) | Expr::Projection(base) => root_names(base, flows, names)?,
-        Expr::Index(base, key, _) => {
-            root_names(base, flows, names)?;
-            item_names(key, flows, names)?;
-        }
-        // its condition reads names of its own items
-        Expr::Filter(base, _, _) => root_names(base, flows, names)?,
-        Expr::Unary(_, base, _) => item_names(base, flows, names)?,
+        Expr::Var(name) => names.push(Named { name, path: false, after: None, compared: None }),
         Expr::Lit(_) => {}
+        Expr::Field(base, field, _) => path_in(base, Some(field), names, nested)?,
+        Expr::Projection(base) => path_in(base, None, names, nested)?,
+        Expr::Index(base, key, _) => {
+            path_in(base, None, names, nested)?;
+            names_in(key, names, nested)?;
+        }
+        Expr::Filter(base, cond, scope) => {
+            names_in(base, names, nested)?;
+            nested.push((cond, scope));
+        }
+        Expr::Unary(_, base, _) => names_in(base, names, nested)?,
+        Expr::Bin(op, a, b, at) => {
+            let from = names.len();
+            if let (Expr::Var(x), Expr::Var(y)) = (&**a, &**b) {
+                if x == y && binary_compares(*op) {
+                    return Err(format!(
+                        "line {}: {} compares a value with itself: in a filter {x} is the item's field on both \
+                         sides; write event.{x} for the event's, or a path as line.{x} for the flow's",
+                        at.line(),
+                        at.code()
+                    ));
+                }
+            }
+            names_in(a, names, nested)?;
+            names_in(b, names, nested)?;
+            if binary_compares(*op) {
+                let to = names.len();
+                for named in &mut names[from..] {
+                    named.compared.get_or_insert((from, to));
+                }
+            }
+        }
         Expr::FString(parts) => {
             for part in parts {
                 if let FStringPart::Expr(e) = part {
-                    item_names(e, flows, names)?;
+                    names_in(e, names, nested)?;
                 }
             }
         }
         Expr::Doc(pairs) | Expr::Invoke(_, pairs) => {
             for (_, v) in pairs {
-                item_names(v, flows, names)?;
+                names_in(v, names, nested)?;
             }
         }
         Expr::Array(es) | Expr::Call(_, es, _) => {
             for e in es {
-                item_names(e, flows, names)?;
+                names_in(e, names, nested)?;
             }
         }
     }
     Ok(())
 }
 
-fn root_names(base: &Expr, flows: &HashSet<String>, names: &mut Vec<String>) -> Result<(), String> {
+fn path_in<'a>(
+    base: &'a Expr,
+    after: Option<&'a str>,
+    names: &mut Vec<Named<'a>>,
+    nested: &mut Vec<(&'a Expr, &'a Scope)>,
+) -> Result<(), String> {
     match base {
-        Expr::Var(name) if given(name) || flows.contains(name) => Ok(()),
-        other => item_names(other, flows, names),
+        Expr::Var(name) => names.push(Named { name, path: true, after, compared: None }),
+        other => names_in(other, names, nested)?,
+    }
+    Ok(())
+}
+
+/// The names that a run is given beside its event's fields, which a path
+/// starts from.
+fn is_run_name(name: &str) -> bool {
+    matches!(name, "event" | "request" | "envelope")
+}
+
+/// Whose the names of a filter's condition are, `set` holding those that the
+/// file gives a value to. A name that could be the item's and the flow's is
+/// refused.
+fn settle<'a>(cond: &Expr, scope: &'a Scope, set: &HashMap<&str, usize>) -> Result<&'a Whose, String> {
+    if let Some(whose) = scope.whose.get() {
+        return Ok(whose);
+    }
+    let (mut names, mut nested) = (Vec::new(), Vec::new());
+    names_in(cond, &mut names, &mut nested)?;
+    let flows = |n: &Named| match set.contains_key(n.name) {
+        true => n.path || is_upper_name(n.name),
+        false => n.path && is_run_name(n.name),
+    };
+    // the names that may be the items' in the comparison that holds one
+    let mates = |n: &Named| -> Vec<String> {
+        let (from, to) = n.compared.unwrap_or_default();
+        let others = names[from..to].iter().filter(|m| m.name != n.name && !flows(m));
+        others.map(|m| m.name.to_string()).collect()
+    };
+    let line = scope.key.line();
+    let mut whose = Whose::default();
+    for n in names.iter().filter(|n| !flows(n)) {
+        let name = n.name;
+        if set.contains_key(name) && (n.compared.is_none() || !mates(n).is_empty()) {
+            let upper = name.to_uppercase();
+            return Err(format!(
+                "line {line}: {name} in a filter is the item's field, and the flow sets {name} too: write {upper} \
+                 for a value of the flow's own, a path from it as line.{name}, or event.{name} for the event's; for \
+                 the item's field, give the flow's value another name"
+            ));
+        }
+        whose.items.push(name.to_string());
+    }
+    whose.items.sort_unstable();
+    whose.items.dedup();
+    for n in names.iter().filter(|n| flows(n)) {
+        let name = n.name;
+        if whose.items.iter().any(|item| item == name) {
+            let after = n.after.map_or("[…]".to_string(), |field| format!(".{field}"));
+            return Err(format!(
+                "line {line}: {name} is the item's field and the flow's in one filter: write e = {name} before \
+                 it, then e{after}"
+            ));
+        }
+        if is_run_name(name) || is_upper_name(name) {
+            let look = Look::Flows(n.after.map(String::from));
+            whose.looked.push(Looked { name: name.to_string(), look, mates: mates(n) });
+        }
+    }
+    for name in &whose.items {
+        let of_it = || names.iter().filter(|n| n.name == name && !flows(n));
+        let looked = |look, mates| Looked { name: name.clone(), look, mates };
+        if is_upper_name(name) || of_it().all(|n| n.path) {
+            whose.looked.push(looked(Look::Merged, Vec::new()));
+        }
+        let mates: Vec<String> = of_it().flat_map(mates).collect();
+        if !mates.is_empty() {
+            whose.looked.push(looked(Look::Lacked, mates));
+        }
+    }
+    // what an `invoke` merged is settled first, then what the list has
+    whose.looked.sort_by(|a, b| a.look.partial_cmp(&b.look).unwrap_or(std::cmp::Ordering::Equal));
+    for (cond, inner) in nested {
+        let inner = settle(cond, inner, set)?;
+        whose.nested.extend(inner.items.iter().chain(&inner.nested).cloned());
+    }
+    whose.nested.sort_unstable();
+    whose.nested.dedup();
+    whose.nested.retain(|name| !whose.items.contains(name));
+    Ok(scope.whose.get_or_init(|| whose))
+}
+
+/// Settle every filter of `stmts`, and say whether a run has to keep what its
+/// `invoke` statements merge.
+fn settle_filters(stmts: &Block) -> Result<bool, String> {
+    let set = assignments(stmts);
+    let (mut refused, mut merges, mut reads) = (None, false, false);
+    walk(stmts, &mut |node| match node {
+        Node::Stmt(Stmt::InvokeMerge(..)) => merges = true,
+        Node::Expr(Expr::Filter(_, cond, scope)) if refused.is_none() => match settle(cond, scope, &set) {
+            Ok(whose) => reads |= whose.looked.iter().any(|l| l.look == Look::Merged),
+            Err(why) => refused = Some(why),
+        },
+        _ => {}
+    });
+    match refused {
+        Some(why) => Err(why),
+        None => Ok(merges && reads),
     }
 }
 
@@ -2881,30 +3006,22 @@ fn parse_as(src: &str, service: Option<&str>) -> Result<Program, String> {
     let toks = lex(src)?;
     let newlines: Vec<usize> = src.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i).collect();
     let text = Arc::new(Source { text: src.into(), service: service.map(Into::into) });
-    let read = |flows| {
-        let mut p = Parser {
-            toks: &toks,
-            i: 0,
-            src,
-            newlines: &newlines,
-            windows: Vec::new(),
-            assigned: HashMap::new(),
-            depth: 0,
-            quiet: false,
-            text: text.clone(),
-            flows,
-            filters: false,
-        };
-        p.program().map(|program| (program, p.filters))
+    let mut p = Parser {
+        toks: &toks,
+        i: 0,
+        src,
+        newlines: &newlines,
+        windows: Vec::new(),
+        assigned: HashMap::new(),
+        depth: 0,
+        quiet: false,
+        text,
     };
-    let (program, filters) = read(None)?;
-    if !filters {
-        return Ok(program);
-    }
+    let mut program = p.program()?;
     // what a name means in a filter hangs on the names that the flow sets,
     // which the whole file gives
-    let flows = assignments(&program.stmts).into_keys().map(String::from).collect();
-    read(Some(Arc::new(flows))).map(|(program, _)| program)
+    program.keeps_merged = settle_filters(&program.stmts)?;
+    Ok(program)
 }
 
 // ───────────────────────────── eval ─────────────────────────────
@@ -3148,6 +3265,7 @@ enum Calls {
 struct Service {
     stmts: Block,
     constants: Arc<[String]>,
+    keeps_merged: bool,
     /// A service that answers from a system instead of running statements.
     answers: Option<Declared>,
     /// `package:service`, as its steps name it.
@@ -3972,6 +4090,7 @@ impl Engine {
             answers,
             stmts: prog.stmts,
             constants: prog.constants,
+            keeps_merged: prog.keeps_merged,
             name: Arc::from(key),
             src: src.into_boxed_str(),
             version: std::sync::OnceLock::new(),
@@ -4256,6 +4375,9 @@ pub struct Ctx {
     grown: std::collections::BTreeMap<Vec<String>, (usize, usize)>,
     /// The constants of the file that runs (`Program::constants`).
     constants: Arc<[String]>,
+    /// The names that `invoke` statements merged, kept where a filter reads
+    /// them (`Program::keeps_merged`).
+    merged: Option<HashSet<String>>,
 }
 
 impl Ctx {
@@ -4268,6 +4390,7 @@ impl Ctx {
             marks: Vec::new(),
             grown: std::collections::BTreeMap::new(),
             constants: Arc::default(),
+            merged: None,
         }
     }
 
@@ -4361,6 +4484,7 @@ fn run_on(prog: &Program, event: &Value, given: Map<String, Value>, engine: &mut
     vars.insert("event".into(), event.clone());
     let mut ctx = Ctx::new(vars);
     ctx.constants = prog.constants.clone();
+    ctx.merged = prog.keeps_merged.then(Default::default);
     exec_block(&prog.stmts, &mut ctx, engine)?;
     Ok(ctx)
 }
@@ -4428,6 +4552,7 @@ fn run_service(name: &str, args: Map<String, Value>, engine: &mut Engine, caller
             ctx.vars = args.clone();
             ctx.vars.insert("event".into(), Value::Object(args));
             ctx.constants = service.constants.clone();
+            ctx.merged = service.keeps_merged.then(Default::default);
             exec_block(&service.stmts, &mut ctx, engine)
         }
     };
@@ -4514,6 +4639,9 @@ fn exec_stmt(stmt: &Stmt, line: u32, step: Option<u64>, ctx: &mut Ctx, engine: &
         Stmt::InvokeMerge(name, args) => {
             let out = invoke(name, args, ctx, engine)?;
             if let Value::Object(o) = out {
+                if let Some(merged) = &mut ctx.merged {
+                    merged.extend(o.keys().cloned());
+                }
                 for (k, v) in o {
                     // a constant of this file stays its own
                     if ctx.constants.binary_search(&k).is_err() {
@@ -4854,46 +4982,144 @@ fn filtered(base: &Expr, cond: &Expr, scope: &Scope, ctx: &mut Ctx, engine: &mut
     if holds_lists(&items, &mut engine.meter)? {
         items = one_level_in(&items);
     }
-    // the names that are the items' alone read null where an item has none:
-    // the run's variables of those names wait aside
-    let aside: Vec<(&String, Value)> =
-        scope.items.iter().filter_map(|name| Some((name, ctx.vars.get_mut(name)?.take()))).collect();
-    let out = kept(items, cond, ctx, engine);
+    let whose = scope.whose.get_or_init(Default::default);
+    let names = names_of_run(whose, &items, &scope.whole, ctx)?;
+    // the items' names read null where an item has none: the run's variables
+    // of those names wait aside, once for the whole list
+    let aside: Vec<(&String, Option<Value>)> = names.iter().map(|name| (name, ctx.set(name.clone(), Value::Null))).collect();
+    let out = kept(items, cond, &names, &whose.nested, ctx, engine);
+    // they come back, also when the condition failed: a catch runs with them
     for (name, value) in aside {
-        if let Some(place) = ctx.vars.get_mut(name) {
-            *place = value;
+        match value {
+            Some(value) => {
+                if let Some(place) = ctx.vars.get_mut(name) {
+                    *place = value;
+                }
+            }
+            None => ctx.unset(name),
         }
     }
     out.map(Value::Array)
 }
 
-/// The items that `cond` keeps.
-fn kept(items: Vec<Value>, cond: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Vec<Value>, String> {
-    let mut out = Vec::new();
-    for item in items {
-        // the item's fields are variables while its condition runs, and the
-        // flow's own of those names wait aside
-        let saved: Vec<(String, Option<Value>)> = match &item {
-            Value::Object(o) => o.iter().map(|(k, v)| (k.clone(), ctx.set(k.clone(), v.clone()))).collect(),
-            _ => vec![],
-        };
-        // read while the item's fields are there
-        let keep = read(cond, ctx, engine).map(|keep| keep.is_true(&ctx.vars));
-        // the flow's own variables come back, also when the condition failed:
-        // a catch runs with them
-        for (k, old) in saved {
-            match old {
-                Some(v) => {
-                    ctx.set(k, v);
+/// The names that are the items' in this run of a filter, `items` being its
+/// list and `at` where it is written.
+fn names_of_run<'w>(whose: &'w Whose, items: &[Value], at: &At, ctx: &Ctx) -> Result<std::borrow::Cow<'w, [String]>, String> {
+    let mut names = std::borrow::Cow::Borrowed(&whose.items[..]);
+    if items.is_empty() {
+        return Ok(names);
+    }
+    let listed = |name: &str| items.iter().any(|item| item.get(name).is_some());
+    for Looked { name, look, mates } in &whose.looked {
+        let beside = mates.iter().any(|mate| names.contains(mate));
+        match look {
+            Look::Merged => {
+                if ctx.merged.as_ref().is_some_and(|merged| merged.contains(name)) {
+                    names.to_mut().retain(|n| n != name);
                 }
-                None => ctx.unset(&k),
+            }
+            Look::Flows(after) => {
+                if listed(name) {
+                    if beside {
+                        return Err(taken_twice(name, after.as_deref(), at));
+                    }
+                    names.to_mut().push(name.clone());
+                }
+            }
+            Look::Lacked => {
+                let run_has = ctx.vars.get(name).is_some_and(|value| !value.is_null());
+                if beside && run_has && names.contains(name) && !listed(name) {
+                    return Err(no_item_has(name, at, &ctx.vars));
+                }
             }
         }
+    }
+    Ok(names)
+}
+
+/// A name of the flow that the items have too, compared with one of theirs.
+#[cold]
+#[inline(never)]
+fn taken_twice(name: &str, after: Option<&str>, at: &At) -> String {
+    let write = if is_run_name(name) {
+        let after = after.map_or("[…]".to_string(), |field| format!(".{field}"));
+        format!("for the flow's write e = {name} before the filter, then e{after}")
+    } else {
+        format!("give the flow's {name} another name")
+    };
+    at.error(format_args!("{name} is a field of the items too; {write}"))
+}
+
+/// An item's name that no item has and that the run has: what to write.
+#[cold]
+#[inline(never)]
+fn no_item_has(name: &str, at: &At, vars: &Map<String, Value>) -> String {
+    let value = vars.get(name);
+    let given = |root: &str| vars.get(root).and_then(|v| v.get(name)) == value;
+    let params = vars.get("request").and_then(|r| r.get("params")).and_then(|p| p.get(name));
+    let write = if given("event") {
+        format!("for the event's write event.{name}")
+    } else if params == value {
+        format!("for the path's write request.params.{name}")
+    } else {
+        format!("for the flow's write a path from a name it sets, as line.{name}")
+    };
+    at.error(format_args!("{name} is the item's field in a filter, and no item has one; {write}"))
+}
+
+/// The items that `cond` keeps, `names` being their fields that it reads.
+fn kept(
+    items: Vec<Value>,
+    cond: &Expr,
+    names: &[String],
+    nested: &[String],
+    ctx: &mut Ctx,
+    engine: &mut Engine,
+) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    for mut item in items {
+        // the item's fields are its variables while its condition runs: moved
+        // there, and back
+        swap_fields(&mut item, names, &mut ctx.vars);
+        let shown = if nested.is_empty() { Vec::new() } else { show(&mut item, nested, ctx) };
+        // read while the item's fields are there
+        let keep = read(cond, ctx, engine).map(|keep| keep.is_true(&ctx.vars));
+        for (name, old) in shown {
+            if let (Some(field), Some(value)) = (item.get_mut(name), ctx.vars.remove(name)) {
+                *field = value;
+            }
+            if let Some(old) = old {
+                ctx.vars.insert(name.clone(), old);
+            }
+        }
+        swap_fields(&mut item, names, &mut ctx.vars);
         if keep? {
             out.push(item);
         }
     }
     Ok(out)
+}
+
+/// Each field of `item` that `names` has changes places with the variable of
+/// its name.
+fn swap_fields(item: &mut Value, names: &[String], vars: &mut Map<String, Value>) {
+    if let Value::Object(item) = item {
+        for name in names {
+            if let (Some(field), Some(var)) = (item.get_mut(name), vars.get_mut(name)) {
+                std::mem::swap(field, var);
+            }
+        }
+    }
+}
+
+/// The fields of `item` that the filters in its condition read, set as
+/// variables: each name with what its variable held.
+fn show<'n>(item: &mut Value, names: &'n [String], ctx: &mut Ctx) -> Vec<(&'n String, Option<Value>)> {
+    let set = |name: &'n String| {
+        let field = item.get_mut(name.as_str())?.take();
+        Some((name, ctx.set(name.clone(), field)))
+    };
+    names.iter().filter_map(set).collect()
 }
 
 /// Why `value`, which `list` writes, is no list to go through.
@@ -5579,7 +5805,7 @@ pub fn audit_key(src: &str, name: &str, key: Option<&str>) -> Value {
 /// The entries of the table written at `at`, each with where its value stands.
 fn entries_at(src: &str, toks: &[Spanned], at: usize) -> Result<Vec<(String, (usize, usize))>, String> {
     let i = toks.binary_search_by_key(&at, |t| t.pos).map_err(|_| "malformed table literal")?;
-    let mut p = Parser { toks, i, src, newlines: &[], windows: Vec::new(), assigned: HashMap::new(), depth: 0, quiet: false, text: Arc::new(Source { text: "".into(), service: None }), flows: None, filters: false };
+    let mut p = Parser { toks, i, src, newlines: &[], windows: Vec::new(), assigned: HashMap::new(), depth: 0, quiet: false, text: Arc::new(Source { text: "".into(), service: None }) };
     Ok(p.literal_value()?.1)
 }
 
@@ -6431,6 +6657,107 @@ end\n";
         assert_eq!(value_of("out = str(nothing)", &event), Ok(json!("")));
     }
 
+    /// In a filter a name is the item's own field, and a value of the flow is
+    /// a path or an UPPERCASE name: each row is an event, a program, and what
+    /// it gives in `out`, or a part of the error of its run or of its load.
+    #[test]
+    fn whose_a_name_in_a_filter_is() {
+        use Then::{Fails, Gives, Refused};
+        enum Then {
+            Gives(Value),
+            Fails(&'static str),
+            Refused(&'static str),
+        }
+        let root = std::env::temp_dir().join(format!("vejas-filter-names-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("services")).unwrap();
+        std::fs::write(root.join("services/ctx.vjs"), "cfg = {sku: \"a\"}\nLIMIT = 1\nwanted = \"a\"\n").unwrap();
+        std::fs::write(root.join("services/pick.vjs"), "r = lines[sku == wanted]\n").unwrap();
+        let (a, b) = (json!({"sku": "a", "qty": 1}), json!({"sku": "b", "qty": 5}));
+        let lines = || json!({"lines": [a, b]});
+        let with = |more: Value| {
+            let mut event = lines();
+            event.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            event
+        };
+        let paid = json!({"id": 2, "status": "paid"});
+        let orders = json!({"orders": [{"id": 1, "status": "new"}, paid]});
+        let priced = json!({"lines": [{"sku": "a"}], "prices": [{"sku": "a", "line": 3}, {"sku": "b", "line": 3}]});
+        let items = json!({"ITEMS": [{"WERKS": "1000", "MENGE": 1}, {"WERKS": "2000", "MENGE": 2}]});
+        let owned = json!({"orders": [{"wanted": "a", "lines": [{"sku": "a"}]}]});
+        let nested = json!({"orders": [{"id": 1, "lines": [a]}, {"id": 2, "lines": [b]}, {"id": 3}]});
+        let logs = json!({"logs": [{"event": "login", "user": "u"}, {"event": "logout"}]});
+        let requests = json!({"logs": [{"request": {"status": 200}}, {"request": {"status": 500}}]});
+        let rows: Vec<(Value, &str, Then)> = vec![
+            (lines(), "out = lines[qty > 1]", Gives(json!([b]))),
+            (json!({"lines": [{"sku": "a"}, b], "qty": 9}), "out = lines[(qty ?? 0) > 1]", Gives(json!([b]))),
+            (json!({"status": "paid", "orders": [{"id": 1}]}), "out = orders[status == \"paid\"]", Gives(json!([]))),
+            (lines(), "status = \"b\"\nout = lines[sku == status]", Refused("line 2: status in a filter is the item's field, and the flow sets status too")),
+            (orders.clone(), "status = \"new\"\nout = orders[status == \"paid\"]", Gives(json!([paid]))),
+            (lines(), "min = 5\nout = lines[qty > min]", Refused("line 2: min in a filter is the item's field")),
+            (lines(), "include = true\nout = lines[include or qty > 1]", Refused("line 2: include in a filter is the item's field")),
+            (with(json!({"wanted": "a"})), "out = lines[sku == wanted]", Fails("line 1: wanted is the item's field in a filter, and no item has one; for the event's write event.wanted: lines[sku == wanted]")),
+            (json!({"lines": [], "wanted": "a"}), "out = lines[sku == wanted]", Gives(json!([]))),
+            (json!({"lines": null, "wanted": "a"}), "out = lines[sku == wanted]", Gives(json!([]))),
+            (lines(), "out = lines[sku == wanted]", Gives(json!([]))),
+            (with(json!({"wanted": null})), "out = lines[sku == wanted]", Gives(json!([]))),
+            (json!({"lines": [{"sku": "a"}, {"sku": "b", "wanted": "b"}], "wanted": "a"}), "out = lines[sku == wanted]", Gives(json!([{"sku": "b", "wanted": "b"}]))),
+            (with(json!({"wanted": "a"})), "out = lines[sku == event.wanted]", Gives(json!([a]))),
+            (with(json!({"p": {"sku": "a"}})), "out = lines[sku == p.sku]", Fails("p is the item's field in a filter, and no item has one; for the event's write event.p: ")),
+            (lines(), "out = invoke pick(lines: lines, wanted: \"a\")", Fails("service pick, line 1: wanted is the item's field in a filter, and no item has one; for the event's write event.wanted: ")),
+            (lines(), "invoke ctx()\nout = lines[sku == cfg.sku]", Gives(json!([a]))),
+            (lines(), "invoke ctx()\nout = lines[qty > LIMIT]", Gives(json!([b]))),
+            (lines(), "invoke ctx()\nout = lines[sku == wanted]", Fails("line 2: wanted is the item's field in a filter, and no item has one; for the flow's write a path from a name it sets, as line.wanted: ")),
+            (json!({"lines": [{"sku": "a", "event": 1}, b], "sku": "a"}), "out = lines[sku == event.sku]", Fails("line 1: event is a field of the items too; for the flow's write e = event before the filter, then e.sku: lines[sku == event.sku]")),
+            (json!({"lines": [{"sku": "a", "LIMIT": 3}]}), "LIMIT = 0\nout = lines[qty > LIMIT]", Fails("line 2: LIMIT is a field of the items too; give the flow's LIMIT another name: ")),
+            (logs.clone(), "out = logs[event == \"login\"]", Gives(json!([{"event": "login", "user": "u"}]))),
+            (logs.clone(), "out = logs[event == \"login\" and user == event.user]", Refused("line 1: event is the item's field and the flow's in one filter: write e = event before it, then e.user")),
+            (requests.clone(), "out = logs[request.status == 500]", Gives(json!([{"request": {"status": 500}}]))),
+            (with(json!({"kind": "x"})), "out = lines[event.kind == \"x\" and qty > 1]", Gives(json!([b]))),
+            (lines(), "ALL = true\nout = lines[ALL == true or qty > 1]", Gives(json!([a, b]))),
+            (items.clone(), "out = ITEMS[WERKS == \"1000\"]", Gives(json!([{"WERKS": "1000", "MENGE": 1}]))),
+            (items.clone(), "WERKS = \"2000\"\nout = ITEMS[WERKS == \"1000\"]", Gives(json!([{"WERKS": "1000", "MENGE": 1}]))),
+            (priced.clone(), "for line in lines:\n  out = prices[sku == line.sku]\nend", Gives(json!([{"sku": "a", "line": 3}]))),
+            (priced.clone(), "out = prices[sku == sku]", Refused("line 1: sku == sku compares a value with itself")),
+            (priced.clone(), "out = prices[SKU == SKU]", Refused("line 1: SKU == SKU compares a value with itself")),
+            (owned.clone(), "out = orders[len(lines[sku == wanted]) > 0]", Fails("wanted is the item's field in a filter, and no item has one; for the flow's write a path from a name it sets, as line.wanted: lines[sku == wanted]")),
+            (nested.clone(), "out = orders[len(lines[qty > 1]) > 0][].id", Gives(json!([2]))),
+            (json!({"qty": 7, "lines": [{"id": "L", "qty": 3}]}), "try:\n  open = lines[qty.n > 0]\ncatch e:\n  out = qty\nend", Gives(json!(7))),
+        ];
+        let mut wrong = Vec::new();
+        for (event, src, then) in &rows {
+            let ran = parse(src).map(|prog| {
+                let mut engine = Engine::live(root.clone(), "default".into());
+                run(&prog, event, &mut engine).map(|c| c.vars.get("out").cloned().unwrap_or(Value::Null))
+            });
+            let right = match (&ran, then) {
+                // a service called for its value gives its variables
+                (Ok(Ok(out)), Gives(wanted)) => out == wanted,
+                (Ok(Err(error)), Fails(part)) | (Err(error), Refused(part)) => error.contains(part),
+                _ => false,
+            };
+            if !right {
+                wrong.push(format!("{src:?} on {event}: {ran:?}"));
+            }
+        }
+        // what a run is given beside its event: a route's parameters, and the
+        // envelope of a message
+        let routed = |src: &str, given: Value, event: Value| {
+            let prog = parse(src).unwrap();
+            let mut engine = Engine::live(root.clone(), "default".into());
+            let given = given.as_object().unwrap().clone();
+            run_with(&prog, &event, given, &mut engine).map(|c| c.vars.get("out").cloned().unwrap_or(Value::Null))
+        };
+        let route = json!({"id": "b", "request": {"params": {"id": "b"}}});
+        let by_id = json!({"lines": [{"id": "a"}, {"id": "b"}]});
+        assert_eq!(routed("out = lines[id == request.params.id]", route.clone(), by_id), Ok(json!([{"id": "b"}])));
+        let error = routed("out = lines[ref == id]", route, json!({"lines": [{"ref": "b"}]})).unwrap_err();
+        assert!(error.contains("; for the path's write request.params.id: lines[ref == id]"), "{error}");
+        let envelope = json!({"envelope": {"key": "a"}});
+        assert_eq!(routed("out = lines[sku == envelope.key]", envelope, lines()), Ok(json!([a])));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
     #[test]
     fn a_name_in_a_filter_is_the_items_field() {
         let event = json!({
@@ -6459,7 +6786,7 @@ end\n";
         }
         let refused: &[(&str, &str)] = &[
             ("min = 1\nout = lines[qty > min]", "line 2: min in a filter is the item's field, and the flow sets min too"),
-            ("for qty in rows:\n  out = lines[qty > 1]\nend", "line 2: qty in a filter"),
+            ("for qty in rows:\n  out = lines[qty > min]\nend", "line 2: qty in a filter"),
             ("sku = \"A\"\nout = lines[sku == sku]", "line 2: sku == sku compares a value with itself"),
             ("out = lines[sku == sku]", "line 1: sku == sku compares a value with itself"),
             ("out = True", "line 1: `True` is no value: write `true`"),
