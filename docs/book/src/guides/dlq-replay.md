@@ -48,9 +48,10 @@ only when it fails, so the process may stop six times on one message before it
 is a letter. Meanwhile its flow waits, as the message comes back first and runs
 alone, while the other flows run. A run that a stop cuts
 (`VEJAS_STOP_SECS`) began, and counts. A message held while a system is down
-counts no run for its hold. When the bucket does not answer, the message waits
-2 s at most for it, runs, and is counted by its deliveries. Sinks count
-deliveries.
+counts no run for its hold. A message that is in the middle of its run when
+another one ends the process counts that run too; its letter can be replayed.
+When the bucket does not answer, the message waits 2 s at most for it, runs,
+and is counted by its deliveries. Sinks count deliveries.
 
 A run that fails without returning an error starts the flow again a second
 later (ADR-0015, Amendment E), and the message comes back at once, behind

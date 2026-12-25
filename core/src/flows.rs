@@ -471,6 +471,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     };
                     if let Some((down, last)) = down {
                         keeping.hold(&msg);
+                        counted.ended(&msg, runs, End::Held);
                         // One at a time from now on, across instances. Should the
                         // update fail, the messages given back below come back
                         // after an ack wait, not at once into a pull.
@@ -520,8 +521,6 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                 keeping.held_ran(ran.busy);
                             }
                             Ended::Stopped => {
-                                // before the bus has it back
-                                counted.ended(&msg, runs, End::GivenBack);
                                 if given_back(&says, &mut keeping, &msg) {
                                     break 'rounds;
                                 }
@@ -563,7 +562,6 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             // settled here; or not here, when it was held and
                             // is the flow's no more
                             if held_note.is_some() && !keeping.ours() {
-                                counted.ended(&msg, runs, End::GivenBack);
                                 keeping.forget();
                                 continue;
                             }
@@ -617,7 +615,8 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                     vec![], String::new(), Some(event.clone()), Some(&hop), msg.delivery());
                                 // no ack -> redelivery after ack_wait; after a call,
                                 // after the service's delay
-                                counted.ended(&msg, runs, End::Left);
+                                let end = if held_note.is_some() { End::LeftAfterHold } else { End::Left };
+                                counted.ended(&msg, runs, end);
                                 if let Some(failure) = &failure {
                                     let _ = msg.nak_after(failure.delay);
                                 }

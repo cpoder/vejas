@@ -16,10 +16,11 @@
 #                    is not
 #   R5 window        the stream the runtime made drops copies for two minutes,
 #                    with an ack wait of 2 s
-#   R6 a hold        the bus is away for longer than the ack wait while a
-#                    message is held for a system that is down: the flow
-#                    holds it again, and it is out once when the system
-#                    answers
+#   R6 a hold        while a message is held for a system that is down, the
+#                    runtime is killed (kill -9) six times, then the bus is
+#                    away for longer than the ack wait: the flow holds it
+#                    again each time, writes no letter, and it is out once
+#                    when the system answers
 #
 # Throwaway nats(-js)+runtime+system on their own ports; teardown by captured
 # PID.
@@ -194,6 +195,14 @@ is_status() { [ "$(status "$1")" = "$2" ]; }
 : > "$DOWN"
 pub vxr.ship '{"id":"parcel"}'
 eventually 30 is_status ship held && ok "held" || bad "ship: $(status ship)"
+held=0
+for _ in 1 2 3 4 5 6; do
+  kill_rt
+  start_rt
+  eventually 30 is_status ship held && held=$((held+1))
+done
+[ "$held" = 6 ] && ok "held again after each of six kills" || bad "held after $held kills of 6"
+[ -z "$(letter flow:ship)" ] && ok "no letter during the hold" || bad "letter: $(letter flow:ship)"
 kill "$NATS_PID"; wait "$NATS_PID" 2>/dev/null
 sleep 3
 start_nats

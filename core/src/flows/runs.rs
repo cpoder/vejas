@@ -32,9 +32,13 @@ pub(crate) enum End {
     Settled,
     /// The run ended and the message will come again.
     Left,
-    /// Held for a system that is down (ADR-0040), and given back: its run
-    /// ended, and the hold counts none.
-    GivenBack,
+    /// A hold begins, for a system that is down (ADR-0040): the run that led
+    /// to it ended, and the hold counts none. Said before the first wait, as
+    /// a process that ends during the hold says nothing.
+    Held,
+    /// [`End::Left`] of the run that ended a hold: the mark came down as the
+    /// hold began, and says this run again.
+    LeftAfterHold,
 }
 
 /// What the mark says from then on.
@@ -66,7 +70,8 @@ pub(crate) fn after(delivered: i64, runs: i64, end: End) -> Mark {
     match end {
         End::Settled if delivered >= 2 => Mark::Gone,
         End::Left if delivered < 2 || runs >= MOST => Mark::Says(runs.min(MOST - 1)),
-        End::GivenBack if delivered >= 2 => Mark::Says(runs - 1),
+        End::LeftAfterHold => Mark::Says(runs.min(MOST - 1)),
+        End::Held if delivered >= 2 => Mark::Says(runs - 1),
         _ => Mark::Same,
     }
 }
@@ -190,7 +195,7 @@ mod tests {
 
     #[test]
     fn the_runs_of_a_message_by_its_delivery_its_mark_and_how_its_run_ended() {
-        use End::{GivenBack, Left, Settled};
+        use End::{Held, Left, LeftAfterHold, Settled};
         use Mark::{Gone, Same, Says};
         use Next::{Run, Unended};
         // delivered, what the mark holds (None: the bucket does not say),
@@ -198,14 +203,18 @@ mod tests {
         let table = [
             (1, None, Run(1), Settled, Same),
             (1, None, Run(1), Left, Says(1)),
-            (1, None, Run(1), GivenBack, Same),
+            (1, None, Run(1), Held, Same),
             // delivered and never run, or a run that said nothing
             (2, Some(0), Run(1), Settled, Gone),
             (2, Some(0), Run(1), Left, Same),
             (2, Some(1), Run(2), Left, Same),
             // held for a system that is down: its run counts none
-            (2, Some(1), Run(2), GivenBack, Says(1)),
-            (9, Some(0), Run(1), GivenBack, Says(0)),
+            (2, Some(1), Run(2), Held, Says(1)),
+            (9, Some(0), Run(1), Held, Says(0)),
+            // the run that ended a hold, to be tried again, counts
+            (1, None, Run(1), LeftAfterHold, Says(1)),
+            (2, Some(1), Run(2), LeftAfterHold, Says(2)),
+            (6, Some(4), Run(5), LeftAfterHold, Says(4)),
             (6, Some(4), Run(5), Settled, Gone),
             // its five runs ended and its letter was not stored: once more
             (6, Some(4), Run(5), Left, Says(4)),

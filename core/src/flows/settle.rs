@@ -152,7 +152,8 @@ pub(crate) fn settle(ran: Vec<Ran>, confirmed: &Result<bus::Answered, String>, u
             acked.push(run.msg);
             continue;
         }
-        marks = marks && unit.runs.ended(&run.msg, run.runs, End::Left);
+        let end = if run.held.is_some() { End::LeftAfterHold } else { End::Left };
+        marks = marks && unit.runs.ended(&run.msg, run.runs, end);
         if again {
             let _ = run.msg.nak();
         }
