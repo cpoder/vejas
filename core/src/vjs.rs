@@ -790,11 +790,6 @@ fn by_name(surface: &[SurfaceEntry]) -> HashMap<&str, &Value> {
     surface.iter().map(|e| (e.name.as_str(), &e.value)).collect()
 }
 
-/// Where the line that holds `at` starts in `src`.
-fn line_start(src: &str, at: usize) -> usize {
-    src[..at].rfind('\n').map_or(0, |newline| newline + 1)
-}
-
 /// The comment block just above a literal: what its author wrote for whoever
 /// changes it ("Only payments strictly above this amount raise an alert"). The
 /// panel shows it as the literal's label. `value_start` is where the literal's
@@ -1274,7 +1269,9 @@ pub fn flow_shape(prog: &Program, src: &str, services: &[(String, Vec<String>)])
         let start = prog.starts[i - prog.surface.len()];
         let end = prog.starts.get(i - prog.surface.len() + 1).copied().unwrap_or(src.len());
         let constant = prog.surface.partition_point(|e| e.value_span.0 < start);
-        let end = prog.surface.get(constant).map_or(end, |e| end.min(line_start(src, e.value_span.0)));
+        // a constant begins at its name, before its value
+        let named = prog.surface.get(constant).and_then(|e| src[..e.value_span.0].rfind(&e.name));
+        let end = named.map_or(end, |at| end.min(at));
         let text = statement_text(src, start, end);
         // every name a statement reads (event fields, values made before,
         // literals), the literals apart: the page edits them in place
@@ -5922,7 +5919,7 @@ HEADERS = {Authorization: f"Bearer {secret("orders/token")}"}
 
     #[test]
     fn a_statement_is_shown_from_where_it_starts_to_where_the_next_does() {
-        let src = "a = one b = a + two\nif b > 1:\n    emit \"vx.t\", {b: b}  # sent\nend\n\n# the next\nLIMIT = 3\nc = LIMIT\n";
+        let src = "a = one b = a + two LAST = 1\nif b > 1:\n    emit \"vx.t\", {b: b}  # sent\nend\n\n# the next\nLIMIT = 3\nc = LIMIT\n";
         let shape = flow_shape(&parse(src).unwrap(), src, &[]);
         let code: Vec<&str> = shape["steps"].as_array().unwrap().iter().map(|s| s["code"].as_str().unwrap()).collect();
         assert_eq!(code, ["one", "a + two", "if b > 1:\n    emit \"vx.t\", {b: b}  # sent\nend", "LIMIT"]);
