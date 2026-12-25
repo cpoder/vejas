@@ -131,10 +131,10 @@ messages until the queue takes a letter. While letters wait, `last_error` says
 why the oldest died, what the queue answers, when it is tried next and how many
 wait, and the log says it at the first refusal, then every minute at most. A
 stop of the flow or of the runtime gives the messages back: whoever reads them
-next runs each once more, and writes its letter. While a flow
-[holds](../concepts/flows.md) for a system that is down, its letters wait for
-the hold to end, and its consumer takes one message at a time, so that a flow
-with letters in hand takes no new message until they are written.
+next runs each once more, and writes its letter. A flow that
+[holds](../concepts/flows.md) writes them meanwhile. After a hold its consumer
+takes one message at a time, so that a flow with letters in hand takes no new
+message until they are written.
 
 A detect unit keeps its letters the same way (with state), or gives the message
 back for the pause (without). A sink keeps its one message in hand.

@@ -368,7 +368,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         one_by_one = true;
                         give_back_the_rest(fetch, next.take(), after);
                         let ours = || alive() && keeping.ours();
-                        if !hold_in_a_row(&Holder { alive: &ours, ..holder }, &msg, seq) {
+                        if !hold_in_a_row(&Holder { alive: &ours, ..holder }, &msg, seq, &mut || owed.write_due(&unit, &mut settled)) {
                             if !alive() {
                                 owed.give_back();
                             }
@@ -539,6 +539,9 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             hand,
                             runs,
                             last,
+                            flow: &unit,
+                            owed: &mut owed,
+                            settled: &mut settled,
                         };
                         let ours = || alive() && hand.ours();
                         let ended = holds::hold(&Holder { alive: &ours, ..holder }, down, &mut holding);
