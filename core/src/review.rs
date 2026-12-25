@@ -356,8 +356,143 @@ fn hidden(src: &str, program: Option<&crate::vjs::Program>) -> Held {
             None => {}
         }
     }
+    given(src, &toks, &mut held);
     held.defs.sort_by_key(|&(at, ..)| at);
     held
+}
+
+/// The strings that the code gives to a name that reads as a credential's
+/// (`apiToken = "…"`, `TOKEN = "…" + ""`, `{password: f"…"}`), literal or
+/// not: a name and its value are a pair, as the record masks one.
+fn given(src: &str, toks: &[Spanned], held: &mut Held) {
+    use crate::record::path_hides;
+    let mut i = 0;
+    while i < toks.len() {
+        let assigns = toks[i].tok == Tok::Eq;
+        if !assigns && toks[i].tok != Tok::Colon {
+            i += 1;
+            continue;
+        }
+        let (start, name) = name_before(toks, i, assigns);
+        i += 1;
+        if !path_hides(&name) {
+            continue;
+        }
+        // an assignment is a definition of its name, whatever it gives
+        if assigns {
+            held.defs.push((start, name.clone(), None));
+        }
+        let end = expression_end(toks, i);
+        for at in i..end {
+            let t = &toks[at];
+            let (to, value) = match &t.tok {
+                Tok::Str(text) if !names_something(toks, at) => {
+                    let Ok((_, to)) = crate::vjs::lex_string(src, t.pos) else { continue };
+                    (to, text.clone())
+                }
+                Tok::FStr(_) => {
+                    let Ok((_, to)) = crate::vjs::lex_fstring(src, t.pos + 1, 0) else { continue };
+                    (to, src[t.pos..to].to_string())
+                }
+                _ => continue,
+            };
+            if held.masked.iter().any(|m| m.span.0 <= t.pos && t.pos < m.span.1) {
+                continue;
+            }
+            held.defs.push((t.pos, name.clone(), Some(value)));
+            held.masked.push(Masked { path: name.clone(), span: (t.pos, to) });
+        }
+        i = end;
+    }
+}
+
+/// The name that the `=` or `:` at `at` gives a value to, and where it
+/// starts: the whole path of an assignment (`auth.token`), the key of a
+/// document.
+fn name_before(toks: &[Spanned], at: usize, assigns: bool) -> (usize, String) {
+    let mut parts = Vec::new();
+    let mut start = toks[at].pos;
+    let mut i = at;
+    while i > 0 {
+        let t = &toks[i - 1];
+        let word = match &t.tok {
+            Tok::Str(text) if !assigns => Some(text.clone()),
+            tok => crate::vjs::word_of(tok),
+        };
+        let Some(word) = word else { break };
+        parts.push(word);
+        start = t.pos;
+        if !assigns || i < 2 || toks[i - 2].tok != Tok::Dot {
+            break;
+        }
+        i -= 2;
+    }
+    parts.reverse();
+    (start, parts.join("."))
+}
+
+/// Where the expression that starts at `from` ends: at the end of its line,
+/// unless an operator or an open bracket takes it further, at a comma or a
+/// bracket of what holds it, or at the next statement of the line.
+fn expression_end(toks: &[Spanned], from: usize) -> usize {
+    let mut depth = 0usize;
+    for (i, t) in toks.iter().enumerate().skip(from) {
+        match t.tok {
+            Tok::LParen | Tok::LBrack | Tok::LBrace => depth += 1,
+            Tok::RParen | Tok::RBrack | Tok::RBrace if depth > 0 => depth -= 1,
+            Tok::RParen | Tok::RBrack | Tok::RBrace => return i,
+            _ if depth > 0 => {}
+            Tok::Comma => return i,
+            Tok::Newline if i > from && !goes_on(&toks[i - 1].tok) => return i,
+            Tok::Emit | Tok::Invoke | Tok::If | Tok::For | Tok::Respond | Tok::Source | Tok::Tool | Tok::Driver
+            | Tok::Api | Tok::End | Tok::Else | Tok::Elif
+                if i > from =>
+            {
+                return i;
+            }
+            Tok::Ident(_) if i > from && toks.get(i + 1).is_some_and(|n| n.tok == Tok::Eq) => return i,
+            _ => {}
+        }
+    }
+    toks.len()
+}
+
+/// Whether a line that ends in this token goes on to the next one.
+fn goes_on(tok: &Tok) -> bool {
+    use Tok::*;
+    matches!(tok, Eq | Colon | Plus | Minus | Star | Slash | EqEq | Ne | Lt | Le | Gt | Ge | QQ | And | Or | Not)
+}
+
+/// Whether the string at `at` names something and is no value: a secret of the
+/// store, the service of an `invoke`, a key of a document or of an index.
+fn names_something(toks: &[Spanned], at: usize) -> bool {
+    let before = |back: usize| at.checked_sub(back).map(|i| &toks[i].tok);
+    let after = toks.get(at + 1).map(|t| &t.tok);
+    let secret = before(1) == Some(&Tok::LParen) && matches!(before(2), Some(Tok::Ident(f)) if f == "secret");
+    let index = before(1) == Some(&Tok::LBrack)
+        && after == Some(&Tok::RBrack)
+        && matches!(before(2), Some(Tok::Ident(_) | Tok::RBrack | Tok::RParen));
+    secret || index || before(1) == Some(&Tok::Invoke) || after == Some(&Tok::Colon)
+}
+
+/// A source as a queue shows a candidate: each value that its change masks
+/// reads as `mark`.
+pub(crate) fn without_credentials(src: &str, mark: &str) -> String {
+    let program = crate::vjs::parse(src).ok();
+    let mut spans: Vec<(usize, usize)> = hidden(src, program.as_ref()).masked.iter().map(|m| m.span).collect();
+    spans.sort_unstable();
+    let mut out = String::new();
+    let mut at = 0;
+    for (from, to) in spans {
+        if from >= at {
+            let (Some(kept), true) = (src.get(at..from), src.is_char_boundary(to)) else { return mark.to_string() };
+            out.push_str(kept);
+            out.push_str(mark);
+        }
+        at = at.max(to);
+    }
+    out.push_str(src.get(at..).unwrap_or_default());
+    out
 }
 
 /// A literal as its source writes it: a string, where it stands and what it
@@ -808,6 +943,43 @@ mod tests {
         assert_eq!(kept["sha256"], sha256_hex(&text));
         assert_eq!(kept["lines"][1], json!([" ", ["API_TOKEN = ", null]]));
         assert_eq!(kept["lines"][2], json!(["+", [format!("B = \"x{rlo}y\"")]]));
+    }
+
+    #[test]
+    fn a_name_that_reads_as_a_credential_masks_what_the_code_gives_it() {
+        for (given, shown) in [
+            ("apiToken = \"s-1\"", "apiToken = <hidden>"),
+            ("TOKEN = \"s-1\" LIMIT = 1", "TOKEN = <hidden> LIMIT = 1"),
+            ("TOKEN = \"s-1\" + \"\"", "TOKEN = <hidden> + <hidden>"),
+            ("TOKEN = f\"a {event[\"id\"]} b\" # note", "TOKEN = <hidden> # note"),
+            ("auth.password = lower(event.x) + \"s-1\"", "auth.password = lower(event.x) + <hidden>"),
+            ("password = \n  \"s-1\"", "password = |  <hidden>"),
+            ("emit \"vx.out\", {token: \"s-1\", b: \"c\"}", "emit \"vx.out\", {token: <hidden>, b: \"c\"}"),
+            ("token = invoke \"auth/login\", {user: \"u\"}", "token = invoke \"auth/login\", {user: \"u\"}"),
+            ("token = secret(\"partner/key\")", "token = secret(\"partner/key\")"),
+            ("password = event[\"password\"]", "password = event[\"password\"]"),
+            ("note = \"s-1\"", "note = \"s-1\""),
+        ] {
+            assert_eq!(masked_lines(given).join("|"), shown, "{given}");
+        }
+        // what is masked is not read, so no proposal changes it
+        for (before, after) in [
+            ("apiToken = \"s-1\"\n", "apiToken = \"s-2\"\n"),
+            ("apiToken = \"s-1\"\n", "note = \"s-1\"\n"),
+            ("apiToken = \"s-1\"\n", "apiToken = \"s-1\"\napiToken = event.t\n"),
+        ] {
+            assert!(of("version", "f.vjs", before, after).unwrap_err().contains("apiToken"), "{after}");
+        }
+        assert!(of("version", "f.vjs", "apiToken = \"s-1\"\nA = 1\n", "apiToken = \"s-1\"\nA = 2\n").is_ok());
+    }
+
+    #[test]
+    fn a_candidate_is_shown_without_the_credentials_its_change_masks() {
+        let src = "API_TOKEN = \"s-1\"\napiKey = \"é-2\" + \"\"\nA = \"kept\"\n";
+        assert_eq!(
+            without_credentials(src, "<masked>"),
+            "API_TOKEN = <masked>\napiKey = <masked> + <masked>\nA = \"kept\"\n"
+        );
     }
 
     #[test]

@@ -88,6 +88,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `e2e/proposal-queue.sh` checks the queue across two instances, and
   `e2e/approval-faults.sh` an approval killed at each step, refused or
   answered late by the bus, through a proxy (`e2e/nats-proxy.py`).
+- **A proposal masks what the code gives a credential's name** (`apiToken =
+  "…"`, `TOKEN = "…" + ""`, an f-string), in its change as a constant is, and
+  no proposal changes it. `GET /proposals` and `vejas_proposals` give
+  `payload.candidate` with the values the change masks read as `<masked>`;
+  the queue keeps it whole. A client that read the candidate back to submit it
+  again keeps its own copy.
 - **An emit carries a key, headers and a time** (ADR-0042):
   `emit "vx.out", body, {key: id, headers: {eventType: "x"}, time: at}`. The
   time is milliseconds or an RFC 3339 text with its offset. A literal options

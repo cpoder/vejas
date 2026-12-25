@@ -363,7 +363,7 @@ pub(crate) fn word_of(tok: &Tok) -> Option<String> {
     Some(w.into())
 }
 
-fn lex_fstring(src: &str, quote: usize, within: usize) -> Result<(Vec<FPart>, usize), String> {
+pub(crate) fn lex_fstring(src: &str, quote: usize, within: usize) -> Result<(Vec<FPart>, usize), String> {
     let b = src.as_bytes();
     let mut parts = Vec::new();
     let mut lit: Vec<u8> = Vec::new();
@@ -4533,7 +4533,7 @@ fn read_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Read, Strin
             let b = read(base, ctx, engine)?;
             let k = eval(key, ctx, engine)?;
             if matches!(k, Value::Bool(_) | Value::Array(_) | Value::Object(_)) {
-                return Err(format!("an index is a number or a text, this one is {}; to filter, write a comparison", brief(&k)));
+                return Err(format!("an index is a number or a text, this one is {}; to filter, write a comparison", told(Some(key), &k)));
             }
             let item = |n: &Number| usize::try_from(n.as_i64().unwrap_or(-1)).ok();
             match b {
