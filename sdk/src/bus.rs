@@ -1977,6 +1977,7 @@ impl Iterator for Round<'_> {
                     if asked.number == self.number {
                         puller.asked.set(Asked { left: asked.left.saturating_sub(1), ..asked });
                     }
+                    crate::large::took(message.payload.len());
                     return Some(Message { asked: Some(self.at), ..Message::new(message, puller.link.clone()) });
                 }
                 Pulled::Nothing => {}

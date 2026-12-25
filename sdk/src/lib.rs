@@ -47,6 +47,7 @@ pub mod dlq;
 pub mod durable;
 pub mod envelope;
 pub mod hold;
+pub mod large;
 pub mod lease;
 pub mod names;
 pub mod offsets;

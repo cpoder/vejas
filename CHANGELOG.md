@@ -1878,7 +1878,7 @@ the demo, of the book and of the e2e suites give the results they gave.
   not come counts its other records as kept.
 - **`GET /dlq` and `vejas_dlq` give `trace_id`** beside `traceparent`.
 - **The memory of large messages goes back to the system** on Linux with
-  glibc: blocks of 128 KB or more are given back as they are freed.
+  glibc, once: ten seconds after the last message of 128 KB or more.
 - **In governed mode a tool whose change no proposal makes says who makes
   it.** `vejas_new_flow`, `vejas_new_connector`, `vejas_provision`,
   `vejas_write_flow` and `vejas_set_secret` answered "submit a proposal",

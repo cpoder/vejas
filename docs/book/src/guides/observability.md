@@ -462,9 +462,9 @@ on the stream, or says `event 1234 is no longer on the stream`, `1234` being its
 `stream_seq`. A hop that sent very many events lists the first of them, then how
 many more.
 
-On Linux with glibc, a block of 128 KB or more goes back to the system when it
-is freed, so the runtime does not keep the memory of large messages once they
-have passed.
+On Linux with glibc, ten seconds after the last message of 128 KB or more, the
+runtime gives the system back the memory it has freed, so it does not keep the
+memory of large messages once they have passed.
 
 ## Health and failures
 
