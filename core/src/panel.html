@@ -1797,8 +1797,9 @@ function fileEditor(kind, file, onClose) {
     <span class="msg">${kind === 'script' ? 'Saving reloads it at once.' : 'JSON, as the source would send it.'}</span></div>`;
   const [save, close] = $$('button', box), ta = $('textarea', box), path = $('.filebar', box);
   if (PUBLIC) { ta.readOnly = true; $('.msg', box).textContent = 'Read only.'; }
+  let read; // the hash of the code as it was read: a save is over that text
   getJSON(kind === 'script' ? '/file?path=' + enc(file) : '/fixture?file=' + enc(file))
-    .then(d => { path.textContent = d.path; ta.value = d.content; ta.focus(); })
+    .then(d => { path.textContent = d.path; ta.value = d.content; read = d.hash; ta.focus(); })
     .catch(fail);
   save.addEventListener('click', async () => {
     if (kind !== 'script') {
@@ -1806,7 +1807,7 @@ function fileEditor(kind, file, onClose) {
     }
     save.disabled = true;
     try {
-      if (kind === 'script') await post('/file/set', {path: file, content: ta.value});
+      if (kind === 'script') read = (await (await post('/file/set', {path: file, content: ta.value, baseline: read})).json()).hash;
       else await post('/fixture/set', {file, content: ta.value});
       toast(kind === 'script' ? 'Code saved and reloaded.' : 'Sample saved.');
       await loadCore();

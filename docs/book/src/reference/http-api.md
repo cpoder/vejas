@@ -93,7 +93,7 @@ read the versions yet answers 503 with `Retry-After: 1` and
 
 | Route | Purpose |
 |---|---|
-| `GET /file` · `POST /file/set` | Read / write a flow or connector file (guarded paths): `{"path", "content", "baseline"}`. `GET /file` gives `hash`, the SHA-256 of the text it answers. Sent back as `baseline`, it makes the write over what was read: 409 `{"error": "the file has changed since it was read", "hash"}` when the file says something else now. Without it the file is written whatever it says. |
+| `GET /file` · `POST /file/set` | Read / write a flow or connector file (guarded paths): `{"path", "content", "baseline"}`. `GET /file` gives `hash`, the SHA-256 of the text it answers. Sent back as `baseline`, it makes the write over what was read: 409 `{"error": "the file has changed since it was read", "hash"}` when the file says something else now. Without it the file is written whatever it says. The answer of a write gives the `hash` of what it wrote. |
 | `POST /surface/set` | Edit one literal through the product write path (targeted restart): `{"file", "name", "key", "value"}`, with `key` as below. In a cluster it writes the flow's version over the entry it read: 422 when another write came since, 503 when the bus did not answer the write, which can land later (read the flow's version before promoting again). Without a cluster it writes the file, or a version when the flow runs one. The answer is `{"ok": true, "file", "name", "key"}`, `key` null for the whole constant, or `{"ok": true, "unchanged": true}` when the value is there already and nothing was written. |
 | `GET /fixture` · `POST /fixture/set` | Per-flow test fixtures. |
 | `GET /preview?file=<path>` | Run a flow against its fixture without publishing. |

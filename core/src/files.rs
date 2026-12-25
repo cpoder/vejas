@@ -220,7 +220,9 @@ pub(crate) fn write_file(
     baseline: Option<&Value>,
     actor: &str,
 ) -> Result<Value, Refused> {
-    code_within("the content", text)?;
+    if path.extension().is_some_and(|ext| ext == "vjs") {
+        code_within("the content", text)?;
+    }
     let warnings = {
         let lock = decision_lock(root, &relative_to(root, path));
         let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -230,7 +232,7 @@ pub(crate) fn write_file(
         warnings
     };
     let (_, started, stopped) = reload(registry, root);
-    let mut answer = json!({"ok": true, "started": started, "stopped": stopped});
+    let mut answer = json!({"ok": true, "started": started, "stopped": stopped, "hash": file_hash(text)});
     if !warnings.is_empty() {
         answer["warnings"] = json!(warnings);
     }

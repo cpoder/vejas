@@ -857,6 +857,8 @@ C=$(post /surface/set '{"file": "flows/over.vjs", "name": "LEVEL", "value": 2}')
 READ=$(curl -s "$H/file?path=flows/over.vjs" | python3 -c 'import json, sys; print(json.load(sys.stdin)["hash"])')
 C=$(post /file/set "$(body path flows/over.vjs content "$TWO" baseline "$READ")")
 row "POST /file/set over what was read" "$C" file-written flows/over.vjs "$TWO" "alice hash and size"
+grep -q "\"hash\":\"$(printf '%s' "$TWO" | sha256sum | cut -d' ' -f1)\"" "$S/body" && ok "it answers the hash of what it wrote" \
+  || ko "the answer of the write: $(head -c 200 "$S/body")"
 C=$(post /file/set "$(body path flows/over.vjs content "$ONE" baseline "$READ")")
 [ "$C" = 409 ] && grep -q 'changed since it was read' "$S/body" && [ "$(cat "$R/flows/over.vjs")" = "${TWO%$'\n'}" ] \
   && ok "over what has changed since: 409, nothing written" || ko "a stale baseline: $C $(head -c 200 "$S/body")"
