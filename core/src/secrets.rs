@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use serde_json::Value;
 
+use crate::connectors::RUNTIME_CREDENTIALS;
+
 mod table;
 
 /// The single definition of "credential-shaped key name" (case-insensitive
@@ -338,20 +340,39 @@ pub(crate) fn withheld(public: bool) -> Option<String> {
     Some(format!("the secret store has not answered yet ({why}): messages are shown once it has"))
 }
 
-/// Hand the masks the credentials the runtime itself was started with: its
-/// tokens and the bus's password.
+/// Hand the masks the credentials the runtime itself was started with: what
+/// each of [`RUNTIME_CREDENTIALS`] holds.
 pub(crate) fn hold_runtime_credentials() {
-    let env = |name: &str| std::env::var(name).unwrap_or_default();
-    for name in ["VEJAS_TOKEN", "VEJAS_APPROVAL_TOKEN", "VEJAS_AGENT_TOKEN", "VAULT_TOKEN"] {
-        hold(name, &env(name));
-    }
-    for (at, server) in env("NATS_URL").split(',').enumerate() {
-        let server = server.trim();
-        let server = if server.contains("://") { server.to_string() } else { format!("nats://{server}") };
-        let Ok(url) = url::Url::parse(&server) else { continue };
-        // `user:password@`, or `token@`
-        let secret = url.password().unwrap_or(url.username());
-        hold(&format!("NATS_URL {at}"), secret);
+    hold_credentials(|name| std::env::var(name).unwrap_or_default());
+}
+
+fn hold_credentials(env: impl Fn(&str) -> String) {
+    for name in RUNTIME_CREDENTIALS {
+        let value = env(name);
+        match name {
+            "NATS_URL" | "VEJAS_AMQP_URL" => {
+                for (at, server) in value.split(',').enumerate() {
+                    let server = server.trim();
+                    // a server of NATS may be written without its scheme
+                    let server = if server.contains("://") { server.to_string() } else { format!("nats://{server}") };
+                    let Ok(url) = url::Url::parse(&server) else { continue };
+                    // `user:password@`, or `token@`
+                    hold(&format!("{name} {at}"), url.password().unwrap_or(url.username()));
+                }
+            }
+            // the webhook's key is what follows its host
+            "SLACK_WEBHOOK_URL" => {
+                if let Ok(url) = url::Url::parse(&value) {
+                    hold(name, url[url::Position::BeforePath..].trim_start_matches('/'));
+                }
+            }
+            "OTEL_EXPORTER_OTLP_HEADERS" | "OTEL_EXPORTER_OTLP_TRACES_HEADERS" => {
+                for (header, value) in crate::metrics::header_pairs(&value).flatten() {
+                    hold_exporter_key(&header, &value);
+                }
+            }
+            _ => hold(name, &value),
+        }
     }
 }
 
@@ -1365,6 +1386,31 @@ mod tests {
         let vault = VaultStore { addr: "http://127.0.0.1:9".into(), token: "t".into(), mount: "secret".into() };
         assert!(vault.read("kv/app/token").err().is_some_and(|missing| missing.later));
         assert!(vault.read("no-slash").err().is_some_and(|missing| !missing.later));
+    }
+
+    #[test]
+    fn each_credential_of_the_runtime_is_masked_in_a_line() {
+        let of = |name: &str| -> (String, Vec<String>) {
+            let one = |held: &str| vec![held.to_string()];
+            match name {
+                "NATS_URL" => (
+                    "app:held-nats-password@one:4222, nats://held-nats-token@two:4222".into(),
+                    vec!["held-nats-password".into(), "held-nats-token".into()],
+                ),
+                "VEJAS_AMQP_URL" => ("amqp://app:held-amqp-password@broker/%2f".into(), one("held-amqp-password")),
+                "SLACK_WEBHOOK_URL" => ("https://hooks.example/services/T0/B0/heldHookKey".into(), one("services/T0/B0/heldHookKey")),
+                "OTEL_EXPORTER_OTLP_HEADERS" => ("x-scope=ops,authorization=Bearer%20held-otlp-key".into(), one("held-otlp-key")),
+                "OTEL_EXPORTER_OTLP_TRACES_HEADERS" => ("x-api-key=held-traces-key".into(), one("held-traces-key")),
+                _ => (format!("held-{name}-value"), vec![format!("held-{name}-value")]),
+            }
+        };
+        hold_credentials(|name| of(name).0);
+        for name in RUNTIME_CREDENTIALS {
+            for secret in of(name).1 {
+                let line = crate::record::shown().error(&format!("the answer was {secret}, twice"));
+                assert!(!line.contains(&secret), "{name}: {line}");
+            }
+        }
     }
 
     #[test]
