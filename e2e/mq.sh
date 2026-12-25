@@ -249,13 +249,13 @@ echo "k) a stop during a batch and during a hold"
 faults k1 "slow put 200"
 publish vx.mq.k1 13
 sink k1
-queued k1 3 100
+for _ in $(seq 1 100); do [ "$(grep -c '^put ' "$S/k1/calls" 2>/dev/null)" -ge 3 ] 2>/dev/null && break; sleep 0.1; done
 stop k1; code=$?
 faults k1
 done_=$(count k1 Q)
 sink k1
 queued k1 13 100; sleep 1
-if [ $code = 0 ] && [ "$(numbers k1)" = "$ALL13" ]; then ok "stopped with $done_ put; the rest once, after a restart"; else ko "exit $code with $done_ put, then: $(numbers k1)"; fi
+if [ $code = 0 ] && [ "$done_" -gt 0 ] && [ "$done_" -lt 13 ] && [ "$(numbers k1)" = "$ALL13" ]; then ok "stopped with $done_ put; the rest once, after a restart"; else ko "exit $code with $done_ put, then: $(numbers k1)"; fi
 stop k1
 faults k2 "full Q 0"
 publish vx.mq.k2 3

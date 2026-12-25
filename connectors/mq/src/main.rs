@@ -4,33 +4,65 @@
 //! SAP/Salesforce shape): a destructive `MQGET` under syncpoint may only `MQCMIT`
 //! *after* the bus publish is confirmed, and a stdout-only child cannot know the
 //! bus confirmed. So this process owns BOTH sides — the MQ transaction and its own
-//! NATS client — and the commit ordering lives in one place:
+//! NATS client — and the commit ordering is:
 //!
 //!   source (MQ→bus): MQGET syncpoint → NATS publish (await pub-ack) → MQCMIT
 //!                     (crash before MQCMIT → message re-got; MQBACK on any error)
-//!   sink   (bus→MQ): NATS durable pull → MQPUT syncpoint → MQCMIT → ack NATS
-//!                     (crash between MQCMIT and ack → bus redelivers → dup MQPUT;
-//!                      carry an idempotency key in CorrelId so downstream dedups)
+//!   sink   (bus→MQ): the crate's sink loop (`Ctx::consume_batches`): MQPUT
+//!                     syncpoint for a batch → one MQCMIT → ack NATS (crash
+//!                     between MQCMIT and ack → redelivered → a second MQPUT,
+//!                     with the same MsgId when the emit had an id)
+//!
+//! A source asks for its text in UTF-8 (`MQGMO_CONVERT`) and without the
+//! message's properties; what could not be converted goes as it is, with the
+//! headers `mq-ccsid`, `mq-encoding` and `mq-format`. It puts what a message
+//! says beside its body in headers of its own: `mq-message-id`,
+//! `mq-correlation-id`, `mq-reply-to-queue`, `mq-user`, and the put's date and
+//! time as the message's time. A sink puts persistent messages, and takes
+//! `mq-correlation-id` and `mq-reply-to-queue` from a flow.
+//!
+//! When the connection to the queue manager is gone, the bridge opens it again.
+//! Only a first opening that fails ends it.
+//!
+//! VEJAS_MQ_MODE, _QMGR, _QUEUE, _SUBJECT, _USER, _PASSWORD, _WAIT_SECS,
+//! _COMPETING, _DEDUP_FIELD, _LIB, and:
+//!
+//! - VEJAS_MQ_DURABLE (sink, required): the name of this sink's place on the
+//!   bus, one for each sink.
+//! - VEJAS_MQ_DEDUPE_MESSAGE_ID=1 (source): a message's MsgId is its id on the
+//!   bus, as `mq:<unit>:<queue>:<hex>`, and the stream stores one message per id
+//!   within its duplicate window. Off by default, so that two messages that
+//!   share a MsgId are both stored.
 //!
 //! The MQI itself is hand-declared FFI, dlopen'd at runtime (see mqi.rs). The
-//! transactional invariants above are exercised in tests against an in-memory fake
-//! broker with fault injection; real-queue-manager certification is the declared
-//! CI exception (ADR-0023, like SAP/ADR-0017).
+//! loops are exercised against in-memory fakes with fault injection, and the
+//! whole program against a stand-in of the client library (`stand-in/`,
+//! e2e/mq.sh); real-queue-manager certification is the declared CI exception
+//! (ADR-0023, like SAP/ADR-0017).
+
+// Every line of this program goes through the masks of its process (`said`).
+macro_rules! eprintln {
+    ($($line:tt)*) => { vejas_connector::said::line(format_args!($($line)*)) };
+}
 
 // The bus, from the connector crate (ADR-0038): one sync API over `async-nats`
 // on one small tokio runtime, and no NATS type anywhere else (ADR-0035).
-use vejas_connector::{bus, lease, names, Envelope};
+use vejas_connector::envelope::{self, Carries, Envelope, Sends};
+use vejas_connector::{bus, lease, names, secrets_of, store_fitted, Ctx, Gave, Stores, RUNNING};
 mod mqi;
+mod sink;
 
-use mqi::{Broker, Got, MqMessage, MqiQueue};
+use mqi::{Broker, Got, MqError, MqMessage, Mqi, MqiQueue};
 use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::os::raw::c_int;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
-static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_signal(_: c_int) {
-    STOP.store(true, Ordering::SeqCst); // atomic store is async-signal-safe
+    RUNNING.store(false, Ordering::SeqCst); // atomic store is async-signal-safe
 }
 /// A reload asked (SIGHUP): a source that holds takes messages again.
 static RELOAD: AtomicBool = AtomicBool::new(false);
@@ -50,7 +82,7 @@ fn install_signals(source: bool) {
     }
 }
 fn alive() -> bool {
-    !STOP.load(Ordering::SeqCst)
+    RUNNING.load(Ordering::SeqCst)
 }
 /// Whether a reload was asked since the last look.
 fn reloaded() -> bool {
@@ -60,9 +92,26 @@ fn reloaded() -> bool {
 fn env(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty())
 }
-fn env_or(key: &str, default: &str) -> String {
-    env(key).unwrap_or_else(|| default.to_string())
+
+/// What no line shows: `VEJAS_MQ_PASSWORD` and the passwords of `NATS_URL`.
+static SECRETS: OnceLock<Vec<String>> = OnceLock::new();
+
+fn mask(line: &str) -> String {
+    let secrets = SECRETS.get().map_or(&[][..], Vec::as_slice);
+    secrets.iter().fold(line.to_string(), |line, secret| line.replace(secret.as_str(), "***"))
 }
+
+/// The settings that are secret, longest first, so that none is left in part.
+fn secrets(nats_url: &str, password: Option<String>) -> Vec<String> {
+    let mut secrets = secrets_of(&[(nats_url, true)]);
+    secrets.extend(password);
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    secrets
+}
+
+/// The bytes MQI holds of a user id and of a password (MQCSP).
+const USER_BYTES: usize = 64;
+const PASSWORD_BYTES: usize = 256;
 
 struct Config {
     mode: String,
@@ -70,13 +119,16 @@ struct Config {
     queue: String,
     nats_url: String,
     subject: String,
+    /// The sink's durable; empty for a source.
     durable: String,
     wait: Duration,
     dedup_field: Option<String>,
+    dedupe: bool,
     competing: bool,
 }
 
-fn load_config() -> Result<Config, String> {
+/// The settings, read with `env`: what cannot work is refused by its name.
+fn load_config(env: &dyn Fn(&str) -> Option<String>) -> Result<Config, String> {
     let mode = env("VEJAS_MQ_MODE").ok_or("VEJAS_MQ_MODE must be source or sink")?;
     if mode != "source" && mode != "sink" {
         return Err(format!("VEJAS_MQ_MODE={mode} — must be source or sink"));
@@ -87,16 +139,40 @@ fn load_config() -> Result<Config, String> {
         .ok_or("VEJAS_MQ_SUBJECT required (the bus subject to publish to / consume)")?;
     let check = if mode == "sink" { vejas_connector::subject::reads } else { vejas_connector::subject::own };
     check(vejas_connector::subject::root(), &subject).map_err(|e| format!("VEJAS_MQ_SUBJECT {e}"))?;
+    let qmgr = env("VEJAS_MQ_QMGR").unwrap_or_default();
+    let (user, password) = (env("VEJAS_MQ_USER"), env("VEJAS_MQ_PASSWORD"));
+    match (&user, &password) {
+        (Some(_), None) => return Err("VEJAS_MQ_USER is set without VEJAS_MQ_PASSWORD: set both, or neither".into()),
+        (None, Some(_)) => return Err("VEJAS_MQ_PASSWORD is set without VEJAS_MQ_USER: set both, or neither".into()),
+        _ => {}
+    }
+    for (name, value, most) in [
+        ("VEJAS_MQ_QUEUE", queue.as_str(), sink::NAME),
+        ("VEJAS_MQ_QMGR", qmgr.as_str(), sink::NAME),
+        ("VEJAS_MQ_USER", user.as_deref().unwrap_or_default(), USER_BYTES),
+        ("VEJAS_MQ_PASSWORD", password.as_deref().unwrap_or_default(), PASSWORD_BYTES),
+    ] {
+        if value.len() > most {
+            return Err(format!("{name} is {} bytes, and IBM MQ takes {most} at most", value.len()));
+        }
+    }
+    let durable = match mode.as_str() {
+        "sink" => env("VEJAS_MQ_DURABLE").ok_or(
+            "VEJAS_MQ_DURABLE is required: the name of this sink's place on the bus, one for each sink (a sink that ran without it reads on with VEJAS_MQ_DURABLE=vejas_mq)",
+        )?,
+        _ => String::new(),
+    };
     Ok(Config {
         mode,
-        qmgr: env_or("VEJAS_MQ_QMGR", ""),
+        qmgr,
         queue,
         nats_url: vejas_connector::bus_url!(),
         subject,
-        durable: env_or("VEJAS_MQ_DURABLE", "vejas_mq"),
+        durable,
         wait: Duration::from_secs(vejas_connector::environment::number("VEJAS_MQ_WAIT_SECS")),
         dedup_field: env("VEJAS_MQ_DEDUP_FIELD"),
-        competing: matches!(env("VEJAS_MQ_COMPETING").as_deref(), Some("1") | Some("true")),
+        dedupe: lease::flag("VEJAS_MQ_DEDUPE_MESSAGE_ID")?,
+        competing: lease::flag("VEJAS_MQ_COMPETING")?,
     })
 }
 
@@ -122,16 +198,12 @@ struct Source {
     wait: Duration,
     /// The buffer of its first read ([`FIRST_ROOM`]).
     room: usize,
+    /// VEJAS_MQ_DEDUPE_MESSAGE_ID: a message's MsgId is its id on the bus.
+    dedupe: bool,
 }
 
-/// What a source needs of the bus.
-trait SourceBus {
-    /// The largest body the bus takes, as the server said it when the
-    /// connection was made.
-    fn max_payload(&self) -> usize;
-    /// Store `body` on `subject`: Ok once the stream stored it. A refusal says
-    /// whether a later try may store it.
-    fn store(&self, subject: &str, body: &[u8]) -> Result<(), bus::Refusal>;
+/// What a source needs of the bus, beside storing on it ([`Stores`]).
+trait SourceBus: Stores {
     /// Publish an event the bridge wrote itself.
     fn announce(&self, subject: &str, event: &Value) -> Result<(), String>;
     /// Connect to the bus again, and read what the server takes from now on.
@@ -153,13 +225,19 @@ impl SourceConn {
     }
 }
 
-impl SourceBus for SourceConn {
+impl Stores for SourceConn {
     fn max_payload(&self) -> usize {
         self.js.borrow().max_payload()
     }
-    fn store(&self, subject: &str, body: &[u8]) -> Result<(), bus::Refusal> {
-        self.js.borrow().publish_carrying(subject, body, &Envelope::default()).map(|_| ())
+    fn fits(&self, len: usize, envelope: &Envelope) -> bool {
+        self.js.borrow().fits(len, envelope)
     }
+    fn store(&self, subject: &str, body: &[u8], envelope: &Envelope) -> Result<bus::Stored, bus::Refusal> {
+        Stores::store(&*self.js.borrow(), subject, body, envelope)
+    }
+}
+
+impl SourceBus for SourceConn {
     fn announce(&self, subject: &str, event: &Value) -> Result<(), String> {
         self.js.borrow().publish(subject, serde_json::to_vec(event).unwrap_or_default()).map(|_| ())
     }
@@ -172,10 +250,87 @@ impl SourceBus for SourceConn {
     }
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::with_capacity(2 * bytes.len()), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
+}
+
+/// The put's date (`YYYYMMDD`) and time (`HHMMSSTH`), GMT, in milliseconds
+/// since 1970; None for a message without them.
+fn put_time(date: &str, time: &str) -> Option<i64> {
+    let digits = |text: &str| text.len() == 8 && text.bytes().all(|b| b.is_ascii_digit());
+    if !digits(date) || !digits(time) {
+        return None;
+    }
+    envelope::rfc3339_millis(&format!(
+        "{}-{}-{}T{}:{}:{}.{}Z",
+        &date[..4],
+        &date[4..6],
+        &date[6..],
+        &time[..2],
+        &time[2..4],
+        &time[4..6],
+        &time[6..]
+    ))
+}
+
+/// What a message says beside its body, as the headers, the time and the id
+/// it has on the bus (ADR-0042). The headers are the source's own: a flow
+/// reads them, and no sink sends them on unless a flow sets them.
+fn envelope_of(message: &MqMessage, source: &Source) -> Envelope {
+    let mut headers = Vec::new();
+    let mut add = |name: &str, value: String| {
+        if envelope::check_header(name, &value).is_ok() {
+            headers.push((name.to_string(), value));
+        }
+    };
+    if message.msg_id != [0; 24] {
+        add("mq-message-id", hex(&message.msg_id));
+    }
+    if message.correl_id != [0; 24] {
+        add(sink::CORRELATION_ID, hex(&message.correl_id));
+    }
+    let queue = message.reply_to_queue.trim();
+    if !queue.is_empty() {
+        let manager = message.reply_to_qmgr.trim();
+        add(sink::REPLY_TO_QUEUE, if manager.is_empty() { queue.to_string() } else { format!("{queue}@{manager}") });
+    }
+    if !message.user.trim().is_empty() {
+        add("mq-user", message.user.trim().to_string());
+    }
+    if message.unconverted {
+        add("mq-ccsid", message.ccsid.to_string());
+        add("mq-encoding", message.encoding.to_string());
+        add("mq-format", message.format.trim().to_string());
+    }
+    let id = (source.dedupe && message.msg_id != [0; 24])
+        .then(|| format!("mq:{}:{}:{}", source.unit, source.queue, hex(&message.msg_id)));
+    Envelope {
+        implicit: !headers.is_empty(),
+        headers,
+        time: put_time(&message.put_date, &message.put_time),
+        id,
+        ..Envelope::default()
+    }
+}
+
+/// What a source said once, and the copies the stream dropped.
+#[derive(Default)]
+struct Tally {
+    /// The format and CCSID of what could not be converted.
+    unconverted: HashSet<(String, i32)>,
+    gave: Option<Gave>,
+    duplicates: u64,
+}
+
 /// Get under syncpoint, publish to the bus awaiting the JetStream pub-ack, then —
 /// and only then — MQCMIT. Any failure before the commit is an MQBACK, so the
 /// message stays on the queue and is re-got: at-least-once, no loss. The broker is
-/// the durable cursor (no offset KV — contrast Kafka/ADR-0022).
+/// the durable cursor (no offset KV — contrast Kafka/ADR-0022). An error of the
+/// queue manager ends the session: the connection is opened again, and what was
+/// got and not committed is on the queue.
 ///
 /// Each message is published whole. One longer than the buffer stays on the
 /// queue and is read again with a buffer of its length, up to the largest
@@ -185,18 +340,16 @@ fn run_source(
     broker: &mut dyn Broker,
     bus: &dyn SourceBus,
     source: &Source,
+    tally: &mut Tally,
     alive: impl Fn() -> bool,
     reloaded: impl Fn() -> bool,
     pause: &mut dyn FnMut(Duration),
-) -> Result<(), String> {
+) -> Result<(), MqError> {
     eprintln!("[vejas-mq] source: MQ → {} (get→publish→commit)", source.subject);
     let mut fails: u32 = 0;
     let mut room = source.room.min(bus.max_payload());
     while alive() {
-        let got = broker
-            .get_syncpoint(source.wait, room)
-            .map_err(|e| format!("get: {e}"))?;
-        let msg = match got {
+        let msg = match broker.get_syncpoint(source.wait, room)? {
             Got::Nothing => continue, // idle: no message within the wait
             Got::Message(msg) => msg,
             Got::Larger(len) => {
@@ -211,16 +364,33 @@ fn run_source(
                 continue;
             }
         };
-        match bus.store(&source.subject, &msg.body) {
-            Ok(()) => {
+        if msg.unconverted && tally.unconverted.insert((msg.format.clone(), msg.ccsid)) {
+            eprintln!(
+                "[vejas-mq] a message of CCSID {} and format {:?} from {} could not be converted: it goes as it is, with the headers mq-ccsid, mq-encoding and mq-format (said once for each format and CCSID)",
+                msg.ccsid, msg.format, source.queue
+            );
+        }
+        match store_fitted(bus, &source.subject, &msg.body, &envelope_of(&msg, source)) {
+            Ok((stored, gave)) => {
+                if let Some(gave) = gave.filter(|gave| tally.gave != Some(*gave)) {
+                    tally.gave = Some(gave);
+                    eprintln!("[vejas-mq] {}", gave.line(&source.queue));
+                }
+                if stored.duplicate {
+                    tally.duplicates += 1;
+                    eprintln!(
+                        "[vejas-mq] a copy of a message from {} is not stored: the stream holds its id already ({} so far)",
+                        source.queue, tally.duplicates
+                    );
+                }
                 // JetStream pub-ack received (message is durable on the bus) →
                 // safe to remove it from MQ.
-                broker.commit().map_err(|e| format!("commit after publish: {e}"))?;
+                broker.commit()?;
                 fails = 0;
             }
             Err(refused) if refused.lasting => {
                 // the bus never takes it: it goes back to the queue
-                broker.backout().map_err(|e| format!("backout: {e}"))?;
+                broker.backout()?;
                 let len = msg.body.len();
                 let why = format!("the bus refuses the next message on the queue, {len} bytes, for good: {refused}");
                 hold(bus, source, &why, len, &alive, &reloaded, pause);
@@ -228,19 +398,70 @@ fn run_source(
             Err(e) => {
                 // bus not confirmed → leave the message on the queue.
                 eprintln!("[vejas-mq] publish failed ({e}); MQBACK, will re-get");
-                broker.backout().map_err(|e| format!("backout: {e}"))?;
+                broker.backout()?;
                 // Progressive backoff: without it, a bus outage spins get→publish-
                 // fail→MQBACK at ~600/s, hammering the queue manager. Back off 100ms
                 // doubling to 5s, reset on the next success. Sleep in short ticks so
                 // a stop is still noticed promptly.
                 fails = fails.saturating_add(1);
-                let backoff_ms = (50u64 << fails.min(7)).min(5000);
-                let mut slept = 0u64;
-                while slept < backoff_ms && alive() {
-                    std::thread::sleep(Duration::from_millis(50));
-                    slept += 50;
+                rest(Duration::from_millis((50u64 << fails.min(7)).min(5000)), &alive);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sleep for `pause`, and wake early when the bridge is asked to stop.
+fn rest(pause: Duration, alive: &dyn Fn() -> bool) {
+    let until = Instant::now() + pause;
+    while alive() && Instant::now() < until {
+        std::thread::sleep(until.saturating_duration_since(Instant::now()).min(Duration::from_millis(50)));
+    }
+}
+
+/// A connection that lasted this long starts its pauses again.
+const STEADY: Duration = Duration::from_secs(30);
+
+/// Open the queue, run `session` on it, and open it again when the connection
+/// is lost, after a pause that doubles up to 30 s, or of 10 minutes after a
+/// refused credential (a reload ends it). A failure to open it ends the bridge
+/// at the start only.
+fn keep_open<Q>(
+    open: &mut dyn FnMut() -> Result<Q, MqError>,
+    alive: &dyn Fn() -> bool,
+    reloaded: &dyn Fn() -> bool,
+    pause_for: &mut dyn FnMut(Duration),
+    mut session: impl FnMut(&mut Q) -> Result<(), MqError>,
+) -> Result<(), String> {
+    let mut started = false;
+    let mut pause = sink::FIRST_PAUSE;
+    while alive() {
+        let began = Instant::now();
+        let (why, barred) = match open() {
+            Ok(mut queue) => {
+                started = true;
+                match session(&mut queue) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => (e, false),
                 }
             }
+            Err(e) if !started => return Err(e.to_string()),
+            Err(e) => {
+                let barred = e.reason == 2035;
+                (e, barred)
+            }
+        };
+        if began.elapsed() >= STEADY {
+            pause = sink::FIRST_PAUSE;
+        }
+        let next = if barred { Duration::from_secs(600) } else { pause };
+        eprintln!("[vejas-mq] {why}; opening the connection again in {:.1}s", next.as_secs_f32());
+        let until = Instant::now() + next;
+        while alive() && Instant::now() < until && !reloaded() {
+            pause_for(until.saturating_duration_since(Instant::now()).min(HOLD_LOOK));
+        }
+        if !barred {
+            pause = (pause * 2).min(sink::MAX_PAUSE);
         }
     }
     Ok(())
@@ -318,76 +539,32 @@ fn announce(bus: &dyn SourceBus, source: &Source, transition: &str, since: u64, 
 }
 
 // ───────────────────────── sink: bus → MQ ─────────────────────────
-/// Durable pull → MQPUT under syncpoint → MQCMIT → ack the NATS message
-/// (side-effect-before-ack, SUBJECTS.md rule 3). A crash between MQCMIT and the ack
-/// redelivers the bus message → a duplicate MQPUT; carrying an idempotency key in
-/// CorrelId (VEJAS_MQ_DEDUP_FIELD) lets a downstream consumer dedup.
-fn run_sink(
-    broker: &mut dyn Broker,
-    sub: &bus::Puller,
-    dedup_field: Option<&str>,
-    alive: impl Fn() -> bool,
-) -> Result<(), String> {
-    eprintln!("[vejas-mq] sink: bus → MQ (put→commit→ack)");
-    // This bridge puts the body alone, as before ADR-0042: message properties
-    // take a version 3 put and a message handle, which it does not declare yet.
-    // A part it does not send is said once, never dropped in silence
-    // (ADR-0043, point 3).
-    let mut said: Vec<&'static str> = Vec::new();
-    while alive() {
-        // One bounded round as a continuous long-poll: messages the instant they
-        // arrive, else the pull is held server-side for the window and comes back
-        // empty (no client sleep, no coverage gap, the shape the runtime uses).
-        for m in sub.round()? {
-            if !alive() {
-                return Ok(()); // stopped mid-batch: leave un-acked, it redelivers
-            }
-            // a dead letter's replay is for the unit the letter died in, never
-            // this bridge, which writes none (ADR-0015 Amendment C)
-            if m.replay_for().is_some() {
-                let _ = m.ack();
-                continue;
-            }
-            for part in m.envelope().not_carried(vejas_connector::envelope::Carries::NOTHING) {
-                if !said.contains(&part) {
-                    said.push(part);
-                    eprintln!(
-                        "[vejas-mq] the {part} of the messages on the bus is not put on MQ: this bridge puts the body alone (said once per part)"
-                    );
-                }
-            }
-            let correlid = dedup_field
-                .and_then(|f| dedup_key(&m.data, f))
-                .map(|k| mqi::correlid_from_key(&k))
-                .unwrap_or_default();
-            let out = MqMessage { body: m.data.to_vec(), correlid };
-            match broker.put_syncpoint(&out) {
-                Ok(()) => match broker.commit() {
-                    Ok(()) => {
-                        let _ = m.ack(); // committed to MQ → safe to ack the bus
-                    }
-                    Err(e) => {
-                        eprintln!("[vejas-mq] MQCMIT failed ({e}); not acking, will redeliver");
-                        let _ = broker.backout();
-                    }
-                },
-                Err(e) => {
-                    eprintln!("[vejas-mq] MQPUT failed ({e}); MQBACK, not acking");
-                    let _ = broker.backout();
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Pull a stringified idempotency key out of the JSON body at a top-level field.
-fn dedup_key(body: &[u8], field: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
-    match v.get(field)? {
-        serde_json::Value::String(s) => Some(s.clone()),
-        other => Some(other.to_string()),
-    }
+/// The sink, on the crate's loop for one that delivers in batches (ADR-0023):
+/// a batch is one unit of work, and its messages are acked on the bus once it
+/// is committed (side-effect-before-ack, SUBJECTS.md rule 3). The queue that
+/// cannot be opened at the start ends the bridge; later the sink holds.
+fn sink_mode(cfg: &Config, mqi: Mqi) -> Result<(), String> {
+    let ctx = Ctx {
+        durable_as: Some(cfg.durable.clone()),
+        ..Ctx::bridge(format!("connector:{}", cfg.durable), cfg.nats_url.clone())
+    };
+    let mut sender = sink::Sender::new(|| MqiQueue::open(mqi, &cfg.qmgr, &cfg.queue, true));
+    sender.connect().map_err(|e| format!("cannot open {}: {e}", cfg.queue))?;
+    let cannot = |e: String| format!("cannot connect to NATS at {}: {e}", ctx.nats_url);
+    let (js, says) = (ctx.jetstream().map_err(cannot)?, format!("[{}]", ctx.name));
+    eprintln!("[vejas-mq] sink: {} → MQ {} (put→commit→ack), dead letters of {}", cfg.subject, cfg.queue, ctx.name);
+    let settings = sink::Settings { subject: cfg.subject.clone(), dedup_field: cfg.dedup_field.clone() };
+    let mut said = sink::Said::default();
+    let stops = || !ctx.alive();
+    let parts = Sends::Parts(Carries::ALL);
+    ctx.consume_batches(&cfg.subject, parts, sink::BATCH, sink::BATCH_BYTES, |taken, ours, kept, until_told, read| {
+        // a stop gives nothing back while a unit of work is under way, and the
+        // process does not leave before the bus was told what became of it
+        *until_told = Some(Box::new(kept.busy()));
+        let holder = ctx.holder(&js, read, &says, ours);
+        let messages: Vec<_> = taken.iter().map(|t| sink::outgoing(t, &settings, &mut said)).collect();
+        (sender.deliver(&holder, ctx.service(), taken, &messages, &stops), Ok(()))
+    })
 }
 
 /// The key of a source's lease, and the one 0.8.0 held for its queue.
@@ -400,8 +577,9 @@ fn lease_keys(queue: &str, unit: &str, qmgr: &str) -> (String, String) {
 /// stands by again; the process stays up. COMPETING skips the lease. With no
 /// bucket and no cluster declared it runs unleased; in a cluster
 /// (`VEJAS_CLUSTER=1`) it never does, and stands by until the bucket opens.
-fn source(cfg: &Config, js: &bus::JetStream) -> Result<(), String> {
-    let open = || MqiQueue::open(&cfg.qmgr, &cfg.queue, false);
+fn source(cfg: &Config, mqi: Mqi, js: &bus::JetStream) -> Result<(), String> {
+    let mut open = || MqiQueue::open(mqi, &cfg.qmgr, &cfg.queue, false);
+    let mut tally = Tally::default();
     let settings = Source {
         queue: cfg.queue.clone(),
         subject: cfg.subject.clone(),
@@ -409,13 +587,17 @@ fn source(cfg: &Config, js: &bus::JetStream) -> Result<(), String> {
         events: format!("{}.flow.events", names::here().root),
         wait: cfg.wait,
         room: FIRST_ROOM,
+        dedupe: cfg.dedupe,
     };
     let conn = SourceConn::on(&cfg.nats_url, js);
-    let run = |q: &mut MqiQueue, alive: &dyn Fn() -> bool| {
-        run_source(q, &conn, &settings, alive, reloaded, &mut |pause| std::thread::sleep(pause))
+    let mut wait = |pause| std::thread::sleep(pause);
+    let mut serve = |alive: &dyn Fn() -> bool| {
+        keep_open(&mut open, alive, &reloaded, &mut wait, |q| {
+            run_source(q, &conn, &settings, &mut tally, alive, reloaded, &mut |pause| std::thread::sleep(pause))
+        })
     };
     if cfg.competing {
-        return open().and_then(|mut q| run(&mut q, &alive));
+        return serve(&alive);
     }
     let (key, former) = lease_keys(&cfg.queue, &settings.unit, &cfg.qmgr);
     loop {
@@ -429,7 +611,7 @@ fn source(cfg: &Config, js: &bus::JetStream) -> Result<(), String> {
         };
         // stop getting if the lease is lost (fenced / aged out) as well as on signal
         let source_alive = || alive() && held.as_ref().is_none_or(|l| !l.lost());
-        open().and_then(|mut q| run(&mut q, &source_alive))?;
+        serve(&source_alive)?;
         if !alive() || held.is_none() {
             return Ok(());
         }
@@ -439,6 +621,10 @@ fn source(cfg: &Config, js: &bus::JetStream) -> Result<(), String> {
 }
 
 fn main() {
+    // before the first line: no password is written
+    let nats_url = vejas_connector::bus_url!();
+    let _ = SECRETS.set(secrets(&nats_url, env("VEJAS_MQ_PASSWORD")));
+    vejas_connector::said::mask_with(mask);
     // VEJAS_CLUSTER takes 1, true, 0 or false, as the runtime reads it. Any
     // other value refuses the start: a bridge of a cluster runs its queue
     // under the lease, and never unleased while a peer may hold it
@@ -456,7 +642,7 @@ fn main() {
         eprintln!("[vejas-mq] {why}");
         std::process::exit(2);
     }
-    let cfg = match load_config() {
+    let cfg = match load_config(&env) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("[vejas-mq] config error: {e}");
@@ -471,30 +657,13 @@ fn main() {
         );
     }
 
-    let js = match bus::connect(&cfg.nats_url) {
-        Ok(bus) => bus.jetstream(),
-        Err(e) => {
-            eprintln!("[vejas-mq] cannot connect to NATS at {}: {e}", cfg.nats_url);
-            std::process::exit(1);
+    let result = Mqi::load().and_then(|mqi| {
+        if cfg.mode == "sink" {
+            return sink_mode(&cfg, mqi);
         }
-    };
-
-    let result = if cfg.mode == "source" {
-        source(&cfg, &js)
-    } else {
-        // durable pull consumer, competing-safe by its own durable (SUBJECTS.md).
-        // pull_durable only BINDS an existing durable — the runtime owns the
-        // stream, but a standalone connector must declare the consumer first
-        // (idempotent), or binding 404s. VEJAS_STREAM names the stream.
-        let stream = &names::here().stream;
-        let filter = [cfg.subject.clone()];
-        let _ = js.create_pull_consumer(stream, &cfg.durable, &filter, Duration::ZERO, None);
-        let sub = js.pull_durable(stream, &cfg.durable, Some(&cfg.subject));
-        match (MqiQueue::open(&cfg.qmgr, &cfg.queue, true), sub) {
-            (Ok(mut q), Ok(sub)) => run_sink(&mut q, &sub, cfg.dedup_field.as_deref(), alive),
-            (Err(e), _) | (_, Err(e)) => Err(e),
-        }
-    };
+        let bus = bus::connect(&cfg.nats_url).map_err(|e| format!("cannot connect to NATS at {}: {e}", cfg.nats_url))?;
+        source(&cfg, mqi, &bus.jetstream())
+    });
 
     match result {
         Ok(()) => eprintln!("[vejas-mq] stopped cleanly"),
@@ -517,17 +686,14 @@ mod tests {
     const ROOM: usize = 1 << 20;
 
     /// In-memory queue with a single unit of work, modelling MQ syncpoint
-    /// semantics so the loops' commit-ordering invariants can be tested without a
-    /// live queue manager. `committed` is the durable queue; `in_flight` is a
-    /// got-but-uncommitted message; `staged` is put-but-uncommitted. A message
+    /// semantics so the source's commit-ordering invariant can be tested without
+    /// a live queue manager. `committed` is the durable queue; `in_flight` is a
+    /// got-but-uncommitted message. A message
     /// longer than the buffer of a get stays on the queue, as MQGET leaves it.
     #[derive(Default)]
     struct FakeBroker {
         committed: VecDeque<MqMessage>,
         in_flight: Option<MqMessage>,
-        staged: Vec<MqMessage>,
-        delivered: Vec<MqMessage>, // committed puts (the "downstream")
-        fail_next_commit: bool,
         /// The buffer of each get, in order.
         rooms: Vec<usize>,
         /// Set once a get found the queue empty.
@@ -537,7 +703,7 @@ mod tests {
         fn with(msgs: &[&str]) -> Self {
             let mut b = FakeBroker::default();
             for m in msgs {
-                b.committed.push_back(MqMessage { body: m.as_bytes().to_vec(), correlid: [0; 24] });
+                b.committed.push_back(MqMessage { body: m.as_bytes().to_vec(), ..MqMessage::default() });
             }
             b
         }
@@ -562,24 +728,17 @@ mod tests {
                 }
             }
         }
-        fn put_syncpoint(&mut self, msg: &MqMessage) -> Result<(), mqi::MqError> {
-            self.staged.push(msg.clone());
-            Ok(())
+        fn put_syncpoint(&mut self, _: &mqi::Outgoing) -> Result<(), mqi::MqError> {
+            unreachable!("a source puts nothing")
         }
         fn commit(&mut self) -> Result<(), mqi::MqError> {
-            if self.fail_next_commit {
-                self.fail_next_commit = false;
-                return Err(mqi::MqError { op: "MQCMIT", comp_code: 2, reason: 2003 });
-            }
             self.in_flight = None; // got message consumed for good
-            self.delivered.append(&mut self.staged);
             Ok(())
         }
         fn backout(&mut self) -> Result<(), mqi::MqError> {
             if let Some(m) = self.in_flight.take() {
                 self.committed.push_front(m); // got message returns to the queue
             }
-            self.staged.clear();
             Ok(())
         }
     }
@@ -614,32 +773,6 @@ mod tests {
         assert!(matches!(b.get_syncpoint(Duration::ZERO, ROOM).unwrap(), Got::Nothing), "consumed after commit");
     }
 
-    #[test]
-    fn sink_put_invisible_until_commit_and_gone_on_backout() {
-        let mut b = FakeBroker::default();
-        b.put_syncpoint(&MqMessage { body: b"x".to_vec(), correlid: [0; 24] }).unwrap();
-        assert_eq!(b.delivered.len(), 0, "staged put must not be visible pre-commit");
-        b.backout().unwrap();
-        b.commit().unwrap();
-        assert_eq!(b.delivered.len(), 0, "backed-out put must never appear");
-
-        b.put_syncpoint(&MqMessage { body: b"y".to_vec(), correlid: [0; 24] }).unwrap();
-        b.commit().unwrap();
-        assert_eq!(b.delivered.len(), 1, "committed put is durable");
-    }
-
-    // Sink loop wiring: a failed MQCMIT must NOT ack the bus message (so it
-    // redelivers) — model the ordering through the broker directly.
-    #[test]
-    fn sink_commit_failure_leaves_message_for_redelivery() {
-        let mut b = FakeBroker::default();
-        b.fail_next_commit = true;
-        b.put_syncpoint(&MqMessage { body: b"z".to_vec(), correlid: [0; 24] }).unwrap();
-        assert!(b.commit().is_err(), "commit fails");
-        // loop would skip the ack → NATS redelivers; downstream saw nothing yet.
-        assert_eq!(b.delivered.len(), 0);
-    }
-
     // End-to-end wiring: the source loop, driven by a fake MQ queue, must land the
     // messages on the real bus (proves the publish subject + await-ack path).
     // Needs a live NATS on 127.0.0.1:4222; excluded from CI.
@@ -668,7 +801,8 @@ mod tests {
         let drained = broker.drained.clone();
         let alive = || !drained.get();
         let source = settings(&subject, ROOM);
-        run_source(&mut broker, &SourceConn::on(&url, &js), &source, alive, || false, &mut |_| ()).expect("source");
+        run_source(&mut broker, &SourceConn::on(&url, &js), &source, &mut Tally::default(), alive, || false, &mut |_| ())
+            .expect("source");
 
         let mut got = Vec::new();
         while let Ok(m) = sub.next_timeout(Duration::from_millis(300)) {
@@ -707,17 +841,22 @@ mod tests {
             self.events.borrow().iter().map(|(_, e)| e["transition"].as_str().unwrap_or("?").to_string()).collect()
         }
     }
-    impl SourceBus for FakeBus {
+    impl Stores for FakeBus {
         fn max_payload(&self) -> usize {
             self.max.get()
         }
-        fn store(&self, _subject: &str, body: &[u8]) -> Result<(), bus::Refusal> {
+        fn fits(&self, len: usize, _: &Envelope) -> bool {
+            len <= self.max.get()
+        }
+        fn store(&self, _subject: &str, body: &[u8], _: &Envelope) -> Result<bus::Stored, bus::Refusal> {
             if body.len() > self.max.get().min(self.server.get()).min(self.stream_max) {
                 return Err(bus::Refusal { error: "message size exceeds maximum allowed".into(), lasting: true });
             }
             self.stored.borrow_mut().push(body.to_vec());
-            Ok(())
+            Ok(bus::Stored { sequence: self.stored.borrow().len() as u64, duplicate: false })
         }
+    }
+    impl SourceBus for FakeBus {
         fn announce(&self, subject: &str, event: &Value) -> Result<(), String> {
             self.events.borrow_mut().push((subject.to_string(), event.clone()));
             Ok(())
@@ -737,13 +876,14 @@ mod tests {
             events: "vx.flow.events".into(),
             wait: Duration::ZERO,
             room,
+            dedupe: false,
         }
     }
 
     fn bodies(msgs: &[Vec<u8>]) -> FakeBroker {
         let mut b = FakeBroker::default();
         for m in msgs {
-            b.committed.push_back(MqMessage { body: m.clone(), correlid: [0; 24] });
+            b.committed.push_back(MqMessage { body: m.clone(), ..MqMessage::default() });
         }
         b
     }
@@ -757,7 +897,7 @@ mod tests {
         let drained = broker.drained.clone();
         let bus = FakeBus::taking(1000);
         let source = settings("vx.mq.in", 100);
-        run_source(&mut broker, &bus, &source, || !drained.get(), || false, &mut |_| ()).expect("source");
+        run_source(&mut broker, &bus, &source, &mut Tally::default(), || !drained.get(), || false, &mut |_| ()).expect("source");
         assert_eq!(*bus.stored.borrow(), vec![b"m1".to_vec(), long, b"m3".to_vec()], "each message whole, in order");
         assert_eq!(broker.rooms[..3], [100, 100, 600], "read again with a buffer of its length");
         assert!(broker.committed.is_empty() && broker.in_flight.is_none(), "each one committed");
@@ -770,7 +910,7 @@ mod tests {
         let mut broker = bodies(&[b"m1".to_vec()]);
         let drained = broker.drained.clone();
         let bus = FakeBus::taking(512);
-        run_source(&mut broker, &bus, &settings("vx.mq.in", FIRST_ROOM), || !drained.get(), || false, &mut |_| ())
+        run_source(&mut broker, &bus, &settings("vx.mq.in", FIRST_ROOM), &mut Tally::default(), || !drained.get(), || false, &mut |_| ())
             .expect("source");
         assert_eq!(broker.rooms[0], 512);
     }
@@ -794,7 +934,7 @@ mod tests {
                 stop.set(true);
             }
         };
-        run_source(&mut broker, &bus, &source, || !stop.get(), || reload.replace(false), &mut pause).expect("source");
+        run_source(&mut broker, &bus, &source, &mut Tally::default(), || !stop.get(), || reload.replace(false), &mut pause).expect("source");
         assert_eq!(*bus.stored.borrow(), vec![b"m1".to_vec()], "nothing after the message the bus does not take");
         let left: Vec<_> = broker.committed.iter().map(|m| m.body.clone()).collect();
         assert_eq!(left, vec![long, b"m3".to_vec()], "nothing removed from the queue");
@@ -829,7 +969,7 @@ mod tests {
         };
         // at most 5 pauses: a source that holds again stops there
         let alive = || !drained.get() && pauses.get() < 5;
-        run_source(&mut broker, &bus, &settings("vx.mq.in", 100), alive, || reload.replace(false), &mut pause)
+        run_source(&mut broker, &bus, &settings("vx.mq.in", 100), &mut Tally::default(), alive, || reload.replace(false), &mut pause)
             .expect("source");
         let lengths: Vec<usize> = bus.stored.borrow().iter().map(Vec::len).collect();
         assert_eq!(lengths, [2, 2000, 2], "each message whole, in order");
@@ -845,7 +985,7 @@ mod tests {
         let mut broker = bodies(&[vec![b'x'; 2000]]);
         let bus = FakeBus::taking(1000);
         let (reload, stop) = (Cell::new(true), Cell::new(false));
-        run_source(&mut broker, &bus, &settings("vx.mq.in", 100), || !stop.get(), || reload.replace(false), &mut |_| {
+        run_source(&mut broker, &bus, &settings("vx.mq.in", 100), &mut Tally::default(), || !stop.get(), || reload.replace(false), &mut |_| {
             stop.set(true)
         })
         .expect("source");
@@ -860,7 +1000,7 @@ mod tests {
         let mut broker = bodies(&[long.clone(), b"m2".to_vec()]);
         let bus = FakeBus { stream_max: 500, ..FakeBus::taking(1000) };
         let stop = Cell::new(false);
-        run_source(&mut broker, &bus, &settings("vx.mq.in", ROOM), || !stop.get(), || false, &mut |_| stop.set(true))
+        run_source(&mut broker, &bus, &settings("vx.mq.in", ROOM), &mut Tally::default(), || !stop.get(), || false, &mut |_| stop.set(true))
             .expect("source");
         assert!(bus.stored.borrow().is_empty());
         let left: Vec<_> = broker.committed.iter().map(|m| m.body.clone()).collect();
@@ -871,14 +1011,78 @@ mod tests {
         assert!(events[0].1["reason"].as_str().is_some_and(|r| r.contains("for good")), "{}", events[0].1);
     }
 
+    /// What a message says beside its body: headers of the source's own, the
+    /// put's time, and its id with the setting.
     #[test]
-    fn correlid_is_deterministic_and_fills_24_bytes() {
-        let a = mqi::correlid_from_key("invoice-42");
-        let b = mqi::correlid_from_key("invoice-42");
-        let c = mqi::correlid_from_key("invoice-43");
-        assert_eq!(a, b, "same key → same CorrelId (downstream dedup)");
-        assert_ne!(a, c, "different key → different CorrelId");
-        assert!(a.iter().any(|&x| x != 0), "fills the 24 bytes");
+    fn what_a_message_says_goes_as_headers_time_and_id() {
+        let mut source = settings("vx.mq.in", ROOM);
+        let message = MqMessage {
+            msg_id: [0xab; 24],
+            reply_to_queue: "REPLIES".into(),
+            reply_to_qmgr: "QM2".into(),
+            user: "app".into(),
+            put_date: "19700102".into(),
+            put_time: "00000150".into(),
+            ..MqMessage::default()
+        };
+        let envelope = envelope_of(&message, &source);
+        let header = |name: &str| envelope.headers.iter().find(|h| h.0 == name).map(|h| h.1.clone());
+        assert_eq!(header("mq-message-id"), Some("ab".repeat(24)));
+        assert_eq!(header("mq-reply-to-queue").as_deref(), Some("REPLIES@QM2"));
+        assert_eq!(header("mq-user").as_deref(), Some("app"));
+        assert_eq!((header("mq-correlation-id"), header("mq-ccsid")), (None, None));
+        assert!(envelope.implicit && envelope.id.is_none());
+        assert_eq!(envelope.time, Some(86_401_500));
+        source.dedupe = true;
+        let id = envelope_of(&message, &source).id;
+        assert_eq!(id, Some(format!("mq:connector:vx.mq.in:DEV.QUEUE.1:{}", "ab".repeat(24))));
+    }
+
+    #[test]
+    fn a_lost_connection_is_opened_again_and_a_first_opening_that_fails_ends() {
+        let failed = |reason| MqError { op: "MQGET", comp_code: 2, reason };
+        let (opened, paused) = (Cell::new(0), RefCell::new(Vec::new()));
+        let mut open = || {
+            opened.set(opened.get() + 1);
+            if opened.get() == 2 { Err(failed(2538)) } else { Ok(opened.get()) }
+        };
+        let mut pause = |p: Duration| paused.borrow_mut().push(p);
+        // a session that loses its connection once
+        keep_open(&mut open, &|| true, &|| true, &mut pause, |n| if *n == 1 { Err(failed(2009)) } else { Ok(()) })
+            .expect("opened again");
+        assert_eq!(opened.get(), 3);
+        let mut refused = || Err::<u8, _>(failed(2035));
+        let ended = keep_open(&mut refused, &|| true, &|| false, &mut pause, |_| Ok(()));
+        assert_eq!(ended, Err("MQ MQGET failed: 2035, not authorised".to_string()));
+    }
+
+    #[test]
+    fn settings_that_cannot_work_are_refused_by_name() {
+        let refused = |name: &str, value: Option<&str>| {
+            let env = |key: &str| match key {
+                k if k == name => value.map(str::to_string),
+                "VEJAS_MQ_MODE" => Some("sink".into()),
+                "VEJAS_MQ_QUEUE" => Some("Q".into()),
+                "VEJAS_MQ_SUBJECT" => Some("vx.mq.out".into()),
+                "VEJAS_MQ_DURABLE" => Some("d".into()),
+                _ => None,
+            };
+            load_config(&env).err().unwrap_or_default()
+        };
+        assert_eq!(refused("VEJAS_MQ_QMGR", Some("QM1")), "");
+        assert!(refused("VEJAS_MQ_DURABLE", None).starts_with("VEJAS_MQ_DURABLE is required"));
+        assert!(refused("VEJAS_MQ_USER", Some("app")).contains("without VEJAS_MQ_PASSWORD"));
+        assert!(refused("VEJAS_MQ_PASSWORD", Some("p")).contains("without VEJAS_MQ_USER"));
+        for name in ["VEJAS_MQ_QUEUE", "VEJAS_MQ_QMGR"] {
+            assert!(refused(name, Some(&"q".repeat(49))).starts_with(&format!("{name} is 49 bytes")));
+        }
+    }
+
+    #[test]
+    fn no_line_shows_a_password() {
+        let secrets = secrets("nats://app:hunter2@bus:4222,nats://t0ken@other", Some("s3cret".into()));
+        let _ = SECRETS.set(secrets);
+        assert_eq!(mask("app hunter2 t0ken s3cret"), "app *** *** ***");
     }
 
     /// Against a real server: the test starts a `nats-server` of its own (on
@@ -1008,6 +1212,7 @@ mod tests {
                 &mut broker,
                 &conn,
                 &source,
+                &mut Tally::default(),
                 || !drained.get() && pauses.get() < 50,
                 || reload.replace(false),
                 &mut pause,
