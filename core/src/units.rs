@@ -422,7 +422,7 @@ pub(crate) fn scan_all(root: &Path) -> Vec<Spec> {
     scan_packages(root, &packages_not_running(root))
 }
 
-fn scan_packages(root: &Path, not_running: &HashMap<PathBuf, Result<bool, String>>) -> Vec<Spec> {
+pub(crate) fn scan_packages(root: &Path, not_running: &HashMap<PathBuf, Result<bool, String>>) -> Vec<Spec> {
     let mut out = Vec::new();
     scan_units(&root.join("flows"), "default", Kind::Flow, &mut out);
     scan_units(&root.join("connectors"), "default", Kind::Connector, &mut out);

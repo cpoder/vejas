@@ -3434,6 +3434,30 @@ impl Engine {
         }
         problems
     }
+    /// The invokes that no run could answer, in the words of the run: a
+    /// service that is not there, that its package does not export, or that
+    /// loads for no call. One whose file does not parse is left to the check of
+    /// that file.
+    pub fn unanswered_invokes(&mut self, prog: &Program) -> Vec<String> {
+        let mut said = Vec::new();
+        for name in &prog.invokes {
+            let why = match self.resolve(name) {
+                Err(why) => why,
+                Ok((pkg, svc)) => {
+                    let path = self.pkg_dir(&pkg).join("services").join(format!("{svc}.vjs"));
+                    if std::fs::read_to_string(path).is_ok_and(|src| parse(&src).is_err()) {
+                        continue;
+                    }
+                    match self.service(&pkg, &svc) {
+                        Ok(_) => continue,
+                        Err(why) => why,
+                    }
+                }
+            };
+            said.push(format!("invoke {name}: {why}"));
+        }
+        said
+    }
     /// A warning for each name that a service called as a statement gives and
     /// that is a constant of the calling file, which keeps its own.
     pub fn kept_constants(&mut self, prog: &Program) -> Vec<String> {

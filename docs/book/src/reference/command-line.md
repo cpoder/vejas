@@ -6,6 +6,7 @@ and ends. No command starts a runtime or connects to the bus.
 
 | Command | What it does |
 |---|---|
+| `check [<dir>]` | [Checks a whole workspace](#checking-a-workspace), `VEJAS_ROOT` or else the current folder when none is given. |
 | `vjs-check <file>...` | Checks each VejasScript file: its text, the arguments of the systems it invokes, and what its emits set that a sink of its project would not send. Says `ok`, or the error. |
 | `vpl-check <file>...` | Checks each detect as its unit loads it: `ok`, or the refusal. The engine's warnings come before the `ok`, on stderr. |
 | `vjs-run <file> <input.json>` | Runs a flow once on an input and prints its emits, which are not sent. The systems it invokes are called for real, with their credentials. |

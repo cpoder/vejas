@@ -14,8 +14,8 @@ use vejas_connector::settings::letters_apart;
 use crate::canary::envelope_given;
 use crate::detects::check_detect;
 use crate::files::checked_script;
-use crate::units::{pkg_of_path, project_of, vejas_root};
-use crate::{secrets, vjs};
+use crate::units::{clean_root, pkg_of_path, project_of, vejas_root};
+use crate::{secrets, vjs, workspace};
 
 /// What the arguments ask for.
 #[derive(Debug, PartialEq)]
@@ -24,6 +24,7 @@ pub(crate) enum Command {
     VplCheck(Vec<PathBuf>),
     VjsRun { flow: PathBuf, input: PathBuf },
     VjsTest(PathBuf),
+    Check(PathBuf),
     SecretPattern,
     Version,
     Help,
@@ -43,6 +44,15 @@ struct Row {
 }
 
 const TABLE: &[Row] = &[
+    Row {
+        names: &["check"],
+        arguments: &["[<dir>]"],
+        does: "checks a whole workspace, VEJAS_ROOT when no folder is given",
+        of: |mut dir| {
+            let given = dir.pop().map(|dir| clean_root(&dir.to_string_lossy()));
+            Command::Check(given.unwrap_or_else(vejas_root))
+        },
+    },
     Row {
         names: &["vjs-check"],
         arguments: &["<file>..."],
@@ -148,6 +158,7 @@ impl Command {
             Command::VplCheck(files) => return check(&files, |_, src| check_detect(src)),
             Command::VjsRun { flow, input } => return ended(vjs_run(&flow, &input)),
             Command::VjsTest(dir) => return ended(vjs_test(&dir)),
+            Command::Check(root) => return workspace::check(&root),
             // The one pattern of credential names, which the panel masks with:
             // the admission lint (ADR-0017) reads it here.
             Command::SecretPattern => println!("{}", secrets::SECRET_KEY_PATTERN),
