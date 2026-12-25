@@ -192,11 +192,19 @@ pub(super) fn rebuild(
     let goes_on = || RUNNING.load(Ordering::SeqCst) && !handle.stop.load(Ordering::SeqCst) && !lost_lease();
     let again = Again { js, stream, filters, now, to, goes_on: &goes_on };
     let grace = unit.settings.idle_grace;
+    let last = again.last_of_each()?;
+    // counted back from the unit's own last message: the stand can be on
+    // another subject's, hours later
+    let own = last.iter().copied().max().flatten();
+    if own.is_none() {
+        let (_, whole) = since(reach, grace.unwrap_or_default(), place.stand.stored.or(taken_at), &now);
+        if to == 0 || whole {
+            eprintln!("[vejas] {name}: {why}: {stream} holds none of its messages up to seq {to}: it starts with nothing to have back");
+            return Ok(None);
+        }
+    }
     // with no grace, a source that is silent holds the rule where it was
-    let stored = match place.stand.stored.or(taken_at) {
-        Some(stored) if grace.is_none() => again.last_of_each()?.into_iter().min().flatten().map(|last| last.min(stored)),
-        stored => stored,
-    };
+    let stored = if grace.is_none() { last.into_iter().min().flatten() } else { own };
     let (start, whole) = since(reach, grace.unwrap_or_default(), stored, &now);
     let at = match start {
         Some(nanos) => format!("what it stored since {}", iso8601_utc(u64::try_from(nanos / 1_000_000_000).unwrap_or(0))),
