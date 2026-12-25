@@ -227,7 +227,8 @@ pub(crate) fn watch_what_waits(registry: &Registry) {
     let url = vejas_connector::bus_url!();
     let stream = &names::here().stream;
     let mut js = None;
-    let mut pause = LOOK_EVERY;
+    // the units make the stream as they start: until it is seen, look again soon
+    let mut pause = Duration::from_secs(1);
     while RUNNING.load(Ordering::SeqCst) {
         if js.is_none() {
             js = bus::connect(&url).ok().map(|bus| bus.jetstream());

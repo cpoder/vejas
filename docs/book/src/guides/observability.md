@@ -100,7 +100,10 @@ no limit on the stream, none of this is there.
 What to know when you read them:
 
 - A message that a unit has in hand is not lost when the stream lets go of it:
-  the unit has it. Only what it was not given counts.
+  the unit has it. Only what it was not given counts. A message in hand is in
+  the runtime's memory: one that the stream let go of meanwhile is lost if the
+  runtime stops before it is sent. The line said at half of the age limit is the
+  warning for it.
 - A consumer that no declared unit has, one of a unit that was removed or
   switched off, goes by its own name (`flow_orders`). A consumer that a unit
   keeps for a subject that it reads no more is counted with that unit;
