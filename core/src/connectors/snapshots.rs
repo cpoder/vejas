@@ -354,9 +354,9 @@ fn encode(snap: &Snapshot) -> Vec<u8> {
 
 /// A snapshot from what is stored. A header without `stream_created`, or
 /// without `stored`, of a snapshot taken before snapshots said it, reads as
-/// None, and so does one without `told`, which every snapshot taken now says; one without `era` reads as the first,
-/// one without `looked` as 0, and one without `fed` as one whose engine was
-/// fed the message at `seq`.
+/// None, and so does one without `told`, which every snapshot taken now says;
+/// one without `era` reads as the first, one without `looked` as 0, and one
+/// without `fed` as one whose engine was fed the message at `seq`.
 fn decode(bytes: &[u8]) -> Result<Snapshot, String> {
     let nl = bytes
         .iter()

@@ -24,7 +24,8 @@
 #   D8 absence        "no acknowledgement within 5s" is raised on subjects that
 #                     go silent after the order, and not for an order acked
 #   D9 absence, kill  an absence the unit was waiting out when killed -9 is
-#                     still raised after the restart (from the snapshot)
+#                     still raised after the restart (from the snapshot), and an ack
+#                     read before its order, across a restart, answers it
 #   D10 and / or      `and` waits for two steps in either order, `or` for either
 #                     of two, and a pattern one event completes emits at once
 #   D11 timers        a detect of `timer(1s)` alone publishes beats on the bus, on
@@ -566,6 +567,26 @@ import json, sys
 alerts=[json.loads(l) for l in open(sys.argv[1]) if l.startswith("{")]
 assert [a["order"] for a in alerts]==["o-1","o-3"], alerts
 PY
+kill "$SUB_PID" 2>/dev/null; pkill -f "[s]ub vxt.unacked" 2>/dev/null
+# The orders lag ten minutes behind the acks, so an ack is read before the order
+# it answers. The unit is stopped and started between the two.
+( timeout 60 "$NATS" -s "$URL" sub vxt.unacked --raw > "$WORK/unacked-late.txt" 2>/dev/null ) & SUB_PID=$!
+sleep 0.5
+before=$(processed detect:unacked); before=${before:-0}
+shop ack Ack 22:00:01 o-4
+shop ack Ack 22:10:00 o-0
+deadline=$((SECONDS+5)); while [ "$SECONDS" -lt "$deadline" ]; do now=$(processed detect:unacked); [ $(( ${now:-0} - before )) -ge 2 ] && break; sleep 0.1; done
+kill "$RT_PID"; wait "$RT_PID" 2>/dev/null; RT_PID=""
+start_rt
+shop order Order 22:00:00 o-4
+shop order Order 22:00:00 o-5
+deadline=$((SECONDS+20)); while [ "$SECONDS" -lt "$deadline" ]; do grep -q '"o-5"' "$WORK/unacked-late.txt" && break; sleep 0.2; done
+sleep 1.5
+python3 - "$WORK/unacked-late.txt" <<'PY2' && ok "an ack read before its order, across a restart: only the order without an ack is raised" || bad "ack read first: $(cat "$WORK/unacked-late.txt")"
+import json, sys
+alerts=[json.loads(l) for l in open(sys.argv[1]) if l.startswith("{")]
+assert [a["order"] for a in alerts]==["o-5"], alerts
+PY2
 kill "$SUB_PID" 2>/dev/null; pkill -f "[s]ub vxt.unacked" 2>/dev/null
 
 echo "── D5 a stateful sequence survives kill -9 (snapshot, resume by sequence)"
