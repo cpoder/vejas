@@ -101,20 +101,43 @@ Operational notes that matter:
   bridge shows a password.
 - A holder of an AMQP source's lease that is cut from its broker keeps the
   lease, so a stand-by that could reach the broker does not read meanwhile.
-- **AMQP refusals**: a source gives a
-  message the bus can never store (over `max_payload` or a stream's own
-  size limit, a sealed stream) back to RabbitMQ with `basic.reject` and no
-  requeue, and writes a dead letter without the body: queue, `message_id`,
-  size and reason. A message that fits only without its headers goes
-  without them, and the log says so once. A refusal that may clear (a full
-  stream, no leader) sends the message back to its queue after a pause that
-  doubles up to 30 s.
+- **The AMQP source** reads `VEJAS_AMQP_QUEUE`, required, as its owner made
+  it: a classic or a quorum queue, with any arguments. It declares it
+  passively, so it makes no queue and changes none, and one that is not there
+  stops the start. It takes 64 messages at most before it acks them
+  (`basic.qos`), and each is acked once the stream stored it.
+  - A refusal that may clear (a full stream, no leader) keeps the message in
+    hand: it is tried again after a pause that doubles up to 30 s, and nothing
+    behind it goes before it. At a stop, or when the lease is lost, the
+    connection closes and the broker puts back what was not acked, where it
+    was. RabbitMQ closes a channel that holds a message unacked for its
+    `consumer_timeout` (30 minutes by default): the source then opens it again,
+    and a message stored meanwhile may be stored twice.
+  - A message the bus can never store (over `max_payload` or a stream's own
+    size limit, a sealed stream) goes back to RabbitMQ with `basic.reject` and
+    no requeue, and is a dead letter without the body: queue, `message_id`,
+    size and reason. A message that fits only without its headers goes without
+    them, and the log says so once.
+  - A source that takes over a lease while the broker is down tries again, as
+    a source that ran does. After five connections lost in a row without one
+    message stored, the line says which queue, and that its first message may
+    be one that the client cannot read.
+- **What an AMQP message says** goes on the bus as headers: its application
+  headers, and `content-type`, `content-encoding`, `amqp-correlation-id`,
+  `amqp-reply-to`, `amqp-type`, `amqp-app-id`, `amqp-expiration`,
+  `amqp-priority` and `amqp-user-id` for the properties of those names. A sink
+  sends each of them as the property when a flow sets it, except
+  `amqp-user-id`: the broker takes a message's user from nobody but the user
+  that is connected. A number in an application header goes as its digits, a
+  list or a table as JSON, bytes as `hex:` and their hexadecimal, and so does
+  any string or property that is not UTF-8. A header the bus cannot hold (a
+  name of the bus's or the runtime's, a line break or a space at an end of its
+  value, no value, or the name of a property the message has) stays in AMQP,
+  and the log names it once.
 - **Give the queues Vejas reads a dead-letter exchange**, so that RabbitMQ
-  keeps the body of a message the source rejects. Set it with a policy:
-  `rabbitmqctl set_policy vejas-dlx '^orders$' '{"dead-letter-exchange":"orders.dlx"}' --apply-to queues`.
-  The `x-dead-letter-exchange` queue argument stops the source at start: it
-  declares its queue without arguments, and RabbitMQ refuses a declare
-  whose arguments differ (406 PRECONDITION_FAILED). Bind the exchange to
+  keeps the body of a message the source rejects, with a policy
+  (`rabbitmqctl set_policy vejas-dlx '^orders$' '{"dead-letter-exchange":"orders.dlx"}' --apply-to queues`)
+  or with the queue's `x-dead-letter-exchange` argument. Bind the exchange to
   another queue than the one the source reads.
 - **A record's headers in `kafka-in`** (ADR-0044, point 4) go on the bus in
   order. A header with a null value goes with an empty value, and the hop
