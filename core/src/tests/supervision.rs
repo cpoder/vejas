@@ -45,6 +45,21 @@ fn a_unit_owns_the_consumers_its_metadata_names_and_its_durable() {
     assert_eq!(names("detect:pkg:x", "detect_pkg_x"), ["detect-pkg_x-3-cc"]);
     assert_eq!(names("detect:pkg_x", "detect_pkg_x"), ["detect_pkg_x"]);
     assert!(names("detect:other", "detect_other").is_empty());
+    // only a version with state holds what a consumer acked: a durable of a
+    // subject is one of a unit without state
+    let of_subject = vejas_connector::durable::of_subject("detect_seq", "vx.a");
+    let acked = |name: &str| {
+        json!({"name": name, "ack_floor": {"consumer_seq": 4, "stream_seq": 40},
+               "config": {"metadata": {"vejas_unit": "detect:seq"}}})
+    };
+    let held: Vec<(String, bool)> = unit_consumers(&[acked(&of_subject), acked("detect-seq-1-bb")], "detect:seq", "detect_seq")
+        .into_iter()
+        .map(|c| (c.name, c.held))
+        .collect();
+    assert_eq!(held.len(), 2);
+    for (name, held) in held {
+        assert_eq!(held, name != of_subject, "{name}");
+    }
 }
 
 /// Two units whose names give the same durable are both refused at load
@@ -189,6 +204,15 @@ fn what_an_attempt_took_goes_back_within_a_second() {
     assert_eq!(pause_plan(false, s(1)), (s(1), s(0)));
     assert_eq!(pause_plan(false, s(4)), (s(1), s(3)), "given back after a second, then the backoff's rest");
     assert_eq!(pause_plan(false, s(30)), (s(1), s(29)));
+}
+
+/// A flow or a connector that ran for a minute starts again a second after
+/// it fails, however long it waited before.
+#[test]
+fn a_unit_that_ran_a_minute_starts_again_after_a_second() {
+    let s = Duration::from_secs;
+    assert_eq!(after_a_run(s(30), s(59)), s(30));
+    assert_eq!(after_a_run(s(30), s(60)), s(1));
 }
 
 /// The suspect rule of a detect unit (ADR-0015, Amendment D): a message is

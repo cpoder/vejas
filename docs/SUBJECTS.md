@@ -90,9 +90,62 @@ subject would hijack request/reply with its pub-ack). Specification:
 
 The runtime keeps its own records on three more sibling roots, each in a
 stream of its own, so no flow consumes them by accident: `vxdlq.>` for dead
-letters (`VEJAS_DLQ`, ADR-0015), `vxaudit.>` for the promote audit trail
-(`VEJAS_AUDIT`, ADR-0018) and `vxtrace.<trace id>` for the trace record
-(`VEJAS_TRACES`, ADR-0034), one subject per trace.
+letters (`<stream>_DLQ`, ADR-0015), `vxaudit.>` for the promote audit trail
+(`<stream>_AUDIT`, ADR-0018) and `vxtrace.<trace id>` for the trace record
+(`<stream>_TRACES`, ADR-0034), one subject per trace.
+
+## Durable consumers
+
+The runtime's flows, sinks, `kafka-out` and detect units without state read
+the bus stream through durable consumers that the instances of a deployment
+share. An instance never changes what one of them reads, so two versions of a
+unit, as a rolling deploy runs them, each read their own subjects. (The sinks
+of the AMQP and IBM MQ bridges, processes of their own, give their durable the
+subject of the day.)
+
+- A unit's own durable is its name with `_` for `:` and `.` (and for `-`, a
+  connector's): `flow_orders`, `detect_shop_pairs`, `connector_crm_out`. It
+  is made when the unit has no durable on the bus, one for all the subjects
+  the unit reads then.
+- A subject that none of the unit's durables reads gets one of its own,
+  `<kind>-<name>-<12 hex>`: the kind and name of the durable above, then the
+  low 48 bits of the FNV-1a of the subject (`flow_orders` reading `vx.a`:
+  `flow-orders-b3011a2e0b62`). It starts after where the unit stands. That is
+  asked for each part of the subject that a durable of the unit reads, a
+  wildcard included: a part is read as far as the furthest of the durables
+  that read all of it, which is the stream's end for one that has nothing left
+  and was asked for messages or made 30 seconds ago or more, else its last ack
+  (or where it was made, if it acked nothing). The new durable starts
+  after the part that is read the least, or after the furthest of all the
+  unit's durables when none reads any of the subject. Its metadata names the
+  unit (`vejas_unit`, NATS 2.10 or newer).
+- A durable whose subject the unit does not read any more keeps its place,
+  and a unit that reads that subject again goes on from there. The log says
+  so at a start of a version that reads a durable of a subject, when no pull
+  waits on the one that is kept and nothing was delivered nor acked there for
+  a minute. After going back to the first version, which reads the unit's own
+  durable alone, `nats consumer ls <stream>` shows what is left of the other.
+  `nats consumer rm <stream> <name>` forgets it, once no instance runs the
+  version that reads it. A detect unit with state deletes the durables of the
+  version without, and the places kept with them.
+- The unit's own durable of several subjects is read by a version that wants
+  them all, unless another durable of the unit read one of them further, and no
+  pull waits on the own one and nothing was delivered nor acked there for a
+  minute. Then each of its subjects has a durable of its own, the one that is
+  there or a new one that starts by the rule above, and the own one is kept.
+- A durable that is removed by hand is made again by the rule above: when
+  another durable of the unit is read to the end, at the stream's end, so what
+  came on its subject in between is read by nobody. To have a flow or a sink
+  read its subjects again, stop it and remove all its durables.
+
+A NATS user with a publish allow-list needs, for these units (`<stream>` is
+`VEJAS` by default): `$JS.API.CONSUMER.INFO.<stream>.*`,
+`$JS.API.CONSUMER.DURABLE.CREATE.<stream>.*`,
+`$JS.API.CONSUMER.MSG.NEXT.<stream>.*`, `$JS.ACK.<stream>.*.>`,
+`$JS.API.STREAM.INFO.<stream>` and `$JS.API.CONSUMER.NAMES.<stream>`.
+Without the last one a unit reads as if it had no durable of a subject beside
+its own, and says so once. A rule of permissions cannot name the durables of
+one unit alone: their names differ in one token.
 
 ## Sending outside the root
 
@@ -146,11 +199,20 @@ again.
 A deployment is its stream (`VEJAS_STREAM`) and its subject root
 (`VEJAS_SUBJECT_ROOT`): give each one its own of both. They name everything it
 keeps: the buckets `<stream>_LEASES`, `<stream>_OFFSETS`,
-`<stream>_DETECT_STATE`, `<stream>_VERSIONS`, `<stream>_PROPOSALS` and
-`<stream>_SEEN_…`, and the streams `<stream>_DLQ` on `<root>dlq.>`,
+`<stream>_DETECT_STATE`, `<stream>_VERSIONS`, `<stream>_PROPOSALS`,
+`<stream>_RUNS` and `<stream>_SEEN_…`, and the streams `<stream>_DLQ` on `<root>dlq.>`,
 `<stream>_AUDIT` on `<root>audit.>` and `<stream>_TRACES` on `<root>trace.>`.
+A NATS user with a list of permissions needs, for the runs of a flow's message,
+`$KV.<stream>_RUNS.>` and `$JS.API.*` on `KV_<stream>_RUNS`: without them
+deliveries are counted.
 A `VEJAS_` stream of records that already holds a deployment's subjects stays
 the one it uses.
+
+A stream whose deployment changed its root gains the subjects of the new one and
+keeps those of the former one. To remove them, list every subject the stream has
+to keep: `nats stream edit <stream> --subjects <subject>,<subject>` (for the
+dead letters of the default stream under the root `a`,
+`nats stream edit VEJAS_DLQ --subjects 'adlq.>'`).
 
 ## Events the platform publishes
 

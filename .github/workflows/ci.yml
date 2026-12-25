@@ -47,6 +47,9 @@ jobs:
       - name: An object store lists its objects with their metadata and deletes one, against a real server (a detect unit's snapshots, where each stands)
         run: cargo test --manifest-path sdk/Cargo.toml objects_ -- --ignored
 
+      - name: The last records of a subject are found however many of others came after them, against a real server (ADR-0018)
+        run: cargo test --manifest-path sdk/Cargo.toml the_last_records -- --ignored
+
       - name: A bus of its own closes its connection once nothing holds it, against a real server
         run: cargo test --manifest-path sdk/Cargo.toml closes_its_connection -- --ignored
 
@@ -132,6 +135,9 @@ jobs:
       - name: http-in over a socket, each test with a real server of its own
         run: cargo test --manifest-path core/Cargo.toml http_in::tests -- --ignored
 
+      - name: What a flow keeps of a message on the bus, against a real server (ADR-0015, ADR-0040)
+        run: "cargo test --manifest-path core/Cargo.toml flows:: -- --ignored --test-threads=1"
+
       - name: The vendored tiny_http's own tests (third_party/tiny_http/README.md)
         run: cargo test --lib --manifest-path third_party/tiny_http/Cargo.toml
 
@@ -167,6 +173,17 @@ jobs:
 
       - name: With an argument the binary runs that command or says what it did not understand, and ends
         run: e2e/command-line.sh
+
+      - name: Install NATS (CLI)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R nats-io/natscli -p '*linux-amd64.zip' -O nc.zip
+          unzip -q nc.zip && sudo mv nats-*-linux-amd64/nats /usr/local/bin/
+          rm -rf nc.zip nats-*-linux-amd64
+
+      - name: No secret is in what the runtime writes of what fails (e2e/no-secret-said.sh)
+        run: e2e/no-secret-said.sh
 
       # Every script in the repo — bundled flows/services/connectors AND every
       # example (.vjs and .vjs.example, nested dirs included) — must parse.
@@ -272,6 +289,8 @@ jobs:
         run: e2e/offset-resume.sh
       - name: An exec unit's stop reaches its whole command, on a reload, a SIGTERM and a SIGINT
         run: e2e/exec-stop.sh
+      - name: An exec source loses no record, and each caller of exec-rpc has its own answer (e2e/exec-drivers.sh)
+        run: e2e/exec-drivers.sh
       - name: One reload runs at a time, and one supervisor reads a durable consumer at a time
         run: e2e/reload-serial.sh
       - name: One of two runtimes runs a singleton, and hands it over on a kill -9 and on a stop (ADR-0020, ADR-0044 point 2)
@@ -347,8 +366,12 @@ jobs:
         run: e2e/public-mode.sh
       - name: A flow holds its source while a system is down (ADR-0040)
         run: e2e/flow-holds.sh
+      - name: The runs of a flow's message are counted, and one that ends the process becomes a dead letter (ADR-0015)
+        run: e2e/flow-runs.sh
       - name: A sink holds its messages while its system is down (ADR-0040)
         run: e2e/sink-holds.sh
+      - name: Two versions of a unit each read their own subjects, and lose none (ADR-0020)
+        run: VEJAS_BIN=core/target/release/vejas-runtime e2e/subject-change.sh
       - name: mqtt-in reads what its session kept, and each instance's mqtt-out has its own session (ADR-0025)
         run: e2e/mqtt.sh
       - name: A detect unit's engine losses are counted and said

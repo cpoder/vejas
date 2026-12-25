@@ -218,7 +218,7 @@ impl Table {
             for reference in sharing {
                 let others: Vec<String> = sharing.iter().filter(|other| *other != reference).map(|other| format!("{other:?}")).collect();
                 let why = format!(
-                    "secret {reference:?} and {} read one environment variable, {variable}: write them the same way",
+                    "secret {reference:?} and {} read one environment variable, {variable}, and must be written the same way",
                     others.join(", ")
                 );
                 clashes.insert((*reference).clone(), why);

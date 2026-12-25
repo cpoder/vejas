@@ -81,7 +81,16 @@ What keeps the rule real, rather than aspirational:
   travel or a canary replays, a proposal's evidence and a connector test's
   detail leave the runtime with credential-named keys and pairs masked and
   every value a secret store handed out taken out, for the panel and for
-  agents alike. The panel masks what it shows on top of that.
+  agents alike. The panel masks what it shows on top of that. The runtime's
+  log, the `last_error` of a letter and an answer that says an error are
+  masked the same way.
+- **An error tells no more of a value than it must.** An error of a flow's
+  code quotes a text, 40 characters at most, when the flow read it by a path
+  (`order.status`, `event["status"]`) none of whose names reads as a
+  credential's. Any other text is told by its size, `a text of 22
+  characters`, a list or a document by its count. The rule reads names: a
+  credential copied into a variable of another name is quoted, and taken out
+  only if a store handed it out.
 - **Pairs.** In a trace record and in what the runtime shows, a value whose
   sibling names a credential is masked too: `{"name": "Authorization", "value": "…"}` in a header list,
   `{"name": "DB_PASSWORD", "value": "…"}` in an environment list,

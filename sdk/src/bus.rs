@@ -132,6 +132,8 @@ struct Link {
     inbox: String,
     next_id: AtomicU64,
     waiting: Arc<Waiting>,
+    /// What the server said it refuses this user: its permissions errors.
+    refusals: Arc<Mutex<Vec<String>>>,
     /// The task that hears the inbox. Its subscription holds the connection
     /// open: it ends with the link.
     hearing: tokio::task::JoinHandle<()>,
@@ -150,13 +152,28 @@ impl Drop for Link {
 
 impl Link {
     async fn open(servers: Vec<ServerAddr>) -> Result<Arc<Link>, String> {
+        let refusals: Arc<Mutex<Vec<String>>> = Arc::default();
+        let heard_refused = refusals.clone();
         let client = with_url_credentials(ConnectOptions::new(), &servers)
             .name("vejas-runtime")
-            .event_callback(|event| async move {
-                match event {
-                    Event::Connected | Event::Closed => {}
-                    Event::Disconnected => eprintln!("[bus] disconnected, reconnecting"),
-                    other => eprintln!("[bus] {other}"),
+            .event_callback(move |event| {
+                let refusals = heard_refused.clone();
+                async move {
+                    match event {
+                        Event::Connected | Event::Closed => {}
+                        Event::Disconnected => eprintln!("[bus] disconnected, reconnecting"),
+                        other => {
+                            let said = other.to_string();
+                            eprintln!("[bus] {said}");
+                            // one of each, and only those `consumer_names` asks about
+                            if said.contains("CONSUMER.NAMES.") {
+                                let mut all = refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if !all.contains(&said) {
+                                    all.push(said);
+                                }
+                            }
+                        }
+                    }
                 }
             })
             .connect(servers)
@@ -187,8 +204,16 @@ impl Link {
             inbox,
             next_id: AtomicU64::new(0),
             waiting,
+            refusals,
             hearing,
         }))
+    }
+
+    /// Whether the server said that this user may not publish on `subject`.
+    fn refused(&self, subject: &str) -> bool {
+        let quoted = format!("\"{subject}\"");
+        let all = self.refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        all.iter().any(|said| said.contains("Publish") && said.contains(&quoted))
     }
 
     fn up(&self) -> bool {
@@ -1090,6 +1115,13 @@ impl Subscription {
             None => Err("subscription closed".into()),
         }
     }
+
+    /// Ask for nothing more. What was already on its way is still given by
+    /// [`Subscription::next_timeout`], which then says the subscription is
+    /// closed.
+    pub fn drain(&mut self) -> Result<(), String> {
+        wait(sent(self.sub.drain()))
+    }
 }
 
 /// A message off the bus.
@@ -1267,6 +1299,17 @@ impl Message {
     /// it and goes on, so that a replay runs again only where the letter died.
     pub fn replay_elsewhere(&self, unit: &str) -> bool {
         self.replay_for().is_some_and(|u| u != unit)
+    }
+
+    /// The consumer that gave the message out, as its ack names it.
+    pub fn consumer(&self) -> Option<&str> {
+        let tokens: Vec<&str> = self.reply.as_deref()?.strip_prefix("$JS.ACK.")?.split('.').collect();
+        let at = match tokens.len() {
+            7 => 1,
+            n if n >= 9 => 3,
+            _ => return None,
+        };
+        Some(tokens[at])
     }
 
     /// The JetStream delivery behind this message, if it is one.
@@ -1615,6 +1658,9 @@ pub struct Puller {
     /// The stream and name of an ephemeral consumer, deleted with this handle.
     owned: Option<(String, String)>,
     js: JetStream,
+    /// Of a consumer made by [`JetStream::pull_ephemeral`]: how many messages
+    /// of its filter the stream held from its start as it was made.
+    pending: u64,
 }
 
 /// A pull request, as its puller knows it.
@@ -1640,6 +1686,10 @@ impl Asked {
 }
 
 impl Puller {
+    pub fn pending(&self) -> u64 {
+        self.pending
+    }
+
     /// Send one pull request and return its round. The request leaves now, and
     /// the messages come back one by one as they arrive.
     ///
@@ -1933,6 +1983,9 @@ pub struct StreamConfig {
     pub discard: Discard,
     pub allow_rollup: bool,
     pub deny_delete: bool,
+    /// How long the stream drops a copy of a message by its `Nats-Msg-Id`.
+    /// Sent only when set, as `max_bytes` is.
+    pub duplicate_window: Duration,
 }
 
 impl StreamConfig {
@@ -1944,9 +1997,19 @@ impl StreamConfig {
             name: name.to_string(),
             subjects: vec![format!("{subj_root}.>")],
             max_age: bus_max_age().unwrap_or_default(),
+            duplicate_window: duplicate_window(crate::pull::ack_wait()),
             ..Default::default()
         }
     }
+}
+
+/// The duplicate window of a stream the runtime makes for its subjects: six
+/// ack waits, two minutes at least. A message is delivered for the fifth time
+/// four ack waits after the first, and what a run emits again is then still a
+/// copy. `ack_wait`: zero for the server's 30 s.
+fn duplicate_window(ack_wait: Duration) -> Duration {
+    let ack_wait = if ack_wait.is_zero() { Duration::from_secs(30) } else { ack_wait };
+    (ack_wait * 6).max(Duration::from_secs(120))
 }
 
 /// How long the runtime's stream keeps a message, when the operator said so:
@@ -2446,32 +2509,9 @@ impl JetStream {
         if config.name == names::here().stream {
             crate::carry::ran_before(self).map_err(|why| (None, why))?;
         }
-        let discard = match config.discard {
-            Discard::Old => "old",
-            Discard::New => "new",
-        };
-        let mut body = json!({
-            "name": config.name,
-            "subjects": config.subjects,
-            "max_msgs": config.max_msgs,
-            "max_msgs_per_subject": config.max_msgs_per_subject,
-            "max_age": config.max_age.as_nanos() as u64,
-            "discard": discard,
-            "retention": "limits",
-            "storage": "file",
-        });
-        if config.max_bytes != 0 {
-            body["max_bytes"] = json!(config.max_bytes);
-        }
-        if config.allow_rollup {
-            body["allow_rollup_hdrs"] = json!(true);
-        }
-        if config.deny_delete {
-            body["deny_delete"] = json!(true);
-        }
         self.api_coded(
             format!("STREAM.CREATE.{}", config.name),
-            body.to_string().into(),
+            create_body(config).to_string().into(),
         )?;
         self.0.stream_made(&config.name, &config.subjects);
         Ok(())
@@ -2730,6 +2770,38 @@ impl JetStream {
         max_ack_pending: Option<i64>,
         metadata: &[(&str, &str)],
     ) -> Result<(), String> {
+        self.consumer_with(stream, durable, filters, ack_wait, start_seq, max_ack_pending, metadata, None)
+    }
+
+    /// The same, for a consumer that is not there yet: a server from 2.10 on
+    /// refuses one that is there with another config, which an older one
+    /// takes for an update.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_new_consumer(
+        &self,
+        stream: &str,
+        durable: &str,
+        filters: &[String],
+        ack_wait: Duration,
+        start_seq: Option<u64>,
+        max_ack_pending: Option<i64>,
+        metadata: &[(&str, &str)],
+    ) -> Result<(), String> {
+        self.consumer_with(stream, durable, filters, ack_wait, start_seq, max_ack_pending, metadata, Some("create"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn consumer_with(
+        &self,
+        stream: &str,
+        durable: &str,
+        filters: &[String],
+        ack_wait: Duration,
+        start_seq: Option<u64>,
+        max_ack_pending: Option<i64>,
+        metadata: &[(&str, &str)],
+        action: Option<&str>,
+    ) -> Result<(), String> {
         let mut config = json!({
             "durable_name": durable,
             "ack_policy": "explicit",
@@ -2754,7 +2826,11 @@ impl JetStream {
             [one] => config["filter_subject"] = Value::String(one.clone()),
             many => config["filter_subjects"] = Value::from(many.to_vec()),
         }
-        let body = json!({ "stream_name": stream, "config": config }).to_string();
+        let mut body = json!({ "stream_name": stream, "config": config });
+        if let Some(action) = action {
+            body["action"] = Value::from(action);
+        }
+        let body = body.to_string();
         let reply = self
             .api(
                 format!("CONSUMER.DURABLE.CREATE.{stream}.{durable}"),
@@ -2778,6 +2854,63 @@ impl JetStream {
     /// delivered and not had acked, those still to deliver (`num_pending`).
     pub fn consumer_info(&self, stream: &str, consumer: &str) -> Result<Value, String> {
         self.api(format!("CONSUMER.INFO.{stream}.{consumer}"), Bytes::new())
+    }
+
+    /// The same, None when the server has no consumer of that name: any other
+    /// error is the bus's, and is one.
+    pub(crate) fn consumer_info_if_any(&self, stream: &str, consumer: &str) -> Result<Option<Value>, String> {
+        match self.api_coded(format!("CONSUMER.INFO.{stream}.{consumer}"), Bytes::new()) {
+            Ok(info) => Ok(Some(info)),
+            Err((Some(CONSUMER_NOT_FOUND), _)) => Ok(None),
+            Err((_, what)) => Err(format!("consumer {consumer}: {what}")),
+        }
+    }
+
+    /// The names of the consumers of `stream`, None when the server refused
+    /// the permission to ask for them. Once refused, it is not asked again in
+    /// this process.
+    pub(crate) fn consumer_names(&self, stream: &str) -> Result<Option<Vec<String>>, String> {
+        let mut all: Vec<String> = Vec::new();
+        let subject = format!("$JS.API.CONSUMER.NAMES.{stream}");
+        let link = &self.shared().link;
+        loop {
+            if link.refused(&subject) {
+                return Ok(None);
+            }
+            let body = json!({ "offset": all.len() }).to_string();
+            // a refused request gets no answer: the refusal is heard on the
+            // connection, and ends the wait
+            let reply = wait(async {
+                let request = link.client.request(subject.clone(), body.into());
+                tokio::pin!(request);
+                loop {
+                    match timeout(Duration::from_millis(10), &mut request).await {
+                        Ok(reply) => break Some(reply),
+                        Err(_) if link.refused(&subject) => break None,
+                        Err(_) => {}
+                    }
+                }
+            });
+            let page = match reply.map(|reply| reply.map(|reply| answer_of(&reply.payload))) {
+                Some(Ok(Ok(page))) => page,
+                None => return Ok(None),
+                Some(_) if link.refused(&subject) => return Ok(None),
+                Some(Ok(Err((_, e)))) => return Err(format!("the consumers of {stream} cannot be listed: {e}")),
+                Some(Err(e)) => return Err(format!("the consumers of {stream} cannot be listed: {e}")),
+            };
+            let got = page["consumers"].as_array().map(Vec::as_slice).unwrap_or_default();
+            all.extend(got.iter().filter_map(|name| name.as_str().map(str::to_string)));
+            if got.is_empty() || all.len() as u64 >= page["total"].as_u64().unwrap_or(0) {
+                return Ok(Some(all));
+            }
+        }
+    }
+
+    /// Give a consumer the `config` it has with what was changed in it.
+    pub(crate) fn update_consumer(&self, stream: &str, consumer: &str, config: &Value) -> Result<(), String> {
+        let body = json!({ "stream_name": stream, "config": config }).to_string();
+        self.api(format!("CONSUMER.DURABLE.CREATE.{stream}.{consumer}"), body.into())
+            .map(|_| ())
     }
 
     /// How many messages a consumer has still to give out; None when the bus
@@ -2888,7 +3021,9 @@ impl JetStream {
             .as_str()
             .ok_or("the server named no consumer")?
             .to_string();
-        self.puller(stream, &name, Some((stream.to_string(), name.clone())))
+        let mut puller = self.puller(stream, &name, Some((stream.to_string(), name.clone())))?;
+        puller.pending = info["num_pending"].as_u64().unwrap_or(0);
+        Ok(puller)
     }
 
     fn puller(
@@ -2911,6 +3046,7 @@ impl JetStream {
             ended: Cell::new(0),
             link: shared.link.clone(),
             owned,
+            pending: 0,
             js: self.clone(),
         })
     }
@@ -2927,6 +3063,48 @@ impl JetStream {
     pub fn try_key_value(&self, config: &KvConfig) -> Result<Kv, String> {
         let _ = self.add_stream(&kv_stream(config));
         self.open_key_value(&config.bucket)
+    }
+
+    /// Change the number `key` holds in the bucket of `config`, none being
+    /// 0: what it held before. A count goes on the revision read, and one
+    /// that loses is read again once. The bucket is kept in `kept`; it is
+    /// made when it is not there, and opened once more when the one kept no
+    /// longer answers. All within `within`.
+    pub fn number(&self, kept: &mut Option<Kv>, config: &KvConfig, key: &str, change: Number, within: Duration) -> Result<u64, String> {
+        let shared = self.shared();
+        let (js, client) = (&shared.js, &shared.link.client);
+        let both = async {
+            let mut again = false;
+            loop {
+                let store = match kept.as_ref() {
+                    Some(kv) => kv.store.clone(),
+                    None => {
+                        let store = match js.get_key_value(config.bucket.clone()).await {
+                            Ok(store) => store,
+                            Err(_) => {
+                                let made = kv_stream(config);
+                                let ask = format!("$JS.API.STREAM.CREATE.{}", made.name);
+                                let reply = client.request(ask, create_body(&made).to_string().into()).await;
+                                let refused = reply
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|r| answer_of(&r.payload).map_err(|(_, why)| why));
+                                // another instance may have made it
+                                let opened = js.get_key_value(config.bucket.clone()).await;
+                                opened.map_err(|e| refused.err().unwrap_or_else(|| e.to_string()))?
+                            }
+                        };
+                        *kept = Some(Kv { store: store.clone(), js: js.clone() });
+                        store
+                    }
+                };
+                match change_number(&store, key, change).await {
+                    Ok(held) => return Ok(held),
+                    Err(e) if again => return Err(e),
+                    Err(_) => (*kept, again) = (None, true),
+                }
+            }
+        };
+        wait_for(within, both).unwrap_or_else(|| Err(format!("the bucket {} did not answer in {within:?}", config.bucket)))
     }
 
     /// Open a bucket, creating it with the limits of `config`, or bringing
@@ -2967,6 +3145,71 @@ impl JetStream {
     }
 }
 
+/// What [`JetStream::number`] does to the number of a key.
+#[derive(Clone, Copy, Debug)]
+pub enum Number {
+    /// One more, unless it has reached `most`.
+    Up { most: u64 },
+    /// This one, whatever it held; 0 comes back as what it held.
+    Set(u64),
+}
+
+async fn change_number(store: &kv::Store, key: &str, change: Number) -> Result<u64, String> {
+    let most = match change {
+        Number::Set(to) => return store.put(key, to.to_string().into()).await.map(|_| 0).map_err(|e| e.to_string()),
+        Number::Up { most } => most,
+    };
+    let last = store.entry(key).await.map_err(|e| e.to_string())?;
+    // a deleted key holds none, and its marker's revision is written over
+    let (held, revision) = match &last {
+        Some(entry) if entry.operation == kv::Operation::Put => {
+            (std::str::from_utf8(&entry.value).ok().and_then(|v| v.parse().ok()).unwrap_or(0), entry.revision)
+        }
+        Some(marker) => (0, marker.revision),
+        None => (0, 0),
+    };
+    if held < most {
+        store.update(key, (held + 1).to_string().into(), revision).await.map_err(|e| e.to_string())?;
+    }
+    Ok(held)
+}
+
+/// The body of a request that makes the stream of `config`.
+fn create_body(config: &StreamConfig) -> Value {
+    let discard = match config.discard {
+        Discard::Old => "old",
+        Discard::New => "new",
+    };
+    let mut body = json!({
+        "name": config.name,
+        "subjects": config.subjects,
+        "max_msgs": config.max_msgs,
+        "max_msgs_per_subject": config.max_msgs_per_subject,
+        "max_age": config.max_age.as_nanos() as u64,
+        "discard": discard,
+        "retention": "limits",
+        "storage": "file",
+    });
+    if config.max_bytes != 0 {
+        body["max_bytes"] = json!(config.max_bytes);
+    }
+    if config.allow_rollup {
+        body["allow_rollup_hdrs"] = json!(true);
+    }
+    if config.deny_delete {
+        body["deny_delete"] = json!(true);
+    }
+    // the server refuses a window longer than the age
+    let window = match config.max_age {
+        age if age.is_zero() => config.duplicate_window,
+        age => config.duplicate_window.min(age),
+    };
+    if !window.is_zero() {
+        body["duplicate_window"] = json!(window.as_nanos() as u64);
+    }
+    body
+}
+
 /// The stream behind a bucket, as the sync client made it.
 fn kv_stream(config: &KvConfig) -> StreamConfig {
     StreamConfig {
@@ -2992,7 +3235,7 @@ fn unlimited(n: i64) -> i64 {
 }
 
 /// The subject filters of a consumer's config, however it holds them.
-pub(crate) fn filters_of(config: &Value) -> Vec<String> {
+pub fn filters_of(config: &Value) -> Vec<String> {
     match config.get("filter_subjects").and_then(Value::as_array) {
         Some(all) => all
             .iter()
@@ -3304,6 +3547,13 @@ fn utc(text: &str) -> Option<std::time::SystemTime> {
     let days = u64::try_from(era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468).ok()?;
     let nanos = format!("{fraction:0<9}")[..9].parse::<u32>().ok()?;
     Some(std::time::UNIX_EPOCH + Duration::new(days * 86_400 + hour * 3_600 + minute * 60 + second, nanos))
+}
+
+/// How long before the server answered `info` the time `at` was, one of those
+/// the answer holds. None without it, or without the time of the answer.
+pub(crate) fn age(info: &Value, at: &Value) -> Option<Duration> {
+    let at = utc(at.as_str()?)?;
+    Some(utc(info["ts"].as_str()?)?.duration_since(at).unwrap_or_default())
 }
 
 /// A time the server stamped, in nanoseconds since the epoch.
@@ -3980,6 +4230,22 @@ mod tests {
 /// Against a real server: each test starts a `nats-server` of its own, so that
 /// it can also kill it. Excluded from CI like every test that needs one. Run:
 /// `cargo test bus::live -- --ignored`. The lease tests start theirs here too.
+#[cfg(test)]
+mod window {
+    use super::*;
+
+    #[test]
+    fn a_runtimes_stream_drops_copies_for_six_ack_waits_two_minutes_at_least() {
+        let s = Duration::from_secs;
+        assert_eq!(duplicate_window(Duration::ZERO), s(180));
+        assert_eq!(duplicate_window(s(3)), s(120));
+        assert_eq!(duplicate_window(s(60)), s(360));
+        let config = StreamConfig { max_age: s(60), duplicate_window: s(180), ..Default::default() };
+        assert_eq!(create_body(&config)["duplicate_window"], json!(60_000_000_000_u64), "no longer than the age");
+        assert!(create_body(&StreamConfig::default()).get("duplicate_window").is_none());
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod live {
     use super::tests::Carried;

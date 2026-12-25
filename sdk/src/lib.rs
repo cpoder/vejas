@@ -33,16 +33,25 @@
 //! the hold. One that says `Lasting` of a system's trouble sends good
 //! messages to the dead-letter queue. A handler bounds every call it makes.
 
+// A line of this crate's log goes through the masks of its process (`said`):
+// this takes the place of the standard macro in every module below, which
+// stays written as it is.
+macro_rules! eprintln {
+    ($($line:tt)*) => { $crate::said::line(format_args!($($line)*)) };
+}
+
 pub mod bus;
 pub mod carry;
 pub mod clock;
 pub mod dlq;
+pub mod durable;
 pub mod envelope;
 pub mod hold;
 pub mod lease;
 pub mod names;
 pub mod offsets;
 pub mod pull;
+pub mod said;
 pub mod span;
 pub mod subject;
 pub mod trace;

@@ -418,8 +418,7 @@ pub(crate) fn letter_id(unit: &str, version: &str, stream: &str, mark: MessageMa
 }
 
 /// A dead letter whose id is [`letter_id`], written once
-/// (`connectors::to_dlq_once`): a detect unit's, and a flow's for a message
-/// it panicked on twice.
+/// (`connectors::to_dlq_once`): a detect unit's and a flow's.
 pub(crate) fn letter_once(js: &bus::JetStream, died: &connectors::Died, id: &str) -> Result<bool, String> {
     #[cfg(feature = "test-faults")]
     faults::letter()?;

@@ -2,6 +2,7 @@
 //! them.
 
 mod exec;
+mod exec_rpc;
 mod http_in;
 mod http_out;
 /// What an http-out sink sends of the headers a flow set (ADR-0043, point 3).
@@ -20,7 +21,8 @@ mod slack_out;
 mod timer;
 
 use crate::connectors::Driver;
-use exec::{ExecRpc, ExecSink, ExecSource, ExecStreamSource};
+use exec::{ExecSink, ExecSource, ExecStreamSource};
+use exec_rpc::ExecRpc;
 use http_in::HttpIn;
 use http_out::HttpOut;
 use http_poll::HttpPoll;

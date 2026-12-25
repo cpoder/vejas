@@ -77,14 +77,14 @@ emit "vx.orders.ready", {id: data.orderId, state: o.body.status}
   emits once.
 - `WHEN_DOWN = "dead-letter"` keeps the path a call took before the hold:
   the message comes back after `DELAY_MS` (1 s, at most an hour), until it
-  has been delivered `ATTEMPTS` times (3), and never past the five
-  deliveries of any message; then it is a dead letter. A secret store that
+  has run `ATTEMPTS` times (3), and never past the five runs of any
+  message; then it is a dead letter. A secret store that
   does not answer when the declaration is read takes that path whatever the
   service says.
 - A flow that knows what such a failure means writes the call in a `try`:
   its `catch` runs instead of the dead letter (ADR-0039): at once when the
   service does not try again; for a service that says `"dead-letter"`, on
-  the delivery that spends the attempts; for one that holds, when a person
+  the run that spends the attempts; for one that holds, when a person
   releases the held message. `e.status` holds the status the system
   answered, null when it gave none.
 - The error names no URL and no header, and is masked as the trace record
@@ -101,7 +101,7 @@ emit "vx.orders.ready", {id: data.orderId, state: o.body.status}
 - A message that comes back, on a second delivery or later, runs alone: what
   ran before it is settled first, and it is settled as soon as it ends. Emits
   the bus does not confirm then hold no other message, and at its fifth
-  delivery they make it a [dead letter](../guides/dlq-replay.md).
+  run they make it a [dead letter](../guides/dlq-replay.md).
 - A flow on the bus reads the declaration again at most once a second: an
   edit of it is picked up within that time, and a secret changed in its store
   within 30 seconds ([Secrets](secrets.md)). An `api` flow reads it at each
@@ -158,8 +158,8 @@ PROBE_MAX_MS = 60000
   the outage, and none became a dead letter.
 - A failure no later try changes ends the hold for that message: its catch
   runs, or it is a dead letter, and the flow goes on.
-- Probes are not deliveries: neither the five-delivery cap nor a catch's last
-  delivery fires during a hold. The message is told to the bus as still in
+- Tries during a hold are not runs of the message: neither the five-run cap nor
+  a catch's last run fires during a hold. The message is told to the bus as still in
   progress while it waits.
 - A flow that calls a service that holds takes one message at a time across
   all instances (`max_ack_pending = 1` on its consumer): while one holds a

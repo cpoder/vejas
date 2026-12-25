@@ -23,7 +23,7 @@ deployments on one bus each have their own of both
 | Detect units with state (`->`, windows, joins, timers) | **Exactly one runs**, under a lease | N instances would each see part of the events and lose matches |
 
 A singleton source takes a **lease** in a JetStream KV bucket
-(`VEJAS_LEASES`) before it runs:
+(`<stream>_LEASES`) before it runs:
 
 - **acquire** = atomic create-if-absent — exactly one instance wins.
 - **renew** = compare-and-set — a paused leader that wakes with a stale
@@ -71,13 +71,13 @@ its lease takes none of the next holder's messages: see
 In a cluster, a singleton never runs without its lease. When the bucket
 cannot be opened (the bus is connected but does not answer, say), the
 instance stands by, tries again every second, and says so once:
-`the bucket VEJAS_LEASES cannot be opened (…); in a cluster a singleton
+`the bucket <stream>_LEASES cannot be opened (…); in a cluster a singleton
 never runs without its lease`. Without `VEJAS_CLUSTER`, a single instance
 runs the unit without a lease, as it always has, and the log says `running
 unleased`. The IBM MQ and AMQP connectors follow the same rule, and after a
 lost lease they stand by again rather than exit. When the bucket is deleted
 while no instance holds a unit's key, the instance that stands by says
-`the bucket VEJAS_LEASES is gone, so no instance can take the lease: it is
+`the bucket <stream>_LEASES is gone, so no instance can take the lease: it is
 made again`, makes it again, and takes the key.
 
 ## Rolling a deploy with no loss
@@ -105,6 +105,40 @@ at once, and the instance exits. It waits `VEJAS_STOP_SECS` at most (5 by
 default), then names each unit still running. Give the orchestrator's own
 delay (`docker stop -t`, `terminationGracePeriodSeconds`) at least 5 s more
 than `VEJAS_STOP_SECS`. A second `SIGTERM` or `SIGINT` changes nothing.
+
+**A deploy that changes what a unit reads** (a flow's `source`, a sink's
+`SUBJECT`, the `.from()`s of a detect unit without state). The two versions
+run side by side, and each reads its own subjects: an instance never changes
+what a durable reads, and makes one more for a subject that none reads
+([Durable consumers](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#durable-consumers)).
+The new one starts after where the unit stands. The durable of the subject
+that is left keeps its place: a version put back goes on from there, and so
+reads what came meanwhile. On a subject that the other version read too, a
+version put back reads on where that one stopped, once no instance has read
+its own durable for a minute. A unit that comes back to a subject after a
+month reads that month. Once you will not go back, forget the place with
+`nats consumer rm`, as the log says, once no instance runs the version that reads
+it. A detect unit with state deletes the durables of the version without, and
+the places kept with them. A durable removed by hand is made again, at the
+stream's end when another of the unit is read to the end
+([Durable consumers](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#durable-consumers)).
+A durable made for several `.from()`s, at a unit's first start or by an earlier
+release, is read only by a version that reads them all. A version
+that reads fewer has a durable of its own for each, and what both versions read
+is judged by both while they run side by side. The same holds for a subject
+and a wildcard: while a version that reads `vx.in.a` and one that reads
+`vx.in.*` run side by side, a message of `vx.in.a` is run by each. Their
+emits have the same ids, so the stream keeps one when both come within its
+duplicate window (two minutes by default, with `VEJAS_EMIT_IDS` on); a
+sink's system gets the message twice, and a service is called by each. A new
+durable starts after the part of its subject that is read the least, so
+messages of a part read further are read again.
+
+**A rolling upgrade from an earlier release:** finish it before a subject
+changes. An earlier release changes a unit's shared durable to its own
+subject, and what comes on the other subject in between is read by nobody. An
+upgraded instance that gets a message it does not read gives it back, and
+starts again with a durable that reads its own.
 
 **An upgrade to detect units under a lease.** For this upgrade, stop
 every earlier runtime first, then start the upgraded ones: in a rolling

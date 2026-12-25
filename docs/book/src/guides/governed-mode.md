@@ -190,7 +190,11 @@ proxy in front that lets the agent's network reach `/mcp` alone.
    every line it makes, raw, the characters that print nothing or move text
    shown as escapes, a character outside ASCII on a changed line marked, a
    credential masked at its own value. A credential is masked when it is a
-   string. A number is never masked, even under a name such as
+   string: a constant, or what the code gives a name that reads as a
+   credential's (`apiToken = "…"`, `TOKEN = "…" + ""`, an f-string,
+   `{password: "…"}`). No proposal changes one, and `GET /proposals` and
+   `vejas_proposals` give `payload.candidate` with the same values masked;
+   the queue keeps it whole, since an approval writes it. A number is never masked, even under a name such as
    `DB_PASSWORD`: `DB_PASSWORD = 87654321` shows as it is in every change to
    its file, so keep a credential as a string, or better in the secret
    store. Below the change comes the evidence, marked
@@ -234,13 +238,13 @@ proxy in front that lets the agent's network reach `/mcp` alone.
 ## Three safeguards
 
 - **Audit outlives the queue.** The live queue is a JetStream KV
-  (`VEJAS_PROPOSALS`), bounded: it keeps a record
+  (`<stream>_PROPOSALS`), bounded: it keeps a record
   `VEJAS_PROPOSALS_MAX_AGE_SECS` after its last change (7 days by default)
   and holds at most `VEJAS_PROPOSALS_MAX_BYTES` (128 MiB by default), with
   room kept for the decisions on every proposal that waits. A pending
   proposal expires, audited, once it waited half that age, before the queue
   drops it. The durable proof of who approved what is a separate audit
-  stream (`VEJAS_AUDIT`), and an approval writes there what it will apply
+  stream (`<stream>_AUDIT`), and an approval writes there what it will apply
   before anything moves: when the audit refuses that record, the approval
   writes nothing and the proposal stays pending (503). A proposal aging
   out of the queue never takes its approval record with it.

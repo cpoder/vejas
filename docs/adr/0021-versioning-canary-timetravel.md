@@ -231,6 +231,13 @@ failed under the old rule, does it still fail under the new one?" has an answer 
 the envelope rather than in someone's memory. A DLQ replay is, in effect, a
 per-message time-travel across a version bump.
 
+*Amended 2026-12-25:* a version made from another file than an instance's
+waits there: the file runs, and neither a reader nor a flow's start deletes
+it. In a cluster an instance evicts it once it has seen it wait for ten
+minutes without a break, on the revision it read, so that a promote made
+during a rolling deploy lives through it; without a cluster, at once. The rollback of a literal is a promote too, in a
+cluster and where a flow runs a version (ADR-0018, amended the same day).
+
 ## Decided in review
 
 1. **Granularity: per-flow for v1**, with a grouped-promote ("change set": several

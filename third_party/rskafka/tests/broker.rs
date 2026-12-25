@@ -147,6 +147,15 @@ async fn create_topic(client: &Client, topic: &str) {
         }) => {}
         Err(e) => panic!("creating {topic}: {e}"),
     }
+    // the controller answers before each broker knows the topic
+    let until = std::time::Instant::now() + DEADLINE;
+    while client.describe_topic(topic).await.unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < until,
+            "{topic} is made, and no broker knows it"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// Three records with a key, a value, a time and the header eventType twice,

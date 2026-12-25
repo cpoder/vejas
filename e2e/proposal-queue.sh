@@ -73,6 +73,8 @@ for _ in $(seq 100); do
 done
 [ -n "$NATS_PORT" ] || { echo "nats-server never said its port" >&2; exit 1; }
 NATS="nats://127.0.0.1:$NATS_PORT"
+# not for a command left running: `N … &` is a shell around it, and to kill that
+# shell leaves the command
 N(){ nats -s "$NATS" "$@"; }
 
 # the messages a stream holds, one JSON per line: seq, subject, headers, data
@@ -214,7 +216,7 @@ grep -q "proposal queue VEJAS_PROPOSALS: .* bytes held" "$S/a.log" && ok "the ru
   || ko "no word of the bucket in the log: $(grep -i 'proposal' "$S/a.log" | tail -2)"
 
 # what the instances announce, from here on
-N sub "vx.proposals.events" --raw > "$S/events" 2> /dev/null & SUB=$!
+nats -s "$NATS" sub "vx.proposals.events" --raw > "$S/events" 2> /dev/null & SUB=$!
 for _ in $(seq 100); do
   N pub vx.proposals.events '{"probe":true}' > /dev/null 2>&1
   grep -q probe "$S/events" && break

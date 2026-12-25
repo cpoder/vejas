@@ -671,7 +671,7 @@ pub fn render(gauges: &[(String, String, u64)]) -> String {
         SPANS_DROPPED_EXPORT.load(Ordering::Relaxed)
     ));
     let (kept, queue_full, publish_failed) = crate::record::counters();
-    out.push_str("# HELP vejas_trace_records_total Hop records the VEJAS_TRACES stream acknowledged (ADR-0034).\n");
+    out.push_str("# HELP vejas_trace_records_total Hop records the trace record's stream acknowledged (ADR-0034).\n");
     out.push_str("# TYPE vejas_trace_records_total counter\n");
     out.push_str(&format!("vejas_trace_records_total {kept}\n"));
     out.push_str("# HELP vejas_trace_records_dropped_total Hop records lost: the record's queue was full (by count or by bytes), or the stream did not take them.\n");

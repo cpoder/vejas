@@ -25,10 +25,35 @@ pub fn open_offset_store(js: &bus::JetStream) -> Result<bus::Kv, String> {
 /// error: it says nothing of where to start.
 pub fn offset_get(store: &bus::Kv, key: &str) -> Result<Option<String>, String> {
     let kept = store.get(key).map_err(|e| format!("the offset {key} cannot be read: {e}"))?;
-    Ok(kept.map(|b| String::from_utf8_lossy(&b).trim().to_string()).filter(|s| !s.is_empty()))
+    Ok(kept.and_then(|b| as_given(&String::from_utf8_lossy(&b))))
+}
+
+/// A stored offset as its source is given it: a text as it is, spaces and all;
+/// a whole number without those around it; none when there is nothing but
+/// spaces.
+fn as_given(stored: &str) -> Option<String> {
+    let bare = stored.trim();
+    if bare.is_empty() {
+        return None;
+    }
+    Some(if bare.parse::<i128>().is_ok() { bare } else { stored }.to_string())
 }
 
 /// Store an offset. An error means the bus may not hold it.
 pub fn offset_put(store: &bus::Kv, key: &str, value: &str) -> Result<(), String> {
     store.put(key, value.as_bytes()).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::as_given;
+
+    #[test]
+    fn a_text_offset_keeps_its_spaces_and_a_number_loses_those_around_it() {
+        let given = |stored| as_given(stored);
+        assert_eq!(given("c1 "), Some("c1 ".into()));
+        assert_eq!(given(" 2026-12-25 01:00 "), Some(" 2026-12-25 01:00 ".into()));
+        assert_eq!(given("42\n"), Some("42".into()));
+        assert_eq!(given(" \n"), None);
+    }
 }
