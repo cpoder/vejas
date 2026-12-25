@@ -88,7 +88,7 @@ use crate::metrics;
 use crate::units::{stop_wait, Owing};
 
 /// The messages of a batch, unless BATCH says.
-const BATCH: usize = 500;
+pub(super) const BATCH: usize = 500;
 /// A batch takes no more rounds once its payloads reach this.
 const BATCH_BYTES: usize = 16 << 20;
 /// A request's records are this many bytes of key, value and headers at
@@ -134,27 +134,23 @@ impl OutSettings {
     pub fn read(ctx: &Ctx) -> Result<OutSettings, String> {
         let config = &ctx.config;
         let topic = topic_of(config)?;
-        let subject = config.str("SUBJECT").ok_or("SUBJECT required: the subject whose messages go to the topic")?;
+        let subject = config.need("SUBJECT")?;
         if subject.is_empty() || subject.contains([' ', '\t', '\r', '\n']) || subject.split('.').any(str::is_empty) {
             return Err(format!("SUBJECT {subject:?} is no subject to consume"));
         }
         if !hold::holds(config)? {
             return Err("kafka-out holds its batch while the cluster does not take it, and has no WHEN_DOWN = \"dead-letter\"".into());
         }
-        let (compression, compression_name) = match config.str_or("COMPRESSION", "lz4").to_ascii_lowercase().as_str() {
+        let (compression, compression_name) = match config.need("COMPRESSION")?.as_str() {
             "none" => (Compression::NoCompression, "none"),
             "gzip" => (Compression::Gzip, "gzip"),
-            "lz4" => (Compression::Lz4, "lz4"),
             "snappy" => (Compression::Snappy, "snappy"),
             "zstd" => (Compression::Zstd, "zstd"),
-            other => return Err(format!("COMPRESSION is none, gzip, lz4, snappy or zstd, not {other:?}")),
+            _ => (Compression::Lz4, "lz4"),
         };
-        let batch = match config.value("BATCH") {
-            None => BATCH,
-            // the bus's default bound on what a consumer has delivered and
-            // not acked, across the instances that share it, is 1000
-            Some(v) => v.as_u64().filter(|n| (1..=1000).contains(n)).ok_or("BATCH is a count of messages from 1 to 1000")? as usize,
-        };
+        // the bus's default bound on what a consumer has delivered and not
+        // acked, across the instances that share it, is 1000: BATCH's most
+        let batch = config.whole("BATCH")? as usize;
         Ok(OutSettings {
             topic,
             subject: ctx.filter(&subject)?,
@@ -902,7 +898,7 @@ mod tests {
     use super::*;
     use crate::connectors::Config;
 
-    fn ctx(pairs: &[(&str, Value)]) -> Ctx {
+    fn ctx(pairs: &[(&str, Value)]) -> Result<Ctx, String> {
         let mut m = Map::new();
         m.insert("BROKERS".into(), json!("127.0.0.1:9092"));
         m.insert("TOPIC".into(), json!("orders"));
@@ -910,12 +906,13 @@ mod tests {
         for (k, v) in pairs {
             m.insert(k.to_string(), v.clone());
         }
-        Ctx {
+        let config = vejas_connector::settings::read("kafka-out", &KAFKA_OUT, m, &Default::default())?;
+        Ok(Ctx {
             name: "connector:orders_out".into(),
             nats_url: String::new(),
             stream: "VEJAS".into(),
             subj_root: "vx".into(),
-            config: Config(m),
+            config,
             running: Default::default(),
             host: crate::connectors::host(),
             acts: Default::default(),
@@ -925,16 +922,16 @@ mod tests {
 
     #[test]
     fn the_manifest_is_read_and_checked() {
-        let s = OutSettings::read(&ctx(&[])).unwrap();
+        let s = OutSettings::read(&ctx(&[]).unwrap()).unwrap();
         assert_eq!((s.topic.as_str(), s.subject.as_str(), s.compression_name, s.batch), ("orders", "vx.orders.out", "lz4", 500));
-        let s = OutSettings::read(&ctx(&[("COMPRESSION", json!("ZSTD")), ("BATCH", json!(1000)), ("SUBJECT", json!("vx.orders.>"))])).unwrap();
+        let s = OutSettings::read(&ctx(&[("COMPRESSION", json!("ZSTD")), ("BATCH", json!(1000)), ("SUBJECT", json!("vx.orders.>"))]).unwrap()).unwrap();
         assert_eq!((s.compression_name, s.batch, s.subject.as_str()), ("zstd", 1000, "vx.orders.>"));
-        let refused = |pairs: &[(&str, Value)]| OutSettings::read(&ctx(pairs)).err().unwrap_or_else(|| panic!("{pairs:?} was taken"));
+        let refused = |pairs: &[(&str, Value)]| ctx(pairs).and_then(|ctx| OutSettings::read(&ctx)).err().unwrap_or_else(|| panic!("{pairs:?} was taken"));
         assert!(refused(&[("TOPIC", json!("a topic"))]).contains("no Kafka topic name"));
         assert!(refused(&[("SUBJECT", json!("vx..out"))]).contains("no subject"));
         assert!(refused(&[("COMPRESSION", json!("brotli"))]).starts_with("COMPRESSION is none, gzip, lz4, snappy or zstd"));
-        for batch in [json!(0), json!(1001), json!("500")] {
-            assert!(refused(&[("BATCH", batch.clone())]).starts_with("BATCH is a count"), "{batch}");
+        for batch in [json!(0), json!(1001), json!("ten")] {
+            assert!(refused(&[("BATCH", batch.clone())]).starts_with("BATCH is a whole number, 1 to 1000"), "{batch}");
         }
         assert!(refused(&[("SASL_MECHANISM", json!("PLAIN"))]).contains("goes with SECURITY"));
     }

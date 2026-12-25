@@ -113,6 +113,11 @@ use tokio::sync::{watch, Semaphore};
 use vejas_connector::lease::{self, Held, Share};
 use vejas_connector::{bus, carry, names, HopEvent, Host};
 
+use std::sync::LazyLock;
+use vejas_connector::hold::HOLD;
+use vejas_connector::settings::{joined, needed, setting, text, whole, Kind, Setting};
+use connection::CONNECTION;
+use crate::connectors::http_client::PROBE;
 use crate::connectors::{Ctx, Driver};
 use crate::metrics;
 
@@ -187,13 +192,45 @@ fn decodes() -> Arc<Semaphore> {
 
 pub(super) struct KafkaIn;
 
+static KAFKA_IN: LazyLock<Vec<Setting>> = LazyLock::new(|| {
+    let own = [
+        needed("TOPIC", "the topic it reads"),
+        needed("SUBJECT", "where it publishes each record"),
+        setting(
+            "START",
+            Kind::OneOf { among: &["earliest", "latest"], default: Some("earliest") },
+            "where the unit's first start reads from",
+        ),
+        text("TIME_FIELD", "a top-level field of the records' JSON values that gives their time; the record's time when unset"),
+        whole("FETCH_MAX_BYTES", 1024, 64 << 20, FETCH_MAX_BYTES, "the most bytes of batches one fetch takes"),
+    ];
+    joined(&[&own, CONNECTION])
+});
+
+static KAFKA_OUT: LazyLock<Vec<Setting>> = LazyLock::new(|| {
+    let own = [
+        needed("TOPIC", "the topic it writes"),
+        needed("SUBJECT", "what it consumes"),
+        setting(
+            "COMPRESSION",
+            Kind::OneOf { among: &["none", "gzip", "lz4", "snappy", "zstd"], default: Some("lz4") },
+            "how the batches are compressed",
+        ),
+        whole("BATCH", 1, 1000, out::BATCH as u64, "the most messages of a batch"),
+    ];
+    joined(&[&own, CONNECTION, PROBE, HOLD])
+});
+
 impl Driver for KafkaIn {
     fn kind(&self) -> &'static str {
         // not a singleton: its instances share the topic's partitions
         "source:kafka"
     }
     fn about(&self) -> &'static str {
-        "Reads a Kafka topic onto SUBJECT (ADR-0044), its partitions shared among the instances that run it, each partition under a lease. Offsets are kept in <stream>_OFFSETS (no consumer group), committed after the stream confirmed each record; each record carries an id the stream drops a copy by. Value as the payload (a tombstone: empty, with the header Kafka-Tombstone: true), a UTF-8 key as the key, headers in order, the record's time (or TIME_FIELD's) as the time, the trace from traceparent, recorded as the runtime samples. A batch it cannot read is dead-lettered with its offsets, and the batches after it are read. Config: BROKERS (host:port, comma-separated), TOPIC, SUBJECT, SECURITY (PLAINTEXT, SSL, SASL_PLAINTEXT, SASL_SSL), SASL_MECHANISM (PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, OAUTHBEARER), USERNAME/PASSWORD (secret()), TOKEN_URL/CLIENT_ID/CLIENT_SECRET (secret())/SCOPE for OAUTHBEARER, CA (a PEM file; public roots otherwise), CLIENT_CERT and CLIENT_KEY (secret()) for mutual TLS, START (earliest or latest, the unit's first start only; earliest by default), TIME_FIELD, FETCH_MAX_BYTES (1048576). Kerberos: kcat and the exec drivers."
+        "Reads a Kafka topic onto SUBJECT (ADR-0044), its partitions shared among the instances that run it; offsets are kept in <stream>_OFFSETS and committed after the stream confirmed each record. Kerberos: kcat and the exec drivers."
+    }
+    fn settings(&self) -> &'static [Setting] {
+        &KAFKA_IN
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         run(ctx)
@@ -211,7 +248,10 @@ impl Driver for KafkaOut {
         "sink:kafka"
     }
     fn about(&self) -> &'static str {
-        "Writes the messages of SUBJECT to a Kafka topic (ADR-0044, point 5), through the durable consumer its instances share, in batches of BATCH messages, each acked once the broker answered with acks=all. Payload as the value, the key as the key and murmur2 of it as the partition, as the Java client's default partitioner (the keyless messages of a batch on one partition, the next one in turn for the next batch), headers in order, the time as the timestamp (the time of the produce when there is none, and the hop says so), the emit's id in Vejas-Emit-Id, the trace in traceparent and tracestate. One request at a time per partition; a refusal that may clear holds the partition and is tried again before the sink takes more messages; a record the broker refuses for good is dead-lettered with the reason. No topic is created. Config: BROKERS, SECURITY, SASL_MECHANISM, USERNAME/PASSWORD (secret()), TOKEN_URL/CLIENT_ID/CLIENT_SECRET (secret())/SCOPE, CA, CLIENT_CERT and CLIENT_KEY (secret()) as kafka-in, TOPIC, SUBJECT, COMPRESSION (none, gzip, lz4, snappy or zstd; lz4 by default), BATCH (500, at most 1000). Kerberos: kcat and the exec drivers."
+        "Writes the messages of SUBJECT to a Kafka topic (ADR-0044) in batches, each acked once the broker answered with acks=all; a record the broker refuses for good is dead-lettered. No topic is created. Kerberos: kcat and the exec drivers."
+    }
+    fn settings(&self) -> &'static [Setting] {
+        &KAFKA_OUT
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         out::run(ctx)
@@ -227,7 +267,7 @@ impl Driver for KafkaOut {
 
 /// TOPIC, checked: a Kafka topic's name.
 fn topic_of(config: &crate::connectors::Config) -> Result<String, String> {
-    let topic = config.str("TOPIC").ok_or("TOPIC required")?;
+    let topic = config.need("TOPIC")?;
     if topic.is_empty() || topic.len() > 249 || !topic.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
         return Err(format!("TOPIC {topic:?} is no Kafka topic name: 1 to 249 letters, digits, '.', '_' or '-'"));
     }
@@ -248,24 +288,16 @@ impl Settings {
     fn read(ctx: &Ctx) -> Result<Settings, String> {
         let config = &ctx.config;
         let topic = topic_of(config)?;
-        let subject = config.str("SUBJECT").ok_or("SUBJECT required")?;
+        let subject = config.need("SUBJECT")?;
         if subject.is_empty() || subject.contains([' ', '\t', '\r', '\n', '*', '>']) || subject.split('.').any(str::is_empty) {
             return Err(format!("SUBJECT {subject:?} is no subject to publish to"));
         }
-        let start_latest = match config.str_or("START", "earliest").to_ascii_lowercase().as_str() {
-            "earliest" => false,
-            "latest" => true,
-            other => return Err(format!("START is earliest or latest, not {other:?}")),
-        };
-        let time_field = match config.value("TIME_FIELD") {
-            None => None,
-            Some(Value::String(field)) if !field.is_empty() => Some(field),
-            Some(_) => return Err("TIME_FIELD names a top-level field of the records' JSON values".into()),
-        };
-        let fetch_max_bytes = match config.value("FETCH_MAX_BYTES") {
-            None => FETCH_MAX_BYTES,
-            Some(v) => v.as_u64().filter(|n| (1024..=64 << 20).contains(n)).ok_or("FETCH_MAX_BYTES is a number of bytes from 1024 to 67108864")?,
-        };
+        let start_latest = config.str("START").as_deref() == Some("latest");
+        let time_field = config.str("TIME_FIELD");
+        if time_field.as_deref() == Some("") {
+            return Err("TIME_FIELD names a top-level field of the records' JSON values".into());
+        }
+        let fetch_max_bytes = config.whole("FETCH_MAX_BYTES")?;
         Ok(Settings {
             topic,
             subject: ctx.subject(&subject)?,
@@ -882,7 +914,7 @@ mod tests {
     use super::*;
     use crate::connectors::Config;
 
-    fn ctx(pairs: &[(&str, Value)]) -> Ctx {
+    fn ctx(pairs: &[(&str, Value)]) -> Result<Ctx, String> {
         let mut m = Map::new();
         m.insert("BROKERS".into(), json!("127.0.0.1:9092"));
         m.insert("TOPIC".into(), json!("orders"));
@@ -890,12 +922,13 @@ mod tests {
         for (k, v) in pairs {
             m.insert(k.to_string(), v.clone());
         }
-        Ctx {
+        let config = vejas_connector::settings::read("kafka-in", &KAFKA_IN, m, &Default::default())?;
+        Ok(Ctx {
             name: "connector:orders_in".into(),
             nats_url: String::new(),
             stream: "VEJAS".into(),
             subj_root: "vx".into(),
-            config: Config(m),
+            config,
             running: Default::default(),
             host: crate::connectors::host(),
             acts: Default::default(),
@@ -922,15 +955,15 @@ mod tests {
 
     #[test]
     fn the_manifest_is_read_and_checked() {
-        let s = Settings::read(&ctx(&[])).unwrap();
+        let s = Settings::read(&ctx(&[]).unwrap()).unwrap();
         assert_eq!((s.topic.as_str(), s.subject.as_str()), ("orders", "vx.kafka.orders"));
         assert!(!s.start_latest && s.time_field.is_none());
         assert_eq!(s.fetch_max_bytes, 1 << 20);
-        let s = Settings::read(&ctx(&[("START", json!("LATEST")), ("TIME_FIELD", json!("@timestamp")), ("FETCH_MAX_BYTES", json!(4096))])).unwrap();
+        let s = Settings::read(&ctx(&[("START", json!("LATEST")), ("TIME_FIELD", json!("@timestamp")), ("FETCH_MAX_BYTES", json!(4096))]).unwrap()).unwrap();
         assert!(s.start_latest);
         assert_eq!(s.time_field.as_deref(), Some("@timestamp"));
         assert_eq!(s.fetch_max_bytes, 4096);
-        let refused = |pairs: &[(&str, Value)]| Settings::read(&ctx(pairs)).err().unwrap_or_else(|| panic!("{pairs:?} was taken"));
+        let refused = |pairs: &[(&str, Value)]| ctx(pairs).and_then(|ctx| Settings::read(&ctx)).err().unwrap_or_else(|| panic!("{pairs:?} was taken"));
         assert!(refused(&[("TOPIC", json!("a topic"))]).contains("no Kafka topic name"));
         assert!(refused(&[("SUBJECT", json!("vx.>"))]).contains("no subject"));
         assert!(refused(&[("START", json!("now"))]).starts_with("START is earliest or latest"));
@@ -957,7 +990,7 @@ mod tests {
     #[test]
     fn a_broker_that_never_answers_ends_the_start_and_a_stop_is_heard() {
         let hole = black_hole();
-        let settings = Settings::read(&ctx(&[("BROKERS", json!(hole.clone()))])).unwrap();
+        let settings = Settings::read(&ctx(&[("BROKERS", json!(hole.clone()))]).unwrap()).unwrap();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let brokers = settings.connection.shown();
         let late = || format!("no answer from {brokers}");

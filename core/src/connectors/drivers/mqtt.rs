@@ -8,7 +8,8 @@ use vejas_connector::{bus, dlq, lease, publish_with, Envelope, Failed, HopEvent}
 
 use std::sync::LazyLock;
 use vejas_connector::hold::HOLD;
-use vejas_connector::settings::{joined, needed, setting, text, whole, Kind, Setting, DAY_MS};
+use vejas_connector::settings::{joined, needed, setting, text, whole, Kind, Setting};
+use crate::connectors::http_client::PROBE;
 use crate::connectors::{Ctx, Driver};
 use crate::health;
 use crate::metrics::Kind;
@@ -201,17 +202,7 @@ const BROKER_SETTINGS: &[Setting] = &[
 
 static MQTT_IN: &[Setting] = BROKER_SETTINGS;
 
-static MQTT_OUT: LazyLock<Vec<Setting>> = LazyLock::new(|| {
-    let probe = [
-        setting("HEADERS", Kind::Fields, "the headers of the request to HEALTH_URL"),
-        setting(
-            "TIMEOUT_MS",
-            Kind::Whole { least: 1, most: DAY_MS, default: None },
-            "how long the request to HEALTH_URL waits (30000 when unset)",
-        ),
-    ];
-    joined(&[BROKER_SETTINGS, &probe, HOLD])
-});
+static MQTT_OUT: LazyLock<Vec<Setting>> = LazyLock::new(|| joined(&[BROKER_SETTINGS, PROBE, HOLD]));
 
 impl Driver for MqttIn {
     fn kind(&self) -> &'static str {

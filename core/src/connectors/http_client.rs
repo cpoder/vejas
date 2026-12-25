@@ -633,6 +633,16 @@ pub(crate) fn http_call(
 /// How long a sink waits for an answer when its manifest has no `TIMEOUT_MS`.
 pub const SINK_TIMEOUT_MS: u64 = 30_000;
 
+/// What a sink that speaks another protocol reads for its `HEALTH_URL` alone.
+pub(super) const PROBE: &[Setting] = &[
+    setting("HEADERS", Kind::Fields, "the headers of the request to HEALTH_URL"),
+    setting(
+        "TIMEOUT_MS",
+        Kind::Whole { least: 1, most: DAY_MS, default: None },
+        "how long the request to HEALTH_URL waits (30000 when unset)",
+    ),
+];
+
 /// What a sink that POSTs to a URL reads of each request.
 pub(super) const OUTLET: &[Setting] = &[
     whole("TIMEOUT_MS", 1, DAY_MS, SINK_TIMEOUT_MS, "how long a request waits for its answer"),
