@@ -118,7 +118,7 @@ subject of the day.)
   (or where it was made, if it acked nothing). The new durable starts
   after the part that is read the least, or after the furthest of all the
   unit's durables when none reads any of the subject. Its metadata names the
-  unit (`vejas_unit`, NATS 2.10 or newer).
+  unit (`vejas_unit`, nats-server 2.10.25 or newer).
 - A durable whose subject the unit does not read any more keeps its place,
   and a unit that reads that subject again goes on from there. The log says
   so at a start of a version that reads a durable of a subject, when no pull
