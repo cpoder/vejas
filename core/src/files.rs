@@ -393,7 +393,7 @@ pub(crate) fn rollback_literal(
 pub(crate) fn restorable(target: &Value, name: &str, key: &str) -> Result<Value, String> {
     if target["masked"].as_array().is_some_and(|fields| fields.iter().any(|f| f == "before")) {
         let what = if key.is_empty() || key == "-" { name } else { key };
-        return Err(format!("{what}: its former value was not kept, as it reads as a credential; set it by hand"));
+        return Err(format!("the former value of {what} was not kept, as it reads as a credential; set it by hand"));
     }
     Ok(target["before"].clone())
 }
