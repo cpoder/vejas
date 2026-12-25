@@ -720,10 +720,13 @@ impl Outlet {
     /// - 2xx: it took it, whatever could be read of the answer after that;
     /// - no connection, 408, 425, 429, 503 or a status of `RETRY_ON`: the
     ///   system is down, for as long as its `Retry-After` says;
-    /// - 401, 403, 407, another 5xx, a connection it broke once it was made,
-    ///   no answer within `TIMEOUT_MS`: an error that does not say whose fault
-    ///   it is. The system was there: the sink's credential may be what it
-    ///   refuses, or this one message;
+    /// - 401, 407: it refuses the sink's credential, so no message can pass:
+    ///   as a system that is down. With `FORWARD_HEADERS` a message may bring
+    ///   its own credential: then as a 403;
+    /// - 403, another 5xx, a connection it broke once it was made, no answer
+    ///   within `TIMEOUT_MS`: an error that does not say whose fault it is.
+    ///   The system was there: the sink's credential may be what it refuses,
+    ///   or this one message;
     /// - anything else, a redirect among them, or a request that cannot be
     ///   made: the message can never pass.
     pub(super) fn post(&self, headers: &[(String, String)], body: &[u8], trace: &trace::Context) -> Result<Vec<u8>, Failed> {
@@ -748,7 +751,10 @@ impl Outlet {
             return Ok(answer.body);
         }
         let why = refused(status, &self.url, &answer.body, 300, &[]);
-        let down = matches!(status, 408 | 425 | 429 | 503) || self.config.lists("RETRY_ON", status) == Some(true);
+        let own_credential = !self.config.str("FORWARD_HEADERS").is_some_and(|names| !names.trim().is_empty());
+        let down = matches!(status, 408 | 425 | 429 | 503)
+            || (matches!(status, 401 | 407) && own_credential)
+            || self.config.lists("RETRY_ON", status) == Some(true);
         Err(match status {
             _ if down => {
                 let after = answer.headers.get("retry-after").and_then(Value::as_str);
@@ -1348,7 +1354,14 @@ mod tests {
         for status in [408, 425, 429, 503] {
             assert_eq!(told(status, json!({})), ("down", format!("HTTP {status}: why"), Some(status), Some(9)));
         }
-        for status in [401, 403, 407, 500, 501, 502, 504, 507] {
+        // the sink's own credential: no message passes while it is refused
+        for status in [401, 407] {
+            assert_eq!(told(status, json!({})), ("down", format!("HTTP {status}: why"), Some(status), Some(9)));
+            assert_eq!(told(status, json!({"FORWARD_HEADERS": ""})).0, "down", "{status}");
+            // a message may bring its own
+            assert_eq!(told(status, json!({"FORWARD_HEADERS": "Authorization"})).0, "answered", "{status}");
+        }
+        for status in [403, 500, 501, 502, 504, 507] {
             assert_eq!(told(status, json!({})), ("answered", format!("HTTP {status}: why"), Some(status), None));
         }
         for status in [400, 404, 409, 422, 304] {
