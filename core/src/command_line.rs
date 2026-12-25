@@ -212,13 +212,15 @@ fn check_script(file: &Path, src: &str) -> Result<Vec<String>, String> {
     let prog = vjs::parse(src)?;
     let (project, pkg) = (project_of(file), pkg_of_path(file));
     // the arguments of its invokes, against the services of its project
-    let problems = vjs::Engine::shadow(project.clone(), pkg.clone()).check_invokes(&prog);
+    let mut engine = vjs::Engine::shadow(project.clone(), pkg.clone());
+    let problems = engine.check_invokes(&prog);
     if !problems.is_empty() {
         return Err(problems.join("\n"));
     }
     // what its emits set, against the sinks of its project (ADR-0043)
     refuse_what_no_sink_carries(&prog, &project, &pkg)?;
-    Ok(prog.warnings)
+    let kept = engine.kept_constants(&prog);
+    Ok([prog.warnings, kept].concat())
 }
 
 /// The text of a file, or why it cannot be read, with its name.
