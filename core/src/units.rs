@@ -1286,23 +1286,7 @@ pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
                 }
                 continue;
             }
-            // map the key back to the flow whose file it names and restart it
-            // (it then re-resolves the overlay: apply on a promote, baseline on
-            // an eviction/delete).
-            let target = {
-                let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                reg.values()
-                    .find(|handle| {
-                        matches!(handle.spec.kind, Kind::Flow)
-                            && unit_rel(&root, &handle.spec.path).is_some_and(|rel| versions::key_for(&rel) == key)
-                    })
-                    .filter(|handle| handle.told_of_version(revision))
-                    .map(|handle| handle.spec.name.clone())
-            };
-            if let Some(name) = target {
-                eprintln!("[vejas] version change for {name} → hot-reloading");
-                restart_unit(&registry, &root, &name);
-            }
+            start_on_version(&registry, &root, &key, revision);
         }
         thread::sleep(Duration::from_secs(1)); // watch ended: reconnect
     }
@@ -1329,23 +1313,61 @@ fn restart_versioned(registry: &Registry, root: &Path) {
     }
 }
 
+/// The flow whose file has the key `key` starts again on the entry at
+/// `revision`, unless it read it or has yet to read: it then compares as its
+/// read ends. Asked by what writes a version, at once, and by the watch of
+/// the versions, for every change.
+pub(crate) fn start_on_version(registry: &Registry, root: &Path, key: &str, revision: u64) {
+    start_on_version_by(registry, root, key, revision, |name| {
+        eprintln!("[vejas] version change for {name} → hot-reloading");
+        start_again(registry, root, name);
+    });
+}
+
+/// [`start_on_version`], with the start given. Of two that ask for a version,
+/// one starts the unit: the question is asked again in the turn of
+/// [`RELOADS`] that starts it. No turn is taken where nothing is to start.
+pub(crate) fn start_on_version_by(registry: &Registry, root: &Path, key: &str, revision: u64, start: impl FnOnce(&str)) {
+    let due = || {
+        let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        reg.values()
+            .find(|handle| {
+                matches!(handle.spec.kind, Kind::Flow)
+                    && unit_rel(root, &handle.spec.path).is_some_and(|rel| versions::key_for(&rel) == key)
+            })
+            .filter(|handle| handle.told_of_version(revision))
+            .map(|handle| handle.spec.name.clone())
+    };
+    if due().is_none() {
+        return;
+    }
+    RELOADS.alone(|| {
+        if let Some(name) = due() {
+            start(&name);
+        }
+    });
+}
+
 /// Stop one unit and start it again from a fresh scan (secret rotation, a
 /// promoted version), when no reload and no other restart runs
 /// ([`RELOADS`]). It returns at once: the unit starts once the run it
 /// replaces has ended ([`start_proc`]).
 pub(crate) fn restart_unit(registry: &Registry, root: &Path, name: &str) -> bool {
-    RELOADS.alone(|| {
-        let all = scan_all(root);
-        // refused at load: it stays so
-        if unloaded(&all, &packages_not_running(root)).contains_key(name) {
-            return false;
-        }
-        let Some(spec) = all.into_iter().find(|s| s.name == name) else {
-            return false;
-        };
-        start_proc(registry, spec, root);
-        true
-    })
+    RELOADS.alone(|| start_again(registry, root, name))
+}
+
+/// [`restart_unit`], in a turn of [`RELOADS`] that the caller has.
+fn start_again(registry: &Registry, root: &Path, name: &str) -> bool {
+    let all = scan_all(root);
+    // refused at load: it stays so
+    if unloaded(&all, &packages_not_running(root)).contains_key(name) {
+        return false;
+    }
+    let Some(spec) = all.into_iter().find(|s| s.name == name) else {
+        return false;
+    };
+    start_proc(registry, spec, root);
+    true
 }
 
 /// Of the units `specs`, those that read the same durable consumer as

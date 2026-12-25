@@ -462,7 +462,7 @@ pub(crate) fn set_literal_now(
     let lock = decision_lock(root, file);
     let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if cluster::clustered() || flow_runs_version(root, file) {
-        return promote_version(root, file, name, key, value, actor);
+        return promote_version(registry, root, file, name, key, value, actor);
     }
     let path = guard_path(root, file).ok_or_else(|| Refused(400, "path not allowed".into()))?;
     outside_the_root_package(root, &path)?;
@@ -507,6 +507,7 @@ fn flow_runs_version(root: &Path, file: &str) -> bool {
 /// VEJAS_VERSIONS forked from the git baseline hash. Every instance's version
 /// watch then hot-reloads the flow. Also records the ADR-0018 audit trail.
 fn promote_version(
+    registry: &Registry,
     root: &Path,
     file: &str,
     name: &str,
@@ -539,7 +540,7 @@ fn promote_version(
     let parent = versions::hash_content(&baseline);
     let pair = paired(&new_src, name, key.as_str());
     let promote = Promote { file: &rel, name, key: &key, before: before.as_ref(), after: value, actor, parent: Some(&parent), takes_back: None, pair };
-    write_version(&js, &store, &rel, &unit, &baseline, &new_src, at, &promote)?;
+    write_version((registry, root), &js, &store, &rel, &unit, &baseline, &new_src, at, &promote)?;
     record_promote(root, &promote, None);
     Ok(warned(json!({"ok": true, "versioned": true, "flow": unit, "parent": parent}), &new_src))
 }
@@ -604,6 +605,7 @@ fn intend(js: &bus::JetStream, unit: &str, promote: &Promote, hash: &str, at: Op
 /// read at `at`.
 #[allow(clippy::too_many_arguments)]
 fn write_version(
+    (registry, root): (&Registry, &Path),
     js: &bus::JetStream,
     store: &bus::Kv,
     rel: &str,
@@ -623,7 +625,7 @@ fn write_version(
     let record = versions::version_record(rel, unit, source, &parent, promote.actor, now_secs());
     intend(js, unit, promote, record["hash"].as_str().unwrap_or("?"), at)?;
     match versions::put_version_if(store, &record, at) {
-        Ok(revision) => versions::wrote(rel, &record, revision),
+        Ok(revision) => version_written(registry, root, rel, &record, revision),
         // the version may land still, later: neither refused nor written
         Err(versions::NotWritten::Unanswered(e)) => {
             let Promote { name, file, .. } = promote;
@@ -637,6 +639,13 @@ fn write_version(
         Err(versions::NotWritten::Refused(e)) => return Err(e.into()),
     }
     Ok(())
+}
+
+/// A version of `rel` this instance wrote: its readers have it at once, and
+/// its flow starts again on it without waiting for the watch to say so.
+pub(crate) fn version_written(registry: &Registry, root: &Path, rel: &str, record: &Value, revision: u64) {
+    versions::wrote(rel, record, revision);
+    start_on_version(registry, root, &versions::key_for(rel), revision);
 }
 
 /// The kind of the audit record a promote writes before its version
@@ -823,7 +832,7 @@ pub(crate) fn rollback_literal(
             versions::withdraw(store, &rel, at.unwrap_or(0))
                 .map_err(|e| Refused(503, format!("the rollback is not known to be done: {e}")))?;
         }
-        Some(store) => write_version(&js, store, &rel, &unit, &on_file, &back.source, at, &promote)?,
+        Some(store) => write_version((registry, root), &js, store, &rel, &unit, &on_file, &back.source, at, &promote)?,
         None => write_whole(&path, &back.source)?,
     }
     record_promote(root, &promote, Some(rollback::ROLLED_BACK));

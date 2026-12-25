@@ -754,7 +754,7 @@ pub(crate) fn apply_approved(
         // one flow on two instances, one writes (ADR-0045 point 6)
         let record = versions::version_record(rel, &unit, after, &parent, actor, now_secs());
         let revision = versions::put_version_if(&store, &record, target.version_at)?;
-        versions::wrote(rel, &record, revision);
+        version_written(registry, root, rel, &record, revision);
         match literal {
             Some(_) => json!({"ok": true, "versioned": true, "flow": unit, "parent": parent}),
             None => json!({"ok": true, "versioned": true, "flow": unit}),
