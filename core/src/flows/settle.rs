@@ -108,24 +108,9 @@ pub(crate) fn settle(ran: Vec<Ran>, confirmed: &Result<bus::Answered, String>, u
             set_state(unit.handle, |st| st.last_error = Some(error.clone()));
             if lasting || run.runs >= MAX_DELIVERIES {
                 let carried = run.hop.context();
-                let message = msg.delivery().map(|d| d.message());
-                let stored = msg.delivery().and_then(|d| d.stored);
-                match connectors::to_dlq(unit.js, &connectors::Died {
-                    unit: name,
-                    subject: &msg.subject,
-                    attempts: run.runs,
-                    error: &error,
-                    payload: &msg.data,
-                    version: unit.version,
-                    trace: Some(&carried),
-                    message,
-                    consumer: unit.durable,
-                    stored,
-                    carried: &msg.envelope(),
-                }) {
+                match dead_letter(unit, msg, run.mark, run.runs, &error, &carried) {
                     Ok(()) => {
                         dead_lettered = true;
-                        metrics::inc_dead_letter(name);
                         said = if lasting {
                             format!("{error} — dead-lettered at once: no delivery could change it")
                         } else {
@@ -198,7 +183,6 @@ pub(crate) fn settle_ran(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn letter_after_panics(
     unit: &Unit,
-    stream: &str,
     msg: &bus::Message,
     mark: MessageMark,
     panics: u32,
@@ -207,7 +191,7 @@ pub(crate) fn letter_after_panics(
 ) {
     let err = format!("the flow panicked on it {panics} times: {}", guard.text_of(mark.seq));
     let refused = guard.refusals(mark.seq);
-    if letter_unrun(unit, stream, msg, mark, i64::from(panics), err, refused, settled) {
+    if letter_unrun(unit, msg, mark, i64::from(panics), err, refused, settled) {
         // forgotten, and counted in the row (`MessageGuard::trips`)
         guard.wrote_letter(mark);
     } else {
@@ -219,7 +203,6 @@ pub(crate) fn letter_after_panics(
 /// again ([`letter_unrun`]).
 pub(crate) fn letter_unended(
     unit: &Unit,
-    stream: &str,
     msg: &bus::Message,
     mark: MessageMark,
     runs: i64,
@@ -227,16 +210,51 @@ pub(crate) fn letter_unended(
 ) {
     let err = format!("at least {runs} runs of it began, and the last did not end: the process stopped, or was stopped, during it, or its instance lost the bus: look for its output before you replay it");
     let refused = unit.runs.refusals(mark.seq);
-    if !letter_unrun(unit, stream, msg, mark, runs, err, refused, settled) {
+    if !letter_unrun(unit, msg, mark, runs, err, refused, settled) {
         unit.runs.refused(mark.seq);
     }
 }
 
-/// The dead letter of a message that is not run again, with a fixed id
-/// (`letter_once`), then its ack: true once the letter is stored. A letter the
-/// queue drops for a copy it holds is this message's own, as its id names the
-/// message by its sequence and the time the stream stored it, and the message
-/// is acked too. A letter the queue refuses leaves the message unacked: it
+/// The dead letter of a flow's message, written once under the id that names
+/// the message ([`letter_id`]): one whose ack was lost is followed by no second
+/// one while the queue's duplicate window lasts, as the queue drops that one
+/// for the copy it holds. Ok once a letter of the message is stored, and it is
+/// counted once.
+pub(crate) fn dead_letter(
+    unit: &Unit,
+    msg: &bus::Message,
+    mark: MessageMark,
+    attempts: i64,
+    error: &str,
+    trace: &trace::Context,
+) -> Result<(), String> {
+    let name = &unit.handle.spec.name;
+    let id = letter_id(name, unit.version, unit.stream, mark);
+    let stored = letter_once(
+        unit.js,
+        &connectors::Died {
+            unit: name,
+            subject: &msg.subject,
+            attempts,
+            error,
+            payload: &msg.data,
+            version: unit.version,
+            trace: Some(trace),
+            message: msg.delivery().map(|d| d.message()),
+            consumer: unit.durable,
+            stored: msg.delivery().and_then(|d| d.stored),
+            carried: &msg.envelope(),
+        },
+        &id,
+    )?;
+    if stored {
+        metrics::inc_dead_letter(name);
+    }
+    Ok(())
+}
+
+/// The dead letter of a message that is not run again ([`dead_letter`]), then
+/// its ack: true once the letter is stored. A letter the queue refuses leaves the message unacked: it
 /// comes back a second later, then twice as late each time, up to 30 s, and
 /// its letter is tried again. Its run is counted failed once, at the first
 /// refusal or at the letter, and recorded at its first refusal and at its
@@ -244,7 +262,6 @@ pub(crate) fn letter_unended(
 #[allow(clippy::too_many_arguments)]
 fn letter_unrun(
     unit: &Unit,
-    stream: &str,
     msg: &bus::Message,
     mark: MessageMark,
     attempts: i64,
@@ -256,29 +273,9 @@ fn letter_unrun(
     let seq = mark.seq;
     let hop = trace::Hop::begin(trace::of(msg));
     let start_nanos = metrics::now_nanos();
-    let id = letter_id(name, unit.version, stream, mark);
-    let written = letter_once(
-        unit.js,
-        &connectors::Died {
-            unit: name,
-            subject: &msg.subject,
-            attempts,
-            error: &err,
-            payload: &msg.data,
-            version: unit.version,
-            trace: Some(&hop.context()),
-            message: msg.delivery().map(|d| d.message()),
-            consumer: unit.durable,
-            stored: msg.delivery().and_then(|d| d.stored),
-            carried: &msg.envelope(),
-        },
-        &id,
-    );
+    let written = dead_letter(unit, msg, mark, attempts, &err, &hop.context());
     let (said, recorded) = match &written {
-        Ok(stored) => {
-            if *stored {
-                metrics::inc_dead_letter(name);
-            }
+        Ok(()) => {
             if refused_before == 0 {
                 metrics::observe(name, false, 0, 0.0);
             }

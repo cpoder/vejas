@@ -194,6 +194,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 version: &flow_version,
                 overlay_of: overlay_of.as_ref(),
                 js: &js,
+                stream: &stream,
                 durable: &durable,
                 memory: &memory,
                 runs: &counted,
@@ -337,7 +338,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         guard.take(mark, Some(msg.keeper()));
                     }
                     if panics >= MessageGuard::LIMIT {
-                        letter_after_panics(&unit, &stream, &msg, mark, panics, &mut guard, &mut settled);
+                        letter_after_panics(&unit, &msg, mark, panics, &mut guard, &mut settled);
                         keeping.done();
                         continue;
                     }
@@ -374,23 +375,10 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             let prev: String =
                                 String::from_utf8_lossy(&msg.data).chars().take(160).collect();
                             metrics::observe(&handle.spec.name, false, 0, 0.0);
-                            let dead = connectors::to_dlq(&js, &connectors::Died {
-                                unit: &handle.spec.name,
-                                subject: &msg.subject,
-                                // tried this once: no later try can read it
-                                attempts: 1,
-                                error: &err,
-                                payload: &msg.data,
-                                version: &flow_version,
-                                trace: Some(&carried),
-                                message: msg.delivery().map(|d| d.message()),
-                                consumer: &durable,
-                                stored: msg.delivery().and_then(|d| d.stored),
-                                carried: &msg.envelope(),
-                            });
+                            // tried this once: no later try can read it
+                            let dead = dead_letter(&unit, &msg, mark, 1, &err, &carried);
                             match &dead {
                                 Ok(()) => {
-                                    metrics::inc_dead_letter(&handle.spec.name);
                                     record_trace(&handle.spec.name, &msg.subject, false,
                                         Some(format!("{err} — dead-lettered")), vec![], prev, None, Some(&hop), msg.delivery());
                                     let _ = msg.ack();
@@ -425,7 +413,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     let runs = match counted.begin(&msg, delivered) {
                         Next::Run(runs) => runs,
                         Next::Unended(runs) => {
-                            letter_unended(&unit, &stream, &msg, mark, runs, &mut settled);
+                            letter_unended(&unit, &msg, mark, runs, &mut settled);
                             keeping.done();
                             guard.passed(mark);
                             continue;
@@ -578,22 +566,9 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                 || failure.as_ref().is_some_and(|f| !f.retry || runs >= f.attempts);
                             let mut dead_lettered = false;
                             if runs >= MAX_DELIVERIES || spent {
-                                match connectors::to_dlq(&js, &connectors::Died {
-                                    unit: &handle.spec.name,
-                                    subject: &msg.subject,
-                                    attempts: runs,
-                                    error: &e,
-                                    payload: &msg.data,
-                                    version: &flow_version,
-                                    trace: Some(&carried),
-                                    message: msg.delivery().map(|d| d.message()),
-                                    consumer: &durable,
-                                    stored: msg.delivery().and_then(|d| d.stored),
-                                    carried: &msg.envelope(),
-                                }) {
+                                match dead_letter(&unit, &msg, mark, runs, &e, &carried) {
                                     Ok(()) => {
                                         dead_lettered = true;
-                                        metrics::inc_dead_letter(&handle.spec.name);
                                         record_trace(&handle.spec.name, &msg.subject, false,
                                             Some(format!("{e} — dead-lettered after {delivered} deliveries")),
                                             vec![], String::new(), Some(event.clone()), Some(&hop), msg.delivery());

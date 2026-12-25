@@ -510,6 +510,9 @@ the demo, of the book and of the e2e suites give the results they gave.
   letter and the letter's `attempts` go by runs. A message held for a system
   that is down counts no run for its hold. A message that passes at its first
   delivery costs no read and no write.
+- **Every dead letter of a flow has its message's id** (`Nats-Msg-Id`), as
+  the letter of a message the flow panicked on has: a letter whose ack is lost
+  is not written again within the queue's duplicate window (ADR-0015).
 - **Breaking, for a NATS user with a list of permissions**: the runs of a
   flow's message are in the bucket `<stream>_RUNS`. The user needs
   `$KV.<stream>_RUNS.>` and `$JS.API.*` on `KV_<stream>_RUNS`. Without them
