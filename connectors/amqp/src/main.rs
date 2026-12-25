@@ -856,7 +856,8 @@ fn sink_mode(ctx: &Ctx, address: Address, url: &str, sink: &SinkSettings) -> Res
         None => "the default exchange".into(),
     };
     eprintln!("[vejas-amqp] sink: {} → AMQP {on} (publish→confirm→ack), dead letters of {}", sink.subject, ctx.name);
-    let (js, says) = (ctx.jetstream()?, format!("[{}]", ctx.name));
+    let cannot = |e: String| format!("cannot connect to NATS at {}: {e}", ctx.nats_url);
+    let (js, says) = (ctx.jetstream().map_err(cannot)?, format!("[{}]", ctx.name));
     let mut tally = Tally::default();
     let parts = Sends::Parts(carries(true));
     let ran = ctx.consume_batches(&sink.subject, parts, sink::BATCH, sink::BATCH_BYTES, |taken, ours, kept, until_told, read| {
