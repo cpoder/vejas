@@ -196,19 +196,19 @@ print(next(f["status"] for f in json.load(sys.stdin)["flows"] if f["name"] == sy
 is_status() { [ "$(status "$1")" = "$2" ]; }
 : > "$DOWN"
 pub vxr.ship '{"id":"parcel"}'
-eventually 30 is_status ship held && ok "held" || bad "ship: $(status ship)"
+eventually 30 is_status flow:ship held && ok "held" || bad "ship: $(status flow:ship)"
 held=0
 for _ in 1 2 3 4 5 6; do
   kill_rt
   start_rt
-  eventually 30 is_status ship held && held=$((held+1))
+  eventually 30 is_status flow:ship held && held=$((held+1))
 done
 [ "$held" = 6 ] && ok "held again after each of six kills" || bad "held after $held kills of 6"
 [ -z "$(letter flow:ship)" ] && ok "no letter during the hold" || bad "letter: $(letter flow:ship)"
 kill "$NATS_PID"; wait "$NATS_PID" 2>/dev/null
 sleep 3
 start_nats
-eventually 30 is_status ship held && ok "held again once the bus is back" || bad "ship: $(status ship)"
+eventually 30 is_status flow:ship held && ok "held again once the bus is back" || bad "ship: $(status flow:ship)"
 rm "$DOWN"
 eventually 30 is_stored vxr.shipped 1 && ok "out once the system answers" || bad "shipped: $(stored vxr.shipped)"
 [ -z "$(letter flow:ship)" ] && ok "no letter" || bad "letter: $(letter flow:ship)"
