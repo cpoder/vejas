@@ -34,6 +34,39 @@ waits for it after that first read. Vault gets one request for each path,
 whatever the number of keys and of runs. A secrets file that changes is read
 at the next `secret()`. A set from the panel is in the table at once.
 
+**Every secret of the workspace is read before anything is shown.** At the
+start, before a unit runs and before the HTTP server listens, and again after
+a reload for what is new, the runtime reads each reference that a file or a
+promoted version names, so that its masks know the values. It waits two
+seconds at most: a store that has not answered by then holds no unit back,
+and each reads what it needs. Until every reference has had an answer, a value
+or that there is none, what shows the content of messages says so in its
+place: `/dlq`, `/events`, `/traces`, `/traces/{id}`, time travel, a preview, a
+replayed literal, the canary, "save as a test" and the MCP tools that do the
+same answer `503` with `the secret store has not answered yet (…): messages
+are shown once it has`. `/topology`, `/healthz`, `/metrics`, `/secrets` and the
+pages of code answer as usual. A path that the token may not read, while it
+reads others, holds nothing up: what it holds was given to no run of this
+process; the log and the Secrets page name it. A token that may read none of
+the paths, or one that has expired, keeps those surfaces at `503`.
+
+The runtime's own credentials are masked too: `VEJAS_TOKEN`, the approval
+token, the agent's, `VAULT_TOKEN`, `VEJAS_MQ_PASSWORD`, the password or token
+in `NATS_URL`, the password in `VEJAS_AMQP_URL`, what follows the host in
+`SLACK_WEBHOOK_URL`, and a key in the OTLP exporter's headers. One that is a
+plain word (`root`, `nats`) is taken out wherever that word stands alone:
+give it a value of its own.
+
+**A value that was rotated away** is known to no process once the runtime
+restarts. A dead letter remembers where its payload held a secret, and what is
+there is taken out of what is shown (see [DLQ](../guides/dlq-replay.md)). Its
+headers and its key are masked with the values known when they are shown. A
+letter that is replayed after a rotation and a restart runs again as its
+message was, so the new run, its trace and a letter it may leave show the
+former value, as a time travel does. A message of the stream itself carries no
+such mark: a value rotated away can be read in older messages, by a time
+travel after a restart, until the stream drops them.
+
 **A value that changes in the store is used within 30 seconds**, or at once
 when a system refuses a credential: on a 401, 403 or 407 the store is read
 again, at most once every 5 seconds, and no request waits for it. A flow reads

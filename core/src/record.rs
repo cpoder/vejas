@@ -72,6 +72,44 @@ fn kept_for(public: bool, hop: &Value) -> bool {
     !public || hop["public"] == Value::Bool(true)
 }
 
+/// A hop read back, masked with the values known now: what it was written
+/// with may not have known them all. `scrub` reads no rule on names again
+/// ([`Shown::again`]). Ids, versions and numbers of its own stay as they are.
+fn masked_now(hop: &mut Value, scrub: &Shown) {
+    let Some(fields) = hop.as_object_mut() else { return };
+    let name = |v: &mut Value| {
+        if let Value::String(s) = v {
+            *s = scrub.name(s);
+        }
+    };
+    for (field, value) in fields.iter_mut() {
+        match (field.as_str(), value) {
+            ("trace_id" | "span_id" | "parent_span_id" | "version" | "kind" | "services" | "public", _) => {}
+            ("unit" | "subject", value) => name(value),
+            ("emits", Value::Array(emits)) => emits.iter_mut().for_each(name),
+            ("error" | "answer", Value::String(s)) => *s = scrub.error(s),
+            ("steps", Value::Array(steps)) => {
+                for step in steps.iter_mut().filter_map(Value::as_object_mut) {
+                    step.get_mut("emit").into_iter().for_each(name);
+                }
+            }
+            ("attributes", Value::Object(attributes)) => {
+                for value in attributes.values_mut() {
+                    name(value);
+                }
+            }
+            // a payload past what a record keeps: the start of its text
+            ("input", Value::Object(input)) if input.get("truncated") == Some(&Value::Bool(true)) => {
+                if let Some(Value::String(preview)) = input.get_mut("preview") {
+                    *preview = scrub.text(preview, true);
+                }
+            }
+            (_, value @ (Value::String(_) | Value::Object(_) | Value::Array(_))) => *value = scrub.json(value),
+            _ => {}
+        }
+    }
+}
+
 const QUEUE: usize = 4096;
 /// The bytes the queue may hold, whatever its count: a NATS that stalls costs
 /// this much memory at most, then hops are dropped and counted.
@@ -85,7 +123,7 @@ const IDLE_WAIT: Duration = Duration::from_millis(250);
 const RETRY: Duration = Duration::from_secs(5);
 /// A payload or an answer over this size is kept as its size and the start of
 /// its scrubbed text; the hot path copies no more of it than this.
-const INPUT_MAX: usize = 16 * 1024;
+pub(crate) const INPUT_MAX: usize = 16 * 1024;
 const PREVIEW_MAX: usize = 2048;
 /// Errors and answers longer than this are cut, once scrubbed.
 const TEXT_MAX: usize = 2048;
@@ -132,7 +170,7 @@ const READ_MAX: usize = 10_000;
 /// How many of the latest hops a search looks through, at most.
 pub const SEARCH_WINDOW: u64 = 50_000;
 pub(crate) const MASKED: &str = "<masked>";
-const TAKEN_OUT: &str = "<secret>";
+pub(crate) const TAKEN_OUT: &str = "<secret>";
 
 const DEFAULT_MAX_HOPS: i64 = 100_000;
 const DEFAULT_MAX_BYTES: i64 = 256 * 1024 * 1024;
@@ -723,11 +761,15 @@ const PLAIN_BELOW: usize = 12;
 /// longer word or number, and in a key. Any other value is taken out wherever
 /// it is found.
 fn is_plain(bytes: &[u8]) -> bool {
+    is_word(bytes) || (1..PLAIN_BELOW).contains(&bytes.len()) && bytes.iter().all(u8::is_ascii_digit)
+}
+
+/// A plain value of letters.
+fn is_word(bytes: &[u8]) -> bool {
     let Some((first, rest)) = bytes.split_first() else { return false };
     bytes.len() < PLAIN_BELOW
         && (first.is_ascii_alphabetic() && rest.iter().all(u8::is_ascii_lowercase)
-            || bytes.iter().all(u8::is_ascii_uppercase)
-            || bytes.iter().all(u8::is_ascii_digit))
+            || bytes.iter().all(u8::is_ascii_uppercase))
 }
 
 /// Does the plain value at `start..end` of `bytes` stand alone in them?
@@ -1427,8 +1469,9 @@ fn entity(rest: &[u8]) -> Escape {
 /// `bytes` with one level of escapes read, the bytes around them kept, and an
 /// escape the text was cut inside of left out. `spans` places `bytes` in the
 /// original text: none for the text itself. None when there is nothing to read.
-fn read_escapes(bytes: &[u8], spans: Option<&[(usize, usize)]>, whole: bool) -> Option<View> {
+fn read_escapes(bytes: &[u8], spans: Option<&[(usize, usize)]>, whole: bool, percent: bool) -> Option<View> {
     let escape = |i: usize| match bytes[i] {
+        b'%' if !percent => Escape::Not,
         b'\\' | b'%' | b'&' => match escape_at(bytes, i) {
             Escape::Cut if whole => Escape::Not,
             escape => escape,
@@ -1489,13 +1532,27 @@ fn readings_of(text: &[u8], whole: bool) -> Vec<View> {
     let mut views: Vec<View> = Vec::new();
     while views.len() < usize::from(NEST_MAX) {
         let next = match views.last() {
-            None => read_escapes(text, None, whole),
-            Some(view) => read_escapes(&view.bytes, Some(&view.spans), whole),
+            None => read_escapes(text, None, whole, true),
+            Some(view) => read_escapes(&view.bytes, Some(&view.spans), whole, true),
         };
         let Some(next) = next else { break };
         views.push(next);
     }
+    // A `%` and one hex digit right before a value that begins with another
+    // read as one byte, and the value loses its first: where other escapes
+    // are too, they are also read alone.
+    if percent_and_other(text) {
+        views.extend(read_escapes(text, None, whole, false));
+    }
     views
+}
+
+/// Does `text` hold a `%XX`, and an escape of another kind?
+fn percent_and_other(text: &[u8]) -> bool {
+    let reads = |kind: u8| {
+        text.iter().enumerate().any(|(i, &b)| b == kind && matches!(escape_at(text, i), Escape::Reads { .. }))
+    };
+    reads(b'%') && (reads(b'\\') || reads(b'&'))
 }
 
 /// A form key as it reads, its `%XX` decoded.
@@ -1823,16 +1880,26 @@ impl Scrub {
     /// Where `bytes`, from `from` on, end in the start of a value handed out,
     /// `PREFIX_MIN` bytes of it or more: the first place one starts, so that
     /// the longest start goes. A plain value starts where a word or a number
-    /// does (`begins_alone`), and nowhere in a `key`.
-    fn start_at_end(&self, bytes: &[u8], from: usize, key: bool) -> Option<usize> {
+    /// does (`begins_alone`), and nowhere in a `key`. The first word of a
+    /// value is no start of it: letters alone (`is_word`) that begin alone,
+    /// where the value goes on with neither a letter nor a digit (`write` of
+    /// `write-…`, `Bearer` of `Bearer …`), stay, since any text may end so.
+    /// Not when the text goes on `past` these bytes with an escape that was
+    /// cut: that is more of the value than its word.
+    fn start_at_end(&self, bytes: &[u8], from: usize, key: bool, past: bool) -> Option<usize> {
         let Vault::Values { patterns, starts, longest, .. } = &*self.vault else { return None };
         (from.max(bytes.len().saturating_sub(longest.saturating_sub(1)))..bytes.len()).find(|&i| {
             #[cfg(test)]
             PLACES_READ.with(|n| n.set(n.get() + 1));
             let Some(ids) = bytes.get(i..i + PREFIX_MIN).and_then(|head| starts.get(head)) else { return false };
             let tail = &bytes[i..];
+            let word = !past && is_word(tail) && begins_alone(bytes, i);
+            let goes_on = |next: u8| next.is_ascii_alphanumeric() || !next.is_ascii();
             ids.iter().map(|&id| &patterns[id]).any(|p| {
-                p.bytes.len() > tail.len() && p.bytes.starts_with(tail) && (!p.plain || !key && begins_alone(bytes, i))
+                p.bytes.len() > tail.len()
+                    && p.bytes.starts_with(tail)
+                    && (!word || goes_on(p.bytes[tail.len()]))
+                    && (!p.plain || !key && begins_alone(bytes, i))
             })
         })
     }
@@ -1866,7 +1933,7 @@ impl Scrub {
                 let start = [Some(end), escape]
                     .into_iter()
                     .flatten()
-                    .filter_map(|end| self.start_at_end(&bytes[..end], from, key))
+                    .filter_map(|at| self.start_at_end(&bytes[..at], from, key, at < end))
                     .min();
                 if let Some(start) = start {
                     let place = |i: usize| spans.map_or(i, |s: &[(usize, usize)]| s[i].0);
@@ -1884,16 +1951,24 @@ impl Scrub {
     /// whole with it. In a text read as JSON it always goes with the cut: the
     /// strings of the JSON may split it, and no part would be found.
     fn vault_start_at_end(&self, text: &str) -> usize {
+        self.vault_start_before(text, false)
+    }
+
+    /// The same for a text that goes on `past` its end with an escape that was
+    /// cut (`start_at_end`).
+    fn vault_start_before(&self, text: &str, past: bool) -> usize {
         if !matches!(*self.vault, Vault::Values { .. }) {
             return text.len();
         }
-        let start_in = |bytes: &[u8]| self.start_at_end(bytes, 0, false);
+        let start_in = |bytes: &[u8], past| self.start_at_end(bytes, 0, false, past);
         // a cut inside a character left U+FFFD: what is before it may start a value
         let probe = text.trim_end_matches('\u{FFFD}');
-        let mut at = start_in(probe.as_bytes()).unwrap_or(text.len());
+        let mut at = start_in(probe.as_bytes(), past).unwrap_or(text.len());
         let views = readings(probe.as_bytes());
         for view in &views {
-            if let Some(i) = start_in(&view.bytes) {
+            // a reading stops at an escape the end of the text leaves open
+            let short = view.spans.last().is_some_and(|span| span.1 < probe.len());
+            if let Some(i) = start_in(&view.bytes, past || short) {
                 at = at.min(view.spans[i].0);
             }
         }
@@ -2192,6 +2267,10 @@ impl Scrub {
             match &content {
                 Some(content) if base64 && self.hides_in_base64(content, true, nest + 1) => json.push_str(MASKED),
                 Some(content) => {
+                    // the escape it stops in is no part of `content`
+                    let rest = text.as_bytes();
+                    let stops = rest.get(w.keep) == Some(&b'\\') && matches!(escape_at(rest, w.keep), Escape::Cut);
+                    let content = if stops { &content[..self.vault_start_before(content, true)] } else { content };
                     let mut read = String::with_capacity(content.len() + 16);
                     self.write_text_as(&mut read, content, true, drop, usize::MAX, nest + 1);
                     json.push_str(&read[1..read.len() - 1]);
@@ -3384,6 +3463,33 @@ impl Shown {
         shown_json_bytes(&self.0, bytes)
     }
 
+    /// Where `text` holds a value the masks know, as it is or read from its
+    /// escapes: sorted byte ranges on character boundaries, none overlapping.
+    /// A plain word in a JSON text's key is left, as the record leaves a key.
+    pub fn places(&self, text: &str) -> Vec<(usize, usize)> {
+        let mut cuts = Vec::new();
+        match &*self.0.vault {
+            Vault::Empty => {}
+            Vault::Unusable => cuts.push(Cut { start: 0, end: text.len(), with: With::Secret }),
+            vault => vault.cuts(text, &readings(text.as_bytes()), false, With::Secret, &mut cuts),
+        }
+        let mut found: Vec<(usize, usize)> =
+            cuts.iter().map(|c| (floor_boundary(text, c.start), ceil_boundary(text, c.end))).collect();
+        found.retain(|&(start, end)| {
+            let after = text[end..].strip_prefix('"').is_some_and(|rest| rest.trim_start().starts_with(':'));
+            !(after && is_plain(&text.as_bytes()[start..end]))
+        });
+        found.sort_unstable();
+        found.dedup_by(|next, kept| {
+            let overlaps = next.0 < kept.1;
+            if overlaps {
+                kept.1 = kept.1.max(next.1);
+            }
+            overlaps
+        });
+        found
+    }
+
     /// Which values handed out the masks know: a text masked before this
     /// changed may hold one they know now.
     pub fn generation(&self) -> Option<u64> {
@@ -3404,6 +3510,21 @@ impl Shown {
     /// first time.
     pub fn again(&self) -> Shown {
         Shown(Arc::new(Scrub { names: false, ..(*self.0).clone() }))
+    }
+
+    /// Masks that know `values` alone, for what the masks of now wrote: what a
+    /// dead letter held when it was parked.
+    pub fn only(&self, values: &[String]) -> Shown {
+        Shown(Arc::new(Scrub {
+            keys: self.0.keys.clone(),
+            pairs: self.0.pairs.clone(),
+            names: false,
+            vault: Arc::new(Vault::of(values)),
+            generation: None,
+            public: None,
+            declared_at: None,
+            heads: OnceLock::new(),
+        }))
     }
 
     /// What a dead letter kept of its message beside the payload (its key,
@@ -3915,7 +4036,11 @@ pub fn read(js: &bus::JetStream, trace_id: &str) -> Result<Vec<Value>, String> {
                 break;
             }
             let read = round.iter().filter_map(|m| serde_json::from_slice::<Value>(&m.data).ok());
-            hops.extend(read.filter(shown_to_the_public));
+            let scrub = shown().again();
+            hops.extend(read.filter(shown_to_the_public).map(|mut hop| {
+                masked_now(&mut hop, &scrub);
+                hop
+            }));
             if hops.len() >= READ_MAX {
                 break;
             }
@@ -3946,6 +4071,7 @@ pub fn search(js: &bus::JetStream, needle: &str, limit: usize, window: u64) -> R
     let start = state.last_seq.saturating_sub(window - 1).max(state.first_seq).max(1);
     // JSON escapes a quote or a backslash, so the bytes cannot show those.
     let quick = !needle.contains(['"', '\\']);
+    let scrub = shown().again();
     let mut found: HashMap<String, (u64, Value)> = HashMap::new();
     let mut scanned = 0u64;
     for filter in names::here().filters(kind()) {
@@ -3967,7 +4093,8 @@ pub fn search(js: &bus::JetStream, needle: &str, limit: usize, window: u64) -> R
                 if quick && !contains(&m.data, needle.as_bytes()) {
                     continue;
                 }
-                let Ok(hop) = serde_json::from_slice::<Value>(&m.data) else { continue };
+                let Ok(mut hop) = serde_json::from_slice::<Value>(&m.data) else { continue };
+                masked_now(&mut hop, &scrub);
                 if !shown_to_the_public(&hop) || !mentions(&hop, needle) {
                     continue;
                 }
@@ -4023,6 +4150,25 @@ mod tests {
         let map: HashMap<String, String> =
             pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         move |k: &str| map.get(k).cloned()
+    }
+
+    #[test]
+    fn a_hop_read_back_is_masked_with_the_values_of_now() {
+        let value = "read-back-value-41ad";
+        let mut hop = json!({
+            "trace_id": "ab".repeat(16), "span_id": "cd".repeat(8), "unit": "flow:a", "start_us": 12,
+            "subject": format!("vx.{value}"), "emits": [format!("vx.out.{value}")],
+            "error": format!("refused {value}"), "answer": format!("202 {value}"),
+            "steps": [{"line": 3, "emit": format!("vx.out.{value}")}],
+            "attributes": {"messaging.destination.name": format!("vx.{value}")},
+            "input": {"password": "kept-as-written", "note": format!("see {value}")},
+        });
+        crate::secrets::hand_out(value);
+        masked_now(&mut hop, &shown().again());
+        assert!(!hop.to_string().contains(value), "{hop}");
+        assert_eq!(hop["trace_id"], "ab".repeat(16));
+        assert_eq!((hop["start_us"].as_u64(), hop["unit"].as_str()), (Some(12), Some("flow:a")));
+        assert_eq!(hop["input"]["password"], "kept-as-written", "no rule on names a second time");
     }
 
     #[test]
@@ -5574,6 +5720,31 @@ mod tests {
         assert!(!cut.contains("sk_live"), "{cut}");
         // whole, the same text keeps its end: no value is there
         assert_eq!(text("the key is sk_live_ab", &["sk_live_abcdef"], false), "the key is sk_live_ab");
+        // the first word of a value is no start of it; more of it, or less
+        // than the word, is one
+        let values = ["write-made-up-operator-token", "Bearer abcdef0123", "PROD_made-up-key-5"];
+        let exported = Exported(scrub(&values));
+        for (error, shown) in [
+            ("a viewer may not write", "a viewer may not write"),
+            ("no PROD", "no PROD"),
+            ("expected Bearer", "expected Bearer"),
+            ("a viewer may not write-", "a viewer may not "),
+            ("sent write-ma", "sent "),
+            ("a viewer may not writ", "a viewer may not "),
+            ("rewrite", "re"),
+            ("expected Bearer ", "expected "),
+        ] {
+            assert_eq!(exported.error(error, 1024), shown, "{error}");
+        }
+        // a JSON string that stops inside an escape ends in more than its word
+        let value = [r"DOMAIN\made-up-account"];
+        let shown = text(r#"{"note":"the DOMAIN\"#, &value, false);
+        assert!(!shown.contains("DOMAIN"), "{shown}");
+        // and where a text was cut inside it
+        for (before, shown) in [("may not write", "may not write"), ("sent write-ma", "sent <secret>")] {
+            let cut = |start: &str| format!("{start}{CUT_MARK} and more");
+            assert_eq!(text(&cut(before), &values, false), cut(shown));
+        }
     }
 
     #[test]
@@ -5676,7 +5847,7 @@ mod tests {
     /// handed out, a shorter start of which is no value yet).
     #[test]
     fn no_credential_is_shown_wherever_its_text_is_cut() {
-        const VAULT: &str = "VAULTQZXJ-3386-handed";
+        const VAULT: &str = "VAULTQZXJ3386-handed";
         let s = scrub(&[VAULT]);
         let docs = [
             (r#"{"id":7,"password":"PWQZXJ7731","user":"bob"}"#, "PWQZXJ7731"),
@@ -5684,7 +5855,7 @@ mod tests {
             (r#"{"accessToken":"ATQZXJ9953","x":[1,2]}"#, "ATQZXJ9953"),
             (r#"{"pin":1,"password":99887766,"z":1}"#, "99887766"),
             (r#"{"headers":[{"name":"X-Id","value":"7"},{"name":"Authorization","value":"Bearer HVQZXJ1164"}],"b":1}"#, "HVQZXJ1164"),
-            (r#"{"note":"VAULTQZXJ-3386-handed","id":9}"#, VAULT),
+            (r#"{"note":"VAULTQZXJ3386-handed","id":9}"#, VAULT),
             (r#"{"body":"{\"password\":\"NJQZXJ4497\",\"a\":1}","id":2}"#, "NJQZXJ4497"),
             (r#"{"body":"{\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer NHQZXJ5590\"}]}","id":2}"#, "NHQZXJ5590"),
             (r#"{"log":"connect token=TKQZXJ5508 ok","id":3}"#, "TKQZXJ5508"),
@@ -6141,7 +6312,15 @@ mod tests {
         }
         assert_eq!(forms("a%2Fb%252Fc"), ["a/b%2Fc", "a/b/c"]);
         assert_eq!(forms("horse battery"), ["horse+battery"]);
-        assert_eq!(forms(r"a%20b\nc d"), ["a b\nc d", r"a%20b\nc+d", "a+b\nc+d"]);
+        // and without its `%XX`, where other escapes are too
+        assert_eq!(forms(r"a%20b\nc d"), ["a b\nc d", "a%20b\nc d", r"a%20b\nc+d", "a+b\nc+d", "a%20b\nc+d"]);
+        // a `%` and a digit before a value takes its first character in one
+        // reading, and not in this one
+        for (written, value) in [(r"ab\/cd-Xq9", "ab/cd-Xq9"), (r"ab\u002Bcd-Xq9", "ab+cd-Xq9"), ("ab&#x35;cd-Xq9", "ab5cd-Xq9")] {
+            assert_eq!(text(&format!("LIKE '%4{written}'"), &[value], false), "LIKE '%4<secret>'", "{written}");
+        }
+        // a form's `%XX` and `&` are one kind of escapes: read once
+        assert_eq!(readings(b"a=%2F&b=%41").len(), 1);
         // too little of it to be looked for
         assert!(forms("%41%42%43").is_empty());
         // what a value reads as is plain by its own characters

@@ -125,3 +125,17 @@ that fails admission is a draft, not a connector.
   contributions impossible to verify. Mocks + the probe contract cover the
   seam; the `vejas_test_connector` probe against the *real* remote remains a
   deploy-time act (panel "Test" button), where the real credentials live.
+
+## Amendment, 2026-12-25: the masks know the values before anything is shown
+
+The record's masks take out the values a secret store handed out, so they
+know a value only once the process has read it. The runtime therefore reads
+every reference of the workspace, those of a running version included, at the
+start and after a reload, and waits two seconds for it. Until each has had an
+answer, a surface that shows the content of messages answers `503` instead.
+A path that the token may not read, while it reads others, holds nothing up:
+what it holds was given to no run of this process; the log and the Secrets
+page name it. The runtime's own credentials are among the values. A trace is masked again
+as it is read. A dead letter keeps the places of its payload that held a
+value (`masked`), which outlive a rotation; a message of the stream carries
+no such mark.
