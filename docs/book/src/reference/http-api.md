@@ -77,7 +77,7 @@ read the versions yet answers 503 with `Retry-After: 1` and
 
 | Route | Purpose |
 |---|---|
-| `POST /surface/timetravel` | Candidate vs live over a window of persisted real traffic. |
+| `POST /surface/timetravel` | Candidate vs live over a window of persisted real traffic. Its runs have 30 s together, and its results 64 MiB: past either the answer says so (`stopped`; `differences_shown` of `differences`). `/surface/replay` answers the same way. |
 | `POST /surface/canary/start` · `/stop` · `GET /surface/canary` | Shadow canary on live traffic. At most `VEJAS_CANARIES` canaries run at once, 2 by default: past that a start is refused (429) with the reason, and nothing waits. |
 | `POST /surface/replay` | Replay literal history (ADR-0018): `{"file", "name", "key", "value", "n"}`, with `key` as below. |
 | `POST /surface/rollback` | Forward-only rollback of a literal: `{"file", "name", "key"}`, with `key` as below, one promote at a time; in a cluster it writes the flow's version, or removes it. 422 when there is nothing to take back, 409 when this instance's file is not the version's, 503 when the bus did not take a write. |

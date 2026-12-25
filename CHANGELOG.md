@@ -1915,6 +1915,21 @@ the demo, of the book and of the e2e suites give the results they gave.
   set to two, and a person's approval got `503`. A call runs to its end when
   its client goes away. `e2e/run-budget.sh` checks each rule under a memory
   limit.
+- **Breaking: the recent events, a time travel and a review keep a bounded
+  number of bytes.** The rings behind `GET /events` hold 4 MiB a unit and
+  32 MiB in all, with the 50 events a unit as before:
+  `VEJAS_EVENTS_MAX_BYTES` sets the total, a unit has an eighth of it. An
+  event of more than 256 KiB is not kept: a literal's replay and a golden
+  case read it on the stream, and say `event 1234 is no longer on the stream`
+  when it is not there. A time travel and a literal's replay take one event at
+  a time and give their runs 30 s together (`stopped` says how many events
+  were compared of how many). Past the room of their results they list no
+  more, and answer `differences_shown` and `differences`. A proposal is
+  refused when its values have more than 4 MiB of paths, or one path of more
+  than 4 KiB: change such a file in the repository. A panic as one hop's
+  trace record or span is written loses that hop alone, counted under
+  `reason="render_failed"`. A search of the trace record takes a time that
+  grows with what it reads, not with the length of what it looks for.
 - **A run pays for all that it does, and has a time.** A field read on a
   list and a variable's name count in a run's steps, and so do the settings
   of a declared service, which run on the budget of the run that invokes it;

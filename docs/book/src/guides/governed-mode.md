@@ -217,8 +217,9 @@ proxy in front that lets the agent's network reach `/mcp` alone.
    (hot-reload, or a [cluster-wide version](change-safely.md) in 20 ms) and
    is recorded. It is written where the source the flow runs comes from: a
    version where one runs, otherwise the file. A version whose candidate
-   does not parse, a change past 500 lines or 64 KiB, and a change to a
-   credential are refused when proposed. Of a name or a key written twice the
+   does not parse, a change past 500 lines or 64 KiB, a file whose values
+   have more than 4 MiB of paths between them or a path longer than 4 KiB, and
+   a change to a credential are refused when proposed. Of a name or a key written twice the
    last one runs, so a change that adds, removes or moves a definition of a
    credential among the others is refused as well. A person changes a
    credential in the secret store or in the repository. A proposal names a
