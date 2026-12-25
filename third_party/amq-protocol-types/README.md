@@ -8,8 +8,8 @@ AMQP with. The AMQP bridge takes it through `[patch.crates-io]` in
 upstream's, unchanged.
 
 Only `Cargo.toml`, `src/` and `COPYING` were copied, without the integration
-tests. The first commit that added this directory holds the published source
-unchanged. Every changed place carries a `Vejas patch` comment.
+tests. Every changed place of `src/` carries a `Vejas patch` comment, and the
+rest is the published source.
 
 ## The patch
 
