@@ -135,6 +135,7 @@ pub const TEXTS: &[&str] = &[
     "VEJAS_HTTP_ADDR",
     "VEJAS_INSTANCE",
     "VEJAS_KEY",
+    "VEJAS_MESSAGE",
     "VEJAS_PUBLIC",
     "VEJAS_REQUIRE_APPROVAL",
     "VEJAS_ROOT",
