@@ -42,6 +42,7 @@ mod mqtt;
 mod owed;
 mod proposals;
 mod public;
+mod pages;
 mod dlq_gauge;
 mod record;
 mod review;
