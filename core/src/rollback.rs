@@ -12,6 +12,9 @@ use crate::{versions, vjs};
 /// The kind of the audit record a rollback writes.
 pub(crate) const ROLLED_BACK: &str = "rolled-back";
 
+/// The most records of a flow a rollback reads, the last ones.
+pub(crate) const READ: usize = 500;
+
 /// What a rollback of one literal does.
 #[derive(Debug)]
 pub(crate) struct Back {
@@ -107,13 +110,17 @@ fn standing<'a>(records: &'a [Value], asked: &Asked) -> Vec<&'a Value> {
 }
 
 /// What a rollback of the literal puts back, or why it has nothing to do.
+/// `records` are the flow's last ones: more than `READ` when it has more, and
+/// those before the last `READ` are not looked at.
 pub(crate) fn rolled_back(records: &[Value], asked: &Asked) -> Result<Back, String> {
     let Asked { name, key, on_file, runs, versioned, .. } = *asked;
     let whole = key.is_empty() || key == "-";
     let what = if whole { name.to_string() } else { format!("{name}[{key}]") };
-    let mut standing = standing(records, asked);
+    let older = records.len().saturating_sub(READ);
+    let mut standing = standing(&records[older..], asked);
     if standing.is_empty() {
-        return Err(format!("nothing to roll back: the audit holds no earlier promote of {what} that still stands"));
+        let among = if older > 0 { format!(", among the last {READ} records of this flow") } else { String::new() };
+        return Err(format!("nothing to roll back: the audit holds no earlier promote of {what} that still stands{among}"));
     }
     let was = vjs::get_literal(runs, name, key);
     // a promote whose value of before the flow holds is undone already: the
@@ -328,6 +335,16 @@ mod tests {
         // every step is undone
         let why = back(&[promote(1, 2)], &price(1), &price(1), false, true).unwrap_err();
         assert!(why.contains("already holds"), "{why}");
+    }
+
+    #[test]
+    fn a_flow_with_more_records_than_are_read_says_so() {
+        let mut records = vec![promote(1, 2)];
+        records.resize(READ, with(promote(5, 6), "name", json!("LIMIT")));
+        assert!(back(&records, &price(2), &price(2), false, true).is_ok());
+        records.push(records[1].clone());
+        let why = back(&records, &price(2), &price(2), false, true).unwrap_err();
+        assert!(why.ends_with("among the last 500 records of this flow"), "{why}");
     }
 
     #[test]

@@ -443,7 +443,8 @@ pub(crate) fn rollback_literal(
     } else {
         (None, on_file.clone(), false, None)
     };
-    let records = connectors::audit_recent(&js, &unit, 500).map_err(unwritten)?;
+    // one more than are read, to say when there are more
+    let records = connectors::audit_recent(&js, &unit, rollback::READ + 1).map_err(unwritten)?;
     let alone = !name_shared(root, &path);
     let of_file = |named: Option<&str>| match named {
         Some(named) => {
