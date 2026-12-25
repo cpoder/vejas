@@ -539,12 +539,14 @@ published when they were read first. It takes a snapshot, then goes on from
 there: a sequence that was open can close, and an absence that was open is
 raised at its time.
 
-The unit reads back from the last message it had read, by the longest
-`within` or join window of its rule, plus `VEJAS_IDLE_CLOSE_SECS`, plus one
-hour for events that come late. Of a source that had gone quiet before that
-point, it also reads the hour up to its last message. A source whose events
-come more than an hour late is not covered: the state can then lack some of
-them.
+The unit reads back from the last message of its own topics that it had read,
+by the longest `within` or join window of its rule, plus
+`VEJAS_IDLE_CLOSE_SECS`, plus one hour for events that come late. Of a source
+that had gone quiet before that point, it also reads the hour up to its last
+message. A source whose events come more than an hour late is not covered: the
+state can then lack some of them. A unit that had read no message of its own
+topics, on a stream that still holds that far back, has nothing to read again:
+it starts, says so on its log and counts nothing.
 
 What the unit holds decides whether it can be read again:
 
@@ -579,15 +581,15 @@ left out of the state; it makes no dead letter.
 Three things can differ from a snapshot that is put back:
 
 - With no snapshot left in the store, nothing says what silence had closed
-  since the last message the unit read, and the unit raises it once more. Those
-  alerts have the ids they had, and the stream drops the copies that come
+  near the last message the unit read, or after it: such an alert can come a
+  second time. Where it has the id it had, the stream drops the copy that comes
   within its duplicate window ([next](#each-alert-once)).
 - A rule that was edited not long ago takes in what came before the edit too.
 - A sequence that the cap on open sequences let go of can be open again.
 
 `e2e/detect-lease-bucket.sh` empties the store of a unit that holds open
-sequences, and `e2e/detect-poison.sh` has the engine fail twice on a
-snapshot.
+sequences, then kills one in its first backlog, and `e2e/detect-poison.sh` has
+the engine fail twice on a snapshot.
 
 ### Each alert once
 
@@ -754,9 +756,9 @@ deployment's buckets):
 Without one of them, a unit with state does not start, and `last_error` on
 `/topology` names the subject it waits for.
 
-A start that [reads the state again](#when-a-snapshot-cannot-be-put-back)
-needs `$JS.API.CONSUMER.CREATE.<stream>` too. Without it, that start fails and
-is tried again until the user has it.
+A start that [reads the state again](#when-a-snapshot-cannot-be-put-back), or
+that finds the bus stream cut back, needs `$JS.API.CONSUMER.CREATE.<stream>`
+too. Without it, that start fails and is tried again until the user has it.
 
 With `VEJAS_CLUSTER=1`, a unit with state never runs without its key: while
 the bucket cannot be opened, it stands by. Without it, a runtime that
