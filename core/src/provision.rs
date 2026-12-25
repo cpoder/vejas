@@ -303,9 +303,10 @@ fn valid_command_value(s: &str) -> bool {
     !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || "_./:=@%+,-".contains(c))
 }
 
-/// Refuse a param that the `CMD` of `body`, a file rendered from `template`,
+/// Refuse a param that a `CMD` of `body`, a file rendered from `template`,
 /// holds and a shell would read as more than a word. Which params it holds is
-/// read from the file rendered with a marker in the place of each.
+/// read from the file rendered with a marker in the place of each: those whose
+/// marker stands in a text of `CMD`, or of a constant that it names.
 fn params_in_command(template: &str, body: &str, slug: &str, params: &serde_json::Map<String, Value>) -> Result<(), String> {
     let Some(driver) = vjs::parse(body)?.driver else { return Ok(()) };
     let table = connectors::driver_for(&driver).map(|d| d.settings()).or_else(|| connectors::answer::settings_of(&driver));
@@ -314,20 +315,14 @@ fn params_in_command(template: &str, body: &str, slug: &str, params: &serde_json
     }
     let markers: serde_json::Map<String, Value> =
         params.keys().enumerate().map(|(n, name)| (name.clone(), format!("vxparam{n}_").into())).collect();
-    let marked = render_template(template, slug, &markers)?;
-    let prog = vjs::parse(&marked)?;
-    if prog.sets("CMD") == 0 {
-        return Ok(());
-    }
-    // a CMD that the file does not write out as one text may hold any of them
-    let written = prog.surface.iter().find(|e| e.name == "CMD" && prog.sets("CMD") == 1);
-    let command = written.and_then(|e| e.value.as_str()).unwrap_or(&marked);
+    let prog = vjs::parse(&render_template(template, slug, &markers)?)?;
+    let command = prog.texts_of("CMD");
     for (name, value) in params {
-        let held = markers[name].as_str().is_some_and(|marker| command.contains(marker));
+        let held = markers[name].as_str().is_some_and(|marker| command.iter().any(|text| text.contains(marker)));
         if held && !value.as_str().is_some_and(valid_command_value) {
             return Err(format!(
                 "param {name:?} is in CMD, which a shell reads: it takes letters, digits and _./:=@%+,- there, \
-                 and does not begin with -"
+                 and does not begin with -; give any other value in ENV, and write \"$NAME\" in the CMD"
             ));
         }
     }
@@ -754,7 +749,7 @@ mod template_tests {
             assert_eq!(
                 why,
                 "connectors/pull.vjs: param \"account\" is in CMD, which a shell reads: it takes letters, digits and \
-                 _./:=@%+,- there, and does not begin with -",
+                 _./:=@%+,- there, and does not begin with -; give any other value in ENV, and write \"$NAME\" in the CMD",
                 "{value}"
             );
             // elsewhere in the same file the value is taken
@@ -769,15 +764,27 @@ mod template_tests {
     }
 
     #[test]
-    fn a_command_that_is_put_together_may_hold_any_param_of_its_file() {
-        let root = project(
-            "composed",
-            "connectors/pull.vjs",
-            "driver \"exec-source\"\nSUBJECT = \"vx.in\"\nHOST = \"${host}\"\nCMD = \"pull.sh \" + HOST\n",
-        );
-        assert!(made(&root, json!({"host": "a b"})).unwrap_err().contains("param \"host\" is in CMD"));
-        assert!(made(&root, json!({"host": "a.b"})).is_ok());
-        let _ = fs::remove_dir_all(&root);
+    fn a_command_put_together_holds_the_params_of_its_texts_and_of_the_constants_it_names() {
+        // (the settings after the driver, whether the command holds the param)
+        let rows = [
+            ("BIN = \"true\"\nCMD = f\"{BIN} x\"\nENV = {A: \"${label}\"}\n", false),
+            ("BIN = \"true\"\nCMD = BIN + \" x\"\n# for ${label}\n", false),
+            ("HOST = \"${label}\"\nCMD = \"pull.sh \" + HOST\n", true),
+            ("HOST = \"${label}\"\nCMD = f\"pull.sh {HOST}\"\n", true),
+            ("A = \"${label}\"\nB = \"-h \" + A\nCMD = \"pull.sh \" + B\n", true),
+            ("T = {host: \"${label}\"}\nCMD = \"pull.sh \" + T.host\n", true),
+            ("B = \"x\"\nA = B + \"${label}\"\nENV = {V: A}\nCMD = \"pull.sh\"\n", false),
+            ("CMD = \"pull.sh \" + lower(\"${label}\")\n", true),
+        ];
+        for (n, (settings, held)) in rows.into_iter().enumerate() {
+            let src = format!("driver \"exec-source\"\nSUBJECT = \"vx.in\"\n{settings}");
+            let root = project(&format!("composed-{n}"), "connectors/pull.vjs", &src);
+            let answer = made(&root, json!({"label": "a b"}));
+            assert_eq!(answer.as_ref().is_err_and(|why| why.contains("param \"label\" is in CMD")), held, "{src} {answer:?}");
+            assert_eq!(answer.is_ok(), !held, "{src} {answer:?}");
+            assert!(made(&root, json!({"label": "a.b"})).is_ok(), "{src}");
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 
     #[test]
@@ -793,6 +800,16 @@ mod template_tests {
         fs::write(root.join("templates/t/flows/a.vjs"), src("secret(\"${tenant_slug}/token\")")).unwrap();
         assert!(made(&root, json!({})).unwrap().contains("secret(\"acme/token\")"));
         let _ = fs::remove_dir_all(&root);
+        for (file, src) in [
+            ("services/s.vjs", "out.h = {Authorization: \"Bearer ${token}\"}\n"),
+            ("connectors/c.vjs", "driver \"http-out\"\nURL = \"http://x\"\nSUBJECT = \"vx.out\"\nHEADERS = {Authorization: \"Bearer ${token}\", E: secret(\"a/b\")}\n"),
+            ("package.vjs", "API_TOKEN = \"${token}\"\n"),
+        ] {
+            let root = project("credential-kind", file, src);
+            let why = made(&root, json!({"token": "made-up-plain-1"})).unwrap_err();
+            assert!(why.starts_with(&format!("{file}: ")) && why.contains("reads as a credential"), "{why}");
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 
     #[test]

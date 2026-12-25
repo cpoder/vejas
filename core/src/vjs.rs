@@ -2464,6 +2464,19 @@ fn text_alone(e: &Expr) -> Option<String> {
     }
 }
 
+/// Every string of a literal value, its keys among them.
+fn value_strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+    match value {
+        Value::String(text) => out.push(text),
+        Value::Array(items) => items.iter().for_each(|v| value_strings(v, out)),
+        Value::Object(table) => table.iter().for_each(|(key, v)| {
+            out.push(key);
+            value_strings(v, out);
+        }),
+        _ => {}
+    }
+}
+
 /// The texts a literal value gives a name: itself, or those under its keys at
 /// any depth. A text of a list is given none.
 fn literal_texts(at: String, name: Option<&str>, value: &Value, out: &mut Vec<WrittenText>) {
@@ -2486,6 +2499,42 @@ fn literal_texts(at: String, name: Option<&str>, value: &Value, out: &mut Vec<Wr
 }
 
 impl Program {
+    /// The texts of the expressions given to `name`, and of those given to the
+    /// names these read, until nothing new comes. A name that they read is
+    /// among the texts.
+    pub fn texts_of(&self, name: &str) -> Vec<&str> {
+        let mut given: HashMap<&str, Vec<&Expr>> = HashMap::new();
+        walk(&self.stmts, &mut |node| {
+            if let Node::Stmt(Stmt::Assign(path, e)) = node {
+                if let Some(first) = path.first() {
+                    given.entry(first).or_default().push(e);
+                }
+            }
+        });
+        let mut texts = Vec::new();
+        let mut names = vec![name];
+        let mut seen = HashSet::from([name]);
+        while let Some(name) = names.pop() {
+            for e in given.get(name).into_iter().flatten() {
+                walk_expr(e, &mut |node| match node {
+                    Node::Expr(Expr::Lit(value)) => value_strings(value, &mut texts),
+                    Node::Expr(Expr::FString(parts)) => texts.extend(parts.iter().filter_map(|part| match part {
+                        FStringPart::Lit(text) => Some(text.as_str()),
+                        FStringPart::Expr(_) => None,
+                    })),
+                    Node::Expr(Expr::Var(read)) => {
+                        texts.push(read);
+                        if seen.insert(read) {
+                            names.push(read);
+                        }
+                    }
+                    _ => {}
+                });
+            }
+        }
+        texts
+    }
+
     /// Each place of the program that gives a text written out to a name: an
     /// assignment, a key of a document at any depth, a named argument of an
     /// `invoke`. A constant whose name holds `BODY` or `PAYLOAD` is test data:

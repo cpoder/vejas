@@ -460,6 +460,7 @@ pub(crate) fn set_literal_now(
         return promote_version(root, file, name, key, value, actor);
     }
     let path = guard_path(root, file).ok_or_else(|| Refused(400, "path not allowed".into()))?;
+    outside_the_root_package(root, &path)?;
     let src = fs::read_to_string(&path).map_err(|e| Refused(500, e.to_string()))?;
     let before = vjs::get_literal(&src, name, key);
     let new_src = vjs::set_literal(&src, name, key, value)?;
@@ -972,6 +973,7 @@ pub(crate) fn make_unit_dir(root: &Path, path: &Path) -> Result<bool, String> {
 /// Write a file that `guard_path` gave, making its folder for a first one. A
 /// write that fails leaves no folder that it made.
 pub(crate) fn write_unit(root: &Path, path: &Path, content: &str) -> Result<(), Refused> {
+    outside_the_root_package(root, path)?;
     let made = make_unit_dir(root, path).map_err(|e| Refused(400, e))?;
     write_whole(path, content).map_err(|e| {
         if let Some(dir) = path.parent().filter(|_| made) {
@@ -980,6 +982,16 @@ pub(crate) fn write_unit(root: &Path, path: &Path, content: &str) -> Result<(), 
         }
         Refused(500, e)
     })
+}
+
+/// No door writes under `packages/default`: its units are refused (`package_state`).
+fn outside_the_root_package(root: &Path, path: &Path) -> Result<(), Refused> {
+    match path.strip_prefix(root).ok().and_then(package_in) {
+        Some(pkg) if pkg == ROOT_PACKAGE => {
+            Err(Refused(400, "no package is called default: it is the name of the root".into()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The largest detect unit `vejas_vpl_check` reads.

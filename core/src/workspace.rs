@@ -90,12 +90,6 @@ fn read(root: &Path) -> Result<Report, String> {
     for (name, why) in unloaded(&units, &not_running) {
         units.iter().filter(|unit| unit.name == name).for_each(|unit| refuse(&unit.path, why.clone()));
     }
-    // a package that has the root's name gives no unit: it is said of itself
-    for (dir, state) in not_running.iter().filter(|(dir, _)| dir.ends_with(crate::provision::ROOT_PACKAGE)) {
-        if let Err(why) = state {
-            refuse(dir, why.split_once(": ").map_or(why.as_str(), |(_, why)| why).to_string());
-        }
-    }
     let (_, routes) = routes_of(&serving_files(root), |path| {
         let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
         let prog = vjs::parse(&src).map(Arc::new);
@@ -260,7 +254,10 @@ mod tests {
         let flow = "source \"vx.a\"\nemit \"vx.b\", {n: 1}\n";
         let root = workspace("root-name", &[("flows/route.vjs", flow), ("packages/default/flows/route.vjs", flow)]);
         let report = read(&root).unwrap();
-        assert_eq!(report.problems, ["packages/default: its units would have the names of the root's; rename the folder"]);
+        assert_eq!(
+            report.problems,
+            ["packages/default/flows/route.vjs: packages/default: its units would have the names of the root's; rename the folder"]
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

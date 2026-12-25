@@ -819,7 +819,18 @@ fn one_name_is_one_unit() {
         refused.get("flow:acme:x").map(String::as_str),
         Some("not loaded: flows/acme:x.vjs and packages/acme/flows/x.vjs both give this name; rename one of the files")
     );
-    assert_eq!(refused.len(), 1, "{refused:?}");
+    // the units of the refused package are said, under names of their own
+    assert_eq!(
+        refused.get("flow:packages/default:route").map(String::as_str),
+        Some("packages/default: its units would have the names of the root's; rename the folder")
+    );
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    // and no door writes there
+    let path = guard_path(&root, "packages/default/flows/new.vjs").unwrap();
+    let registry: Registry = Arc::default();
+    let why = write_file(&registry, &root, &path, flow, None, "test").map_err(|refused| (refused.0, refused.1));
+    assert_eq!(why, Err((400, "no package is called default: it is the name of the root".to_string())));
+    assert!(!path.exists());
     let _ = fs::remove_dir_all(&root);
 }
 

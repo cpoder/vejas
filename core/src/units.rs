@@ -456,11 +456,13 @@ pub(crate) fn scan_packages(root: &Path, not_running: &HashMap<PathBuf, Result<b
             if !dir.is_dir() {
                 continue;
             }
-            let pkg = p.file_name().to_string_lossy().to_string();
-            // a refused package's units are listed, to be said refused, but
-            // those of the root's name: the root's have them
-            if not_running.get(&dir) == Some(&Ok(false)) || (pkg == ROOT_PACKAGE && not_running.contains_key(&dir)) {
+            let mut pkg = p.file_name().to_string_lossy().to_string();
+            if not_running.get(&dir) == Some(&Ok(false)) {
                 continue;
+            }
+            // listed to be said refused, under names that the root's do not have
+            if pkg == ROOT_PACKAGE {
+                pkg = format!("packages/{pkg}");
             }
             scan_units(&dir.join("flows"), &pkg, Kind::Flow, &mut out);
             scan_units(&dir.join("connectors"), &pkg, Kind::Connector, &mut out);
