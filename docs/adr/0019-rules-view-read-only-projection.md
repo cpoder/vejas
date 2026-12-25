@@ -56,6 +56,9 @@ grey zone is exactly what erodes trust in the projection. If one arm projects an
 its neighbour does not, each gets its own treatment; that is fine. An arm whose
 *action* is not a simple set of `emit`/`respond` (nested control flow, etc.) is
 raw for the same reason.
+A sentence names each statement that acts: the `emit`s with what their options
+set, `respond`, `remember` and each `invoke`, wherever the statement writes it.
+It leaves out only the assignments that compute.
 
 ### Placement and mechanism
 

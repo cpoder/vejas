@@ -4,14 +4,14 @@ use super::*;
 fn a_rollback_puts_back_no_value_the_audit_did_not_keep() {
     let refused = "the former value of api_key was not kept, as it reads as a credential; set it by hand";
     let record = |masked: Value| json!({"name": "AUTH", "key": "api_key", "before": "<masked>", "masked": masked});
-    assert_eq!(restorable(&record(json!(["before", "after"])), "AUTH", "api_key"), Err(refused.to_string()));
-    assert!(restorable(&record(json!(["before"])), "API_KEY", "-").unwrap_err().contains("of API_KEY was"));
+    assert_eq!(restorable(&record(json!(["before", "after"])), "AUTH", Some("api_key")), Err(refused.to_string()));
+    assert!(restorable(&record(json!(["before"])), "API_KEY", None).unwrap_err().contains("of API_KEY was"));
     // an answer is masked: the sentence comes through whole
     assert_eq!(crate::record::shown().error(refused), refused);
     // what was written may be masked, and the former value kept
-    assert_eq!(restorable(&record(json!(["after"])), "AUTH", "api_key"), Ok(json!("<masked>")));
+    assert_eq!(restorable(&record(json!(["after"])), "AUTH", Some("api_key")), Ok(json!("<masked>")));
     // a record that says nothing of the masks, and a value that reads as a mark
-    assert_eq!(restorable(&json!({"before": "<masked>"}), "LEVEL", "-"), Ok(json!("<masked>")));
+    assert_eq!(restorable(&json!({"before": "<masked>"}), "LEVEL", None), Ok(json!("<masked>")));
 }
 
 #[test]
