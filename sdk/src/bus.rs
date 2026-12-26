@@ -26,7 +26,7 @@ use crate::names;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -207,6 +207,13 @@ const MADE_STANDS: Duration = Duration::from_secs(60);
 /// sends its next one at the latest after [`PULL_LOST`].
 const REFUSAL_STANDS: Duration = Duration::from_secs(35);
 
+/// How [`Link::refusals`] keeps that the server refuses this user the
+/// subjects of acks ([`JetStream::first_new_ack`]).
+const ACKS_REFUSED: &str = "Subscription to $JS.ACK.>";
+
+/// How long nothing is asked for on them then: the server logs each refusal.
+const ACKS_REFUSED_FOR: Duration = Duration::from_secs(600);
+
 /// Who waits for which number of a link's inbox.
 type Waiting = Mutex<HashMap<u64, oneshot::Sender<()>>>;
 
@@ -260,22 +267,23 @@ impl Link {
                         Event::Disconnected => eprintln!("[bus] disconnected, reconnecting"),
                         other => {
                             let said = other.to_string();
-                            // each look asks on a subject of its own: a refusal
-                            // is said once
-                            static ACKS_REFUSED: AtomicBool = AtomicBool::new(false);
-                            let low = said.to_ascii_lowercase();
-                            if low.contains("violation for subscription to \"$js.ack.") && ACKS_REFUSED.swap(true, Ordering::Relaxed) {
-                                return;
-                            }
-                            eprintln!("[bus] {said}");
                             // one of each, and only those `listed_if_allowed`
-                            // asks about, and the pulls
-                            if ["CONSUMER.NAMES.", "CONSUMER.LIST.", "CONSUMER.MSG.NEXT."].iter().any(|verb| said.contains(verb)) {
+                            // asks about, the pulls, and the acks: each look
+                            // asks for these on a subject of its own, and their
+                            // refusals are one, said once
+                            let acks = said.to_ascii_lowercase().contains("violation for subscription to \"$js.ack.");
+                            let kept = ["CONSUMER.NAMES.", "CONSUMER.LIST.", "CONSUMER.MSG.NEXT."].iter().any(|verb| said.contains(verb));
+                            let mut said_before = false;
+                            if acks || kept {
+                                let refusal = if acks { ACKS_REFUSED.to_string() } else { said.clone() };
                                 let mut all = refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                                match all.iter_mut().find(|(before, _)| *before == said) {
-                                    Some((_, at)) => *at = Instant::now(),
-                                    None => all.push((said, Instant::now())),
+                                match all.iter_mut().find(|(before, _)| *before == refusal) {
+                                    Some((_, at)) => (*at, said_before) = (Instant::now(), acks),
+                                    None => all.push((refusal, Instant::now())),
                                 }
+                            }
+                            if !said_before {
+                                eprintln!("[bus] {said}");
                             }
                         }
                     }
@@ -329,6 +337,13 @@ impl Link {
         }
         let quoted = format!("\"{subject}\"");
         all.iter().find(|(said, _)| said.contains("Publish") && said.contains(&quoted)).cloned()
+    }
+
+    /// Whether the server refused this user the subjects of acks a short while
+    /// ago.
+    fn acks_refused(&self) -> bool {
+        let all = self.refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        all.iter().any(|(said, at)| said == ACKS_REFUSED && at.elapsed() < ACKS_REFUSED_FOR)
     }
 
     fn forget_refusal(&self, subject: &str) {
@@ -3313,8 +3328,12 @@ impl JetStream {
     /// A subscription that hears the ack of the consumer's delivery after its
     /// delivery number `after`, if that one is of a message never delivered
     /// before, whoever reads the consumer. A server whose ack subjects name a
-    /// domain and an account is not heard.
+    /// domain and an account is not heard. An error for ten minutes once the
+    /// server refused this user one.
     pub fn first_new_ack(&self, stream: &str, consumer: &str, after: u64) -> Result<Subscription, String> {
+        if self.shared().link.acks_refused() {
+            return Err("this user may not subscribe to $JS.ACK.>".into());
+        }
         self.0.subscribe(&format!("$JS.ACK.{stream}.{consumer}.1.*.{}.*.*", after + 1))
     }
 
@@ -4869,6 +4888,31 @@ pub(crate) mod live {
         assert_eq!(connections_to(server.port()), 1, "the connections left open: the kept one alone");
         kept.publish("own.x", "x").unwrap();
         assert!(kept.connected());
+    }
+
+    /// A server that refuses this user the subjects of acks is asked for one,
+    /// then for none: the ask is an error.
+    #[test]
+    #[ignore]
+    fn an_ack_of_the_first_new_delivery_that_is_refused_is_not_asked_for_again() {
+        let conf = std::env::temp_dir().join(format!("vejas-bus-noacks-{}.conf", std::process::id()));
+        let users = "authorization {\n  users = [\n    { user: \"rt\", password: \"rt\", permissions: { subscribe: [\"_INBOX.>\"] } }\n  ]\n}\n";
+        std::fs::write(&conf, users).unwrap();
+        let server = Server::start_with(&["-c", conf.to_str().unwrap()]);
+        let _ = std::fs::remove_file(&conf);
+        let bus = connect(&format!("nats://rt:rt@127.0.0.1:{}", server.port())).unwrap();
+        let js = bus.jetstream();
+        js.add_stream(&StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        let mut asked = 0;
+        let start = Instant::now();
+        while js.first_new_ack("T", "c", asked).is_ok() {
+            asked += 1;
+            bus.read_by_the_server().unwrap();
+            assert!(start.elapsed() < Duration::from_secs(5), "asked {asked} times");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!((1..5).contains(&asked), "{asked}");
+        assert_eq!(js.0 .0.link.refusals.lock().unwrap().len(), 1, "one refusal is kept");
     }
 
     #[test]
