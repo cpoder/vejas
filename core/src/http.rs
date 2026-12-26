@@ -976,12 +976,14 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 return respond(request, 409, e, "text/plain");
             }
             let body = body_of!(request);
-            let edit = match edit_of(&body, SET_FIELDS) {
+            let edit = match edit_of(&body, LIVE_FIELDS) {
                 Ok(edit) => edit,
                 Err(e) => return respond(request, 422, e, "text/plain"),
             };
-            match set_literal_now(&registry, &root, edit.file, edit.name, edit.key, edit.value, &actor) {
+            match set_literal_now(&registry, &root, edit.file, edit.name, edit.key, edit.value, edit.baseline, &actor) {
                 Ok(out) => respond(request, 200, out.to_string(), "application/json"),
+                // the file that changed since it was read, with its hash
+                Err(Refused(409, why)) if why.starts_with('{') => respond(request, 409, why, "application/json"),
                 Err(Refused(code, e)) => respond(request, code, e, "text/plain"),
             }
         }

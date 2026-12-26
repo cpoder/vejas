@@ -656,7 +656,7 @@ async function post(url, payload) {
   }
   return res;
 }
-const setLiteral = (file, name, key, value) => post('/surface/set', {file, name, key, value});
+const setLiteral = (file, name, key, value, baseline) => post('/surface/set', {file, name, key, value, baseline});
 
 // A literal whose KEY names a credential is never shown in the clear (ADR-0008
 // spirit): the panel renders it masked, editing stays write-only. The pattern is
@@ -1945,15 +1945,20 @@ function buildEditor(ctx, e) {
     const field = active;
     if (!field) return;
     if (!ctx.direct && field.input.value !== checked) return offerCheck();
+    if (codeUnsaved()) return fail(CODE_UNSAVED);
     let val;
     try { val = value(field); } catch (err) { return fail(err); }
     const btn = ev.currentTarget; btn.disabled = true;
     try {
-      await setLiteral(ctx.file, e.name, field.key, val);
+      await setLiteral(ctx.file, e.name, field.key, val, e.hash);
       await loadCore();
       toast(savedSays(e.name, ctx.kind, ctx.kind === 'service' || await runsNow(ctx.file)));
-      await render({keepScroll: true});
-    } catch (err) { fail(err); btn.disabled = false; }
+      await redrawKeeping(field.input);
+    } catch (err) {
+      if (err.status !== 409 || !parsed(err.text).hash) { fail(err); btn.disabled = false; return; }
+      try { await loadCore(); await redrawKeeping(); } catch (again) { return fail(again); }
+      fail('Somebody changed this file since this page was drawn. Nothing was written.');
+    }
   }
   return box;
 }
@@ -1969,6 +1974,26 @@ async function runsNow(file) {
   const st = stateOf(file);
   return st.cls === 'ok' || st.health === 'standby';
 }
+
+// Draws the page again, and types back what was typed on it, but for `done`.
+// A value typed back is checked again before it goes live.
+async function redrawKeeping(done) {
+  const slotOf = name => $$('#page .slot').find(s => s.dataset.lit === name);
+  const typed = $$('#page .slot input.changed').filter(input => input !== done).map(input => {
+    const slot = input.closest('.slot');
+    return [slot.dataset.lit, $$('input', slot).indexOf(input), input.value];
+  });
+  await render({keepScroll: true});
+  for (const [name, n, value] of typed) {
+    const chip = !slotOf(name) && $$('#page .val').find(b => b.dataset.lit === name);
+    if (chip) toggleEditor(chip);
+    const input = slotOf(name) && $$('input', slotOf(name))[n];
+    if (input) { input.value = value; input.dispatchEvent(new Event('input')); }
+  }
+}
+const CODE_UNSAVED = 'The code is open with changes that are not saved. Save it or close it first.';
+// a textarea reads its line ends as one character
+const codeUnsaved = () => $$('#page textarea[data-code]').some(t => t.value !== t.defaultValue.replace(/\r\n?/g, '\n'));
 
 // What the flow makes of one event, with the current value or with the new one.
 function emitSummary(side, after, hide) {
@@ -2112,10 +2137,14 @@ function fileEditor(kind, file, onClose) {
   let read; // the hash of the code as it was read: a save is over that text
   save.disabled = kind === 'script'; // until there is a text to save over
   getJSON(kind === 'script' ? '/file?path=' + enc(file) : '/fixture?file=' + enc(file))
-    .then(d => { path.textContent = d.path; ta.value = d.content; read = d.hash; save.disabled = false; ta.focus(); })
+    .then(d => {
+      path.textContent = d.path; ta.value = ta.defaultValue = d.content; read = d.hash; save.disabled = false; ta.focus();
+      if (kind === 'script') ta.dataset.code = '';
+    })
     .catch(fail);
   const write = async baseline => {
     if (kind !== 'script') {
+      if (codeUnsaved()) return fail(CODE_UNSAVED);
       try { JSON.parse(ta.value); } catch (err) { return fail('The sample is not valid JSON: ' + err.message); }
     }
     save.disabled = true; clash.hidden = true;
@@ -2124,7 +2153,7 @@ function fileEditor(kind, file, onClose) {
       else await post('/fixture/set', {file, content: ta.value});
       toast(kind === 'script' ? 'Code saved and reloaded.' : 'Sample saved.');
       await loadCore();
-      await render({keepScroll: true});
+      await redrawKeeping();
     } catch (err) {
       save.disabled = false;
       if (kind === 'script' && err.status === 409 && parsed(err.text).hash) return changedSince();

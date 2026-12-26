@@ -322,6 +322,9 @@ pub(crate) fn surface_json(root: &Path) -> Result<Value, String> {
                 "service": is_service,
             }));
         }
+        // what a change typed on these entries is written over
+        let hash = json!(file_hash(src));
+        entries[first..].iter_mut().for_each(|entry| entry["hash"] = hash.clone());
         if !is_service {
             let (version, waits) = (flow.version.as_ref(), flow.waits.as_ref());
             entries[first..].iter_mut().for_each(|entry| say_version(entry, version, waits));
@@ -344,6 +347,7 @@ pub(crate) fn surface_json(root: &Path) -> Result<Value, String> {
             "connector": true,
             "driver": driver,
             "driver_kind": driver_kind,
+            "hash": file_hash(&src),
         });
         let mut pushed = false;
         for e in &prog.surface {

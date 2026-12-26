@@ -601,7 +601,7 @@ fn a_write_is_refused_while_another_file_waits_for_a_reload() {
     };
     let file = |rel: &str| root.join(rel);
     let save = |rel: &str| write_file(&registry, &root, &file(rel), "source \"vx.new\"\n", None, "test");
-    let set = |rel: &str| set_literal_now(&registry, &root, rel, "LEVEL", None, &json!(2), "test");
+    let set = |rel: &str| set_literal_now(&registry, &root, rel, "LEVEL", None, &json!(2), None, "test");
     let back = |rel: &str| rollback_literal(&registry, &root, rel, "LEVEL", None, "test");
     let made = |slug: &str, force| provision(&registry, &root, "shop", slug, &serde_json::Map::new(), force, "test");
 
