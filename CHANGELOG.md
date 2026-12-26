@@ -630,10 +630,15 @@ e2e suites give the results they gave.
 - A canary passes over the replay of another unit's dead letter, as its flow
   does. `GET /graph`, `GET /surface` and their tools say in their pages that
   they show the files of every package, whether or not they run.
-- **Update `nats-server` to 2.10.25 or newer.** An older one can pass over dead
-  letters that it holds. The runtime says so in its log as it starts, and
-  `/topology` gives the server's version in `bus.server`. With the repository's
-  `docker-compose.yml`: `docker compose pull nats`, then `docker compose up -d`.
+- **Update `nats-server`.** The repository's `docker-compose.yml` takes the 2.14
+  line, which reads the data that 2.10 wrote: `docker compose pull nats`, then
+  `docker compose up -d`. The runtime runs on 2.10.25 and newer. An older one can
+  pass over dead letters that it holds. One before 2.11.11, and 2.12.0, can
+  forget how far a unit has read when it is killed as it writes it: the unit then
+  reads the stream from its first message. The runtime says either in its log as
+  it starts, and `/topology` gives the server's version in `bus.server`. With
+  2.11.11 and later, a unit asks for its next messages as soon as the server
+  says that it has no more to give, as it does with the older ones.
 - A large batch of publishes waits for the stream's answers group by group.
 - **Two versions of a unit each read their own subjects, and lose none**, as
   in a rolling deploy: a flow whose `source` changes, a sink whose `SUBJECT`

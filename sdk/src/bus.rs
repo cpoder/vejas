@@ -2095,7 +2095,7 @@ impl Round<'_> {
                 // the last request is over: the ones before it are too, and
                 // nothing comes behind the server's word
                 Pulled::Over | Pulled::Larger if number_of(&message.subject) == Some(puller.asked.get().number) => break,
-                Pulled::Nothing | Pulled::NoOne | Pulled::Over | Pulled::Larger => {}
+                Pulled::NoOne | Pulled::Over | Pulled::Larger => {}
             }
         }
         puller.ended.set(puller.asked.get().number);
@@ -2133,7 +2133,6 @@ impl Iterator for Round<'_> {
                     crate::large::took(message.payload.len());
                     return Some(Message { asked: Some(self.at), ..Message::new(message, puller.link.clone()) });
                 }
-                Pulled::Nothing => puller.answered.set(true),
                 Pulled::NoOne => puller.asked.set(Asked { left: 0, ..asked }),
                 Pulled::Over | Pulled::Larger => {
                     puller.answered.set(true);
@@ -2163,9 +2162,9 @@ impl Iterator for Round<'_> {
 
 enum Pulled {
     Message,
-    /// 404: a request came back empty; keep waiting for the rest of the round.
-    Nothing,
-    /// 408, or a 409 that leaves the consumer standing: this round is over.
+    /// A request is over: a 408, or a 409 that leaves the consumer standing.
+    /// Or a 404: from 2.11.11 on, the server ends so a request that brought
+    /// messages, once it has no more of them; before, with a 408.
     Over,
     /// A 409: over too, before a message that is larger than what the request
     /// may still bring ([`PULL_BYTES`]).
@@ -2208,8 +2207,7 @@ fn classify(message: &async_nats::Message) -> Pulled {
     let description = message.description.as_deref().unwrap_or("");
     match message.status {
         None | Some(StatusCode::OK) => Pulled::Message,
-        Some(StatusCode::NOT_FOUND) => Pulled::Nothing,
-        Some(StatusCode::TIMEOUT) => Pulled::Over,
+        Some(StatusCode::NOT_FOUND | StatusCode::TIMEOUT) => Pulled::Over,
         Some(StatusCode::REQUEST_TERMINATED) if description.contains("Exceeds MaxBytes") => Pulled::Larger,
         // someone gave the consumer a limit: each request like this one ends so
         Some(StatusCode::REQUEST_TERMINATED) if description.starts_with("Exceeded MaxRequest") => {
@@ -4587,16 +4585,12 @@ mod tests {
         };
         let verdict = |m: async_nats::Message| match classify(&m) {
             Pulled::Message => "message",
-            Pulled::Nothing => "nothing",
             Pulled::Over => "over",
             Pulled::Larger => "larger",
             Pulled::NoOne => "no one",
             Pulled::Gone(_) => "gone",
         };
-        assert_eq!(
-            verdict(status(StatusCode::NOT_FOUND, "No Messages")),
-            "nothing"
-        );
+        assert_eq!(verdict(status(StatusCode::NOT_FOUND, "No Messages")), "over");
         assert_eq!(
             verdict(status(StatusCode::TIMEOUT, "Request Timeout")),
             "over"
@@ -5978,7 +5972,11 @@ pub(crate) mod live {
             // stored, so what the server was given before is too
             js.publish("t.in", "next").unwrap();
             let held = js.next_message("T", "t.in", 1).unwrap().unwrap();
-            assert_eq!((held.payload.as_str(), held.headers.is_some()), ("b2Rk", true), "{shown:?}");
+            assert_eq!(held.payload, "b2Rk", "{shown:?}");
+            // a newer server (2.14) stores no status that a producer wrote, and
+            // the message comes as any other
+            let reads = reads || held.headers.is_none();
+            assert!(held.headers.is_some() || headers.starts_with(b"NATS/1.0 "), "{shown:?}");
             let _ = js.delete_consumer("T", "k");
             js.create_pull_consumer("T", "k", &["t.in".to_string()], Duration::from_secs(30), None).unwrap();
             let puller = js.pull_durable("T", "k", Some("t.in")).unwrap();

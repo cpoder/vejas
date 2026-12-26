@@ -18,8 +18,8 @@ docker run --rm --network none -v "$PWD/my-root:/w:ro" \
     ghcr.io/cpoder/vejas-runtime:latest vejas-runtime check /w
 ```
 
-Beside a NATS with JetStream on (nats-server 2.10.25 or newer: an older one
-can pass over dead letters that it holds), that image is the whole runtime:
+Beside a NATS with JetStream on (nats-server 2.14, or at least 2.10.25: [what an
+older one can lose](../concepts/bus.md)), that image is the whole runtime:
 mount your root, point `NATS_URL` at the bus, publish the ports. Everything a deployment
 must not lose is on the bus, so give that server a directory or a volume that
 stays ([what the bus keeps](../concepts/bus.md#what-the-bus-keeps)).
@@ -59,7 +59,7 @@ The panel is at <http://localhost:8686>. The webhook entry listens on
 
 ```bash
 cargo build --release --manifest-path core/Cargo.toml
-# nats-server 2.10.25 or newer
+# nats-server 2.14, or at least 2.10.25
 nats-server -js -sd ./bus &   # the only dependency, and where it keeps its data
 VEJAS_ROOT=./my-root core/target/release/vejas-runtime
 ```
