@@ -67,7 +67,11 @@ A limit of the stream, `VEJAS_STREAM_MAX_AGE_SECS`, a number of messages or of
 bytes, counts whether a unit read a message or not: what waits longer for a
 sink that holds, or for a flow that is switched off, is gone. With a limit set,
 the runtime looks at the units' durable consumers every 30 s, or a tenth of the
-age limit when that is less, one second at least.
+time that the stream keeps when that is less, one second at least. It keeps the
+age limit, or, with a limit in messages or bytes, what came since its oldest
+message. With such a limit it also looks, a second after its last look at the
+earliest, when a tenth of what the stream holds has come since. What comes and
+is let go of within a second is not seen.
 
 Before, when the oldest message that waits for a unit has waited more than half
 of the age limit, once until nothing waits that long:
@@ -82,6 +86,9 @@ then every ten minutes at most while it goes on:
 ```text
 [vejas] flow:orders: the stream let go of messages that waited for it, stored from 2026-12-18T08:01:00Z to 2026-12-18T09:30:00Z: they are lost to it
 ```
+
+A unit that is slower than what comes, and goes on with later messages, is said
+too: `vejas_unit_unread_let_go_total` grows at the looks that see it.
 
 Both are [events on `vx.dlq.events`](dlq-replay.md#being-told) too. In
 `/metrics`:
@@ -112,6 +119,9 @@ What to know when you read them:
   (`vejas_detect_aged_out_total`), so only its `waiting` is said here.
 - A loss is seen from one look to the next: what goes while no runtime runs is
   not said. A purge of the stream counts as letting go.
+- A message that failed, and that the stream would let go of before it came
+  again, is a dead letter at once
+  ([DLQ](dlq-replay.md#when-the-stream-lets-go-first)).
 
 ## Traces — OTLP
 

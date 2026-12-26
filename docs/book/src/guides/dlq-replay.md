@@ -34,6 +34,29 @@ its fifth run it is a dead letter: `its emits were never confirmed: …`.
 When that letter is not stored either, the bus is what does not answer, and
 the message comes back.
 
+### When the stream lets go first
+
+The bus gives a message again only while the stream holds it. A flow's failed
+run, a run whose emit the stream refused and the message of a sink that does
+not hold are dead letters at once, whatever the number of attempts, when the
+stream lets go of the message before it would come again. The letter's error
+ends with `the stream lets go of it before its next run`, or `before its next
+delivery` for a sink. The runtime goes by what the stream says of itself, at
+most once a second:
+
+- it holds the message no more;
+- its age limit (`VEJAS_STREAM_MAX_AGE_SECS`) ends before the message comes
+  again;
+- a limit in messages or in bytes is half reached, and what the message has
+  left is at most twice the wait: the time to fill the room at the pace the
+  stream filled so far, plus the time between the first message it holds and
+  this one. A stream that discards new messages lets go of nothing for these
+  limits. This stays an estimate: with a limit in messages or in bytes, a burst
+  can still take a message before its next run.
+
+A message in hand of a runtime that is killed, and one whose batch the bus did
+not confirm, are given again only if the stream still holds them.
+
 A flow counts the runs of a message, not its deliveries: a message given back
 by a reload or a stop was delivered and never ran. A message that comes back
 gets a mark before its run, in the bucket `<stream>_RUNS`, kept 7 days at

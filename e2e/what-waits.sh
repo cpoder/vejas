@@ -3,7 +3,10 @@
 # of before a unit was given it (VEJAS_STREAM_MAX_AGE_SECS): a sink that holds
 # for a system that is away, and a flow that is removed. A line in the log, an
 # event on vx.dlq.events, /metrics and /topology. With no limit, none of it,
-# and every message arrives.
+# and every message arrives. A limit in messages: a sink slower than what
+# comes loses, and it is said; one that is behind and loses nothing is not,
+# until a burst takes the place of all that waited. A message that failed, and
+# would come again only after the stream let go of it, is a dead letter at once.
 #   e2e/what-waits.sh                            (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -23,10 +26,11 @@ ports_free "$PORT" "$HP" "$SP" || exit 1
 
 # the system the sink delivers to: it writes down the id of each request
 cat > "$S/system.py" <<'PY'
-import http.server, json, sys
+import http.server, json, sys, time
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        time.sleep(float(sys.argv[3]))
         with open(sys.argv[2], "a") as f:
             f.write(body["id"] + "\n")
         self.send_response(200)
@@ -59,11 +63,25 @@ begin(){
   nats-server -js -sd "$d/n" -a 127.0.0.1 -p $PORT > /dev/null 2>&1 & NP=$!
   until_true 5 nats -s $URL server check connection > /dev/null 2>&1
   nats -s $URL sub 'vx.dlq.events' --raw > "$S/events" 2>/dev/null & SUB=$!
-  env ${2:+VEJAS_STREAM_MAX_AGE_SECS=$2} NATS_URL=$URL VEJAS_ROOT="$d" VEJAS_HTTP_ADDR=127.0.0.1:$HP "$BIN" > "$S/rt.log" 2>&1 & RT=$!
+  runtime "$@"
+}
+# runtime DIR [AGE]: the runtime of that workspace
+runtime(){
+  env ${2:+VEJAS_STREAM_MAX_AGE_SECS=$2} NATS_URL=$URL VEJAS_ROOT="$S/$1" VEJAS_HTTP_ADDR=127.0.0.1:$HP "$BIN" > "$S/rt.log" 2>&1 & RT=$!
   until_true 10 log "consuming vx.sk.pay"
   until_true 10 log "consuming vx.orders"
 }
-system_up(){ python3 "$S/system.py" $SP "$S/taken" & SYS=$!; }
+system_up(){ python3 "$S/system.py" $SP "$S/taken" "${1:-0}" & SYS=$!; }
+# bounded DIR MESSAGES: the stream keeps that many. The runtime starts again,
+# on a stream that holds a message: it looks at once, then every second or so
+bounded(){
+  nats -s $URL stream edit VEJAS --max-msgs="$2" -f > /dev/null 2>&1 || return 1
+  send orders 1 1
+  kill $RT; wait $RT 2>/dev/null
+  runtime "$1"
+}
+# flood COUNT: that many for the sink, 200 a second at most
+flood(){ nats -s $URL pub vx.sk.pay '{"id":"{{Count}}"}' --count="$1" --sleep=5ms > /dev/null 2>&1; }
 
 echo "== an age limit of 6 s"
 begin limit 6
@@ -102,6 +120,101 @@ log "waits since" || log "let go of messages" && ko "something is said" || ok "n
 curl -s -m 5 "$H/metrics" | matches -E '^vejas_unit_(oldest_waiting|unread_let_go)' && ko "lines in /metrics" || ok "no line in /metrics"
 [ "$(field connector:pay waits_since)" = '"absent"' ] && ok "no field in /topology" || ko "a field in /topology"
 [ -s "$S/events" ] && ko "an event: $(head -1 "$S/events")" || ok "no event"
+
+stop
+
+echo "== 300 messages, a sink that takes 50 a second"
+begin slow
+bounded slow 300 || ko "the stream has no limit: the checks below prove nothing"
+system_up 0.02
+flood 2000
+log "connector:pay: the stream let go of messages that waited for it" && ok "what the sink was not given is said" || ko "nothing said of what went"
+case "$(metric vejas_unit_unread_let_go_total connector:pay)" in [1-9]*) ok "counted" ;; *) ko "not counted" ;; esac
+field connector:pay let_go | matches -F '"from": "20' && ok "/topology gives what went" || ko "no let_go in /topology"
+[ "$(taken)" -lt 2000 ] && ok "the sink took $(taken) of 2000" || ko "nothing went: the checks above prove nothing"
+stop
+
+echo "== 10000 messages, the same sink, behind"
+begin behind
+bounded behind 10000 || ko "the stream has no limit"
+system_up 0.02
+flood 600
+[ "$(taken)" -lt 600 ] && ok "the sink is behind" || ko "not behind: the checks below prove nothing"
+until_true 8 bash -c "curl -s -m 5 $H/metrics | grep -E '^vejas_unit_oldest_waiting_seconds\{unit=\"connector:pay\"\} [1-9]' > /dev/null" && ok "a look saw what waits" || ko "no look while behind: the checks below prove nothing"
+until_true 30 bash -c "[ \$(sort -u '$S/taken' | wc -l) -eq 600 ]" && ok "all 600 arrive" || ko "$(taken) of 600 arrive"
+sleep 2
+log "let go of messages" && ko "a loss is said" || ok "no loss is said"
+[ "$(metric vejas_unit_unread_let_go_total connector:pay)" = 0 ] && ok "none counted" || ko "a loss counted"
+[ "$(field connector:pay let_go)" = null ] && ok "no let_go in /topology" || ko "a let_go in /topology"
+
+stop
+
+echo "== 1000 messages, the sink behind, then 5000 at once"
+begin burst
+bounded burst 1000 || ko "the stream has no limit"
+system_up 0.005
+nats -s $URL pub vx.sk.pay '{"id":"{{Count}}"}' --count=900 > /dev/null 2>&1
+until_true 8 bash -c "curl -s -m 5 $H/metrics | grep -E '^vejas_unit_oldest_waiting_seconds\{unit=\"connector:pay\"\} [1-9]' > /dev/null" && ok "a look saw what waits" || ko "no look while behind: the checks below prove nothing"
+# the sink is given what waited first, before the next look
+sleep 0.6
+log "let go of messages" && ko "a loss before the burst: the checks below prove nothing" || ok "nothing lost yet"
+nats -s $URL pub vx.sk.pay '{"id":"burst{{Count}}"}' --count=5000 > /dev/null 2>&1
+until_true 8 log "connector:pay: the stream let go of messages that waited for it" && ok "what the burst took is said" || ko "nothing said of what the burst took"
+field connector:pay let_go | matches -F '"from": "20' && ok "/topology gives what went" || ko "no let_go in /topology"
+stop
+
+echo "== a message that failed, and the stream lets go of it before it comes again"
+# refuse the sink's requests
+cat > "$S/refuses.py" <<'PY'
+import http.server, sys
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(500)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+    def log_message(self, *args):
+        pass
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+PY
+# fails_one DIR [AGE]: beside what begin starts, a flow whose run fails on n = 0
+fails_one(){
+  begin "$@"
+  printf 'source "vx.div"\nemit "vx.out.div", {id: id, r: 10 / n}\n' > "$S/$1/flows/div.vjs"
+  curl -s -m 5 -o /dev/null -X POST "$H/reload"
+  until_true 10 log "consuming vx.div"
+}
+# letter UNIT: "attempts error" of each dead letter whose unit names UNIT
+letter(){ curl -s -m 5 "$H/dlq" | python3 -c 'import json,sys
+for l in json.load(sys.stdin)["dead_letters"]:
+    if sys.argv[1] in l["unit"]: print(l["attempts"], l["last_error"])' "$1"; }
+has_letter(){ [ -n "$(letter "$1")" ]; }
+div(){ nats -s $URL pub vx.div "{\"id\":\"$1\",\"n\":0}" > /dev/null 2>&1; }
+
+fails_one last 6
+# DELAY_MS puts the next delivery past the age limit
+printf 'driver "http-out"\nSUBJECT = "sk.no"\nURL = "http://127.0.0.1:%s/no"\nWHEN_DOWN = "dead-letter"\nATTEMPTS = 1\nDELAY_MS = 6000\n' $SP > "$S/last/connectors/no.vjs"
+curl -s -m 5 -o /dev/null -X POST "$H/reload"
+until_true 10 log "consuming vx.sk.no"
+python3 "$S/refuses.py" $SP & SYS=$!
+div 1
+send sk.no 1 1
+for unit in div no; do
+  until_true 4 has_letter $unit
+  got=$(letter $unit)
+  [ "$(printf '%s\n' "$got" | grep -c .)" = 1 ] && ok "$unit: one dead letter" || ko "$unit: not one letter: $got"
+  case "$got" in "1 "*"the stream lets go of it before its next "*) ok "$unit: at its first attempt, and it says why" ;; *) ko "$unit: $got" ;; esac
+done
+stop
+
+echo "== the same without a limit: five runs first"
+VEJAS_ACK_WAIT_SECS=1 fails_one five
+div 1
+until_true 20 has_letter div
+got=$(letter div)
+case "$got" in "5 "*) ok "the letter comes after five runs" ;; *) ko "without a limit: $got" ;; esac
+printf '%s' "$got" | matches -F "lets go" && ko "it speaks of a limit that is not there" || ok "and speaks of no limit"
+stop
 
 [ $fail -eq 0 ] && echo "PASS" || { echo "FAIL"; grep -E 'waits|let go|held|error' "$S/rt.log" | head -20; }
 exit $fail
