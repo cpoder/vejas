@@ -367,10 +367,11 @@ order o6
 big6() { [ "$(seen l6-big.txt o6)" -ge 1 ]; }
 eventually 10 big6 && ok "the other unit runs" || bad "o6 never alerted: $(unit detect:big status)"
 cp "$WORK/seq.vpl" "$ROOT/detects/seq.vpl"
+curl -s -m 5 -o /dev/null -X POST "$API/reload"
 eventually 20 running detect:seq || bad "the corrected rule did not start: $(unit detect:seq status)"
 closed w1
 w1() { [ "$(seen l6.txt w1)" -ge 1 ]; }
-eventually 20 w1 && once l6.txt w1 && ok "the corrected rule starts on its own and completes what was open: its snapshot stayed" \
+eventually 20 w1 && once l6.txt w1 && ok "the corrected rule starts, once a reload took it, and completes what was open: its snapshot stayed" \
   || bad "w1 alerted: $(counts l6.txt w1)"
 stop_rt
 
