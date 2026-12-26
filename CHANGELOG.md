@@ -7,6 +7,14 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ## [Unreleased]
 
+### Fixed
+
+- With a limit on the stream, what it lets go of before a unit was given it is
+  said also while the unit goes on with later messages: the log line, `let_go`
+  and `vejas_unit_unread_let_go_total`. The looks come at a tenth of what the
+  stream keeps, whatever its limit. A NATS user with a subscribe allow-list
+  needs `$JS.ACK.<stream>.>`.
+
 ## [0.9.0] — 2026-12-26
 
 This release comes from a line-by-line reading of the runtime and of its

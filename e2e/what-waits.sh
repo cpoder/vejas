@@ -3,7 +3,8 @@
 # of before a unit was given it (VEJAS_STREAM_MAX_AGE_SECS): a sink that holds
 # for a system that is away, and a flow that is removed. A line in the log, an
 # event on vx.dlq.events, /metrics and /topology. With no limit, none of it,
-# and every message arrives.
+# and every message arrives. A limit in messages: a sink slower than what
+# comes loses, and it is said; one that is behind and loses nothing is not.
 #   e2e/what-waits.sh                            (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -23,10 +24,11 @@ ports_free "$PORT" "$HP" "$SP" || exit 1
 
 # the system the sink delivers to: it writes down the id of each request
 cat > "$S/system.py" <<'PY'
-import http.server, json, sys
+import http.server, json, sys, time
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        time.sleep(float(sys.argv[3]))
         with open(sys.argv[2], "a") as f:
             f.write(body["id"] + "\n")
         self.send_response(200)
@@ -63,7 +65,11 @@ begin(){
   until_true 10 log "consuming vx.sk.pay"
   until_true 10 log "consuming vx.orders"
 }
-system_up(){ python3 "$S/system.py" $SP "$S/taken" & SYS=$!; }
+system_up(){ python3 "$S/system.py" $SP "$S/taken" "${1:-0}" & SYS=$!; }
+# bounded MESSAGES: the stream keeps that many
+bounded(){ nats -s $URL stream edit VEJAS --max-msgs="$1" -f > /dev/null 2>&1; }
+# flood COUNT: that many for the sink, 200 a second at most
+flood(){ nats -s $URL pub vx.sk.pay '{"id":"{{Count}}"}' --count="$1" --sleep=5ms > /dev/null 2>&1; }
 
 echo "== an age limit of 6 s"
 begin limit 6
@@ -102,6 +108,29 @@ log "waits since" || log "let go of messages" && ko "something is said" || ok "n
 curl -s -m 5 "$H/metrics" | matches -E '^vejas_unit_(oldest_waiting|unread_let_go)' && ko "lines in /metrics" || ok "no line in /metrics"
 [ "$(field connector:pay waits_since)" = '"absent"' ] && ok "no field in /topology" || ko "a field in /topology"
 [ -s "$S/events" ] && ko "an event: $(head -1 "$S/events")" || ok "no event"
+
+echo "== 300 messages, a sink that takes 50 a second"
+begin slow
+bounded 300 || ko "the stream has no limit: the checks below prove nothing"
+system_up 0.02
+flood 2000
+log "connector:pay: the stream let go of messages that waited for it" && ok "what the sink was not given is said" || ko "nothing said of what went"
+case "$(metric vejas_unit_unread_let_go_total connector:pay)" in [1-9]*) ok "counted" ;; *) ko "not counted" ;; esac
+field connector:pay let_go | matches -F '"from": "20' && ok "/topology gives what went" || ko "no let_go in /topology"
+[ "$(taken)" -lt 2000 ] && ok "the sink took $(taken) of 2000" || ko "nothing went: the checks above prove nothing"
+stop
+
+echo "== 10000 messages, the same sink, behind"
+begin behind
+bounded 10000 || ko "the stream has no limit"
+system_up 0.02
+flood 600
+log "consuming vx.sk.pay" && [ "$(taken)" -lt 600 ] && ok "the sink is behind" || ko "not behind: the checks below prove nothing"
+until_true 30 bash -c "[ \$(sort -u '$S/taken' | wc -l) -eq 600 ]" && ok "all 600 arrive" || ko "$(taken) of 600 arrive"
+sleep 2
+log "let go of messages" && ko "a loss is said" || ok "no loss is said"
+[ "$(metric vejas_unit_unread_let_go_total connector:pay)" = 0 ] && ok "none counted" || ko "a loss counted"
+[ "$(field connector:pay let_go)" = null ] && ok "no let_go in /topology" || ko "a let_go in /topology"
 
 [ $fail -eq 0 ] && echo "PASS" || { echo "FAIL"; grep -E 'waits|let go|held|error' "$S/rt.log" | head -20; }
 exit $fail

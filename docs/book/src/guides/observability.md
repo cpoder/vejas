@@ -67,7 +67,9 @@ A limit of the stream, `VEJAS_STREAM_MAX_AGE_SECS`, a number of messages or of
 bytes, counts whether a unit read a message or not: what waits longer for a
 sink that holds, or for a flow that is switched off, is gone. With a limit set,
 the runtime looks at the units' durable consumers every 30 s, or a tenth of the
-age limit when that is less, one second at least.
+time that the stream keeps when that is less, one second at least. It keeps the
+age limit, or, with a limit in messages or bytes, what came since its oldest
+message.
 
 Before, when the oldest message that waits for a unit has waited more than half
 of the age limit, once until nothing waits that long:
@@ -82,6 +84,9 @@ then every ten minutes at most while it goes on:
 ```text
 [vejas] flow:orders: the stream let go of messages that waited for it, stored from 2026-12-18T08:01:00Z to 2026-12-18T09:30:00Z: they are lost to it
 ```
+
+A unit that is slower than what comes, and goes on with later messages, is said
+too: `vejas_unit_unread_let_go_total` grows at the looks that see it.
 
 Both are [events on `vx.dlq.events`](dlq-replay.md#being-told) too. In
 `/metrics`:
