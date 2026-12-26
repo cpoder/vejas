@@ -356,6 +356,7 @@ pub(crate) fn write_file(
     if !warnings.is_empty() {
         answer["warnings"] = json!(warnings);
     }
+    say_whether_it_runs(registry, root, path, &mut answer);
     Ok(answer)
 }
 
@@ -464,6 +465,28 @@ pub(crate) fn replay_count(body: &Value) -> Result<usize, String> {
 /// does, so that what is edited is what is shown. Otherwise the file, which is
 /// then reloaded.
 pub(crate) fn set_literal_now(
+    registry: &Registry,
+    root: &Path,
+    file: &str,
+    name: &str,
+    key: Option<&str>,
+    value: &Value,
+    baseline: Option<&Value>,
+    actor: &str,
+) -> Result<Value, Refused> {
+    let mut answer = set_literal_held(registry, root, file, name, key, value, baseline, actor)?;
+    // nothing is waited for under the file's lock, nor when nothing was written
+    if answer["unchanged"] != true {
+        if let Some(path) = guard_path(root, file) {
+            say_whether_it_runs(registry, root, &path, &mut answer);
+        }
+    }
+    Ok(answer)
+}
+
+/// [`set_literal_now`], under the lock of the file.
+#[allow(clippy::too_many_arguments)]
+fn set_literal_held(
     registry: &Registry,
     root: &Path,
     file: &str,
@@ -875,6 +898,8 @@ pub(crate) fn rollback_literal(
     if store.is_some() {
         out["versioned"] = json!(true);
     }
+    drop(_held);
+    say_whether_it_runs(registry, root, &path, &mut out);
     Ok(out)
 }
 

@@ -634,3 +634,39 @@ fn a_write_is_refused_while_another_file_waits_for_a_reload() {
     assert!(units_of(&registry, &root, &[file("flows/a.vjs")]).contains("flow:a"));
     fs::remove_dir_all(&root).unwrap();
 }
+
+/// A write says when its unit does not run, and why; nothing of one that runs.
+#[test]
+fn a_write_says_when_its_unit_does_not_run() {
+    let root = std::env::temp_dir().join(format!("vejas-write-not-running-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    for dir in ["flows", "connectors", "packages/off/flows"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("packages/off/package.vjs"), "ENABLED = false\n").unwrap();
+    let registry = Registry::default();
+    let write = |rel: &str, text: &str| {
+        write_file(&registry, &root, &root.join(rel), text, None, "test").map_err(|refused| refused.1).unwrap()
+    };
+    let api = "LEVEL = 1\napi \"GET /one\"\nrespond 200, {n: LEVEL}\n";
+    let runs = write("flows/a.vjs", api);
+    assert_eq!((&runs["not_running"], &runs["starting"]), (&Value::Null, &Value::Null), "{runs}");
+    let why = |answer: &Value| (answer["not_running"]["unit"].clone(), answer["not_running"]["reason"].clone());
+    let taken = write("flows/b.vjs", api);
+    assert_eq!(why(&taken), (json!("flow:b"), json!("its route, GET /one, is that of flow:a")), "{taken}");
+    let set = set_literal_now(&registry, &root, "flows/b.vjs", "LEVEL", None, &json!(2), None, "test");
+    assert_eq!(why(&set.map_err(|refused| refused.1).unwrap()).0, "flow:b");
+    let off = write("packages/off/flows/c.vjs", "source \"vx.c\"\n");
+    assert_eq!(off["not_running"]["unit"], "flow:off:c", "{off}");
+    assert!(off["not_running"]["reason"].as_str().unwrap().contains("ENABLED"), "{off}");
+    let keyless = write("connectors/crm.vjs", "driver \"http-out\"\nSUBJECT = \"vx.crm\"\nURL = secret(\"crm/unset-url\")\n");
+    assert_eq!(keyless["not_running"]["unit"], "connector:crm", "{keyless}");
+    assert!(keyless["not_running"]["reason"].as_str().unwrap().contains("crm/unset-url"), "{keyless}");
+    // a file that gives no unit
+    let fixture = write("flows/a.input.json", "{}");
+    assert_eq!((&fixture["not_running"], &fixture["starting"]), (&Value::Null, &Value::Null), "{fixture}");
+    for handle in registry.lock().unwrap().values() {
+        handle.stop.store(true, Ordering::SeqCst);
+    }
+    fs::remove_dir_all(&root).unwrap();
+}
