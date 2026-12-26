@@ -23,6 +23,13 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   until a turn of it leaves nothing out.
 - A rule that has not ended when the time of a stop is over says what its engine
   lost last on the log.
+- **A bus of three servers.** A runtime moves to another server 20 to 30 s after
+  the last word of one whose machine vanished. A lease is kept through answers
+  that say nothing of its key, as while the bus elects a leader: its renewal is
+  tried again every second until its deadline. A rule with state finds its
+  snapshots by the names that the bucket's leader gives. The
+  [clustering guide](https://vejas.dev/docs/guides/clustering.html) says how to
+  run on three servers.
 
 ## [0.9.1] — 2026-12-26
 

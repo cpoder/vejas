@@ -132,7 +132,7 @@ forever(){
   mkdir -p "$d/root/connectors"
   cat > "$d/print.sh" <<SH
 n=0
-while [ \$n -lt 1500 ]; do n=\$((n+1)); echo "{\"n\":\$n}"; echo \$n > $d/wrote; sleep 0.02; done
+while [ \$n -lt 1500 ]; do n=\$((n+1)); echo "{\"n\":\$n}"; echo \$n >> $d/wrote; sleep 0.02; done
 sleep 60
 SH
   printf '# connector: take\ndriver "exec-stream-source"\nCMD = "exec sh %s/print.sh"\nSUBJECT = "vx.rows"\n' "$d" > "$d/root/connectors/take.vjs"
@@ -151,7 +151,7 @@ MS=$(( ($(date +%s%N) - T0) / 1000000 ))
 kill -CONT $NP
 [ $MS -le 7000 ] && ok "the runtime ended $MS ms after SIGTERM" || ko "the runtime ended $MS ms after SIGTERM"
 sleep 1
-N=$(rows); W=$(cat "$S/stop/wrote")
+N=$(rows); W=$(tail -n 1 "$S/stop/wrote")
 SAID=$(sed -n 's/.*the command was stopped, and \([0-9]*\) lines that it had printed.*/\1/p' "$S/stop/rt.log")
 # the record in hand, which the bus may have taken before it stopped answering
 HAND=$((W - N - ${SAID:-0}))
