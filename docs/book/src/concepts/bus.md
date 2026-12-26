@@ -80,9 +80,10 @@ Consumers must be idempotent or
 carry a dedup key; the transport invariants are CI-tested on a live bus
 (FIFO, redelivery→cap→DLQ, kill -9 no-loss, reconnection).
 
-The bus gives a message again only while the stream holds it. A message that
-failed, and that would come again after the stream let go of it, is a dead
-letter at once, so that it can be replayed
+The bus gives a message again only while the stream holds it. A message that a
+unit gives back to the bus, and that the stream would let go of before the bus
+gives it again, is a dead letter, so that it can be replayed. That time is an
+estimate from the pace of what the unit has in hand
 ([when a letter comes early](../guides/dlq-replay.md#when-the-stream-lets-go-first)).
 A message in hand of a runtime that is killed, and one whose batch the bus did
 not confirm, are given again only if the stream still holds them.

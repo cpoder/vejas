@@ -34,29 +34,6 @@ its fifth run it is a dead letter: `its emits were never confirmed: …`.
 When that letter is not stored either, the bus is what does not answer, and
 the message comes back.
 
-### When the stream lets go first
-
-The bus gives a message again only while the stream holds it. A flow's failed
-run, a run whose emit the stream refused and the message of a sink that does
-not hold are dead letters at once, whatever the number of attempts, when the
-stream lets go of the message before it would come again. The letter's error
-ends with `the stream lets go of it before its next run`, or `before its next
-delivery` for a sink. The runtime goes by what the stream says of itself, at
-most once a second:
-
-- it holds the message no more;
-- its age limit (`VEJAS_STREAM_MAX_AGE_SECS`) ends before the message comes
-  again;
-- a limit in messages or in bytes is half reached, and what the message has
-  left is at most twice the wait: the time to fill the room at the pace the
-  stream filled so far, plus the time between the first message it holds and
-  this one. A stream that discards new messages lets go of nothing for these
-  limits. This stays an estimate: with a limit in messages or in bytes, a burst
-  can still take a message before its next run.
-
-A message in hand of a runtime that is killed, and one whose batch the bus did
-not confirm, are given again only if the stream still holds them.
-
 A flow counts the runs of a message, not its deliveries: a message given back
 by a reload or a stop was delivered and never ran. A message that comes back
 gets a mark before its run, in the bucket `<stream>_RUNS`, kept 7 days at
@@ -141,6 +118,47 @@ alert was going. When an alert is too large for the server, none of that
 run's alerts leave, and each is a dead letter. A payload too large for a
 letter is cut to fit, and the letter says so (`"cut": true`): it can be read,
 not replayed.
+
+### When the stream lets go first
+
+A message that a unit gives back to the bus, and that the stream would let go of
+before the bus gives it again, is a dead letter. This applies to a flow's failed
+run, to a run whose emit the stream refused and to the message of a sink that
+does not hold, at once, whatever the number of attempts. The letter's error ends
+with `the stream lets go of it before its next run`, or `before its next
+delivery` for a sink.
+
+When the bus gives a message again is an estimate. The bus does so at the unit's
+next request for messages, once the wait is over, so after what the unit takes
+meanwhile. The runtime counts the wait, plus the time of one message for each
+message that the bus held behind this one, up to what the unit takes at once: a
+sink what it has in hand, a flow two rounds, one message for a flow that takes
+one at a time. The time of one message is the longer of what this one took and
+the mean of the round so far. For a sink that delivers in batches, it is the
+batch's time divided by its messages. A unit that is up to date has nothing
+behind, and only the wait counts.
+
+The runtime then goes by what the stream says of itself, at most once a second:
+
+- it holds the message no more;
+- its age limit (`VEJAS_STREAM_MAX_AGE_SECS`) ends before the message comes
+  again;
+- a limit in messages or in bytes is reached to a tenth, and what the message
+  has left is at most twice the time until it comes again: the time to fill the
+  room at the pace the stream filled so far, plus the time between the first
+  message it holds and this one. A stream that discards new messages lets go of
+  nothing for these limits. This stays an estimate: with a limit in messages or
+  in bytes, a burst can still take a message before its next run.
+
+A flow or a sink that stops gives back what it took and did not run or send. What
+the stream holds no more, or lets go of within a second, nobody would be given:
+it is a dead letter, whose error says `the unit stopped before its run: the
+stream holds it no more`, or `before it was sent` for a sink. When the stream or
+the bus does not answer, or does not take the letter, the messages are given
+back. What ages out while no runtime runs is not looked at.
+
+A message in hand of a runtime that is killed, and one whose batch the bus did
+not confirm, are given again only if the stream still holds them.
 
 ## When the queue refuses a letter
 
