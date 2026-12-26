@@ -107,10 +107,11 @@ sleep 4
 N=$(grep -c 'connector:mistyped: INTERVAL_SEC is no setting' "$S/rt.log")
 [ "$N" = 1 ] && ok "the log says a reason once" || ko "the log says it $N times"
 
-echo "── the file corrected starts"
+echo "── the file corrected starts, once a reload took it"
 manifest mistyped http-poll 'URL = "http://127.0.0.1:1/x"
 SUBJECT = "a.in"
 INTERVAL_SECS = 3600'
+curl -s -m 5 -o /dev/null -X POST "$H/reload"
 says mistyped "running"
 
 echo "── an edit of a literal is checked before the file is written"
