@@ -85,9 +85,10 @@ const said = [
   ...['esc', 'uniq', 'plural', 'show', 'trunc', 'savedSays', 'unitRuns', 'rowTime'].map(line),
   all.slice(from('const keyAsRead = '), from('const masked = ') + 1).join('\n'),
   one(/^const clock = [\s\S]*?\n};$/m), line('when'),
-  ...['emitSummary', 'diffValues', 'diffLine', 'waitsLine', 'unitMarks', 'changedUnits', 'foundLine', 'cutLine'].map(fn),
+  ...['emitSummary', 'diffValues', 'diffLine', 'waitsLine', 'unitMarks', 'changedUnits', 'foundLine', 'cutLine', 'rankOf', 'messagesOf', 'flowLevels', 'rowHtml'].map(fn),
+  ...['shortName', 'unitName', 'messageOf', 'unitHtml', 'keptLine'].map(line),
 ].join('\n');
-const P = new Function(said + '\nreturn {diffLine, waitsLine, changedUnits, clock, rowTime, when, savedSays, unitRuns, foundLine, cutLine};')();
+const P = new Function(said + '\nreturn {diffLine, waitsLine, changedUnits, clock, rowTime, when, savedSays, unitRuns, foundLine, cutLine, rowHtml, keptLine};')();
 
 const run = (payload, options) => ({emits: [{subject: 'vx.out', payload, ...(options ? {options} : {})}]});
 const text = (before, after, hide) => P.diffLine({before, after}, hide).replace(/<svg.*?<\/svg>|<[^>]+>/g, '').replace(/ +/g, ' ');
@@ -142,5 +143,9 @@ is('of fifty events found, twenty are listed', P.foundLine({traces: events(20), 
 is('all of them listed', P.foundLine({traces: events(3), found: 3}, 'X'), '3 events mention “X”');
 is('long messages are said', [P.cutLine({cut: 0}), P.cutLine({cut: 3}).replace(/<[^>]+>/g, '')],
   ['', '3 of them carried a long message, of which the record keeps the first 2 KB: what comes after is not searched.']);
+const sent = P.rowHtml({id: 'e', ts: 0, ok: true, failed: null, hops: [
+  {flow: 'flow:fan', seq: 1, stream_seq: 1, ok: true, subject: 'vx.in', emits: Array(300).fill('vx.fan.out').concat('vx.fan.done')}]});
+is('a subject sent to several times says how many', [sent.includes('vx.fan.out × 300<'), sent.includes('vx.fan.done<')], [true, true]);
+is('how far the list goes', P.keptLine(''), 'These are the last 100 steps that the runtime keeps at hand. Find an older event above.');
 process.exit(failed);
 JS

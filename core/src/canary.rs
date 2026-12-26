@@ -110,12 +110,17 @@ impl Canaries {
         }
     }
 
-    /// The canary on `unit` as its status shows it, and its newest hundred
-    /// results by their places, shared: what a status read takes under the
+    /// The canary on `unit` as its status shows it, and a hundred of its
+    /// results at most by their places, shared: what a status read takes under the
     /// lock (`canary_status`). None when no canary ran on it.
     pub(crate) fn status(&self, unit: &str) -> Option<(Value, Vec<(u64, ShownResult)>)> {
         let c = self.by_flow.get(unit)?;
+        // those that changed first, the newest first in each
+        let mut listed: Vec<&Kept> = c.results.iter().rev().collect();
+        listed.sort_by_key(|kept| kept.result.brief["changed"] != true);
+        listed.truncate(100);
         let head = json!({
+            "results_kept": c.results.len(),
             "running": c.running.load(Ordering::SeqCst),
             "flow": unit,
             "candidate_hash": c.candidate_hash,
@@ -126,7 +131,7 @@ impl Canaries {
             "dropped": c.dropped,
             "stop_reason": *c.stop_reason.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
         });
-        Some((head, c.results.iter().rev().take(100).map(|kept| (kept.seq, kept.result.clone())).collect()))
+        Some((head, listed.into_iter().map(|kept| (kept.seq, kept.result.clone())).collect()))
     }
 
     /// The results of the canary on `unit` masked again (`ShownResult::
@@ -530,7 +535,7 @@ pub(crate) fn canary_read(root: &Path, file: &str) -> Result<String, String> {
     Ok(canary_status(canaries(), &unit, &record::shown(), budget::SHOWN))
 }
 
-/// The canary on `unit` as its status shows it, its newest hundred results
+/// The canary on `unit` as its status shows it, a hundred results at most
 /// written from their texts, as the masks stand: one kept before they
 /// learned of a value handed out is masked again, outside the lock, one at
 /// a time, and put back. The lock is held to take the results out, shared,

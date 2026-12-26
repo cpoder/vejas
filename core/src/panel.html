@@ -2426,7 +2426,10 @@ function rowHtml(g) {
   const units = rank => uniq(g.hops.filter(h => rankOf(h.flow) === rank).map(h => h.flow));
   // what was sent that no unit here took: it left the runtime on the bus
   const taken = new Set(g.hops.filter(h => rankOf(h.flow) !== 0).map(h => h.subject));
-  const left = failed ? [] : uniq(g.hops.filter(h => h.ok && rankOf(h.flow) < 2).flatMap(h => h.emits || [])).filter(s => !taken.has(s));
+  // and how many messages went there: each message's last attempt says
+  const sent = new Map();
+  for (const {last: h} of messagesOf(g.hops)) if (h.ok && rankOf(h.flow) < 2) for (const s of h.emits || []) sent.set(s, (sent.get(s) || 0) + 1);
+  const left = failed ? [] : [...sent.keys()].filter(s => !taken.has(s));
   // in each stage, in the order of their names: the same flows read the same way row after row
   const byName = (a, b) => shortName(unitName(a)).localeCompare(shortName(unitName(b)));
   const stage = items => items.length ? `<span class="stage">${items.join('<span class="and">,</span>')}</span>` : '';
@@ -2434,7 +2437,7 @@ function rowHtml(g) {
   const parts = [
     stage(named(units(0))),
     ...flowLevels(g.hops).map(us => stage(named(us))),
-    stage([...named(units(2)), ...left.sort().map(s => `<span class="subject out">${esc(s)}</span>`)]),
+    stage([...named(units(2)), ...left.sort().map(s => `<span class="subject out">${esc(s)}${sent.get(s) > 1 ? ` × ${sent.get(s)}` : ''}</span>`)]),
   ].filter(Boolean);
   return `<div class="it" data-id="${esc(g.id)}">
     <button class="row" type="button" data-act="trace" aria-expanded="false" title="${esc(first.preview || '')}">
@@ -2462,6 +2465,9 @@ async function pageActivity(view, r, hooks) {
   $('#flow-sel', view).addEventListener('change', ev => { location.hash = '#/activity' + (ev.target.value ? '?flow=' + enc(ev.target.value) : ''); });
   hooks.after = () => activityRefresh(true);
 }
+// How far the list goes: the runtime gives 100 steps, or 50 of one flow with
+// the other steps of their events.
+const keptLine = flow => `These are the last ${flow ? '50 steps of this flow' : '100 steps'} that the runtime keeps at hand. Find an older event above.`;
 // A list that moves while someone reads it loses them: with a trace open, new
 // events wait behind a button instead of reflowing the page.
 function activityRefresh(force) {
@@ -2487,7 +2493,7 @@ function activityRefresh(force) {
     return;
   }
   const restore = holdPlace(list);
-  list.innerHTML = groups.slice(0, 40).map(rowHtml).join('');
+  list.innerHTML = groups.map(rowHtml).join('') + `<div class="it none"><p>${keptLine(A.flow)}</p></div>`;
   for (const el of open) { const fresh = $$('.it', list).find(x => x.dataset.id === el.dataset.id); if (fresh) fresh.replaceWith(el); }
   restore();
 }
@@ -2508,8 +2514,10 @@ async function toggleTrace(btn) {
     box.dataset.loaded = '1';
   } catch (e) { box.innerHTML = `<p class="bad">${esc(e.message)}</p>`; }
 }
-const goldenBtn = (unit, seq) => String(unit).startsWith('flow:') && seq != null
-  ? `<button class="btn small quiet" type="button" data-act="golden" data-flow="${esc(unit)}" data-seq="${Number(seq)}" title="Keep this real event and what the flow made of it as a test (tests/vjs)">${icon('star')}Save as a test</button>` : '';
+// the step is named by its place and its time: a place alone names another
+// step once the runtime started again
+const goldenBtn = (unit, {seq, ts} = {}) => String(unit).startsWith('flow:') && seq != null
+  ? `<button class="btn small quiet" type="button" data-act="golden" data-flow="${esc(unit)}" data-seq="${Number(seq)}" data-ts="${Number(ts)}" title="Keep this real event and what the flow made of it as a test (tests/vjs)">${icon('star')}Save as a test</button>` : '';
 // One event end to end, from the trace record (ADR-0034): every hop it went
 // through, in the order they started. Payloads are masked server-side.
 function traceHtml(view, ring) {
@@ -2549,13 +2557,13 @@ function traceHtml(view, ring) {
     const gone = steps.some(st => st.line != null && st.code == null)
       ? '<div class="gap">Some lines show their number only: the code that ran them is no longer on disk or in the version store.</div>' : '';
     const stepsHtml = ran ? `<details class="more"><summary>${plural(ran, 'statement')} it ran</summary><div class="steps">${gone}${lines}</div></details>` : '';
-    const seq = (ring.find(e => e.flow === h.unit && e.span_id === h.span_id) || ring.find(e => e.flow === h.unit) || {}).seq;
+    const step = ring.find(e => e.flow === h.unit && e.span_id === h.span_id) || ring.find(e => e.flow === h.unit);
     return `<div class="hop" style="--d:${depth[h.span_id] || 0}">
       <span class="at num">+${((h.start_us - t0) / 1000).toFixed(1)} ms</span>
       <div class="who">${icon(h.ok ? 'check' : 'x', h.ok ? 'ok-i' : 'err-i')}${unitHtml(h.unit)}${h.subject ? ` on <span class="subject">${esc(h.subject)}</span>` : ''}${attempt}${version}</div>
       <span class="took num">${(h.duration_us / 1000).toFixed(1)} ms</span>
       <div class="what">${outcome}${answer}${kept}${Array.isArray(h.cut) ? ` <span class="muted">Too large to keep whole, left out: ${esc(h.cut.join(', '))}.</span>` : ''}</div>
-      <div class="extra">${input}${stepsHtml}${h.ok ? goldenBtn(h.unit, seq) : ''}</div>
+      <div class="extra">${input}${stepsHtml}${h.ok ? goldenBtn(h.unit, step) : ''}</div>
     </div>`;
   }).join('');
 }
@@ -2566,7 +2574,7 @@ function ringHtml(ring) {
       <span class="at num">${rowTime(e.ts)}</span>
       <div class="who">${icon(e.ok ? 'check' : 'x', e.ok ? 'ok-i' : 'err-i')}${unitHtml(e.flow)}${e.subject ? ` on <span class="subject">${esc(e.subject)}</span>` : ''}</div><span></span>
       <div class="what">${e.ok ? ((e.emits || []).length ? 'sent to ' + e.emits.map(s => `<span class="subject out">${esc(s)}</span>`).join(' ') : 'done') : `<span class="bad">${esc(e.error || 'failed')}</span>`}${e.response ? ` <span class="muted">answered ${esc(trunc(e.response, 48))}</span>` : ''}</div>
-      <div class="extra">${e.preview ? `<details class="more"><summary>What it received</summary><pre class="json">${esc(pretty(e.preview))}</pre></details>` : ''}${e.ok ? goldenBtn(e.flow, e.seq) : ''}</div>
+      <div class="extra">${e.preview ? `<details class="more"><summary>What it received</summary><pre class="json">${esc(pretty(e.preview))}</pre></details>` : ''}${e.ok ? goldenBtn(e.flow, e) : ''}</div>
     </div>`).join('');
 }
 // What a search says of its answer: how many of the events found are listed,
@@ -2613,7 +2621,7 @@ async function findEvents(q) {
 async function saveGolden(btn) {
   btn.disabled = true;
   try {
-    const r = await (await post('/events/golden', {flow: btn.dataset.flow, seq: Number(btn.dataset.seq)})).json();
+    const r = await (await post('/events/golden', {flow: btn.dataset.flow, seq: Number(btn.dataset.seq), ts: Number(btn.dataset.ts)})).json();
     toast(`Saved as a test: ${r.case} (${plural(r.expect_emits, 'emit')} expected).`);
   } catch (e) { fail(e); btn.disabled = false; }
 }
