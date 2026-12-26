@@ -26,7 +26,7 @@ use crate::names;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -260,6 +260,13 @@ impl Link {
                         Event::Disconnected => eprintln!("[bus] disconnected, reconnecting"),
                         other => {
                             let said = other.to_string();
+                            // each look asks on a subject of its own: a refusal
+                            // is said once
+                            static ACKS_REFUSED: AtomicBool = AtomicBool::new(false);
+                            let low = said.to_ascii_lowercase();
+                            if low.contains("violation for subscription to \"$js.ack.") && ACKS_REFUSED.swap(true, Ordering::Relaxed) {
+                                return;
+                            }
                             eprintln!("[bus] {said}");
                             // one of each, and only those `listed_if_allowed`
                             // asks about, and the pulls
@@ -1258,6 +1265,14 @@ impl Subscription {
             Some(message) => Ok(Message::new(message, self.link.clone())),
             None => Err("subscription closed".into()),
         }
+    }
+
+    /// Of a subscription to the subjects a consumer's deliveries are acked on
+    /// ([`JetStream::first_new_ack`]): the stream sequence of the delivery
+    /// acked next, and when the stream stored it. It does not wait.
+    pub fn acked(&mut self) -> Option<(u64, i64)> {
+        let delivery = parse_ack_subject(&self.next_timeout(Duration::ZERO).ok()?.subject)?;
+        Some((delivery.stream_seq, delivery.stored?))
     }
 
     /// Ask for nothing more. What was already on its way is still given by
@@ -3295,6 +3310,14 @@ impl JetStream {
         }
     }
 
+    /// A subscription that hears the ack of the consumer's delivery after its
+    /// delivery number `after`, if that one is of a message never delivered
+    /// before, whoever reads the consumer. A server whose ack subjects name a
+    /// domain and an account is not heard.
+    pub fn first_new_ack(&self, stream: &str, consumer: &str, after: u64) -> Result<Subscription, String> {
+        self.0.subscribe(&format!("$JS.ACK.{stream}.{consumer}.1.*.{}.*.*", after + 1))
+    }
+
     pub fn delete_consumer(&self, stream: &str, consumer: &str) -> Result<(), String> {
         self.api(format!("CONSUMER.DELETE.{stream}.{consumer}"), Bytes::new())
             .map(|_| ())
@@ -4839,6 +4862,43 @@ pub(crate) mod live {
         assert_eq!(connections_to(server.port()), 1, "the connections left open: the kept one alone");
         kept.publish("own.x", "x").unwrap();
         assert!(kept.connected());
+    }
+
+    #[test]
+    #[ignore]
+    fn an_ack_of_the_first_new_delivery_is_heard_whoever_reads_the_consumer() {
+        let server = Server::start();
+        let bus = connect(&server.url()).unwrap();
+        let js = bus.jetstream();
+        js.add_stream(&StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        for body in ["one", "two", "three"] {
+            bus.publish("t.in", body).unwrap();
+        }
+        bus.read_by_the_server().unwrap();
+        js.create_pull_consumer("T", "c", &["t.in".to_string()], Duration::from_secs(30), None).unwrap();
+        // another connection reads the consumer
+        let reader = connect_own(&server.url()).unwrap().jetstream().pull_durable("T", "c", None).unwrap();
+        let ack_one = || {
+            let next = reader.round_of(1).unwrap().next().unwrap();
+            next.ack().unwrap();
+        };
+        ack_one();
+        let mut heard = js.first_new_ack("T", "c", 1).unwrap();
+        let mut later = js.first_new_ack("T", "c", 2).unwrap();
+        bus.read_by_the_server().unwrap();
+        assert_eq!(heard.acked(), None);
+        ack_one();
+        let start = Instant::now();
+        let acked = loop {
+            if let Some(acked) = heard.acked() {
+                break acked;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "no ack heard");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(acked.0, 2, "the stream sequence of the delivery");
+        assert!(acked.1 > 0, "when it was stored");
+        assert_eq!(later.acked(), None, "the delivery after it is still to come");
     }
 
     #[test]
