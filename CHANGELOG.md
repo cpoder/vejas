@@ -633,7 +633,8 @@ e2e suites give the results they gave.
   changes what a durable reads. It reads its subjects through the unit's
   durables that read them already, and makes one more for a subject that
   none reads, `<kind>-<name>-<12 hex>` (`flow-orders-b3011a2e0b62`), which
-  starts after where the unit stands. A durable whose subject a version does
+  starts after where the unit stands (one with nothing left stands where the
+  stream was when its file was loaded). A durable whose subject a version does
   not read keeps its place, the log says so at a start of the version that
   reads a durable of a subject once nothing was read there for a minute, and
   a version put back goes on from there; `nats consumer rm` forgets it. On a
@@ -651,7 +652,8 @@ e2e suites give the results they gave.
   Whoever adds an output to catch up on the past asks for it, and so does a
   script that publishes before its unit is there. A renamed file whose text is
   the same goes on where it stopped; consumers made by 0.8.0 say no text until
-  their unit has started once, so upgrade first and rename after. A NATS user
+  their unit has started once, so upgrade first and rename after. A renamed
+  unit also takes the replays and the dead letters of its former names. A NATS user
   with a list of permissions also gives `$JS.API.CONSUMER.CREATE.<stream>`,
   `$JS.API.CONSUMER.LIST.<stream>` and `$JS.API.CONSUMER.DELETE.<stream>.*`.
 - **Breaking, the connector crate: `Ctx` has the field `load`**

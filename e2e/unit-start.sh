@@ -15,6 +15,8 @@
 #               is lost
 #   U7 shared   a flow that two instances run is given the past: each message
 #               once between them
+#   U8 letters  a sink renamed while replayed letters wait for its system
+#               gets them; a letter replayed after goes to it
 #
 # Throwaway nats(-js)+runtime on ports the system picks; teardown by PID.
 #   e2e/unit-start.sh                       (needs nats-server and the nats CLI)
@@ -93,7 +95,7 @@ for kind in ("flows", "connectors"):
             print(unit["older_left"])' "$1"; }
 
 flow() { printf 'source "vxu.in"\nemit "vxu.out", event\n' > "$1"; }
-sink() { printf '# connector: rows\ndriver "exec-sink"\nCMD = "if [ -e %s ]; then exit 75; fi; sleep 0.3; cat >> %s; echo >> %s"\nSUBJECT = "vxu.in"\nDELAY_MS = 100\nPROBE_MAX_MS = 500\n' "$S/down" "$S/sink" "$S/sink" > "$1"; }
+sink() { printf '# connector: rows\ndriver "exec-sink"\nCMD = "if [ -e %s ]; then exit 75; fi; if [ -e %s ]; then exit 65; fi; sleep 0.3; cat >> %s; echo >> %s"\nSUBJECT = "vxu.in"\nDELAY_MS = 100\nPROBE_MAX_MS = 500\n' "$S/down" "$S/refuse" "$S/sink" "$S/sink" > "$1"; }
 
 # the stream is made by the first flow that reads
 printf 'source "vxu.other"\nemit "vxu.other2", event\n' > "$R/flows/other.vjs"
@@ -193,7 +195,7 @@ publish 211 220
 wait_lines "$S/flow" 20 && sleep 5
 got=$(grep -o '"n": *[0-9]*' "$S/flow" | grep -o '[0-9]*$' | sort -nu)
 [ "$got" = "$(seq 201 220)" ] && ok "no message is lost" || ko "lost: $(comm -23 <(seq 201 220 | sort) <(echo "$got" | sort) | tr '\n' ' ')"
-matches -F "flow:a is still read" < "$S/rt.log" && ok "the log says that both read" || ko "not said that both read"
+matches -F "flow:a stays, another instance may still read it" < "$S/rt.log" && ok "the log says that both read" || ko "not said that both read"
 N consumer info TSTART flow_a > /dev/null 2>&1 && ok "the other runtime's consumer stays" || ko "the other runtime's consumer is gone"
 
 echo "U7 asked of a flow that two instances run"
@@ -207,6 +209,46 @@ twice=$(grep -o '"n": *[0-9]*' "$S/flow" | sort | uniq -d | wc -l)
 [ "$runs" = "${waiting:-none}" ] && [ "$twice" = 0 ] && ok "$runs messages, each once between them" || ko "$answer: $runs runs, $twice twice"
 publish 301 303
 wait_lines "$S/flow" $((runs + 3)) && ok "both go on" || ko "after it: $(grep -c '"n"' "$S/flow") runs"
+
+# the queue's sequences of the letters of UNIT, once there are COUNT
+letters() {
+  for _ in $(seq 200); do
+    got=$(curl -s --max-time 5 "$API/dlq" | python3 -c '
+import json, sys
+print(*sorted(d["seq"] for d in json.load(sys.stdin)["dead_letters"] if d["unit"] == sys.argv[1]))' "$1")
+    [ "$(echo "$got" | wc -w)" -ge "$2" ] && break
+    sleep 0.1
+  done
+  echo "$got"
+}
+replay() { curl -s --max-time 10 -X POST -d "{\"seq\": $1}" "$API/dlq/replay"; }
+
+echo "U8 letters of a sink that is renamed"
+# what the sink still has to send goes first
+for _ in $(seq 400); do matches -F '"n":303' < "$S/sink" && break; sleep 0.1; done
+: > "$S/sink"; : > "$S/refuse"
+publish 161 163
+read -r one two three <<< "$(letters connector:rows 3)"
+[ -n "${three:-}" ] && ok "three letters" || ko "letters: ${one:-} ${two:-}"
+rm "$S/refuse"; : > "$S/down"
+sleep 2
+: > "$S/flow"
+for seq in "$one" "$two"; do
+  case $(replay "$seq") in *'"replayed":1'*) ;; *) ko "letter $seq not replayed" ;; esac
+done
+sleep 2
+mv "$R/connectors/rows.vjs" "$R/connectors/lines.vjs"; reload
+for _ in $(seq 100); do matches -F "connector:lines goes on where connector:rows stopped, whose text it has" < "$S/rt.log" && break; sleep 0.1; done
+rm "$S/down"
+wait_lines "$S/sink" 2 && sleep 3
+each "$S/sink" 161 162 && ok "the renamed sink got the replays" || ko "the renamed sink got $(grep -o '"n": *[0-9]*' "$S/sink" | tr '\n' ' ')"
+: > "$S/sink"
+answer=$(replay "$three")
+case $answer in *'"replayed":1'*) ok "a letter of the former name is replayed" ;; *) ko "$answer" ;; esac
+wait_lines "$S/sink" 1 && sleep 2
+each "$S/sink" 163 163 && ok "and goes to the renamed sink" || ko "the renamed sink got $(grep -o '"n": *[0-9]*' "$S/sink" | tr '\n' ' ')"
+[ "$(grep -c '"n"' "$S/flow")" = 0 ] && ok "the flow ran none of them" || ko "the flow: $(grep -c '"n"' "$S/flow") runs"
+mv "$R/connectors/lines.vjs" "$R/connectors/rows.vjs"; reload; sleep 3
 
 [ "$FAILED" = 0 ] && echo "unit-start: all hold" || { echo "unit-start: FAILED"; grep -F '[vejas]' "$S/rt.log" | tail -40; }
 exit "$FAILED"

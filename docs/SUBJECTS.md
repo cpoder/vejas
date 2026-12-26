@@ -116,16 +116,25 @@ subject of the day.)
 - **A renamed file goes on** where the old one stopped. A durable of a flow, a
   sink or a detect unit without state says in its metadata (`vejas_text`) a
   digest of the file without its comment lines and blank lines, then the
-  unit's name. A new unit with that text and those subjects, whose former
-  unit no file gives, looks at its durable for 3 s at most, starts where it
-  stands, and deletes it when nobody read it meanwhile. When another instance
-  still does, it stays: both read what comes until that instance runs the new
-  files, and the log gives the `nats consumer rm` that ends it. A detect unit
-  with state does not go on: it is new.
+  unit's name. A former unit, one that no file gives, is known by those of its
+  consumers that carry the new unit's text: when they read the new unit's
+  subjects, it looks at them for 3 s at most, starts where they stand, and
+  deletes them when nobody read them meanwhile. When another instance still
+  does, they stay: both read what comes until that instance runs the new files,
+  and the log gives the `nats consumer rm` that ends it. It starts after the
+  last message with none in hand before it, so what the former unit had acked
+  after a message still in hand comes again. A detect unit with state does not
+  go on: it is new.
+- **A renamed unit answers to its former names.** Its consumers say them in
+  their metadata (`vejas_was`, a JSON list). A dead letter's replay that names
+  one of them is its own, and a letter of one of them that is replayed goes to
+  it, as long as no file gives that name again.
 - A subject that none of the unit's durables reads gets one of its own,
   `<kind>-<name>-<12 hex>`: the kind and name of the durable above, then the
   low 48 bits of the FNV-1a of the subject (`flow_orders` reading `vx.a`:
-  `flow-orders-b3011a2e0b62`). It starts after where the unit stands. That is
+  `flow-orders-b3011a2e0b62`). It starts after where the unit stands (a unit that has nothing
+  left stands where the stream was when its file was loaded, and a
+  rule with state that takes up a subject stands no earlier). That is
   asked for each part of the subject that a durable of the unit reads, a
   wildcard included: a part is read as far as the furthest of the durables
   that read all of it, which is the stream's end for one that has nothing left

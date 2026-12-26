@@ -454,8 +454,11 @@ pub(crate) fn start_unit(body: &Value, actor: &str) -> Result<Value, (u16, Strin
     if theirs.is_empty() {
         return Err((404, format!("{unit} has no consumer on {stream}")));
     }
-    if detect && theirs.iter().any(|info| info["config"]["metadata"]["vejas_text"].is_null()) {
-        return Err((409, format!("it keeps a state: {unit} goes on from where its state stands")));
+    if detect {
+        theirs = without_state(theirs);
+        if theirs.is_empty() {
+            return Err((409, format!("it keeps a state: {unit} goes on from where its state stands")));
+        }
     }
     let state = js.stream_state(stream).map_err(unread)?;
     let from = match (body["from"].as_str(), body["from"]["seq"].as_u64(), body["from"]["time"].as_str()) {
@@ -482,6 +485,14 @@ pub(crate) fn start_unit(body: &Value, actor: &str) -> Result<Value, (u16, Strin
     Ok(json!({"ok": true, "unit": unit, "from": from, "messages": messages}))
 }
 
+/// Of the consumers of a rule, those of a version without state: the ones that
+/// say its text. A version with state deletes them, so none says that the rule
+/// keeps one now. The consumer of its last holding says none and is left alone.
+fn without_state(mut theirs: Vec<Value>) -> Vec<Value> {
+    theirs.retain(|info| info["config"]["metadata"]["vejas_text"].is_string());
+    theirs
+}
+
 /// Replay dead letters: re-publish each to its ORIGINAL subject (where the
 /// corrected flow reprocesses it), then remove it from the DLQ. Publish-before-
 /// delete, so a failed re-inject keeps the dead letter. One, a unit's or all
@@ -489,7 +500,8 @@ pub(crate) fn start_unit(body: &Value, actor: &str) -> Result<Value, (u16, Strin
 /// read once for that order and once more to send each: one payload is held
 /// at a time. A replay goes to the unit whose letter it is, and to no other
 /// consumer of the subject (ADR-0015 Amendment C): a letter whose unit is no
-/// longer declared stays, as nothing would take its replay. It is published
+/// longer declared stays, as nothing would take its replay; one whose unit was
+/// renamed goes to it under its new name. It is published
 /// under the letter's own id, so that the stream keeps one copy of two
 /// replays of one letter.
 pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor: &str) -> Result<Value, String> {
@@ -539,13 +551,17 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
                 continue;
             }
         };
-        let letter = match parked(&found.says) {
+        let mut letter = match parked(&found.says) {
             Ok(letter) => letter,
             Err(e) => {
                 errs.push(format!("seq {s}: {e}"));
                 continue;
             }
         };
+        // the letter of a renamed unit is for the unit that has it now
+        if let Some(unit) = vejas_connector::durable::now_called(&letter.unit) {
+            letter.unit = unit;
+        }
         if let Some(why) = not_replayable(&letter, s, &units) {
             errs.push(why);
             continue;
@@ -780,6 +796,15 @@ fn new_case(dir: &Path, stem: &str, from: u64, body: &str) -> Result<String, Str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_rule_that_keeps_no_state_starts_again_the_consumers_that_say_its_text() {
+        let holding = serde_json::json!({"name": "detect-r-1-x", "config": {"metadata": {"vejas_unit": "detect:r"}}});
+        let text = serde_json::json!({"name": "detect_r", "config": {"metadata": {"vejas_text": "0 detect:r"}}});
+        let left = super::without_state(vec![holding.clone(), text.clone()]);
+        assert_eq!(left, [text]);
+        assert!(super::without_state(vec![holding]).is_empty(), "it keeps a state");
+    }
+
     use super::*;
 
     #[test]
