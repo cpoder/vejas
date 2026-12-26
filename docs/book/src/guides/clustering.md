@@ -12,6 +12,10 @@ The instances of one deployment share its stream and its subject root; two
 deployments on one bus each have their own of both
 ([SUBJECTS.md](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#two-deployments-on-one-bus)).
 
+On a bus of three servers, make the streams with three replicas before the
+first start. A stream whose replicas are raised later can lose messages if its
+server is killed in the minutes after.
+
 ## What scales, and what stays single
 
 | Unit | In a cluster | Why |
