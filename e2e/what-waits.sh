@@ -4,7 +4,8 @@
 # for a system that is away, and a flow that is removed. A line in the log, an
 # event on vx.dlq.events, /metrics and /topology. With no limit, none of it,
 # and every message arrives. A limit in messages: a sink slower than what
-# comes loses, and it is said; one that is behind and loses nothing is not.
+# comes loses, and it is said; one that is behind and loses nothing is not,
+# until a burst takes the place of all that waited.
 #   e2e/what-waits.sh                            (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -144,6 +145,21 @@ sleep 2
 log "let go of messages" && ko "a loss is said" || ok "no loss is said"
 [ "$(metric vejas_unit_unread_let_go_total connector:pay)" = 0 ] && ok "none counted" || ko "a loss counted"
 [ "$(field connector:pay let_go)" = null ] && ok "no let_go in /topology" || ko "a let_go in /topology"
+
+stop
+
+echo "== 1000 messages, the sink behind, then 5000 at once"
+begin burst
+bounded burst 1000 || ko "the stream has no limit"
+system_up 0.005
+nats -s $URL pub vx.sk.pay '{"id":"{{Count}}"}' --count=900 > /dev/null 2>&1
+until_true 8 bash -c "curl -s -m 5 $H/metrics | grep -E '^vejas_unit_oldest_waiting_seconds\{unit=\"connector:pay\"\} [1-9]' > /dev/null" && ok "a look saw what waits" || ko "no look while behind: the checks below prove nothing"
+# the sink is given what waited first, before the next look
+sleep 0.6
+log "let go of messages" && ko "a loss before the burst: the checks below prove nothing" || ok "nothing lost yet"
+nats -s $URL pub vx.sk.pay '{"id":"burst{{Count}}"}' --count=5000 > /dev/null 2>&1
+until_true 8 log "connector:pay: the stream let go of messages that waited for it" && ok "what the burst took is said" || ko "nothing said of what the burst took"
+field connector:pay let_go | matches -F '"from": "20' && ok "/topology gives what went" || ko "no let_go in /topology"
 
 [ $fail -eq 0 ] && echo "PASS" || { echo "FAIL"; grep -E 'waits|let go|held|error' "$S/rt.log" | head -20; }
 exit $fail

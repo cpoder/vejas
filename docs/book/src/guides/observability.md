@@ -69,7 +69,9 @@ sink that holds, or for a flow that is switched off, is gone. With a limit set,
 the runtime looks at the units' durable consumers every 30 s, or a tenth of the
 time that the stream keeps when that is less, one second at least. It keeps the
 age limit, or, with a limit in messages or bytes, what came since its oldest
-message.
+message. With such a limit it also looks, a second after its last look at the
+earliest, when a tenth of what the stream holds has come since. What comes and
+is let go of within a second is not seen.
 
 Before, when the oldest message that waits for a unit has waited more than half
 of the age limit, once until nothing waits that long:
