@@ -959,8 +959,11 @@ function changedUnits(before, after) {
 
 // The units the runtime runs, flows, connectors and rules, as /topology gives them.
 const unitsRun = () => ['flows', 'connectors', 'detects'].flatMap(k => S.topo[k] || []);
+// `file` is the whole path, or from the root, as /graph gives a connector's and
+// a proposal does: of two files that end alike, the root's is the shorter path.
 function unitStatus(file) {
-  return unitsRun().find(t => t.file === file) || null;
+  const units = unitsRun(), ends = units.filter(t => t.file.endsWith('/' + file)).sort((a, b) => a.file.length - b.file.length);
+  return units.find(t => t.file === file) || ends[0] || null;
 }
 // Its `health` says whether a unit works, its `status` what it is doing.
 function unitState(st) {
@@ -2921,9 +2924,7 @@ async function decideProposal(id, action, sha) {
 async function approvedSays({outcome, proposal}) {
   if (outcome && !/^applied\b/.test(outcome)) return outcome;
   const rel = String(proposal?.payload?.file || ''), [, kind] = /(?:^|\/)(flow|connector)s\//.exec(rel) || [];
-  // of two files that end alike, the root's is the shorter path
-  const file = unitsRun().map(u => u.file).filter(f => f === rel || f.endsWith('/' + rel)).sort((a, b) => a.length - b.length)[0];
-  return !kind || await runsNow(file || rel) ? 'Approved. The change is live.' : `Approved. The ${kind} does not run: see its page.`;
+  return !kind || await runsNow(rel) ? 'Approved. The change is live.' : `Approved. The ${kind} does not run: see its page.`;
 }
 
 /* ---------- secrets: references and status, values write-only ---------- */
@@ -3137,7 +3138,7 @@ async function pollTopo() {
 async function caughtUp(changed) {
   try { await loadCore(); } catch { return; }
   if (!SHOWN || SHOWN !== R || !DRAWN_ONCE.includes(SHOWN.page)) return;
-  if (PAGE && !changed.includes(PAGE.file) && !changed.includes(unitOfRoute(SHOWN))) return;
+  if (PAGE && !changed.includes(unitStatus(PAGE.file)?.file ?? PAGE.file) && !changed.includes(unitOfRoute(SHOWN))) return;
   if (!typing()) return render({keepScroll: true});
   if (!PAGE || $('#changed-since')) return;
   const note = document.createElement('p');

@@ -85,9 +85,9 @@ const said = [
   ...['esc', 'uniq', 'plural', 'show', 'trunc', 'savedSays', 'unitRuns', 'rowTime'].map(line),
   all.slice(from('const keyAsRead = '), from('const masked = ') + 1).join('\n'),
   one(/^const clock = [\s\S]*?\n};$/m), line('when'),
-  ...['emitSummary', 'diffValues', 'diffLine', 'waitsLine', 'unitMarks', 'changedUnits'].map(fn),
+  ...['unitStatus', 'emitSummary', 'diffValues', 'diffLine', 'waitsLine', 'unitMarks', 'changedUnits'].map(fn),
 ].join('\n');
-const P = new Function(said + '\nreturn {diffLine, waitsLine, changedUnits, clock, rowTime, when, savedSays, unitRuns};')();
+const P = new Function('const unitsRun = () => [{file: "/w/packages/p/connectors/a.vjs"}, {file: "/w/connectors/a.vjs"}];\n' + said + '\nreturn {unitStatus, diffLine, waitsLine, changedUnits, clock, rowTime, when, savedSays, unitRuns};')();
 
 const run = (payload, options) => ({emits: [{subject: 'vx.out', payload, ...(options ? {options} : {})}]});
 const text = (before, after, hide) => P.diffLine({before, after}, hide).replace(/<svg.*?<\/svg>|<[^>]+>/g, '').replace(/ +/g, ' ');
@@ -135,6 +135,9 @@ for (const [name, unit, runs] of [
   ['still starting', {status: 'starting'}, false],
   ['with no unit', null, false],
 ]) is('a unit ' + name + (runs ? ' runs' : ' does not run'), P.unitRuns(unit), runs);
+is('a unit by its file from the root, the shorter of two, or by its whole path',
+  ['connectors/a.vjs', 'packages/p/connectors/a.vjs', '/w/connectors/a.vjs', 'connectors/b.vjs'].map(f => P.unitStatus(f)?.file ?? null),
+  ['/w/connectors/a.vjs', '/w/packages/p/connectors/a.vjs', '/w/connectors/a.vjs', null]);
 is('live only when it runs', [P.savedSays('X', 'flow', true), P.savedSays('X', 'flow', false)],
   ['X is live. The flow reloaded.', 'X is saved. The flow does not run: see its page.']);
 process.exit(failed);
