@@ -764,6 +764,7 @@ pub(crate) fn apply_approved(
         if fs::read_to_string(&target.path).ok().as_deref() != Some(target.file_src.as_str()) {
             return Err("the file changed while it was being approved".to_string().into());
         }
+        evict_before_a_value(registry, root, &target.path);
         write_whole(&target.path, after)?;
         let _ = reload(registry, root);
         match &literal {

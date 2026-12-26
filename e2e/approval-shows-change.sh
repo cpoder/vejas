@@ -990,6 +990,11 @@ ONE=$'source "vx.over.in"\nLEVEL = 1\nemit "vx.over.out", {level: LEVEL}\n'
 TWO=$'source "vx.over.in"\nLEVEL = 1\n# as written whole\nemit "vx.over.out", {level: LEVEL}\n'
 printf '%s' "$ONE" > "$R/flows/over.vjs"
 reload
+# right after the deploy and its reload, while the version may still wait
+C=$(post /surface/set '{"file": "flows/over.vjs", "name": "LEVEL", "value": 3}')
+D=$(post /surface/rollback '{"file": "flows/over.vjs", "name": "LEVEL"}')
+[ "$C $D" = "200 200" ] && grep -q '^LEVEL = 1$' "$R/flows/over.vjs" \
+  && ok "a value after a deploy, then its rollback: the deploy's value is back" || ko "after a deploy: $C $D $(head -c 200 "$S/body")"
 C=$(post /surface/set '{"file": "flows/over.vjs", "name": "LEVEL", "value": 2}')
 [ "$C" = 200 ] || ko "the promote before the whole write: $C $(head -c 200 "$S/body")"
 READ=$(curl -s "$H/file?path=flows/over.vjs" | python3 -c 'import json, sys; print(json.load(sys.stdin)["hash"])')

@@ -529,6 +529,7 @@ fn set_literal_held(
     no_new_credential(&src, &new_src)?;
     checked_edit(root, &path, &src, &new_src, name)?;
     let rel = unit_rel(root, &path).ok_or("path not allowed")?;
+    evict_before_a_value(registry, root, &path);
     write_whole(&path, &new_src).map_err(|e| Refused(500, e))?;
     let pair = paired(&new_src, name, key.as_str());
     let promote = Promote { file: &rel, name, key: &key, before: before.as_ref(), after: value, actor, parent: None, takes_back: None, pair };
@@ -897,7 +898,10 @@ pub(crate) fn rollback_literal(
             }
         }
         Some(store) => write_version((registry, root), &js, store, &rel, &unit, &on_file, &back.source, at, &promote)?,
-        None => write_whole(&path, &back.source)?,
+        None => {
+            evict_before_a_value(registry, root, &path);
+            write_whole(&path, &back.source)?
+        }
     }
     record_promote(root, &promote, Some(rollback::ROLLED_BACK));
     if store.is_none() {
