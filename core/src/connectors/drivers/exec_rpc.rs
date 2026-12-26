@@ -222,9 +222,11 @@ impl Program {
                 Some(line) => return Ok(line),
                 None if self.fill(left.min(LOOK)) > 0 => {}
                 None if self.out.is_none() => {
-                    // a blank one is no answer here either
+                    // it may have ended in the middle of its last line, which
+                    // is an answer only if it is JSON to its end
                     let last = self.cutter.end().filter(|last| {
-                        !self.stale && !matches!(last, Line::Whole(last) if last.trim_ascii().is_empty())
+                        let whole = |last| serde_json::from_slice::<IgnoredAny>(last).is_ok();
+                        !self.stale && !matches!(last, Line::Whole(last) if !whole(last))
                     });
                     return last.ok_or(Silent::Ended);
                 }
@@ -715,6 +717,11 @@ mod tests {
         let mut gone = program(&ctx, "echo ready; read line; exit 3", 2000);
         let silent = gone.ask(&ctx, b"{}\n".to_vec(), Duration::from_secs(5)).err().unwrap();
         assert_eq!(gone.why(&silent, Duration::ZERO), "the command ended before it answered (exit 3)");
+        // a last line with no line break is an answer only when it is whole
+        for (said, answer) in [(r#"{"ok": true}"#, r#"{"ok": true}"#), (r#"{"ok": tr"#, "Ended"), ("  ", "Ended")] {
+            let mut last = program(&ctx, &format!("echo ready; read line; printf '%s' '{said}'"), 2000);
+            assert_eq!(asked(&ctx, &mut last, "{}"), answer, "{said}");
+        }
         // a child that it left holds its output
         let mut left = program(&ctx, "echo ready; read line; sleep 30 & exit 0", 2000);
         assert_eq!(asked(&ctx, &mut left, "{}"), "Ended");

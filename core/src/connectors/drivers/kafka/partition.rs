@@ -629,7 +629,7 @@ impl Task {
         let said = match restart(next, earliest, latest) {
             Restart::Lost { at, lost } => {
                 metrics::kafka(&self.unit.name, |k| k.lost += lost);
-                (at, format!("{topic}/{part}: offset {next} is gone, retention passed it. {lost} records lost; the partition restarts at its earliest offset, {at}"))
+                (at, format!("{topic}/{part}: offset {next} is gone, retention passed it. {lost} records lost at most; the partition restarts at its earliest offset, {at}"))
             }
             Restart::PastEnd { at } => (
                 at,

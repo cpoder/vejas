@@ -21,6 +21,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   left is counted. A last line with no newline is a record only if the command
   ended by itself.
 
+- An `exec-rpc` program that ends in the middle of its answer has not
+  answered: its caller is told so, and the next request goes to a program that
+  runs. A last line with no line break is an answer when it is JSON to its end.
+
 ## [0.9.0] — 2026-12-26
 
 This release comes from a line-by-line reading of the runtime and of its

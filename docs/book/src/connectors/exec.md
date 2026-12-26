@@ -266,8 +266,10 @@ for line in sys.stdin:
 - **The answer** is waited for `TIMEOUT_MS` (30000). Without one, the caller
   is answered `{"error": "no answer within 30 s"}`, and the program is
   stopped and started again, so that what it says later answers nobody. The
-  same when it ends before it answered. A program that ends while no request
-  is waiting is an error of the unit, which is started again.
+  same when it ends before it answered, or in the middle of its answer: a last
+  line with no line break is an answer only when it is JSON to its end. A
+  program that ends while no request is waiting is an error of the unit, which
+  is started again.
 - An answer larger than the largest message the server takes (1 MB by
   default) is not sent: the caller is answered
   `{"error": "the answer is N bytes, more than the bus takes (M)"}`.
