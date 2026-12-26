@@ -53,6 +53,9 @@ jobs:
       - name: What a stream held is read again, each message once, through lost connections, against a real server
         run: cargo test --manifest-path sdk/Cargo.toml a_read_of_the_past -- --ignored
 
+      - name: The ack of a consumer's first new delivery is heard, whoever reads it, against a real server
+        run: cargo test --manifest-path sdk/Cargo.toml an_ack_of_the_first_new_delivery -- --ignored
+
       - name: A bus of its own closes its connection once nothing holds it, against a real server
         run: cargo test --manifest-path sdk/Cargo.toml closes_its_connection -- --ignored
 

@@ -26,7 +26,7 @@ use crate::names;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -136,6 +136,8 @@ struct Link {
     /// each with when it last said so.
     refusals: Arc<Refusals>,
     made: Mutex<HashMap<String, Made>>,
+    /// How full each stream was, for [`Link::fill_now`].
+    filled: Mutex<HashMap<String, Filled>>,
     /// The task that hears the inbox. Its subscription holds the connection
     /// open: it ends with the link.
     hearing: tokio::task::JoinHandle<()>,
@@ -203,6 +205,16 @@ struct Made {
 /// again under its name is seen at the latest after this.
 const MADE_STANDS: Duration = Duration::from_secs(60);
 
+/// How long [`Link::fill_now`] keeps an answer.
+const FILL_STANDS: Duration = Duration::from_secs(1);
+
+/// What [`Link::fill_now`] keeps of a stream.
+struct Filled {
+    asked: Instant,
+    epoch: u64,
+    fill: Option<Fill>,
+}
+
 /// How long a refused pull is taken to stand with no word of it: a puller
 /// sends its next one at the latest after [`PULL_LOST`].
 const REFUSAL_STANDS: Duration = Duration::from_secs(35);
@@ -235,6 +247,21 @@ impl Link {
         made
     }
 
+    /// How full `stream` is, as it said within the last second: the messages
+    /// of a batch that fails whole ask once. None when it does not answer.
+    fn fill_now(&self, stream: &str) -> Option<Fill> {
+        let epoch = self.epoch();
+        let mut all = self.filled.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(kept) = all.get(stream).filter(|kept| kept.epoch == epoch && kept.asked.elapsed() < FILL_STANDS) {
+            return kept.fill;
+        }
+        let ask = self.client.request(format!("$JS.API.STREAM.INFO.{stream}"), Bytes::new());
+        let answered = wait_for(Duration::from_secs(2), ask).and_then(Result::ok);
+        let fill = answered.and_then(|reply| answer_of(&reply.payload).ok()).map(|info| fill_of(&info));
+        all.insert(stream.to_string(), Filled { asked: Instant::now(), epoch, fill });
+        fill
+    }
+
     /// `shared_as` names the server list of the connection that every unit
     /// shares, whose state [`away_since`] gives.
     async fn open(servers: Vec<ServerAddr>, shared_as: Option<String>) -> Result<Arc<Link>, String> {
@@ -260,6 +287,13 @@ impl Link {
                         Event::Disconnected => eprintln!("[bus] disconnected, reconnecting"),
                         other => {
                             let said = other.to_string();
+                            // each look asks on a subject of its own: a refusal
+                            // is said once
+                            static ACKS_REFUSED: AtomicBool = AtomicBool::new(false);
+                            let low = said.to_ascii_lowercase();
+                            if low.contains("violation for subscription to \"$js.ack.") && ACKS_REFUSED.swap(true, Ordering::Relaxed) {
+                                return;
+                            }
                             eprintln!("[bus] {said}");
                             // one of each, and only those `listed_if_allowed`
                             // asks about, and the pulls
@@ -303,6 +337,7 @@ impl Link {
             next_id: AtomicU64::new(0),
             waiting,
             made: Mutex::default(),
+            filled: Mutex::default(),
             refusals,
             hearing,
         }))
@@ -1258,6 +1293,14 @@ impl Subscription {
             Some(message) => Ok(Message::new(message, self.link.clone())),
             None => Err("subscription closed".into()),
         }
+    }
+
+    /// Of a subscription to the subjects a consumer's deliveries are acked on
+    /// ([`JetStream::first_new_ack`]): the stream sequence of the delivery
+    /// acked next, and when the stream stored it. It does not wait.
+    pub fn acked(&mut self) -> Option<(u64, i64)> {
+        let delivery = parse_ack_subject(&self.next_timeout(Duration::ZERO).ok()?.subject)?;
+        Some((delivery.stream_seq, delivery.stored?))
     }
 
     /// Ask for nothing more. What was already on its way is still given by
@@ -2378,6 +2421,61 @@ pub struct Fill {
     pub max_bytes: Option<u64>,
     /// Of one message, its headers included.
     pub max_msg_size: Option<u64>,
+    /// At its limit in messages or bytes it refuses what comes, and lets go
+    /// of nothing it holds.
+    pub refuses_new: bool,
+    /// When the stream said all this, by its server's clock, in nanoseconds
+    /// since 1970; by this machine's when the server says no time.
+    pub at: i64,
+}
+
+fn fill_of(info: &Value) -> Fill {
+    let at = info["ts"].as_str().and_then(crate::envelope::rfc3339_nanos).unwrap_or_else(|| {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        i64::try_from(since.as_nanos()).unwrap_or(i64::MAX)
+    });
+    Fill {
+        state: state_of(info),
+        bytes: info["state"]["bytes"].as_u64().unwrap_or(0),
+        max_msgs: info["config"]["max_msgs"].as_u64(),
+        max_bytes: info["config"]["max_bytes"].as_u64(),
+        max_msg_size: info["config"]["max_msg_size"].as_u64(),
+        refuses_new: info["config"]["discard"].as_str() == Some("new"),
+        at,
+    }
+}
+
+/// Whether a stream filled as `fill` lets go of its message at `seq`, stored at
+/// `stored`, before `wait` is over. An age limit says when. A limit in
+/// messages or bytes does not: once half reached, the message is taken to have
+/// left the time to fill the room at the pace the stream filled so far, and
+/// the time between the first message held and it; what comes may come faster
+/// than that, hence twice the wait.
+fn lets_go(fill: &Fill, seq: u64, stored: Option<i64>, wait: Duration) -> bool {
+    if seq < fill.state.first_seq {
+        return true;
+    }
+    let Some(stored) = stored else { return false };
+    let nanos = |d: Duration| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX);
+    let wait = nanos(wait);
+    let second = nanos(Duration::from_secs(1));
+    let max_age = nanos(fill.state.max_age);
+    if max_age > 0 && stored.saturating_add(max_age) <= fill.at.saturating_add(wait).saturating_add(second) {
+        return true;
+    }
+    if fill.refuses_new {
+        return false;
+    }
+    let Some(first) = fill.state.first_stored else { return false };
+    let span = i128::from(fill.at.saturating_sub(first).max(0));
+    // how long what is left of a limit takes to fill, once it is half reached
+    let room = |held: u64, max: Option<u64>| {
+        let max = max.filter(|&max| held > 0 && held >= max.div_ceil(2))?;
+        Some(span * i128::from(max.saturating_sub(held)) / i128::from(held))
+    };
+    let room = [room(fill.state.messages, fill.max_msgs), room(fill.bytes, fill.max_bytes)];
+    let ahead = i128::from(stored.saturating_sub(first));
+    room.into_iter().flatten().min().is_some_and(|room| room + ahead <= i128::from(wait) * 2 + i128::from(second))
 }
 
 /// A consumer's ack floor, as CONSUMER.INFO answers it: the stream sequence
@@ -2885,16 +2983,17 @@ impl JetStream {
     /// How full a stream is, None when there is no such stream.
     pub fn stream_fill(&self, stream: &str) -> Result<Option<Fill>, String> {
         match self.api_coded(format!("STREAM.INFO.{stream}"), Bytes::new()) {
-            Ok(info) => Ok(Some(Fill {
-                state: state_of(&info),
-                bytes: info["state"]["bytes"].as_u64().unwrap_or(0),
-                max_msgs: info["config"]["max_msgs"].as_u64(),
-                max_bytes: info["config"]["max_bytes"].as_u64(),
-                max_msg_size: info["config"]["max_msg_size"].as_u64(),
-            })),
+            Ok(info) => Ok(Some(fill_of(&info))),
             Err((Some(STREAM_NOT_FOUND), _)) => Ok(None),
             Err((_, what)) => Err(what),
         }
+    }
+
+    /// Whether `stream` lets go of the message at `seq`, stored at `stored`,
+    /// before `wait` is over ([`lets_go`]): the bus could not give it again.
+    /// No when the stream does not say, and for a message with no sequence.
+    pub fn lets_go_within(&self, stream: &str, seq: u64, stored: Option<i64>, wait: Duration) -> bool {
+        seq > 0 && self.shared().link.fill_now(stream).is_some_and(|fill| lets_go(&fill, seq, stored, wait))
     }
 
     /// The subjects a stream holds, None when there is no such stream.
@@ -3293,6 +3392,14 @@ impl JetStream {
                 return Ok(all);
             }
         }
+    }
+
+    /// A subscription that hears the ack of the consumer's delivery after its
+    /// delivery number `after`, if that one is of a message never delivered
+    /// before, whoever reads the consumer. A server whose ack subjects name a
+    /// domain and an account is not heard.
+    pub fn first_new_ack(&self, stream: &str, consumer: &str, after: u64) -> Result<Subscription, String> {
+        self.0.subscribe(&format!("$JS.ACK.{stream}.{consumer}.1.*.{}.*.*", after + 1))
     }
 
     pub fn delete_consumer(&self, stream: &str, consumer: &str) -> Result<(), String> {
@@ -4279,6 +4386,68 @@ fn base64_with(alphabet: &[u8; 64], bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stream_lets_go_of_a_message_before_a_wait_is_over() {
+        use super::{lets_go, Fill, StreamState};
+        use std::time::Duration;
+        const S: i64 = 1_000_000_000;
+        let secs = Duration::from_secs;
+        // the message at 10, stored at 100 s; the stream answers at 130 s
+        let plain = Fill {
+            state: StreamState {
+                first_seq: 1,
+                last_seq: 100,
+                messages: 100,
+                consumers: 1,
+                max_age: Duration::ZERO,
+                created: None,
+                first_stored: Some(90 * S),
+            },
+            bytes: 1000,
+            max_msgs: None,
+            max_bytes: None,
+            max_msg_size: None,
+            refuses_new: false,
+            at: 130 * S,
+        };
+        let aged = |age| Fill { state: StreamState { max_age: secs(age), ..plain.state }, ..plain };
+        let counted = |max| Fill { max_msgs: Some(max), ..plain };
+        let sized = |max| Fill { max_bytes: Some(max), ..plain };
+        let gone = |first_seq| Fill { state: StreamState { first_seq, ..plain.state }, ..plain };
+        let asked = |fill: Fill, wait| lets_go(&fill, 10, Some(100 * S), secs(wait));
+        // not held any more, whatever the limits; held
+        assert!(asked(gone(11), 0));
+        assert!(!asked(gone(10), 0));
+        assert!(lets_go(&gone(11), 10, None, secs(0)));
+        // no limit
+        assert!(!asked(plain, 3600));
+        // an age limit: kept until 100 + age, asked for at 130 + 30 + 1
+        assert!(asked(aged(61), 30));
+        assert!(!asked(aged(62), 30));
+        assert!(!lets_go(&aged(61), 10, None, secs(30)));
+        // a limit in messages or bytes, full: what is left is the 10 s between
+        // the first message held and it, 2 x 5 + 1 is 11 s, 2 x 4 + 1 is 9 s
+        assert!(asked(counted(100), 5));
+        assert!(!asked(counted(100), 4));
+        assert!(asked(sized(1000), 5));
+        assert!(!asked(sized(1000), 4));
+        // half reached: 40 s more to fill the room as it filled, 50 s in all
+        assert!(asked(counted(200), 25));
+        assert!(!asked(counted(200), 24));
+        assert!(asked(sized(2000), 25));
+        assert!(!asked(sized(2000), 24));
+        // under half
+        assert!(!asked(counted(201), 3600));
+        assert!(!asked(sized(2001), 3600));
+        // of two limits, the one nearer to its end
+        assert!(asked(Fill { max_bytes: Some(1000), ..counted(200) }, 5));
+        // a stream that filled over 30 days
+        assert!(!asked(Fill { at: 30 * 86_400 * S, ..counted(200) }, 30));
+        // a stream that refuses the new lets go by age alone
+        assert!(!asked(Fill { refuses_new: true, ..counted(100) }, 5));
+        assert!(asked(Fill { refuses_new: true, ..aged(61) }, 30));
+    }
+
     use super::*;
 
     #[test]
@@ -4846,6 +5015,43 @@ pub(crate) mod live {
         assert_eq!(connections_to(server.port()), 1, "the connections left open: the kept one alone");
         kept.publish("own.x", "x").unwrap();
         assert!(kept.connected());
+    }
+
+    #[test]
+    #[ignore]
+    fn an_ack_of_the_first_new_delivery_is_heard_whoever_reads_the_consumer() {
+        let server = Server::start();
+        let bus = connect(&server.url()).unwrap();
+        let js = bus.jetstream();
+        js.add_stream(&StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        for body in ["one", "two", "three"] {
+            bus.publish("t.in", body).unwrap();
+        }
+        bus.read_by_the_server().unwrap();
+        js.create_pull_consumer("T", "c", &["t.in".to_string()], Duration::from_secs(30), None).unwrap();
+        // another connection reads the consumer
+        let reader = connect_own(&server.url()).unwrap().jetstream().pull_durable("T", "c", None).unwrap();
+        let ack_one = || {
+            let next = reader.round_of(1).unwrap().next().unwrap();
+            next.ack().unwrap();
+        };
+        ack_one();
+        let mut heard = js.first_new_ack("T", "c", 1).unwrap();
+        let mut later = js.first_new_ack("T", "c", 2).unwrap();
+        bus.read_by_the_server().unwrap();
+        assert_eq!(heard.acked(), None);
+        ack_one();
+        let start = Instant::now();
+        let acked = loop {
+            if let Some(acked) = heard.acked() {
+                break acked;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "no ack heard");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(acked.0, 2, "the stream sequence of the delivery");
+        assert!(acked.1 > 0, "when it was stored");
+        assert_eq!(later.acked(), None, "the delivery after it is still to come");
     }
 
     #[test]
