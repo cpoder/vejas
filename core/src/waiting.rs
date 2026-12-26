@@ -111,14 +111,19 @@ fn iso(nanos: i64) -> String {
 }
 
 /// The unit of each consumer in `all`: None for the consumer of a holding that
-/// another one replaced, which nobody reads.
+/// nobody reads, as another one replaced it or the rule has no state any more.
 fn units_of(all: &[Value], declared: &[(String, String)]) -> HashMap<String, Option<String>> {
     let mut of = HashMap::new();
     for (unit, durable) in declared {
         let mine = unit_consumers(all, unit, durable);
         let newest = mine.iter().find(|c| c.holding.is_some()).map(|c| c.name.clone());
+        // only a version without state says its text on a consumer
+        let says_text = |name: &str| {
+            all.iter().any(|c| c["name"] == name && c["config"]["metadata"]["vejas_text"].is_string())
+        };
+        let stateless = mine.iter().any(|c| says_text(&c.name));
         for consumer in mine {
-            let read = consumer.holding.is_none() || Some(&consumer.name) == newest.as_ref();
+            let read = consumer.holding.is_none() || (!stateless && Some(&consumer.name) == newest.as_ref());
             of.insert(consumer.name, read.then(|| unit.clone()));
         }
     }
@@ -347,6 +352,16 @@ mod tests {
         let again = bus::StreamState { created: Some(2), ..stream(9, None, 100) };
         assert_eq!(looks.look(&again, &consumer(0, None), 0, at), []);
         assert_eq!(looks.units["flow:a"].looks_that_saw, 0);
+    }
+
+    #[test]
+    fn a_holding_is_read_only_while_no_consumer_of_the_rule_says_a_text() {
+        let holding = serde_json::json!({"name": "detect-r-1-x", "config": {"metadata": {"vejas_unit": "detect:r", "vejas_term": "1"}}});
+        let text = serde_json::json!({"name": "detect_r", "config": {"metadata": {"vejas_text": "0 detect:r"}}});
+        let declared = [("detect:r".to_string(), "detect_r".to_string())];
+        let read = |all: &[Value]| units_of(all, &declared)["detect-r-1-x"].clone();
+        assert_eq!(read(std::slice::from_ref(&holding)).as_deref(), Some("detect:r"));
+        assert_eq!(read(&[holding, text]), None);
     }
 
     #[test]

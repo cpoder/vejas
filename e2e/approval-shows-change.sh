@@ -990,11 +990,22 @@ ONE=$'source "vx.over.in"\nLEVEL = 1\nemit "vx.over.out", {level: LEVEL}\n'
 TWO=$'source "vx.over.in"\nLEVEL = 1\n# as written whole\nemit "vx.over.out", {level: LEVEL}\n'
 printf '%s' "$ONE" > "$R/flows/over.vjs"
 reload
+<<<<<<< 6d47944562eb77d647dabe486f1ccdf52615e0ef
+# the flow ran a version of the file this one replaces: it is evicted within a
+# second, which the audit records, and what is written next is after that record
+for _ in $(seq 50); do
+  nats -s "$NATS" stream get VEJAS_AUDIT --last-for vxaudit.flow_over --json 2>/dev/null \
+    | python3 -c 'import base64, json, sys; sys.exit(json.loads(base64.b64decode(json.load(sys.stdin)["data"]))["kind"] != "overlay-evicted")' 2>/dev/null \
+    && break
+  sleep 0.1
+done
+=======
 # right after the deploy and its reload, while the version may still wait
 C=$(post /surface/set '{"file": "flows/over.vjs", "name": "LEVEL", "value": 3}')
 D=$(post /surface/rollback '{"file": "flows/over.vjs", "name": "LEVEL"}')
 [ "$C $D" = "200 200" ] && grep -q '^LEVEL = 1$' "$R/flows/over.vjs" \
   && ok "a value after a deploy, then its rollback: the deploy's value is back" || ko "after a deploy: $C $D $(head -c 200 "$S/body")"
+>>>>>>> dba79386a670e51d2c8b0a33d12f739ab76a096b
 C=$(post /surface/set '{"file": "flows/over.vjs", "name": "LEVEL", "value": 2}')
 [ "$C" = 200 ] || ko "the promote before the whole write: $C $(head -c 200 "$S/body")"
 READ=$(curl -s "$H/file?path=flows/over.vjs" | python3 -c 'import json, sys; print(json.load(sys.stdin)["hash"])')

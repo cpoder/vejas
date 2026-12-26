@@ -50,6 +50,9 @@ MCP tools, and a proposal, which is checked when it is made and again when it
 is approved. What the check refuses is not written, and the answer is its
 text. While a file that changed on the disk waits for a reload, the doors
 that write code answer 409 with the units that wait (`not_reloaded` in
+<<<<<<< 6d47944562eb77d647dabe486f1ccdf52615e0ef
+`GET /topology`), and write nothing: `POST /reload` first. The generated flows
+=======
 `GET /topology`), and write nothing: `POST /reload` first. The unit of the file
 written does not stand in its way, unless the switch of its package
 (`package.vjs`) is not the one loaded. The look comes right before the write, and
@@ -57,6 +60,7 @@ a file copied between the look and the reload that follows is taken by that
 reload. A value, a rollback or a read (`GET /file`, `vejas_read`) of a file that
 is not there answers 404 `there is no flows/x.vjs`. A `/provision` with `force`
 that meets a package made while it ran says `was made meanwhile: try again`. The generated flows
+>>>>>>> dba79386a670e51d2c8b0a33d12f739ab76a096b
 and connectors are looked at again once the agent program has answered: if a
 file changed meanwhile, the new one is written and no reload is made, and the
 answer says `not_running`. A `package.vjs` is held to what its package reads of it. The files of a

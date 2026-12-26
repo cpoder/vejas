@@ -141,9 +141,10 @@ messages of a part read further are read again.
 where the old one stands ([durable
 consumers](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#durable-consumers)).
 While an instance still runs the old files, its consumer stays, and both names
-run what comes, each message once for each name. Once every instance runs the
-new files, remove the old consumer with the `nats consumer rm` that the log
-gives.
+run what comes, each message once for each name. The last instance that takes
+the new files removes the old consumer. Where one of its messages was still in
+hand, it stays: remove it with the `nats consumer rm` that the log gives, or a
+deploy taken back would run again what came since.
 
 **A rolling upgrade from an earlier release:** finish it before a subject
 changes. An earlier release changes a unit's shared durable to its own

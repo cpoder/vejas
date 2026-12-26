@@ -140,9 +140,14 @@ for (const [name, unit, runs] of [
 is('a unit by its file from the root, the shorter of two, or by its whole path',
   ['connectors/a.vjs', 'packages/p/connectors/a.vjs', '/w/connectors/a.vjs', 'connectors/b.vjs'].map(f => P.unitStatus(f)?.file ?? null),
   ['/w/connectors/a.vjs', '/w/packages/p/connectors/a.vjs', '/w/connectors/a.vjs', null]);
+<<<<<<< 6d47944562eb77d647dabe486f1ccdf52615e0ef
+is('live only when it runs', [P.savedSays('X', 'flow', true), P.savedSays('X', 'flow', false)],
+  ['X is live. The flow reloaded.', 'X is saved. The flow does not run: see its page.']);
+=======
 is('live only when it runs', [true, false, 'waits'].map(runs => P.savedSays('X', 'flow', runs)),
   ['X is live. The flow reloaded.', 'X is saved. The flow does not run: see its page.',
    'X is saved. The flow takes it once the run it replaces has ended.']);
+>>>>>>> dba79386a670e51d2c8b0a33d12f739ab76a096b
 const events = n => Array.from({length: n}, (_, i) => ({trace_id: String(i)}));
 is('of fifty events found, twenty are listed', P.foundLine({traces: events(20), found: 50}, 'X'), '20 of 50 events that mention “X”, the newest first');
 is('all of them listed', P.foundLine({traces: events(3), found: 3}, 'X'), '3 events mention “X”');
@@ -158,6 +163,9 @@ is('how far the list goes', P.keptLine(''), 'The runtime keeps at hand the last 
 const drawn = {proposals: new Map(), dlq: new Set([3, 4]), upTo: 4};
 const fresh = seqs => P.reviewDelta(drawn, {proposals: [], dlq: seqs.map(seq => ({seq})), letters: 9}).fresh;
 is('a letter that enters from below is not new, one past the last is', [fresh([4, 3, 2]), fresh([5, 4, 3])], [0, 1]);
+<<<<<<< 6d47944562eb77d647dabe486f1ccdf52615e0ef
+process.exit(failed);
+=======
 // what is said of a unit that waits, after a silence, and of letters handled elsewhere
 const later = new Function('S', 'typed', 'on', [
   'let SHOWN = {page: "flow", arg: "a"}, R = SHOWN, PAGE = {file: "flows/a.vjs"}, SEEN = on.seen, REVIEW = on.review;',
@@ -196,4 +204,5 @@ const later = new Function('S', 'typed', 'on', [
   is('none left: the buttons for all are off', shown().slice(1), [['Replay all', true], ['Discard all', true]]);
   process.exit(failed);
 })();
+>>>>>>> dba79386a670e51d2c8b0a33d12f739ab76a096b
 JS

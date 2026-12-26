@@ -106,11 +106,16 @@ way back.
   file saved, a provisioning and a generation answer 409 with the units that
   wait, and write nothing. `/surface` gives each entry the `hash` of its
   text, and `/surface/set` takes it as `baseline`: a file that changed since
+<<<<<<< 6d47944562eb77d647dabe486f1ccdf52615e0ef
+  is left as it is. What to change: a program that writes files on the disk
+  sends `POST /reload` before it changes something over the API or MCP.
+=======
   is left as it is. A write of a file of a package whose switch
   (`package.vjs`) is not the one loaded is refused too. A value, a rollback or
   a read of a file that is not there answers 404 with its name. What to change:
   a program that writes files on the disk sends `POST /reload` before it changes
   something over the API or MCP.
+>>>>>>> dba79386a670e51d2c8b0a33d12f739ab76a096b
 - **A unit runs the text it was loaded with until a reload.** Flows,
   connectors and rules keep the text that the start of the runtime, or the
   last reload that took their file, read, whatever starts them again: a secret
@@ -641,7 +646,8 @@ e2e suites give the results they gave.
   changes what a durable reads. It reads its subjects through the unit's
   durables that read them already, and makes one more for a subject that
   none reads, `<kind>-<name>-<12 hex>` (`flow-orders-b3011a2e0b62`), which
-  starts after where the unit stands. A durable whose subject a version does
+  starts after where the unit stands (one with nothing left stands where the
+  stream was when its file was loaded). A durable whose subject a version does
   not read keeps its place, the log says so at a start of the version that
   reads a durable of a subject once nothing was read there for a minute, and
   a version put back goes on from there; `nats consumer rm` forgets it. On a
@@ -659,7 +665,8 @@ e2e suites give the results they gave.
   Whoever adds an output to catch up on the past asks for it, and so does a
   script that publishes before its unit is there. A renamed file whose text is
   the same goes on where it stopped; consumers made by 0.8.0 say no text until
-  their unit has started once, so upgrade first and rename after. A NATS user
+  their unit has started once, so upgrade first and rename after. A renamed
+  unit also takes the replays and the dead letters of its former names. A NATS user
   with a list of permissions also gives `$JS.API.CONSUMER.CREATE.<stream>`,
   `$JS.API.CONSUMER.LIST.<stream>` and `$JS.API.CONSUMER.DELETE.<stream>.*`.
 - **Breaking, the connector crate: `Ctx` has the field `load`**
@@ -899,11 +906,16 @@ e2e suites give the results they gave.
   it live** shows every field that changes, up to twelve, an emit's key and
   headers included. What is typed stays over a redraw, and nothing is made
   live while the code is open with changes that are not saved. A change is
+<<<<<<< 6d47944562eb77d647dabe486f1ccdf52615e0ef
+  called live only when its unit runs, and a time that is not of today says
+  its day.
+=======
   called live only when its unit runs, and a unit that waits for the run it
   replaces is said to. A page with something typed says that its file changed
   while the runtime did not answer. The count of dead letters and the buttons
   for all follow the letters handled elsewhere. A time that is not of today
   says its day.
+>>>>>>> dba79386a670e51d2c8b0a33d12f739ab76a096b
 - **A write says when its unit does not run.** `/file/set`, `/surface/set`,
   `/surface/rollback` and their tools answer `not_running` with the unit and
   the reason, or `starting: true` when it has not said within 3 s. In the panel,
