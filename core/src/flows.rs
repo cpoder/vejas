@@ -619,10 +619,10 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             health::passing(&handle.spec.name, "room", &e);
                         }
                         Err(e) => {
-                            eprintln!("[vejas] {}: {e}", handle.spec.name);
                             // settled here; or not here, when it was held and
                             // is the flow's no more
                             if held_note.is_some() && !keeping.ours() {
+                                eprintln!("[vejas] {}: {e}", handle.spec.name);
                                 keeping.forget();
                                 continue;
                             }
@@ -640,11 +640,22 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             let spent = hold_ended
                                 || emitting.too_large.get()
                                 || failure.as_ref().is_some_and(|f| !f.retry || runs >= f.attempts);
+                            // a message the bus could not give again is a
+                            // dead letter at this run
+                            let again_in = failure.as_ref().map_or_else(connectors::redelivered_after, |f| f.delay);
+                            let let_go = runs < MAX_DELIVERIES
+                                && !spent
+                                && js.lets_go_within(&stream, mark.seq, mark.stored, again_in);
+                            let e = match let_go {
+                                true => format!("{e}: the stream lets go of it before its next run"),
+                                false => e,
+                            };
+                            eprintln!("[vejas] {}: {e}", handle.spec.name);
                             let mut dead_lettered = false;
                             let mut refused = None;
                             // how a delivery that left it ends for its count
                             let left = if held_note.is_some() { End::LeftAfterHold } else { End::Left };
-                            if runs >= MAX_DELIVERIES || spent {
+                            if runs >= MAX_DELIVERIES || spent || let_go {
                                 match dead_letter(&unit, &owed, &msg, mark, runs, &e, &carried) {
                                     Ok(()) => {
                                         dead_lettered = true;

@@ -119,6 +119,9 @@ What to know when you read them:
   (`vejas_detect_aged_out_total`), so only its `waiting` is said here.
 - A loss is seen from one look to the next: what goes while no runtime runs is
   not said. A purge of the stream counts as letting go.
+- A message that failed, and that the stream would let go of before it came
+  again, is a dead letter at once
+  ([DLQ](dlq-replay.md#when-the-stream-lets-go-first)).
 
 ## Traces — OTLP
 

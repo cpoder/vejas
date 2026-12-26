@@ -5,7 +5,8 @@
 # event on vx.dlq.events, /metrics and /topology. With no limit, none of it,
 # and every message arrives. A limit in messages: a sink slower than what
 # comes loses, and it is said; one that is behind and loses nothing is not,
-# until a burst takes the place of all that waited.
+# until a burst takes the place of all that waited. A message that failed, and
+# would come again only after the stream let go of it, is a dead letter at once.
 #   e2e/what-waits.sh                            (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -160,6 +161,60 @@ log "let go of messages" && ko "a loss before the burst: the checks below prove 
 nats -s $URL pub vx.sk.pay '{"id":"burst{{Count}}"}' --count=5000 > /dev/null 2>&1
 until_true 8 log "connector:pay: the stream let go of messages that waited for it" && ok "what the burst took is said" || ko "nothing said of what the burst took"
 field connector:pay let_go | matches -F '"from": "20' && ok "/topology gives what went" || ko "no let_go in /topology"
+stop
+
+echo "== a message that failed, and the stream lets go of it before it comes again"
+# refuse the sink's requests
+cat > "$S/refuses.py" <<'PY'
+import http.server, sys
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(500)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+    def log_message(self, *args):
+        pass
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+PY
+# fails_one DIR [AGE]: beside what begin starts, a flow whose run fails on n = 0
+fails_one(){
+  begin "$@"
+  printf 'source "vx.div"\nemit "vx.out.div", {id: id, r: 10 / n}\n' > "$S/$1/flows/div.vjs"
+  curl -s -m 5 -o /dev/null -X POST "$H/reload"
+  until_true 10 log "consuming vx.div"
+}
+# letter UNIT: "attempts error" of each dead letter whose unit names UNIT
+letter(){ curl -s -m 5 "$H/dlq" | python3 -c 'import json,sys
+for l in json.load(sys.stdin)["dead_letters"]:
+    if sys.argv[1] in l["unit"]: print(l["attempts"], l["last_error"])' "$1"; }
+has_letter(){ [ -n "$(letter "$1")" ]; }
+div(){ nats -s $URL pub vx.div "{\"id\":\"$1\",\"n\":0}" > /dev/null 2>&1; }
+
+fails_one last 6
+# DELAY_MS puts the next delivery past the age limit
+printf 'driver "http-out"\nSUBJECT = "sk.no"\nURL = "http://127.0.0.1:%s/no"\nWHEN_DOWN = "dead-letter"\nATTEMPTS = 1\nDELAY_MS = 6000\n' $SP > "$S/last/connectors/no.vjs"
+curl -s -m 5 -o /dev/null -X POST "$H/reload"
+until_true 10 log "consuming vx.sk.no"
+python3 "$S/refuses.py" $SP & SYS=$!
+div 1
+send sk.no 1 1
+for unit in div no; do
+  until_true 4 has_letter $unit
+  got=$(letter $unit)
+  [ "$(printf '%s\n' "$got" | grep -c .)" = 1 ] && ok "$unit: one dead letter" || ko "$unit: not one letter: $got"
+  case "$got" in "1 "*"the stream lets go of it before its next "*) ok "$unit: at its first attempt, and it says why" ;; *) ko "$unit: $got" ;; esac
+done
+stop
+
+echo "== the same without a limit: five runs first"
+VEJAS_ACK_WAIT_SECS=1 fails_one five
+div 1
+until_true 20 has_letter div
+got=$(letter div)
+case "$got" in "5 "*) ok "the letter comes after five runs" ;; *) ko "without a limit: $got" ;; esac
+printf '%s' "$got" | matches -F "lets go" && ko "it speaks of a limit that is not there" || ok "and speaks of no limit"
+stop
 
 [ $fail -eq 0 ] && echo "PASS" || { echo "FAIL"; grep -E 'waits|let go|held|error' "$S/rt.log" | head -20; }
 exit $fail

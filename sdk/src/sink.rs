@@ -497,6 +497,8 @@ enum Because {
     TakesOthers,
     /// A person let go of it.
     Released,
+    /// The stream lets go of it before its next delivery.
+    LetGo,
 }
 
 impl Because {
@@ -507,6 +509,7 @@ impl Because {
             Because::Spent(delivered) => format!("after {delivered} deliveries"),
             Because::TakesOthers => "as the system takes the messages after it".into(),
             Because::Released => "as a person released it".into(),
+            Because::LetGo => "as the stream lets go of it before its next delivery".into(),
         }
     }
 
@@ -517,6 +520,7 @@ impl Because {
             Because::Lasting | Because::Spent(_) => why.to_string(),
             Because::TakesOthers => format!("{why}: the system takes the messages after it"),
             Because::Released => format!("{why}: released by a person"),
+            Because::LetGo => format!("{why}: the stream lets go of it before its next delivery"),
         }
     }
 }
@@ -713,8 +717,9 @@ impl<'a> Hand<'a> {
     }
 
     /// The message at `at` failed, and the sink does not hold for it: a dead
-    /// letter when no delivery can change it or its deliveries are spent, else
-    /// back to the bus for a while. False when the unit stopped before its
+    /// letter when no delivery can change it, its deliveries are spent or the
+    /// stream lets go of it before the next one, else back to the bus for a
+    /// while. False when the unit stopped before its
     /// letter was written, or the message is its own no more.
     fn failed(&mut self, at: usize, failed: Failed, delay: Duration, latency: Duration) -> bool {
         if !self.kept.ours() {
@@ -729,7 +734,12 @@ impl<'a> Hand<'a> {
             Failed::Down { after, .. } => after.unwrap_or_default().min(LONGEST),
             Failed::Answered { .. } => Duration::ZERO,
         };
-        self.settle(at, Became::Back(back_in(delivered, delay).max(after)), latency);
+        let back = back_in(delivered, delay).max(after);
+        let lets_go = |d: &bus::Delivery| self.js.lets_go_within(&self.ctx.stream, d.stream_seq, d.stored, back);
+        if pending.delivery.as_ref().is_some_and(lets_go) {
+            return self.letter(at, Because::LetGo, latency, None);
+        }
+        self.settle(at, Became::Back(back), latency);
         true
     }
 
