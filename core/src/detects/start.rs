@@ -489,29 +489,43 @@ fn new_on_bus(from: &Restored, theirs: &[UnitConsumer]) -> bool {
 /// the file was loaded was never the unit's to read.
 fn takes_up_a_subject(restored: bool, theirs: &[UnitConsumer], wanted: &[String]) -> bool {
     let read = |subject: &String| theirs.iter().any(|c| c.filters.iter().any(|f| vejas_connector::subject::covers(f, subject)));
-    !restored && !theirs.is_empty() && !theirs.iter().any(|c| c.behind) && !wanted.iter().all(read)
+    !restored && !theirs.is_empty() && !theirs.iter().any(|c| c.behind.is_some()) && !wanted.iter().all(read)
+}
+
+/// `theirs`, each that has something left standing right before the first
+/// message left to it: on a subject where little comes, the last one it acked
+/// is far back, and the others were read since.
+pub(super) fn before_what_is_left(unit: &Attempt, mut theirs: Vec<UnitConsumer>) -> Result<Vec<UnitConsumer>, String> {
+    for consumer in theirs.iter_mut().filter(|c| !c.filters.is_empty()) {
+        if let Some(floor) = consumer.behind {
+            consumer.behind = next_message(unit.js, unit.stream, &consumer.filters, floor)?.map(|next| next.mark.seq - 1);
+        }
+    }
+    Ok(theirs)
 }
 
 /// Where the readers of a unit got to: how far each subject is read, part by
 /// part ([`durable::read_to`]). A part read to the end says nothing. The
-/// lowest of the others, and the furthest floor of all when none says
-/// anything.
+/// lowest of the others, and no further than the furthest floor of all, after
+/// which a part read to the end can have messages since.
 fn got_to(theirs: &[UnitConsumer], wanted: &[String]) -> Option<u64> {
-    let read = |c: &UnitConsumer| if c.behind { durable::ReadTo::Seq(c.floor) } else { durable::ReadTo::End };
+    let read = |c: &UnitConsumer| c.behind.map_or(durable::ReadTo::End, durable::ReadTo::Seq);
     let readers = || theirs.iter().map(|c| (c.filters.as_slice(), read(c)));
     let lowest = wanted.iter().filter_map(|subject| durable::read_to(subject, readers())).min();
+    let furthest = theirs.iter().map(|c| c.floor).max()?;
     match lowest {
-        Some(durable::ReadTo::Seq(floor)) => Some(floor),
-        _ => theirs.iter().map(|c| c.floor).max(),
+        Some(durable::ReadTo::Seq(place)) => Some(place.min(furthest)),
+        _ => Some(furthest),
     }
 }
 
 /// Where the versions of a unit without state got to on the subjects
 /// `wanted`: [`got_to`] over the consumers they read that hold some of them.
+/// None when they acked nothing.
 fn read_without_state(theirs: &[UnitConsumer], wanted: &[String]) -> Option<u64> {
     let meets = |c: &&UnitConsumer| c.filters.iter().any(|f| wanted.iter().any(|w| subject::meet(f, w).is_some()));
     let read: Vec<UnitConsumer> = theirs.iter().filter(|c| c.stateless).filter(meets).cloned().collect();
-    got_to(&read, wanted).filter(|&seq| seq > 0)
+    got_to(&read, wanted).filter(|&seq| seq > 0 && read.iter().any(|c| c.acked))
 }
 
 /// Where an attempt begins: the consumers it reads, and where it stands.
@@ -776,8 +790,11 @@ mod got_to_tests {
     fn a_version_without_state_says_what_it_read_of_the_subjects_wanted() {
         let without = |holding, filters: &[&str], floor, behind| UnitConsumer {
             stateless: true,
+            acked: true,
             ..consumer(holding, filters, floor, behind)
         };
+        // asked where its first message left is
+        let left = |filters: &[&str], floor, place, acked| UnitConsumer { behind: Some(place), acked, ..without(None, filters, floor, true) };
         let both: &[&str] = &["vx.a", "vx.b"];
         let wanted = ["vx.a".to_string(), "vx.b".to_string()];
         // beside each, the consumer that a version with state left, unread
@@ -791,10 +808,15 @@ mod got_to_tests {
                 vec![stale(), without(None, &["vx.a"], 40, true), without(None, &["vx.b"], 30, true)],
                 Some(30),
             ),
+            ("one comes on a quiet subject", vec![left(&["vx.a"], 3, 309, true), without(None, &["vx.b"], 300, false)], Some(300)),
+            ("one in hand on a quiet subject", vec![left(&["vx.a"], 3, 290, true), without(None, &["vx.b"], 300, false)], Some(290)),
+            ("the first of a subject", vec![left(&["vx.a"], 3, 290, false), without(None, &["vx.b"], 300, false)], Some(290)),
+            ("one comes on a busy subject", vec![without(None, &["vx.a"], 3, false), left(&["vx.b"], 300, 309, true)], Some(300)),
             ("a wider subject", vec![without(None, &["vx.*"], 40, true)], Some(40)),
             ("another subject", vec![stale(), without(None, &["vx.c"], 40, false)], None),
             ("it says nothing", vec![stale(), consumer(None, both, 40, false)], None),
-            ("nothing read", vec![without(None, both, 0, true)], None),
+            ("nothing read", vec![left(both, 0, 0, false)], None),
+            ("nothing acked", vec![left(both, 100, 119, false)], None),
         ];
         for (what, theirs, read) in rows {
             assert_eq!(read_without_state(&theirs, &wanted), read, "{what}");
@@ -825,9 +847,10 @@ mod got_to_tests {
             holding: holding.map(str::to_string),
             floor,
             filters: filters.iter().map(|f| f.to_string()).collect(),
-            behind,
+            behind: behind.then_some(floor),
             held: false,
             stateless: false,
+            acked: false,
             created: None,
         }
     }

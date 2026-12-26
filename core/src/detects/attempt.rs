@@ -200,7 +200,7 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
     };
     // A unit with state says where it starts by what its readers acked too.
     let theirs = match stateful && consumes {
-        true => Some(readers(&unit)?),
+        true => Some(before_what_is_left(&unit, readers(&unit)?)?),
         false => None,
     };
     let mut from = restore(&unit, heads, theirs.as_deref().unwrap_or_default(), &mut program, &mut losses, guard)?;

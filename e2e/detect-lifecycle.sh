@@ -33,6 +33,10 @@
 #   L7 in hand      a stop while the filter has orders in hand: it gives them
 #                   back, and the next start alerts on each within 5 s, long
 #                   before the ack wait, and on none twice
+#   L8 a state      a rule without state reads a quiet subject and a busy one,
+#                   through a consumer each. While it is stopped, a message
+#                   comes on the quiet one, and the rule is given a state: it
+#                   starts with that message, and alerts on no busy one again
 #
 # Throwaway nats(-js)+runtime on their own ports; teardown by captured PID.
 #   e2e/detect-lifecycle.sh   (after cargo build --release --manifest-path core/Cargo.toml)
@@ -133,7 +137,7 @@ start_rt() {
   [ -z "$RT_PID" ] || { echo "a runtime runs already: $RT_PID"; exit 1; }
   env VEJAS_ROOT="$ROOT" NATS_URL="$URL" VEJAS_STREAM="$STREAM" VEJAS_SUBJECT_ROOT=vxl \
     VEJAS_HTTP_ADDR="127.0.0.1:$HTTP_P" VEJAS_ACK_WAIT_SECS="${ACK_WAIT:-2}" VEJAS_SNAPSHOT_SECS=3600 \
-    VEJAS_IDLE_CLOSE_SECS=0 \
+    VEJAS_IDLE_CLOSE_SECS=0 VEJAS_EMIT_IDS="${EMIT_IDS:-on}" \
     "$BIN" >> "$WORK/rt.log" 2>&1 &
   RT_PID=$!
   local deadline=$((SECONDS+30))
@@ -373,6 +377,51 @@ closed w1
 w1() { [ "$(seen l6.txt w1)" -ge 1 ]; }
 eventually 20 w1 && once l6.txt w1 && ok "the corrected rule starts, once a reload took it, and completes what was open: its snapshot stayed" \
   || bad "w1 alerted: $(counts l6.txt w1)"
+stop_rt
+
+echo "L8 a rule is given a state while a message waits on a quiet subject"
+bus l8
+gain() { # STREAMS: the rule, with what it does beside
+  printf 'connector Bus = nats (\n    url: "x"\n)\nevent Quiet:\n    id: str\nevent Busy:\n    id: str\n%s' "$1" > "$ROOT/detects/gain.vpl"
+}
+QUIET='stream Quiets = Quiet
+    .from(Bus, topic: "vxl.quiet")
+'
+BUSY='stream Busies = Busy
+    .from(Bus, topic: "vxl.busy")
+    .emit(id: id)
+    .to(Bus, topic: "vxl.big")
+'
+TWICE='stream Twice = Quiet as a
+    -> Quiet where id == a.id as b
+    .within(10m)
+    .emit(id: b.id)
+    .to(Bus, topic: "vxl.seq_alerts")
+'
+quiet() { pub vxl.quiet "{\"event_type\":\"Quiet\",\"id\":\"$1\"}"; }
+busy() { pub vxl.busy "{\"event_type\":\"Busy\",\"id\":\"$1\"}"; }
+# an alert that is raised again is seen again: the stream would drop it by its id
+gain "$QUIET"
+EMIT_IDS=off WAITS_FOR="seq big gain" start_rt
+quiet q1
+eventually 10 settled detect:gain || bad "q1 was not taken"
+gain "$QUIET$BUSY"
+curl -s -m 5 -o /dev/null -X POST "$API/reload"
+eventually 10 running detect:gain || bad "the rule did not start again: $(unit detect:gain status)"
+sleep 1
+N8=""; for i in $(seq 1 12); do N8="$N8 b$i"; busy "b$i"; done
+# shellcheck disable=SC2086
+eventually 10 once l8-big.txt $N8 || bad "the busy subject alerted: $(counts l8-big.txt $N8)"
+stop_rt
+quiet q2
+gain "$QUIET$BUSY$TWICE"
+EMIT_IDS=off WAITS_FOR="seq big gain" start_rt
+quiet q2; busy b13
+eventually 10 once l8.txt q2 && ok "the rule with a state took the message that waited" || bad "q2 alerted: $(counts l8.txt q2)"
+eventually 10 once l8-big.txt b13
+sleep 1
+# shellcheck disable=SC2086
+once l8-big.txt $N8 b13 && ok "and no message of the busy subject again" || bad "the busy subject alerted: $(counts l8-big.txt $N8 b13)"
 stop_rt
 
 echo

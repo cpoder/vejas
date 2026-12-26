@@ -987,16 +987,19 @@ pub(crate) struct UnitConsumer {
     pub(crate) floor: u64,
     /// The subjects it reads.
     filters: Vec<String>,
-    /// It has messages to give out, or gave some that are not acked.
-    behind: bool,
+    /// Where it stands when it has messages to give out, or gave some that are
+    /// not acked: at its floor, or right before the first of them once the
+    /// stream was asked ([`start::before_what_is_left`]).
+    behind: Option<u64>,
     /// A version with state read it, and acked some of what it was given:
     /// a snapshot of the unit holds what that left in its engine. Never a
     /// durable of a subject, which a unit without state reads.
     pub(crate) held: bool,
-    /// A version without state read it, and acked some of what it was given:
-    /// its metadata say a text, or it is a durable of a subject. A durable of
-    /// v0.8.0 says neither.
+    /// A version without state reads it: its metadata say a text, or it is a
+    /// durable of a subject. A durable of v0.8.0 says neither.
     stateless: bool,
+    /// It acked some of what it was given.
+    acked: bool,
     /// When the server made it.
     created: Option<std::time::SystemTime>,
 }
@@ -1014,14 +1017,17 @@ pub(crate) fn unit_consumers(all: &[Value], unit: &str, durable: &str) -> Vec<Un
             let ours = of.map_or(name == durable, |of| of == unit);
             let of_subject = vejas_connector::durable::is_of_subject(durable, name);
             let acked = c["ack_floor"]["consumer_seq"].as_u64().is_some_and(|acked| acked > 0);
+            let floor = bus::consumer_floor(c);
+            let left = c["num_pending"].as_u64().unwrap_or(0) + c["num_ack_pending"].as_u64().unwrap_or(0);
             ours.then(|| UnitConsumer {
                 name: name.to_string(),
                 holding: metadata["vejas_term"].as_str().map(str::to_string),
-                floor: bus::consumer_floor(c),
+                floor,
                 filters: bus::filters_of(&c["config"]),
-                behind: c["num_pending"].as_u64().unwrap_or(0) + c["num_ack_pending"].as_u64().unwrap_or(0) > 0,
+                behind: (left > 0).then_some(floor),
                 held: of.is_some() && !of_subject && acked,
-                stateless: (of_subject || !metadata["vejas_text"].is_null()) && acked,
+                stateless: of_subject || !metadata["vejas_text"].is_null(),
+                acked,
                 created: bus::consumer_created(c),
             })
         })
@@ -1162,11 +1168,12 @@ mod mark_tests {
         let read = |metadata| one("detect_r", metadata, 3);
         let mark = json!({"vejas_text": "9f2c41d07a3e0000 detect:r"});
         let (marked, unmarked) = (read(mark.clone()), read(json!({})));
-        // what says that a version without state read it
+        // what says that a version without state reads it
         assert!(marked[0].stateless && !unmarked[0].stateless);
         assert!(one("detect-r-0123456789ab", json!({"vejas_unit": "detect:r"}), 3)[0].stateless);
         assert!(!one("detect-r-41-9f3a2c1b0e7d6a54", json!({"vejas_unit": "detect:r"}), 3)[0].stateless);
-        assert!(!one("detect_r", mark, 0)[0].stateless);
+        let unread = &one("detect_r", mark, 0)[0];
+        assert!(marked[0].acked && unread.stateless && !unread.acked);
         assert!(!marked[0].held);
         assert_eq!((marked[0].floor, &marked[0].filters, &marked[0].holding), (unmarked[0].floor, &unmarked[0].filters, &unmarked[0].holding));
         assert_eq!(marked[0].held, unmarked[0].held);
