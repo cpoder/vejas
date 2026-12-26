@@ -194,7 +194,9 @@ A NATS user with a publish allow-list needs, for these units (`<stream>` is
 `$JS.API.CONSUMER.MSG.NEXT.<stream>.*`, `$JS.ACK.<stream>.*.>`,
 `$JS.API.STREAM.INFO.<stream>` and `$JS.API.CONSUMER.NAMES.<stream>`. A unit
 that is new on the bus needs `$JS.API.CONSUMER.CREATE.<stream>`, without which
-it does not start and says so. A rename and `POST /units/start` need
+it does not start and says so. With a limit on the stream, a user with a subscribe
+allow-list needs `$JS.ACK.<stream>.>`, to say what the stream let go of before a
+unit was given it. A rename and `POST /units/start` need
 `$JS.API.CONSUMER.LIST.<stream>` and `$JS.API.CONSUMER.DELETE.<stream>.*`.
 To go on after a version of it that had state, a unit without state asks
 `$JS.API.CONSUMER.LIST.<stream>` and
