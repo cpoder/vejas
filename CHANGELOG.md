@@ -13,6 +13,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   ahead of its clock and keeps it: a stand-by takes it a few seconds after its
   TTL. When the bus's clock was set back while a unit had messages in hand,
   the unit says at its start when they come again, and how to run them now.
+- An `exec-rpc` program that ends in the middle of its answer has not
+  answered: its caller is told so, and the next request goes to a program that
+  runs. A last line with no line break is an answer when it is JSON to its end.
 
 ## [0.9.0] — 2026-12-26
 
