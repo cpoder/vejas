@@ -558,8 +558,8 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
                 continue;
             }
         };
-        // the letter of a renamed unit is for the unit that has it now
-        if let Some(unit) = vejas_connector::durable::now_called(&letter.unit) {
+        // the letter of a renamed unit is for the one that it is now
+        if let Some(unit) = vejas_connector::durable::now_called(&letter.unit, found.stored) {
             letter.unit = unit;
         }
         if let Some(why) = not_replayable(&letter, s, &units) {

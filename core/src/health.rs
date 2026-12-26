@@ -222,14 +222,27 @@ pub(crate) fn bus_state() -> Value {
 /// which letters were taken one by one; an older one can jump over one.
 const SERVER_FIRST_RIGHT: (u64, u64, u64) = (2, 10, 25);
 
-/// What the log says of a server older than that: nothing of a version that
-/// cannot be read.
+/// Whether a nats-server writes how far a consumer has read over what it wrote
+/// before, in place: one that is killed between the two leaves an empty file,
+/// which says that the consumer has read nothing.
+fn writes_places_over(server: (u64, u64, u64)) -> bool {
+    server < (2, 11, 11) || server == (2, 12, 0)
+}
+
+/// What the log says of a server that can lose something of what it holds:
+/// nothing of a version that cannot be read.
 pub(crate) fn server_too_old(version: &str) -> Option<String> {
     let mut parts = version.split(['.', '-', '+']).map(|part| part.parse::<u64>().ok());
     let read = (parts.next()??, parts.next()??, parts.next()??);
     let (major, minor, patch) = SERVER_FIRST_RIGHT;
-    (read < SERVER_FIRST_RIGHT).then(|| {
-        format!("[vejas] nats-server {version} is older than {major}.{minor}.{patch}: it can pass over dead letters that it holds; update it")
+    if read < SERVER_FIRST_RIGHT {
+        return Some(format!("[vejas] nats-server {version} is older than {major}.{minor}.{patch}: it can pass over dead letters that it holds; update it"));
+    }
+    writes_places_over(read).then(|| {
+        format!(
+            "[vejas] nats-server {version} can forget how far a unit has read if it is killed as it writes it: the unit then reads the \
+             stream from its first message; 2.11.11, 2.12.1 and later write it whole; update it"
+        )
     })
 }
 
@@ -313,11 +326,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_server_older_than_the_first_right_one_is_said() {
+    fn a_server_that_can_lose_what_it_holds_is_said() {
         for version in ["2.10.0", "2.10.24", "2.9.99", "1.4.1"] {
             assert!(server_too_old(version).is_some_and(|line| line.contains(version) && line.contains("older than 2.10.25")), "{version}");
         }
-        for version in ["2.10.25", "2.10.29", "2.11.0", "2.11.0-beta.1", "3.0.0", "", "2.10", "latest"] {
+        for version in ["2.10.25", "2.10.29", "2.11.0", "2.11.10", "2.12.0"] {
+            assert!(server_too_old(version).is_some_and(|line| line.contains(version) && line.contains("how far a unit has read")), "{version}");
+        }
+        for version in ["2.11.11", "2.12.1", "2.14.0-beta.1", "2.15.4", "3.0.0", "", "2.10", "latest"] {
             assert_eq!(server_too_old(version), None, "{version}");
         }
     }

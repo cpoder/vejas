@@ -1054,8 +1054,6 @@ pub(crate) fn refuse_proc(registry: &Registry, spec: Spec, why: String) {
     replace(registry, &handle);
 }
 
-/// Native connector instance: a manifest (`driver "..."` + literal config) run
-/// by a compiled-in driver, restarted with backoff on error / file change.
 /// The `SUBJECT` of a sink as its file writes it, or its driver's default
 /// when the file sets none. None when only a run would tell.
 fn written_subject(prog: &vjs::Program, driver: &dyn connectors::Driver) -> Option<String> {
@@ -1067,6 +1065,8 @@ fn written_subject(prog: &vjs::Program, driver: &dyn connectors::Driver) -> Opti
     }
 }
 
+/// Native connector instance: a manifest (`driver "..."` + literal config) run
+/// by a compiled-in driver, restarted with backoff on error / file change.
 pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
     let url = vejas_connector::bus_url!();
     let stream = vejas_connector::names::here().stream.clone();

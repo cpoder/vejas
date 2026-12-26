@@ -1,7 +1,7 @@
 # The whole deployment story: a bus and a runtime. Two containers, no Python.
 services:
   nats:
-    image: nats:2.10-alpine
+    image: nats:2.14-alpine
     # what the bus keeps is in the volume `bus`: `docker compose down` leaves it,
     # `down -v` removes it (docs/book/src/concepts/bus.md)
     command: ["-js", "-sd", "/data"]

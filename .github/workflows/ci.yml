@@ -276,13 +276,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build the runtime with its test faults
         run: cargo build --manifest-path core/Cargo.toml --features test-faults
-      # the server as the connector-crate job installs it; the CLI as the
-      # admission job does
-      - name: Install NATS (server + CLI)
+      # the oldest server that the runtime runs on; the CLI as the admission
+      # job does
+      - name: Install NATS (server, the oldest line, + CLI)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          scripts/nats-server.sh
+          scripts/nats-server.sh /usr/local/bin oldest
           gh release download -R nats-io/natscli -p '*linux-amd64.zip' -O nc.zip
           unzip -q nc.zip && sudo mv nats-*-linux-amd64/nats /usr/local/bin/
       - name: A message a detect unit's engine fails on twice is a dead letter, and the unit goes on (ADR-0015, Amendment D)
@@ -293,6 +293,8 @@ jobs:
         run: VEJAS_BIN=core/target/debug/vejas-runtime e2e/letters-owed.sh
       - name: A request that fails is answered 500, counted and said once, and gives back what it held
         run: VEJAS_BIN=core/target/debug/vejas-runtime e2e/http-contained.sh
+      - name: Transport invariants, on the oldest server
+        run: VEJAS_BIN=core/target/debug/vejas-runtime e2e/transport/run.sh
 
   admission:
     runs-on: ubuntu-latest
