@@ -881,6 +881,15 @@ e2e suites give the results they gave.
   live while the code is open with changes that are not saved. A change is
   called live only when its unit runs, and a time that is not of today says
   its day.
+- **A write says when its unit does not run.** `/file/set`, `/surface/set`,
+  `/surface/rollback` and their tools answer `not_running` with the unit and
+  the reason, or `starting: true` when it has not said within 3 s. In the panel,
+  Activity draws every step the runtime keeps at hand and says how far it goes,
+  and how many messages a subject was sent; "Save as a test" saves nothing when
+  the event is no longer kept (`POST /events/golden` takes its `ts`); a letter
+  that only entered the newest 200 is not called new; the banner of a replaced
+  change closes. A canary's status lists the results that changed first, and
+  says how many it keeps (`results_kept`).
 - **Breaking: `/graph` names a connector by its unit, and gives its `file`.**
   A connector of a package reads `acme:out`, not `out`, and `file` is its path
   from the root. The panel's page of a connector shows, saves, tests and lists
@@ -2286,6 +2295,10 @@ e2e suites give the results they gave.
   is cut and names what was left out in `cut`; a stream that cannot be made
   is said, and `/traces` answers 503; a batch whose last acknowledgement does
   not come counts its other records as kept.
+- **A search of the trace record judges the whole event.** `ok`, `error` and
+  `failed` of each event listed come from all its hops, `found` says how many
+  events mention the text, and `cut` how many of the hops read keep only the
+  start of their message, past which nothing is searched.
 - **`GET /dlq` and `vejas_dlq` give `trace_id`** beside `traceparent`.
 - **The memory of large messages goes back to the system** on Linux with
   glibc, once: ten seconds after the last message of 128 KB or more.

@@ -442,6 +442,7 @@
             background: var(--err-wash); font-size: 14px; max-width: 1060px; }
   .banner svg { color: var(--err); margin-top: 2px; }
   .banner p { margin: 0; }
+  .banner button { margin-left: auto; }
   .banner b { color: var(--err); }
   /* no answer from the runtime: said at the top, in sight wherever the page is,
      and what the page shows is greyed */
@@ -872,15 +873,16 @@ function proposalCard(p) {
 const SETTLE_MS = 1000;
 const clickActs = (detail, now, since) => detail <= 1 && since.every(t => !(now - t < SETTLE_MS));
 // What changed since the review page was drawn (`drawn`: the proposals then
-// pending, by id, and the dead letters, by sequence): how many proposals and
-// dead letters are new, the proposals drawn that were decided or expired
+// pending, by id, and the dead letters, by sequence, with `upTo`, the last
+// of them): how many proposals and dead letters are new, a letter past `upTo`
+// alone, one that only entered the newest listed is not, the proposals drawn that were decided or expired
 // since, and the dead letters drawn that were replayed or discarded.
 function reviewDelta(drawn, now) {
   const status = new Map(now.proposals.map(p => [p.id, p.status]));
   const seqs = new Set(now.dlq.map(d => Number(d.seq)));
   const held = stillHeld(now);
   const fresh = now.proposals.filter(p => p.status === 'pending' && !drawn.proposals.has(p.id)).length
-    + now.dlq.filter(d => !drawn.dlq.has(Number(d.seq))).length;
+    + now.dlq.filter(d => Number(d.seq) > drawn.upTo).length;
   const gone = [...drawn.proposals].filter(([id, was]) => was === 'pending' && status.get(id) !== 'pending')
     .map(([id]) => [id, status.get(id) || 'gone']);
   const goneDl = [...drawn.dlq].filter(seq => !held(seq));
@@ -1558,7 +1560,7 @@ const stop = (cls, mark, title, rest, body) =>
 
 function flowLede(f) {
   const evs = S.events.filter(e => e.flow === 'flow:' + f.name);
-  if (!evs.length) return S.eventsHeld ? esc(S.eventsHeld) : 'No event has gone through it yet.';
+  if (!evs.length) return S.eventsHeld ? esc(S.eventsHeld) : 'No event has gone through it since the runtime started. <a href="#/activity">Find an older one</a>';
   // one event retried five times is one event: it failed if its last attempt did
   const byEvent = messagesOf(evs);
   const n = byEvent.length, failed = byEvent.filter(m => !m.last.ok).length;
@@ -2744,9 +2746,10 @@ function reviewDraw(body) {
   const held = stillHeld(S);
   const pending = S.proposals.filter(p => p.status === 'pending');
   const cards = was ? was.cards : pending;
-  const rows = was ? was.rows : S.dlq;
+  // a letter from below, that entered the newest as others left, ends the rows
+  const rows = was ? [...was.rows, ...S.dlq.filter(d => Number(d.seq) <= was.upTo && !was.dlq.has(Number(d.seq)))] : S.dlq;
   const later = was ? [...was.later, ...pending.filter(p => !was.proposals.has(p.id)).map(p => ({p})),
-                       ...S.dlq.filter(d => !was.dlq.has(Number(d.seq))).map(d => ({d}))] : [];
+                       ...S.dlq.filter(d => Number(d.seq) > was.upTo).map(d => ({d}))] : [];
   const props = was ? was.props : !!S.proposals.length || QUEUE_LOCKED;
   const laterCards = later.filter(x => x.p).map(x => x.p);
   REVIEW = {cards, rows, later, props, read: REVIEW_READ,
@@ -3021,6 +3024,7 @@ const ACTIONS = {
   'show-newer': () => activityRefresh(true),
   'clear-found': () => { const f = $('#found'); f.hidden = true; f.innerHTML = ''; $('#find-q').value = ''; },
   'golden': b => saveGolden(b),
+  'close-banner': () => { CLOSED = EVICTED; $('#banner').hidden = true; },
   'dlq': (b, ev) => dlqAsk(b, ev),
   'decide': (b, ev) => { if (!DECIDING && clickActs(ev.detail, Date.now(), [DECIDED_AT, DRAWN_AT])) decideProposal(b.dataset.id, b.dataset.do); },
   'approve-ask': (b, ev) => askApprove(b, ev),
@@ -3111,14 +3115,17 @@ async function pollReview() {
 // A live promote superseded by a git deploy (ADR-0021). Not on the review
 // page, where the banner would move the cards under the pointer: it shows when
 // the person leaves it.
+// the evictions that the person closed the banner on, in this tab
+let CLOSED = '', EVICTED = '';
 async function pollEvictions() {
   if (SHOWN && SHOWN.page === 'review') return;
   try {
     const evs = (await getJSON('/evictions')).evictions || [];
     const el = $('#banner');
-    if (!evs.length) { el.hidden = true; return; }
+    EVICTED = JSON.stringify(evs);
+    if (!evs.length || EVICTED === CLOSED) { el.hidden = true; return; }
     const flows = uniq(evs.map(e => e.flow));
-    el.innerHTML = `${icon('alert')}<p><b>A change made live here was replaced by a deploy.</b> ${flows.map(f => `<code>${esc(f)}</code>`).join(', ')} now ${flows.length > 1 ? 'run' : 'runs'} the version from git. The replaced change is kept in the version history ({{VERSIONS}}) and can be made live again on the new version.</p>`;
+    el.innerHTML = `${icon('alert')}<p><b>A change made live here was replaced by a deploy.</b> ${flows.map(f => `<code>${esc(f)}</code>`).join(', ')} now ${flows.length > 1 ? 'run' : 'runs'} the version from git. The replaced change is kept in the version history ({{VERSIONS}}) and can be made live again on the new version.</p><button class="btn small quiet" type="button" data-act="close-banner" aria-label="Close">×</button>`;
     el.hidden = false;
   } catch {}
 }

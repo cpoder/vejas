@@ -327,7 +327,7 @@ const changed = panel.changeHtml([
   [' ', [`SEEN = "${cyrA}"`]],
 ]);
 const now = Date.now();
-const drawn = {proposals: new Map([['a', 'pending'], ['b', 'pending']]), dlq: new Set([1])};
+const drawn = {proposals: new Map([['a', 'pending'], ['b', 'pending']]), dlq: new Set([1]), upTo: 1};
 const delta = panel.reviewDelta(drawn, {proposals: [{id: 'c', status: 'pending'}, {id: 'b', status: 'pending'}, {id: 'a', status: 'approved'}], dlq: [{seq: 2}]});
 process.stdout.write(JSON.stringify({
   sha: panel.sha256Hex(panel.reviewText(proposal)),

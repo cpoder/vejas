@@ -85,10 +85,10 @@ const said = [
   ...['esc', 'uniq', 'plural', 'show', 'trunc', 'savedSays', 'unitRuns', 'rowTime'].map(line),
   all.slice(from('const keyAsRead = '), from('const masked = ') + 1).join('\n'),
   one(/^const clock = [\s\S]*?\n};$/m), line('when'),
-  ...['emitSummary', 'diffValues', 'diffLine', 'waitsLine', 'unitMarks', 'changedUnits', 'foundLine', 'cutLine', 'rankOf', 'messagesOf', 'flowLevels', 'rowHtml'].map(fn),
+  ...['emitSummary', 'diffValues', 'diffLine', 'waitsLine', 'unitMarks', 'changedUnits', 'foundLine', 'cutLine', 'rankOf', 'messagesOf', 'flowLevels', 'rowHtml', 'stillHeld', 'reviewDelta'].map(fn),
   ...['shortName', 'unitName', 'messageOf', 'unitHtml', 'keptLine'].map(line),
 ].join('\n');
-const P = new Function(said + '\nreturn {diffLine, waitsLine, changedUnits, clock, rowTime, when, savedSays, unitRuns, foundLine, cutLine, rowHtml, keptLine};')();
+const P = new Function(said + '\nreturn {diffLine, waitsLine, changedUnits, clock, rowTime, when, savedSays, unitRuns, foundLine, cutLine, rowHtml, keptLine, reviewDelta};')();
 
 const run = (payload, options) => ({emits: [{subject: 'vx.out', payload, ...(options ? {options} : {})}]});
 const text = (before, after, hide) => P.diffLine({before, after}, hide).replace(/<svg.*?<\/svg>|<[^>]+>/g, '').replace(/ +/g, ' ');
@@ -147,5 +147,8 @@ const sent = P.rowHtml({id: 'e', ts: 0, ok: true, failed: null, hops: [
   {flow: 'flow:fan', seq: 1, stream_seq: 1, ok: true, subject: 'vx.in', emits: Array(300).fill('vx.fan.out').concat('vx.fan.done')}]});
 is('a subject sent to several times says how many', [sent.includes('vx.fan.out × 300<'), sent.includes('vx.fan.done<')], [true, true]);
 is('how far the list goes', P.keptLine(''), 'These are the last 100 steps that the runtime keeps at hand. Find an older event above.');
+const drawn = {proposals: new Map(), dlq: new Set([3, 4]), upTo: 4};
+const fresh = seqs => P.reviewDelta(drawn, {proposals: [], dlq: seqs.map(seq => ({seq})), letters: 9}).fresh;
+is('a letter that enters from below is not new, one past the last is', [fresh([4, 3, 2]), fresh([5, 4, 3])], [0, 1]);
 process.exit(failed);
 JS
