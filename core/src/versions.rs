@@ -536,21 +536,32 @@ impl Waiting {
     }
 }
 
-/// Each version the table holds, by its file and revision.
-pub fn held_versions() -> Vec<(String, u64)> {
+/// Each version the table holds: its file, its revision, and the second of
+/// its write.
+pub fn held_versions() -> Vec<(String, u64, u64)> {
     kept::read(|table| {
         let versions = table.iter().flatten().filter_map(|(key, held)| {
-            let file = held.record.as_ref()?["file"].as_str()?;
-            (takes_versions(file) && key_for(file) == *key).then(|| (file.to_string(), held.revision))
+            let record = held.record.as_ref()?;
+            let file = record["file"].as_str()?;
+            let at = record["ts"].as_u64().unwrap_or(0);
+            (takes_versions(file) && key_for(file) == *key).then(|| (file.to_string(), held.revision, at))
         });
         versions.collect()
     })
 }
 
 /// Of the versions `held`, those whose file is gone: it is not on the disk of
-/// this instance, and none of its units runs it.
-pub fn orphaned(held: Vec<(String, u64)>, on_disk: impl Fn(&str) -> bool, runs: &HashSet<String>) -> Vec<(String, u64)> {
-    held.into_iter().filter(|(file, _)| !on_disk(file) && !runs.contains(file)).collect()
+/// this instance, no unit of it `runs` the file, and it `had` it at the second
+/// of the write. An instance that never got its files says nothing of the
+/// versions others run.
+pub fn orphaned(
+    held: Vec<(String, u64, u64)>,
+    on_disk: impl Fn(&str) -> bool,
+    runs: &HashSet<String>,
+    had: impl Fn(&str, u64) -> bool,
+) -> Vec<(String, u64)> {
+    let gone = held.into_iter().filter(|(file, _, at)| !on_disk(file) && !runs.contains(file) && had(file, *at));
+    gone.map(|(file, revision, _)| (file, revision)).collect()
 }
 
 /// Evict a flow's stale overlay, which the version watch does once it has
@@ -1300,10 +1311,11 @@ mod tests {
 
     #[test]
     fn a_version_is_orphaned_when_its_file_is_neither_on_the_disk_nor_run() {
-        let held = ["flows/on.vjs", "flows/run.vjs", "flows/both.vjs", "flows/gone.vjs"].map(|file| (file.to_string(), 1));
+        let held = ["flows/on.vjs", "flows/run.vjs", "flows/both.vjs", "flows/gone.vjs", "flows/theirs.vjs"].map(|file| (file.to_string(), 1, 7));
         let runs = ["flows/run.vjs", "flows/both.vjs"].map(String::from).into();
         let on_disk = |file: &str| ["flows/on.vjs", "flows/both.vjs"].contains(&file);
-        assert_eq!(orphaned(held.to_vec(), on_disk, &runs), [("flows/gone.vjs".to_string(), 1)]);
+        let had = |file: &str, at: u64| file != "flows/theirs.vjs" && at == 7;
+        assert_eq!(orphaned(held.to_vec(), on_disk, &runs, had), [("flows/gone.vjs".to_string(), 1)]);
     }
 
     #[test]

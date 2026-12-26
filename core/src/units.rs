@@ -1255,8 +1255,17 @@ fn evict_waiting(registry: &Registry, root: &Path, js: &bus::JetStream, store: &
     let run: HashSet<String> = run.filter_map(|handle| unit_rel(root, &handle.spec.path)).collect();
     // a file that cannot be asked about is on the disk
     let on_disk = |file: &str| !matches!(root.join(file).try_exists(), Ok(false));
-    let gone = versions::orphaned(versions::held_versions(), on_disk, &run);
-    let after = versions::evict_after(cluster::clustered());
+    // a unit here had that name then, or this lone instance loaded the file:
+    // in a cluster another may run a file that is only missing here
+    let clustered = cluster::clustered();
+    let had = |file: &str, at: u64| {
+        let unit = flow_proc_name(root, &root.join(file));
+        let nanos = i64::try_from(at.saturating_mul(1_000_000_000)).unwrap_or(i64::MAX);
+        vejas_connector::durable::now_called(&unit, Some(nanos)).is_some()
+            || !clustered && flows.iter().any(|handle| handle.spec.name == unit)
+    };
+    let gone = versions::orphaned(versions::held_versions(), on_disk, &run, had);
+    let after = versions::evict_after(clustered);
     let seen = seen.chain(gone.iter().cloned()).collect();
     for (file, revision) in waiting.due(seen, Instant::now(), after) {
         let unit = flow_proc_name(root, &root.join(&file));
