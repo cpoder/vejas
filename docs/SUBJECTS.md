@@ -127,14 +127,17 @@ subject of the day.)
   runs the new files. The next instance that loads the unit deletes them once
   nobody asks them for messages, and the log gives the `nats consumer rm` that
   does it at once. A unit that finds its own consumer left in this way goes on
-  where the furthest of the two names stopped, whatever the text was then. While
-  a file gives the other name too, what it finds is that unit's past, and it is
-  new.
+  where the furthest of the two names stopped, whatever the text was then.
   The new unit starts after the last message with none in hand before it, so
   what the former unit had acked after a message still in hand comes again. A
   file that takes back a name it had goes on the same way, and what it left
   under that name for a subject it does not read any more keeps its place. A
   detect unit with state does not go on: it is new.
+- **Two files that give both names are two units**, also when one of them goes
+  or is renamed later: each goes on at its own consumer, and the word that ties
+  the two (`vejas_now`) is taken away as either is loaded. A consumer that
+  nobody read since it was left is the other unit's past, and the unit that
+  finds it is new.
 - **A renamed unit answers to its former names.** Its consumers say them in
   their metadata (`vejas_was`, a JSON object: each name and until when the unit
   had it, in seconds since 1970, null while an instance may still run it). A

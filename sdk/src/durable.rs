@@ -88,6 +88,7 @@ impl Load {
 static GIVEN: Mutex<Option<BTreeSet<String>>> = Mutex::new(None);
 
 pub fn units_given(units: BTreeSet<String>) {
+    placed().retain(|(unit, _), _| units.contains(unit));
     *GIVEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(units);
 }
 
@@ -239,6 +240,17 @@ impl There {
     fn left_by(&self) -> Option<(&str, bool)> {
         let (given, unit) = self.config["metadata"]["vejas_now"].as_str()?.split_once(' ')?;
         Some((unit, given.parse().is_ok_and(|given: u64| self.given > given)))
+    }
+
+    /// Whether it gave something out since a unit went on from it, or none did.
+    fn gave_since(&self) -> bool {
+        self.left_by().is_none_or(|(_, gave)| gave)
+    }
+
+    /// Whether it is `unit` that went on from it, under this name or one of
+    /// its former ones `names`.
+    fn left_to(&self, unit: &str, names: &Former) -> bool {
+        self.left_by().is_some_and(|(by, _)| by == unit || names.contains_key(by))
     }
 
     /// Whether its unit may have read on under another name: one that went on
@@ -560,7 +572,8 @@ fn look(js: &JetStream, stream: &str, consumers: &[String]) -> Result<Looked, St
 /// there was given to the unit too, and an instance in a long run finds its
 /// consumer gone and goes on from the unit's. A name of which nothing is left
 /// was the unit's until now. Not in the load that left them to another
-/// instance, which may hold for as long and asks for nothing then.
+/// instance, which may hold for as long and asks for nothing then. A unit that
+/// had one of these names since left what is its own.
 fn drop_left(js: &JetStream, stream: &str, unit: &str, durable: &str, names: &mut Former, load: &Load) {
     if names.is_empty() || load.text.is_empty() || left_to_another().get(unit) == Some(&load.at) {
         return;
@@ -568,7 +581,8 @@ fn drop_left(js: &JetStream, stream: &str, unit: &str, durable: &str, names: &mu
     let Ok(Some(all)) = no_longer_given(js, stream, unit, durable) else { return };
     let mut over: BTreeSet<String> = names.iter().filter(|(_, until)| until.is_none()).map(|(name, _)| name.clone()).collect();
     for (of, left) in all {
-        let consumers: Vec<String> = left.into_iter().filter(|c| c.text == load.text).map(|c| c.name).collect();
+        let of_unit = |c: &Left| c.there.left_to(unit, names) || former(&c.there.config).contains_key(unit);
+        let consumers: Vec<String> = left.into_iter().filter(|c| c.text == load.text && of_unit(c)).map(|c| c.name).collect();
         if consumers.is_empty() || !names.contains_key(&of) {
             continue;
         }
@@ -587,6 +601,30 @@ fn drop_left(js: &JetStream, stream: &str, unit: &str, durable: &str, names: &mu
     if !over.is_empty() {
         let now = this_second(js, stream);
         add_former(names, unit, over.into_iter().map(|name| (name, Some(now))).collect());
+    }
+}
+
+/// Where files give `unit` and one of its other names, they are two units: what
+/// one of them left to the other says it no more once both have their place,
+/// `unit` in the consumers `read`. The two can be loaded at the same moment.
+/// Each has its place before it looks for the other, so one of them finds both.
+fn two_units(js: &JetStream, stream: &str, unit: &str, durable: &str, read: &[String], names: &Former) {
+    let placed: BTreeSet<String> = placed().keys().map(|(unit, _)| unit.clone()).collect();
+    let Ok(Some(all)) = others(js, stream, unit, durable) else { return };
+    let mut over: Vec<(String, There)> = Vec::new();
+    for name in read {
+        let Ok(Some(info)) = js.consumer_info_if_any(stream, name) else { continue };
+        over.push((name.clone(), There::of(&info)));
+    }
+    over.retain(|(_, there)| taken(&all, unit, there));
+    for (of, left) in all.into_iter().filter(|(of, _)| is_given(of) && names.contains_key(of)) {
+        let has_its_place = |c: &There| placed.contains(&of) || c.pulled || c.gave_since();
+        over.extend(left.into_iter().map(|c| (c.name, c.there)).filter(|(_, there)| there.left_to(unit, names) && has_its_place(there)));
+    }
+    for (name, _) in over {
+        if let Err(e) = change(js, stream, &name, &|config| config["metadata"]["vejas_now"] = Value::from("")) {
+            eprintln!("[vejas] {unit}: {name} still says which unit went on from it: {e}");
+        }
     }
 }
 
@@ -657,7 +695,7 @@ fn stands(
 /// left of its other names.
 enum Own {
     /// Its place, with the names it goes on for: units that no file gives any
-    /// more. Whether nothing is left of one that went on from them.
+    /// more. Whether no unit went on from them that it may be one with.
     Its(Former, bool),
     /// The place of a unit that a file gives beside this one.
     Anothers,
@@ -674,8 +712,12 @@ enum Own {
 fn other_names(js: &JetStream, stream: &str, unit: &str, durable: &str, wanted: &[String], own: &BTreeMap<String, There>) -> Result<Own, String> {
     let Some(all) = others(js, stream, unit, durable)? else { return Ok(Own::Its(Former::new(), false)) };
     let read = own.values().any(|c| c.pulled);
-    let left_as_it_was = own.values().all(|c| c.left_by().is_some_and(|(_, gave)| !gave));
-    if !read && left_as_it_was && own.values().any(|c| taken(&all, unit, c)) {
+    if own.values().any(|c| taken(&all, unit, c)) {
+        // read since, it is the place of a unit of its own, whatever is left
+        // of the others
+        if read || own.values().any(There::gave_since) {
+            return Ok(Own::Its(Former::new(), true));
+        }
         let names: Vec<String> = own.keys().cloned().collect();
         return Ok(if look(js, stream, &names)?.still(&names) { Own::Anothers } else { Own::Changed });
     }
@@ -683,12 +725,14 @@ fn other_names(js: &JetStream, stream: &str, unit: &str, durable: &str, wanted: 
     own.values().for_each(|c| add_former(&mut was, unit, former(&c.config)));
     let after = |of: &str, left: &[Left]| own.values().any(|c| went_on(of, left, unit, c));
     let read_on = |of: &str, c: &Left| {
-        was.get(of) == Some(&None) && c.there.left_by().is_some_and(|(by, gave)| gave && (by == unit || was.contains_key(by)))
+        was.get(of) == Some(&None) && c.there.left_to(unit, &was) && c.there.gave_since()
     };
     let alone = !all.iter().any(|(of, left)| after(of, left));
     let mut goes_for = Former::new();
     let mut names = Vec::new();
-    for (of, left) in all.iter().filter(|(of, _)| !is_given(of)) {
+    // a name that a unit of the files took over is that one's
+    let is_anothers = |of: &str, left: &[Left]| is_given(of) || left.iter().any(|c| taken(&all, of, &c.there));
+    for (of, left) in all.iter().filter(|(of, left)| !is_anothers(of, left)) {
         if after(of, left) || left.iter().any(|c| read_on(of, c)) {
             left.iter().for_each(|c| add_former(&mut goes_for, unit, former(&c.there.config)));
             add_former(&mut goes_for, unit, Former::from([(of.clone(), None)]));
@@ -715,9 +759,8 @@ fn took_over(js: &JetStream, stream: &str, unit: &str, GoesOn { from, of, consum
             eprintln!("[vejas] {unit}: the consumer {name} of {of} stays: {e}");
         }
         // it says that it is behind from now on, whoever finds it next
-        let mut config = there.config;
-        config["metadata"]["vejas_now"] = Value::from(format!("{} {unit}", there.given));
-        if let Err(e) = js.update_consumer(stream, &name, &config) {
+        let now = format!("{} {unit}", there.given);
+        if let Err(e) = change(js, stream, &name, &|config| config["metadata"]["vejas_now"] = Value::from(now.as_str())) {
             eprintln!("[vejas] {unit}: the consumer {name} of {of} cannot say that {unit} went on from it: {e}");
         }
     }
@@ -1027,10 +1070,14 @@ pub fn shared(
         if choice.read != [durable] {
             say_left(js, stream, unit, durable, wanted, &choice.read);
         }
+        placed().insert((unit.to_string(), wanted.to_vec()), load.at);
+        let tied = !alone && own.values().any(|c| c.left_by().is_some());
+        if first && (tied || names_before.keys().any(|name| is_given(name))) {
+            two_units(js, stream, unit, durable, &choice.read, &names_before);
+        }
         if before.is_some() {
             was().insert(unit.to_string(), names_before);
         }
-        placed().insert((unit.to_string(), wanted.to_vec()), load.at);
         return Ok(choice.read);
     }
     Err(refused)
@@ -1045,7 +1092,22 @@ fn filters_differ(durable: &str, name: &str, filters: &[String], wanted: &[Strin
     (!its_own).then(|| format!("consumer {name} reads {filters:?}, not the subject its name gives: remove it, and it is made again"))
 }
 
-/// Give the consumer `name`, whose config is `config`, the ack wait, the
+/// Change the config of the consumer `name`; a word of its metadata that says
+/// "" goes. The server takes whole configs, so what another unit of this
+/// process writes on it at the same moment would be lost: it is read and
+/// written in one turn.
+fn change(js: &JetStream, stream: &str, name: &str, with: &dyn Fn(&mut Value)) -> Result<(), String> {
+    static TURN: Mutex<()> = Mutex::new(());
+    let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut config = js.consumer_info(stream, name)?["config"].take();
+    with(&mut config);
+    if let Some(metadata) = config["metadata"].as_object_mut() {
+        metadata.retain(|_, says| says != "");
+    }
+    js.update_consumer(stream, name, &config)
+}
+
+/// Give the consumer `name`, whose config was `config`, the ack wait, the
 /// pending limit and what its metadata `says` ("": nothing), when it has
 /// others. Its subjects stay.
 fn tune(
@@ -1063,23 +1125,20 @@ fn tune(
     if said && config["ack_wait"].as_u64() == Some(wait) && config["max_ack_pending"].as_i64() == Some(pending) {
         return Ok(());
     }
-    let mut config = config.clone();
-    config["ack_wait"] = Value::from(wait);
-    for (key, says) in says {
-        config["metadata"][*key] = Value::from(*says);
-    }
-    if let Some(metadata) = config["metadata"].as_object_mut() {
-        metadata.retain(|_, says| says != "");
-    }
-    match max_ack_pending {
-        Some(max) => config["max_ack_pending"] = Value::from(max),
-        None => {
-            if let Some(config) = config.as_object_mut() {
-                config.remove("max_ack_pending");
+    change(js, stream, name, &|config| {
+        config["ack_wait"] = Value::from(wait);
+        for (key, says) in says {
+            config["metadata"][*key] = Value::from(*says);
+        }
+        match max_ack_pending {
+            Some(max) => config["max_ack_pending"] = Value::from(max),
+            None => {
+                if let Some(config) = config.as_object_mut() {
+                    config.remove("max_ack_pending");
+                }
             }
         }
-    }
-    js.update_consumer(stream, name, &config)
+    })
 }
 
 /// One message at a time across instances on the consumer `name`
@@ -1591,6 +1650,26 @@ mod tests {
         }
     }
 
+    /// Do `what` while another instance reads the consumers of `units`: two
+    /// readers each, so that a request waits on the bus at any moment.
+    fn while_another_reads(js: &JetStream, units: &[&str], what: impl FnOnce()) {
+        let over = &std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for (unit, late) in units.iter().flat_map(|unit| [(unit, 0), (unit, 250)]) {
+                scope.spawn(move || {
+                    let puller = js.pull_durable("T", &unit.replace(':', "_"), None).unwrap();
+                    std::thread::sleep(Duration::from_millis(late));
+                    while !over.load(std::sync::atomic::Ordering::SeqCst) {
+                        puller.round().unwrap().for_each(|message| message.ack().unwrap());
+                    }
+                });
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            what();
+            over.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+
     #[test]
     #[ignore]
     fn consumer_left_to_another_instance_is_followed_by_who_has_its_name_next() {
@@ -1624,19 +1703,9 @@ mod tests {
         reads(&first.each_ref().map(|unit| (unit.as_str(), "")));
         publish(3);
         // renamed while another instance reads the first names
-        let over = std::sync::atomic::AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            for unit in &first {
-                scope.spawn(|| {
-                    while !over.load(std::sync::atomic::Ordering::SeqCst) {
-                        take(&unit.replace(':', "_"), 10);
-                    }
-                });
-            }
-            std::thread::sleep(Duration::from_millis(500));
+        while_another_reads(&js, &first.each_ref().map(String::as_str), || {
             units_given(BTreeSet::from(second.clone()));
             assert_eq!(reads(&second.each_ref().map(|unit| (unit.as_str(), ""))), [0; 8]);
-            over.store(true, std::sync::atomic::Ordering::SeqCst);
         });
         assert!(first.iter().all(|unit| there(&unit.replace(':', "_"))), "left to the other instance");
         publish(4);
@@ -1674,6 +1743,166 @@ mod tests {
         }
         assert!(!there("flow_back") && !there("flow_canary_was") && !there("flow_reverted"), "nobody reads them");
         assert!(there("flow_reused") && there("flow_runs") && there("flow_copied"));
+    }
+
+    #[test]
+    #[ignore]
+    fn consumer_of_a_unit_beside_the_one_that_took_its_name_over_is_its_own() {
+        let _one = ONE_INSTANCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = bus::live::Server::start();
+        let js = bus::connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&bus::StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        let rows = ["alone", "renamed", "running", "same"];
+        let publish = |count: usize| rows.iter().for_each(|row| (0..count).for_each(|_| js.publish(&format!("t.{row}"), "x".to_string()).map(|_| ()).unwrap()));
+        let take = |name: &str, count: usize| {
+            let puller = js.pull_durable("T", name, None).unwrap();
+            puller.round_within(count, Duration::from_secs(1)).unwrap().for_each(|message| message.ack().unwrap());
+        };
+        // one unit after the other: what waits for each
+        let loaded = |units: &[(&str, &str)]| -> Vec<u64> {
+            let one = |(unit, more): &(&str, &str)| {
+                let row = unit.trim_start_matches("flow:").split('_').next().unwrap();
+                let load = Load::of(Instant::now(), &format!("source t.{row}{more}"));
+                let read = shared(&js, "T", unit, &unit.replace(':', "_"), &[format!("t.{row}")], Duration::ZERO, None, &|| Ok(None), &load);
+                js.consumer_info("T", &read.unwrap()[0]).unwrap()["num_pending"].as_u64().unwrap()
+            };
+            units.iter().map(one).collect()
+        };
+        let given = |units: &[&str]| units_given(units.iter().map(|unit| unit.to_string()).collect());
+        let (first, second) = (rows.map(|row| format!("flow:{row}_was")), rows.map(|row| format!("flow:{row}")));
+        let (first, second) = (first.each_ref().map(String::as_str), second.each_ref().map(String::as_str));
+        given(&first);
+        loaded(&first.map(|unit| (unit, "")));
+        // renamed on one instance, while another one reads on under the first name
+        while_another_reads(&js, &first, || {
+            given(&second);
+            let loaded = &loaded;
+            std::thread::scope(|scope| second.iter().for_each(|unit| drop(scope.spawn(move || loaded(&[(unit, "")])))));
+        });
+        publish(2);
+        first.iter().chain(&second).for_each(|unit| take(&unit.replace(':', "_"), 2));
+        // a file gives each name now: the load of either tells them apart
+        given(&[first, second].concat());
+        loaded(&[("flow:alone_was", ""), ("flow:running", "\nedited"), ("flow:renamed", "\nedited"), ("flow:renamed_was", ""), ("flow:same_was", "")]);
+        // what comes waits for one of the two alone
+        publish(4);
+        second.iter().for_each(|unit| take(&unit.replace(':', "_"), 4));
+        std::thread::sleep(Duration::from_millis(200));
+        let after = [
+            ("flow:alone_was", "the other one is retired"),
+            ("flow:renamed_next", "the other one stays, and this one is renamed"),
+            ("flow:running_was", "the same, told apart by the load of the other one"),
+            ("flow:same", "read all"),
+            ("flow:same_next", "the other one has its text, and leaves its place alone"),
+        ];
+        given(&after.map(|(unit, _)| unit).into_iter().chain(["flow:renamed"]).collect::<Vec<_>>());
+        let waits = loaded(&after.map(|(unit, _)| (unit, "")));
+        for ((unit, what), waits) in after.iter().zip(waits) {
+            assert_eq!(waits, if *unit == "flow:same" { 0 } else { 4 }, "{unit}: {what}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn consumer_keeps_what_two_units_say_on_it_at_the_same_moment() {
+        let server = bus::live::Server::start();
+        let js = bus::connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&bus::StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        js.create_new_consumer("T", "flow_one", &["t.x".into()], Duration::ZERO, Some(1), None, &[("vejas_text", "0 flow:one")]).unwrap();
+        // what it was when a load began
+        let config = js.consumer_info("T", "flow_one").unwrap()["config"].clone();
+        let says = |key: &str| js.consumer_info("T", "flow_one").unwrap()["config"]["metadata"][key].as_str().map(str::to_string);
+        std::thread::scope(|all| {
+            all.spawn(|| {
+                for now in 1..=100 {
+                    let now = now.to_string();
+                    change(&js, "T", "flow_one", &|config| config["metadata"]["vejas_now"] = Value::from(now.as_str())).unwrap();
+                    assert_eq!(says("vejas_now"), Some(now));
+                }
+            });
+            all.spawn(|| {
+                for text in 1..=100 {
+                    let text = format!("{text} flow:one");
+                    tune(&js, "T", "flow_one", &config, Duration::ZERO, None, &[("vejas_text", &text)]).unwrap();
+                    assert_eq!(says("vejas_text"), Some(text));
+                }
+            });
+        });
+        // and what was written since a load began
+        tune(&js, "T", "flow_one", &config, Duration::ZERO, None, &[("vejas_text", "last flow:one")]).unwrap();
+        assert_eq!((says("vejas_text").as_deref(), says("vejas_now").as_deref()), (Some("last flow:one"), Some("100")));
+        change(&js, "T", "flow_one", &|config| config["metadata"]["vejas_now"] = Value::from("")).unwrap();
+        assert_eq!((says("vejas_text").as_deref(), says("vejas_now")), (Some("last flow:one"), None));
+    }
+
+    #[test]
+    #[ignore]
+    fn consumer_left_by_a_unit_loaded_at_the_same_moment_is_its_own() {
+        let _one = ONE_INSTANCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = bus::live::Server::start();
+        let js = bus::connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&bus::StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        js.publish("t.x", "x".to_string()).map(|_| ()).unwrap();
+        let load = |unit: &str, more: &str| {
+            let load = Load::of(Instant::now(), &format!("source t.x{more}"));
+            shared(&js, "T", unit, &unit.replace(':', "_"), &["t.x".into()], Duration::ZERO, None, &|| Ok(None), &load).unwrap()
+        };
+        let make = |name: &str, says: &[(&str, &str)]| js.create_new_consumer("T", name, &["t.x".into()], Duration::ZERO, Some(1), None, says).unwrap();
+        let marked = |name: &str| js.consumer_info("T", name).unwrap()["config"]["metadata"]["vejas_now"].is_string();
+        // a second name went on from the first, and a third from the second;
+        // files give the first and the third: the first one is placed when
+        // nothing says yet that the third is there
+        let text = Load::of(Instant::now(), "source t.x").text;
+        let left = |unit: &str, by: &str, was: &str| {
+            make(&unit.replace(':', "_"), &[("vejas_text", &format!("{text} {unit}")), ("vejas_now", &format!("0 {by}")), ("vejas_was", was)]);
+        };
+        let given = |units: &[&str]| units_given(units.iter().map(|unit| unit.to_string()).collect());
+        left("flow:one", "flow:two", "{}");
+        make("flow_two", &[("vejas_text", &format!("{text} flow:two")), ("vejas_was", "{\"flow:one\":null}")]);
+        given(&["flow:one", "flow:three"]);
+        load("flow:one", "\nedited");
+        assert!(marked("flow_one"), "the second name may be its own");
+        // the load of the third finds the first in its place
+        load("flow:three", "");
+        assert!(!marked("flow_one"));
+        // and the first finds the third, whose load came as it was placed
+        js.delete_consumer("T", "flow_one").unwrap();
+        left("flow:one", "flow:two", "{}");
+        two_units(&js, "T", "flow:one", "flow_one", &["flow_one".into()], &Former::new());
+        assert!(!marked("flow_one"));
+        // one that has no place yet finds out by itself
+        js.delete_consumer("T", "flow_one").unwrap();
+        left("flow:one", "flow:two", "{}");
+        given(&["flow:three"]);
+        given(&["flow:one", "flow:three"]);
+        load("flow:three", "\nedited");
+        assert!(marked("flow_one"), "it has no place in these files yet");
+        load("flow:one", "");
+        let waits = || js.consumer_info("T", "flow_one").unwrap()["num_pending"].as_u64().unwrap();
+        assert_eq!(waits(), 0, "it is new");
+        // both went on from the second name, which another instance reads on:
+        // it is the third one's
+        js.delete_consumer("T", "flow_one").unwrap();
+        make("flow_one", &[("vejas_text", &format!("{text} flow:one")), ("vejas_was", "{\"flow:two\":null}")]);
+        left("flow:two", "flow:one", "{\"flow:one\":null}");
+        let take = |name: &str, count: usize| {
+            js.pull_durable("T", name, None).unwrap().round_of(count).unwrap().for_each(|message| message.ack().unwrap());
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        take("flow_two", 1);
+        load("flow:one", "\nedited again");
+        assert_eq!(waits(), 1, "its own place");
+        // files give the first two, and the third, further, is gone
+        js.delete_consumer("T", "flow_one").unwrap();
+        js.delete_consumer("T", "flow_two").unwrap();
+        js.publish("t.x", "x".to_string()).map(|_| ()).unwrap();
+        take("flow_three", 2);
+        left("flow:one", "flow:two", "{}");
+        make("flow_two", &[("vejas_text", &format!("{text} flow:two")), ("vejas_was", "{\"flow:one\":null}")]);
+        take("flow_one", 1);
+        given(&["flow:one", "flow:two"]);
+        load("flow:one", "\nedited");
+        assert_eq!(waits(), 1, "its own place, which was read since");
     }
 
     #[test]
