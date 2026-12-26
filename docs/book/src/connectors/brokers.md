@@ -99,6 +99,10 @@ Operational notes that matter:
   `heartbeat`, `connection_timeout` and `channel_max`; another one stops the
   start. Opening a connection has 10 s, closing it 5 s, and no line of the
   bridge shows a password.
+- **At its start** a bridge, IBM MQ or AMQP, needs the bus and its broker: with
+  one of them away it ends with status 1 and a line that says `fatal`. Run it
+  under something that starts it again, `restart: unless-stopped` in a compose
+  file for instance. Once it has read or sent, it waits for both.
 - A holder of an AMQP source's lease that is cut from its broker keeps the
   lease, so a stand-by that could reach the broker does not read meanwhile.
 - **The AMQP source** reads `VEJAS_AMQP_QUEUE`, required, as its owner made
@@ -110,7 +114,9 @@ Operational notes that matter:
     hand: it is tried again after a pause that doubles up to 30 s, and nothing
     behind it goes before it. At a stop, or when the lease is lost, the
     connection closes and the broker puts back what was not acked, where it
-    was. RabbitMQ closes a channel that holds a message unacked for its
+    was. An instance that is frozen for longer than its lease closes it only
+    when it runs again: what it had taken then comes after later messages.
+    RabbitMQ closes a channel that holds a message unacked for its
     `consumer_timeout` (30 minutes by default): the source then opens it again,
     and a message stored meanwhile may be stored twice.
   - A message the bus can never store (over `max_payload` or a stream's own

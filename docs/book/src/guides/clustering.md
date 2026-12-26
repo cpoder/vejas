@@ -58,7 +58,10 @@ IBM MQ and AMQP sources within their get's wait, 3 s by default
 lease may so finish one call while another instance runs the unit: one more
 poll, published if the bus takes it, or two readers on a queue for one get,
 which can change the order of its messages and duplicates none, since a
-source publishes a message before it takes it off the queue. These are the
+source publishes a message before it takes it off the queue. An AMQP source
+has taken up to 64 messages, which the broker gives back once its connection
+ends: frozen for longer than its lease, it holds them until it runs again,
+and they come after later ones that the next holder read. These are the
 bounded duplicates of ADR-0020: at-least-once stays the contract.
 
 A detect unit with state takes a lease of its own in the same bucket, under
