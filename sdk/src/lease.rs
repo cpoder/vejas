@@ -387,7 +387,8 @@ fn again_as(js: &bus::JetStream, key: &str, who: &str, id: &str, alive: impl Fn(
     // the key as last seen under our id: its revision, and how often it moved
     let own = Cell::new(None::<(u64, u8)>);
     while alive() {
-        if let Ok(bucket) = Bucket::open(js, who) {
+        // one whose time the bus did not say is opened again
+        if let Some(bucket) = Bucket::open(js, who).ok().filter(|bucket| bucket.made.is_some()) {
             let looked = Cell::new(None::<Instant>);
             let another = Cell::new(false);
             // whether this instance still stands by for the key

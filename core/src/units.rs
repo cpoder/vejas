@@ -1066,6 +1066,10 @@ fn written_subject(prog: &vjs::Program, driver: &dyn connectors::Driver) -> Opti
     }
 }
 
+/// A lease's bucket made this far from the former one is another store's: the
+/// servers of a NATS cluster may each give a slightly different time for one.
+const ANOTHER_STORE_NANOS: i128 = 5_000_000_000;
+
 /// Native connector instance: a manifest (`driver "..."` + literal config) run
 /// by a compiled-in driver, restarted with backoff on error / file change.
 pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
@@ -1230,7 +1234,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                             // made as it started is gone, so it starts again,
                             // with the bus's stream there for what it still has
                             let former = before.and_then(|lease| lease.made());
-                            if former.zip(made).is_some_and(|(former, made)| former != made) {
+                            if former.zip(made).is_some_and(|(former, made)| (made - former).abs() > ANOTHER_STORE_NANOS) {
                                 if let Some((js, _)) = &standing {
                                     let _ = js.add_stream(&bus_stream);
                                 }

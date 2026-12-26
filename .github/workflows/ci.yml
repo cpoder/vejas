@@ -42,7 +42,7 @@ jobs:
         run: cargo test --manifest-path sdk/Cargo.toml consumer_ -- --ignored
 
       - name: One request for messages at a time, through a stall of the bus, a cut and a loss, against a real server (ADR-0035)
-        run: cargo test --manifest-path sdk/Cargo.toml -- --ignored of_a_round a_server_that_stalled a_bus_that_was_away end_a_round a_request_that_is_lost a_request_that_no_one_took
+        run: cargo test --manifest-path sdk/Cargo.toml -- --ignored of_a_round a_server_that_stalled a_bus_that_was_away end_a_round a_request_that_is_lost a_request_that_no_one_took a_wait_ends_when_its_handle_is_told
 
       - name: An object store lists its objects with their metadata and deletes one, against a real server (a detect unit's snapshots, where each stands)
         run: cargo test --manifest-path sdk/Cargo.toml objects_ -- --ignored
@@ -163,6 +163,9 @@ jobs:
 
       - name: The alerts that a detect does not publish, against a real server
         run: "cargo test --manifest-path core/Cargo.toml detects::tests -- --ignored"
+
+      - name: What an exec source says of its lines at a stop, against a real server
+        run: "cargo test --manifest-path core/Cargo.toml connectors::drivers::exec::tests -- --ignored"
 
       - name: The vendored tiny_http's own tests (third_party/tiny_http/README.md)
         run: cargo test --lib --manifest-path third_party/tiny_http/Cargo.toml

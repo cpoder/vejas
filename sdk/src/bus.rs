@@ -2581,6 +2581,10 @@ impl JetStream {
     /// question it is awaited as it is.
     async fn answered<T>(&self, answer: impl Future<Output = T>) -> Option<T> {
         let Some(end) = &self.1 else { return Some(answer.await) };
+        // before anything is asked of the bus
+        if end(Duration::ZERO) {
+            return None;
+        }
         let mut answer = std::pin::pin!(answer);
         let began = Instant::now();
         loop {

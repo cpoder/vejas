@@ -125,5 +125,61 @@ else
 fi
 stop_outage
 
+echo "── a stop while the bus does not answer"
+# A command that prints on, and says how many rows went into its pipe.
+forever(){
+  local d="$S/$1"
+  mkdir -p "$d/root/connectors"
+  cat > "$d/print.sh" <<SH
+n=0
+while [ \$n -lt 1500 ]; do n=\$((n+1)); echo "{\"n\":\$n}"; echo \$n > $d/wrote; sleep 0.02; done
+sleep 60
+SH
+  printf '# connector: take\ndriver "exec-stream-source"\nCMD = "exec sh %s/print.sh"\nSUBJECT = "vx.rows"\n' "$d" > "$d/root/connectors/take.vjs"
+  nats-server -js -sd "$d/n" -a 127.0.0.1 -p 4291 > /dev/null 2>&1 & NP=$!
+  sleep 0.5
+  NATS_URL=$URL VEJAS_ROOT="$d/root" VEJAS_HTTP_ADDR=127.0.0.1:8762 VEJAS_LEASE_TTL_SECS=3 "$BIN" > "$d/rt.log" 2>&1 & RT=$!
+  for _ in $(seq 1 200); do [ "$(rows)" -ge 20 ] 2>/dev/null && break; sleep 0.1; done
+}
+
+forever stop
+kill -STOP $NP
+sleep 2
+T0=$(date +%s%N)
+kill -TERM $RT; wait $RT 2>/dev/null; RT=""
+MS=$(( ($(date +%s%N) - T0) / 1000000 ))
+kill -CONT $NP
+[ $MS -le 7000 ] && ok "the runtime ended $MS ms after SIGTERM" || ko "the runtime ended $MS ms after SIGTERM"
+sleep 1
+N=$(rows); W=$(cat "$S/stop/wrote")
+SAID=$(sed -n 's/.*the command was stopped, and \([0-9]*\) lines that it had printed.*/\1/p' "$S/stop/rt.log")
+# the record in hand, which the bus may have taken before it stopped answering
+HAND=$((W - N - ${SAID:-0}))
+at(){ grep -n -m1 "$1" "$S/stop/rt.log" | cut -d: -f1; }
+A=$(at 'stopped while a record waited'); B=$(at 'lines that it had printed'); C=$(at 'a record may be lost\|it is a dead letter')
+if [ -n "$SAID" ] && [ $HAND -ge -1 ] && [ $HAND -le 1 ]; then
+  ok "of $W rows $N are on the bus and $SAID counted, the one in hand apart"
+else
+  ko "of $W rows $N are on the bus and the log counts '$SAID'"
+fi
+if [ -n "$A" ] && [ -n "$B" ] && [ -n "$C" ] && [ "$A" -lt "$B" ] && [ "$B" -lt "$C" ] && ! grep -q 'not ended' "$S/stop/rt.log"; then
+  ok "the log names the record, then counts the lines, then says what became of the letter"
+else
+  ko "the log: $(grep -i 'lost\|lines\|waited\|not ended\|letter' "$S/stop/rt.log" | tail -6)"
+fi
+kill $NP; wait $NP 2>/dev/null; NP=""
+
+echo "── the bus back without what it held"
+forever wiped
+kill $NP; wait $NP 2>/dev/null; NP=""
+rm -rf "$S/wiped/n"
+sleep 6
+nats-server -js -sd "$S/wiped/n" -a 127.0.0.1 -p 4291 > /dev/null 2>&1 & NP=$!
+N=0
+for _ in $(seq 1 100); do N=$(rows); [ "${N:-0}" -ge 20 ] 2>/dev/null && break; sleep 0.3; done
+[ "${N:-0}" -ge 20 ] 2>/dev/null && ok "the source stores again: $N rows" || ko "$N rows stored: $(tail -5 "$S/wiped/rt.log")"
+grep -q 'came back without what it held' "$S/wiped/rt.log" && ok "the log says why it started again" || ko "the log: $(tail -5 "$S/wiped/rt.log")"
+stop_outage
+
 [ $fail -eq 0 ] && echo "BUS DOWN HOLDS" || echo "BUS DOWN REGRESSION — do not ship"
 exit $fail
