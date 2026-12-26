@@ -503,7 +503,8 @@ rule that is edited, then put back as it was, reads nothing again that the
 edited one read, and raises nothing again that it raised. A version without
 state in between counts too: where it read further than that snapshot on a
 subject the rule reads, the rule put back starts after what that one read,
-without what it held before. A unit of
+without what it held before. When a message was left to that version, the rule
+starts right before the first of them. A unit of
 timers alone reads no stream: the last snapshot of its own version decides,
 and its schedule goes on from there. A **stateless** detection (a threshold,
 a filter) keeps no snapshot and resumes at its ack floor, as a flow does.
