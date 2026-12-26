@@ -501,6 +501,8 @@ enum Because {
     Released,
     /// The stream lets go of it before its next delivery.
     LetGo,
+    /// The unit stops with it in hand, and the stream holds it no more.
+    Stopped,
 }
 
 impl Because {
@@ -512,6 +514,7 @@ impl Because {
             Because::TakesOthers => "as the system takes the messages after it".into(),
             Because::Released => "as a person released it".into(),
             Because::LetGo => "as the stream lets go of it before its next delivery".into(),
+            Because::Stopped => "as the unit stops and the stream holds it no more".into(),
         }
     }
 
@@ -523,6 +526,8 @@ impl Because {
             Because::TakesOthers => format!("{why}: the system takes the messages after it"),
             Because::Released => format!("{why}: released by a person"),
             Because::LetGo => format!("{why}: the stream lets go of it before its next delivery"),
+            Because::Stopped if why.is_empty() => "the unit stopped before it was sent: the stream holds it no more".into(),
+            Because::Stopped => format!("{why}: the unit stopped before it was sent again: the stream holds it no more"),
         }
     }
 }
@@ -601,20 +606,42 @@ impl<'a> Hand<'a> {
         let holder = self.ctx.holder(self.js, self.durable, &says, &alive);
         // while the bus is away its state says so, with nothing in hand too
         self.most = most.max(1);
-        while holder.ready() || self.ctx.alive() {
+        let mut ran = Ok(());
+        while ran.is_ok() && (holder.ready() || self.ctx.alive()) {
             let filled = self.fill(self.most, most_bytes, &mut rounds, more);
             // those that come again come as the bus took them back
             self.queue.make_contiguous().sort_unstable_by_key(Pending::stream_seq);
             if !self.queue.is_empty() && holder.ready() {
                 (self.began, self.done) = (Instant::now(), 0);
-                deliver(&mut self)?;
+                ran = deliver(&mut self);
             }
-            filled?;
-            if !self.kept.ours() {
+            ran = ran.and(filled);
+            if ran.is_ok() && !self.kept.ours() {
                 self.let_go();
             }
         }
-        Ok(())
+        if !self.ctx.alive() {
+            self.letters_at_a_stop();
+        }
+        ran
+    }
+
+    /// What is in hand at a stop and the stream holds no more would be given
+    /// to nobody again: each is a dead letter. The first letter the bus does
+    /// not take ends it, and the rest goes back with the others.
+    fn letters_at_a_stop(&mut self) {
+        if self.queue.is_empty() || !self.kept.ours() {
+            return;
+        }
+        let gone = self.js.let_go_by_now(&self.ctx.stream);
+        let mut at = 0;
+        while let Some(pending) = self.queue.get(at) {
+            if !pending.delivery.as_ref().is_some_and(|d| gone(d.stream_seq, d.stored)) {
+                at += 1;
+            } else if !self.letter(at, Because::Stopped, Duration::ZERO, None) {
+                return;
+            }
+        }
     }
 
     /// Drop what is in hand and the sink's no more.

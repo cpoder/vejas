@@ -3006,6 +3006,14 @@ impl JetStream {
         seq > 0 && self.shared().link.fill_now(stream).is_some_and(|fill| lets_go(&fill, seq, stored, wait))
     }
 
+    /// The messages that `stream` holds no more, or lets go of at once
+    /// ([`lets_go`] with no wait), as it answers now: it is asked once. None
+    /// of them when it does not say.
+    pub fn let_go_by_now(&self, stream: &str) -> impl Fn(u64, Option<i64>) -> bool {
+        let fill = self.shared().link.fill_now(stream);
+        move |seq, stored| seq > 0 && fill.as_ref().is_some_and(|fill| lets_go(fill, seq, stored, Duration::ZERO))
+    }
+
     /// The subjects a stream holds, None when there is no such stream.
     pub(crate) fn stream_subjects_if_any(&self, stream: &str) -> Result<Option<Vec<String>>, String> {
         match self.api_coded(format!("STREAM.INFO.{stream}"), Bytes::new()) {

@@ -258,7 +258,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 if !alive() {
                     // no message of this round is read yet
                     owed.give_back();
-                    give_back_at_a_stop(None, &mut round, None);
+                    give_back_at_a_stop(&unit, &owed, None, &mut round, None);
                     break;
                 }
                 owed.write_due(&unit, &mut settled);
@@ -327,7 +327,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         guard.put_down();
                         settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping, &mut owed);
                         owed.give_back();
-                        give_back_at_a_stop(Some(&msg), fetch, next.take());
+                        give_back_at_a_stop(&unit, &owed, Some(&msg), fetch, next.take());
                         break 'rounds;
                     }
                     // one whose letter waits is not run again
