@@ -450,6 +450,7 @@ fn main() {
     thread::sleep(Duration::from_millis(800));
     for unit in ends_owed_by(stopping + wait) {
         eprintln!("{}", cut_at_stop(&unit, wait.as_secs()));
+        say_losses_given_up(&unit);
     }
     // A command an exec unit still runs goes with the process, one that an
     // exec-source or exec-sink waits on among them: its process group is its
