@@ -607,6 +607,12 @@ snapshot costs a write to the object store at a batch boundary.
 `vejas_restores_total` and `vejas_restore_seq` on `/metrics` say what a
 unit is doing about it.
 
+A window by number of events has no clock: with a `.partition_by()`,
+`.window(3)` keeps a key until its three events have come, and
+`.window(3, sliding: 1)` keeps it for good. A key that never comes back, such
+as an id that each event has to itself, makes the state grow without end:
+`vejas_snapshot_bytes` shows it. A window of time lets go of each key.
+
 ### When a snapshot cannot be put back
 
 The engine can refuse a snapshot, or fail on it twice. Its bytes can be
@@ -1079,11 +1085,11 @@ The totals count since the runtime started and do not go back when a unit
 restarts or reloads. Every kind but `filters_without_value`,
 `values_left_out` and `statements_without_value` is also said: the first,
 then at most one a minute (a loss held back is said once the minute has
-passed), as a line on the log naming each kind lost with its total, and a
-`losses` event on `<root>.flow.events` with every total. Those three are
-counted, not said: on a source that mixes event shapes they are the normal
-course, and the count says how often. A kind a later engine counts is
-reported and said the same way, with no change to Vejas.
+passed, or as the unit stops), as a line on the log naming each kind lost
+with its total, and a `losses` event on `<root>.flow.events` with every total.
+Those three are counted, not said: on a source that mixes event shapes they are
+the normal course, and the count says how often. A kind a later engine counts
+is reported and said the same way, with no change to Vejas.
 
 The engine refuses at load what it would not run: `import`, `context`,
 `.enrich()` and `.alert(webhook: ...)` are errors (E100, E101, E103, E104),

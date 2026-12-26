@@ -26,6 +26,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   and `vejas_unit_unread_let_go_total`. The looks come at a tenth of what the
   stream keeps, whatever its limit. A NATS user with a subscribe allow-list
   needs `$JS.ACK.<stream>.>`.
+- What a rule's engine lost in the minute before the rule stops is said as it
+  stops.
 - An `exec-rpc` program that ends in the middle of its answer has not
   answered: its caller is told so, and the next request goes to a program that
   runs. A last line with no line break is an answer when it is JSON to its end.
