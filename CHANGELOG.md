@@ -10,8 +10,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 ### Fixed
 
 - **A lease that nobody renews is taken over**, also when the bus dates it
-  ahead of its clock and keeps it: a stand-by takes it after a TTL and a
-  second. When the bus's clock was set back while a unit had messages in hand,
+  ahead of its clock and keeps it: a stand-by takes it a few seconds after its
+  TTL. When the bus's clock was set back while a unit had messages in hand,
   the unit says at its start when they come again, and how to run them now.
 
 ## [0.9.0] — 2026-12-26

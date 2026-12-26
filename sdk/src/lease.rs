@@ -14,7 +14,7 @@
 //!     holder takes the part at once;
 //!   - failover = the bucket's `max_age`, which is the TTL: a crashed holder's
 //!     key ages out, and a stand-by's `create` succeeds. A key the bus keeps
-//!     all the same, at one revision for a TTL and [`CATCH_UP`] on the
+//!     all the same, at one revision for a TTL and [`UNRENEWED`] on the
 //!     stand-by's own clock, has no holder: the stand-by takes it by an
 //!     `update` on that revision.
 //!
@@ -110,6 +110,13 @@ const FAILING_TTLS: u32 = 3;
 /// what it has: a view that has not caught up counts fewer members than
 /// there are.
 const CATCH_UP: Duration = Duration::from_secs(1);
+
+/// How much longer than a TTL a stand-by sees a key at one revision before it
+/// takes it over. The server drops an aged key up to a second late and a
+/// stand-by tries every second, so that a `create` takes the key of a holder
+/// that crashed before that: an `update` refused because the key has just gone
+/// would cost one more try.
+const UNRENEWED: Duration = Duration::from_secs(3);
 
 /// How long a dropped share waits for the writes it has on the bus, so that
 /// each release names the revision its key holds. A write can take 10 s: the
@@ -1242,7 +1249,7 @@ impl Inner {
                     // compare-and-set takes it.
                     let unrenewed = state.refused_at.get(&index).map(|&(revision, since)| (revision, now.duration_since(since)));
                     what.push(match unrenewed {
-                        Some((revision, stood)) if stood >= self.ttl + CATCH_UP => {
+                        Some((revision, stood)) if stood >= self.ttl + UNRENEWED => {
                             (Write::Take(index, above, Some(stood)), KvWrite::Update(key, revision))
                         }
                         _ => (Write::Take(index, above, None), KvWrite::Create(key)),
@@ -2845,11 +2852,11 @@ mod tests {
         let start = Instant::now();
         let stand_by = |id: &'static str| {
             let bucket = bucket.clone();
-            thread::spawn(move || acquire_as(&bucket, "solo_d", "test", id, || start.elapsed() < Duration::from_secs(8)))
+            thread::spawn(move || acquire_as(&bucket, "solo_d", "test", id, || start.elapsed() < Duration::from_secs(10)))
         };
         let (b, c) = (stand_by("B"), stand_by("C"));
-        until("one takes it", Duration::from_secs(5), || holder(&bucket, "solo_d").is_some_and(|id| id != "dead"));
-        assert!(start.elapsed() >= Duration::from_secs(3), "not before a TTL and a second: {:?}", start.elapsed());
+        until("one takes it", Duration::from_secs(8), || holder(&bucket, "solo_d").is_some_and(|id| id != "dead"));
+        assert!(start.elapsed() >= Duration::from_secs(5), "not before a TTL and three seconds: {:?}", start.elapsed());
         let taker = holder(&bucket, "solo_d").expect("held");
         let (b, c) = (b.join().unwrap(), c.join().unwrap());
         assert_eq!((b.is_some(), c.is_some()), (taker == "B", taker == "C"), "one has it, and keeps it");
@@ -2897,7 +2904,7 @@ mod tests {
         a.crash();
         let b = Share::join_as(&bucket, "kafka_d", "test", "B");
         b.set_parts(2);
-        until("B takes both", Duration::from_secs(12), || b.running().len() == 2);
+        until("B takes both", Duration::from_secs(16), || b.running().len() == 2);
         assert_eq!(holder(&bucket, "kafka_d.0").as_deref(), Some("B"));
         assert_eq!(holder(&bucket, "kafka_d.1").as_deref(), Some("B"));
     }
