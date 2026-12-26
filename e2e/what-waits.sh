@@ -61,13 +61,23 @@ begin(){
   nats-server -js -sd "$d/n" -a 127.0.0.1 -p $PORT > /dev/null 2>&1 & NP=$!
   until_true 5 nats -s $URL server check connection > /dev/null 2>&1
   nats -s $URL sub 'vx.dlq.events' --raw > "$S/events" 2>/dev/null & SUB=$!
-  env ${2:+VEJAS_STREAM_MAX_AGE_SECS=$2} NATS_URL=$URL VEJAS_ROOT="$d" VEJAS_HTTP_ADDR=127.0.0.1:$HP "$BIN" > "$S/rt.log" 2>&1 & RT=$!
+  runtime "$@"
+}
+# runtime DIR [AGE]: the runtime of that workspace
+runtime(){
+  env ${2:+VEJAS_STREAM_MAX_AGE_SECS=$2} NATS_URL=$URL VEJAS_ROOT="$S/$1" VEJAS_HTTP_ADDR=127.0.0.1:$HP "$BIN" > "$S/rt.log" 2>&1 & RT=$!
   until_true 10 log "consuming vx.sk.pay"
   until_true 10 log "consuming vx.orders"
 }
 system_up(){ python3 "$S/system.py" $SP "$S/taken" "${1:-0}" & SYS=$!; }
-# bounded MESSAGES: the stream keeps that many
-bounded(){ nats -s $URL stream edit VEJAS --max-msgs="$1" -f > /dev/null 2>&1; }
+# bounded DIR MESSAGES: the stream keeps that many. The runtime starts again,
+# on a stream that holds a message: it looks at once, then every second or so
+bounded(){
+  nats -s $URL stream edit VEJAS --max-msgs="$2" -f > /dev/null 2>&1 || return 1
+  send orders 1 1
+  kill $RT; wait $RT 2>/dev/null
+  runtime "$1"
+}
 # flood COUNT: that many for the sink, 200 a second at most
 flood(){ nats -s $URL pub vx.sk.pay '{"id":"{{Count}}"}' --count="$1" --sleep=5ms > /dev/null 2>&1; }
 
@@ -113,7 +123,7 @@ stop
 
 echo "== 300 messages, a sink that takes 50 a second"
 begin slow
-bounded 300 || ko "the stream has no limit: the checks below prove nothing"
+bounded slow 300 || ko "the stream has no limit: the checks below prove nothing"
 system_up 0.02
 flood 2000
 log "connector:pay: the stream let go of messages that waited for it" && ok "what the sink was not given is said" || ko "nothing said of what went"
@@ -124,10 +134,11 @@ stop
 
 echo "== 10000 messages, the same sink, behind"
 begin behind
-bounded 10000 || ko "the stream has no limit"
+bounded behind 10000 || ko "the stream has no limit"
 system_up 0.02
 flood 600
-log "consuming vx.sk.pay" && [ "$(taken)" -lt 600 ] && ok "the sink is behind" || ko "not behind: the checks below prove nothing"
+[ "$(taken)" -lt 600 ] && ok "the sink is behind" || ko "not behind: the checks below prove nothing"
+until_true 8 bash -c "curl -s -m 5 $H/metrics | grep -E '^vejas_unit_oldest_waiting_seconds\{unit=\"connector:pay\"\} [1-9]' > /dev/null" && ok "a look saw what waits" || ko "no look while behind: the checks below prove nothing"
 until_true 30 bash -c "[ \$(sort -u '$S/taken' | wc -l) -eq 600 ]" && ok "all 600 arrive" || ko "$(taken) of 600 arrive"
 sleep 2
 log "let go of messages" && ko "a loss is said" || ok "no loss is said"
