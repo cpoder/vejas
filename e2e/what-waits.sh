@@ -330,8 +330,10 @@ printf 'source "vx.heavy"\nt = "a"\nfor x in event.double:\n    t = t + t\nend\n
 curl -s -m 5 -o /dev/null -X POST "$H/reload"
 until_true 10 log "consuming vx.heavy"
 halt
-heavy=$(python3 -c 'import json; print(json.dumps({"id": "{{Count}}", "double": [0] * 19, "items": [0] * 8000}))')
-nats -s $URL pub vx.heavy "$heavy" --count=40 > /dev/null 2>&1
+# heavy N: a run doubles its text N times
+heavy(){ python3 -c 'import json,sys; print(json.dumps({"id": "{{Count}}", "double": [0] * int(sys.argv[1]), "items": [0] * 8000}))' "$1"; }
+# 2 MiB of text: no machine does the 40 in the 7 s
+nats -s $URL pub vx.heavy "$(heavy 21)" --count=40 > /dev/null 2>&1
 nats -s $URL sub 'vx.out.heavy' --raw > "$S/heavy.out" 2>/dev/null & SYS=$!
 runtime stopflow 6
 sleep 7
@@ -344,9 +346,9 @@ run=$(sort -u "$S/heavy.out" | grep -c .)
 stop
 
 # ids UNIT: the ids of the payloads of its letters
-ids(){ curl -s -m 5 "$H/dlq?limit=500" | python3 -c 'import json,sys
+ids(){ curl -s -m 5 "$H/dlq?limit=500" | python3 -c 'import json,re,sys
 for l in json.load(sys.stdin)["dead_letters"]:
-    if sys.argv[1] in l["unit"]: print(json.loads(l["payload"])["id"])' "$1"; }
+    if sys.argv[1] in l["unit"]: print(re.search(r"\"id\":\s*\"?(\d+)", l["payload"])[1])' "$1"; }
 # all_told COUNT UNIT FILE: each of 1..COUNT is in FILE or has its letter
 all_told(){ [ "$( (ids "$2"; grep -o '[0-9]\+' "$3") | sort -u | grep -c .)" -eq "$1" ]; }
 
@@ -371,15 +373,18 @@ printf 'source "vx.heavy"\nt = "a"\nfor x in event.double:\n    t = t + t\nend\n
 curl -s -m 5 -o /dev/null -X POST "$H/reload"
 until_true 10 log "consuming vx.heavy"
 halt
-# a round of 6 s, whose confirmation the frozen bus leaves unanswered
-nats -s $URL pub vx.heavy "$heavy" --count=8 > /dev/null 2>&1
+# the bus freezes in the middle of the runs, and stays frozen until the round
+# under way has waited for its answers in vain, however fast the machine is
+nats -s $URL pub vx.heavy "$(heavy 19)" --count=40 > /dev/null 2>&1
 nats -s $URL sub 'vx.out.heavy' --raw > "$S/heavy.out" 2>/dev/null & SYS=$!
 VEJAS_ACK_WAIT_SECS=3 runtime frozenflow 8
-sleep 2
+until_true 10 log "consuming vx.heavy"
+sleep 1
 kill -STOP $NP
-sleep 20
+until_true 90 log "flush before ack failed"
+sleep 10
 kill -CONT $NP
-until_true 30 all_told 8 heavy "$S/heavy.out" && ok "8 messages: each run or with its letter" || ko "8 messages: $(sort -u "$S/heavy.out" | grep -c .) run, $(letters heavy) letters"
+until_true 30 all_told 40 heavy "$S/heavy.out" && ok "40 messages: each run or with its letter" || ko "40 messages: $(sort -u "$S/heavy.out" | grep -c .) run, $(letters heavy) letters"
 [ "$(letters heavy)" -gt 0 ] && ok "letters: $(letters heavy)" || ko "no letter: the check above proves nothing"
 stop
 
