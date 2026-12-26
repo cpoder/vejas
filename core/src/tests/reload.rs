@@ -565,6 +565,13 @@ fn not_reloaded_names_what_a_reload_would_take() {
     fs::remove_file(root.join("flows/b.vjs")).unwrap();
     write("flows/d.vjs", "source \"vx.in\"\n");
     assert_eq!(not_reloaded(&registry, &root), ["flow:a", "flow:b", "flow:d"]);
+    // a unit refused and stopped runs nothing: its file edited does not wait
+    let refused = "packages/bad/flows/c.vjs";
+    fs::File::options().write(true).open(root.join(refused)).unwrap().set_modified(later).unwrap();
+    assert_eq!(not_reloaded(&registry, &root), ["flow:a", "flow:b", "flow:d"]);
+    // the refusal solved, it is named until a reload starts it
+    write("packages/bad/package.vjs", "");
+    assert_eq!(not_reloaded(&registry, &root), ["flow:a", "flow:b", "flow:bad:c", "flow:d"]);
     fs::remove_dir_all(&root).unwrap();
 }
 

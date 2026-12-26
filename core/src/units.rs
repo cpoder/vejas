@@ -1662,9 +1662,12 @@ pub(crate) fn not_reloaded(registry: &Registry, root: &Path) -> Vec<String> {
     let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let runs_as_is = |spec: &&Spec| {
         reg.get(&spec.name).is_some_and(|handle| {
+            // a unit refused runs nothing: it is as the files say once it is
+            // stopped, whatever its file's time, which no reload takes
+            let refused = not_loaded.contains_key(&spec.name);
             !handle.removed.load(Ordering::SeqCst)
-                && handle.spec.mtime == spec.mtime
-                && handle.stop.load(Ordering::SeqCst) == not_loaded.contains_key(&spec.name)
+                && handle.stop.load(Ordering::SeqCst) == refused
+                && (refused || handle.spec.mtime == spec.mtime)
         })
     };
     let changed = wanted.values().filter(|spec| !runs_as_is(spec)).map(|spec| &spec.name);

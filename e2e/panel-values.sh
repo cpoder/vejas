@@ -82,12 +82,12 @@ const line = name => one(new RegExp('^const ' + name + ' = [\\s\\S]*?;$', 'm'));
 const all = page.split('\n'), from = prefix => all.findIndex(l => l.startsWith(prefix));
 const said = [
   'const SECRET_KEY_PATTERN = "password|token|secret|authorization";', 'const icon = () => "";',
-  ...['esc', 'uniq', 'plural', 'show', 'trunc', 'savedSays'].map(line),
+  ...['esc', 'uniq', 'plural', 'show', 'trunc', 'savedSays', 'unitRuns', 'rowTime'].map(line),
   all.slice(from('const keyAsRead = '), from('const masked = ') + 1).join('\n'),
   one(/^const clock = [\s\S]*?\n};$/m), line('when'),
   ...['emitSummary', 'diffValues', 'diffLine', 'waitsLine', 'unitMarks', 'changedUnits'].map(fn),
 ].join('\n');
-const P = new Function(said + '\nreturn {diffLine, waitsLine, changedUnits, clock, when, savedSays};')();
+const P = new Function(said + '\nreturn {diffLine, waitsLine, changedUnits, clock, rowTime, when, savedSays, unitRuns};')();
 
 const run = (payload, options) => ({emits: [{subject: 'vx.out', payload, ...(options ? {options} : {})}]});
 const text = (before, after, hide) => P.diffLine({before, after}, hide).replace(/<svg.*?<\/svg>|<[^>]+>/g, '').replace(/ +/g, ' ');
@@ -104,8 +104,8 @@ is('a header that names a credential is hidden', text(run({a: 1}, {headers: {Aut
 is('a masked field stays hidden', text(run({token: 'made-1'}), run({token: 'made-2'})), 'token hidden hidden');
 is('what differs is masked: said so', text({emits: [{subject: 's', payload: 'x'}], n: 1}, {emits: [{subject: 's', payload: 'x'}], n: 2}), 'a hidden value changes');
 
-is('one file waits', P.waitsLine(['flow:orders']), '1 file changed on the disk and does not run yet: orders.');
-is('several', P.waitsLine(['flow:fraud', 'connector:shop:crm']), '2 files changed on the disk and do not run yet: fraud, shop:crm.');
+is('one file waits', P.waitsLine(['flow:orders']), '1 file changed on the disk and waits for a reload: orders.');
+is('several', P.waitsLine(['flow:fraud', 'connector:shop:crm']), '2 files changed on the disk and wait for a reload: fraud, shop:crm.');
 is('none', P.waitsLine([]), '');
 
 const unit = (file, loaded, more) => ({file, loaded, ...more});
@@ -122,6 +122,19 @@ const now = new Date(2026, 11, 26, 0, 30), day = (d, h) => new Date(2026, 11, d,
 is('today by its hour', P.clock(day(26, 0), now), '00:27:35');
 is('yesterday', P.clock(day(25, 1), now), 'yesterday at 01:27:35');
 is('an older day', P.clock(day(24, 1), now), '24 Dec at 01:27:35');
+is('in a list, the day above the hour', [P.rowTime(day(26, 0), now), P.rowTime(day(25, 1), now), P.rowTime(day(24, 1), now)],
+  ['00:27:35', '<small>yesterday</small><br>01:27:35', '<small>24 Dec</small><br>01:27:35']);
+for (const [name, unit, runs] of [
+  ['running and failing', {status: 'running', health: 'failing'}, true],
+  ['holding a message', {status: 'held', health: 'held'}, true],
+  ['standing by', {status: 'standby (held elsewhere)', health: 'standby'}, true],
+  ['serving', {status: 'serving (api)'}, true],
+  ['failed', {status: 'failed'}, false],
+  ['stopped', {status: 'stopped'}, false],
+  ['restarting', {status: 'restarting'}, false],
+  ['still starting', {status: 'starting'}, false],
+  ['with no unit', null, false],
+]) is('a unit ' + name + (runs ? ' runs' : ' does not run'), P.unitRuns(unit), runs);
 is('live only when it runs', [P.savedSays('X', 'flow', true), P.savedSays('X', 'flow', false)],
   ['X is live. The flow reloaded.', 'X is saved. The flow does not run: see its page.']);
 process.exit(failed);
