@@ -466,7 +466,7 @@ pub(crate) fn provision(
     params: &serde_json::Map<String, Value>,
     force: bool,
     actor: &str,
-) -> Result<Value, String> {
+) -> Result<Value, Refused> {
     if !valid_template_name(template) {
         return Err("invalid template name".into());
     }
@@ -478,27 +478,30 @@ pub(crate) fn provision(
     }
     for (k, v) in params {
         if !k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
-            return Err(format!("invalid param name {k:?}"));
+            return Err(format!("invalid param name {k:?}").into());
         }
         match v.as_str() {
             Some(s) if valid_param_value(s) => {}
-            Some(_) => return Err(format!("param {k:?} contains forbidden characters")),
-            None => return Err(format!("param {k:?} must be a string")),
+            Some(_) => return Err(format!("param {k:?} contains forbidden characters").into()),
+            None => return Err(format!("param {k:?} must be a string").into()),
         }
     }
     let tdir = root.join("templates").join(template);
     if !tdir.is_dir() {
-        return Err(format!("unknown template {template:?} (no templates/{template}/)"));
+        return Err(format!("unknown template {template:?} (no templates/{template}/)").into());
     }
     let pkg_dir = root.join("packages").join(slug);
     if pkg_dir.exists() && !force {
-        return Err(already_there(slug));
+        return Err(already_there(slug).into());
     }
     // two phases: render + validate EVERYTHING in memory, then write
     let rendered = rendered(root, &tdir, &pkg_dir, slug, params).map_err(|why| format!("template {template:?}: {why}"))?;
     if rendered.is_empty() {
-        return Err(format!("template {template:?} is empty"));
+        return Err(format!("template {template:?} is empty").into());
     }
+    let targets: Vec<PathBuf> = rendered.iter().map(|(rel, _)| pkg_dir.join(rel)).collect();
+    let own = units_of(registry, root, &targets);
+    let writing = refuse_unreloaded(registry, root, targets, |name| !own.contains(name))?;
     // a new package takes its name with all its files in it; one that is there
     // is written over, file by file
     let new = !pkg_dir.exists();
@@ -522,6 +525,7 @@ pub(crate) fn provision(
         created.push(format!("packages/{slug}/{}", rel.display()));
     }
     reload(registry, root);
+    drop(writing);
     let mine = ["flow", "connector", "detect"].map(|kind| format!("{kind}:{slug}:"));
     let made: Vec<String> = scan_all(root)
         .into_iter()
@@ -858,6 +862,6 @@ mod template_tests {
         let registry: Registry = Arc::default();
         let none = serde_json::Map::new();
         let why = provision(&registry, Path::new("/nowhere"), "t", "default", &none, false, "test").unwrap_err();
-        assert_eq!(why, "invalid tenant_slug: default is the root's");
+        assert_eq!(why.1, "invalid tenant_slug: default is the root's");
     }
 }

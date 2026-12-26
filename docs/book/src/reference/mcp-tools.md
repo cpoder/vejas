@@ -71,7 +71,7 @@ The pipeline graph: sources, flows, composed services, destinations, connectors.
 
 ## `vejas_surface`
 
-The business surface of every flow: mappings, transcoding tables, constants. It shows the files of every package, whether or not they run: `vejas_topology` says which do.
+The business surface of every flow: mappings, transcoding tables, constants. It shows the files of every package, whether or not they run: `vejas_topology` says which do. Each entry says the `hash` of the text it was read from.
 
 ## `vejas_language`
 
@@ -87,15 +87,15 @@ Read a script file (.vjs) or fixture (.json), then its SHA-256: the `baseline` t
 
 ## `vejas_write_flow`
 
-Create or overwrite a .vjs script (checked as its unit would load it, hot-reloaded, 1 MiB at most) or a .json fixture. path under flows/, connectors/, or packages/\<pkg>/flows|services|fixtures. `baseline`, when given, is the SHA-256 (hex) of the file as you read it: the write is refused when the file says something else now, with its hash. The answer holds the script's `warnings`, when it has some. A new text written out under a name that ends as a credential's is refused, unless it is a plain word, which is warned: store it and give `secret("path/key")`.
+Create or overwrite a .vjs script (checked as its unit would load it, hot-reloaded, 1 MiB at most) or a .json fixture. path under flows/, connectors/, or packages/\<pkg>/flows|services|fixtures. `baseline`, when given, is the SHA-256 (hex) of the file as you read it: the write is refused when the file says something else now, with its hash. The answer holds the script's `warnings`, when it has some. A new text written out under a name that ends as a credential's is refused, unless it is a plain word, which is warned: store it and give `secret("path/key")`. Refused while a file that changed on the disk waits for a reload, the file's own unit left aside.
 
 ## `vejas_set_literal`
 
-Rewrite one literal of the business surface in place. Leave `key` out for a whole constant. A `key` is the row of that name in a table, else `{row}/map/{field}` for a rule of a mapping, else a new row (`-` and the empty key, when no row has that name, are the whole constant). The text of that value alone is rewritten. A value that is there already writes nothing and answers `{"ok": true, "unchanged": true}`.
+Rewrite one literal of the business surface in place. Leave `key` out for a whole constant. A `key` is the row of that name in a table, else `{row}/map/{field}` for a rule of a mapping, else a new row (`-` and the empty key, when no row has that name, are the whole constant). The text of that value alone is rewritten. A value that is there already writes nothing and answers `{"ok": true, "unchanged": true}`. With `baseline`, the `hash` of the entry read in vejas_surface, a file that changed since is left as it is and the answer says so, with the new hash. Refused while a file that changed on the disk waits for a reload: reload first.
 
 ## `vejas_rollback_literal`
 
-Roll a business-surface literal back one promote (from the audit trail): each rollback takes back one more, and says when there is nothing before. Rollback is itself an audited promote — forward-only, hot-reloaded, a version in a cluster, previewable first with vejas_replay_literal. A key the promote added is removed. Returns {restored, was, rolled_back_promote_ts}. The audit goes through the masks: its record names in masked which of before and after it did not keep, and a rollback to a value that was not kept writes nothing and answers so.
+Roll a business-surface literal back one promote (from the audit trail): each rollback takes back one more, and says when there is nothing before. Rollback is itself an audited promote — forward-only, hot-reloaded, a version in a cluster, previewable first with vejas_replay_literal. A key the promote added is removed. Returns {restored, was, rolled_back_promote_ts}. The audit goes through the masks: its record names in masked which of before and after it did not keep, and a rollback to a value that was not kept writes nothing and answers so. Refused while a file that changed on the disk waits for a reload: reload first.
 
 ## `vejas_time_travel`
 
@@ -159,7 +159,7 @@ Synchronously test one connector instance: evaluate its manifest with the real s
 
 ## `vejas_provision`
 
-Instantiate a tenant package from a template (templates/\<name>/, ${param} substitution, every file checked as its unit would load it, hot-started). Returns created files, the units `started` and those `refused` with the reason, waiting 3 s at most (a unit that has not said by then is in `starting`), and the secret references left to write. Refuses an existing package unless force (which overwrites template-rendered files). A template that writes a credential out is refused (it takes `secret()`), and a param that a `CMD` holds takes letters, digits and `_./:=@%+,-`, and does not begin with `-`.
+Instantiate a tenant package from a template (templates/\<name>/, ${param} substitution, every file checked as its unit would load it, hot-started). Returns created files, the units `started` and those `refused` with the reason, waiting 3 s at most (a unit that has not said by then is in `starting`), and the secret references left to write. Refuses an existing package unless force (which overwrites template-rendered files). A template that writes a credential out is refused (it takes `secret()`), and a param that a `CMD` holds takes letters, digits and `_./:=@%+,-`, and does not begin with `-`. Refused while a file that changed on the disk waits for a reload and is not of a file it writes.
 
 ## `sap_list`
 
@@ -195,8 +195,8 @@ Discard dead letters without replaying. Name them with exactly one of `seq` (one
 
 ## `vejas_new_flow`
 
-Ask the agent to write a new VejasScript flow from a natural-language request; it lands running.
+Ask the agent to write a new VejasScript flow from a natural-language request; it lands running. Refused while a file that changed on the disk waits for a reload.
 
 ## `vejas_new_connector`
 
-Ask the agent to write a new connector manifest from a natural-language request (picks a driver, writes config, uses secret() for credentials); it lands running.
+Ask the agent to write a new connector manifest from a natural-language request (picks a driver, writes config, uses secret() for credentials); it lands running. Refused while a file that changed on the disk waits for a reload.

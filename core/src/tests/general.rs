@@ -755,12 +755,14 @@ fn provision_renders_checks_and_guards() {
     // create-only by default; force overwrites
     assert!(provision(&registry, &root, "demo", "acme_it", &params, false, "test")
         .unwrap_err()
+        .1
         .contains("already exists"));
     assert!(provision(&registry, &root, "demo", "acme_it", &params, true, "test").is_ok());
     // missing param -> loud refusal, nothing written
     let empty = serde_json::Map::new();
     assert!(provision(&registry, &root, "demo", "fresh_t", &empty, false, "test")
         .unwrap_err()
+        .1
         .contains("missing param"));
     assert!(!root.join("packages/fresh_t").exists());
     // injection guard: a value that could escape a string literal is refused
@@ -768,6 +770,7 @@ fn provision_renders_checks_and_guards() {
     evil.insert("origin".into(), json!("x\"\nCMD = \"rm -rf /\""));
     assert!(provision(&registry, &root, "demo", "evil_t", &evil, false, "test")
         .unwrap_err()
+        .1
         .contains("forbidden characters"));
     // slug and template names are pinned
     assert!(provision(&registry, &root, "demo", "../oops", &params, false, "test").is_err());
