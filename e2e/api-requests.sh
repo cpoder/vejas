@@ -148,5 +148,23 @@ for query in (b"/file?path=flows%2", b"/events?flow=%E9", b"/traces?search=%zz")
     got = send(request("GET", query))
     check(f"GET {query.decode()}: 400", status(got) == 400, got)
 
+# a file changed on the disk, that no reload took: a value made live on another
+# flow does not take it along, and after a reload it does not stand in the way
+time.sleep(1)
+with open(f"{root}/flows/café au lait.vjs", "a") as f:
+    f.write("# deployed\n")
+def get(path):
+    return json.loads(body(send(request("GET", path))))
+check("/topology names the file that waits", get(b"/topology")["not_reloaded"] == ["flow:café au lait"], get(b"/topology")["not_reloaded"])
+got = change(b"/surface/set", dict(at, value=11))
+check("a value of another flow: 409, the file named, nothing written",
+      status(got) == 409 and "café au lait".encode() in got and "LIMIT = 9" in route(), got)
+send(request("POST", b"/reload"))
+entry = next(e for e in get(b"/surface") if e["name"] == "LIMIT" and e["file"].endswith("route.vjs"))
+got = change(b"/surface/set", dict(at, value=11, baseline="0" * 64))
+check("over another text than the file's: 409 with its hash", status(got) == 409 and entry["hash"] in body(got), got)
+got = change(b"/surface/set", dict(at, value=11, baseline=entry["hash"]))
+check("after a reload, over what was read: written", status(got) == 200 and "LIMIT = 11" in route(), got)
+
 sys.exit(1 if failed else 0)
 PY
