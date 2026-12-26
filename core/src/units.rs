@@ -1154,12 +1154,11 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
             // released when it drops (after driver.run returns): instant handoff
             // on a graceful stop. If it is lost mid-run, the sidecar below clears
             // `running`, the driver returns, and the supervisor re-enters standby.
-            // With no cluster declared the driver runs on, and the sidecar
-            // takes the lease again; it clears `running` once another instance
-            // holds it.
+            // With no cluster declared the driver runs on while the lease is
+            // taken again; `running` is cleared once another instance holds it.
             // In a cluster it never runs without the lease; with no bucket and
             // no cluster declared it runs unleased, and the lease module says so.
-            // what the sidecar takes a lost lease again with
+            // what a lost lease is taken again with
             let mut standing = None;
             let held = if cluster::is_singleton(driver.kind()) {
                 let js = bus::connect(&url)?.jetstream();
@@ -1187,30 +1186,47 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
             };
             // watch the handle's stop flag and the lease in a sidecar thread →
             // clears ctx.running. Also exits if `running` was cleared elsewhere,
-            // so it doesn't outlive its attempt.
-            let mut lost = held.as_ref().map(|held| held.watcher());
-            // the lease, which the sidecar may replace; dropped, and so
+            // so it doesn't outlive its attempt. It makes no call to the bus: a
+            // thread of its own takes a lost lease again, so that a stop is
+            // obeyed however long the bus takes to answer.
+            let lost = held.as_ref().map(|held| held.watcher());
+            // the lease, which its thread may replace; dropped, and so
             // released, once the driver has returned
             let held = Arc::new(Mutex::new(held));
             let slot = Arc::downgrade(&held);
-            let h2 = handle.clone();
-            let r2 = running.clone();
-            thread::spawn(move || {
-                let on = || {
+            // set once the lease says that the unit must stop
+            let gives_way = Arc::new(AtomicBool::new(false));
+            let attempt_on = {
+                let (h2, r2, slot) = (handle.clone(), running.clone(), slot.clone());
+                move || {
                     RUNNING.load(Ordering::SeqCst)
                         && !h2.stop.load(Ordering::SeqCst)
                         && r2.load(Ordering::SeqCst)
                         && slot.strong_count() > 0
-                };
-                while on() {
-                    if lost.as_ref().is_some_and(|lost| lost()) {
-                        let Some((js, key)) = &standing else { break };
-                        let Some(next) = lease::again(js, key, "vejas", on) else { break };
-                        // a lease that comes after the driver returned is dropped
-                        let Some(slot) = slot.upgrade() else { break };
-                        lost = Some(next.watcher());
-                        *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next);
+                }
+            };
+            if let Some(mut lost) = lost {
+                let (on, gives_way, slot) = (attempt_on.clone(), gives_way.clone(), slot.clone());
+                thread::spawn(move || {
+                    while on() {
+                        if lost() {
+                            let next = standing.as_ref().and_then(|(js, key)| lease::again(js, key, "vejas", &on));
+                            let Some(next) = next else {
+                                gives_way.store(true, Ordering::SeqCst);
+                                break;
+                            };
+                            // a lease that comes after the driver returned is dropped
+                            let Some(slot) = slot.upgrade() else { break };
+                            lost = next.watcher();
+                            *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next);
+                        }
+                        thread::sleep(Duration::from_millis(200));
                     }
+                });
+            }
+            let r2 = running.clone();
+            thread::spawn(move || {
+                while attempt_on() && !gives_way.load(Ordering::SeqCst) {
                     thread::sleep(Duration::from_millis(200));
                 }
                 // once the driver has returned, the flag is the next run's
