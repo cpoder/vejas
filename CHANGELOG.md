@@ -14,6 +14,13 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   second. When the bus's clock was set back while a unit had messages in hand,
   the unit says at its start when they come again, and how to run them now.
 
+- **An outage of the bus and the lines of a command.** Without
+  `VEJAS_CLUSTER`, a singleton source runs on through the outage and takes its
+  lease again once the bus answers. When a command is stopped, the lines it
+  had printed are still published within the time of the stop, and what is
+  left is counted. A last line with no newline is a record only if the command
+  ended by itself.
+
 ## [0.9.0] — 2026-12-26
 
 This release comes from a line-by-line reading of the runtime and of its

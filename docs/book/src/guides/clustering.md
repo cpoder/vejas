@@ -52,6 +52,17 @@ that an instance loses its lease though its writes land, and the unit moves:
 raise the TTL on such a bus. A TTL under 4 s leaves too short a margin, and
 the log says so once.
 
+Without `VEJAS_CLUSTER`, a singleton source runs on through an outage of the
+bus. It takes its lease again once the bus answers, and stops and stands by
+only if another instance holds the key by then, as during a rolling deploy.
+In a cluster the source stops when its lease counts as lost. An `exec` command
+is then killed: the lines it had printed are published if the bus takes them
+within the time of the stop, and counted in the log otherwise. What it had
+taken and not printed yet is
+[lost unless it prints it again](../connectors/exec.md#the-lines-of-a-source).
+Detect units with state, `kafka-in` and the standalone connectors stop in
+both cases.
+
 A unit stops when its driver returns, and a driver blocked inside a call
 returns when the call does: `http-poll` within 30 s (its HTTP timeout), the
 IBM MQ and AMQP sources within their get's wait, 3 s by default
