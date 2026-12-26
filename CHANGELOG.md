@@ -657,6 +657,8 @@ e2e suites give the results they gave.
   from the load of its file on, not what the stream holds; the log and
   `older_left` in `/topology` say how many older messages are there, and
   `POST /units/start` gives them from the first message, a sequence or a time.
+  A sink that cannot start yet (a secret that is missing, a setting that is
+  refused) has its place all the same, unless its `SUBJECT` is computed.
   Whoever adds an output to catch up on the past asks for it, and so does a
   script that publishes before its unit is there. A renamed file whose text is
   the same goes on where it stopped; consumers made by 0.8.0 say no text until

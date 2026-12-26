@@ -112,7 +112,9 @@ subject of the day.)
   or by the reload that brought it, by the bus's clock. All the units of one
   load share that moment. A bridge: from the start of its program. The log
   says once how many older messages are there, `GET /topology` gives the
-  count as `older_left`, and `POST /units/start` gives them.
+  count as `older_left`, and `POST /units/start` gives them. A sink that
+  cannot start yet (a secret that is missing, a setting that is refused) has
+  its place all the same, unless its `SUBJECT` is computed.
 - **A renamed file goes on** where the old one stopped. A durable of a flow, a
   sink or a detect unit without state says in its metadata (`vejas_text`) a
   digest of the file without its comment lines and blank lines, then the
