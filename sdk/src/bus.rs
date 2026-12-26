@@ -26,7 +26,7 @@ use crate::names;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -224,6 +224,13 @@ struct Answer<T> {
 /// sends its next one at the latest after [`PULL_LOST`].
 const REFUSAL_STANDS: Duration = Duration::from_secs(35);
 
+/// How [`Link::refusals`] keeps that the server refuses this user the
+/// subjects of acks ([`JetStream::first_new_ack`]).
+const ACKS_REFUSED: &str = "Subscription to $JS.ACK.>";
+
+/// How long nothing is asked for on them then: the server logs each refusal.
+const ACKS_REFUSED_FOR: Duration = Duration::from_secs(600);
+
 /// Who waits for which number of a link's inbox.
 type Waiting = Mutex<HashMap<u64, oneshot::Sender<()>>>;
 
@@ -309,22 +316,23 @@ impl Link {
                         Event::Disconnected => eprintln!("[bus] disconnected, reconnecting"),
                         other => {
                             let said = other.to_string();
-                            // each look asks on a subject of its own: a refusal
-                            // is said once
-                            static ACKS_REFUSED: AtomicBool = AtomicBool::new(false);
-                            let low = said.to_ascii_lowercase();
-                            if low.contains("violation for subscription to \"$js.ack.") && ACKS_REFUSED.swap(true, Ordering::Relaxed) {
-                                return;
-                            }
-                            eprintln!("[bus] {said}");
                             // one of each, and only those `listed_if_allowed`
-                            // asks about, and the pulls
-                            if ["CONSUMER.NAMES.", "CONSUMER.LIST.", "CONSUMER.MSG.NEXT."].iter().any(|verb| said.contains(verb)) {
+                            // asks about, the pulls, and the acks: each look
+                            // asks for these on a subject of its own, and their
+                            // refusals are one, said once
+                            let acks = said.to_ascii_lowercase().contains("violation for subscription to \"$js.ack.");
+                            let kept = ["CONSUMER.NAMES.", "CONSUMER.LIST.", "CONSUMER.MSG.NEXT."].iter().any(|verb| said.contains(verb));
+                            let mut said_before = false;
+                            if acks || kept {
+                                let refusal = if acks { ACKS_REFUSED.to_string() } else { said.clone() };
                                 let mut all = refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                                match all.iter_mut().find(|(before, _)| *before == said) {
-                                    Some((_, at)) => *at = Instant::now(),
-                                    None => all.push((said, Instant::now())),
+                                match all.iter_mut().find(|(before, _)| *before == refusal) {
+                                    Some((_, at)) => (*at, said_before) = (Instant::now(), acks),
+                                    None => all.push((refusal, Instant::now())),
                                 }
+                            }
+                            if !said_before {
+                                eprintln!("[bus] {said}");
                             }
                         }
                     }
@@ -380,6 +388,13 @@ impl Link {
         }
         let quoted = format!("\"{subject}\"");
         all.iter().find(|(said, _)| said.contains("Publish") && said.contains(&quoted)).cloned()
+    }
+
+    /// Whether the server refused this user the subjects of acks a short while
+    /// ago.
+    fn acks_refused(&self) -> bool {
+        let all = self.refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        all.iter().any(|(said, at)| said == ACKS_REFUSED && at.elapsed() < ACKS_REFUSED_FOR)
     }
 
     fn forget_refusal(&self, subject: &str) {
@@ -611,7 +626,7 @@ fn open(url: &str, shared_as: Option<String>) -> Result<Bus, String> {
 
 impl Bus {
     pub fn jetstream(&self) -> JetStream {
-        JetStream(self.clone())
+        JetStream(self.clone(), None)
     }
 
     /// Wait until the server has read all that this connection told it, its
@@ -2290,7 +2305,14 @@ fn classify(message: &async_nats::Message) -> Pulled {
 
 /// The persisted side of a `Bus`.
 #[derive(Clone)]
-pub struct JetStream(Bus);
+pub struct JetStream(Bus, Option<EndsWaits>);
+
+/// Asked while an answer of the bus is waited for, with how long this wait
+/// has lasted: true ends it ([`JetStream::ending_when`]).
+type EndsWaits = Arc<dyn Fn(Duration) -> bool + Send + Sync>;
+
+/// How often such a question is asked.
+const ASKED_EVERY: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Discard {
@@ -2680,6 +2702,32 @@ impl JetStream {
         &(self.0).0
     }
 
+    /// The same, whose waits for a publish's answer and for the JetStream
+    /// API's end once `end` says so: the answer is then that of a time-out.
+    pub fn ending_when(&self, end: impl Fn(Duration) -> bool + Send + Sync + 'static) -> JetStream {
+        JetStream(self.0.clone(), Some(Arc::new(end)))
+    }
+
+    /// What `answer` gives, or None once the question ends the wait. With no
+    /// question it is awaited as it is.
+    async fn answered<T>(&self, answer: impl Future<Output = T>) -> Option<T> {
+        let Some(end) = &self.1 else { return Some(answer.await) };
+        // before anything is asked of the bus
+        if end(Duration::ZERO) {
+            return None;
+        }
+        let mut answer = std::pin::pin!(answer);
+        let began = Instant::now();
+        loop {
+            if let Ok(answer) = timeout(ASKED_EVERY, &mut answer).await {
+                return Some(answer);
+            }
+            if end(began.elapsed()) {
+                return None;
+            }
+        }
+    }
+
     /// The connection is up now ([`Bus::connected`]).
     pub fn connected(&self) -> bool {
         self.0.connected()
@@ -2712,7 +2760,8 @@ impl JetStream {
     /// The same, with the server's error code when it gave one (`err_code`).
     fn api_coded(&self, verb: String, body: Bytes) -> Result<Value, (Option<u64>, String)> {
         let client = &self.shared().link.client;
-        let reply = wait(client.request(format!("$JS.API.{verb}"), body))
+        let reply = wait(self.answered(client.request(format!("$JS.API.{verb}"), body)))
+            .ok_or((None, "timed out".into()))?
             .map_err(|e| (None, e.to_string()))?;
         answer_of(&reply.payload)
     }
@@ -2907,7 +2956,8 @@ impl JetStream {
         headers: Option<HeaderMap>,
         bytes: Bytes,
     ) -> Result<Stored, jetstream::context::PublishError> {
-        wait(async {
+        use jetstream::context::{PublishError, PublishErrorKind};
+        wait(self.answered(async {
             let js = &self.shared().js;
             let ack = match headers {
                 Some(headers) => js.publish_with_headers(subject.to_string(), headers, bytes).await,
@@ -2915,7 +2965,8 @@ impl JetStream {
             };
             let ack = ack?.await?;
             Ok(Stored { sequence: ack.sequence, duplicate: ack.duplicate })
-        })
+        }))
+        .unwrap_or_else(|| Err(PublishError::new(PublishErrorKind::TimedOut)))
     }
 
     /// Create a stream, or leave it as it is: one that exists is never changed,
@@ -3453,8 +3504,12 @@ impl JetStream {
     /// A subscription that hears the ack of the consumer's delivery after its
     /// delivery number `after`, if that one is of a message never delivered
     /// before, whoever reads the consumer. A server whose ack subjects name a
-    /// domain and an account is not heard.
+    /// domain and an account is not heard. An error for ten minutes once the
+    /// server refused this user one.
     pub fn first_new_ack(&self, stream: &str, consumer: &str, after: u64) -> Result<Subscription, String> {
+        if self.shared().link.acks_refused() {
+            return Err("this user may not subscribe to $JS.ACK.>".into());
+        }
         self.0.subscribe(&format!("$JS.ACK.{stream}.{consumer}.1.*.{}.*.*", after + 1))
     }
 
@@ -4915,6 +4970,43 @@ pub(crate) mod live {
     use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
 
+    /// A handle that is told to ends its wait at once, for a publication and
+    /// for a request of the API; one that is not told waits.
+    #[test]
+    #[ignore]
+    fn a_wait_ends_when_its_handle_is_told() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&StreamConfig::bus("T", "vx")).unwrap();
+        server.freeze(true);
+        let told = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let asked = told.clone();
+        let ends = js.ending_when(move |_| asked.load(Ordering::SeqCst));
+        for request in [false, true] {
+            told.store(false, Ordering::SeqCst);
+            let ends = ends.clone();
+            let waits = std::thread::spawn(move || {
+                let failed = if request {
+                    ends.stream_state("T").is_err()
+                } else {
+                    ends.publish("vx.a", b"a").is_err()
+                };
+                (failed, Instant::now())
+            });
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(!waits.is_finished(), "not told, it waits ({request})");
+            let at = Instant::now();
+            told.store(true, Ordering::SeqCst);
+            let (failed, ended) = waits.join().unwrap();
+            assert!(failed, "{request}");
+            assert!(ended - at < Duration::from_millis(100), "{request}: {:?}", ended - at);
+        }
+        let began = Instant::now();
+        assert!(js.publish("vx.a", b"a").is_err());
+        assert!(began.elapsed() > Duration::from_secs(3), "with no question it waits as before: {:?}", began.elapsed());
+        server.freeze(false);
+    }
+
     const NO_JETSTREAM: &str = "no JetStream";
 
     pub(crate) struct Server {
@@ -5092,6 +5184,31 @@ pub(crate) mod live {
         assert_eq!(connections_to(server.port()), 1, "the connections left open: the kept one alone");
         kept.publish("own.x", "x").unwrap();
         assert!(kept.connected());
+    }
+
+    /// A server that refuses this user the subjects of acks is asked for one,
+    /// then for none: the ask is an error.
+    #[test]
+    #[ignore]
+    fn an_ack_of_the_first_new_delivery_that_is_refused_is_not_asked_for_again() {
+        let conf = std::env::temp_dir().join(format!("vejas-bus-noacks-{}.conf", std::process::id()));
+        let users = "authorization {\n  users = [\n    { user: \"rt\", password: \"rt\", permissions: { subscribe: [\"_INBOX.>\"] } }\n  ]\n}\n";
+        std::fs::write(&conf, users).unwrap();
+        let server = Server::start_with(&["-c", conf.to_str().unwrap()]);
+        let _ = std::fs::remove_file(&conf);
+        let bus = connect(&format!("nats://rt:rt@127.0.0.1:{}", server.port())).unwrap();
+        let js = bus.jetstream();
+        js.add_stream(&StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        let mut asked = 0;
+        let start = Instant::now();
+        while js.first_new_ack("T", "c", asked).is_ok() {
+            asked += 1;
+            bus.read_by_the_server().unwrap();
+            assert!(start.elapsed() < Duration::from_secs(5), "asked {asked} times");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!((1..5).contains(&asked), "{asked}");
+        assert_eq!(js.0 .0.link.refusals.lock().unwrap().len(), 1, "one refusal is kept");
     }
 
     #[test]

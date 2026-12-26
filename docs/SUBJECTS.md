@@ -196,14 +196,14 @@ A NATS user with a publish allow-list needs, for these units (`<stream>` is
 that is new on the bus needs `$JS.API.CONSUMER.CREATE.<stream>`, without which
 it does not start and says so. With a limit on the stream, a user with a subscribe
 allow-list needs `$JS.ACK.<stream>.>`, to say what the stream let go of before a
-unit was given it. A rename and `POST /units/start` need
+unit was given it; once refused, it is asked for again after ten minutes. A rename and `POST /units/start` need
 `$JS.API.CONSUMER.LIST.<stream>` and `$JS.API.CONSUMER.DELETE.<stream>.*`.
 To go on after a version of it that had state, a unit without state asks
 `$JS.API.CONSUMER.LIST.<stream>` and
 `$JS.API.STREAM.INFO.OBJ_<stream>_DETECT_STATE`: without them it starts as one
 that is new on the bus, and says so.
-Without the last one a unit reads as if it had no durable of a subject beside
-its own, and says so once. A rule of permissions cannot name the durables of
+Without `$JS.API.CONSUMER.NAMES.<stream>` a unit reads as if it had no durable of
+a subject beside its own, and says so once. A rule of permissions cannot name the durables of
 one unit alone: their names differ in one token.
 
 ## Sending outside the root

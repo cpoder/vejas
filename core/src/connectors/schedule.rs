@@ -178,7 +178,9 @@ pub(super) enum Through {
 
 /// Publish, and try again, the same bytes and id, while the bus does not take
 /// it and a later try may: after `pause`, then twice as long each time, 30 s
-/// at most. The unit's last error says so meanwhile.
+/// at most. The unit's last error says so meanwhile. With `once_more`, a stop
+/// that comes between two tries is followed by one more, at once.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn publish_waiting(
     ctx: &Ctx,
     js: &bus::JetStream,
@@ -186,8 +188,10 @@ pub(super) fn publish_waiting(
     bytes: &[u8],
     envelope: &Envelope,
     mut pause: Duration,
+    once_more: bool,
 ) -> Through {
     let mut waits = false;
+    let mut stopped = false;
     let ended = loop {
         let (_, published) =
             publish_answered(&*ctx.host, &ctx.name, js, subject, bytes, None, Kind::Producer, envelope);
@@ -201,10 +205,16 @@ pub(super) fn publish_waiting(
             eprintln!("[{}] {why}", ctx.name);
             ctx.host.trouble(&ctx.name, "publish", Some(&why));
         }
-        if !ctx.pause(pause) {
+        if stopped || !ctx.alive() {
             break Through::Stopped(refusal.error);
         }
-        pause = (pause * 2).min(MOST_PAUSE);
+        if ctx.pause(pause) {
+            pause = (pause * 2).min(MOST_PAUSE);
+        } else if once_more {
+            stopped = true;
+        } else {
+            break Through::Stopped(refusal.error);
+        }
     };
     if waits {
         ctx.host.trouble(&ctx.name, "publish", None);
@@ -216,7 +226,7 @@ pub(super) fn publish_waiting(
 /// good is a failure that is said, and the turn goes on. False when the unit
 /// is to stop before either.
 pub(super) fn publish_through(ctx: &Ctx, js: &bus::JetStream, subject: &str, bytes: &[u8], envelope: &Envelope) -> bool {
-    match publish_waiting(ctx, js, subject, bytes, envelope, Duration::from_millis(500)) {
+    match publish_waiting(ctx, js, subject, bytes, envelope, Duration::from_millis(500), false) {
         Through::Stored => true,
         Through::Refused(error) => {
             let why = format!("publish to {subject}: {error}; the bus takes this message at no later try");
