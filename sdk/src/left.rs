@@ -845,8 +845,8 @@ mod tests {
         }
     }
 
-    // What the stream let go of has its letter as the run ends, and what it
-    // holds is left to the looks that come.
+    // What the stream let go of has its letter as the run ends. What it holds
+    // is left to the looks that come, also what another acked meanwhile.
     #[test]
     #[ignore]
     fn consumer_of_an_ending_run_has_its_letters_at_once() {
@@ -861,12 +861,21 @@ mod tests {
         let puller = js.pull_durable("T", "c", None).unwrap().kept_for(&left);
         js.publish("t.in", "one").unwrap();
         js.publish("t.in", "two").unwrap();
-        for _ in 0..2 {
-            drop(one(&puller).expect("the message"));
-        }
+        let first = one(&puller).expect("the message");
+        let second = one(&puller).expect("the message");
+        second.keeper().nak().unwrap();
+        drop((first, second));
         js.publish("t.filler", "x").unwrap();
+        // another instance acks the second
+        one(&js.pull_durable("T", "c", None).unwrap()).expect("a copy").ack().unwrap();
+        thread::sleep(Duration::from_millis(200));
+        let has = || locked(&left.state).entries.len();
         run_ended("ending", false);
-        assert_eq!((letters(&js, "ending").len(), locked(&left.state).entries.len()), (1, 1));
+        run_ended("ending", false);
+        assert_eq!((letters(&js, "ending").len(), has()), (1, 1));
+        left.look(false);
+        left.look(false);
+        assert_eq!(has(), 0);
     }
 
     #[test]
