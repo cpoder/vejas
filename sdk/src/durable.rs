@@ -91,6 +91,49 @@ pub fn units_given(units: BTreeSet<String>) {
     *GIVEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(units);
 }
 
+/// The names that each unit of this process had before, as its consumers say
+/// them (`vejas_was`).
+static WAS: Mutex<BTreeMap<String, Vec<String>>> = Mutex::new(BTreeMap::new());
+
+fn was() -> std::sync::MutexGuard<'static, BTreeMap<String, Vec<String>>> {
+    WAS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The former names that the consumer of this config says for its unit.
+fn former(config: &Value) -> Vec<String> {
+    config["metadata"]["vejas_was"].as_str().and_then(|list| serde_json::from_str(list).ok()).unwrap_or_default()
+}
+
+/// Add to the former names of `unit` those of `more` that it lacks.
+fn add_former(names: &mut Vec<String>, unit: &str, more: impl IntoIterator<Item = String>) {
+    for name in more {
+        if name != unit && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+}
+
+/// The `vejas_was` of a consumer: a JSON list, None where there is no name.
+fn listed(names: &[String]) -> Option<String> {
+    (!names.is_empty()).then(|| Value::from(names).to_string())
+}
+
+fn is_given(unit: &str) -> bool {
+    GIVEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|given| given.contains(unit))
+}
+
+/// Whether `unit` answers to `name`: it had it, and no file gives it now.
+pub(crate) fn answers_to(unit: &str, name: &str) -> bool {
+    was().get(unit).is_some_and(|names| names.iter().any(|n| n == name)) && !is_given(name)
+}
+
+/// The unit that was `name`, where no file gives `name` any more.
+pub fn now_called(name: &str) -> Option<String> {
+    let was = was();
+    let had = |(unit, names): &(&String, &Vec<String>)| is_given(unit) && names.iter().any(|n| n == name);
+    (!is_given(name)).then(|| was.iter().find(had).map(|(unit, _)| unit.clone())).flatten()
+}
+
 /// What the names [`of_subject`] gives for `durable` begin with.
 fn stem(durable: &str) -> String {
     match durable.split_once('_') {
@@ -337,6 +380,8 @@ struct GoesOn {
     /// The unit whose text it has, and that unit's consumers.
     of: String,
     consumers: Vec<String>,
+    /// The former names of the unit that goes on: those of `of`, then `of`.
+    was: Vec<String>,
     /// Whether nobody was seen reading them.
     unread: bool,
 }
@@ -357,6 +402,9 @@ fn goes_on(js: &JetStream, stream: &str, unit: &str, durable: &str, wanted: &[St
     // of several, the one that read furthest
     let found = no_longer_given(js, stream, unit, durable).into_iter().filter_map(same);
     let Some((of, left)) = found.max_by_key(|(_, left)| left.iter().map(|c| c.there.floor).min()) else { return Ok(None) };
+    let mut was = Vec::new();
+    left.iter().for_each(|c| add_former(&mut was, unit, former(&c.there.config)));
+    add_former(&mut was, unit, [of.clone()]);
     let consumers: Vec<String> = left.into_iter().map(|c| c.name).collect();
     let (mut before, mut quiet) = (Vec::new(), 0);
     let mut look = 0;
@@ -388,13 +436,13 @@ fn goes_on(js: &JetStream, stream: &str, unit: &str, durable: &str, wanted: &[St
             ReadTo::End => last_seq + 1,
             ReadTo::Seq(seq) => seq + 1,
         });
-        return Ok(from.map(|from| GoesOn { from, of, consumers, unread: quiet > 0 }));
+        return Ok(from.map(|from| GoesOn { from, of, consumers, was, unread: quiet > 0 }));
     }
 }
 
 /// Say that `unit` goes on, and delete the consumers it goes on from when
 /// nobody reads them: a file renamed back finds no old place.
-fn took_over(js: &JetStream, stream: &str, unit: &str, GoesOn { from, of, consumers, unread }: GoesOn) {
+fn took_over(js: &JetStream, stream: &str, unit: &str, GoesOn { from, of, consumers, unread, .. }: GoesOn) {
     let mut kept = Vec::new();
     for name in consumers {
         if !unread {
@@ -451,7 +499,11 @@ pub fn start_again(js: &JetStream, stream: &str, unit: &str, durable: &str, thei
     let subjects: BTreeSet<String> = theirs.iter().flat_map(|info| bus::filters_of(&info["config"])).collect();
     let subjects: Vec<String> = subjects.into_iter().collect();
     let mark = theirs.iter().find_map(|info| info["config"]["metadata"]["vejas_text"].as_str());
-    let metadata: Vec<(&str, &str)> = mark.map(|mark| ("vejas_text", mark)).into_iter().collect();
+    let mut was = Vec::new();
+    theirs.iter().for_each(|info| add_former(&mut was, unit, former(&info["config"])));
+    let was = listed(&was);
+    let mut metadata: Vec<(&str, &str)> = mark.map(|mark| ("vejas_text", mark)).into_iter().collect();
+    metadata.extend(was.as_deref().map(|was| ("vejas_was", was)));
     let ack_wait = Duration::from_nanos(own["ack_wait"].as_u64().unwrap_or(0));
     let pending = own["max_ack_pending"].as_i64();
     // what runs can make its consumer again between the deletion and the making
@@ -557,12 +609,20 @@ pub fn shared(
             }
             choice = choose(durable, wanted, &there, last_seq, start);
         }
+        // the names the unit had before, which every consumer made for it says
+        let mut names_before = was().get(unit).cloned().unwrap_or_default();
+        there.values().for_each(|there| add_former(&mut names_before, unit, former(&there.config)));
+        if let Some(on) = &renamed {
+            add_former(&mut names_before, unit, on.was.iter().cloned());
+        }
+        let before = listed(&names_before);
         let mut taken = false;
         for make in &choice.make {
             let mut metadata: Vec<(&str, &str)> = mark.map(|mark| ("vejas_text", mark)).into_iter().collect();
             if make.name != durable {
                 metadata.push(("vejas_unit", unit));
             }
+            metadata.extend(before.as_deref().map(|before| ("vejas_was", before)));
             if let Err(e) = js.create_new_consumer(stream, &make.name, &make.subjects, ack_wait, make.from, max_ack_pending, &metadata) {
                 // a server that refuses one that is there has it; the next
                 // turn finds it
@@ -599,6 +659,9 @@ pub fn shared(
         }
         if choice.read != [durable] {
             say_left(js, stream, unit, durable, wanted, &choice.read);
+        }
+        if before.is_some() {
+            was().insert(unit.to_string(), names_before);
         }
         return Ok(choice.read);
     }
@@ -1010,6 +1073,53 @@ mod tests {
         let left = |name: &str| js.consumer_info_if_any("T", name).unwrap().is_some();
         assert!(!left(&of_subject("flow_was", "t.a")));
         assert!(left("flow_was") && left(&of_old));
+    }
+
+    struct Untraced;
+    impl bus::TraceContext for Untraced {
+        fn traceparent(&self) -> String {
+            String::new()
+        }
+        fn tracestate(&self) -> Option<&str> {
+            None
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn consumer_of_a_renamed_unit_says_its_former_names() {
+        let _one = ONE_INSTANCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = bus::live::Server::start();
+        let js = bus::connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&bus::StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        let reads = |unit: &str, subjects: &[&str], source: &str| {
+            units_given(BTreeSet::from([unit.to_string()]));
+            let load = Load::of(Instant::now(), source);
+            shared(&js, "T", unit, &unit.replace(':', "_"), &texts(subjects), Duration::ZERO, None, &|| Ok(None), &load).unwrap()
+        };
+        let says = |name: &str| former(&js.consumer_info("T", name).unwrap()["config"]);
+        reads("flow:v1", &["t.a"], "source t.a");
+        reads("flow:v2", &["t.a"], "source t.a");
+        reads("flow:v3", &["t.a"], "source t.a");
+        assert_eq!(says("flow_v3"), texts(&["flow:v1", "flow:v2"]));
+        // an edit that adds a subject, and a start from the first message
+        let both = reads("flow:v3", &["t.a", "t.b"], "source t.a\nsource t.b");
+        assert_eq!(says(&both[1]), texts(&["flow:v1", "flow:v2"]));
+        let theirs: Vec<Value> = both.iter().map(|name| js.consumer_info("T", name).unwrap()).collect();
+        start_again(&js, "T", "flow:v3", "flow_v3", &theirs, None).unwrap();
+        assert_eq!(says("flow_v3"), texts(&["flow:v1", "flow:v2"]));
+        // the replay of a letter of a former name is its own
+        js.publish_replay("t.a", "event", &Untraced, "flow:v1", Some(1)).unwrap();
+        let replay = js.pull_durable("T", "flow_v3", None).unwrap().round_within(1, Duration::from_secs(1)).unwrap().next().unwrap();
+        assert!(!replay.replay_elsewhere("flow:v3") && replay.replay_elsewhere("flow:other"));
+        assert_eq!(now_called("flow:v1").as_deref(), Some("flow:v3"));
+        // unless a file gives that name again: a new unit under it has its own
+        units_given(BTreeSet::from(["flow:v1".to_string(), "flow:v3".to_string()]));
+        assert!(replay.replay_elsewhere("flow:v3"));
+        assert_eq!(now_called("flow:v1"), None);
+        // given back its first name
+        reads("flow:v1", &["t.a", "t.b"], "source t.a\nsource t.b");
+        assert_eq!(says("flow_v1"), texts(&["flow:v2", "flow:v3"]));
     }
 
     #[test]
