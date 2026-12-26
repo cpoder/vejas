@@ -34,6 +34,9 @@ pub enum Kind {
 /// loss is a line of the log in place of a letter.
 const MOST_BYTES: usize = 16 << 20;
 const EVERY: Duration = Duration::from_secs(5);
+/// What a removed unit left goes at the first look that the bus answers this
+/// long after its end.
+const GONE_AFTER: Duration = Duration::from_secs(60);
 /// The messages whose letters were written last, for the copies on their way:
 /// as many as a unit can have unacked, and more.
 const WRITTEN: usize = 4096;
@@ -88,6 +91,8 @@ struct State {
     version: String,
     /// Of the last puller that was given this.
     js: Option<JetStream>,
+    /// Since when the unit is removed, its last run over.
+    ended: Option<Instant>,
 }
 
 impl State {
@@ -128,22 +133,58 @@ pub fn of(url: &str, stream: &str, unit: &str, version: &str, kind: Kind) -> Arc
         units.push(left.clone());
         left
     });
-    locked(&left.state).version = version.to_string();
+    let mut state = locked(&left.state);
+    state.version = version.to_string();
+    // the unit is back
+    state.ended = None;
+    drop(state);
     left
 }
 
-/// Forget what `unit` left: it is removed for good, or says its losses itself.
+/// Forget what `unit` left: it says its losses itself.
 pub fn forget(unit: &str) {
     locked(&UNITS).retain(|left| {
         if left.unit != unit {
             return true;
         }
-        // a puller or a message may hold it yet: it takes nothing more
-        let mut state = locked(&left.state);
-        state.entries.clear();
-        state.subjects = vec![String::new()];
-        left.some.store(false, Ordering::SeqCst);
+        left.close();
         false
+    });
+}
+
+/// A run of `unit` has ended while the runtime runs. One look before the run
+/// that takes its place reads: what the stream has let go of has its letter.
+/// Then, for a removed unit, [`removed`].
+pub fn run_ended(unit: &str, gone: bool) {
+    for left in units().iter().filter(|left| left.unit == unit) {
+        left.look(true);
+    }
+    if gone {
+        removed(unit);
+    }
+}
+
+/// The file of `unit` is gone and its last run is over. What it left stays for
+/// a minute ([`GONE_AFTER`]), or until it comes back. It asks the bus nothing.
+pub fn removed(unit: &str) {
+    for left in units().iter().filter(|left| left.unit == unit) {
+        locked(&left.state).ended.get_or_insert_with(Instant::now);
+    }
+    // at once where there is nothing
+    drop_ended(|state, _| state.entries.is_empty());
+}
+
+/// Take out each ended unit that `over` says has had its time.
+fn drop_ended(over: impl Fn(&State, &Left) -> bool) {
+    locked(&UNITS).retain(|left| {
+        let gone = {
+            let state = locked(&left.state);
+            state.ended.is_some() && over(&state, left)
+        };
+        if gone {
+            left.close();
+        }
+        !gone
     });
 }
 
@@ -254,9 +295,19 @@ impl Left {
         true
     }
 
+    /// A puller or a message may hold it yet: it takes nothing more.
+    fn close(&self) {
+        let mut state = locked(&self.state);
+        state.entries.clear();
+        state.subjects = vec![String::new()];
+        self.some.store(false, Ordering::SeqCst);
+    }
+
     /// Ask the bus what became of what is left, and write the letters. False
-    /// when the bus does not answer.
-    fn look(&self) -> bool {
+    /// when the bus does not answer. With `ending`, letters only: two looks a
+    /// moment apart would say nothing of a server that lags behind another, so
+    /// what was acked is left to the looks of the thread.
+    fn look(&self, ending: bool) -> bool {
         let (js, consumers) = {
             let state = locked(&self.state);
             let mut consumers: Vec<String> = state.entries.values().map(|entry| entry.consumer.clone()).collect();
@@ -290,8 +341,9 @@ impl Left {
                         return true;
                     }
                     match seen.fate(*mark, entry.made, entry.passed) {
-                        Fate::Forget => return false,
                         Fate::Letter => due.push(*mark),
+                        _ if ending => {}
+                        Fate::Forget => return false,
                         Fate::Stay { passed } => entry.passed = passed,
                     }
                     true
@@ -466,7 +518,19 @@ fn look_at_all() -> bool {
     // one look at a time: the thread's and the last one
     static LOOKING: Mutex<()> = Mutex::new(());
     let _one = locked(&LOOKING);
-    units().iter().fold(true, |answered, left| left.look() && answered)
+    units().iter().fold(true, |answered, left| {
+        let now = Instant::now();
+        let one = left.look(false);
+        if one {
+            drop_ended(|state, each| std::ptr::eq(each, &**left) && had_its_time(state, now));
+        }
+        one && answered
+    })
+}
+
+/// Whether an ended unit goes at a look, answered, that was begun at `now`.
+fn had_its_time(state: &State, now: Instant) -> bool {
+    state.entries.is_empty() || state.ended.is_some_and(|at| now.saturating_duration_since(at) >= GONE_AFTER)
 }
 
 fn none_left() -> bool {
@@ -580,6 +644,61 @@ mod tests {
         left.wrote.store(true, Ordering::SeqCst);
         assert!((1..=1000).all(|seq| !left.came(mark(seq), 2)));
         assert!(left.came(mark(1), 1), "the marks are for copies");
+    }
+
+    fn entry(subject: &str) -> Entry {
+        Entry {
+            subject: subject.into(),
+            headers: None,
+            payload: None,
+            consumer: "former".into(),
+            version: String::new(),
+            delivered: 1,
+            replay_of: None,
+            made: None,
+            why: None,
+            passed: false,
+            refused: false,
+        }
+    }
+
+    /// The Left of `unit`, with an entry on `subject`.
+    fn with_an_entry(unit: &str, subject: &str) -> Arc<Left> {
+        let left = of(unit, "T", unit, "", Kind::Sink);
+        locked(&left.state).entries.insert(mark(1), entry(subject));
+        left.some.store(true, Ordering::SeqCst);
+        left
+    }
+
+    fn there(left: &Arc<Left>) -> bool {
+        units().iter().any(|one| Arc::ptr_eq(one, left))
+    }
+
+    #[test]
+    fn a_first_delivery_takes_an_entry_away() {
+        let left = with_an_entry("first", "t.in");
+        assert!(left.came(mark(1), 1) && !left.has_entries());
+    }
+
+    // No server: the entries have no connection, so no look asks anything.
+    #[test]
+    fn an_ended_unit_comes_back_or_goes_a_minute_later() {
+        // with nothing left it goes at once
+        let empty = of("empty", "T", "empty", "", Kind::Flow);
+        removed("empty");
+        assert!(!there(&empty));
+        // with something left it stays, and is back under its name
+        let back = with_an_entry("back", "t.in");
+        removed("back");
+        assert!(there(&back) && locked(&back.state).ended.is_some());
+        assert!(Arc::ptr_eq(&of("back", "T", "back", "", Kind::Sink), &back));
+        assert!(locked(&back.state).ended.is_none() && back.has_entries());
+        // one that does not come back
+        let gone = with_an_entry("gone-unit", "t.in");
+        removed("gone-unit");
+        let now = Instant::now();
+        assert!(!had_its_time(&locked(&gone.state), now + GONE_AFTER / 2));
+        assert!(had_its_time(&locked(&gone.state), now + GONE_AFTER));
     }
 
     #[test]
