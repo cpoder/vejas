@@ -12,6 +12,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - An `exec-rpc` program that ends in the middle of its answer has not
   answered: its caller is told so, and the next request goes to a program that
   runs. A last line with no line break is an answer when it is JSON to its end.
+- A message that failed, and that the stream would let go of before the bus
+  gave it again, is a dead letter at once, with the reason in its error. This
+  applies to a flow's run and to a sink that does not hold.
 
 ## [0.9.0] — 2026-12-26
 
