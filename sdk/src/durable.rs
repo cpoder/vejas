@@ -621,12 +621,8 @@ fn two_units(js: &JetStream, stream: &str, unit: &str, durable: &str, read: &[St
         let has_its_place = |c: &There| placed.contains(&of) || c.pulled || c.gave_since();
         over.extend(left.into_iter().map(|c| (c.name, c.there)).filter(|(_, there)| there.left_to(unit, names) && has_its_place(there)));
     }
-    for (name, there) in over {
-        let mut config = there.config;
-        if let Some(metadata) = config["metadata"].as_object_mut() {
-            metadata.remove("vejas_now");
-        }
-        if let Err(e) = js.update_consumer(stream, &name, &config) {
+    for (name, _) in over {
+        if let Err(e) = change(js, stream, &name, &|config| config["metadata"]["vejas_now"] = Value::from("")) {
             eprintln!("[vejas] {unit}: {name} still says which unit went on from it: {e}");
         }
     }
@@ -763,9 +759,8 @@ fn took_over(js: &JetStream, stream: &str, unit: &str, GoesOn { from, of, consum
             eprintln!("[vejas] {unit}: the consumer {name} of {of} stays: {e}");
         }
         // it says that it is behind from now on, whoever finds it next
-        let mut config = there.config;
-        config["metadata"]["vejas_now"] = Value::from(format!("{} {unit}", there.given));
-        if let Err(e) = js.update_consumer(stream, &name, &config) {
+        let now = format!("{} {unit}", there.given);
+        if let Err(e) = change(js, stream, &name, &|config| config["metadata"]["vejas_now"] = Value::from(now.as_str())) {
             eprintln!("[vejas] {unit}: the consumer {name} of {of} cannot say that {unit} went on from it: {e}");
         }
     }
@@ -1097,7 +1092,22 @@ fn filters_differ(durable: &str, name: &str, filters: &[String], wanted: &[Strin
     (!its_own).then(|| format!("consumer {name} reads {filters:?}, not the subject its name gives: remove it, and it is made again"))
 }
 
-/// Give the consumer `name`, whose config is `config`, the ack wait, the
+/// Change the config of the consumer `name`; a word of its metadata that says
+/// "" goes. The server takes whole configs, so what another unit of this
+/// process writes on it at the same moment would be lost: it is read and
+/// written in one turn.
+fn change(js: &JetStream, stream: &str, name: &str, with: &dyn Fn(&mut Value)) -> Result<(), String> {
+    static TURN: Mutex<()> = Mutex::new(());
+    let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut config = js.consumer_info(stream, name)?["config"].take();
+    with(&mut config);
+    if let Some(metadata) = config["metadata"].as_object_mut() {
+        metadata.retain(|_, says| says != "");
+    }
+    js.update_consumer(stream, name, &config)
+}
+
+/// Give the consumer `name`, whose config was `config`, the ack wait, the
 /// pending limit and what its metadata `says` ("": nothing), when it has
 /// others. Its subjects stay.
 fn tune(
@@ -1115,23 +1125,20 @@ fn tune(
     if said && config["ack_wait"].as_u64() == Some(wait) && config["max_ack_pending"].as_i64() == Some(pending) {
         return Ok(());
     }
-    let mut config = config.clone();
-    config["ack_wait"] = Value::from(wait);
-    for (key, says) in says {
-        config["metadata"][*key] = Value::from(*says);
-    }
-    if let Some(metadata) = config["metadata"].as_object_mut() {
-        metadata.retain(|_, says| says != "");
-    }
-    match max_ack_pending {
-        Some(max) => config["max_ack_pending"] = Value::from(max),
-        None => {
-            if let Some(config) = config.as_object_mut() {
-                config.remove("max_ack_pending");
+    change(js, stream, name, &|config| {
+        config["ack_wait"] = Value::from(wait);
+        for (key, says) in says {
+            config["metadata"][*key] = Value::from(*says);
+        }
+        match max_ack_pending {
+            Some(max) => config["max_ack_pending"] = Value::from(max),
+            None => {
+                if let Some(config) = config.as_object_mut() {
+                    config.remove("max_ack_pending");
+                }
             }
         }
-    }
-    js.update_consumer(stream, name, &config)
+    })
 }
 
 /// One message at a time across instances on the consumer `name`
@@ -1793,6 +1800,39 @@ mod tests {
         for ((unit, what), waits) in after.iter().zip(waits) {
             assert_eq!(waits, if *unit == "flow:same" { 0 } else { 4 }, "{unit}: {what}");
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn consumer_keeps_what_two_units_say_on_it_at_the_same_moment() {
+        let server = bus::live::Server::start();
+        let js = bus::connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&bus::StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        js.create_new_consumer("T", "flow_one", &["t.x".into()], Duration::ZERO, Some(1), None, &[("vejas_text", "0 flow:one")]).unwrap();
+        // what it was when a load began
+        let config = js.consumer_info("T", "flow_one").unwrap()["config"].clone();
+        let says = |key: &str| js.consumer_info("T", "flow_one").unwrap()["config"]["metadata"][key].as_str().map(str::to_string);
+        std::thread::scope(|all| {
+            all.spawn(|| {
+                for now in 1..=100 {
+                    let now = now.to_string();
+                    change(&js, "T", "flow_one", &|config| config["metadata"]["vejas_now"] = Value::from(now.as_str())).unwrap();
+                    assert_eq!(says("vejas_now"), Some(now));
+                }
+            });
+            all.spawn(|| {
+                for text in 1..=100 {
+                    let text = format!("{text} flow:one");
+                    tune(&js, "T", "flow_one", &config, Duration::ZERO, None, &[("vejas_text", &text)]).unwrap();
+                    assert_eq!(says("vejas_text"), Some(text));
+                }
+            });
+        });
+        // and what was written since a load began
+        tune(&js, "T", "flow_one", &config, Duration::ZERO, None, &[("vejas_text", "last flow:one")]).unwrap();
+        assert_eq!((says("vejas_text").as_deref(), says("vejas_now").as_deref()), (Some("last flow:one"), Some("100")));
+        change(&js, "T", "flow_one", &|config| config["metadata"]["vejas_now"] = Value::from("")).unwrap();
+        assert_eq!((says("vejas_text").as_deref(), says("vejas_now")), (Some("last flow:one"), None));
     }
 
     #[test]
