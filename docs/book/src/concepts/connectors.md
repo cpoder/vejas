@@ -64,15 +64,16 @@ token endpoint's takes 64 KiB.
 A sink does what a flow does while a system it calls is down
 ([the hold](composition.md#while-a-system-is-down-the-hold), ADR-0040): it
 keeps its message, tries again until the system answers, and goes on in
-order. The messages behind it wait on the bus. What a sink does with a
+order. The messages behind it wait on the bus, as long as the stream keeps them
+([its limits](../guides/observability.md#what-waits-near-the-streams-limits)). What a sink does with a
 message depends on what its system said of it:
 
 | What the system said | What the sink does |
 |---|---|
 | It took the message: a 2xx, whatever comes of the rest of the answer; a command that exits 0. | The message is acked. |
 | It refuses this message for what it is: a 4xx outside the lines below, a 3xx (no redirect is followed), a header HTTP cannot carry, a key with a NUL byte for a command's environment. | A [dead letter](../guides/dlq-replay.md) at once. |
-| It takes nothing now: no connection, a 408, 425, 429 or 503, a status that `RETRY_ON` lists; a broker that is not there; a command that does not start. | The message is tried again, then the sink holds. |
-| Something that does not say whose fault it is: a 401, 403 or 407, which speaks of the sink's credential and may speak of this one message; a 500 or another 5xx, a gateway's 504 among them; a connection closed once it was made; no answer within `TIMEOUT_MS`; a broker that took the session and does not acknowledge the message; a command that exits with another status. | The message is tried again, then the message after it says. |
+| It takes nothing now: no connection, a 401 or 407, which refuses the sink's credential (not with `FORWARD_HEADERS`, below), a 408, 425, 429 or 503, a status that `RETRY_ON` lists; a broker that is not there; a command that does not start. | The message is tried again, then the sink holds. |
+| Something that does not say whose fault it is: a 403, which speaks of the sink's credential and may speak of this one message, as a 401 or 407 does with `FORWARD_HEADERS`; a 500 or another 5xx, a gateway's 504 among them; a connection closed once it was made; no answer within `TIMEOUT_MS`; a broker that took the session and does not acknowledge the message; a command that exits with another status. | The message is tried again, then the message after it says. |
 
 ```
 driver "http-out"
@@ -93,8 +94,11 @@ HEALTH_URL = "https://crm.example/health"
   reads its [secret store](secrets.md) at once, at most once every 5 seconds,
   and a sink whose secret changed starts again with it: what it had in hand
   goes out with the new value. Until the system takes it, the sink holds, as
-  below. A 403 may also be about one message: when the message behind it
-  passes, it is a dead letter. With `RETRY_ON = [403]` the sink waits on it
+  below. On a 401 or a 407 no message can pass: the sink sends the first one
+  alone at each probe. A 403 may also be about one message: when the message
+  behind it passes, it is a dead letter. So may a 401 or a 407 of a sink whose
+  manifest has `FORWARD_HEADERS`, as a message may bring its own credential.
+  With `RETRY_ON = [403]` the sink waits on it
   all the same, and with `WHEN_DOWN = "dead-letter"` every message keeps
   moving.
 - A number may be written as a text, `"9"`, as `secret()` or an f-string
@@ -184,7 +188,7 @@ every probe, and `/metrics` has `vejas_flow_held{unit,service}` and
 
 | `last_error` | What it means | What to do |
 |---|---|---|
-| No connection, or a 408, 425, 429 or 503. | The system takes nothing now. | See to the system. The sink goes on by itself, in order, and loses nothing. `POST /hold/probe` spares it the wait for its next probe. |
+| No connection, or a 401, 407, 408, 425, 429 or 503. | The system takes nothing now: on a 401 or 407, it refuses the sink's credential. | See to the system, or to the credential. The sink goes on by itself, in order, and loses nothing. `POST /hold/probe` spares it the wait for its next probe. |
 | An error, and that the message after it failed too, or the 2 to 9 after it. | The system answers an error to each message it is sent: it is down, or all these messages are bad. | If the system is down, nothing on the sink. If it is well, release the first message, or see to them all at once (below). |
 | An error alone. | Nothing says yet whose fault it is: there is no message behind it, or the error took ten seconds or more to come, and one probe in ten asks the next message. | Nothing: that message tells. Or release the first. |
 | The unit is `waiting`, not `held`. | The bus is away, does not answer, or takes no dead letter. | See to the bus. |
@@ -230,7 +234,7 @@ its protocol has a place, and says where it has none:
 
 | Connector | Key | Headers | Time | Emit id |
 |---|---|---|---|---|
-| `http-out` | no | request headers (the manifest's `HEADERS` win, and a URL's user and password count as its `Authorization`; `Host`, `Content-Length`, `Expect` and the hop-by-hop headers never come from a message, nor one whose name reads as a credential unless `FORWARD_HEADERS` names it, and a header it leaves out is refused at load when a flow names it, else named on the hop and once on the log; a value that is not ASCII is a dead letter at once) | no | no |
+| `http-out` | no | request headers (the manifest's `HEADERS` win; a user and a password in the URL are sent as `Authorization`, each read without its percent escapes: `p%40ss` is `p@ss`; `Host`, `Content-Length`, `Expect` and the hop-by-hop headers never come from a message, nor one whose name reads as a credential unless `FORWARD_HEADERS` names it, and a header it leaves out is refused at load when a flow names it, else named on the hop and once on the log; a value that is not ASCII is a dead letter at once) | no | no |
 | `exec-sink` | `VEJAS_KEY` | `VEJAS_HEADERS`, a JSON doc | `VEJAS_TIME`, ms | `VEJAS_EMIT_ID` |
 | `mqtt-out`, `slack-out` | no | no | no | no |
 | AMQP (standalone) | the routing key, with `VEJAS_AMQP_KEY_ROUTES=1` on the exchange `VEJAS_AMQP_EXCHANGE` names, published as mandatory | application headers | `timestamp`, seconds, from 1970 | `message_id`, its SHA-256 past 255 bytes |
@@ -435,7 +439,7 @@ its URL names are its own.
 | `TOPIC` | a text | needed | the topic |
 | `SUBJECT` | a text | needed | the subject on this side |
 | `QOS` | a whole number, 0 to 1 | `1` | the quality of service |
-| `CLIENT_ID` | a text |  | vejas-<unit> when unset; in a cluster a sink adds its instance's name |
+| `CLIENT_ID` | a text |  | `vejas-` and the unit's name when unset; in a cluster a sink adds its instance's name |
 | `USERNAME` | a text |  | the user |
 | `PASSWORD` | a text |  | its password, given with secret() |
 | `KEEPALIVE_SECS` | a whole number, 1 to 65535 | `30` | the keepalive of the session |
@@ -449,7 +453,7 @@ its URL names are its own.
 | `TOPIC` | a text | needed | the topic |
 | `SUBJECT` | a text | needed | the subject on this side |
 | `QOS` | a whole number, 0 to 1 | `1` | the quality of service |
-| `CLIENT_ID` | a text |  | vejas-<unit> when unset; in a cluster a sink adds its instance's name |
+| `CLIENT_ID` | a text |  | `vejas-` and the unit's name when unset; in a cluster a sink adds its instance's name |
 | `USERNAME` | a text |  | the user |
 | `PASSWORD` | a text |  | its password, given with secret() |
 | `KEEPALIVE_SECS` | a whole number, 1 to 65535 | `30` | the keepalive of the session |

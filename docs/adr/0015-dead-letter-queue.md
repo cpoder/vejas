@@ -258,6 +258,11 @@ run counts as failed once, and its record holds the first refusal and the
 letter. A detect unit whose letter is refused ends its attempt and starts
 again after its backoff, and counts the run once too.
 
+*2026-12-25:* a sink's letter carries such an id too, with no version. When
+the queue drops a letter as a duplicate and no longer holds the copy it names,
+replayed or discarded, the letter is stored again, with no id. This holds for
+the letters of flows, rules and sinks.
+
 Three messages written as dead letters in a row for such failures, with no
 run passing since the first of them, stop the unit before a fourth. A fault
 outside the messages, such as a service edited while the flow runs, a

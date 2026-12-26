@@ -25,8 +25,8 @@ or when a person releases it.
 
 An emit the stream refuses to store (a stream full that discards new
 messages, a full disk, no leader in a cluster) fails its run the same way. A
-refusal no delivery changes, a message over the stream's own size limit, is a
-dead letter at the first delivery.
+refusal no delivery changes, a message over the stream's own size limit or
+over the server's `max_payload`, is a dead letter at the first delivery.
 
 Some emits get no answer at all, as on a subject that the runtime's bus user
 may not publish on. Their message comes back, runs alone from then on, and at
@@ -72,7 +72,10 @@ stream made again inherits no failure, and it counts up to 16 failing
 messages at a time, each on its own. Every letter of a flow carries a fixed
 `Nats-Msg-Id`, made of the consumer that gave the message (named after the
 flow), the version and the message's stream, sequence and stored time, so that a runtime stopped between a letter and its
-ack writes no second one within the queue's duplicate window (2 minutes). The flow keeps
+ack writes no second one within the queue's duplicate window (2 minutes). So
+does every letter of a sink, whose id names the unit and the message. A letter
+that was replayed or discarded within the window is written again if its
+message comes back. The flow keeps
 the messages it panicked on in memory: a new version, a reload of the flow, or a restart
 of the runtime gives each two tries of its own. `last_error` says when a
 message became a letter, and `vejas_flow_panics_total` on `/metrics` counts
@@ -171,13 +174,27 @@ there. A letter written by an earlier version has no `masked`.
 
 ## Seeing and replaying
 
-- Panel: the **To review** page; API: `GET /dlq`; agent: `vejas_dlq`.
+- Panel: the **To review** page; API: `GET /dlq`; agent: `vejas_dlq`. The list
+  holds the newest 200 letters, and `letters` beside it says how many the queue
+  holds; the page says it too, before it acts on all of them.
+- A replay or a purge of a unit's letters, or of all, takes `up_to`, a
+  sequence: a letter after it stays. The panel sends the newest sequence of the
+  list it shows, so a letter that came since waits to be seen.
 - Replay is **explicit** — `POST /dlq/replay` (`vejas_dlq_replay`), never
   automatic: if the logic was wrong, replaying before fixing just kills the
   message again. Purge (`/dlq/purge`) is equally explicit. Both are recorded
   in `<stream>_AUDIT` with the actor and the count; a replay's record says in
   `died_under` how many of its letters died under each version, for those that
   have one (a sink's letter has none).
+- A replay of several letters, and a purge that takes them one by one (a unit
+  whose letters share a subject with another's), write two records: one with
+  `"state": "begun"` and `letters`, how many were chosen, before the first
+  letter, and one with `"state": "done"` and `count` at the end. A runtime that
+  is told to stop ends the replay at the letter it is at: the record says
+  `done` with what was sent, the answer says in `left` how many it did not
+  take, and they stay. A `begun` with no `done` after it is a runtime that was
+  killed, or that lost the bus: what it sent is no longer in the queue, and the
+  rest still is, so compare `letters` with what the queue holds.
 - A request names its letters with exactly one of `{"seq": 5}` (one letter),
   `{"unit": "flow:orders"}` (a unit's) or `{"all": true}`. Anything else is
   refused: 400 on the routes, an error from the tools.
@@ -241,6 +258,15 @@ dropped since it was last said, at most every ten minutes; letters that a purge
 or a replay of this runtime took away are not counted. Each has a
 `Nats-Msg-Id`, so that several instances leave one `filling` on the stream. An
 instance that starts later says it again while the queue is over 80 %.
+
+A stream with a limit of age or size lets go of messages whether a unit read
+them or not. The runtime [says it](observability.md#what-waits-near-the-streams-limits)
+on the same subject, before and after:
+
+```json
+{"transition": "waiting", "ts": 1794000000, "unit": "flow:orders", "since": "2026-12-18T08:01:00Z", "gone_at": "2026-12-25T08:01:00Z"}
+{"transition": "let_go", "ts": 1794600000, "unit": "flow:orders", "from": "2026-12-18T08:01:00Z", "to": "2026-12-18T09:30:00Z"}
+```
 
 [`dlq_webhook.vjs.example`](https://github.com/cpoder/vejas/blob/master/docs/examples/dlq_webhook.vjs.example)
 posts the event to a URL: a chat channel, or a runner that starts your agent

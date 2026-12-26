@@ -6,6 +6,11 @@ Versions follow SemVer; the git tag `vX.Y.Z` is the release trigger.
 
 1. Update `CHANGELOG.md`: move `[Unreleased]` entries under a new
    `[X.Y.Z] — <date>` heading, and refresh the compare links at the bottom.
+   That section is the release's page on GitHub, where links are absolute.
+   When it is long, it holds a page (what is new, what a project has to
+   change), and `docs/changes/X.Y.Z.md` every change.
+   `scripts/release-notes.sh X.Y.Z` prints it, and refuses one that GitHub
+   does not take.
 2. Bump `version` in `core/Cargo.toml` (and any connector crate that
    changed) to `X.Y.Z`; commit `Cargo.lock`.
 3. Commit: `release: vX.Y.Z`.
@@ -17,6 +22,8 @@ Versions follow SemVer; the git tag `vX.Y.Z` is the release trigger.
    ```
 
 Pushing the tag runs `.github/workflows/release.yml`, which:
+- ends at once, with nothing published, when `scripts/release-notes.sh`
+  refuses the version;
 - builds the release binary (`vejas-runtime`, Linux x86_64), stripped, and
   attaches it plus its SHA-256 to the GitHub Release;
 - builds and pushes the container image to

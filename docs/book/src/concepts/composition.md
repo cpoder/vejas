@@ -162,7 +162,8 @@ PROBE_MAX_MS = 60000
   the new one. A 401 or 407 from the `HEALTH_URL` lets the run be tried.
 - When the system answers, the held message runs first, then the ones
   behind it, in the order they came. No message behind it was called during
-  the outage, and none became a dead letter.
+  the outage, and none became a dead letter. They wait as long as the stream
+  keeps them ([its limits](../guides/observability.md#what-waits-near-the-streams-limits)).
 - A failure no later try changes ends the hold for that message: its catch
   runs, or it is a dead letter, and the flow goes on.
 - Tries during a hold are not runs of the message: neither the five-run cap nor

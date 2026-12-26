@@ -453,6 +453,22 @@ struct Registry {
     failed: HashMap<String, (Instant, String)>,
 }
 
+/// The shared connections of this process.
+fn buses() -> &'static Mutex<Registry> {
+    static BUSES: OnceLock<Mutex<Registry>> = OnceLock::new();
+    BUSES.get_or_init(Default::default)
+}
+
+/// The version that the server of the shared connection of `url` says now: one
+/// updated behind a running process says its new one. None when there is no
+/// connection yet, while it is down, and while a connect holds the registry. It
+/// connects nothing and waits for nothing.
+pub fn server_version(url: &str) -> Option<String> {
+    let registry = buses().try_lock().ok()?;
+    let link = &registry.open.get(url)?.0.link;
+    Some(link.client.server_info().version).filter(|version| link.up() && !version.is_empty())
+}
+
 /// The `Bus` of `url`, connecting on first use. `url` is what `NATS_URL` holds:
 /// one server or a comma-separated list, with or without a scheme. Once it has
 /// connected, a `Bus` reconnects on its own for as long as the process lives,
@@ -460,9 +476,7 @@ struct Registry {
 /// this answers an error: a unit that starts now backs off and comes back,
 /// as it did when every start dialled its own connection.
 pub fn connect(url: &str) -> Result<Bus, String> {
-    static BUSES: OnceLock<Mutex<Registry>> = OnceLock::new();
-    let mut registry = BUSES
-        .get_or_init(Default::default)
+    let mut registry = buses()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(bus) = registry.open.get(url) {
@@ -949,7 +963,7 @@ impl Batch {
         let size = payload.len() + headers.as_ref().map(headers_len).unwrap_or(0);
         let limit = self.bus.0.link.client.max_payload();
         if size > limit {
-            return Err(format!("{size} bytes is over the server's limit of {limit}"));
+            return Err(format!("{size} bytes is {OVER_LIMIT} {limit}"));
         }
         self.held.push((subject.to_string().into(), headers, payload));
         Ok(())
@@ -1556,7 +1570,7 @@ fn envelope_headers(
     let time = envelope.time.map(|t| t.to_string());
     let size = payload_len + 12 + envelope_len(envelope);
     if size > limit {
-        return Err(format!("{size} bytes with its key and headers is over the server's limit of {limit}"));
+        return Err(format!("{size} bytes with its key and headers is {OVER_LIMIT} {limit}"));
     }
     // the trace first, when it still fits: one map, nothing copied
     let mut headers = trace
@@ -2494,6 +2508,14 @@ pub struct Refusal {
     pub lasting: bool,
 }
 
+const OVER_LIMIT: &str = "over the server's limit of";
+
+/// Whether `why`, what a batch says of a publish it does not hold, is its
+/// size: no later run of what made it can make it smaller.
+pub fn over_the_limit(why: &str) -> bool {
+    why.contains(OVER_LIMIT)
+}
+
 /// The last net under `subject::own`: no publish that waits for its stream is
 /// over the longest subject.
 fn within_length(subject: &str) -> Result<(), String> {
@@ -3016,8 +3038,13 @@ impl JetStream {
 
     /// Remove every message of a stream on the subjects `filter` takes: how
     /// many went.
-    pub fn purge_subjects(&self, stream: &str, filter: &str) -> Result<u64, String> {
-        self.purge(stream, json!({"filter": filter}).to_string().into())
+    pub fn purge_subjects(&self, stream: &str, filter: &str, keep_from: Option<u64>) -> Result<u64, String> {
+        let mut request = json!({"filter": filter});
+        // purged up to this sequence, and not it
+        if let Some(seq) = keep_from {
+            request["seq"] = seq.into();
+        }
+        self.purge(stream, request.to_string().into())
     }
 
     fn purge(&self, stream: &str, body: Bytes) -> Result<u64, String> {
@@ -4233,6 +4260,14 @@ fn base64_with(alphabet: &[u8; 64], bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asking_which_server_it_is_connects_to_nothing() {
+        // nobody tried this address: a connect would have noted it down
+        let url = "nats://127.0.0.1:9";
+        assert_eq!(server_version(url), None);
+        assert_eq!(away_since(url), None);
+    }
 
     #[test]
     fn a_consumer_made_at_a_start_has_its_floor_below_that_start() {

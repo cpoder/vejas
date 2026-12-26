@@ -866,12 +866,20 @@ const clickActs = (detail, now, since) => detail <= 1 && since.every(t => !(now 
 function reviewDelta(drawn, now) {
   const status = new Map(now.proposals.map(p => [p.id, p.status]));
   const seqs = new Set(now.dlq.map(d => Number(d.seq)));
+  const held = stillHeld(now);
   const fresh = now.proposals.filter(p => p.status === 'pending' && !drawn.proposals.has(p.id)).length
     + now.dlq.filter(d => !drawn.dlq.has(Number(d.seq))).length;
   const gone = [...drawn.proposals].filter(([id, was]) => was === 'pending' && status.get(id) !== 'pending')
     .map(([id]) => [id, status.get(id) || 'gone']);
-  const goneDl = [...drawn.dlq].filter(seq => !seqs.has(seq));
+  const goneDl = [...drawn.dlq].filter(seq => !held(seq));
   return {fresh, gone, goneDl};
+}
+// Whether the queue still holds a letter that a page shows: one that the list
+// names, or, when the list is only the newest of them, one older than it.
+function stillHeld({dlq, letters}) {
+  const seqs = new Set(dlq.map(d => Number(d.seq)));
+  const older = letters > dlq.length ? Math.min(...seqs) : 0;
+  return seq => seqs.has(seq) || seq < older;
 }
 // (end of reviewed text: e2e/approval-shows-change.sh runs the lines above, from
 // "Reviewed text", under node, with the masks and the helpers they use)
@@ -904,7 +912,7 @@ function rewrite(region, html) {
 
 /* ---------- what the runtime holds ---------- */
 const S = { surface: [], topo: {flows: [], connectors: []}, graph: {flows: [], services: [], connectors: []},
-            events: [], dlq: [], proposals: [], secrets: null };
+            events: [], dlq: [], letters: 0, proposals: [], secrets: null };
 let PAGE = null;  // the literals of the flow, service or connector on screen
 let UNIT = null;  // what gives the state of the unit whose page is on screen
 
@@ -1146,7 +1154,7 @@ function renderReviewCount() {
     return;
   }
   el.removeAttribute('title'); el.removeAttribute('aria-label');
-  const n = S.dlq.length + S.proposals.filter(p => p.status === 'pending').length;
+  const n = Math.max(S.letters || 0, S.dlq.length) + S.proposals.filter(p => p.status === 'pending').length;
   // at most three characters, the width the pill keeps
   el.textContent = n > 99 ? '99+' : n; el.hidden = !n;
 }
@@ -2559,6 +2567,7 @@ function reviewRefresh(force) {
   }
   for (const seq of d.goneDl) {
     REVIEW.dlq.delete(seq);
+    REVIEW.letters--;
     markGone($$('.dl', body).find(c => c.dataset.key === 'dl-' + seq), 'handled');
   }
   const el = $('#review-new');
@@ -2577,6 +2586,8 @@ function markGone(card, status) {
 // One line once the dead-letter queue holds 80 % of the letters it can.
 const fillingHtml = q => q && q.limit > 0 && q.letters >= .8 * q.limit
   ? callout(`The queue is nearly full: it holds ${q.letters} of ${q.limit} letters. Replay or discard some.`) : '';
+// A count as a person reads it: 1,000.
+const counted = n => n.toLocaleString('en-US');
 // A dead letter's row.
 const dlRow = e => `<div class="it dl" data-key="dl-${Number(e.seq)}"><span class="gone-as"></span><div>
         <div>${unitLink(e.unit)} could not handle an event on <span class="subject">${esc(e.original_subject || '')}</span></div>
@@ -2592,7 +2603,7 @@ const dlRow = e => `<div class="it dl" data-key="dl-${Number(e.seq)}"><span clas
 function reviewDraw(body) {
   const was = REVIEW && REVIEW.read && (REVIEW.cards.length || REVIEW.rows.length || REVIEW.later.length) ? REVIEW : null;
   const status = new Map(S.proposals.map(p => [p.id, p.status]));
-  const seqs = new Set(S.dlq.map(d => Number(d.seq)));
+  const held = stillHeld(S);
   const pending = S.proposals.filter(p => p.status === 'pending');
   const cards = was ? was.cards : pending;
   const rows = was ? was.rows : S.dlq;
@@ -2602,7 +2613,10 @@ function reviewDraw(body) {
   const laterCards = later.filter(x => x.p).map(x => x.p);
   REVIEW = {cards, rows, later, props, read: REVIEW_READ,
             proposals: new Map([...cards, ...laterCards].map(p => [p.id, status.get(p.id) || 'gone'])),
-            dlq: new Set([...rows, ...later.filter(x => x.d).map(x => x.d)].map(d => Number(d.seq)).filter(seq => seqs.has(seq)))};
+            dlq: new Set([...rows, ...later.filter(x => x.d).map(x => x.d)].map(d => Number(d.seq)).filter(held))};
+  // what a button on all of them says and sends: the queue as this list found it
+  REVIEW.letters = Math.max(S.letters || 0, REVIEW.dlq.size);
+  REVIEW.upTo = Math.max(0, ...S.dlq.map(d => Number(d.seq)));
   DRAWN_AT = Date.now();
   const fresh = $('#review-new');
   if (fresh) fresh.innerHTML = '';
@@ -2623,11 +2637,13 @@ function reviewDraw(body) {
         : QUEUE_LOCKED ? '' : '<p class="muted">None when the page opened.</p>'}
     </section>`;
   }
-  html += `<section class="section"${html ? '' : ' style="margin-top:0"'}><h2>Dead letters <span class="count">${S.dlq.length}</span></h2>
+  html += `<section class="section"${html ? '' : ' style="margin-top:0"'}><h2>Dead letters <span class="count">${counted(REVIEW.letters)}</span></h2>
     <p>Events a connector or a flow could not handle, kept instead of lost. ${PUBLIC ? 'On this demo they stay as they are.' : 'Fix the cause first, then replay them. Discarding deletes them for good.'}</p>`;
   html += fillingHtml((S.topo || {}).dead_letters);
+  if (REVIEW.letters > REVIEW.dlq.size) html += `<p>The newest ${counted(REVIEW.dlq.size)} of ${counted(REVIEW.letters)} are below.</p>`;
+  const all = REVIEW.letters > 1 ? ' ' + counted(REVIEW.letters) : '';
   html += rows.length ? `<div class="list">${rows.map(dlRow).join('')}</div>
-      <div class="bar"><button class="btn" type="button" data-act="dlq" data-path="/dlq/replay">${icon('replay')}Replay all</button><button class="btn quiet" type="button" data-act="dlq" data-path="/dlq/purge">${icon('trash')}Discard all</button></div>`
+      <div class="bar"><button class="btn" type="button" data-act="dlq" data-path="/dlq/replay">${icon('replay')}Replay all${all}</button><button class="btn quiet" type="button" data-act="dlq" data-path="/dlq/purge">${icon('trash')}Discard all${all}</button></div>`
     : S.dlqHeld ? `<p>${esc(S.dlqHeld)}</p>` : '<p class="muted">None.</p>';
   html += '</section>';
   if (later.length) {
@@ -2647,7 +2663,7 @@ function reviewDraw(body) {
     if (st !== 'pending') markGone($$('.prop', body).find(c => c.dataset.key === 'p-' + id), st);
   }
   for (const d of [...rows, ...later.filter(x => x.d).map(x => x.d)]) {
-    if (!seqs.has(Number(d.seq))) markGone($$('.dl', body).find(c => c.dataset.key === 'dl-' + Number(d.seq)), 'handled');
+    if (!held(Number(d.seq))) markGone($$('.dl', body).find(c => c.dataset.key === 'dl-' + Number(d.seq)), 'handled');
   }
   const tok = $('#approval-token');
   if (tok) tok.addEventListener('input', ev => { approvalToken = ev.target.value.trim(); $('#token-why').textContent = ''; });
@@ -2687,24 +2703,37 @@ async function humanPost(path, body) {
   return res;
 }
 // A dead letter's Replay or Discard: a deliberate click, as a decision takes
-// (`clickActs`), and a discard asked again.
+// (`clickActs`). A discard is asked again, and so is a replay of letters that
+// are not on the page.
 function dlqAsk(b, ev) {
   if (!clickActs(ev.detail, Date.now(), [DRAWN_AT])) return;
   const seq = b.dataset.seq, purge = b.dataset.path.endsWith('purge');
-  if (purge && !confirm(seq ? 'Discard this event for good?' : 'Discard every dead letter for good?')) return;
-  dlqAction(b.dataset.path, seq ? {seq: Number(seq)} : {all: true});
+  let ask = '';
+  if (seq) ask = purge ? 'Discard this event for good?' : '';
+  else {
+    const n = REVIEW.letters, unseen = n - REVIEW.dlq.size;
+    if (purge) ask = n > 1 ? `Discard ${counted(n)} dead letters for good?` : 'Discard every dead letter for good?';
+    else if (unseen > 0) ask = `Replay ${counted(n)} dead letters?`;
+    if (unseen > 0) ask += ` ${counted(unseen)} of them are not on this page.`;
+  }
+  if (ask && !confirm(ask)) return;
+  // nothing that came after the list was read is taken with the rest
+  dlqAction(b.dataset.path, seq ? {seq: Number(seq)} : {all: true, up_to: REVIEW.upTo});
 }
 async function dlqAction(path, body) {
   try {
     const res = await humanPost(path, body);
     if (!res) return;
     // a replay answers 200 with what it could not do: a letter that stayed says why
-    const r = path.endsWith('replay') ? await res.json().catch(() => ({})) : {};
-    const errs = r.errors || [];
-    if (errs.length) toast((r.replayed ? `Replayed ${r.replayed}. ` : 'Not replayed. ') + errs[0], true);
-    else toast(path.endsWith('replay') ? 'Replayed.' : 'Discarded.');
-    // what was handled is greyed where it stands
+    const r = await res.json().catch(() => ({}));
+    const errs = r.errors || [], done = path.endsWith('replay') ? 'replayed' : 'discarded';
+    const did = body.all ? `${counted(Number(r.replayed ?? r.purged ?? 0))} ${done}.` : done === 'replayed' ? 'Replayed.' : 'Discarded.';
+    if (errs.length) toast((r.replayed ? did + ' ' : 'Not replayed. ') + errs[0], true);
+    else toast(did);
+    // what was handled is greyed where it stands; after all of them the page is
+    // drawn again, with what stayed and what came since
     await pollReview();
+    if (body.all) { REVIEW = null; reviewRefresh(true); }
   } catch (e) { fail(e); }
 }
 // Approve, first step: the confirmation opens in its fixed place, bound to the
@@ -2912,7 +2941,7 @@ async function pollReview() {
       // letters that come to be shown draw the page again
       opened = QUEUE_LOCKED && !locked || !!S.dlqHeld && !held;
       S.dlqHeld = held;
-      if (letters) S.dlq = letters.dead_letters || [];
+      if (letters) Object.assign(S, {dlq: letters.dead_letters || [], letters: letters.letters || 0});
       if (!locked) S.proposals = (p && p.proposals) || [];
       QUEUE_LOCKED = locked;
       REVIEW_READ = true;

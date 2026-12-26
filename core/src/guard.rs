@@ -2,6 +2,7 @@
 
 use super::*;
 
+pub(crate) use vejas_connector::dlq::letter_id;
 pub(crate) use vejas_connector::pull::MessageMark;
 
 /// Which message a unit takes in now, and the ones it panicked on (ADR-0015,
@@ -427,20 +428,6 @@ impl Blame {
             }
             Blame::Elsewhere => format!("panic with no message and no snapshot in hand: {text}; it starts again"),
         }
-    }
-}
-
-/// The id of a unit's dead letter for a message, its `Nats-Msg-Id`
-/// (ADR-0015, Amendments D and E): the unit, the version that wrote the
-/// letter, and the message: its stream, its sequence there, and when the
-/// stream stored it. A letter the queue drops for a copy it holds is then
-/// the letter of this very message, never of another one a stream made
-/// again gave the same sequence.
-pub(crate) fn letter_id(unit: &str, version: &str, stream: &str, mark: MessageMark) -> String {
-    let token = connectors::dlq_unit_token(unit);
-    match mark.stored {
-        Some(at) => format!("{token}:{version}:{stream}:{}:{at}", mark.seq),
-        None => format!("{token}:{version}:{stream}:{}", mark.seq),
     }
 }
 

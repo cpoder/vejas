@@ -42,11 +42,12 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
   under the subject root. So does a `.to()` that writes its topic, without
   `*` or `>`: a program that names a topic elsewhere is refused at load, and
   by `vpl-check`. A unit with state gets one durable consumer over all of
-  them, like a flow gets one for its `source`: *stopped is not losing*. One
+  them, like a flow gets one for its `source`: *stopped is not losing*, as long
+  as the stream keeps what waits ([its limits](../guides/observability.md#what-waits-near-the-streams-limits)). One
   consumer, not one per subject, so the engine sees the bus in stream
   order: a sequence across two subjects is judged in the order the events
   were published, also when a backlog is replayed after a restart. Several
-  subjects need NATS 2.10 or newer. A unit without state starts the same
+  subjects need nats-server 2.10.25 or newer. A unit without state starts the same
   way, and a subject that it reads later gets [a durable of its
   own](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#durable-consumers):
   each event is judged alone, so their order says nothing to it. A unit that

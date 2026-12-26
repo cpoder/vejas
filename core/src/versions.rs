@@ -571,15 +571,16 @@ pub fn evict<S: Store + ?Sized>(
 /// Delete the version of a file that `at` names, so that the flow runs its
 /// file again: a rollback whose value is all the version had of its own. A
 /// version written since stays. The content stays in the bucket's history.
-pub fn withdraw<S: Store + ?Sized>(store: &S, file: &str, at: u64) -> Result<(), String> {
+/// The revision of the marker it leaves comes back, None where another write
+/// came since or the bucket did not say: the watch does.
+pub fn withdraw<S: Store + ?Sized>(store: &S, file: &str, at: u64) -> Result<Option<u64>, String> {
     let key = key_for(file);
     store.delete_if(&key, at).map_err(|e| {
         format!("the version of {file} could not be deleted, another may have been written since it was read ({e})")
     })?;
-    if let Ok(Some((None, revision))) = store.last(&key) {
-        saw(&key, held(None, revision));
-    }
-    Ok(())
+    let Ok(Some((None, revision))) = store.last(&key) else { return Ok(None) };
+    saw(&key, held(None, revision));
+    Ok(Some(revision))
 }
 
 /// An entry of the bucket that is not the overlay of the file its key names:
@@ -1461,6 +1462,16 @@ mod tests {
         assert!(put_version_if(&store, &level(3), None).is_err(), "a write that expects no write");
         put_version_if(&store, &level(3), marker).unwrap();
         assert_eq!(level_of(&resolve_source(Some(&store), ROUTE, V1).0), "3");
+    }
+
+    #[test]
+    fn a_version_taken_away_gives_the_revision_a_read_then_finds() {
+        let store = Bucket::default();
+        let at = put_version_if(&store, &level(2), None).unwrap();
+        let gone = withdraw(&store, ROUTE, at).unwrap();
+        assert!(gone.is_some_and(|gone| gone > at), "{gone:?}");
+        assert_eq!(resolve_source_at(&store, ROUTE, V1).unwrap().2, gone);
+        assert!(withdraw(&store, ROUTE, at).is_err(), "another write came since");
     }
 
     #[test]

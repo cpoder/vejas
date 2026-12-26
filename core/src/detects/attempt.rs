@@ -114,7 +114,9 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
     // A clean stop waits for the last snapshot of this attempt, then
     // for the release of its lease: `lease`, made after this, is
     // dropped before it.
-    let _owing = stateful.then(|| Owing::new(&handle.spec.name));
+    // A unit without state is waited for too: it gives back what it did
+    // not feed.
+    let _owing = (stateful || consumes).then(|| Owing::new(&handle.spec.name));
     // A unit with state runs on one instance at a time (ADR-0020,
     // amendment of 2026-12-10): it stands by until it holds its key
     // in VEJAS_LEASES, as a singleton source does. Two instances that
@@ -209,7 +211,7 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
     let Some(begun) = begin(&unit, &from, placed, &program, guard)? else {
         return Ok(Ended::LeaseLost);
     };
-    let _reading = read(&unit, &begun, tx, &attempt_stop, &gone)?;
+    let reading = read(&unit, &begun, tx, &attempt_stop, &gone)?;
     set_state(&handle, |st| {
         st.status = "running".into();
         st.started_at = Some(now_secs());
@@ -226,5 +228,20 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
     } else {
         eprintln!("[vejas] {} (vpl, embedded engine) running its timers", handle.spec.name);
     }
-    turns(&unit, &begun, from.timers_clock, &rx, &gone, &mut program, &mut losses, guard)
+    // Messages read and not fed yet, ahead of those of the channel.
+    let mut carry = std::collections::VecDeque::new();
+    let ended = turns(&unit, &begun, from.timers_clock, &rx, &mut carry, &gone, &mut program, &mut losses, guard);
+    // At a clean stop a unit without state gives back at once what it did not
+    // feed, first to last, as a flow does: its consumer keeps its place, and
+    // these would else come again only after the ack wait. The reader is
+    // ended first, as a request of its that still waits would take them.
+    if !stateful && matches!(ended, Ok(Ended::Stopped)) {
+        drop(reading);
+        for msg in carry.into_iter().chain(rx.try_iter()) {
+            let _ = msg.nak();
+        }
+        // the process may be ending: the server has them first
+        let _ = nc.read_by_the_server();
+    }
+    ended
 }

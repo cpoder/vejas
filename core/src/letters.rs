@@ -173,15 +173,15 @@ fn pieces_at(payload: &str, places: &Value) -> Vec<String> {
 }
 
 /// List dead letters as they are shown, newest first (each carries its stream
-/// `seq` for replay/purge). The stream is read in blocks from its end, each
+/// `seq` for replay/purge), and count those the queue holds. The stream is read in blocks from its end, each
 /// from its start: a block with no letter costs one request, and the next one
 /// is twice as long.
-pub(crate) fn dlq_list(limit: usize) -> Result<Vec<Value>, String> {
+pub(crate) fn dlq_list(limit: usize) -> Result<(Vec<Value>, u64), String> {
     let (js, stream) = dlq_js()?;
     let state = js.stream_state(stream)?;
     let mut out = Vec::new();
     if state.last_seq == 0 || state.messages == 0 {
-        return Ok(out);
+        return Ok((out, 0));
     }
     let (scrub, filters) = (record::shown(), letter_filters(None));
     let (first, mut end) = (state.first_seq.max(1), state.last_seq);
@@ -206,20 +206,21 @@ pub(crate) fn dlq_list(limit: usize) -> Result<Vec<Value>, String> {
         }
         end = start - 1;
     }
-    Ok(out)
+    Ok((out, state.messages))
 }
 
 /// What a request on the letters names, by the route or by the tool: one
-/// letter, one unit's, or all of them.
+/// letter, one unit's, or all of them; of the two last, up to a sequence when
+/// the request names one.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Asked {
     One(u64),
-    Unit(String),
-    All,
+    Unit(String, Option<u64>),
+    All(Option<u64>),
 }
 
 /// The three forms of a request on the letters, as a refusal says them.
-const FORMS: &str = r#"name the letters with exactly one of {"seq": 5}, {"unit": "flow:orders"} or {"all": true}"#;
+const FORMS: &str = r#"name the letters with exactly one of {"seq": 5}, {"unit": "flow:orders"} or {"all": true}; the last two take "up_to": 42, the last sequence to touch"#;
 
 impl Asked {
     /// The request's object, read strictly: nothing but `{"all": true}` is
@@ -229,27 +230,31 @@ impl Asked {
         let Some(fields) = request.as_object() else {
             return Err(refused("the request is not an object".into()));
         };
-        if let Some(other) = fields.keys().find(|name| !["seq", "unit", "all"].contains(&name.as_str())) {
+        if let Some(other) = fields.keys().find(|name| !["seq", "unit", "all", "up_to"].contains(&name.as_str())) {
             let other = vejas_connector::envelope::quoted(other, vejas_connector::envelope::SHOWN_MAX);
             return Err(refused(format!("{other} is no field of this request")));
         }
-        let mut fields = fields.iter();
+        // a whole number as a manifest's numbers are read, `5.0` too
+        let sequence = |name: &str, value: &Value| {
+            vejas_connector::number(value)
+                .or_else(|| value.as_f64().filter(|n| n.fract() == 0.0 && *n < 9e15).map(|n| n as u64))
+                .filter(|seq| *seq >= 1)
+                .ok_or_else(|| refused(format!("`{name}` is a whole number from 1")))
+        };
+        let up_to = fields.get("up_to").map(|value| sequence("up_to", value)).transpose()?;
+        let mut fields = fields.iter().filter(|(name, _)| *name != "up_to");
         let (Some((name, value)), None) = (fields.next(), fields.next()) else {
             return Err(refused("`seq`, `unit` and `all`: one of them, and one only".into()));
         };
         match name.as_str() {
-            // a whole number as a manifest's numbers are read, `5.0` too
-            "seq" => vejas_connector::number(value)
-                .or_else(|| value.as_f64().filter(|n| n.fract() == 0.0 && *n < 9e15).map(|n| n as u64))
-                .filter(|seq| *seq >= 1)
-                .map(Asked::One)
-                .ok_or_else(|| refused("`seq` is a whole number from 1".into())),
+            "seq" if up_to.is_some() => Err(refused("`up_to` goes with `unit` or `all`".into())),
+            "seq" => sequence("seq", value).map(Asked::One),
             "unit" => value
                 .as_str()
                 .filter(|unit| !unit.is_empty())
-                .map(|unit| Asked::Unit(unit.to_string()))
+                .map(|unit| Asked::Unit(unit.to_string(), up_to))
                 .ok_or_else(|| refused("`unit` is a unit's name".into())),
-            _ => (value == &Value::Bool(true)).then_some(Asked::All).ok_or_else(|| refused("`all` is true".into())),
+            _ => (value == &Value::Bool(true)).then_some(Asked::All(up_to)).ok_or_else(|| refused("`all` is true".into())),
         }
     }
 
@@ -262,30 +267,37 @@ impl Asked {
 
     fn unit(&self) -> Option<&str> {
         match self {
-            Asked::Unit(unit) => Some(unit),
+            Asked::Unit(unit, _) => Some(unit),
             _ => None,
         }
     }
+
+    fn up_to(&self) -> Option<u64> {
+        match self {
+            Asked::Unit(_, up_to) | Asked::All(up_to) => *up_to,
+            Asked::One(_) => None,
+        }
+    }
+
+    /// The last sequence a request on several letters touches, of a queue that
+    /// ends at `last`: a letter that came after `up_to` stays.
+    fn until(&self, last: u64) -> u64 {
+        self.up_to().map_or(last, |up_to| up_to.min(last))
+    }
 }
 
-/// Record a replay or a purge: one summary per call, best-effort like the
-/// live-promote path. A purge in particular leaves no other trace.
-/// `died_under`: how many of the letters replayed died under each version.
-fn dlq_audit(
-    js: &bus::JetStream,
-    kind: &str,
-    actor: &str,
-    asked: &Asked,
-    count: u64,
-    died_under: Option<&BTreeMap<String, u64>>,
-) {
+/// Record a replay or a purge, best-effort like the live-promote path: a purge
+/// in particular leaves no other trace. `said` is what became of the letters.
+/// What takes them one by one records that it begins, with how many it chose,
+/// and what it did once it ends: a process that is killed leaves the first.
+fn dlq_audit(js: &bus::JetStream, kind: &str, actor: &str, asked: &Asked, said: Value) {
     let unit = asked.unit();
-    let mut record = json!({
-        "ts": now_secs(), "actor": actor, "kind": kind,
-        "unit": unit, "seq": asked.seq(), "count": count,
-    });
-    if let Some(died_under) = died_under.filter(|versions| !versions.is_empty()) {
-        record["died_under"] = json!(died_under);
+    let mut record = json!({"ts": now_secs(), "actor": actor, "kind": kind, "unit": unit, "seq": asked.seq()});
+    if let Some(up_to) = asked.up_to() {
+        record["up_to"] = json!(up_to);
+    }
+    if let (Some(record), Value::Object(said)) = (record.as_object_mut(), said) {
+        record.extend(said);
     }
     if let Err(e) = connectors::to_audit(js, unit.unwrap_or("dlq"), &record) {
         eprintln!("[vejas] {kind}: audit not written: {e}");
@@ -487,7 +499,7 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
         Asked::One(seq) => vec![*seq],
         _ => {
             let mut order = Vec::new();
-            let last = js.stream_state(letters)?.last_seq;
+            let last = asked.until(js.stream_state(letters)?.last_seq);
             each_letter(&js, letters, &filters, 1, last, |letter| {
                 if asked.unit().is_none_or(|unit| letter.says["unit"].as_str() == Some(unit)) {
                     order.push((letter.says["original_seq"].as_u64(), letter.seq));
@@ -503,7 +515,18 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
     let stream = names::here().stream.as_str();
     // the subjects of each unit's consumers, read once
     let mut theirs: HashMap<String, Result<Vec<String>, String>> = HashMap::new();
-    for s in order {
+    let many = asked.seq().is_none();
+    if many {
+        dlq_audit(&js, "dlq-replay", actor, asked, json!({"state": "begun", "letters": order.len()}));
+    }
+    // the process waits for the replay to say where it ended
+    let _owing = Owing::new("dlq:replay");
+    let mut left = 0;
+    for (at, &s) in order.iter().enumerate() {
+        if !RUNNING.load(Ordering::SeqCst) {
+            left = order.len() - at;
+            break;
+        }
         let found = match letter_at(&js, letters, &filters, s) {
             Ok(Some(found)) => found,
             Ok(None) if asked.seq().is_some() => return Err(format!("no letter at seq {s}")),
@@ -599,8 +622,19 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
             Err(e) => errs.push(format!("seq {s}: {e}")),
         }
     }
-    dlq_audit(&js, "dlq-replay", actor, asked, n, Some(&died_under));
-    Ok(json!({"replayed": n, "errors": errs}))
+    let mut said = json!({"count": n});
+    if many {
+        said["state"] = "done".into();
+    }
+    if !died_under.is_empty() {
+        said["died_under"] = json!(died_under);
+    }
+    dlq_audit(&js, "dlq-replay", actor, asked, said);
+    let mut answer = json!({"replayed": n, "errors": errs});
+    if left > 0 {
+        answer["left"] = left.into();
+    }
+    Ok(answer)
 }
 
 /// Delete a letter that was replayed or discarded: the queue did not drop it.
@@ -630,14 +664,17 @@ pub(crate) fn dlq_purge(root: &Path, asked: &Asked, actor: &str) -> Result<Value
     let (js, stream) = dlq_js()?;
     let filters = letter_filters(asked.unit());
     let by_subject = match asked {
-        Asked::All => true,
-        Asked::Unit(unit) => subject_is_its_own(unit, scan_all(root).iter().map(|spec| spec.name.as_str())),
+        Asked::All(_) => true,
+        Asked::Unit(unit, _) => subject_is_its_own(unit, scan_all(root).iter().map(|spec| spec.name.as_str())),
         Asked::One(_) => false,
     };
     let mut n = 0u64;
+    let mut one_by_one = false;
     if by_subject {
+        // a purge is told the first sequence to keep
+        let keep_from = asked.up_to().map(|up_to| up_to.saturating_add(1));
         for filter in &filters {
-            let purged = js.purge_subjects(stream, filter)?;
+            let purged = js.purge_subjects(stream, filter, keep_from)?;
             dlq_gauge::took(purged);
             n += purged;
         }
@@ -646,14 +683,22 @@ pub(crate) fn dlq_purge(root: &Path, asked: &Asked, actor: &str) -> Result<Value
         take_away(&js, stream, *seq)?;
         n = 1;
     } else {
-        let last = js.stream_state(stream)?.last_seq;
+        let last = asked.until(js.stream_state(stream)?.last_seq);
+        let mut chosen = Vec::new();
         each_letter(&js, stream, &filters, 1, last, |letter| {
-            if letter.says["unit"].as_str() == asked.unit() && take_away(&js, stream, letter.seq).is_ok() {
-                n += 1;
+            if letter.says["unit"].as_str() == asked.unit() {
+                chosen.push(letter.seq);
             }
         })?;
+        one_by_one = true;
+        dlq_audit(&js, "dlq-purge", actor, asked, json!({"state": "begun", "letters": chosen.len()}));
+        n = chosen.into_iter().filter(|&seq| take_away(&js, stream, seq).is_ok()).count() as u64;
     }
-    dlq_audit(&js, "dlq-purge", actor, asked, n, None);
+    let mut said = json!({"count": n});
+    if one_by_one {
+        said["state"] = "done".into();
+    }
+    dlq_audit(&js, "dlq-purge", actor, asked, said);
     Ok(json!({"purged": n}))
 }
 
@@ -840,8 +885,10 @@ mod tests {
             (r#"{"seq": 5}"#, Asked::One(5)),
             (r#"{"seq": 5.0}"#, Asked::One(5)),
             (r#"{"seq": "5"}"#, Asked::One(5)),
-            (r#"{"unit": "flow:orders"}"#, Asked::Unit("flow:orders".into())),
-            (r#"{"all": true}"#, Asked::All),
+            (r#"{"unit": "flow:orders"}"#, Asked::Unit("flow:orders".into(), None)),
+            (r#"{"all": true}"#, Asked::All(None)),
+            (r#"{"all": true, "up_to": 42}"#, Asked::All(Some(42))),
+            (r#"{"up_to": 42.0, "unit": "flow:orders"}"#, Asked::Unit("flow:orders".into(), Some(42))),
         ] {
             assert_eq!(read(request), Ok(named), "{request}");
         }
@@ -864,6 +911,10 @@ mod tests {
             (r#"{"unit": 5}"#, "`unit`"),
             (r#"{"all": false}"#, "`all`"),
             (r#"{"all": "true"}"#, "`all`"),
+            (r#"{"up_to": 42}"#, "one of them"),
+            (r#"{"seq": 5, "up_to": 42}"#, "`up_to` goes with"),
+            (r#"{"all": true, "up_to": 0}"#, "`up_to`"),
+            (r#"{"all": true, "up_to": null}"#, "`up_to`"),
         ] {
             let why = read(request).expect_err(request);
             assert!(why.contains(said) && why.contains(r#"{"all": true}"#), "{request}: {why}");

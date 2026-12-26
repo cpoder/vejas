@@ -30,6 +30,9 @@
 #   L6 refused      a rule that is refused at load: its unit alone is stopped,
 #                   with the line, the code and the hint, is not started again,
 #                   and keeps its snapshot, which the corrected rule takes up
+#   L7 in hand      a stop while the filter has orders in hand: it gives them
+#                   back, and the next start alerts on each within 5 s, long
+#                   before the ack wait, and on none twice
 #
 # Throwaway nats(-js)+runtime on their own ports; teardown by captured PID.
 #   e2e/detect-lifecycle.sh   (after cargo build --release --manifest-path core/Cargo.toml)
@@ -129,7 +132,7 @@ bus() {
 start_rt() {
   [ -z "$RT_PID" ] || { echo "a runtime runs already: $RT_PID"; exit 1; }
   env VEJAS_ROOT="$ROOT" NATS_URL="$URL" VEJAS_STREAM="$STREAM" VEJAS_SUBJECT_ROOT=vxl \
-    VEJAS_HTTP_ADDR="127.0.0.1:$HTTP_P" VEJAS_ACK_WAIT_SECS=2 VEJAS_SNAPSHOT_SECS=3600 \
+    VEJAS_HTTP_ADDR="127.0.0.1:$HTTP_P" VEJAS_ACK_WAIT_SECS="${ACK_WAIT:-2}" VEJAS_SNAPSHOT_SECS=3600 \
     VEJAS_IDLE_CLOSE_SECS=0 \
     "$BIN" >> "$WORK/rt.log" 2>&1 &
   RT_PID=$!
@@ -314,6 +317,30 @@ took=$(( ($(date +%s%N) - t0) / 1000000 ))
 log_since "$LOG_AT" | matches -F 'detect:seq: it stops: no last snapshot, the connection to the bus is down' \
   && ok "the log says the sequence took no last snapshot, the bus being down" \
   || bad "the log says nothing of the sequence's last snapshot: $(log_since "$LOG_AT" | grep -m1 -E 'detect:seq: ' | cut -c1-120)"
+
+echo "L7 a clean stop while a rule without state has orders in hand"
+bus l7
+ACK_WAIT=60 start_rt
+stop_rt
+N=20000
+"$NATS" -s "$URL" pub vxl.orders '{"event_type":"Order","id":"m{{Count}}","total":500.0}' --count $N > /dev/null 2>&1
+env VEJAS_ROOT="$ROOT" NATS_URL="$URL" VEJAS_STREAM="$STREAM" VEJAS_SUBJECT_ROOT=vxl \
+  VEJAS_HTTP_ADDR="127.0.0.1:$HTTP_P" VEJAS_ACK_WAIT_SECS=60 VEJAS_IDLE_CLOSE_SECS=0 \
+  "$BIN" >> "$WORK/rt.log" 2>&1 & RT_PID=$!
+for _ in $(seq 1 1000); do [ -s "$WORK/l7-big.txt" ] && break; sleep 0.01; done
+stop_rt
+sleep 0.5
+alerted() { grep -c '"id"' "$WORK/l7-big.txt"; }
+BEFORE=$(alerted)
+[ "$BEFORE" -gt 0 ] && [ "$BEFORE" -lt $N ] && ok "stopped with $BEFORE of the $N orders alerted" \
+  || bad "the stop did not come in the middle: $BEFORE of $N alerted"
+ACK_WAIT=60 start_rt
+all_alerted() { [ "$(alerted)" -ge $N ]; }
+eventually 5 all_alerted && ok "every order alerted within 5 s of the start" || bad "5 s after the start, $(alerted) of $N alerted"
+sleep 1
+[ "$(alerted)" = $N ] && [ "$(grep -oE '"id": *"m[0-9]+"' "$WORK/l7-big.txt" | sort -u | wc -l)" = $N ] \
+  && ok "none lost, none twice" || bad "$(alerted) alerts for $N orders"
+stop_rt
 
 echo "L6 a rule that is refused at load"
 bus l6

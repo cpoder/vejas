@@ -422,6 +422,8 @@ jobs:
         run: e2e/flow-runs.sh
       - name: A sink holds its messages while its system is down (ADR-0040)
         run: e2e/sink-holds.sh
+      - name: What the stream lets go of before a unit read it is said
+        run: e2e/what-waits.sh
       - name: A unit that fails says so, and says when it works again (e2e/unit-health.sh)
         run: BIN=core/target/release/vejas-runtime e2e/unit-health.sh
       - name: Two versions of a unit each read their own subjects, and lose none (ADR-0020)

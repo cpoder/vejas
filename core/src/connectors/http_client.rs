@@ -102,6 +102,8 @@ fn credentials(url: &str, also: &[&str]) -> crate::record::Values {
 
 fn credentials_in(url: &str, also: &[&str], stored: bool) -> crate::record::Values {
     let mut values: Vec<String> = also.iter().filter(|v| !v.is_empty()).map(|v| v.to_string()).collect();
+    // and as `Authorization` carries the user and the password
+    values.extend(url_authorization(url));
     if let Ok(parsed) = url::Url::parse(url) {
         let mut secret = |value: &str, shortest: usize| {
             if value.len() >= shortest {
@@ -267,7 +269,34 @@ impl Echoes {
     }
 }
 
+/// What `Authorization: Basic` carries for the user and the password of
+/// `url`, each without its percent escapes; None when it has neither.
+pub(crate) fn url_authorization(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    if parsed.username().is_empty() && parsed.password().is_none() {
+        return None;
+    }
+    let mut pair = percent_bytes(parsed.username());
+    pair.push(b':');
+    pair.extend(percent_bytes(parsed.password().unwrap_or_default()));
+    Some(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, pair))
+}
+
+/// `req` with the `Authorization` that the user and the password of `url`
+/// make, unless `headers`, which are set after it, have one.
+pub(crate) fn authorized(req: ureq::Request, url: &str, headers: &[(String, String)]) -> ureq::Request {
+    let own = headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+    match url_authorization(url).filter(|_| !own) {
+        Some(basic) => req.set("Authorization", &format!("Basic {basic}")),
+        None => req,
+    }
+}
+
 fn percent_decoded(text: &str) -> String {
+    String::from_utf8_lossy(&percent_bytes(text)).into_owned()
+}
+
+fn percent_bytes(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -284,7 +313,7 @@ fn percent_decoded(text: &str) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 /// The statuses of a redirect, whose `Location` the answer points to.
@@ -359,7 +388,7 @@ pub(super) fn http_request_within(
     bound: u64,
 ) -> Result<(u16, Vec<u8>), String> {
     use std::io::Read as _;
-    let mut req = http_agent().request(method, url);
+    let mut req = authorized(http_agent().request(method, url), url, headers);
     for (k, v) in headers {
         req = req.set(k, v);
     }
@@ -478,6 +507,7 @@ fn ask(
 ) -> Result<(Answer, Option<NoAnswer>), Unanswered> {
     use std::io::Read as _;
     let timed_out = |e: &std::io::Error| e.kind() == std::io::ErrorKind::TimedOut;
+    req = authorized(req, url, headers);
     for (k, v) in traced(headers, trace) {
         req = req.set(&k, &v);
     }
@@ -690,10 +720,13 @@ impl Outlet {
     /// - 2xx: it took it, whatever could be read of the answer after that;
     /// - no connection, 408, 425, 429, 503 or a status of `RETRY_ON`: the
     ///   system is down, for as long as its `Retry-After` says;
-    /// - 401, 403, 407, another 5xx, a connection it broke once it was made,
-    ///   no answer within `TIMEOUT_MS`: an error that does not say whose fault
-    ///   it is. The system was there: the sink's credential may be what it
-    ///   refuses, or this one message;
+    /// - 401, 407: it refuses the sink's credential, so no message can pass:
+    ///   as a system that is down. With `FORWARD_HEADERS` a message may bring
+    ///   its own credential: then as a 403;
+    /// - 403, another 5xx, a connection it broke once it was made, no answer
+    ///   within `TIMEOUT_MS`: an error that does not say whose fault it is.
+    ///   The system was there: the sink's credential may be what it refuses,
+    ///   or this one message;
     /// - anything else, a redirect among them, or a request that cannot be
     ///   made: the message can never pass.
     pub(super) fn post(&self, headers: &[(String, String)], body: &[u8], trace: &trace::Context) -> Result<Vec<u8>, Failed> {
@@ -718,7 +751,10 @@ impl Outlet {
             return Ok(answer.body);
         }
         let why = refused(status, &self.url, &answer.body, 300, &[]);
-        let down = matches!(status, 408 | 425 | 429 | 503) || self.config.lists("RETRY_ON", status) == Some(true);
+        let own_credential = !self.config.str("FORWARD_HEADERS").is_some_and(|names| !names.trim().is_empty());
+        let down = matches!(status, 408 | 425 | 429 | 503)
+            || (matches!(status, 401 | 407) && own_credential)
+            || self.config.lists("RETRY_ON", status) == Some(true);
         Err(match status {
             _ if down => {
                 let after = answer.headers.get("retry-after").and_then(Value::as_str);
@@ -1051,6 +1087,63 @@ mod tests {
         assert_eq!((code, body.len()), (200, 200 * 1024));
     }
 
+    /// A system that answers each request with 400 and the `Authorization`
+    /// it got.
+    fn echoing() -> String {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for mut conn in listener.incoming().flatten() {
+                let mut request = [0u8; 2048];
+                let n = conn.read(&mut request).unwrap_or(0);
+                let sent = String::from_utf8_lossy(&request[..n]).to_string();
+                let got = sent.lines().filter_map(|l| l.strip_prefix("Authorization: ")).collect::<Vec<_>>().join("|");
+                let body = format!("refused [{got}]");
+                let _ = conn.write_all(format!("HTTP/1.1 400 No\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
+            }
+        });
+        at
+    }
+
+    #[test]
+    fn a_url_s_user_and_password_are_sent_without_their_escapes() {
+        let at = echoing();
+        let got = |url: &str, headers: &[(String, String)]| {
+            let (_, body) = http_request("GET", url, headers, None).unwrap();
+            let answer = http_call("GET", url, headers, None, Duration::from_secs(5), None).ok().unwrap();
+            assert_eq!(body, answer.body);
+            String::from_utf8(body).unwrap()
+        };
+        // `user:p@ss`, a user alone, and a header of that name
+        let both = format!("http://user:p%40ss@{at}/");
+        assert_eq!(got(&both, &[]), "refused [Basic dXNlcjpwQHNz]");
+        assert_eq!(got(&format!("http://user@{at}/"), &[]), "refused [Basic dXNlcjo=]");
+        let own = [("authorization".to_string(), "Bearer own".to_string())];
+        let (_, body) = http_request("GET", &both, &own, None).unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains("Basic"));
+        assert_eq!(url_authorization(&format!("http://{at}/")), None);
+        // bytes that are no UTF-8 are sent as they are
+        assert_eq!(url_authorization("http://%FF:%00@h/"), Some("/zoA".to_string()));
+    }
+
+    #[test]
+    fn an_echo_of_the_authorization_a_url_makes_is_masked() {
+        let at = echoing();
+        let written = format!("http://user:p%40ss@{at}/written");
+        let stored = format!("http://clerk:q%40rt@{at}/stored");
+        crate::secrets::hand_out(&stored);
+        for url in [&written, &stored] {
+            let why = post(url, &[], json!({})).unwrap_err();
+            let why = format!("{why:?}");
+            assert!(why.contains("refused [Basic <masked>]") || why.contains("refused [Basic <secret>]"), "{why}");
+        }
+        // of a stored URL, the log and the records know it too
+        let sent = url_authorization(&stored).unwrap();
+        assert!(crate::secrets::handed_out().contains(&sent));
+        assert!(!crate::secrets::handed_out().contains(&url_authorization(&written).unwrap()));
+    }
+
     #[test]
     fn a_url_a_store_handed_out_is_a_credential_whole() {
         // a webhook's token with no digit, and a date, in a URL a store holds
@@ -1261,7 +1354,14 @@ mod tests {
         for status in [408, 425, 429, 503] {
             assert_eq!(told(status, json!({})), ("down", format!("HTTP {status}: why"), Some(status), Some(9)));
         }
-        for status in [401, 403, 407, 500, 501, 502, 504, 507] {
+        // the sink's own credential: no message passes while it is refused
+        for status in [401, 407] {
+            assert_eq!(told(status, json!({})), ("down", format!("HTTP {status}: why"), Some(status), Some(9)));
+            assert_eq!(told(status, json!({"FORWARD_HEADERS": ""})).0, "down", "{status}");
+            // a message may bring its own
+            assert_eq!(told(status, json!({"FORWARD_HEADERS": "Authorization"})).0, "answered", "{status}");
+        }
+        for status in [403, 500, 501, 502, 504, 507] {
             assert_eq!(told(status, json!({})), ("answered", format!("HTTP {status}: why"), Some(status), None));
         }
         for status in [400, 404, 409, 422, 304] {

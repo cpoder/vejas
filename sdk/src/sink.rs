@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::bus;
-use crate::dlq::{to_dlq, Died};
+use crate::dlq::{letter_id, to_dlq, to_dlq_once, Died};
 use crate::envelope::{Carries, Envelope, Sends};
 use crate::hold::{self, Again, Down, Ended, Held, HoldNote, Holder, InHand, On, Over, Pace, Place, Try, LONGEST};
 use crate::hop::{self, summarize, trace_preview, HopEvent};
@@ -728,24 +728,33 @@ impl<'a> Hand<'a> {
         let attempts = pending.delivery.as_ref().map_or(1, |d| d.delivered).max(pending.tries);
         let error = because.letter(&pending.failed);
         let message = pending.delivery.as_ref().map(bus::Delivery::message);
+        // of this delivery's own message, never of the one it replays: a
+        // letter whose ack was lost is written once
+        let id = pending.delivery.as_ref().map(|_| letter_id(&ctx.name, "", &ctx.stream, pending.mark));
         let mut pause = Duration::from_secs(1);
         let mut waits = false;
         let written = loop {
             // each question to a bus that is away lasts its whole wait
             let tried = match self.js.connected() {
-                true => to_dlq(self.js, &Died {
-                    unit: &ctx.name,
-                    subject: &pending.msg.subject,
-                    attempts,
-                    error: &error,
-                    payload: pending.rest.as_deref().unwrap_or(&pending.msg.data),
-                    version: "",
-                    trace: Some(&pending.carried),
-                    message,
-                    consumer: self.durable,
-                    stored: pending.delivery.as_ref().and_then(|d| d.stored),
-                    carried: &pending.kept,
-                }),
+                true => {
+                    let died = Died {
+                        unit: &ctx.name,
+                        subject: &pending.msg.subject,
+                        attempts,
+                        error: &error,
+                        payload: pending.rest.as_deref().unwrap_or(&pending.msg.data),
+                        version: "",
+                        trace: Some(&pending.carried),
+                        message,
+                        consumer: self.durable,
+                        stored: pending.delivery.as_ref().and_then(|d| d.stored),
+                        carried: &pending.kept,
+                    };
+                    match &id {
+                        Some(id) => to_dlq_once(self.js, &died, id).map(|_| ()),
+                        None => to_dlq(self.js, &died),
+                    }
+                }
                 false => Err("the connection to the bus is down".to_string()),
             };
             let Err(e) = tried else { break true };
@@ -1498,6 +1507,40 @@ mod live {
             let letter: serde_json::Value = serde_json::from_slice(&letter.data).unwrap();
             assert_eq!(letter["original_subject"], format!("{root}.a.b"), "batched: {batched}");
         }
+    }
+
+    // A message whose letter is written comes again, as when its ack is lost:
+    // one letter. A replay is a message of its own, and a letter that was
+    // removed is written again.
+    #[test]
+    #[ignore]
+    fn a_dead_letter_of_a_message_is_written_once_while_the_queue_holds_it() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let server = Server::start();
+        let (hops, running) = (Arc::new(Hops::default()), Arc::new(AtomicBool::new(true)));
+        let ctx = sink(&server, "again_t", json!({}), &running, &hops);
+        let js = ctx.jetstream().unwrap();
+        let _ = js.purge_stream("VEJAS_DLQ");
+        js.publish("vx.g.in", "bad").unwrap();
+        // every message of the subject, from the first: how many letters then
+        let read_all = |messages: usize| {
+            running.store(true, Ordering::SeqCst);
+            let _ = js.delete_consumer("VEJAS", &ctx.durable());
+            let before = hops.0.lock().unwrap().len();
+            std::thread::scope(|scope| {
+                let consumer = scope.spawn(|| ctx.consume("vx.g.in", |_, _| Err(Failed::Lasting("HTTP 400".into()))));
+                assert!(comes(|| hops.0.lock().unwrap().len() == before + messages));
+                running.store(false, Ordering::SeqCst);
+                consumer.join().unwrap().unwrap();
+            });
+            letters(&js)
+        };
+        assert_eq!(read_all(1), 1);
+        assert_eq!(read_all(1), 1, "the same message again");
+        js.publish_replay("vx.g.in", "bad", &crate::trace::Hop::begin(None).context(), &ctx.name, Some(1)).unwrap();
+        assert_eq!(read_all(2), 2, "its replay has a letter of its own");
+        js.purge_stream("VEJAS_DLQ").unwrap();
+        assert_eq!(read_all(2), 2, "removed, then the same messages again");
     }
 
     // While its system is down, a sink keeps what it has in hand from every

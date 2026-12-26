@@ -91,8 +91,8 @@ Vėjas is the old Baltic god of the wind. Wind moves things without anyone
 drawing the route.
 
 - **Runtime** — one Rust binary. Runs VejasScript flows in-process (a durable
-  NATS consumer + the interpreter per flow), hot-reloads on edit, serves the
-  panel and the MCP server. No Python, no subprocess. (ADR-0001, ADR-0009)
+  NATS consumer + the interpreter per flow), reloads a changed file on
+  `POST /reload`, serves the panel and the MCP server. No Python, no subprocess. (ADR-0001, ADR-0009)
 - **Transport** — NATS with JetStream, the only infrastructure dependency
   (persistence, KV, object store). Two containers, one `docker compose up`.
   (ADR-0002)
@@ -160,8 +160,9 @@ drawing the route.
 ## Build and run
 
 `docker compose up` runs the last release's image, `ghcr.io/cpoder/vejas-runtime`;
-`docker compose up --build` builds this checkout instead. A Linux x86_64 binary is
-on [Releases](https://github.com/cpoder/vejas/releases/latest).
+`docker compose up --build` builds this checkout instead. The bus keeps its data in
+the volume `bus`, which `docker compose down` leaves and `down -v` removes. A Linux
+x86_64 binary is on [Releases](https://github.com/cpoder/vejas/releases/latest).
 
 Develop and test:
 

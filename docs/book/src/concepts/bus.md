@@ -1,7 +1,10 @@
 # The bus
 
 NATS with JetStream is the **only** infrastructure (ADR-0002). Not "the
-message broker among other services" — the entire platform substrate:
+message broker among other services" — the entire platform substrate. It runs
+on nats-server 2.10.25 or newer: an older one can pass over dead letters that
+it holds, and the runtime says so in its log. `bus.server` of `/topology` gives
+the version of the server.
 
 - **Transport & persistence.** Every event between units crosses a
   JetStream stream (`VEJAS`, subjects `vx.>`). A hop is acknowledged only
@@ -26,6 +29,36 @@ subjects. An **external connector in any language** is a first-class
 citizen by following the same rules on the same bus — publish JSON on
 `vx.<domain>.<name>`, consume with a durable, ack after your side effect.
 The full contract: [Subjects reference](../reference/subjects.md).
+
+## What the bus keeps
+
+The messages, the offsets, the dead letters, the versions, the proposals and the
+audit are files of `nats-server`, in the directory it is given: `-sd /data`, or
+`store_dir` in its configuration. Given none, it writes under `/tmp`, and warns in
+its log that a reboot could lose them. In a container that directory is a
+volume, as in the repository's `docker-compose.yml`.
+
+| What happens | What the bus has afterwards |
+|---|---|
+| The runtime is killed | everything |
+| `nats-server` is killed, or starts again | everything it acknowledged |
+| Its container is made again | everything when the directory is on a volume, nothing otherwise |
+| The machine loses its power, or its system stops dead | everything but the last two minutes at most, messages answered `202` among them; a message settled in that time can come again |
+| The disk is lost | what you copied elsewhere: `nats stream backup`, or the directory while the server is stopped |
+
+The two minutes are how often `nats-server` asks the disk to keep what it wrote,
+its `sync_interval`. `always` asks it for each message before it is acknowledged:
+
+```text
+jetstream {
+  store_dir: "/data"
+  sync_interval: "always"
+}
+```
+
+[NATS's documentation](https://docs.nats.io/running-a-nats-service/configuration#jetstream-server-settings)
+puts one server at a few hundred messages a second then. A shorter interval,
+`"10s"`, is between the two.
 
 ## Delivery contract
 
