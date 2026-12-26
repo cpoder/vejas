@@ -414,13 +414,21 @@ case "$got" in "1 "*"the stream let go of it before its next run"*) ok "a dead l
 [ "$(ids div)" = 7 ] && ok "with its payload" || ko "payload: $(ids div)"
 stop
 
+echo "== a stop with a message that the stream still holds: it is said"
+fails_one holds 60
+div 1
+until_true 5 log "cannot divide"
+halt
+log "the units did not finish messages" && log "(messages: 1)" && ok "said, with the count" || ko "nothing said of what is left"
+stop
+
 echo "== a stop with the bus away: what is left is said"
 fails_one gone
 div 1
 until_true 5 log "cannot divide"
 kill $NP; wait $NP 2>/dev/null; NP=""
 halt
-log "are left to the bus, which does not answer" && ok "said, with the count" || ko "nothing said of what is left"
+log "the units did not finish messages" && log "(messages: 1)" && ok "said, with the count" || ko "nothing said of what is left"
 stop
 
 [ $fail -eq 0 ] && echo "PASS" || { echo "FAIL"; grep -E 'waits|let go|held|error' "$S/rt.log" | head -20; }

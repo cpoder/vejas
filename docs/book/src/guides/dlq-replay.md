@@ -136,15 +136,19 @@ ends with `the stream let go of it before its next run`, or `before its next
 delivery` for a sink, after why the message was left. With no reason known it
 says `the stream let go of it before it was run`, or `before it was sent`. In a
 cluster it adds that another instance may have run it: an instance sees that
-another acked a message only while the stream still holds it. What is kept goes
-with its messages: a unit whose file is renamed takes it to its new name, and
-what a removed unit left is kept for a minute, for the unit if it comes back.
+another acked a message only once all that came before it is acked too, and
+while the stream still holds it. What is kept goes with its messages: a unit
+whose file is renamed takes it to its new name, and what a removed unit left is
+kept for a minute, for the unit if it comes back.
 
-The runtime keeps 16 MiB of payloads at most. Past that, a message that the
-stream lets go of is counted in a line of the log, with no letter. What a unit
-had in hand or had left when the runtime is killed, or stops while the bus is
-away, is not looked at (for a stop, the log gives the count). Nor is the hand
-of a sink whose request is still under way a second into a stop.
+The runtime keeps 16 MiB of payloads and headers at most. Past that, a message
+that the stream lets go of is counted in a line of the log, with no letter. At a
+stop, what is still kept is a line of the log with its count: the bus gives
+those messages again at the next start if the stream still holds them, else they
+are lost. While no runtime runs, nothing sees what the stream lets go of: what
+was in hand at the stop is said by its log, by count; what waited is not. What a
+unit had in hand when the runtime is killed is not said, nor is the hand of a
+sink whose request is still under way a second into a stop.
 
 ## When the queue refuses a letter
 

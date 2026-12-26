@@ -30,8 +30,8 @@ pub enum Kind {
     Rule,
 }
 
-/// The payloads a process keeps at most. Past it an entry keeps none, and its
-/// loss is a line of the log in place of a letter.
+/// The bytes of payloads and headers a process keeps at most. Past it an entry
+/// keeps neither, and its loss is a line of the log in place of a letter.
 const MOST_BYTES: usize = 16 << 20;
 const EVERY: Duration = Duration::from_secs(5);
 /// What a removed unit left goes at the first look that the bus answers this
@@ -45,31 +45,40 @@ const WRITTEN: usize = 4096;
 /// another time for one stream.
 const BEFORE_MADE: i64 = 5_000_000_000;
 
-/// The bytes of one payload, counted against [`MOST_BYTES`] until dropped.
-struct Payload(Vec<u8>);
+/// The payload and headers of one message, counted against [`MOST_BYTES`]
+/// until dropped.
+struct Copied {
+    payload: Vec<u8>,
+    headers: Option<HeaderMap>,
+    bytes: usize,
+}
 
 static HELD: AtomicUsize = AtomicUsize::new(0);
 
-impl Payload {
+impl Copied {
     /// A copy: the client's `Bytes` can hold its whole read buffer.
-    fn copy(data: &[u8]) -> Option<Payload> {
-        let fits = |held: usize| Some(held + data.len()).filter(|&held| held <= MOST_BYTES);
+    fn of(data: &[u8], headers: Option<&HeaderMap>) -> Option<Copied> {
+        let values = |(name, values): (&async_nats::HeaderName, &Vec<async_nats::HeaderValue>)| {
+            let name: &str = name.as_ref();
+            values.iter().map(|value| name.len() + value.as_str().len()).sum::<usize>()
+        };
+        let bytes = data.len() + headers.map_or(0, |headers| headers.iter().map(values).sum());
+        let fits = |held: usize| Some(held + bytes).filter(|&held| held <= MOST_BYTES);
         HELD.fetch_update(Ordering::SeqCst, Ordering::SeqCst, fits).ok()?;
-        Some(Payload(data.to_vec()))
+        Some(Copied { payload: data.to_vec(), headers: headers.cloned(), bytes })
     }
 }
 
-impl Drop for Payload {
+impl Drop for Copied {
     fn drop(&mut self) {
-        HELD.fetch_sub(self.0.len(), Ordering::SeqCst);
+        HELD.fetch_sub(self.bytes, Ordering::SeqCst);
     }
 }
 
 struct Entry {
     subject: String,
-    headers: Option<HeaderMap>,
     /// None when the process held too much to keep it.
-    payload: Option<Payload>,
+    copied: Option<Copied>,
     consumer: String,
     version: String,
     delivered: i64,
@@ -314,8 +323,7 @@ impl Left {
             state.entries.remove(&mark);
             let entry = Entry {
                 subject: msg.subject.clone(),
-                headers: msg.headers().cloned(),
-                payload: Payload::copy(&msg.data),
+                copied: Copied::of(&msg.data, msg.headers()),
                 consumer: msg.consumer().unwrap_or_default().to_string(),
                 version: state.version.clone(),
                 delivered: delivery.delivered,
@@ -387,20 +395,15 @@ impl Left {
                 _ => return true,
             }
         };
-        let mut answered = true;
         for consumer in consumers {
             if !js.connected() {
                 return false;
             }
             // the floor first: it passes over what the stream let go of too
-            let Ok(info) = js.consumer_info_if_any(&self.stream, &consumer) else {
-                answered = false;
-                continue;
-            };
-            let Ok(Some(fill)) = js.stream_fill(&self.stream) else {
-                answered = false;
-                continue;
-            };
+            // a request with no answer ends the look, so that a run which waits
+            // for it waits for one at most; the next look tries again
+            let Ok(info) = js.consumer_info_if_any(&self.stream, &consumer) else { return false };
+            let Ok(Some(fill)) = js.stream_fill(&self.stream) else { return false };
             let seen = Seen::of(info.as_ref().map_or(0, bus::consumer_floor), &fill);
             let mut due = Vec::new();
             {
@@ -426,7 +429,7 @@ impl Left {
                 }
             }
         }
-        answered
+        true
     }
 
     /// Write the letter of the entry at `mark`, if it is there still. False
@@ -436,7 +439,7 @@ impl Left {
             let mut state = locked(&self.state);
             let Some(entry) = state.entries.remove(&mark) else { return true };
             self.some.store(!state.entries.is_empty(), Ordering::SeqCst);
-            if entry.payload.is_none() {
+            if entry.copied.is_none() {
                 LOST.fetch_add(1, Ordering::SeqCst);
                 *locked(&LOST_LAST) = self.unit.clone();
                 return true;
@@ -447,7 +450,8 @@ impl Left {
             entry
         };
         let error = error_of(self.kind, entry.why.as_deref(), crate::lease::clustered());
-        let header = |name| entry.headers.as_ref().and_then(|headers| bus::header(headers, name));
+        let Some(copied) = entry.copied.as_ref() else { return true };
+        let header = |name| copied.headers.as_ref().and_then(|headers| bus::header(headers, name));
         let traced = header(trace::TRACEPARENT)
             .and_then(|parent| trace::Context::parse(parent, header(trace::TRACESTATE)))
             .unwrap_or_else(|| trace::Context::of_place(&self.stream, entry.made.or(made).unwrap_or(0), mark.seq));
@@ -458,13 +462,13 @@ impl Left {
             subject: &entry.subject,
             attempts: entry.delivered,
             error: &error,
-            payload: entry.payload.as_ref().map_or(&[], |payload| &payload.0),
+            payload: &copied.payload,
             version: &entry.version,
             trace: Some(&traced),
             message: Some(entry.replay_of.unwrap_or(mark.seq)),
             consumer: &entry.consumer,
             stored: mark.stored,
-            carried: &bus::envelope_of(entry.headers.as_ref()),
+            carried: &bus::envelope_of(copied.headers.as_ref()),
         };
         let says = match self.kind {
             Kind::Sink => format!("[{}]", self.unit),
@@ -645,16 +649,19 @@ pub fn last_look(within: Duration) {
     }
     let (done, told) = std::sync::mpsc::channel();
     let looks = thread::Builder::new().name("left-end".into()).spawn(move || {
-        let answered = look_at_all();
+        look_at_all();
         say_lost(true);
-        let _ = done.send(answered);
+        let _ = done.send(());
     });
-    let answered = looks.is_ok() && told.recv_timeout(until.saturating_duration_since(Instant::now())) == Ok(true);
+    if looks.is_ok() {
+        let _ = told.recv_timeout(until.saturating_duration_since(Instant::now()));
+    }
+    // held by the stream, past the stop's time, or the bus did not answer
     let kept: usize = units().iter().map(|left| locked(&left.state).entries.len()).sum();
-    if !answered && kept > 0 {
+    if kept > 0 {
         eprintln!(
-            "[vejas] messages that the units did not finish are left to the bus, which does not answer: it gives \
-             them again if its stream still holds them (messages: {kept})"
+            "[vejas] the units did not finish messages that they were given: the bus gives them again at the next \
+             start if its stream still holds them, else they are lost (messages: {kept})"
         );
     }
 }
@@ -722,8 +729,7 @@ mod tests {
     fn entry(subject: &str) -> Entry {
         Entry {
             subject: subject.into(),
-            headers: None,
-            payload: None,
+            copied: None,
             consumer: "former".into(),
             version: String::new(),
             delivered: 1,
@@ -909,11 +915,17 @@ mod tests {
     #[test]
     fn a_process_keeps_16_mib_of_payloads_at_most() {
         let half = vec![0; MOST_BYTES / 2];
-        let (one, two) = (Payload::copy(&half), Payload::copy(&half));
-        assert!(one.is_some() && two.is_some() && Payload::copy(b"x").is_none());
+        let copy = |data: &[u8]| Copied::of(data, None);
+        let (one, two) = (copy(&half), copy(&half));
+        assert!(one.is_some() && two.is_some() && copy(b"x").is_none());
         drop(one);
-        assert!(Payload::copy(b"x").is_some());
+        assert!(copy(b"x").is_some());
+        // the headers count too
+        let mut headers = HeaderMap::new();
+        headers.insert("h", "v".repeat(MOST_BYTES / 2).as_str());
+        assert!(Copied::of(b"", Some(&headers)).is_none());
         drop(two);
+        assert!(Copied::of(b"", Some(&headers)).is_some());
         assert_eq!(HELD.load(Ordering::SeqCst), 0);
     }
 
@@ -1021,6 +1033,18 @@ mod tests {
         fill(5);
         left.look(false);
         assert_eq!(letters(&js, "panic").len(), 1);
+
+        // a request with no answer ends the look: nothing answers for a
+        // consumer of that name, and the one behind it is not asked
+        let (puller, left, subject) = unit("unasked");
+        publish(&subject, "one");
+        drop(one(&puller).expect("the message"));
+        fill(5);
+        let other = MessageMark { seq: u64::MAX, stored: None };
+        let nobody = Entry { consumer: "no.one".into(), ..entry(&subject) };
+        locked(&left.state).entries.insert(other, nobody);
+        assert!(!left.look(false) && letters(&js, "unasked").is_empty());
+        forget("unasked");
 
         // what the puller's inbox still holds as it goes
         let (puller, left, subject) = unit("inbox");
