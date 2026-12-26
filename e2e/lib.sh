@@ -8,7 +8,8 @@
 # fixed port calls it before it starts anything, and stops when it fails:
 #   ports_free 4270 8740 || exit 1
 # On a taken port the script's own server cannot bind, and the script would
-# talk to whatever listens there, a demo on the same machine for one.
+# talk to whatever listens there, a demo on the same machine for one. A fixed
+# port is below 32768: from there on Linux gives them out to connections.
 ports_free() {
   local port taken=()
   for port in "$@"; do

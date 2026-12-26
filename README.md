@@ -50,7 +50,7 @@ Interfaces still move fast. Start here: **[the documentation](https://vejas.dev/
 |---|---|
 | From spawn to a flow running | 10.9 ms |
 | Memory under load | 10 MB |
-| Binary, v0.8.0 | 12.2 MB |
+| Binary, v0.9.0 | 25.9 MB |
 
 The method and the other numbers are in [bench/README.md](bench/README.md).
 
