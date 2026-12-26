@@ -213,6 +213,8 @@ there. A letter written by an earlier version has no `masked`.
   stays, and the answer's `errors` says why: its unit is no longer declared,
   or no longer reads that subject. The letter of a unit whose file was renamed
   goes to it under its new name, unless a file gives the former name again.
+  When several units had that name in turn, it goes to the one that had it when
+  the message died.
   An `emit` letter goes back on its subject for every reader, since no reader
   has had it.
 - Several letters go back in the order their events first came on the bus,
