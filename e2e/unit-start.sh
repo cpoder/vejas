@@ -16,7 +16,8 @@
 #   U7 shared   a flow that two instances run is given the past: each message
 #               once between them
 #   U8 letters  a sink renamed while replayed letters wait for its system
-#               gets them; a letter replayed after goes to it
+#               gets them, also when a new file has its former name since; a
+#               letter replayed after goes to it
 #   U9 waits    an http-out that cannot start yet, a secret that is missing or
 #               a setting that is refused: what comes meanwhile is sent once it
 #               runs, also after a restart of the process
@@ -230,9 +231,9 @@ echo "U8 letters of a sink that is renamed"
 # what the sink still has to send goes first
 for _ in $(seq 400); do matches -F '"n":303' < "$S/sink" && break; sleep 0.1; done
 : > "$S/sink"; : > "$S/refuse"
-publish 161 163
-read -r one two three <<< "$(letters connector:rows 3)"
-[ -n "${three:-}" ] && ok "three letters" || ko "letters: ${one:-} ${two:-}"
+publish 161 164
+read -r one two three four <<< "$(letters connector:rows 4)"
+[ -n "${four:-}" ] && ok "four letters" || ko "letters: ${one:-} ${two:-} ${three:-}"
 rm "$S/refuse"; : > "$S/down"
 sleep 2
 : > "$S/flow"
@@ -240,8 +241,12 @@ for seq in "$one" "$two"; do
   case $(replay "$seq") in *'"replayed":1'*) ;; *) ko "letter $seq not replayed" ;; esac
 done
 sleep 2
-mv "$R/connectors/rows.vjs" "$R/connectors/lines.vjs"; reload
-for _ in $(seq 100); do matches -F "connector:lines goes on where connector:rows stopped, whose text it has" < "$S/rt.log" && break; sleep 0.1; done
+# until the log says once more what it said N times: more N TEXT
+more() { for _ in $(seq 100); do [ "$(grep -c -F "$2" "$S/rt.log")" -gt "$1" ] && return 0; sleep 0.1; done; ko "not said again: $2"; }
+took="connector:lines goes on where connector:rows stopped, whose text it has" n=$(grep -c -F "$took" "$S/rt.log")
+mv "$R/connectors/rows.vjs" "$R/connectors/lines.vjs"; reload; more "$n" "$took"
+: > "$S/new"
+printf 'driver "exec-sink"\nCMD = "cat >> %s; echo >> %s"\nSUBJECT = "vxu.in"\n' "$S/new" "$S/new" > "$R/connectors/rows.vjs"; reload; more 1 "connector:rows is new on the bus"
 rm "$S/down"
 wait_lines "$S/sink" 2 && sleep 3
 each "$S/sink" 161 162 && ok "the renamed sink got the replays" || ko "the renamed sink got $(grep -o '"n": *[0-9]*' "$S/sink" | tr '\n' ' ')"
@@ -250,6 +255,12 @@ answer=$(replay "$three")
 case $answer in *'"replayed":1'*) ok "a letter of the former name is replayed" ;; *) ko "$answer" ;; esac
 wait_lines "$S/sink" 1 && sleep 2
 each "$S/sink" 163 163 && ok "and goes to the renamed sink" || ko "the renamed sink got $(grep -o '"n": *[0-9]*' "$S/sink" | tr '\n' ' ')"
+[ -s "$S/new" ] && ko "the new sink got $(grep -o '"n": *[0-9]*' "$S/new" | tr '\n' ' ')" || ok "the new sink with the former name got none"
+rm "$R/connectors/rows.vjs"; reload
+: > "$S/sink"
+case $(replay "$four") in *'"replayed":1'*) ;; *) ko "letter $four not replayed" ;; esac
+wait_lines "$S/sink" 1 && sleep 2
+each "$S/sink" 164 164 && ok "a letter of a name that no file gives goes there too" || ko "the renamed sink got $(grep -o '"n": *[0-9]*' "$S/sink" | tr '\n' ' ')"
 [ "$(grep -c '"n"' "$S/flow")" = 0 ] && ok "the flow ran none of them" || ko "the flow: $(grep -c '"n"' "$S/flow") runs"
 mv "$R/connectors/lines.vjs" "$R/connectors/rows.vjs"; reload; sleep 3
 

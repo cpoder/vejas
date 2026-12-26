@@ -1444,7 +1444,7 @@ impl Message {
     /// or in the unit that had that name before.
     pub fn replay_elsewhere(&self, unit: &str) -> bool {
         let stored = || self.reply.as_deref().and_then(parse_ack_subject).and_then(|delivery| delivery.stored);
-        self.replay_for().is_some_and(|u| u != unit && crate::durable::now_called(u, stored()).as_deref() != Some(unit))
+        self.replay_for().is_some_and(|of| crate::durable::now_called(of, stored()).as_deref().unwrap_or(of) != unit)
     }
 
     /// The consumer that gave the message out, as its ack names it.

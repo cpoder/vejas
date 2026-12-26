@@ -23,14 +23,17 @@ renamed or moved into a package.
    digest of its unit's text, without comment lines and blank lines, and the
    unit's name. A unit that no file gives any more is known by its consumers
    that carry the new unit's text: when they read the new unit's subjects, it
-   starts where they stand. They are deleted when nobody reads them; while
-   another instance may, they stay, the log says so, and they say which unit
-   went on from them (`vejas_now`): a deploy taken back goes on where the
-   furthest of its names stopped, not where they were left. Files that give
-   both names end the tie: they are two units from then on, also when one of
-   them goes or is renamed. The new unit's consumers say its former names, and
+   starts where they stand. All that the former unit has is deleted when nobody
+   reads it; while another instance may, it stays, the log says so, and its
+   consumers say which unit went on from them (`vejas_now`): a deploy taken
+   back goes on where the furthest of its names stopped, not where they were
+   left. What a unit is to a name is asked of all its consumers, also those of
+   a subject that it does not read any more. Files that give both names end the
+   tie: they are two units from then on, also when one of them goes or is
+   renamed. The new unit's consumers say its former names, and
    until when it had each (`vejas_was`): it takes the replays and the dead
-   letters that those names left in its time, while no file gives them.
+   letters that those names left in its time, and a new unit under one of them
+   those of its own.
 3. **The past is asked for.** `POST /units/start` gives a flow, a sink or a
    rule without state what its subjects hold from the first message, a
    sequence or a time on.
