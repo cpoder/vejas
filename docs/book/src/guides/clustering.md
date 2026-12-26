@@ -43,10 +43,14 @@ unit and stands by again; the line says whether the key aged out, that
 another instance wrote it, what the bus answered, or that no renewal came
 back in time) and `lease renewed late` (a renewal came back more than half
 the TTL after the one before it: the instance stalled, or the bus was slow,
-and it came close to losing it). An instance whose renewals stop coming back
-counts its lease lost a fifth of the TTL before its key could age out, 8 s
-after the last renewal at the default TTL, error or not: cut off from the
-bus, it stops before another instance can take the unit. A renewal goes out
+and it came close to losing it). A renewal refused because another instance
+wrote the key, or the key aged out, loses the lease at once. After any other
+error it is tried again every second. An instance whose renewals stop coming
+back, or keep failing, counts its lease lost a fifth of the TTL before its key
+could age out, 8 s after the last renewal that was stored at the default TTL,
+error or not: cut off from the bus, it is told to stop before another instance
+can take the unit. What an `exec` command prints after that is not published.
+A renewal goes out
 once the one before it is back, so on a bus that answers every write late,
 each answer must come back within about 0.4 TTL, 4 s at the default. Past
 that an instance loses its lease though its writes land, and the unit moves:
@@ -206,3 +210,46 @@ A singleton source is single by *correctness*, not capacity. When one
 getter is a bottleneck, **partition**: one manifest per key range (e.g. one
 Kafka consumer per partition set, each its own offset key). Ordered by
 default; throughput is a choice you make on purpose.
+
+## A bus of three servers
+
+A NATS cluster of three servers with JetStream goes on when one of them is
+lost. In order:
+
+1. Give every runtime the three of them:
+   `NATS_URL=nats://a:4222,nats://b:4222,nats://c:4222`. With one name, a
+   runtime starts only if that server is up.
+2. Give the streams three replicas. Vejas makes each stream, bucket and store
+   with one, and keeps the count that it finds. Before the first messages come,
+   start Vejas once on the empty bus, stop it, and raise what it made. On a bus
+   that is Vejas's alone:
+
+   ```sh
+   for s in $(nats -s "$NATS_URL" stream ls --all --names); do
+     nats -s "$NATS_URL" stream edit "$s" --replicas 3 --force
+   done
+   ```
+
+   Run it in a terminal: the `nats` command asks before it edits the stream of
+   a bucket, and the answer is `y`. Wait until `nats stream info` shows the
+   three replicas of each one current, then two minutes more, and start the
+   runtimes.
+3. Four kinds of stream are made only when they are first used, with one
+   replica: `<stream>_DLQ` (the first dead letter), `<stream>_AUDIT` (the first
+   audited action), `KV_<stream>_RUNS`, and one `KV_<stream>_SEEN_<flow>_<hash>`
+   for each flow that uses `seen`. So is a store that no unit used at that
+   first start, such as `KV_<stream>_OFFSETS` or `OBJ_<stream>_DETECT_STATE`.
+   Raise each one when it is there, as any stream in use:
+
+   ```sh
+   nats -s "$NATS_URL" stream edit <stream>_DLQ --replicas 3
+   ```
+
+   Wait until `nats stream info` shows the three current, then some minutes
+   more, before you stop a server.
+4. What a lost server costs. Units go on after about 10 s when one server is
+   lost. It takes about half a minute when that server is the one a runtime was
+   connected to and its machine vanished without closing the connection. With
+   two servers lost nothing goes on until one of them is back. A message whose
+   runs all fall in an outage is a dead letter, to
+   [replay](dlq-replay.md).

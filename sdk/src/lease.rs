@@ -48,10 +48,12 @@
 //! Every key of a share has a dot and no key of a singleton has one, so a key
 //! of the one never names the other.
 //!
-//! A holder learns of most losses from a renewal's error. One whose renewals
-//! stop coming back, error or not, counts its lease lost a fifth of a TTL
-//! before its key could age out (`Inner::deadline`): a holder cut off from
-//! the bus stops before another instance can take its part. A renewal goes
+//! A holder learns of most losses from a renewal refused on its revision. Any
+//! other error says nothing of the key, and the renewal is tried again. A
+//! holder whose renewals stop coming back, or keep failing, counts its lease
+//! lost a fifth of a TTL before its key could age out (`Inner::deadline`): a
+//! holder cut off from the bus stops before another instance can take its
+//! part. A renewal goes
 //! out once the one before it is back, so on a bus that answers every write
 //! late the renewals go out back to back, and two answers must fit in the
 //! deadline: each must come back within about 0.4 TTL, 4 s at the default TTL
@@ -733,7 +735,9 @@ impl Share {
     }
 
     /// Renew `held` now, before a commit: the fence. False if the lease is
-    /// lost; the owner then commits nothing.
+    /// lost; the owner then commits nothing. While the bus answers with an
+    /// error that says nothing of the key, it is asked again, until the
+    /// lease's deadline at the latest.
     ///
     /// A fence costs one write of the part's key, and a message to the watch
     /// of every member: commit at a pace that keeps those in proportion. It
@@ -742,36 +746,43 @@ impl Share {
     /// commit must stay harmless (an offset that moves back, a duplicate).
     pub fn renew(&self, held: Held) -> bool {
         let inner = &self.inner;
-        // Past its deadline, after a stall, a part is lost before any write:
-        // another instance may hold its key now (`Inner::renewed`).
-        let overdue = inner.overdue(Instant::now());
-        if !overdue.is_empty() {
-            inner.state().unsaid.extend(overdue);
-        }
-        let (state, revision) = inner.claim(inner.state(), held);
-        drop(state);
-        let Some(revision) = revision else { return false };
-        let fence = Fence { inner, held };
-        let sent = Instant::now();
-        let result = inner.kv.update(&inner.keys.part(held.part), inner.id.as_bytes(), revision);
-        fence.done();
-        let (held_still, undo) = {
-            let mut state = inner.state();
-            match inner.renewed(&mut state, held, sent, result) {
-                Renewed::Held => (true, None),
-                Renewed::Lost(lost, revision) => {
-                    // said by the thread, which names the holder from its view
-                    state.unsaid.push(lost);
-                    (false, revision)
-                }
-                Renewed::NotHeld(revision) => (false, revision),
+        loop {
+            // Past its deadline, after a stall, a part is lost before any
+            // write: another instance may hold its key now (`Inner::renewed`).
+            let overdue = inner.overdue(Instant::now());
+            if !overdue.is_empty() {
+                inner.state().unsaid.extend(overdue);
             }
-        };
-        inner.idle.notify_all();
-        if let Some(revision) = undo {
-            inner.undo(inner.keys.part(held.part), revision);
+            let (state, revision) = inner.claim(inner.state(), held);
+            drop(state);
+            let Some(revision) = revision else { return false };
+            let fence = Fence { inner, held };
+            let sent = Instant::now();
+            let result = inner.kv.update(&inner.keys.part(held.part), inner.id.as_bytes(), revision);
+            fence.done();
+            let (answer, undo) = {
+                let mut state = inner.state();
+                match inner.renewed(&mut state, held, sent, result) {
+                    Renewed::Held => (Some(true), None),
+                    Renewed::Again => (None, None),
+                    Renewed::Lost(lost, revision) => {
+                        // said by the thread, which names the holder from its view
+                        state.unsaid.push(lost);
+                        (Some(false), revision)
+                    }
+                    Renewed::NotHeld(revision) => (Some(false), revision),
+                }
+            };
+            inner.idle.notify_all();
+            if let Some(revision) = undo {
+                inner.undo(inner.keys.part(held.part), revision);
+            }
+            if let Some(held_still) = answer {
+                return held_still;
+            }
+            // cut short when the thread finds the part lost
+            drop(inner.idle.wait_timeout_while(inner.state(), RETRY, |state| state.holds(held)));
         }
-        held_still
     }
 
     /// Release `held`, once its owner has stopped it and committed. Nothing
@@ -964,6 +975,9 @@ struct Part {
     failing: Option<Instant>,
     /// A write of its key is on the bus: no other starts before it is back.
     busy: bool,
+    /// The renewal that failed since the last that came back, saying nothing
+    /// of the key: when, and the bus's error.
+    failed: Option<(Instant, String)>,
     /// Taken above this instance's share, for another instance's mark, and
     /// its work has not succeeded here yet: it counts in no share, and goes
     /// to a live member without a mark on it that has room (amendment A).
@@ -1079,9 +1093,9 @@ impl Outs {
 /// A part whose renewal failed.
 struct Lost {
     index: u32,
-    /// From the last renewal to the failure.
+    /// From the last renewal to the loss.
     after: Duration,
-    /// The bus's error; None when no renewal came back by the deadline.
+    /// The bus's last error; None when no renewal came back by the deadline.
     error: Option<String>,
 }
 
@@ -1089,8 +1103,11 @@ struct Lost {
 enum Renewed {
     /// Still held, and renewed.
     Held,
-    /// The write failed, or went out past the part's deadline: the part is
-    /// lost, and its owner must stop it. Some revision when the write renewed
+    /// The write failed without a word of the key, before the deadline: the
+    /// part is held still, and its renewal is tried again.
+    Again,
+    /// The key is another's or gone, or the write failed or went out past the
+    /// part's deadline: the part is lost, and its owner must stop it. Some revision when the write renewed
     /// its key all the same: its sender deletes it.
     Lost(Lost, Option<u64>),
     /// The part is not held any more. Some revision when the write renewed
@@ -1294,7 +1311,8 @@ impl Inner {
                 return;
             }
             for (&index, part) in state.held.iter_mut() {
-                if !part.busy && now.duration_since(part.renewed) >= self.every() {
+                let paused = part.failed.as_ref().is_some_and(|(at, _)| now.duration_since(*at) < RETRY);
+                if !part.busy && !paused && now.duration_since(part.renewed) >= self.every() {
                     part.busy = true;
                     let held = Held { part: index, taken: part.taken };
                     what.push((Write::Renew(held), KvWrite::Update(self.keys.part(index), part.revision)));
@@ -1377,7 +1395,7 @@ impl Inner {
             for (sent, result, stored) in back {
                 match (sent.write, result) {
                     (Write::Renew(held), result) => match self.renewed(&mut state, held, sent.sent, result) {
-                        Renewed::Held | Renewed::NotHeld(None) => {}
+                        Renewed::Held | Renewed::Again | Renewed::NotHeld(None) => {}
                         Renewed::Lost(part, revision) => {
                             lost.push(part);
                             if let Some(revision) = revision {
@@ -1411,6 +1429,7 @@ impl Inner {
                                 give_up: None,
                                 failing: None,
                                 busy: false,
+                                failed: None,
                                 above,
                             },
                         );
@@ -1484,7 +1503,8 @@ impl Inner {
                 .collect();
             for index in late {
                 if let Some(part) = state.held.remove(&index) {
-                    lost.push(Lost { index, after: now.duration_since(part.renewed), error: None });
+                    let error = part.failed.map(|(_, error)| error);
+                    lost.push(Lost { index, after: now.duration_since(part.renewed), error });
                 }
             }
         }
@@ -1535,9 +1555,10 @@ impl Inner {
         free
     }
 
-    /// A write of `held`'s key came back, sent at `sent`. An error means
-    /// another instance wrote the key since, or the bucket aged it out: the
-    /// part is lost, and its owner must stop it.
+    /// A write of `held`'s key came back, sent at `sent`. Refused on its
+    /// revision, another instance wrote the key since, or the bucket aged it
+    /// out: the part is lost, and its owner must stop it. Any other error says
+    /// nothing of the key: the part is held until its deadline.
     fn renewed(&self, state: &mut State, held: Held, sent: Instant, result: Result<u64, String>) -> Renewed {
         let index = held.part;
         let Some(part) = state.held.get_mut(&index).filter(|part| part.taken == held.taken) else {
@@ -1563,6 +1584,7 @@ impl Inner {
             Ok(revision) => {
                 part.revision = revision;
                 part.renewed = sent;
+                part.failed = None;
                 // from the write before it going out to this one coming back:
                 // the longest the key may have gone unwritten
                 let gap = last.elapsed();
@@ -1576,6 +1598,10 @@ impl Inner {
                     );
                 }
                 Renewed::Held
+            }
+            Err(error) if last_sequence(&error).is_none() && last.elapsed() < self.deadline() => {
+                part.failed = Some((Instant::now(), error));
+                Renewed::Again
             }
             Err(error) => {
                 state.held.remove(&index);
@@ -2306,6 +2332,73 @@ mod tests {
         assert!(!a.fence(), "past its deadline: lost");
         assert!(a.lost());
         a.share.pause(false);
+    }
+
+    /// What a renewal that came back does to a part, on the state alone: an
+    /// error that says nothing of the key keeps it, the next renewal that is
+    /// stored renews it, errors up to the deadline lose it with the last one,
+    /// and a refusal on the revision loses it at once.
+    #[test]
+    #[ignore]
+    fn an_error_that_says_nothing_of_the_key_keeps_the_part_until_its_deadline() {
+        let server = Server::start();
+        let bucket = bucket(&server, 3);
+        let no_stream = || Err("no stream found for given subject".to_string());
+        let taken = |key: &str| {
+            let lease = acquire_as(&bucket, key, "test", "A", || true).expect("A holds it");
+            lease.share.pause(true);
+            // a renewal on its way comes back
+            thread::sleep(Duration::from_millis(300));
+            let held = lease.share.running()[0];
+            (lease, held)
+        };
+        let renewed = |lease: &Lease, held: Held, result| {
+            let inner = &lease.share.inner;
+            let mut state = inner.state();
+            let outcome = inner.renewed(&mut state, held, Instant::now(), result);
+            (outcome, state.held.get(&0).map(|part| (part.revision, part.failed.is_some(), part.busy)))
+        };
+
+        let (a, held) = taken("unit_h");
+        let (outcome, part) = renewed(&a, held, no_stream());
+        assert!(matches!(outcome, Renewed::Again));
+        let revision = part.expect("held still").0;
+        assert_eq!(part, Some((revision, true, false)));
+        assert!(!a.lost());
+        let (outcome, part) = renewed(&a, held, Ok(revision + 1));
+        assert!(matches!(outcome, Renewed::Held));
+        assert_eq!(part, Some((revision + 1, false, false)));
+
+        assert!(matches!(renewed(&a, held, no_stream()).0, Renewed::Again));
+        thread::sleep(a.share.inner.deadline());
+        let lost = a.share.inner.overdue(Instant::now()).pop().expect("lost at the deadline");
+        assert_eq!(lost.error.as_deref(), Some("no stream found for given subject"));
+        assert!(a.lost());
+
+        let (b, held) = taken("unit_i");
+        let (outcome, part) = renewed(&b, held, Err("wrong last sequence: 9".to_string()));
+        assert!(matches!(outcome, Renewed::Lost(..)));
+        assert_eq!(part, None);
+        assert!(b.lost());
+    }
+
+    /// The bucket deleted under its holder, so that each renewal is answered
+    /// by an error that says nothing of the key: the fence asks again and says
+    /// false only at the deadline, and the line of the loss gives the error.
+    #[test]
+    #[ignore]
+    fn a_renewal_answered_by_an_error_is_tried_until_the_deadline() {
+        let server = Server::start();
+        let bucket = bucket(&server, 4);
+        let a = acquire_as(&bucket, "unit_j", "test", "A", || true).expect("A holds it");
+        let last = a.share.inner.state().held[&0].renewed;
+        bus::connect(&server.url()).unwrap().jetstream().delete_stream(&format!("KV_{}", bucket_name())).expect("the bucket deleted");
+        assert!(!a.fence(), "not held on an error");
+        assert!(last.elapsed() >= a.share.inner.deadline(), "asked again until the deadline: {:?}", last.elapsed());
+        assert!(a.lost());
+        until("the loss is said", Duration::from_secs(2), || !a.share.inner.said.lock().unwrap().is_empty());
+        let said = a.share.inner.said.lock().unwrap().join("\n");
+        assert!(said.contains("the bus did not take it ("), "{said}");
     }
 
     /// A bucket deleted while no instance holds the key: the instance that
