@@ -664,10 +664,10 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
         }
         // a public runtime makes no stream to answer a read: none yet is none
         (tiny_http::Method::Get, "/dlq") if public::on() && !dlq_exists() => {
-            respond(request, 200, json!({"dead_letters": []}).to_string(), "application/json")
+            respond(request, 200, json!({"dead_letters": [], "letters": 0}).to_string(), "application/json")
         }
         (tiny_http::Method::Get, "/dlq") => match dlq_list(if public::on() { public::DEAD_LETTERS_SHOWN } else { 200 }) {
-            Ok(l) => respond(request, 200, json!({"dead_letters": l}).to_string(), "application/json"),
+            Ok((l, letters)) => respond(request, 200, json!({"dead_letters": l, "letters": letters}).to_string(), "application/json"),
             Err(e) => respond(request, 500, e, "text/plain"),
         },
         (tiny_http::Method::Post, "/dlq/replay") => {

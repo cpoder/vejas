@@ -788,6 +788,8 @@ pub(crate) fn cut_at_stop(unit: &str, secs: u64) -> String {
         "(VEJAS_STOP_SECS): the message it runs is run again at the next start"
     } else if unit.starts_with("connector:") {
         "(VEJAS_STOP_SECS): the messages it has in hand come again after the ack wait, and may be written twice"
+    } else if unit.starts_with("dlq:") {
+        "(VEJAS_STOP_SECS): the audit does not say how many of its letters went"
     } else {
         "(VEJAS_STOP_SECS): no last snapshot, the next start replays what it acked since the snapshot before; \
          a unit without state has what it had in hand again after the ack wait"

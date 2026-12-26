@@ -28,6 +28,12 @@ for the bucket `<stream>_RUNS`, which the runtime now makes by itself
 or a root of its own, for
 [the deployment's names](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#two-deployments-on-one-bus).
 
+Update the bus's server with the runtime: nats-server 2.10.25 or newer. An
+older one can pass over dead letters that it holds, so that a list, a replay or
+a purge misses them; the runtime says so in its log as it starts. With the
+repository's `docker-compose.yml` it is `docker compose pull nats` and a
+restart, the data being in its volume (first time: see below).
+
 ## The bus of `docker-compose.yml`
 
 This is for a bus that the repository's `docker-compose.yml` runs. The file of
@@ -39,6 +45,7 @@ container again as it starts: take the data out before you take the file.
 docker compose stop
 docker compose cp nats:/tmp/nats/jetstream ./bus-data
 git pull                                    # brings the new docker-compose.yml
+docker compose pull nats                    # the newest server of the 2.10 line
 docker compose up --no-start
 docker compose cp ./bus-data nats:/data/jetstream
 docker compose up -d

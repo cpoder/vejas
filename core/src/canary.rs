@@ -452,6 +452,10 @@ pub(crate) fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Resu
                 if !running.load(Ordering::SeqCst) || !RUNNING.load(Ordering::SeqCst) {
                     break;
                 }
+                // the replay of another unit's letter: the flow does not run it
+                if m.replay_elsewhere(&flow) {
+                    continue;
+                }
                 let message = Message::of(&m.data);
                 if !message.runs_in(&current) && !message.runs_in(&candidate) {
                     continue;

@@ -417,7 +417,17 @@ fn main() {
         thread::spawn(move || serve_http(registry, root, addr));
     }
 
+    let mut server_judged = false;
     while RUNNING.load(Ordering::SeqCst) {
+        // once, as soon as the bus says which server it is
+        if !server_judged {
+            if let Some(version) = bus::server_version(&vejas_connector::bus_url!()) {
+                server_judged = true;
+                if let Some(line) = health::server_too_old(&version) {
+                    eprintln!("{line}");
+                }
+            }
+        }
         thread::sleep(Duration::from_millis(300));
         // what large messages left with the allocator, once they have passed
         if vejas_connector::large::due() {

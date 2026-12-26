@@ -174,13 +174,27 @@ there. A letter written by an earlier version has no `masked`.
 
 ## Seeing and replaying
 
-- Panel: the **To review** page; API: `GET /dlq`; agent: `vejas_dlq`.
+- Panel: the **To review** page; API: `GET /dlq`; agent: `vejas_dlq`. The list
+  holds the newest 200 letters, and `letters` beside it says how many the queue
+  holds; the page says it too, before it acts on all of them.
+- A replay or a purge of a unit's letters, or of all, takes `up_to`, a
+  sequence: a letter after it stays. The panel sends the newest sequence of the
+  list it shows, so a letter that came since waits to be seen.
 - Replay is **explicit** — `POST /dlq/replay` (`vejas_dlq_replay`), never
   automatic: if the logic was wrong, replaying before fixing just kills the
   message again. Purge (`/dlq/purge`) is equally explicit. Both are recorded
   in `<stream>_AUDIT` with the actor and the count; a replay's record says in
   `died_under` how many of its letters died under each version, for those that
   have one (a sink's letter has none).
+- A replay of several letters, and a purge that takes them one by one (a unit
+  whose letters share a subject with another's), write two records: one with
+  `"state": "begun"` and `letters`, how many were chosen, before the first
+  letter, and one with `"state": "done"` and `count` at the end. A runtime that
+  is told to stop ends the replay at the letter it is at: the record says
+  `done` with what was sent, the answer says in `left` how many it did not
+  take, and they stay. A `begun` with no `done` after it is a runtime that was
+  killed, or that lost the bus: what it sent is no longer in the queue, and the
+  rest still is, so compare `letters` with what the queue holds.
 - A request names its letters with exactly one of `{"seq": 5}` (one letter),
   `{"unit": "flow:orders"}` (a unit's) or `{"all": true}`. Anything else is
   refused: 400 on the routes, an error from the tools.

@@ -1,7 +1,10 @@
 # The bus
 
 NATS with JetStream is the **only** infrastructure (ADR-0002). Not "the
-message broker among other services" — the entire platform substrate:
+message broker among other services" — the entire platform substrate. It runs
+on nats-server 2.10.25 or newer: an older one can pass over dead letters that
+it holds, and the runtime says so in its log. `bus.server` of `/topology` gives
+the version of the server.
 
 - **Transport & persistence.** Every event between units crosses a
   JetStream stream (`VEJAS`, subjects `vx.>`). A hop is acknowledged only

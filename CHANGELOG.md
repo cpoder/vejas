@@ -590,6 +590,23 @@ e2e suites give the results they gave.
   could not be removed is listed in `errors`. The audit's record of a replay
   says under which versions its letters died (`died_under`).
 - A replay or a purge by unit reads that unit's letters, one at a time.
+- **The queue's letters are counted whole.** `GET /dlq` and `vejas_dlq` answer
+  `letters`, how many the queue holds, beside the 200 newest at most that they
+  list. A replay or a purge of a unit's letters, or of all, takes `up_to`, the
+  last sequence to touch. The review page says the true count, names it on its
+  buttons and before it acts on letters it does not show, and leaves those that
+  came after its list.
+- **A replay in two records.** A replay of several letters, and a purge that
+  takes them one by one, write `"state": "begun"` in the audit before the first
+  letter and `"state": "done"` at the end. A runtime told to stop ends the
+  replay there and answers how many letters are left (`left`).
+- A canary passes over the replay of another unit's dead letter, as its flow
+  does. `GET /graph`, `GET /surface` and their tools say in their pages that
+  they show the files of every package, whether or not they run.
+- **Update `nats-server` to 2.10.25 or newer.** An older one can pass over dead
+  letters that it holds. The runtime says so in its log as it starts, and
+  `/topology` gives the server's version in `bus.server`. With the repository's
+  `docker-compose.yml`: `docker compose pull nats`, then `docker compose up -d`.
 - A large batch of publishes waits for the stream's answers group by group.
 - **Two versions of a unit each read their own subjects, and lose none**, as
   in a rolling deploy: a flow whose `source` changes, a sink whose `SUBJECT`
