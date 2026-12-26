@@ -108,6 +108,19 @@ fn former(config: &Value) -> Former {
     config["metadata"]["vejas_was"].as_str().and_then(|said| serde_json::from_str(said).ok()).unwrap_or_default()
 }
 
+/// Read the former names that the consumers of `stream` say: another instance
+/// may have seen since that one is over.
+pub fn learn_names(js: &JetStream, stream: &str) -> Result<(), String> {
+    for info in js.consumers_if_allowed(stream)?.unwrap_or_default() {
+        let config = &info["config"];
+        let mark = config["metadata"]["vejas_text"].as_str().and_then(|mark| mark.split_once(' '));
+        if let Some((_, unit)) = mark {
+            add_former(was().entry(unit.to_string()).or_default(), unit, former(config));
+        }
+    }
+    Ok(())
+}
+
 /// Add to the former names of `unit` those of `more`, each until the later of
 /// the times said.
 fn add_former(names: &mut Former, unit: &str, more: Former) {
@@ -475,15 +488,16 @@ fn look(js: &JetStream, stream: &str, consumers: &[String]) -> Result<Looked, St
 /// taken back would find it and run again what came since. What is in hand
 /// there was given to the unit too, and an instance in a long run finds its
 /// consumer gone and goes on from the unit's. A name of which nothing is left
-/// was the unit's until now.
-fn drop_left(js: &JetStream, stream: &str, unit: &str, durable: &str, names: &mut Former, text: &str) {
-    if names.is_empty() || text.is_empty() {
+/// was the unit's until now. Not in the load that left them to another
+/// instance, which may hold for as long and asks for nothing then.
+fn drop_left(js: &JetStream, stream: &str, unit: &str, durable: &str, names: &mut Former, load: &Load) {
+    if names.is_empty() || load.text.is_empty() || left_to_another().get(unit) == Some(&load.at) {
         return;
     }
     let Ok(Some(all)) = no_longer_given(js, stream, unit, durable) else { return };
     let mut over: BTreeSet<String> = names.iter().filter(|(_, until)| until.is_none()).map(|(name, _)| name.clone()).collect();
     for (of, left) in all {
-        let consumers: Vec<String> = left.into_iter().filter(|c| c.text == text).map(|c| c.name).collect();
+        let consumers: Vec<String> = left.into_iter().filter(|c| c.text == load.text).map(|c| c.name).collect();
         if consumers.is_empty() || !names.contains_key(&of) {
             continue;
         }
@@ -555,7 +569,7 @@ fn took_over(js: &JetStream, stream: &str, unit: &str, GoesOn { from, of, consum
     } else {
         format!(
             ". {of} stays, another instance may still read it: both read what comes until that instance runs the new files. \
-             The next start of {unit} deletes its consumers once nobody reads them, and {} does it at once",
+             The next instance that loads {unit} deletes its consumers once nobody reads them, and {} does it at once",
             kept.join(", ")
         )
     };
@@ -631,6 +645,14 @@ static PLACED: Mutex<BTreeMap<(String, Vec<String>), Instant>> = Mutex::new(BTre
 
 fn placed() -> std::sync::MutexGuard<'static, BTreeMap<(String, Vec<String>), Instant>> {
     PLACED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The load in which each unit of this process went on from consumers that
+/// another instance may still read.
+static LEFT_TO_ANOTHER: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+
+fn left_to_another() -> std::sync::MutexGuard<'static, BTreeMap<String, Instant>> {
+    LEFT_TO_ANOTHER.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// What a unit was told once: the permission it lacks.
@@ -747,7 +769,7 @@ pub fn shared(
         there.values().for_each(|there| add_former(&mut names_before, unit, former(&there.config)));
         match &renamed {
             Some(on) => add_former(&mut names_before, unit, on.was.clone()),
-            None => drop_left(js, stream, unit, durable, &mut names_before, &load.text),
+            None => drop_left(js, stream, unit, durable, &mut names_before, load),
         }
         let before = listed(&names_before);
         let mut taken = false;
@@ -776,6 +798,9 @@ pub fn shared(
             continue;
         }
         if let Some(on) = renamed {
+            if !on.unread {
+                left_to_another().insert(unit.to_string(), load.at);
+            }
             took_over(js, stream, unit, on);
         }
         if let Some(from) = new {
@@ -1419,8 +1444,11 @@ mod tests {
         let until = || former(&next(&third)["config"])["flow:is"];
         assert_eq!(until(), None, "another instance may still run that name");
         waiting.join().unwrap();
-        // the last instance has the new files: nobody reads it any more
+        // an instance that holds asks for nothing either: this load leaves it
         reads("flow:third", &start);
+        assert!(js.consumer_info_if_any("T", "flow_is").unwrap().is_some(), "left by this load");
+        // the last instance has the new files: nobody reads it any more
+        reads("flow:third", &Load::of(Instant::now(), "source t.a"));
         assert!(js.consumer_info_if_any("T", "flow_is").unwrap().is_none());
         assert!(until().is_some());
         // renamed and edited: new, with its own mark

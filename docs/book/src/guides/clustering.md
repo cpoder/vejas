@@ -143,8 +143,8 @@ consumers](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#durable-
 While an instance still runs the old files, its consumer stays, and both names
 run what comes, each message once for each name. The last instance that takes
 the new files removes the old consumer. Where the only instance to start found
-one of its messages in hand, it stays until the unit's next start: remove it
-with the `nats consumer rm` that the log gives, or a deploy taken back would
+one of its messages in hand, it stays until the unit is loaded again: remove
+it with the `nats consumer rm` that the log gives, or a deploy taken back would
 run again what came since.
 
 **A rolling upgrade from an earlier release:** finish it before a subject
