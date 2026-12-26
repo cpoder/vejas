@@ -90,8 +90,22 @@ then every ten minutes at most while it goes on:
 A unit that is slower than what comes, and goes on with later messages, is said
 too: `vejas_unit_unread_let_go_total` grows at the looks that see it.
 
-Both are [events on `vx.dlq.events`](dlq-replay.md#being-told) too. In
-`/metrics`:
+Both are [events on `vx.dlq.events`](dlq-replay.md#being-told) too.
+
+A look can also come late: the bus did not answer, or the runtime was frozen.
+When it comes more than twice the planned pause, and 5 s at least, after the one
+before it, and the stream has let go of messages that it stored in between,
+which unit they were for cannot be known any more. It is said of the stream:
+
+```text
+[vejas] the bus was not reached from 2026-12-18T08:01:00Z to 2026-12-18T09:30:00Z: up to 1200 messages came to the stream VEJAS and were let go of meanwhile: the units that read them may not have been given them
+```
+
+In a cluster the line ends with `, unless another instance ran them`. The event
+on `vx.dlq.events` is
+`{"transition": "unseen", "ts": …, "from": …, "to": …, "messages": 1200}`.
+
+In `/metrics`:
 
 - `vejas_unit_oldest_waiting_seconds{unit}`: how long the oldest message that
   waits for the unit has been in the stream, 0 when nothing waits. Alert at
@@ -99,6 +113,8 @@ Both are [events on `vx.dlq.events`](dlq-replay.md#being-told) too. In
   `vejas_unit_oldest_waiting_seconds > 302400`.
 - `vejas_unit_unread_let_go_total{unit}`: looks that saw a loss. It counts
   losses at least, not messages.
+- `vejas_stream_unseen_total`: messages that came to the stream and were let go
+  of while the bus was not reached, at most.
 
 In `/topology`, each unit has `waits_since`, null when nothing waits, and
 `let_go`, the last loss seen since the start as `{"from", "to"}`, or null. With

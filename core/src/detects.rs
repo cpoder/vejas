@@ -753,6 +753,15 @@ pub(crate) fn say_losses(unit: &str, total: metrics::Losses, js: &bus::JetStream
     }
 }
 
+/// The losses that the once-a-minute limit holds back for a unit that a stop
+/// gives up on: its thread, which says them as it ends, has not ended. On the
+/// log alone: the stop's time is over, and the bus may not answer.
+pub(crate) fn say_losses_given_up(unit: &str) {
+    if let metrics::LossNews::Say(total) = metrics::last_losses(unit) {
+        eprintln!("[vejas] {unit}: {}", losses_line(&total));
+    }
+}
+
 /// The `losses` event of a unit on `<root>.flow.events`: each kind the engine
 /// counts, with its total, zeros included.
 pub(crate) fn losses_event(unit: &str, total: &metrics::Losses) -> Value {

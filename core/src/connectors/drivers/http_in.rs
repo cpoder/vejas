@@ -25,7 +25,7 @@ pub(super) struct HttpIn;
 static HTTP_IN: LazyLock<Vec<Setting>> = LazyLock::new(|| {
     let own = [
         whole("PORT", 1, 65_535, 8787, "the port it listens on"),
-        whole("MAX_CONNECTIONS", 1, 65_535, 512, "past it, a 503"),
+        whole("MAX_CONNECTIONS", 1, 65_535, 512, "past it, a 503, or a closed connection when many ask at once"),
         setting(
             "ALLOW",
             Takes::Texts,

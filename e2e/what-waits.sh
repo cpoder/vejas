@@ -165,6 +165,19 @@ until_true 8 log "connector:pay: the stream let go of messages that waited for i
 field connector:pay let_go | matches -F '"from": "20' && ok "/topology gives what went" || ko "no let_go in /topology"
 stop
 
+echo "== the runtime frozen for longer than the stream keeps, while another client publishes"
+begin frozen 3
+sleep 2
+log "the bus was not reached" && ko "said before the freeze: the checks below prove nothing" || ok "nothing said yet"
+kill -STOP $RT
+nats -s $URL pub vx.orders '{"id":"{{Count}}"}' --count=10 > /dev/null 2>&1
+sleep 7
+kill -CONT $RT
+until_true 15 log "messages came to the stream VEJAS and were let go of meanwhile" && ok "what went by is said" || ko "nothing said of what went by"
+until_true 3 grep -q '"transition":"unseen"' "$S/events" && ok "the event on vx.dlq.events" || ko "no unseen event"
+curl -s -m 5 "$H/metrics" | matches -E '^vejas_stream_unseen_total [1-9]' && ok "counted in /metrics" || ko "not counted"
+stop
+
 echo "== a message that failed, and the stream lets go of it before it comes again"
 # refuse the sink's requests
 cat > "$S/refuses.py" <<'PY'

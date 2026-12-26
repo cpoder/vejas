@@ -12,7 +12,7 @@ use crate::connectors::http_client::{
     answered_json, host_of, http_request, http_request_within, join_url, link_url, next_url, path_segment, path_shown,
     refused, ANSWER_MAX,
 };
-use crate::connectors::schedule::{publish_page, First, Schedule};
+use crate::connectors::schedule::{publish_page, First, Schedule, Through};
 use crate::connectors::{Config, Ctx, Driver, humanize};
 
 use super::client_credentials;
@@ -183,14 +183,29 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    fn failed(&self, msg: String) {
-        eprintln!("[{}] {msg}", self.ctx.name);
-        self.ctx.failed(&self.subject, msg);
+    /// Say a failure of the unit: `left` keeps it as what the turn leaves out.
+    fn leave(&self, left: &mut Option<String>, why: String) {
+        eprintln!("[{}] {why}", self.ctx.name);
+        self.ctx.failed(&self.subject, why.clone());
+        *left = Some(why);
     }
 
-    /// Read a route's pages and publish each. False when the unit is to stop
-    /// before the route is through.
+    /// Read a route's pages and publish each. What a turn of it leaves out is
+    /// a trouble of the unit until a turn of it leaves nothing out. False when
+    /// the unit is to stop before the route is through.
     fn route(&self, tc: &mut TokenCache, route: &Route) -> bool {
+        let mut left = None;
+        if !self.pages(tc, route, &mut left) {
+            return false;
+        }
+        // two routes may have one name: paths that differ in their query
+        let key = format!("route {} {}", route.name, route.path);
+        self.ctx.host.trouble(&self.ctx.name, &key, left.as_deref());
+        true
+    }
+
+    /// [`Walk::route`], `left` being given why something was left out.
+    fn pages(&self, tc: &mut TokenCache, route: &Route, left: &mut Option<String>) -> bool {
         let skipped = if route.expand.is_some() { "expand skipped this tick" } else { "endpoint skipped this tick" };
         let mut url = join_url(&self.base, route.path);
         let mut pages = 0;
@@ -206,7 +221,7 @@ impl Walk<'_> {
             let mut page = match read {
                 Ok(page) => page,
                 Err(e) => {
-                    self.failed(format!("{}: {e} — {skipped}", route.name));
+                    self.leave(left, format!("{}: {e} — {skipped}", route.name));
                     return true;
                 }
             };
@@ -218,7 +233,7 @@ impl Walk<'_> {
                         return false;
                     }
                     if let Some(missing) = missing {
-                        self.failed(missing);
+                        self.leave(left, missing);
                     }
                 }
             }
@@ -229,19 +244,21 @@ impl Walk<'_> {
                 "body": page,
             });
             let bytes = serde_json::to_vec(&envelope).unwrap_or_default();
-            if !publish_page(self.ctx, self.js, &self.subject, &route.name, &bytes) {
-                return false;
+            match publish_page(self.ctx, self.js, &self.subject, &route.name, &bytes) {
+                Through::Stored => {}
+                Through::Refused(why) => *left = Some(why),
+                Through::Stopped(_) => return false,
             }
             pages += 1;
             match next {
                 Ok(Some(_)) if pages >= self.max_pages => {
-                    self.failed(format!("{}: MAX_PAGES ({}) reached, a next page is not read", route.name, self.max_pages));
+                    self.leave(left, format!("{}: MAX_PAGES ({}) reached, a next page is not read", route.name, self.max_pages));
                     return true;
                 }
                 Ok(Some(next)) => url = next,
                 Ok(None) => return true,
                 Err(e) => {
-                    self.failed(format!("{}: {e} — {skipped}", route.name));
+                    self.leave(left, format!("{}: {e} — {skipped}", route.name));
                     return true;
                 }
             }

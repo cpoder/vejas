@@ -7,6 +7,18 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ## [Unreleased]
 
+### Fixed
+
+- What came and went while the runtime did not reach the bus is said: when the
+  stream let go of messages that no look saw, a line of the log, an `unseen`
+  event on `<root>.dlq.events` and `vejas_stream_unseen_total` say how many at
+  most.
+- An `oauth-poll` unit reads `failing` while an endpoint or an `EXPAND` leaves
+  something out (a page over what the bus takes, missing details, `MAX_PAGES`),
+  until a turn of it leaves nothing out.
+- A rule that has not ended when the time of a stop is over says what its engine
+  lost last on the log.
+
 ## [0.9.1] — 2026-12-26
 
 Corrections only: an outage of the bus, a stream with a limit, and what a unit
