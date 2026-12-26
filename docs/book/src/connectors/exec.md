@@ -72,11 +72,18 @@ on. A line is too long past 8 MiB, or past the largest message the server
 takes if that is more.
 
 A record that a command printed is on the bus, or is a dead letter, or
-comes again. Only what the command prints again comes again: at a stop or a
-crash, the lines it had printed and that the source had not read or published
-are gone for an `exec-stream-source` without `OFFSET_KV`, which offsets
-prevent, and for a command that does not print the same lines again, one
-that empties a queue for instance.
+comes again. At a stop the command is killed, its whole group, and the lines
+it had printed are still published, within the time of the stop
+(`VEJAS_STOP_SECS` less a second, and half of it at least). The lines that
+the bus did not take in that time are counted in the log and as a failure of the unit, and come again
+only if the command prints them again. With a stored offset, or with
+`CONFIRM`, they are not read: the command prints them again.
+
+What is lost is what the bus did not take within the time of the stop, what a
+crash (a kill of the runtime) finds in the pipe, and what the command had
+taken, from a queue for instance, and not printed yet. The last line of an
+output, when it has no newline, is a record only if the command ended by
+itself: after a kill it may be the beginning of a longer one, and is skipped.
 
 - While the bus does not take a record and may later (no answer, no leader,
   a full stream or account), the source tries it again after 1 s, 2 s, 4 s,
@@ -89,12 +96,15 @@ that empties a queue for instance.
   [told of its records](#a-source-that-is-told) is told that this one was not
   taken, and there is no letter.
 - A stop while a record waits ends the run, and the stop of the runtime
-  waits for it, `VEJAS_STOP_SECS` at most. With offsets, once one is stored,
-  the record is not committed and the command prints it again. Otherwise the
-  log names it and it is a dead letter, which a replay publishes; if the bus
-  takes no letter either, the log names the record. A run of `exec-source`
-  that was stopped is taken again at the next start: a replay of the letter
-  then gives the record twice.
+  waits for it, `VEJAS_STOP_SECS` at most. A record that was between two tries
+  is tried once more, at once. Once the source is told to stop, it waits for an
+  answer of the bus half of the time of the stop at most, and not past the end
+  of that time. With offsets, once one is stored, the record is not committed
+  and the command prints it again. Otherwise the log names the record, then
+  counts the lines behind it, and then the record is a dead letter, which a
+  replay publishes; if the bus confirms neither, the log says that the record
+  may be lost. A run of `exec-source` that was stopped is taken again at the
+  next start: a replay of the letter then gives the record twice.
 
 ## The runs of `exec-source`
 
@@ -152,8 +162,8 @@ When the source stops, and when the runtime is gone whatever the way, a
 the program says so to its client, or keeps it, and ends. A record can be on
 the bus with its answer not written: what is sent again may be there twice.
 
-- At a stop, the command has `VEJAS_STOP_SECS`, less 1 s, to end by itself;
-  then it is killed, its whole group.
+- At a stop, the command has `VEJAS_STOP_SECS` less 1 s, and half of it at
+  least, to end by itself; then it is killed, its whole group.
 - After a `kill -9` of the runtime, a write on the standard output or error
   raises `SIGPIPE`. A program that has work left then ignores that signal.
 - Read the answers as they come, not after the last record. A command that

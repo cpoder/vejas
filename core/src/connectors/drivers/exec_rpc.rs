@@ -259,7 +259,7 @@ impl Program {
             return;
         }
         let (start, cut) = match &line {
-            Line::Whole(line) => (line.as_slice(), false),
+            Line::Whole(line) | Line::Unended(line) => (line.as_slice(), false),
             Line::Long { start, .. } => (start.as_slice(), true),
         };
         self.unasked += 1;
@@ -480,7 +480,7 @@ fn serve(
         };
         // a caller that gave up, or asked for no answer, still takes its turn
         match program.ask(ctx, request, settings.within) {
-            Ok(Line::Whole(answer)) => {
+            Ok(Line::Whole(answer) | Line::Unended(answer)) => {
                 let answer = answer.trim_ascii();
                 match msg.respond(answer) {
                     Ok(()) => ctx.replied(&subject, answer),
@@ -604,7 +604,7 @@ impl Driver for ExecRpc {
         let mut program = program.ok_or("the connector is stopped")?;
         let answer = program.ask(ctx, b"{\"op\":\"ping\"}\n".to_vec(), settings.within);
         let line = match answer {
-            Ok(Line::Whole(line)) => line,
+            Ok(Line::Whole(line) | Line::Unended(line)) => line,
             Ok(Line::Long { size, .. }) => return Err(format!("ping failed: the answer is {size} bytes")),
             Err(silent) => return Err(format!("ping failed: {}", program.why(&silent, settings.within))),
         };
@@ -665,7 +665,7 @@ mod tests {
 
     fn asked(ctx: &Ctx, program: &mut Program, request: &str) -> String {
         match program.ask(ctx, one_line(request.as_bytes()).unwrap(), Duration::from_secs(5)) {
-            Ok(Line::Whole(line)) => String::from_utf8(line).unwrap(),
+            Ok(Line::Whole(line) | Line::Unended(line)) => String::from_utf8(line).unwrap(),
             Ok(Line::Long { size, .. }) => format!("long {size}"),
             Err(silent) => format!("{silent:?}"),
         }

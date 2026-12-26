@@ -832,7 +832,8 @@ pub(crate) fn cut_at_stop(unit: &str, secs: u64) -> String {
     let lost = if unit.starts_with("flow:") {
         "(VEJAS_STOP_SECS): the message it runs is run again at the next start"
     } else if unit.starts_with("connector:") {
-        "(VEJAS_STOP_SECS): the messages it has in hand come again after the ack wait, and may be written twice"
+        "(VEJAS_STOP_SECS): a sink has the messages it has in hand again after the ack wait, and they may be written twice; \
+         a source may lose the record it has in hand"
     } else if unit.starts_with("dlq:") {
         "(VEJAS_STOP_SECS): the audit does not say how many of its letters went"
     } else {
@@ -1154,8 +1155,12 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
             // released when it drops (after driver.run returns): instant handoff
             // on a graceful stop. If it is lost mid-run, the sidecar below clears
             // `running`, the driver returns, and the supervisor re-enters standby.
+            // With no cluster declared the driver runs on while the lease is
+            // taken again; `running` is cleared once another instance holds it.
             // In a cluster it never runs without the lease; with no bucket and
             // no cluster declared it runs unleased, and the lease module says so.
+            // what a lost lease is taken again with
+            let mut standing = None;
             let held = if cluster::is_singleton(driver.kind()) {
                 let js = bus::connect(&url)?.jetstream();
                 let key = connectors::dlq_unit_token(&handle.spec.name);
@@ -1165,6 +1170,10 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                 match lease::stand_by(&js, &key, "vejas", alive) {
                     Some(lease::Singleton::Leased(held)) => {
                         set_state(&handle, |st| st.status = format!("running ({}, leader)", driver.kind()));
+                        if !cluster::clustered() {
+                            held.goes_on();
+                            standing = Some((js, key));
+                        }
                         Some(held)
                     }
                     Some(lease::Singleton::Unleased) => {
@@ -1178,19 +1187,71 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
             };
             // watch the handle's stop flag and the lease in a sidecar thread →
             // clears ctx.running. Also exits if `running` was cleared elsewhere,
-            // so it doesn't outlive its attempt.
+            // so it doesn't outlive its attempt. It makes no call to the bus: a
+            // thread of its own takes a lost lease again, so that a stop is
+            // obeyed however long the bus takes to answer.
             let lost = held.as_ref().map(|held| held.watcher());
-            let h2 = handle.clone();
+            // the lease, which its thread may replace; dropped, and so
+            // released, once the driver has returned
+            let held = Arc::new(Mutex::new(held));
+            let slot = Arc::downgrade(&held);
+            // set once the lease says that the unit must stop
+            let gives_way = Arc::new(AtomicBool::new(false));
+            let attempt_on = {
+                let (h2, r2, slot) = (handle.clone(), running.clone(), slot.clone());
+                move || {
+                    RUNNING.load(Ordering::SeqCst)
+                        && !h2.stop.load(Ordering::SeqCst)
+                        && r2.load(Ordering::SeqCst)
+                        && slot.strong_count() > 0
+                }
+            };
+            if let Some(mut lost) = lost {
+                let (on, gives_way, slot) = (attempt_on.clone(), gives_way.clone(), slot.clone());
+                let bus_stream = bus::StreamConfig::bus(&stream, &subj_root);
+                let name = handle.spec.name.clone();
+                thread::spawn(move || {
+                    while on() {
+                        if lost() {
+                            let next = standing.as_ref().and_then(|(js, key)| lease::again(js, key, "vejas", &on));
+                            let Some(next) = next else {
+                                gives_way.store(true, Ordering::SeqCst);
+                                break;
+                            };
+                            // a lease that comes after the driver returned is dropped
+                            let Some(slot) = slot.upgrade() else { break };
+                            lost = next.watcher();
+                            let made = next.made();
+                            let before = std::mem::replace(
+                                &mut *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+                                Some(next),
+                            );
+                            // another bucket is another store: what the driver
+                            // made as it started is gone, so it starts again,
+                            // with the bus's stream there for what it still has
+                            let former = before.and_then(|lease| lease.made());
+                            if former.zip(made).is_some_and(|(former, made)| former != made) {
+                                if let Some((js, _)) = &standing {
+                                    let _ = js.add_stream(&bus_stream);
+                                }
+                                eprintln!("[{name}] the bus came back without what it held: the source starts again");
+                                gives_way.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                });
+            }
             let r2 = running.clone();
             thread::spawn(move || {
-                while RUNNING.load(Ordering::SeqCst)
-                    && !h2.stop.load(Ordering::SeqCst)
-                    && r2.load(Ordering::SeqCst)
-                    && !lost.as_ref().is_some_and(|lost| lost())
-                {
+                while attempt_on() && !gives_way.load(Ordering::SeqCst) {
                     thread::sleep(Duration::from_millis(200));
                 }
-                r2.store(false, Ordering::SeqCst);
+                // once the driver has returned, the flag is the next run's
+                if slot.strong_count() > 0 {
+                    r2.store(false, Ordering::SeqCst);
+                }
             });
             health::driver_runs(&handle.spec.name);
             let ran = driver.run(&ctx);

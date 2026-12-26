@@ -2,7 +2,8 @@
 # An event the bus did not confirm is never answered as taken. With the bus down,
 # an `api` flow that emits answered 200 and its event was lost; it now answers
 # 503, as http-in does, and the caller sends it again (ADR-0002). A flow that
-# emits nothing does not need the bus to answer.
+# emits nothing does not need the bus to answer. Nor does an outage cost the
+# command of a source the lines it had printed: they are published, or counted.
 #   e2e/bus-down.sh                          (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -62,6 +63,67 @@ nats-server -js -sd "$S/n" -a 127.0.0.1 -p 4291 > /dev/null 2>&1 & NP=$!
 C=""
 for _ in $(seq 1 100); do C=$(order 2); [ "$C" = "201" ] && break; sleep 0.2; done
 [ "$C" = "201" ] && ok "the order sent again answered $C" || ko "the order sent again answered $C: $(cat "$S/answer")"
+
+echo "── the bus down while the command of a source prints"
+kill $RT $NP; wait $RT $NP 2>/dev/null; RT=""; NP=""
+# the rows that are on the bus, each once
+rows(){
+  local last s
+  last=$(nats -s $URL stream info VEJAS --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"]["last_seq"])' 2>/dev/null)
+  for s in $(seq 1 ${last:-0}); do nats -s $URL req '$JS.API.STREAM.MSG.GET.VEJAS' "{\"seq\":$s}" --raw 2>/dev/null; echo; done |
+    python3 -c 'import base64,json,sys
+print(len({base64.b64decode(json.loads(l)["message"]["data"]) for l in sys.stdin if "\"vx.rows\"" in l}))'
+}
+# $1 names the run, $2 is VEJAS_CLUSTER: an exec-source whose command takes 100
+# rows, prints 20, and prints the others once the bus is gone. The lease lasts
+# 3 s; the bus is away 8 s, and then until the log holds a line that matches $3,
+# for 30 s more at most.
+outage(){
+  local d="$S/$1"
+  mkdir -p "$d/root/connectors"
+  cat > "$d/take.sh" <<SH
+[ -e $d/taken ] && exit 0
+touch $d/taken
+row() { echo "{\"n\":\$1}"; }
+for n in \$(seq 1 20); do row \$n; done
+until [ -e $d/gone ]; do sleep 0.1; done
+for n in \$(seq 21 100); do row \$n; done
+touch $d/printed
+sleep 60
+SH
+  printf '# connector: take\ndriver "exec-source"\nCMD = "sh %s/take.sh"\nSUBJECT = "vx.rows"\nINTERVAL_SECS = 3600\n' "$d" > "$d/root/connectors/take.vjs"
+  nats-server -js -sd "$d/n" -a 127.0.0.1 -p 4291 > /dev/null 2>&1 & NP=$!
+  sleep 0.5
+  env ${2:+VEJAS_CLUSTER=$2} NATS_URL=$URL VEJAS_ROOT="$d/root" VEJAS_HTTP_ADDR=127.0.0.1:8762 VEJAS_LEASE_TTL_SECS=3 \
+    "$BIN" > "$d/rt.log" 2>&1 & RT=$!
+  for _ in $(seq 1 200); do [ "$(rows)" = 20 ] && break; sleep 0.1; done
+  kill $NP; wait $NP 2>/dev/null; NP=""
+  touch "$d/gone"
+  sleep 8
+  for _ in $(seq 1 300); do grep -q "${3:-.}" "$d/rt.log" && break; sleep 0.1; done
+  [ -e "$d/printed" ] || ko "$1: the command did not print its rows"
+  nats-server -js -sd "$d/n" -a 127.0.0.1 -p 4291 > /dev/null 2>&1 & NP=$!
+}
+stop_outage(){ kill $RT $NP; wait $RT $NP 2>/dev/null; RT=""; NP=""; }
+
+outage alone ""
+N=0
+for _ in $(seq 1 100); do N=$(rows); [ "$N" = 100 ] && break; sleep 0.3; done
+[ "$N" = 100 ] && ok "alone, the source went on: 100 rows of 100 are on the bus" || ko "alone, $N rows of 100 are on the bus: $(tail -5 "$S/alone/rt.log")"
+stop_outage
+
+outage cluster 1 'lines that it had printed'
+sleep 3
+N=$(rows)
+SAID=$(sed -n 's/.*the command was stopped, and \([0-9]*\) lines that it had printed.*/\1/p' "$S/cluster/rt.log")
+# the record in hand has its own line, and may or may not have reached the bus
+MORE=$((100 - N - ${SAID:-0}))
+if [ -n "$SAID" ] && { [ $MORE = 0 ] || [ $MORE = 1 ]; } && grep -q 'a record may be lost' "$S/cluster/rt.log"; then
+  ok "in a cluster the source stopped: $N rows are on the bus, the log counts $SAID and names the one in hand"
+else
+  ko "in a cluster $N rows of 100 are on the bus and the log counts '$SAID': $(grep -i 'lost\|lines' "$S/cluster/rt.log" | tail -5)"
+fi
+stop_outage
 
 [ $fail -eq 0 ] && echo "BUS DOWN HOLDS" || echo "BUS DOWN REGRESSION — do not ship"
 exit $fail

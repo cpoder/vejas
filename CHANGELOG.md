@@ -13,6 +13,19 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   ahead of its clock and keeps it: a stand-by takes it a few seconds after its
   TTL. When the bus's clock was set back while a unit had messages in hand,
   the unit says at its start when they come again, and how to run them now.
+- **An outage of the bus and the lines of a command.** Without
+  `VEJAS_CLUSTER`, a singleton source runs on through the outage and takes its
+  lease again once the bus answers. When a command is stopped, the lines it
+  had printed are still published within the time of the stop, and what is
+  left is counted. A last line with no newline is a record only if the command
+  ended by itself. A source starts again when the bus comes back without what
+  it held. At a stop, a source waits for the bus within `VEJAS_STOP_SECS`, and
+  counts the lines left before it makes a dead letter of the record in hand.
+- With a limit on the stream, what it lets go of before a unit was given it is
+  said also while the unit goes on with later messages: the log line, `let_go`
+  and `vejas_unit_unread_let_go_total`. The looks come at a tenth of what the
+  stream keeps, whatever its limit. A NATS user with a subscribe allow-list
+  needs `$JS.ACK.<stream>.>`.
 - An `exec-rpc` program that ends in the middle of its answer has not
   answered: its caller is told so, and the next request goes to a program that
   runs. A last line with no line break is an answer when it is JSON to its end.
