@@ -137,7 +137,9 @@ struct Link {
     refusals: Arc<Refusals>,
     made: Mutex<HashMap<String, Made>>,
     /// How full each stream was, for [`Link::fill_now`].
-    filled: Mutex<HashMap<String, Filled>>,
+    filled: Told<Fill>,
+    /// What waited behind in each consumer, for [`Link::behind_now`].
+    behind: Told<u64>,
     /// The task that hears the inbox. Its subscription holds the connection
     /// open: it ends with the link.
     hearing: tokio::task::JoinHandle<()>,
@@ -205,14 +207,17 @@ struct Made {
 /// again under its name is seen at the latest after this.
 const MADE_STANDS: Duration = Duration::from_secs(60);
 
-/// How long [`Link::fill_now`] keeps an answer.
-const FILL_STANDS: Duration = Duration::from_secs(1);
+/// How long [`Link::told_now`] keeps an answer.
+const TOLD_STANDS: Duration = Duration::from_secs(1);
 
-/// What [`Link::fill_now`] keeps of a stream.
-struct Filled {
+/// What [`Link::told_now`] keeps, by what it asked.
+type Told<T> = Mutex<HashMap<String, Answer<T>>>;
+
+/// When it asked, on which connection, and what it was told.
+struct Answer<T> {
     asked: Instant,
     epoch: u64,
-    fill: Option<Fill>,
+    told: Option<T>,
 }
 
 /// How long a refused pull is taken to stand with no word of it: a puller
@@ -247,19 +252,36 @@ impl Link {
         made
     }
 
-    /// How full `stream` is, as it said within the last second: the messages
-    /// of a batch that fails whole ask once. None when it does not answer.
+    /// How full `stream` is, as it said within the last second. None when it
+    /// does not answer.
     fn fill_now(&self, stream: &str) -> Option<Fill> {
+        self.told_now(&self.filled, format!("STREAM.INFO.{stream}"), fill_of)
+    }
+
+    /// The messages of `consumer` that are not settled beside one in hand:
+    /// those it was not given, or those it was given when they are more.
+    fn behind_now(&self, stream: &str, consumer: &str) -> Option<u64> {
+        let behind = |info: &Value| {
+            let count = |field: &str| info[field].as_u64().unwrap_or(0);
+            count("num_pending").max(count("num_ack_pending").saturating_sub(1))
+        };
+        self.told_now(&self.behind, format!("CONSUMER.INFO.{stream}.{consumer}"), behind)
+    }
+
+    /// What `read` takes of the server's answer to `what`, as it was told
+    /// within the last second: the messages of a batch that fails whole ask
+    /// once. None when it does not answer.
+    fn told_now<T: Copy>(&self, kept: &Told<T>, what: String, read: impl Fn(&Value) -> T) -> Option<T> {
         let epoch = self.epoch();
-        let mut all = self.filled.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(kept) = all.get(stream).filter(|kept| kept.epoch == epoch && kept.asked.elapsed() < FILL_STANDS) {
-            return kept.fill;
+        let mut all = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(answer) = all.get(&what).filter(|a| a.epoch == epoch && a.asked.elapsed() < TOLD_STANDS) {
+            return answer.told;
         }
-        let ask = self.client.request(format!("$JS.API.STREAM.INFO.{stream}"), Bytes::new());
+        let ask = self.client.request(format!("$JS.API.{what}"), Bytes::new());
         let answered = wait_for(Duration::from_secs(2), ask).and_then(Result::ok);
-        let fill = answered.and_then(|reply| answer_of(&reply.payload).ok()).map(|info| fill_of(&info));
-        all.insert(stream.to_string(), Filled { asked: Instant::now(), epoch, fill });
-        fill
+        let told = answered.and_then(|reply| answer_of(&reply.payload).ok()).map(|info| read(&info));
+        all.insert(what, Answer { asked: Instant::now(), epoch, told });
+        told
     }
 
     /// `shared_as` names the server list of the connection that every unit
@@ -338,6 +360,7 @@ impl Link {
             waiting,
             made: Mutex::default(),
             filled: Mutex::default(),
+            behind: Mutex::default(),
             refusals,
             hearing,
         }))
@@ -2447,10 +2470,10 @@ fn fill_of(info: &Value) -> Fill {
 
 /// When a unit that gives a message back, to come again after `wait`, is given
 /// it again: not before it asks the bus again, so after what it takes
-/// meanwhile. That is what the bus held behind the message (`behind`), up to
+/// meanwhile. That is what the bus holds behind the message (`behind`), up to
 /// the `most` the unit takes at once, each for the time of `one` message. An
 /// estimate.
-pub fn given_again_in(wait: Duration, behind: u64, most: usize, one: Duration) -> Duration {
+fn given_again_in(wait: Duration, behind: u64, most: usize, one: Duration) -> Duration {
     let ahead = u32::try_from(behind.min(most as u64)).unwrap_or(u32::MAX);
     wait.saturating_add(one.saturating_mul(ahead))
 }
@@ -2999,11 +3022,26 @@ impl JetStream {
         }
     }
 
-    /// Whether `stream` lets go of the message at `seq`, stored at `stored`,
-    /// before `wait` is over ([`lets_go`]): the bus could not give it again.
-    /// No when the stream does not say, and for a message with no sequence.
-    pub fn lets_go_within(&self, stream: &str, seq: u64, stored: Option<i64>, wait: Duration) -> bool {
-        seq > 0 && self.shared().link.fill_now(stream).is_some_and(|fill| lets_go(&fill, seq, stored, wait))
+    /// Whether `stream` lets go of the message of the delivery `d` before
+    /// `consumer` is given it again, given back to come after `wait`: the bus
+    /// could not give it then. The consumer is asked what it holds behind it,
+    /// and each of those, up to the `most` the unit takes at once, is taken to
+    /// run for `one` message's time first ([`given_again_in`]). It is asked
+    /// only when that can change the answer: the stream has a limit that lets
+    /// go, and holds the message past its own wait. Without its word, what the
+    /// delivery said was behind counts. No when the stream does not say.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lets_go_before_again(&self, stream: &str, consumer: &str, d: &Delivery, wait: Duration, most: usize, one: Duration) -> bool {
+        let link = &self.shared().link;
+        let Some(fill) = link.fill_now(stream).filter(|_| d.stream_seq > 0) else { return false };
+        if lets_go(&fill, d.stream_seq, d.stored, wait) {
+            return true;
+        }
+        let limited = !fill.state.max_age.is_zero() || (!fill.refuses_new && (fill.max_msgs.is_some() || fill.max_bytes.is_some()));
+        limited && {
+            let behind = link.behind_now(stream, consumer).unwrap_or(d.more);
+            lets_go(&fill, d.stream_seq, d.stored, given_again_in(wait, behind, most, one))
+        }
     }
 
     /// The messages that `stream` holds no more, or lets go of at once

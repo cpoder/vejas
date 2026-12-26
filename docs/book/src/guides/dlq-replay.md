@@ -131,7 +131,7 @@ delivery` for a sink.
 When the bus gives a message again is an estimate. The bus does so at the unit's
 next request for messages, once the wait is over, so after what the unit takes
 meanwhile. The runtime counts the wait, plus the time of one message for each
-message that the bus held behind this one, up to what the unit takes at once: a
+of the messages that the bus holds behind it when it fails, up to what the unit takes at once: a
 sink what it has in hand, a flow two rounds, one message for a flow that takes
 one at a time. The time of one message is the longer of what this one took and
 the mean of the round so far; for a sink that delivers in batches, it is the

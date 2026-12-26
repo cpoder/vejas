@@ -757,7 +757,7 @@ impl<'a> Hand<'a> {
     /// letter when no delivery can change it, its deliveries are spent or the
     /// stream lets go of it before the next one, else back to the bus for a
     /// while. `one`: the time of one message, which says when the next delivery
-    /// is ([`bus::given_again_in`]). False when the unit stopped before its
+    /// is ([`bus::JetStream::lets_go_before_again`]). False when the unit stopped before its
     /// letter was written, or the message is its own no more.
     fn failed(&mut self, at: usize, failed: Failed, delay: Duration, latency: Duration, one: Duration) -> bool {
         if !self.kept.ours() {
@@ -773,10 +773,7 @@ impl<'a> Hand<'a> {
             Failed::Answered { .. } => Duration::ZERO,
         };
         let back = back_in(delivered, delay).max(after);
-        let lets_go = |d: &bus::Delivery| {
-            let again = bus::given_again_in(back, d.more, self.most, one);
-            self.js.lets_go_within(&self.ctx.stream, d.stream_seq, d.stored, again)
-        };
+        let lets_go = |d: &bus::Delivery| self.js.lets_go_before_again(&self.ctx.stream, self.durable, d, back, self.most, one);
         if pending.delivery.as_ref().is_some_and(lets_go) {
             return self.letter(at, Because::LetGo, latency, None);
         }
@@ -1440,6 +1437,42 @@ mod live {
         assert_eq!(first("slow_t", 1000), None);
         let letter = first("later_t", 20_000);
         assert!(letter.as_deref().is_some_and(|error| error.contains("lets go")), "{letter:?}");
+    }
+
+    // A second request of one fill took what came behind the first message:
+    // the consumer counts them, though its delivery said nothing was behind.
+    #[test]
+    #[ignore]
+    fn what_came_after_a_message_was_sent_counts_behind_it() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let server = Server::start();
+        let ctx = sink(&server, "behind_t", json!({}), &Arc::new(AtomicBool::new(true)), &Arc::default());
+        let js = ctx.jetstream().unwrap();
+        let (bus_js, durable, sub) = ctx.pull("vx.behind.in").unwrap();
+        js.put_stream(&StreamConfig { max_age: Duration::from_secs(8), ..StreamConfig::bus("VEJAS", "vx") }).unwrap();
+        js.publish("vx.behind.in", "0").unwrap();
+        let first: Vec<_> = sub.round_of(64).unwrap().collect();
+        for n in 1..12 {
+            js.publish("vx.behind.in", n.to_string()).unwrap();
+        }
+        let mut rest = Vec::new();
+        while rest.len() < 11 {
+            rest.extend(sub.round_of(64).unwrap());
+        }
+        let d = first[0].delivery().unwrap();
+        assert_eq!((first.len(), d.more), (1, 0));
+        let asked = |most| {
+            // past the second an answer is kept
+            std::thread::sleep(Duration::from_millis(1100));
+            let second = Duration::from_secs(1);
+            bus_js.lets_go_before_again("VEJAS", &durable, &d, second, most, second)
+        };
+        assert!(asked(64), "11 behind, a second each");
+        assert!(!asked(1), "a unit that takes one at a time");
+        for msg in &rest {
+            msg.ack().unwrap();
+        }
+        assert!(!asked(64), "nothing behind");
     }
 
     impl Host for Hops {

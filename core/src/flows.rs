@@ -651,7 +651,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             let took = Duration::from_secs_f64(secs);
                             let let_go = runs < MAX_DELIVERIES
                                 && !spent
-                                && js.lets_go_within(&stream, mark.seq, mark.stored, round_so_far.get().again_in(&msg, again_in, took));
+                                && round_so_far.get().lets_go(&unit, &msg, again_in, took);
                             let e = match let_go {
                                 true => format!("{e}: the stream lets go of it before its next run"),
                                 false => e,
@@ -1088,12 +1088,13 @@ pub(crate) struct RoundSoFar {
 }
 
 impl RoundSoFar {
-    /// When the flow is given `msg` again, given back to come after `wait` once
-    /// its run took `took` ([`bus::given_again_in`]).
-    fn again_in(self, msg: &bus::Message, wait: Duration, took: Duration) -> Duration {
-        let behind = msg.delivery().map_or(0, |d| d.more);
+    /// Whether the stream lets go of `msg` before the flow is given it again,
+    /// given back to come after `wait` once its run took `took`
+    /// ([`bus::JetStream::lets_go_before_again`]).
+    pub(crate) fn lets_go(self, unit: &Unit, msg: &bus::Message, wait: Duration, took: Duration) -> bool {
         let mean = self.first.elapsed() / u32::try_from(self.messages).unwrap_or(u32::MAX).max(1);
-        bus::given_again_in(wait, behind, self.most, took.max(mean))
+        let consumer = msg.consumer().unwrap_or(unit.durable);
+        msg.delivery().is_some_and(|d| unit.js.lets_go_before_again(unit.stream, consumer, &d, wait, self.most, took.max(mean)))
     }
 }
 

@@ -110,11 +110,7 @@ pub(crate) fn settle(
         let let_go = confirmed.is_ok()
             && !lasting
             && run.runs < MAX_DELIVERIES
-            && {
-                let took = Duration::from_secs_f64(run.secs);
-                let again_in = unit.round.get().again_in(msg, connectors::redelivered_after(), took);
-                unit.js.lets_go_within(unit.stream, run.mark.seq, run.mark.stored, again_in)
-            };
+            && unit.round.get().lets_go(unit, msg, connectors::redelivered_after(), Duration::from_secs_f64(run.secs));
         let error = match let_go {
             true => format!("{error}: the stream lets go of it before its next run"),
             false => error,

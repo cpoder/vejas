@@ -6,7 +6,9 @@
 # and every message arrives. A limit in messages: a sink slower than what
 # comes loses, and it is said; one that is behind and loses nothing is not,
 # until a burst takes the place of all that waited. A message that failed, and
-# would come again only after the stream let go of it, is a dead letter at once.
+# would come again only after the stream let go of it, is a dead letter at once:
+# the wait counts what the unit takes before it, and a refused emit too. What a
+# unit has in hand at a stop and the stream holds no more is a dead letter.
 #   e2e/what-waits.sh                            (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -214,6 +216,128 @@ until_true 20 has_letter div
 got=$(letter div)
 case "$got" in "5 "*) ok "the letter comes after five runs" ;; *) ko "without a limit: $got" ;; esac
 printf '%s' "$got" | matches -F "lets go" && ko "it speaks of a limit that is not there" || ok "and speaks of no limit"
+stop
+
+echo "== a message that failed, behind a sink's hand that takes longer than the limit"
+# the system takes a second for each request, and refuses id 1 once
+cat > "$S/slow.py" <<'PY'
+import http.server, json, sys, time
+refused = []
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        time.sleep(float(sys.argv[3]))
+        ok = body["id"] != "1" or bool(refused)
+        if ok:
+            with open(sys.argv[2], "a") as f:
+                f.write(body["id"] + "\n")
+        else:
+            refused.append(1)
+        self.send_response(200 if ok else 500)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+    def log_message(self, *args):
+        pass
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+PY
+# it listens before a runtime sends to it
+slow_system(){ python3 "$S/slow.py" $SP "$S/taken" "$1" & SYS=$!; until_true 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$SP" 2>/dev/null; }
+# beside what begin starts, a sink that does not hold
+slow_sink(){
+  printf 'driver "http-out"\nSUBJECT = "sk.slow"\nURL = "http://127.0.0.1:%s/slow"\nWHEN_DOWN = "dead-letter"\nATTEMPTS = 1\nDELAY_MS = 300\n' $SP > "$S/$1/connectors/slow.vjs"
+  curl -s -m 5 -o /dev/null -X POST "$H/reload"
+  until_true 10 log "consuming vx.sk.slow"
+}
+# halt / restart DIR [AGE]: the runtime stops, or starts again
+halt(){ kill $RT; wait $RT 2>/dev/null; }
+letters(){ letter "$1" | grep -c .; }
+
+begin hand 8
+slow_sink hand
+halt
+send sk.slow 1 12
+slow_system 1
+runtime hand 8
+until_true 20 has_letter slow
+got=$(letter slow)
+case "$got" in "1 "*"the stream lets go of it before its next delivery"*) ok "the message is a dead letter as it fails" ;; *) ko "behind a hand: $got" ;; esac
+until_true 20 bash -c "[ \$(sort -u '$S/taken' | wc -l) -eq 11 ]" && ok "the eleven others are sent" || ko "$(taken) of 11 sent"
+stop
+
+echo "== the same, the first message alone in its request: the others come while it is sent"
+begin after 8
+slow_sink after
+slow_system 1
+send sk.slow 1 1
+sleep 0.3
+send sk.slow 2 12
+until_true 20 has_letter slow
+got=$(letter slow)
+case "$got" in "1 "*"the stream lets go of it before its next delivery"*) ok "the message is a dead letter as it fails" ;; *) ko "alone in its request: $got" ;; esac
+until_true 20 bash -c "[ \$(sort -u '$S/taken' | wc -l) -eq 11 ]" && ok "the eleven others are sent" || ko "$(taken) of 11 sent"
+stop
+
+echo "== the same limit, a unit that is up to date: it keeps its tries"
+begin upto 60
+slow_sink upto
+slow_system 0
+send sk.slow 1 1
+until_true 10 grep -qx 1 "$S/taken" && ok "sent at its second try" || ko "not sent"
+has_letter slow && ko "a letter: $(letter slow)" || ok "and no letter"
+stop
+
+echo "== an emit the stream refuses, under an age limit shorter than the ack wait"
+begin refused 20
+printf 'source "vx.div"\nemit "vx.out.div", {id: id}\n' > "$S/refused/flows/div.vjs"
+curl -s -m 5 -o /dev/null -X POST "$H/reload"
+until_true 10 log "consuming vx.div"
+halt
+nats -s $URL pub vx.div '{"id":"1"}' > /dev/null 2>&1
+held=$(nats -s $URL stream info VEJAS --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"]["messages"])')
+nats -s $URL stream edit VEJAS --max-msgs="$held" --discard=new -f > /dev/null 2>&1 || ko "the stream takes more: the check below proves nothing"
+runtime refused 20
+until_true 10 has_letter div
+got=$(letter div)
+case "$got" in "1 publish vx.out.div"*"the stream lets go of it before its next run"*) ok "a dead letter at its first run" ;; *) ko "refused: $got" ;; esac
+stop
+
+echo "== a stop with a long hand: a sink"
+# all_told DIR COUNT: sent, or a letter that says the unit stopped
+stopped_letters(){ letter "$1" | grep -c "the unit stopped before"; }
+begin stopsink 6
+slow_sink stopsink
+halt
+send sk.slow 2 13
+slow_system 1
+runtime stopsink 6
+sleep 7
+halt
+sent=$(taken)
+runtime stopsink 6
+[ "$(stopped_letters slow)" -gt 0 ] && ok "what is past the limit is a dead letter at the stop: $(stopped_letters slow)" || ko "no letter at the stop"
+sleep 8
+[ $(($(taken) + $(letters slow))) -eq 12 ] && ok "12 messages: $(taken) sent, $(letters slow) letters" || ko "12 messages: $(taken) sent ($sent before the stop), $(letters slow) letters"
+stop
+
+echo "== a stop with a long hand: a flow"
+# a run that takes a while, with no call (a text of 512 KiB put in capitals
+# 8000 times): the flow takes a round at once
+begin stopflow 6
+printf 'source "vx.heavy"\nt = "a"\nfor x in event.double:\n    t = t + t\nend\nfor x in event.items:\n    u = upper(t)\nend\nemit "vx.out.heavy", {id: id}\n' > "$S/stopflow/flows/heavy.vjs"
+curl -s -m 5 -o /dev/null -X POST "$H/reload"
+until_true 10 log "consuming vx.heavy"
+halt
+heavy=$(python3 -c 'import json; print(json.dumps({"id": "{{Count}}", "double": [0] * 19, "items": [0] * 8000}))')
+nats -s $URL pub vx.heavy "$heavy" --count=40 > /dev/null 2>&1
+nats -s $URL sub 'vx.out.heavy' --raw > "$S/heavy.out" 2>/dev/null & SYS=$!
+runtime stopflow 6
+sleep 7
+halt
+runtime stopflow 6
+[ "$(stopped_letters heavy)" -gt 0 ] && ok "what is past the limit is a dead letter at the stop: $(stopped_letters heavy)" || ko "no letter at the stop"
+sleep 8
+run=$(sort -u "$S/heavy.out" | grep -c .)
+[ $((run + $(letters heavy))) -eq 40 ] && ok "40 messages: $run run, $(letters heavy) letters" || ko "40 messages: $run run, $(letters heavy) letters"
 stop
 
 [ $fail -eq 0 ] && echo "PASS" || { echo "FAIL"; grep -E 'waits|let go|held|error' "$S/rt.log" | head -20; }
