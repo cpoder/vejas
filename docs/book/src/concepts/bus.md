@@ -2,8 +2,11 @@
 
 NATS with JetStream is the **only** infrastructure (ADR-0002). Not "the
 message broker among other services" — the entire platform substrate. It runs
-on nats-server 2.10.25 or newer: an older one can pass over dead letters that
-it holds, and the runtime says so in its log. `bus.server` of `/topology` gives
+on nats-server 2.10.25 or newer, and the repository's `docker-compose.yml` takes
+2.14. An older one than 2.10.25 can pass over dead letters that it holds. One
+before 2.11.11, and 2.12.0, can forget how far a unit has read when it is killed
+as it writes it: the unit then reads the stream from its first message. The
+runtime says either in its log as it starts. `bus.server` of `/topology` gives
 the version of the server.
 
 - **Transport & persistence.** Every event between units crosses a

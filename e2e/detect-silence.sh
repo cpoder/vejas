@@ -87,9 +87,10 @@ VPL
 # with no client library.
 #   say SUBJECT ID [SECS]   a message stamped now, or SECS after
 #   bare SUBJECT ID         a message that says no time
-#   market UNIT ID          10 s of orders and payments: ID1 is paid, ID3 and
-#                           ID5 come and are paid a second later, ID4 and ID6
-#                           come and are not
+#   market UNIT ID          10 s of orders and payments: ID1 is paid, at most
+#                           2 s after it came by the time in the payment, ID3
+#                           and ID5 come and are paid a second later, ID4 and
+#                           ID6 come and are not
 #   held SUBJECT [START]    the ids of the messages that the stream holds on it,
 #                           those that begin with START
 #   idle UNIT               the unit's one consumer waits for nothing
@@ -100,7 +101,7 @@ VPL
 #                           all else passes. DIR/connected says that a client
 #                           connected
 cat > "$WORK/bus.py" <<'PY'
-import base64, json, os, socket, sys, threading, time
+import base64, calendar, json, os, socket, sys, threading, time
 PORT, STREAM, command, args = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4:]
 
 
@@ -127,21 +128,27 @@ class Bus:
         stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + f".{int(t * 1000) % 1000:03d}Z"
         assert "seq" in self.ask(subject, {"id": id_} if bare else {"id": id_, "@timestamp": stamp}), "not stored"
 
+    def all_of(self, subject):
+        """each message that the stream holds on SUBJECT"""
+        seq = 1
+        while "message" in (got := self.ask(f"$JS.API.STREAM.MSG.GET.{STREAM}", {"seq": seq, "next_by_subj": subject})):
+            yield json.loads(base64.b64decode(got["message"]["data"]))
+            seq = got["message"]["seq"] + 1
+
 
 if command in ("say", "bare"):
     Bus().say(args[0], args[1], float(args[2]) if len(args) > 2 else 0.0, command == "bare")
 elif command == "market":
     bus, t0, (unit, id_) = Bus(), time.time(), args
+    # the first order is paid within its 3 s, however long the unit took to read it
+    first = next(said["@timestamp"] for said in bus.all_of(f"vxs.{unit}.order") if said["id"] == f"{id_}1")
+    due = calendar.timegm(time.strptime(first[:19], "%Y-%m-%dT%H:%M:%S")) + int(first[20:23]) / 1000 + 2
     for at, step, n in ((1, "paid", 1), (1, "order", 3), (1, "order", 4), (2, "paid", 3), (5, "order", 5), (5, "order", 6), (6, "paid", 5)):
         time.sleep(max(0.0, t0 + at - time.time()))
-        bus.say(f"vxs.{unit}.{step}", f"{id_}{n}")
+        bus.say(f"vxs.{unit}.{step}", f"{id_}{n}", min(0.0, due - time.time()) if n == 1 else 0.0)
     time.sleep(max(0.0, t0 + 10 - time.time()))
 elif command == "held":
-    bus, seq, ids = Bus(), 1, []
-    while "message" in (got := bus.ask(f"$JS.API.STREAM.MSG.GET.{STREAM}", {"seq": seq, "next_by_subj": args[0]})):
-        said = json.loads(base64.b64decode(got["message"]["data"]))
-        ids.append(str(said.get("id", said.get("n"))))
-        seq = got["message"]["seq"] + 1
+    ids = [str(said.get("id", said.get("n"))) for said in Bus().all_of(args[0])]
     print(*sorted(i for i in ids if i.startswith(args[1] if len(args) > 1 else "")))
 elif command == "idle":
     all_ = Bus().ask(f"$JS.API.CONSUMER.LIST.{STREAM}", {}).get("consumers") or []
