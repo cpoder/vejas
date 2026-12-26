@@ -699,8 +699,15 @@ fn a_unit_runs_what_was_loaded_until_a_reload() {
     let users = |secret: &str| restart_users(&registry, &root, &[format!("held/{secret}")], true);
     assert_eq!(users("new"), Vec::<String>::new(), "named by the file alone");
     assert_eq!(users("old"), ["flow:held"], "named by the text that runs");
+    let unit = || registry.lock().unwrap()["flow:held"].clone();
+    let loaded = unit().loaded;
     assert!(restart_unit(&registry, &root, "flow:held"));
     assert_eq!(text(), naming("old"));
+    assert_eq!(unit().loaded, loaded);
+    // a start on another version is a load, of the same text
+    until("its version read", || unit().told_of_version(2));
+    start_on_version(&registry, &root, &versions::key_for("flows/held.vjs"), 2);
+    assert!(unit().loaded > loaded && text() == naming("old"));
     assert_eq!(not_reloaded(&registry, &root), ["flow:held"]);
     reload(&registry, &root);
     assert_eq!(text(), naming("new"));
