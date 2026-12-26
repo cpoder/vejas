@@ -352,6 +352,7 @@ pub(crate) fn write_file(
         (warnings, writing)
     };
     let (_, started, stopped) = reload(registry, root);
+    drop(_writing);
     let mut answer = json!({"ok": true, "started": started, "stopped": stopped, "hash": file_hash(text)});
     if !warnings.is_empty() {
         answer["warnings"] = json!(warnings);
@@ -900,7 +901,7 @@ pub(crate) fn rollback_literal(
     if store.is_some() {
         out["versioned"] = json!(true);
     }
-    drop(_held);
+    drop((_writing, _held));
     say_whether_it_runs(registry, root, &path, &mut out);
     Ok(out)
 }
