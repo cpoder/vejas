@@ -755,12 +755,14 @@ fn provision_renders_checks_and_guards() {
     // create-only by default; force overwrites
     assert!(provision(&registry, &root, "demo", "acme_it", &params, false, "test")
         .unwrap_err()
+        .1
         .contains("already exists"));
     assert!(provision(&registry, &root, "demo", "acme_it", &params, true, "test").is_ok());
     // missing param -> loud refusal, nothing written
     let empty = serde_json::Map::new();
     assert!(provision(&registry, &root, "demo", "fresh_t", &empty, false, "test")
         .unwrap_err()
+        .1
         .contains("missing param"));
     assert!(!root.join("packages/fresh_t").exists());
     // injection guard: a value that could escape a string literal is refused
@@ -768,6 +770,7 @@ fn provision_renders_checks_and_guards() {
     evil.insert("origin".into(), json!("x\"\nCMD = \"rm -rf /\""));
     assert!(provision(&registry, &root, "demo", "evil_t", &evil, false, "test")
         .unwrap_err()
+        .1
         .contains("forbidden characters"));
     // slug and template names are pinned
     assert!(provision(&registry, &root, "demo", "../oops", &params, false, "test").is_err());
@@ -1201,7 +1204,12 @@ fn a_golden_case_keeps_no_credential_of_its_event() {
     record_trace("flow:golden_probe", "vx.gp.test", true, None, vec![], "{}".into(), Some(processed(event)), None, None);
     let events: Value = serde_json::from_str(&events_json(Some("flow:golden_probe"))).unwrap();
     let seq = events["events"][0]["seq"].as_u64().unwrap();
-    let out = golden_from_event(&root, "flow:golden_probe", seq).unwrap();
+    let ts = events["events"][0]["ts"].as_u64().unwrap();
+    // the place names another event than the one asked for
+    let Err(Refused(code, why)) = golden_from_event(&root, "flow:golden_probe", seq, Some(ts - 1)) else { panic!("saved") };
+    assert_eq!((code, why.as_str()), (409, "this event is no longer kept: nothing was saved"));
+    assert!(!root.join("tests").exists());
+    let out = golden_from_event(&root, "flow:golden_probe", seq, Some(ts)).map_err(|refused| refused.1).unwrap();
     let case = std::fs::read_to_string(root.join("tests").join("vjs").join(out["case"].as_str().unwrap())).unwrap();
     assert!(!case.contains("pw-golden-4417") && case.contains("<masked>"), "{case}");
     assert_eq!((&out["expect_emits"], &out["hidden"]), (&json!(1), &json!(["password"])), "{out}");

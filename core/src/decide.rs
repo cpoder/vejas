@@ -783,6 +783,7 @@ pub(crate) fn apply_approved(
 /// Why a decision or a promote was refused, and the status the route answers
 /// it with: 422 when the proposal or its change refuses it, 503 when the bus
 /// did not take a write that comes first, or did not say what became of one.
+#[derive(Debug)]
 pub(crate) struct Refused(pub(crate) u16, pub(crate) String);
 
 impl From<Refused> for String {
@@ -801,20 +802,6 @@ impl From<&str> for Refused {
     fn from(why: &str) -> Refused {
         Refused(422, why.to_string())
     }
-}
-
-/// What an approval answers while a file that changed on the disk waits for a
-/// reload: ten units at most by name.
-fn unreloaded(names: &[String]) -> String {
-    let more = match names.len().saturating_sub(10) {
-        0 => String::new(),
-        n => format!(" and {n} more"),
-    };
-    format!(
-        "files changed on the disk that no reload took yet, and approving would run them too: {}{more}. \
-         Reload (POST /reload), then read the change again",
-        names[..names.len().min(10)].join(", ")
-    )
 }
 
 /// Approve or reject a proposal (ADR-0024). An approval names the change the
@@ -937,14 +924,9 @@ pub(crate) fn decide_proposal(
     let writes = if clustered || target.runs_version { "version" } else { "file" };
     // writing a file reloads, and a reload takes every file that changed: none
     // but the change read may wait for one
-    let mut waiting = RELOADS.alone(|| not_reloaded(registry, root));
-    if writes == "version" {
-        let unit = flow_proc_name(root, &target.path);
-        waiting.retain(|name| *name == unit);
-    }
-    if !waiting.is_empty() {
-        return Err(Refused(409, unreloaded(&waiting)));
-    }
+    let unit = flow_proc_name(root, &target.path);
+    let written = if writes == "file" { vec![target.path.clone()] } else { Vec::new() };
+    let _writing = refuse_unreloaded(registry, root, written, |name| writes == "file" || name == unit)?;
     // what it writes, audited before anything is written, and named by the
     // write that claims the proposal: the audit outlives the queue. When the
     // audit refuses the record, nothing moves

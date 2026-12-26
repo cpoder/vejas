@@ -327,7 +327,7 @@ const changed = panel.changeHtml([
   [' ', [`SEEN = "${cyrA}"`]],
 ]);
 const now = Date.now();
-const drawn = {proposals: new Map([['a', 'pending'], ['b', 'pending']]), dlq: new Set([1])};
+const drawn = {proposals: new Map([['a', 'pending'], ['b', 'pending']]), dlq: new Set([1]), upTo: 1};
 const delta = panel.reviewDelta(drawn, {proposals: [{id: 'c', status: 'pending'}, {id: 'b', status: 'pending'}, {id: 'a', status: 'approved'}], dlq: [{seq: 2}]});
 process.stdout.write(JSON.stringify({
   sha: panel.sha256Hex(panel.reviewText(proposal)),
@@ -582,7 +582,7 @@ held(){
   ran=$(emits)
   cp "$R/flows/race.vjs" "$S/race.held"
   c=$(approve "$2" "{\"diff_sha256\":\"$3\"}")
-  [ "$c" = 409 ] && grep -q "approving would run them too: $1\. Reload (POST /reload)" "$S/body" \
+  [ "$c" = 409 ] && grep -q "no reload took yet: $1\. Nothing was written: reload first (POST /reload)" "$S/body" \
     && ok "$1 changed: refused ($c), and named" || ko "approving while $1 waits: $c $(head -c 300 "$S/body")"
   [ "$(waiting)" = "$1" ] && ok "/topology names it" || ko "/topology says $(waiting) waits"
   [ "$(emits)" = "$ran" ] && cmp -s "$R/flows/race.vjs" "$S/race.held" \
@@ -969,6 +969,7 @@ row(){ # what, the answer's status, the kind, the file or name, the text, the re
 ONE=$'source "vx.over.in"\nLEVEL = 1\nemit "vx.over.out", {level: LEVEL}\n'
 TWO=$'source "vx.over.in"\nLEVEL = 1\n# as written whole\nemit "vx.over.out", {level: LEVEL}\n'
 printf '%s' "$ONE" > "$R/flows/over.vjs"
+reload
 C=$(post /surface/set '{"file": "flows/over.vjs", "name": "LEVEL", "value": 2}')
 [ "$C" = 200 ] || ko "the promote before the whole write: $C $(head -c 200 "$S/body")"
 READ=$(curl -s "$H/file?path=flows/over.vjs" | python3 -c 'import json, sys; print(json.load(sys.stdin)["hash"])')

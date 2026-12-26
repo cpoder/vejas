@@ -1662,15 +1662,145 @@ pub(crate) fn not_reloaded(registry: &Registry, root: &Path) -> Vec<String> {
     let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let runs_as_is = |spec: &&Spec| {
         reg.get(&spec.name).is_some_and(|handle| {
+            // a unit refused runs nothing: it is as the files say once it is
+            // stopped, whatever its file's time, which no reload takes
+            let refused = not_loaded.contains_key(&spec.name);
             !handle.removed.load(Ordering::SeqCst)
-                && handle.spec.mtime == spec.mtime
-                && handle.stop.load(Ordering::SeqCst) == not_loaded.contains_key(&spec.name)
+                && handle.stop.load(Ordering::SeqCst) == refused
+                && (refused || handle.spec.mtime == spec.mtime)
         })
     };
     let changed = wanted.values().filter(|spec| !runs_as_is(spec)).map(|spec| &spec.name);
     let gone = reg.iter().filter(|(name, handle)| !wanted.contains_key(*name) && !handle.removed.load(Ordering::SeqCst));
     let names: std::collections::BTreeSet<String> = changed.chain(gone.map(|(name, _)| name)).cloned().collect();
     names.into_iter().collect()
+}
+
+/// The files that writes under way are about to write, or have written and
+/// not reloaded yet: they do not wait for a reload, theirs comes.
+static WRITING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// The files of one write under way, in [`WRITING`] until it is dropped.
+#[must_use = "held until the reload that follows the write has ended"]
+pub(crate) struct Writing(Vec<PathBuf>);
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        let mut writing = WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for file in &self.0 {
+            if let Some(at) = writing.iter().position(|held| held == file) {
+                writing.swap_remove(at);
+            }
+        }
+    }
+}
+
+/// Why nothing is written (409) while files changed on the disk wait for a
+/// reload ([`not_reloaded`]): `stands` says of a unit's name whether it is in
+/// the way of what would be written. Ten units at most by name. Else `files`,
+/// those about to be written, are under way: the units of the files that other
+/// writes hold stand in nobody's way.
+pub(crate) fn refuse_unreloaded(
+    registry: &Registry,
+    root: &Path,
+    files: Vec<PathBuf>,
+    stands: impl Fn(&str) -> bool,
+) -> Result<Writing, Refused> {
+    // one turn for the look and the mark: no reload runs meanwhile
+    let (names, writing) = RELOADS.alone(|| {
+        let mut names = not_reloaded(registry, root);
+        names.retain(|name| stands(name));
+        let mut held = WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !names.is_empty() && !held.is_empty() {
+            let theirs = units_of(registry, root, &held);
+            names.retain(|name| !theirs.contains(name));
+        }
+        if !names.is_empty() {
+            return (names, None);
+        }
+        held.extend(files.iter().cloned());
+        (names, Some(Writing(files)))
+    });
+    if let Some(writing) = writing {
+        return Ok(writing);
+    }
+    let more = match names.len().saturating_sub(10) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    Err(Refused(409, format!(
+        "files changed on the disk that no reload took yet: {}{more}. Nothing was written: reload first \
+         (POST /reload), then try again",
+        names[..names.len().min(10)].join(", ")
+    )))
+}
+
+/// The names of the units that `files` give, or gave when they were loaded.
+pub(crate) fn units_of(registry: &Registry, root: &Path, files: &[PathBuf]) -> HashSet<String> {
+    let loaded: Vec<Spec> = {
+        let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        reg.values().map(|handle| handle.spec.clone()).collect()
+    };
+    let all = loaded.into_iter().chain(scan_all(root));
+    all.filter(|spec| files.contains(&spec.path)).map(|spec| spec.name).collect()
+}
+
+/// What became of units just made or started again: those that run, those
+/// that do not, each with why, and those that have not said yet.
+pub(crate) struct Outcomes {
+    pub(crate) started: Vec<String>,
+    pub(crate) refused: Vec<Value>,
+    pub(crate) starting: Vec<String>,
+}
+
+/// Wait for each of `units` to say whether it runs, `within` at most for them
+/// all.
+pub(crate) fn outcomes(registry: &Registry, mut units: Vec<String>, within: Duration) -> Outcomes {
+    units.sort_unstable();
+    let until = Instant::now() + within;
+    let mut out = Outcomes { started: Vec::new(), refused: Vec::new(), starting: Vec::new() };
+    let mut pause = Duration::from_millis(1);
+    loop {
+        units.retain(|name| {
+            let handle = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(name).cloned();
+            let Some(handle) = handle else { return true };
+            let state = handle.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match state.status.as_str() {
+                "starting" | "waiting" => return true,
+                status @ ("failed" | "restarting" | "stopped") => {
+                    let why = state.last_error.text().unwrap_or(status);
+                    out.refused.push(json!({"unit": name, "reason": record::shown().text(why, false)}));
+                }
+                _ => out.started.push(name.clone()),
+            }
+            false
+        });
+        if units.is_empty() || Instant::now() >= until {
+            out.starting = units;
+            return out;
+        }
+        thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(50));
+    }
+}
+
+/// What the answer of a write says once its reload is asked, when the unit of
+/// the file at `path` does not run: `not_running` with why, or `starting` when
+/// it has not said within 3 s. A file that gives no unit says nothing.
+pub(crate) fn say_whether_it_runs(registry: &Registry, root: &Path, path: &Path, answer: &mut Value) {
+    // of every package, one that is switched off too
+    let Some(unit) = scan_packages(root, &HashMap::new()).into_iter().find(|spec| spec.path == path) else { return };
+    let package = path.parent().and_then(Path::parent);
+    if package.and_then(|dir| packages_not_running(root).remove(dir)) == Some(Ok(false)) {
+        answer["not_running"] = json!({"unit": unit.name, "reason": "its package is switched off (ENABLED = false)"});
+        return;
+    }
+    let Outcomes { refused, starting, .. } = outcomes(registry, vec![unit.name], Duration::from_secs(3));
+    if let Some(refused) = refused.into_iter().next() {
+        answer["not_running"] = refused;
+    } else if !starting.is_empty() {
+        answer["starting"] = true.into();
+    }
 }
 
 /// Run the units the files give: a new unit, or one whose file changed,

@@ -717,11 +717,15 @@ pub(crate) fn dlq_purge(root: &Path, asked: &Asked, actor: &str) -> Result<Value
 /// capture what it ACTUALLY emitted — that is the contract, "real traffic becomes
 /// the test" — and write a golden case under tests/vjs/. The generated name is
 /// prefixed `curated_` so it never collides with the hand-written NN_ cases.
-pub(crate) fn golden_from_event(root: &Path, flow_unit: &str, seq: u64) -> Result<Value, String> {
+pub(crate) fn golden_from_event(root: &Path, flow_unit: &str, seq: u64, ts: Option<u64>) -> Result<Value, Refused> {
     // the stored input for this flow+seq: the ring keeps the event's bytes,
     // or says where the stream holds them
     let entry = ring().unit(flow_unit).find(|e| e.seq == seq).cloned();
     let none = "no stored event for that flow/seq (ring rotated, or a non-JSON event)";
+    // a runtime started again gives the places to other events
+    if ts.is_some_and(|ts| entry.as_ref().is_none_or(|e| e.ts != ts)) {
+        return Err(Refused(409, "this event is no longer kept: nothing was saved".into()));
+    }
     let event = {
         let entry = entry.ok_or(none)?;
         let data = entry.event_bytes()?.ok_or(none)?;

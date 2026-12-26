@@ -466,7 +466,7 @@ pub(crate) fn provision(
     params: &serde_json::Map<String, Value>,
     force: bool,
     actor: &str,
-) -> Result<Value, String> {
+) -> Result<Value, Refused> {
     if !valid_template_name(template) {
         return Err("invalid template name".into());
     }
@@ -478,27 +478,30 @@ pub(crate) fn provision(
     }
     for (k, v) in params {
         if !k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
-            return Err(format!("invalid param name {k:?}"));
+            return Err(format!("invalid param name {k:?}").into());
         }
         match v.as_str() {
             Some(s) if valid_param_value(s) => {}
-            Some(_) => return Err(format!("param {k:?} contains forbidden characters")),
-            None => return Err(format!("param {k:?} must be a string")),
+            Some(_) => return Err(format!("param {k:?} contains forbidden characters").into()),
+            None => return Err(format!("param {k:?} must be a string").into()),
         }
     }
     let tdir = root.join("templates").join(template);
     if !tdir.is_dir() {
-        return Err(format!("unknown template {template:?} (no templates/{template}/)"));
+        return Err(format!("unknown template {template:?} (no templates/{template}/)").into());
     }
     let pkg_dir = root.join("packages").join(slug);
     if pkg_dir.exists() && !force {
-        return Err(already_there(slug));
+        return Err(already_there(slug).into());
     }
     // two phases: render + validate EVERYTHING in memory, then write
     let rendered = rendered(root, &tdir, &pkg_dir, slug, params).map_err(|why| format!("template {template:?}: {why}"))?;
     if rendered.is_empty() {
-        return Err(format!("template {template:?} is empty"));
+        return Err(format!("template {template:?} is empty").into());
     }
+    let targets: Vec<PathBuf> = rendered.iter().map(|(rel, _)| pkg_dir.join(rel)).collect();
+    let own = units_of(registry, root, &targets);
+    let writing = refuse_unreloaded(registry, root, targets, |name| !own.contains(name))?;
     // a new package takes its name with all its files in it; one that is there
     // is written over, file by file
     let new = !pkg_dir.exists();
@@ -522,6 +525,7 @@ pub(crate) fn provision(
         created.push(format!("packages/{slug}/{}", rel.display()));
     }
     reload(registry, root);
+    drop(writing);
     let mine = ["flow", "connector", "detect"].map(|kind| format!("{kind}:{slug}:"));
     let made: Vec<String> = scan_all(root)
         .into_iter()
@@ -557,43 +561,6 @@ pub(crate) fn provision(
         answer["warnings"] = json!(warnings);
     }
     Ok(answer)
-}
-
-/// What became of the units a provisioning made: those that run, those that
-/// do not, each with why, and those that have not said yet.
-struct Outcomes {
-    started: Vec<String>,
-    refused: Vec<Value>,
-    starting: Vec<String>,
-}
-
-/// Wait for each of `units` to say whether it runs, `within` at most for them
-/// all.
-fn outcomes(registry: &Registry, mut units: Vec<String>, within: Duration) -> Outcomes {
-    units.sort_unstable();
-    let until = Instant::now() + within;
-    let mut out = Outcomes { started: Vec::new(), refused: Vec::new(), starting: Vec::new() };
-    loop {
-        units.retain(|name| {
-            let handle = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(name).cloned();
-            let Some(handle) = handle else { return true };
-            let state = handle.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            match state.status.as_str() {
-                "starting" | "waiting" => return true,
-                "failed" | "restarting" => {
-                    let why = state.last_error.text().unwrap_or_default();
-                    out.refused.push(json!({"unit": name, "reason": record::shown().text(why, false)}));
-                }
-                _ => out.started.push(name.clone()),
-            }
-            false
-        });
-        if units.is_empty() || Instant::now() >= until {
-            out.starting = units;
-            return out;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
 }
 
 /// Why a manifest's driver runs no connector: a driver a service declares
@@ -858,6 +825,6 @@ mod template_tests {
         let registry: Registry = Arc::default();
         let none = serde_json::Map::new();
         let why = provision(&registry, Path::new("/nowhere"), "t", "default", &none, false, "test").unwrap_err();
-        assert_eq!(why, "invalid tenant_slug: default is the root's");
+        assert_eq!(why.1, "invalid tenant_slug: default is the root's");
     }
 }

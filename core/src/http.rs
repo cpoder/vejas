@@ -657,9 +657,9 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             let (Some(flow), Some(seq)) = (body["flow"].as_str(), body["seq"].as_u64()) else {
                 return respond(request, 400, "need flow+seq".into(), "text/plain");
             };
-            match golden_from_event(&root, flow, seq) {
+            match golden_from_event(&root, flow, seq, body["ts"].as_u64()) {
                 Ok(out) => respond(request, 200, out.to_string(), "application/json"),
-                Err(e) => respond(request, 422, e, "text/plain"),
+                Err(Refused(code, why)) => respond(request, code, why, "text/plain"),
             }
         }
         // a public runtime makes no stream to answer a read: none yet is none
@@ -786,7 +786,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             let force = body["force"].as_bool().unwrap_or(false);
             match provision(&registry, &root, template, slug, &params, force, &actor) {
                 Ok(out) => respond(request, 200, out.to_string(), "application/json"),
-                Err(e) => respond(request, 422, e, "text/plain"),
+                Err(Refused(code, e)) => respond(request, code, e, "text/plain"),
             }
         }
         (tiny_http::Method::Get, "/preview") => {
@@ -849,7 +849,8 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             };
             match write_file(&registry, &root, &p, content, body.get("baseline"), &actor) {
                 Ok(answer) => respond(request, 200, answer.to_string(), "application/json"),
-                Err(Refused(409, why)) => respond(request, 409, why, "application/json"),
+                // the file that changed since it was read, with its hash
+                Err(Refused(409, why)) if why.starts_with('{') => respond(request, 409, why, "application/json"),
                 Err(Refused(code, e)) => respond(request, code, e, "text/plain"),
             }
         }
@@ -975,12 +976,14 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 return respond(request, 409, e, "text/plain");
             }
             let body = body_of!(request);
-            let edit = match edit_of(&body, SET_FIELDS) {
+            let edit = match edit_of(&body, LIVE_FIELDS) {
                 Ok(edit) => edit,
                 Err(e) => return respond(request, 422, e, "text/plain"),
             };
-            match set_literal_now(&registry, &root, edit.file, edit.name, edit.key, edit.value, &actor) {
+            match set_literal_now(&registry, &root, edit.file, edit.name, edit.key, edit.value, edit.baseline, &actor) {
                 Ok(out) => respond(request, 200, out.to_string(), "application/json"),
+                // the file that changed since it was read, with its hash
+                Err(Refused(409, why)) if why.starts_with('{') => respond(request, 409, why, "application/json"),
                 Err(Refused(code, e)) => respond(request, code, e, "text/plain"),
             }
         }
@@ -1011,6 +1014,9 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             if prompt.trim().is_empty() {
                 return respond(request, 400, "missing prompt".into(), "text/plain");
             }
+            if let Err(Refused(code, e)) = refuse_unreloaded(&registry, &root, Vec::new(), |_| true) {
+                return respond(request, code, e, "text/plain");
+            }
             eprintln!("[vejas] asking the agent for a new flow…");
             match generate_flow(&root, &prompt, &actor) {
                 Ok(json) => {
@@ -1038,6 +1044,9 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             let prompt = body["prompt"].as_str().unwrap_or("").to_string();
             if prompt.trim().is_empty() {
                 return respond(request, 400, "missing prompt".into(), "text/plain");
+            }
+            if let Err(Refused(code, e)) = refuse_unreloaded(&registry, &root, Vec::new(), |_| true) {
+                return respond(request, code, e, "text/plain");
             }
             eprintln!("[vejas] asking the agent for a new connector…");
             match generate_connector(&root, &prompt, &actor) {

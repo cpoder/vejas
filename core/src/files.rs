@@ -299,10 +299,17 @@ pub(crate) fn file_hash(text: &str) -> String {
 /// caller was given, when it names one. 409 when the file says something else
 /// now, with its hash. The caller holds the file's `decision_lock`.
 pub(crate) fn still_as_read(root: &Path, path: &Path, baseline: Option<&Value>) -> Result<(), Refused> {
-    let Some(baseline) = baseline else { return Ok(()) };
-    let baseline = baseline.as_str().ok_or("`baseline` is wanted, as a text")?;
+    if baseline.is_none() {
+        return Ok(());
+    }
     let now = if path.exists() { file_hash(&shown_source(root, path)?) } else { String::new() };
-    if baseline == now {
+    as_read(baseline, now)
+}
+
+/// [`still_as_read`], of a text already read: `now` is its hash.
+fn as_read(baseline: Option<&Value>, now: String) -> Result<(), Refused> {
+    let Some(baseline) = baseline else { return Ok(()) };
+    if baseline.as_str().ok_or("`baseline` is wanted, as a text")? == now {
         return Ok(());
     }
     Err(Refused(409, json!({"error": "the file has changed since it was read", "hash": now}).to_string()))
@@ -329,7 +336,7 @@ pub(crate) fn write_file(
     if path.extension().is_some_and(|ext| ext == "vjs") {
         code_within("the content", text)?;
     }
-    let warnings = {
+    let (warnings, writing) = {
         let lock = decision_lock(root, &relative_to(root, path));
         let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         still_as_read(root, path, baseline)?;
@@ -338,14 +345,21 @@ pub(crate) fn write_file(
             // the file as it is, "" when there is none
             no_new_credential(&fs::read_to_string(path).unwrap_or_default(), text)?;
         }
+        // what is wrong in the request is said first, the state of the disk
+        // last; the file's own text is replaced, so its own unit may wait
+        outside_the_root_package(root, path)?;
+        let own = units_of(registry, root, std::slice::from_ref(&path.to_path_buf()));
+        let writing = refuse_unreloaded(registry, root, vec![path.to_path_buf()], |name| !own.contains(name))?;
         write_recorded(root, path, text, FILE_WRITTEN, actor)?;
-        warnings
+        (warnings, writing)
     };
     let (_, started, stopped) = reload(registry, root);
+    drop(writing);
     let mut answer = json!({"ok": true, "started": started, "stopped": stopped, "hash": file_hash(text)});
     if !warnings.is_empty() {
         answer["warnings"] = json!(warnings);
     }
+    say_whether_it_runs(registry, root, path, &mut answer);
     Ok(answer)
 }
 
@@ -392,6 +406,8 @@ pub(crate) fn audit_unwritten(unit: &str, record: &Value, why: &str) {
 /// What a door that changes a value, or tries a change, takes: the fields it
 /// reads. A door that reads `value` wants it.
 pub(crate) const SET_FIELDS: &[&str] = &["file", "name", "key", "value"];
+/// A value made live may say over which text it was typed.
+pub(crate) const LIVE_FIELDS: &[&str] = &["file", "name", "key", "value", "baseline"];
 pub(crate) const REPLAY_FIELDS: &[&str] = &["file", "name", "key", "value", "n"];
 pub(crate) const ROLLBACK_FIELDS: &[&str] = &["file", "name", "key"];
 
@@ -401,6 +417,7 @@ pub(crate) struct Edit<'a> {
     pub(crate) key: Option<&'a str>,
     /// Null where the door reads none.
     pub(crate) value: &'a Value,
+    pub(crate) baseline: Option<&'a Value>,
 }
 
 /// The one reading of such a request. Nothing in it is passed over: a field
@@ -416,7 +433,8 @@ pub(crate) fn edit_of<'a>(body: &'a Value, fields: &[&str]) -> Result<Edit<'a>, 
         None if fields.contains(&"value") => return Err("`value` is wanted (null is a value)".into()),
         None => &Value::Null,
     };
-    Ok(Edit { file: text("file")?, name: text("name")?, key: vjs::edit_key(&body["key"])?, value })
+    let (key, baseline) = (vjs::edit_key(&body["key"])?, given.get("baseline"));
+    Ok(Edit { file: text("file")?, name: text("name")?, key, value, baseline })
 }
 
 /// The fields of a request that changes something, none passed over: another
@@ -456,17 +474,42 @@ pub(crate) fn set_literal_now(
     name: &str,
     key: Option<&str>,
     value: &Value,
+    baseline: Option<&Value>,
+    actor: &str,
+) -> Result<Value, Refused> {
+    let mut answer = set_literal_held(registry, root, file, name, key, value, baseline, actor)?;
+    // nothing is waited for under the file's lock, nor when nothing was written
+    if answer["unchanged"] != true {
+        if let Some(path) = guard_path(root, file) {
+            say_whether_it_runs(registry, root, &path, &mut answer);
+        }
+    }
+    Ok(answer)
+}
+
+/// [`set_literal_now`], under the lock of the file.
+#[allow(clippy::too_many_arguments)]
+fn set_literal_held(
+    registry: &Registry,
+    root: &Path,
+    file: &str,
+    name: &str,
+    key: Option<&str>,
+    value: &Value,
+    baseline: Option<&Value>,
     actor: &str,
 ) -> Result<Value, Refused> {
     // one change of a file at a time on this instance
     let lock = decision_lock(root, file);
     let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if cluster::clustered() || flow_runs_version(root, file) {
-        return promote_version(registry, root, file, name, key, value, actor);
+        return promote_version(registry, root, file, name, key, value, baseline, actor);
     }
     let path = guard_path(root, file).ok_or_else(|| Refused(400, "path not allowed".into()))?;
     outside_the_root_package(root, &path)?;
+    let _writing = refuse_unreloaded(registry, root, vec![path.clone()], |_| true)?;
     let src = fs::read_to_string(&path).map_err(|e| Refused(500, e.to_string()))?;
+    as_read(baseline, file_hash(&src))?;
     let before = vjs::get_literal(&src, name, key);
     let new_src = vjs::set_literal(&src, name, key, value)?;
     if new_src == src {
@@ -513,6 +556,7 @@ fn promote_version(
     name: &str,
     key: Option<&str>,
     value: &Value,
+    baseline_read: Option<&Value>,
     actor: &str,
 ) -> Result<Value, Refused> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
@@ -520,6 +564,9 @@ fn promote_version(
     let rel = unit_rel(root, &path).ok_or("path not allowed")?;
     let baseline = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let unit = flow_proc_name(root, &path);
+    // a version is this flow's alone: no other unit is taken with it, and no
+    // file is written
+    let _writing = refuse_unreloaded(registry, root, Vec::new(), |name| name == unit)?;
     let url = vejas_connector::bus_url!();
     let unwritten = |why: String| Refused(503, format!("the promote wrote nothing: {why}"));
     let js = bus::connect(&url).map_err(|e| unwritten(format!("NATS unreachable: {e}")))?.jetstream();
@@ -528,6 +575,7 @@ fn promote_version(
     // and the entry read, which the write expects
     let (current, _, at) = versions::resolve_source_at(&store, &rel, &baseline)
         .map_err(unwritten)?;
+    as_read(baseline_read, file_hash(&current))?;
     let before = vjs::get_literal(&current, name, key);
     let new_src = vjs::set_literal(&current, name, key, value)?;
     if new_src == current {
@@ -781,7 +829,9 @@ pub(crate) fn rollback_literal(
     }
     // one rollback or approval of a file at a time on this instance
     let lock = decision_lock(root, file);
-    let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let written = if versioned { Vec::new() } else { vec![path.clone()] };
+    let writing = refuse_unreloaded(registry, root, written, |name| !versioned || name == unit)?;
     let url = vejas_connector::bus_url!();
     let unwritten = |why: String| Refused(503, format!("the rollback wrote nothing: {why}"));
     let js = bus::connect(&url).map_err(|e| unwritten(format!("NATS unreachable: {e}")))?.jetstream();
@@ -853,6 +903,8 @@ pub(crate) fn rollback_literal(
     if store.is_some() {
         out["versioned"] = json!(true);
     }
+    drop((writing, held));
+    say_whether_it_runs(registry, root, &path, &mut out);
     Ok(out)
 }
 
@@ -1186,10 +1238,18 @@ mod tests {
         // an edit of a literal, likewise
         let file = "services/crm.vjs";
         let set = |name: &str, key: Option<&str>, value: Value| {
-            set_literal_now(&registry, &root, file, name, key, &value, "test").map_err(|refused| refused.1)
+            set_literal_now(&registry, &root, file, name, key, &value, None, "test").map_err(|refused| refused.1)
         };
         let answer = set("LABEL", None, json!("c")).unwrap();
         assert!(answer["warnings"][0].as_str().unwrap().starts_with("API_TOKEN reads"), "{answer}");
+        // a value typed over another text than the file's writes nothing
+        let held = fs::read_to_string(&path).unwrap();
+        let old = json!(file_hash("LABEL = \"b\"\n"));
+        let Refused(code, why) = set_literal_now(&registry, &root, file, "LABEL", None, &json!("d"), Some(&old), "test").unwrap_err();
+        assert!(code == 409 && why.contains(&file_hash(&held)), "{code} {why}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), held);
+        let read = json!(file_hash(&held));
+        set_literal_now(&registry, &root, file, "LABEL", None, &json!("d"), Some(&read), "test").unwrap();
         for (name, key) in [("API_TOKEN", None), ("HEADERS", Some("Authorization"))] {
             let why = set(name, key, json!("made-up-Value-3")).unwrap_err();
             assert!(why.contains("reads as a credential"), "{why}");

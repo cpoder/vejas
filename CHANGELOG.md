@@ -99,6 +99,13 @@ way back.
   approval that writes a version looks at its own unit. `GET /topology` lists
   those units in `not_reloaded`. If you deploy files (a `git pull`, a mounted
   volume), reload before approving.
+- **Breaking: a write takes no other file with it.** While a file that
+  changed on the disk waits for a reload, a value made live or rolled back, a
+  file saved, a provisioning and a generation answer 409 with the units that
+  wait, and write nothing. `/surface` gives each entry the `hash` of its
+  text, and `/surface/set` takes it as `baseline`: a file that changed since
+  is left as it is. What to change: a program that writes files on the disk
+  sends `POST /reload` before it changes something over the API or MCP.
 - **A proposal masks what the code gives a credential's name** (`apiToken =
   "…"`, `TOKEN = "…" + ""`, an f-string), in its change as a constant is, and
   no proposal changes it. `GET /proposals` and `vejas_proposals` give
@@ -865,6 +872,24 @@ e2e suites give the results they gave.
   `POST /proposals`, which takes what `vejas_propose` takes, with the write
   token. On a narrow screen a value stands under its name, and its editor
   stays in its card.
+- **The panel says which files do not run yet, and shows the values of now.**
+  One line above every page and a note on the unit's page name the files that
+  changed on the disk, with a button to reload. A page is read again when it
+  opens, and an open one says when its file changed. The check before **Make
+  it live** shows every field that changes, up to twelve, an emit's key and
+  headers included. What is typed stays over a redraw, and nothing is made
+  live while the code is open with changes that are not saved. A change is
+  called live only when its unit runs, and a time that is not of today says
+  its day.
+- **A write says when its unit does not run.** `/file/set`, `/surface/set`,
+  `/surface/rollback` and their tools answer `not_running` with the unit and
+  the reason, or `starting: true` when it has not said within 3 s. In the panel,
+  Activity draws every step the runtime keeps at hand and says how far it goes,
+  and how many messages a subject was sent; "Save as a test" saves nothing when
+  the event is no longer kept (`POST /events/golden` takes its `ts`); a letter
+  that only entered the newest 200 is not called new; the banner of a replaced
+  change closes. A canary's status lists the results that changed first, and
+  says how many it keeps (`results_kept`).
 - **Breaking: `/graph` names a connector by its unit, and gives its `file`.**
   A connector of a package reads `acme:out`, not `out`, and `file` is its path
   from the root. The panel's page of a connector shows, saves, tests and lists
@@ -2275,6 +2300,10 @@ e2e suites give the results they gave.
   is cut and names what was left out in `cut`; a stream that cannot be made
   is said, and `/traces` answers 503; a batch whose last acknowledgement does
   not come counts its other records as kept.
+- **A search of the trace record judges the whole event.** `ok`, `error` and
+  `failed` of each event listed come from all its hops, `found` says how many
+  events mention the text, and `cut` how many of the hops read keep only the
+  start of their message, past which nothing is searched.
 - **`GET /dlq` and `vejas_dlq` give `trace_id`** beside `traceparent`.
 - **The memory of large messages goes back to the system** on Linux with
   glibc, once: ten seconds after the last message of 128 KB or more.

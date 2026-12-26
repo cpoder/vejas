@@ -442,6 +442,7 @@
             background: var(--err-wash); font-size: 14px; max-width: 1060px; }
   .banner svg { color: var(--err); margin-top: 2px; }
   .banner p { margin: 0; }
+  .banner button { margin-left: auto; }
   .banner b { color: var(--err); }
   /* no answer from the runtime: said at the top, in sight wherever the page is,
      and what the page shows is greyed */
@@ -550,6 +551,7 @@
 <main>
   <div class="demo-note" id="demo-note" hidden><svg class="i" aria-hidden="true"><use href="#i-pulse"/></svg><p><b>A live demo, read only.</b> These flows run on real events as you watch. You can look at everything; nothing here can be changed.</p></div>
   <div class="banner" id="silent" role="alert" hidden></div>
+  <div class="banner" id="waits" role="alert" hidden></div>
   <div class="banner" id="banner" role="alert" hidden></div>
   <div class="page" id="page"><p class="lede">Loading…</p></div>
 </main>
@@ -579,7 +581,18 @@ const icon = (n, cls = '') => `<svg class="i ${cls}" aria-hidden="true"><use hre
 const plural = (n, one, many = one + 's') => `${n} ${n === 1 ? one : many}`;
 const show = v => typeof v === 'string' ? v : JSON.stringify(v);
 const trunc = (v, n = 40) => { const s = v === undefined ? '' : (show(v) ?? ''); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
-const clock = ts => new Date((ts || 0) * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'});
+// A time of today by its hour, of another day with its day too.
+const clock = (ts, now = new Date()) => {
+  const d = new Date((ts || 0) * 1000), t = d.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'});
+  const on = day => d.toDateString() === day.toDateString();
+  if (on(now)) return t;
+  const eve = new Date(now); eve.setDate(eve.getDate() - 1);
+  return `${on(eve) ? 'yesterday' : d.toLocaleDateString('en-GB', {day: 'numeric', month: 'short'})} at ${t}`;
+};
+// in a list's narrow column, the day on a line of its own above the hour
+const rowTime = (ts, now) => { const [hour, day] = clock(ts, now).split(' at ').reverse(); return day ? `<small>${day}</small><br>${hour}` : hour; };
+// the same after a word: "at 09:12:00", "yesterday at 09:12:00"
+const when = ts => { const c = clock(ts); return c.includes(' at ') ? `<b class="num">${c}</b>` : `at <b class="num">${c}</b>`; };
 const shortName = n => String(n ?? '').split(':').pop();
 const unitName = u => String(u ?? '').replace(/^(flow|connector):/, '');
 const baseName = p => String(p ?? '').split('/').pop();
@@ -646,7 +659,7 @@ async function post(url, payload) {
   }
   return res;
 }
-const setLiteral = (file, name, key, value) => post('/surface/set', {file, name, key, value});
+const setLiteral = (file, name, key, value, baseline) => post('/surface/set', {file, name, key, value, baseline});
 
 // A literal whose KEY names a credential is never shown in the clear (ADR-0008
 // spirit): the panel renders it masked, editing stays write-only. The pattern is
@@ -860,15 +873,16 @@ function proposalCard(p) {
 const SETTLE_MS = 1000;
 const clickActs = (detail, now, since) => detail <= 1 && since.every(t => !(now - t < SETTLE_MS));
 // What changed since the review page was drawn (`drawn`: the proposals then
-// pending, by id, and the dead letters, by sequence): how many proposals and
-// dead letters are new, the proposals drawn that were decided or expired
+// pending, by id, and the dead letters, by sequence, with `upTo`, the last
+// of them): how many proposals and dead letters are new, a letter past `upTo`
+// alone, one that only entered the newest listed is not, the proposals drawn that were decided or expired
 // since, and the dead letters drawn that were replayed or discarded.
 function reviewDelta(drawn, now) {
   const status = new Map(now.proposals.map(p => [p.id, p.status]));
   const seqs = new Set(now.dlq.map(d => Number(d.seq)));
   const held = stillHeld(now);
   const fresh = now.proposals.filter(p => p.status === 'pending' && !drawn.proposals.has(p.id)).length
-    + now.dlq.filter(d => !drawn.dlq.has(Number(d.seq))).length;
+    + now.dlq.filter(d => Number(d.seq) > drawn.upTo).length;
   const gone = [...drawn.proposals].filter(([id, was]) => was === 'pending' && status.get(id) !== 'pending')
     .map(([id]) => [id, status.get(id) || 'gone']);
   const goneDl = [...drawn.dlq].filter(seq => !held(seq));
@@ -916,21 +930,42 @@ const S = { surface: [], topo: {flows: [], connectors: []}, graph: {flows: [], s
 let PAGE = null;  // the literals of the flow, service or connector on screen
 let UNIT = null;  // what gives the state of the unit whose page is on screen
 
+let SEEN = null;  // the topology read just before the files were
 async function loadCore() {
-  const [surface, topo, graph, secrets] = await Promise.all([
+  // asked first: a change made between the two is seen at the next poll
+  const topo = await getJSON('/topology').catch(() => ({flows: [], connectors: []}));
+  const [surface, graph, secrets] = await Promise.all([
     getJSON('/surface'),
-    getJSON('/topology').catch(() => ({flows: [], connectors: []})),
     getJSON('/graph').catch(() => ({flows: [], services: [], connectors: []})),
     PUBLIC ? null : getJSON('/secrets').catch(() => null),
   ]);
   Object.assign(S, {surface, topo, graph, secrets});
+  SEEN = topo;
   renderRail();
+  showWaits();
+}
+// What moves when the files or what runs of them do: each unit's file as it was
+// loaded and its version, each service's file, and the units that wait.
+function unitMarks(topo) {
+  const marks = {};
+  for (const u of ['flows', 'connectors', 'detects'].flatMap(k => topo[k] || [])) marks[u.file] = JSON.stringify([u.loaded, u.version]);
+  for (const x of topo.services || []) marks[x.file] = JSON.stringify([x.at, x.version]);
+  for (const name of topo.not_reloaded || []) marks[name] = 'waits';
+  return marks;
+}
+// the files and units, by path or name, where two topologies differ
+function changedUnits(before, after) {
+  const a = unitMarks(before), b = unitMarks(after);
+  return [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(k => a[k] !== b[k]);
 }
 
 // The units the runtime runs, flows, connectors and rules, as /topology gives them.
 const unitsRun = () => ['flows', 'connectors', 'detects'].flatMap(k => S.topo[k] || []);
+// `file` is the whole path, or from the root, as /graph gives a connector's and
+// a proposal does: of two files that end alike, the root's is the shorter path.
 function unitStatus(file) {
-  return unitsRun().find(t => t.file === file) || null;
+  const units = unitsRun(), ends = units.filter(t => t.file.endsWith('/' + file)).sort((a, b) => a.file.length - b.file.length);
+  return units.find(t => t.file === file) || ends[0] || null;
 }
 // Its `health` says whether a unit works, its `status` what it is doing.
 function unitState(st) {
@@ -948,12 +983,42 @@ const stateHtml = st => `<span class="state ${st.cls}"><span class="dot"></span>
 // A unit's page has its state in the head, and under it why it does not work.
 // Both follow /topology; the rest of the page may hold what is being typed.
 const headState = st => `<span id="unit-state">${stateHtml(st)}</span>`;
-const unitWhy = st => `<div id="unit-why">${errorHtml(st)}${waitHtml(st)}</div>`;
+const unitWhy = st => `<div id="unit-why">${errorHtml(st)}${waitHtml(st)}${unreloadedHtml(R)}</div>`;
 function markUnit() {
   const st = UNIT && UNIT();
   if (!st) return;
   rewrite($('#unit-state'), stateHtml(st));
-  rewrite($('#unit-why'), errorHtml(st) + waitHtml(st));
+  rewrite($('#unit-why'), errorHtml(st) + waitHtml(st) + unreloadedHtml(SHOWN));
+}
+/* ---------- files that changed on the disk and wait for a reload ---------- */
+const waitingUnits = () => S.topo.not_reloaded || [];
+// the unit of a page, as /topology names it
+const unitOfRoute = r => ({flow: 'flow:', connector: 'connector:', rule: 'detect:'})[r.page] + r.arg;
+const reloadButton = () => PUBLIC ? '' : ' <button class="btn small" type="button" data-act="reload">Reload</button>';
+const unreloadedHtml = r => waitingUnits().includes(unitOfRoute(r))
+  ? `<p class="note">Its file changed on the disk and does not run yet. This page shows the file, not what runs.${reloadButton()}</p>` : '';
+// the line above every page, ten files at most by name
+function waitsLine(names) {
+  const n = names.length;
+  if (!n) return '';
+  const called = names.slice(0, 10).map(x => x.replace(/^(flow|connector|detect):/, ''));
+  return `${n} ${n === 1 ? 'file' : 'files'} changed on the disk and ${n === 1 ? 'waits' : 'wait'} for a reload: ${called.join(', ')}${n > 10 ? ` and ${n - 10} more` : ''}.`;
+}
+function showWaits() {
+  const el = $('#waits'), line = waitsLine(waitingUnits()), hidden = el.hidden;
+  rewrite(el, line && `${icon('alert')}<p>${esc(line)}${reloadButton()}</p>`);
+  el.hidden = !line;
+  if (hidden !== el.hidden) DRAWN_AT = Date.now();
+}
+async function reloadFiles(btn) {
+  btn.disabled = true;
+  try {
+    await post('/reload');
+    await loadCore();
+    if (!typing()) await render({keepScroll: true});
+    else markUnit();
+  } catch (e) { fail(e); }
+  btn.disabled = false;
 }
 // a unit started takes nothing until the run it replaces has ended; a rule
 // whose snapshot cannot be restored reads its stream again first
@@ -977,7 +1042,7 @@ function errorHtml(st) {
   if (!h) return waits || (st.error ? callout(`${what}: ${st.error}`) : '');
   const on = `${h.stream_seq ? `message <b class="num">${esc(h.stream_seq)}</b> of ` : 'a message of '}<span class="subject">${esc(h.subject)}</span>`;
   const behind = h.behind ? `, with ${plural(h.behind, 'message')} behind it` : '';
-  const next = h.next_probe_at ? `It tries again at <b class="num">${clock(h.next_probe_at)}</b>` : 'It waits for a person';
+  const next = h.next_probe_at ? `It tries again ${when(h.next_probe_at)}` : 'It waits for a person';
   // a sink's system has no name but the sink's
   const system = st.name === 'connector:' + h.service ? 'its system' : h.service;
   return waits + callout(`Held since ${clock(h.since)}${system ? `, while ${system} is down` : ''}: ${h.last_error}`)
@@ -1195,7 +1260,13 @@ async function render(opts = {}) {
   window.scrollTo(0, opts.keepScroll ? y : 0);
   if (hooks.after) hooks.after();
 }
-window.addEventListener('hashchange', () => render());
+// a page is drawn from what the files say now
+window.addEventListener('hashchange', async () => {
+  R = parseRoute();
+  markRail();
+  if (!silent()) try { await loadCore(); } catch {}
+  await render();
+});
 history.scrollRestoration = 'manual';
 
 function pageMissing(view, r, hooks, what = 'page') {
@@ -1492,13 +1563,13 @@ const stop = (cls, mark, title, rest, body) =>
 
 function flowLede(f) {
   const evs = S.events.filter(e => e.flow === 'flow:' + f.name);
-  if (!evs.length) return S.eventsHeld ? esc(S.eventsHeld) : 'No event has gone through it yet.';
+  if (!evs.length) return S.eventsHeld ? esc(S.eventsHeld) : 'No event has gone through it since the runtime started. <a href="#/activity">Find an older one</a>';
   // one event retried five times is one event: it failed if its last attempt did
   const byEvent = messagesOf(evs);
   const n = byEvent.length, failed = byEvent.filter(m => !m.last.ok).length;
   const last = Math.max(...evs.map(e => e.ts || 0));
   const tally = failed ? `<b class="bad">${failed} of the last ${n} failed.</b>` : n === 1 ? 'It went through.' : `Of the last ${n}, none failed.`;
-  return `Latest event at <b class="num">${clock(last)}</b>. ${tally} <a href="#/activity?flow=${enc(f.name)}">See its events</a>`;
+  return `Latest event ${when(last)}. ${tally} <a href="#/activity?flow=${enc(f.name)}">See its events</a>`;
 }
 
 async function pageFlow(view, r, hooks) {
@@ -1881,18 +1952,57 @@ function buildEditor(ctx, e) {
     const field = active;
     if (!field) return;
     if (!ctx.direct && field.input.value !== checked) return offerCheck();
+    if (codeUnsaved()) return fail(CODE_UNSAVED);
     let val;
     try { val = value(field); } catch (err) { return fail(err); }
     const btn = ev.currentTarget; btn.disabled = true;
     try {
-      await setLiteral(ctx.file, e.name, field.key, val);
-      toast(ctx.direct ? `${e.name} saved. The connector restarted.` : `${e.name} is live. The ${ctx.kind} reloaded.`);
+      await setLiteral(ctx.file, e.name, field.key, val, e.hash);
       await loadCore();
-      await render({keepScroll: true});
-    } catch (err) { fail(err); btn.disabled = false; }
+      toast(savedSays(e.name, ctx.kind, ctx.kind === 'service' || await runsNow(ctx.file)));
+      await redrawKeeping(field.input);
+    } catch (err) {
+      if (err.status !== 409 || !parsed(err.text).hash) { fail(err); btn.disabled = false; return; }
+      try { await loadCore(); await redrawKeeping(); } catch (again) { return fail(again); }
+      fail('Somebody changed this file since this page was drawn. Nothing was written.');
+    }
   }
   return box;
 }
+
+const savedSays = (name, kind, runs) => !runs ? `${name} is saved. The ${kind} does not run: see its page.`
+  : kind === 'connector' ? `${name} saved. The connector restarted.` : `${name} is live. The ${kind} reloaded.`;
+// Whether the unit of `file` runs, once it has said: three seconds at most.
+async function runsNow(file) {
+  for (let i = 0; i < 12 && /^(starting|waiting)/.test((unitStatus(file) || {}).status); i++) {
+    await new Promise(done => setTimeout(done, 250));
+    S.topo = await getJSON('/topology').catch(() => S.topo);
+  }
+  return unitRuns(unitStatus(file));
+}
+// By its status alone: a health outlives a restart, and a unit whose last
+// event failed, or that holds one, runs.
+const unitRuns = u => !!u && !/^(failed|restarting|stopped|starting)/.test(u.status);
+
+// Draws the page again, and types back what was typed on it, but for `done`.
+// A value typed back is checked again before it goes live.
+async function redrawKeeping(done) {
+  const slotOf = name => $$('#page .slot').find(s => s.dataset.lit === name);
+  const typed = $$('#page .slot input.changed').filter(input => input !== done).map(input => {
+    const slot = input.closest('.slot');
+    return [slot.dataset.lit, $$('input', slot).indexOf(input), input.value];
+  });
+  await render({keepScroll: true});
+  for (const [name, n, value] of typed) {
+    const chip = !slotOf(name) && $$('#page .val').find(b => b.dataset.lit === name);
+    if (chip) toggleEditor(chip);
+    const input = slotOf(name) && $$('input', slotOf(name))[n];
+    if (input) { input.value = value; input.dispatchEvent(new Event('input')); }
+  }
+}
+const CODE_UNSAVED = 'The code is open with changes that are not saved. Save it or close it first.';
+// a textarea reads its line ends as one character
+const codeUnsaved = () => $$('#page textarea[data-code]').some(t => t.value !== t.defaultValue.replace(/\r\n?/g, '\n'));
 
 // What the flow makes of one event, with the current value or with the new one.
 function emitSummary(side, after, hide) {
@@ -1935,12 +2045,23 @@ function diffLine(r, hide) {
     return `${emitSummary(b, false, hide)} ${sep} ${emitSummary(a, true, hide)}`;
   }
   const parts = [];
-  be.forEach((e, i) => diffValues(e.payload, ae[i].payload, '', parts));
-  // a changed event whose fields all read the same: what changes is masked
+  be.forEach((e, i) => {
+    diffValues(e.payload, ae[i].payload, '', parts);
+    // the emit's options by their names: its key, its time, each header
+    const {headers: h = {}, implicit, ...o} = e.options || {}, {headers: g = {}, implicit: _, ...p} = ae[i].options || {};
+    for (const k of uniq([...Object.keys(o), ...Object.keys(p)])) {
+      if (JSON.stringify(o[k]) !== JSON.stringify(p[k])) parts.push([k, o[k], p[k], false, true]);
+    }
+    for (const k of uniq([...Object.keys(h), ...Object.keys(g)])) {
+      if (h[k] !== g[k]) parts.push(['header ' + k, h[k], g[k], isSecretKey(k)]);
+    }
+  });
+  // a changed event whose fields all read the same: what differs is masked
   if (!parts.length) return '<span class="muted">a hidden value changes</span>';
-  const val = (k, v, veiled) => v === undefined ? '<span class="muted">nothing</span>'
-    : hide || veiled || secretPath(k) ? '<span class="muted">hidden</span>' : esc(trunc(maskDeep(v), 34));
-  return parts.slice(0, 3).map(([k, x, y, veiled]) => `<code>${esc(k)}</code> ${val(k, x, veiled)} ${sep} <b>${val(k, y, veiled)}</b>`).join('; ');
+  const val = (k, v, veiled, option) => v === undefined ? '<span class="muted">nothing</span>'
+    : hide || veiled || !option && secretPath(k) ? '<span class="muted">hidden</span>' : esc(trunc(maskDeep(v), 34));
+  return parts.slice(0, 12).map(([k, x, y, veiled, option]) => `<code>${esc(k)}</code> ${val(k, x, veiled, option)} ${sep} <b>${val(k, y, veiled, option)}</b>`).join('; ')
+    + (parts.length > 12 ? `; and ${plural(parts.length - 12, 'more field')}` : '');
 }
 function replayHtml(res, hide) {
   if (!res.events) return '<p><b>No recent event to check it on.</b></p>';
@@ -2025,10 +2146,14 @@ function fileEditor(kind, file, onClose) {
   let read; // the hash of the code as it was read: a save is over that text
   save.disabled = kind === 'script'; // until there is a text to save over
   getJSON(kind === 'script' ? '/file?path=' + enc(file) : '/fixture?file=' + enc(file))
-    .then(d => { path.textContent = d.path; ta.value = d.content; read = d.hash; save.disabled = false; ta.focus(); })
+    .then(d => {
+      path.textContent = d.path; ta.value = ta.defaultValue = d.content; read = d.hash; save.disabled = false; ta.focus();
+      if (kind === 'script') ta.dataset.code = '';
+    })
     .catch(fail);
   const write = async baseline => {
     if (kind !== 'script') {
+      if (codeUnsaved()) return fail(CODE_UNSAVED);
       try { JSON.parse(ta.value); } catch (err) { return fail('The sample is not valid JSON: ' + err.message); }
     }
     save.disabled = true; clash.hidden = true;
@@ -2037,7 +2162,7 @@ function fileEditor(kind, file, onClose) {
       else await post('/fixture/set', {file, content: ta.value});
       toast(kind === 'script' ? 'Code saved and reloaded.' : 'Sample saved.');
       await loadCore();
-      await render({keepScroll: true});
+      await redrawKeeping();
     } catch (err) {
       save.disabled = false;
       if (kind === 'script' && err.status === 409 && parsed(err.text).hash) return changedSince();
@@ -2130,12 +2255,12 @@ async function pageService(view, r, hooks) {
 /* ---------- a unit by its state alone: a rule, or a unit whose code is not drawn ---------- */
 async function pageUnit(view, r, hooks, kind, word) {
   const unit = () => unitsRun().find(u => u.name === kind + ':' + r.arg), u = unit();
-  if (!u) return pageMissing(view, r, null, word);
+  if (!u && !waitingUnits().includes(kind + ':' + r.arg)) return pageMissing(view, r, null, word);
   document.title = `${shortName(r.arg)} · Vejas`;
   const st = unitState(u);
   hooks.state = () => unitState(unit());
   view.innerHTML = `<div class="head"><h1>${esc(shortName(r.arg))}</h1>${headState(st)}<span class="tag">${word}</span></div>
-    <p class="lede">It is the file <code>${esc(baseName(u.file))}</code>.</p>${unitWhy(st)}`;
+    ${u ? `<p class="lede">It is the file <code>${esc(baseName(u.file))}</code>.</p>` : ''}${unitWhy(st)}`;
 }
 const pageRule = (view, r, hooks) => pageUnit(view, r, hooks, 'detect', 'rule');
 
@@ -2192,7 +2317,7 @@ async function pageConnector(view, r, hooks) {
   }
   let html = `<div class="head"><h1>${esc(c.name)}</h1>${headState(st)}<span class="tag">${esc(driverWord(c))}</span>
     <div class="actions"><button class="btn" type="button" data-act="open-code">${icon('code')}Open the code</button></div></div>
-    <p class="lede">It uses the driver <code>${esc(c.driver)}</code>${dir ? ` and ${dir}` : ''}.${ties}${evs.length ? ` Latest event at <b class="num">${clock(Math.max(...evs.map(e => e.ts || 0)))}</b>.` : ''}</p>`;
+    <p class="lede">It uses the driver <code>${esc(c.driver)}</code>${dir ? ` and ${dir}` : ''}.${ties}${evs.length ? ` Latest event ${when(Math.max(...evs.map(e => e.ts || 0)))}.` : ''}</p>`;
   html += unitWhy(st);
   html += valuesSections(ctx, {});
   if (!Object.keys(ctx.entries).length) html += `<section class="section"><h2>Settings</h2><p>It has no setting.</p></section>`;
@@ -2306,7 +2431,10 @@ function rowHtml(g) {
   const units = rank => uniq(g.hops.filter(h => rankOf(h.flow) === rank).map(h => h.flow));
   // what was sent that no unit here took: it left the runtime on the bus
   const taken = new Set(g.hops.filter(h => rankOf(h.flow) !== 0).map(h => h.subject));
-  const left = failed ? [] : uniq(g.hops.filter(h => h.ok && rankOf(h.flow) < 2).flatMap(h => h.emits || [])).filter(s => !taken.has(s));
+  // and how many messages went there: each message's last attempt says
+  const sent = new Map();
+  for (const {last: h} of messagesOf(g.hops)) if (h.ok && rankOf(h.flow) < 2) for (const s of h.emits || []) sent.set(s, (sent.get(s) || 0) + 1);
+  const left = failed ? [] : [...sent.keys()].filter(s => !taken.has(s));
   // in each stage, in the order of their names: the same flows read the same way row after row
   const byName = (a, b) => shortName(unitName(a)).localeCompare(shortName(unitName(b)));
   const stage = items => items.length ? `<span class="stage">${items.join('<span class="and">,</span>')}</span>` : '';
@@ -2314,11 +2442,11 @@ function rowHtml(g) {
   const parts = [
     stage(named(units(0))),
     ...flowLevels(g.hops).map(us => stage(named(us))),
-    stage([...named(units(2)), ...left.sort().map(s => `<span class="subject out">${esc(s)}</span>`)]),
+    stage([...named(units(2)), ...left.sort().map(s => `<span class="subject out">${esc(s)}${sent.get(s) > 1 ? ` × ${sent.get(s)}` : ''}</span>`)]),
   ].filter(Boolean);
   return `<div class="it" data-id="${esc(g.id)}">
     <button class="row" type="button" data-act="trace" aria-expanded="false" title="${esc(first.preview || '')}">
-      <span class="time num">${clock(g.ts)}</span>${g.ok ? icon('check', 'ok-i') : icon('x', 'err-i')}
+      <span class="time num">${rowTime(g.ts)}</span>${g.ok ? icon('check', 'ok-i') : icon('x', 'err-i')}
       <span class="path">${parts.join(sep)}</span>
       <span class="carried">${esc(first.preview || '')}</span>
       ${failed ? `<span class="err-t">${esc(unitName(failed.flow))}: ${esc(trunc(failed.error || 'failed', 180))}</span>` : ''}
@@ -2342,6 +2470,9 @@ async function pageActivity(view, r, hooks) {
   $('#flow-sel', view).addEventListener('change', ev => { location.hash = '#/activity' + (ev.target.value ? '?flow=' + enc(ev.target.value) : ''); });
   hooks.after = () => activityRefresh(true);
 }
+// How far the list goes: the runtime gives 100 steps, or 50 of one flow with
+// the other steps of their events.
+const keptLine = flow => `The runtime keeps at hand the last ${flow ? '50 steps of a flow' : '100 steps'} at most, since it started. Find an older event above.`;
 // A list that moves while someone reads it loses them: with a trace open, new
 // events wait behind a button instead of reflowing the page.
 function activityRefresh(force) {
@@ -2363,11 +2494,11 @@ function activityRefresh(force) {
   if (!groups.length) {
     list.innerHTML = silent() ? '<div class="it none"><p>The runtime does not answer.</p></div>'
       : S.eventsHeld ? `<div class="it none"><p>${esc(S.eventsHeld)}</p></div>`
-      : `<div class="it none"><p>${A.flow ? 'No event for this flow yet.' : 'No event yet.'} Events show here as soon as a connector or a flow handles one.</p></div>`;
+      : `<div class="it none"><p>${A.flow ? 'No event for this flow since the runtime started.' : 'No event since the runtime started.'} Events show here as soon as a connector or a flow handles one.</p></div>`;
     return;
   }
   const restore = holdPlace(list);
-  list.innerHTML = groups.slice(0, 40).map(rowHtml).join('');
+  list.innerHTML = groups.map(rowHtml).join('') + `<div class="it none"><p>${keptLine(A.flow)}</p></div>`;
   for (const el of open) { const fresh = $$('.it', list).find(x => x.dataset.id === el.dataset.id); if (fresh) fresh.replaceWith(el); }
   restore();
 }
@@ -2388,8 +2519,10 @@ async function toggleTrace(btn) {
     box.dataset.loaded = '1';
   } catch (e) { box.innerHTML = `<p class="bad">${esc(e.message)}</p>`; }
 }
-const goldenBtn = (unit, seq) => String(unit).startsWith('flow:') && seq != null
-  ? `<button class="btn small quiet" type="button" data-act="golden" data-flow="${esc(unit)}" data-seq="${Number(seq)}" title="Keep this real event and what the flow made of it as a test (tests/vjs)">${icon('star')}Save as a test</button>` : '';
+// the step is named by its place and its time: a place alone names another
+// step once the runtime started again
+const goldenBtn = (unit, {seq, ts} = {}) => String(unit).startsWith('flow:') && seq != null
+  ? `<button class="btn small quiet" type="button" data-act="golden" data-flow="${esc(unit)}" data-seq="${Number(seq)}" data-ts="${Number(ts)}" title="Keep this real event and what the flow made of it as a test (tests/vjs)">${icon('star')}Save as a test</button>` : '';
 // One event end to end, from the trace record (ADR-0034): every hop it went
 // through, in the order they started. Payloads are masked server-side.
 function traceHtml(view, ring) {
@@ -2429,13 +2562,13 @@ function traceHtml(view, ring) {
     const gone = steps.some(st => st.line != null && st.code == null)
       ? '<div class="gap">Some lines show their number only: the code that ran them is no longer on disk or in the version store.</div>' : '';
     const stepsHtml = ran ? `<details class="more"><summary>${plural(ran, 'statement')} it ran</summary><div class="steps">${gone}${lines}</div></details>` : '';
-    const seq = (ring.find(e => e.flow === h.unit && e.span_id === h.span_id) || ring.find(e => e.flow === h.unit) || {}).seq;
+    const step = ring.find(e => e.flow === h.unit && e.span_id === h.span_id) || ring.find(e => e.flow === h.unit);
     return `<div class="hop" style="--d:${depth[h.span_id] || 0}">
       <span class="at num">+${((h.start_us - t0) / 1000).toFixed(1)} ms</span>
       <div class="who">${icon(h.ok ? 'check' : 'x', h.ok ? 'ok-i' : 'err-i')}${unitHtml(h.unit)}${h.subject ? ` on <span class="subject">${esc(h.subject)}</span>` : ''}${attempt}${version}</div>
       <span class="took num">${(h.duration_us / 1000).toFixed(1)} ms</span>
       <div class="what">${outcome}${answer}${kept}${Array.isArray(h.cut) ? ` <span class="muted">Too large to keep whole, left out: ${esc(h.cut.join(', '))}.</span>` : ''}</div>
-      <div class="extra">${input}${stepsHtml}${h.ok ? goldenBtn(h.unit, seq) : ''}</div>
+      <div class="extra">${input}${stepsHtml}${h.ok ? goldenBtn(h.unit, step) : ''}</div>
     </div>`;
   }).join('');
 }
@@ -2443,11 +2576,26 @@ function traceHtml(view, ring) {
 function ringHtml(ring) {
   if (!ring.length) return '<p class="muted">Nothing more is kept about this event.</p>';
   return ring.map(e => `<div class="hop">
-      <span class="at num">${clock(e.ts)}</span>
+      <span class="at num">${rowTime(e.ts)}</span>
       <div class="who">${icon(e.ok ? 'check' : 'x', e.ok ? 'ok-i' : 'err-i')}${unitHtml(e.flow)}${e.subject ? ` on <span class="subject">${esc(e.subject)}</span>` : ''}</div><span></span>
       <div class="what">${e.ok ? ((e.emits || []).length ? 'sent to ' + e.emits.map(s => `<span class="subject out">${esc(s)}</span>`).join(' ') : 'done') : `<span class="bad">${esc(e.error || 'failed')}</span>`}${e.response ? ` <span class="muted">answered ${esc(trunc(e.response, 48))}</span>` : ''}</div>
-      <div class="extra">${e.preview ? `<details class="more"><summary>What it received</summary><pre class="json">${esc(pretty(e.preview))}</pre></details>` : ''}${e.ok ? goldenBtn(e.flow, e.seq) : ''}</div>
+      <div class="extra">${e.preview ? `<details class="more"><summary>What it received</summary><pre class="json">${esc(pretty(e.preview))}</pre></details>` : ''}${e.ok ? goldenBtn(e.flow, e) : ''}</div>
     </div>`).join('');
+}
+// What a search says of its answer: how many of the events found are listed,
+// and how many of the hops it read keep the start of their message alone.
+function foundLine(d, q) {
+  const n = (d.traces || []).length, all = Math.max(Number(d.found) || 0, n);
+  return all > n ? `${n} of ${all} events that mention “${esc(q)}”, the newest first` : `${plural(n, 'event')} mention${n === 1 ? 's' : ''} “${esc(q)}”`;
+}
+function cutLine(d) {
+  const n = Number(d.cut) || 0;
+  return n ? `<p class="muted">Of the steps searched, ${n} carried a long message: the record keeps the first 2 KB of it, and what comes after is not searched.</p>` : '';
+}
+// The steps of the events listed that their ticks do not speak for.
+function unreadLine(d) {
+  const n = Number(d.unread) || 0;
+  return n ? `<p class="muted">${plural(n, 'step')} of these events ${n === 1 ? 'was' : 'were'} not read: an event that failed there still shows a tick.</p>` : '';
 }
 async function findEvents(q) {
   const box = $('#found');
@@ -2469,12 +2617,12 @@ async function findEvents(q) {
     const ts = d.traces || [];
     if (!ts.length) {
       box.innerHTML = head(d.searched_hops ? `No event among the last ${d.searched_hops} hops mentions “${esc(q)}”.${PUBLIC ? ' This demo keeps no payload in its traces: search a trace id, a flow or a subject.' : ''}`
-        : 'The trace record holds nothing yet: VEJAS_TRACES is off, or no hop has ended.');
+        : 'The trace record holds nothing yet: VEJAS_TRACES is off, or no hop has ended.') + cutLine(d);
       return;
     }
-    box.innerHTML = head(`${plural(ts.length, 'event')} mention “${esc(q)}”`, true) + `<div class="list">${ts.map(t => `<div class="it" data-id="${esc(t.trace_id)}">
-      <button class="row" type="button" data-act="trace" aria-expanded="false"><span class="time num">${esc(new Date(t.start_us / 1000).toLocaleString())}</span>${t.ok ? icon('check', 'ok-i') : icon('x', 'err-i')}
-      <span class="path">${unitHtml(t.unit)}</span><span class="carried">${esc(t.subject || '')}</span>${t.ok ? '' : `<span class="err-t">${esc(trunc(t.error || 'failed', 180))}</span>`}</button>
+    box.innerHTML = head(foundLine(d, q), true) + cutLine(d) + unreadLine(d) + `<div class="list">${ts.map(t => `<div class="it" data-id="${esc(t.trace_id)}">
+      <button class="row" type="button" data-act="trace" aria-expanded="false"><span class="time num">${rowTime(t.start_us / 1e6)}</span>${t.ok ? icon('check', 'ok-i') : icon('x', 'err-i')}
+      <span class="path">${unitHtml(t.unit)}</span><span class="carried">${esc(t.subject || '')}</span>${t.ok ? '' : `<span class="err-t">${t.failed ? esc(unitName(t.failed)) + ': ' : ''}${esc(trunc(t.error || 'failed', 180))}</span>`}</button>
       <div class="trace" hidden></div></div>`).join('')}</div>`;
   } catch (e) { box.innerHTML = head(`<span class="bad">${esc(e.message)}</span>`); }
 }
@@ -2483,7 +2631,7 @@ async function findEvents(q) {
 async function saveGolden(btn) {
   btn.disabled = true;
   try {
-    const r = await (await post('/events/golden', {flow: btn.dataset.flow, seq: Number(btn.dataset.seq)})).json();
+    const r = await (await post('/events/golden', {flow: btn.dataset.flow, seq: Number(btn.dataset.seq), ts: Number(btn.dataset.ts)})).json();
     toast(`Saved as a test: ${r.case} (${plural(r.expect_emits, 'emit')} expected).`);
   } catch (e) { fail(e); btn.disabled = false; }
 }
@@ -2606,9 +2754,10 @@ function reviewDraw(body) {
   const held = stillHeld(S);
   const pending = S.proposals.filter(p => p.status === 'pending');
   const cards = was ? was.cards : pending;
-  const rows = was ? was.rows : S.dlq;
+  // a letter from below, that entered the newest as others left, ends the rows
+  const rows = was ? [...was.rows, ...S.dlq.filter(d => Number(d.seq) <= was.upTo && !was.dlq.has(Number(d.seq)))] : S.dlq;
   const later = was ? [...was.later, ...pending.filter(p => !was.proposals.has(p.id)).map(p => ({p})),
-                       ...S.dlq.filter(d => !was.dlq.has(Number(d.seq))).map(d => ({d}))] : [];
+                       ...S.dlq.filter(d => Number(d.seq) > was.upTo).map(d => ({d}))] : [];
   const props = was ? was.props : !!S.proposals.length || QUEUE_LOCKED;
   const laterCards = later.filter(x => x.p).map(x => x.p);
   REVIEW = {cards, rows, later, props, read: REVIEW_READ,
@@ -2776,13 +2925,17 @@ async function decideProposal(id, action, sha) {
       body: JSON.stringify(action === 'approve' ? {diff_sha256: sha} : {})});
     if (res.status === 401) forgetApproval(true);
     if (!res.ok) throw new Error(said(await res.text()));
-    toast(action === 'approve' ? 'Approved. The change is live.' : 'Rejected.');
+    if (action !== 'approve') toast('Rejected.');
     // greyed where it stands: the list does not move
     const status = action === 'approve' ? 'approved' : 'rejected';
     if (REVIEW) REVIEW.proposals.set(id, status);
     const body = $('#review-body');
     if (body) markGone($$('.prop', body).find(c => c.dataset.key === 'p-' + id), status);
-    if (action === 'approve') await loadCore();
+    if (action === 'approve') {
+      const answer = await res.json().catch(() => ({}));
+      await loadCore();
+      toast(await approvedSays(answer));
+    }
   } catch (e) { fail(e); }
   finally {
     DECIDING = false; DECIDED_AT = Date.now();
@@ -2791,6 +2944,14 @@ async function decideProposal(id, action, sha) {
 }
 
 // (end of the review page)
+
+// The words of an approval that was taken: what the runtime says when it did
+// not apply it, else whether the unit of the file it changed runs.
+async function approvedSays({outcome, proposal}) {
+  if (outcome && !/^applied\b/.test(outcome)) return outcome;
+  const rel = String(proposal?.payload?.file || ''), [, kind] = /(?:^|\/)(flow|connector)s\//.exec(rel) || [];
+  return !kind || await runsNow(rel) ? 'Approved. The change is live.' : `Approved. The ${kind} does not run: see its page.`;
+}
 
 /* ---------- secrets: references and status, values write-only ---------- */
 async function pageSecrets(view) {
@@ -2851,7 +3012,7 @@ async function pageNew(view, r) {
     btn.disabled = true; msg.textContent = 'The agent is writing it. This can take a minute.';
     try {
       const body = await (await post(type === 'connector' ? '/connectors/new' : '/flows/new', {prompt})).json();
-      toast(`${type === 'connector' ? 'Connector ' + body.connector : 'Flow ' + body.flow} created and running.`);
+      toast(`${type === 'connector' ? 'Connector ' + body.connector : 'Flow ' + body.flow} is created. Its page says how it goes.`);
       await loadCore();
       location.hash = type === 'connector' ? hrefCon(body.connector) : hrefFlow(body.flow);
     } catch (e) { fail(e); btn.disabled = false; msg.textContent = ''; }
@@ -2869,6 +3030,7 @@ const ACTIONS = {
   'show-newer': () => activityRefresh(true),
   'clear-found': () => { const f = $('#found'); f.hidden = true; f.innerHTML = ''; $('#find-q').value = ''; },
   'golden': b => saveGolden(b),
+  'close-banner': () => { CLOSED = EVICTED; $('#banner').hidden = true; },
   'dlq': (b, ev) => dlqAsk(b, ev),
   'decide': (b, ev) => { if (!DECIDING && clickActs(ev.detail, Date.now(), [DECIDED_AT, DRAWN_AT])) decideProposal(b.dataset.id, b.dataset.do); },
   'approve-ask': (b, ev) => askApprove(b, ev),
@@ -2877,6 +3039,8 @@ const ACTIONS = {
   'review-show': () => reviewRefresh(true),
   'secret-set': b => setSecretRow(b),
   'test-con': b => testConnector(b),
+  'reload': b => reloadFiles(b),
+  'show-now': () => render({keepScroll: true}),
   'map-clear': () => MAP && MAP.clear(),
   'open-tech': () => { const t = $('#tech'); if (t) { t.open = true; t.scrollIntoView({behavior: smooth(), block: 'start'}); } },
 };
@@ -2957,14 +3121,17 @@ async function pollReview() {
 // A live promote superseded by a git deploy (ADR-0021). Not on the review
 // page, where the banner would move the cards under the pointer: it shows when
 // the person leaves it.
+// the evictions that the person closed the banner on, in this tab
+let CLOSED = '', EVICTED = '';
 async function pollEvictions() {
   if (SHOWN && SHOWN.page === 'review') return;
   try {
     const evs = (await getJSON('/evictions')).evictions || [];
     const el = $('#banner');
-    if (!evs.length) { el.hidden = true; return; }
+    EVICTED = JSON.stringify(evs);
+    if (!evs.length || EVICTED === CLOSED) { el.hidden = true; return; }
     const flows = uniq(evs.map(e => e.flow));
-    el.innerHTML = `${icon('alert')}<p><b>A change made live here was replaced by a deploy.</b> ${flows.map(f => `<code>${esc(f)}</code>`).join(', ')} now ${flows.length > 1 ? 'run' : 'runs'} the version from git. The replaced change is kept in the version history ({{VERSIONS}}) and can be made live again on the new version.</p>`;
+    el.innerHTML = `${icon('alert')}<p><b>A change made live here was replaced by a deploy.</b> ${flows.map(f => `<code>${esc(f)}</code>`).join(', ')} now ${flows.length > 1 ? 'run' : 'runs'} the version from git. The replaced change is kept in the version history ({{VERSIONS}}) and can be made live again on the new version.</p><button class="btn small quiet" type="button" data-act="close-banner" aria-label="Close">×</button>`;
     el.hidden = false;
   } catch {}
 }
@@ -2983,13 +3150,32 @@ async function pollTopo() {
   if (topo) {
     const was = silent();
     misses = 0; heard = Date.now(); S.topo = topo;
-    if (was) await answers(); else { renderRail(); markMap(); markUnit(); }
+    if (was) await answers();
+    else {
+      const changed = changedUnits(SEEN, topo);
+      if (changed.length) await caughtUp(changed);
+      renderRail(); markMap(); markUnit(); showWaits();
+    }
   } else if (++misses === 2) {
     const at = new Date(heard).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', hourCycle: 'h23'});
     $('#silent').innerHTML = `${icon('alert')}<p><b>The runtime has not answered since <span class="num">${at}</span>.</b> What is shown is of that time.</p>`;
     sayNothing(true);
   }
   setTimeout(pollTopo, !misses ? 10000 : Date.now() - heard < 60000 ? 5000 : 15000);
+}
+// Files changed since the page was drawn: they are read again, and the page of
+// one of them is drawn again, or says so while something is typed on it.
+async function caughtUp(changed) {
+  try { await loadCore(); } catch { return; }
+  if (!SHOWN || SHOWN !== R || !DRAWN_ONCE.includes(SHOWN.page)) return;
+  if (PAGE && !changed.includes(unitStatus(PAGE.file)?.file ?? PAGE.file) && !changed.includes(unitOfRoute(SHOWN))) return;
+  if (!typing()) return render({keepScroll: true});
+  if (!PAGE || $('#changed-since')) return;
+  const note = document.createElement('p');
+  note.className = 'note'; note.id = 'changed-since';
+  note.innerHTML = 'Somebody changed this file since this page was drawn. <button class="btn small" type="button" data-act="show-now">Show it as it is now</button>';
+  ($('#page .lede') || $('#page .head')).after(note);
+  DRAWN_AT = Date.now();
 }
 // The band comes or goes above the cards: a click just after does not act.
 function sayNothing(on) {

@@ -565,5 +565,113 @@ fn not_reloaded_names_what_a_reload_would_take() {
     fs::remove_file(root.join("flows/b.vjs")).unwrap();
     write("flows/d.vjs", "source \"vx.in\"\n");
     assert_eq!(not_reloaded(&registry, &root), ["flow:a", "flow:b", "flow:d"]);
+    // a unit refused and stopped runs nothing: its file edited does not wait
+    let refused = "packages/bad/flows/c.vjs";
+    fs::File::options().write(true).open(root.join(refused)).unwrap().set_modified(later).unwrap();
+    assert_eq!(not_reloaded(&registry, &root), ["flow:a", "flow:b", "flow:d"]);
+    // the refusal solved, it is named until a reload starts it
+    write("packages/bad/package.vjs", "");
+    assert_eq!(not_reloaded(&registry, &root), ["flow:a", "flow:b", "flow:bad:c", "flow:d"]);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// While a file that changed on the disk waits for a reload, no write takes
+/// it along: what each door refuses, by the units that wait.
+#[test]
+fn a_write_is_refused_while_another_file_waits_for_a_reload() {
+    let root = std::env::temp_dir().join(format!("vejas-write-unreloaded-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let write = |rel: &str, text: &str| {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write("flows/a.vjs", "source \"vx.a\"\nLEVEL = 1\n");
+    write("flows/b.vjs", "source \"vx.b\"\nLEVEL = 1\n");
+    write("templates/shop/flows/hi.vjs", "source \"vx.hi\"\n");
+    write("packages/there/flows/hi.vjs", "source \"vx.old\"\n");
+    // as after a reload, with no thread
+    let registry = Registry::default();
+    for spec in scan_all(&root) {
+        refuse_proc(&registry, spec, "as loaded".into());
+    }
+    for handle in registry.lock().unwrap().values() {
+        handle.stop.store(false, Ordering::SeqCst);
+    }
+    let later = std::time::SystemTime::now() + Duration::from_secs(5);
+    let touch = |rel: &str| fs::File::options().write(true).open(root.join(rel)).unwrap().set_modified(later).unwrap();
+    let text = |rel: &str| fs::read_to_string(root.join(rel)).unwrap();
+    let refused = |answer: Result<Value, Refused>, names: &str| {
+        let Refused(code, why) = answer.expect_err("refused");
+        let says = format!("no reload took yet: {names}. Nothing was written: reload first (POST /reload)");
+        assert!(code == 409 && why.contains(&says), "{code} {why}");
+    };
+    let file = |rel: &str| root.join(rel);
+    let save = |rel: &str| write_file(&registry, &root, &file(rel), "source \"vx.new\"\n", None, "test");
+    let set = |rel: &str| set_literal_now(&registry, &root, rel, "LEVEL", None, &json!(2), None, "test");
+    let back = |rel: &str| rollback_literal(&registry, &root, rel, "LEVEL", None, "test");
+    let made = |slug: &str, force| provision(&registry, &root, "shop", slug, &serde_json::Map::new(), force, "test");
+
+    touch("flows/a.vjs");
+    let before = (text("flows/a.vjs"), text("flows/b.vjs"), text("packages/there/flows/hi.vjs"));
+    for rel in ["flows/a.vjs", "flows/b.vjs"] {
+        refused(set(rel), "flow:a");
+        refused(back(rel), "flow:a");
+    }
+    refused(save("flows/b.vjs"), "flow:a");
+    refused(save("flows/c.vjs"), "flow:a");
+    refused(made("new", false), "flow:a");
+    refused(made("there", true), "flow:a");
+    assert_eq!((text("flows/a.vjs"), text("flows/b.vjs"), text("packages/there/flows/hi.vjs")), before);
+    assert!(!file("flows/c.vjs").exists() && !file("packages/new").exists());
+
+    // a unit's own file does not stand in the way of the text that replaces
+    // it, nor of a provisioning that writes it
+    let own = units_of(&registry, &root, &[file("flows/a.vjs"), file("packages/there/flows/hi.vjs")]);
+    assert_eq!(own.len(), 2, "{own:?}");
+    assert!(refuse_unreloaded(&registry, &root, Vec::new(), |name| !own.contains(name)).is_ok());
+    // a write under way stands in nobody's way, and counts again once over
+    let under_way = refuse_unreloaded(&registry, &root, vec![file("flows/a.vjs")], |name| !own.contains(name)).unwrap();
+    assert!(refuse_unreloaded(&registry, &root, Vec::new(), |_| true).is_ok());
+    drop(under_way);
+    assert!(refuse_unreloaded(&registry, &root, Vec::new(), |_| true).is_err());
+    fs::remove_file(file("flows/a.vjs")).unwrap();
+    assert!(units_of(&registry, &root, &[file("flows/a.vjs")]).contains("flow:a"));
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// A write says when its unit does not run, and why; nothing of one that runs.
+#[test]
+fn a_write_says_when_its_unit_does_not_run() {
+    let root = std::env::temp_dir().join(format!("vejas-write-not-running-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    for dir in ["flows", "connectors", "packages/off/flows"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("packages/off/package.vjs"), "ENABLED = false\n").unwrap();
+    let registry = Registry::default();
+    let write = |rel: &str, text: &str| {
+        write_file(&registry, &root, &root.join(rel), text, None, "test").map_err(|refused| refused.1).unwrap()
+    };
+    let api = "LEVEL = 1\napi \"GET /one\"\nrespond 200, {n: LEVEL}\n";
+    let runs = write("flows/a.vjs", api);
+    assert_eq!((&runs["not_running"], &runs["starting"]), (&Value::Null, &Value::Null), "{runs}");
+    let why = |answer: &Value| (answer["not_running"]["unit"].clone(), answer["not_running"]["reason"].clone());
+    let taken = write("flows/b.vjs", api);
+    assert_eq!(why(&taken), (json!("flow:b"), json!("its route, GET /one, is that of flow:a")), "{taken}");
+    let set = set_literal_now(&registry, &root, "flows/b.vjs", "LEVEL", None, &json!(2), None, "test");
+    assert_eq!(why(&set.map_err(|refused| refused.1).unwrap()).0, "flow:b");
+    let off = write("packages/off/flows/c.vjs", "source \"vx.c\"\n");
+    assert_eq!(off["not_running"]["unit"], "flow:off:c", "{off}");
+    assert!(off["not_running"]["reason"].as_str().unwrap().contains("ENABLED"), "{off}");
+    let keyless = write("connectors/crm.vjs", "driver \"http-out\"\nSUBJECT = \"vx.crm\"\nURL = secret(\"crm/unset-url\")\n");
+    assert_eq!(keyless["not_running"]["unit"], "connector:crm", "{keyless}");
+    assert!(keyless["not_running"]["reason"].as_str().unwrap().contains("crm/unset-url"), "{keyless}");
+    // a file that gives no unit
+    let fixture = write("flows/a.input.json", "{}");
+    assert_eq!((&fixture["not_running"], &fixture["starting"]), (&Value::Null, &Value::Null), "{fixture}");
+    for handle in registry.lock().unwrap().values() {
+        handle.stop.store(true, Ordering::SeqCst);
+    }
     fs::remove_dir_all(&root).unwrap();
 }

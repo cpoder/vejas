@@ -71,7 +71,7 @@ The pipeline graph: sources, flows, composed services, destinations, connectors.
 
 ## `vejas_surface`
 
-The business surface of every flow: mappings, transcoding tables, constants. It shows the files of every package, whether or not they run: `vejas_topology` says which do.
+The business surface of every flow: mappings, transcoding tables, constants. It shows the files of every package, whether or not they run: `vejas_topology` says which do. Each entry says the `hash` of the text it was read from.
 
 ## `vejas_language`
 
@@ -87,15 +87,15 @@ Read a script file (.vjs) or fixture (.json), then its SHA-256: the `baseline` t
 
 ## `vejas_write_flow`
 
-Create or overwrite a .vjs script (checked as its unit would load it, hot-reloaded, 1 MiB at most) or a .json fixture. path under flows/, connectors/, or packages/\<pkg>/flows|services|fixtures. `baseline`, when given, is the SHA-256 (hex) of the file as you read it: the write is refused when the file says something else now, with its hash. The answer holds the script's `warnings`, when it has some. A new text written out under a name that ends as a credential's is refused, unless it is a plain word, which is warned: store it and give `secret("path/key")`.
+Create or overwrite a .vjs script (checked as its unit would load it, hot-reloaded, 1 MiB at most) or a .json fixture. path under flows/, connectors/, or packages/\<pkg>/flows|services|fixtures. `baseline`, when given, is the SHA-256 (hex) of the file as you read it: the write is refused when the file says something else now, with its hash. The answer holds the script's `warnings`, when it has some. A new text written out under a name that ends as a credential's is refused, unless it is a plain word, which is warned: store it and give `secret("path/key")`. Refused while a file that changed on the disk waits for a reload, the file's own unit left aside. When the unit of the file does not run, the answer says so in `not_running` with why, or `starting: true` when it has not said within 3 s: do not say then that it runs.
 
 ## `vejas_set_literal`
 
-Rewrite one literal of the business surface in place. Leave `key` out for a whole constant. A `key` is the row of that name in a table, else `{row}/map/{field}` for a rule of a mapping, else a new row (`-` and the empty key, when no row has that name, are the whole constant). The text of that value alone is rewritten. A value that is there already writes nothing and answers `{"ok": true, "unchanged": true}`.
+Rewrite one literal of the business surface in place. Leave `key` out for a whole constant. A `key` is the row of that name in a table, else `{row}/map/{field}` for a rule of a mapping, else a new row (`-` and the empty key, when no row has that name, are the whole constant). The text of that value alone is rewritten. A value that is there already writes nothing and answers `{"ok": true, "unchanged": true}`. With `baseline`, the `hash` of the entry read in vejas_surface, a file that changed since is left as it is and the answer says so, with the new hash. Refused while a file that changed on the disk waits for a reload: reload first. When the unit of the file does not run, the answer says so in `not_running` with why, or `starting: true` when it has not said within 3 s: do not say then that it runs.
 
 ## `vejas_rollback_literal`
 
-Roll a business-surface literal back one promote (from the audit trail): each rollback takes back one more, and says when there is nothing before. Rollback is itself an audited promote — forward-only, hot-reloaded, a version in a cluster, previewable first with vejas_replay_literal. A key the promote added is removed. Returns {restored, was, rolled_back_promote_ts}. The audit goes through the masks: its record names in masked which of before and after it did not keep, and a rollback to a value that was not kept writes nothing and answers so.
+Roll a business-surface literal back one promote (from the audit trail): each rollback takes back one more, and says when there is nothing before. Rollback is itself an audited promote — forward-only, hot-reloaded, a version in a cluster, previewable first with vejas_replay_literal. A key the promote added is removed. Returns {restored, was, rolled_back_promote_ts}. The audit goes through the masks: its record names in masked which of before and after it did not keep, and a rollback to a value that was not kept writes nothing and answers so. Refused while a file that changed on the disk waits for a reload: reload first. When the unit of the file does not run, the answer says so in `not_running` with why, or `starting: true` when it has not said within 3 s: do not say then that it runs.
 
 ## `vejas_time_travel`
 
@@ -107,7 +107,7 @@ Start a canary (ADR-0021): shadow-follow a flow's LIVE traffic and diff a candid
 
 ## `vejas_canary_status`
 
-Read a canary's accumulating diff: {running, events, changed, not_recorded, dropped, stop_reason, results:[{seq, before, after, changed, hidden?}]}. `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded, or because the shared bound refused a run (VEJAS_RUNS_MAX_BYTES). `dropped` counts its results let go to keep the canaries' results within 64 MiB. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live.
+Read a canary's accumulating diff: {running, events, changed, not_recorded, dropped, stop_reason, results_kept, results:[{seq, before, after, changed, hidden?}]}. `results` lists a hundred at most, those that changed first, then the others, the newest first in each; `results_kept` says how many there are. `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded, or because the shared bound refused a run (VEJAS_RUNS_MAX_BYTES). `dropped` counts its results let go to keep the canaries' results within 64 MiB. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live.
 
 ## `vejas_canary_stop`
 
@@ -135,7 +135,7 @@ Run any flow on a supplied input event and return its emits with their options (
 
 ## `vejas_events`
 
-The most recent events processed by the flows — subject, ok/error, emitted subjects, payload preview — newest first. Optional filter: flow (e.g. "flow:stripe_alerts").
+The most recent events processed by the flows — subject, ok/error, emitted subjects, payload preview — newest first: the newest 100 of all units, or 50 of one, since the runtime started. Optional filter: flow (e.g. "flow:stripe_alerts").
 
 ## `vejas_reload`
 
@@ -159,7 +159,7 @@ Synchronously test one connector instance: evaluate its manifest with the real s
 
 ## `vejas_provision`
 
-Instantiate a tenant package from a template (templates/\<name>/, ${param} substitution, every file checked as its unit would load it, hot-started). Returns created files, the units `started` and those `refused` with the reason, waiting 3 s at most (a unit that has not said by then is in `starting`), and the secret references left to write. Refuses an existing package unless force (which overwrites template-rendered files). A template that writes a credential out is refused (it takes `secret()`), and a param that a `CMD` holds takes letters, digits and `_./:=@%+,-`, and does not begin with `-`.
+Instantiate a tenant package from a template (templates/\<name>/, ${param} substitution, every file checked as its unit would load it, hot-started). Returns created files, the units `started` and those `refused` with the reason, waiting 3 s at most (a unit that has not said by then is in `starting`), and the secret references left to write. Refuses an existing package unless force (which overwrites template-rendered files). A template that writes a credential out is refused (it takes `secret()`), and a param that a `CMD` holds takes letters, digits and `_./:=@%+,-`, and does not begin with `-`. Refused while a file that changed on the disk waits for a reload and is not of a file it writes.
 
 ## `sap_list`
 
@@ -179,7 +179,7 @@ Send an IDoc INTO SAP via transactional RFC, once for one `tid`. `control` is th
 
 ## `vejas_trace`
 
-What happened to one business event, end to end, from the trace record (ADR-0034). With `trace_id` (32 hex digits, as /events, vejas_events and every dead letter give it): the hops the event went through, in the order they started (200 and 1 MB at most: those that failed, then the first and the last; `hops_in_record`, `not_shown` and `failed` count them all, and `read` says where the reading of a longer trace stopped), each with unit, subject, delivery attempt, flow version, the subjects it emitted, the payload it received (credential-named keys masked, vault values taken out), the statements each flow ran with their line of code, a sink's downstream answer, the error and whether it was dead-lettered. With `search` instead (an order number, a customer id, any text): the latest traces whose payloads, subjects, units or errors mention it, newest first; read one of them by its trace_id. Answer from the record, not from a guess.
+What happened to one business event, end to end, from the trace record (ADR-0034). With `trace_id` (32 hex digits, as /events, vejas_events and every dead letter give it): the hops the event went through, in the order they started (200 and 1 MB at most: those that failed, then the first and the last; `hops_in_record`, `not_shown` and `failed` count them all, and `read` says where the reading of a longer trace stopped), each with unit, subject, delivery attempt, flow version, the subjects it emitted, the payload it received (credential-named keys masked, vault values taken out), the statements each flow ran with their line of code, a sink's downstream answer, the error and whether it was dead-lettered. With `search` instead (an order number, a customer id, any text): the latest traces whose payloads, subjects, units or errors mention it, newest first; read one of them by its trace_id. `ok`, `error` and `failed` (the unit) of each are those of its whole event, `found` says how many events mention the text, whatever `limit` is, and `cut` how many of the hops read carried a long message, of which the record keeps the first 2 KB: what comes after is not searched. `unread` counts the hops of the traces listed that were not read: an event that failed there still shows `ok`. Answer from the record, not from a guess.
 
 ## `vejas_dlq`
 
@@ -195,8 +195,8 @@ Discard dead letters without replaying. Name them with exactly one of `seq` (one
 
 ## `vejas_new_flow`
 
-Ask the agent to write a new VejasScript flow from a natural-language request; it lands running.
+Ask the agent to write a new VejasScript flow from a natural-language request; it lands running. Refused while a file that changed on the disk waits for a reload.
 
 ## `vejas_new_connector`
 
-Ask the agent to write a new connector manifest from a natural-language request (picks a driver, writes config, uses secret() for credentials); it lands running.
+Ask the agent to write a new connector manifest from a natural-language request (picks a driver, writes config, uses secret() for credentials); it lands running. Refused while a file that changed on the disk waits for a reload.

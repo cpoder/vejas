@@ -1,6 +1,8 @@
 #!/bin/bash
 # The panel keeps what a value was: which fields a value's editor offers, and
-# what is sent for what is typed in them. The panel's own script runs under node.
+# what is sent for what is typed in them. And what it says of a change: the
+# fields that move, the files that wait for a reload, the day of a time, what
+# differs between two topologies. The panel's own script runs under node.
 #   e2e/panel-values.sh      (needs node)
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -72,5 +74,87 @@ is('a line changed, three around it', diff(file(9), file(9).replace('L5', 'five'
 is('two changes far apart: two parts', diff(file(20), 'new\n' + file(20).replace('\nL18', '')),
   ['@ line 1', '+new', ' L1', ' L2', ' L3', '@ line 15', ' L15', ' L16', ' L17', '-L18', ' L19', ' L20']);
 is('the same text: no line', diff('a\nb', 'a\nb'), []);
+
+// what is said of a change and of files that wait
+const one = re => re.exec(page)[0];
+const fn = name => one(new RegExp('^(async )?function ' + name + '\\([\\s\\S]*?\\n}$', 'm'));
+const line = name => one(new RegExp('^const ' + name + ' = [\\s\\S]*?;$', 'm'));
+const all = page.split('\n'), from = prefix => all.findIndex(l => l.startsWith(prefix));
+const said = [
+  'const SECRET_KEY_PATTERN = "password|token|secret|authorization";', 'const icon = () => "";',
+  ...['esc', 'uniq', 'plural', 'show', 'trunc', 'savedSays', 'unitRuns', 'rowTime'].map(line),
+  all.slice(from('const keyAsRead = '), from('const masked = ') + 1).join('\n'),
+  one(/^const clock = [\s\S]*?\n};$/m), line('when'),
+  ...['unitStatus', 'emitSummary', 'diffValues', 'diffLine', 'waitsLine', 'unitMarks', 'changedUnits', 'foundLine', 'cutLine', 'unreadLine', 'rankOf', 'messagesOf', 'flowLevels', 'rowHtml', 'stillHeld', 'reviewDelta'].map(fn),
+  ...['shortName', 'unitName', 'messageOf', 'unitHtml', 'keptLine'].map(line),
+].join('\n');
+const P = new Function('const unitsRun = () => [{file: "/w/packages/p/connectors/a.vjs"}, {file: "/w/connectors/a.vjs"}];\n' + said + '\nreturn {unitStatus, diffLine, waitsLine, changedUnits, clock, rowTime, when, savedSays, unitRuns, foundLine, cutLine, unreadLine, rowHtml, keptLine, reviewDelta};')();
+
+const run = (payload, options) => ({emits: [{subject: 'vx.out', payload, ...(options ? {options} : {})}]});
+const text = (before, after, hide) => P.diffLine({before, after}, hide).replace(/<svg.*?<\/svg>|<[^>]+>/g, '').replace(/ +/g, ' ');
+const fields = (n, v) => Object.fromEntries(Array.from({length: n}, (_, i) => ['f' + i, v + i]));
+const five = text(run(fields(5, 10)), run(fields(5, 20)));
+is('five changed fields are all shown', [0, 1, 2, 3, 4].every(i => five.includes(`f${i} 1${i} `)) && !five.includes('more'), true);
+const many = text(run(fields(14, 10)), run(fields(14, 20)));
+is('of fourteen, twelve and how many more', [many.split(';').length, many.includes('f11'), many.includes('f12'), many.endsWith('and 2 more fields')], [13, true, false, true]);
+is('a key by its name, and no hidden value', text(run({a: 1}, {key: 'dhl'}), run({a: 1}, {key: 'ups'})), 'key dhl ups');
+is('a header by its name, beside a field', text(run({a: 1}, {headers: {region: 'eu'}}), run({a: 2}, {headers: {region: 'us'}})),
+  'a 1 2; header region eu us');
+is('a header that names a credential is hidden', text(run({a: 1}, {headers: {Authorization: 'made-1'}}), run({a: 1}, {headers: {Authorization: 'made-2'}})),
+  'header Authorization hidden hidden');
+is('a masked field stays hidden', text(run({token: 'made-1'}), run({token: 'made-2'})), 'token hidden hidden');
+is('what differs is masked: said so', text({emits: [{subject: 's', payload: 'x'}], n: 1}, {emits: [{subject: 's', payload: 'x'}], n: 2}), 'a hidden value changes');
+
+is('one file waits', P.waitsLine(['flow:orders']), '1 file changed on the disk and waits for a reload: orders.');
+is('several', P.waitsLine(['flow:fraud', 'connector:shop:crm']), '2 files changed on the disk and wait for a reload: fraud, shop:crm.');
+is('none', P.waitsLine([]), '');
+
+const unit = (file, loaded, more) => ({file, loaded, ...more});
+const topo = (flows, services, not_reloaded = []) => ({flows, connectors: [], services, not_reloaded});
+const before = topo([unit('/r/flows/a.vjs', '1'), unit('/r/flows/b.vjs', '1', {started_at: 5})], [{file: '/r/services/s.vjs', at: '1'}]);
+is('a unit restarted on the same file has not changed', P.changedUnits(before,
+  topo([unit('/r/flows/a.vjs', '1'), unit('/r/flows/b.vjs', '1', {started_at: 9})], [{file: '/r/services/s.vjs', at: '1'}])), []);
+is('a file, a version, a service, a new unit and a wait', P.changedUnits(before,
+  topo([unit('/r/flows/a.vjs', '2'), unit('/r/flows/b.vjs', '1', {version: {revision: 3}}), unit('/r/flows/c.vjs', '1')],
+    [{file: '/r/services/s.vjs', at: '2'}], ['flow:a'])),
+  ['/r/flows/a.vjs', '/r/flows/b.vjs', '/r/services/s.vjs', '/r/flows/c.vjs', 'flow:a']);
+
+const now = new Date(2026, 11, 26, 0, 30), day = (d, h) => new Date(2026, 11, d, h, 27, 35).getTime() / 1000;
+is('today by its hour', P.clock(day(26, 0), now), '00:27:35');
+is('yesterday', P.clock(day(25, 1), now), 'yesterday at 01:27:35');
+is('an older day', P.clock(day(24, 1), now), '24 Dec at 01:27:35');
+is('in a list, the day above the hour', [P.rowTime(day(26, 0), now), P.rowTime(day(25, 1), now), P.rowTime(day(24, 1), now)],
+  ['00:27:35', '<small>yesterday</small><br>01:27:35', '<small>24 Dec</small><br>01:27:35']);
+for (const [name, unit, runs] of [
+  ['running and failing', {status: 'running', health: 'failing'}, true],
+  ['holding a message', {status: 'held', health: 'held'}, true],
+  ['standing by', {status: 'standby (held elsewhere)', health: 'standby'}, true],
+  ['serving', {status: 'serving (api)'}, true],
+  ['failed', {status: 'failed'}, false],
+  ['stopped', {status: 'stopped'}, false],
+  ['restarting', {status: 'restarting'}, false],
+  ['still starting', {status: 'starting'}, false],
+  ['with no unit', null, false],
+]) is('a unit ' + name + (runs ? ' runs' : ' does not run'), P.unitRuns(unit), runs);
+is('a unit by its file from the root, the shorter of two, or by its whole path',
+  ['connectors/a.vjs', 'packages/p/connectors/a.vjs', '/w/connectors/a.vjs', 'connectors/b.vjs'].map(f => P.unitStatus(f)?.file ?? null),
+  ['/w/connectors/a.vjs', '/w/packages/p/connectors/a.vjs', '/w/connectors/a.vjs', null]);
+is('live only when it runs', [P.savedSays('X', 'flow', true), P.savedSays('X', 'flow', false)],
+  ['X is live. The flow reloaded.', 'X is saved. The flow does not run: see its page.']);
+const events = n => Array.from({length: n}, (_, i) => ({trace_id: String(i)}));
+is('of fifty events found, twenty are listed', P.foundLine({traces: events(20), found: 50}, 'X'), '20 of 50 events that mention “X”, the newest first');
+is('all of them listed', P.foundLine({traces: events(3), found: 3}, 'X'), '3 events mention “X”');
+is('long messages are said', [P.cutLine({cut: 0}), P.cutLine({cut: 3}).replace(/<[^>]+>/g, '')],
+  ['', 'Of the steps searched, 3 carried a long message: the record keeps the first 2 KB of it, and what comes after is not searched.']);
+is('one event found', P.foundLine({traces: events(1), found: 1}, 'X'), '1 event mentions “X”');
+is('steps not read are said', [P.unreadLine({}), P.unreadLine({unread: 2}).replace(/<[^>]+>/g, '')],
+  ['', '2 steps of these events were not read: an event that failed there still shows a tick.']);
+const sent = P.rowHtml({id: 'e', ts: 0, ok: true, failed: null, hops: [
+  {flow: 'flow:fan', seq: 1, stream_seq: 1, ok: true, subject: 'vx.in', emits: Array(300).fill('vx.fan.out').concat('vx.fan.done')}]});
+is('a subject sent to several times says how many', [sent.includes('vx.fan.out × 300<'), sent.includes('vx.fan.done<')], [true, true]);
+is('how far the list goes', P.keptLine(''), 'The runtime keeps at hand the last 100 steps at most, since it started. Find an older event above.');
+const drawn = {proposals: new Map(), dlq: new Set([3, 4]), upTo: 4};
+const fresh = seqs => P.reviewDelta(drawn, {proposals: [], dlq: seqs.map(seq => ({seq})), letters: 9}).fresh;
+is('a letter that enters from below is not new, one past the last is', [fresh([4, 3, 2]), fresh([5, 4, 3])], [0, 1]);
 process.exit(failed);
 JS

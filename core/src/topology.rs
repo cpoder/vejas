@@ -20,6 +20,9 @@ pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
             "status": st.status,
             "restarts": st.restarts,
             "started_at": st.started_at,
+            // the file as it was loaded, of a unit stopped as it is now: it moves
+            // when a page drawn from the file is out of date
+            "loaded": if handle.stop.load(Ordering::SeqCst) { mtime_of(&handle.spec.path) } else { handle.spec.mtime }.to_string(),
             "hold": st.hold,
             // a unit started takes nothing until the run it replaces has ended
             "waiting": st.waiting.map(|since| json!({"reason": "the run it replaces has not ended", "since": since})),
@@ -67,9 +70,29 @@ pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
     }
     json!({
         "not_reloaded": not_reloaded(registry, root),
+        "services": service_files(root),
         "flows": flows, "connectors": connectors, "detects": detects,
         "dead_letters": dead_letter_queue(), "bus": health::bus_state(),
     })
+}
+
+/// Each service's file as it is, and its version: no unit moves when one
+/// changes, and a page that shows one has to know.
+fn service_files(root: &Path) -> Vec<Value> {
+    let files = vjs_files(root).into_iter().map(|(path, _)| path);
+    let services = files.filter(|path| path.parent().and_then(Path::file_name).is_some_and(|dir| dir == "services"));
+    let public = public::on();
+    services
+        .map(|path| {
+            let said = versions::answers().and_then(|()| versions::said_of(root, &path));
+            let version = said.ok().and_then(|(version, _)| version);
+            json!({
+                "file": path.display().to_string(),
+                "at": mtime_of(&path).to_string(),
+                "version": versions::Version::shown(version.as_ref(), public),
+            })
+        })
+        .collect()
 }
 
 /// The unit's health beside its status (`health`).
@@ -300,6 +323,9 @@ pub(crate) fn surface_json(root: &Path) -> Result<Value, String> {
                 "service": is_service,
             }));
         }
+        // what a change typed on these entries is written over
+        let hash = json!(file_hash(src));
+        entries[first..].iter_mut().for_each(|entry| entry["hash"] = hash.clone());
         if !is_service {
             let (version, waits) = (flow.version.as_ref(), flow.waits.as_ref());
             entries[first..].iter_mut().for_each(|entry| say_version(entry, version, waits));
@@ -322,6 +348,7 @@ pub(crate) fn surface_json(root: &Path) -> Result<Value, String> {
             "connector": true,
             "driver": driver,
             "driver_kind": driver_kind,
+            "hash": file_hash(&src),
         });
         let mut pushed = false;
         for e in &prog.surface {
