@@ -208,7 +208,12 @@ pub fn snapshot_get(store: &bus::Objects, object: &str) -> Result<Option<Snapsho
 /// means, is left aside and said: it stands nowhere, no start restores it,
 /// and no holder deletes it.
 pub fn snapshot_heads(store: &bus::Objects, unit: &str) -> Result<Vec<Head>, String> {
-    let listed = store.list().map_err(|e| format!("snapshot list: {e}"))?;
+    heads_among(store, unit, store.list_whole())
+}
+
+/// [`snapshot_heads`] of what a listing of the store gave.
+fn heads_among(store: &bus::Objects, unit: &str, listed: Result<Vec<bus::ObjectEntry>, String>) -> Result<Vec<Head>, String> {
+    let listed = listed.map_err(|e| format!("snapshot list: {e}"))?;
     let mut heads = Vec::new();
     for entry in listed.iter().filter(|entry| of_unit(unit, &entry.name)) {
         if let Some(head) = head_in(&entry.name, &entry.metadata) {
@@ -247,7 +252,7 @@ pub fn snapshot_heads(store: &bus::Objects, unit: &str) -> Result<Vec<Head>, Str
 /// Nothing else says of such a one when its unit still ran.
 pub fn last_unread(store: &bus::Objects, unit: &str) -> Result<Option<u64>, String> {
     let mut last = None;
-    for entry in store.list().map_err(|e| format!("snapshot list: {e}"))?.iter().filter(|entry| of_unit(unit, &entry.name)) {
+    for entry in store.list_whole().map_err(|e| format!("snapshot list: {e}"))?.iter().filter(|entry| of_unit(unit, &entry.name)) {
         match store.get(&entry.name) {
             Err(unread) if unread.for_good() => last = last.max(entry.stored),
             Err(e) => return Err(format!("snapshot get: {e}")),
@@ -288,7 +293,7 @@ pub fn snapshot_prune(
     if fence.is_none() {
         return Ok(0);
     }
-    let gone = prunable(&snapshot_heads(store, unit)?, unit, object, written.at(), fence);
+    let gone = prunable(&heads_among(store, unit, store.list())?, unit, object, written.at(), fence);
     for name in &gone {
         store.delete(name).map_err(|e| format!("snapshot delete {name}: {e}"))?;
     }

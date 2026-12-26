@@ -24,7 +24,7 @@
 
 use crate::names;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -3049,6 +3049,28 @@ impl JetStream {
         }
     }
 
+    /// How many messages `stream` holds on each subject that `filter` takes, as
+    /// its leader says: a copy that is behind is not asked.
+    fn subject_counts(&self, stream: &str, filter: &str) -> Result<HashMap<String, u64>, String> {
+        let mut all = HashMap::new();
+        loop {
+            // the server gives 100,000 subjects at once at most
+            let asked = json!({"subjects_filter": filter, "offset": all.len()});
+            let info = self.api(format!("STREAM.INFO.{stream}"), asked.to_string().into())?;
+            let Some(page) = info["state"]["subjects"].as_object().filter(|page| !page.is_empty()) else { return Ok(all) };
+            all.extend(page.iter().map(|(subject, held)| (subject.clone(), held.as_u64().unwrap_or(0))));
+            if all.len() as u64 >= info["total"].as_u64().unwrap_or(0) {
+                return Ok(all);
+            }
+        }
+    }
+
+    /// The subjects that `filter` takes and `stream` holds a message on, as its
+    /// leader says ([`JetStream::subject_counts`]).
+    pub fn subjects_held(&self, stream: &str, filter: &str) -> Result<Vec<String>, String> {
+        Ok(self.subject_counts(stream, filter)?.into_keys().collect())
+    }
+
     /// Tests only: their own tests, and a connector's through the `test-support`
     /// feature. Nothing in a build that runs deletes a stream.
     #[cfg(any(test, feature = "test-support"))]
@@ -3886,6 +3908,8 @@ impl Kv {
 
     /// The writes of a key the bucket keeps, oldest first, its delete markers
     /// included: as many as the bucket's history keeps.
+    /// Just after a server's return it can lack entries, which the next look
+    /// gives.
     pub fn history(&self, key: &str) -> Result<Vec<KvRevision>, String> {
         let collect = async {
             let mut entries = self.store.history(key).await.map_err(|e| e.to_string())?;
@@ -4099,7 +4123,8 @@ impl Kv {
         Ok(KvWatch { watch })
     }
 
-    /// The keys that hold a value now.
+    /// The keys that hold a value now. Just after a server's return the listing
+    /// can lack one, which the next look gives.
     pub fn keys(&self) -> Result<Vec<String>, String> {
         let collect = async {
             let mut keys = self.store.keys().await.map_err(|e| e.to_string())?;
@@ -4112,7 +4137,8 @@ impl Kv {
         wait_for(BARRIER_WAIT, collect).unwrap_or_else(|| Err("timed out listing keys".into()))
     }
 
-    /// Every change to the bucket, starting with its current keys.
+    /// Every change to the bucket, starting with its current keys. Just after a
+    /// server's return it can lack one, which the next watch gives.
     pub fn watch_all(&self) -> Result<KvWatch, String> {
         let watch = wait(self.store.watch_with_history(">")).map_err(|e| e.to_string())?;
         Ok(KvWatch { watch })
@@ -4396,7 +4422,9 @@ impl Objects {
 
     /// The objects the bucket holds, each with the metadata it was stored
     /// with ([`Objects::put_with`]): one read of their descriptions, none of
-    /// their bytes.
+    /// their bytes. The read is served by any copy of the bucket, and one whose
+    /// server has just come back can lack objects: what is decided on an
+    /// absence reads [`Objects::list_whole`].
     pub fn list(&self) -> Result<Vec<ObjectEntry>, String> {
         wait(async {
             let mut list = in_time(self.store.list()).await?.map_err(|e| e.to_string())?;
@@ -4408,6 +4436,38 @@ impl Objects {
             }
             Ok(all)
         })
+    }
+
+    /// [`Objects::list`], with every object that the bucket's leader holds a
+    /// description of. A listing that lacks one is read again, for
+    /// [`BARRIER_WAIT`] at most.
+    pub fn list_whole(&self) -> Result<Vec<ObjectEntry>, String> {
+        let (stream, prefix) = (format!("OBJ_{}", self.bucket), format!("$O.{}.M.", self.bucket));
+        let until = Instant::now() + BARRIER_WAIT;
+        loop {
+            let mut missing = self.js.subjects_held(&stream, &format!("{prefix}*"))?;
+            let listed = self.list()?;
+            let named: HashSet<String> = listed.iter().map(|object| format!("{prefix}{}", base64_url(object.name.as_bytes()))).collect();
+            missing.retain(|subject| !named.contains(subject) && !self.marked_deleted(&stream, subject));
+            if missing.is_empty() {
+                return Ok(listed);
+            }
+            if Instant::now() >= until {
+                return Err(format!("the listing of {} lacks {} of the objects the bucket holds", self.bucket, missing.len()));
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    /// Whether the description on `subject` says its object was deleted: the
+    /// NATS client's own delete leaves one so, which no listing gives.
+    fn marked_deleted(&self, stream: &str, subject: &str) -> bool {
+        let read = async {
+            let stream = self.js.shared().js.get_stream(stream).await.ok()?;
+            stream.get_last_raw_message_by_subject(subject).await.ok()
+        };
+        let described = wait(read).and_then(|message| serde_json::from_slice::<Value>(&message.payload).ok());
+        described.is_some_and(|object| object["deleted"] == true)
     }
 
     /// Delete the object `name`, its description then its bytes. The NATS
@@ -4446,11 +4506,8 @@ impl Objects {
             Err(e) => return Err(failed(e.to_string())),
         };
         let subject = self.chunks_of(&object.info);
-        let stream = self
-            .js
-            .api(format!("STREAM.INFO.OBJ_{}", self.bucket), json!({"subjects_filter": subject}).to_string().into())
-            .map_err(failed)?;
-        let held = stream["state"]["subjects"][&subject].as_u64().unwrap_or(0);
+        let counts = self.js.subject_counts(&format!("OBJ_{}", self.bucket), &subject).map_err(failed)?;
+        let held = counts.get(&subject).copied().unwrap_or(0);
         let chunks = object.info.chunks as u64;
         // unless it was stored again since it was described: its bytes are others
         let nuid = object.info.nuid.clone();
@@ -6307,6 +6364,30 @@ pub(crate) mod live {
             assert!(thawed.elapsed() < Duration::from_secs(10), "not connected again {:?} after the server went on", thawed.elapsed());
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// The listing that is held against the leader's names gives what the plain
+    /// one gives: on an empty bucket, and beside a description that the NATS
+    /// client's own delete left marked.
+    #[test]
+    #[ignore]
+    fn objects_listed_whole_are_those_listed() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        let store = js.object_store("W").unwrap();
+        let names = |listed: Vec<ObjectEntry>| {
+            let mut names: Vec<String> = listed.into_iter().map(|o| o.name).collect();
+            names.sort();
+            names
+        };
+        assert!(store.list_whole().unwrap().is_empty(), "an empty bucket");
+        for name in ["detect:seq", "detect:seq/41-00ff", "gone"] {
+            store.put(name, b"held").unwrap();
+        }
+        assert_eq!(names(store.list_whole().unwrap()), names(store.list().unwrap()));
+        assert_eq!(js.subjects_held("OBJ_W", "$O.W.M.*").unwrap().len(), 3);
+        wait(store.store.delete("gone")).unwrap();
+        assert_eq!(names(store.list_whole().unwrap()), ["detect:seq", "detect:seq/41-00ff"]);
     }
 
     /// An object store's objects, listed with the metadata each was stored

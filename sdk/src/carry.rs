@@ -80,11 +80,15 @@ pub fn kv(js: &bus::JetStream, into: &bus::Kv, bucket: &str) -> Result<(), Strin
     if js.stream_state_if_any(&format!("KV_{older}"))?.is_some() {
         let from = js.open_key_value(&older)?;
         let mut copied = 0;
-        for key in from.keys()? {
-            let Some(value) = from.get(&key)? else { continue };
-            match into.create(&key, &value) {
+        // the names the leader holds: a key that a listing lacked would never be
+        // copied. A deleted one is among them, and has no value.
+        let prefix = format!("$KV.{older}.");
+        for subject in js.subjects_held(&format!("KV_{older}"), &format!("{prefix}>"))? {
+            let Some(key) = subject.strip_prefix(&prefix) else { continue };
+            let Some(value) = from.get(key)? else { continue };
+            match into.create(key, &value) {
                 Ok(_) => copied += 1,
-                Err(e) if into.get(&key)?.is_none() => return Err(format!("{key} of {older} cannot be copied to {bucket}: {e}")),
+                Err(e) if into.get(key)?.is_none() => return Err(format!("{key} of {older} cannot be copied to {bucket}: {e}")),
                 Err(_) => {}
             }
         }
@@ -118,11 +122,11 @@ pub fn objects(js: &bus::JetStream, into: &bus::Objects, bucket: &str, wanted: i
     if into.get(COPIED).map_err(|e| e.to_string())?.is_some() {
         return Ok(());
     }
-    let here = into.list()?;
+    let here = into.list_whole()?;
     if js.stream_state_if_any(&format!("OBJ_{older}"))?.is_some() {
         let from = js.object_store(&older)?;
         let mut copied = 0;
-        for object in from.list()? {
+        for object in from.list_whole()? {
             if here.iter().any(|kept| kept.name == object.name) {
                 continue;
             }
