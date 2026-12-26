@@ -1,0 +1,18 @@
+name: The runtime and a bus
+description: Build the runtime as it is released, and install the NATS server and CLI that the end-to-end suites start
+runs:
+  using: composite
+  steps:
+    - name: Build the runtime
+      shell: bash
+      run: cargo build --release --manifest-path core/Cargo.toml
+    # the server that docker-compose.yml runs, pinned and checked by its SHA-256
+    - name: Install NATS (server + CLI)
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        scripts/nats-server.sh
+        gh release download -R nats-io/natscli -p '*linux-amd64.zip' -O nc.zip
+        unzip -q nc.zip && sudo mv nats-*-linux-amd64/nats /usr/local/bin/
+        rm -rf nc.zip nats-*-linux-amd64
