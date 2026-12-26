@@ -16,6 +16,9 @@ const AHEAD: usize = 16;
 pub(super) enum Line {
     /// The line, without its `\n`.
     Whole(Vec<u8>),
+    /// The last line of an output, which has no `\n`: one that a kill may have
+    /// cut.
+    Unended(Vec<u8>),
     /// A line over the bound: its size and its first bytes.
     Long { size: usize, start: Vec<u8> },
 }
@@ -69,8 +72,8 @@ impl Cutter {
     }
 }
 
-/// The next line of `from`, None at its end. A last line with no `\n` is a
-/// line.
+/// The next line of `from`, None at its end. A last line with no `\n` is
+/// [`Line::Unended`].
 pub(super) fn next(from: &mut impl BufRead, most: usize) -> io::Result<Option<Line>> {
     let mut cutter = Cutter::new(most);
     loop {
@@ -80,7 +83,10 @@ pub(super) fn next(from: &mut impl BufRead, most: usize) -> io::Result<Option<Li
             Err(e) => return Err(e),
         };
         if read.is_empty() {
-            return Ok(cutter.end());
+            return Ok(cutter.end().map(|last| match last {
+                Line::Whole(line) => Line::Unended(line),
+                long => long,
+            }));
         }
         let (used, line) = cutter.feed(read);
         from.consume(used);
@@ -133,7 +139,7 @@ mod tests {
     fn a_line_is_what_ends_at_a_newline_whatever_its_bytes() {
         let (mut read, mut write) = std::io::pipe().unwrap();
         let writer = thread::spawn(move || write.write_all(b"one\n\nM\xfcller\r\nlast").unwrap());
-        assert_eq!(all(&mut read, 64), [whole(b"one"), whole(b""), whole(b"M\xfcller\r"), whole(b"last")]);
+        assert_eq!(all(&mut read, 64), [whole(b"one"), whole(b""), whole(b"M\xfcller\r"), Line::Unended(b"last".to_vec())]);
         writer.join().unwrap();
     }
 

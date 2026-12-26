@@ -1,6 +1,7 @@
 //! The exec drivers: exec-source, exec-sink and exec-stream-source (`exec-rpc`
 //! is in `exec_rpc`).
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -86,6 +87,7 @@ impl Skipped {
     fn record<'l>(&mut self, ctx: &Ctx, subject: &str, line: &'l Line) -> Result<Option<(&'l [u8], Value)>, String> {
         let why = match line {
             Line::Long { size, start } => format!("of {size} bytes is too long, skipped: {}", excerpt(start, true)),
+            Line::Unended(line) => format!("has no end, the command was stopped as it printed it, skipped: {}", excerpt(line, false)),
             Line::Whole(line) => {
                 let line = line.trim_ascii();
                 if line.is_empty() {
@@ -161,8 +163,9 @@ impl RunsOn {
 
 /// How the run of a source's command ended.
 enum Ran {
-    /// The unit is to stop: the command's group is killed.
-    Stopped,
+    /// The unit is to stop: the command's group is killed. How many lines that
+    /// it had printed were not given on.
+    Stopped(u64),
     /// The command ended: its status, and whether its time ran out.
     Ended(Option<ExitStatus>, bool),
 }
@@ -257,7 +260,56 @@ fn stopped(child: &mut Group, lines: &Receiver<Line>, told: bool) -> Ran {
         }
     }
     child.stop();
-    Ran::Stopped
+    Ran::Stopped(0)
+}
+
+/// Stop a command whose lines do not come again: its group is killed, and what
+/// it had printed still goes to `take`, until a line is not taken or the stop's
+/// time is over. The rest is counted; the line that `take` refused is said by
+/// `take` itself.
+fn stopped_and_read(
+    ctx: &Ctx,
+    child: &mut Group,
+    lines: &Receiver<Line>,
+    mut taking: bool,
+    take: &mut impl FnMut(Option<Line>) -> Next,
+) -> Ran {
+    // a stop of the process waits for these lines
+    let _owing = Owing::new(&ctx.name);
+    let ended = child.ended().is_some();
+    child.stop();
+    let until = Instant::now() + stop_wait().saturating_sub(SPARE);
+    let mut left = 0;
+    // nothing for that long: a process that left the group holds the pipe
+    while let Ok(line) = lines.recv_timeout(LEFT_BEHIND) {
+        let line = match line {
+            Line::Unended(line) if ended => Line::Whole(line),
+            line => line,
+        };
+        let late = Instant::now() >= until;
+        taking &= !late;
+        if taking {
+            taking = !matches!(take(Some(line)), Next::Stop);
+        } else if matches!(&line, Line::Whole(line) if !line.trim_ascii().is_empty()) {
+            left += 1;
+        }
+        // one that left the group may print for ever
+        if late && Instant::now() >= until + LEFT_BEHIND {
+            break;
+        }
+    }
+    Ran::Stopped(left)
+}
+
+/// Say what a stop left of the lines that a command had printed.
+fn say_left(ctx: &Ctx, subject: &str, left: u64) {
+    if left > 0 {
+        let why = format!(
+            "the command was stopped, and {left} lines that it had printed are not on the bus: they come again only if it prints them again"
+        );
+        eprintln!("[{}] {why}", ctx.name);
+        ctx.failed(subject, why);
+    }
 }
 
 /// Give `take` each line the command prints, until its output ends, and then
@@ -270,12 +322,17 @@ fn stopped(child: &mut Group, lines: &Receiver<Line>, told: bool) -> Ran {
 /// command that closed its output and runs on is killed `CLOSING` later. One
 /// that ended and left something that holds its output is stopped once no line
 /// came for `LEFT_BEHIND`.
+///
+/// At a stop, a command that is not told and whose records do not come again
+/// (`again`) has what it printed read to its end ([`stopped_and_read`]). Its
+/// last line with no `\n` is a record only if it ended by itself.
 fn follow(
     ctx: &Ctx,
     child: &mut Group,
     most: usize,
     within: Option<Duration>,
     mut answers: Option<Answers>,
+    again: &Cell<bool>,
     mut take: impl FnMut(Option<Line>) -> Next,
 ) -> Result<Ran, String> {
     let told = answers.is_some();
@@ -285,6 +342,8 @@ fn follow(
     let lines = lines::read_ahead(stdout, ctx.name.clone(), most);
     let mut deadline = within.and_then(|within| Instant::now().checked_add(within));
     let mut late = false;
+    // its time ran out before it ended: what it was printing is cut
+    let mut cut = false;
     // since when the command has ended and no line came
     let mut left: Option<Instant> = None;
     let mut held_said = false;
@@ -292,7 +351,11 @@ fn follow(
         if !ctx.alive() || matches!(take(None), Next::Stop) {
             // the whole command: a pipeline's sides, and what dash runs
             drop(answers);
-            return Ok(stopped(child, &lines, told));
+            return Ok(if told || again.get() {
+                stopped(child, &lines, told)
+            } else {
+                stopped_and_read(ctx, child, &lines, true, &mut take)
+            });
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             if late {
@@ -300,6 +363,7 @@ fn follow(
                 break;
             }
             late = true;
+            cut = child.ended().is_none();
             child.stop();
             deadline = Instant::now().checked_add(CLOSING);
         }
@@ -307,6 +371,10 @@ fn follow(
             Ok(line) => {
                 left = None;
                 let taken = Instant::now();
+                let line = match line {
+                    Line::Unended(line) if !cut => Line::Whole(line),
+                    line => line,
+                };
                 let goes_on = match take(Some(line)) {
                     Next::On => true,
                     Next::Tell(answer) => answers.as_mut().map_or(true, |answers| answers.tell(ctx, child, &answer)),
@@ -314,7 +382,11 @@ fn follow(
                 };
                 if !goes_on {
                     drop(answers);
-                    return Ok(stopped(child, &lines, told));
+                    return Ok(if told || again.get() {
+                        stopped(child, &lines, told)
+                    } else {
+                        stopped_and_read(ctx, child, &lines, false, &mut take)
+                    });
                 }
                 deadline = deadline.and_then(|deadline| deadline.checked_add(taken.elapsed()));
             }
@@ -494,7 +566,7 @@ fn kept(
         };
         let Err(error) = letter else { break true };
         if waiting {
-            eprintln!("[{}] a record is lost, the bus takes no dead letter ({error}): {}", ctx.name, excerpt(record, false));
+            eprintln!("[{}] a record may be lost: the bus confirmed neither it nor its dead letter ({error}): {}", ctx.name, excerpt(record, false));
             break false;
         }
         if !std::mem::replace(&mut troubled, true) {
@@ -646,14 +718,20 @@ impl Driver for ExecSource {
             )
             .map_err(|e| e.to_string())?;
             let errors = errors_of(&mut child);
-            let ran = follow(ctx, &mut child, most, Some(within), None, |line| {
+            let ran = follow(ctx, &mut child, most, Some(within), None, &Cell::new(false), |line| {
                 let record = line.as_ref().and_then(|line| skipped.record(ctx, &subject, line).ok().flatten());
                 let goes_on = record.map_or(true, |(record, _)| {
                     matches!(kept(ctx, &js, &subject, record, None, false, false), Kept::Yes)
                 });
                 if goes_on { Next::On } else { Next::Stop }
             })?;
-            let Ran::Ended(status, late) = ran else { break };
+            let (status, late) = match ran {
+                Ran::Ended(status, late) => (status, late),
+                Ran::Stopped(left) => {
+                    say_left(ctx, &subject, left);
+                    break;
+                }
+            };
             let failure = if late {
                 Some(format!("no end within {} s: the command is stopped", within.as_secs()))
             } else if status.is_some_and(|status| status.success()) {
@@ -932,7 +1010,9 @@ impl Driver for ExecStreamSource {
             // a stop of the process waits for a command that is told: what it
             // was not told of, it has time to keep
             let owing = confirm.then(|| Owing::new(&ctx.name));
-            let ran = follow(ctx, &mut child, most, None, answers, |line| {
+            // as the last record found it
+            let comes_again = Cell::new(confirm || resumed);
+            let ran = follow(ctx, &mut child, most, None, answers, &comes_again, |line| {
                 runs_on.look(&ctx.name);
                 // cadence-based offset commit — keeps the KV put out of the per-record path
                 if last_commit.elapsed() >= commit_every {
@@ -978,9 +1058,9 @@ impl Driver for ExecStreamSource {
                     previous = Some(at.clone());
                 }
                 // a command that is told keeps what it has no answer for
-                let comes_again = confirm || resumed || committed.is_some();
+                comes_again.set(confirm || resumed || committed.is_some());
                 let at = offset.as_ref().map(|(at, _)| at.as_str());
-                match kept(ctx, &js, &subject, line, at, comes_again, confirm) {
+                match kept(ctx, &js, &subject, line, at, comes_again.get(), confirm) {
                     Kept::Yes => {}
                     Kept::No(why) => {
                         skipped.one(ctx, &subject, &why);
@@ -1002,7 +1082,13 @@ impl Driver for ExecStreamSource {
                 commit(ctx, store, key, &pending, &mut committed, &mut unstored);
             }
 
-            let Ran::Ended(status, _) = ran else { return Ok(()) };
+            let status = match ran {
+                Ran::Ended(status, _) => status,
+                Ran::Stopped(left) => {
+                    say_left(ctx, &subject, left);
+                    return Ok(());
+                }
+            };
             let code = status.and_then(|status| status.code());
             let refused = code == Some(NOPERM);
             let next = if refused { STARTED_LATER.to_string() } else { format!("restart in {restart}s") };
@@ -1128,17 +1214,26 @@ mod tests {
     /// Run `script` as a source does, its unit running: the lines taken, and
     /// how the run ended.
     fn followed(script: &str, within: Option<Duration>, stop_at: Option<&str>) -> (Vec<String>, Ran) {
+        followed_by(script, within, |ctx, line| {
+            if stop_at == Some(line) {
+                ctx.running.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            Next::On
+        })
+    }
+
+    /// The same, `on` saying what becomes of each line.
+    fn followed_by(script: &str, within: Option<Duration>, mut on: impl FnMut(&Ctx, &str) -> Next) -> (Vec<String>, Ran) {
         let ctx = ctx(serde_json::json!({}));
         ctx.running.store(true, std::sync::atomic::Ordering::SeqCst);
         let mut child = Group::spawn(shell(script).stdout(Stdio::piped())).unwrap();
         let mut taken = Vec::new();
-        let ran = follow(&ctx, &mut child, 64, within, None, |line| {
+        let ran = follow(&ctx, &mut child, 64, within, None, &Cell::new(false), |line| {
             if let Some(Line::Whole(line)) = line {
                 let line = String::from_utf8(line).unwrap();
-                if stop_at == Some(line.as_str()) {
-                    ctx.running.store(false, std::sync::atomic::Ordering::SeqCst);
-                }
+                let next = on(&ctx, &line);
                 taken.push(line);
+                return next;
             }
             Next::On
         })
@@ -1154,7 +1249,7 @@ mod tests {
             let mut child = Group::spawn(shell(script).stdin(Stdio::piped()).stdout(Stdio::piped())).unwrap();
             let answers = Answers::of(&mut child).unwrap();
             let (mut taken, mut said) = (0, Vec::new());
-            let ran = follow(&ctx, &mut child, 1 << 10, None, Some(answers), |line| match line {
+            let ran = follow(&ctx, &mut child, 1 << 10, None, Some(answers), &Cell::new(true), |line| match line {
                 Some(Line::Whole(line)) => {
                     said.push(String::from_utf8(line).unwrap());
                     taken += 1;
@@ -1175,7 +1270,7 @@ mod tests {
         });
         let began = Instant::now();
         let (said, ran) = run("while :; do echo a; done", &|_| "x".repeat(4000));
-        assert!(matches!(ran, Ran::Stopped) && !said.is_empty());
+        assert!(matches!(ran, Ran::Stopped(0)) && !said.is_empty());
         assert!(began.elapsed() < Duration::from_secs(2) + stop_wait(), "{:?}", began.elapsed());
         stop.join().unwrap();
     }
@@ -1192,7 +1287,7 @@ mod tests {
         let run = |after: Duration| {
             let mut child = Group::spawn(shell("sleep 0.7").stdout(Stdio::piped())).unwrap();
             let mut runs_on = RunsOn::begin(unit, after);
-            follow(&ctx, &mut child, 64, None, None, |_| {
+            follow(&ctx, &mut child, 64, None, None, &Cell::new(false), |_| {
                 runs_on.look(unit);
                 Next::On
             })
@@ -1240,8 +1335,48 @@ mod tests {
             let began = Instant::now();
             let (_, ran) = followed(script, None, Some("a"));
             assert!(began.elapsed() < Duration::from_secs(2), "{script}: {:?}", began.elapsed());
-            assert!(matches!(ran, Ran::Stopped), "{script}");
+            assert!(matches!(ran, Ran::Stopped(0)), "{script}");
         }
+    }
+
+    #[test]
+    fn what_a_stopped_command_had_printed_is_taken_or_counted() {
+        let script = "printf 'a\\nb\\nc\\n'; sleep 30";
+        let (taken, ran) = followed(script, None, Some("a"));
+        assert_eq!(taken, ["a", "b", "c"]);
+        assert!(matches!(ran, Ran::Stopped(0)));
+        // the one refused is its taker's to say: what follows it is counted
+        let script = "printf 'a\\nb\\nc\\n\\nd\\n'; sleep 30";
+        let (taken, ran) = followed_by(script, None, |_, line| if line == "b" { Next::Stop } else { Next::On });
+        assert_eq!(taken, ["a", "b"]);
+        assert!(matches!(ran, Ran::Stopped(2)));
+        // and past the stop's time nothing more is given
+        let script = "printf 'a\\nb\\nc\\nd\\n'; sleep 30";
+        let (taken, ran) = followed_by(script, None, |ctx, line| {
+            ctx.running.store(false, std::sync::atomic::Ordering::SeqCst);
+            if line != "a" {
+                thread::sleep(stop_wait().saturating_sub(SPARE) / 2 + Duration::from_millis(100));
+            }
+            Next::On
+        });
+        assert_eq!(taken, ["a", "b", "c"]);
+        assert!(matches!(ran, Ran::Stopped(1)));
+    }
+
+    #[test]
+    fn a_last_line_that_a_kill_cut_is_no_record() {
+        let script = "printf 'a\\n12'; sleep 30";
+        assert_eq!(followed(script, None, Some("a")).0, ["a"]);
+        assert_eq!(followed(script, Some(Duration::from_millis(500)), None).0, ["a"]);
+        assert_eq!(followed("printf 'a\\n12'", None, None).0, ["a", "12"]);
+    }
+
+    #[test]
+    fn a_command_that_prints_for_ever_is_stopped_within_the_time() {
+        let began = Instant::now();
+        let (_, ran) = followed("while :; do echo a; done", None, Some("a"));
+        assert!(began.elapsed() < stop_wait(), "{:?}", began.elapsed());
+        assert!(matches!(ran, Ran::Stopped(0)));
     }
 
     #[test]
