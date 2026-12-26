@@ -140,7 +140,8 @@ another acked a message only while the stream still holds it.
 
 The runtime keeps 16 MiB of payloads at most. Past that, a message that the
 stream lets go of is counted in a line of the log, with no letter. What a unit
-had in hand or had left when the runtime is killed is not said.
+had in hand or had left when the runtime is killed, or stops while the bus is
+away, is not looked at (for a stop, the log gives the count).
 
 ## When the queue refuses a letter
 

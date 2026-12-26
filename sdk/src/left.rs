@@ -229,8 +229,9 @@ impl Left {
         true
     }
 
-    /// Ask the bus what became of what is left, and write the letters.
-    fn look(&self) {
+    /// Ask the bus what became of what is left, and write the letters. False
+    /// when the bus does not answer.
+    fn look(&self) -> bool {
         let (js, consumers) = {
             let state = locked(&self.state);
             let mut consumers: Vec<String> = state.entries.values().map(|entry| entry.consumer.clone()).collect();
@@ -238,16 +239,23 @@ impl Left {
             consumers.dedup();
             match &state.js {
                 Some(js) if !consumers.is_empty() => (js.clone(), consumers),
-                _ => return,
+                _ => return true,
             }
         };
+        let mut answered = true;
         for consumer in consumers {
             if !js.connected() {
-                return;
+                return false;
             }
             // the floor first: it passes over what the stream let go of too
-            let Ok(info) = js.consumer_info_if_any(&self.stream, &consumer) else { continue };
-            let Ok(Some(fill)) = js.stream_fill(&self.stream) else { continue };
+            let Ok(info) = js.consumer_info_if_any(&self.stream, &consumer) else {
+                answered = false;
+                continue;
+            };
+            let Ok(Some(fill)) = js.stream_fill(&self.stream) else {
+                answered = false;
+                continue;
+            };
             let seen = Seen::of(info.as_ref().map_or(0, bus::consumer_floor), &fill);
             let mut due = Vec::new();
             {
@@ -272,6 +280,7 @@ impl Left {
                 }
             }
         }
+        answered
     }
 
     /// Write the letter of the entry at `mark`, if it is there still. False
@@ -423,11 +432,12 @@ fn units() -> Vec<Arc<Left>> {
     locked(&UNITS).clone()
 }
 
-fn look_at_all() {
+/// False when the bus did not answer for one of them.
+fn look_at_all() -> bool {
     // one look at a time: the thread's and the last one
     static LOOKING: Mutex<()> = Mutex::new(());
     let _one = locked(&LOOKING);
-    units().iter().for_each(|left| left.look());
+    units().iter().fold(true, |answered, left| left.look() && answered)
 }
 
 fn none_left() -> bool {
@@ -471,12 +481,17 @@ pub fn last_look(within: Duration) {
     }
     let (done, told) = std::sync::mpsc::channel();
     let looks = thread::Builder::new().name("left-end".into()).spawn(move || {
-        look_at_all();
+        let answered = look_at_all();
         say_lost(true);
-        let _ = done.send(());
+        let _ = done.send(answered);
     });
-    if looks.is_ok() {
-        let _ = told.recv_timeout(until.saturating_duration_since(Instant::now()));
+    let answered = looks.is_ok() && told.recv_timeout(until.saturating_duration_since(Instant::now())) == Ok(true);
+    let kept: usize = units().iter().map(|left| locked(&left.state).entries.len()).sum();
+    if !answered && kept > 0 {
+        eprintln!(
+            "[vejas] messages that the units did not finish are left to the bus, which does not answer: it gives \
+             them again if its stream still holds them (messages: {kept})"
+        );
     }
 }
 
