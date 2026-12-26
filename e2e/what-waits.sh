@@ -5,10 +5,10 @@
 # event on vx.dlq.events, /metrics and /topology. With no limit, none of it,
 # and every message arrives. A limit in messages: a sink slower than what
 # comes loses, and it is said; one that is behind and loses nothing is not,
-# until a burst takes the place of all that waited. A message that failed, and
-# would come again only after the stream let go of it, is a dead letter at once:
-# the wait counts what the unit takes before it, and a refused emit too. What a
-# unit has in hand at a stop and the stream holds no more is a dead letter.
+# until a burst takes the place of all that waited. A message that a unit was
+# given and did not ack is a dead letter if the stream lets go of it before the
+# bus gives it again: after a failure, a refused emit, a burst, a stop, or a
+# bus that was frozen.
 #   e2e/what-waits.sh                            (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -201,11 +201,13 @@ until_true 10 log "consuming vx.sk.no"
 python3 "$S/refuses.py" $SP & SYS=$!
 div 1
 send sk.no 1 1
+sleep 2
+has_letter div || has_letter no && ko "a letter while the stream holds the message" || ok "no letter while the stream holds the message"
 for unit in div no; do
-  until_true 4 has_letter $unit
+  until_true 20 has_letter $unit
   got=$(letter $unit)
   [ "$(printf '%s\n' "$got" | grep -c .)" = 1 ] && ok "$unit: one dead letter" || ko "$unit: not one letter: $got"
-  case "$got" in "1 "*"the stream lets go of it before its next "*) ok "$unit: at its first attempt, and it says why" ;; *) ko "$unit: $got" ;; esac
+  case "$got" in "1 "*"the stream let go of it before its next "*) ok "$unit: after its one attempt, and it says why" ;; *) ko "$unit: $got" ;; esac
 done
 stop
 
@@ -215,7 +217,7 @@ div 1
 until_true 20 has_letter div
 got=$(letter div)
 case "$got" in "5 "*) ok "the letter comes after five runs" ;; *) ko "without a limit: $got" ;; esac
-printf '%s' "$got" | matches -F "lets go" && ko "it speaks of a limit that is not there" || ok "and speaks of no limit"
+printf '%s' "$got" | matches -F "let go" && ko "it speaks of a limit that is not there" || ok "and speaks of no limit"
 stop
 
 echo "== a message that failed, behind a sink's hand that takes longer than the limit"
@@ -260,7 +262,7 @@ slow_system 1
 runtime hand 8
 until_true 20 has_letter slow
 got=$(letter slow)
-case "$got" in "1 "*"the stream lets go of it before its next delivery"*) ok "the message is a dead letter as it fails" ;; *) ko "behind a hand: $got" ;; esac
+case "$got" in "1 "*"the stream let go of it before its next delivery"*) ok "the message is a dead letter once the stream let go of it" ;; *) ko "behind a hand: $got" ;; esac
 until_true 20 bash -c "[ \$(sort -u '$S/taken' | wc -l) -eq 11 ]" && ok "the eleven others are sent" || ko "$(taken) of 11 sent"
 stop
 
@@ -273,7 +275,7 @@ sleep 0.3
 send sk.slow 2 12
 until_true 20 has_letter slow
 got=$(letter slow)
-case "$got" in "1 "*"the stream lets go of it before its next delivery"*) ok "the message is a dead letter as it fails" ;; *) ko "alone in its request: $got" ;; esac
+case "$got" in "1 "*"the stream let go of it before its next delivery"*) ok "the message is a dead letter once the stream let go of it" ;; *) ko "alone in its request: $got" ;; esac
 until_true 20 bash -c "[ \$(sort -u '$S/taken' | wc -l) -eq 11 ]" && ok "the eleven others are sent" || ko "$(taken) of 11 sent"
 stop
 
@@ -283,6 +285,7 @@ slow_sink upto
 slow_system 0
 send sk.slow 1 1
 until_true 10 grep -qx 1 "$S/taken" && ok "sent at its second try" || ko "not sent"
+sleep 6
 has_letter slow && ko "a letter: $(letter slow)" || ok "and no letter"
 stop
 
@@ -296,14 +299,14 @@ nats -s $URL pub vx.div '{"id":"1"}' > /dev/null 2>&1
 held=$(nats -s $URL stream info VEJAS --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"]["messages"])')
 nats -s $URL stream edit VEJAS --max-msgs="$held" --discard=new -f > /dev/null 2>&1 || ko "the stream takes more: the check below proves nothing"
 runtime refused 20
-until_true 10 has_letter div
+until_true 35 has_letter div
 got=$(letter div)
-case "$got" in "1 publish vx.out.div"*"the stream lets go of it before its next run"*) ok "a dead letter at its first run" ;; *) ko "refused: $got" ;; esac
+case "$got" in "1 publish vx.out.div"*"the stream let go of it before its next run"*) ok "a dead letter once the stream let go of it" ;; *) ko "refused: $got" ;; esac
 stop
 
 echo "== a stop with a long hand: a sink"
-# all_told DIR COUNT: sent, or a letter that says the unit stopped
-stopped_letters(){ letter "$1" | grep -c "the unit stopped before"; }
+# the letters of what had not failed
+stopped_letters(){ letter "$1" | grep -c "the stream let go of it before it was"; }
 begin stopsink 6
 slow_sink stopsink
 halt
@@ -338,6 +341,58 @@ runtime stopflow 6
 sleep 8
 run=$(sort -u "$S/heavy.out" | grep -c .)
 [ $((run + $(letters heavy))) -eq 40 ] && ok "40 messages: $run run, $(letters heavy) letters" || ko "40 messages: $run run, $(letters heavy) letters"
+stop
+
+# ids UNIT: the ids of the payloads of its letters
+ids(){ curl -s -m 5 "$H/dlq?limit=500" | python3 -c 'import json,sys
+for l in json.load(sys.stdin)["dead_letters"]:
+    if sys.argv[1] in l["unit"]: print(json.loads(l["payload"])["id"])' "$1"; }
+# all_told COUNT UNIT FILE: each of 1..COUNT is in FILE or has its letter
+all_told(){ [ "$( (ids "$2"; grep -o '[0-9]\+' "$3") | sort -u | grep -c .)" -eq "$1" ]; }
+
+echo "== the bus frozen for longer than two thirds of the ack wait: a sink's hand"
+VEJAS_ACK_WAIT_SECS=3 begin frozen 8
+slow_sink frozen
+halt
+send sk.slow 2 13
+slow_system 1
+VEJAS_ACK_WAIT_SECS=3 runtime frozen 8
+sleep 3
+kill -STOP $NP
+sleep 9
+kill -CONT $NP
+until_true 25 all_told 12 slow "$S/taken" && ok "12 messages: $(taken) sent, $(letters slow) letters" || ko "12 messages: $(taken) sent, $(letters slow) letters"
+[ "$(letters slow)" -gt 0 ] && ok "what the hand dropped and the stream let go of has its letter" || ko "no letter: the check above proves nothing"
+stop
+
+echo "== the same: a flow's round"
+VEJAS_ACK_WAIT_SECS=3 begin frozenflow 8
+printf 'source "vx.heavy"\nt = "a"\nfor x in event.double:\n    t = t + t\nend\nfor x in event.items:\n    u = upper(t)\nend\nemit "vx.out.heavy", {id: id}\n' > "$S/frozenflow/flows/heavy.vjs"
+curl -s -m 5 -o /dev/null -X POST "$H/reload"
+until_true 10 log "consuming vx.heavy"
+halt
+nats -s $URL pub vx.heavy "$heavy" --count=40 > /dev/null 2>&1
+nats -s $URL sub 'vx.out.heavy' --raw > "$S/heavy.out" 2>/dev/null & SYS=$!
+VEJAS_ACK_WAIT_SECS=3 runtime frozenflow 8
+sleep 2
+kill -STOP $NP
+sleep 20
+kill -CONT $NP
+until_true 30 all_told 40 heavy "$S/heavy.out" && ok "40 messages: each run or with its letter" || ko "40 messages: $(sort -u "$S/heavy.out" | grep -c .) run, $(letters heavy) letters"
+[ "$(letters heavy)" -gt 0 ] && ok "letters: $(letters heavy)" || ko "no letter: the check above proves nothing"
+stop
+
+echo "== a burst takes a failed message before its next run, on a stream of 100 messages"
+fails_one burst
+bounded burst 100 || ko "no bound"
+until_true 10 log "consuming vx.div"
+div 7
+until_true 5 log "division"
+nats -s $URL pub vx.filler '{"id":"{{Count}}"}' --count=300 > /dev/null 2>&1
+until_true 20 has_letter div
+got=$(letter div)
+case "$got" in "1 "*"the stream let go of it before its next run"*) ok "a dead letter" ;; *) ko "after a burst: $got" ;; esac
+[ "$(ids div)" = 7 ] && ok "with its payload" || ko "payload: $(ids div)"
 stop
 
 [ $fail -eq 0 ] && echo "PASS" || { echo "FAIL"; grep -E 'waits|let go|held|error' "$S/rt.log" | head -20; }
