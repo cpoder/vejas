@@ -87,7 +87,8 @@ struct Entry {
 struct State {
     entries: HashMap<MessageMark, Entry>,
     written: VecDeque<MessageMark>,
-    subjects: Vec<String>,
+    /// What the unit reads: each subject, and the consumer that reads it.
+    subjects: Vec<(String, String)>,
     version: String,
     /// Of the last puller that was given this.
     js: Option<JetStream>,
@@ -96,6 +97,11 @@ struct State {
 }
 
 impl State {
+    /// The consumer that reads `subject` now.
+    fn consumer_of(&self, subject: &str) -> Option<&str> {
+        self.subjects.iter().find(|(one, _)| subject_matches(one, subject)).map(|(_, consumer)| consumer.as_str())
+    }
+
     fn note_written(&mut self, mark: MessageMark) {
         self.written.push_back(mark);
         if self.written.len() > WRITTEN {
@@ -170,8 +176,28 @@ pub fn removed(unit: &str) {
     for left in units().iter().filter(|left| left.unit == unit) {
         locked(&left.state).ended.get_or_insert_with(Instant::now);
     }
+    // a unit that goes on from it may have its consumers already
+    hand_over();
     // at once where there is nothing
     drop_ended(|state, _| state.entries.is_empty());
+}
+
+/// Give each unit that goes on from a removed one what that one left. It is
+/// called as a unit says what it reads and as one ends, whichever comes last:
+/// it asks the bus nothing, and finds nothing the second time.
+fn hand_over() {
+    let units = units();
+    for from in units.iter().filter(|from| locked(&from.state).ended.is_some()) {
+        let goes_on = |to: &&Arc<Left>| {
+            !Arc::ptr_eq(to, from)
+                && (&to.url, &to.stream) == (&from.url, &from.stream)
+                && locked(&to.state).ended.is_none()
+                && crate::durable::went_by(&to.unit, &from.unit)
+        };
+        for to in units.iter().filter(goes_on) {
+            from.give(to);
+        }
+    }
 }
 
 /// Take out each ended unit that `over` says has had its time.
@@ -208,12 +234,55 @@ pub fn on_letter(count: fn(&str)) {
 }
 
 impl Left {
-    /// The unit reads `subjects`: what it left of others is forgotten.
-    pub fn reads(&self, subjects: &[String]) {
-        let mut state = locked(&self.state);
-        state.subjects = subjects.to_vec();
-        state.entries.retain(|_, entry| subjects.iter().any(|one| subject_matches(one, &entry.subject)));
-        self.some.store(!state.entries.is_empty(), Ordering::SeqCst);
+    /// The unit reads `subjects`, each through its consumer: what it left of
+    /// others is forgotten, and what a unit that it goes on from left of
+    /// these is its own.
+    pub fn reads(&self, subjects: &[(String, String)]) {
+        {
+            let mut state = locked(&self.state);
+            state.subjects = subjects.to_vec();
+            let mut entries = std::mem::take(&mut state.entries);
+            entries.retain(|_, entry| state.consumer_of(&entry.subject).is_some());
+            state.entries = entries;
+            self.some.store(!state.entries.is_empty(), Ordering::SeqCst);
+        }
+        hand_over();
+    }
+
+    /// Give `to` what this unit left on the subjects that `to` reads.
+    fn give(&self, to: &Left) {
+        // one lock at a time
+        let subjects = State { subjects: locked(&to.state).subjects.clone(), ..State::default() };
+        let (moved, js) = {
+            let mut state = locked(&self.state);
+            let marks: Vec<(MessageMark, String)> = (state.entries.iter())
+                .filter_map(|(mark, entry)| Some((*mark, subjects.consumer_of(&entry.subject)?.to_string())))
+                .collect();
+            let moved: Vec<(MessageMark, Entry)> = marks
+                .into_iter()
+                .filter_map(|(mark, consumer)| {
+                    let entry = state.entries.remove(&mark)?;
+                    Some((mark, Entry { consumer, passed: false, ..entry }))
+                })
+                .collect();
+            self.some.store(!state.entries.is_empty(), Ordering::SeqCst);
+            (moved, state.js.clone())
+        };
+        if moved.is_empty() {
+            return;
+        }
+        {
+            let mut state = locked(&to.state);
+            // it has no puller yet as it says what it reads for the first time
+            state.js = state.js.take().or(js);
+            for (mark, entry) in moved {
+                if !state.written.contains(&mark) {
+                    state.entries.entry(mark).or_insert(entry);
+                }
+            }
+            to.some.store(!state.entries.is_empty(), Ordering::SeqCst);
+        }
+        watch();
     }
 
     #[cfg(test)]
@@ -237,7 +306,7 @@ impl Left {
         let mark = MessageMark::in_delivery(Some(&delivery));
         {
             let mut state = locked(&self.state);
-            let read = state.subjects.is_empty() || state.subjects.iter().any(|one| subject_matches(one, &msg.subject));
+            let read = state.subjects.is_empty() || state.consumer_of(&msg.subject).is_some();
             if !read || state.written.contains(&mark) {
                 return;
             }
@@ -299,7 +368,7 @@ impl Left {
     fn close(&self) {
         let mut state = locked(&self.state);
         state.entries.clear();
-        state.subjects = vec![String::new()];
+        state.subjects = vec![(String::new(), String::new())];
         self.some.store(false, Ordering::SeqCst);
     }
 
@@ -702,6 +771,101 @@ mod tests {
     }
 
     #[test]
+    fn a_unit_that_goes_on_takes_what_the_removed_one_left() {
+        let reads = |subject: &str| [(subject.to_string(), "now".to_string())];
+        let former = with_an_entry("former", "t.moved");
+        locked(&former.state).entries.insert(mark(2), entry("t.other"));
+        let next = of("former", "T", "next", "", Kind::Sink);
+        let beside = of("former", "T", "beside", "", Kind::Sink);
+        crate::durable::say_former("next", "former");
+        // not before the former one is removed
+        next.reads(&reads("t.moved"));
+        assert!(!next.has_entries());
+        removed("former");
+        let state = locked(&next.state);
+        assert_eq!(state.entries.keys().collect::<Vec<_>>(), [&mark(1)]);
+        assert_eq!(state.entries[&mark(1)].consumer, "now");
+        drop(state);
+        // what nobody took stays, and one that never had the name takes nothing
+        beside.reads(&reads("t.other"));
+        assert!(!beside.has_entries() && former.has_entries());
+        // and the other order: removed first, then the unit says what it reads
+        crate::durable::say_former("beside", "former");
+        beside.reads(&reads("t.other"));
+        assert!(beside.has_entries() && !former.has_entries());
+    }
+
+    // A unit is removed with a message left, and the one that goes on from it
+    // has its consumers: it is given the message, or the letter is its own.
+    #[test]
+    #[ignore]
+    fn consumer_of_a_renamed_unit_takes_what_the_former_one_left() {
+        let server = bus::live::Server::start();
+        let url = server.url();
+        let js = bus::connect(&url).unwrap().jetstream();
+        let stream = bus::StreamConfig { max_msgs: 5, discard: bus::Discard::Old, ..bus::StreamConfig::bus("T", "t") };
+        js.add_stream(&stream).unwrap();
+        for (old, new, gone) in [("was_a", "now_a", false), ("was_b", "now_b", true)] {
+            let subject = format!("t.{old}");
+            let filters = std::slice::from_ref(&subject);
+            let consumer = |name: &str, from| {
+                js.create_new_consumer("T", name, filters, Duration::from_secs(1), from, None, &[]).unwrap();
+                let left = of(&url, "T", name, "", Kind::Flow);
+                let puller = js.pull_durable("T", name, None).unwrap().kept_for(&left);
+                (puller, left)
+            };
+            let (puller, former) = consumer(old, None);
+            former.reads(&[(subject.clone(), old.to_string())]);
+            js.publish(&subject, "one").unwrap();
+            let seq = js.stream_state("T").unwrap().last_seq;
+            drop(one(&puller).expect("the message"));
+            drop(puller);
+            js.delete_consumer("T", old).unwrap();
+            let (puller, next) = consumer(new, Some(seq));
+            crate::durable::say_former(new, old);
+            next.reads(&[(subject.clone(), new.to_string())]);
+            run_ended(old, true);
+            assert!(next.has_entries() && !former.has_entries(), "{new}");
+            if gone {
+                (0..5).for_each(|_| {
+                    js.publish("t.filler", "x").unwrap();
+                });
+                next.look(false);
+                assert_eq!(letters(&js, new).len(), 1);
+            } else {
+                one(&puller).expect("given to the one that goes on").ack().unwrap();
+                next.look(false);
+            }
+            assert!(!next.has_entries(), "{new}");
+            assert!(letters(&js, old).is_empty() && letters(&js, new).len() == usize::from(gone), "{new}");
+        }
+    }
+
+    // What the stream let go of has its letter as the run ends, and what it
+    // holds is left to the looks that come.
+    #[test]
+    #[ignore]
+    fn consumer_of_an_ending_run_has_its_letters_at_once() {
+        let server = bus::live::Server::start();
+        let url = server.url();
+        let js = bus::connect(&url).unwrap().jetstream();
+        let stream = bus::StreamConfig { max_msgs: 2, discard: bus::Discard::Old, ..bus::StreamConfig::bus("T", "t") };
+        js.add_stream(&stream).unwrap();
+        js.create_pull_consumer("T", "c", &["t.in".into()], Duration::from_secs(30), None).unwrap();
+        let left = of(&url, "T", "ending", "", Kind::Flow);
+        left.reads(&[("t.in".into(), "c".into())]);
+        let puller = js.pull_durable("T", "c", None).unwrap().kept_for(&left);
+        js.publish("t.in", "one").unwrap();
+        js.publish("t.in", "two").unwrap();
+        for _ in 0..2 {
+            drop(one(&puller).expect("the message"));
+        }
+        js.publish("t.filler", "x").unwrap();
+        run_ended("ending", false);
+        assert_eq!((letters(&js, "ending").len(), locked(&left.state).entries.len()), (1, 1));
+    }
+
+    #[test]
     fn a_stream_lets_go_at_a_limit_that_does_not_refuse() {
         let fill = |max_age, max_msgs, max_bytes, refuses_new| {
             let state = bus::StreamState {
@@ -776,7 +940,7 @@ mod tests {
             let filters = std::slice::from_ref(&subject);
             js.create_pull_consumer("T", name, filters, Duration::from_secs(1), None).unwrap();
             let left = of(&url, "T", name, "", Kind::Flow);
-            left.reads(filters);
+            left.reads(&[(subject.clone(), name.to_string())]);
             (js.pull_durable("T", name, None).unwrap().kept_for(&left), left, subject)
         };
         let publish = |subject: &str, body: &str| {
@@ -796,7 +960,7 @@ mod tests {
         let second = one(&puller).expect("given again");
         assert_eq!((second.delivery().unwrap().delivered, has(&left)), (2, false));
         second.ack().unwrap();
-        look_at_all();
+        left.look(false);
         assert!(!has(&left) && letters(&js, "again").is_empty());
 
         // acked: a copy that was dropped is not left
@@ -823,8 +987,8 @@ mod tests {
         message.because("boom");
         drop(message);
         fill(5);
-        look_at_all();
-        look_at_all();
+        left.look(false);
+        left.look(false);
         assert!(!has(&left));
         let letter = letters(&js, "gone");
         assert_eq!(letter.len(), 1, "{letter:?}");
@@ -842,7 +1006,7 @@ mod tests {
         });
         assert!(panics.join().is_err() && has(&left));
         fill(5);
-        look_at_all();
+        left.look(false);
         assert_eq!(letters(&js, "panic").len(), 1);
 
         // what the puller's inbox still holds as it goes
@@ -875,14 +1039,14 @@ mod tests {
         message.keeper().nak().unwrap();
         drop(message);
         let has = || left.some.load(Ordering::SeqCst);
-        look_at_all();
+        left.look(false);
         assert!(has(), "not acked");
         // another instance acks it
         one(&js.pull_durable("T", "c", None).unwrap()).expect("a copy").ack().unwrap();
         thread::sleep(Duration::from_millis(200));
-        look_at_all();
+        left.look(false);
         assert!(has(), "one look");
-        look_at_all();
+        left.look(false);
         assert!(!has() && letters(&js, "floor").is_empty(), "two looks");
     }
 }

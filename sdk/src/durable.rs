@@ -107,6 +107,16 @@ fn was() -> std::sync::MutexGuard<'static, BTreeMap<String, Former>> {
     WAS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Whether `unit` goes on for `name`.
+pub(crate) fn went_by(unit: &str, name: &str) -> bool {
+    was().get(unit).is_some_and(|names| names.contains_key(name))
+}
+
+#[cfg(test)]
+pub(crate) fn say_former(unit: &str, name: &str) {
+    was().entry(unit.to_string()).or_default().insert(name.to_string(), None);
+}
+
 /// The second of the bus's clock since when each unit of this process has its
 /// consumers ([`since`]).
 static MADE: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
