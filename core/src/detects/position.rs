@@ -147,10 +147,18 @@ impl Stand {
 /// servers of a cluster can each give one stream a time of its own. A stream
 /// made before that message was stored, or that holds one stored no later, is
 /// the stream that stored it.
-pub(super) fn another(stand: &Stand, created: Option<i64>, now: &bus::StreamState) -> bool {
+fn another(stand: &Stand, created: Option<i64>, now: &bus::StreamState) -> bool {
     let (Some(before), Some(made)) = (created, now.created) else { return false };
     let since = now.first_stored.map_or(made, |first| first.min(made));
     before != made && stand.stored.is_none_or(|took| took < since)
+}
+
+/// Whether a version without state, whose consumers acked up to `seq` of the
+/// stream as it is `now`, read after the snapshot that stands at `stand`. Its
+/// consumers are of this stream: on one made since the snapshot, whatever the
+/// two sequences.
+pub(super) fn read_after(stand: &Stand, created: Option<i64>, now: &bus::StreamState, seq: u64) -> bool {
+    another(stand, created, now) || seq > stand.seq
 }
 
 /// Where a unit begins, which stream that is of when something says it, and
@@ -524,6 +532,23 @@ mod tests {
         ] {
             assert_eq!(begins(stand, created, floor, &now), begins_, "{why}");
         }
+    }
+
+    #[test]
+    fn a_version_without_state_read_after_a_snapshot_it_passed_or_of_a_former_stream() {
+        let (at, now) = (Stand::at(0, 28, Some(1_000)), stream(7, 1, 40));
+        for (stand, created, now, seq, after, why) in [
+            (at, Some(7), now, 33, true, "further"),
+            (at, Some(7), now, 28, false, "as far"),
+            (at, Some(7), now, 12, false, "before"),
+            (at, Some(5), stream(1_200, 1, 40), 12, true, "a stream made since, at a lower sequence"),
+            (at, None, stream(1_200, 1, 40), 12, false, "a snapshot that names no stream"),
+        ] {
+            assert_eq!(read_after(&stand, created, &now, seq), after, "{why}");
+        }
+        // what it read is not what the stream let go unread
+        let (_, _, read_to) = begins(Some(at.looked_to(33)), Some(7), Some(33), &stream(7, 30, 40));
+        assert_eq!(aged_out(read_to, 30), 0);
     }
 
     /// A stream that holds nothing answers that it holds no message at the

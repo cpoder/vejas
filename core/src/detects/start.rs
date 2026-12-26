@@ -126,10 +126,9 @@ pub(super) fn restore(
             }
             _ => (stand_of(head.at, head.stored, &heads), head.at.stream_created),
         };
-        // the snapshot decides unless that version read further on its stream
-        read_on = read_on.filter(|&seq| {
-            stand.zip(now).is_some_and(|(stand, now)| seq > stand.seq && !another(&stand, snapshot_stream, &now.state))
-        });
+        // the snapshot decides unless that version read after it
+        read_on = read_on
+            .filter(|&seq| stand.zip(now).is_some_and(|(stand, now)| read_after(&stand, snapshot_stream, &now.state, seq)));
         match read {
             Ok(None) => return Err(format!("its snapshot {} is gone since it was listed: the start tries again", head.object)),
             Err(bus::Unread::Failed(e)) => return Err(format!("its snapshot {} cannot be read: {e}", head.object)),
@@ -147,6 +146,8 @@ pub(super) fn restore(
                 if streams > 0 {
                     losses.reset(&handle.spec.name, streams, js, subj_root);
                 }
+                // what that version read did not go unread (`aged_out`)
+                stand = stand.map(|stand| stand.looked_to(seq));
             }
             Err(unread) => {
                 let why = format!("its snapshot {} (stream seq {}): {unread}", head.object, head.at.seq);
