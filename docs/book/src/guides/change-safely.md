@@ -74,7 +74,10 @@ were not kept.
 
 A change is checked as the file it makes would load: its invokes against the
 services, what its emits set against the sinks, a connector's settings. A
-change that would not load is not written. A proposal is checked when it is
+change that would not load is not written. While a file that changed on the
+disk waits for a reload, a change is not written either (409, the units
+named), since the reload that follows a write would run that file with it:
+reload, look again, then change. A proposal is checked when it is
 made and again when it is approved; an approval that the check refuses leaves
 the proposal pending, with the reason beside it, for another try.
 

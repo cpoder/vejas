@@ -20,8 +20,9 @@ pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
             "status": st.status,
             "restarts": st.restarts,
             "started_at": st.started_at,
-            // the file as it was loaded: it moves when a reload takes another
-            "loaded": handle.spec.mtime.to_string(),
+            // the file as it was loaded, of a unit stopped as it is now: it moves
+            // when a page drawn from the file is out of date
+            "loaded": if handle.stop.load(Ordering::SeqCst) { mtime_of(&handle.spec.path) } else { handle.spec.mtime }.to_string(),
             "hold": st.hold,
             // a unit started takes nothing until the run it replaces has ended
             "waiting": st.waiting.map(|since| json!({"reason": "the run it replaces has not ended", "since": since})),

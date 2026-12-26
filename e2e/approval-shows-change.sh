@@ -969,6 +969,7 @@ row(){ # what, the answer's status, the kind, the file or name, the text, the re
 ONE=$'source "vx.over.in"\nLEVEL = 1\nemit "vx.over.out", {level: LEVEL}\n'
 TWO=$'source "vx.over.in"\nLEVEL = 1\n# as written whole\nemit "vx.over.out", {level: LEVEL}\n'
 printf '%s' "$ONE" > "$R/flows/over.vjs"
+reload
 C=$(post /surface/set '{"file": "flows/over.vjs", "name": "LEVEL", "value": 2}')
 [ "$C" = 200 ] || ko "the promote before the whole write: $C $(head -c 200 "$S/body")"
 READ=$(curl -s "$H/file?path=flows/over.vjs" | python3 -c 'import json, sys; print(json.load(sys.stdin)["hash"])')

@@ -588,6 +588,8 @@ const clock = (ts, now = new Date()) => {
   const eve = new Date(now); eve.setDate(eve.getDate() - 1);
   return `${on(eve) ? 'yesterday' : d.toLocaleDateString('en-GB', {day: 'numeric', month: 'short'})} at ${t}`;
 };
+// in a list's narrow column, the day on a line of its own above the hour
+const rowTime = (ts, now) => { const [hour, day] = clock(ts, now).split(' at ').reverse(); return day ? `<small>${day}</small><br>${hour}` : hour; };
 // the same after a word: "at 09:12:00", "yesterday at 09:12:00"
 const when = ts => { const c = clock(ts); return c.includes(' at ') ? `<b class="num">${c}</b>` : `at <b class="num">${c}</b>`; };
 const shortName = n => String(n ?? '').split(':').pop();
@@ -995,7 +997,7 @@ function waitsLine(names) {
   const n = names.length;
   if (!n) return '';
   const called = names.slice(0, 10).map(x => x.replace(/^(flow|connector|detect):/, ''));
-  return `${n} ${n === 1 ? 'file' : 'files'} changed on the disk and ${n === 1 ? 'does' : 'do'} not run yet: ${called.join(', ')}${n > 10 ? ` and ${n - 10} more` : ''}.`;
+  return `${n} ${n === 1 ? 'file' : 'files'} changed on the disk and ${n === 1 ? 'waits' : 'wait'} for a reload: ${called.join(', ')}${n > 10 ? ` and ${n - 10} more` : ''}.`;
 }
 function showWaits() {
   const el = $('#waits'), line = waitsLine(waitingUnits()), hidden = el.hidden;
@@ -1971,9 +1973,11 @@ async function runsNow(file) {
     await new Promise(done => setTimeout(done, 250));
     S.topo = await getJSON('/topology').catch(() => S.topo);
   }
-  const st = stateOf(file);
-  return st.cls === 'ok' || st.health === 'standby';
+  return unitRuns(unitStatus(file));
 }
+// By its status alone: a health outlives a restart, and a unit whose last
+// event failed, or that holds one, runs.
+const unitRuns = u => !!u && !/^(failed|restarting|stopped|starting)/.test(u.status);
 
 // Draws the page again, and types back what was typed on it, but for `done`.
 // A value typed back is checked again before it goes live.
@@ -2434,7 +2438,7 @@ function rowHtml(g) {
   ].filter(Boolean);
   return `<div class="it" data-id="${esc(g.id)}">
     <button class="row" type="button" data-act="trace" aria-expanded="false" title="${esc(first.preview || '')}">
-      <span class="time num">${clock(g.ts)}</span>${g.ok ? icon('check', 'ok-i') : icon('x', 'err-i')}
+      <span class="time num">${rowTime(g.ts)}</span>${g.ok ? icon('check', 'ok-i') : icon('x', 'err-i')}
       <span class="path">${parts.join(sep)}</span>
       <span class="carried">${esc(first.preview || '')}</span>
       ${failed ? `<span class="err-t">${esc(unitName(failed.flow))}: ${esc(trunc(failed.error || 'failed', 180))}</span>` : ''}
@@ -2559,7 +2563,7 @@ function traceHtml(view, ring) {
 function ringHtml(ring) {
   if (!ring.length) return '<p class="muted">Nothing more is kept about this event.</p>';
   return ring.map(e => `<div class="hop">
-      <span class="at num">${clock(e.ts)}</span>
+      <span class="at num">${rowTime(e.ts)}</span>
       <div class="who">${icon(e.ok ? 'check' : 'x', e.ok ? 'ok-i' : 'err-i')}${unitHtml(e.flow)}${e.subject ? ` on <span class="subject">${esc(e.subject)}</span>` : ''}</div><span></span>
       <div class="what">${e.ok ? ((e.emits || []).length ? 'sent to ' + e.emits.map(s => `<span class="subject out">${esc(s)}</span>`).join(' ') : 'done') : `<span class="bad">${esc(e.error || 'failed')}</span>`}${e.response ? ` <span class="muted">answered ${esc(trunc(e.response, 48))}</span>` : ''}</div>
       <div class="extra">${e.preview ? `<details class="more"><summary>What it received</summary><pre class="json">${esc(pretty(e.preview))}</pre></details>` : ''}${e.ok ? goldenBtn(e.flow, e.seq) : ''}</div>
@@ -2599,7 +2603,7 @@ async function findEvents(q) {
       return;
     }
     box.innerHTML = head(foundLine(d, q), true) + cutLine(d) + `<div class="list">${ts.map(t => `<div class="it" data-id="${esc(t.trace_id)}">
-      <button class="row" type="button" data-act="trace" aria-expanded="false"><span class="time num">${esc(new Date(t.start_us / 1000).toLocaleString())}</span>${t.ok ? icon('check', 'ok-i') : icon('x', 'err-i')}
+      <button class="row" type="button" data-act="trace" aria-expanded="false"><span class="time num">${rowTime(t.start_us / 1e6)}</span>${t.ok ? icon('check', 'ok-i') : icon('x', 'err-i')}
       <span class="path">${unitHtml(t.unit)}</span><span class="carried">${esc(t.subject || '')}</span>${t.ok ? '' : `<span class="err-t">${t.failed ? esc(unitName(t.failed)) + ': ' : ''}${esc(trunc(t.error || 'failed', 180))}</span>`}</button>
       <div class="trace" hidden></div></div>`).join('')}</div>`;
   } catch (e) { box.innerHTML = head(`<span class="bad">${esc(e.message)}</span>`); }
