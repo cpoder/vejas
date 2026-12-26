@@ -970,8 +970,8 @@ A unit whose file the engine or the runtime refuses is stopped, and it alone:
 the other units run. The log says it once, and `/topology`, the panel and
 `vejas_topology` give it the status `failed` with the refusal as its
 `last_error`, which names the code, the line and the hint. `/metrics` has
-`vejas_unit_up` at 0 for it. It is not started again until its file has other
-text. Its snapshot is left as it is, and the corrected rule takes it up if it
+`vejas_unit_up` at 0 for it. It is not started again until a reload takes its
+corrected file (`POST /reload`). Its snapshot is left as it is, and the corrected rule takes it up if it
 still fits (see [Snapshot and resume](#snapshot-and-resume)). `vpl-check`
 gives the same verdict before a unit is started.
 

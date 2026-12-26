@@ -29,7 +29,7 @@
 //! whoever writes a version read the bucket itself (`resolve_source_at`), and
 //! a read that fails is an error.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -536,6 +536,23 @@ impl Waiting {
     }
 }
 
+/// Each version the table holds, by its file and revision.
+pub fn held_versions() -> Vec<(String, u64)> {
+    kept::read(|table| {
+        let versions = table.iter().flatten().filter_map(|(key, held)| {
+            let file = held.record.as_ref()?["file"].as_str()?;
+            (takes_versions(file) && key_for(file) == *key).then(|| (file.to_string(), held.revision))
+        });
+        versions.collect()
+    })
+}
+
+/// Of the versions `held`, those whose file is gone: it is not on the disk of
+/// this instance, and none of its units runs it.
+pub fn orphaned(held: Vec<(String, u64)>, on_disk: impl Fn(&str) -> bool, runs: &HashSet<String>) -> Vec<(String, u64)> {
+    held.into_iter().filter(|(file, _)| !on_disk(file) && !runs.contains(file)).collect()
+}
+
 /// Evict a flow's stale overlay, which the version watch does once it has
 /// waited (`Waiting`): a delete on the revision it read, so that of the
 /// instances that find it stale one evicts it and writes the audit record, and a version promoted since
@@ -547,7 +564,8 @@ pub fn evict<S: Store + ?Sized>(
     flow: &str,
     revision: u64,
     parent: &str,
-    baseline: &str,
+    // the hash of the file deployed, None when the file is gone
+    baseline: Option<&str>,
     ts: u64,
 ) -> bool {
     let key = key_for(file);
@@ -555,15 +573,16 @@ pub fn evict<S: Store + ?Sized>(
         return false;
     }
     let instance = vejas_connector::lease::instance_id();
+    let (reason, why) = evicted_as(baseline);
     eprintln!(
-        "[vejas] overlay for {flow} EVICTED by instance {instance}: {OTHER_FILE} \
-         (overlay parent {parent}, current baseline {baseline}); git wins, \
-         content kept in {} history",
+        "[vejas] overlay for {flow} EVICTED by instance {instance}: {why} \
+         (overlay parent {parent}, current baseline {}); content kept in {} history",
+        baseline.unwrap_or("none"),
         versions_bucket()
     );
     note_eviction(json!({
-        "flow": flow, "file": file, "key": key, "reason": "superseded",
-        "parent": parent, "baseline": baseline, "ts": ts, "instance": instance, "why": OTHER_FILE,
+        "flow": flow, "file": file, "key": key, "reason": reason,
+        "parent": parent, "baseline": baseline, "ts": ts, "instance": instance, "why": why,
     }));
     true
 }
@@ -615,6 +634,15 @@ pub fn evict_foreign<S: Store + ?Sized>(store: &S, key: &str, ts: u64) -> Option
 
 /// Why a version waits, and why it is evicted.
 const OTHER_FILE: &str = "made from another file than the one deployed";
+
+/// The reason and the words of the eviction of a version, by the hash of the
+/// file deployed, None when the file is gone.
+pub fn evicted_as(baseline: Option<&str>) -> (&'static str, &'static str) {
+    match baseline {
+        Some(_) => ("superseded", OTHER_FILE),
+        None => ("file-gone", "its file is gone: a renamed file runs its own values"),
+    }
+}
 
 /// Why a reader in a cluster is given no version of any flow: the watch of
 /// the versions has not yet given what the bucket holds.
@@ -839,6 +867,24 @@ pub fn said_of(root: &Path, path: &Path) -> Result<(Option<Version>, Option<Vers
         return Ok((None, None));
     }
     running(root, path).map(|flow| (flow.version.clone(), flow.waits.clone()))
+}
+
+/// [`said_of`] for a flow that runs `text`, whatever its file holds now.
+pub fn said_over(root: &Path, path: &Path, text: &str) -> Result<(Option<Version>, Option<Version>), String> {
+    let Some(file) = crate::files::unit_rel(root, path).filter(|file| takes_versions(file)) else {
+        return Ok((None, None));
+    };
+    let Some(held) = held_of(&key_for(&file))? else { return Ok((None, None)) };
+    let said = over(Some(&held), &file, text.to_string());
+    Ok((said.version, said.waits))
+}
+
+/// Whether a version made from the file whose hash is `parent` is one to
+/// evict: it was made neither from the text the flow runs nor from its file.
+/// An instance that has the version's file and has not reloaded it yet takes
+/// the version from nobody.
+pub fn superseded(parent: &str, runs: &str, on_file: &str) -> bool {
+    parent != hash_content(runs) && parent != hash_content(on_file)
 }
 
 /// A file as it is, whatever runs: git's side.
@@ -1122,7 +1168,7 @@ mod tests {
         // a stale version, evicted since it was read: the reason names the eviction
         let (_, outcome, stale) = resolve_source_at(&store, ROUTE, V5).unwrap();
         assert!(matches!(outcome, Outcome::Stale { .. }));
-        assert!(evict(&store, ROUTE, "flow:route", stale.unwrap(), "p", "b", 3));
+        assert!(evict(&store, ROUTE, "flow:route", stale.unwrap(), "p", Some("b"), 3));
         let five = version_record(ROUTE, "flow:route", "source \"vx.in\"\nLEVEL = 6\n", &hash_content(V5), "panel", 3);
         let gone = put_version_if(&store, &five, stale).unwrap_err().to_string();
         assert!(gone.contains("is gone: the runtime evicted it"), "{gone}");
@@ -1245,6 +1291,22 @@ mod tests {
     }
 
     #[test]
+    fn a_version_is_evicted_when_neither_what_runs_nor_the_file_is_its_parent() {
+        let parent = hash_content(V1);
+        for (runs, on_file, evicted) in [(V1, V1, false), (V1, PROMOTED, false), (PROMOTED, V1, false), (PROMOTED, PROMOTED, true)] {
+            assert_eq!(superseded(&parent, runs, on_file), evicted, "runs {runs:?}, file {on_file:?}");
+        }
+    }
+
+    #[test]
+    fn a_version_is_orphaned_when_its_file_is_neither_on_the_disk_nor_run() {
+        let held = ["flows/on.vjs", "flows/run.vjs", "flows/both.vjs", "flows/gone.vjs"].map(|file| (file.to_string(), 1));
+        let runs = ["flows/run.vjs", "flows/both.vjs"].map(String::from).into();
+        let on_disk = |file: &str| ["flows/on.vjs", "flows/both.vjs"].contains(&file);
+        assert_eq!(orphaned(held.to_vec(), on_disk, &runs), [("flows/gone.vjs".to_string(), 1)]);
+    }
+
+    #[test]
     fn the_later_of_two_writes_stays_in_the_table() {
         let root = project("later");
         filled(entries_of(PROMOTED, 4));
@@ -1356,7 +1418,7 @@ mod tests {
         };
         // a version promoted on the new file since: the eviction leaves it
         put_version(&store, ROUTE, "flow:route", "source \"vx.in\"\nLEVEL = 6\n", &hash_content(V5), "panel", 2).unwrap();
-        assert!(!evict(&store, ROUTE, "flow:route", revision, &parent, &baseline, 3));
+        assert!(!evict(&store, ROUTE, "flow:route", revision, &parent, Some(&baseline), 3));
         let (source, outcome) = resolve_source(Some(&store), ROUTE, V5);
         assert_eq!(level_of(&source), "6");
         assert!(matches!(outcome, Outcome::Overlay));
@@ -1366,8 +1428,8 @@ mod tests {
         };
         // (the notes are the process's, shared with the other tests: these
         // carry times of their own)
-        assert!(evict(&store, ROUTE, "flow:route", revision, &parent, &baseline, 4004));
-        assert!(!evict(&store, ROUTE, "flow:route", revision, &parent, &baseline, 4005), "a second instance finds it gone");
+        assert!(evict(&store, ROUTE, "flow:route", revision, &parent, Some(&baseline), 4004));
+        assert!(!evict(&store, ROUTE, "flow:route", revision, &parent, Some(&baseline), 4005), "a second instance finds it gone");
         assert!(get_version(&store, ROUTE).is_none());
         let notes = recent_evictions();
         let mine: Vec<&Value> = notes.iter().filter(|n| n["ts"] == 4004 || n["ts"] == 4005).collect();
@@ -1454,7 +1516,7 @@ mod tests {
         let store = Bucket::default();
         let at = put_version_if(&store, &level(2), None).unwrap();
         let Outcome::Stale { revision, .. } = resolve_source(Some(&store), ROUTE, V5).1 else { panic!("stale") };
-        assert!(evict(&store, ROUTE, "flow:route", revision, "p", "b", 1));
+        assert!(evict(&store, ROUTE, "flow:route", revision, "p", Some("b"), 1));
         // the marker is the write the next one expects, and a read gives it
         let (source, outcome, marker) = resolve_source_at(&store, ROUTE, V1).unwrap();
         assert_eq!((source.as_str(), matches!(outcome, Outcome::Baseline)), (V1, true));

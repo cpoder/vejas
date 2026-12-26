@@ -19,10 +19,12 @@ renamed or moved into a package.
    beside it. The log says once how many older messages are there.
 2. **A renamed unit goes on.** A consumer says in its metadata
    (`vejas_text`) a digest of its unit's text, without comment lines and blank
-   lines, and the unit's name. A new unit with the text and the subjects of a
-   unit that no file gives any more starts where that one stands. That
-   consumer is deleted when nobody reads it; while another instance does, it
-   stays, and the log says so.
+   lines, and the unit's name. A unit that no file gives any more is known by
+   its consumers that carry the new unit's text: when they read the new unit's
+   subjects, it starts where they stand. They are deleted when nobody reads
+   them; while another instance may, they stay, and the log says so. The new
+   unit's consumers say its former names (`vejas_was`): it takes the replays
+   and the dead letters of those names while no file gives them.
 3. **The past is asked for.** `POST /units/start` gives a flow, a sink or a
    rule without state what its subjects hold from the first message, a
    sequence or a time on.

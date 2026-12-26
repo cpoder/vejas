@@ -613,23 +613,18 @@ pub(crate) fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                 delay = Duration::from_secs(1);
                 continue 'outer;
             }
-            // only another text of the file can load: the unit waits for one
-            Ok(Ok(Ended::Refused { why, source })) => {
+            // only another text of the file can load: the unit waits for a
+            // reload, which stops it
+            Ok(Ok(Ended::Refused { why })) => {
                 eprintln!("[vejas] {}: {why}", handle.spec.name);
                 set_state(&handle, |st| {
                     st.status = "failed".into();
                     st.last_error.say(Some(why));
                 });
-                while RUNNING.load(Ordering::SeqCst)
-                    && !handle.stop.load(Ordering::SeqCst)
-                    && std::fs::read_to_string(&handle.spec.path).is_ok_and(|now| now == source)
-                {
-                    thread::sleep(Duration::from_millis(500));
+                while RUNNING.load(Ordering::SeqCst) && !handle.stop.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(200));
                 }
-                // the new text is loaded now
-                *handle.loaded.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
-                delay = Duration::from_secs(1);
-                continue 'outer;
+                break 'outer;
             }
             Ok(Err(e)) => {
                 eprintln!("[vejas] {}: {e}", handle.spec.name);

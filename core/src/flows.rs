@@ -37,7 +37,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
         let mut unread = false;
         let mut give_back: Vec<bus::Keeper> = Vec::new();
         let attempt = caught(|| -> Result<(), String> {
-            let baseline = fs::read_to_string(&handle.spec.path).map_err(|e| e.to_string())?;
+            let baseline = handle.text()?;
             // Cluster-wide overlay (ADR-0021): a promoted version overrides the
             // file iff it forked from exactly this baseline; a stale overlay
             // (baseline advanced) waits, and the file runs — git wins. The git baseline's hash when a promoted
@@ -56,7 +56,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     let read = read.and_then(|store| versions::resolve_source_at(store, &rel, &baseline));
                     // in a cluster no answer is not "no version": the attempt
                     // fails, and tries again a second later
-                    let found = versions::read_or(read, || (baseline.clone(), versions::Outcome::Baseline, None))
+                    let found = versions::read_or(read, || (baseline.to_string(), versions::Outcome::Baseline, None))
                         .inspect_err(|_| unread = true)?;
                     if handle.has_read_version(found.2) {
                         break found;
@@ -157,7 +157,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 connectors::ack_wait(),
                 one_at_a_time.then_some(1),
                 &|| Ok(None),
-                &vejas_connector::durable::Load::of(handle.loaded(), &src),
+                &vejas_connector::durable::Load::of(handle.loaded, &baseline),
             )?
             .remove(0);
             let sub = js.pull_durable(&stream, &durable, Some(&source))?;

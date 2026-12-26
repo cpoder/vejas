@@ -98,14 +98,34 @@ way back.
   proposal stays pending: `POST /reload`, then read the change again. An
   approval that writes a version looks at its own unit. `GET /topology` lists
   those units in `not_reloaded`. If you deploy files (a `git pull`, a mounted
-  volume), reload before approving.
+  volume), reload before approving. A file that changes while its approval is
+  made is not written, and the proposal fails. An approval that was applied
+  says `not_running` or `starting` when the flow does not run.
 - **Breaking: a write takes no other file with it.** While a file that
   changed on the disk waits for a reload, a value made live or rolled back, a
   file saved, a provisioning and a generation answer 409 with the units that
   wait, and write nothing. `/surface` gives each entry the `hash` of its
   text, and `/surface/set` takes it as `baseline`: a file that changed since
-  is left as it is. What to change: a program that writes files on the disk
-  sends `POST /reload` before it changes something over the API or MCP.
+  is left as it is. A write of a file of a package whose switch
+  (`package.vjs`) is not the one loaded is refused too. A value, a rollback or
+  a read of a file that is not there answers 404 with its name. What to change:
+  a program that writes files on the disk sends `POST /reload` before it changes
+  something over the API or MCP.
+- **A unit runs the text it was loaded with until a reload.** Flows,
+  connectors and rules keep the text that the start of the runtime, or the
+  last reload that took their file, read, whatever starts them again: a secret
+  set, a version written, a restart. A service, and what a flow answers over
+  `api` or `tool`, are read at each call. An instance that has not reloaded a
+  version's file yet does not evict that version from the others. A flow or a
+  connector the agent writes while another file comes to wait is written and
+  not run, and the answer says `not_running`. What to change: to correct a
+  unit that does not start, correct its file on the disk, then `POST /reload`.
+- **A value written right after a deploy can be rolled back.** On one
+  instance, a version that waits for the flow's file is evicted, and audited,
+  before the value is written.
+- **A renamed flow runs its own values.** The version of a file that is gone,
+  and that no unit runs, is evicted, after ten minutes in a cluster: the log,
+  the audit record and `/evictions` say that its file is gone.
 - **A proposal masks what the code gives a credential's name** (`apiToken =
   "…"`, `TOKEN = "…" + ""`, an f-string), in its change as a constant is, and
   no proposal changes it. `GET /proposals` and `vejas_proposals` give
@@ -626,7 +646,8 @@ e2e suites give the results they gave.
   changes what a durable reads. It reads its subjects through the unit's
   durables that read them already, and makes one more for a subject that
   none reads, `<kind>-<name>-<12 hex>` (`flow-orders-b3011a2e0b62`), which
-  starts after where the unit stands. A durable whose subject a version does
+  starts after where the unit stands (one with nothing left stands where the
+  stream was when its file was loaded). A durable whose subject a version does
   not read keeps its place, the log says so at a start of the version that
   reads a durable of a subject once nothing was read there for a minute, and
   a version put back goes on from there; `nats consumer rm` forgets it. On a
@@ -644,7 +665,8 @@ e2e suites give the results they gave.
   Whoever adds an output to catch up on the past asks for it, and so does a
   script that publishes before its unit is there. A renamed file whose text is
   the same goes on where it stopped; consumers made by 0.8.0 say no text until
-  their unit has started once, so upgrade first and rename after. A NATS user
+  their unit has started once, so upgrade first and rename after. A renamed
+  unit also takes the replays and the dead letters of its former names. A NATS user
   with a list of permissions also gives `$JS.API.CONSUMER.CREATE.<stream>`,
   `$JS.API.CONSUMER.LIST.<stream>` and `$JS.API.CONSUMER.DELETE.<stream>.*`.
 - **Breaking, the connector crate: `Ctx` has the field `load`**
@@ -884,8 +906,11 @@ e2e suites give the results they gave.
   it live** shows every field that changes, up to twelve, an emit's key and
   headers included. What is typed stays over a redraw, and nothing is made
   live while the code is open with changes that are not saved. A change is
-  called live only when its unit runs, and a time that is not of today says
-  its day.
+  called live only when its unit runs, and a unit that waits for the run it
+  replaces is said to. A page with something typed says that its file changed
+  while the runtime did not answer. The count of dead letters and the buttons
+  for all follow the letters handled elsewhere. A time that is not of today
+  says its day.
 - **A write says when its unit does not run.** `/file/set`, `/surface/set`,
   `/surface/rollback` and their tools answer `not_running` with the unit and
   the reason, or `starting: true` when it has not said within 3 s. In the panel,

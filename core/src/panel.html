@@ -995,8 +995,10 @@ const waitingUnits = () => S.topo.not_reloaded || [];
 // the unit of a page, as /topology names it
 const unitOfRoute = r => ({flow: 'flow:', connector: 'connector:', rule: 'detect:'})[r.page] + r.arg;
 const reloadButton = () => PUBLIC ? '' : ' <button class="btn small" type="button" data-act="reload">Reload</button>';
+// a route is answered from the file, read at each call
+const answersFromFile = r => r.page === 'flow' && /^serving/.test(unitsRun().find(u => u.name === unitOfRoute(r))?.status);
 const unreloadedHtml = r => waitingUnits().includes(unitOfRoute(r))
-  ? `<p class="note">Its file changed on the disk and does not run yet. This page shows the file, not what runs.${reloadButton()}</p>` : '';
+  ? `<p class="note">Its file changed on the disk${answersFromFile(r) ? ', and its route answers from it already.' : ' and does not run yet. This page shows the file, not what runs.'}${reloadButton()}</p>` : '';
 // the line above every page, ten files at most by name
 function waitsLine(names) {
   const n = names.length;
@@ -1970,7 +1972,10 @@ function buildEditor(ctx, e) {
   return box;
 }
 
-const savedSays = (name, kind, runs) => !runs ? `${name} is saved. The ${kind} does not run: see its page.`
+// `runs` is true, false, or 'waits' for a unit that has not taken the file yet
+const waitsSays = kind => `The ${kind} takes it once the run it replaces has ended.`;
+const savedSays = (name, kind, runs) => runs === 'waits' ? `${name} is saved. ${waitsSays(kind)}`
+  : !runs ? `${name} is saved. The ${kind} does not run: see its page.`
   : kind === 'connector' ? `${name} saved. The connector restarted.` : `${name} is live. The ${kind} reloaded.`;
 // Whether the unit of `file` runs, once it has said: three seconds at most.
 async function runsNow(file) {
@@ -1978,11 +1983,18 @@ async function runsNow(file) {
     await new Promise(done => setTimeout(done, 250));
     S.topo = await getJSON('/topology').catch(() => S.topo);
   }
-  return unitRuns(unitStatus(file));
+  const unit = unitStatus(file);
+  return /^waiting/.test(unit?.status) ? 'waits' : unitRuns(unit);
 }
 // By its status alone: a health outlives a restart, and a unit whose last
 // event failed, or that holds one, runs.
-const unitRuns = u => !!u && !/^(failed|restarting|stopped|starting)/.test(u.status);
+const unitRuns = u => !!u && !/^(failed|restarting|stopped|starting|waiting)/.test(u.status);
+
+// The words of a file of code that was saved.
+async function codeSays(file) {
+  const [, kind] = /(?:^|\/)(flow|connector)s\//.exec(file) || [];
+  return kind && await runsNow(file) === 'waits' ? `The code is saved. ${waitsSays(kind)}` : 'Code saved and reloaded.';
+}
 
 // Draws the page again, and types back what was typed on it, but for `done`.
 // A value typed back is checked again before it goes live.
@@ -2160,8 +2172,8 @@ function fileEditor(kind, file, onClose) {
     try {
       if (kind === 'script') read = (await (await post('/file/set', {path: file, content: ta.value, baseline})).json()).hash;
       else await post('/fixture/set', {file, content: ta.value});
-      toast(kind === 'script' ? 'Code saved and reloaded.' : 'Sample saved.');
       await loadCore();
+      toast(kind === 'script' ? await codeSays(file) : 'Sample saved.');
       await redrawKeeping();
     } catch (err) {
       save.disabled = false;
@@ -2718,8 +2730,20 @@ function reviewRefresh(force) {
     REVIEW.letters--;
     markGone($$('.dl', body).find(c => c.dataset.key === 'dl-' + seq), 'handled');
   }
+  if (d.goneDl.length) lettersLeft(body);
   const el = $('#review-new');
   if (el) el.innerHTML = d.fresh ? `<button class="btn small" type="button" data-act="review-show">${d.fresh} new: show</button>` : '';
+}
+// The count in the heading and on the buttons for all, once letters left.
+function lettersLeft(body) {
+  const count = $('#dl-count', body), n = REVIEW.letters;
+  if (count) count.textContent = counted(n);
+  for (const [path, words] of [['replay', 'Replay all'], ['purge', 'Discard all']]) {
+    const b = $(`[data-path="/dlq/${path}"]:not([data-seq])`, body);
+    if (!b) continue;
+    b.lastChild.textContent = n > 1 ? `${words} ${counted(n)}` : words;
+    b.disabled = !n;
+  }
 }
 // A proposal or a dead letter decided or handled since the page was drawn:
 // greyed where it stands, its buttons off, what became of it said in a place
@@ -2786,7 +2810,7 @@ function reviewDraw(body) {
         : QUEUE_LOCKED ? '' : '<p class="muted">None when the page opened.</p>'}
     </section>`;
   }
-  html += `<section class="section"${html ? '' : ' style="margin-top:0"'}><h2>Dead letters <span class="count">${counted(REVIEW.letters)}</span></h2>
+  html += `<section class="section"${html ? '' : ' style="margin-top:0"'}><h2>Dead letters <span class="count" id="dl-count">${counted(REVIEW.letters)}</span></h2>
     <p>Events a connector or a flow could not handle, kept instead of lost. ${PUBLIC ? 'On this demo they stay as they are.' : 'Fix the cause first, then replay them. Discarding deletes them for good.'}</p>`;
   html += fillingHtml((S.topo || {}).dead_letters);
   if (REVIEW.letters > REVIEW.dlq.size) html += `<p>The newest ${counted(REVIEW.dlq.size)} of ${counted(REVIEW.letters)} are below.</p>`;
@@ -2950,7 +2974,9 @@ async function decideProposal(id, action, sha) {
 async function approvedSays({outcome, proposal}) {
   if (outcome && !/^applied\b/.test(outcome)) return outcome;
   const rel = String(proposal?.payload?.file || ''), [, kind] = /(?:^|\/)(flow|connector)s\//.exec(rel) || [];
-  return !kind || await runsNow(rel) ? 'Approved. The change is live.' : `Approved. The ${kind} does not run: see its page.`;
+  const runs = !kind || await runsNow(rel);
+  if (runs === 'waits') return `Approved. ${waitsSays(kind)}`;
+  return runs ? 'Approved. The change is live.' : `Approved. The ${kind} does not run: see its page.`;
 }
 
 /* ---------- secrets: references and status, values write-only ---------- */
@@ -3130,8 +3156,12 @@ async function pollEvictions() {
     const el = $('#banner');
     EVICTED = JSON.stringify(evs);
     if (!evs.length || EVICTED === CLOSED) { el.hidden = true; return; }
-    const flows = uniq(evs.map(e => e.flow));
-    el.innerHTML = `${icon('alert')}<p><b>A change made live here was replaced by a deploy.</b> ${flows.map(f => `<code>${esc(f)}</code>`).join(', ')} now ${flows.length > 1 ? 'run' : 'runs'} the version from git. The replaced change is kept in the version history ({{VERSIONS}}) and can be made live again on the new version.</p><button class="btn small quiet" type="button" data-act="close-banner" aria-label="Close">×</button>`;
+    const of = gone => uniq(evs.filter(e => (e.reason === 'file-gone') === gone).map(e => e.flow));
+    const named = l => l.map(f => `<code>${esc(f)}</code>`).join(', ');
+    const flows = of(false), gone = of(true);
+    const replaced = flows.length ? `<b>A change made live here was replaced by a deploy.</b> ${named(flows)} now ${flows.length > 1 ? 'run' : 'runs'} the version from git. The replaced change is kept in the version history ({{VERSIONS}}) and can be made live again on the new version.` : '';
+    const lost = gone.length ? ` <b>The file of ${named(gone)} is gone,</b> and the value set live went with it.` : '';
+    el.innerHTML = `${icon('alert')}<p>${replaced}${lost}</p><button class="btn small quiet" type="button" data-act="close-banner" aria-label="Close">×</button>`;
     el.hidden = false;
   } catch {}
 }
@@ -3167,9 +3197,14 @@ async function pollTopo() {
 // one of them is drawn again, or says so while something is typed on it.
 async function caughtUp(changed) {
   try { await loadCore(); } catch { return; }
-  if (!SHOWN || SHOWN !== R || !DRAWN_ONCE.includes(SHOWN.page)) return;
-  if (PAGE && !changed.includes(unitStatus(PAGE.file)?.file ?? PAGE.file) && !changed.includes(unitOfRoute(SHOWN))) return;
+  if (!drawnFrom(changed)) return;
   if (!typing()) return render({keepScroll: true});
+  sayChanged();
+}
+// Whether the page on screen was drawn from one of `changed`.
+const drawnFrom = changed => !!SHOWN && SHOWN === R && DRAWN_ONCE.includes(SHOWN.page)
+  && (!PAGE || changed.includes(unitStatus(PAGE.file)?.file ?? PAGE.file) || changed.includes(unitOfRoute(SHOWN)));
+function sayChanged() {
   if (!PAGE || $('#changed-since')) return;
   const note = document.createElement('p');
   note.className = 'note'; note.id = 'changed-since';
@@ -3189,9 +3224,12 @@ const DRAWN_ONCE = ['map', 'flow', 'rule', 'service', 'services', 'connector', '
 const typing = () => !!$('dialog[open], #page textarea, #page .changed') || !!document.activeElement?.closest('#page input, #page select');
 async function answers() {
   sayNothing(false);
+  // asked before what is read now counts as seen
+  const changed = SEEN ? changedUnits(SEEN, S.topo) : [];
   try { await loadCore(); } catch {}
   await Promise.all([pollReview(), pollEvents(), pollEvictions()]);
   if (SHOWN && (SHOWN.failed || DRAWN_ONCE.includes(SHOWN.page) && !typing())) await render({keepScroll: true});
+  else if (changed.length && typing() && drawnFrom(changed)) sayChanged();
   markMap(); markUnit();
 }
 

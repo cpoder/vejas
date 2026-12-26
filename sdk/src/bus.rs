@@ -1440,9 +1440,10 @@ impl Message {
     }
 
     /// A dead letter's replay for another unit than `unit`: the consumer acks
-    /// it and goes on, so that a replay runs again only where the letter died.
+    /// it and goes on, so that a replay runs again only where the letter died,
+    /// or in the unit that had that name before.
     pub fn replay_elsewhere(&self, unit: &str) -> bool {
-        self.replay_for().is_some_and(|u| u != unit)
+        self.replay_for().is_some_and(|u| u != unit && !crate::durable::answers_to(unit, u))
     }
 
     /// The consumer that gave the message out, as its ack names it.

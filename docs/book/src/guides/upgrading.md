@@ -157,6 +157,7 @@ Look at these yourself:
 - `VEJAS_TOKEN` set to nothing refuses the start.
 - Governed mode needs two different tokens, the agent has its own, and an approval names the change it read: [governed mode](governed-mode.md).
 - A program that writes files on the disk and then changes something over the API or MCP sends `POST /reload` in between, or is answered 409: [what a write is held to](../reference/http-api.md#what-a-write-is-held-to).
+- A unit runs the text it was loaded with until a reload: to correct a unit that does not start, correct its file on the disk, then send `POST /reload` ([HTTP API](../reference/http-api.md)).
 - A replay or a purge of dead letters says which: [dead letters](dlq-replay.md#seeing-and-replaying).
 - A rollback writes nothing when a deploy or an edit of the file changed the value since the promote: [promote and roll back](change-safely.md#promote-and-roll-back).
 - `vejas-runtime` with an argument it does not know ends with status 2: [command line](../reference/command-line.md).

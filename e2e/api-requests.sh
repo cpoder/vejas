@@ -3,7 +3,8 @@
 # read: a body shorter than its Content-Length runs nothing; Connection: Upgrade
 # changes nothing; a header past ASCII is Latin-1, a folded one is refused; a
 # query parameter has its escapes read; and a request that changes a value holds
-# the fields the route reads and no other. The requests are sent as raw bytes,
+# the fields the route reads and no other. A unit runs the text it was loaded
+# with until a reload, whatever starts it again. The requests are sent as raw bytes,
 # as no HTTP client would write them.
 #   e2e/api-requests.sh            (BIN=path/to/vejas-runtime to test another build)
 set -uo pipefail
@@ -27,18 +28,24 @@ printf '# flow: route\nsource "vx.orders"\nLIMIT = 500\nemit "vx.out", {l: LIMIT
 
 for i in $(seq 0 9); do printf '# flow: n%s\nsource "vx.n"\nLIMIT = 5\nemit "vx.n%s", {l: LIMIT}\n' "$i" "$i" > "$R/flows/n$i.vjs"; done
 
+printf '# flow: keyed\nsource "vx.keyed"\nKEY = secret("e2e/key")\nLIMIT = 1\nemit "vx.keyed.out", {l: LIMIT}\n' > "$R/flows/keyed.vjs"
+# an agent program that takes a second, and says when it was asked
+printf '#!/bin/sh\ntouch "%s/asked"\nsleep 1\nprintf "# flow: written\\nsource \\"vx.written\\"\\nemit \\"vx.none\\", {}\\n"\n' "$S" > "$S/agent"
+chmod +x "$S/agent"
+
 nats-server -js -sd "$S/n" -a 127.0.0.1 -p $NP_PORT > /dev/null 2>&1 & NP=$!
 sleep 0.5
 env NATS_URL=nats://127.0.0.1:$NP_PORT VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1:$PORT VEJAS_TOKEN=op-token \
+  VEJAS_SECRETS_FILE="$S/secrets.json" VEJAS_AGENT_CMD="$S/agent" \
   "$BIN" > "$S/rt.log" 2>&1 & RT=$!
 for _ in $(seq 1 100); do curl -sf -o /dev/null "http://127.0.0.1:$PORT/healthz" && break; sleep 0.1; done
 # the port answers, and it is this runtime that answers it
 kill -0 $RT 2>/dev/null && grep -q "panel + monitoring on http://127.0.0.1:$PORT" "$S/rt.log" \
   || { echo "the runtime did not bind $PORT"; cat "$S/rt.log"; exit 1; }
 
-python3 - "$PORT" "$R" "$S/rt.log" <<'PY'
-import json, socket, sys, threading, time
-port, root, log = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+python3 - "$PORT" "$R" "$S/rt.log" "$NP_PORT" "$S/asked" <<'PY'
+import json, os, socket, sys, threading, time
+port, root, log, bus, asked = int(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
 failed = False
 
 def check(what, held, got=""):
@@ -179,6 +186,50 @@ for t in ten:
 for t in ten:
     t.join()
 check("ten at once: ten 200, and nothing waits", got == [200] * 10 and get(b"/topology")["not_reloaded"] == [], got)
+
+# a secret set while a file waits: its unit starts again on the text it had
+def keyed():
+    """What the flow emits for one message."""
+    with socket.create_connection(("127.0.0.1", bus), timeout=20) as s:
+        s.sendall(b"CONNECT {\"verbose\":false}\r\nSUB vx.keyed.out 1\r\nPUB vx.keyed 2\r\n{}\r\n")
+        out = b""
+        while b'{"l":' not in out or not out.endswith(b"}\r\n"):
+            out += s.recv(65536)
+    return json.loads(out[out.index(b'{"l":'):])["l"]
+
+change(b"/secrets/set", {"ref": "e2e/key", "value": "k0"})
+check("the flow runs its file", keyed() == 1)
+time.sleep(1)
+text = open(f"{root}/flows/keyed.vjs").read()
+with open(f"{root}/flows/keyed.vjs", "w") as f:
+    f.write(text.replace("LIMIT = 1", "LIMIT = 2"))
+got = change(b"/secrets/set", {"ref": "e2e/key", "value": "k1"})
+check("a secret set: its unit starts again", json.loads(body(got))["restarted"] == ["flow:keyed"], got)
+check("on the text it had", keyed() == 1)
+waits = get(b"/topology")["not_reloaded"]
+check("and /topology still says that its file waits", waits == ["flow:keyed"], waits)
+send(request("POST", b"/reload"))
+check("a reload runs the new one", keyed() == 2)
+
+# a file changed while the agent program writes: no reload takes it along
+got = []
+ask = threading.Thread(target=lambda: got.append(change(b"/flows/new", {"prompt": "x"})))
+ask.start()
+for _ in range(200):
+    if os.path.exists(asked):
+        break
+    time.sleep(0.05)
+with open(f"{root}/flows/copied.vjs", "w") as f:
+    f.write('# flow: copied\nsource "vx.copied"\nemit "vx.none", {}\n')
+ask.join()
+made = json.loads(body(got[0]))
+why = made.get("not_running", {})
+check("the answer says that the written flow does not run, and what waits",
+      why.get("unit") == "flow:written" and "since: flow:copied" in why.get("reason", ""), made)
+units = lambda: {u["name"] for u in get(b"/topology")["flows"]}
+check("neither runs", not units() & {"flow:written", "flow:copied"}, units())
+send(request("POST", b"/reload"))
+check("a reload runs both", {"flow:written", "flow:copied"} <= units() and get(b"/topology")["not_reloaded"] == [], units())
 
 sys.exit(1 if failed else 0)
 PY

@@ -139,7 +139,7 @@ The most recent events processed by the flows — subject, ok/error, emitted sub
 
 ## `vejas_reload`
 
-Rescan flows and packages; start new, stop removed, restart changed. It waits on no run: a unit restarted starts once the run it replaces has ended, and says `waiting` until then. Refused in governed mode, where a human decides when code starts: a change an approval applies reloads on its own.
+Rescan flows and packages; start new, stop removed, restart changed. It waits on no run: a unit restarted starts once the run it replaces has ended, and says `waiting` until then. Refused in governed mode, where a human decides when code starts: a change an approval applies reloads on its own. A unit runs the text it was loaded with until a reload takes its file.
 
 ## `vejas_drivers`
 
@@ -195,8 +195,8 @@ Discard dead letters without replaying. Name them with exactly one of `seq` (one
 
 ## `vejas_new_flow`
 
-Ask the agent to write a new VejasScript flow from a natural-language request; it lands running. Refused while a file that changed on the disk waits for a reload.
+Ask the agent to write a new VejasScript flow from a natural-language request; it lands running. Refused while a file that changed on the disk waits for a reload; if one changes while the agent writes, the new file is written and does not run, and `not_running` says why.
 
 ## `vejas_new_connector`
 
-Ask the agent to write a new connector manifest from a natural-language request (picks a driver, writes config, uses secret() for credentials); it lands running. Refused while a file that changed on the disk waits for a reload.
+Ask the agent to write a new connector manifest from a natural-language request (picks a driver, writes config, uses secret() for credentials); it lands running. Refused while a file that changed on the disk waits for a reload; if one changes while the agent writes, the new file is written and does not run, and `not_running` says why.
