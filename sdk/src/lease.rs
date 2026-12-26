@@ -81,6 +81,7 @@
 //!     half a second say, so that a partition lost during a fetch stops
 //!     before another instance can take it.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -359,6 +360,53 @@ fn stand_by_as(
     }
 }
 
+/// Stand by for a lease again while its unit runs on, which it does when no
+/// cluster is declared: the key is looked at every second, and taken once no
+/// other instance holds it. None once another one does, which is said, or once
+/// `alive` goes false. `alive` is asked after each answer of the bus, before
+/// anything is written. The lease says of a later loss that its unit runs on
+/// ([`Lease::goes_on`]).
+pub fn again(js: &bus::JetStream, key: &str, who: &str, alive: impl Fn() -> bool) -> Option<Lease> {
+    again_as(js, key, who, instance_id(), alive)
+}
+
+fn again_as(js: &bus::JetStream, key: &str, who: &str, id: &str, alive: impl Fn() -> bool) -> Option<Lease> {
+    while alive() {
+        if let Ok(bucket) = Bucket::open(js, who) {
+            let looked = Cell::new(None::<Instant>);
+            let another = Cell::new(false);
+            // whether this instance still stands by for the key
+            let waits = || {
+                if alive() && looked.get().map_or(true, |at| at.elapsed() >= RETRY) {
+                    looked.set(Some(Instant::now()));
+                    if let Ok(Some(holder)) = bucket.kv.get(key) {
+                        if holder != id.as_bytes() {
+                            another.set(true);
+                            eprintln!(
+                                "[{who}] lease {key}: {} holds it now, so the unit stops and stands by",
+                                String::from_utf8_lossy(&holder)
+                            );
+                        }
+                    }
+                }
+                !another.get() && alive()
+            };
+            // looked at before the first write
+            if waits() {
+                if let Acquired::Held(lease) = take_as(&bucket, key, who, id, &waits) {
+                    lease.goes_on();
+                    return Some(lease);
+                }
+            }
+            if another.get() {
+                return None;
+            }
+        }
+        thread::sleep(RETRY);
+    }
+    None
+}
+
 /// Open the bucket for the singleton `key`: Some(None) when there is none
 /// and no cluster is declared, so that the singleton runs unleased; None if
 /// `alive` goes false first.
@@ -486,6 +534,12 @@ impl Lease {
         self.share.inner.lost.load(Ordering::SeqCst)
     }
 
+    /// Its unit runs on when the lease is lost, and stands by for it again
+    /// ([`again`]): the line of the loss says so.
+    pub fn goes_on(&self) {
+        self.share.inner.goes_on.store(true, Ordering::SeqCst);
+    }
+
     /// Renew the lease now, and say whether it holds: false once it is lost,
     /// which [`Lease::lost`] then says too. One write of its key, which waits
     /// for a renewal already on the bus ([`Share::renew`]): for a holder that
@@ -576,6 +630,7 @@ impl Share {
             stop: AtomicBool::new(false),
             lost: AtomicBool::new(false),
             refused: AtomicBool::new(false),
+            goes_on: AtomicBool::new(false),
             #[cfg(test)]
             paused: AtomicBool::new(false),
             #[cfg(test)]
@@ -930,6 +985,8 @@ struct Inner {
     stop: AtomicBool,
     /// A unit of one part lost its lease, and does not take it again.
     lost: AtomicBool,
+    /// Set for a lease whose unit runs on when it is lost ([`Lease::goes_on`]).
+    goes_on: AtomicBool,
     /// A take failed for another reason than another holder's: the bucket
     /// may be gone ([`take_as`]).
     refused: AtomicBool,
@@ -1516,6 +1573,9 @@ impl Inner {
             Some(error) => format!("the bus did not take it ({error})"),
         };
         let then = match self.share() {
+            None if self.goes_on.load(Ordering::SeqCst) => {
+                "no cluster is declared: the source goes on, and takes the lease again once the bus answers"
+            }
             None => "the unit stops and stands by again",
             Some(_) => "the part stops on this instance",
         };
@@ -2091,6 +2151,47 @@ mod tests {
     /// holding of the key has the same name, by the same instance or another,
     /// in the same bucket or in one made again, whose revisions start again
     /// at 1: there two holdings can have the same revision.
+    #[test]
+    #[ignore]
+    fn a_unit_that_runs_on_takes_its_lease_again_unless_another_holds_it() {
+        let server = Server::start();
+        let bucket = bucket(&server, 2);
+        let js = bus::connect(&server.url()).unwrap().jetstream();
+        let within = || {
+            let until = Instant::now() + Duration::from_secs(10);
+            move || Instant::now() < until
+        };
+        // a key that aged out, then one of its own, which ages out first
+        for key in ["unit_r", "unit_s"] {
+            if key == "unit_s" {
+                bucket.kv.create(key, b"A").expect("its own key");
+            }
+            let lease = again_as(&js, key, "test", "A", within()).expect("A takes it");
+            assert_eq!(holder(&bucket, key).as_deref(), Some("A"));
+            assert!(lease.share.inner.goes_on.load(Ordering::SeqCst));
+        }
+        bucket.kv.create("unit_t", b"B").expect("another holds it");
+        let began = Instant::now();
+        assert!(again_as(&js, "unit_t", "test", "A", within()).is_none());
+        assert!(began.elapsed() < Duration::from_secs(5), "it gives up, and does not wait: {:?}", began.elapsed());
+        assert_eq!(holder(&bucket, "unit_t").as_deref(), Some("B"));
+    }
+
+    #[test]
+    #[ignore]
+    fn a_unit_that_is_over_takes_no_lease_again() {
+        let server = Server::start();
+        let bucket = bucket(&server, 2);
+        let js = bus::connect(&server.url()).unwrap().jetstream();
+        // over from the start, and over once the bus has answered
+        for on_for in [0, 2] {
+            let asked = Cell::new(0);
+            let alive = || asked.replace(asked.get() + 1) < on_for;
+            assert!(again_as(&js, "unit_o", "test", "A", alive).is_none());
+            assert_eq!(holder(&bucket, "unit_o"), None, "{on_for}");
+        }
+    }
+
     #[test]
     #[ignore]
     fn each_holding_of_a_key_has_a_name_of_its_own() {

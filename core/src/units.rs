@@ -1154,8 +1154,13 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
             // released when it drops (after driver.run returns): instant handoff
             // on a graceful stop. If it is lost mid-run, the sidecar below clears
             // `running`, the driver returns, and the supervisor re-enters standby.
+            // With no cluster declared the driver runs on, and the sidecar
+            // takes the lease again; it clears `running` once another instance
+            // holds it.
             // In a cluster it never runs without the lease; with no bucket and
             // no cluster declared it runs unleased, and the lease module says so.
+            // what the sidecar takes a lost lease again with
+            let mut standing = None;
             let held = if cluster::is_singleton(driver.kind()) {
                 let js = bus::connect(&url)?.jetstream();
                 let key = connectors::dlq_unit_token(&handle.spec.name);
@@ -1165,6 +1170,10 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                 match lease::stand_by(&js, &key, "vejas", alive) {
                     Some(lease::Singleton::Leased(held)) => {
                         set_state(&handle, |st| st.status = format!("running ({}, leader)", driver.kind()));
+                        if !cluster::clustered() {
+                            held.goes_on();
+                            standing = Some((js, key));
+                        }
                         Some(held)
                     }
                     Some(lease::Singleton::Unleased) => {
@@ -1179,18 +1188,35 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
             // watch the handle's stop flag and the lease in a sidecar thread →
             // clears ctx.running. Also exits if `running` was cleared elsewhere,
             // so it doesn't outlive its attempt.
-            let lost = held.as_ref().map(|held| held.watcher());
+            let mut lost = held.as_ref().map(|held| held.watcher());
+            // the lease, which the sidecar may replace; dropped, and so
+            // released, once the driver has returned
+            let held = Arc::new(Mutex::new(held));
+            let slot = Arc::downgrade(&held);
             let h2 = handle.clone();
             let r2 = running.clone();
             thread::spawn(move || {
-                while RUNNING.load(Ordering::SeqCst)
-                    && !h2.stop.load(Ordering::SeqCst)
-                    && r2.load(Ordering::SeqCst)
-                    && !lost.as_ref().is_some_and(|lost| lost())
-                {
+                let on = || {
+                    RUNNING.load(Ordering::SeqCst)
+                        && !h2.stop.load(Ordering::SeqCst)
+                        && r2.load(Ordering::SeqCst)
+                        && slot.strong_count() > 0
+                };
+                while on() {
+                    if lost.as_ref().is_some_and(|lost| lost()) {
+                        let Some((js, key)) = &standing else { break };
+                        let Some(next) = lease::again(js, key, "vejas", on) else { break };
+                        // a lease that comes after the driver returned is dropped
+                        let Some(slot) = slot.upgrade() else { break };
+                        lost = Some(next.watcher());
+                        *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next);
+                    }
                     thread::sleep(Duration::from_millis(200));
                 }
-                r2.store(false, Ordering::SeqCst);
+                // once the driver has returned, the flag is the next run's
+                if slot.strong_count() > 0 {
+                    r2.store(false, Ordering::SeqCst);
+                }
             });
             health::driver_runs(&handle.spec.name);
             let ran = driver.run(&ctx);
