@@ -132,7 +132,9 @@ subject of the day.)
 - A subject that none of the unit's durables reads gets one of its own,
   `<kind>-<name>-<12 hex>`: the kind and name of the durable above, then the
   low 48 bits of the FNV-1a of the subject (`flow_orders` reading `vx.a`:
-  `flow-orders-b3011a2e0b62`). It starts after where the unit stands. That is
+  `flow-orders-b3011a2e0b62`). It starts after where the unit stands (a unit that has nothing
+  left stands where the stream was when its file was loaded, and a
+  rule with state that takes up a subject stands no earlier). That is
   asked for each part of the subject that a durable of the unit reads, a
   wildcard included: a part is read as far as the furthest of the durables
   that read all of it, which is the stream's end for one that has nothing left

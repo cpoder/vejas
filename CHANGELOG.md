@@ -621,7 +621,8 @@ e2e suites give the results they gave.
   changes what a durable reads. It reads its subjects through the unit's
   durables that read them already, and makes one more for a subject that
   none reads, `<kind>-<name>-<12 hex>` (`flow-orders-b3011a2e0b62`), which
-  starts after where the unit stands. A durable whose subject a version does
+  starts after where the unit stands (one with nothing left stands where the
+  stream was when its file was loaded). A durable whose subject a version does
   not read keeps its place, the log says so at a start of the version that
   reads a durable of a subject once nothing was read there for a minute, and
   a version put back goes on from there; `nats consumer rm` forgets it. On a

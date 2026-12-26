@@ -387,6 +387,9 @@ fn place(
     // was loaded
     let floor = match new_on_bus(from, theirs) {
         true => Some(durable::starts_at(js, stream, unit.load.at)? - 1),
+        false if takes_up_a_subject(from.restored, theirs, unit.filters) => {
+            floor.max(Some(durable::starts_at(js, stream, unit.load.at)? - 1))
+        }
         false => floor,
     };
     // What a version with state read is in its snapshot, and there is none. A
@@ -479,6 +482,14 @@ fn place(
 /// A unit that has no consumer and no snapshot.
 fn new_on_bus(from: &Restored, theirs: &[UnitConsumer]) -> bool {
     from.none && from.stand.is_none() && theirs.is_empty()
+}
+
+/// Whether a unit that restored nothing and has nothing waiting reads a
+/// subject that none of its consumers `theirs` read: what that subject held as
+/// the file was loaded was never the unit's to read.
+fn takes_up_a_subject(restored: bool, theirs: &[UnitConsumer], wanted: &[String]) -> bool {
+    let read = |subject: &String| theirs.iter().any(|c| c.filters.iter().any(|f| vejas_connector::subject::covers(f, subject)));
+    !restored && !theirs.is_empty() && !theirs.iter().any(|c| c.behind) && !wanted.iter().all(read)
 }
 
 /// Where the readers of a unit got to: how far each subject is read, part by
@@ -759,7 +770,7 @@ fn kept_from(unit: &Attempt, theirs: &[UnitConsumer]) -> Result<Option<u64>, Str
 
 #[cfg(test)]
 mod got_to_tests {
-    use super::{got_to, read_without_state, UnitConsumer};
+    use super::{got_to, read_without_state, takes_up_a_subject, UnitConsumer};
 
     #[test]
     fn a_version_without_state_says_what_it_read_of_the_subjects_wanted() {
@@ -787,6 +798,24 @@ mod got_to_tests {
         ];
         for (what, theirs, read) in rows {
             assert_eq!(read_without_state(&theirs, &wanted), read, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_subject_is_taken_up_when_nothing_waits_and_none_read_it() {
+        let wanted = |all: &[&str]| all.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let caught_up = || vec![consumer(Some("1"), &["vx.quiet"], 3, false)];
+        let waits = vec![consumer(Some("1"), &["vx.quiet"], 3, true)];
+        let rows = [
+            ("a subject added", false, caught_up(), &["vx.quiet", "vx.mid"][..], true),
+            ("a subject replaced", false, caught_up(), &["vx.mid"], true),
+            ("the same subjects", false, caught_up(), &["vx.quiet"], false),
+            ("a message waits", false, waits, &["vx.quiet", "vx.mid"], false),
+            ("no consumer", false, vec![], &["vx.mid"], false),
+            ("a snapshot restored", true, caught_up(), &["vx.mid"], false),
+        ];
+        for (what, restored, theirs, subjects, taken) in rows {
+            assert_eq!(takes_up_a_subject(restored, &theirs, &wanted(subjects)), taken, "{what}");
         }
     }
 

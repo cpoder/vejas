@@ -244,8 +244,9 @@ struct Choice {
 ///
 /// A new one starts after where the unit stands on its subject ([`read_to`]),
 /// or by all of its consumers when none reads anything of it: the furthest of
-/// them. One that was asked for messages and has nothing left read to the
-/// stream's end, `last_seq`, another to its ack floor. And no earlier than
+/// them. One that was asked for messages and has nothing left read to
+/// `last_seq`, the stream's end as the unit was loaded, or to its ack floor on
+/// that subject if that is later, another to its ack floor. And no earlier than
 /// `start`. A unit that has none gets one, its own durable, which reads all of
 /// `wanted` from `start`.
 ///
@@ -265,8 +266,10 @@ fn choose(durable: &str, wanted: &[String], there: &BTreeMap<String, There>, las
     let own = there.get(durable).filter(|own| !own.filters.is_empty() && own.filters.iter().all(|f| wanted.contains(f)) && !passed(own));
     let from = |subject: &String| {
         let of_subject = read_to(subject, there.values().map(|c| (c.filters.as_slice(), read(c))));
+        // nothing it acked of this subject is given again
+        let acked = there.values().filter(|c| c.filters.iter().any(|f| subject::meet(f, subject).is_some())).map(|c| c.floor).max();
         let stands = of_subject.or_else(|| there.values().map(read).max()).map(|read| match read {
-            ReadTo::End => last_seq,
+            ReadTo::End => last_seq.max(acked.unwrap_or(0)),
             ReadTo::Seq(seq) => seq,
         });
         stands.map(|seq| seq + 1).max(start)
@@ -384,6 +387,8 @@ fn nobody_reads(quiet: bool, in_hand: u64, clustered: bool) -> bool {
 /// Where a renamed unit goes on.
 struct GoesOn {
     from: u64,
+    /// Where each subject stands, when they do not all stand at one place.
+    apart: Vec<(String, u64)>,
     /// The unit whose text it has, and that unit's consumers.
     of: String,
     consumers: Vec<String>,
@@ -438,12 +443,17 @@ fn goes_on(js: &JetStream, stream: &str, unit: &str, durable: &str, wanted: &[St
         }
         let read = |c: &There| if c.asked && c.left == 0 { ReadTo::End } else { ReadTo::Seq(c.floor) };
         let readers = || there.iter().map(|c| (c.filters.as_slice(), read(c)));
-        let stands = wanted.iter().filter_map(|subject| read_to(subject, readers())).min();
-        let from = stands.map(|read| match read {
+        let next = |read| match read {
             ReadTo::End => last_seq + 1,
             ReadTo::Seq(seq) => seq + 1,
-        });
-        return Ok(from.map(|from| GoesOn { from, of, consumers, was, unread: nobody_reads(quiet > 0, in_hand, crate::lease::clustered()) }));
+        };
+        let mut apart: Vec<(String, u64)> = wanted.iter().filter_map(|s| Some((s.clone(), next(read_to(s, readers())?)))).collect();
+        let Some(from) = apart.iter().map(|(_, from)| *from).min() else { return Ok(None) };
+        if apart.iter().all(|(_, at)| *at == from) {
+            apart.clear();
+        }
+        let unread = nobody_reads(quiet > 0, in_hand, crate::lease::clustered());
+        return Ok(Some(GoesOn { from, apart, of, consumers, was, unread }));
     }
 }
 
@@ -614,7 +624,15 @@ pub fn shared(
                     }
                 };
             }
-            choice = choose(durable, wanted, &there, last_seq, start);
+            // what came since the load is still to be read on a new subject
+            let end = if there.is_empty() { last_seq } else { last_seq.min(starts_at(js, stream, load.at)?.saturating_sub(1)) };
+            choice = choose(durable, wanted, &there, end, start);
+            // a durable for all would read again what one subject had read further
+            if let Some(on) = renamed.as_ref().filter(|on| !on.apart.is_empty()) {
+                let own = |(subject, from): &(String, u64)| Make { name: of_subject(durable, subject), subjects: vec![subject.clone()], from: Some(*from) };
+                choice.make = on.apart.iter().map(own).collect();
+                choice.read = choice.make.iter().map(|make| make.name.clone()).collect();
+            }
         }
         // the names the unit had before, which every consumer made for it says
         let mut names_before = was().get(unit).cloned().unwrap_or_default();
@@ -1080,6 +1098,42 @@ mod tests {
         let left = |name: &str| js.consumer_info_if_any("T", name).unwrap().is_some();
         assert!(!left(&of_subject("flow_was", "t.a")));
         assert!(left("flow_was") && left(&of_old));
+    }
+
+    #[test]
+    #[ignore]
+    fn consumer_of_a_new_subject_reads_what_came_since_the_load() {
+        let _one = ONE_INSTANCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = bus::live::Server::start();
+        let js = bus::connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&bus::StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        let publish = |subject: &str| js.publish(subject, "x".to_string()).map(|_| ()).unwrap();
+        let reads = |unit: &str, subjects: &[&str], load: &Load| {
+            units_given(BTreeSet::from([unit.to_string()]));
+            shared(&js, "T", unit, &unit.replace(':', "_"), &texts(subjects), Duration::ZERO, None, &|| Ok(None), load).unwrap()
+        };
+        let waits = |name: &str| js.consumer_info("T", name).unwrap()["num_pending"].as_u64().unwrap();
+        let take = |name: &str| {
+            let puller = js.pull_durable("T", name, None).unwrap();
+            puller.round_within(10, Duration::from_secs(1)).unwrap().for_each(|message| message.ack().unwrap());
+        };
+        reads("flow:n", &["t.a"], &Load::now());
+        publish("t.a");
+        take("flow_n");
+        publish("t.b");
+        std::thread::sleep(Duration::from_millis(100));
+        let loaded = Load::of(Instant::now(), "source t.a\nsource t.b");
+        std::thread::sleep(Duration::from_millis(100));
+        publish("t.b");
+        let both = reads("flow:n", &["t.a", "t.b"], &loaded);
+        assert_eq!(waits(&both[1]), 1, "what came since the load, and nothing older");
+        // subjects that stand apart are taken over each at its own place
+        (0..3).for_each(|_| publish("t.a"));
+        take("flow_n");
+        publish("t.a");
+        let renamed = reads("flow:m", &["t.a", "t.b"], &Load::of(Instant::now(), "source t.a\nsource t.b"));
+        assert_eq!(renamed, [of_subject("flow_m", "t.a"), of_subject("flow_m", "t.b")]);
+        assert_eq!((waits(&renamed[0]), waits(&renamed[1])), (1, 1));
     }
 
     struct Untraced;
