@@ -122,11 +122,11 @@ pub fn objects(js: &bus::JetStream, into: &bus::Objects, bucket: &str, wanted: i
     if into.get(COPIED).map_err(|e| e.to_string())?.is_some() {
         return Ok(());
     }
-    let here = into.list_whole()?;
+    let here = into.held(|_| true)?;
     if js.stream_state_if_any(&format!("OBJ_{older}"))?.is_some() {
         let from = js.object_store(&older)?;
         let mut copied = 0;
-        for object in from.list_whole()? {
+        for object in from.held(|_| true)? {
             if here.iter().any(|kept| kept.name == object.name) {
                 continue;
             }

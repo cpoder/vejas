@@ -24,7 +24,7 @@
 
 use crate::names;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -4351,7 +4351,7 @@ pub enum KvWrite {
 
 // ───────────────────────── objects ─────────────────────────
 
-/// An object of a bucket, as [`Objects::list`] describes it.
+/// An object of a bucket, as [`Objects::held`] describes it.
 #[derive(Clone, Debug, Default)]
 pub struct ObjectEntry {
     pub name: String,
@@ -4420,54 +4420,25 @@ impl Objects {
             .map_err(|e| e.to_string())
     }
 
-    /// The objects the bucket holds, each with the metadata it was stored
-    /// with ([`Objects::put_with`]): one read of their descriptions, none of
-    /// their bytes. The read is served by any copy of the bucket, and one whose
-    /// server has just come back can lack objects: what is decided on an
-    /// absence reads [`Objects::list_whole`].
-    pub fn list(&self) -> Result<Vec<ObjectEntry>, String> {
-        wait(async {
-            let mut list = in_time(self.store.list()).await?.map_err(|e| e.to_string())?;
-            let mut all = Vec::new();
-            while let Some(info) = in_time(list.next()).await? {
-                let info = info.map_err(|e| e.to_string())?;
+    /// The objects whose name `of` takes, each with the metadata it was stored
+    /// with ([`Objects::put_with`]): their descriptions are read, none of their
+    /// bytes. The bucket's leader names them. A listing is served by any copy of
+    /// the bucket, and one whose server has just come back lacks some, for good
+    /// to who decides on an absence. An error when a copy does not give one that
+    /// the leader named.
+    pub fn held(&self, of: impl Fn(&str) -> bool) -> Result<Vec<ObjectEntry>, String> {
+        let prefix = format!("$O.{}.M.", self.bucket);
+        let mut held = Vec::new();
+        for subject in self.js.subjects_held(&format!("OBJ_{}", self.bucket), &format!("{prefix}*"))? {
+            let Some(name) = subject.strip_prefix(&prefix).and_then(from_base64_url).filter(|name| of(name)) else { continue };
+            let info = wait(self.store.info(&name)).map_err(|e| format!("{name}: {e}"))?;
+            // the NATS client's own delete leaves a description, marked
+            if !info.deleted {
                 let stored = info.modified.and_then(|at| i64::try_from(at.unix_timestamp_nanos()).ok());
-                all.push(ObjectEntry { name: info.name, metadata: info.metadata, stored });
+                held.push(ObjectEntry { name, metadata: info.metadata, stored });
             }
-            Ok(all)
-        })
-    }
-
-    /// [`Objects::list`], with every object that the bucket's leader holds a
-    /// description of. A listing that lacks one is read again, for
-    /// [`BARRIER_WAIT`] at most.
-    pub fn list_whole(&self) -> Result<Vec<ObjectEntry>, String> {
-        let (stream, prefix) = (format!("OBJ_{}", self.bucket), format!("$O.{}.M.", self.bucket));
-        let until = Instant::now() + BARRIER_WAIT;
-        loop {
-            let mut missing = self.js.subjects_held(&stream, &format!("{prefix}*"))?;
-            let listed = self.list()?;
-            let named: HashSet<String> = listed.iter().map(|object| format!("{prefix}{}", base64_url(object.name.as_bytes()))).collect();
-            missing.retain(|subject| !named.contains(subject) && !self.marked_deleted(&stream, subject));
-            if missing.is_empty() {
-                return Ok(listed);
-            }
-            if Instant::now() >= until {
-                return Err(format!("the listing of {} lacks {} of the objects the bucket holds", self.bucket, missing.len()));
-            }
-            std::thread::sleep(Duration::from_millis(250));
         }
-    }
-
-    /// Whether the description on `subject` says its object was deleted: the
-    /// NATS client's own delete leaves one so, which no listing gives.
-    fn marked_deleted(&self, stream: &str, subject: &str) -> bool {
-        let read = async {
-            let stream = self.js.shared().js.get_stream(stream).await.ok()?;
-            stream.get_last_raw_message_by_subject(subject).await.ok()
-        };
-        let described = wait(read).and_then(|message| serde_json::from_slice::<Value>(&message.payload).ok());
-        described.is_some_and(|object| object["deleted"] == true)
+        Ok(held)
     }
 
     /// Delete the object `name`, its description then its bytes. The NATS
@@ -4538,10 +4509,27 @@ async fn in_time<F: Future>(next: F) -> Result<F::Output, String> {
     timeout(NO_PROGRESS, next).await.map_err(|_| format!("no answer from the bus in {} s", NO_PROGRESS.as_secs()))
 }
 
+const BASE64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
 /// Base64 with the URL alphabet, padded: how a bucket writes an object's
 /// name in the subject of its description.
 fn base64_url(bytes: &[u8]) -> String {
-    base64_with(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", bytes)
+    base64_with(BASE64_URL, bytes)
+}
+
+/// The name that [`base64_url`] writes as `token`; None when it writes none so.
+fn from_base64_url(token: &str) -> Option<String> {
+    let mut name = Vec::with_capacity(token.len());
+    let (mut bits, mut held) = (0u32, 0);
+    for c in token.trim_end_matches('=').bytes() {
+        bits = bits << 6 | BASE64_URL.iter().position(|&digit| digit == c)? as u32;
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            name.push((bits >> held) as u8);
+        }
+    }
+    String::from_utf8(name).ok()
 }
 
 /// Base64, padded: how a dead letter holds bytes that are not text.
@@ -4562,6 +4550,14 @@ fn base64_with(alphabet: &[u8; 64], bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_objects_name_is_read_back_off_its_subject() {
+        for name in ["a", "ab", "abc", "detect:seq/41-00ff", "é?>ÿ"] {
+            assert_eq!(super::from_base64_url(&super::base64_url(name.as_bytes())).as_deref(), Some(name));
+        }
+        assert_eq!(super::from_base64_url("a+b="), None, "another alphabet");
+    }
+
     #[test]
     fn a_message_is_given_again_after_what_the_unit_takes_meanwhile() {
         use std::time::Duration;
@@ -6366,50 +6362,27 @@ pub(crate) mod live {
         }
     }
 
-    /// The listing that is held against the leader's names gives what the plain
-    /// one gives: on an empty bucket, and beside a description that the NATS
-    /// client's own delete left marked.
+    /// The objects of a store, each with the metadata it was stored with, those
+    /// of some names alone, and one of them deleted, here then by the NATS
+    /// client, which leaves its description.
     #[test]
     #[ignore]
-    fn objects_listed_whole_are_those_listed() {
-        let server = Server::start();
-        let js = connect(&server.url()).unwrap().jetstream();
-        let store = js.object_store("W").unwrap();
-        let names = |listed: Vec<ObjectEntry>| {
-            let mut names: Vec<String> = listed.into_iter().map(|o| o.name).collect();
-            names.sort();
-            names
-        };
-        assert!(store.list_whole().unwrap().is_empty(), "an empty bucket");
-        for name in ["detect:seq", "detect:seq/41-00ff", "gone"] {
-            store.put(name, b"held").unwrap();
-        }
-        assert_eq!(names(store.list_whole().unwrap()), names(store.list().unwrap()));
-        assert_eq!(js.subjects_held("OBJ_W", "$O.W.M.*").unwrap().len(), 3);
-        wait(store.store.delete("gone")).unwrap();
-        assert_eq!(names(store.list_whole().unwrap()), ["detect:seq", "detect:seq/41-00ff"]);
-    }
-
-    /// An object store's objects, listed with the metadata each was stored
-    /// with, and one of them deleted.
-    #[test]
-    #[ignore]
-    fn objects_are_listed_with_their_metadata_and_deleted() {
+    fn objects_are_held_with_their_metadata_and_deleted() {
         let server = Server::start();
         let js = connect(&server.url()).unwrap().jetstream();
         let store = js.object_store("S").unwrap();
-        assert!(store.list().unwrap().is_empty(), "an empty store lists nothing");
+        assert!(store.held(|_| true).unwrap().is_empty(), "an empty store holds nothing");
         store.put("detect:seq", b"plain").unwrap();
         store.put_with("detect:seq/41-00ff", b"held", &[("vejas_seq", "12")]).unwrap();
         store.put("detect:other", b"another unit").unwrap();
         let names = |store: &Objects| {
-            let mut names: Vec<String> = store.list().unwrap().into_iter().map(|o| o.name).collect();
+            let mut names: Vec<String> = store.held(|_| true).unwrap().into_iter().map(|o| o.name).collect();
             names.sort();
             names
         };
         assert_eq!(names(&store), ["detect:other", "detect:seq", "detect:seq/41-00ff"]);
         let seq_of = |store: &Objects, name: &str| {
-            store.list().unwrap().into_iter().find(|o| o.name == name).and_then(|o| o.metadata.get("vejas_seq").cloned())
+            store.held(|held| held == name).unwrap().pop().and_then(|o| o.metadata.get("vejas_seq").cloned())
         };
         assert_eq!(seq_of(&store, "detect:seq/41-00ff").as_deref(), Some("12"));
         assert_eq!(seq_of(&store, "detect:seq"), None, "stored without");
@@ -6417,11 +6390,14 @@ pub(crate) mod live {
         store.put_with("detect:seq/41-00ff", b"later", &[("vejas_seq", "40")]).unwrap();
         assert_eq!(seq_of(&store, "detect:seq/41-00ff").as_deref(), Some("40"));
         store.delete("detect:seq").unwrap();
-        assert_eq!(names(&store), ["detect:other", "detect:seq/41-00ff"], "a deleted object is not listed");
+        assert_eq!(names(&store), ["detect:other", "detect:seq/41-00ff"], "a deleted object is not held");
         assert_eq!(store.get("detect:seq").unwrap(), None);
         assert_eq!(store.get("detect:seq/41-00ff").unwrap().as_deref(), Some(b"later".as_slice()));
         // and nothing is left of it: a description and one part for each of the two others
         assert_eq!(js.stream_state("OBJ_S").unwrap().messages, 4);
+        wait(store.store.delete("detect:other")).unwrap();
+        assert_eq!(js.subjects_held("OBJ_S", "$O.S.M.*").unwrap().len(), 2);
+        assert_eq!(names(&store), ["detect:seq/41-00ff"]);
     }
 
     /// An object whose bytes are gone is said so at once, and one the bucket
@@ -6447,7 +6423,7 @@ pub(crate) mod live {
         let asked = Instant::now();
         assert_eq!(store.get("detect:seq"), Err(Unread::Gone { held: 0, chunks }));
         assert!(asked.elapsed() < NO_PROGRESS, "known at once");
-        assert_eq!(store.list().unwrap().len(), 2, "it is still described");
+        assert_eq!(store.held(|_| true).unwrap().len(), 2, "it is still described");
         // one byte that is another one, in the only part of another
         store.put("detect:none", b"as it was stored").unwrap();
         let part = store.chunks_of(&wait(store.store.info("detect:none")).unwrap());
@@ -6457,7 +6433,7 @@ pub(crate) mod live {
         assert!(matches!(read, Unread::Damaged(_)) && read.for_good(), "{read}");
         store.delete("detect:seq").unwrap();
         assert_eq!(store.get("detect:seq"), Ok(None));
-        assert_eq!(store.list().unwrap().len(), 1);
+        assert_eq!(store.held(|_| true).unwrap().len(), 1);
     }
 
     /// Headers another client can write, and whether this one takes in a
