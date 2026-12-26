@@ -411,12 +411,31 @@ pub(crate) fn package_enabled(pkg_dir: &Path) -> bool {
     matches!(package_state(pkg_dir), Ok(true))
 }
 
+/// The folder a new package is written in, before it takes its name: no name a
+/// package is given begins with a dot.
+pub(crate) fn aside(root: &Path, slug: &str) -> PathBuf {
+    root.join("packages").join(format!(".{slug}.new"))
+}
+
+/// What `packages/` holds, but the folders a provisioning writes ([`aside`]).
+pub(crate) fn package_folders(root: &Path) -> impl Iterator<Item = PathBuf> {
+    let held = fs::read_dir(root.join("packages")).into_iter().flatten().flatten().map(|entry| entry.path());
+    held.filter(|path| !is_aside(path))
+}
+
+pub(crate) fn is_aside(path: &Path) -> bool {
+    let name = package_name(path);
+    name.starts_with('.') && name.ends_with(".new")
+}
+
+pub(crate) fn package_name(dir: &Path) -> String {
+    dir.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
 /// Each package under `root` that does not simply run, by its folder: false
 /// is switched off, an error why it is refused.
 pub(crate) fn packages_not_running(root: &Path) -> HashMap<PathBuf, Result<bool, String>> {
-    let Ok(pkgs) = fs::read_dir(root.join("packages")) else { return HashMap::new() };
-    pkgs.flatten()
-        .map(|p| p.path())
+    package_folders(root)
         .filter(|dir| dir.is_dir())
         .map(|dir| {
             let state = package_state(&dir);
@@ -467,24 +486,18 @@ pub(crate) fn scan_packages(root: &Path, not_running: &HashMap<PathBuf, Result<b
     scan_units(&root.join("flows"), "default", Kind::Flow, &mut out);
     scan_units(&root.join("connectors"), "default", Kind::Connector, &mut out);
     scan_units(&root.join("detects"), "default", Kind::Detect, &mut out);
-    if let Ok(pkgs) = fs::read_dir(root.join("packages")) {
-        for p in pkgs.flatten() {
-            let dir = p.path();
-            if !dir.is_dir() {
-                continue;
-            }
-            let mut pkg = p.file_name().to_string_lossy().to_string();
-            if not_running.get(&dir) == Some(&Ok(false)) {
-                continue;
-            }
-            // listed to be said refused, under names that the root's do not have
-            if pkg == ROOT_PACKAGE {
-                pkg = format!("packages/{pkg}");
-            }
-            scan_units(&dir.join("flows"), &pkg, Kind::Flow, &mut out);
-            scan_units(&dir.join("connectors"), &pkg, Kind::Connector, &mut out);
-            scan_units(&dir.join("detects"), &pkg, Kind::Detect, &mut out);
+    for dir in package_folders(root) {
+        if !dir.is_dir() || not_running.get(&dir) == Some(&Ok(false)) {
+            continue;
         }
+        let mut pkg = package_name(&dir);
+        // listed to be said refused, under names that the root's do not have
+        if pkg == ROOT_PACKAGE {
+            pkg = format!("packages/{pkg}");
+        }
+        scan_units(&dir.join("flows"), &pkg, Kind::Flow, &mut out);
+        scan_units(&dir.join("connectors"), &pkg, Kind::Connector, &mut out);
+        scan_units(&dir.join("detects"), &pkg, Kind::Detect, &mut out);
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
@@ -1199,7 +1212,9 @@ fn evict_waiting(registry: &Registry, root: &Path, js: &bus::JetStream, store: &
                 "unit": unit, "kind": "overlay-evicted", "reason": "superseded",
                 "file": file, "parent": parent, "baseline": baseline, "instance": lease::instance_id(),
             });
-            let _ = connectors::to_audit(js, &unit, &record);
+            if let Err(why) = connectors::to_audit(js, &unit, &record) {
+                audit_unwritten(&unit, &record, &why);
+            }
         }
     }
 }
@@ -1296,26 +1311,12 @@ pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
                 if let [file] = flow_files(&registry, &root, &unit).as_slice() {
                     record["file"] = json!(file);
                 }
-                let _ = connectors::to_audit(&js, &unit, &record);
+                if let Err(why) = connectors::to_audit(&js, &unit, &record) {
+                    audit_unwritten(&unit, &record, &why);
+                }
                 continue;
             }
-            // map the key back to the flow whose file it names and restart it
-            // (it then re-resolves the overlay: apply on a promote, baseline on
-            // an eviction/delete).
-            let target = {
-                let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                reg.values()
-                    .find(|handle| {
-                        matches!(handle.spec.kind, Kind::Flow)
-                            && unit_rel(&root, &handle.spec.path).is_some_and(|rel| versions::key_for(&rel) == key)
-                    })
-                    .filter(|handle| handle.told_of_version(revision))
-                    .map(|handle| handle.spec.name.clone())
-            };
-            if let Some(name) = target {
-                eprintln!("[vejas] version change for {name} → hot-reloading");
-                restart_unit(&registry, &root, &name);
-            }
+            start_on_version(&registry, &root, &key, revision);
         }
         thread::sleep(Duration::from_secs(1)); // watch ended: reconnect
     }
@@ -1342,23 +1343,61 @@ fn restart_versioned(registry: &Registry, root: &Path) {
     }
 }
 
+/// The flow whose file has the key `key` starts again on the entry at
+/// `revision`, unless it read it or has yet to read: it then compares as its
+/// read ends. Asked by what writes a version, at once, and by the watch of
+/// the versions, for every change.
+pub(crate) fn start_on_version(registry: &Registry, root: &Path, key: &str, revision: u64) {
+    start_on_version_by(registry, root, key, revision, |name| {
+        eprintln!("[vejas] version change for {name} → hot-reloading");
+        start_again(registry, root, name);
+    });
+}
+
+/// [`start_on_version`], with the start given. Of two that ask for a version,
+/// one starts the unit: the question is asked again in the turn of
+/// [`RELOADS`] that starts it. No turn is taken where nothing is to start.
+pub(crate) fn start_on_version_by(registry: &Registry, root: &Path, key: &str, revision: u64, start: impl FnOnce(&str)) {
+    let due = || {
+        let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        reg.values()
+            .find(|handle| {
+                matches!(handle.spec.kind, Kind::Flow)
+                    && unit_rel(root, &handle.spec.path).is_some_and(|rel| versions::key_for(&rel) == key)
+            })
+            .filter(|handle| handle.told_of_version(revision))
+            .map(|handle| handle.spec.name.clone())
+    };
+    if due().is_none() {
+        return;
+    }
+    RELOADS.alone(|| {
+        if let Some(name) = due() {
+            start(&name);
+        }
+    });
+}
+
 /// Stop one unit and start it again from a fresh scan (secret rotation, a
 /// promoted version), when no reload and no other restart runs
 /// ([`RELOADS`]). It returns at once: the unit starts once the run it
 /// replaces has ended ([`start_proc`]).
 pub(crate) fn restart_unit(registry: &Registry, root: &Path, name: &str) -> bool {
-    RELOADS.alone(|| {
-        let all = scan_all(root);
-        // refused at load: it stays so
-        if unloaded(&all, &packages_not_running(root)).contains_key(name) {
-            return false;
-        }
-        let Some(spec) = all.into_iter().find(|s| s.name == name) else {
-            return false;
-        };
-        start_proc(registry, spec, root);
-        true
-    })
+    RELOADS.alone(|| start_again(registry, root, name))
+}
+
+/// [`restart_unit`], in a turn of [`RELOADS`] that the caller has.
+fn start_again(registry: &Registry, root: &Path, name: &str) -> bool {
+    let all = scan_all(root);
+    // refused at load: it stays so
+    if unloaded(&all, &packages_not_running(root)).contains_key(name) {
+        return false;
+    }
+    let Some(spec) = all.into_iter().find(|s| s.name == name) else {
+        return false;
+    };
+    start_proc(registry, spec, root);
+    true
 }
 
 /// Of the units `specs`, those that read the same durable consumer as

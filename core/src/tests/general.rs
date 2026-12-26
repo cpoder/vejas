@@ -772,6 +772,16 @@ fn provision_renders_checks_and_guards() {
     // slug and template names are pinned
     assert!(provision(&registry, &root, "demo", "../oops", &params, false, "test").is_err());
     assert!(provision(&registry, &root, "../etc", "okslug", &params, false, "test").is_err());
+    // what a stop leaves before the folder takes the package's name: no unit
+    // is read from it, and the next request makes the package whole
+    let left = aside(&root, "cut_t");
+    std::fs::create_dir_all(left.join("connectors")).unwrap();
+    std::fs::write(left.join("connectors/half.vjs"), "driver \"timer\"\n").unwrap();
+    assert!(scan_all(&root).iter().all(|unit| !unit.path.starts_with(&left)));
+    assert!(connector_manifest_paths(&root).iter().all(|path| !path.starts_with(&left)));
+    assert!(provision(&registry, &root, "demo", "cut_t", &params, false, "test").is_ok());
+    assert!(!left.exists() && !root.join("packages/cut_t/connectors/half.vjs").exists());
+    assert!(root.join("packages/cut_t/connectors/hb.vjs").is_file());
     let _ = std::fs::remove_dir_all(&root);
 }
 

@@ -428,6 +428,36 @@ pub(crate) fn rendered(
     Ok(files)
 }
 
+fn already_there(slug: &str) -> String {
+    format!(
+        "package {slug:?} already exists — pass force to overwrite the template-rendered files (local corrections in them will be lost)"
+    )
+}
+
+/// Make the package `pkg_dir` of `files` at once: written [`aside`], and the
+/// folder then renamed.
+fn put_whole(root: &Path, slug: &str, pkg_dir: &Path, files: &[(PathBuf, String)]) -> Result<(), String> {
+    let tmp = aside(root, slug);
+    // one request at a time writes it, so what is there as one begins is what
+    // a stop left
+    let lock = decision_lock(root, &relative_to(root, &tmp));
+    let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match fs::remove_dir_all(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", tmp.display())),
+        _ => {}
+    }
+    let written = files.iter().try_for_each(|(rel, body)| {
+        let path = tmp.join(rel);
+        path.parent().map_or(Ok(()), fs::create_dir_all)?;
+        fs::write(path, body)
+    });
+    written.and_then(|()| fs::rename(&tmp, pkg_dir)).map_err(|e| {
+        let _ = fs::remove_dir_all(&tmp);
+        // another request made the package meanwhile
+        if pkg_dir.exists() { already_there(slug) } else { e.to_string() }
+    })
+}
+
 pub(crate) fn provision(
     registry: &Registry,
     root: &Path,
@@ -462,25 +492,32 @@ pub(crate) fn provision(
     }
     let pkg_dir = root.join("packages").join(slug);
     if pkg_dir.exists() && !force {
-        return Err(format!(
-            "package {slug:?} already exists — pass force to overwrite the template-rendered files (local corrections in them will be lost)"
-        ));
+        return Err(already_there(slug));
     }
     // two phases: render + validate EVERYTHING in memory, then write
     let rendered = rendered(root, &tdir, &pkg_dir, slug, params).map_err(|why| format!("template {template:?}: {why}"))?;
     if rendered.is_empty() {
         return Err(format!("template {template:?} is empty"));
     }
+    // a new package takes its name with all its files in it; one that is there
+    // is written over, file by file
+    let new = !pkg_dir.exists();
+    if new {
+        put_whole(root, slug, &pkg_dir, &rendered)?;
+    }
     let mut created = Vec::new();
     for (rel, body) in &rendered {
         let target = pkg_dir.join(rel);
-        if let Some(dir) = target.parent() {
-            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
         let lock = decision_lock(root, &relative_to(root, &target));
         let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = fs::read_to_string(&target).ok();
-        write_whole(&target, body)?;
+        let mut before = None;
+        if !new {
+            if let Some(dir) = target.parent() {
+                fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+            before = fs::read_to_string(&target).ok();
+            write_whole(&target, body)?;
+        }
         record_write(root, PROVISIONED, &target, actor, before.as_deref(), body);
         created.push(format!("packages/{slug}/{}", rel.display()));
     }
@@ -627,10 +664,8 @@ pub(crate) fn connector_manifest_paths(root: &Path) -> Vec<PathBuf> {
         }
     };
     scan(root.join("connectors"));
-    if let Ok(pkgs) = fs::read_dir(root.join("packages")) {
-        for p in pkgs.flatten() {
-            scan(p.path().join("connectors"));
-        }
+    for dir in package_folders(root) {
+        scan(dir.join("connectors"));
     }
     out
 }
