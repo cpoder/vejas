@@ -1206,25 +1206,28 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
 /// (ADR-0018). The table says which wait; the bucket is read again before the
 /// delete.
 fn evict_waiting(registry: &Registry, root: &Path, js: &bus::JetStream, store: &bus::Kv, waiting: &mut versions::Waiting) {
-    let flows: Vec<(String, PathBuf)> = {
+    let flows: Vec<Arc<Handle>> = {
         let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let flows = reg.values().filter(|handle| matches!(handle.spec.kind, Kind::Flow));
-        flows.map(|handle| (handle.spec.name.clone(), handle.spec.path.clone())).collect()
+        reg.values().filter(|handle| matches!(handle.spec.kind, Kind::Flow)).cloned().collect()
     };
-    let seen = flows.iter().filter_map(|(_, path)| {
-        let waits = versions::said_of(root, path).ok()?.1?;
+    // those whose version waits both for the text that runs and for the file
+    let seen = flows.iter().filter_map(|handle| {
+        let path = &handle.spec.path;
+        versions::said_of(root, path).ok()?.1?;
+        let waits = versions::said_over(root, path, &handle.text().ok()?).ok()?.1?;
         Some((unit_rel(root, path)?, waits.revision))
     });
     let after = versions::evict_after(cluster::clustered());
     for (file, revision) in waiting.due(seen.collect(), Instant::now(), after) {
         let unit = flow_proc_name(root, &root.join(&file));
-        let Ok(baseline) = fs::read_to_string(root.join(&file)) else { continue };
+        let Some(runs) = flows.iter().find(|handle| handle.spec.name == unit).and_then(|handle| handle.text().ok()) else { continue };
+        let Ok(on_file) = fs::read_to_string(root.join(&file)) else { continue };
         let Ok((_, versions::Outcome::Stale { parent, baseline, revision: now }, _)) =
-            versions::resolve_source_at(store, &file, &baseline)
+            versions::resolve_source_at(store, &file, &on_file)
         else {
             continue;
         };
-        if now == revision && versions::evict(store, &file, &unit, revision, &parent, &baseline, now_secs()) {
+        if now == revision && versions::superseded(&parent, &runs, &on_file) && versions::evict(store, &file, &unit, revision, &parent, &baseline, now_secs()) {
             let record = json!({
                 "ts": now_secs(), "actor": "eviction",
                 "unit": unit, "kind": "overlay-evicted", "reason": "superseded",

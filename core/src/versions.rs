@@ -841,6 +841,24 @@ pub fn said_of(root: &Path, path: &Path) -> Result<(Option<Version>, Option<Vers
     running(root, path).map(|flow| (flow.version.clone(), flow.waits.clone()))
 }
 
+/// [`said_of`] for a flow that runs `text`, whatever its file holds now.
+pub fn said_over(root: &Path, path: &Path, text: &str) -> Result<(Option<Version>, Option<Version>), String> {
+    let Some(file) = crate::files::unit_rel(root, path).filter(|file| takes_versions(file)) else {
+        return Ok((None, None));
+    };
+    let Some(held) = held_of(&key_for(&file))? else { return Ok((None, None)) };
+    let said = over(Some(&held), &file, text.to_string());
+    Ok((said.version, said.waits))
+}
+
+/// Whether a version made from the file whose hash is `parent` is one to
+/// evict: it was made neither from the text the flow runs nor from its file.
+/// An instance that has the version's file and has not reloaded it yet takes
+/// the version from nobody.
+pub fn superseded(parent: &str, runs: &str, on_file: &str) -> bool {
+    parent != hash_content(runs) && parent != hash_content(on_file)
+}
+
 /// A file as it is, whatever runs: git's side.
 pub fn on_file(path: &Path) -> Result<Arc<Running>, String> {
     let source = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
@@ -1242,6 +1260,14 @@ mod tests {
         wrote(ROUTE, &version_record(ROUTE, "flow:route", PROMOTED, &hash_content(V1), "panel", 1), 1);
         assert_eq!(answers(), Err(NOT_READ.to_string()));
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_version_is_evicted_when_neither_what_runs_nor_the_file_is_its_parent() {
+        let parent = hash_content(V1);
+        for (runs, on_file, evicted) in [(V1, V1, false), (V1, PROMOTED, false), (PROMOTED, V1, false), (PROMOTED, PROMOTED, true)] {
+            assert_eq!(superseded(&parent, runs, on_file), evicted, "runs {runs:?}, file {on_file:?}");
+        }
     }
 
     #[test]
