@@ -106,6 +106,15 @@ way back.
   text, and `/surface/set` takes it as `baseline`: a file that changed since
   is left as it is. What to change: a program that writes files on the disk
   sends `POST /reload` before it changes something over the API or MCP.
+- **A unit runs the text it was loaded with until a reload.** Flows,
+  connectors and rules keep the text that the start of the runtime, or the
+  last reload that took their file, read, whatever starts them again: a secret
+  set, a version written, a restart. A service, and what a flow answers over
+  `api` or `tool`, are read at each call. An instance that has not reloaded a
+  version's file yet does not evict that version from the others. A flow or a
+  connector the agent writes while another file comes to wait is written and
+  not run, and the answer says `not_running`. What to change: to correct a
+  unit that does not start, correct its file on the disk, then `POST /reload`.
 - **A proposal masks what the code gives a credential's name** (`apiToken =
   "…"`, `TOKEN = "…" + ""`, an f-string), in its change as a constant is, and
   no proposal changes it. `GET /proposals` and `vejas_proposals` give
