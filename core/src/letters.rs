@@ -560,8 +560,9 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
                 continue;
             }
         };
-        // the letter of a renamed unit is for the one that it is now
-        if !units.contains(&letter.unit) {
+        // the letter of a renamed unit is for the one that it is now, also when
+        // a new one has that name since
+        if !units.contains(&letter.unit) || !vejas_connector::durable::was_there(&letter.unit, found.stored) {
             if let Err(e) = learned.get_or_insert_with(|| vejas_connector::durable::learn_names(&js, stream)) {
                 errs.push(format!("seq {s}: {e}"));
                 continue;

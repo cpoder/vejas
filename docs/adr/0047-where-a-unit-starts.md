@@ -30,7 +30,8 @@ renamed or moved into a package.
    both names end the tie: they are two units from then on, also when one of
    them goes or is renamed. The new unit's consumers say its former names, and
    until when it had each (`vejas_was`): it takes the replays and the dead
-   letters that those names left in its time, while no file gives them.
+   letters that those names left in its time, and a new unit under one of them
+   those of its own.
 3. **The past is asked for.** `POST /units/start` gives a flow, a sink or a
    rule without state what its subjects hold from the first message, a
    sequence or a time on.

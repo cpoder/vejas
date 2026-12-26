@@ -127,12 +127,12 @@ subject of the day.)
   runs the new files. The next instance that loads the unit deletes them once
   nobody asks them for messages, and the log gives the `nats consumer rm` that
   does it at once. A unit that finds its own consumer left in this way goes on
-  where the furthest of the two names stopped, whatever the text was then.
-  The new unit starts after the last message with none in hand before it, so
-  what the former unit had acked after a message still in hand comes again. A
-  file that takes back a name it had goes on the same way, and what it left
-  under that name for a subject it does not read any more keeps its place. A
-  detect unit with state does not go on: it is new.
+  where the furthest of the two names stopped, whatever the text and the
+  subjects were then. The new unit starts after the last message with none in
+  hand before it, so what the former unit had acked after a message still in
+  hand comes again. A file that takes back a name it had goes on the same way,
+  and what it left under that name for a subject it does not read any more
+  keeps its place. A detect unit with state does not go on: it is new.
 - **Two files that give both names are two units**, also when one of them goes
   or is renamed later: each goes on at its own consumer, and the word that ties
   the two (`vejas_now`) is taken away as either is loaded. A consumer that
@@ -142,9 +142,9 @@ subject of the day.)
   their metadata (`vejas_was`, a JSON object: each name and until when the unit
   had it, in seconds since 1970, null while an instance may still run it). A
   dead letter's replay that names one of them is its own, and a letter of one
-  of them that is replayed goes to it, as long as no file gives that name
-  again. When several units had a name in turn, each has what was stored in
-  its time.
+  of them that is replayed goes to it. When several units had a name in turn,
+  each has what was stored in its time: a new unit under a former name, what is
+  stored since its consumers were made.
 - A subject that none of the unit's durables reads gets one of its own,
   `<kind>-<name>-<12 hex>`: the kind and name of the durable above, then the
   low 48 bits of the FNV-1a of the subject (`flow_orders` reading `vx.a`:
