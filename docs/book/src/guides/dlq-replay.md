@@ -136,7 +136,9 @@ ends with `the stream let go of it before its next run`, or `before its next
 delivery` for a sink, after why the message was left. With no reason known it
 says `the stream let go of it before it was run`, or `before it was sent`. In a
 cluster it adds that another instance may have run it: an instance sees that
-another acked a message only while the stream still holds it.
+another acked a message only while the stream still holds it. What is kept goes
+with its messages: a unit whose file is renamed takes it to its new name, and
+what a removed unit left is kept for a minute, for the unit if it comes back.
 
 The runtime keeps 16 MiB of payloads at most. Past that, a message that the
 stream lets go of is counted in a line of the log, with no letter. What a unit
