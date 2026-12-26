@@ -54,7 +54,7 @@ The Kafka units are counted by unit:
 - `vejas_kafka_auth_errors_total`: logins the brokers refused.
 - `vejas_kafka_partitions_held`: partitions `kafka-in` holds on this instance.
 - `vejas_kafka_lag`: records past its commit, for each partition held here.
-- `vejas_kafka_records_lost_total`: offsets `kafka-in` skipped with no letter that gives them exactly.
+- `vejas_kafka_records_lost_total`: offsets `kafka-in` skipped with no letter that gives them exactly. After a start it counts from the commit, so a record that was stored and not committed yet is in it.
 - `vejas_kafka_records_refused_total`: records refused for good and dead-lettered.
 - `vejas_kafka_duplicates_total`: records the stream dropped as copies.
 - `vejas_kafka_batches_refused_total`: batches `kafka-in` could not read, dead-lettered and skipped.
