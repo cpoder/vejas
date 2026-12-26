@@ -1631,6 +1631,26 @@ mod tests {
         }
     }
 
+    /// Do `what` while another instance reads the consumers of `units`: two
+    /// readers each, so that a request waits on the bus at any moment.
+    fn while_another_reads(js: &JetStream, units: &[&str], what: impl FnOnce()) {
+        let over = &std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for (unit, late) in units.iter().flat_map(|unit| [(unit, 0), (unit, 250)]) {
+                scope.spawn(move || {
+                    let puller = js.pull_durable("T", &unit.replace(':', "_"), None).unwrap();
+                    std::thread::sleep(Duration::from_millis(late));
+                    while !over.load(std::sync::atomic::Ordering::SeqCst) {
+                        puller.round().unwrap().for_each(|message| message.ack().unwrap());
+                    }
+                });
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            what();
+            over.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+
     #[test]
     #[ignore]
     fn consumer_left_to_another_instance_is_followed_by_who_has_its_name_next() {
@@ -1664,19 +1684,9 @@ mod tests {
         reads(&first.each_ref().map(|unit| (unit.as_str(), "")));
         publish(3);
         // renamed while another instance reads the first names
-        let over = std::sync::atomic::AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            for unit in &first {
-                scope.spawn(|| {
-                    while !over.load(std::sync::atomic::Ordering::SeqCst) {
-                        take(&unit.replace(':', "_"), 10);
-                    }
-                });
-            }
-            std::thread::sleep(Duration::from_millis(500));
+        while_another_reads(&js, &first.each_ref().map(String::as_str), || {
             units_given(BTreeSet::from(second.clone()));
             assert_eq!(reads(&second.each_ref().map(|unit| (unit.as_str(), ""))), [0; 8]);
-            over.store(true, std::sync::atomic::Ordering::SeqCst);
         });
         assert!(first.iter().all(|unit| there(&unit.replace(':', "_"))), "left to the other instance");
         publish(4);
@@ -1745,19 +1755,10 @@ mod tests {
         given(&first);
         loaded(&first.map(|unit| (unit, "")));
         // renamed on one instance, while another one reads on under the first name
-        given(&second);
-        let (over, take, loaded) = (&std::sync::atomic::AtomicBool::new(false), &take, &loaded);
-        std::thread::scope(|scope| {
-            for unit in first {
-                scope.spawn(move || {
-                    while !over.load(std::sync::atomic::Ordering::SeqCst) {
-                        take(&unit.replace(':', "_"), 1);
-                    }
-                });
-            }
-            std::thread::sleep(Duration::from_millis(500));
+        while_another_reads(&js, &first, || {
+            given(&second);
+            let loaded = &loaded;
             std::thread::scope(|scope| second.iter().for_each(|unit| drop(scope.spawn(move || loaded(&[(unit, "")])))));
-            over.store(true, std::sync::atomic::Ordering::SeqCst);
         });
         publish(2);
         first.iter().chain(&second).for_each(|unit| take(&unit.replace(':', "_"), 2));
