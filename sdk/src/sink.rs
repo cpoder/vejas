@@ -773,9 +773,8 @@ impl<'a> Hand<'a> {
             Failed::Answered { .. } => Duration::ZERO,
         };
         let back = back_in(delivered, delay).max(after);
-        let mean = self.began.elapsed() / (self.done + 1);
         let lets_go = |d: &bus::Delivery| {
-            let again = bus::given_again_in(back, d.more, self.most, one, mean);
+            let again = bus::given_again_in(back, d.more, self.most, one);
             self.js.lets_go_within(&self.ctx.stream, d.stream_seq, d.stored, again)
         };
         if pending.delivery.as_ref().is_some_and(lets_go) {
@@ -1170,7 +1169,9 @@ impl OneByOne<'_, '_, '_> {
             Ok(answer) => self.sent(0, answer, 0),
             Err(failed) => {
                 let latency = self.latency(0);
-                self.hand.failed(0, failed, delay, latency, latency);
+                // what this one took, or the mean of the round so far if more
+                let one = latency.max(self.hand.began.elapsed() / (self.hand.done + 1));
+                self.hand.failed(0, failed, delay, latency, one);
             }
         }
     }
@@ -1392,6 +1393,53 @@ mod live {
         }
         let info = info();
         assert_eq!((info["num_ack_pending"].as_u64(), info["num_pending"].as_u64()), (Some(0), Some(70 - full as u64)), "{info}");
+    }
+
+    // What a batch takes is shared among its messages: the time to the next
+    // delivery counts one share for each message behind.
+    #[test]
+    #[ignore]
+    fn a_message_of_a_slow_batch_comes_back_while_the_stream_keeps_it() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let server = Server::start();
+        // the letter, or None, of the first of 20 whose batch took 2 s, under
+        // an age limit that leaves 15 s, with `delay` ms before it comes again
+        let first = |name: &str, delay: u64| {
+            let (running, hops) = (Arc::new(AtomicBool::new(true)), Arc::new(Hops::default()));
+            let ctx = sink(&server, name, json!({ "DELAY_MS": delay }), &running, &hops);
+            let js = ctx.jetstream().unwrap();
+            let subject = format!("vx.{name}.in");
+            let (bus_js, durable, sub) = ctx.pull(&subject).unwrap();
+            let config = StreamConfig { max_age: Duration::from_secs(17), ..StreamConfig::bus("VEJAS", "vx") };
+            js.put_stream(&config).unwrap();
+            for n in 0..20 {
+                js.publish(&subject, n.to_string()).unwrap();
+            }
+            ctx.batches(
+                &subject,
+                Sends::Body,
+                64,
+                1 << 20,
+                &bus_js,
+                &durable,
+                |_, want| sub.round_of(want),
+                &|| false,
+                |taken, _, _, _, _| {
+                    std::thread::sleep(Duration::from_secs(2));
+                    running.store(false, Ordering::SeqCst);
+                    let mut settled: Vec<_> = taken.iter().map(|_| Settled::Sent(None)).collect();
+                    settled[0] = Settled::Failed(Failed::Answered { why: "no".into(), status: None });
+                    (settled, Ok(()))
+                },
+            )
+            .unwrap();
+            let hops = hops.0.lock().unwrap();
+            assert_eq!(hops.len(), 20);
+            hops[0].1.clone().filter(|error| error.contains("dead-lettered"))
+        };
+        assert_eq!(first("slow_t", 1000), None);
+        let letter = first("later_t", 20_000);
+        assert!(letter.as_deref().is_some_and(|error| error.contains("lets go")), "{letter:?}");
     }
 
     impl Host for Hops {

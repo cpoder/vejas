@@ -1093,7 +1093,7 @@ impl RoundSoFar {
     fn again_in(self, msg: &bus::Message, wait: Duration, took: Duration) -> Duration {
         let behind = msg.delivery().map_or(0, |d| d.more);
         let mean = self.first.elapsed() / u32::try_from(self.messages).unwrap_or(u32::MAX).max(1);
-        bus::given_again_in(wait, behind, self.most, took, mean)
+        bus::given_again_in(wait, behind, self.most, took.max(mean))
     }
 }
 

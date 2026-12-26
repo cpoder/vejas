@@ -134,7 +134,7 @@ meanwhile. The runtime counts the wait, plus the time of one message for each
 message that the bus held behind this one, up to what the unit takes at once: a
 sink what it has in hand, a flow two rounds, one message for a flow that takes
 one at a time. The time of one message is the longer of what this one took and
-the mean of the round so far. For a sink that delivers in batches, it is the
+the mean of the round so far; for a sink that delivers in batches, it is the
 batch's time divided by its messages. A unit that is up to date has nothing
 behind, and only the wait counts.
 

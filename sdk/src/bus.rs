@@ -2448,11 +2448,11 @@ fn fill_of(info: &Value) -> Fill {
 /// When a unit that gives a message back, to come again after `wait`, is given
 /// it again: not before it asks the bus again, so after what it takes
 /// meanwhile. That is what the bus held behind the message (`behind`), up to
-/// the `most` the unit takes at once, each for the longer of the time `this`
-/// one took and the `mean` of the round so far. An estimate.
-pub fn given_again_in(wait: Duration, behind: u64, most: usize, this: Duration, mean: Duration) -> Duration {
+/// the `most` the unit takes at once, each for the time of `one` message. An
+/// estimate.
+pub fn given_again_in(wait: Duration, behind: u64, most: usize, one: Duration) -> Duration {
     let ahead = u32::try_from(behind.min(most as u64)).unwrap_or(u32::MAX);
-    wait.saturating_add(this.max(mean).saturating_mul(ahead))
+    wait.saturating_add(one.saturating_mul(ahead))
 }
 
 /// Whether a stream filled as `fill` lets go of its message at `seq`, stored at
@@ -4408,19 +4408,17 @@ mod tests {
     fn a_message_is_given_again_after_what_the_unit_takes_meanwhile() {
         use std::time::Duration;
         let secs = Duration::from_secs;
-        // wait, behind, most, this one, the mean: given again in
-        for (wait, behind, most, this, mean, again) in [
+        // wait, behind, most, the time of one: given again in
+        for (wait, behind, most, one, again) in [
             // nothing behind: its own wait
-            (1, 0, 64, 10, 10, 1),
-            (30, 59, 64, 1, 1, 89),
-            // a first message that took 10 s says what the others will
-            (1, 3, 64, 10, 0, 31),
-            (1, 3, 64, 0, 10, 31),
+            (1, 0, 64, 10, 1),
+            (30, 59, 64, 1, 89),
+            (1, 3, 64, 10, 31),
             // more behind than the unit takes at once
-            (1, 5000, 64, 1, 1, 65),
-            (5, 5000, 1, 2, 1, 7),
+            (1, 5000, 64, 1, 65),
+            (5, 5000, 1, 2, 7),
         ] {
-            assert_eq!(super::given_again_in(secs(wait), behind, most, secs(this), secs(mean)), secs(again));
+            assert_eq!(super::given_again_in(secs(wait), behind, most, secs(one)), secs(again));
         }
     }
 
