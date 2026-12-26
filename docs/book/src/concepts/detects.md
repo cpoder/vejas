@@ -978,16 +978,26 @@ gives the same verdict before a unit is started.
 ## What the engine loses, counted
 
 A pattern keeps at most 10 000 sequences open at once (per partition for a
-partitioned one). Past that, a new first step opens no sequence: the match
-it would have found is lost. `VEJAS_DETECT_MAX_RUNS` sets the cap for every
-detect unit of the runtime; size it from the formula below, and partition
-before you raise it.
+partitioned one). Those that wait for a source that lags count in it past
+their `within`. At that number the sequences that nothing can complete any
+more leave first, then those past their `within` whose next event is not on
+its way: its source is in time, or has been read over half of the `within`
+already. Where none can go, a new first step opens no sequence. Over all the
+partitions, no more than 10 000 sequences past their `within` stay.
+
+`runs_dropped` counts each sequence that is not opened, and each that is let
+go of and whose source then gives an event from between its start and its
+end. The alerts of those may be missing, and the count can be far above the
+number of alerts missed. `VEJAS_DETECT_MAX_RUNS` sets the cap for every
+detect unit of the runtime, or `.partition_by()` gives each key its own: size
+it from the formula below, and partition before you raise it.
 
 These counters say what was lost without an error, per unit, on `/metrics`
 as `vejas_detect_losses_total{unit, kind}` and under `losses` in
 `/topology`, one per kind the engine counts:
 
-- `runs_dropped`: sequences never opened because the cap was reached.
+- `runs_dropped`: sequences not opened, or let go of, because the cap was
+  reached, whose alerts may be missing.
 - `runs_evicted`: open sequences closed early to make room (only under an
   eviction strategy, not the default).
 - `join_events_evicted`: events a join let go of while a match could still
@@ -1119,10 +1129,12 @@ stream Settled = join(Order, Payment)
 ```
 
 `.on()` names one key field for each source, and `.window()` says how far
-apart in time the events of a match can be. An event that finds its key on
-every other source gives one result, with the latest event the join took from
-each. The result is dated at the latest of its events, and its fields are read
-by source.
+apart in time the events of a match can be. A key field declared `timestamp`
+or `duration` is compared by its time, however each source writes it; the
+other keys (`.partition_by()`, `count_distinct`, windows) take the value
+that came. An event that finds its key on every other source gives one
+result, with the latest event the join took from each. The result is dated
+at the latest of its events, and its fields are read by source.
 
 Two subjects are not read in the order of time when one source is late, a
 payment system that sends what it has every few minutes. `lag:` says how far a
@@ -1172,6 +1184,9 @@ engine 1cb201b). A correlation is sized by how many of its sequences are
 ```
 open at once  =  first steps per second  x  how long a first step waits
 ```
+
+A first step that nothing answers waits its `within`, and as long as the next
+step's source lags behind it.
 
 Measured on 2026-11-28 with `PROGRAM=sequence bench/detect.sh` (a two-step
 correlation over 500 hosts, partitioned on the host), engines 0d1c7b0 and

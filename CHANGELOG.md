@@ -1127,14 +1127,19 @@ e2e suites give the results they gave.
   that the one before took: run `vejas-runtime vpl-check` on each detect
   before upgrading. It counts eight new kinds of loss, which the detects page
   lists with the others.
-- **Breaking: the Varpulis engine moves to 441a430f: a duration and a date
+- **Breaking: the Varpulis engine moves to 3a52f17f: a duration and a date
   leave a detect as milliseconds.** In an alert's payload a duration is its
   number of milliseconds, where it was nanoseconds, and a date is its
   milliseconds since 1970: whatever reads one has to change, a division by
   1,000,000 first of all. In a rule, a number or a text beside a duration or
   a date is read as one, and a few such operations are refused at load
   (E062). A new loss kind, `late_runs_cut`. A rule that ends with a `NOT` no
-  longer raises what was answered by an event read earlier.
+  longer raises what was answered by an event read earlier. A join's `.on()`
+  on a field declared `timestamp` or `duration` compares the time, however
+  each source writes it. A pattern at its cap of open sequences keeps those
+  whose next event is on its way, and `runs_dropped` counts each sequence
+  not opened, or let go of while its alert could still come: the detects page
+  says when.
 - **A detect unit whose file is refused at load is stopped until the file has
   other text**, with the status `failed` and the refusal in its `last_error`.
   It is not started again meanwhile, and keeps its snapshot.

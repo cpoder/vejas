@@ -822,8 +822,8 @@ pub(crate) fn joins_not_saved(told: Option<i64>, program: &varpulis_engine::Prog
 
 /// `VEJAS_DETECT_MAX_RUNS`: how many runs a pattern of a detect unit keeps
 /// open at once (per partition for a partitioned one). Unset, the engine's
-/// default (10 000) holds. Past it, new runs are not opened and are counted
-/// as `runs_dropped`.
+/// default (10 000) holds. At it, runs make room or new ones are not opened,
+/// and `runs_dropped` counts those whose matches may be missing.
 pub(crate) fn detect_max_runs() -> Option<usize> {
     environment::set("VEJAS_DETECT_MAX_RUNS").map(|n| usize::try_from(n).unwrap_or(usize::MAX))
 }
