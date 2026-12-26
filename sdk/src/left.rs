@@ -685,6 +685,10 @@ mod tests {
         assert_eq!(seen(9, 10).fate(mark(10), None, true), Fate::Stay { passed: false });
         assert_eq!(seen(10, 10).fate(mark(10), None, false), Fate::Stay { passed: true });
         assert_eq!(seen(10, 10).fate(mark(10), None, true), Fate::Forget);
+        // an older time still held for the name: the stream stored the message
+        // after it was made, and it is of this one
+        let next = Seen { made: Some(99 * S), ..seen(9, 1) };
+        assert_eq!(next.fate(mark(10), Some(0), false), Fate::Stay { passed: false });
         // another store came back: more than 5 s before the stream was made
         let made = |at| Seen { made: Some(at), ..seen(50, 1) };
         assert_eq!(made(105 * S).fate(mark(10), None, false), Fate::Stay { passed: true });
