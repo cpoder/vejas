@@ -143,8 +143,18 @@ fn units_of(all: &[Value], declared: &[(String, String)]) -> HashMap<String, Opt
     of
 }
 
-/// The durable consumers of `stream`, with what waits for each.
-fn read(js: &bus::JetStream, stream: &str, registry: &Registry) -> Result<Vec<Consumer>, String> {
+/// What a look asks the bus to tell the next one, by consumer: the ack of the
+/// first new delivery after it.
+type Asked = BTreeMap<String, bus::Subscription>;
+
+/// The durable consumers of `stream`, with what waits for each, and what the
+/// last look heard of what it `asked`.
+fn read(
+    js: &bus::JetStream,
+    stream: &str,
+    registry: &Registry,
+    asked: &mut Asked,
+) -> Result<(Vec<Consumer>, Asked), String> {
     let all = js.consumers(stream)?;
     let declared: Vec<(String, String)> = registry
         .lock()
@@ -155,6 +165,7 @@ fn read(js: &bus::JetStream, stream: &str, registry: &Registry) -> Result<Vec<Co
         .collect();
     let of = units_of(&all, &declared);
     let mut read = Vec::new();
+    let mut asks = Asked::new();
     for info in all.iter().filter(|info| info["config"]["durable_name"].is_string()) {
         let Some(name) = info["name"].as_str() else { continue };
         let unit = match of.get(name) {
@@ -192,9 +203,18 @@ fn read(js: &bus::JetStream, stream: &str, registry: &Registry) -> Result<Vec<Co
             && !is_of_subject(&durable_of(&Kind::Detect, &unit), name);
         let undelivered = if pending > 0 && !own_words { first_after(given)? } else { None };
         let made = format!("{} {filters:?}", info["created"]);
-        read.push(Consumer { name: name.to_string(), unit, given, since, undelivered, made, first_given: None });
+        // asked after `undelivered` was read: what is delivered first is it, or
+        // it was let go of
+        if undelivered.is_some() {
+            let after = count(&info["delivered"]["consumer_seq"]);
+            if let Ok(ask) = js.first_new_ack(stream, name, after) {
+                asks.insert(name.to_string(), ask);
+            }
+        }
+        let first_given = asked.get_mut(name).and_then(bus::Subscription::acked);
+        read.push(Consumer { name: name.to_string(), unit, given, since, undelivered, made, first_given });
     }
-    Ok(read)
+    Ok((read, asks))
 }
 
 /// Say an event: a line, and the event on `<root>.dlq.events`.
@@ -233,13 +253,13 @@ fn say(js: &bus::JetStream, stream: &str, state: &bus::StreamState, event: Event
     }
 }
 
-/// The time between two looks: a tenth of the age limit when that is less than
-/// [`LOOK_EVERY`], one second at least.
-fn every(max_age: Duration) -> Duration {
-    match max_age.is_zero() {
-        true => LOOK_EVERY,
-        false => (max_age / 10).clamp(Duration::from_secs(1), LOOK_EVERY),
-    }
+/// The time between two looks: a tenth of what the stream keeps when that is
+/// less than [`LOOK_EVERY`], one second at least. It keeps the age limit, and,
+/// with a limit in messages or bytes, what came since its first message was
+/// stored, `held`.
+fn every(max_age: Duration, held: Option<Duration>) -> Duration {
+    let kept = Some(max_age).filter(|age| !age.is_zero()).into_iter().chain(held).min();
+    kept.map_or(LOOK_EVERY, |kept| (kept / 10).clamp(Duration::from_secs(1), LOOK_EVERY))
 }
 
 /// The thread: a look at once, then every [`every`].
@@ -247,6 +267,7 @@ pub(crate) fn watch_what_waits(registry: &Registry) {
     let url = vejas_connector::bus_url!();
     let stream = &names::here().stream;
     let mut js = None;
+    let mut asked = Asked::new();
     // the units make the stream as they start: until it is seen, look again soon
     let mut pause = Duration::from_secs(1);
     while RUNNING.load(Ordering::SeqCst) {
@@ -257,11 +278,16 @@ pub(crate) fn watch_what_waits(registry: &Registry) {
         if let Some(js) = &js {
             if let Ok(Some(fill)) = js.stream_fill(stream) {
                 let state = fill.state;
-                pause = every(state.max_age);
-                if state.max_age.is_zero() && fill.max_msgs.is_none() && fill.max_bytes.is_none() {
+                let now = i64::try_from(vejas_connector::span::now_nanos()).unwrap_or(i64::MAX);
+                let counted = fill.max_msgs.is_some() || fill.max_bytes.is_some();
+                let held = state.first_stored.filter(|_| counted);
+                pause = every(state.max_age, held.map(|first| Duration::from_nanos(now.saturating_sub(first).max(0) as u64)));
+                if state.max_age.is_zero() && !counted {
                     *seen() = None;
-                } else if let Ok(consumers) = read(js, stream, registry) {
-                    let now = i64::try_from(vejas_connector::span::now_nanos()).unwrap_or(i64::MAX);
+                    asked.clear();
+                } else if let Ok((consumers, asks)) = read(js, stream, registry, &mut asked) {
+                    // kept with what this look read, or not at all
+                    asked = asks;
                     let events = seen().get_or_insert_with(Looks::default).look(&state, &consumers, now, Instant::now());
                     for event in events {
                         say(js, stream, &state, event);
@@ -412,8 +438,13 @@ mod tests {
 
     #[test]
     fn the_time_between_looks_follows_a_short_age_limit() {
+        let secs = Duration::from_secs;
         for (age, seconds) in [(0, 30), (6, 1), (100, 10), (604_800, 30)] {
-            assert_eq!(every(Duration::from_secs(age)), Duration::from_secs(seconds), "age {age}");
+            assert_eq!(every(secs(age), None), secs(seconds), "age {age}");
+        }
+        // bounded in messages or bytes: by the time since its first message
+        for (age, held, seconds) in [(0, 2, 1), (0, 150, 15), (0, 900, 30), (100, 900, 10), (604_800, 60, 6)] {
+            assert_eq!(every(secs(age), Some(secs(held))), secs(seconds), "age {age}, held {held}");
         }
     }
 }
