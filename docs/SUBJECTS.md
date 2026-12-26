@@ -121,14 +121,15 @@ subject of the day.)
   unit's name. A former unit, one that no file gives, is known by those of its
   consumers that carry the new unit's text: when they read the new unit's
   subjects, it looks at them for 3 s at most, starts where they stand, and
-  deletes them when nobody read them meanwhile. A file that takes back a name
-  it had goes on the same way, and what it left under that name for a subject
-  it does not read any more keeps its place. When another instance still
-  does, they stay: both read what comes until that instance runs the new files,
-  and the log gives the `nats consumer rm` that ends it. It starts after the
-  last message with none in hand before it, so what the former unit had acked
-  after a message still in hand comes again. A detect unit with state does not
-  go on: it is new.
+  deletes them when nobody read them meanwhile. When another instance still
+  does, they stay: both read what comes until that instance runs the new files.
+  The unit's next start, on any instance, deletes them once nobody asks them
+  for messages, and the log gives the `nats consumer rm` that does it at once.
+  The new unit starts after the last message with none in hand before it, so
+  what the former unit had acked after a message still in hand comes again. A
+  file that takes back a name it had goes on the same way, and what it left
+  under that name for a subject it does not read any more keeps its place. A
+  detect unit with state does not go on: it is new.
 - **A renamed unit answers to its former names.** Its consumers say them in
   their metadata (`vejas_was`, a JSON object: each name and until when the unit
   had it, in seconds since 1970, null while an instance may still run it). A
