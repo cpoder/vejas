@@ -85,9 +85,9 @@ const said = [
   ...['esc', 'uniq', 'plural', 'show', 'trunc', 'savedSays'].map(line),
   all.slice(from('const keyAsRead = '), from('const masked = ') + 1).join('\n'),
   one(/^const clock = [\s\S]*?\n};$/m), line('when'),
-  ...['emitSummary', 'diffValues', 'diffLine', 'waitsLine', 'unitMarks', 'changedUnits'].map(fn),
+  ...['emitSummary', 'diffValues', 'diffLine', 'waitsLine', 'unitMarks', 'changedUnits', 'foundLine', 'cutLine'].map(fn),
 ].join('\n');
-const P = new Function(said + '\nreturn {diffLine, waitsLine, changedUnits, clock, when, savedSays};')();
+const P = new Function(said + '\nreturn {diffLine, waitsLine, changedUnits, clock, when, savedSays, foundLine, cutLine};')();
 
 const run = (payload, options) => ({emits: [{subject: 'vx.out', payload, ...(options ? {options} : {})}]});
 const text = (before, after, hide) => P.diffLine({before, after}, hide).replace(/<svg.*?<\/svg>|<[^>]+>/g, '').replace(/ +/g, ' ');
@@ -124,5 +124,10 @@ is('yesterday', P.clock(day(25, 1), now), 'yesterday at 01:27:35');
 is('an older day', P.clock(day(24, 1), now), '24 Dec at 01:27:35');
 is('live only when it runs', [P.savedSays('X', 'flow', true), P.savedSays('X', 'flow', false)],
   ['X is live. The flow reloaded.', 'X is saved. The flow does not run: see its page.']);
+const events = n => Array.from({length: n}, (_, i) => ({trace_id: String(i)}));
+is('of fifty events found, twenty are listed', P.foundLine({traces: events(20), found: 50}, 'X'), '20 of 50 events that mention “X”, the newest first');
+is('all of them listed', P.foundLine({traces: events(3), found: 3}, 'X'), '3 events mention “X”');
+is('long messages are said', [P.cutLine({cut: 0}), P.cutLine({cut: 3}).replace(/<[^>]+>/g, '')],
+  ['', '3 of them carried a long message, of which the record keeps the first 2 KB: what comes after is not searched.']);
 process.exit(failed);
 JS

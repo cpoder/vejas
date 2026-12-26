@@ -2565,6 +2565,16 @@ function ringHtml(ring) {
       <div class="extra">${e.preview ? `<details class="more"><summary>What it received</summary><pre class="json">${esc(pretty(e.preview))}</pre></details>` : ''}${e.ok ? goldenBtn(e.flow, e.seq) : ''}</div>
     </div>`).join('');
 }
+// What a search says of its answer: how many of the events found are listed,
+// and how many of the hops it read keep the start of their message alone.
+function foundLine(d, q) {
+  const n = (d.traces || []).length, all = Math.max(Number(d.found) || 0, n);
+  return all > n ? `${n} of ${all} events that mention “${esc(q)}”, the newest first` : `${plural(n, 'event')} mention “${esc(q)}”`;
+}
+function cutLine(d) {
+  const n = Number(d.cut) || 0;
+  return n ? `<p class="muted">${n} of them carried a long message, of which the record keeps the first 2 KB: what comes after is not searched.</p>` : '';
+}
 async function findEvents(q) {
   const box = $('#found');
   if (!box) return;
@@ -2585,12 +2595,12 @@ async function findEvents(q) {
     const ts = d.traces || [];
     if (!ts.length) {
       box.innerHTML = head(d.searched_hops ? `No event among the last ${d.searched_hops} hops mentions “${esc(q)}”.${PUBLIC ? ' This demo keeps no payload in its traces: search a trace id, a flow or a subject.' : ''}`
-        : 'The trace record holds nothing yet: VEJAS_TRACES is off, or no hop has ended.');
+        : 'The trace record holds nothing yet: VEJAS_TRACES is off, or no hop has ended.') + cutLine(d);
       return;
     }
-    box.innerHTML = head(`${plural(ts.length, 'event')} mention “${esc(q)}”`, true) + `<div class="list">${ts.map(t => `<div class="it" data-id="${esc(t.trace_id)}">
+    box.innerHTML = head(foundLine(d, q), true) + cutLine(d) + `<div class="list">${ts.map(t => `<div class="it" data-id="${esc(t.trace_id)}">
       <button class="row" type="button" data-act="trace" aria-expanded="false"><span class="time num">${esc(new Date(t.start_us / 1000).toLocaleString())}</span>${t.ok ? icon('check', 'ok-i') : icon('x', 'err-i')}
-      <span class="path">${unitHtml(t.unit)}</span><span class="carried">${esc(t.subject || '')}</span>${t.ok ? '' : `<span class="err-t">${esc(trunc(t.error || 'failed', 180))}</span>`}</button>
+      <span class="path">${unitHtml(t.unit)}</span><span class="carried">${esc(t.subject || '')}</span>${t.ok ? '' : `<span class="err-t">${t.failed ? esc(unitName(t.failed)) + ': ' : ''}${esc(trunc(t.error || 'failed', 180))}</span>`}</button>
       <div class="trace" hidden></div></div>`).join('')}</div>`;
   } catch (e) { box.innerHTML = head(`<span class="bad">${esc(e.message)}</span>`); }
 }
