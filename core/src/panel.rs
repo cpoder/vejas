@@ -97,22 +97,21 @@ pub(crate) fn secrets_json(root: &Path) -> String {
         .to_string()
 }
 
-/// Restart the units whose file names one of `references`, each once: their
+/// Restart the units whose text names one of `references`, each once: their
 /// settings were evaluated at start. A flow reads the table at each run, so a
 /// change the store made restarts none (`flows`). Answers their names.
 pub(crate) fn restart_users(registry: &Registry, root: &Path, references: &[String], flows: bool) -> Vec<String> {
-    let mut restarted = Vec::new();
-    for spec in scan_all(root) {
-        if !flows && spec.kind == Kind::Flow {
-            continue;
-        }
-        let Ok(src) = fs::read_to_string(&spec.path) else { continue };
-        let Ok(prog) = vjs::parse(&src) else { continue };
-        if prog.secret_refs.iter().any(|(_, r)| references.contains(r)) && restart_unit(registry, root, &spec.name) {
-            restarted.push(spec.name);
-        }
-    }
-    restarted
+    let mut units: Vec<Arc<Handle>> = {
+        let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        reg.values().filter(|handle| flows || handle.spec.kind != Kind::Flow).cloned().collect()
+    };
+    units.sort_by(|a, b| a.spec.name.cmp(&b.spec.name));
+    let names_one = |handle: &Arc<Handle>| {
+        let Ok(prog) = handle.text().and_then(|src| vjs::parse(&src)) else { return false };
+        prog.secret_refs.iter().any(|(_, r)| references.contains(r))
+    };
+    let users = units.iter().filter(|handle| names_one(handle)).map(|handle| handle.spec.name.clone());
+    users.filter(|name| restart_unit(registry, root, name)).collect()
 }
 
 /// Write one secret, then restart every unit whose file references it. Answers the restarted unit names, and the
