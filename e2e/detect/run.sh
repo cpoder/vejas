@@ -44,6 +44,9 @@
 #                     its replay keeps it
 #   D15 join          `join()` pairs two sources by key: one side before a clean
 #                     stop, or a kill -9, the other after it: one alert
+#   D16 cap           with VEJAS_DETECT_MAX_RUNS=3, the sequences whose second step
+#                     is late keep their places: it raises them, and the
+#                     first steps not opened count in runs_dropped
 #   D3 vpl-check      the engine's verdict on the CLI: ok / refused, with exit codes,
 #                     and its warnings on stderr
 #   D4 topology       /topology lists the units under "detects", lang vpl, running
@@ -374,7 +377,7 @@ start_nats() { "$NATSD" -js -sd "$WORK/js" -a 127.0.0.1 -p "$NATS_P" > /dev/null
 start_rt() {
   VEJAS_ROOT="$ROOT" NATS_URL="$URL" VEJAS_STREAM=TTEST VEJAS_SUBJECT_ROOT=vxt \
     VEJAS_HTTP_ADDR="127.0.0.1:$HTTP_P" VEJAS_ACK_WAIT_SECS=1 VEJAS_SNAPSHOT_SECS="${SNAP_SECS:-1}" \
-    VEJAS_IDLE_CLOSE_SECS=1 VEJAS_LEASE_TTL_SECS=2 \
+    VEJAS_IDLE_CLOSE_SECS="${IDLE_SECS:-1}" VEJAS_LEASE_TTL_SECS=2 \
     "$BIN" >> "$WORK/rt.log" 2>&1 &
   RT_PID=$!
   until curl -sf -o /dev/null "http://127.0.0.1:$HTTP_P/healthz"; do sleep 0.05; done
@@ -941,6 +944,50 @@ import json, sys
 alerts=[json.loads(l) for l in open(sys.argv[1]) if l.startswith("{")]
 assert [(a["order"], a["total"], a["paid"]) for a in alerts]==[("o-TERM",10.0,10.0),("o-KILL",10.0,10.0)], alerts
 PY
+
+echo "── D16 the cap keeps the sequences whose second step is late"
+kill "$RT_PID"; wait "$RT_PID" 2>/dev/null; RT_PID=""
+ROOT="$WORK/capped"; mkdir -p "$ROOT/detects"
+cat > "$ROOT/detects/capped.vpl" <<'VPL'
+connector Bus = nats (
+    url: "ignored-by-vejas: the bus is NATS_URL"
+)
+
+event A:
+    id: str
+event B:
+    id: str
+
+stream As = A
+    .from(Bus, topic: "vxt.cap.a")
+
+stream Bs = B
+    .from(Bus, topic: "vxt.cap.b")
+
+stream Pairs = A as a
+    -> B where id == a.id as b
+    .within(10m)
+    .emit(id: a.id)
+    .to(Bus, topic: "vxt.cap.out")
+VPL
+( timeout 60 "$NATS" -s "$URL" sub vxt.cap.out --raw > "$WORK/capped.txt" 2>/dev/null ) & SUB_PID=$!
+# no idle grace within the case: B is late, not silent
+export VEJAS_DETECT_MAX_RUNS=3; IDLE_SECS=60; start_rt
+base=$(( ($(date +%s) - 3600) * 1000 ))
+cap() { "$NATS" -s "$URL" pub "vxt.cap.$1" "{\"event_type\":\"${1^^}\",\"id\":\"$2\",\"ts\":$((base + $3 * 1000))}" > /dev/null 2>&1; }
+cap a u1 0; cap a u2 1; cap a u3 2
+cap a u4 480
+cap b x1 3; cap b x2 4   # B is read eight minutes behind A
+cap a u5 720; cap a u6 730; cap a u7 740
+cap b u1 5; cap b u2 6; cap b u3 7
+deadline=$((SECONDS+10)); while [ "$SECONDS" -lt "$deadline" ]; do [ "$(grep -c '^{' "$WORK/capped.txt")" -ge 3 ] && break; sleep 0.2; done
+sleep 1
+dropped=$(curl -s "http://127.0.0.1:$HTTP_P/metrics" | grep 'vejas_detect_losses_total{unit="detect:capped",kind="runs_dropped"}' | awk '{print $2}')
+kill "$SUB_PID" 2>/dev/null
+raised=$(grep '^{' "$WORK/capped.txt" | python3 -c 'import json, sys; print(*sorted(json.loads(l)["id"] for l in sys.stdin))')
+[ "$raised" = "u1 u2 u3" ] && [ "$dropped" = 4 ] \
+  && ok "the three late second steps are raised, and runs_dropped=4" \
+  || bad "cap: raised '$raised' (want u1 u2 u3), runs_dropped=$dropped (want 4)"
 
 if [ "$fail" -eq 0 ]; then echo "detect: all invariants hold ✓"; else echo "detect: FAILED"; tail -30 "$WORK/rt.log"; fi
 exit $fail
