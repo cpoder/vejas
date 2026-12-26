@@ -109,6 +109,8 @@ curl -s -m 5 "$H/metrics" | matches -E '^vejas_unit_(oldest_waiting|unread_let_g
 [ "$(field connector:pay waits_since)" = '"absent"' ] && ok "no field in /topology" || ko "a field in /topology"
 [ -s "$S/events" ] && ko "an event: $(head -1 "$S/events")" || ok "no event"
 
+stop
+
 echo "== 300 messages, a sink that takes 50 a second"
 begin slow
 bounded 300 || ko "the stream has no limit: the checks below prove nothing"
