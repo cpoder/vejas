@@ -59,6 +59,13 @@ const SEND_WAIT: Duration = Duration::from_secs(5);
 /// How long a barrier may wait for its echo (the sync client's flush timeout).
 const BARRIER_WAIT: Duration = Duration::from_secs(10);
 
+/// How often the client asks a server that has said nothing whether it is
+/// there. It gives the connection up at the third ping with no answer, 20 to
+/// 30 s after the server's last word: a machine that vanishes closes nothing.
+/// Not less: a server frozen, or a link slow, for some seconds is not a server
+/// that is gone, and an ack wait is 30 s.
+const PING: Duration = Duration::from_secs(10);
+
 /// The answers of a stored batch awaited at a time. The JetStream context lends
 /// a permit to each publish that awaits its answer and takes it back once the
 /// answer is awaited: a batch that sent all its publishes before awaiting any
@@ -298,6 +305,7 @@ impl Link {
         let heard_refused = refusals.clone();
         let client = with_url_credentials(ConnectOptions::new(), &servers)
             .name("vejas-runtime")
+            .ping_interval(PING)
             .event_callback(move |event| {
                 let refusals = heard_refused.clone();
                 let shared_as = shared_as.clone();
@@ -6276,6 +6284,29 @@ pub(crate) mod live {
         // listed with what the floor and the age are read from
         assert_eq!(consumer_floor(tagged[0]), 0);
         assert!(consumer_created(tagged[0]).is_some(), "{}", tagged[0]["created"]);
+    }
+
+    /// The connection a consumer is read on gives up a server that says
+    /// nothing and closes nothing (SIGSTOP, as a machine that vanished), and
+    /// comes back once the server does.
+    #[test]
+    #[ignore]
+    fn consumer_connection_gives_up_a_server_that_says_nothing() {
+        let server = Server::start();
+        let url = server.url();
+        let _bus = connect(&url).unwrap();
+        server.freeze(true);
+        let frozen = Instant::now();
+        while away_since(&url).is_none() {
+            assert!(frozen.elapsed() < Duration::from_secs(35), "still taken for connected {:?} into the freeze", frozen.elapsed());
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        server.freeze(false);
+        let thawed = Instant::now();
+        while away_since(&url).is_some() {
+            assert!(thawed.elapsed() < Duration::from_secs(10), "not connected again {:?} after the server went on", thawed.elapsed());
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     /// An object store's objects, listed with the metadata each was stored
