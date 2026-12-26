@@ -341,19 +341,21 @@ struct GoesOn {
     unread: bool,
 }
 
-/// Look every 300 ms, 3 s at most, at the consumers of a unit that no file
-/// gives and whose text and subjects `unit` has, until nothing is in hand
-/// there: the old run ends meanwhile. None where there is no such unit.
+/// Look every 300 ms, 3 s at most, at the consumers that carry the text of
+/// `unit`, left by a unit that no file gives and whose subjects `unit` has,
+/// until nothing is in hand there: the old run ends meanwhile. None where
+/// there is no such unit. What that unit left without the text stays.
 fn goes_on(js: &JetStream, stream: &str, unit: &str, durable: &str, wanted: &[String], text: &str) -> Result<Option<GoesOn>, String> {
     if text.is_empty() {
         return Ok(None);
     }
-    let same = |left: &[Left]| {
+    let same = |(of, mut left): (String, Vec<Left>)| {
+        left.retain(|c| c.text == text);
         let subjects: BTreeSet<&String> = left.iter().flat_map(|c| &c.there.filters).collect();
-        left.iter().all(|c| c.text == text) && subjects == wanted.iter().collect()
+        (!left.is_empty() && subjects == wanted.iter().collect()).then_some((of, left))
     };
     // of several, the one that read furthest
-    let found = no_longer_given(js, stream, unit, durable).into_iter().filter(|(_, left)| same(left));
+    let found = no_longer_given(js, stream, unit, durable).into_iter().filter_map(same);
     let Some((of, left)) = found.max_by_key(|(_, left)| left.iter().map(|c| c.there.floor).min()) else { return Ok(None) };
     let consumers: Vec<String> = left.into_iter().map(|c| c.name).collect();
     let (mut before, mut quiet) = (Vec::new(), 0);
@@ -981,9 +983,39 @@ mod tests {
         assert_eq!(Load::now().mark("flow:a"), None);
     }
 
+    /// The live tests that say which units are given, one at a time.
+    static ONE_INSTANCE: Mutex<()> = Mutex::new(());
+
+    #[test]
+    #[ignore]
+    fn consumer_of_a_renamed_unit_is_found_by_those_that_carry_its_text() {
+        let _one = ONE_INSTANCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = bus::live::Server::start();
+        let js = bus::connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&bus::StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        let start = Load::of(Instant::now(), "source t.a");
+        let older = Load::of(Instant::now(), "source t.old");
+        let of_old = of_subject("flow_was", "t.old");
+        let make = |name: &str, subject: &str, metadata: &[(&str, &str)]| {
+            js.create_new_consumer("T", name, &texts(&[subject]), Duration::ZERO, None, None, metadata).unwrap();
+        };
+        // what a unit left whose subject was changed, and one that had a state
+        make("flow_was", "t.old", &[("vejas_text", &older.mark("flow:was").unwrap())]);
+        make(&of_old, "t.gone", &[("vejas_unit", "flow:was")]);
+        make(&of_subject("flow_was", "t.a"), "t.a", &[("vejas_text", &start.mark("flow:was").unwrap()), ("vejas_unit", "flow:was")]);
+        (0..3).for_each(|_| js.publish("t.a", "x".to_string()).map(|_| ()).unwrap());
+        units_given(BTreeSet::from(["flow:is".to_string()]));
+        let is = shared(&js, "T", "flow:is", "flow_is", &texts(&["t.a"]), Duration::ZERO, None, &|| Ok(None), &start).unwrap();
+        assert_eq!(js.consumer_info("T", &is[0]).unwrap()["num_pending"], json!(3));
+        let left = |name: &str| js.consumer_info_if_any("T", name).unwrap().is_some();
+        assert!(!left(&of_subject("flow_was", "t.a")));
+        assert!(left("flow_was") && left(&of_old));
+    }
+
     #[test]
     #[ignore]
     fn consumer_of_a_renamed_unit_goes_on_where_the_other_one_stopped() {
+        let _one = ONE_INSTANCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let server = bus::live::Server::start();
         let js = bus::connect(&server.url()).unwrap().jetstream();
         js.add_stream(&bus::StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
