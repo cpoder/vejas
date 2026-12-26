@@ -370,7 +370,9 @@ fn stand_by_as(
 /// Stand by for a lease again while its unit runs on, which it does when no
 /// cluster is declared: the key is looked at every second, and taken once no
 /// other instance holds it. None once another one does, which is said, or once
-/// `alive` goes false. `alive` is asked after each answer of the bus, before
+/// `alive` goes false. One of this instance's own id holds it once the
+/// revision of the key moved twice between looks: a take of our own, seen
+/// before it is known here, moves it once. `alive` is asked after each answer of the bus, before
 /// anything is written. The lease says of a later loss that its unit runs on
 /// ([`Lease::goes_on`]).
 pub fn again(js: &bus::JetStream, key: &str, who: &str, alive: impl Fn() -> bool) -> Option<Lease> {
@@ -378,6 +380,8 @@ pub fn again(js: &bus::JetStream, key: &str, who: &str, alive: impl Fn() -> bool
 }
 
 fn again_as(js: &bus::JetStream, key: &str, who: &str, id: &str, alive: impl Fn() -> bool) -> Option<Lease> {
+    // the key as last seen under our id: its revision, and how often it moved
+    let own = Cell::new(None::<(u64, u8)>);
     while alive() {
         if let Ok(bucket) = Bucket::open(js, who) {
             let looked = Cell::new(None::<Instant>);
@@ -386,13 +390,24 @@ fn again_as(js: &bus::JetStream, key: &str, who: &str, id: &str, alive: impl Fn(
             let waits = || {
                 if alive() && looked.get().map_or(true, |at| at.elapsed() >= RETRY) {
                     looked.set(Some(Instant::now()));
-                    if let Ok(Some(holder)) = bucket.kv.get(key) {
-                        if holder != id.as_bytes() {
+                    if let Ok(entry) = bucket.kv.entry(key) {
+                        let holder = match entry {
+                            Some(entry) if entry.value.as_ref() != id.as_bytes() => {
+                                Some(String::from_utf8_lossy(&entry.value).into_owned())
+                            }
+                            Some(entry) => {
+                                let moves = own.get().map_or(0, |(seen, moves)| moves + u8::from(seen != entry.revision));
+                                own.set(Some((entry.revision, moves)));
+                                (moves >= 2).then(|| "another instance with the same name (VEJAS_INSTANCE)".to_string())
+                            }
+                            None => {
+                                own.set(None);
+                                None
+                            }
+                        };
+                        if let Some(holder) = holder {
                             another.set(true);
-                            eprintln!(
-                                "[{who}] lease {key}: {} holds it now, so the unit stops and stands by",
-                                String::from_utf8_lossy(&holder)
-                            );
+                            eprintln!("[{who}] lease {key}: {holder} holds it now, so the unit stops and stands by");
                         }
                     }
                 }
@@ -2182,6 +2197,20 @@ mod tests {
         assert!(again_as(&js, "unit_t", "test", "A", within()).is_none());
         assert!(began.elapsed() < Duration::from_secs(5), "it gives up, and does not wait: {:?}", began.elapsed());
         assert_eq!(holder(&bucket, "unit_t").as_deref(), Some("B"));
+    }
+
+    #[test]
+    #[ignore]
+    fn a_key_that_another_of_the_same_id_renews_is_not_taken_again() {
+        let server = Server::start();
+        let bucket = bucket(&server, 2);
+        let js = bus::connect(&server.url()).unwrap().jetstream();
+        let other = acquire_as(&bucket, "unit_t", "test", "A", || true).expect("the other holds it");
+        let began = Instant::now();
+        let alive = || began.elapsed() < Duration::from_secs(20);
+        assert!(again_as(&js, "unit_t", "test", "A", alive).is_none());
+        assert!(began.elapsed() < Duration::from_secs(5), "it gives up: {:?}", began.elapsed());
+        assert!(!other.lost());
     }
 
     #[test]
