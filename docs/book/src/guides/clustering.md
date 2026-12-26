@@ -31,7 +31,9 @@ A singleton source takes a **lease** in a JetStream KV bucket
   same unit).
 - **release** = delete on graceful shutdown — instant handoff.
 - **failover** = the bucket's TTL (`VEJAS_LEASE_TTL_SECS`, default 10 s)
-  ages a crashed leader's lease out; a stand-by acquires.
+  ages a crashed leader's lease out; a stand-by acquires. A key that the bus
+  still keeps though nobody has renewed it for a TTL is taken over three
+  seconds later.
 
 The bucket keeps the TTL of the instance that made it, and every instance
 renews at that pace. The standalone IBM MQ and AMQP connectors take their
@@ -58,7 +60,10 @@ IBM MQ and AMQP sources within their get's wait, 3 s by default
 lease may so finish one call while another instance runs the unit: one more
 poll, published if the bus takes it, or two readers on a queue for one get,
 which can change the order of its messages and duplicates none, since a
-source publishes a message before it takes it off the queue. These are the
+source publishes a message before it takes it off the queue. An AMQP source
+has taken up to 64 messages, which the broker gives back once its connection
+ends: frozen for longer than its lease, it holds them until it runs again,
+and they come after later ones that the next holder read. These are the
 bounded duplicates of ADR-0020: at-least-once stays the contract.
 
 A detect unit with state takes a lease of its own in the same bucket, under

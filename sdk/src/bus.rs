@@ -3947,6 +3947,12 @@ pub(crate) fn age(info: &Value, at: &Value) -> Option<Duration> {
     Some(utc(info["ts"].as_str()?)?.duration_since(at).unwrap_or_default())
 }
 
+/// How far the time `at` is after `info`'s answer, on the server's clock.
+/// None when it is not.
+pub(crate) fn ahead(info: &Value, at: &Value) -> Option<Duration> {
+    utc(at.as_str()?)?.duration_since(utc(info["ts"].as_str()?)?).ok()
+}
+
 /// A time the server stamped, in nanoseconds since the epoch.
 fn at_nanos(nanos: i128) -> std::time::SystemTime {
     std::time::UNIX_EPOCH + Duration::from_nanos(nanos.clamp(0, i128::from(u64::MAX)) as u64)
@@ -4030,8 +4036,9 @@ async fn create(store: &kv::Store, key: &str, value: Bytes) -> (Result<u64, KvUn
                 sent,
             );
         }
-        Ok(Some(_)) => Err(KvUnwritten {
-            error: kv::CreateError::new(kv::CreateErrorKind::AlreadyExists).to_string(),
+        // with the revision the key is at, as a refused update says it
+        Ok(Some(entry)) => Err(KvUnwritten {
+            error: format!("{}: wrong last sequence: {}", kv::CreateError::new(kv::CreateErrorKind::AlreadyExists), entry.revision),
             answered: kv_answered(&first),
         }),
         Ok(None) => Err(KvUnwritten { answered: kv_answered(&first), error: kv::CreateError::from(first).to_string() }),

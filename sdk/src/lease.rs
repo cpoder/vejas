@@ -13,7 +13,10 @@
 //!   - release = `delete`, on the revision too, at a graceful stop: the next
 //!     holder takes the part at once;
 //!   - failover = the bucket's `max_age`, which is the TTL: a crashed holder's
-//!     key ages out, and a stand-by's `create` succeeds.
+//!     key ages out, and a stand-by's `create` succeeds. A key the bus keeps
+//!     all the same, at one revision for a TTL and [`UNRENEWED`] on the
+//!     stand-by's own clock, has no holder: the stand-by takes it by an
+//!     `update` on that revision.
 //!
 //! The value of a key is its holder's instance id. The bucket, the keys, the
 //! values and the compare-and-set are those of every release since ADR-0020,
@@ -107,6 +110,13 @@ const FAILING_TTLS: u32 = 3;
 /// what it has: a view that has not caught up counts fewer members than
 /// there are.
 const CATCH_UP: Duration = Duration::from_secs(1);
+
+/// How much longer than a TTL a stand-by sees a key at one revision before it
+/// takes it over. The server drops an aged key up to a second late and a
+/// stand-by tries every second, so that a `create` takes the key of a holder
+/// that crashed before that: an `update` refused because the key has just gone
+/// would cost one more try.
+const UNRENEWED: Duration = Duration::from_secs(3);
 
 /// How long a dropped share waits for the writes it has on the bus, so that
 /// each release names the revision its key holds. A write can take 10 s: the
@@ -236,7 +246,7 @@ impl Bucket {
         if age.is_zero() {
             SAID.get_or_init(|| {
                 eprintln!(
-                    "[{who}] ERROR: the lease bucket {name} has no max_age, so a lease whose holder crashed never ages out and no stand-by takes its unit over. Give it one (nats kv edit {name} --ttl {}s), or delete the bucket and an instance makes it again",
+                    "[{who}] ERROR: the lease bucket {name} has no max_age, so it keeps the key of a holder that crashed, and each instance goes by its own VEJAS_LEASE_TTL_SECS: instances that set it differently can take a lease from one another. Give it one (nats kv edit {name} --ttl {}s), or delete the bucket and an instance makes it again",
                     wanted.as_secs()
                 )
             });
@@ -889,6 +899,9 @@ struct State {
     marks: BTreeMap<u32, Instant>,
     /// Marks whose cool-down ended, to delete.
     unmark: BTreeSet<u32>,
+    /// By part, the revision its key held when a take was refused, and since
+    /// when this instance has seen that one.
+    refused_at: BTreeMap<u32, (u64, Instant)>,
     /// Parts a fence found lost, for the thread to say.
     unsaid: Vec<Lost>,
     /// The member key was written.
@@ -929,7 +942,7 @@ struct Inner {
     refused: AtomicBool,
     #[cfg(test)]
     paused: AtomicBool,
-    /// Tests: the lines that said a lease was lost.
+    /// Tests: the lines that said a lease was lost, or taken over.
     #[cfg(test)]
     said: Mutex<Vec<String>>,
 }
@@ -939,7 +952,8 @@ struct Inner {
 enum Write {
     Renew(Held),
     /// A free part; true when above the share, for another instance's mark.
-    Take(u32, bool),
+    /// Some when it is a takeover of a key that stood unrenewed that long.
+    Take(u32, bool, Option<Duration>),
     Member,
     Mark,
     /// The delete of a mark whose cool-down ended.
@@ -1224,12 +1238,22 @@ impl Inner {
                     .out
                     .values()
                     .filter_map(|sent| match sent.write {
-                        Write::Take(index, _) => Some(index),
+                        Write::Take(index, ..) => Some(index),
                         _ => None,
                     })
                     .collect();
                 for (index, above) in self.free(&mut state, members, view, &taking) {
-                    what.push((Write::Take(index, above), KvWrite::Create(self.keys.part(index))));
+                    let key = self.keys.part(index);
+                    // A holder that has not written for a TTL counts its
+                    // lease lost: a key still there then is nobody's, and a
+                    // compare-and-set takes it.
+                    let unrenewed = state.refused_at.get(&index).map(|&(revision, since)| (revision, now.duration_since(since)));
+                    what.push(match unrenewed {
+                        Some((revision, stood)) if stood >= self.ttl + UNRENEWED => {
+                            (Write::Take(index, above, Some(stood)), KvWrite::Update(key, revision))
+                        }
+                        _ => (Write::Take(index, above, None), KvWrite::Create(key)),
+                    });
                 }
             }
         }
@@ -1289,7 +1313,8 @@ impl Inner {
                         slow.push((sent.key.clone(), stored.elapsed()));
                         late.push((sent.key, revision));
                     }
-                    (Write::Take(index, above), Ok(revision)) => {
+                    (Write::Take(index, above, stood), Ok(revision)) => {
+                        state.refused_at.remove(&index);
                         state.held.insert(
                             index,
                             Part {
@@ -1303,19 +1328,38 @@ impl Inner {
                                 above,
                             },
                         );
-                        acquired.push((sent.key, above));
+                        acquired.push((sent.key, above, stood));
                     }
                     // taken by another meanwhile, or the bucket is gone
-                    (Write::Take(..), Err(e)) => {
-                        if !e.contains("already exists") {
+                    (Write::Take(index, ..), Err(e)) => match last_sequence(&e) {
+                        // the key is there: since when at this revision
+                        Some(revision) => {
+                            let seen = state.refused_at.entry(index).or_insert((revision, Instant::now()));
+                            if seen.0 != revision {
+                                *seen = (revision, Instant::now());
+                            }
+                        }
+                        // a bucket made again counts its revisions anew
+                        None => {
+                            state.refused_at.remove(&index);
                             self.refused.store(true, Ordering::SeqCst);
                         }
-                    }
+                    },
                 }
             }
         }
         self.idle.notify_all();
-        for (key, above) in acquired {
+        for (key, above, stood) in acquired {
+            if let Some(stood) = stood {
+                let line = format!(
+                    "[{}] lease {key}: its holder has not renewed it for {:.0} s though the bus keeps it (its date is ahead of the bus's clock): taken over",
+                    self.who,
+                    stood.as_secs_f64()
+                );
+                eprintln!("{line}");
+                #[cfg(test)]
+                self.said.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(line);
+            }
             eprintln!("[{}] lease acquired: {key} ({})", self.who, self.id);
             if above {
                 eprintln!(
@@ -2788,6 +2832,81 @@ mod tests {
         until("part 1 ages out", Duration::from_secs(4), || holder(&bucket, "kafka_r.1").is_none());
         assert!(start.elapsed() >= Duration::from_millis(1300), "not before a TTL: {:?}", start.elapsed());
         assert_eq!(holder(&bucket, "kafka_r.0").as_deref(), Some("A"), "part 0 is renewed as before");
+    }
+
+    /// A bucket that keeps its keys a minute, for instances that take its
+    /// TTL to be `secs`: a key outlives that as one dated ahead of the bus's
+    /// clock does.
+    fn keeping_bucket(server: &Server, secs: u64) -> Bucket {
+        let mut bucket = bucket(server, 60);
+        bucket.ttl = Duration::from_secs(secs);
+        bucket
+    }
+
+    #[test]
+    #[ignore]
+    fn a_kept_key_that_nobody_renews_is_taken_over_by_one_stand_by() {
+        let server = Server::start();
+        let bucket = keeping_bucket(&server, 2);
+        bucket.kv.create("solo_d", b"dead").expect("the dead holder's key");
+        let start = Instant::now();
+        let stand_by = |id: &'static str| {
+            let bucket = bucket.clone();
+            thread::spawn(move || acquire_as(&bucket, "solo_d", "test", id, || start.elapsed() < Duration::from_secs(10)))
+        };
+        let (b, c) = (stand_by("B"), stand_by("C"));
+        until("one takes it", Duration::from_secs(8), || holder(&bucket, "solo_d").is_some_and(|id| id != "dead"));
+        assert!(start.elapsed() >= Duration::from_secs(5), "not before a TTL and three seconds: {:?}", start.elapsed());
+        let taker = holder(&bucket, "solo_d").expect("held");
+        let (b, c) = (b.join().unwrap(), c.join().unwrap());
+        assert_eq!((b.is_some(), c.is_some()), (taker == "B", taker == "C"), "one has it, and keeps it");
+        let lease = b.or(c).expect("held");
+        assert!(!lease.lost());
+        let said = lease.share.inner.said.lock().unwrap().join("\n");
+        assert!(said.contains("lease solo_d: its holder has not renewed it for"), "{said}");
+    }
+
+    #[test]
+    #[ignore]
+    fn a_kept_key_that_is_renewed_is_never_taken() {
+        let server = Server::start();
+        let bucket = keeping_bucket(&server, 2);
+        let a = acquire_as(&bucket, "solo_h", "test", "A", || true).expect("A holds it");
+        let start = Instant::now();
+        let got = acquire_as(&bucket, "solo_h", "test", "B", || start.elapsed() < Duration::from_secs(8));
+        assert!(got.is_none(), "A renews it for four TTLs");
+        assert!(!a.lost());
+        drop(a);
+        // an earlier release writes with `update`, at its pace
+        let mut revision = bucket.kv.create("solo_e", b"old").expect("the earlier release acquires");
+        thread::scope(|s| {
+            s.spawn(|| {
+                for _ in 0..12 {
+                    thread::sleep(Duration::from_millis(660));
+                    revision = bucket.kv.update("solo_e", b"old", revision).expect("it renews");
+                }
+            });
+            let start = Instant::now();
+            let got = acquire_as(&bucket, "solo_e", "test", "B", || start.elapsed() < Duration::from_millis(7800));
+            assert!(got.is_none(), "the earlier release holds it");
+        });
+        assert_eq!(holder(&bucket, "solo_e").as_deref(), Some("old"));
+    }
+
+    #[test]
+    #[ignore]
+    fn a_kept_part_of_a_dead_member_is_taken() {
+        let server = Server::start();
+        let bucket = keeping_bucket(&server, 2);
+        let a = Share::join_as(&bucket, "kafka_d", "test", "A");
+        a.set_parts(2);
+        until("A takes both", Duration::from_secs(5), || a.running().len() == 2);
+        a.crash();
+        let b = Share::join_as(&bucket, "kafka_d", "test", "B");
+        b.set_parts(2);
+        until("B takes both", Duration::from_secs(16), || b.running().len() == 2);
+        assert_eq!(holder(&bucket, "kafka_d.0").as_deref(), Some("B"));
+        assert_eq!(holder(&bucket, "kafka_d.1").as_deref(), Some("B"));
     }
 
     /// The server stalls while the links stay up (SIGSTOP): every request

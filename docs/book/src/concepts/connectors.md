@@ -167,7 +167,8 @@ HEALTH_URL = "https://crm.example/health"
   hand may soon be another instance's: it drops it, sends none of it, and
   takes it again from the bus, first and in order, if no other instance did.
   So a cut costs a delay, and the message that was under way as it began may
-  be sent twice.
+  be sent twice. So may the last ones sent before the server of the bus was
+  killed, when it had not written yet that they were acked.
 - **A stop waits for no system.** What the sink has in hand goes back to the
   bus at once, first to last, and comes before the messages after it. A
   request under way as the runtime stops may be made again at the next
