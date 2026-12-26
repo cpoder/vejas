@@ -223,12 +223,10 @@ pub(crate) fn vjs_files(root: &Path) -> Vec<(PathBuf, String)> {
     };
     push_dir(root.join("flows"), "default");
     push_dir(root.join("services"), "default");
-    if let Ok(pkgs) = fs::read_dir(root.join("packages")) {
-        for p in pkgs.flatten() {
-            let pkg = p.file_name().to_string_lossy().to_string();
-            push_dir(p.path().join("flows"), &pkg);
-            push_dir(p.path().join("services"), &pkg);
-        }
+    for dir in package_folders(root) {
+        let pkg = package_name(&dir);
+        push_dir(dir.join("flows"), &pkg);
+        push_dir(dir.join("services"), &pkg);
     }
     out.sort();
     out
@@ -248,13 +246,11 @@ pub(crate) fn connector_files(root: &Path) -> Vec<(PathBuf, String)> {
         }
     }
     push_dir(root.join("connectors"), "default", &mut out);
-    if let Ok(pkgs) = fs::read_dir(root.join("packages")) {
-        for p in pkgs.flatten() {
-            let pkg = p.file_name().to_string_lossy().to_string();
-            // a package of the root's name is refused, and has no connector
-            if pkg != ROOT_PACKAGE {
-                push_dir(p.path().join("connectors"), &pkg, &mut out);
-            }
+    for dir in package_folders(root) {
+        let pkg = package_name(&dir);
+        // a package of the root's name is refused, and has no connector
+        if pkg != ROOT_PACKAGE {
+            push_dir(dir.join("connectors"), &pkg, &mut out);
         }
     }
     out.sort();

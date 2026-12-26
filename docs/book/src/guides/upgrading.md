@@ -108,7 +108,8 @@ These rules load, and give other results than with 0.8.0.
   counted in `late_events`. `.watermark(out_of_order: 30s)` waits longer
   ([sources that lag](../concepts/detects.md#sources-that-lag-sources-that-catch-up)).
 - **A `join()` gives its results**: check what reads them
-  ([Joins](../concepts/detects.md#joins)).
+  ([Joins](../concepts/detects.md#joins)). So does an absence in the middle of
+  a sequence (`A -> NOT B -> C`).
 - **One message is one event.** An array is a dead letter: a flow splits a
   batch ([the contract](../concepts/detects.md#the-contract)).
 - **The default subject of a packaged rule names its package**:
@@ -167,13 +168,22 @@ Stop every 0.8.0 instance before the first new one starts.
 - **A detect takes up the state that 0.8.0 saved**: a sequence that was open
   can close. A rule that you edited, to pass `check` for example, starts again
   without what it held, counted in `streams_reset`.
+- 0.8.0 kept nothing of a join. A file whose patterns all have a `.within()`,
+  and whose joins all have a `.window()`, is read again from the stream. One
+  that also has a window beside its join, a `timer()` or a pattern without a
+  `.within()` goes on from what 0.8.0 saved, its joins empty: a pair whose first
+  event came before the upgrade is not found, counted in `streams_reset`
+  ([what is read again](../concepts/detects.md#when-a-snapshot-cannot-be-put-back)).
 - When the saved state cannot be put back, the unit reads it again from the
   stream
   ([when a snapshot cannot be put back](../concepts/detects.md#when-a-snapshot-cannot-be-put-back)).
 - A sequence that was open and had taken an event out of the order of time can
   give one match more or one less.
 - An absence that was open waits for its whole `within` again, once.
-- An alert that 0.8.0 raised within the seconds before its stop can be stored a second time by the new version, since 0.8.0 gave its alerts no id.
+- An alert that 0.8.0 raised within the seconds before its stop can be stored
+  a second time by the new version, since 0.8.0 gave its alerts no id. So can
+  one that silence raised since the unit's last message (an absence, a window
+  closed by time), however long ago.
 - A deployment whose stream is not `VEJAS` does not take over the detect state
   of 0.8.0 ([several runtimes](../concepts/detects.md#several-runtimes)).
 - A poll or a timer waits for its turn

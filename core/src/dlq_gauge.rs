@@ -34,17 +34,26 @@ fn filled(fill: &bus::Fill) -> u64 {
     share(fill.state.messages, fill.max_msgs).max(share(fill.bytes, fill.max_bytes))
 }
 
-/// The letters that went between two looks: the sequences the queue's first
-/// one moved by, when it stands at its bound. A stream made again, or one with
-/// room left, where a purge or a replay took letters away, drops none.
-fn dropped(before: &bus::Fill, now: &bus::Fill) -> u64 {
+/// The letters the queue dropped between two looks: of those that went and that
+/// this process did not take away (`taken`, what is not yet seen gone stays in
+/// it), no more than its bound did not hold. A limit in bytes says no such
+/// number: at nine tenths of it, all that went. A stream made again drops none.
+fn dropped(before: &bus::Fill, now: &bus::Fill, taken: &mut u64) -> u64 {
+    if before.state.created != now.state.created {
+        *taken = 0;
+        return 0;
+    }
+    let came = now.state.last_seq.saturating_sub(before.state.last_seq);
+    let had = before.state.messages.saturating_add(came);
+    let gone = had.saturating_sub(now.state.messages);
+    let ours = gone.min(*taken);
+    *taken -= ours;
+    let went = gone - ours;
     // by its bytes, a bound is stood at within a letter's size of it
-    let full = now.max_msgs.is_some_and(|max| now.state.messages >= max)
-        || now.max_bytes.is_some_and(|max| now.bytes.saturating_mul(10) >= max.saturating_mul(9));
-    match full && before.state.created == now.state.created {
-        // the first letter of all is number 1, and no letter 0 was dropped
-        true => now.state.first_seq.saturating_sub(before.state.first_seq.max(1)),
-        false => 0,
+    let full = |fill: &bus::Fill| fill.max_bytes.is_some_and(|max| fill.bytes.saturating_mul(10) >= max.saturating_mul(9));
+    match full(before) || full(now) {
+        true => went,
+        false => went.min(had.saturating_sub(now.max_msgs.unwrap_or(u64::MAX))),
     }
 }
 
@@ -52,7 +61,7 @@ fn dropped(before: &bus::Fill, now: &bus::Fill) -> u64 {
 #[derive(Default)]
 struct Looks {
     last: Option<bus::Fill>,
-    /// What went and was not dropped ([`took`]).
+    /// What was taken away and not seen gone yet ([`took`]).
     taken: u64,
     /// Said to be filling, and not under 70 % since.
     filling: bool,
@@ -72,8 +81,14 @@ enum Event {
 impl Looks {
     /// Take in what the queue holds now, and give what there is to say.
     fn look(&mut self, now: bus::Fill, at: Instant) -> Vec<Event> {
-        let went = self.last.as_ref().map_or(0, |before| dropped(before, &now));
-        let lost = went.saturating_sub(std::mem::take(&mut self.taken));
+        let lost = match &self.last {
+            Some(before) => dropped(before, &now, &mut self.taken),
+            // what was taken before the first look is not in it
+            None => {
+                self.taken = 0;
+                0
+            }
+        };
         DROPPED.fetch_add(lost, Ordering::Relaxed);
         self.unsaid += lost;
         self.last = Some(now);
@@ -133,7 +148,7 @@ pub(crate) fn watch_dead_letter_queue() {
                 if let Ok(fill) = js.stream_fill(stream) {
                     *seen() = fill;
                     if let Some(fill) = fill {
-                        looks.taken = TAKEN.swap(0, Ordering::Relaxed);
+                        looks.taken += TAKEN.swap(0, Ordering::Relaxed);
                         for event in looks.look(fill, Instant::now()) {
                             say(js, stream, &fill, event);
                         }
@@ -186,7 +201,7 @@ mod tests {
     fn fill(messages: u64, first_seq: u64, bytes: u64) -> bus::Fill {
         let state = bus::StreamState {
             first_seq,
-            last_seq: first_seq + messages,
+            last_seq: (first_seq + messages).saturating_sub(1),
             messages,
             consumers: 0,
             max_age: Duration::ZERO,
@@ -217,13 +232,36 @@ mod tests {
         assert_eq!(looks.look(fill(100, 9, 0), at + DROPPED_EVERY), [Event::Dropped(3)]);
         // a purge, or a replay, leaves room: what they took is not counted,
         // nor when others have come since
-        assert_eq!(dropped(&fill(100, 9, 0), &fill(3, 109, 0)), 0);
+        assert_eq!(dropped(&fill(100, 9, 0), &fill(3, 109, 0), &mut 100), 0);
         looks.taken = 10;
         assert_eq!(looks.look(fill(100, 21, 0), at + DROPPED_EVERY * 2), [Event::Dropped(2)]);
         assert_eq!(looks.look(fill(100, 24, 0), at + DROPPED_EVERY * 3), [Event::Dropped(3)]);
         // a queue that was empty, never written, and is full now
-        assert_eq!(dropped(&fill(0, 0, 0), &fill(100, 1, 0)), 0);
+        assert_eq!(dropped(&fill(0, 0, 0), &fill(100, 1, 0), &mut 0), 0);
         let again = bus::Fill { state: bus::StreamState { created: Some(2), ..fill(100, 50, 0).state }, ..fill(100, 50, 0) };
-        assert_eq!(dropped(&fill(100, 9, 0), &again), 0);
+        assert_eq!(dropped(&fill(100, 9, 0), &again, &mut 7), 0);
+    }
+
+    /// A queue of 100,000 letters at most: what it holds, and its last one.
+    fn queue(messages: u64, last_seq: u64) -> bus::Fill {
+        let state = bus::StreamState { messages, last_seq, ..fill(0, 1, 0).state };
+        bus::Fill { state, max_msgs: Some(100_000), max_bytes: None, ..fill(0, 1, 0) }
+    }
+
+    #[test]
+    fn the_letters_counted_are_those_the_queue_dropped() {
+        // 3,000 taken away, as many came, and 502 more
+        assert_eq!(dropped(&queue(100_000, 100_000), &queue(100_000, 103_502), &mut 3_000), 502);
+        // 300 came to a full queue, and 400 were taken away, before one look
+        assert_eq!(dropped(&queue(100_000, 100_000), &queue(99_600, 100_300), &mut 400), 300);
+        // room, and letters taken away by this runtime or by another
+        assert_eq!(dropped(&queue(50, 50), &queue(40, 50), &mut 10), 0);
+        assert_eq!(dropped(&queue(50, 50), &queue(40, 50), &mut 0), 0);
+        // what is taken away and not gone yet is kept for the next look
+        let mut taken = 5;
+        assert_eq!(dropped(&queue(100_000, 100_000), &queue(100_000, 100_002), &mut taken), 0);
+        assert_eq!(taken, 3);
+        assert_eq!(dropped(&queue(100_000, 100_002), &queue(99_997, 100_002), &mut taken), 0);
+        assert_eq!(taken, 0);
     }
 }

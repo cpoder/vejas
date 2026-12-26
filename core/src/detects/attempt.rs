@@ -52,7 +52,12 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
     }
     let mut losses = LossWatch::new(&handle.spec.name);
     let version: Arc<str> = versions::hash_content(&src).into();
-    guard.begin(&version);
+    // what the engine warns of is said once for each text the unit loads
+    if guard.begin(&version) {
+        for warning in program.warnings() {
+            eprintln!("[vejas] {}: {}", handle.spec.name, warning.replace('\n', " "));
+        }
+    }
     let code_file: Arc<str> = relative_to(&root, &handle.spec.path).into();
     let mut sources: Vec<(String, String)> = Vec::new();
     for b in program.sources() {
@@ -193,8 +198,13 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
         store: &store,
         reader_waits: &reader_waits,
     };
-    let mut from = restore(&unit, heads, &mut program, &mut losses, guard)?;
-    let mut placed = placed(&unit, &mut from, &mut losses, guard)?;
+    // A unit with state says where it starts by what its readers acked too.
+    let theirs = match stateful && consumes {
+        true => Some(readers(&unit)?),
+        false => None,
+    };
+    let mut from = restore(&unit, heads, theirs.as_deref().unwrap_or_default(), &mut program, &mut losses, guard)?;
+    let mut placed = placed(&unit, &mut from, theirs, &mut losses, guard)?;
     if let Some(ended) = rebuild(&unit, &mut from, &mut placed.place, &mut program, &mut losses, guard)? {
         return Ok(ended);
     }

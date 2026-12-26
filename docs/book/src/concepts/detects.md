@@ -500,7 +500,10 @@ restored, as the state of one program is not the state of another: the unit
 starts empty after it, and each stream that both versions keep state for
 starts again without what it held, counted in `streams_reset` (below). So a
 rule that is edited, then put back as it was, reads nothing again that the
-edited one read, and raises nothing again that it raised. A unit of
+edited one read, and raises nothing again that it raised. A version without
+state in between counts too: where it read further than that snapshot on a
+subject the rule reads, the rule put back starts after what that one read,
+without what it held before. A unit of
 timers alone reads no stream: the last snapshot of its own version decides,
 and its schedule goes on from there. A **stateless** detection (a threshold,
 a filter) keeps no snapshot and resumes at its ack floor, as a flow does.
@@ -788,6 +791,10 @@ the upgrade is not finished there.
 
 When the snapshot that 0.8.0 stored cannot be put back, the upgraded unit
 [reads its state again](#when-a-snapshot-cannot-be-put-back) from the stream.
+It does so too for a unit with a join, of which 0.8.0 kept nothing, when the
+whole of its state can be read again (the table there). Otherwise the unit
+goes on from what 0.8.0 saved with its joins empty: a pair whose first event
+came before the upgrade is not found.
 The alerts of 0.8.0 have no ids to tell a copy by: one that silence raised in
 the minute before that snapshot, or since the last message that the unit read
 when the store holds none, can be stored a second time.
@@ -1024,7 +1031,9 @@ as `vejas_detect_losses_total{unit, kind}` and under `losses` in
 - `streams_reset`: streams that started again without what they held,
   because the unit dropped a snapshot of another version of its program,
   or because its snapshot could not be put back and [the stream does not give
-  it back](#when-a-snapshot-cannot-be-put-back) either, or not all of it. 1
+  it back](#when-a-snapshot-cannot-be-put-back) either, or not all of it.
+  Also each join of a unit that goes on from a snapshot of 0.8.0, when the
+  stream cannot give its state back. 1
   when nothing says how many. Also 1 each time a unit finds that the bus
   stream was made again since its snapshot, or lost the last message the
   unit read: its streams keep what they held, and what the bus stream held
@@ -1046,6 +1055,9 @@ as `vejas_detect_losses_total{unit, kind}` and under `losses` in
 - `closure_events_unasked`: events a closure (`all B as b`) took past the
   20 it lists, where a later step or a condition asks each of its events:
   the match each would have given does not come.
+  Where nothing asks each of them, a closure still lists its first 20 events:
+  the matches of those past them do not come and nothing counts them. The
+  check says it (W003), and so does the unit's log as it loads.
 - `late_runs_cut`: open sequences that may miss an event which had left for
   want of room. A sequence keeps what it has read for a later step until the
   sources of the steps before have caught up: about 100,000 events for a

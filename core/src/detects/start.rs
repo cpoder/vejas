@@ -59,6 +59,9 @@ pub(super) struct Restored {
     pub(super) none: bool,
     /// The engine holds its state.
     pub(super) restored: bool,
+    /// Where a version without state got to, further than the snapshot that
+    /// decides, or with none: the unit starts after it, without what it held.
+    pub(super) read_on: Option<u64>,
     /// What it held and the engine does not hold: read again from the stream,
     /// or dropped (`rebuild`).
     pub(super) lost: Option<Lost>,
@@ -70,11 +73,12 @@ pub(super) struct Restored {
 pub(super) fn restore(
     unit: &Attempt,
     mut heads: Vec<connectors::Head>,
+    theirs: &[UnitConsumer],
     program: &mut varpulis_engine::Program,
     losses: &mut LossWatch,
     guard: &mut PanicGuard,
 ) -> Result<Restored, String> {
-    let Attempt { handle, js, subj_root, version, timed, consumes, stateful, store, .. } = *unit;
+    let Attempt { handle, js, stream, subj_root, version, filters, timed, consumes, stateful, store, .. } = *unit;
     let Settings { idle_grace, .. } = *unit.settings;
     let version: &str = version;
     let mut stand: Option<Stand> = None;
@@ -90,6 +94,7 @@ pub(super) fn restore(
     // v0.8.0, has the silence count from the first message or tick.
     program.set_idle_grace(idle_grace);
     let now = if stateful && consumes { Some(Now::read(unit)?) } else { None };
+    let mut read_on = read_without_state(theirs, filters);
     // The furthest of the unit's snapshots decides, whichever holding and
     // version stored it (`choice`). One of this version is restored. One of
     // another version says where to start: what the unit read, and raised,
@@ -121,9 +126,29 @@ pub(super) fn restore(
             }
             _ => (stand_of(head.at, head.stored, &heads), head.at.stream_created),
         };
+        // the snapshot decides unless that version read after it
+        read_on = read_on
+            .filter(|&seq| stand.zip(now).is_some_and(|(stand, now)| read_after(&stand, snapshot_stream, &now.state, seq)));
         match read {
             Ok(None) => return Err(format!("its snapshot {} is gone since it was listed: the start tries again", head.object)),
             Err(bus::Unread::Failed(e)) => return Err(format!("its snapshot {} cannot be read: {e}", head.object)),
+            read if read_on.is_some() => {
+                let (seq, at) = (read_on.unwrap_or_default(), stand.map_or(head.at.seq, |stand| stand.seq));
+                let streams = match read {
+                    Ok(Some(snap)) => reset_streams(&snap.state, program),
+                    _ => 1,
+                };
+                eprintln!(
+                    "[vejas] {}: a version of it without state read {stream} up to seq {seq}, after its snapshot \
+                     (stream seq {at}): it starts after {seq} without what it held",
+                    handle.spec.name
+                );
+                if streams > 0 {
+                    losses.reset(&handle.spec.name, streams, js, subj_root);
+                }
+                // what that version read did not go unread (`aged_out`)
+                stand = stand.map(|stand| stand.looked_to(seq));
+            }
             Err(unread) => {
                 let why = format!("its snapshot {} (stream seq {}): {unread}", head.object, head.at.seq);
                 if ours {
@@ -132,6 +157,15 @@ pub(super) fn restore(
                     eprintln!("[vejas] {}: {why}: dropped, the unit starts after it without what it held", handle.spec.name);
                     losses.reset(&handle.spec.name, 1, js, subj_root);
                 }
+            }
+            // a program that cannot be read again keeps the rest of its state
+            Ok(Some(snap)) if ours && read_again_for_joins(snap.told, program) => {
+                lost = Some(Lost {
+                    why: format!("its snapshot (stream seq {}): 0.8.0 kept nothing of a join", snap.seq),
+                    streams: reset_streams(&snap.state, program).max(1),
+                    taken_at: Some(snap.taken_at),
+                    told: None,
+                });
             }
             Ok(Some(snap)) if ours => {
                 let mark = SnapshotMark::of(&snap);
@@ -154,6 +188,15 @@ pub(super) fn restore(
                             snap.seq,
                             now_secs().saturating_sub(snap.taken_at)
                         );
+                        let joins = joins_not_saved(snap.told, program);
+                        if joins > 0 {
+                            eprintln!(
+                                "[vejas] {}: 0.8.0 kept nothing of a join, and this program's state cannot be read again: \
+                                 a pair whose first event came before the upgrade is not found",
+                                handle.spec.name
+                            );
+                            losses.reset(&handle.spec.name, joins, js, subj_root);
+                        }
                         restored = true;
                         guard.snapshot_at(snap.seq);
                         if timed {
@@ -198,7 +241,7 @@ pub(super) fn restore(
     if !consumes {
         stand = None;
     }
-    Ok(Restored { now, stand, snapshot_stream, none, restored, lost, timers_clock })
+    Ok(Restored { now, stand, snapshot_stream, none, restored, read_on, lost, timers_clock })
 }
 
 /// Where a unit with state stands on the bus stream as it is now, and what
@@ -331,11 +374,15 @@ fn place(
     let Attempt { handle, js, stream, subj_root, .. } = *unit;
     let name = &handle.spec.name;
     let state = if from.restored { "keeps its state and " } else { "" };
-    // Where the unit's readers got to, by what its consumers acked, of any
-    // holding ([`got_to`]). A start that restores nothing begins after it when
-    // it is further than the snapshot: a holder that lost its lease leaves its
-    // consumer to tell it, and what was read before it is not read again.
-    let floor = got_to(theirs, unit.filters).filter(|&floor| floor > 0 && !from.restored);
+    // Where the unit starts after, by what its consumers acked, when that is
+    // further than the snapshot. A version without state that read further
+    // says it alone (`restore`): what the consumers of a version with state
+    // still hold unread was behind its snapshot. Else, for a start that
+    // restored nothing, the readers of any holding ([`got_to`]): a holder that
+    // lost its lease leaves its consumer to tell it, and what was read before
+    // it is not read again. A restored snapshot says more than they do.
+    let readers = || got_to(theirs, unit.filters).filter(|&floor| floor > 0 && !from.restored);
+    let floor = from.read_on.or_else(readers);
     // a unit that is new on the bus stands after what was stored before it
     // was loaded
     let floor = match new_on_bus(from, theirs) {
@@ -346,7 +393,7 @@ fn place(
     // durable that does not say whose it was, as those of v0.8.0, can be of a
     // version without state, which held nothing.
     let with_state = theirs.iter().any(|c| !durable::is_of_subject(unit.durable, &c.name));
-    if let (true, true, Some(floor)) = (from.none, with_state, floor) {
+    if let (true, true, Some(floor)) = (from.none && from.read_on.is_none(), with_state, floor) {
         let store = &vejas_connector::names::here().detect_state;
         let why = format!("it read {stream} up to seq {floor}, and {store} holds no snapshot of it");
         let taken_at = match unit.store {
@@ -448,6 +495,14 @@ fn got_to(theirs: &[UnitConsumer], wanted: &[String]) -> Option<u64> {
     }
 }
 
+/// Where the versions of a unit without state got to on the subjects
+/// `wanted`: [`got_to`] over the consumers they read that hold some of them.
+fn read_without_state(theirs: &[UnitConsumer], wanted: &[String]) -> Option<u64> {
+    let meets = |c: &&UnitConsumer| c.filters.iter().any(|f| wanted.iter().any(|w| subject::meet(f, w).is_some()));
+    let read: Vec<UnitConsumer> = theirs.iter().filter(|c| c.stateless).filter(meets).cloned().collect();
+    got_to(&read, wanted).filter(|&seq| seq > 0)
+}
+
 /// Where an attempt begins: the consumers it reads, and where it stands.
 pub(super) struct Begun {
     /// The consumer of the unit: the one a unit with state made, the first of
@@ -478,12 +533,21 @@ pub(super) struct Placed {
 
 /// Find where the unit begins, and what it held there that nothing gives back
 /// but the stream.
-pub(super) fn placed(unit: &Attempt, from: &mut Restored, losses: &mut LossWatch, guard: &mut PanicGuard) -> Result<Placed, String> {
+pub(super) fn placed(
+    unit: &Attempt,
+    from: &mut Restored,
+    listed: Option<Vec<UnitConsumer>>,
+    losses: &mut LossWatch,
+    guard: &mut PanicGuard,
+) -> Result<Placed, String> {
     let consumer = match unit.holding {
         Some(holding) => holding_consumer(unit.durable, holding),
         None => unit.durable.clone(),
     };
-    let theirs = readers(unit)?;
+    let theirs = match listed {
+        Some(theirs) => theirs,
+        None => readers(unit)?,
+    };
     let new = new_on_bus(from, &theirs);
     let place = match from.now {
         Some(now) => place(unit, from, now, &theirs, losses, guard)?,
@@ -639,7 +703,7 @@ pub(super) fn begin(
 /// took a lease, and says so: it then deletes no consumer a version
 /// with state left, and where it has no durable yet, it starts
 /// after the furthest snapshot alone.
-fn readers(unit: &Attempt) -> Result<Vec<UnitConsumer>, String> {
+pub(super) fn readers(unit: &Attempt) -> Result<Vec<UnitConsumer>, String> {
     let Attempt { handle, js, stream, durable, stateful, .. } = *unit;
     let theirs = match js.consumers(&stream) {
         Ok(all) => unit_consumers(&all, &handle.spec.name, &durable),
@@ -671,7 +735,15 @@ fn kept_from(unit: &Attempt, theirs: &[UnitConsumer]) -> Result<Option<u64>, Str
     // the snapshots a version with state left of the stream as
     // it is now, which a stateless unit reads none of otherwise
     let now = js.stream_state(&stream).ok().and_then(|st| st.created);
-    let kept = js.stream_state_if_any(&format!("OBJ_{}", vejas_connector::names::here().detect_state)).ok().flatten().is_some();
+    let store = format!("OBJ_{}", vejas_connector::names::here().detect_state);
+    let kept = js.stream_state_if_any(&store).map(|there| there.is_some()).unwrap_or_else(|e| {
+        eprintln!(
+            "[vejas] {}: whether a version with state ran before it cannot be told ({e}): it starts as one that is \
+             new on the bus (give the permission to publish to $JS.API.STREAM.INFO.{store})",
+            handle.spec.name
+        );
+        false
+    });
     // one that a release before left is taken as the store opens
     let heads = match kept || vejas_connector::carry::ran_before(&js)? {
         true => connectors::snapshot_heads(&connectors::open_state_store(&js)?, &handle.spec.name)?,
@@ -687,7 +759,36 @@ fn kept_from(unit: &Attempt, theirs: &[UnitConsumer]) -> Result<Option<u64>, Str
 
 #[cfg(test)]
 mod got_to_tests {
-    use super::{got_to, UnitConsumer};
+    use super::{got_to, read_without_state, UnitConsumer};
+
+    #[test]
+    fn a_version_without_state_says_what_it_read_of_the_subjects_wanted() {
+        let without = |holding, filters: &[&str], floor, behind| UnitConsumer {
+            stateless: true,
+            ..consumer(holding, filters, floor, behind)
+        };
+        let both: &[&str] = &["vx.a", "vx.b"];
+        let wanted = ["vx.a".to_string(), "vx.b".to_string()];
+        // beside each, the consumer that a version with state left, unread
+        // from further back
+        let stale = || consumer(Some("1"), both, 5, true);
+        let rows = [
+            ("behind", vec![stale(), without(None, both, 40, true)], Some(40)),
+            ("read to the end", vec![stale(), without(None, &["vx.a"], 40, false)], Some(40)),
+            (
+                "two durables of subjects",
+                vec![stale(), without(None, &["vx.a"], 40, true), without(None, &["vx.b"], 30, true)],
+                Some(30),
+            ),
+            ("a wider subject", vec![without(None, &["vx.*"], 40, true)], Some(40)),
+            ("another subject", vec![stale(), without(None, &["vx.c"], 40, false)], None),
+            ("it says nothing", vec![stale(), consumer(None, both, 40, false)], None),
+            ("nothing read", vec![without(None, both, 0, true)], None),
+        ];
+        for (what, theirs, read) in rows {
+            assert_eq!(read_without_state(&theirs, &wanted), read, "{what}");
+        }
+    }
 
     fn consumer(holding: Option<&str>, filters: &[&str], floor: u64, behind: bool) -> UnitConsumer {
         UnitConsumer {
@@ -697,6 +798,7 @@ mod got_to_tests {
             filters: filters.iter().map(|f| f.to_string()).collect(),
             behind,
             held: false,
+            stateless: false,
             created: None,
         }
     }

@@ -299,15 +299,17 @@ impl PanicGuard {
 
     /// An attempt starts on `version`. A message of another version is
     /// forgotten, and so are its letters: the unit reloaded, or its file
-    /// changed.
-    pub(crate) fn begin(&mut self, version: &str) {
-        if self.message.version != version {
+    /// changed. Whether this is the first attempt on it.
+    pub(crate) fn begin(&mut self, version: &str) -> bool {
+        let first = self.message.version != version;
+        if first {
             self.lettered.clear();
             self.passed_over.clear();
         }
         self.message.begin(version);
         self.restoring = None;
         self.rebuilding = None;
+        first
     }
 
     /// The message `mark` is a dead letter, and the engine took it in or not:

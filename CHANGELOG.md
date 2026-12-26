@@ -1191,6 +1191,15 @@ e2e suites give the results they gave.
   before those of another stream of its name. A snapshot that 0.8.0 took after
   those of this release, on a runtime put back to it, decides once this release
   runs again. A unit of timers alone restores the last snapshot of its version.
+- **A rule put back starts after what a version without state read.** Where a
+  rule was edited to one without state, then put back, and that version read
+  further than the rule's last snapshot, the rule starts after it, without
+  what it held, counted in `streams_reset`: what was raised meanwhile is not
+  raised again. 0.8.0 kept nothing of a join: a unit with one reads its state
+  again from the stream where all of it can be, and else goes on from what
+  0.8.0 saved with its joins empty, counted in `streams_reset`. A unit also logs
+  the engine's warnings as it loads a text, and a unit without state says
+  when it cannot ask whether a version with state ran before it.
 - **A detect unit takes a snapshot whenever its state moved**, by a message,
   a timer or a window that silence closed, every `VEJAS_SNAPSHOT_SECS` or
   `VEJAS_SNAPSHOT_ACKS`, and as it stops: a restart raises none again of what
@@ -1855,6 +1864,11 @@ e2e suites give the results they gave.
   ends. A unit waiting on its backoff after a failure stops at once. A
   command of the control channel that fails, a reload among them, is
   answered `ok: false` with why. `e2e/reload-serial.sh` checks it.
+- **A promoted version runs at once on the instance that wrote it.** Its
+  flow starts again as the version is written, or as a rollback takes it
+  away, and once for each change; the other instances start theirs when
+  their watch of the versions says it. An eviction whose record the audit
+  does not take is said by a line of the log.
 - **A request of the panel and API server that fails ends that request
   alone.** Whatever stops the handling of one request, an MCP call, an
   `api` flow's run and a shown run (time travel, replay, preview)
@@ -2179,6 +2193,11 @@ e2e suites give the results they gave.
   dead-letter event that could not be published is tried again, and a stop
   publishes those not yet due. `e2e/letters-owed.sh` runs a flow against a
   queue that refuses.
+- **`vejas_dead_letter_queue_dropped_total` and the `dropped` event count
+  the letters the queue dropped**: of those gone since the last look that
+  this runtime did not take away, no more than the queue's limit in letters
+  did not hold. With a limit in bytes, at nine tenths of it, they count all
+  that went.
 - **A flow runs the messages of a bus stream made again during one of its
   runs.** A flow acks without running a copy of a message it settled, one
   delivered again after its ack wait, and it knew those messages by stream
@@ -2261,6 +2280,11 @@ e2e suites give the results they gave.
   now say that a human adds the file in the repository, or writes the
   secret in the secret store; `vejas_write_flow` also says that a flow's
   file that exists is proposed whole (`vejas_propose`, kind `version`).
+- **A provisioning makes a new package whole, or not at all.** Its files are
+  written in `packages/.<slug>.new`, which is then renamed to
+  `packages/<slug>`. With `force`, a package that is there is written over
+  file by file: the same request puts right one that was stopped in the
+  middle.
 - **A hold in the round after a flow's first call settles what ran before
   it** (ADR-0040). A flow that takes its messages in rounds turns to one at
   a time after the round of its first call, and the round after it was

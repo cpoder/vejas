@@ -439,6 +439,51 @@ fn a_unit_starts_again_only_for_a_version_it_has_not_read() {
     assert!(handle.told_of_version(1));
 }
 
+/// Whoever writes a version asks for the start, and the watch of the versions
+/// does after: the unit starts once.
+#[test]
+fn a_version_starts_its_flow_once_whoever_asks() {
+    let root = temp_root("ronce");
+    let handle = |read: Option<u64>| {
+        let handle = Arc::new(Handle {
+            spec: Spec {
+                name: "flow:ronce".into(),
+                path: root.join("flows/ronce.vjs"),
+                pkg: "default".into(),
+                kind: Kind::Flow,
+                mtime: 0,
+            },
+            state: Mutex::new(state("running")),
+            stop: AtomicBool::new(false),
+            removed: Default::default(),
+            acts: Arc::default(),
+            exited: Exited::default(),
+            version: Mutex::default(),
+            loaded: Mutex::new(std::time::Instant::now()),
+        });
+        if read.is_some() {
+            handle.reads_version();
+            assert!(handle.has_read_version(read));
+        }
+        handle
+    };
+    let registry: Registry = Arc::new(Mutex::new(HashMap::from([("flow:ronce".to_string(), handle(Some(1)))])));
+    let (key, starts) = (versions::key_for("flows/ronce.vjs"), AtomicUsize::new(0));
+    thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                start_on_version_by(&registry, &root, &key, 2, |name| {
+                    starts.fetch_add(1, Ordering::SeqCst);
+                    // as a start does: a handle that has read nothing yet
+                    registry.lock().unwrap().insert(name.to_string(), handle(None));
+                });
+            });
+        }
+    });
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// A supervisor's wait on its backoff ends on a stop of its unit.
 #[test]
 fn a_backoff_ends_on_a_stop() {

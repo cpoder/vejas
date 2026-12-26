@@ -804,6 +804,22 @@ pub(crate) fn reset_streams(old: &[u8], program: &varpulis_engine::Program) -> u
     }
 }
 
+/// Whether a snapshot is left and the state read again, for its joins: only
+/// when the stream can give all of it back.
+pub(crate) fn read_again_for_joins(told: Option<i64>, program: &varpulis_engine::Program) -> bool {
+    joins_not_saved(told, program) > 0 && program.reach().is_some()
+}
+
+/// How many joins of `program` a snapshot holds empty: v0.8.0 fed none, and
+/// its snapshots do not say what their engine had been told.
+pub(crate) fn joins_not_saved(told: Option<i64>, program: &varpulis_engine::Program) -> u64 {
+    let join = |node: &&varpulis_engine::GraphNode| node.config["source_type"] == "join";
+    match told {
+        Some(_) => 0,
+        None => program.graph().map_or(1, |graph| graph.nodes.iter().filter(join).count() as u64),
+    }
+}
+
 /// `VEJAS_DETECT_MAX_RUNS`: how many runs a pattern of a detect unit keeps
 /// open at once (per partition for a partitioned one). Unset, the engine's
 /// default (10 000) holds. Past it, new runs are not opened and are counted
@@ -966,6 +982,7 @@ pub(crate) fn holding_consumer(durable: &str, holding: &str) -> String {
 }
 
 /// One of the consumers of the bus stream a detect unit read.
+#[derive(Clone)]
 pub(crate) struct UnitConsumer {
     pub(crate) name: String,
     /// The holding of the lease it was read under (`vejas_term`); none for
@@ -981,6 +998,10 @@ pub(crate) struct UnitConsumer {
     /// a snapshot of the unit holds what that left in its engine. Never a
     /// durable of a subject, which a unit without state reads.
     pub(crate) held: bool,
+    /// A version without state read it, and acked some of what it was given:
+    /// its metadata say a text, or it is a durable of a subject. A durable of
+    /// v0.8.0 says neither.
+    stateless: bool,
     /// When the server made it.
     created: Option<std::time::SystemTime>,
 }
@@ -996,21 +1017,54 @@ pub(crate) fn unit_consumers(all: &[Value], unit: &str, durable: &str) -> Vec<Un
             let metadata = &c["config"]["metadata"];
             let of = metadata["vejas_unit"].as_str();
             let ours = of.map_or(name == durable, |of| of == unit);
+            let of_subject = vejas_connector::durable::is_of_subject(durable, name);
+            let acked = c["ack_floor"]["consumer_seq"].as_u64().is_some_and(|acked| acked > 0);
             ours.then(|| UnitConsumer {
                 name: name.to_string(),
                 holding: metadata["vejas_term"].as_str().map(str::to_string),
                 floor: bus::consumer_floor(c),
                 filters: bus::filters_of(&c["config"]),
                 behind: c["num_pending"].as_u64().unwrap_or(0) + c["num_ack_pending"].as_u64().unwrap_or(0) > 0,
-                held: of.is_some()
-                    && !vejas_connector::durable::is_of_subject(durable, name)
-                    && c["ack_floor"]["consumer_seq"].as_u64().is_some_and(|acked| acked > 0),
+                held: of.is_some() && !of_subject && acked,
+                stateless: (of_subject || !metadata["vejas_text"].is_null()) && acked,
                 created: bus::consumer_created(c),
             })
         })
         .collect();
     owned.sort_by(|a, b| (b.created, &b.name).cmp(&(a.created, &a.name)));
     owned
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::{compile_detect, joins_not_saved, read_again_for_joins};
+
+    #[test]
+    fn a_join_saved_by_0_8_0_is_told_from_what_this_version_saves() {
+        let head = "connector Bus = nats(url: \"x\")\nevent A:\n    id: str\nevent B:\n    id: str\n\
+                    stream As = A\n    .from(Bus, topic: \"vx.a\")\nstream Bs = B\n    .from(Bus, topic: \"vx.b\")\n";
+        let rule = |body: &str| compile_detect(&format!("{head}{body}    .emit(i: As.id)\n    .to(Bus, topic: \"vx.out\")\n")).unwrap();
+        let join = |how: &str| rule(&format!("stream S = {how}(As, Bs)\n    .on(As.id == Bs.id)\n    .window(1m)\n"));
+        let none = compile_detect(head).unwrap();
+        let rows = [
+            ("a join of 0.8.0", join("join"), None, true),
+            ("a left_join of 0.8.0", join("left_join"), None, true),
+            ("no join, 0.8.0", none, None, false),
+            ("a join of this version, told nothing", join("join"), Some(0), false),
+            ("a join of this version", join("left_join"), Some(7), false),
+        ];
+        for (what, program, told, reads_again) in rows {
+            assert_eq!(joins_not_saved(told, &program) > 0, reads_again, "{what}");
+            assert_eq!(read_again_for_joins(told, &program), reads_again, "{what}");
+        }
+        // a window beside the join: nothing gives it back, the snapshot stays
+        let beside = rule(
+            "stream W = A\n    .window(1m)\n    .aggregate(n: count())\n    .emit(n: n)\n    .to(Bus, topic: \"vx.w\")\n\
+             stream S = join(As, Bs)\n    .on(As.id == Bs.id)\n    .window(1m)\n",
+        );
+        assert_eq!(joins_not_saved(None, &beside), 1);
+        assert!(!read_again_for_joins(None, &beside));
+    }
 }
 
 #[cfg(test)]
@@ -1105,12 +1159,19 @@ mod mark_tests {
     /// unit, and is not one of a rule with state.
     #[test]
     fn a_stateless_rules_mark_does_not_say_that_it_held_state() {
-        let consumer = |metadata| {
-            json!({"name": "detect_r", "config": {"filter_subject": "vx.a", "metadata": metadata},
-                   "ack_floor": {"consumer_seq": 3, "stream_seq": 3}})
+        let consumer = |name: &str, metadata, acked| {
+            json!({"name": name, "config": {"filter_subject": "vx.a", "metadata": metadata},
+                   "ack_floor": {"consumer_seq": acked, "stream_seq": 3}})
         };
-        let read = |metadata| unit_consumers(&[consumer(metadata)], "detect:r", "detect_r");
-        let (marked, unmarked) = (read(json!({"vejas_text": "9f2c41d07a3e0000 detect:r"})), read(json!({})));
+        let one = |name, metadata, acked| unit_consumers(&[consumer(name, metadata, acked)], "detect:r", "detect_r");
+        let read = |metadata| one("detect_r", metadata, 3);
+        let mark = json!({"vejas_text": "9f2c41d07a3e0000 detect:r"});
+        let (marked, unmarked) = (read(mark.clone()), read(json!({})));
+        // what says that a version without state read it
+        assert!(marked[0].stateless && !unmarked[0].stateless);
+        assert!(one("detect-r-0123456789ab", json!({"vejas_unit": "detect:r"}), 3)[0].stateless);
+        assert!(!one("detect-r-41-9f3a2c1b0e7d6a54", json!({"vejas_unit": "detect:r"}), 3)[0].stateless);
+        assert!(!one("detect_r", mark, 0)[0].stateless);
         assert!(!marked[0].held);
         assert_eq!((marked[0].floor, &marked[0].filters, &marked[0].holding), (unmarked[0].floor, &unmarked[0].filters, &unmarked[0].holding));
         assert_eq!(marked[0].held, unmarked[0].held);
