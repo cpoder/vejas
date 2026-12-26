@@ -339,15 +339,17 @@ pub(crate) fn write_file(
     let (warnings, _writing) = {
         let lock = decision_lock(root, &relative_to(root, path));
         let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // the file's own text is replaced, so its own unit may wait
-        let own = units_of(registry, root, std::slice::from_ref(&path.to_path_buf()));
-        let writing = refuse_unreloaded(registry, root, vec![path.to_path_buf()], |name| !own.contains(name))?;
         still_as_read(root, path, baseline)?;
         let warnings = checked(root, path, text)?;
         if path.extension().is_some_and(|ext| ext == "vjs") {
             // the file as it is, "" when there is none
             no_new_credential(&fs::read_to_string(path).unwrap_or_default(), text)?;
         }
+        // what is wrong in the request is said first, the state of the disk
+        // last; the file's own text is replaced, so its own unit may wait
+        outside_the_root_package(root, path)?;
+        let own = units_of(registry, root, std::slice::from_ref(&path.to_path_buf()));
+        let writing = refuse_unreloaded(registry, root, vec![path.to_path_buf()], |name| !own.contains(name))?;
         write_recorded(root, path, text, FILE_WRITTEN, actor)?;
         (warnings, writing)
     };
