@@ -47,10 +47,12 @@ most once a second:
 - it holds the message no more;
 - its age limit (`VEJAS_STREAM_MAX_AGE_SECS`) ends before the message comes
   again;
-- a limit in messages or in bytes is nine tenths reached, and the message is
-  among the oldest: it was stored within twice the wait of the first one the
-  stream holds. A stream that discards new messages lets go of nothing for
-  these limits.
+- a limit in messages or in bytes is half reached, and what the message has
+  left is at most twice the wait: the time to fill the room at the pace the
+  stream filled so far, plus the time between the first message it holds and
+  this one. A stream that discards new messages lets go of nothing for these
+  limits. This stays an estimate: with a limit in messages or in bytes, a burst
+  can still take a message before its next run.
 
 A message in hand of a runtime that is killed, and one whose batch the bus did
 not confirm, are given again only if the stream still holds them.
