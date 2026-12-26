@@ -230,13 +230,16 @@ lost. In order:
    done
    ```
 
-   Wait until `nats stream info` shows the three replicas of each one current,
-   then two minutes more, and start the runtimes.
+   Run it in a terminal: the `nats` command asks before it edits the stream of
+   a bucket, and the answer is `y`. Wait until `nats stream info` shows the
+   three replicas of each one current, then two minutes more, and start the
+   runtimes.
 3. Four kinds of stream are made only when they are first used, with one
    replica: `<stream>_DLQ` (the first dead letter), `<stream>_AUDIT` (the first
    audited action), `KV_<stream>_RUNS`, and one `KV_<stream>_SEEN_<flow>_<hash>`
-   for each flow that uses `seen`. Raise each one when it is there, as any
-   stream in use:
+   for each flow that uses `seen`. So is a store that no unit used at that
+   first start, such as `KV_<stream>_OFFSETS` or `OBJ_<stream>_DETECT_STATE`.
+   Raise each one when it is there, as any stream in use:
 
    ```sh
    nats -s "$NATS_URL" stream edit <stream>_DLQ --replicas 3
