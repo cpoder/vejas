@@ -5,7 +5,7 @@ use vejas_connector::clock::iso8601_utc;
 use vejas_connector::envelope::Envelope;
 use vejas_connector::settings::{needed, setting, whole, Kind, Setting, YEAR_SECS};
 
-use crate::connectors::schedule::{publish_through, First, Schedule};
+use crate::connectors::schedule::{publish_through, First, Schedule, Through};
 use crate::connectors::{Ctx, Driver};
 
 /// A timer event carries its tick timestamp: an object payload without a `ts`
@@ -55,7 +55,7 @@ impl Driver for Timer {
                 let why = format!("a tick of {} bytes, more than the bus takes: make PAYLOAD smaller", bytes.len());
                 eprintln!("[{}] {why}", ctx.name);
                 ctx.failed(&subject, why);
-            } else if publish_through(ctx, &js, &subject, &bytes, &envelope).is_none() {
+            } else if let Through::Stopped(_) = publish_through(ctx, &js, &subject, &bytes, &envelope) {
                 break;
             }
             schedule.done(due);

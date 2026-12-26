@@ -12,7 +12,7 @@ use crate::connectors::http_client::{
     answered_json, host_of, http_request, http_request_within, join_url, link_url, next_url, path_segment, path_shown,
     refused, ANSWER_MAX,
 };
-use crate::connectors::schedule::{publish_page, First, Schedule};
+use crate::connectors::schedule::{publish_page, First, Schedule, Through};
 use crate::connectors::{Config, Ctx, Driver, humanize};
 
 use super::client_credentials;
@@ -245,10 +245,9 @@ impl Walk<'_> {
             });
             let bytes = serde_json::to_vec(&envelope).unwrap_or_default();
             match publish_page(self.ctx, self.js, &self.subject, &route.name, &bytes) {
-                None => return false,
-                Some(None) => {}
-                // said as a failure already
-                Some(Some(why)) => *left = Some(why),
+                Through::Stored => {}
+                Through::Refused(why) => *left = Some(why),
+                Through::Stopped(_) => return false,
             }
             pages += 1;
             match next {

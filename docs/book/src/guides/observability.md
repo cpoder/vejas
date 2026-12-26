@@ -98,7 +98,7 @@ before it, and the stream has let go of messages that it stored in between,
 which unit they were for cannot be known any more. It is said of the stream:
 
 ```text
-[vejas] the bus was not reached from 2026-12-18T08:01:00Z to 2026-12-18T09:30:00Z: up to 1200 messages came to the stream VEJAS and were let go of meanwhile: the units that read them were not given them
+[vejas] the bus was not reached from 2026-12-18T08:01:00Z to 2026-12-18T09:30:00Z: up to 1200 messages came to the stream VEJAS and were let go of meanwhile: the units that read them may not have been given them
 ```
 
 In a cluster the line ends with `, unless another instance ran them`. The event

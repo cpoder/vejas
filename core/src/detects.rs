@@ -754,12 +754,11 @@ pub(crate) fn say_losses(unit: &str, total: metrics::Losses, js: &bus::JetStream
 }
 
 /// The losses that the once-a-minute limit holds back for a unit that a stop
-/// gives up on: its thread, which says them as it ends, has not ended.
+/// gives up on: its thread, which says them as it ends, has not ended. On the
+/// log alone: the stop's time is over, and the bus may not answer.
 pub(crate) fn say_losses_given_up(unit: &str) {
-    let metrics::LossNews::Say(total) = metrics::last_losses(unit) else { return };
-    match bus::connect(&vejas_connector::bus_url!()) {
-        Ok(bus) => say_losses(unit, total, &bus.jetstream(), &vejas_connector::names::here().root),
-        Err(_) => eprintln!("[vejas] {unit}: {}", losses_line(&total)),
+    if let metrics::LossNews::Say(total) = metrics::last_losses(unit) {
+        eprintln!("[vejas] {unit}: {}", losses_line(&total));
     }
 }
 

@@ -223,36 +223,22 @@ pub(super) fn publish_waiting(
 }
 
 /// Publish what a turn brought ([`publish_waiting`]). What the bus refuses for
-/// good is a failure that is said, and the turn goes on: it is given back. None
-/// when the unit is to stop before either.
-pub(super) fn publish_through(
-    ctx: &Ctx,
-    js: &bus::JetStream,
-    subject: &str,
-    bytes: &[u8],
-    envelope: &Envelope,
-) -> Option<Option<String>> {
-    match publish_waiting(ctx, js, subject, bytes, envelope, Duration::from_millis(500), false) {
-        Through::Stored => Some(None),
-        Through::Refused(error) => {
-            let why = format!("publish to {subject}: {error}; the bus takes this message at no later try");
-            eprintln!("[{}] {why}", ctx.name);
-            ctx.failed(subject, why.clone());
-            Some(Some(why))
-        }
-        Through::Stopped(_) => None,
-    }
+/// good is a failure that is said here, and the turn goes on.
+pub(super) fn publish_through(ctx: &Ctx, js: &bus::JetStream, subject: &str, bytes: &[u8], envelope: &Envelope) -> Through {
+    let through = publish_waiting(ctx, js, subject, bytes, envelope, Duration::from_millis(500), false);
+    let Through::Refused(error) = through else { return through };
+    refused(ctx, subject, format!("publish to {subject}: {error}; the bus takes this message at no later try"))
 }
 
-/// Publish a page that was polled. One over the bus's size is that page's
-/// failure. False when the unit is to stop before the bus took it.
-pub(super) fn publish_page(
-    ctx: &Ctx,
-    js: &bus::JetStream,
-    subject: &str,
-    label: &str,
-    bytes: &[u8],
-) -> Option<Option<String>> {
+fn refused(ctx: &Ctx, subject: &str, why: String) -> Through {
+    eprintln!("[{}] {why}", ctx.name);
+    ctx.failed(subject, why.clone());
+    Through::Refused(why)
+}
+
+/// Publish a page that was polled ([`publish_through`]). One over the bus's
+/// size is refused.
+pub(super) fn publish_page(ctx: &Ctx, js: &bus::JetStream, subject: &str, label: &str, bytes: &[u8]) -> Through {
     // an id of its own, so that a try the bus took without saying so is not
     // stored twice
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
@@ -263,9 +249,7 @@ pub(super) fn publish_page(
             grouped(bytes.len()),
             grouped(js.room(&envelope))
         );
-        eprintln!("[{}] {why}", ctx.name);
-        ctx.failed(subject, why.clone());
-        return Some(Some(why));
+        return refused(ctx, subject, why);
     }
     publish_through(ctx, js, subject, bytes, &envelope)
 }

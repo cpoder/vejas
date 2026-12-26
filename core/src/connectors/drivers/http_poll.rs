@@ -4,7 +4,7 @@ use vejas_connector::clock::iso8601_utc;
 use vejas_connector::settings::{needed, setting, whole, Kind, Setting, YEAR_SECS};
 
 use crate::connectors::http_client::{answered_json, host_of, http_get, url_shown, ANSWER_MAX};
-use crate::connectors::schedule::{publish_page, First, Schedule};
+use crate::connectors::schedule::{publish_page, First, Schedule, Through};
 use crate::connectors::{Ctx, Driver, humanize};
 
 pub(super) struct HttpPoll;
@@ -67,7 +67,7 @@ impl Driver for HttpPoll {
                     } else {
                         raw
                     };
-                    if publish_page(ctx, &js, &subject, "poll", bytes).is_none() {
+                    if let Through::Stopped(_) = publish_page(ctx, &js, &subject, "poll", bytes) {
                         break;
                     }
                 }

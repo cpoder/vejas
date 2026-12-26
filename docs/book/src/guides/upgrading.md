@@ -180,9 +180,9 @@ Stop every 0.8.0 instance before the first new one starts.
   `.within()` goes on from what 0.8.0 saved, its joins empty: a pair whose first
   event came before the upgrade is not found, counted in `streams_reset`
   ([what is read again](../concepts/detects.md#when-a-snapshot-cannot-be-put-back)).
-- Under 0.8.0, a rule with a join made a dead letter of each message that it
-  read. Replayed on the new release, those letters give the pairs that 0.8.0
-  never gave, some of them twice: discard them, or replay them on purpose.
+- The dead letters that 0.8.0 wrote for a rule with a join give pairs when they
+  are replayed on the new release, some of them twice: discard them, or replay
+  them on purpose.
 - When the saved state cannot be put back, the unit reads it again from the
   stream
   ([when a snapshot cannot be put back](../concepts/detects.md#when-a-snapshot-cannot-be-put-back)).

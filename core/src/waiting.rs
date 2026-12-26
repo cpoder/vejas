@@ -313,7 +313,7 @@ fn say(js: &bus::JetStream, stream: &str, state: &bus::StreamState, event: Event
         Event::Unseen { from, to, messages } => {
             let elsewhere = if cluster::clustered() { ", unless another instance ran them" } else { "" };
             eprintln!(
-                "[vejas] the bus was not reached from {} to {}: up to {messages} messages came to the stream {stream} and were let go of meanwhile: the units that read them were not given them{elsewhere}",
+                "[vejas] the bus was not reached from {} to {}: up to {messages} messages came to the stream {stream} and were let go of meanwhile: the units that read them may not have been given them{elsewhere}",
                 iso(from),
                 iso(to)
             );
