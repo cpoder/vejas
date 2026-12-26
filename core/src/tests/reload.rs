@@ -170,7 +170,8 @@ fn running(registry: &Registry, spec: Spec) -> (Arc<Handle>, Exits) {
         acts: Arc::default(),
         exited: Exited::default(),
         version: Mutex::default(),
-        loaded: std::sync::Mutex::new(std::time::Instant::now()),
+        loaded: std::time::Instant::now(),
+        text: Default::default(),
     });
     registry.lock().unwrap().insert(handle.spec.name.clone(), handle.clone());
     supervisors().entry(reads(&handle.spec)).or_default().push(handle.clone());
@@ -417,7 +418,8 @@ fn a_unit_starts_again_only_for_a_version_it_has_not_read() {
         acts: Arc::default(),
         exited: Exited::default(),
         version: Mutex::default(),
-        loaded: std::sync::Mutex::new(std::time::Instant::now()),
+        loaded: std::time::Instant::now(),
+        text: Default::default(),
     };
     // told before the read began: the read sees it
     assert!(!handle.told_of_version(7));
@@ -459,7 +461,8 @@ fn a_version_starts_its_flow_once_whoever_asks() {
             acts: Arc::default(),
             exited: Exited::default(),
             version: Mutex::default(),
-            loaded: Mutex::new(std::time::Instant::now()),
+            loaded: std::time::Instant::now(),
+            text: Default::default(),
         });
         if read.is_some() {
             handle.reads_version();
@@ -501,7 +504,8 @@ fn a_backoff_ends_on_a_stop() {
         acts: Arc::default(),
         exited: Exited::default(),
         version: Mutex::default(),
-        loaded: std::sync::Mutex::new(std::time::Instant::now()),
+        loaded: std::time::Instant::now(),
+        text: Default::default(),
     };
     let began = Instant::now();
     thread::scope(|s| {
@@ -674,4 +678,69 @@ fn a_write_says_when_its_unit_does_not_run() {
         handle.stop.store(true, Ordering::SeqCst);
     }
     fs::remove_dir_all(&root).unwrap();
+}
+
+/// A unit started again runs the text it was loaded with, and so do the
+/// restarts that a secret asks for: only a reload takes the file as it is.
+#[test]
+fn a_unit_runs_what_was_loaded_until_a_reload() {
+    let root = temp_root("held");
+    fs::create_dir_all(root.join("flows")).unwrap();
+    let path = root.join("flows/held.vjs");
+    let naming = |secret: &str| format!("source \"vx.held\"\nKEY = secret(\"held/{secret}\")\n");
+    fs::write(&path, naming("old")).unwrap();
+    let registry = Registry::default();
+    reload(&registry, &root);
+    let text = || registry.lock().unwrap()["flow:held"].text().unwrap().to_string();
+    fs::write(&path, naming("new")).unwrap();
+    let later = std::time::SystemTime::now() + Duration::from_secs(5);
+    fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+
+    let users = |secret: &str| restart_users(&registry, &root, &[format!("held/{secret}")], true);
+    assert_eq!(users("new"), Vec::<String>::new(), "named by the file alone");
+    assert_eq!(users("old"), ["flow:held"], "named by the text that runs");
+    let unit = || registry.lock().unwrap()["flow:held"].clone();
+    let loaded = unit().loaded;
+    assert!(restart_unit(&registry, &root, "flow:held"));
+    assert_eq!(text(), naming("old"));
+    assert_eq!(unit().loaded, loaded);
+    // a start on another version is a load, of the same text
+    until("its version read", || unit().told_of_version(2));
+    start_on_version(&registry, &root, &versions::key_for("flows/held.vjs"), 2);
+    assert!(unit().loaded > loaded && text() == naming("old"));
+    assert_eq!(not_reloaded(&registry, &root), ["flow:held"]);
+    reload(&registry, &root);
+    assert_eq!(text(), naming("new"));
+    assert_eq!(not_reloaded(&registry, &root), Vec::<String>::new());
+    for handle in registry.lock().unwrap().values() {
+        handle.stop.store(true, Ordering::SeqCst);
+    }
+    assert!(!restart_unit(&registry, &root, "flow:held"), "a stopped unit stays so");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A rule that does not load waits for a reload, its file corrected or not.
+#[test]
+fn a_rule_that_does_not_load_waits_for_a_reload() {
+    let root = temp_root("unloadable");
+    fs::create_dir_all(root.join("detects")).unwrap();
+    let path = root.join("detects/unloadable.vpl");
+    fs::write(&path, "stream = = =\n").unwrap();
+    let registry = Registry::default();
+    reload(&registry, &root);
+    let unit = || registry.lock().unwrap()["detect:unloadable"].clone();
+    let first = unit();
+    until("refused", || status_of(&first) == "failed");
+    fs::write(&path, "stream S = E\n    .emit(n: 1)\n").unwrap();
+    let later = std::time::SystemTime::now() + Duration::from_secs(5);
+    fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+    // longer than the look of a supervisor that waits
+    thread::sleep(Duration::from_millis(700));
+    assert_eq!(status_of(&first), "failed");
+    assert_eq!(not_reloaded(&registry, &root), ["detect:unloadable"]);
+    reload(&registry, &root);
+    assert_ne!(&*unit().text().unwrap(), &*first.text().unwrap());
+    until("the run it replaces has ended", || first.exited.within(Duration::ZERO));
+    unit().stop.store(true, Ordering::SeqCst);
+    let _ = fs::remove_dir_all(&root);
 }

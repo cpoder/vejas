@@ -188,7 +188,7 @@ pub(crate) fn first_line_name(code: &str, prefix: &str, fallback: &str) -> Strin
         .unwrap_or_else(|| format!("{fallback}_{}", now_secs() % 100000))
 }
 
-pub(crate) fn generate_flow(root: &Path, prompt: &str, actor: &str) -> Result<String, String> {
+pub(crate) fn generate_flow(root: &Path, prompt: &str, actor: &str) -> Result<Value, String> {
     if !agent_available() {
         return Err(NO_AGENT_CLI.into());
     }
@@ -206,8 +206,7 @@ pub(crate) fn generate_flow(root: &Path, prompt: &str, actor: &str) -> Result<St
     let target = write_new(root, &root.join("flows"), &name, &code, actor)?;
     // the name it runs under: the file's, which a taken name made order_sync_2
     let name = stem_of(&target).unwrap_or(name);
-    Ok(json!({"ok": true, "file": target.display().to_string(), "flow": name, "lang": "vjs"})
-        .to_string())
+    Ok(json!({"ok": true, "file": target.display().to_string(), "flow": name, "lang": "vjs"}))
 }
 
 pub(crate) const CONTRACT_CONNECTOR: &str = r#"You write ONE Vejas connector manifest (.vjs). Reply with ONLY the file content (no markdown fences, no commentary).
@@ -230,7 +229,7 @@ Rules:
 
 Task: {task}"#;
 
-pub(crate) fn generate_connector(root: &Path, prompt: &str, actor: &str) -> Result<String, String> {
+pub(crate) fn generate_connector(root: &Path, prompt: &str, actor: &str) -> Result<Value, String> {
     if !agent_available() {
         return Err(NO_AGENT_CLI.into());
     }
@@ -262,8 +261,30 @@ pub(crate) fn generate_connector(root: &Path, prompt: &str, actor: &str) -> Resu
     let _ = fs::create_dir_all(&dir);
     let target = write_new(root, &dir, &name, &code, actor)?;
     let name = stem_of(&target).unwrap_or(name);
-    Ok(json!({"ok": true, "file": target.display().to_string(), "connector": name, "driver": driver})
-        .to_string())
+    Ok(json!({"ok": true, "file": target.display().to_string(), "connector": name, "driver": driver}))
+}
+
+/// Run what a door of the agent program wrote. It looked at what waits before
+/// the program was asked, which takes minutes: a file changed since would be
+/// taken by the reload, so none is made and the answer says why the unit does
+/// not run.
+pub(crate) fn run_generated(registry: &Registry, root: &Path, mut answer: Value) -> Value {
+    let path = PathBuf::from(answer["file"].as_str().unwrap_or(""));
+    let own = units_of(registry, root, std::slice::from_ref(&path));
+    match unless_waiting(registry, root, vec![path.clone()], |name| !own.contains(name)) {
+        Ok(writing) => {
+            let (_, started, _) = reload(registry, root);
+            drop(writing);
+            eprintln!("[vejas] the agent's file landed ({started} started)");
+            say_whether_it_runs(registry, root, &path, &mut answer);
+        }
+        Err(names) => {
+            let reason = format!("it waits for a reload, with files changed on the disk since: {names}");
+            eprintln!("[vejas] the agent's file is written and not loaded: {reason}");
+            answer["not_running"] = json!({"unit": own.iter().next(), "reason": reason});
+        }
+    }
+    answer
 }
 
 // ───────────────────────── provision (templates) ─────────────────────────

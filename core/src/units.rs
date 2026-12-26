@@ -80,7 +80,9 @@ pub(crate) struct Handle {
     /// Which version a flow read, for the watch of the versions.
     pub(crate) version: Mutex<VersionSeen>,
     /// When the unit's file was loaded ([`load_moment`]).
-    pub(crate) loaded: Mutex<Instant>,
+    pub(crate) loaded: Instant,
+    /// The text it runs, read as it was loaded ([`Handle::text`]).
+    pub(crate) text: OnceLock<Arc<str>>,
 }
 
 /// The entry of its flow's file in VEJAS_VERSIONS, as a unit and the watch
@@ -108,8 +110,18 @@ pub(crate) fn load_moment() -> Instant {
 }
 
 impl Handle {
-    pub(crate) fn loaded(&self) -> Instant {
-        *self.loaded.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// The text the unit runs until a reload takes its file again, whatever
+    /// starts it again. A read that failed is tried again at the next call,
+    /// and a unit that is stopped holds none that it does not have.
+    pub(crate) fn text(&self) -> Result<Arc<str>, String> {
+        if let Some(text) = self.text.get() {
+            return Ok(text.clone());
+        }
+        let read: Arc<str> = fs::read_to_string(&self.spec.path).map_err(|e| e.to_string())?.into();
+        if self.stop.load(Ordering::SeqCst) {
+            return Ok(read);
+        }
+        Ok(self.text.get_or_init(|| read).clone())
     }
 
     fn version_seen(&self) -> std::sync::MutexGuard<'_, VersionSeen> {
@@ -877,6 +889,11 @@ pub(crate) fn replace(registry: &Registry, handle: &Arc<Handle>) {
 /// its own thread, for the runs it replaces to end
 /// ([`after_the_runs_it_replaces`]).
 pub(crate) fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
+    start_proc_at(registry, spec, root, None);
+}
+
+/// [`start_proc`], the unit loaded at `at` when given.
+fn start_proc_at(registry: &Registry, spec: Spec, root: &Path, at: Option<Instant>) {
     let put_back = registry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -885,14 +902,15 @@ pub(crate) fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
     if put_back {
         health::forget(&spec.name);
     }
-    // a unit started again with the same file keeps the moment it was loaded
-    let loaded = registry
+    // a unit started again with the same file keeps its text and the moment it
+    // was loaded
+    let (loaded, text) = registry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&spec.name)
         .filter(|before| !before.removed.load(Ordering::SeqCst) && !before.stop.load(Ordering::SeqCst) && before.spec.mtime == spec.mtime)
-        .map(|before| before.loaded())
-        .unwrap_or_else(load_moment);
+        .map(|before| (before.loaded, before.text.clone()))
+        .unwrap_or_else(|| (load_moment(), OnceLock::new()));
     let handle = Arc::new(Handle {
         spec: spec.clone(),
         state: Mutex::new(ProcState {
@@ -911,8 +929,12 @@ pub(crate) fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
         acts: Arc::default(),
         exited: Exited::default(),
         version: Mutex::default(),
-        loaded: Mutex::new(loaded),
+        loaded: at.unwrap_or(loaded),
+        text,
     });
+    // read after the scan took the file's time: a change in between is said to
+    // wait. A read that fails is the supervisor's to say.
+    let _ = handle.text();
     replace(registry, &handle);
     // The supervisors stopped so far that read the unit's durable consumer:
     // the run this one replaces, and that of a unit whose file was renamed
@@ -1023,7 +1045,8 @@ pub(crate) fn refuse_proc(registry: &Registry, spec: Spec, why: String) {
         acts: Arc::default(),
         exited: Exited::already(),
         version: Mutex::default(),
-        loaded: Mutex::new(load_moment()),
+        loaded: load_moment(),
+        text: OnceLock::new(),
     });
     replace(registry, &handle);
 }
@@ -1046,7 +1069,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
         let began = Instant::now();
         let mut refused = false;
         let attempt = contained(|| -> Result<(), String> {
-            let src = fs::read_to_string(&handle.spec.path).map_err(|e| e.to_string())?;
+            let src = handle.text()?;
             let prog = vjs::parse(&src)?;
             let driver_name = prog.driver.clone().ok_or("no `driver` declaration")?;
             for warning in credential_warnings(&prog) {
@@ -1096,7 +1119,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                 acts: handle.acts.clone(),
                 health,
                 durable_as: None,
-                load: vejas_connector::durable::Load::of(handle.loaded(), &src),
+                load: vejas_connector::durable::Load::of(handle.loaded, &src),
             };
             // Singleton sources run on exactly one instance (ADR-0020): stand by
             // until this instance holds the lease, then run. The lease is
@@ -1188,28 +1211,50 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
 /// (ADR-0018). The table says which wait; the bucket is read again before the
 /// delete.
 fn evict_waiting(registry: &Registry, root: &Path, js: &bus::JetStream, store: &bus::Kv, waiting: &mut versions::Waiting) {
-    let flows: Vec<(String, PathBuf)> = {
+    let flows: Vec<Arc<Handle>> = {
         let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let flows = reg.values().filter(|handle| matches!(handle.spec.kind, Kind::Flow));
-        flows.map(|handle| (handle.spec.name.clone(), handle.spec.path.clone())).collect()
+        reg.values().filter(|handle| matches!(handle.spec.kind, Kind::Flow)).cloned().collect()
     };
-    let seen = flows.iter().filter_map(|(_, path)| {
-        let waits = versions::said_of(root, path).ok()?.1?;
+    // those whose version waits both for the text that runs and for the file
+    let seen = flows.iter().filter_map(|handle| {
+        let path = &handle.spec.path;
+        versions::said_of(root, path).ok()?.1?;
+        let waits = versions::said_over(root, path, &handle.text().ok()?).ok()?.1?;
         Some((unit_rel(root, path)?, waits.revision))
     });
+    // and those whose file is gone
+    let run = flows.iter().filter(|handle| !handle.stop.load(Ordering::SeqCst));
+    let run: HashSet<String> = run.filter_map(|handle| unit_rel(root, &handle.spec.path)).collect();
+    // a file that cannot be asked about is on the disk
+    let on_disk = |file: &str| !matches!(root.join(file).try_exists(), Ok(false));
+    let gone = versions::orphaned(versions::held_versions(), on_disk, &run);
     let after = versions::evict_after(cluster::clustered());
-    for (file, revision) in waiting.due(seen.collect(), Instant::now(), after) {
+    let seen = seen.chain(gone.iter().cloned()).collect();
+    for (file, revision) in waiting.due(seen, Instant::now(), after) {
         let unit = flow_proc_name(root, &root.join(&file));
-        let Ok(baseline) = fs::read_to_string(root.join(&file)) else { continue };
+        let is_gone = gone.iter().any(|(gone, _)| *gone == file);
+        let on_file = match fs::read_to_string(root.join(&file)) {
+            Ok(text) => text,
+            Err(_) if is_gone => String::new(),
+            Err(_) => continue,
+        };
         let Ok((_, versions::Outcome::Stale { parent, baseline, revision: now }, _)) =
-            versions::resolve_source_at(store, &file, &baseline)
+            versions::resolve_source_at(store, &file, &on_file)
         else {
             continue;
         };
-        if now == revision && versions::evict(store, &file, &unit, revision, &parent, &baseline, now_secs()) {
+        if !is_gone {
+            let runs = flows.iter().find(|handle| handle.spec.name == unit).and_then(|handle| handle.text().ok());
+            if !runs.is_some_and(|runs| versions::superseded(&parent, &runs, &on_file)) {
+                continue;
+            }
+        }
+        let baseline = (!is_gone).then_some(baseline.as_str());
+        if now == revision && versions::evict(store, &file, &unit, revision, &parent, baseline, now_secs()) {
+            let (reason, why) = versions::evicted_as(baseline);
             let record = json!({
                 "ts": now_secs(), "actor": "eviction",
-                "unit": unit, "kind": "overlay-evicted", "reason": "superseded",
+                "unit": unit, "kind": "overlay-evicted", "reason": reason, "why": why,
                 "file": file, "parent": parent, "baseline": baseline, "instance": lease::instance_id(),
             });
             if let Err(why) = connectors::to_audit(js, &unit, &record) {
@@ -1350,7 +1395,8 @@ fn restart_versioned(registry: &Registry, root: &Path) {
 pub(crate) fn start_on_version(registry: &Registry, root: &Path, key: &str, revision: u64) {
     start_on_version_by(registry, root, key, revision, |name| {
         eprintln!("[vejas] version change for {name} → hot-reloading");
-        start_again(registry, root, name);
+        // a load: a source that the version adds is read from now
+        start_again(registry, root, name, Some(Instant::now()));
     });
 }
 
@@ -1378,25 +1424,24 @@ pub(crate) fn start_on_version_by(registry: &Registry, root: &Path, key: &str, r
     });
 }
 
-/// Stop one unit and start it again from a fresh scan (secret rotation, a
-/// promoted version), when no reload and no other restart runs
-/// ([`RELOADS`]). It returns at once: the unit starts once the run it
-/// replaces has ended ([`start_proc`]).
+/// Stop one unit and start it again (secret rotation, a promoted version),
+/// when no reload and no other restart runs ([`RELOADS`]). It returns at once:
+/// the unit starts once the run it replaces has ended ([`start_proc`]).
 pub(crate) fn restart_unit(registry: &Registry, root: &Path, name: &str) -> bool {
-    RELOADS.alone(|| start_again(registry, root, name))
+    RELOADS.alone(|| start_again(registry, root, name, None))
 }
 
-/// [`restart_unit`], in a turn of [`RELOADS`] that the caller has.
-fn start_again(registry: &Registry, root: &Path, name: &str) -> bool {
-    let all = scan_all(root);
-    // refused at load: it stays so
-    if unloaded(&all, &packages_not_running(root)).contains_key(name) {
-        return false;
-    }
-    let Some(spec) = all.into_iter().find(|s| s.name == name) else {
-        return false;
+/// [`restart_unit`], in a turn of [`RELOADS`] that the caller has. The unit
+/// keeps its file and its text: only a reload takes another. One refused at
+/// load stays so.
+fn start_again(registry: &Registry, root: &Path, name: &str, at: Option<Instant>) -> bool {
+    let spec = {
+        let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let runs = |handle: &&Arc<Handle>| !handle.stop.load(Ordering::SeqCst) && !handle.removed.load(Ordering::SeqCst);
+        reg.get(name).filter(runs).map(|handle| handle.spec.clone())
     };
-    start_proc(registry, spec, root);
+    let Some(spec) = spec else { return false };
+    start_proc_at(registry, spec, root, at);
     true
 }
 
@@ -1706,6 +1751,21 @@ pub(crate) fn refuse_unreloaded(
     files: Vec<PathBuf>,
     stands: impl Fn(&str) -> bool,
 ) -> Result<Writing, Refused> {
+    unless_waiting(registry, root, files, stands).map_err(|names| {
+        Refused(409, format!(
+            "files changed on the disk that no reload took yet: {names}. Nothing was written: reload first \
+             (POST /reload), then try again"
+        ))
+    })
+}
+
+/// The look of [`refuse_unreloaded`]: the [`Writing`], or the units in the way.
+pub(crate) fn unless_waiting(
+    registry: &Registry,
+    root: &Path,
+    files: Vec<PathBuf>,
+    stands: impl Fn(&str) -> bool,
+) -> Result<Writing, String> {
     // one turn for the look and the mark: no reload runs meanwhile
     let (names, writing) = RELOADS.alone(|| {
         let mut names = not_reloaded(registry, root);
@@ -1728,11 +1788,7 @@ pub(crate) fn refuse_unreloaded(
         0 => String::new(),
         n => format!(" and {n} more"),
     };
-    Err(Refused(409, format!(
-        "files changed on the disk that no reload took yet: {}{more}. Nothing was written: reload first \
-         (POST /reload), then try again",
-        names[..names.len().min(10)].join(", ")
-    )))
+    Err(format!("{}{more}", names[..names.len().min(10)].join(", ")))
 }
 
 /// The names of the units that `files` give, or gave when they were loaded.
