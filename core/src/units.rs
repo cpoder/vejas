@@ -889,6 +889,11 @@ pub(crate) fn replace(registry: &Registry, handle: &Arc<Handle>) {
 /// its own thread, for the runs it replaces to end
 /// ([`after_the_runs_it_replaces`]).
 pub(crate) fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
+    start_proc_at(registry, spec, root, None);
+}
+
+/// [`start_proc`], the unit loaded at `at` when given.
+fn start_proc_at(registry: &Registry, spec: Spec, root: &Path, at: Option<Instant>) {
     let put_back = registry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -924,7 +929,7 @@ pub(crate) fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
         acts: Arc::default(),
         exited: Exited::default(),
         version: Mutex::default(),
-        loaded,
+        loaded: at.unwrap_or(loaded),
         text,
     });
     // read after the scan took the file's time: a change in between is said to
@@ -1390,7 +1395,8 @@ fn restart_versioned(registry: &Registry, root: &Path) {
 pub(crate) fn start_on_version(registry: &Registry, root: &Path, key: &str, revision: u64) {
     start_on_version_by(registry, root, key, revision, |name| {
         eprintln!("[vejas] version change for {name} → hot-reloading");
-        start_again(registry, root, name);
+        // a load: a source that the version adds is read from now
+        start_again(registry, root, name, Some(Instant::now()));
     });
 }
 
@@ -1422,20 +1428,20 @@ pub(crate) fn start_on_version_by(registry: &Registry, root: &Path, key: &str, r
 /// when no reload and no other restart runs ([`RELOADS`]). It returns at once:
 /// the unit starts once the run it replaces has ended ([`start_proc`]).
 pub(crate) fn restart_unit(registry: &Registry, root: &Path, name: &str) -> bool {
-    RELOADS.alone(|| start_again(registry, root, name))
+    RELOADS.alone(|| start_again(registry, root, name, None))
 }
 
 /// [`restart_unit`], in a turn of [`RELOADS`] that the caller has. The unit
 /// keeps its file and its text: only a reload takes another. One refused at
 /// load stays so.
-fn start_again(registry: &Registry, root: &Path, name: &str) -> bool {
+fn start_again(registry: &Registry, root: &Path, name: &str, at: Option<Instant>) -> bool {
     let spec = {
         let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let runs = |handle: &&Arc<Handle>| !handle.stop.load(Ordering::SeqCst) && !handle.removed.load(Ordering::SeqCst);
         reg.get(name).filter(runs).map(|handle| handle.spec.clone())
     };
     let Some(spec) = spec else { return false };
-    start_proc(registry, spec, root);
+    start_proc_at(registry, spec, root, at);
     true
 }
 
