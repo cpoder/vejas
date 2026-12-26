@@ -1726,6 +1726,21 @@ pub(crate) fn refuse_unreloaded(
     files: Vec<PathBuf>,
     stands: impl Fn(&str) -> bool,
 ) -> Result<Writing, Refused> {
+    unless_waiting(registry, root, files, stands).map_err(|names| {
+        Refused(409, format!(
+            "files changed on the disk that no reload took yet: {names}. Nothing was written: reload first \
+             (POST /reload), then try again"
+        ))
+    })
+}
+
+/// The look of [`refuse_unreloaded`]: the [`Writing`], or the units in the way.
+pub(crate) fn unless_waiting(
+    registry: &Registry,
+    root: &Path,
+    files: Vec<PathBuf>,
+    stands: impl Fn(&str) -> bool,
+) -> Result<Writing, String> {
     // one turn for the look and the mark: no reload runs meanwhile
     let (names, writing) = RELOADS.alone(|| {
         let mut names = not_reloaded(registry, root);
@@ -1748,11 +1763,7 @@ pub(crate) fn refuse_unreloaded(
         0 => String::new(),
         n => format!(" and {n} more"),
     };
-    Err(Refused(409, format!(
-        "files changed on the disk that no reload took yet: {}{more}. Nothing was written: reload first \
-         (POST /reload), then try again",
-        names[..names.len().min(10)].join(", ")
-    )))
+    Err(format!("{}{more}", names[..names.len().min(10)].join(", ")))
 }
 
 /// The names of the units that `files` give, or gave when they were loaded.

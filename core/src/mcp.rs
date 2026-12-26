@@ -338,8 +338,7 @@ pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Valu
             let prompt = args["prompt"].as_str().ok_or("prompt required")?;
             drop(refuse_unreloaded(registry, root, Vec::new(), |_| true)?);
             let res = generate_flow(root, prompt, "mcp")?;
-            let _ = reload(registry, root);
-            text(res)
+            text(run_generated(registry, root, res).to_string())
         }
         "vejas_new_connector" => {
             approval_gate()?;
@@ -348,8 +347,7 @@ pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Valu
             let prompt = args["prompt"].as_str().ok_or("prompt required")?;
             drop(refuse_unreloaded(registry, root, Vec::new(), |_| true)?);
             let res = generate_connector(root, prompt, "mcp")?;
-            let _ = reload(registry, root);
-            text(res)
+            text(run_generated(registry, root, res).to_string())
         }
         "vejas_reload" => {
             let (total, started, stopped) = reload(registry, root);

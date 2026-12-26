@@ -995,8 +995,10 @@ const waitingUnits = () => S.topo.not_reloaded || [];
 // the unit of a page, as /topology names it
 const unitOfRoute = r => ({flow: 'flow:', connector: 'connector:', rule: 'detect:'})[r.page] + r.arg;
 const reloadButton = () => PUBLIC ? '' : ' <button class="btn small" type="button" data-act="reload">Reload</button>';
+// a route is answered from the file, read at each call
+const answersFromFile = r => r.page === 'flow' && /^serving/.test(unitsRun().find(u => u.name === unitOfRoute(r))?.status);
 const unreloadedHtml = r => waitingUnits().includes(unitOfRoute(r))
-  ? `<p class="note">Its file changed on the disk and does not run yet. This page shows the file, not what runs.${reloadButton()}</p>` : '';
+  ? `<p class="note">Its file changed on the disk${answersFromFile(r) ? ', and its route answers from it already.' : ' and does not run yet. This page shows the file, not what runs.'}${reloadButton()}</p>` : '';
 // the line above every page, ten files at most by name
 function waitsLine(names) {
   const n = names.length;

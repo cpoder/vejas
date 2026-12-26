@@ -1019,11 +1019,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             }
             eprintln!("[vejas] asking the agent for a new flow…");
             match generate_flow(&root, &prompt, &actor) {
-                Ok(json) => {
-                    let (_, started, _) = reload(&registry, &root);
-                    eprintln!("[vejas] agent flow landed ({started} started)");
-                    respond(request, 200, json, "application/json")
-                }
+                Ok(written) => respond(request, 200, run_generated(&registry, &root, written).to_string(), "application/json"),
                 Err(err) => respond(request, 422, err, "text/plain"),
             }
         }
@@ -1050,11 +1046,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             }
             eprintln!("[vejas] asking the agent for a new connector…");
             match generate_connector(&root, &prompt, &actor) {
-                Ok(json) => {
-                    let (_, started, _) = reload(&registry, &root);
-                    eprintln!("[vejas] agent connector landed ({started} started)");
-                    respond(request, 200, json, "application/json")
-                }
+                Ok(written) => respond(request, 200, run_generated(&registry, &root, written).to_string(), "application/json"),
                 Err(err) => respond(request, 422, err, "text/plain"),
             }
         }
