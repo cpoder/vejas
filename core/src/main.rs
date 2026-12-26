@@ -457,8 +457,11 @@ fn main() {
     connectors::stop_commands();
     // The dead letters not announced yet, while the connections are open.
     vejas_connector::dlq::announce_at_stop(Duration::from_secs(2));
-    // The units have stopped: what they traced last leaves before the process.
-    record::flush(Duration::from_secs(3));
+    // The units have stopped: what they traced last leaves before the process,
+    // in what is left of the stop's time, 3 s at most: a bus that does not
+    // answer would else hold the process that long past it.
+    let left = (stopping + wait).saturating_duration_since(Instant::now() + Duration::from_millis(500));
+    record::flush(left.clamp(Duration::from_millis(500), Duration::from_secs(3)));
     metrics::otlp_flush(Duration::from_secs(3));
 }
 
