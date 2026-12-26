@@ -1856,10 +1856,10 @@ e2e suites give the results they gave.
   command of the control channel that fails, a reload among them, is
   answered `ok: false` with why. `e2e/reload-serial.sh` checks it.
 - **A promoted version runs at once on the instance that wrote it.** Its
-  flow starts again as the version is written, and once for each version;
-  the other instances start theirs when their watch of the versions says it.
-  An eviction whose record the audit does not take is said by a line of the
-  log.
+  flow starts again as the version is written, or as a rollback takes it
+  away, and once for each change; the other instances start theirs when
+  their watch of the versions says it. An eviction whose record the audit
+  does not take is said by a line of the log.
 - **A request of the panel and API server that fails ends that request
   alone.** Whatever stops the handling of one request, an MCP call, an
   `api` flow's run and a shown run (time travel, replay, preview)

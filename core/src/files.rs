@@ -829,8 +829,11 @@ pub(crate) fn rollback_literal(
     match &store {
         Some(store) if back.gives_file => {
             intend(&js, &unit, &promote, parent.as_deref().unwrap_or_default(), at)?;
-            versions::withdraw(store, &rel, at.unwrap_or(0))
+            let gone = versions::withdraw(store, &rel, at.unwrap_or(0))
                 .map_err(|e| Refused(503, format!("the rollback is not known to be done: {e}")))?;
+            if let Some(revision) = gone {
+                start_on_version(registry, root, &versions::key_for(&rel), revision);
+            }
         }
         Some(store) => write_version((registry, root), &js, store, &rel, &unit, &on_file, &back.source, at, &promote)?,
         None => write_whole(&path, &back.source)?,
