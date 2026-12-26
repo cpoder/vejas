@@ -31,6 +31,11 @@ struct Consumer {
     since: Option<i64>,
     /// The first it was not given yet, where the looks say what goes.
     undelivered: Option<(u64, i64)>,
+    /// When it was made, and what it takes: another one counts its
+    /// deliveries from 1, or passes over other messages.
+    made: String,
+    /// The first message it was given anew since the last look, if heard.
+    first_given: Option<(u64, i64)>,
 }
 
 #[derive(Default)]
@@ -48,8 +53,9 @@ struct Unit {
 #[derive(Default)]
 struct Looks {
     created: Option<i64>,
-    /// Each consumer's first message not given, as the last look read it.
-    undelivered: BTreeMap<String, (u64, i64)>,
+    /// Each consumer's first message not given, as the last look read it,
+    /// with its `made`.
+    undelivered: BTreeMap<String, (String, u64, i64)>,
     units: BTreeMap<String, Unit>,
 }
 
@@ -73,17 +79,22 @@ impl Looks {
         for consumer in read {
             let unit = self.units.entry(consumer.unit.clone()).or_default();
             unit.since = unit.since.into_iter().chain(consumer.since).min();
-            if let Some(&(seq, stored)) = before.get(&consumer.name) {
-                if seq < stream.first_seq && seq > consumer.given {
-                    let to = stream.first_stored.map_or(stored, |first| first.max(stored));
+            if let Some(&(_, seq, stored)) = before.get(&consumer.name).filter(|(made, ..)| *made == consumer.made) {
+                // Deliveries come in the stream's order: a first new one past
+                // `seq` says that `seq` was never given
+                let to = match seq > consumer.given {
+                    true => Some(stream.first_stored.unwrap_or(stored)),
+                    false => consumer.first_given.filter(|&(first, _)| first > seq).map(|(_, at)| at),
+                };
+                if let Some(to) = to.filter(|_| seq < stream.first_seq).map(|to| to.max(stored)) {
                     unit.let_go = Some((stored, to));
                     unit.looks_that_saw += 1;
                     let (from, until) = unit.unsaid.unwrap_or((stored, to));
                     unit.unsaid = Some((from.min(stored), until.max(to)));
                 }
             }
-            if let Some(next) = consumer.undelivered {
-                self.undelivered.insert(consumer.name.clone(), next);
+            if let Some((seq, stored)) = consumer.undelivered {
+                self.undelivered.insert(consumer.name.clone(), (consumer.made.clone(), seq, stored));
             }
         }
         self.units.retain(|name, unit| unit.looks_that_saw > 0 || read.iter().any(|c| &c.unit == name));
@@ -180,7 +191,8 @@ fn read(js: &bus::JetStream, stream: &str, registry: &Registry) -> Result<Vec<Co
             && info["config"]["metadata"]["vejas_unit"].is_string()
             && !is_of_subject(&durable_of(&Kind::Detect, &unit), name);
         let undelivered = if pending > 0 && !own_words { first_after(given)? } else { None };
-        read.push(Consumer { name: name.to_string(), unit, given, since, undelivered });
+        let made = format!("{} {filters:?}", info["created"]);
+        read.push(Consumer { name: name.to_string(), unit, given, since, undelivered, made, first_given: None });
     }
     Ok(read)
 }
@@ -313,7 +325,8 @@ mod tests {
     fn consumer(given: u64, next: Option<(u64, i64)>) -> [Consumer; 1] {
         let undelivered = next.map(|(seq, at)| (seq, at * S));
         let since = undelivered.map(|(_, at)| at);
-        [Consumer { name: "flow_a".into(), unit: "flow:a".into(), given, since, undelivered }]
+        let (made, first_given) = (String::new(), None);
+        [Consumer { name: "flow_a".into(), unit: "flow:a".into(), given, since, undelivered, made, first_given }]
     }
 
     #[test]
@@ -354,6 +367,27 @@ mod tests {
         let again = bus::StreamState { created: Some(2), ..stream(9, None, 100) };
         assert_eq!(looks.look(&again, &consumer(0, None), 0, at), []);
         assert_eq!(looks.units["flow:a"].looks_that_saw, 0);
+    }
+
+    #[test]
+    fn a_first_new_delivery_past_what_waited_says_it_went() {
+        // message 3, stored at 10 s, waited; the look after reads `first_seq`,
+        // the consumer's place and the first message it was given since
+        let look = |first_seq, given, first: Option<(u64, i64)>, made: &str| {
+            let (mut looks, at) = (Looks::default(), Instant::now());
+            looks.look(&stream(1, Some(0), 100), &consumer(2, Some((3, 10))), 0, at);
+            let mut now = consumer(given, None);
+            now[0].first_given = first.map(|(seq, stored)| (seq, stored * S));
+            now[0].made = made.into();
+            looks.look(&stream(first_seq, Some(20 * S), 100), &now, 0, at)
+        };
+        let lost = |to| vec![Event::LetGo { unit: "flow:a".into(), from: 10 * S, to: to * S }];
+        assert_eq!(look(5, 9, Some((7, 30)), ""), lost(30), "given a later one, and 3 is gone");
+        assert_eq!(look(5, 9, Some((3, 10)), ""), [], "given it");
+        assert_eq!(look(3, 9, Some((7, 30)), ""), [], "3 is in the stream still");
+        assert_eq!(look(5, 9, Some((7, 30)), "again"), [], "a consumer made again");
+        assert_eq!(look(5, 9, None, ""), [], "nothing heard");
+        assert_eq!(look(5, 2, None, ""), lost(20), "given nothing since");
     }
 
     #[test]
