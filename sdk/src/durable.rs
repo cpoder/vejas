@@ -221,6 +221,8 @@ struct There {
     asked: bool,
     /// The second since when its unit has it ([`since`]).
     made: Option<u64>,
+    /// [`set_back`].
+    set_back: Option<(u64, u64)>,
     config: Value,
 }
 
@@ -229,6 +231,17 @@ struct There {
 fn since(info: &Value) -> Option<u64> {
     let made = || Some(bus::consumer_created(info)?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs());
     info["config"]["metadata"]["vejas_since"].as_str().and_then(|says| says.parse().ok()).or_else(made)
+}
+
+/// The seconds by which the bus's clock was set back, and the messages in
+/// hand, when the server dates the last delivery of the consumer that `info`
+/// describes ahead of its clock by more than the ack wait: its ack timer
+/// gives them again only once the clock is past that date and the wait.
+fn set_back(info: &Value) -> Option<(u64, u64)> {
+    let in_hand = info["num_ack_pending"].as_u64().filter(|&count| count > 0)?;
+    let ahead = bus::ahead(info, &info["delivered"]["last_active"])?;
+    let ack_wait = Duration::from_nanos(info["config"]["ack_wait"].as_u64()?);
+    (ahead > ack_wait).then_some((ahead.as_secs(), in_hand))
 }
 
 impl There {
@@ -255,6 +268,7 @@ impl There {
                 || delivered("stream_seq") > floor
                 || bus::age(info, &info["created"]).is_some_and(|age| age >= MADE_LATELY),
             made: since(info),
+            set_back: set_back(info),
             config: info["config"].clone(),
         }
     }
@@ -1186,6 +1200,16 @@ pub fn shared(
         if choice.read != [durable] {
             say_left(js, stream, unit, durable, wanted, &choice.read);
         }
+        if first {
+            for there in choice.read.iter().filter_map(|name| there.get(name)) {
+                let Some((secs, count)) = there.set_back else { continue };
+                eprintln!(
+                    "[vejas] {unit}: the bus's clock was set back by {secs} s; the {count} message(s) it had in hand come again in about {} s. POST /units/start {{\"unit\": \"{unit}\", \"from\": {{\"seq\": {}}}}} runs them now",
+                    secs + ack_wait.as_secs(),
+                    there.floor + 1
+                );
+            }
+        }
         placed().insert((unit.to_string(), wanted.to_vec()), load.at);
         let tied = !alone && own.values().any(|c| c.left_by().is_some());
         if first && (tied || names_before.keys().any(|name| is_given(name))) {
@@ -1319,7 +1343,7 @@ mod tests {
                 let filters = filters.iter().map(|f| f.to_string()).collect();
                 let asked = *left != NEVER_ASKED;
                 let left = if asked { *left } else { 0 };
-                let of = There { filters, floor: *floor, given: 0, left, in_hand: 0, pulled: false, quiet: true, asked, made: None, config: Value::Null };
+                let of = There { filters, floor: *floor, given: 0, left, in_hand: 0, pulled: false, quiet: true, asked, made: None, set_back: None, config: Value::Null };
                 (name.to_string(), of)
             })
             .collect()
@@ -1383,6 +1407,20 @@ mod tests {
         assert!(There::of(&three).asked, "30 s after it was made");
         three["config"] = json!({"deliver_policy": "by_start_sequence", "opt_start_seq": 3});
         assert_eq!(There::of(&three).floor, 2, "made at 3, nothing delivered");
+    }
+
+    #[test]
+    fn a_message_in_hand_dated_ahead_of_the_bus_by_more_than_the_ack_wait_is_said() {
+        let info = |last_active: &str, in_hand: u64| {
+            json!({"ts": "2026-12-25T01:30:00Z", "num_ack_pending": in_hand, "config": {"ack_wait": 30_000_000_000u64},
+                   "delivered": {"last_active": last_active}})
+        };
+        assert_eq!(set_back(&info("2026-12-25T01:30:50Z", 2)), Some((50, 2)));
+        assert_eq!(set_back(&info("2026-12-25T01:30:50Z", 0)), None, "nothing in hand");
+        assert_eq!(set_back(&info("2026-12-25T01:30:30Z", 2)), None, "within the ack wait");
+        assert_eq!(set_back(&info("2026-12-25T01:29:00Z", 2)), None, "not ahead");
+        let nothing = json!({"ts": "2026-12-25T01:30:00Z", "num_ack_pending": 1, "config": {"ack_wait": 1}, "delivered": {}});
+        assert_eq!(set_back(&nothing), None, "no date");
     }
 
     #[test]

@@ -31,7 +31,9 @@ A singleton source takes a **lease** in a JetStream KV bucket
   same unit).
 - **release** = delete on graceful shutdown — instant handoff.
 - **failover** = the bucket's TTL (`VEJAS_LEASE_TTL_SECS`, default 10 s)
-  ages a crashed leader's lease out; a stand-by acquires.
+  ages a crashed leader's lease out; a stand-by acquires. A key that the bus
+  still keeps though nobody has renewed it for a TTL is taken over three
+  seconds later.
 
 The bucket keeps the TTL of the instance that made it, and every instance
 renews at that pace. The standalone IBM MQ and AMQP connectors take their
