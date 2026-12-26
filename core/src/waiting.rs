@@ -111,9 +111,11 @@ fn iso(nanos: i64) -> String {
 }
 
 /// The unit of each consumer in `all`: None for the consumer of a holding that
-/// nobody reads, as another one replaced it or the rule has no state any more.
+/// nobody reads, as another one replaced it or the rule has no state any more,
+/// and for one that a renamed unit left behind: it reads what comes itself.
 fn units_of(all: &[Value], declared: &[(String, String)]) -> HashMap<String, Option<String>> {
-    let mut of = HashMap::new();
+    let left_behind = all.iter().filter(|c| c["config"]["metadata"]["vejas_now"].is_string());
+    let mut of: HashMap<String, Option<String>> = left_behind.filter_map(|c| Some((c["name"].as_str()?.to_string(), None))).collect();
     for (unit, durable) in declared {
         let mine = unit_consumers(all, unit, durable);
         let newest = mine.iter().find(|c| c.holding.is_some()).map(|c| c.name.clone());
@@ -362,6 +364,16 @@ mod tests {
         let read = |all: &[Value]| units_of(all, &declared)["detect-r-1-x"].clone();
         assert_eq!(read(std::slice::from_ref(&holding)).as_deref(), Some("detect:r"));
         assert_eq!(read(&[holding, text]), None);
+    }
+
+    #[test]
+    fn a_consumer_that_a_renamed_unit_left_behind_waits_only_where_a_unit_has_its_name() {
+        let behind = serde_json::json!({"name": "flow_old", "config": {"metadata": {"vejas_text": "0 flow:old", "vejas_now": "12 flow:new"}}});
+        let read = |unit: &str, durable: &str| {
+            units_of(std::slice::from_ref(&behind), &[(unit.to_string(), durable.to_string())])["flow_old"].clone()
+        };
+        assert_eq!(read("flow:new", "flow_new"), None);
+        assert_eq!(read("flow:old", "flow_old").as_deref(), Some("flow:old"));
     }
 
     #[test]

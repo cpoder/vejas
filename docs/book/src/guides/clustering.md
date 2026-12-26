@@ -142,10 +142,9 @@ where the old one stands ([durable
 consumers](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#durable-consumers)).
 While an instance still runs the old files, its consumer stays, and both names
 run what comes, each message once for each name. The last instance that takes
-the new files removes the old consumer. Where the only instance to start found
-one of its messages in hand, it stays until the unit is loaded again: remove
-it with the `nats consumer rm` that the log gives, or a deploy taken back would
-run again what came since.
+the new files removes the old consumer. When all of them stop at once with a
+message in hand, it stays until the unit is loaded again. A deploy taken back
+goes on where the new name stopped, also when the old consumer is still there.
 
 **A rolling upgrade from an earlier release:** finish it before a subject
 changes. An earlier release changes a unit's shared durable to its own

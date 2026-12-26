@@ -670,8 +670,9 @@ e2e suites give the results they gave.
   the same goes on where it stopped; consumers made by 0.8.0 say no text until
   their unit has started once, so upgrade first and rename after. A renamed
   unit also takes the replays and the dead letters that its former names left
-  in its time, and goes on in the same way when it takes back one of them. A NATS user
-  with a list of permissions also gives `$JS.API.CONSUMER.CREATE.<stream>`,
+  in its time, and goes on in the same way when it takes back one of them, also
+  when all the instances stopped at once. A NATS user with a list of
+  permissions also gives `$JS.API.CONSUMER.CREATE.<stream>`,
   `$JS.API.CONSUMER.LIST.<stream>` and `$JS.API.CONSUMER.DELETE.<stream>.*`.
 - **Breaking, the connector crate: `Ctx` has the field `load`**
   (`durable::Load`).

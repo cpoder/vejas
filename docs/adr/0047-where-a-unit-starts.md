@@ -24,7 +24,9 @@ renamed or moved into a package.
    lines, and the unit's name. A unit that no file gives any more is known by
    its consumers that carry the new unit's text: when they read the new unit's
    subjects, it starts where they stand. They are deleted when nobody reads
-   them; while another instance may, they stay, and the log says so. The new
+   them; while another instance may, they stay, the log says so, and they say
+   which unit went on from them (`vejas_now`): a deploy taken back goes on
+   where the furthest of its names stopped, not where they were left. The new
    unit's consumers say its former names, and until when it had each
    (`vejas_was`): it takes the replays and the dead letters that those names
    left in its time, while no file gives them.
