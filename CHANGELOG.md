@@ -7,6 +7,14 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ## [Unreleased]
 
+## [0.9.1] — 2026-12-26
+
+Corrections only: an outage of the bus, a stream with a limit, and what a unit
+says as it stops. The two known limits of 0.9.0 are corrected. Nothing to change
+in a project that runs on 0.9.0, but for a NATS user with a subscribe allow-list
+(below). From 0.8, read
+[Upgrade from 0.8](https://vejas.dev/docs/guides/upgrading.html) first.
+
 ### Fixed
 
 - **A lease that nobody renews is taken over**, also when the bus dates it
@@ -30,8 +38,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   of before the bus gives it again, is a dead letter, with the reason in its
   error. This applies to a flow's failed run, to a sink that does not hold, and
   to what a flow or a sink has in hand as it stops and the stream holds no more.
-  When the bus gives it again is estimated from the wait and the pace of what
-  is in hand.
+  When the bus gives it again is estimated from the wait and from what the bus
+  holds behind it.
 - What a rule's engine lost in the minute before the rule stops is said as it
   stops.
 - An `exec-rpc` program that ends in the middle of its answer has not
@@ -1088,7 +1096,8 @@ production (NIS2 evidence collection across four EU countries).
   token; governed mode adds a distinct approval token. Path traversal
   (including symlink escape) contained and regression-tested in CI.
 
-[Unreleased]: https://github.com/cpoder/vejas/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/cpoder/vejas/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/cpoder/vejas/releases/tag/v0.9.1
 [0.9.0]: https://github.com/cpoder/vejas/releases/tag/v0.9.0
 [0.8.0]: https://github.com/cpoder/vejas/releases/tag/v0.8.0
 [0.7.0]: https://github.com/cpoder/vejas/releases/tag/v0.7.0
