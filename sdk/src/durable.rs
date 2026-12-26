@@ -398,6 +398,67 @@ struct GoesOn {
     unread: bool,
 }
 
+/// Consumers as the last of the looks at them found them.
+struct Looked {
+    /// The stream's end before that look: what is stored after it is read by
+    /// the unit that goes on, whatever the look says.
+    last_seq: u64,
+    there: Vec<There>,
+    /// Whether nobody was seen reading them ([`nobody_reads`]).
+    unread: bool,
+}
+
+/// Look every 300 ms, 3 s at most, at `consumers`, until they stand still and
+/// nothing is in hand there: an old run ends meanwhile.
+fn look(js: &JetStream, stream: &str, consumers: &[String]) -> Result<Looked, String> {
+    let (mut before, mut quiet) = (Vec::new(), 0);
+    let mut look = 0;
+    loop {
+        let last_seq = js.stream_state(stream)?.last_seq;
+        let mut there = Vec::new();
+        let mut seen = Vec::new();
+        let (mut waits, mut in_hand) = (0, 0);
+        for name in consumers {
+            let Some(info) = js.consumer_info_if_any(stream, name)? else { continue };
+            let count = |field: &str| info[field].as_u64().unwrap_or(0);
+            waits += count("num_waiting");
+            in_hand += count("num_ack_pending");
+            seen.push((info["delivered"]["consumer_seq"].as_u64(), info["ack_floor"]["stream_seq"].as_u64()));
+            there.push(There::of(&info));
+        }
+        quiet = if waits == 0 && seen == before { quiet + 1 } else { 0 };
+        before = seen;
+        look += 1;
+        if (quiet < 2 || in_hand > 0) && look <= 10 {
+            std::thread::sleep(Duration::from_millis(300));
+            continue;
+        }
+        let unread = nobody_reads(quiet > 0, in_hand, crate::lease::clustered());
+        return Ok(Looked { last_seq, there, unread });
+    }
+}
+
+/// Delete what the former names `names` of `unit` left with its text `text` and
+/// nobody reads any more: the unit read on from there, and a deploy taken back
+/// would find it and run again what came since.
+fn drop_left(js: &JetStream, stream: &str, unit: &str, durable: &str, names: &[String], text: &str) {
+    if names.is_empty() || text.is_empty() {
+        return;
+    }
+    for (of, left) in no_longer_given(js, stream, unit, durable) {
+        let consumers: Vec<String> = left.into_iter().filter(|c| c.text == text).map(|c| c.name).collect();
+        if consumers.is_empty() || !names.contains(&of) || !look(js, stream, &consumers).is_ok_and(|looked| looked.unread) {
+            continue;
+        }
+        for name in consumers {
+            match js.delete_consumer(stream, &name) {
+                Ok(()) => eprintln!("[vejas] {unit}: {name} of {of} goes, nobody reads it any more"),
+                Err(e) => eprintln!("[vejas] {unit}: the consumer {name} of {of} stays: {e}"),
+            }
+        }
+    }
+}
+
 /// Look every 300 ms, 3 s at most, at the consumers that carry the text of
 /// `unit`, left by a unit that no file gives and whose subjects `unit` has,
 /// until nothing is in hand there: the old run ends meanwhile. None where
@@ -418,43 +479,19 @@ fn goes_on(js: &JetStream, stream: &str, unit: &str, durable: &str, wanted: &[St
     left.iter().for_each(|c| add_former(&mut was, unit, former(&c.there.config)));
     add_former(&mut was, unit, [of.clone()]);
     let consumers: Vec<String> = left.into_iter().map(|c| c.name).collect();
-    let (mut before, mut quiet) = (Vec::new(), 0);
-    let mut look = 0;
-    loop {
-        // what is stored after this is read by the unit, whatever the look says
-        let last_seq = js.stream_state(stream)?.last_seq;
-        let mut there = Vec::new();
-        let mut seen = Vec::new();
-        let (mut waits, mut in_hand) = (0, 0);
-        for name in &consumers {
-            let Some(info) = js.consumer_info_if_any(stream, name)? else { continue };
-            let count = |field: &str| info[field].as_u64().unwrap_or(0);
-            waits += count("num_waiting");
-            in_hand += count("num_ack_pending");
-            seen.push((info["delivered"]["consumer_seq"].as_u64(), info["ack_floor"]["stream_seq"].as_u64()));
-            there.push(There::of(&info));
-        }
-        quiet = if waits == 0 && seen == before { quiet + 1 } else { 0 };
-        before = seen;
-        look += 1;
-        if (quiet < 2 || in_hand > 0) && look <= 10 {
-            std::thread::sleep(Duration::from_millis(300));
-            continue;
-        }
-        let read = |c: &There| if c.asked && c.left == 0 { ReadTo::End } else { ReadTo::Seq(c.floor) };
-        let readers = || there.iter().map(|c| (c.filters.as_slice(), read(c)));
-        let next = |read| match read {
-            ReadTo::End => last_seq + 1,
-            ReadTo::Seq(seq) => seq + 1,
-        };
-        let mut apart: Vec<(String, u64)> = wanted.iter().filter_map(|s| Some((s.clone(), next(read_to(s, readers())?)))).collect();
-        let Some(from) = apart.iter().map(|(_, from)| *from).min() else { return Ok(None) };
-        if apart.iter().all(|(_, at)| *at == from) {
-            apart.clear();
-        }
-        let unread = nobody_reads(quiet > 0, in_hand, crate::lease::clustered());
-        return Ok(Some(GoesOn { from, apart, of, consumers, was, unread }));
+    let Looked { last_seq, there, unread } = look(js, stream, &consumers)?;
+    let read = |c: &There| if c.asked && c.left == 0 { ReadTo::End } else { ReadTo::Seq(c.floor) };
+    let readers = || there.iter().map(|c| (c.filters.as_slice(), read(c)));
+    let next = |read| match read {
+        ReadTo::End => last_seq + 1,
+        ReadTo::Seq(seq) => seq + 1,
+    };
+    let mut apart: Vec<(String, u64)> = wanted.iter().filter_map(|s| Some((s.clone(), next(read_to(s, readers())?)))).collect();
+    let Some(from) = apart.iter().map(|(_, from)| *from).min() else { return Ok(None) };
+    if apart.iter().all(|(_, at)| *at == from) {
+        apart.clear();
     }
+    Ok(Some(GoesOn { from, apart, of, consumers, was, unread }))
 }
 
 /// Say that `unit` goes on, and delete the consumers it goes on from when
@@ -666,6 +703,7 @@ pub fn shared(
         if taken {
             continue;
         }
+        let went_on = renamed.is_some();
         if let Some(on) = renamed {
             took_over(js, stream, unit, on);
         }
@@ -684,6 +722,9 @@ pub fn shared(
         }
         if choice.read != [durable] {
             say_left(js, stream, unit, durable, wanted, &choice.read);
+        }
+        if !went_on {
+            drop_left(js, stream, unit, durable, &names_before, &load.text);
         }
         if before.is_some() {
             was().insert(unit.to_string(), names_before);
@@ -1245,6 +1286,9 @@ mod tests {
         assert_eq!(next(&third)["num_pending"], json!(0));
         assert!(js.consumer_info_if_any("T", "flow_is").unwrap().is_some(), "read by another: it stays");
         waiting.join().unwrap();
+        // the last instance has the new files: nobody reads it any more
+        reads("flow:third", &start);
+        assert!(js.consumer_info_if_any("T", "flow_is").unwrap().is_none());
         // renamed and edited: new, with its own mark
         units_given(BTreeSet::from(["flow:edited".to_string()]));
         let edited = reads("flow:edited", &Load::of(Instant::now(), "source t.a\nmore"));
