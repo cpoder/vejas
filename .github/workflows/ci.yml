@@ -296,23 +296,21 @@ jobs:
       - name: Transport invariants, on the oldest server
         run: VEJAS_BIN=core/target/debug/vejas-runtime e2e/transport/run.sh
 
+  # The end-to-end suites, in three jobs side by side, each on a runtime and a
+  # bus of its own. A new suite goes with its subject.
+  #   admission  connectors, how units are loaded and started, what an emit
+  #              carries, the book
+  #   detects    detect units and flows
+  #   doors      the runtime's HTTP server, credentials, approvals, letters,
+  #              and what the runtime says of its units
   admission:
     runs-on: ubuntu-latest
-    # a suite that waits on something that never comes fails the run in an
-    # hour, not in the six of GitHub's default
-    timeout-minutes: 60
+    # a suite that waits on something that never comes fails the run in forty
+    # minutes, not in the six hours of GitHub's default
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - name: Build the runtime
-        run: cargo build --release --manifest-path core/Cargo.toml
-      # the server as the connector-crate job installs it; the CLI as it was
-      - name: Install NATS (server + CLI)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          scripts/nats-server.sh
-          gh release download -R nats-io/natscli -p '*linux-amd64.zip' -O nc.zip
-          unzip -q nc.zip && sudo mv nats-*-linux-amd64/nats /usr/local/bin/
+      - uses: ./.github/actions/runtime
       - name: An e2e script stops on a port something already listens on (e2e/lib.sh)
         run: e2e/ports-free.sh
       - name: An e2e check reads all of its input before it answers (e2e/lib.sh)
@@ -327,10 +325,6 @@ jobs:
         run: e2e/admission/run.sh
       - name: Transport invariants (ROADMAP Phase 4)
         run: e2e/transport/run.sh
-      - name: Detect-unit invariants (ADR-0031, embedded engine)
-        run: e2e/detect/run.sh
-      - name: Detect demo — signature vs behaviour, across a kill -9
-        run: e2e/detect-demo/run.sh
       - name: Offset-resume invariant (ADR-0022, kill -9 mid-stream)
         run: e2e/offset-resume.sh
       - name: An exec unit's stop reaches its whole command, on a reload, a SIGTERM and a SIGINT
@@ -345,6 +339,70 @@ jobs:
         run: e2e/lease-handoff.sh
       - name: Documented contracts hold (ADR-0029 R7 — doc examples vs master)
         run: e2e/doc-examples.sh
+      - name: An emit the stream does not store fails its run
+        run: e2e/emit-stored.sh
+      - name: A poll and a timer keep their schedule over a restart
+        run: e2e/polls-keep-schedule.sh
+      - name: A flow sees its message as it came (ADR-0039)
+        run: e2e/message-as-sent.sh
+      - name: Two versions of a unit each read their own subjects, and lose none (ADR-0020)
+        run: VEJAS_BIN=core/target/release/vejas-runtime e2e/subject-change.sh
+      - name: mqtt-in reads what its session kept, and each instance's mqtt-out has its own session (ADR-0025)
+        run: e2e/mqtt.sh
+      - name: An emit carries a key, headers, a time and an id that drops a replay's duplicate (ADR-0042, ADR-0043)
+        run: e2e/emit-options.sh
+      - name: What a message carries is masked where it is shown and sent only where a sink says (ADR-0042, ADR-0043)
+        run: e2e/emit-carriage.sh
+      - name: Docs book builds (broken includes fail here, not on deploy)
+        run: |
+          curl -sL https://github.com/rust-lang/mdBook/releases/download/v0.5.4/mdbook-v0.5.4-x86_64-unknown-linux-gnu.tar.gz | tar xz
+          ./mdbook build docs/book
+
+  detects:
+    runs-on: ubuntu-latest
+    # a suite that waits on something that never comes fails the run in forty
+    # minutes, not in the six hours of GitHub's default
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/runtime
+      - name: Detect-unit invariants (ADR-0031, embedded engine)
+        run: e2e/detect/run.sh
+      - name: Detect demo — signature vs behaviour, across a kill -9
+        run: e2e/detect-demo/run.sh
+      - name: A flow owns its failures and its duplicates (ADR-0039)
+        run: e2e/flow-owns-failures.sh
+      - name: Two deployments on one bus keep their own leases, state and letters
+        run: e2e/two-deployments.sh
+      - name: A flow holds its source while a system is down (ADR-0040)
+        run: e2e/flow-holds.sh
+      - name: The runs of a flow's message are counted, and one that ends the process becomes a dead letter (ADR-0015)
+        run: e2e/flow-runs.sh
+      - name: A detect unit's engine losses are counted and said
+        run: e2e/detect-losses.sh
+      - name: A detect unit takes an event's time from its message's record time (ADR-0044 point 4)
+        run: e2e/detect-record-time.sh
+      - name: A detect unit reads a bus stream made again from its first message, and keeps its state
+        run: e2e/detect-remade.sh
+      - name: A detect unit whose consumer is deleted starts again, and takes its last snapshot as it stops
+        run: e2e/detect-lifecycle.sh
+      - name: A detect unit counts silence by the bus's clock, over a bus out of reach, a stop, a kill -9 and a clock that is ahead
+        run: e2e/detect-silence.sh
+      - name: A detect unit reads each event once and raises each alert once, over lost deliveries, kills, a rule put back, a stream cut back and a purge
+        run: e2e/detect-position.sh
+      - name: Two runtimes run one detect unit with state under its lease, through a stop, a kill -9 and a frozen holder, and lose no match (ADR-0020)
+        run: e2e/detect-lease.sh
+      - name: A detect unit with state keeps every match when its lease bucket is made again, starts where its readers got to, keeps one snapshot or two when it stands still, and a stateless one runs where consumers cannot be listed (ADR-0020)
+        run: e2e/detect-lease-bucket.sh
+
+  doors:
+    runs-on: ubuntu-latest
+    # a suite that waits on something that never comes fails the run in forty
+    # minutes, not in the six hours of GitHub's default
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/runtime
       - name: Path traversal contained (ADR-0029 R7 — F1 regression)
         run: e2e/security-traversal.sh
       - name: Write gate holds across verbs (ADR-0029 R7 — Finding A regression)
@@ -404,55 +462,13 @@ jobs:
         run: e2e/bus-down.sh
       - name: A flow invokes a service that answers from an HTTP API (ADR-0032)
         run: e2e/invoke-http.sh
-      - name: An emit the stream does not store fails its run
-        run: e2e/emit-stored.sh
       - name: The http connectors keep credentials out of logs and dead letters, and follow no redirect
         run: e2e/http-connectors-secrets.sh
-      - name: A poll and a timer keep their schedule over a restart
-        run: e2e/polls-keep-schedule.sh
-      - name: A flow sees its message as it came (ADR-0039)
-        run: e2e/message-as-sent.sh
-      - name: A flow owns its failures and its duplicates (ADR-0039)
-        run: e2e/flow-owns-failures.sh
-      - name: Two deployments on one bus keep their own leases, state and letters
-        run: e2e/two-deployments.sh
       - name: A public runtime serves the console's reads and nothing else (ADR-0041)
         run: e2e/public-mode.sh
-      - name: A flow holds its source while a system is down (ADR-0040)
-        run: e2e/flow-holds.sh
-      - name: The runs of a flow's message are counted, and one that ends the process becomes a dead letter (ADR-0015)
-        run: e2e/flow-runs.sh
       - name: A sink holds its messages while its system is down (ADR-0040)
         run: e2e/sink-holds.sh
       - name: What the stream lets go of before a unit read it is said
         run: e2e/what-waits.sh
       - name: A unit that fails says so, and says when it works again (e2e/unit-health.sh)
         run: BIN=core/target/release/vejas-runtime e2e/unit-health.sh
-      - name: Two versions of a unit each read their own subjects, and lose none (ADR-0020)
-        run: VEJAS_BIN=core/target/release/vejas-runtime e2e/subject-change.sh
-      - name: mqtt-in reads what its session kept, and each instance's mqtt-out has its own session (ADR-0025)
-        run: e2e/mqtt.sh
-      - name: A detect unit's engine losses are counted and said
-        run: e2e/detect-losses.sh
-      - name: A detect unit takes an event's time from its message's record time (ADR-0044 point 4)
-        run: e2e/detect-record-time.sh
-      - name: A detect unit reads a bus stream made again from its first message, and keeps its state
-        run: e2e/detect-remade.sh
-      - name: A detect unit whose consumer is deleted starts again, and takes its last snapshot as it stops
-        run: e2e/detect-lifecycle.sh
-      - name: A detect unit counts silence by the bus's clock, over a bus out of reach, a stop, a kill -9 and a clock that is ahead
-        run: e2e/detect-silence.sh
-      - name: A detect unit reads each event once and raises each alert once, over lost deliveries, kills, a rule put back, a stream cut back and a purge
-        run: e2e/detect-position.sh
-      - name: Two runtimes run one detect unit with state under its lease, through a stop, a kill -9 and a frozen holder, and lose no match (ADR-0020)
-        run: e2e/detect-lease.sh
-      - name: A detect unit with state keeps every match when its lease bucket is made again, starts where its readers got to, keeps one snapshot or two when it stands still, and a stateless one runs where consumers cannot be listed (ADR-0020)
-        run: e2e/detect-lease-bucket.sh
-      - name: An emit carries a key, headers, a time and an id that drops a replay's duplicate (ADR-0042, ADR-0043)
-        run: e2e/emit-options.sh
-      - name: What a message carries is masked where it is shown and sent only where a sink says (ADR-0042, ADR-0043)
-        run: e2e/emit-carriage.sh
-      - name: Docs book builds (broken includes fail here, not on deploy)
-        run: |
-          curl -sL https://github.com/rust-lang/mdBook/releases/download/v0.5.4/mdbook-v0.5.4-x86_64-unknown-linux-gnu.tar.gz | tar xz
-          ./mdbook build docs/book
