@@ -115,6 +115,9 @@ way back.
   connector the agent writes while another file comes to wait is written and
   not run, and the answer says `not_running`. What to change: to correct a
   unit that does not start, correct its file on the disk, then `POST /reload`.
+- **A renamed flow runs its own values.** The version of a file that is gone,
+  and that no unit runs, is evicted, after ten minutes in a cluster: the log,
+  the audit record and `/evictions` say that its file is gone.
 - **A proposal masks what the code gives a credential's name** (`apiToken =
   "…"`, `TOKEN = "…" + ""`, an f-string), in its change as a constant is, and
   no proposal changes it. `GET /proposals` and `vejas_proposals` give

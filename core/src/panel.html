@@ -3132,8 +3132,12 @@ async function pollEvictions() {
     const el = $('#banner');
     EVICTED = JSON.stringify(evs);
     if (!evs.length || EVICTED === CLOSED) { el.hidden = true; return; }
-    const flows = uniq(evs.map(e => e.flow));
-    el.innerHTML = `${icon('alert')}<p><b>A change made live here was replaced by a deploy.</b> ${flows.map(f => `<code>${esc(f)}</code>`).join(', ')} now ${flows.length > 1 ? 'run' : 'runs'} the version from git. The replaced change is kept in the version history ({{VERSIONS}}) and can be made live again on the new version.</p><button class="btn small quiet" type="button" data-act="close-banner" aria-label="Close">×</button>`;
+    const of = gone => uniq(evs.filter(e => (e.reason === 'file-gone') === gone).map(e => e.flow));
+    const named = l => l.map(f => `<code>${esc(f)}</code>`).join(', ');
+    const flows = of(false), gone = of(true);
+    const replaced = flows.length ? `<b>A change made live here was replaced by a deploy.</b> ${named(flows)} now ${flows.length > 1 ? 'run' : 'runs'} the version from git. The replaced change is kept in the version history ({{VERSIONS}}) and can be made live again on the new version.` : '';
+    const lost = gone.length ? ` <b>The file of ${named(gone)} is gone,</b> and the value set live went with it.` : '';
+    el.innerHTML = `${icon('alert')}<p>${replaced}${lost}</p><button class="btn small quiet" type="button" data-act="close-banner" aria-label="Close">×</button>`;
     el.hidden = false;
   } catch {}
 }

@@ -157,7 +157,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 connectors::ack_wait(),
                 one_at_a_time.then_some(1),
                 &|| Ok(None),
-                &vejas_connector::durable::Load::of(handle.loaded, &src),
+                &vejas_connector::durable::Load::of(handle.loaded, &baseline),
             )?
             .remove(0);
             let sub = js.pull_durable(&stream, &durable, Some(&source))?;

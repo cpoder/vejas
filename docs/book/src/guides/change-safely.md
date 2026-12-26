@@ -154,7 +154,9 @@ such a version writes a version. Until such an instance has read the
 versions, it shows the files.
 
 A version is kept under its flow's file path, hashed, so two files never
-share one. Reading a flow's version changes nothing: time travel, the canary
+share one. A renamed file runs its own values: the version of the former path
+is evicted once no instance's unit runs it (after ten minutes in a cluster),
+and the log, the audit record and `/evictions` say that its file is gone. Reading a flow's version changes nothing: time travel, the canary
 and the proposal queue read it and leave it, and so does a flow as it
 starts. An eviction is written to the audit stream (`<stream>_AUDIT`, kind
 `overlay-evicted`).

@@ -1217,20 +1217,39 @@ fn evict_waiting(registry: &Registry, root: &Path, js: &bus::JetStream, store: &
         let waits = versions::said_over(root, path, &handle.text().ok()?).ok()?.1?;
         Some((unit_rel(root, path)?, waits.revision))
     });
+    // and those whose file is gone
+    let run = flows.iter().filter(|handle| !handle.stop.load(Ordering::SeqCst));
+    let run: HashSet<String> = run.filter_map(|handle| unit_rel(root, &handle.spec.path)).collect();
+    // a file that cannot be asked about is on the disk
+    let on_disk = |file: &str| !matches!(root.join(file).try_exists(), Ok(false));
+    let gone = versions::orphaned(versions::held_versions(), on_disk, &run);
     let after = versions::evict_after(cluster::clustered());
-    for (file, revision) in waiting.due(seen.collect(), Instant::now(), after) {
+    let seen = seen.chain(gone.iter().cloned()).collect();
+    for (file, revision) in waiting.due(seen, Instant::now(), after) {
         let unit = flow_proc_name(root, &root.join(&file));
-        let Some(runs) = flows.iter().find(|handle| handle.spec.name == unit).and_then(|handle| handle.text().ok()) else { continue };
-        let Ok(on_file) = fs::read_to_string(root.join(&file)) else { continue };
+        let is_gone = gone.iter().any(|(gone, _)| *gone == file);
+        let on_file = match fs::read_to_string(root.join(&file)) {
+            Ok(text) => text,
+            Err(_) if is_gone => String::new(),
+            Err(_) => continue,
+        };
         let Ok((_, versions::Outcome::Stale { parent, baseline, revision: now }, _)) =
             versions::resolve_source_at(store, &file, &on_file)
         else {
             continue;
         };
-        if now == revision && versions::superseded(&parent, &runs, &on_file) && versions::evict(store, &file, &unit, revision, &parent, &baseline, now_secs()) {
+        if !is_gone {
+            let runs = flows.iter().find(|handle| handle.spec.name == unit).and_then(|handle| handle.text().ok());
+            if !runs.is_some_and(|runs| versions::superseded(&parent, &runs, &on_file)) {
+                continue;
+            }
+        }
+        let baseline = (!is_gone).then_some(baseline.as_str());
+        if now == revision && versions::evict(store, &file, &unit, revision, &parent, baseline, now_secs()) {
+            let (reason, why) = versions::evicted_as(baseline);
             let record = json!({
                 "ts": now_secs(), "actor": "eviction",
-                "unit": unit, "kind": "overlay-evicted", "reason": "superseded",
+                "unit": unit, "kind": "overlay-evicted", "reason": reason, "why": why,
                 "file": file, "parent": parent, "baseline": baseline, "instance": lease::instance_id(),
             });
             if let Err(why) = connectors::to_audit(js, &unit, &record) {
