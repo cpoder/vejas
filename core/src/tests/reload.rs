@@ -744,3 +744,37 @@ fn a_rule_that_does_not_load_waits_for_a_reload() {
     unit().stop.store(true, Ordering::SeqCst);
     let _ = fs::remove_dir_all(&root);
 }
+
+/// A package's switch that is not the loaded one is not taken by a write of
+/// one of its files, and a write of a file that is not there says so.
+#[test]
+fn a_write_takes_no_switch_and_misses_no_file() {
+    let root = std::env::temp_dir().join(format!("vejas-write-switch-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("packages/p/flows")).unwrap();
+    let hi = root.join("packages/p/flows/hi.vjs");
+    let switch = root.join("packages/p/package.vjs");
+    fs::write(&hi, "source \"vx.hi\"\nLEVEL = 1\n").unwrap();
+    fs::write(&switch, "ENABLED = false\n").unwrap();
+    let registry = Registry::default();
+    reload_now(&registry, &root);
+    let save = || write_file(&registry, &root, &hi, "source \"vx.new\"\n", None, "test");
+    // loaded off, and on in the file: the write would start the package
+    fs::write(&switch, "ENABLED = true\n").unwrap();
+    assert!(own_units(&registry, &root, std::slice::from_ref(&hi)).is_empty());
+    let Refused(code, why) = save().expect_err("refused");
+    assert!(code == 409 && why.contains("flow:p:hi"), "{code} {why}");
+    // a write under way of the switch holds the units of its folder
+    assert!(units_of(&registry, &root, std::slice::from_ref(&switch)).contains("flow:p:hi"));
+    assert_eq!(fs::read_to_string(&hi).unwrap(), "source \"vx.hi\"\nLEVEL = 1\n");
+
+    let none = "packages/p/flows/none.vjs";
+    for answer in [
+        set_literal_now(&registry, &root, none, "LEVEL", None, &json!(2), None, "test"),
+        rollback_literal(&registry, &root, none, "LEVEL", None, "test"),
+    ] {
+        let Refused(code, why) = answer.expect_err("refused");
+        assert_eq!((code, why), (404, format!("there is no {none}")));
+    }
+    fs::remove_dir_all(&root).unwrap();
+}

@@ -105,6 +105,9 @@ pub(crate) static STARTED: std::sync::LazyLock<Instant> = std::sync::LazyLock::n
 /// that each reads what the others publish.
 static LOADED: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// The packages that did not run at the last reload of each root.
+static SWITCHES: Mutex<BTreeMap<PathBuf, HashMap<PathBuf, Result<bool, String>>>> = Mutex::new(BTreeMap::new());
+
 pub(crate) fn load_moment() -> Instant {
     LOADED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).unwrap_or(*STARTED)
 }
@@ -1233,35 +1236,63 @@ fn evict_waiting(registry: &Registry, root: &Path, js: &bus::JetStream, store: &
     for (file, revision) in waiting.due(seen, Instant::now(), after) {
         let unit = flow_proc_name(root, &root.join(&file));
         let is_gone = gone.iter().any(|(gone, _)| *gone == file);
-        let on_file = match fs::read_to_string(root.join(&file)) {
-            Ok(text) => text,
-            Err(_) if is_gone => String::new(),
-            Err(_) => continue,
-        };
-        let Ok((_, versions::Outcome::Stale { parent, baseline, revision: now }, _)) =
-            versions::resolve_source_at(store, &file, &on_file)
-        else {
-            continue;
-        };
-        if !is_gone {
-            let runs = flows.iter().find(|handle| handle.spec.name == unit).and_then(|handle| handle.text().ok());
-            if !runs.is_some_and(|runs| versions::superseded(&parent, &runs, &on_file)) {
-                continue;
-            }
-        }
-        let baseline = (!is_gone).then_some(baseline.as_str());
-        if now == revision && versions::evict(store, &file, &unit, revision, &parent, baseline, now_secs()) {
-            let (reason, why) = versions::evicted_as(baseline);
-            let record = json!({
-                "ts": now_secs(), "actor": "eviction",
-                "unit": unit, "kind": "overlay-evicted", "reason": reason, "why": why,
-                "file": file, "parent": parent, "baseline": baseline, "instance": lease::instance_id(),
-            });
-            if let Err(why) = connectors::to_audit(js, &unit, &record) {
-                audit_unwritten(&unit, &record, &why);
-            }
+        let runs = flows.iter().find(|handle| handle.spec.name == unit).and_then(|handle| handle.text().ok());
+        let _one = EVICTING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        evict_one(root, js, store, &file, revision, runs, is_gone);
+    }
+}
+
+/// Held from the delete of a version to its audit record, so that no value
+/// written meanwhile is recorded between the two: a rollback reads an eviction
+/// as the end of the promotes before it.
+static EVICTING: Mutex<()> = Mutex::new(());
+
+/// Evict the version `revision` of `file` and audit it, when it was made from
+/// another file than the one there, and `runs`, the text of its flow, is that
+/// file's. The caller holds [`EVICTING`].
+fn evict_one(root: &Path, js: &bus::JetStream, store: &bus::Kv, file: &str, revision: u64, runs: Option<Arc<str>>, is_gone: bool) {
+    let unit = flow_proc_name(root, &root.join(file));
+    let on_file = match fs::read_to_string(root.join(file)) {
+        Ok(text) => text,
+        Err(_) if is_gone => String::new(),
+        Err(_) => return,
+    };
+    let Ok((_, versions::Outcome::Stale { parent, baseline, revision: now }, _)) =
+        versions::resolve_source_at(store, file, &on_file)
+    else {
+        return;
+    };
+    if !is_gone && !runs.is_some_and(|runs| versions::superseded(&parent, &runs, &on_file)) {
+        return;
+    }
+    let baseline = (!is_gone).then_some(baseline.as_str());
+    if now == revision && versions::evict(store, file, &unit, revision, &parent, baseline, now_secs()) {
+        let (reason, why) = versions::evicted_as(baseline);
+        let record = json!({
+            "ts": now_secs(), "actor": "eviction",
+            "unit": unit, "kind": "overlay-evicted", "reason": reason, "why": why,
+            "file": file, "parent": parent, "baseline": baseline, "instance": lease::instance_id(),
+        });
+        if let Err(why) = connectors::to_audit(js, &unit, &record) {
+            audit_unwritten(&unit, &record, &why);
         }
     }
+}
+
+/// Before a value is written to the file at `path`, on one instance: a version
+/// that waits for that file, made from another, is evicted and recorded now,
+/// not by the watch after the value. A bus that does not answer changes nothing.
+pub(crate) fn evict_before_a_value(registry: &Registry, root: &Path, path: &Path) {
+    if cluster::clustered() {
+        return;
+    }
+    let _one = EVICTING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (Some(file), Ok((_, Some(waits)))) = (unit_rel(root, path), versions::said_of(root, path)) else { return };
+    let url = vejas_connector::bus_url!();
+    let Some(js) = bus::connect(&url).ok().map(|bus| bus.jetstream()) else { return };
+    let Ok(store) = versions::open_store(&js) else { return };
+    let flow = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&flow_proc_name(root, path)).cloned();
+    evict_one(root, &js, &store, &file, waits.revision, flow.and_then(|flow| flow.text().ok()), false);
 }
 
 /// Watch VEJAS_VERSIONS for promotes/evictions, keep the table of what it
@@ -1791,14 +1822,40 @@ pub(crate) fn unless_waiting(
     Err(format!("{}{more}", names[..names.len().min(10)].join(", ")))
 }
 
-/// The names of the units that `files` give, or gave when they were loaded.
+/// The units that a write of `files` replaces, so that they do not stand in its
+/// way: those of the unit files. None of a package whose switch is not the one
+/// loaded: the write's reload would put it on or off.
+pub(crate) fn own_units(registry: &Registry, root: &Path, files: &[PathBuf]) -> HashSet<String> {
+    let now = packages_not_running(root);
+    let held = SWITCHES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let loaded = held.get(root);
+    let own: Vec<PathBuf> = files
+        .iter()
+        .filter(|file| file.file_name().is_none_or(|name| name != "package.vjs"))
+        .filter(|file| {
+            // packages/<pkg>/<flows|connectors|detects>/<file>
+            let Some(dir) = file.parent().and_then(Path::parent) else { return true };
+            now.get(dir) == loaded.and_then(|loaded| loaded.get(dir))
+        })
+        .cloned()
+        .collect();
+    drop(held);
+    units_of(registry, root, &own)
+}
+
+/// The names of the units that `files` give, or gave when they were loaded: of
+/// a `package.vjs`, those of its folder, on or off.
 pub(crate) fn units_of(registry: &Registry, root: &Path, files: &[PathBuf]) -> HashSet<String> {
     let loaded: Vec<Spec> = {
         let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         reg.values().map(|handle| handle.spec.clone()).collect()
     };
-    let all = loaded.into_iter().chain(scan_all(root));
-    all.filter(|spec| files.contains(&spec.path)).map(|spec| spec.name).collect()
+    let all = loaded.into_iter().chain(scan_packages(root, &HashMap::new()));
+    let switched = |spec: &Spec| {
+        let dir = spec.path.parent().and_then(Path::parent);
+        dir.is_some_and(|dir| files.contains(&dir.join("package.vjs")))
+    };
+    all.filter(|spec| files.contains(&spec.path) || switched(spec)).map(|spec| spec.name).collect()
 }
 
 /// What became of units just made or started again: those that run, those
@@ -1870,6 +1927,7 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
     // before any unit starts: a reference that clashes resolves for none
     know_secrets(root);
     let not_running = packages_not_running(root);
+    SWITCHES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(root.to_path_buf(), not_running.clone());
     let all = scan_packages(root, &not_running);
     let not_loaded = unloaded(&all, &not_running);
     // the files of a package that is switched off still give their units

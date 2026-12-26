@@ -65,7 +65,8 @@ fi
 command -v node > /dev/null || { echo "node is needed: the panel's own script is run" >&2; exit 1; }
 S=$(mktemp -d); R=$(mktemp -d)
 RT=""; NP=""
-trap 'kill $RT $NP 2>/dev/null; wait $RT $NP 2>/dev/null; rm -rf "$S" "$R"' EXIT
+PP=""
+trap 'kill $RT $NP $PP 2>/dev/null; wait $RT $NP $PP 2>/dev/null; rm -rf "$S" "$R"' EXIT
 fail=0
 ok(){ echo "  ✓ $1"; }
 ko(){ echo "  ✗ $1"; fail=1; }
@@ -478,7 +479,7 @@ await after();
 const replayAll = {asked: page.ASKED.at(-1), body: page.BODIES.at(-1), said: page.TOASTS.at(-1)};
 const at = key => shown.indexOf(`data-key="${key}"`);
 process.stdout.write(JSON.stringify({
-  big_count: big.includes('<span class="count">1,000</span>'), big_line: big.includes('The newest 200 of 1,000 are below.'),
+  big_count: big.includes('<span class="count" id="dl-count">1,000</span>'), big_line: big.includes('The newest 200 of 1,000 are below.'),
   big_buttons: big.includes('Replay all 1,000</button>') && big.includes('Discard all 1,000</button>'), arrived, oldestKept, purge, replayAll,
   card_id: drawn.includes(`data-key="p-${A.id}"`) && drawn.includes(`<code>${A.id}</code>`),
   early, dl_early: dlEarly,
@@ -607,6 +608,25 @@ held flow:race "$ID" "$SHA"
 level 8
 echo '# deployed' >> "$R/flows/over.vjs"
 held flow:over "$ID" "$SHA"
+
+echo "── a file replaced while its approval is made is not written over"
+level 9
+PX="$S/px"; mkdir -p "$PX"
+# the approval's claim is held 2 s on its way to the bus, after the file was read
+echo '[{"name":"claim","subject":"$KV.VEJAS_PROPOSALS.*","contains":"\"status\":\"approving\"","action":"delay","secs":2}]' > "$PX/rules.json"
+python3 e2e/nats-proxy.py "$PX" "${NATS##*:}" 2> "$S/proxy.err" & PP=$!
+for _ in $(seq 100); do [ -s "$PX/port" ] && break; sleep 0.1; done
+kill $RT; wait $RT 2>/dev/null
+NATS="nats://127.0.0.1:$(cat "$PX/port")" start
+approve "$ID" "{\"diff_sha256\":\"$SHA\"}" > "$S/code" & AP=$!
+for _ in $(seq 100); do grep -q '^claim ' "$PX/fired" 2>/dev/null && break; sleep 0.1; done
+sed -i 's/^LABEL = "deployed"$/LABEL = "copied"/' "$R/flows/race.vjs"
+wait $AP
+grep -q 'the file changed while it was being approved' "$S/body" && grep -q '^LABEL = "copied"$' "$R/flows/race.vjs" \
+  && ! grep -q '^LEVEL = 9$' "$R/flows/race.vjs" && [ "$(fetch "$ID")" = failed ] \
+  && ok "nothing is written ($(cat "$S/code")), and the proposal failed" || ko "approved over a new file: $(cat "$S/code") $(head -c 300 "$S/body")"
+kill $RT $PP; wait $RT $PP 2>/dev/null
+start
 
 echo "── the panel proposes over HTTP what vejas_propose takes, and a person approves it"
 printf '# flow: asked\nsource "vx.asked.in"\nLIMIT = 500\nemit "vx.asked.out", {limit: LIMIT}\n' > "$R/flows/asked.vjs"
@@ -970,14 +990,11 @@ ONE=$'source "vx.over.in"\nLEVEL = 1\nemit "vx.over.out", {level: LEVEL}\n'
 TWO=$'source "vx.over.in"\nLEVEL = 1\n# as written whole\nemit "vx.over.out", {level: LEVEL}\n'
 printf '%s' "$ONE" > "$R/flows/over.vjs"
 reload
-# the flow ran a version of the file this one replaces: it is evicted within a
-# second, which the audit records, and what is written next is after that record
-for _ in $(seq 50); do
-  nats -s "$NATS" stream get VEJAS_AUDIT --last-for vxaudit.flow_over --json 2>/dev/null \
-    | python3 -c 'import base64, json, sys; sys.exit(json.loads(base64.b64decode(json.load(sys.stdin)["data"]))["kind"] != "overlay-evicted")' 2>/dev/null \
-    && break
-  sleep 0.1
-done
+# right after the deploy and its reload, while the version may still wait
+C=$(post /surface/set '{"file": "flows/over.vjs", "name": "LEVEL", "value": 3}')
+D=$(post /surface/rollback '{"file": "flows/over.vjs", "name": "LEVEL"}')
+[ "$C $D" = "200 200" ] && grep -q '^LEVEL = 1$' "$R/flows/over.vjs" \
+  && ok "a value after a deploy, then its rollback: the deploy's value is back" || ko "after a deploy: $C $D $(head -c 200 "$S/body")"
 C=$(post /surface/set '{"file": "flows/over.vjs", "name": "LEVEL", "value": 2}')
 [ "$C" = 200 ] || ko "the promote before the whole write: $C $(head -c 200 "$S/body")"
 READ=$(curl -s "$H/file?path=flows/over.vjs" | python3 -c 'import json, sys; print(json.load(sys.stdin)["hash"])')

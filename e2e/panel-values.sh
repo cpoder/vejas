@@ -82,7 +82,7 @@ const line = name => one(new RegExp('^const ' + name + ' = [\\s\\S]*?;$', 'm'));
 const all = page.split('\n'), from = prefix => all.findIndex(l => l.startsWith(prefix));
 const said = [
   'const SECRET_KEY_PATTERN = "password|token|secret|authorization";', 'const icon = () => "";',
-  ...['esc', 'uniq', 'plural', 'show', 'trunc', 'savedSays', 'unitRuns', 'rowTime'].map(line),
+  ...['esc', 'uniq', 'plural', 'show', 'trunc', 'waitsSays', 'savedSays', 'unitRuns', 'rowTime'].map(line),
   all.slice(from('const keyAsRead = '), from('const masked = ') + 1).join('\n'),
   one(/^const clock = [\s\S]*?\n};$/m), line('when'),
   ...['unitStatus', 'emitSummary', 'diffValues', 'diffLine', 'waitsLine', 'unitMarks', 'changedUnits', 'foundLine', 'cutLine', 'unreadLine', 'rankOf', 'messagesOf', 'flowLevels', 'rowHtml', 'stillHeld', 'reviewDelta'].map(fn),
@@ -134,13 +134,15 @@ for (const [name, unit, runs] of [
   ['stopped', {status: 'stopped'}, false],
   ['restarting', {status: 'restarting'}, false],
   ['still starting', {status: 'starting'}, false],
+  ['that waits for the run it replaces', {status: 'waiting'}, false],
   ['with no unit', null, false],
 ]) is('a unit ' + name + (runs ? ' runs' : ' does not run'), P.unitRuns(unit), runs);
 is('a unit by its file from the root, the shorter of two, or by its whole path',
   ['connectors/a.vjs', 'packages/p/connectors/a.vjs', '/w/connectors/a.vjs', 'connectors/b.vjs'].map(f => P.unitStatus(f)?.file ?? null),
   ['/w/connectors/a.vjs', '/w/packages/p/connectors/a.vjs', '/w/connectors/a.vjs', null]);
-is('live only when it runs', [P.savedSays('X', 'flow', true), P.savedSays('X', 'flow', false)],
-  ['X is live. The flow reloaded.', 'X is saved. The flow does not run: see its page.']);
+is('live only when it runs', [true, false, 'waits'].map(runs => P.savedSays('X', 'flow', runs)),
+  ['X is live. The flow reloaded.', 'X is saved. The flow does not run: see its page.',
+   'X is saved. The flow takes it once the run it replaces has ended.']);
 const events = n => Array.from({length: n}, (_, i) => ({trace_id: String(i)}));
 is('of fifty events found, twenty are listed', P.foundLine({traces: events(20), found: 50}, 'X'), '20 of 50 events that mention “X”, the newest first');
 is('all of them listed', P.foundLine({traces: events(3), found: 3}, 'X'), '3 events mention “X”');
@@ -156,5 +158,42 @@ is('how far the list goes', P.keptLine(''), 'The runtime keeps at hand the last 
 const drawn = {proposals: new Map(), dlq: new Set([3, 4]), upTo: 4};
 const fresh = seqs => P.reviewDelta(drawn, {proposals: [], dlq: seqs.map(seq => ({seq})), letters: 9}).fresh;
 is('a letter that enters from below is not new, one past the last is', [fresh([4, 3, 2]), fresh([5, 4, 3])], [0, 1]);
-process.exit(failed);
+// what is said of a unit that waits, after a silence, and of letters handled elsewhere
+const later = new Function('S', 'typed', 'on', [
+  'let SHOWN = {page: "flow", arg: "a"}, R = SHOWN, PAGE = {file: "flows/a.vjs"}, SEEN = on.seen, REVIEW = on.review;',
+  'const DRAWN_ONCE = ["flow"], typing = () => typed, sayNothing = () => {}, markMap = () => {}, markUnit = () => {};',
+  'const loadCore = async () => { SEEN = S.topo; }, render = async () => on.drawn++, sayChanged = () => on.said++;',
+  'const pollReview = () => {}, pollEvents = () => {}, pollEvictions = () => {}, getJSON = async () => S.topo;',
+  'const $ = q => on.page[q];',
+  ...['unitRuns', 'waitsSays', 'unitOfRoute', 'unitsRun', 'counted', 'drawnFrom'].map(line),
+  ...['unitStatus', 'changedUnits', 'unitMarks', 'runsNow', 'approvedSays', 'codeSays', 'lettersLeft', 'answers'].map(fn),
+  'return {runsNow, approvedSays, codeSays, lettersLeft, answers};',
+].join('\n'));
+(async () => {
+  const flow = (status, loaded) => ({flows: [unit('/r/flows/a.vjs', loaded, {name: 'flow:a', status})], connectors: []});
+  const waits = later({topo: flow('waiting', '1')}, false, {});
+  is('a unit that still waits is said to', [await waits.runsNow('flows/a.vjs'), await waits.codeSays('flows/a.vjs'),
+    await waits.approvedSays({outcome: 'applied', proposal: {payload: {file: 'flows/a.vjs'}}})],
+    ['waits', 'The code is saved. The flow takes it once the run it replaces has ended.',
+     'Approved. The flow takes it once the run it replaces has ended.']);
+  for (const [name, typed, loaded, want] of [
+    ['something typed and the file changed: said', true, '2', [0, 1]],
+    ['something typed and the file as drawn: nothing', true, '1', [0, 0]],
+    ['nothing typed: drawn again', false, '2', [1, 0]],
+  ]) {
+    const on = {seen: flow('running', '1'), drawn: 0, said: 0};
+    await later({topo: flow('running', loaded)}, typed, on).answers();
+    is('after a silence, ' + name, [on.drawn, on.said], want);
+  }
+  const button = () => ({lastChild: {textContent: ''}, disabled: false});
+  const on = {review: {letters: 1}, page: {'#dl-count': {}, '[data-path="/dlq/replay"]:not([data-seq])': button(),
+    '[data-path="/dlq/purge"]:not([data-seq])': button()}};
+  const shown = () => Object.values(on.page).map(e => [e.textContent ?? e.lastChild.textContent, e.disabled]);
+  later({}, false, on).lettersLeft();
+  is('one letter left', shown(), [['1', undefined], ['Replay all', false], ['Discard all', false]]);
+  on.review.letters = 0;
+  later({}, false, on).lettersLeft();
+  is('none left: the buttons for all are off', shown().slice(1), [['Replay all', true], ['Discard all', true]]);
+  process.exit(failed);
+})();
 JS

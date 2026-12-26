@@ -270,7 +270,7 @@ pub(crate) fn generate_connector(root: &Path, prompt: &str, actor: &str) -> Resu
 /// not run.
 pub(crate) fn run_generated(registry: &Registry, root: &Path, mut answer: Value) -> Value {
     let path = PathBuf::from(answer["file"].as_str().unwrap_or(""));
-    let own = units_of(registry, root, std::slice::from_ref(&path));
+    let own = own_units(registry, root, std::slice::from_ref(&path));
     match unless_waiting(registry, root, vec![path.clone()], |name| !own.contains(name)) {
         Ok(writing) => {
             let (_, started, _) = reload(registry, root);
@@ -457,7 +457,7 @@ fn already_there(slug: &str) -> String {
 
 /// Make the package `pkg_dir` of `files` at once: written [`aside`], and the
 /// folder then renamed.
-fn put_whole(root: &Path, slug: &str, pkg_dir: &Path, files: &[(PathBuf, String)]) -> Result<(), String> {
+fn put_whole(root: &Path, slug: &str, pkg_dir: &Path, files: &[(PathBuf, String)], force: bool) -> Result<(), String> {
     let tmp = aside(root, slug);
     // one request at a time writes it, so what is there as one begins is what
     // a stop left
@@ -475,7 +475,11 @@ fn put_whole(root: &Path, slug: &str, pkg_dir: &Path, files: &[(PathBuf, String)
     written.and_then(|()| fs::rename(&tmp, pkg_dir)).map_err(|e| {
         let _ = fs::remove_dir_all(&tmp);
         // another request made the package meanwhile
-        if pkg_dir.exists() { already_there(slug) } else { e.to_string() }
+        match pkg_dir.exists() {
+            true if force => format!("package {slug:?} was made meanwhile: try again"),
+            true => already_there(slug),
+            false => e.to_string(),
+        }
     })
 }
 
@@ -521,13 +525,13 @@ pub(crate) fn provision(
         return Err(format!("template {template:?} is empty").into());
     }
     let targets: Vec<PathBuf> = rendered.iter().map(|(rel, _)| pkg_dir.join(rel)).collect();
-    let own = units_of(registry, root, &targets);
+    let own = own_units(registry, root, &targets);
     let writing = refuse_unreloaded(registry, root, targets, |name| !own.contains(name))?;
     // a new package takes its name with all its files in it; one that is there
     // is written over, file by file
     let new = !pkg_dir.exists();
     if new {
-        put_whole(root, slug, &pkg_dir, &rendered)?;
+        put_whole(root, slug, &pkg_dir, &rendered, force)?;
     }
     let mut created = Vec::new();
     for (rel, body) in &rendered {

@@ -295,6 +295,14 @@ pub(crate) fn file_hash(text: &str) -> String {
     review::sha256_hex(text)
 }
 
+/// That there is a file at `path`, else why not (404 at the doors).
+pub(crate) fn there(root: &Path, path: &Path) -> Result<(), String> {
+    match path.is_file() {
+        true => Ok(()),
+        false => Err(format!("there is no {}", relative_to(root, path))),
+    }
+}
+
 /// A change made over what was read: `baseline` is the hash of the text the
 /// caller was given, when it names one. 409 when the file says something else
 /// now, with its hash. The caller holds the file's `decision_lock`.
@@ -348,7 +356,7 @@ pub(crate) fn write_file(
         // what is wrong in the request is said first, the state of the disk
         // last; the file's own text is replaced, so its own unit may wait
         outside_the_root_package(root, path)?;
-        let own = units_of(registry, root, std::slice::from_ref(&path.to_path_buf()));
+        let own = own_units(registry, root, std::slice::from_ref(&path.to_path_buf()));
         let writing = refuse_unreloaded(registry, root, vec![path.to_path_buf()], |name| !own.contains(name))?;
         write_recorded(root, path, text, FILE_WRITTEN, actor)?;
         (warnings, writing)
@@ -507,6 +515,7 @@ fn set_literal_held(
     }
     let path = guard_path(root, file).ok_or_else(|| Refused(400, "path not allowed".into()))?;
     outside_the_root_package(root, &path)?;
+    there(root, &path).map_err(|why| Refused(404, why))?;
     let _writing = refuse_unreloaded(registry, root, vec![path.clone()], |_| true)?;
     let src = fs::read_to_string(&path).map_err(|e| Refused(500, e.to_string()))?;
     as_read(baseline, file_hash(&src))?;
@@ -520,6 +529,7 @@ fn set_literal_held(
     no_new_credential(&src, &new_src)?;
     checked_edit(root, &path, &src, &new_src, name)?;
     let rel = unit_rel(root, &path).ok_or("path not allowed")?;
+    evict_before_a_value(registry, root, &path);
     write_whole(&path, &new_src).map_err(|e| Refused(500, e))?;
     let pair = paired(&new_src, name, key.as_str());
     let promote = Promote { file: &rel, name, key: &key, before: before.as_ref(), after: value, actor, parent: None, takes_back: None, pair };
@@ -560,6 +570,7 @@ fn promote_version(
     actor: &str,
 ) -> Result<Value, Refused> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
+    there(root, &path).map_err(|why| Refused(404, why))?;
     overlay_refusal(root, file)?;
     let rel = unit_rel(root, &path).ok_or("path not allowed")?;
     let baseline = fs::read_to_string(&path).map_err(|e| e.to_string())?;
@@ -822,6 +833,7 @@ pub(crate) fn rollback_literal(
 ) -> Result<Value, Refused> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
     let rel = unit_rel(root, &path).ok_or("path not allowed")?;
+    there(root, &path).map_err(|why| Refused(404, why))?;
     let unit = flow_proc_name(root, &path);
     let versioned = cluster::clustered() || flow_runs_version(root, file);
     if versioned {
@@ -886,7 +898,10 @@ pub(crate) fn rollback_literal(
             }
         }
         Some(store) => write_version((registry, root), &js, store, &rel, &unit, &on_file, &back.source, at, &promote)?,
-        None => write_whole(&path, &back.source)?,
+        None => {
+            evict_before_a_value(registry, root, &path);
+            write_whole(&path, &back.source)?
+        }
     }
     record_promote(root, &promote, Some(rollback::ROLLED_BACK));
     if store.is_none() {
