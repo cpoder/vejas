@@ -2457,7 +2457,7 @@ pub fn given_again_in(wait: Duration, behind: u64, most: usize, this: Duration, 
 
 /// Whether a stream filled as `fill` lets go of its message at `seq`, stored at
 /// `stored`, before `wait` is over. An age limit says when. A limit in
-/// messages or bytes does not: once half reached, the message is taken to have
+/// messages or bytes does not: once a tenth reached, the message is taken to have
 /// left the time to fill the room at the pace the stream filled so far, and
 /// the time between the first message held and it; what comes may come faster
 /// than that, hence twice the wait.
@@ -2478,9 +2478,9 @@ fn lets_go(fill: &Fill, seq: u64, stored: Option<i64>, wait: Duration) -> bool {
     }
     let Some(first) = fill.state.first_stored else { return false };
     let span = i128::from(fill.at.saturating_sub(first).max(0));
-    // how long what is left of a limit takes to fill, once it is half reached
+    // how long what is left of a limit takes to fill, once a tenth of it is reached
     let room = |held: u64, max: Option<u64>| {
-        let max = max.filter(|&max| held > 0 && held >= max.div_ceil(2))?;
+        let max = max.filter(|&max| held > 0 && held >= max.div_ceil(10))?;
         Some(span * i128::from(max.saturating_sub(held)) / i128::from(held))
     };
     let room = [room(fill.state.messages, fill.max_msgs), room(fill.bytes, fill.max_bytes)];
@@ -4461,14 +4461,17 @@ mod tests {
         assert!(!asked(counted(100), 4));
         assert!(asked(sized(1000), 5));
         assert!(!asked(sized(1000), 4));
-        // half reached: 40 s more to fill the room as it filled, 50 s in all
+        // half full: 40 s more to fill the room as it filled, 50 s in all
         assert!(asked(counted(200), 25));
         assert!(!asked(counted(200), 24));
         assert!(asked(sized(2000), 25));
         assert!(!asked(sized(2000), 24));
-        // under half
-        assert!(!asked(counted(201), 3600));
-        assert!(!asked(sized(2001), 3600));
+        // a tenth reached: 360 s more to fill the room, 370 s in all
+        assert!(asked(counted(1000), 185));
+        assert!(!asked(counted(1000), 184));
+        // under a tenth
+        assert!(!asked(counted(1001), 3600));
+        assert!(!asked(sized(10001), 3600));
         // of two limits, the one nearer to its end
         assert!(asked(Fill { max_bytes: Some(1000), ..counted(200) }, 5));
         // a stream that filled over 30 days
