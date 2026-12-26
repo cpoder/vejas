@@ -23,8 +23,9 @@ renamed or moved into a package.
    its consumers that carry the new unit's text: when they read the new unit's
    subjects, it starts where they stand. They are deleted when nobody reads
    them; while another instance may, they stay, and the log says so. The new
-   unit's consumers say its former names (`vejas_was`): it takes the replays
-   and the dead letters of those names while no file gives them.
+   unit's consumers say its former names, and until when it had each
+   (`vejas_was`): it takes the replays and the dead letters that those names
+   left in its time, while no file gives them.
 3. **The past is asked for.** `POST /units/start` gives a flow, a sink or a
    rule without state what its subjects hold from the first message, a
    sequence or a time on.

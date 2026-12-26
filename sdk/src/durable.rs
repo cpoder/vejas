@@ -91,47 +91,62 @@ pub fn units_given(units: BTreeSet<String>) {
     *GIVEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(units);
 }
 
-/// The names that each unit of this process had before, as its consumers say
-/// them (`vejas_was`).
-static WAS: Mutex<BTreeMap<String, Vec<String>>> = Mutex::new(BTreeMap::new());
+/// The names that a unit had before, and until when each: seconds of the bus's
+/// clock, None while an instance may still run that name.
+type Former = BTreeMap<String, Option<u64>>;
 
-fn was() -> std::sync::MutexGuard<'static, BTreeMap<String, Vec<String>>> {
+/// The former names of each unit of this process, as its consumers say them
+/// (`vejas_was`).
+static WAS: Mutex<BTreeMap<String, Former>> = Mutex::new(BTreeMap::new());
+
+fn was() -> std::sync::MutexGuard<'static, BTreeMap<String, Former>> {
     WAS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The former names that the consumer of this config says for its unit.
-fn former(config: &Value) -> Vec<String> {
-    config["metadata"]["vejas_was"].as_str().and_then(|list| serde_json::from_str(list).ok()).unwrap_or_default()
+fn former(config: &Value) -> Former {
+    config["metadata"]["vejas_was"].as_str().and_then(|said| serde_json::from_str(said).ok()).unwrap_or_default()
 }
 
-/// Add to the former names of `unit` those of `more` that it lacks.
-fn add_former(names: &mut Vec<String>, unit: &str, more: impl IntoIterator<Item = String>) {
-    for name in more {
-        if name != unit && !names.contains(&name) {
-            names.push(name);
-        }
+/// Add to the former names of `unit` those of `more`, each until the later of
+/// the times said.
+fn add_former(names: &mut Former, unit: &str, more: Former) {
+    for (name, until) in more.into_iter().filter(|(name, _)| name != unit) {
+        let had = names.entry(name).or_default();
+        *had = (*had).max(until);
     }
 }
 
-/// The `vejas_was` of a consumer: a JSON list, None where there is no name.
-fn listed(names: &[String]) -> Option<String> {
-    (!names.is_empty()).then(|| Value::from(names).to_string())
+/// The `vejas_was` of a consumer: a JSON object, None where there is no name.
+fn listed(names: &Former) -> Option<String> {
+    (!names.is_empty()).then(|| serde_json::json!(names).to_string())
+}
+
+/// The second that ends the present one by the bus's clock, by this machine's
+/// where the bus says no time.
+fn this_second(js: &JetStream, stream: &str) -> u64 {
+    let now = js.stream_clock(stream).ok().flatten().unwrap_or_else(std::time::SystemTime::now);
+    now.duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs() + 1)
 }
 
 fn is_given(unit: &str) -> bool {
     GIVEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|given| given.contains(unit))
 }
 
-/// Whether `unit` answers to `name`: it had it, and no file gives it now.
-pub(crate) fn answers_to(unit: &str, name: &str) -> bool {
-    was().get(unit).is_some_and(|names| names.iter().any(|n| n == name)) && !is_given(name)
-}
-
-/// The unit that was `name`, where no file gives `name` any more.
-pub fn now_called(name: &str) -> Option<String> {
+/// The unit that was `name` when something was stored under that name, `stored`
+/// nanoseconds after 1970: of those that had it, the first to leave it since.
+/// None where a file gives `name`.
+pub fn now_called(name: &str, stored: Option<i64>) -> Option<String> {
+    if is_given(name) {
+        return None;
+    }
+    let stored = stored.map_or(0, |nanos| u64::try_from(nanos / 1_000_000_000).unwrap_or(0));
     let was = was();
-    let had = |(unit, names): &(&String, &Vec<String>)| is_given(unit) && names.iter().any(|n| n == name);
-    (!is_given(name)).then(|| was.iter().find(had).map(|(unit, _)| unit.clone())).flatten()
+    let had = |(unit, names): (&String, &Former)| {
+        let until = names.get(name)?.unwrap_or(u64::MAX);
+        (stored <= until && is_given(unit)).then(|| (until, unit.clone()))
+    };
+    was.iter().filter_map(had).min().map(|(_, unit)| unit)
 }
 
 /// What the names [`of_subject`] gives for `durable` begin with.
@@ -386,16 +401,29 @@ fn nobody_reads(quiet: bool, in_hand: u64, clustered: bool) -> bool {
 
 /// Where a renamed unit goes on.
 struct GoesOn {
+    /// The first sequence of the subject that stands the least far.
     from: u64,
-    /// Where each subject stands, when they do not all stand at one place.
-    apart: Vec<(String, u64)>,
+    /// The first sequence of each subject.
+    each: Vec<(String, u64)>,
     /// The unit whose text it has, and that unit's consumers.
     of: String,
     consumers: Vec<String>,
-    /// The former names of the unit that goes on: those of `of`, then `of`.
-    was: Vec<String>,
+    /// The former names of the unit that goes on: those of `of`, and `of`.
+    was: Former,
     /// Whether nobody was seen reading them.
     unread: bool,
+}
+
+impl GoesOn {
+    /// Whether all the subjects stand at one place.
+    fn together(&self) -> bool {
+        self.each.iter().all(|(_, from)| *from == self.from)
+    }
+
+    /// The first sequence of a consumer of `subjects`.
+    fn first_of(&self, subjects: &[String]) -> u64 {
+        self.each.iter().filter(|(subject, _)| subjects.contains(subject)).map(|(_, from)| *from).min().unwrap_or(self.from)
+    }
 }
 
 /// Consumers as the last of the looks at them found them.
@@ -440,16 +468,18 @@ fn look(js: &JetStream, stream: &str, consumers: &[String]) -> Result<Looked, St
 
 /// Delete what the former names `names` of `unit` left with its text `text` and
 /// nobody reads any more: the unit read on from there, and a deploy taken back
-/// would find it and run again what came since.
-fn drop_left(js: &JetStream, stream: &str, unit: &str, durable: &str, names: &[String], text: &str) {
+/// would find it and run again what came since. The unit had that name until
+/// now.
+fn drop_left(js: &JetStream, stream: &str, unit: &str, durable: &str, names: &mut Former, text: &str) {
     if names.is_empty() || text.is_empty() {
         return;
     }
     for (of, left) in no_longer_given(js, stream, unit, durable) {
         let consumers: Vec<String> = left.into_iter().filter(|c| c.text == text).map(|c| c.name).collect();
-        if consumers.is_empty() || !names.contains(&of) || !look(js, stream, &consumers).is_ok_and(|looked| looked.unread) {
+        if consumers.is_empty() || !names.contains_key(&of) || !look(js, stream, &consumers).is_ok_and(|looked| looked.unread) {
             continue;
         }
+        add_former(names, unit, Former::from([(of.clone(), Some(this_second(js, stream)))]));
         for name in consumers {
             match js.delete_consumer(stream, &name) {
                 Ok(()) => eprintln!("[vejas] {unit}: {name} of {of} goes, nobody reads it any more"),
@@ -475,23 +505,20 @@ fn goes_on(js: &JetStream, stream: &str, unit: &str, durable: &str, wanted: &[St
     // of several, the one that read furthest
     let found = no_longer_given(js, stream, unit, durable).into_iter().filter_map(same);
     let Some((of, left)) = found.max_by_key(|(_, left)| left.iter().map(|c| c.there.floor).min()) else { return Ok(None) };
-    let mut was = Vec::new();
+    let mut was = Former::new();
     left.iter().for_each(|c| add_former(&mut was, unit, former(&c.there.config)));
-    add_former(&mut was, unit, [of.clone()]);
     let consumers: Vec<String> = left.into_iter().map(|c| c.name).collect();
     let Looked { last_seq, there, unread } = look(js, stream, &consumers)?;
+    add_former(&mut was, unit, Former::from([(of.clone(), unread.then(|| this_second(js, stream)))]));
     let read = |c: &There| if c.asked && c.left == 0 { ReadTo::End } else { ReadTo::Seq(c.floor) };
     let readers = || there.iter().map(|c| (c.filters.as_slice(), read(c)));
     let next = |read| match read {
         ReadTo::End => last_seq + 1,
         ReadTo::Seq(seq) => seq + 1,
     };
-    let mut apart: Vec<(String, u64)> = wanted.iter().filter_map(|s| Some((s.clone(), next(read_to(s, readers())?)))).collect();
-    let Some(from) = apart.iter().map(|(_, from)| *from).min() else { return Ok(None) };
-    if apart.iter().all(|(_, at)| *at == from) {
-        apart.clear();
-    }
-    Ok(Some(GoesOn { from, apart, of, consumers, was, unread }))
+    let each: Vec<(String, u64)> = wanted.iter().filter_map(|s| Some((s.clone(), next(read_to(s, readers())?)))).collect();
+    let Some(from) = each.iter().map(|(_, from)| *from).min() else { return Ok(None) };
+    Ok(Some(GoesOn { from, each, of, consumers, was, unread }))
 }
 
 /// Say that `unit` goes on, and delete the consumers it goes on from when
@@ -553,7 +580,7 @@ pub fn start_again(js: &JetStream, stream: &str, unit: &str, durable: &str, thei
     let subjects: BTreeSet<String> = theirs.iter().flat_map(|info| bus::filters_of(&info["config"])).collect();
     let subjects: Vec<String> = subjects.into_iter().collect();
     let mark = theirs.iter().find_map(|info| info["config"]["metadata"]["vejas_text"].as_str());
-    let mut was = Vec::new();
+    let mut was = Former::new();
     theirs.iter().for_each(|info| add_former(&mut was, unit, former(&info["config"])));
     let was = listed(&was);
     let mut metadata: Vec<(&str, &str)> = mark.map(|mark| ("vejas_text", mark)).into_iter().collect();
@@ -576,6 +603,14 @@ pub fn start_again(js: &JetStream, stream: &str, unit: &str, durable: &str, thei
     Ok(js.consumer_info(stream, durable)?["num_pending"].as_u64().unwrap_or(0))
 }
 
+/// The load after which each unit of this process, by its name and the subjects
+/// it reads, found where it reads them.
+static PLACED: Mutex<BTreeMap<(String, Vec<String>), Instant>> = Mutex::new(BTreeMap::new());
+
+fn placed() -> std::sync::MutexGuard<'static, BTreeMap<(String, Vec<String>), Instant>> {
+    PLACED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// What a unit was told once: the permission it lacks.
 static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
@@ -584,9 +619,10 @@ static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// Those that are not there are made, with `ack_wait` (zero: the server's)
 /// and `max_ack_pending` (None: the server's). `start` is asked only when one
 /// is to be made: the first sequence that the unit has not read by another
-/// account, a rule's snapshots. A unit that has nothing on the bus, and no
-/// such account, goes on where a renamed one stopped ([`goes_on`]), or starts
-/// with what was stored after it was loaded (`load`).
+/// account, a rule's snapshots. Where there is no such account, what is to be
+/// made goes on where a renamed unit stopped ([`goes_on`]), if there is one; a
+/// unit that has nothing on the bus starts else with what was stored after it
+/// was loaded (`load`).
 ///
 /// A bus that does not answer is an error: nothing is made of a consumer
 /// that was not heard of.
@@ -651,31 +687,36 @@ pub fn shared(
                 ask(&mut there, name)?;
             }
             let mut start = start()?;
-            if start.is_none() && there.is_empty() {
+            if start.is_none() {
                 renamed = goes_on(js, stream, unit, durable, wanted, &load.text)?;
-                start = match &renamed {
-                    Some(on) => Some(on.from),
-                    None => {
-                        new = Some(starts_at(js, stream, load.at)?);
-                        new
-                    }
-                };
+                if there.is_empty() && renamed.is_none() {
+                    new = Some(starts_at(js, stream, load.at)?);
+                    start = new;
+                }
             }
-            // what came since the load is still to be read on a new subject
-            let end = if there.is_empty() { last_seq } else { last_seq.min(starts_at(js, stream, load.at)?.saturating_sub(1)) };
+            // what came since the load is still to be read on a new subject,
+            // until the unit has read it: a consumer that goes later was removed
+            let since_load = !there.is_empty() && placed().get(&(unit.to_string(), wanted.to_vec())) != Some(&load.at);
+            let end = if since_load { last_seq.min(starts_at(js, stream, load.at)?.saturating_sub(1)) } else { last_seq };
             choice = choose(durable, wanted, &there, end, start);
-            // a durable for all would read again what one subject had read further
-            if let Some(on) = renamed.as_ref().filter(|on| !on.apart.is_empty()) {
-                let own = |(subject, from): &(String, u64)| Make { name: of_subject(durable, subject), subjects: vec![subject.clone()], from: Some(*from) };
-                choice.make = on.apart.iter().map(own).collect();
-                choice.read = choice.make.iter().map(|make| make.name.clone()).collect();
+            if let Some(on) = &renamed {
+                // a durable for all would read again what one subject had read further
+                if there.is_empty() && !on.together() {
+                    choice.read = wanted.iter().map(|subject| of_subject(durable, subject)).collect();
+                    let own = |(name, subject): (&String, &String)| Make { name: name.clone(), subjects: vec![subject.clone()], from: None };
+                    choice.make = choice.read.iter().zip(wanted).map(own).collect();
+                }
+                for make in &mut choice.make {
+                    make.from = Some(on.first_of(&make.subjects));
+                }
             }
         }
         // the names the unit had before, which every consumer made for it says
         let mut names_before = was().get(unit).cloned().unwrap_or_default();
         there.values().for_each(|there| add_former(&mut names_before, unit, former(&there.config)));
-        if let Some(on) = &renamed {
-            add_former(&mut names_before, unit, on.was.iter().cloned());
+        match &renamed {
+            Some(on) => add_former(&mut names_before, unit, on.was.clone()),
+            None => drop_left(js, stream, unit, durable, &mut names_before, &load.text),
         }
         let before = listed(&names_before);
         let mut taken = false;
@@ -703,7 +744,6 @@ pub fn shared(
         if taken {
             continue;
         }
-        let went_on = renamed.is_some();
         if let Some(on) = renamed {
             took_over(js, stream, unit, on);
         }
@@ -716,19 +756,18 @@ pub fn shared(
             if let Some(e) = filters_differ(durable, name, &there.filters, wanted) {
                 return Err(e);
             }
-            if let Err(e) = tune(js, stream, name, &there.config, ack_wait, max_ack_pending, mark) {
+            let says: Vec<(&str, &str)> = [("vejas_text", mark), ("vejas_was", before.as_deref())].into_iter().filter_map(|(key, says)| Some((key, says?))).collect();
+            if let Err(e) = tune(js, stream, name, &there.config, ack_wait, max_ack_pending, &says) {
                 eprintln!("[vejas] {unit}: {name} keeps its ack wait and its pending limit: {e}");
             }
         }
         if choice.read != [durable] {
             say_left(js, stream, unit, durable, wanted, &choice.read);
         }
-        if !went_on {
-            drop_left(js, stream, unit, durable, &names_before, &load.text);
-        }
         if before.is_some() {
             was().insert(unit.to_string(), names_before);
         }
+        placed().insert((unit.to_string(), wanted.to_vec()), load.at);
         return Ok(choice.read);
     }
     Err(refused)
@@ -744,7 +783,7 @@ fn filters_differ(durable: &str, name: &str, filters: &[String], wanted: &[Strin
 }
 
 /// Give the consumer `name`, whose config is `config`, the ack wait, the
-/// pending limit and the `mark` asked for, when it has others. Its subjects
+/// pending limit and what its metadata `says`, when it has others. Its subjects
 /// stay.
 fn tune(
     js: &JetStream,
@@ -753,18 +792,18 @@ fn tune(
     config: &Value,
     ack_wait: Duration,
     max_ack_pending: Option<i64>,
-    mark: Option<&str>,
+    says: &[(&str, &str)],
 ) -> Result<(), String> {
     let wait = if ack_wait.is_zero() { SERVER_ACK_WAIT } else { ack_wait }.as_nanos() as u64;
     let pending = max_ack_pending.unwrap_or(SERVER_MAX_ACK_PENDING);
-    let marked = mark.is_none_or(|mark| config["metadata"]["vejas_text"] == mark);
-    if marked && config["ack_wait"].as_u64() == Some(wait) && config["max_ack_pending"].as_i64() == Some(pending) {
+    let said = says.iter().all(|(key, says)| config["metadata"][*key] == *says);
+    if said && config["ack_wait"].as_u64() == Some(wait) && config["max_ack_pending"].as_i64() == Some(pending) {
         return Ok(());
     }
     let mut config = config.clone();
     config["ack_wait"] = Value::from(wait);
-    if let Some(mark) = mark {
-        config["metadata"]["vejas_text"] = Value::from(mark);
+    for (key, says) in says {
+        config["metadata"][*key] = Value::from(*says);
     }
     match max_ack_pending {
         Some(max) => config["max_ack_pending"] = Value::from(max),
@@ -781,7 +820,7 @@ fn tune(
 /// (ADR-0040): its subjects stay.
 pub fn one_at_a_time(js: &JetStream, stream: &str, name: &str, ack_wait: Duration) -> Result<(), String> {
     let info = js.consumer_info(stream, name)?;
-    tune(js, stream, name, &info["config"], ack_wait, Some(1), None)
+    tune(js, stream, name, &info["config"], ack_wait, Some(1), &[])
 }
 
 fn say_refused(unit: &str, stream: &str) {
@@ -1168,6 +1207,11 @@ mod tests {
         publish("t.b");
         let both = reads("flow:n", &["t.a", "t.b"], &loaded);
         assert_eq!(waits(&both[1]), 1, "what came since the load, and nothing older");
+        // removed by hand, it is made again at the stream's end
+        js.delete_consumer("T", &both[1]).unwrap();
+        assert_eq!(reads("flow:n", &["t.a", "t.b"], &loaded), both);
+        assert_eq!(waits(&both[1]), 0);
+        publish("t.b");
         // subjects that stand apart are taken over each at its own place
         (0..3).for_each(|_| publish("t.a"));
         take("flow_n");
@@ -1199,7 +1243,7 @@ mod tests {
             let load = Load::of(Instant::now(), source);
             shared(&js, "T", unit, &unit.replace(':', "_"), &texts(subjects), Duration::ZERO, None, &|| Ok(None), &load).unwrap()
         };
-        let says = |name: &str| former(&js.consumer_info("T", name).unwrap()["config"]);
+        let says = |name: &str| former(&js.consumer_info("T", name).unwrap()["config"]).into_keys().collect::<Vec<_>>();
         reads("flow:v1", &["t.a"], "source t.a");
         reads("flow:v2", &["t.a"], "source t.a");
         reads("flow:v3", &["t.a"], "source t.a");
@@ -1214,14 +1258,68 @@ mod tests {
         js.publish_replay("t.a", "event", &Untraced, "flow:v1", Some(1)).unwrap();
         let replay = js.pull_durable("T", "flow_v3", None).unwrap().round_within(1, Duration::from_secs(1)).unwrap().next().unwrap();
         assert!(!replay.replay_elsewhere("flow:v3") && replay.replay_elsewhere("flow:other"));
-        assert_eq!(now_called("flow:v1").as_deref(), Some("flow:v3"));
+        assert_eq!(now_called("flow:v1", None).as_deref(), Some("flow:v3"));
         // unless a file gives that name again: a new unit under it has its own
         units_given(BTreeSet::from(["flow:v1".to_string(), "flow:v3".to_string()]));
         assert!(replay.replay_elsewhere("flow:v3"));
-        assert_eq!(now_called("flow:v1"), None);
+        assert_eq!(now_called("flow:v1", None), None);
         // given back its first name
         reads("flow:v1", &["t.a", "t.b"], "source t.a\nsource t.b");
         assert_eq!(says("flow_v1"), texts(&["flow:v2", "flow:v3"]));
+    }
+
+    #[test]
+    fn a_former_name_is_of_the_unit_that_had_it_then() {
+        let _one = ONE_INSTANCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        units_given(BTreeSet::from(["flow:n1", "flow:n2"].map(String::from)));
+        let had = |unit: &str, until| was().insert(unit.into(), Former::from([("flow:n".to_string(), until)]));
+        let of = |secs: i64| now_called("flow:n", Some(secs * 1_000_000_000));
+        had("flow:n1", Some(100));
+        had("flow:n2", Some(200));
+        assert_eq!((of(90).as_deref(), of(150).as_deref()), (Some("flow:n1"), Some("flow:n2")));
+        assert_eq!(of(250), None, "it was another unit's since");
+        had("flow:n2", None);
+        assert_eq!(of(250).as_deref(), Some("flow:n2"), "an instance may still run that name");
+        units_given(BTreeSet::from(["flow:n1".to_string()]));
+        assert_eq!(of(150), None);
+    }
+
+    #[test]
+    #[ignore]
+    fn consumer_of_a_unit_renamed_back_goes_on_where_the_other_name_stopped() {
+        let _one = ONE_INSTANCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = bus::live::Server::start();
+        let js = bus::connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&bus::StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        let publish = |subject: &str, count: usize| (0..count).for_each(|_| js.publish(subject, "x".to_string()).map(|_| ()).unwrap());
+        let reads = |unit: &str, subject: &str| {
+            units_given(BTreeSet::from([unit.to_string()]));
+            let load = Load::of(Instant::now(), subject);
+            shared(&js, "T", unit, &unit.replace(':', "_"), &texts(&[subject]), Duration::ZERO, None, &|| Ok(None), &load).unwrap().remove(0)
+        };
+        let take = |name: &str, count: usize| {
+            let puller = js.pull_durable("T", name, None).unwrap();
+            puller.round_within(count, Duration::from_secs(1)).unwrap().for_each(|message| message.ack().unwrap());
+        };
+        // whether something comes on the subject that the unit read first
+        for (unit, other, busy) in [("flow:a", "flow:b", false), ("flow:c", "flow:d", true)] {
+            let (first, second) = (format!("t.{unit}.1"), format!("t.{unit}.2"));
+            let own = reads(unit, &first);
+            publish(&first, 1);
+            take(&own, 1);
+            let of_second = reads(unit, &second);
+            publish(&second, 3);
+            take(&of_second, 3);
+            publish(&first, usize::from(busy));
+            // renamed, and back with messages that nobody read
+            let renamed = reads(other, &second);
+            publish(&second, 5);
+            take(&renamed, 3);
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(reads(unit, &second), of_second);
+            assert_eq!(js.consumer_info("T", &of_second).unwrap()["num_pending"], json!(2), "busy: {busy}");
+            assert!(js.consumer_info_if_any("T", &renamed).unwrap().is_none() && js.consumer_info_if_any("T", &own).unwrap().is_some());
+        }
     }
 
     #[test]
@@ -1285,10 +1383,13 @@ mod tests {
         let third = reads("flow:third", &start);
         assert_eq!(next(&third)["num_pending"], json!(0));
         assert!(js.consumer_info_if_any("T", "flow_is").unwrap().is_some(), "read by another: it stays");
+        let until = || former(&next(&third)["config"])["flow:is"];
+        assert_eq!(until(), None);
         waiting.join().unwrap();
         // the last instance has the new files: nobody reads it any more
         reads("flow:third", &start);
         assert!(js.consumer_info_if_any("T", "flow_is").unwrap().is_none());
+        assert!(until().is_some());
         // renamed and edited: new, with its own mark
         units_given(BTreeSet::from(["flow:edited".to_string()]));
         let edited = reads("flow:edited", &Load::of(Instant::now(), "source t.a\nmore"));
