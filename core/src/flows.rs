@@ -188,7 +188,9 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             // How often a message that comes back ran.
             let counted = Runs::of(&js);
             // What settling a run needs of this flow.
+            let round_so_far = std::cell::Cell::new(RoundSoFar { first: Instant::now(), messages: 0, most: 1 });
             let unit = Unit {
+                round: &round_so_far,
                 handle: &handle,
                 file: &code_file,
                 version: &flow_version,
@@ -287,7 +289,10 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         break;
                     };
                     fetched += 1;
-                    first_at.get_or_insert_with(Instant::now);
+                    let first = *first_at.get_or_insert_with(Instant::now);
+                    // two rounds at most: the one it runs and the one ahead
+                    let most = if one_by_one { 1 } else { 2 * bus::PULL_BATCH };
+                    round_so_far.set(RoundSoFar { first, messages: fetched, most });
                     // Which message the flow has in hand, for its supervisor to
                     // read if it panics (`MessageGuard`), and what gives it
                     // back then: from here until its run is settled.
@@ -643,9 +648,10 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             // a message the bus could not give again is a
                             // dead letter at this run
                             let again_in = failure.as_ref().map_or_else(connectors::redelivered_after, |f| f.delay);
+                            let took = Duration::from_secs_f64(secs);
                             let let_go = runs < MAX_DELIVERIES
                                 && !spent
-                                && js.lets_go_within(&stream, mark.seq, mark.stored, again_in);
+                                && js.lets_go_within(&stream, mark.seq, mark.stored, round_so_far.get().again_in(&msg, again_in, took));
                             let e = match let_go {
                                 true => format!("{e}: the stream lets go of it before its next run"),
                                 false => e,
@@ -1068,6 +1074,26 @@ impl Message {
             budget::not_crowded();
             json!({"emits": [], "error": "not JSON: a dead letter, since this version does not read `unreadable`"})
         }
+    }
+}
+
+/// What a flow took of its round so far.
+#[derive(Clone, Copy)]
+pub(crate) struct RoundSoFar {
+    /// When the first message of the round came, and how many came since.
+    first: Instant,
+    messages: usize,
+    /// The most messages the flow takes at once.
+    most: usize,
+}
+
+impl RoundSoFar {
+    /// When the flow is given `msg` again, given back to come after `wait` once
+    /// its run took `took` ([`bus::given_again_in`]).
+    fn again_in(self, msg: &bus::Message, wait: Duration, took: Duration) -> Duration {
+        let behind = msg.delivery().map_or(0, |d| d.more);
+        let mean = self.first.elapsed() / u32::try_from(self.messages).unwrap_or(u32::MAX).max(1);
+        bus::given_again_in(wait, behind, self.most, took, mean)
     }
 }
 

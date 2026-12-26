@@ -300,6 +300,8 @@ impl Ctx {
             drop(taken);
             let whole = began.0.elapsed();
             let mut requests = requests.into_iter();
+            // the time of one message of the batch
+            let one = whole / u32::try_from(hand.queue.len()).unwrap_or(u32::MAX).max(1);
             let mut at = 0;
             for became in settled {
                 let Some(pending) = hand.queue.get_mut(at) else { break };
@@ -308,7 +310,7 @@ impl Ctx {
                 match became {
                     Settled::Sent(answer) => hand.settle(at, Became::Sent(answer), latency),
                     Settled::Failed(failed) => {
-                        if !hand.failed(at, failed, delay, latency) {
+                        if !hand.failed(at, failed, delay, latency, one) {
                             break;
                         }
                     }
@@ -556,6 +558,11 @@ struct Hand<'a> {
     /// The subject of a message that came and is not of this sink's: its
     /// consumer was given another subject, and the unit starts again.
     foreign: Option<String>,
+    /// The most it takes into its hand, when the delivery of what it holds
+    /// began, and how many messages left the hand since.
+    most: usize,
+    began: Instant,
+    done: u32,
 }
 
 impl<'a> Hand<'a> {
@@ -568,7 +575,8 @@ impl<'a> Hand<'a> {
         leaves_out: Option<&'a LeavesOut<'a>>,
     ) -> Hand<'a> {
         let (said, queue, kept, settled) = (Said::default(), VecDeque::new(), Arc::new(InHand::start()), pull::Settled::default());
-        Hand { ctx, js, durable, subject, sends, leaves_out, said, queue, kept, settled, foreign: None }
+        let (most, began, done) = (1, Instant::now(), 0);
+        Hand { ctx, js, durable, subject, sends, leaves_out, said, queue, kept, settled, foreign: None, most, began, done }
     }
 
     /// Whether the unit runs and what is in hand is its own.
@@ -592,11 +600,13 @@ impl<'a> Hand<'a> {
         let (says, alive) = (format!("[{}]", self.ctx.name), self.alive());
         let holder = self.ctx.holder(self.js, self.durable, &says, &alive);
         // while the bus is away its state says so, with nothing in hand too
+        self.most = most.max(1);
         while holder.ready() || self.ctx.alive() {
-            let filled = self.fill(most.max(1), most_bytes, &mut rounds, more);
+            let filled = self.fill(self.most, most_bytes, &mut rounds, more);
             // those that come again come as the bus took them back
             self.queue.make_contiguous().sort_unstable_by_key(Pending::stream_seq);
             if !self.queue.is_empty() && holder.ready() {
+                (self.began, self.done) = (Instant::now(), 0);
                 deliver(&mut self)?;
             }
             filled?;
@@ -719,9 +729,10 @@ impl<'a> Hand<'a> {
     /// The message at `at` failed, and the sink does not hold for it: a dead
     /// letter when no delivery can change it, its deliveries are spent or the
     /// stream lets go of it before the next one, else back to the bus for a
-    /// while. False when the unit stopped before its
+    /// while. `one`: the time of one message, which says when the next delivery
+    /// is ([`bus::given_again_in`]). False when the unit stopped before its
     /// letter was written, or the message is its own no more.
-    fn failed(&mut self, at: usize, failed: Failed, delay: Duration, latency: Duration) -> bool {
+    fn failed(&mut self, at: usize, failed: Failed, delay: Duration, latency: Duration, one: Duration) -> bool {
         if !self.kept.ours() {
             return false;
         }
@@ -735,7 +746,11 @@ impl<'a> Hand<'a> {
             Failed::Answered { .. } => Duration::ZERO,
         };
         let back = back_in(delivered, delay).max(after);
-        let lets_go = |d: &bus::Delivery| self.js.lets_go_within(&self.ctx.stream, d.stream_seq, d.stored, back);
+        let mean = self.began.elapsed() / (self.done + 1);
+        let lets_go = |d: &bus::Delivery| {
+            let again = bus::given_again_in(back, d.more, self.most, one, mean);
+            self.js.lets_go_within(&self.ctx.stream, d.stream_seq, d.stored, again)
+        };
         if pending.delivery.as_ref().is_some_and(lets_go) {
             return self.letter(at, Because::LetGo, latency, None);
         }
@@ -824,6 +839,7 @@ impl<'a> Hand<'a> {
     /// is told. `note`: the hold it went through.
     fn settle_with(&mut self, at: usize, became: Became, latency: Duration, note: Option<HoldNote>) {
         let Some(pending) = self.queue.remove(at) else { return };
+        self.done += 1;
         let ctx = self.ctx;
         let Pending { msg, delivery, mark, number, hop, preview, kept, not_sent, began, failed, .. } = pending;
         let start_nanos = began.map_or_else(now_nanos, |(_, nanos)| nanos);
@@ -1127,7 +1143,7 @@ impl OneByOne<'_, '_, '_> {
             Ok(answer) => self.sent(0, answer, 0),
             Err(failed) => {
                 let latency = self.latency(0);
-                self.hand.failed(0, failed, delay, latency);
+                self.hand.failed(0, failed, delay, latency, latency);
             }
         }
     }
