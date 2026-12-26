@@ -223,24 +223,36 @@ pub(super) fn publish_waiting(
 }
 
 /// Publish what a turn brought ([`publish_waiting`]). What the bus refuses for
-/// good is a failure that is said, and the turn goes on. False when the unit
-/// is to stop before either.
-pub(super) fn publish_through(ctx: &Ctx, js: &bus::JetStream, subject: &str, bytes: &[u8], envelope: &Envelope) -> bool {
+/// good is a failure that is said, and the turn goes on: it is given back. None
+/// when the unit is to stop before either.
+pub(super) fn publish_through(
+    ctx: &Ctx,
+    js: &bus::JetStream,
+    subject: &str,
+    bytes: &[u8],
+    envelope: &Envelope,
+) -> Option<Option<String>> {
     match publish_waiting(ctx, js, subject, bytes, envelope, Duration::from_millis(500), false) {
-        Through::Stored => true,
+        Through::Stored => Some(None),
         Through::Refused(error) => {
             let why = format!("publish to {subject}: {error}; the bus takes this message at no later try");
             eprintln!("[{}] {why}", ctx.name);
-            ctx.failed(subject, why);
-            true
+            ctx.failed(subject, why.clone());
+            Some(Some(why))
         }
-        Through::Stopped(_) => false,
+        Through::Stopped(_) => None,
     }
 }
 
 /// Publish a page that was polled. One over the bus's size is that page's
 /// failure. False when the unit is to stop before the bus took it.
-pub(super) fn publish_page(ctx: &Ctx, js: &bus::JetStream, subject: &str, label: &str, bytes: &[u8]) -> bool {
+pub(super) fn publish_page(
+    ctx: &Ctx,
+    js: &bus::JetStream,
+    subject: &str,
+    label: &str,
+    bytes: &[u8],
+) -> Option<Option<String>> {
     // an id of its own, so that a try the bus took without saying so is not
     // stored twice
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
@@ -252,8 +264,8 @@ pub(super) fn publish_page(ctx: &Ctx, js: &bus::JetStream, subject: &str, label:
             grouped(js.room(&envelope))
         );
         eprintln!("[{}] {why}", ctx.name);
-        ctx.failed(subject, why);
-        return true;
+        ctx.failed(subject, why.clone());
+        return Some(Some(why));
     }
     publish_through(ctx, js, subject, bytes, &envelope)
 }

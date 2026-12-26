@@ -67,7 +67,7 @@ impl Driver for HttpPoll {
                     } else {
                         raw
                     };
-                    if !publish_page(ctx, &js, &subject, "poll", bytes) {
+                    if publish_page(ctx, &js, &subject, "poll", bytes).is_none() {
                         break;
                     }
                 }

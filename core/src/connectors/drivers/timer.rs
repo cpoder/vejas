@@ -55,7 +55,7 @@ impl Driver for Timer {
                 let why = format!("a tick of {} bytes, more than the bus takes: make PAYLOAD smaller", bytes.len());
                 eprintln!("[{}] {why}", ctx.name);
                 ctx.failed(&subject, why);
-            } else if !publish_through(ctx, &js, &subject, &bytes, &envelope) {
+            } else if publish_through(ctx, &js, &subject, &bytes, &envelope).is_none() {
                 break;
             }
             schedule.done(due);
