@@ -336,7 +336,7 @@ impl Ctx {
     fn pull(&self, subject: &str) -> Result<(bus::JetStream, String, bus::Puller), String> {
         let js = self.jetstream()?;
         let wanted = [subject.to_string()];
-        let mut read = durable::shared(&js, &self.stream, &self.name, &self.durable(), &wanted, ack_wait(), None, &|| Ok(None))?;
+        let mut read = durable::shared(&js, &self.stream, &self.name, &self.durable(), &wanted, ack_wait(), None, &|| Ok(None), &self.load)?;
         let name = read.remove(0);
         let sub = js.pull_durable(&self.stream, &name, Some(subject))?;
         self.host.reads(&self.name, &wanted);
@@ -1232,6 +1232,7 @@ mod live {
             acts: Arc::default(),
             health: None,
             durable_as: None,
+            load: durable::Load::now(),
         }
     }
 

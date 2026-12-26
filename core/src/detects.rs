@@ -626,6 +626,8 @@ pub(crate) fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                 {
                     thread::sleep(Duration::from_millis(500));
                 }
+                // the new text is loaded now
+                *handle.loaded.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
                 delay = Duration::from_secs(1);
                 continue 'outer;
             }
@@ -1091,5 +1093,26 @@ mod tests {
         assert_eq!(stored, ["vx.out.a.b", "vx.out.last"], "one copy of each");
         let letters = vejas_connector::names::stream_of(&server.js, vejas_connector::names::Record::Letters).unwrap();
         assert_eq!(server.js.stream_state(letters).unwrap().messages, strays.len() as u64);
+    }
+}
+
+#[cfg(test)]
+mod mark_tests {
+    use super::unit_consumers;
+    use serde_json::json;
+
+    /// A consumer that a rule without state reads alone says its text and its
+    /// unit, and is not one of a rule with state.
+    #[test]
+    fn a_stateless_rules_mark_does_not_say_that_it_held_state() {
+        let consumer = |metadata| {
+            json!({"name": "detect_r", "config": {"filter_subject": "vx.a", "metadata": metadata},
+                   "ack_floor": {"consumer_seq": 3, "stream_seq": 3}})
+        };
+        let read = |metadata| unit_consumers(&[consumer(metadata)], "detect:r", "detect_r");
+        let (marked, unmarked) = (read(json!({"vejas_text": "9f2c41d07a3e0000 detect:r"})), read(json!({})));
+        assert!(!marked[0].held);
+        assert_eq!((marked[0].floor, &marked[0].filters, &marked[0].holding), (unmarked[0].floor, &unmarked[0].filters, &unmarked[0].holding));
+        assert_eq!(marked[0].held, unmarked[0].held);
     }
 }

@@ -540,6 +540,9 @@ echo "── m) a body over the broker's limit among nine others: one dead lette
 # read by a channel as it opens
 docker exec $RMQ rabbitmqctl eval 'application:set_env(rabbit, max_message_size, 2000).' > /dev/null 2>&1
 big=$(head -c 3000 /dev/zero | tr '\0' x)
+# the sink ran before: it reads what was published since, where a sink that is
+# new on the bus reads what comes from its start on
+nats -s $URL consumer add VEJAS e2e_ten --filter vx.e2e.ten --pull --deliver all --ack explicit --defaults > /dev/null || ko "no durable e2e_ten"
 for n in 1 2 3 4 5 6 7 8 9 10; do
   if [ "$n" = 5 ]; then body="{\"big\":\"$big\"}"; else body="{\"ten\":$n}"; fi
   nats -s $URL pub vx.e2e.ten "$body" -H "Nats-Msg-Id:ten-$n" > /dev/null 2>&1

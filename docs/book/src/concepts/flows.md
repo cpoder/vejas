@@ -45,3 +45,12 @@ outlives the [stop of the process](../reference/env-vars.md) is run again at
 the next start. Tests live
 next to the code (`tests/vjs/` golden cases, per-flow fixtures) and run in
 CI with `vejas-runtime vjs-test`.
+
+**A flow that is new on the bus starts with what comes next** (ADR-0047): the
+messages published from the load that brought its file on, not the history
+that the stream holds. The log says how many older messages are there, and
+`POST /units/start` gives them ([durable
+consumers](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#durable-consumers)).
+A renamed file, or one moved into a package, goes on where it stopped, as long
+as its text, comments and blank lines aside, is the same. What a flow
+remembered (`remember`, `seen`) stays under its old name.

@@ -24,6 +24,8 @@ pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
             // a unit started takes nothing until the run it replaces has ended
             "waiting": st.waiting.map(|since| json!({"reason": "the run it replaces has not ended", "since": since})),
         });
+        // the older messages that a unit new on the bus does not read
+        entry["older_left"] = json!(vejas_connector::durable::older_left(&handle.spec.name));
         say_health(&mut entry, health::view(&handle.spec.name, &st.status, &st.last_error));
         // what the engine lost without an error, since the process started
         if let Some(total) = matches!(handle.spec.kind, Kind::Detect).then(|| metrics::losses(&handle.spec.name)).flatten() {

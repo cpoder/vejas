@@ -152,6 +152,9 @@ pub struct Ctx {
     /// The durable this sink reads through, when its name is not the one
     /// that comes of the unit's ([`Ctx::durable`]): a bridge's setting.
     pub durable_as: Option<String>,
+    /// When the unit's file was loaded, or its program started, and the
+    /// file's text ([`durable::Load`]).
+    pub load: durable::Load,
 }
 
 impl Ctx {

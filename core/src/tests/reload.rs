@@ -170,6 +170,7 @@ fn running(registry: &Registry, spec: Spec) -> (Arc<Handle>, Exits) {
         acts: Arc::default(),
         exited: Exited::default(),
         version: Mutex::default(),
+        loaded: std::sync::Mutex::new(std::time::Instant::now()),
     });
     registry.lock().unwrap().insert(handle.spec.name.clone(), handle.clone());
     supervisors().entry(reads(&handle.spec)).or_default().push(handle.clone());
@@ -416,6 +417,7 @@ fn a_unit_starts_again_only_for_a_version_it_has_not_read() {
         acts: Arc::default(),
         exited: Exited::default(),
         version: Mutex::default(),
+        loaded: std::sync::Mutex::new(std::time::Instant::now()),
     };
     // told before the read began: the read sees it
     assert!(!handle.told_of_version(7));
@@ -454,6 +456,7 @@ fn a_backoff_ends_on_a_stop() {
         acts: Arc::default(),
         exited: Exited::default(),
         version: Mutex::default(),
+        loaded: std::sync::Mutex::new(std::time::Instant::now()),
     };
     let began = Instant::now();
     thread::scope(|s| {

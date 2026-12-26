@@ -50,7 +50,9 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
   subjects need nats-server 2.10.25 or newer. A unit without state starts the same
   way, and a subject that it reads later gets [a durable of its
   own](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#durable-consumers):
-  each event is judged alone, so their order says nothing to it.
+  each event is judged alone, so their order says nothing to it. A unit that
+  is new on the bus, with no consumer and, for one with state, no snapshot,
+  starts with the events published from the load of its file on (ADR-0047).
 - **Time is event time.** An event's time is taken in this order
   ([ADR-0044](../../../adr/0044-the-runtime-speaks-kafka-itself.md), point 4):
 
@@ -586,10 +588,10 @@ whether the consumer is still there. The unit then takes a snapshot at
 what it acked, goes to `restarting` with `last_error` saying the consumer
 is gone, and starts again on its backoff: it makes its consumer again after
 that snapshot, or reads a stream made again from its first message, as
-above. A stateless unit makes a new consumer from the stream's first
-message when it has no other: what the stream still holds is read, and
-alerts, again. When it has another, of another subject, the new one starts
-after where the unit stands.
+above. A stateless unit that has no other consumer makes a new one from the
+moment its file was loaded: what it read since is read, and alerts, again.
+When it has another, of another subject, the new one starts after where the
+unit stands.
 `e2e/detect-lifecycle.sh` deletes the stream and then the consumer alone
 under a running unit, and stops a unit while events arrive.
 

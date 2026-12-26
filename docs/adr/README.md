@@ -56,6 +56,7 @@ the old one.
 | [0044](0044-the-runtime-speaks-kafka-itself.md) | The runtime speaks Kafka itself, on a pure-Rust client | Accepted: steps 1 to 6 built |
 | [0045](0045-a-tool-that-acts-waits-for-a-human.md) | A tool reads at once, and a tool that acts waits for a human | Accepted, partly built |
 | [0046](0046-a-cluster-loses-a-machine-and-nothing-else.md) | A cluster loses a machine and nothing else | Proposed |
+| [0047](0047-where-a-unit-starts.md) | Where a unit starts: a new one with what comes next, a renamed one where it stopped | Accepted |
 
 ## Template
 

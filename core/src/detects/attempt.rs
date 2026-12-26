@@ -17,6 +17,7 @@ pub(super) struct Settings {
 #[derive(Clone, Copy)]
 pub(super) struct Attempt<'a> {
     pub(super) handle: &'a Arc<Handle>,
+    pub(super) load: &'a vejas_connector::durable::Load,
     pub(super) settings: &'a Settings,
     pub(super) nc: &'a bus::Bus,
     pub(super) js: &'a bus::JetStream,
@@ -169,8 +170,10 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
         Some(store) => connectors::snapshot_heads(&store.objects, &handle.spec.name)?,
         None => Vec::new(),
     };
+    let load = vejas_connector::durable::Load::of(handle.loaded(), &src);
     let unit = Attempt {
         handle,
+        load: &load,
         settings,
         nc: &nc,
         js: &js,

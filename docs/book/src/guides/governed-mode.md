@@ -139,7 +139,7 @@ into a request.
 Some acts cannot be proposed, so they sit on the approval token instead:
 replaying and discarding dead letters, releasing a held message or probing its
 system, and testing a connector. `vejas_dlq_replay` and `vejas_dlq_purge` are
-refused, and `POST /dlq/replay|purge`, `/hold/release|probe` and
+refused, and `POST /dlq/replay|purge`, `/units/start`, `/hold/release|probe` and
 `/connectors/test` answer 409 without the `X-Approval-Token` header. The panel
 asks for the token when it needs it.
 

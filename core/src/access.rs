@@ -377,7 +377,7 @@ pub(crate) fn approval_authorized(request: &tiny_http::Request) -> bool {
 /// Otherwise a deployment with both tokens set, the posture governed mode
 /// requires, leaves the human unable to approve from the panel.
 pub(crate) fn is_human_route(path: &str) -> bool {
-    matches!(path, "/dlq/replay" | "/dlq/purge" | "/hold/release" | "/hold/probe" | "/connectors/test")
+    matches!(path, "/dlq/replay" | "/dlq/purge" | "/hold/release" | "/hold/probe" | "/connectors/test" | "/units/start")
         || (path.starts_with("/proposals/")
             && (path.ends_with("/approve") || path.ends_with("/reject")))
 }

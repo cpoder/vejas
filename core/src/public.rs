@@ -178,7 +178,7 @@ mod tests {
         for path in ["/mcp", "/metrics", "/secrets", "/preview", "/fixture", "/proposals", "/api/x", "/api/openapi.json", "/surface/canary", "/panel/", "/x"] {
             assert!(!allows(true, path), "{path}");
         }
-        for path in ["/mcp", "/reload", "/dlq/replay", "/file/set", "/hold/release", "/proposals"] {
+        for path in ["/mcp", "/reload", "/dlq/replay", "/units/start", "/file/set", "/hold/release", "/proposals"] {
             assert!(!allows(false, path), "{path}");
         }
     }
@@ -239,7 +239,7 @@ mod tests {
     fn every_route_of_the_runtime_outside_the_list_is_refused() {
         let paths = paths_of_the_runtime();
         // the reading found the runtime's routes, in each form
-        for must in ["/mcp", "/reload", "/dlq/replay", "/secrets/set", "/secrets", "/api/x", "/api/openapi.json", "/proposals/x", "/traces/x", "/hold/release"] {
+        for must in ["/mcp", "/reload", "/dlq/replay", "/units/start", "/secrets/set", "/secrets", "/api/x", "/api/openapi.json", "/proposals/x", "/traces/x", "/hold/release"] {
             assert!(paths.iter().any(|p| p == must), "{must} not found in the sources");
         }
         assert!(paths.len() >= 35, "{} paths only", paths.len());

@@ -1121,6 +1121,7 @@ mod tests {
             acts: Default::default(),
             health: None,
             durable_as: None,
+            load: vejas_connector::durable::Load::now(),
         }
     }
 

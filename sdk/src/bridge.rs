@@ -30,6 +30,7 @@ impl Ctx {
             acts: Arc::default(),
             health: None,
             durable_as: None,
+            load: crate::durable::Load::now(),
         }
     }
 }

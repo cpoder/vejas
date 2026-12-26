@@ -1,0 +1,48 @@
+# ADR-0047: where a unit starts
+
+Status: Accepted. Date: 2026-12-25.
+
+## Context
+
+A flow, an output (a sink) and a rule without state read the bus through a
+durable consumer named after their file. The bus stream keeps what was
+published, everything by default. So something has to say where a unit that
+has no consumer begins: one that was just added, or one whose file was
+renamed or moved into a package.
+
+## Decision
+
+1. **A unit that is new on the bus starts with what comes next.** It reads
+   what was stored after its file was loaded: at the start of the process, or
+   by the reload that brought it. All the units of one load share that moment,
+   so that what a source or a flow of the load publishes is read by the units
+   beside it. The log says once how many older messages are there.
+2. **A renamed unit goes on.** A consumer says in its metadata
+   (`vejas_text`) a digest of its unit's text, without comment lines and blank
+   lines, and the unit's name. A new unit with the text and the subjects of a
+   unit that no file gives any more starts where that one stands. That
+   consumer is deleted when nobody reads it; while another instance does, it
+   stays, and the log says so.
+3. **The past is asked for.** `POST /units/start` gives a flow, a sink or a
+   rule without state what its subjects hold from the first message, a
+   sequence or a time on.
+
+A rule with state is new when it has neither a consumer nor a snapshot. It
+does not take over a renamed rule's state.
+
+## Weighed
+
+- **Read everything.** A new output would then send to its system every
+  message the stream still holds, and a renamed file would do it all again.
+- **A setting in each file** (`START = "first"`). The wish holds for one
+  start, and a file says what a unit does for as long as it runs. It would
+  also be read again at each rename.
+
+## Consequences
+
+- Whoever adds an output to catch up on the past asks for it, and so does a
+  script that publishes before its unit is there.
+- A file that is renamed and edited at once is new. The log says where the
+  former one stopped.
+- A NATS user with a list of permissions needs to create and delete
+  consumers of the bus stream and to list them.

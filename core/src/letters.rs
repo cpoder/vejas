@@ -424,6 +424,64 @@ fn subjects_read(js: &bus::JetStream, stream: &str, unit: &str, read_with: &str)
     Ok(subjects)
 }
 
+/// `POST /units/start` (ADR-0047): give a flow, a sink or a rule without state
+/// what its subjects hold from a place on. The request is
+/// `{"unit": …, "from": "first" | {"seq": n} | {"time": RFC 3339}}`.
+pub(crate) fn start_unit(body: &Value, actor: &str) -> Result<Value, (u16, String)> {
+    let asked = |why: &str| (422, why.to_string());
+    let unit = body["unit"].as_str().ok_or_else(|| asked("name the unit: {\"unit\": \"flow:orders\", \"from\": \"first\"}"))?;
+    let unread = |why: String| (503, why);
+    let js = record_js().map_err(unread)?;
+    let stream = &vejas_connector::names::here().stream;
+    let detect = unit.starts_with("detect:");
+    let kind = if unit.starts_with("connector:") { Kind::Connector } else { Kind::Flow };
+    let mut durable = durable_of(&kind, unit);
+    let all = js.consumers(stream).map_err(unread)?;
+    let of = |durable: &str| -> Vec<Value> {
+        let theirs = |info: &&Value| {
+            let name = info["name"].as_str().unwrap_or_default();
+            name == durable
+                || vejas_connector::durable::is_of_subject(durable, name)
+                || (detect && info["config"]["metadata"]["vejas_unit"] == unit)
+        };
+        all.iter().filter(theirs).cloned().collect()
+    };
+    let mut theirs = of(&durable);
+    // a bridge names its unit after the durable it reads
+    if let Some(bridge) = unit.strip_prefix("connector:").filter(|name| theirs.is_empty() && !name.starts_with("flow") && !name.starts_with("detect")) {
+        (durable, theirs) = (bridge.to_string(), of(bridge));
+    }
+    if theirs.is_empty() {
+        return Err((404, format!("{unit} has no consumer on {stream}")));
+    }
+    if detect && theirs.iter().any(|info| info["config"]["metadata"]["vejas_text"].is_null()) {
+        return Err((409, format!("it keeps a state: {unit} goes on from where its state stands")));
+    }
+    let state = js.stream_state(stream).map_err(unread)?;
+    let from = match (body["from"].as_str(), body["from"]["seq"].as_u64(), body["from"]["time"].as_str()) {
+        (Some("first"), None, None) => None,
+        (None, Some(seq), None) if (1..=state.last_seq + 1).contains(&seq) => Some(seq),
+        (None, None, Some(time)) => {
+            let nanos = vejas_connector::envelope::rfc3339_nanos(time).ok_or_else(|| asked("`time` is no RFC 3339 time"))?;
+            Some(js.last_stored_by(stream, nanos.saturating_sub(1)).map_err(unread)? + 1)
+        }
+        _ => {
+            return Err(asked(&format!(
+                "`from` is \"first\", {{\"seq\": n}} with n from 1 to {}, or {{\"time\": \"2026-12-01T00:00:00Z\"}}",
+                state.last_seq + 1
+            )))
+        }
+    };
+    let messages = vejas_connector::durable::start_again(&js, stream, unit, &durable, &theirs, from).map_err(unread)?;
+    let from = from.unwrap_or_else(|| state.first_seq.max(1));
+    let record = json!({"ts": now_secs(), "actor": actor, "kind": "unit-start", "unit": unit, "seq": from, "count": messages});
+    if let Err(e) = connectors::to_audit(&js, unit, &record) {
+        eprintln!("[vejas] unit-start: audit not written: {e}");
+    }
+    eprintln!("[vejas] {unit} reads from stream seq {from} on, as asked: {messages} messages wait");
+    Ok(json!({"ok": true, "unit": unit, "from": from, "messages": messages}))
+}
+
 /// Replay dead letters: re-publish each to its ORIGINAL subject (where the
 /// corrected flow reprocesses it), then remove it from the DLQ. Publish-before-
 /// delete, so a failed re-inject keeps the dead letter. One, a unit's or all

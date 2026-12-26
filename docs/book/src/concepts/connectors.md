@@ -156,6 +156,10 @@ HEALTH_URL = "https://crm.example/health"
 - **Its name is its place on the bus.** Two sinks named `to-erp` and `to_erp`
   would read one durable consumer, and each send part of the other's messages:
   neither is loaded, and `/topology` says why. Rename one of the two files.
+  A sink that is new on the bus sends what comes from the load of its file on,
+  and a renamed one goes on where it stopped. To send it the past, ask
+  `POST /units/start` ([durable
+  consumers](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#durable-consumers)).
 - **The bus away, nothing is sent.** A message sent then could not be acked,
   and the bus would give it again. The sink waits: its `status` is `waiting`,
   `last_error` says why, and it goes on once the connection is back. When the
