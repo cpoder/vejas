@@ -19,17 +19,18 @@ renamed or moved into a package.
    beside it. The log says once how many older messages are there. A sink
    that cannot start yet (a secret that is missing, a setting that is
    refused) has its place all the same, unless its `SUBJECT` is computed.
-2. **A renamed unit goes on.** A consumer says in its metadata
-   (`vejas_text`) a digest of its unit's text, without comment lines and blank
-   lines, and the unit's name. A unit that no file gives any more is known by
-   its consumers that carry the new unit's text: when they read the new unit's
-   subjects, it starts where they stand. They are deleted when nobody reads
-   them; while another instance may, they stay, the log says so, and they say
-   which unit went on from them (`vejas_now`): a deploy taken back goes on
-   where the furthest of its names stopped, not where they were left. The new
-   unit's consumers say its former names, and until when it had each
-   (`vejas_was`): it takes the replays and the dead letters that those names
-   left in its time, while no file gives them.
+2. **A renamed unit goes on.** A consumer says in its metadata (`vejas_text`) a
+   digest of its unit's text, without comment lines and blank lines, and the
+   unit's name. A unit that no file gives any more is known by its consumers
+   that carry the new unit's text: when they read the new unit's subjects, it
+   starts where they stand. They are deleted when nobody reads them; while
+   another instance may, they stay, the log says so, and they say which unit
+   went on from them (`vejas_now`): a deploy taken back goes on where the
+   furthest of its names stopped, not where they were left. Files that give
+   both names end the tie: they are two units from then on, also when one of
+   them goes or is renamed. The new unit's consumers say its former names, and
+   until when it had each (`vejas_was`): it takes the replays and the dead
+   letters that those names left in its time, while no file gives them.
 3. **The past is asked for.** `POST /units/start` gives a flow, a sink or a
    rule without state what its subjects hold from the first message, a
    sequence or a time on.

@@ -241,6 +241,17 @@ impl There {
         Some((unit, given.parse().is_ok_and(|given: u64| self.given > given)))
     }
 
+    /// Whether it gave something out since a unit went on from it, or none did.
+    fn gave_since(&self) -> bool {
+        self.left_by().is_none_or(|(_, gave)| gave)
+    }
+
+    /// Whether it is `unit` that went on from it, under this name or one of
+    /// its former ones `names`.
+    fn left_to(&self, unit: &str, names: &Former) -> bool {
+        self.left_by().is_some_and(|(by, _)| by == unit || names.contains_key(by))
+    }
+
     /// Whether its unit may have read on under another name: one that went on
     /// from it, or a former one that another instance still ran.
     fn has_other_names(&self) -> bool {
@@ -560,7 +571,8 @@ fn look(js: &JetStream, stream: &str, consumers: &[String]) -> Result<Looked, St
 /// there was given to the unit too, and an instance in a long run finds its
 /// consumer gone and goes on from the unit's. A name of which nothing is left
 /// was the unit's until now. Not in the load that left them to another
-/// instance, which may hold for as long and asks for nothing then.
+/// instance, which may hold for as long and asks for nothing then. A unit that
+/// had one of these names since left what is its own.
 fn drop_left(js: &JetStream, stream: &str, unit: &str, durable: &str, names: &mut Former, load: &Load) {
     if names.is_empty() || load.text.is_empty() || left_to_another().get(unit) == Some(&load.at) {
         return;
@@ -568,7 +580,8 @@ fn drop_left(js: &JetStream, stream: &str, unit: &str, durable: &str, names: &mu
     let Ok(Some(all)) = no_longer_given(js, stream, unit, durable) else { return };
     let mut over: BTreeSet<String> = names.iter().filter(|(_, until)| until.is_none()).map(|(name, _)| name.clone()).collect();
     for (of, left) in all {
-        let consumers: Vec<String> = left.into_iter().filter(|c| c.text == load.text).map(|c| c.name).collect();
+        let of_unit = |c: &Left| c.there.left_to(unit, names) || former(&c.there.config).contains_key(unit);
+        let consumers: Vec<String> = left.into_iter().filter(|c| c.text == load.text && of_unit(c)).map(|c| c.name).collect();
         if consumers.is_empty() || !names.contains_key(&of) {
             continue;
         }
@@ -587,6 +600,26 @@ fn drop_left(js: &JetStream, stream: &str, unit: &str, durable: &str, names: &mu
     if !over.is_empty() {
         let now = this_second(js, stream);
         add_former(names, unit, over.into_iter().map(|name| (name, Some(now))).collect());
+    }
+}
+
+/// Where a file gives a former name of `unit` beside it and that one read on
+/// since `unit` went on from it, they are two units: what `unit` left there
+/// says it no more.
+fn two_units(js: &JetStream, stream: &str, unit: &str, durable: &str, names: &Former) {
+    if !names.keys().any(|name| is_given(name)) {
+        return;
+    }
+    let Ok(Some(all)) = others(js, stream, unit, durable) else { return };
+    let beside = all.into_iter().filter(|(of, _)| is_given(of) && names.contains_key(of)).flat_map(|(_, left)| left);
+    for Left { name, there, .. } in beside.filter(|c| c.there.left_to(unit, names) && (c.there.pulled || c.there.gave_since())) {
+        let mut config = there.config;
+        if let Some(metadata) = config["metadata"].as_object_mut() {
+            metadata.remove("vejas_now");
+        }
+        if let Err(e) = js.update_consumer(stream, &name, &config) {
+            eprintln!("[vejas] {unit}: {name} still says that {unit} went on from it: {e}");
+        }
     }
 }
 
@@ -657,7 +690,7 @@ fn stands(
 /// left of its other names.
 enum Own {
     /// Its place, with the names it goes on for: units that no file gives any
-    /// more. Whether nothing is left of one that went on from them.
+    /// more. Whether no unit went on from them that it may be one with.
     Its(Former, bool),
     /// The place of a unit that a file gives beside this one.
     Anothers,
@@ -674,8 +707,12 @@ enum Own {
 fn other_names(js: &JetStream, stream: &str, unit: &str, durable: &str, wanted: &[String], own: &BTreeMap<String, There>) -> Result<Own, String> {
     let Some(all) = others(js, stream, unit, durable)? else { return Ok(Own::Its(Former::new(), false)) };
     let read = own.values().any(|c| c.pulled);
-    let left_as_it_was = own.values().all(|c| c.left_by().is_some_and(|(_, gave)| !gave));
-    if !read && left_as_it_was && own.values().any(|c| taken(&all, unit, c)) {
+    if own.values().any(|c| taken(&all, unit, c)) {
+        // read since, it is the place of a unit of its own, whatever is left
+        // of the others
+        if read || own.values().any(There::gave_since) {
+            return Ok(Own::Its(Former::new(), true));
+        }
         let names: Vec<String> = own.keys().cloned().collect();
         return Ok(if look(js, stream, &names)?.still(&names) { Own::Anothers } else { Own::Changed });
     }
@@ -683,7 +720,7 @@ fn other_names(js: &JetStream, stream: &str, unit: &str, durable: &str, wanted: 
     own.values().for_each(|c| add_former(&mut was, unit, former(&c.config)));
     let after = |of: &str, left: &[Left]| own.values().any(|c| went_on(of, left, unit, c));
     let read_on = |of: &str, c: &Left| {
-        was.get(of) == Some(&None) && c.there.left_by().is_some_and(|(by, gave)| gave && (by == unit || was.contains_key(by)))
+        was.get(of) == Some(&None) && c.there.left_to(unit, &was) && c.there.gave_since()
     };
     let alone = !all.iter().any(|(of, left)| after(of, left));
     let mut goes_for = Former::new();
@@ -1026,6 +1063,9 @@ pub fn shared(
         }
         if choice.read != [durable] {
             say_left(js, stream, unit, durable, wanted, &choice.read);
+        }
+        if first {
+            two_units(js, stream, unit, durable, &names_before);
         }
         if before.is_some() {
             was().insert(unit.to_string(), names_before);
@@ -1674,6 +1714,72 @@ mod tests {
         }
         assert!(!there("flow_back") && !there("flow_canary_was") && !there("flow_reverted"), "nobody reads them");
         assert!(there("flow_reused") && there("flow_runs") && there("flow_copied"));
+    }
+
+    #[test]
+    #[ignore]
+    fn consumer_of_a_unit_beside_the_one_that_took_its_name_over_is_its_own() {
+        let _one = ONE_INSTANCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = bus::live::Server::start();
+        let js = bus::connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&bus::StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        let rows = ["alone", "renamed", "running", "same"];
+        let publish = |count: usize| rows.iter().for_each(|row| (0..count).for_each(|_| js.publish(&format!("t.{row}"), "x".to_string()).map(|_| ()).unwrap()));
+        let take = |name: &str, count: usize| {
+            let puller = js.pull_durable("T", name, None).unwrap();
+            puller.round_within(count, Duration::from_secs(1)).unwrap().for_each(|message| message.ack().unwrap());
+        };
+        // one unit after the other: what waits for each
+        let loaded = |units: &[(&str, &str)]| -> Vec<u64> {
+            let one = |(unit, more): &(&str, &str)| {
+                let row = unit.trim_start_matches("flow:").split('_').next().unwrap();
+                let load = Load::of(Instant::now(), &format!("source t.{row}{more}"));
+                let read = shared(&js, "T", unit, &unit.replace(':', "_"), &[format!("t.{row}")], Duration::ZERO, None, &|| Ok(None), &load);
+                js.consumer_info("T", &read.unwrap()[0]).unwrap()["num_pending"].as_u64().unwrap()
+            };
+            units.iter().map(one).collect()
+        };
+        let given = |units: &[&str]| units_given(units.iter().map(|unit| unit.to_string()).collect());
+        let (first, second) = (rows.map(|row| format!("flow:{row}_was")), rows.map(|row| format!("flow:{row}")));
+        let (first, second) = (first.each_ref().map(String::as_str), second.each_ref().map(String::as_str));
+        given(&first);
+        loaded(&first.map(|unit| (unit, "")));
+        // renamed on one instance, while another one reads on under the first name
+        given(&second);
+        let (over, take, loaded) = (&std::sync::atomic::AtomicBool::new(false), &take, &loaded);
+        std::thread::scope(|scope| {
+            for unit in first {
+                scope.spawn(move || {
+                    while !over.load(std::sync::atomic::Ordering::SeqCst) {
+                        take(&unit.replace(':', "_"), 1);
+                    }
+                });
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            std::thread::scope(|scope| second.iter().for_each(|unit| drop(scope.spawn(move || loaded(&[(unit, "")])))));
+            over.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        publish(2);
+        first.iter().chain(&second).for_each(|unit| take(&unit.replace(':', "_"), 2));
+        // a file gives each name now: the load of either tells them apart
+        given(&[first, second].concat());
+        loaded(&[("flow:alone_was", ""), ("flow:running", "\nedited"), ("flow:renamed", "\nedited"), ("flow:renamed_was", ""), ("flow:same_was", "")]);
+        // what comes waits for one of the two alone
+        publish(4);
+        second.iter().for_each(|unit| take(&unit.replace(':', "_"), 4));
+        std::thread::sleep(Duration::from_millis(200));
+        let after = [
+            ("flow:alone_was", "the other one is retired"),
+            ("flow:renamed_next", "the other one stays, and this one is renamed"),
+            ("flow:running_was", "the same, told apart by the load of the other one"),
+            ("flow:same", "read all"),
+            ("flow:same_next", "the other one has its text, and leaves its place alone"),
+        ];
+        given(&after.map(|(unit, _)| unit).into_iter().chain(["flow:renamed"]).collect::<Vec<_>>());
+        let waits = loaded(&after.map(|(unit, _)| (unit, "")));
+        for ((unit, what), waits) in after.iter().zip(waits) {
+            assert_eq!(waits, if *unit == "flow:same" { 0 } else { 4 }, "{unit}: {what}");
+        }
     }
 
     #[test]
