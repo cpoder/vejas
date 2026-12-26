@@ -1951,6 +1951,7 @@ impl Puller {
     /// `left` until it comes again ([`crate::left`]).
     pub fn kept_for(mut self, left: &Arc<Left>) -> Puller {
         left.asks(&self.js);
+        crate::left::puller_made();
         self.left = Some(left.clone());
         self
     }
@@ -2151,6 +2152,7 @@ impl Drop for Puller {
                     drop(self.brought(message));
                 }
             }
+            crate::left::puller_gone();
         }
         if let Some((stream, consumer)) = self.owned.take() {
             if self.link.up() {

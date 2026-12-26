@@ -133,6 +133,18 @@ pub fn forget(unit: &str) {
     });
 }
 
+/// The pullers of units that live: what a unit has in hand is kept here once
+/// it has let go of it, which it has when its puller goes.
+static PULLERS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn puller_made() {
+    PULLERS.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn puller_gone() {
+    PULLERS.fetch_sub(1, Ordering::SeqCst);
+}
+
 static ON_LETTER: OnceLock<fn(&str)> = OnceLock::new();
 
 /// What a process does beside, for each letter written here: its counter.
@@ -447,8 +459,13 @@ fn watch() {
 }
 
 /// One last look, for `within` at most and a second at least: at a stop, once
-/// the units have ended and before the letters are announced.
+/// the units have ended and before the letters are announced. A unit that ends
+/// yet, a sink with a request under way, is waited for first.
 pub fn last_look(within: Duration) {
+    let until = Instant::now() + within.max(Duration::from_secs(1));
+    while PULLERS.load(Ordering::SeqCst) > 0 && Instant::now() + Duration::from_millis(500) < until {
+        thread::sleep(Duration::from_millis(20));
+    }
     if none_left() {
         return;
     }
@@ -459,7 +476,7 @@ pub fn last_look(within: Duration) {
         let _ = done.send(());
     });
     if looks.is_ok() {
-        let _ = told.recv_timeout(within.max(Duration::from_secs(1)));
+        let _ = told.recv_timeout(until.saturating_duration_since(Instant::now()));
     }
 }
 

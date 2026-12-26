@@ -195,7 +195,7 @@ div(){ nats -s $URL pub vx.div "{\"id\":\"$1\",\"n\":0}" > /dev/null 2>&1; }
 
 fails_one last 6
 # DELAY_MS puts the next delivery past the age limit
-printf 'driver "http-out"\nSUBJECT = "sk.no"\nURL = "http://127.0.0.1:%s/no"\nWHEN_DOWN = "dead-letter"\nATTEMPTS = 1\nDELAY_MS = 6000\n' $SP > "$S/last/connectors/no.vjs"
+printf 'driver "http-out"\nSUBJECT = "sk.no"\nURL = "http://127.0.0.1:%s/no"\nWHEN_DOWN = "dead-letter"\nATTEMPTS = 1\nDELAY_MS = 9000\n' $SP > "$S/last/connectors/no.vjs"
 curl -s -m 5 -o /dev/null -X POST "$H/reload"
 until_true 10 log "consuming vx.sk.no"
 python3 "$S/refuses.py" $SP & SYS=$!
@@ -371,14 +371,15 @@ printf 'source "vx.heavy"\nt = "a"\nfor x in event.double:\n    t = t + t\nend\n
 curl -s -m 5 -o /dev/null -X POST "$H/reload"
 until_true 10 log "consuming vx.heavy"
 halt
-nats -s $URL pub vx.heavy "$heavy" --count=40 > /dev/null 2>&1
+# a round of 6 s, whose confirmation the frozen bus leaves unanswered
+nats -s $URL pub vx.heavy "$heavy" --count=8 > /dev/null 2>&1
 nats -s $URL sub 'vx.out.heavy' --raw > "$S/heavy.out" 2>/dev/null & SYS=$!
 VEJAS_ACK_WAIT_SECS=3 runtime frozenflow 8
 sleep 2
 kill -STOP $NP
 sleep 20
 kill -CONT $NP
-until_true 30 all_told 40 heavy "$S/heavy.out" && ok "40 messages: each run or with its letter" || ko "40 messages: $(sort -u "$S/heavy.out" | grep -c .) run, $(letters heavy) letters"
+until_true 30 all_told 8 heavy "$S/heavy.out" && ok "8 messages: each run or with its letter" || ko "8 messages: $(sort -u "$S/heavy.out" | grep -c .) run, $(letters heavy) letters"
 [ "$(letters heavy)" -gt 0 ] && ok "letters: $(letters heavy)" || ko "no letter: the check above proves nothing"
 stop
 
