@@ -50,7 +50,10 @@ MCP tools, and a proposal, which is checked when it is made and again when it
 is approved. What the check refuses is not written, and the answer is its
 text. While a file that changed on the disk waits for a reload, the doors
 that write code answer 409 with the units that wait (`not_reloaded` in
-`GET /topology`), and write nothing: `POST /reload` first. A `package.vjs` is held to what its package reads of it. The files of a
+`GET /topology`), and write nothing: `POST /reload` first. The generated flows
+and connectors are looked at again once the agent program has answered: if a
+file changed meanwhile, the new one is written and no reload is made, and the
+answer says `not_running`. A `package.vjs` is held to what its package reads of it. The files of a
 template that goes over a package are each checked by themselves, since they
 replace those they would be checked against; a unit that does not start then
 is in `refused`. Changes to one file run one at a time on an instance.
@@ -111,9 +114,9 @@ read the versions yet answers 503 with `Retry-After: 1` and
 | `POST /surface/set` | Edit one literal through the product write path (targeted restart): `{"file", "name", "key", "value"}`, with `key` as below. In a cluster it writes the flow's version over the entry it read: 422 when another write came since, 503 when the bus did not answer the write, which can land later (read the flow's version before promoting again). Without a cluster it writes the file, or a version when the flow runs one. The answer is `{"ok": true, "file", "name", "key"}`, `key` null for the whole constant, or `{"ok": true, "unchanged": true}` when the value is there already and nothing was written. A write says `not_running` or `starting` as `/file/set` does. Refused (409) while a file that changed on the disk waits for a reload: any unit's, the flow's own included; where a version is written, the flow's own only. With `baseline`, the `hash` of the entry as `/surface` gave it, a file that says something else now is left as it is: 409 `{"error": "the file has changed since it was read", "hash"}`. |
 | `GET /fixture` · `POST /fixture/set` | Per-flow test fixtures. |
 | `GET /preview?file=<path>` | Run a flow against its fixture without publishing. |
-| `POST /flows/new` · `POST /connectors/new` | Create from the panel/agent. The agent program has 5 minutes to answer: past them it is stopped with all it started, and the answer (422) says so. Refused (409) while a file that changed on the disk waits for a reload, before the agent is asked. |
+| `POST /flows/new` · `POST /connectors/new` | Create from the panel/agent. The agent program has 5 minutes to answer: past them it is stopped with all it started, and the answer (422) says so. Refused (409) while a file that changed on the disk waits for a reload, before the agent is asked. A file that changes while the program is at work makes no reload: the new file is written and does not run, and `not_running` names the units that wait. Else the answer says `not_running` or `starting` as any write does. |
 | `POST /connectors/test` | Connector probe: reaches the system with the real secrets, and some probes act there (an `http-out` probe POSTs its `TEST_BODY`, an exec probe runs its `CMD`). In governed mode it wants `X-Approval-Token`. |
-| `POST /reload` | Reload units after out-of-band file changes. Any write that reloads takes every file that changed on the disk. |
+| `POST /reload` | Reload units after a change of files on the disk. A unit runs the text that the start of the runtime, or the last reload that took its file, read, and whatever starts it again (a secret set, a version written, a restart) keeps that text. A service, and what a flow answers over `api` or `tool`, are read at each call. |
 
 ## Failure handling
 
@@ -161,7 +164,7 @@ is not of these, is refused by name: 422, or the tool's error.
 |---|---|
 | `POST /events/golden` | Capture a ring event as a curated test case (golden traffic): `{"flow", "seq", "ts"}`. `seq` is the event's place in the ring, which starts again with the runtime: with `ts`, its time, 409 `this event is no longer kept: nothing was saved` when the place names another event. Without `ts` the event at the place is taken. |
 | `POST /provision` | Instantiate a tenant package from a template. In a file whose driver has a `CMD`, a param that the `CMD`, or a constant it names, holds takes letters, digits and `_./:=@%+,-` and does not begin with `-`; a template gives a credential with `secret()`, and the slug is not `default`. It waits 3 s at most for each unit it made: `started` names those that run, `refused` those that do not, each with its `reason`, and `starting`, when present, those that have not said yet. A new package takes its name once all its files are written, in `packages/.<slug>.new` before. With `force`, a package that is there is written over file by file: the same request with `force` puts right one that a stop cut. Refused (409) while a file that changed on the disk waits for a reload and is not of a file it writes. |
-| `GET /secrets` · `POST /secrets/set` | Secret paths (values never returned). |
+| `GET /secrets` · `POST /secrets/set` | Secret paths (values never returned). A set starts again the units whose running text names the secret, a unit whose file waits for a reload on the text it had. |
 
 ## Agents
 

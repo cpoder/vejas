@@ -38,14 +38,14 @@ pub(super) struct Attempt<'a> {
     pub(super) reader_waits: &'a Arc<AtomicBool>,
 }
 
-/// One attempt, from the read of the unit's file to its end.
+/// One attempt, from the unit's text to its end.
 pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, guard: &mut PanicGuard) -> Result<Ended, String> {
     let Settings { url, stream, subj_root, .. } = settings;
     after_the_attempt_stopping(&handle.spec.name);
-    let src = fs::read_to_string(&handle.spec.path).map_err(|e| e.to_string())?;
+    let src = handle.text()?;
     let mut program = match compile_detect(&src) {
         Ok(program) => program,
-        Err(why) => return Ok(Ended::Refused { why, source: src }),
+        Err(why) => return Ok(Ended::Refused { why }),
     };
     if let Some(max) = detect_max_runs() {
         program.set_max_runs(max);
@@ -175,7 +175,7 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
         Some(store) => connectors::snapshot_heads(&store.objects, &handle.spec.name)?,
         None => Vec::new(),
     };
-    let load = vejas_connector::durable::Load::of(handle.loaded(), &src);
+    let load = vejas_connector::durable::Load::of(handle.loaded, &src);
     let unit = Attempt {
         handle,
         load: &load,

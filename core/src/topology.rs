@@ -8,6 +8,8 @@ pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
     forget_removed(registry);
     let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut flows = Vec::new();
+    // of each entry of `flows`, in its order
+    let mut runs = Vec::new();
     let mut connectors = Vec::new();
     let mut detects = Vec::new();
     for handle in reg.values() {
@@ -47,7 +49,10 @@ pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
         }
         say_what_waits(&mut entry, &handle.spec.name);
         match handle.spec.kind {
-            Kind::Flow => flows.push(entry),
+            Kind::Flow => {
+                flows.push(entry);
+                runs.push(handle.clone());
+            }
             Kind::Connector => connectors.push(entry),
             Kind::Detect => detects.push(entry),
         }
@@ -60,9 +65,8 @@ pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
         say_holders(&mut connectors, &mut detects);
     }
     // which version each flow runs, read once the registry is given back
-    for entry in &mut flows {
-        let path = PathBuf::from(entry["file"].as_str().unwrap_or(""));
-        match versions::answers().and_then(|()| versions::said_of(root, &path)) {
+    for (entry, handle) in flows.iter_mut().zip(&runs) {
+        match versions::answers().and_then(|()| versions::said_over(root, &handle.spec.path, &*handle.text()?)) {
             Ok((version, waits)) => say_version(entry, version.as_ref(), waits.as_ref()),
             Err(why) if why == versions::NOT_READ => entry["version_error"] = json!(why),
             Err(_) => {}
