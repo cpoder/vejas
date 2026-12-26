@@ -16,7 +16,9 @@ renamed or moved into a package.
    what was stored after its file was loaded: at the start of the process, or
    by the reload that brought it. All the units of one load share that moment,
    so that what a source or a flow of the load publishes is read by the units
-   beside it. The log says once how many older messages are there.
+   beside it. The log says once how many older messages are there. A sink
+   that cannot start yet (a secret that is missing, a setting that is
+   refused) has its place all the same, unless its `SUBJECT` is computed.
 2. **A renamed unit goes on.** A consumer says in its metadata
    (`vejas_text`) a digest of its unit's text, without comment lines and blank
    lines, and the unit's name. A unit that no file gives any more is known by

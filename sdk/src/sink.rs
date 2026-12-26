@@ -167,7 +167,7 @@ impl Ctx {
     /// [`Ctx::durable_as`]. It reads through it, or through one of its
     /// subject's ([`durable::shared`]).
     pub fn durable(&self) -> String {
-        self.durable_as.clone().unwrap_or_else(|| self.name.replace([':', '.', '-'], "_"))
+        self.durable_as.clone().unwrap_or_else(|| own_durable(&self.name))
     }
 
     /// The system a sink delivers to, as the state and the events of its hold
@@ -336,13 +336,33 @@ impl Ctx {
     fn pull(&self, subject: &str) -> Result<(bus::JetStream, String, bus::Puller), String> {
         let js = self.jetstream()?;
         let wanted = [subject.to_string()];
-        let mut read = durable::shared(&js, &self.stream, &self.name, &self.durable(), &wanted, ack_wait(), None, &|| Ok(None), &self.load)?;
-        let name = read.remove(0);
+        let name = placed(&js, &self.stream, &self.name, &self.durable(), subject, &self.load)?;
         let sub = js.pull_durable(&self.stream, &name, Some(subject))?;
         self.host.reads(&self.name, &wanted);
         eprintln!("[{}] consuming {subject}", self.name);
         Ok((js, name, sub))
     }
+}
+
+/// The durable of the unit `name`.
+fn own_durable(name: &str) -> String {
+    name.replace([':', '.', '-'], "_")
+}
+
+/// The consumer through which the sink `unit` reads `subject`, found or made
+/// ([`durable::shared`]).
+fn placed(js: &bus::JetStream, stream: &str, unit: &str, durable: &str, subject: &str, load: &durable::Load) -> Result<String, String> {
+    let mut read = durable::shared(js, stream, unit, durable, &[subject.to_string()], ack_wait(), None, &|| Ok(None), load)?;
+    Ok(read.remove(0))
+}
+
+/// Give the sink `unit` its place on the bus before its driver runs: the
+/// consumer that reads `raw`, its `SUBJECT` as written. A subject that
+/// [`Ctx::filter`] refuses takes none.
+pub fn take_place(url: &str, stream: &str, subj_root: &str, unit: &str, raw: &str, load: &durable::Load) -> Result<(), String> {
+    let Ok(subject) = crate::rooted(subj_root, raw, crate::subject::reads) else { return Ok(()) };
+    let js = crate::stream_of(url, stream, subj_root)?;
+    placed(&js, stream, unit, &own_durable(unit), &subject, load).map(drop)
 }
 
 /// The rounds of a sink's consumer: the first of a hand waits for a message,

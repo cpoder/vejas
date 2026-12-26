@@ -17,6 +17,9 @@
 #               once between them
 #   U8 letters  a sink renamed while replayed letters wait for its system
 #               gets them; a letter replayed after goes to it
+#   U9 waits    an http-out that cannot start yet, a secret that is missing or
+#               a setting that is refused: what comes meanwhile is sent once it
+#               runs, also after a restart of the process
 #
 # Throwaway nats(-js)+runtime on ports the system picks; teardown by PID.
 #   e2e/unit-start.sh                       (needs nats-server and the nats CLI)
@@ -32,9 +35,9 @@ NATS="$(command -v nats || echo "$HOME/.local/bin/nats")"
 [ -x "$NATSD" ] && [ -x "$NATS" ] || { echo "need nats-server and nats on PATH or in ~/.local/bin" >&2; exit 1; }
 
 S=$(mktemp -d)
-NP=""; RT=""; RT2=""; SUB=""; SUB2=""
+NP=""; RT=""; RT2=""; SUB=""; SUB2=""; HS=""
 cleanup() {
-  for pid in $RT2 $RT $SUB $SUB2 $NP; do kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; done
+  for pid in $RT2 $RT $SUB $SUB2 $HS $NP; do kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; done
   rm -rf "$S"
 }
 trap cleanup EXIT
@@ -249,6 +252,39 @@ wait_lines "$S/sink" 1 && sleep 2
 each "$S/sink" 163 163 && ok "and goes to the renamed sink" || ko "the renamed sink got $(grep -o '"n": *[0-9]*' "$S/sink" | tr '\n' ' ')"
 [ "$(grep -c '"n"' "$S/flow")" = 0 ] && ok "the flow ran none of them" || ko "the flow: $(grep -c '"n"' "$S/flow") runs"
 mv "$R/connectors/lines.vjs" "$R/connectors/rows.vjs"; reload; sleep 3
+
+echo "U9 a sink that cannot start yet"
+printf '%s\n' 'import http.server, sys' \
+  'class H(http.server.BaseHTTPRequestHandler):' \
+  '    def do_POST(self):' \
+  '        body = self.rfile.read(int(self.headers["Content-Length"]))' \
+  '        open(sys.argv[2] + self.path, "ab").write(body + b"\n")' \
+  '        self.send_response(200); self.send_header("Content-Length", "0"); self.end_headers()' \
+  '    def log_message(self, *args): pass' \
+  'http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()' > "$S/system.py"
+HPORT=$(free_port)
+python3 "$S/system.py" "$HPORT" "$S" & HS=$!
+# out NAME [LINE]: an http-out of vxu.NAME to the system
+out() {
+  printf 'driver "http-out"\nSUBJECT = "vxu.%s"\nURL = "http://127.0.0.1:%s/%s"\n%s\n' "$1" "$HPORT" "$1" "${2:-}" > "$R/connectors/$1.vjs"
+}
+# said TEXT: until the log says TEXT, 40 s at most
+said() { for _ in $(seq 400); do matches -F "$1" < "$S/rt.log" && return 0; sleep 0.1; done; ko "the log never says: $1"; }
+send() { for i in 1 2 3; do N pub "vxu.$1" "{\"n\":$i}" > /dev/null 2>&1 || ko "publish $1 $i"; done; }
+sent() { # NAME WHAT
+  wait_lines "$S/$1" 3 && sleep 2
+  each "$S/$1" 1 3 && ok "$2: the 3 are sent, once each" || ko "$2: $(cat "$S/$1" 2>/dev/null | grep -c '"n"') sent"
+}
+out late 'HEADERS = {"X-Key": secret("late/key")}'
+out bad 'DELAY_MS = "soon"'
+reload
+said "connector connector:late:"; said "connector connector:bad:"
+send late; send bad
+out bad; reload
+sent bad "a setting corrected, then reloaded"
+kill "$RT"; wait "$RT" 2>/dev/null
+VEJAS_SECRET_LATE_KEY=k start_runtime "$R" "$PORT" "$S/rt.log"; RT=$STARTED
+sent late "a secret set, then a restart"
 
 [ "$FAILED" = 0 ] && echo "unit-start: all hold" || { echo "unit-start: FAILED"; grep -F '[vejas]' "$S/rt.log" | tail -40; }
 exit "$FAILED"
