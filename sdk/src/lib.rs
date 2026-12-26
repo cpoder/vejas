@@ -74,7 +74,7 @@ use serde_json::{Map, Value};
 pub use bridge::{secrets_of, store_fitted, Gave, Stores};
 pub use envelope::{Carries, Envelope, Sends};
 pub use hop::{answer_text, held as held_hop, publish, publish_answered, publish_with, summarize, trace_preview, HopEvent, Host};
-pub use sink::{Failed, Settled, Taken, UntilTold};
+pub use sink::{take_place, Failed, Settled, Taken, UntilTold};
 
 /// Set while the process runs; cleared when it shuts down. The background
 /// threads of this crate (the dead-letter announcer) stop on it.
@@ -177,28 +177,30 @@ impl Ctx {
     }
     /// The bus, with the stream that holds this instance's subjects.
     pub fn jetstream(&self) -> Result<bus::JetStream, String> {
-        let js = bus::connect(&self.nats_url)?.jetstream();
-        let _ = js.add_stream(&bus::StreamConfig::bus(&self.stream, &self.subj_root));
-        Ok(js)
+        stream_of(&self.nats_url, &self.stream, &self.subj_root)
     }
     /// The subject a source publishes on, from its `SUBJECT`: the root is put
     /// before a value that does not begin with it.
     pub fn subject(&self, raw: &str) -> Result<String, String> {
-        self.rooted(raw, subject::own)
+        rooted(&self.subj_root, raw, subject::own)
     }
     /// The same for the filter a sink reads, which may hold `*` and `>`.
     pub fn filter(&self, raw: &str) -> Result<String, String> {
-        self.rooted(raw, subject::reads)
+        rooted(&self.subj_root, raw, subject::reads)
     }
-    fn rooted(&self, raw: &str, check: fn(&str, &str) -> Result<(), String>) -> Result<String, String> {
-        let full = if raw.starts_with(&format!("{}.", self.subj_root)) {
-            raw.to_string()
-        } else {
-            format!("{}.{}", self.subj_root, raw)
-        };
-        check(&self.subj_root, &full).map_err(|e| format!("SUBJECT {e}"))?;
-        Ok(full)
-    }
+}
+
+fn stream_of(url: &str, stream: &str, subj_root: &str) -> Result<bus::JetStream, String> {
+    let js = bus::connect(url)?.jetstream();
+    let _ = js.add_stream(&bus::StreamConfig::bus(stream, subj_root));
+    Ok(js)
+}
+
+/// A `SUBJECT` under its root, when `check` takes it.
+fn rooted(subj_root: &str, raw: &str, check: fn(&str, &str) -> Result<(), String>) -> Result<String, String> {
+    let full = if raw.starts_with(&format!("{subj_root}.")) { raw.to_string() } else { format!("{subj_root}.{raw}") };
+    check(subj_root, &full).map_err(|e| format!("SUBJECT {e}"))?;
+    Ok(full)
 }
 
 pub trait Driver: Send + Sync {

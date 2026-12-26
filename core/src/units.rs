@@ -1056,6 +1056,17 @@ pub(crate) fn refuse_proc(registry: &Registry, spec: Spec, why: String) {
 
 /// Native connector instance: a manifest (`driver "..."` + literal config) run
 /// by a compiled-in driver, restarted with backoff on error / file change.
+/// The `SUBJECT` of a sink as its file writes it, or its driver's default
+/// when the file sets none. None when only a run would tell.
+fn written_subject(prog: &vjs::Program, driver: &dyn connectors::Driver) -> Option<String> {
+    let default = || driver.default_subject().map(str::to_string);
+    match prog.surface.iter().find(|e| e.name == "SUBJECT") {
+        Some(written) if !written.value.is_null() => written.value.as_str().map(str::to_string),
+        None if prog.names_set().contains("SUBJECT") => None,
+        _ => default(),
+    }
+}
+
 pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
     let url = vejas_connector::bus_url!();
     let stream = vejas_connector::names::here().stream.clone();
@@ -1064,6 +1075,8 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
     let stop = Arc::new(AtomicBool::new(true));
     // the reason its manifest was last refused for, which the log says once
     let mut said = None;
+    // the subject a sink has its place for
+    let mut placed = None;
     loop {
         if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
             break;
@@ -1084,6 +1097,18 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
             }
             let driver = connectors::driver_for(&driver_name)
                 .ok_or_else(|| unknown_driver(&driver_name))?;
+            // A sink has its place from its load, whether or not it can start
+            // yet (ADR-0047). The driver says what a bus that does not answer
+            // has to say.
+            if driver.kind().starts_with("sink") {
+                if let Some(subject) = written_subject(&prog, &*driver).filter(|s| placed.as_ref() != Some(s)) {
+                    let load = vejas_connector::durable::Load::of(handle.loaded, &src);
+                    let name = &handle.spec.name;
+                    if vejas_connector::take_place(&url, &stream, &subj_root, name, &subject, &load).is_ok() {
+                        placed = Some(subject);
+                    }
+                }
+            }
             // Resolve config by EVALUATING the manifest (so secret("…") in a
             // config value resolves to the real value, fail-closed). The
             // manifest's UPPERCASE variables are the driver's config.
