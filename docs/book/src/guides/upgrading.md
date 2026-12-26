@@ -1,6 +1,6 @@
 # Upgrade from 0.8
 
-This page is for a deployment that runs 0.8.0 and takes 0.9.0.
+This page is for a deployment that runs 0.8.0 and takes 0.9.1 or 0.9.0.
 Read it once before you start the new runtime.
 
 ## Before
@@ -138,6 +138,7 @@ Look at these yourself:
 - A comparison or arithmetic on a field that may be missing, or that may hold a text, now fails the run: write what it is worth, `(total ?? 0) > LIMIT`, or `num(total)`. So do `for` and a filter on one item sent alone, and a list read by anything but a whole number.
 - A filter that reads the event, an argument or a path parameter by its short name (`lines[country == "FR"]`, `prices[sku == wanted]`) fails the run, and the error says what to write: `event.country`. Where some items have a field of that name, an item without one reads null. [What an operation takes](../reference/vejascript.md#what-an-operation-takes).
 - `not a in B` is now `not (a in B)`, `[]` goes one level into lists of lists, `[1 -1]` is a subtraction, and a constant has its value everywhere: [expressions](../reference/vejascript.md#how-an-expression-is-read).
+- A division by zero fails the run, where 0.8.0 gave null: after five runs the message is a dead letter.
 - An `api` flow answers once, and one that reaches no `respond` answers 202 without its emits: [APIs](expose-an-api.md#sync-a-flow-that-is-an-api).
 - A flow, an output or a rule that you add starts with what is published from then on, not with the history the stream holds. To catch up on the past, ask `POST /units/start`; a script that publishes before its unit is there does the same ([durable consumers](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#durable-consumers)).
 - Consumers made by 0.8.0 do not say their unit's text until the unit has started once on the new release. A file renamed in the same deploy as the upgrade counts as new: upgrade first, rename after. 0.8.0 also leaves on the bus the consumer of a file that was renamed or removed: a file that takes that name again goes on where it stopped. For a unit that starts with the new messages, remove that consumer first (`nats consumer rm VEJAS flow_<name>`).
@@ -179,6 +180,9 @@ Stop every 0.8.0 instance before the first new one starts.
   `.within()` goes on from what 0.8.0 saved, its joins empty: a pair whose first
   event came before the upgrade is not found, counted in `streams_reset`
   ([what is read again](../concepts/detects.md#when-a-snapshot-cannot-be-put-back)).
+- The dead letters that 0.8.0 wrote for a rule with a join give pairs when they
+  are replayed on the new release, some of them twice: discard them, or replay
+  them on purpose.
 - When the saved state cannot be put back, the unit reads it again from the
   stream
   ([when a snapshot cannot be put back](../concepts/detects.md#when-a-snapshot-cannot-be-put-back)).

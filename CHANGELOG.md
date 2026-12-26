@@ -9,6 +9,31 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Fixed
 
+- What came and went while the runtime did not reach the bus is said: when the
+  stream let go of messages that no look saw, a line of the log, an `unseen`
+  event on `<root>.dlq.events` and `vejas_stream_unseen_total` say how many at
+  most.
+- A message that a flow, a sink or a rule without state was given and did not
+  ack is kept in memory until the bus gives it again. If the stream lets go of
+  it first, it is a dead letter, whose error says so: after a failure, a
+  burst, a cut of the bus, or a stop. The runtime keeps 16 MiB of payloads at
+  most; past that the loss is a line of the log.
+- An `oauth-poll` unit reads `failing` while an endpoint or an `EXPAND` leaves
+  something out (a page over what the bus takes, missing details, `MAX_PAGES`),
+  until a turn of it leaves nothing out.
+- A rule that has not ended when the time of a stop is over says what its engine
+  lost last on the log.
+
+## [0.9.1] — 2026-12-26
+
+Corrections only: an outage of the bus, a stream with a limit, and what a unit
+says as it stops. The two known limits of 0.9.0 are corrected. Nothing to change
+in a project that runs on 0.9.0, but for a NATS user with a subscribe allow-list
+(below). From 0.8, read
+[Upgrade from 0.8](https://vejas.dev/docs/guides/upgrading.html) first.
+
+### Fixed
+
 - **A lease that nobody renews is taken over**, also when the bus dates it
   ahead of its clock and keeps it: a stand-by takes it a few seconds after its
   TTL. When the bus's clock was set back while a unit had messages in hand,
@@ -30,8 +55,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   of before the bus gives it again, is a dead letter, with the reason in its
   error. This applies to a flow's failed run, to a sink that does not hold, and
   to what a flow or a sink has in hand as it stops and the stream holds no more.
-  When the bus gives it again is estimated from the wait and the pace of what
-  is in hand.
+  When the bus gives it again is estimated from the wait and from what the bus
+  holds behind it.
 - What a rule's engine lost in the minute before the rule stops is said as it
   stops.
 - An `exec-rpc` program that ends in the middle of its answer has not
@@ -1088,7 +1113,8 @@ production (NIS2 evidence collection across four EU countries).
   token; governed mode adds a distinct approval token. Path traversal
   (including symlink escape) contained and regression-tested in CI.
 
-[Unreleased]: https://github.com/cpoder/vejas/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/cpoder/vejas/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/cpoder/vejas/releases/tag/v0.9.1
 [0.9.0]: https://github.com/cpoder/vejas/releases/tag/v0.9.0
 [0.8.0]: https://github.com/cpoder/vejas/releases/tag/v0.8.0
 [0.7.0]: https://github.com/cpoder/vejas/releases/tag/v0.7.0
