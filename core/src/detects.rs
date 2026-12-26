@@ -726,6 +726,11 @@ impl LossWatch {
         self.news(unit, said, js, subj_root);
     }
 
+    /// The attempt ends: what the rate limit holds back is said now.
+    fn last(&mut self, unit: &str, js: &bus::JetStream, subj_root: &str) {
+        self.news(unit, metrics::last_losses(unit), js, subj_root);
+    }
+
     fn news(&mut self, unit: &str, said: metrics::LossNews, js: &bus::JetStream, subj_root: &str) {
         self.flush_at = match said {
             metrics::LossNews::Say(total) => {
