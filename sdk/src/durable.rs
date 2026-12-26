@@ -1653,16 +1653,18 @@ mod tests {
         js.delete_consumer("T", "flow_kept_was").unwrap();
         let end = js.stream_state("T").unwrap().last_seq + 1;
         js.create_new_consumer("T", "flow_kept_was", &["t.kept".into()], no_wait, Some(end), None, &[("vejas_text", "0 flow:kept_was")]).unwrap();
+        js.publish("t.kept", "x".to_string()).map(|_| ()).unwrap();
+        take("flow_kept_was", 1);
         std::thread::sleep(Duration::from_millis(200));
         let loaded = [
-            ("flow:back_was", "", 1, "goes on where the second name stopped"),
+            ("flow:back_was", "\nedited", 1, "goes on where the second name stopped"),
             ("flow:reused_was", "\nanother", 0, "new: the second name is there, and goes on"),
             ("flow:canary", "", 1, "goes on where the first name stopped since"),
             ("flow:runs_was", "", 3, "read since: it is its place"),
             ("flow:reverted_was", "", 1, "goes on where the second name stopped, edited since"),
             ("flow:copied_copy", "", 0, "new: what the first name left is the second one's"),
             ("flow:asked", "", 5, "its place was asked for since"),
-            ("flow:kept", "", 4, "what has the first name since is another unit"),
+            ("flow:kept", "", 5, "what has the first name since is another unit"),
         ];
         let beside = ["flow:reused", "flow:runs", "flow:copied", "flow:elder"];
         units_given(loaded.iter().map(|row| row.0).chain(beside).map(String::from).collect());
