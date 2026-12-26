@@ -374,6 +374,13 @@ fn no_longer_given(js: &JetStream, stream: &str, unit: &str, durable: &str) -> B
     all
 }
 
+/// Whether nobody is taken to read consumers that stood still (`quiet`) with
+/// `in_hand` messages unacked. In a cluster, an instance that holds or is in one
+/// long run asks for nothing and may be there all the same.
+fn nobody_reads(quiet: bool, in_hand: u64, clustered: bool) -> bool {
+    quiet && (in_hand == 0 || !clustered)
+}
+
 /// Where a renamed unit goes on.
 struct GoesOn {
     from: u64,
@@ -436,7 +443,7 @@ fn goes_on(js: &JetStream, stream: &str, unit: &str, durable: &str, wanted: &[St
             ReadTo::End => last_seq + 1,
             ReadTo::Seq(seq) => seq + 1,
         });
-        return Ok(from.map(|from| GoesOn { from, of, consumers, was, unread: quiet > 0 }));
+        return Ok(from.map(|from| GoesOn { from, of, consumers, was, unread: nobody_reads(quiet > 0, in_hand, crate::lease::clustered()) }));
     }
 }
 
@@ -455,7 +462,7 @@ fn took_over(js: &JetStream, stream: &str, unit: &str, GoesOn { from, of, consum
         String::new()
     } else {
         format!(
-            ". {of} is still read: both read what comes until that instance runs the new files, and then {} ends it",
+            ". {of} stays, another instance may still read it: both read what comes until that instance runs the new files, and then {} ends it",
             kept.join(", ")
         )
     };
@@ -1120,6 +1127,14 @@ mod tests {
         // given back its first name
         reads("flow:v1", &["t.a", "t.b"], "source t.a\nsource t.b");
         assert_eq!(says("flow_v1"), texts(&["flow:v2", "flow:v3"]));
+    }
+
+    #[test]
+    fn consumers_in_hand_are_taken_to_be_read_in_a_cluster_only() {
+        assert!(nobody_reads(true, 0, true) && nobody_reads(true, 0, false));
+        assert!(nobody_reads(true, 2, false), "a hold leaves them in hand after a clean stop");
+        assert!(!nobody_reads(true, 2, true));
+        assert!(!nobody_reads(false, 0, false) && !nobody_reads(false, 0, true));
     }
 
     #[test]

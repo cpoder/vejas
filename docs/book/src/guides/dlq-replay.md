@@ -211,8 +211,10 @@ there. A letter written by an earlier version has no `masked`.
   message that died (`Vejas-Replay-Of`), so the panel and the trace read the
   letter and its replays as one event. A letter that no unit would take
   stays, and the answer's `errors` says why: its unit is no longer declared,
-  or no longer reads that subject. An `emit` letter goes back on its subject
-  for every reader, since no reader has had it.
+  or no longer reads that subject. The letter of a unit whose file was renamed
+  goes to it under its new name, unless a file gives the former name again.
+  An `emit` letter goes back on its subject for every reader, since no reader
+  has had it.
 - Several letters go back in the order their events first came on the bus,
   whatever order they died in, so a flow that takes its messages one by one
   runs them in that order. The `emit` letters come after.
