@@ -34,9 +34,12 @@ pub enum Kind {
 /// loss is a line of the log in place of a letter.
 const MOST_BYTES: usize = 16 << 20;
 const EVERY: Duration = Duration::from_secs(5);
-/// The messages whose letters were written last, for the copies on their way.
-const WRITTEN: usize = 256;
-/// A message stored this long before the stream was made is of another store.
+/// The messages whose letters were written last, for the copies on their way:
+/// as many as a unit can have unacked, and more.
+const WRITTEN: usize = 4096;
+/// Two times a stream was made, or a message stored before it was, further
+/// apart than this are of two stores: two servers of a cluster can each say
+/// another time for one stream.
 const BEFORE_MADE: i64 = 5_000_000_000;
 
 /// The bytes of one payload, counted against [`MOST_BYTES`] until dropped.
@@ -68,6 +71,8 @@ struct Entry {
     version: String,
     delivered: i64,
     replay_of: Option<u64>,
+    /// When the stream that gave it was made, where the server says.
+    made: Option<i64>,
     why: Option<String>,
     /// The consumer's floor was past it at the last look, the stream holding it.
     passed: bool,
@@ -83,6 +88,15 @@ struct State {
     version: String,
     /// Of the last puller that was given this.
     js: Option<JetStream>,
+}
+
+impl State {
+    fn note_written(&mut self, mark: MessageMark) {
+        self.written.push_back(mark);
+        if self.written.len() > WRITTEN {
+            self.written.pop_front();
+        }
+    }
 }
 
 /// What one unit left, for the life of the process ([`of`]).
@@ -161,6 +175,11 @@ impl Left {
         self.some.store(!state.entries.is_empty(), Ordering::SeqCst);
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_entries(&self) -> bool {
+        self.some.load(Ordering::SeqCst)
+    }
+
     /// A puller of the unit asks through `js`.
     pub(crate) fn asks(&self, js: &JetStream) {
         locked(&self.state).js = Some(js.clone());
@@ -191,6 +210,7 @@ impl Left {
                 version: state.version.clone(),
                 delivered: delivery.delivered,
                 replay_of: delivery.replay_of,
+                made: msg.made,
                 why: msg.why().map(str::to_string),
                 passed: false,
                 refused: false,
@@ -220,9 +240,14 @@ impl Left {
         if !self.some.load(Ordering::SeqCst) && !self.wrote.load(Ordering::SeqCst) {
             return true;
         }
-        let Some(delivery) = msg.delivery().filter(|delivery| delivery.delivered > 1) else { return true };
-        let mark = MessageMark::in_delivery(Some(&delivery));
-        if locked(&self.state).written.contains(&mark) {
+        let Some(delivery) = msg.delivery() else { return true };
+        self.came(MessageMark::in_delivery(Some(&delivery)), delivery.delivered)
+    }
+
+    /// A consumer made again gives a message for the first time: whatever the
+    /// delivery, it takes the entry away.
+    fn came(&self, mark: MessageMark, delivered: i64) -> bool {
+        if delivered > 1 && locked(&self.state).written.contains(&mark) {
             return false;
         }
         self.take_out(mark);
@@ -264,7 +289,7 @@ impl Left {
                     if entry.consumer != consumer {
                         return true;
                     }
-                    match seen.fate(*mark, entry.passed) {
+                    match seen.fate(*mark, entry.made, entry.passed) {
                         Fate::Forget => return false,
                         Fate::Letter => due.push(*mark),
                         Fate::Stay { passed } => entry.passed = passed,
@@ -296,10 +321,7 @@ impl Left {
                 return true;
             }
             // from here a copy that comes is not run
-            state.written.push_back(mark);
-            if state.written.len() > WRITTEN {
-                state.written.pop_front();
-            }
+            state.note_written(mark);
             self.wrote.store(true, Ordering::SeqCst);
             entry
         };
@@ -307,7 +329,7 @@ impl Left {
         let header = |name| entry.headers.as_ref().and_then(|headers| bus::header(headers, name));
         let traced = header(trace::TRACEPARENT)
             .and_then(|parent| trace::Context::parse(parent, header(trace::TRACESTATE)))
-            .unwrap_or_else(|| trace::Context::of_place(&self.stream, made.unwrap_or(0), mark.seq));
+            .unwrap_or_else(|| trace::Context::of_place(&self.stream, entry.made.or(made).unwrap_or(0), mark.seq));
         let named = if self.kind == Kind::Flow { &entry.consumer } else { &self.unit };
         let id = letter_id(named, &entry.version, &self.stream, mark);
         let died = Died {
@@ -388,13 +410,20 @@ impl Seen {
         Seen { floor, first: fill.state.first_seq, made: fill.state.created, lets_go }
     }
 
-    /// What becomes of the entry at `mark`, which the floor had `passed` at the
-    /// look before, or not.
-    fn fate(&self, mark: MessageMark, passed: bool) -> Fate {
+    /// What becomes of the entry at `mark`, whose stream was made at `gave`,
+    /// and which the floor had `passed` at the look before, or not.
+    fn fate(&self, mark: MessageMark, gave: Option<i64>, passed: bool) -> Fate {
         if !self.lets_go {
             return Fate::Forget;
         }
-        let another_store = mark.stored.zip(self.made).is_some_and(|(stored, made)| stored.saturating_add(BEFORE_MADE) < made);
+        let another_store = self.made.is_some_and(|made| match gave {
+            // A message stored since this stream was made is of it, whatever
+            // older time was still held for the name as it came.
+            Some(gave) => {
+                gave.abs_diff(made) > BEFORE_MADE as u64 && (gave > made || mark.stored.is_none_or(|at| at < made))
+            }
+            None => mark.stored.is_some_and(|at| at.saturating_add(BEFORE_MADE) < made),
+        });
         if mark.seq < self.first || another_store {
             return Fate::Letter;
         }
@@ -514,19 +543,43 @@ mod tests {
     #[test]
     fn what_is_left_is_a_letter_once_the_stream_let_go_of_it() {
         let unlimited = Seen { lets_go: false, ..seen(0, 20) };
-        assert_eq!(unlimited.fate(mark(10), false), Fate::Forget);
+        assert_eq!(unlimited.fate(mark(10), None, false), Fate::Forget);
         // below the first sequence, whatever the floor passed over
         for (floor, passed) in [(0, false), (15, false), (15, true)] {
-            assert_eq!(seen(floor, 11).fate(mark(10), passed), Fate::Letter);
+            assert_eq!(seen(floor, 11).fate(mark(10), None, passed), Fate::Letter);
         }
         // on the stream: it comes again, or another acked it
-        assert_eq!(seen(9, 10).fate(mark(10), true), Fate::Stay { passed: false });
-        assert_eq!(seen(10, 10).fate(mark(10), false), Fate::Stay { passed: true });
-        assert_eq!(seen(10, 10).fate(mark(10), true), Fate::Forget);
+        assert_eq!(seen(9, 10).fate(mark(10), None, true), Fate::Stay { passed: false });
+        assert_eq!(seen(10, 10).fate(mark(10), None, false), Fate::Stay { passed: true });
+        assert_eq!(seen(10, 10).fate(mark(10), None, true), Fate::Forget);
         // another store came back: more than 5 s before the stream was made
         let made = |at| Seen { made: Some(at), ..seen(50, 1) };
-        assert_eq!(made(105 * S).fate(mark(10), false), Fate::Stay { passed: true });
-        assert_eq!(made(105 * S + 1).fate(mark(10), true), Fate::Letter);
+        assert_eq!(made(105 * S).fate(mark(10), None, false), Fate::Stay { passed: true });
+        assert_eq!(made(105 * S + 1).fate(mark(10), None, true), Fate::Letter);
+    }
+
+    #[test]
+    fn a_stream_made_at_another_time_is_another_store() {
+        // on the stream, under the floor: only the store tells
+        let fate = |gave: i64, made: i64| Seen { made: Some(made), ..seen(50, 1) }.fate(mark(10), Some(gave), true);
+        assert_eq!(fate(0, 5 * S), Fate::Forget);
+        assert_eq!(fate(5 * S, 0), Fate::Forget);
+        // made again just after the message was stored
+        assert_eq!(fate(0, 100 * S + 1), Fate::Letter);
+        assert_eq!(fate(95 * S, 101 * S), Fate::Letter);
+        // an older store came back
+        assert_eq!(fate(90 * S, 0), Fate::Letter);
+        // stored since the stream that answers was made: it is of that one
+        assert_eq!(fate(0, 99 * S), Fate::Forget);
+    }
+
+    #[test]
+    fn the_copies_of_a_thousand_letters_are_not_run() {
+        let left = of("copies", "T", "copies", "", Kind::Flow);
+        (1..=1000).for_each(|seq| locked(&left.state).note_written(mark(seq)));
+        left.wrote.store(true, Ordering::SeqCst);
+        assert!((1..=1000).all(|seq| !left.came(mark(seq), 2)));
+        assert!(left.came(mark(1), 1), "the marks are for copies");
     }
 
     #[test]

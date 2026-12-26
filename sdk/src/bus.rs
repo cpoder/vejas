@@ -1318,6 +1318,9 @@ pub struct Message {
     asked: Option<Moment>,
     /// Where it is kept if it is dropped unacked: set by a unit's puller.
     left: Option<Arc<Left>>,
+    /// When the stream that gave it was made, asked as a unit's puller got it
+    /// ([`Message::place`]).
+    pub(crate) made: Option<i64>,
     acked: AtomicBool,
     why: OnceLock<String>,
 }
@@ -1435,6 +1438,7 @@ impl Message {
             link,
             asked: None,
             left: None,
+            made: None,
             acked: AtomicBool::new(false),
             why: OnceLock::new(),
         }
@@ -1457,7 +1461,9 @@ impl Message {
     }
 
     /// It is done with: it is not kept as it is dropped, nor is a copy of it.
-    fn done(&self) {
+    /// For a copy of a message in hand, and for the delivery in hand that a
+    /// later one takes the place of.
+    pub fn done(&self) {
         if let Some(left) = &self.left {
             self.acked.store(true, Ordering::Relaxed);
             left.acked(self);
@@ -1968,6 +1974,10 @@ impl Puller {
     fn brought(&self, message: async_nats::Message) -> Message {
         let mut message = Message::new(message, self.link.clone());
         message.left = self.left.clone();
+        if message.left.is_some() {
+            // asked now: the stream may be another by the time it is dropped
+            message.made = message.place().map(|(_, made, _)| made).filter(|&made| made > 0);
+        }
         message
     }
 
