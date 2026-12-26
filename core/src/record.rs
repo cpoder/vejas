@@ -4256,35 +4256,7 @@ pub fn read(js: &bus::JetStream, trace_id: &str, most: Most) -> Result<Trace, St
     let name = names::stream_of(js, kind())?;
     let mut picked = Picked::new(most);
     let public = crate::public::on();
-    let (began, mut read, mut unread) = (Instant::now(), 0u64, 0u64);
-    for filter in names::here().filters(kind()) {
-        let filter = filter.replace('>', &key);
-        let sub = js.pull_ephemeral(
-            name,
-            &bus::EphemeralConfig {
-                filters: &[&filter],
-                start: bus::Start::Seq(1),
-                inactive_threshold: Duration::from_secs(30),
-            },
-        )?;
-        // how many of the trace are behind the last one read
-        let mut behind = 0;
-        loop {
-            let round: Vec<bus::Message> = sub.round()?.collect();
-            if round.is_empty() {
-                break;
-            }
-            for message in &round {
-                behind = message.delivery().map_or(0, |d| d.more);
-                read += 1;
-                picked.put(&message.data, public);
-            }
-            if behind == 0 || read >= READ_MAX || began.elapsed() >= READ_WITHIN {
-                break;
-            }
-        }
-        unread += behind;
-    }
+    let (read, unread) = of_traces(js, name, std::slice::from_ref(&key), |record| picked.put(record, public))?;
     let (in_record, failed) = (picked.hops + unread, picked.failed);
     let scrub = shown().again();
     let hops = picked.shown().into_iter().filter_map(|record| {
@@ -4295,6 +4267,46 @@ pub fn read(js: &bus::JetStream, trace_id: &str, most: Most) -> Result<Trace, St
     Ok(Trace { hops: hops.collect(), in_record, failed, read: (unread > 0).then_some(read) })
 }
 
+/// Give `put` the records of the traces `keys`, in the order the stream holds
+/// them, `READ_MAX` of them and `READ_WITHIN` at most. How many were given,
+/// and how many are left behind.
+fn of_traces(js: &bus::JetStream, name: &str, keys: &[String], mut put: impl FnMut(&[u8])) -> Result<(u64, u64), String> {
+    let (began, mut read, mut unread) = (Instant::now(), 0u64, 0u64);
+    // no subject filter at all would read every trace
+    if keys.is_empty() {
+        return Ok((0, 0));
+    }
+    for filter in names::here().filters(kind()) {
+        let filters: Vec<String> = keys.iter().map(|key| filter.replace('>', key)).collect();
+        let sub = js.pull_ephemeral(
+            name,
+            &bus::EphemeralConfig {
+                filters: &filters.iter().map(String::as_str).collect::<Vec<_>>(),
+                start: bus::Start::Seq(1),
+                inactive_threshold: Duration::from_secs(30),
+            },
+        )?;
+        // how many of them are behind the last one read
+        let mut behind = 0;
+        loop {
+            let round: Vec<bus::Message> = sub.round()?.collect();
+            if round.is_empty() {
+                break;
+            }
+            for message in &round {
+                behind = message.delivery().map_or(0, |d| d.more);
+                read += 1;
+                put(&message.data);
+            }
+            if behind == 0 || read >= READ_MAX || began.elapsed() >= READ_WITHIN {
+                break;
+            }
+        }
+        unread += behind;
+    }
+    Ok((read, unread))
+}
+
 /// Why the record is not kept, while its stream cannot be made.
 static NOT_KEPT: Mutex<Option<String>> = Mutex::new(None);
 
@@ -4303,30 +4315,153 @@ pub fn not_kept() -> Option<String> {
     Some(format!("the trace record is not kept: {why}"))
 }
 
+/// What a search found.
+pub struct Found {
+    /// The newest `limit` traces that mention the text.
+    pub traces: Vec<Value>,
+    /// The traces that mention it, whatever the limit.
+    pub found: usize,
+    /// The hops read, which are the window only when the stream holds that
+    /// many.
+    pub searched: u64,
+    /// Those of them whose message the record keeps the start of.
+    pub cut: u64,
+    /// The hops of the traces listed that the judgement did not read.
+    pub unread: u64,
+}
+
+/// What a record says when it keeps the start of its message ([`payload`]).
+const CUT_INPUT: &[u8] = br#""input":{"truncated":true,"bytes":"#;
+
+/// What a search keeps of the hops it reads.
+struct Hits<'a> {
+    needle: &'a str,
+    scrub: Shown,
+    /// By trace, the newest hop that mentions the text, with its place.
+    found: HashMap<String, (u64, Value)>,
+    searched: u64,
+    cut: u64,
+}
+
+impl<'a> Hits<'a> {
+    fn new(needle: &'a str, scrub: Shown) -> Self {
+        Hits { needle, scrub, found: HashMap::new(), searched: 0, cut: 0 }
+    }
+
+    /// One record, in the order of the stream.
+    fn put(&mut self, record: &[u8], seq: u64) {
+        self.searched += 1;
+        if contains(record, CUT_INPUT) {
+            self.cut += 1;
+        }
+        // JSON escapes a quote or a backslash, so the bytes cannot show those.
+        let quick = !self.needle.contains(['"', '\\']);
+        if quick && !contains(record, self.needle.as_bytes()) {
+            return;
+        }
+        let Ok(mut hop) = serde_json::from_slice::<Value>(record) else { return };
+        masked_now(&mut hop, &self.scrub);
+        if !shown_to_the_public(&hop) || !mentions(&hop, self.needle) {
+            return;
+        }
+        let trace = key_of(&hop["trace_id"]).unwrap_or_default();
+        // forward through the stream: the later match is the newer one
+        self.found.insert(trace, (seq, hop));
+    }
+
+    /// The newest `limit` of the hops found, one a trace.
+    fn newest(&mut self, limit: usize) -> Vec<Value> {
+        let mut hits: Vec<&(u64, Value)> = self.found.values().collect();
+        hits.sort_by_key(|(seq, _)| Reverse(*seq));
+        hits.into_iter().take(limit).map(|(_, hop)| hop.clone()).collect()
+    }
+}
+
+/// The key of the trace a record names, however it writes the id.
+fn key_of(trace_id: &Value) -> Option<String> {
+    trace_id.as_str().and_then(trace_key)
+}
+
+/// What the judgement of a trace reads of a hop: a record is data anyone on
+/// the bus could write, so each field is taken as it comes.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Tried {
+    trace_id: Value,
+    span_id: Value,
+    unit: Value,
+    kind: Value,
+    ok: Value,
+    error: Value,
+    start_us: Value,
+    attributes: Value,
+    public: Value,
+}
+
+/// An event judged from its hops by the panel's rule (`messagesOf`): of each
+/// message a unit took, the last attempt decides, and the event failed when
+/// that of one did. A call of a service says nothing: the hop that made it
+/// does.
+#[derive(Default)]
+struct Judged {
+    messages: HashMap<String, Attempts>,
+}
+
+struct Attempts {
+    first: u64,
+    last: (u64, u64),
+    /// The unit and the error of the last attempt, when it failed.
+    failed: Option<(Value, Value)>,
+}
+
+impl Judged {
+    fn put(&mut self, hop: &Tried) {
+        if hop.kind == "internal" {
+            return;
+        }
+        // a dead letter's replay is the message that died
+        let attrs = &hop.attributes;
+        let message = [&attrs["vejas.replay_of"], &attrs["messaging.message.id"]].into_iter().find_map(Value::as_str);
+        let key = match message {
+            Some(id) => format!("{}|m{id}", hop.unit),
+            None => format!("{}|s{}", hop.unit, hop.span_id),
+        };
+        let at = (hop.start_us.as_u64().unwrap_or(0), attrs["vejas.delivery.attempt"].as_u64().unwrap_or(0));
+        let failed = (hop.ok == false).then(|| (hop.unit.clone(), hop.error.clone()));
+        let tried = self.messages.entry(key).or_insert(Attempts { first: at.0, last: at, failed: None });
+        tried.first = tried.first.min(at.0);
+        if at >= tried.last {
+            tried.last = at;
+            tried.failed = failed;
+        }
+    }
+
+    /// The unit and the error of the first message that failed.
+    fn failed(&self) -> Option<&(Value, Value)> {
+        let failed = self.messages.iter().filter(|(_, m)| m.failed.is_some());
+        failed.min_by_key(|(key, m)| (m.first, key.as_str())).and_then(|(_, m)| m.failed.as_ref())
+    }
+}
+
 /// The traces with a hop that mentions `needle` in its payload, subject, unit,
-/// emits, error or answer, newest first, at most `limit`. A scan of the last
-/// `window` hops of the stream: an operator's or an agent's question, never the
-/// hot path. The ids and the timings of a record are not searched, so a number
-/// finds the order that carries it and not a timestamp that happens to.
-/// Also says how many hops it read, which is the window only when the stream
-/// holds that many.
-pub fn search(js: &bus::JetStream, needle: &str, limit: usize, window: u64) -> Result<(Vec<Value>, u64), String> {
+/// emits, error or answer, newest first, at most `limit`, each judged from all
+/// its hops ([`Judged`]). A scan of the last `window` hops of the stream: an
+/// operator's or an agent's question, never the hot path. The ids and the
+/// timings of a record are not searched, so a number finds the order that
+/// carries it and not a timestamp that happens to.
+pub fn search(js: &bus::JetStream, needle: &str, limit: usize, window: u64) -> Result<Found, String> {
     let needle = needle.trim();
     if needle.is_empty() {
         return Err("nothing to search for".into());
     }
     let name = names::stream_of(js, kind())?;
     let state = js.stream_state(name)?;
+    let mut hits = Hits::new(needle, shown().again());
     if state.messages == 0 {
-        return Ok((Vec::new(), 0));
+        return Ok(Found { traces: Vec::new(), found: 0, searched: 0, cut: 0, unread: 0 });
     }
     let window = window.clamp(1, SEARCH_WINDOW);
     let start = state.last_seq.saturating_sub(window - 1).max(state.first_seq).max(1);
-    // JSON escapes a quote or a backslash, so the bytes cannot show those.
-    let quick = !needle.contains(['"', '\\']);
-    let scrub = shown().again();
-    let mut found: HashMap<String, (u64, Value)> = HashMap::new();
-    let mut scanned = 0u64;
     for filter in names::here().filters(kind()) {
         let sub = js.pull_ephemeral(
             name,
@@ -4342,28 +4477,48 @@ pub fn search(js: &bus::JetStream, needle: &str, limit: usize, window: u64) -> R
                 break;
             }
             for m in &round {
-                scanned += 1;
-                if quick && !contains(&m.data, needle.as_bytes()) {
-                    continue;
-                }
-                let Ok(mut hop) = serde_json::from_slice::<Value>(&m.data) else { continue };
-                masked_now(&mut hop, &scrub);
-                if !shown_to_the_public(&hop) || !mentions(&hop, needle) {
-                    continue;
-                }
-                let seq = m.delivery().map(|d| d.stream_seq).unwrap_or(0);
-                let trace = hop["trace_id"].as_str().unwrap_or_default().to_string();
-                // forward through the stream: the later match is the newer one
-                found.insert(trace, (seq, hop));
+                hits.put(&m.data, m.delivery().map(|d| d.stream_seq).unwrap_or(0));
             }
-            if scanned >= window {
+            if hits.searched >= window {
                 break;
             }
         }
     }
-    let mut hits: Vec<(u64, Value)> = found.into_values().collect();
-    hits.sort_by_key(|(seq, _)| Reverse(*seq));
-    Ok((hits.into_iter().take(limit).map(|(_, hop)| summary(&hop)).collect(), scanned))
+    // the traces listed, and they alone, are read whole, by their ids
+    let listed = hits.newest(limit);
+    let mut judged: HashMap<String, Judged> = HashMap::new();
+    for hop in &listed {
+        let Some(key) = key_of(&hop["trace_id"]) else { continue };
+        // judged from this hop at least, however far the reading gets
+        if let Ok(tried) = Tried::deserialize(hop) {
+            judged.entry(key).or_default().put(&tried);
+        }
+    }
+    // each once: the bus refuses filters that overlap
+    let keys: Vec<String> = judged.keys().cloned().collect();
+    let public = crate::public::on();
+    let (_, unread) = of_traces(js, name, &keys, |record| {
+        let Ok(hop) = serde_json::from_slice::<Tried>(record) else { return };
+        if public && hop.public != true {
+            return;
+        }
+        if let Some(trace) = key_of(&hop.trace_id).and_then(|key| judged.get_mut(&key)) {
+            trace.put(&hop);
+        }
+    })?;
+    let traces = listed
+        .iter()
+        .map(|hop| {
+            let failed = key_of(&hop["trace_id"]).and_then(|key| judged.get(&key)?.failed());
+            let failed = failed.map(|(unit, error)| {
+                let mut shown = json!({"unit": unit, "error": error});
+                masked_now(&mut shown, &hits.scrub);
+                shown
+            });
+            summary(hop, failed)
+        })
+        .collect();
+    Ok(Found { traces, found: hits.found.len(), searched: hits.searched, cut: hits.cut, unread })
 }
 
 /// Whether `needle` is in `haystack`, in a time that grows with the two, not
@@ -4383,17 +4538,23 @@ fn mentions(hop: &Value, needle: &str) -> bool {
         }
 }
 
-/// The hop a search found, for a list of traces.
-fn summary(hop: &Value) -> Value {
-    json!({
+/// The hop a search found, for a list of traces, with what the whole trace
+/// says of its event: `failed` the unit and the error, when one failed.
+fn summary(hop: &Value, failed: Option<Value>) -> Value {
+    let mut out = json!({
         "trace_id": hop["trace_id"],
         "span_id": hop["span_id"],
         "unit": hop["unit"],
         "subject": hop["subject"],
-        "ok": hop["ok"],
-        "error": hop["error"],
+        "ok": failed.is_none(),
+        "error": Value::Null,
         "start_us": hop["start_us"],
-    })
+    });
+    if let Some(mut failed) = failed {
+        out["failed"] = failed["unit"].take();
+        out["error"] = failed["error"].take();
+    }
+    out
 }
 
 #[cfg(test)]
@@ -6043,6 +6204,73 @@ mod tests {
         let i = input_of(br#"{"url":"https://h/?api_key=k-1","body":"{\"password\":\"x\"}"}"#, &[]);
         assert_eq!(i["url"], "https://h/?api_key=<masked>");
         assert_eq!(i["body"], r#"{"password":"<masked>"}"#);
+    }
+
+    /// One hop as the judgement and the search read it.
+    fn hop_of(unit: &str, id: &str, at: u64, attempt: u64, ok: bool) -> Value {
+        json!({"trace_id": "a".repeat(32), "span_id": format!("{at:016x}"), "unit": unit, "kind": "consumer",
+            "start_us": at, "ok": ok, "error": if ok { Value::Null } else { json!(format!("no at {at}")) },
+            "attributes": {"messaging.message.id": id, "vejas.delivery.attempt": attempt}})
+    }
+
+    #[test]
+    fn an_event_is_judged_from_all_its_hops() {
+        let judged = |hops: &[Value]| {
+            let mut judged = Judged::default();
+            hops.iter().for_each(|hop| judged.put(&Tried::deserialize(hop).unwrap()));
+            judged.failed().map(|(unit, error)| (unit.as_str().unwrap().to_string(), error.as_str().unwrap().to_string()))
+        };
+        let step = |at, attempt, ok| hop_of("flow:two", "7", at, attempt, ok);
+        assert_eq!(judged(&[hop_of("flow:one", "3", 1, 1, true), step(2, 1, true)]), None);
+        // failed, then went through: whatever the order they are read in
+        assert_eq!(judged(&[step(2, 1, false), step(3, 2, true)]), None);
+        assert_eq!(judged(&[step(3, 2, true), step(2, 1, false)]), None);
+        // two messages of a unit, one failed
+        let two = judged(&[hop_of("flow:two", "8", 2, 1, false), hop_of("flow:two", "9", 3, 1, true)]);
+        assert_eq!(two, Some(("flow:two".into(), "no at 2".into())));
+        // a dead letter: the unit after the one that mentions failed five times
+        let mut dead = vec![hop_of("flow:one", "3", 1, 1, true)];
+        dead.extend((1..=5).map(|n| step(1 + n, n, false)));
+        assert_eq!(judged(&dead), Some(("flow:two".into(), "no at 6".into())));
+        // its replay is the message that died
+        let mut replay = hop_of("flow:two", "20", 30, 1, true);
+        replay["attributes"]["vejas.replay_of"] = json!("7");
+        dead.push(replay);
+        assert_eq!(judged(&dead), None);
+        // a call that the flow caught says nothing
+        let mut call = hop_of("flow:one", "", 4, 0, false);
+        call["kind"] = json!("internal");
+        assert_eq!(judged(&[hop_of("flow:one", "3", 1, 1, true), call]), None);
+        // a long trace: every hop counts, the last as the first
+        let mut long: Vec<Value> = (0..300).map(|n| hop_of("flow:fan", &n.to_string(), n + 1, 1, true)).collect();
+        long.push(hop_of("flow:fan", "150", 400, 2, false));
+        assert_eq!(judged(&long), Some(("flow:fan".into(), "no at 400".into())));
+    }
+
+    #[test]
+    fn a_search_counts_the_events_found_and_the_messages_kept_by_their_start() {
+        let big = format!(r#"{{"note":"{}","order":"SHOP-7002"}}"#, "x".repeat(20 * 1024));
+        let long = render(&span(), &with_input(big.as_bytes()), &scrub(&[])).into_bytes();
+        let hop = |trace: usize| {
+            let hop = json!({"trace_id": format!("{trace:032}"), "unit": "flow:o", "input": {"customer": "C-17"}});
+            serde_json::to_vec(&hop).unwrap()
+        };
+        let mut hits = Hits::new("C-17", shown().again());
+        hits.put(&long, 1);
+        (1..=50).chain([50]).enumerate().for_each(|(seq, trace)| hits.put(&hop(trace), seq as u64 + 2));
+        let listed = hits.newest(20);
+        assert_eq!((listed.len(), hits.found.len(), hits.searched, hits.cut), (20, 50, 52, 1));
+        assert_eq!(listed[0]["trace_id"], format!("{:032}", 50));
+        // one trace, however its records write the id
+        let mut hits = Hits::new("C-17", shown().again());
+        for id in ["ab".repeat(16), "AB".repeat(16)] {
+            hits.put(&serde_json::to_vec(&json!({"trace_id": id, "unit": "C-17"})).unwrap(), 1);
+        }
+        assert_eq!((hits.found.len(), hits.found.keys().next()), (1, Some(&"ab".repeat(16))));
+        // what stands past the start of a long message is not found
+        let mut hits = Hits::new("SHOP-7002", shown().again());
+        hits.put(&long, 1);
+        assert_eq!((hits.found.len(), hits.cut), (0, 1));
     }
 
     #[test]

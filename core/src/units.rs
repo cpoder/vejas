@@ -1745,6 +1745,64 @@ pub(crate) fn units_of(registry: &Registry, root: &Path, files: &[PathBuf]) -> H
     all.filter(|spec| files.contains(&spec.path)).map(|spec| spec.name).collect()
 }
 
+/// What became of units just made or started again: those that run, those
+/// that do not, each with why, and those that have not said yet.
+pub(crate) struct Outcomes {
+    pub(crate) started: Vec<String>,
+    pub(crate) refused: Vec<Value>,
+    pub(crate) starting: Vec<String>,
+}
+
+/// Wait for each of `units` to say whether it runs, `within` at most for them
+/// all.
+pub(crate) fn outcomes(registry: &Registry, mut units: Vec<String>, within: Duration) -> Outcomes {
+    units.sort_unstable();
+    let until = Instant::now() + within;
+    let mut out = Outcomes { started: Vec::new(), refused: Vec::new(), starting: Vec::new() };
+    let mut pause = Duration::from_millis(1);
+    loop {
+        units.retain(|name| {
+            let handle = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(name).cloned();
+            let Some(handle) = handle else { return true };
+            let state = handle.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match state.status.as_str() {
+                "starting" | "waiting" => return true,
+                status @ ("failed" | "restarting" | "stopped") => {
+                    let why = state.last_error.text().unwrap_or(status);
+                    out.refused.push(json!({"unit": name, "reason": record::shown().text(why, false)}));
+                }
+                _ => out.started.push(name.clone()),
+            }
+            false
+        });
+        if units.is_empty() || Instant::now() >= until {
+            out.starting = units;
+            return out;
+        }
+        thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(50));
+    }
+}
+
+/// What the answer of a write says once its reload is asked, when the unit of
+/// the file at `path` does not run: `not_running` with why, or `starting` when
+/// it has not said within 3 s. A file that gives no unit says nothing.
+pub(crate) fn say_whether_it_runs(registry: &Registry, root: &Path, path: &Path, answer: &mut Value) {
+    // of every package, one that is switched off too
+    let Some(unit) = scan_packages(root, &HashMap::new()).into_iter().find(|spec| spec.path == path) else { return };
+    let package = path.parent().and_then(Path::parent);
+    if package.and_then(|dir| packages_not_running(root).remove(dir)) == Some(Ok(false)) {
+        answer["not_running"] = json!({"unit": unit.name, "reason": "its package is switched off (ENABLED = false)"});
+        return;
+    }
+    let Outcomes { refused, starting, .. } = outcomes(registry, vec![unit.name], Duration::from_secs(3));
+    if let Some(refused) = refused.into_iter().next() {
+        answer["not_running"] = refused;
+    } else if !starting.is_empty() {
+        answer["starting"] = true.into();
+    }
+}
+
 /// Run the units the files give: a new unit, or one whose file changed,
 /// starts, and a unit whose file is gone stops. It waits on no run: a unit
 /// started takes nothing until the runs it replaces have ended

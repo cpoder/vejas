@@ -415,9 +415,11 @@ fn took_over(js: &JetStream, stream: &str, unit: &str, GoesOn { from, of, consum
 /// Say that `unit`, new on the bus, reads `subjects` from `from` through
 /// `consumer`, when something older is there.
 pub fn say_new(js: &JetStream, stream: &str, unit: &str, consumer: &str, subjects: &[String], from: u64) {
-    // what is published between the two counts makes it a little too large
     let own = js.consumer_info(stream, consumer).ok().and_then(|info| info["num_pending"].as_u64());
     let older = js.pending_from_first(stream, subjects).ok().zip(own).map(|(all, own)| all.saturating_sub(own));
+    // what is published between the two counts is in the first alone: no
+    // more are older than the stream holds below `from`
+    let older = older.zip(js.stream_state(stream).ok()).map(|(older, state)| older.min(from.saturating_sub(state.first_seq)));
     let Some(older) = older.filter(|&older| older > 0) else { return };
     self::older().insert(unit.to_string(), older);
     // a file renamed and edited at once: where the former one stopped
@@ -1058,6 +1060,11 @@ mod tests {
         let reads = || shared(&js, "T", "flow:new_t", "flow_new_t", &texts(&["t.a"]), Duration::ZERO, None, &|| Ok(None), &Load { at: loaded, text: String::new() }).unwrap();
         let given = || js.consumer_info("T", "flow_new_t").unwrap()["num_pending"].as_u64();
         assert_eq!((reads(), given(), older_left("flow:new_t")), (texts(&["flow_new_t"]), Some(1), Some(2)));
+        // what a consumer has had since it was made is not older than where it began
+        js.create_new_consumer("T", "flow_early", &texts(&["t.a"]), Duration::ZERO, Some(1), None, &[]).unwrap();
+        js.pull_durable("T", "flow_early", None).unwrap().round_within(1, Duration::from_secs(1)).unwrap().for_each(|m| m.ack().unwrap());
+        say_new(&js, "T", "flow:early", "flow_early", &texts(&["t.a"]), 1);
+        assert_eq!(older_left("flow:early"), None);
         // removed by hand: made again by the same rule
         js.delete_consumer("T", "flow_new_t").unwrap();
         assert_eq!((reads(), given()), (texts(&["flow_new_t"]), Some(1)));

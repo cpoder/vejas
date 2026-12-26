@@ -157,6 +157,20 @@ fn an_answer_written_from_texts_is_the_answer_its_values_gave() {
 }
 
 #[test]
+fn a_status_lists_the_results_that_changed_first() {
+    let mut all = Canaries::default();
+    all.start("flow:many".into(), a_canary(1, true));
+    for seq in 1..=150u64 {
+        let brief = json!({"seq": seq, "changed": seq <= 10});
+        all.keep("flow:many", 1, ShownResult::of(brief.clone(), &record::shown(), brief), 500, usize::MAX);
+    }
+    let read: Value = serde_json::from_str(&canary_status(&Mutex::new(all), "flow:many", &record::shown(), usize::MAX)).unwrap();
+    let listed: Vec<u64> = read["results"].as_array().unwrap().iter().map(|r| r["seq"].as_u64().unwrap()).collect();
+    let expected: Vec<u64> = (1..=10).rev().chain((61..=150).rev()).collect();
+    assert_eq!((listed, &read["results_kept"]), (expected, &json!(150)));
+}
+
+#[test]
 fn a_result_kept_before_a_value_was_handed_out_is_masked_when_it_is_shown() {
     let later = "Lt9-handed-later-4471";
     let mut all = Canaries::default();

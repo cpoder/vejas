@@ -657,9 +657,9 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             let (Some(flow), Some(seq)) = (body["flow"].as_str(), body["seq"].as_u64()) else {
                 return respond(request, 400, "need flow+seq".into(), "text/plain");
             };
-            match golden_from_event(&root, flow, seq) {
+            match golden_from_event(&root, flow, seq, body["ts"].as_u64()) {
                 Ok(out) => respond(request, 200, out.to_string(), "application/json"),
-                Err(e) => respond(request, 422, e, "text/plain"),
+                Err(Refused(code, why)) => respond(request, code, why, "text/plain"),
             }
         }
         // a public runtime makes no stream to answer a read: none yet is none

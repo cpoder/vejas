@@ -222,13 +222,18 @@ pub(crate) fn trace_search(text: &str, limit: usize) -> Result<Value, (u16, Stri
     let js = record_js().map_err(|e| (503, e))?;
     // a public runtime reads the newest hops only: strangers share it
     let window = if public::on() { public::SEARCH_WINDOW } else { record::SEARCH_WINDOW };
-    let (traces, searched) = match record::search(&js, text, limit.clamp(1, 100), window) {
+    let found = match record::search(&js, text, limit.clamp(1, 100), window) {
         Ok(found) => found,
         Err(e) if record_absent(&e) => match absent() {
             Some(not_kept) => return Err(not_kept),
-            None => (Vec::new(), 0),
+            None => record::Found { traces: Vec::new(), found: 0, searched: 0, cut: 0, unread: 0 },
         },
         Err(e) => return Err((500, e)),
     };
-    Ok(json!({"search": text.trim(), "searched_hops": searched, "traces": traces}))
+    let record::Found { traces, found, searched, cut, unread } = found;
+    let mut answer = json!({"search": text.trim(), "searched_hops": searched, "found": found, "cut": cut, "traces": traces});
+    if unread > 0 {
+        answer["unread"] = unread.into();
+    }
+    Ok(answer)
 }

@@ -336,7 +336,7 @@ pub(crate) fn write_file(
     if path.extension().is_some_and(|ext| ext == "vjs") {
         code_within("the content", text)?;
     }
-    let (warnings, _writing) = {
+    let (warnings, writing) = {
         let lock = decision_lock(root, &relative_to(root, path));
         let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         still_as_read(root, path, baseline)?;
@@ -354,10 +354,12 @@ pub(crate) fn write_file(
         (warnings, writing)
     };
     let (_, started, stopped) = reload(registry, root);
+    drop(writing);
     let mut answer = json!({"ok": true, "started": started, "stopped": stopped, "hash": file_hash(text)});
     if !warnings.is_empty() {
         answer["warnings"] = json!(warnings);
     }
+    say_whether_it_runs(registry, root, path, &mut answer);
     Ok(answer)
 }
 
@@ -466,6 +468,28 @@ pub(crate) fn replay_count(body: &Value) -> Result<usize, String> {
 /// does, so that what is edited is what is shown. Otherwise the file, which is
 /// then reloaded.
 pub(crate) fn set_literal_now(
+    registry: &Registry,
+    root: &Path,
+    file: &str,
+    name: &str,
+    key: Option<&str>,
+    value: &Value,
+    baseline: Option<&Value>,
+    actor: &str,
+) -> Result<Value, Refused> {
+    let mut answer = set_literal_held(registry, root, file, name, key, value, baseline, actor)?;
+    // nothing is waited for under the file's lock, nor when nothing was written
+    if answer["unchanged"] != true {
+        if let Some(path) = guard_path(root, file) {
+            say_whether_it_runs(registry, root, &path, &mut answer);
+        }
+    }
+    Ok(answer)
+}
+
+/// [`set_literal_now`], under the lock of the file.
+#[allow(clippy::too_many_arguments)]
+fn set_literal_held(
     registry: &Registry,
     root: &Path,
     file: &str,
@@ -805,9 +829,9 @@ pub(crate) fn rollback_literal(
     }
     // one rollback or approval of a file at a time on this instance
     let lock = decision_lock(root, file);
-    let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let written = if versioned { Vec::new() } else { vec![path.clone()] };
-    let _writing = refuse_unreloaded(registry, root, written, |name| !versioned || name == unit)?;
+    let writing = refuse_unreloaded(registry, root, written, |name| !versioned || name == unit)?;
     let url = vejas_connector::bus_url!();
     let unwritten = |why: String| Refused(503, format!("the rollback wrote nothing: {why}"));
     let js = bus::connect(&url).map_err(|e| unwritten(format!("NATS unreachable: {e}")))?.jetstream();
@@ -879,6 +903,8 @@ pub(crate) fn rollback_literal(
     if store.is_some() {
         out["versioned"] = json!(true);
     }
+    drop((writing, held));
+    say_whether_it_runs(registry, root, &path, &mut out);
     Ok(out)
 }
 

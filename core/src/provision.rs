@@ -563,43 +563,6 @@ pub(crate) fn provision(
     Ok(answer)
 }
 
-/// What became of the units a provisioning made: those that run, those that
-/// do not, each with why, and those that have not said yet.
-struct Outcomes {
-    started: Vec<String>,
-    refused: Vec<Value>,
-    starting: Vec<String>,
-}
-
-/// Wait for each of `units` to say whether it runs, `within` at most for them
-/// all.
-fn outcomes(registry: &Registry, mut units: Vec<String>, within: Duration) -> Outcomes {
-    units.sort_unstable();
-    let until = Instant::now() + within;
-    let mut out = Outcomes { started: Vec::new(), refused: Vec::new(), starting: Vec::new() };
-    loop {
-        units.retain(|name| {
-            let handle = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(name).cloned();
-            let Some(handle) = handle else { return true };
-            let state = handle.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            match state.status.as_str() {
-                "starting" | "waiting" => return true,
-                "failed" | "restarting" => {
-                    let why = state.last_error.text().unwrap_or_default();
-                    out.refused.push(json!({"unit": name, "reason": record::shown().text(why, false)}));
-                }
-                _ => out.started.push(name.clone()),
-            }
-            false
-        });
-        if units.is_empty() || Instant::now() >= until {
-            out.starting = units;
-            return out;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-}
-
 /// Why a manifest's driver runs no connector: a driver a service declares
 /// answers a flow's invoke from `services/` (ADR-0032).
 pub(crate) fn unknown_driver(driver: &str) -> String {
