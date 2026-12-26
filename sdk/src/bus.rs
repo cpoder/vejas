@@ -261,9 +261,9 @@ impl Link {
                         other => {
                             let said = other.to_string();
                             eprintln!("[bus] {said}");
-                            // one of each, and only those `consumer_names` asks
-                            // about, and the pulls
-                            if said.contains("CONSUMER.NAMES.") || said.contains("CONSUMER.MSG.NEXT.") {
+                            // one of each, and only those `listed_if_allowed`
+                            // asks about, and the pulls
+                            if ["CONSUMER.NAMES.", "CONSUMER.LIST.", "CONSUMER.MSG.NEXT."].iter().any(|verb| said.contains(verb)) {
                                 let mut all = refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                                 match all.iter_mut().find(|(before, _)| *before == said) {
                                     Some((_, at)) => *at = Instant::now(),
@@ -3188,11 +3188,23 @@ impl JetStream {
     }
 
     /// The names of the consumers of `stream`, None when the server refused
-    /// the permission to ask for them. Once refused, it is not asked again in
-    /// this process.
+    /// the permission to ask for them.
     pub(crate) fn consumer_names(&self, stream: &str) -> Result<Option<Vec<String>>, String> {
-        let mut all: Vec<String> = Vec::new();
-        let subject = format!("$JS.API.CONSUMER.NAMES.{stream}");
+        let names = |all: Vec<Value>| all.iter().filter_map(|name| name.as_str().map(str::to_string)).collect();
+        Ok(self.listed_if_allowed("NAMES", stream)?.map(names))
+    }
+
+    /// The same for the consumers as the server describes them
+    /// ([`JetStream::consumers`]).
+    pub(crate) fn consumers_if_allowed(&self, stream: &str) -> Result<Option<Vec<Value>>, String> {
+        self.listed_if_allowed("LIST", stream)
+    }
+
+    /// Every page of the consumers of `stream`, by their `NAMES` or as a
+    /// `LIST`. Once refused, it is not asked again in this process.
+    fn listed_if_allowed(&self, verb: &str, stream: &str) -> Result<Option<Vec<Value>>, String> {
+        let mut all: Vec<Value> = Vec::new();
+        let subject = format!("$JS.API.CONSUMER.{verb}.{stream}");
         let link = &self.shared().link;
         loop {
             if link.refused(&subject) {
@@ -3219,9 +3231,10 @@ impl JetStream {
                 Some(Ok(Err((_, e)))) => return Err(format!("the consumers of {stream} cannot be listed: {e}")),
                 Some(Err(e)) => return Err(format!("the consumers of {stream} cannot be listed: {e}")),
             };
-            let got = page["consumers"].as_array().map(Vec::as_slice).unwrap_or_default();
-            all.extend(got.iter().filter_map(|name| name.as_str().map(str::to_string)));
-            if got.is_empty() || all.len() as u64 >= page["total"].as_u64().unwrap_or(0) {
+            let got = page["consumers"].as_array().cloned().unwrap_or_default();
+            let more = !got.is_empty();
+            all.extend(got);
+            if !more || all.len() as u64 >= page["total"].as_u64().unwrap_or(0) {
                 return Ok(Some(all));
             }
         }
