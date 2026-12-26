@@ -4326,6 +4326,8 @@ pub struct Found {
     pub searched: u64,
     /// Those of them whose message the record keeps the start of.
     pub cut: u64,
+    /// The hops of the traces listed that the judgement did not read.
+    pub unread: u64,
 }
 
 /// What a record says when it keeps the start of its message ([`payload`]).
@@ -4362,7 +4364,7 @@ impl<'a> Hits<'a> {
         if !shown_to_the_public(&hop) || !mentions(&hop, self.needle) {
             return;
         }
-        let trace = hop["trace_id"].as_str().unwrap_or_default().to_string();
+        let trace = key_of(&hop["trace_id"]).unwrap_or_default();
         // forward through the stream: the later match is the newer one
         self.found.insert(trace, (seq, hop));
     }
@@ -4373,6 +4375,11 @@ impl<'a> Hits<'a> {
         hits.sort_by_key(|(seq, _)| Reverse(*seq));
         hits.into_iter().take(limit).map(|(_, hop)| hop.clone()).collect()
     }
+}
+
+/// The key of the trace a record names, however it writes the id.
+fn key_of(trace_id: &Value) -> Option<String> {
+    trace_id.as_str().and_then(trace_key)
 }
 
 /// What the judgement of a trace reads of a hop: a record is data anyone on
@@ -4451,7 +4458,7 @@ pub fn search(js: &bus::JetStream, needle: &str, limit: usize, window: u64) -> R
     let state = js.stream_state(name)?;
     let mut hits = Hits::new(needle, shown().again());
     if state.messages == 0 {
-        return Ok(Found { traces: Vec::new(), found: 0, searched: 0, cut: 0 });
+        return Ok(Found { traces: Vec::new(), found: 0, searched: 0, cut: 0, unread: 0 });
     }
     let window = window.clamp(1, SEARCH_WINDOW);
     let start = state.last_seq.saturating_sub(window - 1).max(state.first_seq).max(1);
@@ -4480,29 +4487,29 @@ pub fn search(js: &bus::JetStream, needle: &str, limit: usize, window: u64) -> R
     // the traces listed, and they alone, are read whole, by their ids
     let listed = hits.newest(limit);
     let mut judged: HashMap<String, Judged> = HashMap::new();
-    let mut keys = Vec::new();
     for hop in &listed {
-        let Some(key) = hop["trace_id"].as_str().and_then(trace_key) else { continue };
+        let Some(key) = key_of(&hop["trace_id"]) else { continue };
         // judged from this hop at least, however far the reading gets
         if let Ok(tried) = Tried::deserialize(hop) {
-            judged.entry(key.clone()).or_default().put(&tried);
+            judged.entry(key).or_default().put(&tried);
         }
-        keys.push(key);
     }
+    // each once: the bus refuses filters that overlap
+    let keys: Vec<String> = judged.keys().cloned().collect();
     let public = crate::public::on();
-    of_traces(js, name, &keys, |record| {
+    let (_, unread) = of_traces(js, name, &keys, |record| {
         let Ok(hop) = serde_json::from_slice::<Tried>(record) else { return };
         if public && hop.public != true {
             return;
         }
-        if let Some(trace) = hop.trace_id.as_str().and_then(|id| judged.get_mut(id)) {
+        if let Some(trace) = key_of(&hop.trace_id).and_then(|key| judged.get_mut(&key)) {
             trace.put(&hop);
         }
     })?;
     let traces = listed
         .iter()
         .map(|hop| {
-            let failed = judged.get(hop["trace_id"].as_str().unwrap_or_default()).and_then(Judged::failed);
+            let failed = key_of(&hop["trace_id"]).and_then(|key| judged.get(&key)?.failed());
             let failed = failed.map(|(unit, error)| {
                 let mut shown = json!({"unit": unit, "error": error});
                 masked_now(&mut shown, &hits.scrub);
@@ -4511,7 +4518,7 @@ pub fn search(js: &bus::JetStream, needle: &str, limit: usize, window: u64) -> R
             summary(hop, failed)
         })
         .collect();
-    Ok(Found { traces, found: hits.found.len(), searched: hits.searched, cut: hits.cut })
+    Ok(Found { traces, found: hits.found.len(), searched: hits.searched, cut: hits.cut, unread })
 }
 
 /// Whether `needle` is in `haystack`, in a time that grows with the two, not
@@ -6254,6 +6261,12 @@ mod tests {
         let listed = hits.newest(20);
         assert_eq!((listed.len(), hits.found.len(), hits.searched, hits.cut), (20, 50, 52, 1));
         assert_eq!(listed[0]["trace_id"], format!("{:032}", 50));
+        // one trace, however its records write the id
+        let mut hits = Hits::new("C-17", shown().again());
+        for id in ["ab".repeat(16), "AB".repeat(16)] {
+            hits.put(&serde_json::to_vec(&json!({"trace_id": id, "unit": "C-17"})).unwrap(), 1);
+        }
+        assert_eq!((hits.found.len(), hits.found.keys().next()), (1, Some(&"ab".repeat(16))));
         // what stands past the start of a long message is not found
         let mut hits = Hits::new("SHOP-7002", shown().again());
         hits.put(&long, 1);

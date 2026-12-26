@@ -336,7 +336,7 @@ pub(crate) fn write_file(
     if path.extension().is_some_and(|ext| ext == "vjs") {
         code_within("the content", text)?;
     }
-    let (warnings, _writing) = {
+    let (warnings, writing) = {
         let lock = decision_lock(root, &relative_to(root, path));
         let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         still_as_read(root, path, baseline)?;
@@ -354,7 +354,7 @@ pub(crate) fn write_file(
         (warnings, writing)
     };
     let (_, started, stopped) = reload(registry, root);
-    drop(_writing);
+    drop(writing);
     let mut answer = json!({"ok": true, "started": started, "stopped": stopped, "hash": file_hash(text)});
     if !warnings.is_empty() {
         answer["warnings"] = json!(warnings);
@@ -829,9 +829,9 @@ pub(crate) fn rollback_literal(
     }
     // one rollback or approval of a file at a time on this instance
     let lock = decision_lock(root, file);
-    let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let written = if versioned { Vec::new() } else { vec![path.clone()] };
-    let _writing = refuse_unreloaded(registry, root, written, |name| !versioned || name == unit)?;
+    let writing = refuse_unreloaded(registry, root, written, |name| !versioned || name == unit)?;
     let url = vejas_connector::bus_url!();
     let unwritten = |why: String| Refused(503, format!("the rollback wrote nothing: {why}"));
     let js = bus::connect(&url).map_err(|e| unwritten(format!("NATS unreachable: {e}")))?.jetstream();
@@ -903,7 +903,7 @@ pub(crate) fn rollback_literal(
     if store.is_some() {
         out["versioned"] = json!(true);
     }
-    drop((_writing, _held));
+    drop((writing, held));
     say_whether_it_runs(registry, root, &path, &mut out);
     Ok(out)
 }

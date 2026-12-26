@@ -2469,7 +2469,7 @@ async function pageActivity(view, r, hooks) {
 }
 // How far the list goes: the runtime gives 100 steps, or 50 of one flow with
 // the other steps of their events.
-const keptLine = flow => `These are the last ${flow ? '50 steps of this flow' : '100 steps'} that the runtime keeps at hand. Find an older event above.`;
+const keptLine = flow => `The runtime keeps at hand the last ${flow ? '50 steps of a flow' : '100 steps'} at most, since it started. Find an older event above.`;
 // A list that moves while someone reads it loses them: with a trace open, new
 // events wait behind a button instead of reflowing the page.
 function activityRefresh(force) {
@@ -2491,7 +2491,7 @@ function activityRefresh(force) {
   if (!groups.length) {
     list.innerHTML = silent() ? '<div class="it none"><p>The runtime does not answer.</p></div>'
       : S.eventsHeld ? `<div class="it none"><p>${esc(S.eventsHeld)}</p></div>`
-      : `<div class="it none"><p>${A.flow ? 'No event for this flow yet.' : 'No event yet.'} Events show here as soon as a connector or a flow handles one.</p></div>`;
+      : `<div class="it none"><p>${A.flow ? 'No event for this flow since the runtime started.' : 'No event since the runtime started.'} Events show here as soon as a connector or a flow handles one.</p></div>`;
     return;
   }
   const restore = holdPlace(list);
@@ -2583,11 +2583,16 @@ function ringHtml(ring) {
 // and how many of the hops it read keep the start of their message alone.
 function foundLine(d, q) {
   const n = (d.traces || []).length, all = Math.max(Number(d.found) || 0, n);
-  return all > n ? `${n} of ${all} events that mention “${esc(q)}”, the newest first` : `${plural(n, 'event')} mention “${esc(q)}”`;
+  return all > n ? `${n} of ${all} events that mention “${esc(q)}”, the newest first` : `${plural(n, 'event')} mention${n === 1 ? 's' : ''} “${esc(q)}”`;
 }
 function cutLine(d) {
   const n = Number(d.cut) || 0;
-  return n ? `<p class="muted">${n} of them carried a long message, of which the record keeps the first 2 KB: what comes after is not searched.</p>` : '';
+  return n ? `<p class="muted">Of the steps searched, ${n} carried a long message: the record keeps the first 2 KB of it, and what comes after is not searched.</p>` : '';
+}
+// The steps of the events listed that their ticks do not speak for.
+function unreadLine(d) {
+  const n = Number(d.unread) || 0;
+  return n ? `<p class="muted">${plural(n, 'step')} of these events ${n === 1 ? 'was' : 'were'} not read: an event that failed there still shows a tick.</p>` : '';
 }
 async function findEvents(q) {
   const box = $('#found');
@@ -2612,7 +2617,7 @@ async function findEvents(q) {
         : 'The trace record holds nothing yet: VEJAS_TRACES is off, or no hop has ended.') + cutLine(d);
       return;
     }
-    box.innerHTML = head(foundLine(d, q), true) + cutLine(d) + `<div class="list">${ts.map(t => `<div class="it" data-id="${esc(t.trace_id)}">
+    box.innerHTML = head(foundLine(d, q), true) + cutLine(d) + unreadLine(d) + `<div class="list">${ts.map(t => `<div class="it" data-id="${esc(t.trace_id)}">
       <button class="row" type="button" data-act="trace" aria-expanded="false"><span class="time num">${rowTime(t.start_us / 1e6)}</span>${t.ok ? icon('check', 'ok-i') : icon('x', 'err-i')}
       <span class="path">${unitHtml(t.unit)}</span><span class="carried">${esc(t.subject || '')}</span>${t.ok ? '' : `<span class="err-t">${t.failed ? esc(unitName(t.failed)) + ': ' : ''}${esc(trunc(t.error || 'failed', 180))}</span>`}</button>
       <div class="trace" hidden></div></div>`).join('')}</div>`;

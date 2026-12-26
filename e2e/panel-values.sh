@@ -85,10 +85,10 @@ const said = [
   ...['esc', 'uniq', 'plural', 'show', 'trunc', 'savedSays', 'unitRuns', 'rowTime'].map(line),
   all.slice(from('const keyAsRead = '), from('const masked = ') + 1).join('\n'),
   one(/^const clock = [\s\S]*?\n};$/m), line('when'),
-  ...['emitSummary', 'diffValues', 'diffLine', 'waitsLine', 'unitMarks', 'changedUnits', 'foundLine', 'cutLine', 'rankOf', 'messagesOf', 'flowLevels', 'rowHtml', 'stillHeld', 'reviewDelta'].map(fn),
+  ...['emitSummary', 'diffValues', 'diffLine', 'waitsLine', 'unitMarks', 'changedUnits', 'foundLine', 'cutLine', 'unreadLine', 'rankOf', 'messagesOf', 'flowLevels', 'rowHtml', 'stillHeld', 'reviewDelta'].map(fn),
   ...['shortName', 'unitName', 'messageOf', 'unitHtml', 'keptLine'].map(line),
 ].join('\n');
-const P = new Function(said + '\nreturn {diffLine, waitsLine, changedUnits, clock, rowTime, when, savedSays, unitRuns, foundLine, cutLine, rowHtml, keptLine, reviewDelta};')();
+const P = new Function(said + '\nreturn {diffLine, waitsLine, changedUnits, clock, rowTime, when, savedSays, unitRuns, foundLine, cutLine, unreadLine, rowHtml, keptLine, reviewDelta};')();
 
 const run = (payload, options) => ({emits: [{subject: 'vx.out', payload, ...(options ? {options} : {})}]});
 const text = (before, after, hide) => P.diffLine({before, after}, hide).replace(/<svg.*?<\/svg>|<[^>]+>/g, '').replace(/ +/g, ' ');
@@ -142,11 +142,14 @@ const events = n => Array.from({length: n}, (_, i) => ({trace_id: String(i)}));
 is('of fifty events found, twenty are listed', P.foundLine({traces: events(20), found: 50}, 'X'), '20 of 50 events that mention “X”, the newest first');
 is('all of them listed', P.foundLine({traces: events(3), found: 3}, 'X'), '3 events mention “X”');
 is('long messages are said', [P.cutLine({cut: 0}), P.cutLine({cut: 3}).replace(/<[^>]+>/g, '')],
-  ['', '3 of them carried a long message, of which the record keeps the first 2 KB: what comes after is not searched.']);
+  ['', 'Of the steps searched, 3 carried a long message: the record keeps the first 2 KB of it, and what comes after is not searched.']);
+is('one event found', P.foundLine({traces: events(1), found: 1}, 'X'), '1 event mentions “X”');
+is('steps not read are said', [P.unreadLine({}), P.unreadLine({unread: 2}).replace(/<[^>]+>/g, '')],
+  ['', '2 steps of these events were not read: an event that failed there still shows a tick.']);
 const sent = P.rowHtml({id: 'e', ts: 0, ok: true, failed: null, hops: [
   {flow: 'flow:fan', seq: 1, stream_seq: 1, ok: true, subject: 'vx.in', emits: Array(300).fill('vx.fan.out').concat('vx.fan.done')}]});
 is('a subject sent to several times says how many', [sent.includes('vx.fan.out × 300<'), sent.includes('vx.fan.done<')], [true, true]);
-is('how far the list goes', P.keptLine(''), 'These are the last 100 steps that the runtime keeps at hand. Find an older event above.');
+is('how far the list goes', P.keptLine(''), 'The runtime keeps at hand the last 100 steps at most, since it started. Find an older event above.');
 const drawn = {proposals: new Map(), dlq: new Set([3, 4]), upTo: 4};
 const fresh = seqs => P.reviewDelta(drawn, {proposals: [], dlq: seqs.map(seq => ({seq})), letters: 9}).fresh;
 is('a letter that enters from below is not new, one past the last is', [fresh([4, 3, 2]), fresh([5, 4, 3])], [0, 1]);
