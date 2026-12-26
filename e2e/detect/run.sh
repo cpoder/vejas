@@ -978,7 +978,7 @@ cap() { "$NATS" -s "$URL" pub "vxt.cap.$1" "{\"event_type\":\"${1^^}\",\"id\":\"
 cap a u1 0; cap a u2 1; cap a u3 2
 cap a u4 480
 cap b x1 3; cap b x2 4   # B is read eight minutes behind A
-cap a u5 720; cap a u6 780; cap a u7 840
+cap a u5 720; cap a u6 730; cap a u7 740
 cap b u1 5; cap b u2 6; cap b u3 7
 deadline=$((SECONDS+10)); while [ "$SECONDS" -lt "$deadline" ]; do [ "$(grep -c '^{' "$WORK/capped.txt")" -ge 3 ] && break; sleep 0.2; done
 sleep 1
