@@ -1014,7 +1014,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             if prompt.trim().is_empty() {
                 return respond(request, 400, "missing prompt".into(), "text/plain");
             }
-            if let Err(Refused(code, e)) = refuse_unreloaded(&registry, &root, |_| true) {
+            if let Err(Refused(code, e)) = refuse_unreloaded(&registry, &root, Vec::new(), |_| true) {
                 return respond(request, code, e, "text/plain");
             }
             eprintln!("[vejas] asking the agent for a new flow…");
@@ -1045,7 +1045,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             if prompt.trim().is_empty() {
                 return respond(request, 400, "missing prompt".into(), "text/plain");
             }
-            if let Err(Refused(code, e)) = refuse_unreloaded(&registry, &root, |_| true) {
+            if let Err(Refused(code, e)) = refuse_unreloaded(&registry, &root, Vec::new(), |_| true) {
                 return respond(request, code, e, "text/plain");
             }
             eprintln!("[vejas] asking the agent for a new connector…");

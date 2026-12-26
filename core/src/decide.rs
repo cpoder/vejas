@@ -925,7 +925,8 @@ pub(crate) fn decide_proposal(
     // writing a file reloads, and a reload takes every file that changed: none
     // but the change read may wait for one
     let unit = flow_proc_name(root, &target.path);
-    refuse_unreloaded(registry, root, |name| writes == "file" || name == unit)?;
+    let written = if writes == "file" { vec![target.path.clone()] } else { Vec::new() };
+    let _writing = refuse_unreloaded(registry, root, written, |name| writes == "file" || name == unit)?;
     // what it writes, audited before anything is written, and named by the
     // write that claims the proposal: the audit outlives the queue. When the
     // audit refuses the record, nothing moves
