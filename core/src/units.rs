@@ -105,6 +105,9 @@ pub(crate) static STARTED: std::sync::LazyLock<Instant> = std::sync::LazyLock::n
 /// that each reads what the others publish.
 static LOADED: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// The packages that did not run at the last reload of each root.
+static SWITCHES: Mutex<BTreeMap<PathBuf, HashMap<PathBuf, Result<bool, String>>>> = Mutex::new(BTreeMap::new());
+
 pub(crate) fn load_moment() -> Instant {
     LOADED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).unwrap_or(*STARTED)
 }
@@ -1785,14 +1788,40 @@ pub(crate) fn unless_waiting(
     Err(format!("{}{more}", names[..names.len().min(10)].join(", ")))
 }
 
-/// The names of the units that `files` give, or gave when they were loaded.
+/// The units that a write of `files` replaces, so that they do not stand in its
+/// way: those of the unit files. None of a package whose switch is not the one
+/// loaded: the write's reload would put it on or off.
+pub(crate) fn own_units(registry: &Registry, root: &Path, files: &[PathBuf]) -> HashSet<String> {
+    let now = packages_not_running(root);
+    let held = SWITCHES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let loaded = held.get(root);
+    let own: Vec<PathBuf> = files
+        .iter()
+        .filter(|file| file.file_name().is_none_or(|name| name != "package.vjs"))
+        .filter(|file| {
+            // packages/<pkg>/<flows|connectors|detects>/<file>
+            let Some(dir) = file.parent().and_then(Path::parent) else { return true };
+            now.get(dir) == loaded.and_then(|loaded| loaded.get(dir))
+        })
+        .cloned()
+        .collect();
+    drop(held);
+    units_of(registry, root, &own)
+}
+
+/// The names of the units that `files` give, or gave when they were loaded: of
+/// a `package.vjs`, those of its folder, on or off.
 pub(crate) fn units_of(registry: &Registry, root: &Path, files: &[PathBuf]) -> HashSet<String> {
     let loaded: Vec<Spec> = {
         let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         reg.values().map(|handle| handle.spec.clone()).collect()
     };
-    let all = loaded.into_iter().chain(scan_all(root));
-    all.filter(|spec| files.contains(&spec.path)).map(|spec| spec.name).collect()
+    let all = loaded.into_iter().chain(scan_packages(root, &HashMap::new()));
+    let switched = |spec: &Spec| {
+        let dir = spec.path.parent().and_then(Path::parent);
+        dir.is_some_and(|dir| files.contains(&dir.join("package.vjs")))
+    };
+    all.filter(|spec| files.contains(&spec.path) || switched(spec)).map(|spec| spec.name).collect()
 }
 
 /// What became of units just made or started again: those that run, those
@@ -1864,6 +1893,7 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
     // before any unit starts: a reference that clashes resolves for none
     know_secrets(root);
     let not_running = packages_not_running(root);
+    SWITCHES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(root.to_path_buf(), not_running.clone());
     let all = scan_packages(root, &not_running);
     let not_loaded = unloaded(&all, &not_running);
     // the files of a package that is switched off still give their units

@@ -820,6 +820,9 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             let Some(p) = qparam(&url, "path").and_then(|p| guard_path(&root, &p)) else {
                 return respond(request, 400, "path not allowed".into(), "text/plain");
             };
+            if let Err(e) = there(&root, &p) {
+                return respond(request, 404, e, "text/plain");
+            }
             match shown_source(&root, &p) {
                 Ok(content) => respond(
                     request,

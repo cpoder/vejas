@@ -246,6 +246,7 @@ pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Valu
         "vejas_read" => {
             let p = args["path"].as_str().ok_or("path required")?;
             let path = guard_path(root, p).ok_or("path not allowed")?;
+            there(root, &path)?;
             let read = shown_source(root, &path)?;
             let hash = format!("The SHA-256 of this file, the `baseline` of vejas_write_flow: {}", file_hash(&read));
             Ok(json!({"content": [{"type": "text", "text": read}, {"type": "text", "text": hash}]}))

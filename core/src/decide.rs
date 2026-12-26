@@ -760,6 +760,10 @@ pub(crate) fn apply_approved(
             None => json!({"ok": true, "versioned": true, "flow": unit}),
         }
     } else {
+        // a last look: nothing is written over a text the change was not read against
+        if fs::read_to_string(&target.path).ok().as_deref() != Some(target.file_src.as_str()) {
+            return Err("the file changed while it was being approved".to_string().into());
+        }
         write_whole(&target.path, after)?;
         let _ = reload(registry, root);
         match &literal {
@@ -832,6 +836,26 @@ impl From<&str> for Refused {
 /// the sweep records what became of the change. `decided_by` is the approval
 /// channel, or the actor the auth proxy names.
 pub(crate) fn decide_proposal(
+    registry: &Registry,
+    root: &Path,
+    id: &str,
+    approve: bool,
+    decided_by: &str,
+    shown: Option<&str>,
+) -> Result<Value, Refused> {
+    let mut answer = decide_held(registry, root, id, approve, decided_by, shown)?;
+    // as the other doors say it, and not under the file's lock
+    if answer.get("applied").is_some() {
+        let file = answer["proposal"]["payload"]["file"].as_str();
+        if let Some(path) = file.and_then(|file| guard_path(root, file)) {
+            say_whether_it_runs(registry, root, &path, &mut answer);
+        }
+    }
+    Ok(answer)
+}
+
+/// [`decide_proposal`], under the lock of the file.
+fn decide_held(
     registry: &Registry,
     root: &Path,
     id: &str,
