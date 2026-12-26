@@ -1673,6 +1673,36 @@ pub(crate) fn not_reloaded(registry: &Registry, root: &Path) -> Vec<String> {
     names.into_iter().collect()
 }
 
+/// Why nothing is written (409) while files changed on the disk wait for a
+/// reload ([`not_reloaded`]): `stands` says of a unit's name whether it is in
+/// the way of what would be written. Ten units at most by name.
+pub(crate) fn refuse_unreloaded(registry: &Registry, root: &Path, stands: impl Fn(&str) -> bool) -> Result<(), Refused> {
+    let mut names = RELOADS.alone(|| not_reloaded(registry, root));
+    names.retain(|name| stands(name));
+    if names.is_empty() {
+        return Ok(());
+    }
+    let more = match names.len().saturating_sub(10) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    Err(Refused(409, format!(
+        "files changed on the disk that no reload took yet: {}{more}. Nothing was written: reload first \
+         (POST /reload), then try again",
+        names[..names.len().min(10)].join(", ")
+    )))
+}
+
+/// The names of the units that `files` give, or gave when they were loaded.
+pub(crate) fn units_of(registry: &Registry, root: &Path, files: &[PathBuf]) -> HashSet<String> {
+    let loaded: Vec<Spec> = {
+        let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        reg.values().map(|handle| handle.spec.clone()).collect()
+    };
+    let all = loaded.into_iter().chain(scan_all(root));
+    all.filter(|spec| files.contains(&spec.path)).map(|spec| spec.name).collect()
+}
+
 /// Run the units the files give: a new unit, or one whose file changed,
 /// starts, and a unit whose file is gone stops. It waits on no run: a unit
 /// started takes nothing until the runs it replaces have ended

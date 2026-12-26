@@ -332,6 +332,9 @@ pub(crate) fn write_file(
     let warnings = {
         let lock = decision_lock(root, &relative_to(root, path));
         let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // the file's own text is replaced, so its own unit may wait
+        let own = units_of(registry, root, std::slice::from_ref(&path.to_path_buf()));
+        refuse_unreloaded(registry, root, |name| !own.contains(name))?;
         still_as_read(root, path, baseline)?;
         let warnings = checked(root, path, text)?;
         if path.extension().is_some_and(|ext| ext == "vjs") {
@@ -466,6 +469,7 @@ pub(crate) fn set_literal_now(
     }
     let path = guard_path(root, file).ok_or_else(|| Refused(400, "path not allowed".into()))?;
     outside_the_root_package(root, &path)?;
+    refuse_unreloaded(registry, root, |_| true)?;
     let src = fs::read_to_string(&path).map_err(|e| Refused(500, e.to_string()))?;
     let before = vjs::get_literal(&src, name, key);
     let new_src = vjs::set_literal(&src, name, key, value)?;
@@ -520,6 +524,8 @@ fn promote_version(
     let rel = unit_rel(root, &path).ok_or("path not allowed")?;
     let baseline = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let unit = flow_proc_name(root, &path);
+    // a version is this flow's alone: no other unit is taken with it
+    refuse_unreloaded(registry, root, |name| name == unit)?;
     let url = vejas_connector::bus_url!();
     let unwritten = |why: String| Refused(503, format!("the promote wrote nothing: {why}"));
     let js = bus::connect(&url).map_err(|e| unwritten(format!("NATS unreachable: {e}")))?.jetstream();
@@ -782,6 +788,7 @@ pub(crate) fn rollback_literal(
     // one rollback or approval of a file at a time on this instance
     let lock = decision_lock(root, file);
     let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refuse_unreloaded(registry, root, |name| !versioned || name == unit)?;
     let url = vejas_connector::bus_url!();
     let unwritten = |why: String| Refused(503, format!("the rollback wrote nothing: {why}"));
     let js = bus::connect(&url).map_err(|e| unwritten(format!("NATS unreachable: {e}")))?.jetstream();

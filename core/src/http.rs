@@ -786,7 +786,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             let force = body["force"].as_bool().unwrap_or(false);
             match provision(&registry, &root, template, slug, &params, force, &actor) {
                 Ok(out) => respond(request, 200, out.to_string(), "application/json"),
-                Err(e) => respond(request, 422, e, "text/plain"),
+                Err(Refused(code, e)) => respond(request, code, e, "text/plain"),
             }
         }
         (tiny_http::Method::Get, "/preview") => {
@@ -849,7 +849,8 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             };
             match write_file(&registry, &root, &p, content, body.get("baseline"), &actor) {
                 Ok(answer) => respond(request, 200, answer.to_string(), "application/json"),
-                Err(Refused(409, why)) => respond(request, 409, why, "application/json"),
+                // the file that changed since it was read, with its hash
+                Err(Refused(409, why)) if why.starts_with('{') => respond(request, 409, why, "application/json"),
                 Err(Refused(code, e)) => respond(request, code, e, "text/plain"),
             }
         }
@@ -1011,6 +1012,9 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             if prompt.trim().is_empty() {
                 return respond(request, 400, "missing prompt".into(), "text/plain");
             }
+            if let Err(Refused(code, e)) = refuse_unreloaded(&registry, &root, |_| true) {
+                return respond(request, code, e, "text/plain");
+            }
             eprintln!("[vejas] asking the agent for a new flow…");
             match generate_flow(&root, &prompt, &actor) {
                 Ok(json) => {
@@ -1038,6 +1042,9 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             let prompt = body["prompt"].as_str().unwrap_or("").to_string();
             if prompt.trim().is_empty() {
                 return respond(request, 400, "missing prompt".into(), "text/plain");
+            }
+            if let Err(Refused(code, e)) = refuse_unreloaded(&registry, &root, |_| true) {
+                return respond(request, code, e, "text/plain");
             }
             eprintln!("[vejas] asking the agent for a new connector…");
             match generate_connector(&root, &prompt, &actor) {

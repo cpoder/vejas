@@ -582,7 +582,7 @@ held(){
   ran=$(emits)
   cp "$R/flows/race.vjs" "$S/race.held"
   c=$(approve "$2" "{\"diff_sha256\":\"$3\"}")
-  [ "$c" = 409 ] && grep -q "approving would run them too: $1\. Reload (POST /reload)" "$S/body" \
+  [ "$c" = 409 ] && grep -q "no reload took yet: $1\. Nothing was written: reload first (POST /reload)" "$S/body" \
     && ok "$1 changed: refused ($c), and named" || ko "approving while $1 waits: $c $(head -c 300 "$S/body")"
   [ "$(waiting)" = "$1" ] && ok "/topology names it" || ko "/topology says $(waiting) waits"
   [ "$(emits)" = "$ran" ] && cmp -s "$R/flows/race.vjs" "$S/race.held" \

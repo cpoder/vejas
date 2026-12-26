@@ -567,3 +567,63 @@ fn not_reloaded_names_what_a_reload_would_take() {
     assert_eq!(not_reloaded(&registry, &root), ["flow:a", "flow:b", "flow:d"]);
     fs::remove_dir_all(&root).unwrap();
 }
+
+/// While a file that changed on the disk waits for a reload, no write takes
+/// it along: what each door refuses, by the units that wait.
+#[test]
+fn a_write_is_refused_while_another_file_waits_for_a_reload() {
+    let root = std::env::temp_dir().join(format!("vejas-write-unreloaded-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let write = |rel: &str, text: &str| {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write("flows/a.vjs", "source \"vx.a\"\nLEVEL = 1\n");
+    write("flows/b.vjs", "source \"vx.b\"\nLEVEL = 1\n");
+    write("templates/shop/flows/hi.vjs", "source \"vx.hi\"\n");
+    write("packages/there/flows/hi.vjs", "source \"vx.old\"\n");
+    // as after a reload, with no thread
+    let registry = Registry::default();
+    for spec in scan_all(&root) {
+        refuse_proc(&registry, spec, "as loaded".into());
+    }
+    for handle in registry.lock().unwrap().values() {
+        handle.stop.store(false, Ordering::SeqCst);
+    }
+    let later = std::time::SystemTime::now() + Duration::from_secs(5);
+    let touch = |rel: &str| fs::File::options().write(true).open(root.join(rel)).unwrap().set_modified(later).unwrap();
+    let text = |rel: &str| fs::read_to_string(root.join(rel)).unwrap();
+    let refused = |answer: Result<Value, Refused>, names: &str| {
+        let Refused(code, why) = answer.expect_err("refused");
+        let says = format!("no reload took yet: {names}. Nothing was written: reload first (POST /reload)");
+        assert!(code == 409 && why.contains(&says), "{code} {why}");
+    };
+    let file = |rel: &str| root.join(rel);
+    let save = |rel: &str| write_file(&registry, &root, &file(rel), "source \"vx.new\"\n", None, "test");
+    let set = |rel: &str| set_literal_now(&registry, &root, rel, "LEVEL", None, &json!(2), "test");
+    let back = |rel: &str| rollback_literal(&registry, &root, rel, "LEVEL", None, "test");
+    let made = |slug: &str, force| provision(&registry, &root, "shop", slug, &serde_json::Map::new(), force, "test");
+
+    touch("flows/a.vjs");
+    let before = (text("flows/a.vjs"), text("flows/b.vjs"), text("packages/there/flows/hi.vjs"));
+    for rel in ["flows/a.vjs", "flows/b.vjs"] {
+        refused(set(rel), "flow:a");
+        refused(back(rel), "flow:a");
+    }
+    refused(save("flows/b.vjs"), "flow:a");
+    refused(save("flows/c.vjs"), "flow:a");
+    refused(made("new", false), "flow:a");
+    refused(made("there", true), "flow:a");
+    assert_eq!((text("flows/a.vjs"), text("flows/b.vjs"), text("packages/there/flows/hi.vjs")), before);
+    assert!(!file("flows/c.vjs").exists() && !file("packages/new").exists());
+
+    // a unit's own file does not stand in the way of the text that replaces
+    // it, nor of a provisioning that writes it
+    let own = units_of(&registry, &root, &[file("flows/a.vjs"), file("packages/there/flows/hi.vjs")]);
+    assert_eq!(own.len(), 2, "{own:?}");
+    assert!(refuse_unreloaded(&registry, &root, |name| !own.contains(name)).is_ok());
+    fs::remove_file(file("flows/a.vjs")).unwrap();
+    assert!(units_of(&registry, &root, &[file("flows/a.vjs")]).contains("flow:a"));
+    fs::remove_dir_all(&root).unwrap();
+}

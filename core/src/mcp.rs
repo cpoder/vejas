@@ -336,6 +336,7 @@ pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Valu
             cluster_write_guard()?;
             only_fields(args, &["prompt"])?;
             let prompt = args["prompt"].as_str().ok_or("prompt required")?;
+            refuse_unreloaded(registry, root, |_| true)?;
             let res = generate_flow(root, prompt, "mcp")?;
             let _ = reload(registry, root);
             text(res)
@@ -345,6 +346,7 @@ pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Valu
             cluster_write_guard()?;
             only_fields(args, &["prompt"])?;
             let prompt = args["prompt"].as_str().ok_or("prompt required")?;
+            refuse_unreloaded(registry, root, |_| true)?;
             let res = generate_connector(root, prompt, "mcp")?;
             let _ = reload(registry, root);
             text(res)
