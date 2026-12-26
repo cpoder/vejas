@@ -98,14 +98,19 @@ way back.
   proposal stays pending: `POST /reload`, then read the change again. An
   approval that writes a version looks at its own unit. `GET /topology` lists
   those units in `not_reloaded`. If you deploy files (a `git pull`, a mounted
-  volume), reload before approving.
+  volume), reload before approving. A file that changes while its approval is
+  made is not written, and the proposal fails. An approval that was applied
+  says `not_running` or `starting` when the flow does not run.
 - **Breaking: a write takes no other file with it.** While a file that
   changed on the disk waits for a reload, a value made live or rolled back, a
   file saved, a provisioning and a generation answer 409 with the units that
   wait, and write nothing. `/surface` gives each entry the `hash` of its
   text, and `/surface/set` takes it as `baseline`: a file that changed since
-  is left as it is. What to change: a program that writes files on the disk
-  sends `POST /reload` before it changes something over the API or MCP.
+  is left as it is. A write of a file of a package whose switch
+  (`package.vjs`) is not the one loaded is refused too. A value, a rollback or
+  a read of a file that is not there answers 404 with its name. What to change:
+  a program that writes files on the disk sends `POST /reload` before it changes
+  something over the API or MCP.
 - **A unit runs the text it was loaded with until a reload.** Flows,
   connectors and rules keep the text that the start of the runtime, or the
   last reload that took their file, read, whatever starts them again: a secret
@@ -891,8 +896,11 @@ e2e suites give the results they gave.
   it live** shows every field that changes, up to twelve, an emit's key and
   headers included. What is typed stays over a redraw, and nothing is made
   live while the code is open with changes that are not saved. A change is
-  called live only when its unit runs, and a time that is not of today says
-  its day.
+  called live only when its unit runs, and a unit that waits for the run it
+  replaces is said to. A page with something typed says that its file changed
+  while the runtime did not answer. The count of dead letters and the buttons
+  for all follow the letters handled elsewhere. A time that is not of today
+  says its day.
 - **A write says when its unit does not run.** `/file/set`, `/surface/set`,
   `/surface/rollback` and their tools answer `not_running` with the unit and
   the reason, or `starting: true` when it has not said within 3 s. In the panel,
