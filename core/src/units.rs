@@ -1207,6 +1207,8 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
             };
             if let Some(mut lost) = lost {
                 let (on, gives_way, slot) = (attempt_on.clone(), gives_way.clone(), slot.clone());
+                let bus_stream = bus::StreamConfig::bus(&stream, &subj_root);
+                let name = handle.spec.name.clone();
                 thread::spawn(move || {
                     while on() {
                         if lost() {
@@ -1218,7 +1220,23 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                             // a lease that comes after the driver returned is dropped
                             let Some(slot) = slot.upgrade() else { break };
                             lost = next.watcher();
-                            *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next);
+                            let made = next.made();
+                            let before = std::mem::replace(
+                                &mut *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+                                Some(next),
+                            );
+                            // another bucket is another store: what the driver
+                            // made as it started is gone, so it starts again,
+                            // with the bus's stream there for what it still has
+                            let former = before.and_then(|lease| lease.made());
+                            if former.zip(made).is_some_and(|(former, made)| former != made) {
+                                if let Some((js, _)) = &standing {
+                                    let _ = js.add_stream(&bus_stream);
+                                }
+                                eprintln!("[{name}] the bus came back without what it held: the source starts again");
+                                gives_way.store(true, Ordering::SeqCst);
+                                break;
+                            }
                         }
                         thread::sleep(Duration::from_millis(200));
                     }

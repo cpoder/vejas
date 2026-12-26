@@ -219,6 +219,9 @@ pub struct Bucket {
     ttl: Duration,
     /// What it was opened on, to tell whether it is gone ([`Bucket::gone`]).
     js: bus::JetStream,
+    /// When its stream was made, None when the bus did not say: another time
+    /// is another bucket ([`Lease::made`]).
+    made: Option<i128>,
 }
 
 impl Bucket {
@@ -240,6 +243,7 @@ impl Bucket {
         // another VEJAS_LEASE_TTL_SECS keeps its age, and a lease renewed at
         // another pace would age out under a live holder.
         static SAID: OnceLock<()> = OnceLock::new();
+        let made = kv.made().ok();
         let age = kv.max_age();
         if let Some(line) = short_ttl(if age.is_zero() { wanted } else { age }) {
             SAID_SHORT.get_or_init(|| eprintln!("[{who}] {line}"));
@@ -251,7 +255,7 @@ impl Bucket {
                     wanted.as_secs()
                 )
             });
-            return Ok(Bucket { kv, ttl: wanted, js: js.clone() });
+            return Ok(Bucket { kv, ttl: wanted, js: js.clone(), made });
         }
         if age != wanted {
             SAID.get_or_init(|| {
@@ -262,7 +266,7 @@ impl Bucket {
                 )
             });
         }
-        Ok(Bucket { kv, ttl: age, js: js.clone() })
+        Ok(Bucket { kv, ttl: age, js: js.clone(), made })
     }
 
     /// The bucket is gone: the server has no stream of it, deleted since it
@@ -502,7 +506,7 @@ fn take_as(bucket: &Bucket, key: &str, who: &str, id: &str, alive: impl Fn() -> 
         let took = share.inner.state().held.values().next().map(|part| part.took);
         if lost || took.is_some() {
             let holding = format!("{}-{:016x}", took.unwrap_or(0), crate::trace::seed());
-            return Acquired::Held(Lease { share, holding });
+            return Acquired::Held(Lease { share, holding, made: bucket.made });
         }
         if looked.elapsed() >= RETRY && share.inner.refused.swap(false, Ordering::SeqCst) {
             looked = Instant::now();
@@ -532,6 +536,8 @@ pub struct Lease {
     share: Share,
     /// What names this holding ([`Lease::holding`]).
     holding: String,
+    /// When the bucket it was taken in was made ([`Lease::made`]).
+    made: Option<i128>,
 }
 
 impl Lease {
@@ -547,6 +553,13 @@ impl Lease {
     /// which [`Lease::lost`] says.
     pub fn holding(&self) -> &str {
         &self.holding
+    }
+
+    /// When the bucket the lease was taken in was made, in nanoseconds since
+    /// the epoch. A lease taken again in a bucket of another time is one on
+    /// a bus that came back without what it held.
+    pub fn made(&self) -> Option<i128> {
+        self.made
     }
 
     /// True once the lease is lost: another instance holds it, or it aged
