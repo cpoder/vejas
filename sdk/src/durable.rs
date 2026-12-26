@@ -530,17 +530,15 @@ struct GoesOn {
     from: u64,
     /// The first sequence of each subject.
     each: Vec<(String, u64)>,
-    /// The unit it goes on from, and that unit's consumers: those that say
-    /// where, and the rest.
+    /// The unit it goes on from, and that unit's consumers.
     of: String,
     consumers: BTreeMap<String, There>,
-    rest: BTreeMap<String, There>,
     /// What says that they are one unit.
     why: &'static str,
     /// The former names of the unit that goes on: those of `of`, and `of`.
     was: Former,
-    /// Whether nobody was seen reading them.
-    unread: bool,
+    /// Those of them that stay, where another instance may still read some.
+    stays: BTreeSet<String>,
 }
 
 impl GoesOn {
@@ -578,6 +576,14 @@ impl Looked {
     }
 }
 
+/// Those of `left` that another instance may still read, where `unread` says
+/// whether nobody reads the consumers of one text: an instance reads them all.
+fn still_read(left: &[&Left], unread: impl Fn(&[String]) -> bool) -> BTreeSet<String> {
+    let mut texts: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    left.iter().for_each(|c| texts.entry(&c.text).or_default().push(c.name.clone()));
+    texts.into_values().filter(|names| !unread(names)).flatten().collect()
+}
+
 /// Look every 300 ms, 3 s at most, at `consumers`, until they stand still and
 /// nothing is in hand there: an old run ends meanwhile.
 fn look(js: &JetStream, stream: &str, consumers: &[String]) -> Result<Looked, String> {
@@ -611,35 +617,48 @@ fn look(js: &JetStream, stream: &str, consumers: &[String]) -> Result<Looked, St
     }
 }
 
-/// Delete what the former names `names` of `unit` left with its text `text` and
-/// nobody asks for messages any more: the unit read on from there, and a deploy
-/// taken back would find it and run again what came since. What is in hand
-/// there was given to the unit too, and an instance in a long run finds its
-/// consumer gone and goes on from the unit's. A name of which nothing is left
-/// was the unit's until now. Not in the load that left them to another
-/// instance, which may hold for as long and asks for nothing then. A unit that
-/// had one of these names since left what is its own.
+/// Let go of what `unit` went on from under its former names `names`, once
+/// nobody reads it. What has the unit's text is deleted: a deploy taken back
+/// would find it and run again what came since. What is in hand there was given
+/// to the unit too, and an instance in a long run finds its consumer gone and
+/// goes on from the unit's. What has another text stays for a deploy taken back,
+/// and says that all it gave out is the unit's past. A name under which nothing
+/// is read any more, or left, was the unit's until now. Not in the load that
+/// left them to another instance, which may hold for as long and asks for
+/// nothing then. A unit that had one of these names since left what is its own.
 fn drop_left(js: &JetStream, stream: &str, unit: &str, durable: &str, names: &mut Former, load: &Load) {
     if names.is_empty() || load.text.is_empty() || left_to_another().get(unit) == Some(&load.at) {
         return;
     }
     let Ok(Some(all)) = no_longer_given(js, stream, unit, durable) else { return };
     let mut over: BTreeSet<String> = names.iter().filter(|(_, until)| until.is_none()).map(|(name, _)| name.clone()).collect();
-    for (of, left) in all {
-        let of_unit = |c: &Left| c.there.left_to(unit, names) || former(&c.there.config).contains_key(unit);
-        let consumers: Vec<String> = left.into_iter().filter(|c| c.text == load.text && of_unit(c)).map(|c| c.name).collect();
-        if consumers.is_empty() || !names.contains_key(&of) {
+    for (of, mut left) in all.into_iter().filter(|(of, _)| names.contains_key(of)) {
+        let its_text = |c: &Left| c.text == load.text;
+        left.retain(|c| c.there.left_to(unit, names) || its_text(c) && former(&c.there.config).contains_key(unit));
+        // what says already that it is behind says it still
+        if left.is_empty() || !over.contains(&of) && !left.iter().any(|c| its_text(c) || c.there.gave_since()) {
             continue;
         }
-        if !look(js, stream, &consumers).is_ok_and(|looked| looked.still(&consumers)) {
+        let consumers: Vec<String> = left.iter().map(|c| c.name.clone()).collect();
+        let Ok(looked) = look(js, stream, &consumers) else {
             over.remove(&of);
             continue;
+        };
+        let read = still_read(&left.iter().collect::<Vec<_>>(), |names| looked.still(names));
+        if read.is_empty() {
+            over.insert(of.clone());
+        } else {
+            over.remove(&of);
         }
-        over.insert(of.clone());
-        for name in consumers {
-            match js.delete_consumer(stream, &name) {
-                Ok(()) => eprintln!("[vejas] {unit}: {name} of {of} goes, nobody reads it any more"),
-                Err(e) => eprintln!("[vejas] {unit}: the consumer {name} of {of} stays: {e}"),
+        for c in left.iter().filter(|c| !read.contains(&c.name)) {
+            let name = &c.name;
+            let done = if its_text(c) {
+                js.delete_consumer(stream, name).map(|()| eprintln!("[vejas] {unit}: {name} of {of} goes, nobody reads it any more"))
+            } else {
+                is_behind(js, stream, unit, name, &looked.there[name])
+            };
+            if let Err(e) = done {
+                eprintln!("[vejas] {unit}: the consumer {name} of {of} stays as it is: {e}");
             }
         }
     }
@@ -647,6 +666,13 @@ fn drop_left(js: &JetStream, stream: &str, unit: &str, durable: &str, names: &mu
         let now = this_second(js, stream);
         add_former(names, unit, over.into_iter().map(|name| (name, Some(now))).collect());
     }
+}
+
+/// Let the consumer `name`, as `there` found it, say that it is behind from now
+/// on, and that `unit` went on from it, whoever finds it next.
+fn is_behind(js: &JetStream, stream: &str, unit: &str, name: &str, there: &There) -> Result<(), String> {
+    let now = format!("{} {unit}", there.given);
+    change(js, stream, name, &|config| config["metadata"]["vejas_now"] = Value::from(now.as_str()))
 }
 
 /// Where files give `unit` and one of its other names, they are two units: what
@@ -673,8 +699,9 @@ fn two_units(js: &JetStream, stream: &str, unit: &str, durable: &str, own: &BTre
     }
 }
 
-/// Where `unit` goes on from the consumers that carry its text, left by a unit
-/// that no file gives and whose subjects `unit` has ([`stands`]). None where
+/// Where `unit` goes on from the consumers of a unit that no file gives
+/// ([`stands`]): one that left some with the text of `unit`, on the subjects of
+/// `unit`. What it left with another text says how far it read too. None where
 /// there is no such unit, or where another instance took it over meanwhile.
 fn goes_on(js: &JetStream, stream: &str, unit: &str, durable: &str, wanted: &[String], load: &Load) -> Result<Option<GoesOn>, String> {
     if load.text.is_empty() {
@@ -686,10 +713,9 @@ fn goes_on(js: &JetStream, stream: &str, unit: &str, durable: &str, wanted: &[St
         let subjects: BTreeSet<&String> = left.iter().flat_map(|c| &c.there.filters).collect();
         (!left.is_empty() && subjects == wanted.iter().collect()).then(|| (of.clone(), left))
     });
-    let Some((of, left)) = furthest(found) else { return Ok(None) };
-    let others = all[&of].iter().filter(|c| c.text != load.text);
-    let rest = others.map(|c| (c.name.clone(), c.there.clone())).collect();
-    Ok(stands(js, stream, unit, wanted, of, &left, &BTreeMap::new(), load)?.map(|(on, _)| GoesOn { why: "whose text it has", rest, ..on }))
+    let Some((of, _)) = furthest(found) else { return Ok(None) };
+    let left: Vec<&Left> = all[&of].iter().filter(|c| !taken(&all, &of, &c.there)).collect();
+    Ok(stands(js, stream, unit, wanted, of, &left, &BTreeMap::new(), load)?.map(|(on, _)| GoesOn { why: "whose text it has", ..on }))
 }
 
 /// Of several units, the one that read furthest.
@@ -717,10 +743,13 @@ fn stands(
     let theirs: Vec<String> = left.iter().map(|c| c.name.clone()).collect();
     let ours: Vec<String> = own.keys().cloned().collect();
     let looked = look(js, stream, &[theirs.clone(), ours.clone()].concat())?;
-    let unread = looked.unread(&theirs);
+    // under a name that is still run, an older text says where its subjects are
+    let read = still_read(left, |names| looked.unread(names));
+    let stay = left.iter().filter(|c| !read.is_empty() && (read.contains(&c.name) || c.text != load.text));
+    let stays: BTreeSet<String> = stay.map(|c| c.name.clone()).collect();
     let mut was = Former::new();
     left.iter().for_each(|c| add_former(&mut was, unit, former(&c.there.config)));
-    add_former(&mut was, unit, Former::from([(of.clone(), unread.then(|| this_second(js, stream)))]));
+    add_former(&mut was, unit, Former::from([(of.clone(), read.is_empty().then(|| this_second(js, stream)))]));
     let still = looked.still(&ours);
     let Looked { last_seq, there: mut consumers, .. } = looked;
     let same = |(name, was): (&String, &There)| consumers.get(name).is_some_and(|is| is.config == was.config);
@@ -742,8 +771,7 @@ fn stands(
     let each: Vec<(String, u64)> = subjects.into_iter().filter_map(|s| Some((s.clone(), from(s)?))).collect();
     let Some(from) = each.iter().map(|(_, from)| *from).min() else { return Ok(None) };
     consumers.retain(|name, _| theirs.contains(name));
-    let on = GoesOn { from, each, of, consumers, rest: BTreeMap::new(), why: "another of its names", was, unread };
-    Ok(Some((on, behind && still)))
+    Ok(Some((GoesOn { from, each, of, consumers, why: "another of its names", was, stays }, behind && still)))
 }
 
 /// What the consumers `own` through which a unit reads are to it, by what is
@@ -810,24 +838,18 @@ fn other_names(
     })
 }
 
-/// Say that `unit` goes on, and delete the consumers it goes on from when
-/// nobody reads them: a file renamed back finds no old place. So do those of an
-/// older text of the former unit, a subject that it read no more: under its
-/// former name nothing says where another unit is.
-fn took_over(js: &JetStream, stream: &str, unit: &str, GoesOn { from, of, consumers, rest, why, unread, .. }: GoesOn) {
+/// Say that `unit` goes on, and delete the consumers it goes on from but those
+/// that stay for another instance: a file renamed back finds no old place.
+fn took_over(js: &JetStream, stream: &str, unit: &str, GoesOn { from, of, consumers, why, stays, .. }: GoesOn) {
     let mut kept = Vec::new();
-    let of_rest = |there: &There| unread && nobody_reads(!there.pulled, there.in_hand, crate::lease::clustered());
-    let rest: Vec<(String, There, bool)> = rest.into_iter().map(|(name, there)| (name, there.clone(), of_rest(&there))).collect();
-    for (name, there, unread) in consumers.into_iter().map(|(name, there)| (name, there, unread)).chain(rest) {
-        if !unread {
+    for (name, there) in consumers {
+        if stays.contains(&name) {
             kept.push(format!("nats consumer rm {stream} {name}"));
         } else {
             let Err(e) = js.delete_consumer(stream, &name) else { continue };
             eprintln!("[vejas] {unit}: the consumer {name} of {of} stays: {e}");
         }
-        // it says that it is behind from now on, whoever finds it next
-        let now = format!("{} {unit}", there.given);
-        if let Err(e) = change(js, stream, &name, &|config| config["metadata"]["vejas_now"] = Value::from(now.as_str())) {
+        if let Err(e) = is_behind(js, stream, unit, &name, &there) {
             eprintln!("[vejas] {unit}: the consumer {name} of {of} cannot say that {unit} went on from it: {e}");
         }
     }
@@ -1134,7 +1156,7 @@ pub fn shared(
             continue;
         }
         if let Some(on) = renamed {
-            if !on.unread {
+            if !on.stays.is_empty() {
                 left_to_another().insert(unit.to_string(), load.at);
             }
             took_over(js, stream, unit, on);
@@ -1798,7 +1820,7 @@ mod tests {
         let left_by = |name: &str| There::of(&js.consumer_info("T", name).unwrap()).left_by().map(|(unit, _)| unit.to_string());
         // each unit read another subject first, and is renamed while another
         // instance reads its first name
-        let rows = ["tied", "past", "part", "since"];
+        let rows = ["tied", "past", "part", "since", "over", "text"];
         let (first, next) = (rows.map(|row| format!("flow:{row}")), rows.map(|row| format!("flow:{row}_next")));
         let (older, last) = (rows.map(|row| format!("t.{row}.older")), rows.map(|row| format!("t.{row}.last")));
         given(&first);
@@ -1812,13 +1834,20 @@ mod tests {
         let last_of = first.iter().zip(&last).map(|(unit, subject)| reads(unit, subject, unit)).collect::<Vec<_>>();
         let born = made(&older[3]);
         std::thread::sleep(Duration::from_millis(1100));
-        while_another_reads(&js, &last_of.iter().map(String::as_str).collect::<Vec<_>>(), || {
+        // a third one runs the older text of two of them, of the last it alone
+        let until = |row: usize| was()[&next[row]][&first[row]];
+        while_another_reads(&js, &last_of[..5].iter().chain(&older[4..]).map(String::as_str).collect::<Vec<_>>(), || {
             given(&next);
             next.iter().zip(&first).zip(&last).for_each(|((next, first), subject)| assert_eq!(reads(next, subject, first), next.replace(':', "_")));
         });
-        for (row, name) in older.iter().enumerate().chain(last_of.iter().enumerate()) {
+        for (row, name) in older.iter().enumerate().chain(last_of[..5].iter().enumerate()) {
             assert_eq!(left_by(name).as_ref(), Some(&next[row]), "{name} says who went on");
         }
+        assert!(!there(&last_of[5]), "nobody read it");
+        // then it runs the older text of the other alone too
+        while_another_reads(&js, &[&older[4]], || drop(reads(&next[4], &last[4], &first[4])));
+        assert!(!there(&last_of[4]) && there(&older[4]));
+        assert_eq!([until(4), until(5)], [None, None], "the first names are still run");
         // files give both names, and the first one was read since
         publish(&last[0], 1);
         take(&last_of[0], 1);
@@ -1845,6 +1874,16 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         publish("t.part.more", 2);
         assert_eq!(waits(&place(&first[2], "t.part.*", &load)), 2);
+        // all the instances run the new files: a new file under the first
+        // name is new, whatever was read under it until then
+        publish("t.over.older", 1);
+        take(&older[4], 1);
+        reads(&next[4], &last[4], &first[4]);
+        assert!(until(4).is_some() && left_by(&older[4]).as_ref() == Some(&next[4]));
+        publish("t.over.older", 2);
+        std::thread::sleep(Duration::from_millis(200));
+        given(&[first[4].clone(), next[4].clone()]);
+        assert_eq!(waits(&reads(&first[4], "t.over.older", "another")), 0);
         // a place that is made again is as old as the unit
         publish(&last[3], 1);
         take(&next[3].replace(':', "_"), 1);
@@ -1949,7 +1988,8 @@ mod tests {
         for ((unit, _, left, what), waits) in loaded.iter().zip(waits) {
             assert_eq!(waits, *left, "{unit}: {what}");
         }
-        assert!(!there("flow_back") && !there("flow_canary_was") && !there("flow_reverted"), "nobody reads them");
+        let gone = ["flow_back", "flow_canary_was", "flow_reverted", "flow_asked_was"];
+        assert_eq!(gone.map(there), [false; 4], "nobody reads them");
         assert!(there("flow_reused") && there("flow_runs") && there("flow_copied"));
     }
 
