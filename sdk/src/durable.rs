@@ -1204,7 +1204,8 @@ pub fn shared(
             for there in choice.read.iter().filter_map(|name| there.get(name)) {
                 let Some((secs, count)) = there.set_back else { continue };
                 eprintln!(
-                    "[vejas] {unit}: the bus's clock was set back by {secs} s; the {count} message(s) it had in hand come again in about {secs} s. POST /units/start {{\"unit\": \"{unit}\", \"from\": {{\"seq\": {}}}}} runs them now",
+                    "[vejas] {unit}: the bus's clock was set back by {secs} s; the {count} message(s) it had in hand come again in about {} s. POST /units/start {{\"unit\": \"{unit}\", \"from\": {{\"seq\": {}}}}} runs them now",
+                    secs + ack_wait.as_secs(),
                     there.floor + 1
                 );
             }
