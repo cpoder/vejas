@@ -121,8 +121,8 @@ subject of the day.)
   subjects, it looks at them for 3 s at most, starts where they stand, and
   deletes them when nobody read them meanwhile. When another instance still
   does, they stay: both read what comes until that instance runs the new files.
-  The unit's next start, on any instance, deletes them once nobody asks them
-  for messages, and the log gives the `nats consumer rm` that does it at once.
+  The next instance that loads the unit deletes them once nobody asks them for
+  messages, and the log gives the `nats consumer rm` that does it at once.
   The new unit starts after the last message with none in hand before it, so
   what the former unit had acked after a message still in hand comes again. A
   file that takes back a name it had goes on the same way, and what it left

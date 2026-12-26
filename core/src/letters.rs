@@ -527,6 +527,8 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
     let stream = names::here().stream.as_str();
     // the subjects of each unit's consumers, read once
     let mut theirs: HashMap<String, Result<Vec<String>, String>> = HashMap::new();
+    // the names that units had before, read once where a letter needs them
+    let mut learned: Option<Result<(), String>> = None;
     let many = asked.seq().is_none();
     if many {
         dlq_audit(&js, "dlq-replay", actor, asked, json!({"state": "begun", "letters": order.len()}));
@@ -559,6 +561,12 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
             }
         };
         // the letter of a renamed unit is for the one that it is now
+        if !units.contains(&letter.unit) {
+            if let Err(e) = learned.get_or_insert_with(|| vejas_connector::durable::learn_names(&js, stream)) {
+                errs.push(format!("seq {s}: {e}"));
+                continue;
+            }
+        }
         if let Some(unit) = vejas_connector::durable::now_called(&letter.unit, found.stored) {
             letter.unit = unit;
         }
