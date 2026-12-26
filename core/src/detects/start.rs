@@ -157,7 +157,8 @@ pub(super) fn restore(
                     losses.reset(&handle.spec.name, 1, js, subj_root);
                 }
             }
-            Ok(Some(snap)) if ours && saved_without_joins(snap.told, program) => {
+            // a program that cannot be read again keeps the rest of its state
+            Ok(Some(snap)) if ours && read_again_for_joins(snap.told, program) => {
                 lost = Some(Lost {
                     why: format!("its snapshot (stream seq {}): 0.8.0 kept nothing of a join", snap.seq),
                     streams: reset_streams(&snap.state, program).max(1),
@@ -186,6 +187,15 @@ pub(super) fn restore(
                             snap.seq,
                             now_secs().saturating_sub(snap.taken_at)
                         );
+                        let joins = joins_not_saved(snap.told, program);
+                        if joins > 0 {
+                            eprintln!(
+                                "[vejas] {}: 0.8.0 kept nothing of a join, and this program's state cannot be read again: \
+                                 a pair whose first event came before the upgrade is not found",
+                                handle.spec.name
+                            );
+                            losses.reset(&handle.spec.name, joins, js, subj_root);
+                        }
                         restored = true;
                         guard.snapshot_at(snap.seq);
                         if timed {

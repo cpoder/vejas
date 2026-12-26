@@ -788,9 +788,12 @@ A deployment whose stream has another name than `VEJAS` does not take the
 detect snapshots that 0.8.0 stored: they name no stream. A sequence open at
 the upgrade is not finished there.
 
-When the snapshot that 0.8.0 stored cannot be put back, or is that of a rule
-with a join, of which 0.8.0 kept nothing, the upgraded unit
+When the snapshot that 0.8.0 stored cannot be put back, the upgraded unit
 [reads its state again](#when-a-snapshot-cannot-be-put-back) from the stream.
+It does so too for a unit with a join, of which 0.8.0 kept nothing, when the
+whole of its state can be read again (the table there). Otherwise the unit
+goes on from what 0.8.0 saved with its joins empty: a pair whose first event
+came before the upgrade is not found.
 The alerts of 0.8.0 have no ids to tell a copy by: one that silence raised in
 the minute before that snapshot, or since the last message that the unit read
 when the store holds none, can be stored a second time.
@@ -1027,7 +1030,9 @@ as `vejas_detect_losses_total{unit, kind}` and under `losses` in
 - `streams_reset`: streams that started again without what they held,
   because the unit dropped a snapshot of another version of its program,
   or because its snapshot could not be put back and [the stream does not give
-  it back](#when-a-snapshot-cannot-be-put-back) either, or not all of it. 1
+  it back](#when-a-snapshot-cannot-be-put-back) either, or not all of it.
+  Also each join of a unit that goes on from a snapshot of 0.8.0, when the
+  stream cannot give its state back. 1
   when nothing says how many. Also 1 each time a unit finds that the bus
   stream was made again since its snapshot, or lost the last message the
   unit read: its streams keep what they held, and what the bus stream held

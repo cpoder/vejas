@@ -1153,8 +1153,9 @@ e2e suites give the results they gave.
   rule was edited to one without state, then put back, and that version read
   further than the rule's last snapshot, the rule starts after it, without
   what it held, counted in `streams_reset`: what was raised meanwhile is not
-  raised again. The snapshot that 0.8.0 stored of a rule with a join is read
-  again from the stream, as 0.8.0 kept nothing of a join. A unit also logs
+  raised again. 0.8.0 kept nothing of a join: a unit with one reads its state
+  again from the stream where all of it can be, and else goes on from what
+  0.8.0 saved with its joins empty, counted in `streams_reset`. A unit also logs
   the engine's warnings as it loads a text, and a unit without state says
   when it cannot ask whether a version with state ran before it.
 - **A detect unit takes a snapshot whenever its state moved**, by a message,

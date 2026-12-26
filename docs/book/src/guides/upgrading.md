@@ -137,8 +137,13 @@ Stop every 0.8.0 instance before the first new one starts.
 
 - **A detect takes up the state that 0.8.0 saved**: a sequence that was open
   can close. A rule that you edited, to pass `check` for example, starts again
-  without what it held, counted in `streams_reset`. A rule with a join is read
-  again from the stream, as 0.8.0 kept nothing of a join.
+  without what it held, counted in `streams_reset`.
+- 0.8.0 kept nothing of a join. A file whose patterns all have a `.within()`,
+  and whose joins all have a `.window()`, is read again from the stream. One
+  that also has a window beside its join, a `timer()` or a pattern without a
+  `.within()` goes on from what 0.8.0 saved, its joins empty: a pair whose first
+  event came before the upgrade is not found, counted in `streams_reset`
+  ([what is read again](../concepts/detects.md#when-a-snapshot-cannot-be-put-back)).
 - An alert that silence raised in 0.8.0 since the unit's last message (an
   absence, a window closed by time) can be stored a second time, however long
   ago that was, since 0.8.0 gave its alerts no id.

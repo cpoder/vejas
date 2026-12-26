@@ -804,11 +804,20 @@ pub(crate) fn reset_streams(old: &[u8], program: &varpulis_engine::Program) -> u
     }
 }
 
-/// Whether a snapshot holds the joins of `program` empty: v0.8.0 fed none, and
+/// Whether a snapshot is left and the state read again, for its joins: only
+/// when the stream can give all of it back.
+pub(crate) fn read_again_for_joins(told: Option<i64>, program: &varpulis_engine::Program) -> bool {
+    joins_not_saved(told, program) > 0 && program.reach().is_some()
+}
+
+/// How many joins of `program` a snapshot holds empty: v0.8.0 fed none, and
 /// its snapshots do not say what their engine had been told.
-pub(crate) fn saved_without_joins(told: Option<i64>, program: &varpulis_engine::Program) -> bool {
-    let join = |node: &varpulis_engine::GraphNode| node.config["source_type"] == "join";
-    told.is_none() && program.graph().map_or(true, |graph| graph.nodes.iter().any(join))
+pub(crate) fn joins_not_saved(told: Option<i64>, program: &varpulis_engine::Program) -> u64 {
+    let join = |node: &&varpulis_engine::GraphNode| node.config["source_type"] == "join";
+    match told {
+        Some(_) => 0,
+        None => program.graph().map_or(1, |graph| graph.nodes.iter().filter(join).count() as u64),
+    }
 }
 
 /// `VEJAS_DETECT_MAX_RUNS`: how many runs a pattern of a detect unit keeps
@@ -1028,7 +1037,7 @@ pub(crate) fn unit_consumers(all: &[Value], unit: &str, durable: &str) -> Vec<Un
 
 #[cfg(test)]
 mod join_tests {
-    use super::{compile_detect, saved_without_joins};
+    use super::{compile_detect, joins_not_saved, read_again_for_joins};
 
     #[test]
     fn a_join_saved_by_0_8_0_is_told_from_what_this_version_saves() {
@@ -1045,8 +1054,16 @@ mod join_tests {
             ("a join of this version", join("left_join"), Some(7), false),
         ];
         for (what, program, told, reads_again) in rows {
-            assert_eq!(saved_without_joins(told, &program), reads_again, "{what}");
+            assert_eq!(joins_not_saved(told, &program) > 0, reads_again, "{what}");
+            assert_eq!(read_again_for_joins(told, &program), reads_again, "{what}");
         }
+        // a window beside the join: nothing gives it back, the snapshot stays
+        let beside = rule(
+            "stream W = A\n    .window(1m)\n    .aggregate(n: count())\n    .emit(n: n)\n    .to(Bus, topic: \"vx.w\")\n\
+             stream S = join(As, Bs)\n    .on(As.id == Bs.id)\n    .window(1m)\n",
+        );
+        assert_eq!(joins_not_saved(None, &beside), 1);
+        assert!(!read_again_for_joins(None, &beside));
     }
 }
 
