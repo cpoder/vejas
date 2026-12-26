@@ -46,6 +46,7 @@ mod bridge;
 pub mod bus;
 pub mod carry;
 pub mod clock;
+pub mod copies;
 pub mod dlq;
 pub mod durable;
 pub mod envelope;

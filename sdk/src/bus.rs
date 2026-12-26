@@ -1960,6 +1960,9 @@ impl Puller {
     fn brought(&self, message: async_nats::Message) -> Message {
         let mut message = Message::new(message, self.link.clone());
         message.left = self.left.clone();
+        if self.left.is_some() {
+            crate::copies::brought(&message);
+        }
         message
     }
 
@@ -3170,12 +3173,21 @@ impl JetStream {
     /// How many messages of `filters` the stream holds: what a consumer of
     /// them from the first message has to give.
     pub(crate) fn pending_from_first(&self, stream: &str, filters: &[String]) -> Result<u64, String> {
-        let config = json!({
-            "ack_policy": "none",
-            "deliver_policy": "all",
-            "filter_subjects": filters,
-            "inactive_threshold": Duration::from_secs(5).as_nanos() as u64,
-        });
+        self.pending_of(stream, filters, json!({"deliver_policy": "all"}))
+    }
+
+    /// How many messages of `filters`, of all the stream with none, it holds
+    /// from the sequence `start` on: none when `start` is past its last.
+    pub fn pending_from(&self, stream: &str, filters: &[String], start: u64) -> Result<u64, String> {
+        self.pending_of(stream, filters, json!({"deliver_policy": "by_start_sequence", "opt_start_seq": start}))
+    }
+
+    fn pending_of(&self, stream: &str, filters: &[String], mut config: Value) -> Result<u64, String> {
+        config["ack_policy"] = "none".into();
+        config["inactive_threshold"] = (Duration::from_secs(5).as_nanos() as u64).into();
+        if !filters.is_empty() {
+            config["filter_subjects"] = filters.into();
+        }
         let made = self.ask_of_a_consumer(stream, config)?;
         Ok(made["num_pending"].as_u64().unwrap_or(0))
     }
@@ -5062,6 +5074,32 @@ pub(crate) mod live {
         assert_eq!(connections_to(server.port()), 1, "the connections left open: the kept one alone");
         kept.publish("own.x", "x").unwrap();
         assert!(kept.connected());
+    }
+
+    #[test]
+    #[ignore]
+    fn consumer_from_a_sequence_is_counted_what_of_its_filters_came_since() {
+        let server = Server::start();
+        let bus = connect(&server.url()).unwrap();
+        let js = bus.jetstream();
+        js.add_stream(&StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        for subject in ["t.a", "t.b", "t.c", "t.a", "t.c", "t.b"] {
+            bus.publish(subject, "x").unwrap();
+        }
+        bus.read_by_the_server().unwrap();
+        let from = |filters: &[&str], start| {
+            let filters: Vec<String> = filters.iter().map(|one| one.to_string()).collect();
+            js.pending_from("T", &filters, start).unwrap()
+        };
+        assert_eq!(from(&["t.a"], 2), 1);
+        assert_eq!(from(&["t.a", "t.b"], 3), 2);
+        assert_eq!(from(&[], 3), 4, "no filter");
+        assert_eq!(from(&["t.a", "t.b"], 7), 0, "past the last");
+        assert_eq!(from(&["t.a"], 70), 0, "far past it");
+        // what the stream let go of is not counted
+        js.purge_subjects("T", ">", Some(5)).unwrap();
+        assert_eq!(from(&["t.a", "t.c"], 2), 1, "before the first it holds");
+        assert_eq!(js.consumers("T").unwrap().len(), 0, "none is left behind");
     }
 
     /// A server that refuses this user the subjects of acks is asked for one,
