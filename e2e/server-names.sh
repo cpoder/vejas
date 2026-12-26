@@ -14,7 +14,7 @@ RT=""; NP=""; PASS_PID=""; SWAP_PID=""
 cleanup(){ kill $RT $NP $PASS_PID $SWAP_PID 2>/dev/null; wait $RT $NP $PASS_PID $SWAP_PID 2>/dev/null; rm -rf "$S" "$R"; }
 trap cleanup EXIT
 
-NP_PORT=32900; PORT=32901; PASS_PORT=32902; SWAP_PORT=32903
+NP_PORT=28960; PORT=28961; PASS_PORT=28962; SWAP_PORT=28963
 ports_free "$NP_PORT" "$PORT" "$PASS_PORT" "$SWAP_PORT" || exit 1
 H="http://127.0.0.1:$PORT"; PASS="http://127.0.0.1:$PASS_PORT"; SWAP="http://127.0.0.1:$SWAP_PORT"
 

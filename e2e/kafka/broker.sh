@@ -31,7 +31,7 @@
 # KAFKA_SASL_SSL, KAFKA_SSL, KAFKA_CA, KAFKA_CLIENT_CERT and KAFKA_CLIENT_KEY
 # (the files of a client certificate the CA signed), and KAFKA_TXN_TOPIC, the
 # topic the broker's transactional copier wrote. The listeners are on
-# 127.0.0.1 from KAFKA_PORT (default 49092): plaintext on it, the controller
+# 127.0.0.1 from KAFKA_PORT (default 29092): plaintext on it, the controller
 # on +1, SASL over plaintext on +2, SASL over TLS on +3 and mutual TLS on +4.
 set -euo pipefail
 . "$(dirname "$0")/../lib.sh"
@@ -47,7 +47,7 @@ quiet() { grep -v -E '^\[[0-9.]+s\]\[|^WARNING: |^$|cgroup|deprecat'; }
 
 start() {
   local tag=$1 dir=$2
-  local p=${KAFKA_PORT:-49092}
+  local p=${KAFKA_PORT:-29092}
   local name="vejas-kafka-test-$$-$RANDOM"
   mkdir -p "$dir/certs"
 
@@ -220,7 +220,7 @@ java_check() {
   local dir=$1 name tag p fail=0
   name=$(cat "$dir/container")
   tag=$(cat "$dir/tag")
-  p=${KAFKA_PORT:-49092}
+  p=${KAFKA_PORT:-29092}
   local reader=--property
   [ "${tag%%.*}" -ge 4 ] && reader=--formatter-property
   for c in $CODECS; do
