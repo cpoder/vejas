@@ -108,9 +108,10 @@ What to know when you read them:
 
 - A message that a unit has in hand is not lost when the stream lets go of it:
   the unit has it. Only what it was not given counts. A message in hand is in
-  the runtime's memory: one that the stream let go of meanwhile is lost if the
-  runtime stops before it is sent. The line said at half of the age limit is the
-  warning for it.
+  the runtime's memory: one that the stream let go of meanwhile is a dead letter
+  if its flow or sink stops before it runs or sends it, and is lost if the
+  runtime is killed. The line said at half of the age limit is the warning for
+  it.
 - A consumer that no declared unit has, one of a unit that was removed or
   switched off, goes by its own name (`flow_orders` for `flow:orders`). A
   consumer that a unit keeps for a subject that it reads no more is counted with that unit;
@@ -119,6 +120,10 @@ What to know when you read them:
   (`vejas_detect_aged_out_total`), so only its `waiting` is said here.
 - A loss is seen from one look to the next: what goes while no runtime runs is
   not said. A purge of the stream counts as letting go.
+- A message that a unit gives back to the bus, and that the stream would let go
+  of before the bus gives it again, is a dead letter. When that is, the runtime
+  estimates from the pace of what the unit has in hand
+  ([DLQ](dlq-replay.md#when-the-stream-lets-go-first)).
 
 ## Traces — OTLP
 

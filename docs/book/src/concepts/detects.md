@@ -153,7 +153,10 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
   a server that stopped answering takes about that long, and what is
   published meanwhile is stored after it. A unit made of timers alone goes by
   the machine's clock, as its timers do; so does a unit whose NATS server is
-  older than 2.10 and does not say its time, which its log says once.
+  older than 2.10 and does not say its time, which its log says once. When the
+  bus's clock is set back while the runtime runs, an absence is raised late by
+  what is left of the step, a window closes once the clock is past its end
+  again, and what comes in between counts as late.
   `e2e/detect-silence.sh` takes a unit through a bus out of reach, a stop, a
   `kill -9` and a clock a day ahead.
 - **A `NOT` can sit between two steps** (engine edee746). In

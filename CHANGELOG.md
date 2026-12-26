@@ -26,6 +26,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   and `vejas_unit_unread_let_go_total`. The looks come at a tenth of what the
   stream keeps, whatever its limit. A NATS user with a subscribe allow-list
   needs `$JS.ACK.<stream>.>`.
+- A message that a unit gives back to the bus, and that the stream would let go
+  of before the bus gives it again, is a dead letter, with the reason in its
+  error. This applies to a flow's failed run, to a sink that does not hold, and
+  to what a flow or a sink has in hand as it stops and the stream holds no more.
+  When the bus gives it again is estimated from the wait and the pace of what
+  is in hand.
 - What a rule's engine lost in the minute before the rule stops is said as it
   stops.
 - An `exec-rpc` program that ends in the middle of its answer has not

@@ -53,7 +53,7 @@ pub use snapshots::{
 };
 pub use vejas_connector::clock::iso8601_utc;
 pub use vejas_connector::dlq::{dlq_unit_token, emit_to_dlq, emit_to_dlq_once, ensure_dlq_stream, to_dlq_once, Died};
-pub use vejas_connector::pull::{ack_wait, fetch_round, hydrate_recent_with, read_each, subject_matches};
+pub use vejas_connector::pull::{ack_wait, fetch_round, hydrate_recent_with, read_each, redelivered_after, subject_matches};
 pub use vejas_connector::trace_preview;
 
 /// Make the stream the runtime makes at its start, if the bus has not seen

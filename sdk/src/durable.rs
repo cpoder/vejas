@@ -25,7 +25,7 @@ use crate::subject;
 
 /// The ack wait and the pending limit a server gives a consumer that asks for
 /// none.
-const SERVER_ACK_WAIT: Duration = Duration::from_secs(30);
+pub(crate) const SERVER_ACK_WAIT: Duration = Duration::from_secs(30);
 const SERVER_MAX_ACK_PENDING: i64 = 1000;
 
 /// A durable made less than this ago may be one that another instance is about

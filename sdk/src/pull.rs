@@ -19,6 +19,12 @@ pub fn ack_wait() -> Duration {
         .unwrap_or_default()
 }
 
+/// How long after a delivery the bus gives its message again when nothing
+/// else is said of it: [`ack_wait`], or the server's own when that is zero.
+pub fn redelivered_after() -> Duration {
+    Some(ack_wait()).filter(|wait| !wait.is_zero()).unwrap_or(crate::durable::SERVER_ACK_WAIT)
+}
+
 /// A message as a loop tells one from another: its stream sequence, and when
 /// the stream stored it, as its delivery says. A stream deleted and made
 /// again under the same name gives its sequences to other messages, stored at

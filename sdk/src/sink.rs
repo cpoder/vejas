@@ -300,6 +300,8 @@ impl Ctx {
             drop(taken);
             let whole = began.0.elapsed();
             let mut requests = requests.into_iter();
+            // the time of one message of the batch
+            let one = whole / u32::try_from(hand.queue.len()).unwrap_or(u32::MAX).max(1);
             let mut at = 0;
             for became in settled {
                 let Some(pending) = hand.queue.get_mut(at) else { break };
@@ -308,7 +310,7 @@ impl Ctx {
                 match became {
                     Settled::Sent(answer) => hand.settle(at, Became::Sent(answer), latency),
                     Settled::Failed(failed) => {
-                        if !hand.failed(at, failed, delay, latency) {
+                        if !hand.failed(at, failed, delay, latency, one) {
                             break;
                         }
                     }
@@ -497,6 +499,10 @@ enum Because {
     TakesOthers,
     /// A person let go of it.
     Released,
+    /// The stream lets go of it before its next delivery.
+    LetGo,
+    /// The unit stops with it in hand, and the stream holds it no more.
+    Stopped,
 }
 
 impl Because {
@@ -507,6 +513,8 @@ impl Because {
             Because::Spent(delivered) => format!("after {delivered} deliveries"),
             Because::TakesOthers => "as the system takes the messages after it".into(),
             Because::Released => "as a person released it".into(),
+            Because::LetGo => "as the stream lets go of it before its next delivery".into(),
+            Because::Stopped => "as the unit stops and the stream holds it no more".into(),
         }
     }
 
@@ -517,6 +525,9 @@ impl Because {
             Because::Lasting | Because::Spent(_) => why.to_string(),
             Because::TakesOthers => format!("{why}: the system takes the messages after it"),
             Because::Released => format!("{why}: released by a person"),
+            Because::LetGo => format!("{why}: the stream lets go of it before its next delivery"),
+            Because::Stopped if why.is_empty() => "the unit stopped before it was sent: the stream holds it no more".into(),
+            Because::Stopped => format!("{why}: the unit stopped before it was sent again: the stream holds it no more"),
         }
     }
 }
@@ -552,6 +563,11 @@ struct Hand<'a> {
     /// The subject of a message that came and is not of this sink's: its
     /// consumer was given another subject, and the unit starts again.
     foreign: Option<String>,
+    /// The most it takes into its hand, when the delivery of what it holds
+    /// began, and how many messages left the hand since.
+    most: usize,
+    began: Instant,
+    done: u32,
 }
 
 impl<'a> Hand<'a> {
@@ -564,7 +580,8 @@ impl<'a> Hand<'a> {
         leaves_out: Option<&'a LeavesOut<'a>>,
     ) -> Hand<'a> {
         let (said, queue, kept, settled) = (Said::default(), VecDeque::new(), Arc::new(InHand::start()), pull::Settled::default());
-        Hand { ctx, js, durable, subject, sends, leaves_out, said, queue, kept, settled, foreign: None }
+        let (most, began, done) = (1, Instant::now(), 0);
+        Hand { ctx, js, durable, subject, sends, leaves_out, said, queue, kept, settled, foreign: None, most, began, done }
     }
 
     /// Whether the unit runs and what is in hand is its own.
@@ -588,19 +605,43 @@ impl<'a> Hand<'a> {
         let (says, alive) = (format!("[{}]", self.ctx.name), self.alive());
         let holder = self.ctx.holder(self.js, self.durable, &says, &alive);
         // while the bus is away its state says so, with nothing in hand too
-        while holder.ready() || self.ctx.alive() {
-            let filled = self.fill(most.max(1), most_bytes, &mut rounds, more);
+        self.most = most.max(1);
+        let mut ran = Ok(());
+        while ran.is_ok() && (holder.ready() || self.ctx.alive()) {
+            let filled = self.fill(self.most, most_bytes, &mut rounds, more);
             // those that come again come as the bus took them back
             self.queue.make_contiguous().sort_unstable_by_key(Pending::stream_seq);
             if !self.queue.is_empty() && holder.ready() {
-                deliver(&mut self)?;
+                (self.began, self.done) = (Instant::now(), 0);
+                ran = deliver(&mut self);
             }
-            filled?;
-            if !self.kept.ours() {
+            ran = ran.and(filled);
+            if ran.is_ok() && !self.kept.ours() {
                 self.let_go();
             }
         }
-        Ok(())
+        if !self.ctx.alive() {
+            self.letters_at_a_stop();
+        }
+        ran
+    }
+
+    /// What is in hand at a stop and the stream holds no more would be given
+    /// to nobody again: each is a dead letter. The first letter the bus does
+    /// not take ends it, and the rest goes back with the others.
+    fn letters_at_a_stop(&mut self) {
+        if self.queue.is_empty() || !self.kept.ours() {
+            return;
+        }
+        let gone = self.js.let_go_by_now(&self.ctx.stream);
+        let mut at = 0;
+        while let Some(pending) = self.queue.get(at) {
+            if !pending.delivery.as_ref().is_some_and(|d| gone(d.stream_seq, d.stored)) {
+                at += 1;
+            } else if !self.letter(at, Because::Stopped, Duration::ZERO, None) {
+                return;
+            }
+        }
     }
 
     /// Drop what is in hand and the sink's no more.
@@ -713,10 +754,12 @@ impl<'a> Hand<'a> {
     }
 
     /// The message at `at` failed, and the sink does not hold for it: a dead
-    /// letter when no delivery can change it or its deliveries are spent, else
-    /// back to the bus for a while. False when the unit stopped before its
+    /// letter when no delivery can change it, its deliveries are spent or the
+    /// stream lets go of it before the next one, else back to the bus for a
+    /// while. `one`: the time of one message, which says when the next delivery
+    /// is ([`bus::JetStream::lets_go_before_again`]). False when the unit stopped before its
     /// letter was written, or the message is its own no more.
-    fn failed(&mut self, at: usize, failed: Failed, delay: Duration, latency: Duration) -> bool {
+    fn failed(&mut self, at: usize, failed: Failed, delay: Duration, latency: Duration, one: Duration) -> bool {
         if !self.kept.ours() {
             return false;
         }
@@ -729,7 +772,12 @@ impl<'a> Hand<'a> {
             Failed::Down { after, .. } => after.unwrap_or_default().min(LONGEST),
             Failed::Answered { .. } => Duration::ZERO,
         };
-        self.settle(at, Became::Back(back_in(delivered, delay).max(after)), latency);
+        let back = back_in(delivered, delay).max(after);
+        let lets_go = |d: &bus::Delivery| self.js.lets_go_before_again(&self.ctx.stream, self.durable, d, back, self.most, one);
+        if pending.delivery.as_ref().is_some_and(lets_go) {
+            return self.letter(at, Because::LetGo, latency, None);
+        }
+        self.settle(at, Became::Back(back), latency);
         true
     }
 
@@ -814,6 +862,7 @@ impl<'a> Hand<'a> {
     /// is told. `note`: the hold it went through.
     fn settle_with(&mut self, at: usize, became: Became, latency: Duration, note: Option<HoldNote>) {
         let Some(pending) = self.queue.remove(at) else { return };
+        self.done += 1;
         let ctx = self.ctx;
         let Pending { msg, delivery, mark, number, hop, preview, kept, not_sent, began, failed, .. } = pending;
         let start_nanos = began.map_or_else(now_nanos, |(_, nanos)| nanos);
@@ -1117,7 +1166,9 @@ impl OneByOne<'_, '_, '_> {
             Ok(answer) => self.sent(0, answer, 0),
             Err(failed) => {
                 let latency = self.latency(0);
-                self.hand.failed(0, failed, delay, latency);
+                // what this one took, or the mean of the round so far if more
+                let one = latency.max(self.hand.began.elapsed() / (self.hand.done + 1));
+                self.hand.failed(0, failed, delay, latency, one);
             }
         }
     }
@@ -1339,6 +1390,89 @@ mod live {
         }
         let info = info();
         assert_eq!((info["num_ack_pending"].as_u64(), info["num_pending"].as_u64()), (Some(0), Some(70 - full as u64)), "{info}");
+    }
+
+    // What a batch takes is shared among its messages: the time to the next
+    // delivery counts one share for each message behind.
+    #[test]
+    #[ignore]
+    fn a_message_of_a_slow_batch_comes_back_while_the_stream_keeps_it() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let server = Server::start();
+        // the letter, or None, of the first of 20 whose batch took 2 s, under
+        // an age limit that leaves 15 s, with `delay` ms before it comes again
+        let first = |name: &str, delay: u64| {
+            let (running, hops) = (Arc::new(AtomicBool::new(true)), Arc::new(Hops::default()));
+            let ctx = sink(&server, name, json!({ "DELAY_MS": delay }), &running, &hops);
+            let js = ctx.jetstream().unwrap();
+            let subject = format!("vx.{name}.in");
+            let (bus_js, durable, sub) = ctx.pull(&subject).unwrap();
+            let config = StreamConfig { max_age: Duration::from_secs(17), ..StreamConfig::bus("VEJAS", "vx") };
+            js.put_stream(&config).unwrap();
+            for n in 0..20 {
+                js.publish(&subject, n.to_string()).unwrap();
+            }
+            ctx.batches(
+                &subject,
+                Sends::Body,
+                64,
+                1 << 20,
+                &bus_js,
+                &durable,
+                |_, want| sub.round_of(want),
+                &|| false,
+                |taken, _, _, _, _| {
+                    std::thread::sleep(Duration::from_secs(2));
+                    running.store(false, Ordering::SeqCst);
+                    let mut settled: Vec<_> = taken.iter().map(|_| Settled::Sent(None)).collect();
+                    settled[0] = Settled::Failed(Failed::Answered { why: "no".into(), status: None });
+                    (settled, Ok(()))
+                },
+            )
+            .unwrap();
+            let hops = hops.0.lock().unwrap();
+            assert_eq!(hops.len(), 20);
+            hops[0].1.clone().filter(|error| error.contains("dead-lettered"))
+        };
+        assert_eq!(first("slow_t", 1000), None);
+        let letter = first("later_t", 20_000);
+        assert!(letter.as_deref().is_some_and(|error| error.contains("lets go")), "{letter:?}");
+    }
+
+    // A second request of one fill took what came behind the first message:
+    // the consumer counts them, though its delivery said nothing was behind.
+    #[test]
+    #[ignore]
+    fn what_came_after_a_message_was_sent_counts_behind_it() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let server = Server::start();
+        let ctx = sink(&server, "behind_t", json!({}), &Arc::new(AtomicBool::new(true)), &Arc::default());
+        let js = ctx.jetstream().unwrap();
+        let (bus_js, durable, sub) = ctx.pull("vx.behind.in").unwrap();
+        js.put_stream(&StreamConfig { max_age: Duration::from_secs(8), ..StreamConfig::bus("VEJAS", "vx") }).unwrap();
+        js.publish("vx.behind.in", "0").unwrap();
+        let first: Vec<_> = sub.round_of(64).unwrap().collect();
+        for n in 1..12 {
+            js.publish("vx.behind.in", n.to_string()).unwrap();
+        }
+        let mut rest = Vec::new();
+        while rest.len() < 11 {
+            rest.extend(sub.round_of(64).unwrap());
+        }
+        let d = first[0].delivery().unwrap();
+        assert_eq!((first.len(), d.more), (1, 0));
+        let asked = |most| {
+            // past the second an answer is kept
+            std::thread::sleep(Duration::from_millis(1100));
+            let second = Duration::from_secs(1);
+            bus_js.lets_go_before_again("VEJAS", &durable, &d, second, most, second)
+        };
+        assert!(asked(64), "11 behind, a second each");
+        assert!(!asked(1), "a unit that takes one at a time");
+        for msg in &rest {
+            msg.ack().unwrap();
+        }
+        assert!(!asked(64), "nothing behind");
     }
 
     impl Host for Hops {
