@@ -1,6 +1,7 @@
 //! What waits near a limit of the stream, and what the stream let go of before
 //! a unit was given it: one thread looks at the units' durable consumers, when
-//! the stream has a limit. What it sees is on the log, on `<root>.dlq.events`,
+//! the stream has a limit. What came and went while the bus was not reached is
+//! said of the stream. What it sees is on the log, on `<root>.dlq.events`,
 //! in `/metrics` and in the topology.
 
 use super::*;
@@ -12,6 +13,9 @@ use vejas_connector::names;
 const LOOK_EVERY: Duration = Duration::from_secs(30);
 /// How often at most a unit's loss is said while it goes on.
 const SAY_EVERY: Duration = Duration::from_secs(600);
+/// How long the stream goes unanswered, at least, before what came and went
+/// meanwhile is said.
+const MISSED: Duration = Duration::from_secs(5);
 
 /// What the looks keep. None while the stream has no limit.
 static SEEN: Mutex<Option<Looks>> = Mutex::new(None);
@@ -83,8 +87,19 @@ struct Unit {
     said: Option<Instant>,
 }
 
+/// When the stream last answered, and the last sequence it had then.
+struct Reached {
+    at: Instant,
+    time: i64,
+    last_seq: u64,
+    created: Option<i64>,
+}
+
 #[derive(Default)]
 struct Looks {
+    reached: Option<Reached>,
+    /// Messages that came and went while the stream was not reached.
+    unseen: u64,
     created: Option<i64>,
     /// The consumers that messages waited for, as the last look read them.
     undelivered: BTreeMap<String, Waited>,
@@ -95,9 +110,29 @@ struct Looks {
 enum Event {
     Waiting { unit: String, since: i64 },
     LetGo { unit: String, from: i64, to: i64 },
+    Unseen { from: i64, to: i64, messages: u64 },
 }
 
 impl Looks {
+    /// The stream answers, `pause` being the time planned since it last did.
+    /// What came and went in a longer silence was seen by no look, and whose it
+    /// was cannot be known: the stream forgets a subject with its messages.
+    fn reached(&mut self, stream: &bus::StreamState, pause: Duration, now: i64, at: Instant) -> Option<Event> {
+        let (last_seq, created) = (stream.last_seq, stream.created);
+        let was = self.reached.replace(Reached { at, time: now, last_seq, created })?;
+        let silent = at.saturating_duration_since(was.at) > (pause * 2).max(MISSED);
+        // the servers of a cluster can each say another time for one stream
+        let same = match (was.created, created) {
+            (Some(was), Some(is)) => was.abs_diff(is) <= 5_000_000_000,
+            (was, is) => was == is,
+        };
+        let messages = stream.first_seq.saturating_sub(was.last_seq.saturating_add(1));
+        (silent && same && messages > 0).then(|| {
+            self.unseen += messages;
+            Event::Unseen { from: was.time, to: now, messages }
+        })
+    }
+
     /// Take in what the stream and its consumers are now, and give what there
     /// is to say.
     fn look(
@@ -275,6 +310,18 @@ fn say(js: &bus::JetStream, stream: &str, state: &bus::StreamState, event: Event
     let age = state.max_age.as_secs();
     let mut said = json!({"ts": now_secs()});
     let (transition, unit, first) = match event {
+        Event::Unseen { from, to, messages } => {
+            let elsewhere = if cluster::clustered() { ", unless another instance ran them" } else { "" };
+            eprintln!(
+                "[vejas] the bus was not reached from {} to {}: up to {messages} messages came to the stream {stream} and were let go of meanwhile: the units that read them may not have been given them{elsewhere}",
+                iso(from),
+                iso(to)
+            );
+            said["from"] = iso(from).into();
+            said["to"] = iso(to).into();
+            said["messages"] = messages.into();
+            ("unseen", None, from)
+        }
         Event::Waiting { unit, since } => {
             let goes = iso(since.saturating_add(i64::try_from(state.max_age.as_nanos()).unwrap_or(i64::MAX)));
             eprintln!(
@@ -283,7 +330,7 @@ fn say(js: &bus::JetStream, stream: &str, state: &bus::StreamState, event: Event
             );
             said["since"] = iso(since).into();
             said["gone_at"] = goes.into();
-            ("waiting", unit, since)
+            ("waiting", Some(unit), since)
         }
         Event::LetGo { unit, from, to } => {
             eprintln!(
@@ -293,16 +340,28 @@ fn say(js: &bus::JetStream, stream: &str, state: &bus::StreamState, event: Event
             );
             said["from"] = iso(from).into();
             said["to"] = iso(to).into();
-            ("let_go", unit, from)
+            ("let_go", Some(unit), from)
         }
     };
-    let id = format!("{stream}:{}:{transition}:{unit}:{first}", state.created.unwrap_or(0));
+    let of = unit.as_deref().unwrap_or_default();
+    let id = format!("{stream}:{}:{transition}:{of}:{first}", state.created.unwrap_or(0));
     said["transition"] = transition.into();
-    said["unit"] = unit.into();
+    if let Some(unit) = unit {
+        said["unit"] = unit.into();
+    }
     let envelope = vejas_connector::Envelope { id: Some(id), ..Default::default() };
     let subject = format!("{}.dlq.events", names::here().root);
     if let Err(refused) = js.publish_carrying(&subject, serde_json::to_vec(&said).unwrap_or_default(), &envelope) {
         eprintln!("[vejas] the {transition} event not published: {}", refused.error);
+    }
+}
+
+/// Keep that the stream answers, and say what went by if it was silent long.
+fn reach(js: &bus::JetStream, stream: &str, state: &bus::StreamState, pause: Duration) {
+    let now = i64::try_from(vejas_connector::span::now_nanos()).unwrap_or(i64::MAX);
+    let unseen = seen().get_or_insert_with(Looks::default).reached(state, pause, now, Instant::now());
+    if let Some(event) = unseen {
+        say(js, stream, state, event);
     }
 }
 
@@ -344,14 +403,20 @@ pub(crate) fn watch_what_waits(registry: &Registry) {
                 let now = i64::try_from(vejas_connector::span::now_nanos()).unwrap_or(i64::MAX);
                 let counted = fill.max_msgs.is_some() || fill.max_bytes.is_some();
                 let held = state.first_stored.filter(|_| counted);
+                let limited = counted || !state.max_age.is_zero();
+                let planned = pause;
+                if limited {
+                    reach(js, stream, &state, planned);
+                }
                 pause = every(state.max_age, held.map(|first| Duration::from_nanos(now.saturating_sub(first).max(0) as u64)));
                 looked = None;
-                if state.max_age.is_zero() && !counted {
+                if !limited {
                     *seen() = None;
                     asked.clear();
                 } else if let Ok((consumers, asks)) = read(js, stream, registry, &mut asked) {
                     // read again: past all that waited for what was read
                     if let Ok(Some(after)) = js.stream_fill(stream) {
+                        reach(js, stream, &after.state, planned);
                         // kept with what this look read, or not at all
                         asked = asks;
                         looked = counted.then_some(after.state.last_seq);
@@ -392,6 +457,9 @@ pub(crate) fn say_what_waits(entry: &mut Value, name: &str) {
 /// The units' lines of `/metrics`.
 pub(crate) fn waiting_metrics(out: &mut String, esc: impl Fn(&str) -> String) {
     let Some(looks) = &*seen() else { return };
+    out.push_str("# HELP vejas_stream_unseen_total Messages that came to the stream and were let go of while the bus was not reached: at most that many were not given to the units that read them.\n");
+    out.push_str("# TYPE vejas_stream_unseen_total counter\n");
+    out.push_str(&format!("vejas_stream_unseen_total {}\n", looks.unseen));
     let now = i64::try_from(vejas_connector::span::now_nanos()).unwrap_or(i64::MAX);
     out.push_str("# HELP vejas_unit_oldest_waiting_seconds How long the oldest message that waits for a unit has been in the stream.\n");
     out.push_str("# TYPE vejas_unit_oldest_waiting_seconds gauge\n");
@@ -545,6 +613,25 @@ mod tests {
         look(&mut looks, &stream(101, None, 0), &two("", 5), 0, at);
         assert_eq!(look(&mut looks, &stream(901, None, 0), &two("again", 0), 0, at), []);
         assert_eq!(looks.units["flow:a"].looks_that_saw, 1);
+    }
+
+    #[test]
+    fn what_came_and_went_while_the_stream_was_not_reached_is_said() {
+        let (mut looks, at) = (Looks::default(), Instant::now());
+        let secs = Duration::from_secs;
+        let mut reached = |first_seq, last_seq, created: i64, pause: u64, after: u64| {
+            let state = bus::StreamState { last_seq, created: Some(created * S), ..stream(first_seq, None, 3) };
+            looks.reached(&state, secs(pause), after as i64 * S, at + secs(after))
+        };
+        let unseen = |from: i64, to: i64, messages| Some(Event::Unseen { from: from * S, to: to * S, messages });
+        assert_eq!(reached(1, 100, 10, 1, 0), None, "nothing to compare with");
+        assert_eq!(reached(201, 300, 14, 1, 6), unseen(0, 6, 100), "101 to 200 went by");
+        assert_eq!(reached(301, 400, 10, 1, 12), None, "all that had come was seen");
+        assert_eq!(reached(501, 600, 10, 1, 17), None, "answered in time");
+        assert_eq!(reached(701, 800, 99, 1, 27), None, "another stream");
+        assert_eq!(reached(901, 900, 99, 30, 87), None, "the pause was long");
+        assert_eq!(reached(951, 950, 99, 30, 148), unseen(87, 148, 50), "an empty stream");
+        assert_eq!(looks.unseen, 150);
     }
 
     #[test]

@@ -57,7 +57,9 @@ failure of the unit, and the schedule goes on. A poll shows what it leaves out a
 the log: a page over what the bus takes (the next ones follow), a next page
 past `MAX_PAGES`, the missing details of an `EXPAND`, an answer that is not
 JSON. An answer takes 8 MiB at most, or what the bus takes if that is more; a
-token endpoint's takes 64 KiB.
+token endpoint's takes 64 KiB. An `oauth-poll` unit reads `failing` until a turn
+of the endpoint, or of the `EXPAND`, that left something out leaves nothing out.
+A next link that begins with `/` is read under `BASE_URL`, its path included.
 
 ## While its system is down, a sink holds
 
@@ -305,7 +307,7 @@ its URL names are its own.
 | Setting | Value | Unless set | What it does |
 |---|---|---|---|
 | `PORT` | a whole number, 1 to 65535 | `8787` | the port it listens on |
-| `MAX_CONNECTIONS` | a whole number, 1 to 65535 | `512` | past it, a 503 |
+| `MAX_CONNECTIONS` | a whole number, 1 to 65535 | `512` | past it, a 503, or a closed connection when many ask at once |
 | `ALLOW` | a list of texts |  | the subject suffixes a request may publish to, each with what is under it; unset, any; [] allows none |
 | `API_HEADERS` | a list of texts |  | request headers that go on the bus beside accept, content-type, idempotency-key, user-agent, x-correlation-id and x-request-id, never one whose name reads as a credential |
 | `SIGNATURE` | github, stripe, slack, shopify, standard-webhooks, svix, gitlab, hmac-sha256 or token |  | each request carries its sender's signature, or gets 401; unset, the port is unauthenticated |
