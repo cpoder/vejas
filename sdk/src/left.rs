@@ -1,0 +1,682 @@
+//! What a unit was given and did not ack is kept in memory until the bus gives
+//! it again. If the stream lets go of it first, it is a dead letter.
+//!
+//! A unit's puller ([`bus::Puller::kept_for`]) hands its messages a [`Left`],
+//! and a message that is dropped unacked goes to it, whatever dropped it. It
+//! is taken out when it comes again or is acked. Meanwhile one thread of the
+//! process asks the bus, every [`EVERY`], what became of those that are left.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use async_nats::HeaderMap;
+
+use crate::bus::{self, Fill, JetStream, Message};
+use crate::dlq::{letter_id, to_dlq_once, Died};
+use crate::pull::{subject_matches, MessageMark};
+use crate::trace;
+
+/// Who left a message, which names its letter as the unit's own letters are.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Sink,
+    /// Its letters are named by the consumer that gave the message.
+    Flow,
+    /// A rule without state: one with state reads the stream again from its
+    /// own place, and says its own losses.
+    Rule,
+}
+
+/// The payloads a process keeps at most. Past it an entry keeps none, and its
+/// loss is a line of the log in place of a letter.
+const MOST_BYTES: usize = 16 << 20;
+const EVERY: Duration = Duration::from_secs(5);
+/// The messages whose letters were written last, for the copies on their way.
+const WRITTEN: usize = 256;
+/// A message stored this long before the stream was made is of another store.
+const BEFORE_MADE: i64 = 5_000_000_000;
+
+/// The bytes of one payload, counted against [`MOST_BYTES`] until dropped.
+struct Payload(Vec<u8>);
+
+static HELD: AtomicUsize = AtomicUsize::new(0);
+
+impl Payload {
+    /// A copy: the client's `Bytes` can hold its whole read buffer.
+    fn copy(data: &[u8]) -> Option<Payload> {
+        let fits = |held: usize| Some(held + data.len()).filter(|&held| held <= MOST_BYTES);
+        HELD.fetch_update(Ordering::SeqCst, Ordering::SeqCst, fits).ok()?;
+        Some(Payload(data.to_vec()))
+    }
+}
+
+impl Drop for Payload {
+    fn drop(&mut self) {
+        HELD.fetch_sub(self.0.len(), Ordering::SeqCst);
+    }
+}
+
+struct Entry {
+    subject: String,
+    headers: Option<HeaderMap>,
+    /// None when the process held too much to keep it.
+    payload: Option<Payload>,
+    consumer: String,
+    version: String,
+    delivered: i64,
+    replay_of: Option<u64>,
+    why: Option<String>,
+    /// The consumer's floor was past it at the last look, the stream holding it.
+    passed: bool,
+    /// The log has said that its letter is refused.
+    refused: bool,
+}
+
+#[derive(Default)]
+struct State {
+    entries: HashMap<MessageMark, Entry>,
+    written: VecDeque<MessageMark>,
+    subjects: Vec<String>,
+    version: String,
+    /// Of the last puller that was given this.
+    js: Option<JetStream>,
+}
+
+/// What one unit left, for the life of the process ([`of`]).
+pub struct Left {
+    url: String,
+    stream: String,
+    unit: String,
+    kind: Kind,
+    state: Mutex<State>,
+    /// There are entries, and there are written marks: what the path of a
+    /// message reads, without the lock.
+    some: AtomicBool,
+    wrote: AtomicBool,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+static UNITS: Mutex<Vec<Arc<Left>>> = Mutex::new(Vec::new());
+
+/// The one [`Left`] of `unit`, which now runs `version`.
+pub fn of(url: &str, stream: &str, unit: &str, version: &str, kind: Kind) -> Arc<Left> {
+    let mut units = locked(&UNITS);
+    let found = units.iter().find(|left| left.unit == unit && left.stream == stream && left.url == url).cloned();
+    let left = found.unwrap_or_else(|| {
+        let (url, stream, unit) = (url.to_string(), stream.to_string(), unit.to_string());
+        let left = Arc::new(Left { url, stream, unit, kind, state: Mutex::default(), some: AtomicBool::new(false), wrote: AtomicBool::new(false) });
+        units.push(left.clone());
+        left
+    });
+    locked(&left.state).version = version.to_string();
+    left
+}
+
+/// Forget what `unit` left: it is removed for good, or says its losses itself.
+pub fn forget(unit: &str) {
+    locked(&UNITS).retain(|left| {
+        if left.unit != unit {
+            return true;
+        }
+        // a puller or a message may hold it yet: it takes nothing more
+        let mut state = locked(&left.state);
+        state.entries.clear();
+        state.subjects = vec![String::new()];
+        left.some.store(false, Ordering::SeqCst);
+        false
+    });
+}
+
+static ON_LETTER: OnceLock<fn(&str)> = OnceLock::new();
+
+/// What a process does beside, for each letter written here: its counter.
+pub fn on_letter(count: fn(&str)) {
+    let _ = ON_LETTER.set(count);
+}
+
+impl Left {
+    /// The unit reads `subjects`: what it left of others is forgotten.
+    pub fn reads(&self, subjects: &[String]) {
+        let mut state = locked(&self.state);
+        state.subjects = subjects.to_vec();
+        state.entries.retain(|_, entry| subjects.iter().any(|one| subject_matches(one, &entry.subject)));
+        self.some.store(!state.entries.is_empty(), Ordering::SeqCst);
+    }
+
+    /// A puller of the unit asks through `js`.
+    pub(crate) fn asks(&self, js: &JetStream) {
+        locked(&self.state).js = Some(js.clone());
+    }
+
+    /// `msg` was dropped unacked. This runs in a `Drop`, during a panic and
+    /// with the bus away too: it copies, and asks nothing.
+    pub(crate) fn keep(&self, msg: &Message) {
+        let Some(delivery) = msg.delivery() else { return };
+        // another unit's replay is not this one's to keep
+        if msg.replay_elsewhere(&self.unit) {
+            return;
+        }
+        let mark = MessageMark::in_delivery(Some(&delivery));
+        {
+            let mut state = locked(&self.state);
+            let read = state.subjects.is_empty() || state.subjects.iter().any(|one| subject_matches(one, &msg.subject));
+            if !read || state.written.contains(&mark) {
+                return;
+            }
+            // the entry it replaces gives its bytes back first
+            state.entries.remove(&mark);
+            let entry = Entry {
+                subject: msg.subject.clone(),
+                headers: msg.headers().cloned(),
+                payload: Payload::copy(&msg.data),
+                consumer: msg.consumer().unwrap_or_default().to_string(),
+                version: state.version.clone(),
+                delivered: delivery.delivered,
+                replay_of: delivery.replay_of,
+                why: msg.why().map(str::to_string),
+                passed: false,
+                refused: false,
+            };
+            state.entries.insert(mark, entry);
+            self.some.store(true, Ordering::SeqCst);
+        }
+        watch();
+    }
+
+    fn take_out(&self, mark: MessageMark) {
+        let mut state = locked(&self.state);
+        state.entries.remove(&mark);
+        self.some.store(!state.entries.is_empty(), Ordering::SeqCst);
+    }
+
+    /// `msg` was acked: a copy of it that was dropped is no longer left.
+    pub(crate) fn acked(&self, msg: &Message) {
+        if self.some.load(Ordering::SeqCst) {
+            self.take_out(MessageMark::of(msg));
+        }
+    }
+
+    /// `msg` came from the bus. False for a copy of one whose letter is
+    /// written: it is not to be run.
+    pub(crate) fn arrived(&self, msg: &Message) -> bool {
+        if !self.some.load(Ordering::SeqCst) && !self.wrote.load(Ordering::SeqCst) {
+            return true;
+        }
+        let Some(delivery) = msg.delivery().filter(|delivery| delivery.delivered > 1) else { return true };
+        let mark = MessageMark::in_delivery(Some(&delivery));
+        if locked(&self.state).written.contains(&mark) {
+            return false;
+        }
+        self.take_out(mark);
+        true
+    }
+
+    /// Ask the bus what became of what is left, and write the letters.
+    fn look(&self) {
+        let (js, consumers) = {
+            let state = locked(&self.state);
+            let mut consumers: Vec<String> = state.entries.values().map(|entry| entry.consumer.clone()).collect();
+            consumers.sort();
+            consumers.dedup();
+            match &state.js {
+                Some(js) if !consumers.is_empty() => (js.clone(), consumers),
+                _ => return,
+            }
+        };
+        for consumer in consumers {
+            if !js.connected() {
+                return;
+            }
+            // the floor first: it passes over what the stream let go of too
+            let Ok(info) = js.consumer_info_if_any(&self.stream, &consumer) else { continue };
+            let Ok(Some(fill)) = js.stream_fill(&self.stream) else { continue };
+            let seen = Seen::of(info.as_ref().map_or(0, bus::consumer_floor), &fill);
+            let mut due = Vec::new();
+            {
+                let mut state = locked(&self.state);
+                state.entries.retain(|mark, entry| {
+                    if entry.consumer != consumer {
+                        return true;
+                    }
+                    match seen.fate(*mark, entry.passed) {
+                        Fate::Forget => return false,
+                        Fate::Letter => due.push(*mark),
+                        Fate::Stay { passed } => entry.passed = passed,
+                    }
+                    true
+                });
+                self.some.store(!state.entries.is_empty(), Ordering::SeqCst);
+            }
+            due.sort_by_key(|mark| mark.seq);
+            for mark in due {
+                if !self.letter(&js, mark, seen.made) {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Write the letter of the entry at `mark`, if it is there still. False
+    /// when the queue does not take it: the entry stays.
+    fn letter(&self, js: &JetStream, mark: MessageMark, made: Option<i64>) -> bool {
+        let mut entry = {
+            let mut state = locked(&self.state);
+            let Some(entry) = state.entries.remove(&mark) else { return true };
+            self.some.store(!state.entries.is_empty(), Ordering::SeqCst);
+            if entry.payload.is_none() {
+                LOST.fetch_add(1, Ordering::SeqCst);
+                *locked(&LOST_LAST) = self.unit.clone();
+                return true;
+            }
+            // from here a copy that comes is not run
+            state.written.push_back(mark);
+            if state.written.len() > WRITTEN {
+                state.written.pop_front();
+            }
+            self.wrote.store(true, Ordering::SeqCst);
+            entry
+        };
+        let error = error_of(self.kind, entry.why.as_deref(), crate::lease::clustered());
+        let header = |name| entry.headers.as_ref().and_then(|headers| bus::header(headers, name));
+        let traced = header(trace::TRACEPARENT)
+            .and_then(|parent| trace::Context::parse(parent, header(trace::TRACESTATE)))
+            .unwrap_or_else(|| trace::Context::of_place(&self.stream, made.unwrap_or(0), mark.seq));
+        let named = if self.kind == Kind::Flow { &entry.consumer } else { &self.unit };
+        let id = letter_id(named, &entry.version, &self.stream, mark);
+        let died = Died {
+            unit: &self.unit,
+            subject: &entry.subject,
+            attempts: entry.delivered,
+            error: &error,
+            payload: entry.payload.as_ref().map_or(&[], |payload| &payload.0),
+            version: &entry.version,
+            trace: Some(&traced),
+            message: Some(entry.replay_of.unwrap_or(mark.seq)),
+            consumer: &entry.consumer,
+            stored: mark.stored,
+            carried: &bus::envelope_of(entry.headers.as_ref()),
+        };
+        let says = match self.kind {
+            Kind::Sink => format!("[{}]", self.unit),
+            _ => format!("[vejas] {}:", self.unit),
+        };
+        match to_dlq_once(js, &died, &id) {
+            Ok(stored) => {
+                eprintln!("{says} stream seq {}: {error} -> DLQ", mark.seq);
+                if let Some(count) = ON_LETTER.get().filter(|_| stored) {
+                    count(&self.unit);
+                }
+                true
+            }
+            Err(e) => {
+                if !std::mem::replace(&mut entry.refused, true) {
+                    eprintln!("{says} stream seq {}: {error}; its dead letter cannot be written: {e} (tried again)", mark.seq);
+                }
+                let mut state = locked(&self.state);
+                state.written.retain(|one| *one != mark);
+                state.entries.insert(mark, entry);
+                self.some.store(true, Ordering::SeqCst);
+                false
+            }
+        }
+    }
+}
+
+/// The error a letter keeps.
+fn error_of(kind: Kind, why: Option<&str>, clustered: bool) -> String {
+    let next = if kind == Kind::Sink { "delivery" } else { "run" };
+    let mut error = match why {
+        Some(why) => format!("{why}: the stream let go of it before its next {next}"),
+        None if kind == Kind::Sink => "the stream let go of it before it was sent".into(),
+        None => "the stream let go of it before it was run".into(),
+    };
+    if clustered {
+        error.push_str(", another instance may have run it");
+    }
+    error
+}
+
+/// What a look learns of a consumer and its stream.
+struct Seen {
+    /// What the consumer acked everything up to.
+    floor: u64,
+    /// The first sequence the stream holds.
+    first: u64,
+    made: Option<i64>,
+    /// The stream has a limit at which it lets go of what it holds.
+    lets_go: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum Fate {
+    Forget,
+    Letter,
+    Stay { passed: bool },
+}
+
+impl Seen {
+    fn of(floor: u64, fill: &Fill) -> Seen {
+        let counted = !fill.refuses_new && (fill.max_msgs.is_some() || fill.max_bytes.is_some());
+        let lets_go = !fill.state.max_age.is_zero() || counted;
+        Seen { floor, first: fill.state.first_seq, made: fill.state.created, lets_go }
+    }
+
+    /// What becomes of the entry at `mark`, which the floor had `passed` at the
+    /// look before, or not.
+    fn fate(&self, mark: MessageMark, passed: bool) -> Fate {
+        if !self.lets_go {
+            return Fate::Forget;
+        }
+        let another_store = mark.stored.zip(self.made).is_some_and(|(stored, made)| stored.saturating_add(BEFORE_MADE) < made);
+        if mark.seq < self.first || another_store {
+            return Fate::Letter;
+        }
+        // acked by another: at two looks in a row, as in a cluster the server
+        // that answers for the consumer can let go of a message a moment
+        // before the one that answers for the stream
+        match (mark.seq <= self.floor, passed) {
+            (true, true) => Fate::Forget,
+            (true, false) => Fate::Stay { passed: true },
+            (false, _) => Fate::Stay { passed: false },
+        }
+    }
+}
+
+/// The losses with no payload kept that are not said yet, and the last unit.
+static LOST: AtomicU64 = AtomicU64::new(0);
+static LOST_LAST: Mutex<String> = Mutex::new(String::new());
+
+fn say_lost(now: bool) {
+    static SAID: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut said = locked(&SAID);
+    if LOST.load(Ordering::SeqCst) == 0 || !(now || said.is_none_or(|at| at.elapsed() >= Duration::from_secs(60))) {
+        return;
+    }
+    *said = Some(Instant::now());
+    eprintln!(
+        "[vejas] the stream let go of messages before the bus gave them again, and their payloads were not kept, \
+         16 MiB of them being held already: no dead letter (messages: {}, the last of {})",
+        LOST.swap(0, Ordering::SeqCst),
+        locked(&LOST_LAST),
+    );
+}
+
+fn units() -> Vec<Arc<Left>> {
+    locked(&UNITS).clone()
+}
+
+fn look_at_all() {
+    // one look at a time: the thread's and the last one
+    static LOOKING: Mutex<()> = Mutex::new(());
+    let _one = locked(&LOOKING);
+    units().iter().for_each(|left| left.look());
+}
+
+fn none_left() -> bool {
+    LOST.load(Ordering::SeqCst) == 0 && units().iter().all(|left| !left.some.load(Ordering::SeqCst))
+}
+
+static LOOKS: AtomicBool = AtomicBool::new(false);
+
+/// Start the thread that looks, if none runs: it ends once nothing is left.
+fn watch() {
+    if LOOKS.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let looks = || loop {
+        thread::sleep(EVERY);
+        look_at_all();
+        say_lost(false);
+        if none_left() {
+            LOOKS.store(false, Ordering::SeqCst);
+            // one may have been kept meanwhile
+            if none_left() || LOOKS.swap(true, Ordering::SeqCst) {
+                return;
+            }
+        }
+    };
+    if thread::Builder::new().name("left".into()).spawn(looks).is_err() {
+        LOOKS.store(false, Ordering::SeqCst);
+    }
+}
+
+/// One last look, for `within` at most and a second at least: at a stop, once
+/// the units have ended and before the letters are announced.
+pub fn last_look(within: Duration) {
+    if none_left() {
+        return;
+    }
+    let (done, told) = std::sync::mpsc::channel();
+    let looks = thread::Builder::new().name("left-end".into()).spawn(move || {
+        look_at_all();
+        say_lost(true);
+        let _ = done.send(());
+    });
+    if looks.is_ok() {
+        let _ = told.recv_timeout(within.max(Duration::from_secs(1)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S: i64 = 1_000_000_000;
+
+    fn mark(seq: u64) -> MessageMark {
+        MessageMark { seq, stored: Some(100 * S) }
+    }
+
+    fn seen(floor: u64, first: u64) -> Seen {
+        Seen { floor, first, made: Some(0), lets_go: true }
+    }
+
+    #[test]
+    fn what_is_left_is_a_letter_once_the_stream_let_go_of_it() {
+        let unlimited = Seen { lets_go: false, ..seen(0, 20) };
+        assert_eq!(unlimited.fate(mark(10), false), Fate::Forget);
+        // below the first sequence, whatever the floor passed over
+        for (floor, passed) in [(0, false), (15, false), (15, true)] {
+            assert_eq!(seen(floor, 11).fate(mark(10), passed), Fate::Letter);
+        }
+        // on the stream: it comes again, or another acked it
+        assert_eq!(seen(9, 10).fate(mark(10), true), Fate::Stay { passed: false });
+        assert_eq!(seen(10, 10).fate(mark(10), false), Fate::Stay { passed: true });
+        assert_eq!(seen(10, 10).fate(mark(10), true), Fate::Forget);
+        // another store came back: more than 5 s before the stream was made
+        let made = |at| Seen { made: Some(at), ..seen(50, 1) };
+        assert_eq!(made(105 * S).fate(mark(10), false), Fate::Stay { passed: true });
+        assert_eq!(made(105 * S + 1).fate(mark(10), true), Fate::Letter);
+    }
+
+    #[test]
+    fn a_stream_lets_go_at_a_limit_that_does_not_refuse() {
+        let fill = |max_age, max_msgs, max_bytes, refuses_new| {
+            let state = bus::StreamState {
+                first_seq: 1,
+                last_seq: 1,
+                messages: 1,
+                consumers: 0,
+                max_age: Duration::from_secs(max_age),
+                created: Some(0),
+                first_stored: None,
+            };
+            Seen::of(0, &Fill { state, bytes: 0, max_msgs, max_bytes, max_msg_size: None, refuses_new }).lets_go
+        };
+        assert!(!fill(0, None, None, false));
+        assert!(fill(60, None, None, true));
+        assert!(fill(0, Some(10), None, false) && fill(0, None, Some(10), false));
+        assert!(!fill(0, Some(10), Some(10), true));
+    }
+
+    #[test]
+    fn a_letter_says_why_and_what_it_missed() {
+        assert_eq!(error_of(Kind::Flow, Some("boom"), false), "boom: the stream let go of it before its next run");
+        assert_eq!(error_of(Kind::Sink, Some("503"), false), "503: the stream let go of it before its next delivery");
+        assert_eq!(error_of(Kind::Rule, None, false), "the stream let go of it before it was run");
+        assert_eq!(error_of(Kind::Sink, None, true), "the stream let go of it before it was sent, another instance may have run it");
+    }
+
+    #[test]
+    fn a_process_keeps_16_mib_of_payloads_at_most() {
+        let half = vec![0; MOST_BYTES / 2];
+        let (one, two) = (Payload::copy(&half), Payload::copy(&half));
+        assert!(one.is_some() && two.is_some() && Payload::copy(b"x").is_none());
+        drop(one);
+        assert!(Payload::copy(b"x").is_some());
+        drop(two);
+        assert_eq!(HELD.load(Ordering::SeqCst), 0);
+    }
+
+    /// The letters of `unit` on the queue: their payloads and errors.
+    fn letters(js: &JetStream, unit: &str) -> Vec<(String, String)> {
+        let queue = crate::names::stream_of(js, crate::names::Record::Letters).unwrap();
+        let last = js.stream_state(queue).map_or(0, |state| state.last_seq);
+        (1..=last)
+            .filter_map(|seq| js.get_message(queue, seq).ok())
+            .filter_map(|message| serde_json::from_slice::<serde_json::Value>(&message.data).ok())
+            .filter(|letter| letter["unit"] == unit)
+            .map(|letter| {
+                let text = |field: &str| letter[field].as_str().unwrap_or_default().to_string();
+                let headers = letter["carried"].to_string();
+                (format!("{} {headers}", text("payload")), text("last_error"))
+            })
+            .collect()
+    }
+
+    fn one(puller: &bus::Puller) -> Option<Message> {
+        puller.round_within(1, Duration::from_secs(1)).unwrap().next()
+    }
+
+    // One server for the four lives: what a unit leaves comes again, or the
+    // stream lets go of it, or it was acked, and a panic drops it too.
+    #[test]
+    #[ignore]
+    fn consumer_that_left_a_message_is_given_it_again_or_has_its_letter() {
+        let server = bus::live::Server::start();
+        let url = server.url();
+        let js = bus::connect(&url).unwrap().jetstream();
+        let stream = |max_msgs| bus::StreamConfig { max_msgs, discard: bus::Discard::Old, ..bus::StreamConfig::bus("T", "t") };
+        js.add_stream(&stream(5)).unwrap();
+        // the puller of a unit on a subject of its own, and what it left
+        let unit = |name: &str| {
+            let subject = format!("t.{name}");
+            let filters = std::slice::from_ref(&subject);
+            js.create_pull_consumer("T", name, filters, Duration::from_secs(1), None).unwrap();
+            let left = of(&url, "T", name, "", Kind::Flow);
+            left.reads(filters);
+            (js.pull_durable("T", name, None).unwrap().kept_for(&left), left, subject)
+        };
+        let publish = |subject: &str, body: &str| {
+            let mut carried = crate::envelope::Envelope::default();
+            carried.headers = vec![("tenant".into(), "a".into())];
+            js.publish_carrying(subject, body.as_bytes(), &carried).unwrap();
+        };
+        let fill = |n: usize| (0..n).for_each(|_| publish("t.filler", "x"));
+        let has = |left: &Left| left.some.load(Ordering::SeqCst);
+
+        // it comes again: nothing is left of it, and no letter
+        let (puller, left, subject) = unit("again");
+        publish(&subject, "one");
+        drop(one(&puller).expect("the message"));
+        assert!(has(&left));
+        thread::sleep(Duration::from_millis(1200));
+        let second = one(&puller).expect("given again");
+        assert_eq!((second.delivery().unwrap().delivered, has(&left)), (2, false));
+        second.ack().unwrap();
+        look_at_all();
+        assert!(!has(&left) && letters(&js, "again").is_empty());
+
+        // acked: a copy that was dropped is not left
+        let (puller, left, subject) = unit("acked");
+        publish(&subject, "one");
+        let first = one(&puller).expect("the message");
+        let keeper = first.keeper();
+        keeper.nak().unwrap();
+        let copy = one(&puller).expect("a copy");
+        drop(copy);
+        assert!(has(&left));
+        first.ack().unwrap();
+        assert!(!has(&left));
+
+        // the stream lets go of it: one letter, with its payload and headers,
+        // and a copy that comes after it is not run
+        let (puller, left, subject) = unit("gone");
+        publish(&subject, "lost");
+        let message = one(&puller).expect("the message");
+        message.keeper().nak().unwrap();
+        // taken before the first is dropped: as if it were on its way when the
+        // look is made
+        let copy = one(&puller).expect("a copy");
+        message.because("boom");
+        drop(message);
+        fill(5);
+        look_at_all();
+        look_at_all();
+        assert!(!has(&left));
+        let letter = letters(&js, "gone");
+        assert_eq!(letter.len(), 1, "{letter:?}");
+        assert!(letter[0].0.starts_with("lost ") && letter[0].0.contains("tenant"), "{letter:?}");
+        assert_eq!(letter[0].1, "boom: the stream let go of it before its next run");
+        assert!(!left.arrived(&copy), "a copy after its letter");
+
+        // a panic with a message in hand
+        let (puller, left, subject) = unit("panic");
+        publish(&subject, "held");
+        let message = one(&puller).expect("the message");
+        let panics = thread::spawn(move || {
+            let _in_hand = message;
+            panic!("with a message in hand");
+        });
+        assert!(panics.join().is_err() && has(&left));
+        fill(5);
+        look_at_all();
+        assert_eq!(letters(&js, "panic").len(), 1);
+
+        // what the puller's inbox still holds as it goes
+        let (puller, left, subject) = unit("inbox");
+        publish(&subject, "unread");
+        let round = puller.round_of(1).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        drop(round);
+        drop(puller);
+        assert!(has(&left));
+        forget("inbox");
+        assert!(!has(&left));
+    }
+
+    // Another instance acked it: the floor is past it while the stream holds
+    // it, at two looks. And a stream with no limit keeps everything.
+    #[test]
+    #[ignore]
+    fn consumer_floor_past_a_message_for_two_looks_forgets_it() {
+        let server = bus::live::Server::start();
+        let url = format!("{},{}", server.url(), server.url());
+        let js = bus::connect(&url).unwrap().jetstream();
+        let bounded = bus::StreamConfig { max_msgs: 100, discard: bus::Discard::Old, ..bus::StreamConfig::bus("T", "t") };
+        js.add_stream(&bounded).unwrap();
+        js.create_pull_consumer("T", "c", &["t.in".into()], Duration::from_secs(30), None).unwrap();
+        let left = of(&url, "T", "floor", "", Kind::Sink);
+        let puller = js.pull_durable("T", "c", None).unwrap().kept_for(&left);
+        js.publish("t.in", "one").unwrap();
+        let message = one(&puller).expect("the message");
+        message.keeper().nak().unwrap();
+        drop(message);
+        let has = || left.some.load(Ordering::SeqCst);
+        look_at_all();
+        assert!(has(), "not acked");
+        // another instance acks it
+        one(&js.pull_durable("T", "c", None).unwrap()).expect("a copy").ack().unwrap();
+        thread::sleep(Duration::from_millis(200));
+        look_at_all();
+        assert!(has(), "one look");
+        look_at_all();
+        assert!(!has() && letters(&js, "floor").is_empty(), "two looks");
+    }
+}

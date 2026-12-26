@@ -869,6 +869,7 @@ pub(crate) fn forget_removed(registry: &Registry) {
         let gone = handle.removed.load(Ordering::SeqCst) && handle.exited.within(Duration::ZERO);
         if gone {
             health::forget(name);
+            vejas_connector::left::forget(name);
         }
         !gone
     });

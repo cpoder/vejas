@@ -36,8 +36,6 @@ pub(crate) struct Unit<'a> {
     pub(crate) durable: &'a str,
     pub(crate) memory: &'a memory::Bucket,
     pub(crate) runs: &'a Runs<'a>,
-    /// What the flow took of the round that is settled.
-    pub(crate) round: &'a std::cell::Cell<RoundSoFar>,
 }
 
 /// A message a detect unit's engine took in, and its alerts, held until the

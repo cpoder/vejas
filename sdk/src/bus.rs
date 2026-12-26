@@ -26,7 +26,7 @@ use crate::names;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -45,6 +45,7 @@ use tokio::time::timeout;
 
 use crate::clock::Moment;
 use crate::envelope::{self, Envelope};
+use crate::left::Left;
 
 // ───────────────────────── the runtime ─────────────────────────
 
@@ -136,10 +137,6 @@ struct Link {
     /// each with when it last said so.
     refusals: Arc<Refusals>,
     made: Mutex<HashMap<String, Made>>,
-    /// How full each stream was, for [`Link::fill_now`].
-    filled: Told<Fill>,
-    /// What waited behind in each consumer, for [`Link::behind_now`].
-    behind: Told<u64>,
     /// The task that hears the inbox. Its subscription holds the connection
     /// open: it ends with the link.
     hearing: tokio::task::JoinHandle<()>,
@@ -207,19 +204,6 @@ struct Made {
 /// again under its name is seen at the latest after this.
 const MADE_STANDS: Duration = Duration::from_secs(60);
 
-/// How long [`Link::told_now`] keeps an answer.
-const TOLD_STANDS: Duration = Duration::from_secs(1);
-
-/// What [`Link::told_now`] keeps, by what it asked.
-type Told<T> = Mutex<HashMap<String, Answer<T>>>;
-
-/// When it asked, on which connection, and what it was told.
-struct Answer<T> {
-    asked: Instant,
-    epoch: u64,
-    told: Option<T>,
-}
-
 /// How long a refused pull is taken to stand with no word of it: a puller
 /// sends its next one at the latest after [`PULL_LOST`].
 const REFUSAL_STANDS: Duration = Duration::from_secs(35);
@@ -257,38 +241,6 @@ impl Link {
         let made = info.map(|info| state_of(&info).created.unwrap_or(0));
         all.insert(stream.to_string(), Made { asked: Instant::now(), epoch, made });
         made
-    }
-
-    /// How full `stream` is, as it said within the last second. None when it
-    /// does not answer.
-    fn fill_now(&self, stream: &str) -> Option<Fill> {
-        self.told_now(&self.filled, format!("STREAM.INFO.{stream}"), fill_of)
-    }
-
-    /// The messages of `consumer` that are not settled beside one in hand:
-    /// those it was not given, or those it was given when they are more.
-    fn behind_now(&self, stream: &str, consumer: &str) -> Option<u64> {
-        let behind = |info: &Value| {
-            let count = |field: &str| info[field].as_u64().unwrap_or(0);
-            count("num_pending").max(count("num_ack_pending").saturating_sub(1))
-        };
-        self.told_now(&self.behind, format!("CONSUMER.INFO.{stream}.{consumer}"), behind)
-    }
-
-    /// What `read` takes of the server's answer to `what`, as it was told
-    /// within the last second: the messages of a batch that fails whole ask
-    /// once. None when it does not answer.
-    fn told_now<T: Copy>(&self, kept: &Told<T>, what: String, read: impl Fn(&Value) -> T) -> Option<T> {
-        let epoch = self.epoch();
-        let mut all = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(answer) = all.get(&what).filter(|a| a.epoch == epoch && a.asked.elapsed() < TOLD_STANDS) {
-            return answer.told;
-        }
-        let ask = self.client.request(format!("$JS.API.{what}"), Bytes::new());
-        let answered = wait_for(Duration::from_secs(2), ask).and_then(Result::ok);
-        let told = answered.and_then(|reply| answer_of(&reply.payload).ok()).map(|info| read(&info));
-        all.insert(what, Answer { asked: Instant::now(), epoch, told });
-        told
     }
 
     /// `shared_as` names the server list of the connection that every unit
@@ -367,8 +319,6 @@ impl Link {
             next_id: AtomicU64::new(0),
             waiting,
             made: Mutex::default(),
-            filled: Mutex::default(),
-            behind: Mutex::default(),
             refusals,
             hearing,
         }))
@@ -872,7 +822,7 @@ impl Bus {
         &self,
         messages: impl IntoIterator<Item = &'a Message>,
     ) -> Result<(), String> {
-        self.ack_replies(messages.into_iter().filter_map(|m| m.reply.clone()).collect())
+        self.ack_replies(messages.into_iter().inspect(|m| m.done()).filter_map(|m| m.reply.clone()).collect())
     }
 
     fn ack_replies(&self, replies: Vec<Subject>) -> Result<(), String> {
@@ -1358,6 +1308,20 @@ pub struct Message {
     link: Arc<Link>,
     /// When the pull that brought it was asked, if one did.
     asked: Option<Moment>,
+    /// Where it is kept if it is dropped unacked: set by a unit's puller.
+    left: Option<Arc<Left>>,
+    acked: AtomicBool,
+    why: OnceLock<String>,
+}
+
+/// A message of a unit that is dropped unacked is kept until it comes again
+/// ([`crate::left`]). So a message's fields are not moved out of it.
+impl Drop for Message {
+    fn drop(&mut self) {
+        if let Some(left) = self.left.take().filter(|_| !*self.acked.get_mut()) {
+            left.keep(self);
+        }
+    }
 }
 
 /// The answer that says a message is still being worked on. JetStream spells
@@ -1462,6 +1426,33 @@ impl Message {
             headers: message.headers,
             link,
             asked: None,
+            left: None,
+            acked: AtomicBool::new(false),
+            why: OnceLock::new(),
+        }
+    }
+
+    /// Why it is left to the bus, said where the failure is logged: what its
+    /// letter says if the stream lets go of it first.
+    pub fn because(&self, why: &str) {
+        if self.left.is_some() {
+            let _ = self.why.set(why.to_string());
+        }
+    }
+
+    pub(crate) fn why(&self) -> Option<&str> {
+        self.why.get().map(String::as_str)
+    }
+
+    pub(crate) fn headers(&self) -> Option<&HeaderMap> {
+        self.headers.as_ref()
+    }
+
+    /// It is done with: it is not kept as it is dropped, nor is a copy of it.
+    fn done(&self) {
+        if let Some(left) = &self.left {
+            self.acked.store(true, Ordering::Relaxed);
+            left.acked(self);
         }
     }
 
@@ -1560,6 +1551,7 @@ impl Message {
     }
 
     pub fn ack(&self) -> Result<(), String> {
+        self.done();
         self.answer(Bytes::new())
     }
 
@@ -1717,7 +1709,7 @@ fn envelope_len(envelope: &Envelope) -> usize {
 /// message from outside Vejas is read within an emit's bounds
 /// ([`Envelope::own_headers_bounded`]): what is past them is left out, and
 /// the log says so once.
-fn envelope_of(headers: Option<&HeaderMap>) -> Envelope {
+pub(crate) fn envelope_of(headers: Option<&HeaderMap>) -> Envelope {
     let Some(headers) = headers else {
         return Envelope::default();
     };
@@ -1794,7 +1786,7 @@ fn headers_len(headers: &HeaderMap) -> usize {
 
 /// A header's first value. NATS keeps the case a header was written with, so a
 /// name is matched without regard to case; the exact spelling is tried first.
-fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub(crate) fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     if let Some(value) = headers.get(name) {
         return Some(value.as_str());
     }
@@ -1926,6 +1918,8 @@ pub struct Puller {
     /// sequence it starts at.
     pending: u64,
     starts_at: u64,
+    /// Of a unit's puller: where its messages are kept when dropped unacked.
+    left: Option<Arc<Left>>,
 }
 
 /// A pull request, as its puller knows it.
@@ -1953,6 +1947,32 @@ impl Asked {
 }
 
 impl Puller {
+    /// The puller of a unit: what it was given and did not ack is kept in
+    /// `left` until it comes again ([`crate::left`]).
+    pub fn kept_for(mut self, left: &Arc<Left>) -> Puller {
+        left.asks(&self.js);
+        self.left = Some(left.clone());
+        self
+    }
+
+    /// A message that a request brought.
+    fn brought(&self, message: async_nats::Message) -> Message {
+        let mut message = Message::new(message, self.link.clone());
+        message.left = self.left.clone();
+        message
+    }
+
+    /// False for a copy of a message whose dead letter is written since: it is
+    /// acked, and not to be run.
+    fn to_be_run(&self, message: &mut Message) -> bool {
+        let run = self.left.as_ref().is_none_or(|left| left.arrived(message));
+        if !run {
+            message.left = None;
+            let _ = message.ack();
+        }
+        run
+    }
+
     pub fn pending(&self) -> u64 {
         self.pending
     }
@@ -2123,6 +2143,15 @@ impl Puller {
 
 impl Drop for Puller {
     fn drop(&mut self) {
+        // what its inbox holds still was given to its unit: kept as it is
+        // dropped, with no wait for more
+        if self.left.is_some() {
+            while let Some(Some(message)) = self.sub.get_mut().next().now_or_never() {
+                if matches!(classify(&message), Pulled::Message) {
+                    drop(self.brought(message));
+                }
+            }
+        }
         if let Some((stream, consumer)) = self.owned.take() {
             if self.link.up() {
                 let _ = self.js.delete_consumer(&stream, &consumer);
@@ -2169,7 +2198,12 @@ impl Round<'_> {
         let (puller, over) = (self.puller, Instant::now() + PULL_WAIT);
         while let Some(message) = puller.receive(over) {
             match classify(&message) {
-                Pulled::Message => rest.push(Message::new(message, puller.link.clone())),
+                Pulled::Message => {
+                    let mut message = puller.brought(message);
+                    if puller.to_be_run(&mut message) {
+                        rest.push(message);
+                    }
+                }
                 Pulled::Gone(why) => {
                     *puller.fault.borrow_mut() = Some(why);
                     break;
@@ -2213,7 +2247,12 @@ impl Iterator for Round<'_> {
                         puller.asked.set(Asked { left: asked.left.saturating_sub(1), ..asked });
                     }
                     crate::large::took(message.payload.len());
-                    return Some(Message { asked: Some(self.at), ..Message::new(message, puller.link.clone()) });
+                    let mut message = puller.brought(message);
+                    if !puller.to_be_run(&mut message) {
+                        continue;
+                    }
+                    message.asked = Some(self.at);
+                    return Some(message);
                 }
                 Pulled::NoOne => puller.asked.set(Asked { left: 0, ..asked }),
                 Pulled::Over | Pulled::Larger => {
@@ -2469,16 +2508,9 @@ pub struct Fill {
     /// At its limit in messages or bytes it refuses what comes, and lets go
     /// of nothing it holds.
     pub refuses_new: bool,
-    /// When the stream said all this, by its server's clock, in nanoseconds
-    /// since 1970; by this machine's when the server says no time.
-    pub at: i64,
 }
 
 fn fill_of(info: &Value) -> Fill {
-    let at = info["ts"].as_str().and_then(crate::envelope::rfc3339_nanos).unwrap_or_else(|| {
-        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-        i64::try_from(since.as_nanos()).unwrap_or(i64::MAX)
-    });
     Fill {
         state: state_of(info),
         bytes: info["state"]["bytes"].as_u64().unwrap_or(0),
@@ -2486,51 +2518,7 @@ fn fill_of(info: &Value) -> Fill {
         max_bytes: info["config"]["max_bytes"].as_u64(),
         max_msg_size: info["config"]["max_msg_size"].as_u64(),
         refuses_new: info["config"]["discard"].as_str() == Some("new"),
-        at,
     }
-}
-
-/// When a unit that gives a message back, to come again after `wait`, is given
-/// it again: not before it asks the bus again, so after what it takes
-/// meanwhile. That is what the bus holds behind the message (`behind`), up to
-/// the `most` the unit takes at once, each for the time of `one` message. An
-/// estimate.
-fn given_again_in(wait: Duration, behind: u64, most: usize, one: Duration) -> Duration {
-    let ahead = u32::try_from(behind.min(most as u64)).unwrap_or(u32::MAX);
-    wait.saturating_add(one.saturating_mul(ahead))
-}
-
-/// Whether a stream filled as `fill` lets go of its message at `seq`, stored at
-/// `stored`, before `wait` is over. An age limit says when. A limit in
-/// messages or bytes does not: once a tenth reached, the message is taken to have
-/// left the time to fill the room at the pace the stream filled so far, and
-/// the time between the first message held and it; what comes may come faster
-/// than that, hence twice the wait.
-fn lets_go(fill: &Fill, seq: u64, stored: Option<i64>, wait: Duration) -> bool {
-    if seq < fill.state.first_seq {
-        return true;
-    }
-    let Some(stored) = stored else { return false };
-    let nanos = |d: Duration| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX);
-    let wait = nanos(wait);
-    let second = nanos(Duration::from_secs(1));
-    let max_age = nanos(fill.state.max_age);
-    if max_age > 0 && stored.saturating_add(max_age) <= fill.at.saturating_add(wait).saturating_add(second) {
-        return true;
-    }
-    if fill.refuses_new {
-        return false;
-    }
-    let Some(first) = fill.state.first_stored else { return false };
-    let span = i128::from(fill.at.saturating_sub(first).max(0));
-    // how long what is left of a limit takes to fill, once a tenth of it is reached
-    let room = |held: u64, max: Option<u64>| {
-        let max = max.filter(|&max| held > 0 && held >= max.div_ceil(10))?;
-        Some(span * i128::from(max.saturating_sub(held)) / i128::from(held))
-    };
-    let room = [room(fill.state.messages, fill.max_msgs), room(fill.bytes, fill.max_bytes)];
-    let ahead = i128::from(stored.saturating_sub(first));
-    room.into_iter().flatten().min().is_some_and(|room| room + ahead <= i128::from(wait) * 2 + i128::from(second))
 }
 
 /// A consumer's ack floor, as CONSUMER.INFO answers it: the stream sequence
@@ -3073,36 +3061,6 @@ impl JetStream {
         }
     }
 
-    /// Whether `stream` lets go of the message of the delivery `d` before
-    /// `consumer` is given it again, given back to come after `wait`: the bus
-    /// could not give it then. The consumer is asked what it holds behind it,
-    /// and each of those, up to the `most` the unit takes at once, is taken to
-    /// run for `one` message's time first ([`given_again_in`]). It is asked
-    /// only when that can change the answer: the stream has a limit that lets
-    /// go, and holds the message past its own wait. Without its word, what the
-    /// delivery said was behind counts. No when the stream does not say.
-    #[allow(clippy::too_many_arguments)]
-    pub fn lets_go_before_again(&self, stream: &str, consumer: &str, d: &Delivery, wait: Duration, most: usize, one: Duration) -> bool {
-        let link = &self.shared().link;
-        let Some(fill) = link.fill_now(stream).filter(|_| d.stream_seq > 0) else { return false };
-        if lets_go(&fill, d.stream_seq, d.stored, wait) {
-            return true;
-        }
-        let limited = !fill.state.max_age.is_zero() || (!fill.refuses_new && (fill.max_msgs.is_some() || fill.max_bytes.is_some()));
-        limited && {
-            let behind = link.behind_now(stream, consumer).unwrap_or(d.more);
-            lets_go(&fill, d.stream_seq, d.stored, given_again_in(wait, behind, most, one))
-        }
-    }
-
-    /// The messages that `stream` holds no more, or lets go of at once
-    /// ([`lets_go`] with no wait), as it answers now: it is asked once. None
-    /// of them when it does not say.
-    pub fn let_go_by_now(&self, stream: &str) -> impl Fn(u64, Option<i64>) -> bool {
-        let fill = self.shared().link.fill_now(stream);
-        move |seq, stored| seq > 0 && fill.as_ref().is_some_and(|fill| lets_go(fill, seq, stored, Duration::ZERO))
-    }
-
     /// The subjects a stream holds, None when there is no such stream.
     pub(crate) fn stream_subjects_if_any(&self, stream: &str) -> Result<Option<Vec<String>>, String> {
         match self.api_coded(format!("STREAM.INFO.{stream}"), Bytes::new()) {
@@ -3611,6 +3569,7 @@ impl JetStream {
             owned,
             pending: 0,
             starts_at: 0,
+            left: None,
             js: self.clone(),
         })
     }
@@ -4497,89 +4456,6 @@ fn base64_with(alphabet: &[u8; 64], bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_message_is_given_again_after_what_the_unit_takes_meanwhile() {
-        use std::time::Duration;
-        let secs = Duration::from_secs;
-        // wait, behind, most, the time of one: given again in
-        for (wait, behind, most, one, again) in [
-            // nothing behind: its own wait
-            (1, 0, 64, 10, 1),
-            (30, 59, 64, 1, 89),
-            (1, 3, 64, 10, 31),
-            // more behind than the unit takes at once
-            (1, 5000, 64, 1, 65),
-            (5, 5000, 1, 2, 7),
-        ] {
-            assert_eq!(super::given_again_in(secs(wait), behind, most, secs(one)), secs(again));
-        }
-    }
-
-    #[test]
-    fn a_stream_lets_go_of_a_message_before_a_wait_is_over() {
-        use super::{lets_go, Fill, StreamState};
-        use std::time::Duration;
-        const S: i64 = 1_000_000_000;
-        let secs = Duration::from_secs;
-        // the message at 10, stored at 100 s; the stream answers at 130 s
-        let plain = Fill {
-            state: StreamState {
-                first_seq: 1,
-                last_seq: 100,
-                messages: 100,
-                consumers: 1,
-                max_age: Duration::ZERO,
-                created: None,
-                first_stored: Some(90 * S),
-            },
-            bytes: 1000,
-            max_msgs: None,
-            max_bytes: None,
-            max_msg_size: None,
-            refuses_new: false,
-            at: 130 * S,
-        };
-        let aged = |age| Fill { state: StreamState { max_age: secs(age), ..plain.state }, ..plain };
-        let counted = |max| Fill { max_msgs: Some(max), ..plain };
-        let sized = |max| Fill { max_bytes: Some(max), ..plain };
-        let gone = |first_seq| Fill { state: StreamState { first_seq, ..plain.state }, ..plain };
-        let asked = |fill: Fill, wait| lets_go(&fill, 10, Some(100 * S), secs(wait));
-        // not held any more, whatever the limits; held
-        assert!(asked(gone(11), 0));
-        assert!(!asked(gone(10), 0));
-        assert!(lets_go(&gone(11), 10, None, secs(0)));
-        // no limit
-        assert!(!asked(plain, 3600));
-        // an age limit: kept until 100 + age, asked for at 130 + 30 + 1
-        assert!(asked(aged(61), 30));
-        assert!(!asked(aged(62), 30));
-        assert!(!lets_go(&aged(61), 10, None, secs(30)));
-        // a limit in messages or bytes, full: what is left is the 10 s between
-        // the first message held and it, 2 x 5 + 1 is 11 s, 2 x 4 + 1 is 9 s
-        assert!(asked(counted(100), 5));
-        assert!(!asked(counted(100), 4));
-        assert!(asked(sized(1000), 5));
-        assert!(!asked(sized(1000), 4));
-        // half full: 40 s more to fill the room as it filled, 50 s in all
-        assert!(asked(counted(200), 25));
-        assert!(!asked(counted(200), 24));
-        assert!(asked(sized(2000), 25));
-        assert!(!asked(sized(2000), 24));
-        // a tenth reached: 360 s more to fill the room, 370 s in all
-        assert!(asked(counted(1000), 185));
-        assert!(!asked(counted(1000), 184));
-        // under a tenth
-        assert!(!asked(counted(1001), 3600));
-        assert!(!asked(sized(10001), 3600));
-        // of two limits, the one nearer to its end
-        assert!(asked(Fill { max_bytes: Some(1000), ..counted(200) }, 5));
-        // a stream that filled over 30 days
-        assert!(!asked(Fill { at: 30 * 86_400 * S, ..counted(200) }, 30));
-        // a stream that refuses the new lets go by age alone
-        assert!(!asked(Fill { refuses_new: true, ..counted(100) }, 5));
-        assert!(asked(Fill { refuses_new: true, ..aged(61) }, 30));
-    }
-
     use super::*;
 
     #[test]
@@ -6405,7 +6281,7 @@ pub(crate) mod live {
             let mut came: Vec<Bytes> = Vec::new();
             let start = Instant::now();
             while !came.iter().any(|body| body == "next") && start.elapsed() < Duration::from_secs(10) {
-                came.extend(puller.round_of(1).into_iter().flatten().map(|m| m.data));
+                came.extend(puller.round_of(1).into_iter().flatten().map(|m| m.data.clone()));
             }
             let want: &[&str] = if reads { &["odd", "next"] } else { &["next"] };
             assert_eq!(came, want, "{shown:?}");
