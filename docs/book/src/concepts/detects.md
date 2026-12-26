@@ -1133,7 +1133,7 @@ What a join holds is part of the unit's state: its snapshot keeps it across a
 restart. It holds 1 000 events of one key at most for each source, and the
 earliest leave first, counted in `join_events_evicted`. `left_join`,
 `right_join` and `full_join` also give an event that found no match, once none
-can come ([the engine's reference](https://github.com/varpulis/varpulis/blob/441a430f4ad144877f251d901990144ace66dc0e/docs/reference/joins.md#outer-joins)).
+can come ([the engine's reference](https://github.com/varpulis/varpulis/blob/3a52f17fea08758b222cdcf879a6087f2efa19e0/docs/reference/joins.md#outer-joins)).
 
 Write a sequence instead when the order of the two events matters, or when
 each `A` that waits must give its own result.
