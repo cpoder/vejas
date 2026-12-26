@@ -469,11 +469,13 @@ fn watch() {
 }
 
 /// One last look, for `within` at most and a second at least: at a stop, once
-/// the units have ended and before the letters are announced. A unit that ends
-/// yet, a sink with a request under way, is waited for first.
+/// the units have ended and before the letters are announced. A sink with a
+/// request under way is waited for first, a second at most: a stop waits for no
+/// system.
 pub fn last_look(within: Duration) {
     let until = Instant::now() + within.max(Duration::from_secs(1));
-    while PULLERS.load(Ordering::SeqCst) > 0 && Instant::now() + Duration::from_millis(500) < until {
+    let patience = Instant::now() + Duration::from_secs(1);
+    while PULLERS.load(Ordering::SeqCst) > 0 && Instant::now() < patience {
         thread::sleep(Duration::from_millis(20));
     }
     if none_left() {
