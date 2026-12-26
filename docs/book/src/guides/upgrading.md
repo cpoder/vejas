@@ -1,6 +1,6 @@
 # Upgrade from 0.8
 
-This page is for a deployment that runs 0.8.0 and takes the next release.
+This page is for a deployment that runs 0.8.0 and takes 0.9.0.
 Read it once before you start the new runtime.
 
 ## Before
