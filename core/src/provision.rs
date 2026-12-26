@@ -501,7 +501,7 @@ pub(crate) fn provision(
     }
     let targets: Vec<PathBuf> = rendered.iter().map(|(rel, _)| pkg_dir.join(rel)).collect();
     let own = units_of(registry, root, &targets);
-    refuse_unreloaded(registry, root, |name| !own.contains(name))?;
+    let writing = refuse_unreloaded(registry, root, targets, |name| !own.contains(name))?;
     // a new package takes its name with all its files in it; one that is there
     // is written over, file by file
     let new = !pkg_dir.exists();
@@ -525,6 +525,7 @@ pub(crate) fn provision(
         created.push(format!("packages/{slug}/{}", rel.display()));
     }
     reload(registry, root);
+    drop(writing);
     let mine = ["flow", "connector", "detect"].map(|kind| format!("{kind}:{slug}:"));
     let made: Vec<String> = scan_all(root)
         .into_iter()

@@ -1676,14 +1676,53 @@ pub(crate) fn not_reloaded(registry: &Registry, root: &Path) -> Vec<String> {
     names.into_iter().collect()
 }
 
+/// The files that writes under way are about to write, or have written and
+/// not reloaded yet: they do not wait for a reload, theirs comes.
+static WRITING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// The files of one write under way, in [`WRITING`] until it is dropped.
+#[must_use = "held until the reload that follows the write has ended"]
+pub(crate) struct Writing(Vec<PathBuf>);
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        let mut writing = WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for file in &self.0 {
+            if let Some(at) = writing.iter().position(|held| held == file) {
+                writing.swap_remove(at);
+            }
+        }
+    }
+}
+
 /// Why nothing is written (409) while files changed on the disk wait for a
 /// reload ([`not_reloaded`]): `stands` says of a unit's name whether it is in
-/// the way of what would be written. Ten units at most by name.
-pub(crate) fn refuse_unreloaded(registry: &Registry, root: &Path, stands: impl Fn(&str) -> bool) -> Result<(), Refused> {
-    let mut names = RELOADS.alone(|| not_reloaded(registry, root));
-    names.retain(|name| stands(name));
-    if names.is_empty() {
-        return Ok(());
+/// the way of what would be written. Ten units at most by name. Else `files`,
+/// those about to be written, are under way: the units of the files that other
+/// writes hold stand in nobody's way.
+pub(crate) fn refuse_unreloaded(
+    registry: &Registry,
+    root: &Path,
+    files: Vec<PathBuf>,
+    stands: impl Fn(&str) -> bool,
+) -> Result<Writing, Refused> {
+    // one turn for the look and the mark: no reload runs meanwhile
+    let (names, writing) = RELOADS.alone(|| {
+        let mut names = not_reloaded(registry, root);
+        names.retain(|name| stands(name));
+        let mut held = WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !names.is_empty() && !held.is_empty() {
+            let theirs = units_of(registry, root, &held);
+            names.retain(|name| !theirs.contains(name));
+        }
+        if !names.is_empty() {
+            return (names, None);
+        }
+        held.extend(files.iter().cloned());
+        (names, Some(Writing(files)))
+    });
+    if let Some(writing) = writing {
+        return Ok(writing);
     }
     let more = match names.len().saturating_sub(10) {
         0 => String::new(),

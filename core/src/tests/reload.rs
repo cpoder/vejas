@@ -629,7 +629,12 @@ fn a_write_is_refused_while_another_file_waits_for_a_reload() {
     // it, nor of a provisioning that writes it
     let own = units_of(&registry, &root, &[file("flows/a.vjs"), file("packages/there/flows/hi.vjs")]);
     assert_eq!(own.len(), 2, "{own:?}");
-    assert!(refuse_unreloaded(&registry, &root, |name| !own.contains(name)).is_ok());
+    assert!(refuse_unreloaded(&registry, &root, Vec::new(), |name| !own.contains(name)).is_ok());
+    // a write under way stands in nobody's way, and counts again once over
+    let under_way = refuse_unreloaded(&registry, &root, vec![file("flows/a.vjs")], |name| !own.contains(name)).unwrap();
+    assert!(refuse_unreloaded(&registry, &root, Vec::new(), |_| true).is_ok());
+    drop(under_way);
+    assert!(refuse_unreloaded(&registry, &root, Vec::new(), |_| true).is_err());
     fs::remove_file(file("flows/a.vjs")).unwrap();
     assert!(units_of(&registry, &root, &[file("flows/a.vjs")]).contains("flow:a"));
     fs::remove_dir_all(&root).unwrap();

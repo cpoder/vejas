@@ -352,7 +352,7 @@ sleep 8
 F2=$(fetched "$H")
 [ -n "$F1" ] && [ "$F1" = "$F2" ] && ok "$H pulled nothing from 2 s after it continued to 10 s after ($F1 in all)" \
   || bad "$H pulled $F1 then $F2 messages after it continued"
-grep -q 'detect:seq: its lease is lost' "$WORK/$H.log" && ok "$H's log says its lease is lost" || bad "$H's log does not say its lease is lost"
+grep -q 'lease lost: detect=3Aseq' "$WORK/$H.log" && ok "$H's log says its lease is lost" || bad "$H's log does not say its lease is lost"
 published k4-; N4=$N
 settle k4- "$N4"
 phase k4- "$N4"

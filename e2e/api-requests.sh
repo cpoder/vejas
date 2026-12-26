@@ -25,6 +25,8 @@ printf '# flow: agent\napi "GET /agent"\nrespond 200, {agent: request.headers["u
 printf '# flow: café au lait\nsource "vx.coffee"\nLIMIT = 3\nemit "vx.none", {l: LIMIT}\n' > "$R/flows/café au lait.vjs"
 printf '# flow: route\nsource "vx.orders"\nLIMIT = 500\nemit "vx.out", {l: LIMIT}\n' > "$R/flows/route.vjs"
 
+for i in $(seq 0 9); do printf '# flow: n%s\nsource "vx.n"\nLIMIT = 5\nemit "vx.n%s", {l: LIMIT}\n' "$i" "$i" > "$R/flows/n$i.vjs"; done
+
 nats-server -js -sd "$S/n" -a 127.0.0.1 -p $NP_PORT > /dev/null 2>&1 & NP=$!
 sleep 0.5
 env NATS_URL=nats://127.0.0.1:$NP_PORT VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1:$PORT VEJAS_TOKEN=op-token \
@@ -35,7 +37,7 @@ kill -0 $RT 2>/dev/null && grep -q "panel + monitoring on http://127.0.0.1:$PORT
   || { echo "the runtime did not bind $PORT"; cat "$S/rt.log"; exit 1; }
 
 python3 - "$PORT" "$R" "$S/rt.log" <<'PY'
-import json, socket, sys, time
+import json, socket, sys, threading, time
 port, root, log = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 failed = False
 
@@ -165,6 +167,18 @@ got = change(b"/surface/set", dict(at, value=11, baseline="0" * 64))
 check("over another text than the file's: 409 with its hash", status(got) == 409 and entry["hash"] in body(got), got)
 got = change(b"/surface/set", dict(at, value=11, baseline=entry["hash"]))
 check("after a reload, over what was read: written", status(got) == 200 and "LIMIT = 11" in route(), got)
+
+# ten values of ten flows at once: a file that another request is writing is
+# not one that waits for a reload
+got = []
+def one(i):
+    got.append(status(change(b"/surface/set", {"file": f"flows/n{i}.vjs", "name": "LIMIT", "value": 6})))
+ten = [threading.Thread(target=one, args=(i,)) for i in range(10)]
+for t in ten:
+    t.start()
+for t in ten:
+    t.join()
+check("ten at once: ten 200, and nothing waits", got == [200] * 10 and get(b"/topology")["not_reloaded"] == [], got)
 
 sys.exit(1 if failed else 0)
 PY
