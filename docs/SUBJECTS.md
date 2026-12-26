@@ -121,10 +121,15 @@ subject of the day.)
   unit's name. A former unit, one that no file gives, is known by those of its
   consumers that carry the new unit's text: when they read the new unit's
   subjects, it looks at them for 3 s at most, starts where they stand, and
-  deletes them when nobody read them meanwhile. When another instance still
-  does, they stay: both read what comes until that instance runs the new files.
-  The next instance that loads the unit deletes them once nobody asks them for
-  messages, and the log gives the `nats consumer rm` that does it at once.
+  deletes them when nobody read them meanwhile. When another instance may
+  still do, they stay and say it (`vejas_now`: how many deliveries they had
+  made, and the unit that went on): both read what comes until that instance
+  runs the new files. The next instance that loads the unit deletes them once
+  nobody asks them for messages, and the log gives the `nats consumer rm` that
+  does it at once. A unit that finds its own consumer left in this way goes on
+  where the furthest of the two names stopped, whatever the text was then. While
+  a file gives the other name too, what it finds is that unit's past, and it is
+  new.
   The new unit starts after the last message with none in hand before it, so
   what the former unit had acked after a message still in hand comes again. A
   file that takes back a name it had goes on the same way, and what it left
