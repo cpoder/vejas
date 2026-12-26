@@ -24,6 +24,7 @@
 #                sequence_steps_out_of_order counts it on /metrics and
 #                /topology, the log and a `losses` event say it, and the
 #                same step stamped after the run's event matches
+#   L9 stop      a loss held back within the minute is said as the unit stops
 #
 # Throwaway nats(-js)+runtime on their own ports; teardown by captured PID.
 #   e2e/detect-losses.sh
@@ -311,6 +312,19 @@ for line in open(sys.argv[1]):
 assert said and said[-1]["sequence_steps_out_of_order"] == 1, said
 PY
 then ok "and a losses event on vxl.flow.events"; else bad "no losses event for the step out of order: $(cat "$WORK/events.txt")"; fi
+
+echo "L9 stop"
+said='detect:ordered: the engine lost without an error, since start: sequence_steps_out_of_order=2'
+pub_step opened Opened "$((T1 + 10000))"
+pub_step closed Closed "$((T1 + 5000))"
+if early=$(wait_loss detect:ordered sequence_steps_out_of_order 2); then
+  ok "one more is counted: sequence_steps_out_of_order=$early"
+else
+  bad "sequence_steps_out_of_order stayed at $early"
+fi
+grep -q "$said" "$WORK/rt.log" && bad "said again within the minute" || ok "and held back within the minute"
+kill "$RT_PID"; wait "$RT_PID" 2>/dev/null; RT_PID=""
+grep -q "$said" "$WORK/rt.log" && ok "what was held back is said as the unit stops" || bad "the stop said nothing of it"
 
 [ "$fail" = 0 ] && echo "detect-losses: all passed" || { echo "detect-losses: FAILED"; tail -20 "$WORK/rt.log"; }
 exit "$fail"

@@ -243,5 +243,6 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
         // the process may be ending: the server has them first
         let _ = nc.read_by_the_server();
     }
+    losses.last(&handle.spec.name, &js, subj_root);
     ended
 }

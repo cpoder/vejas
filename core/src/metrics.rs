@@ -328,6 +328,15 @@ pub fn flush_losses(unit: &str) -> LossNews {
     loss_news(u)
 }
 
+/// A loss held back by the rate limit, said as the unit ends: nothing asks for
+/// it after.
+pub fn last_losses(unit: &str) -> LossNews {
+    if let Some(u) = units().get_mut(unit).filter(|u| u.loss_pending) {
+        u.loss_said = None;
+    }
+    flush_losses(unit)
+}
+
 /// A detect unit's loss totals since the process started, if it is one.
 pub fn losses(unit: &str) -> Option<Losses> {
     let map = units();
@@ -1456,6 +1465,12 @@ mod tests {
             Some(Instant::now() - LOSS_WARN_EVERY);
         let total = total.zip_with(only("timer_periods_skipped", 4), u64::saturating_add);
         assert_eq!(flush_losses(unit), LossNews::Say(total), "a skipped timer period is said");
+        // what is held back as the unit ends is said then
+        assert_eq!(last_losses(unit), LossNews::Quiet, "nothing is held back");
+        assert!(matches!(add_losses(unit, only("runs_dropped", 1)), LossNews::Later(_)));
+        let total = total.zip_with(only("runs_dropped", 1), u64::saturating_add);
+        assert_eq!(last_losses(unit), LossNews::Say(total), "within the minute");
+        assert_eq!(last_losses(unit), LossNews::Quiet, "and only once");
         // and so is every other kind the engine counts, one a later engine
         // adds included: only these three are not news
         let quiet = ["filters_without_value", "values_left_out", "statements_without_value"];
@@ -1474,7 +1489,7 @@ mod tests {
             let line = format!("vejas_detect_losses_total{{unit=\"detect:losses_t\",kind=\"{kind}\"}} {n}");
             assert!(text.contains(&line), "{line}");
         }
-        assert!(text.contains("vejas_detect_losses_total{unit=\"detect:losses_t\",kind=\"runs_dropped\"} 8"));
+        assert!(text.contains("vejas_detect_losses_total{unit=\"detect:losses_t\",kind=\"runs_dropped\"} 9"));
         assert!(text.contains("vejas_detect_losses_total{unit=\"detect:losses_t\",kind=\"values_left_out\"} 6"));
         observe_timer_emits(unit, 2);
         observe_tick_emits(unit, 1);
