@@ -832,7 +832,8 @@ pub(crate) fn cut_at_stop(unit: &str, secs: u64) -> String {
     let lost = if unit.starts_with("flow:") {
         "(VEJAS_STOP_SECS): the message it runs is run again at the next start"
     } else if unit.starts_with("connector:") {
-        "(VEJAS_STOP_SECS): the messages it has in hand come again after the ack wait, and may be written twice"
+        "(VEJAS_STOP_SECS): a sink has the messages it has in hand again after the ack wait, and they may be written twice; \
+         a source may lose the record it has in hand"
     } else if unit.starts_with("dlq:") {
         "(VEJAS_STOP_SECS): the audit does not say how many of its letters went"
     } else {

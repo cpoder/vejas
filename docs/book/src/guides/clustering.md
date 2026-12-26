@@ -55,8 +55,10 @@ the log says so once.
 
 Without `VEJAS_CLUSTER`, a singleton source runs on through an outage of the
 bus. It takes its lease again once the bus answers, and stops and stands by
-only if another instance holds the key by then, as during a rolling deploy.
-In a cluster the source stops when its lease counts as lost. An `exec` command
+only if another instance holds the key by then, as during a rolling deploy,
+or one with the same `VEJAS_INSTANCE`, which it tells by the writes of the
+key. When the bus comes back without what it held, its store new, the source
+starts again. In a cluster the source stops when its lease counts as lost. An `exec` command
 is then killed: the lines it had printed are published if the bus takes them
 within the time of the stop, and counted in the log otherwise. What it had
 taken and not printed yet is

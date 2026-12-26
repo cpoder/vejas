@@ -8,7 +8,8 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::AsFd;
 use std::process::{ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,7 @@ use nix::poll::{poll, PollFd, PollFlags};
 use serde_json::value::RawValue;
 use serde_json::Value;
 use vejas_connector::dlq::beginning_to_dlq;
-use vejas_connector::{answer_text, Carries, Envelope, Failed, HopEvent};
+use vejas_connector::{answer_text, Carries, Envelope, Failed, HopEvent, RUNNING};
 use vejas_connector::offsets::{offset_get, offset_put, open_offset_store};
 use vejas_connector::hold::HOLD;
 use vejas_connector::settings::{joined, needed, setting, text, whole, Kind, Setting, DAY_MS, YEAR_SECS};
@@ -245,15 +246,36 @@ impl Answers {
     }
 }
 
-/// What is left of `VEJAS_STOP_SECS` to the process once a command that is
-/// told of its lines had its time to end.
+/// What is left of `VEJAS_STOP_SECS` to the process once a source that stops
+/// had its time.
 const SPARE: Duration = Duration::from_secs(1);
+
+/// The time a source that stops has: `VEJAS_STOP_SECS` less [`SPARE`], and
+/// half of it at least.
+fn stop_time() -> Duration {
+    let wait = stop_wait();
+    wait.saturating_sub(SPARE).max(wait / 2)
+}
+
+/// `js` for a source: once it is told to stop, a wait for an answer of the bus
+/// ends half of [`stop_time`] after the later of the stop and its own
+/// beginning, and [`stop_time`] after the stop at the latest.
+fn ending(ctx: &Ctx, js: &bus::JetStream) -> bus::JetStream {
+    let (running, time, stop) = (ctx.running.clone(), stop_time(), OnceLock::new());
+    js.ending_when(move |lasted| {
+        if running.load(Ordering::SeqCst) && RUNNING.load(Ordering::SeqCst) {
+            return false;
+        }
+        let since = stop.get_or_init(Instant::now).elapsed();
+        since >= time || since.min(lasted) >= time / 2
+    })
+}
 
 /// Stop the command of a source. One that is `told` of its lines has seen its
 /// input close and has time to end by itself; its output is read meanwhile, so
 /// that it does not wait on it. Then the whole command is killed.
 fn stopped(child: &mut Group, lines: &Receiver<Line>, told: bool) -> Ran {
-    let until = Instant::now() + if told { stop_wait().saturating_sub(SPARE) } else { Duration::ZERO };
+    let until = Instant::now() + if told { stop_time() } else { Duration::ZERO };
     while child.ended().is_none() && Instant::now() < until {
         if let Err(RecvTimeoutError::Disconnected) = lines.recv_timeout(Duration::from_millis(10)) {
             thread::sleep(Duration::from_millis(10));
@@ -268,17 +290,14 @@ fn stopped(child: &mut Group, lines: &Receiver<Line>, told: bool) -> Ran {
 /// time is over. The rest is counted; the line that `take` refused is said by
 /// `take` itself.
 fn stopped_and_read(
-    ctx: &Ctx,
     child: &mut Group,
     lines: &Receiver<Line>,
     mut taking: bool,
     take: &mut impl FnMut(Option<Line>) -> Next,
 ) -> Ran {
-    // a stop of the process waits for these lines
-    let _owing = Owing::new(&ctx.name);
     let ended = child.ended().is_some();
     child.stop();
-    let until = Instant::now() + stop_wait().saturating_sub(SPARE);
+    let until = Instant::now() + stop_time();
     let mut left = 0;
     // nothing for that long: a process that left the group holds the pipe
     while let Ok(line) = lines.recv_timeout(LEFT_BEHIND) {
@@ -290,7 +309,12 @@ fn stopped_and_read(
         taking &= !late;
         if taking {
             taking = !matches!(take(Some(line)), Next::Stop);
-        } else if matches!(&line, Line::Whole(line) if !line.trim_ascii().is_empty()) {
+        } else if match &line {
+            Line::Whole(line) => !line.trim_ascii().is_empty(),
+            Line::Long { .. } => true,
+            // cut by the kill
+            Line::Unended(_) => false,
+        } {
             left += 1;
         }
         // one that left the group may print for ever
@@ -354,7 +378,7 @@ fn follow(
             return Ok(if told || again.get() {
                 stopped(child, &lines, told)
             } else {
-                stopped_and_read(ctx, child, &lines, true, &mut take)
+                stopped_and_read(child, &lines, true, &mut take)
             });
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -385,7 +409,7 @@ fn follow(
                     return Ok(if told || again.get() {
                         stopped(child, &lines, told)
                     } else {
-                        stopped_and_read(ctx, child, &lines, false, &mut take)
+                        stopped_and_read(child, &lines, false, &mut take)
                     });
                 }
                 deadline = deadline.and_then(|deadline| deadline.checked_add(taken.elapsed()));
@@ -491,6 +515,10 @@ enum Kept {
     No(String),
     /// The unit is to stop before either.
     Stopped,
+    /// The same of a record that does not come again, which is not stored: its
+    /// letter is for the caller to try ([`letter`]), once what else the stop
+    /// left is said. Why it is not stored.
+    Left(String),
 }
 
 /// Put one record of a source on the bus. While the bus does not take it and
@@ -510,11 +538,8 @@ fn kept(
     comes_again: bool,
     told: bool,
 ) -> Kept {
-    // a record the bus has not taken is owed an end: a stop of the process
-    // waits for it
-    let _owing = Owing::new(&ctx.name);
     let envelope = Envelope::default();
-    let (why, waiting) = match publish_waiting(ctx, js, subject, record, &envelope, Duration::from_secs(1)) {
+    let why = match publish_waiting(ctx, js, subject, record, &envelope, Duration::from_secs(1), true) {
         Through::Stored => return Kept::Yes,
         Through::Refused(error) if told => {
             return Kept::No(format!(
@@ -522,7 +547,7 @@ fn kept(
                 record.len()
             ));
         }
-        Through::Refused(error) => (format!("publish to {subject}: {error}; the bus takes this record at no later try"), false),
+        Through::Refused(error) => format!("publish to {subject}: {error}; the bus takes this record at no later try"),
         Through::Stopped(_) if comes_again => return Kept::Stopped,
         Through::Stopped(error) => {
             // said before the letter is tried, so that it is there whatever
@@ -533,16 +558,32 @@ fn kept(
                 offset.map_or(String::new(), |offset| format!(", its offset is {}", excerpt(offset.as_bytes(), false))),
                 excerpt(record, false)
             );
-            (format!("publish to {subject}: {error}; the source was stopped while the record waited"), true)
+            return Kept::Left(format!("publish to {subject}: {error}; the source was stopped while the record waited"));
         }
     };
+    if letter(ctx, js, subject, record, offset, why, false) { Kept::Yes } else { Kept::Stopped }
+}
+
+/// Make a record that the bus has not taken a dead letter, and say what became
+/// of it: false when it is none because the unit is to stop. One that `waited`
+/// is a whole record, tried once; a refused one is tried until a stop.
+fn letter(
+    ctx: &Ctx,
+    js: &bus::JetStream,
+    subject: &str,
+    record: &[u8],
+    offset: Option<&str>,
+    why: String,
+    waited: bool,
+) -> bool {
+    let envelope = Envelope::default();
     let from: Vec<(&str, &str)> = offset.map(|offset| ("offset", offset)).into_iter().collect();
     let mut pause = Duration::from_secs(1);
     let mut troubled = false;
     let lettered = loop {
         // one that waited is a whole record: its replay publishes it. One the
         // bus takes at no try is kept to be read
-        let letter = if waiting {
+        let letter = if waited {
             let error = match offset {
                 Some(offset) => format!("{why}; its offset is {offset}"),
                 None => why.clone(),
@@ -565,7 +606,7 @@ fn kept(
             beginning_to_dlq(js, &ctx.name, subject, &why, record.len(), &from, record)
         };
         let Err(error) = letter else { break true };
-        if waiting {
+        if waited {
             eprintln!("[{}] a record may be lost: the bus confirmed neither it nor its dead letter ({error}): {}", ctx.name, excerpt(record, false));
             break false;
         }
@@ -583,11 +624,11 @@ fn kept(
         ctx.host.trouble(&ctx.name, "letter", None);
     }
     if !lettered {
-        return Kept::Stopped;
+        return false;
     }
     eprintln!("[{}] {why}: it is a dead letter", ctx.name);
     ctx.host.hop(HopEvent { unit: &ctx.name, subject, error: Some(why), dead_lettered: true, ..HopEvent::default() });
-    Kept::Yes
+    true
 }
 
 /// The longest text that is taken for an offset: it goes back to the command
@@ -703,12 +744,16 @@ impl Driver for ExecSource {
         let interval = ctx.config.whole("INTERVAL_SECS")?;
         let within = Duration::from_secs(ctx.config.whole("TIMEOUT_SECS")?);
         let env = ctx.config.fields("ENV");
-        let js = ctx.jetstream()?;
+        let js = ending(ctx, &ctx.jetstream()?);
         eprintln!("[{}] exec-source: {} every {interval}s -> {subject}", ctx.name, named(&cmd));
         let most = longest_line(&js);
         let mut skipped = Skipped::default();
         let mut schedule = Schedule::open(ctx, &js, interval, First::AtOnce);
         while let Some(due) = schedule.wait() {
+            // a stop of the process waits for what this run has to say
+            let _owing = Owing::new(&ctx.name);
+            // the record that a stop left waiting, and why
+            let mut waiting = None;
             let mut child = Group::spawn(
                 shell(&cmd)
                     .stdin(Stdio::null())
@@ -720,8 +765,13 @@ impl Driver for ExecSource {
             let errors = errors_of(&mut child);
             let ran = follow(ctx, &mut child, most, Some(within), None, &Cell::new(false), |line| {
                 let record = line.as_ref().and_then(|line| skipped.record(ctx, &subject, line).ok().flatten());
-                let goes_on = record.map_or(true, |(record, _)| {
-                    matches!(kept(ctx, &js, &subject, record, None, false, false), Kept::Yes)
+                let goes_on = record.map_or(true, |(record, _)| match kept(ctx, &js, &subject, record, None, false, false) {
+                    Kept::Yes => true,
+                    Kept::Left(why) => {
+                        waiting = Some((record.to_vec(), why));
+                        false
+                    }
+                    Kept::No(_) | Kept::Stopped => false,
                 });
                 if goes_on { Next::On } else { Next::Stop }
             })?;
@@ -729,6 +779,9 @@ impl Driver for ExecSource {
                 Ran::Ended(status, late) => (status, late),
                 Ran::Stopped(left) => {
                     say_left(ctx, &subject, left);
+                    if let Some((record, why)) = waiting {
+                        letter(ctx, &js, &subject, &record, None, why, true);
+                    }
                     break;
                 }
             };
@@ -944,7 +997,7 @@ impl Driver for ExecStreamSource {
         let env = ctx.config.fields("ENV");
         let restart = ctx.config.whole("RESTART_SECS")?;
         let confirm = ctx.config.switch("CONFIRM");
-        let js = ctx.jetstream()?;
+        let js = ending(ctx, &ctx.jetstream()?);
         // Optional offset resume: when OFFSET_KV is set, hand the child the last
         // committed offset as $OFFSET at (re)start (e.g. `kcat -o $OFFSET`) and
         // commit each record's OFFSET_FIELD after publishing it.
@@ -986,6 +1039,12 @@ impl Driver for ExecStreamSource {
                 eprintln!("[{}] resuming at OFFSET={start}", ctx.name);
                 run_env.push(("OFFSET".to_string(), start));
             }
+            // a stop of the process waits for what this run has to say, and for
+            // a command that is told: what it was not told of, it has time to
+            // keep
+            let owing = Owing::new(&ctx.name);
+            // the record that a stop left waiting, its offset and why
+            let mut waiting = None;
             let mut child = Group::spawn(
                 shell(&cmd)
                     .stdin(if confirm { Stdio::piped() } else { Stdio::null() })
@@ -1007,9 +1066,6 @@ impl Driver for ExecStreamSource {
             let mut committed: Option<String> = None;
             let mut last_commit = Instant::now();
             let answers = confirm.then(|| Answers::of(&mut child)).transpose()?;
-            // a stop of the process waits for a command that is told: what it
-            // was not told of, it has time to keep
-            let owing = confirm.then(|| Owing::new(&ctx.name));
             // as the last record found it
             let comes_again = Cell::new(confirm || resumed);
             let ran = follow(ctx, &mut child, most, None, answers, &comes_again, |line| {
@@ -1067,6 +1123,10 @@ impl Driver for ExecStreamSource {
                         return Next::refused(why);
                     }
                     Kept::Stopped => return Next::Stop,
+                    Kept::Left(why) => {
+                        waiting = Some((line.to_vec(), at.map(str::to_string), why));
+                        return Next::Stop;
+                    }
                 }
                 // publish-before-commit: advance the offset in MEMORY only once
                 // the record is on the bus or a dead letter
@@ -1075,7 +1135,13 @@ impl Driver for ExecStreamSource {
                 }
                 if confirm { Next::Tell(r#"{"ok":true}"#.to_string()) } else { Next::On }
             })?;
-            drop(owing);
+            // before the offsets: these are the lines that a stop owes
+            if let Ran::Stopped(left) = &ran {
+                say_left(ctx, &subject, *left);
+                if let Some((record, offset, why)) = waiting {
+                    letter(ctx, &js, &subject, &record, offset.as_deref(), why, true);
+                }
+            }
             // drain/exit: flush the last published offset so a restart resumes
             // correctly — never lose acked progress.
             if let (Some(store), Some(key)) = (&offset_store, &offset_kv) {
@@ -1084,10 +1150,7 @@ impl Driver for ExecStreamSource {
 
             let status = match ran {
                 Ran::Ended(status, _) => status,
-                Ran::Stopped(left) => {
-                    say_left(ctx, &subject, left);
-                    return Ok(());
-                }
+                Ran::Stopped(_) => return Ok(()),
             };
             let code = status.and_then(|status| status.code());
             let refused = code == Some(NOPERM);
@@ -1100,6 +1163,7 @@ impl Driver for ExecStreamSource {
                     ctx.failed(&subject, if refused { format!("{why}; {next}") } else { why });
                 }
             }
+            drop(owing);
             if refused {
                 left_alone(ctx);
                 continue;
@@ -1355,7 +1419,7 @@ mod tests {
         let (taken, ran) = followed_by(script, None, |ctx, line| {
             ctx.running.store(false, std::sync::atomic::Ordering::SeqCst);
             if line != "a" {
-                thread::sleep(stop_wait().saturating_sub(SPARE) / 2 + Duration::from_millis(100));
+                thread::sleep(stop_time() / 2 + Duration::from_millis(100));
             }
             Next::On
         });
@@ -1474,4 +1538,66 @@ mod tests {
         let left = handed("sink", &mut shell("sleep 30 & echo ok"), b"{}", Duration::from_millis(200));
         assert_eq!(left, Ok(Some("ok\n".into())));
     }
+
+    /// Keeps what a unit records of its hops: what failed, in order.
+    #[derive(Default)]
+    struct Recorded(Mutex<Vec<String>>);
+
+    impl vejas_connector::Host for Recorded {
+        fn observing(&self) -> bool {
+            false
+        }
+        fn hop(&self, hop: HopEvent<'_>) {
+            if let Some(error) = hop.error {
+                let kind = if hop.dead_lettered { "letter: " } else { "" };
+                self.0.lock().unwrap().push(format!("{kind}{error}"));
+            }
+        }
+    }
+
+    /// A stop that finds a record waiting counts the lines behind it, a too
+    /// long one among them, before it makes a letter of the record.
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_stop_counts_the_lines_before_the_letter_of_the_record_in_hand() {
+        let store = std::env::temp_dir().join(format!("vejas-exec-{}", std::process::id()));
+        let mut server = Command::new("nats-server")
+            .args(["-js", "-a", "127.0.0.1", "-p", "-1", "-sd"])
+            .arg(&store)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("nats-server on PATH");
+        let mut log = BufReader::new(server.stderr.take().unwrap()).lines().map_while(Result::ok);
+        let port: u16 = log
+            .by_ref()
+            .find_map(|l| l.split("Listening for client connections on ").nth(1)?.rsplit(':').next()?.trim().parse().ok())
+            .expect("the port nats-server listens on");
+        log.by_ref().find(|l| l.contains("Server is ready")).expect("nats-server ready");
+        thread::spawn(move || log.count());
+        let url = format!("nats://127.0.0.1:{port}");
+        let js = bus::connect(&url).unwrap().jetstream();
+        // one message and no more: the second record waits
+        let full = bus::StreamConfig { max_msgs: 1, discard: bus::Discard::New, ..bus::StreamConfig::bus("T", "vx") };
+        js.add_stream(&full).unwrap();
+        let cmd = r#"echo '{"n":1}'; echo '{"n":2}'; echo '{"n":3}'; printf '%2000000s\n' x; sleep 30"#;
+        let recorded = Arc::new(Recorded::default());
+        let mut ctx = ctx(serde_json::json!({"CMD": cmd, "SUBJECT": "rows", "RESTART_SECS": 5,
+            "OFFSET_FIELD": "offset", "OFFSET_START": "0", "OFFSET_COMMIT_MS": 100}));
+        (ctx.nats_url, ctx.stream, ctx.host) = (url, "T".into(), recorded.clone());
+        ctx.running.store(true, Ordering::SeqCst);
+        let running = ctx.running.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(1500));
+            running.store(false, Ordering::SeqCst);
+        });
+        ExecStreamSource.run(&ctx).unwrap();
+        let _ = server.kill();
+        let _ = server.wait();
+        let _ = std::fs::remove_dir_all(&store);
+        let said = recorded.0.lock().unwrap();
+        let at = |what: &str| said.iter().position(|line| line.contains(what)).unwrap_or_else(|| panic!("{what}: {said:?}"));
+        assert!(at("2 lines that it had printed") < at("letter: publish to vx.rows"), "{said:?}");
+    }
+
 }

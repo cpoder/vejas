@@ -18,7 +18,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   lease again once the bus answers. When a command is stopped, the lines it
   had printed are still published within the time of the stop, and what is
   left is counted. A last line with no newline is a record only if the command
-  ended by itself.
+  ended by itself. A source starts again when the bus comes back without what
+  it held. At a stop, a source waits for the bus within `VEJAS_STOP_SECS`, and
+  counts the lines left before it makes a dead letter of the record in hand.
 - With a limit on the stream, what it lets go of before a unit was given it is
   said also while the unit goes on with later messages: the log line, `let_go`
   and `vejas_unit_unread_let_go_total`. The looks come at a tenth of what the

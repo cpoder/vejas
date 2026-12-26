@@ -560,7 +560,7 @@ fn open(url: &str, shared_as: Option<String>) -> Result<Bus, String> {
 
 impl Bus {
     pub fn jetstream(&self) -> JetStream {
-        JetStream(self.clone())
+        JetStream(self.clone(), None)
     }
 
     /// Wait until the server has read all that this connection told it, its
@@ -2239,7 +2239,14 @@ fn classify(message: &async_nats::Message) -> Pulled {
 
 /// The persisted side of a `Bus`.
 #[derive(Clone)]
-pub struct JetStream(Bus);
+pub struct JetStream(Bus, Option<EndsWaits>);
+
+/// Asked while an answer of the bus is waited for, with how long this wait
+/// has lasted: true ends it ([`JetStream::ending_when`]).
+type EndsWaits = Arc<dyn Fn(Duration) -> bool + Send + Sync>;
+
+/// How often such a question is asked.
+const ASKED_EVERY: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Discard {
@@ -2564,6 +2571,28 @@ impl JetStream {
         &(self.0).0
     }
 
+    /// The same, whose waits for a publish's answer and for the JetStream
+    /// API's end once `end` says so: the answer is then that of a time-out.
+    pub fn ending_when(&self, end: impl Fn(Duration) -> bool + Send + Sync + 'static) -> JetStream {
+        JetStream(self.0.clone(), Some(Arc::new(end)))
+    }
+
+    /// What `answer` gives, or None once the question ends the wait. With no
+    /// question it is awaited as it is.
+    async fn answered<T>(&self, answer: impl Future<Output = T>) -> Option<T> {
+        let Some(end) = &self.1 else { return Some(answer.await) };
+        let mut answer = std::pin::pin!(answer);
+        let began = Instant::now();
+        loop {
+            if let Ok(answer) = timeout(ASKED_EVERY, &mut answer).await {
+                return Some(answer);
+            }
+            if end(began.elapsed()) {
+                return None;
+            }
+        }
+    }
+
     /// The connection is up now ([`Bus::connected`]).
     pub fn connected(&self) -> bool {
         self.0.connected()
@@ -2596,7 +2625,8 @@ impl JetStream {
     /// The same, with the server's error code when it gave one (`err_code`).
     fn api_coded(&self, verb: String, body: Bytes) -> Result<Value, (Option<u64>, String)> {
         let client = &self.shared().link.client;
-        let reply = wait(client.request(format!("$JS.API.{verb}"), body))
+        let reply = wait(self.answered(client.request(format!("$JS.API.{verb}"), body)))
+            .ok_or((None, "timed out".into()))?
             .map_err(|e| (None, e.to_string()))?;
         answer_of(&reply.payload)
     }
@@ -2791,7 +2821,8 @@ impl JetStream {
         headers: Option<HeaderMap>,
         bytes: Bytes,
     ) -> Result<Stored, jetstream::context::PublishError> {
-        wait(async {
+        use jetstream::context::{PublishError, PublishErrorKind};
+        wait(self.answered(async {
             let js = &self.shared().js;
             let ack = match headers {
                 Some(headers) => js.publish_with_headers(subject.to_string(), headers, bytes).await,
@@ -2799,7 +2830,8 @@ impl JetStream {
             };
             let ack = ack?.await?;
             Ok(Stored { sequence: ack.sequence, duplicate: ack.duplicate })
-        })
+        }))
+        .unwrap_or_else(|| Err(PublishError::new(PublishErrorKind::TimedOut)))
     }
 
     /// Create a stream, or leave it as it is: one that exists is never changed,
@@ -4691,6 +4723,43 @@ pub(crate) mod live {
     use super::*;
     use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
+
+    /// A handle that is told to ends its wait at once, for a publication and
+    /// for a request of the API; one that is not told waits.
+    #[test]
+    #[ignore]
+    fn a_wait_ends_when_its_handle_is_told() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&StreamConfig::bus("T", "vx")).unwrap();
+        server.freeze(true);
+        let told = Arc::new(AtomicBool::new(false));
+        let asked = told.clone();
+        let ends = js.ending_when(move |_| asked.load(Ordering::SeqCst));
+        for request in [false, true] {
+            told.store(false, Ordering::SeqCst);
+            let ends = ends.clone();
+            let waits = std::thread::spawn(move || {
+                let failed = if request {
+                    ends.stream_state("T").is_err()
+                } else {
+                    ends.publish("vx.a", b"a").is_err()
+                };
+                (failed, Instant::now())
+            });
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(!waits.is_finished(), "not told, it waits ({request})");
+            let at = Instant::now();
+            told.store(true, Ordering::SeqCst);
+            let (failed, ended) = waits.join().unwrap();
+            assert!(failed, "{request}");
+            assert!(ended - at < Duration::from_millis(100), "{request}: {:?}", ended - at);
+        }
+        let began = Instant::now();
+        assert!(js.publish("vx.a", b"a").is_err());
+        assert!(began.elapsed() > Duration::from_secs(3), "with no question it waits as before: {:?}", began.elapsed());
+        server.freeze(false);
+    }
 
     const NO_JETSTREAM: &str = "no JetStream";
 
