@@ -9,7 +9,17 @@ permissions:
   packages: write      # push the container image to ghcr
 
 jobs:
+  # before anything is published: a version with no section in the changelog,
+  # or one longer than GitHub takes, ends the release here
+  notes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The changelog's section is the release's page
+        run: scripts/release-notes.sh "$GITHUB_REF_NAME"
+
   binary:
+    needs: notes
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,10 +31,7 @@ jobs:
           install -m755 core/target/release/vejas-runtime "vejas-runtime-$V-linux-x86_64"
           sha256sum "vejas-runtime-$V-linux-x86_64" > "vejas-runtime-$V-linux-x86_64.sha256"
       - name: Extract the changelog section
-        run: |
-          V="${GITHUB_REF_NAME#v}"
-          awk -v v="$V" '/^## \[/{if(p)exit} $0 ~ "\\[" v "\\]"{p=1} p' CHANGELOG.md > RELEASE_NOTES.md
-          [ -s RELEASE_NOTES.md ] || echo "Release $GITHUB_REF_NAME" > RELEASE_NOTES.md
+        run: scripts/release-notes.sh "$GITHUB_REF_NAME" > RELEASE_NOTES.md
       - name: Publish the GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -34,6 +41,7 @@ jobs:
             vejas-runtime-*-linux-x86_64.sha256
 
   image:
+    needs: notes
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
