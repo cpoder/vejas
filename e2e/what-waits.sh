@@ -5,7 +5,8 @@
 # event on vx.dlq.events, /metrics and /topology. With no limit, none of it,
 # and every message arrives. A limit in messages: a sink slower than what
 # comes loses, and it is said; one that is behind and loses nothing is not,
-# until a burst takes the place of all that waited. A message that a unit was
+# until a burst takes the place of all that waited. How many at least went is
+# said, on a stream that others fill. A message that a unit was
 # given and did not ack is a dead letter if the stream lets go of it before the
 # bus gives it again: after a failure, a refused emit, a burst, a stop, or a
 # bus that was frozen.
@@ -43,6 +44,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
 PY
 
+# letter UNIT: "attempts error" of each dead letter whose unit names UNIT
+letter(){ curl -s -m 5 "$H/dlq" | python3 -c 'import json,sys
+for l in json.load(sys.stdin)["dead_letters"]:
+    if sys.argv[1] in l["unit"]: print(l["attempts"], l["last_error"])' "$1"; }
 # until_true SECONDS COMMAND...
 until_true(){ local n=$(($1 * 10)); shift; for _ in $(seq 1 $n); do "$@" && return 0; sleep 0.1; done; return 1; }
 log(){ matches -F -- "$1" < "$S/rt.log"; }
@@ -165,6 +170,33 @@ until_true 8 log "connector:pay: the stream let go of messages that waited for i
 field connector:pay let_go | matches -F '"from": "20' && ok "/topology gives what went" || ko "no let_go in /topology"
 stop
 
+echo "== a sink behind on a stream that others fill, the bus frozen for longer than some of what waits has left"
+begin counted 8
+system_up 0.02
+# many COUNT SUBJECT NAME
+many(){ nats -s $URL pub "vx.$2" "{\"id\":\"$3{{Count}}\"}" --count="$1" > /dev/null 2>&1; }
+many 400 sk.pay old
+many 400 other x
+sleep 3
+many 50 sk.pay young
+many 100 other x
+sleep 1
+# the runtime too, so that what comes next is there before it looks again
+kill -STOP $RT $NP
+sleep 5
+kill -CONT $NP
+many 200 sk.pay new
+kill -CONT $RT
+until_true 10 log "of them at least" && ok "said, with a number" || ko "no number said"
+until_true 20 bash -c "[ \$(grep -c '^new' '$S/taken') -ge 200 ]" || ko "the sink did not catch up"
+sleep 1
+went=$((650 - $(taken) - $(letter pay | grep -c .)))
+n=$(sed -n 's/.*connector:pay: .*, \([0-9]*\) of them at least$/\1/p' "$S/rt.log" | head -1)
+[ "${n:-0}" -le "$went" ] && [ "$((${n:-0} * 2))" -ge "$went" ] && [ "$went" -gt 0 ] && ok "$n of the $went that went" || ko "said ${n:-none}, $went went"
+field connector:pay let_go | matches -F "\"messages\": $n" && ok "/topology gives the number" || ko "no number in /topology: $(field connector:pay let_go)"
+until_true 3 grep -q "\"messages\":$n" "$S/events" && ok "the event too" || ko "no number in the event"
+stop
+
 echo "== the runtime frozen for longer than the stream keeps, while another client publishes"
 begin frozen 3
 sleep 2
@@ -199,10 +231,6 @@ fails_one(){
   curl -s -m 5 -o /dev/null -X POST "$H/reload"
   until_true 10 log "consuming vx.div"
 }
-# letter UNIT: "attempts error" of each dead letter whose unit names UNIT
-letter(){ curl -s -m 5 "$H/dlq" | python3 -c 'import json,sys
-for l in json.load(sys.stdin)["dead_letters"]:
-    if sys.argv[1] in l["unit"]: print(l["attempts"], l["last_error"])' "$1"; }
 has_letter(){ [ -n "$(letter "$1")" ]; }
 div(){ nats -s $URL pub vx.div "{\"id\":\"$1\",\"n\":0}" > /dev/null 2>&1; }
 

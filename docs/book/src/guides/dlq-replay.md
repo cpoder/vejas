@@ -300,7 +300,7 @@ on the same subject, before and after:
 
 ```json
 {"transition": "waiting", "ts": 1794000000, "unit": "flow:orders", "since": "2026-12-18T08:01:00Z", "gone_at": "2026-12-25T08:01:00Z"}
-{"transition": "let_go", "ts": 1794600000, "unit": "flow:orders", "from": "2026-12-18T08:01:00Z", "to": "2026-12-18T09:30:00Z"}
+{"transition": "let_go", "ts": 1794600000, "unit": "flow:orders", "from": "2026-12-18T08:01:00Z", "to": "2026-12-18T09:30:00Z", "messages": 1200}
 ```
 
 [`dlq_webhook.vjs.example`](https://github.com/cpoder/vejas/blob/master/docs/examples/dlq_webhook.vjs.example)

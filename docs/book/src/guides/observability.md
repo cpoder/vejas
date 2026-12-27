@@ -84,11 +84,16 @@ After, when the stream let go of messages that the unit was not given, at once,
 then every ten minutes at most while it goes on:
 
 ```text
-[vejas] flow:orders: the stream let go of messages that waited for it, stored from 2026-12-18T08:01:00Z to 2026-12-18T09:30:00Z: they are lost to it
+[vejas] flow:orders: the stream let go of messages that waited for it, stored from 2026-12-18T08:01:00Z to 2026-12-18T09:30:00Z: they are lost to it, 1200 of them at least
 ```
 
 A unit that is slower than what comes, and goes on with later messages, is said
 too: `vejas_unit_unread_let_go_total` grows at the looks that see it.
+
+The number is what waited for the unit at a look and, at the next, was neither
+given to it nor waiting still. It is a lower bound: a copy that another instance
+took counts as a message given, and 1 is said when all that is known is that the
+unit was given a later message than one that waited.
 
 Both are [events on `vx.dlq.events`](dlq-replay.md#being-told) too.
 
@@ -117,7 +122,8 @@ In `/metrics`:
   of while the bus was not reached, at most.
 
 In `/topology`, each unit has `waits_since`, null when nothing waits, and
-`let_go`, the last loss seen since the start as `{"from", "to"}`, or null. With
+`let_go`, the last loss seen since the start as `{"from", "to", "messages"}`, or
+null. With
 no limit on the stream, none of this is there.
 
 What to know when you read them:

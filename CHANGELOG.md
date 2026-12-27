@@ -13,6 +13,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   stream let go of messages that no look saw, a line of the log, an `unseen`
   event on `<root>.dlq.events` and `vejas_stream_unseen_total` say how many at
   most.
+- With a limit on the stream, what it lets go of before a unit was given it is
+  counted message by message, also on a stream that other units fill, and the
+  number is said: at the end of the log line, and as `messages` in the `let_go`
+  event and in `let_go` of `/topology`.
 - A message that a flow, a sink or a rule without state was given and did not
   ack is kept in memory until the bus gives it again. If the stream lets go of
   it first, it is a dead letter, whose error says so: after a failure, a
