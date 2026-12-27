@@ -23,6 +23,7 @@ services:
       VEJAS_HOSTS: localhost,vejas
       # SLACK_WEBHOOK_URL: https://hooks.slack.com/services/...   # optional; DRY-RUN without it
       # VEJAS_TOKEN: change-me   # when set, every write (POST, /mcp included) needs Authorization: Bearer
+      # VEJAS_READ_TOKEN: change-me-as-well   # when set, the reads ask for a credential too (ADR-0048)
       # VEJAS_AGENT_TOKEN: change-me-too   # the agent's own: opens /mcp and nothing else (ADR-0045)
     ports:
       # panel + MCP: local-only by default — this surface can write flows and

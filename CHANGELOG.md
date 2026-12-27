@@ -7,6 +7,13 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ## [Unreleased]
 
+### Added
+
+- `VEJAS_READ_TOKEN`, optional: when set, every `GET` and `HEAD` of the HTTP API
+  and of the panel's data asks for a credential, but `/healthz`, `/` and
+  `/panel`. It opens reads only. The panel asks for it. Give it to whatever
+  reads `/metrics` too. See ADR-0048.
+
 ### Fixed
 
 - What came and went while the runtime did not reach the bus is said: when the
