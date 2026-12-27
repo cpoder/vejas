@@ -11,7 +11,7 @@ pub(crate) use runs::*;
 pub(crate) use settle::*;
 pub(crate) use waiting::*;
 use vejas_connector::hold::{self as holds, Ended, Holder, HoldNote, Place};
-use vejas_connector::Host as _;
+use vejas_connector::{left, Host as _};
 pub(crate) use vejas_connector::pull::Settled;
 
 /// Native VejasScript flow: NATS pull consumer + in-process interpreter.
@@ -160,7 +160,10 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 &vejas_connector::durable::Load::of(handle.loaded, &baseline),
             )?
             .remove(0);
-            let sub = js.pull_durable(&stream, &durable, Some(&source))?;
+            // what it takes and does not ack is kept until it comes again
+            let kept = left::of(&vejas_connector::bus_url!(), &stream, &handle.spec.name, &flow_version, left::Kind::Flow);
+            kept.reads(&[(source.clone(), durable.clone())]);
+            let sub = js.pull_durable(&stream, &durable, Some(&source))?.kept_for(&kept);
             // A clean stop of the process waits for this attempt to end.
             let _owing = Owing::new(&handle.spec.name);
             // Where the consumer acked everything, as the attempt starts: the
@@ -188,9 +191,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             // How often a message that comes back ran.
             let counted = Runs::of(&js);
             // What settling a run needs of this flow.
-            let round_so_far = std::cell::Cell::new(RoundSoFar { first: Instant::now(), messages: 0, most: 1 });
             let unit = Unit {
-                round: &round_so_far,
                 handle: &handle,
                 file: &code_file,
                 version: &flow_version,
@@ -258,7 +259,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 if !alive() {
                     // no message of this round is read yet
                     owed.give_back();
-                    give_back_at_a_stop(&unit, &owed, None, &mut round, None);
+                    give_back_at_a_stop(None, &mut round, None);
                     break;
                 }
                 owed.write_due(&unit, &mut settled);
@@ -289,10 +290,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         break;
                     };
                     fetched += 1;
-                    let first = *first_at.get_or_insert_with(Instant::now);
-                    // two rounds at most: the one it runs and the one ahead
-                    let most = if one_by_one { 1 } else { 2 * bus::PULL_BATCH };
-                    round_so_far.set(RoundSoFar { first, messages: fetched, most });
+                    first_at.get_or_insert_with(Instant::now);
                     // Which message the flow has in hand, for its supervisor to
                     // read if it panics (`MessageGuard`), and what gives it
                     // back then: from here until its run is settled.
@@ -327,7 +325,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         guard.put_down();
                         settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping, &mut owed);
                         owed.give_back();
-                        give_back_at_a_stop(&unit, &owed, Some(&msg), fetch, next.take());
+                        give_back_at_a_stop(Some(&msg), fetch, next.take());
                         break 'rounds;
                     }
                     // one whose letter waits is not run again
@@ -624,10 +622,13 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             health::passing(&handle.spec.name, "room", &e);
                         }
                         Err(e) => {
+                            eprintln!("[vejas] {}: {e}", handle.spec.name);
+                            // what its letter says, if it is left to the bus
+                            // and the stream lets go of it first
+                            msg.because(&e);
                             // settled here; or not here, when it was held and
                             // is the flow's no more
                             if held_note.is_some() && !keeping.ours() {
-                                eprintln!("[vejas] {}: {e}", handle.spec.name);
                                 keeping.forget();
                                 continue;
                             }
@@ -645,23 +646,11 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             let spent = hold_ended
                                 || emitting.too_large.get()
                                 || failure.as_ref().is_some_and(|f| !f.retry || runs >= f.attempts);
-                            // a message the bus could not give again is a
-                            // dead letter at this run
-                            let again_in = failure.as_ref().map_or_else(connectors::redelivered_after, |f| f.delay);
-                            let took = Duration::from_secs_f64(secs);
-                            let let_go = runs < MAX_DELIVERIES
-                                && !spent
-                                && round_so_far.get().lets_go(&unit, &msg, again_in, took);
-                            let e = match let_go {
-                                true => format!("{e}: the stream lets go of it before its next run"),
-                                false => e,
-                            };
-                            eprintln!("[vejas] {}: {e}", handle.spec.name);
                             let mut dead_lettered = false;
                             let mut refused = None;
                             // how a delivery that left it ends for its count
                             let left = if held_note.is_some() { End::LeftAfterHold } else { End::Left };
-                            if runs >= MAX_DELIVERIES || spent || let_go {
+                            if runs >= MAX_DELIVERIES || spent {
                                 match dead_letter(&unit, &owed, &msg, mark, runs, &e, &carried) {
                                     Ok(()) => {
                                         dead_lettered = true;
@@ -1074,27 +1063,6 @@ impl Message {
             budget::not_crowded();
             json!({"emits": [], "error": "not JSON: a dead letter, since this version does not read `unreadable`"})
         }
-    }
-}
-
-/// What a flow took of its round so far.
-#[derive(Clone, Copy)]
-pub(crate) struct RoundSoFar {
-    /// When the first message of the round came, and how many came since.
-    first: Instant,
-    messages: usize,
-    /// The most messages the flow takes at once.
-    most: usize,
-}
-
-impl RoundSoFar {
-    /// Whether the stream lets go of `msg` before the flow is given it again,
-    /// given back to come after `wait` once its run took `took`
-    /// ([`bus::JetStream::lets_go_before_again`]).
-    pub(crate) fn lets_go(self, unit: &Unit, msg: &bus::Message, wait: Duration, took: Duration) -> bool {
-        let mean = self.first.elapsed() / u32::try_from(self.messages).unwrap_or(u32::MAX).max(1);
-        let consumer = msg.consumer().unwrap_or(unit.durable);
-        msg.delivery().is_some_and(|d| unit.js.lets_go_before_again(unit.stream, consumer, &d, wait, self.most, took.max(mean)))
     }
 }
 

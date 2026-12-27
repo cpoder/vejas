@@ -320,34 +320,10 @@ pub(crate) fn give_back_the_rest(round: &mut bus::Round, ahead: Option<bus::Roun
 /// Give back what a stopped flow took and did not run, first to last: the
 /// message in `hand`, then the rest of its `round` and of the round it asked
 /// for `ahead`. The rest is read before the first is given back, as a request
-/// that still waits would take it again. One that the stream holds no more
-/// would be given to nobody: it is a dead letter instead. The first letter the
-/// bus does not take ends that, and all the others are given back.
-pub(crate) fn give_back_at_a_stop(flow: &Unit, owed: &Waiting, hand: Option<&bus::Message>, round: &mut bus::Round, ahead: Option<bus::Round>) {
+/// that still waits would take it again.
+pub(crate) fn give_back_at_a_stop(hand: Option<&bus::Message>, round: &mut bus::Round, ahead: Option<bus::Round>) {
     let rest = round.rest(ahead);
-    let mut taken = hand.into_iter().chain(&rest).peekable();
-    if taken.peek().is_none() {
-        return;
-    }
-    let gone = flow.js.let_go_by_now(flow.stream);
-    let mut written = true;
-    for msg in taken {
-        let mark = MessageMark::of(msg);
-        if written && !msg.replay_elsewhere(&flow.handle.spec.name) && gone(mark.seq, mark.stored) {
-            let why = "the unit stopped before its run: the stream holds it no more";
-            let attempts = msg.delivery().map_or(1, |d| d.delivered);
-            match dead_letter(flow, owed, msg, mark, attempts, why, &trace::Hop::of(msg).context()) {
-                Ok(()) => {
-                    eprintln!("[vejas] {}: stream seq {}: {why} -> DLQ", flow.handle.spec.name, mark.seq);
-                    let _ = msg.ack();
-                    continue;
-                }
-                Err(e) => {
-                    eprintln!("[vejas] {}: stream seq {}: {why}; its dead letter cannot be written: {e}", flow.handle.spec.name, mark.seq);
-                    written = false;
-                }
-            }
-        }
+    for msg in hand.into_iter().chain(&rest) {
         let _ = msg.nak();
     }
 }

@@ -677,6 +677,8 @@ fn main() {
         source(&cfg, mqi, &bus.jetstream())
     });
 
+    // of what the sink did not finish, what the stream holds no more
+    vejas_connector::left::last_look(Duration::ZERO);
     match result {
         Ok(()) => eprintln!("[vejas-mq] stopped cleanly"),
         Err(e) => {
