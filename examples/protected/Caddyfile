@@ -1,0 +1,40 @@
+{
+	servers {
+		protocols h1 h2
+		timeouts {
+			read_header 10s
+			read_body 30s
+			idle 2m
+		}
+	}
+}
+
+{$VEJAS_SITE} {
+	# empty for a public name: Caddy asks for its certificate. A name under
+	# .localhost gets one from Caddy's own authority.
+	{$VEJAS_TLS}
+
+	log
+
+	# open to every address: the API flows, the health check and the webhooks.
+	# reverse_proxy passes Host and Authorization on as they came.
+	handle /api/* {
+		reverse_proxy vejas:8686
+	}
+	handle /healthz {
+		reverse_proxy vejas:8686
+	}
+	handle /ingest/* {
+		reverse_proxy vejas:8787
+	}
+
+	# the panel, the built-in reads, the write routes and /mcp
+	@admin remote_ip {$VEJAS_ADMIN_ADDRESSES}
+	handle @admin {
+		reverse_proxy vejas:8686
+	}
+
+	handle {
+		respond 404
+	}
+}

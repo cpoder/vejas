@@ -1,0 +1,4 @@
+# A webhook posted to /ingest/shop.orders comes in here.
+source "vx.shop.orders"
+
+emit "vx.erp.orders", {order_ref: id, customer_email: lower(email)}
