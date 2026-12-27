@@ -184,6 +184,9 @@ needs `VEJAS_TOKEN` set too. Outside governed mode it does on `/mcp` what
 `VEJAS_TOKEN` does: governed mode is what confines it. The webhook port (8787) only
 publishes events onto the bus.
 
+Found a vulnerability? [SECURITY.md](SECURITY.md) says how to report it in private,
+and what the runtime trusts.
+
 ## License
 
 Apache-2.0. A platform that argues against proprietary formats has to start with
