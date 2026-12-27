@@ -22,6 +22,17 @@ fn shows_messages(get: bool, path: &str) -> bool {
     }
 }
 
+/// A read without its credential: 401, and the realm that says which one.
+fn unauthorized_read(request: tiny_http::Request) {
+    let header = |name: &[u8], value: &str| tiny_http::Header::from_bytes(name, value.as_bytes()).unwrap();
+    let _ = request.respond(
+        tiny_http::Response::from_string(READS_CLOSED)
+            .with_status_code(401)
+            .with_header(header(b"Content-Type", "text/plain"))
+            .with_header(header(b"WWW-Authenticate", READ_CHALLENGE)),
+    );
+}
+
 /// An answer that is not there yet: 503, asked again in a second.
 pub(crate) fn unavailable(request: tiny_http::Request, why: String) {
     again(request, json!({"error": why}).to_string())
@@ -355,11 +366,24 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
         agent_trace(&agent_request(&root, &method_str(&method), &path_only), AgentOutcome::Closed);
         return respond(request, 403, AGENT_ONLY_MCP.into(), "text/plain");
     }
+    // With VEJAS_READ_TOKEN set a read asks for a credential (ADR-0048). Here,
+    // before any route is named: one added later is closed too.
+    if is_read_method(&method)
+        && read_refused(
+            &path_only,
+            read_token().as_deref(),
+            write_token().as_deref(),
+            |token| bearer_authorized(&request, token),
+            approval_authorized(&request),
+        )
+    {
+        return unauthorized_read(request);
+    }
     // Optional write protection: when VEJAS_TOKEN is set, every MUTATING request
     // requires `Authorization: Bearer <token>`. A mutation is any non-read method
     // — POST (the whole built-in surface but /mcp, gated above), and
-    // PUT/PATCH/DELETE on the /api flow surface. GET/HEAD are reads and stay
-    // open (they expose no secret values by design) — with ONE exception
+    // PUT/PATCH/DELETE on the /api flow surface. GET/HEAD are reads, the read
+    // door's above (they expose no secret values by design) — with ONE exception
     // handled in the /api branch: a read-method flow that emits to the bus is
     // itself a write, and is gated there.
     // (Finding A: the earlier gate keyed on the POST verb, so `api "DELETE /x"` and
@@ -1238,6 +1262,11 @@ pub(crate) fn serve_http(registry: Registry, root: PathBuf, addr: String) {
             "[vejas] WARNING: {addr} with no VEJAS_TOKEN, so whatever reaches this port can \
              write flows and run commands (exec connectors). Set VEJAS_TOKEN, or publish \
              the port on localhost only."
+        );
+    } else if read_token().is_none() && beyond_loopback(&addr) && !public::on() {
+        eprintln!(
+            "[vejas] {addr}: the reads (messages, dead letters, code) are open to whatever reaches \
+             this port. Set VEJAS_READ_TOKEN to close them."
         );
     }
     eprintln!("[vejas] panel + monitoring on http://{addr}");

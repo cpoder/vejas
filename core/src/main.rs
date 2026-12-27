@@ -276,6 +276,17 @@ fn main() {
         eprintln!("[vejas] {why}");
         std::process::exit(1);
     }
+    // The reads' own credential (ADR-0048).
+    if let Some(why) = read_token_refusal(
+        read_token().as_deref(),
+        write_token().as_deref(),
+        approval_token().as_deref(),
+        agent_token().as_deref(),
+        public::on(),
+    ) {
+        eprintln!("[vejas] {why}");
+        std::process::exit(1);
+    }
     if let Err(why) = agent_rate_set() {
         eprintln!("[vejas] {why}");
         std::process::exit(1);

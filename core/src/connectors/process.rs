@@ -21,11 +21,12 @@ use nix::unistd::Pid;
 
 /// The variables of the runtime's own that hold a credential, or may hold one
 /// in a URL, beside the secrets of the environment store (`VEJAS_SECRET_*`).
-pub(crate) const RUNTIME_CREDENTIALS: [&str; 10] = [
+pub(crate) const RUNTIME_CREDENTIALS: [&str; 11] = [
     "NATS_URL",
     "VEJAS_TOKEN",
     "VEJAS_APPROVAL_TOKEN",
     "VEJAS_AGENT_TOKEN",
+    "VEJAS_READ_TOKEN",
     "VAULT_TOKEN",
     "SLACK_WEBHOOK_URL",
     "OTEL_EXPORTER_OTLP_HEADERS",

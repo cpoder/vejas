@@ -166,6 +166,7 @@ pub const TEXTS: &[&str] = &[
     "VEJAS_MQ_SUBJECT",
     "VEJAS_MQ_USER",
     "VEJAS_PUBLIC",
+    "VEJAS_READ_TOKEN",
     "VEJAS_REQUIRE_APPROVAL",
     "VEJAS_ROOT",
     "VEJAS_SECRETS_FILE",

@@ -360,6 +360,86 @@ pub(crate) fn write_token() -> Option<String> {
     env::var("VEJAS_TOKEN").ok().filter(|t| !t.is_empty())
 }
 
+/// The credential that opens reads and nothing else (ADR-0048). Set, every
+/// read but the open ones asks for one; None = reads are open.
+pub(crate) fn read_token() -> Option<String> {
+    env::var("VEJAS_READ_TOKEN").ok().filter(|t| !t.is_empty())
+}
+
+/// Why the runtime does not start with the read token it was given, None when
+/// it does (ADR-0048).
+pub(crate) fn read_token_refusal(
+    read: Option<&str>,
+    write: Option<&str>,
+    approval: Option<&str>,
+    agent: Option<&str>,
+    public: bool,
+) -> Option<&'static str> {
+    let read = read?;
+    if public {
+        return Some(
+            "VEJAS_READ_TOKEN is set and the public mode is on: refusing to start. A public \
+             runtime's reads are for everybody (ADR-0041). Leave one of them out and restart \
+             (ADR-0048).",
+        );
+    }
+    let Some(write) = write else {
+        return Some(
+            "VEJAS_READ_TOKEN is set and VEJAS_TOKEN is not: refusing to start. Without \
+             VEJAS_TOKEN every route that writes is open to whatever reaches the port. Set \
+             VEJAS_TOKEN too, to another value, and restart (ADR-0048).",
+        );
+    };
+    if ct_eq(read, write) {
+        return Some(
+            "VEJAS_READ_TOKEN and VEJAS_TOKEN are equal: refusing to start. With one value, \
+             whoever reads also writes. Give them different values and restart (ADR-0048).",
+        );
+    }
+    if approval.is_some_and(|a| ct_eq(read, a)) {
+        return Some(
+            "VEJAS_READ_TOKEN and VEJAS_APPROVAL_TOKEN are equal: refusing to start. With one \
+             value, whoever reads also approves. Give them different values and restart \
+             (ADR-0048).",
+        );
+    }
+    if agent.is_some_and(|a| ct_eq(read, a)) {
+        return Some(
+            "VEJAS_READ_TOKEN and VEJAS_AGENT_TOKEN are equal: refusing to start. The agent's \
+             credential opens /mcp and nothing else. Give them different values and restart \
+             (ADR-0048).",
+        );
+    }
+    None
+}
+
+/// The reads that ask for no credential: an orchestrator's probe, and the
+/// panel's page, which holds nothing of the workspace. Every other path is
+/// closed, one that does not exist too.
+const OPEN_READS: [&str; 3] = ["/healthz", "/", "/panel"];
+
+/// Is the read of `path` refused (ADR-0048)? `presents(token)` says whether the
+/// request carries `Authorization: Bearer <token>`, `approves` whether it
+/// carries the approval token: who writes or approves may read.
+pub(crate) fn read_refused(
+    path: &str,
+    read: Option<&str>,
+    write: Option<&str>,
+    presents: impl Fn(&str) -> bool,
+    approves: bool,
+) -> bool {
+    let Some(read) = read else { return false };
+    !(OPEN_READS.contains(&path) || approves || presents(read) || write.is_some_and(&presents))
+}
+
+/// What a read without its credential is answered, with `READ_CHALLENGE`.
+pub(crate) const READS_CLOSED: &str = "unauthorized: this runtime's reads take a credential: send \
+    VEJAS_READ_TOKEN as a bearer token in the Authorization header (ADR-0048)";
+
+/// The `WWW-Authenticate` of that answer: the panel tells it from the queue's
+/// by its realm.
+pub(crate) const READ_CHALLENGE: &str = "Bearer realm=\"vejas-reads\"";
+
 /// Does the request carry the human approval credential? Constant-time.
 pub(crate) fn approval_authorized(request: &tiny_http::Request) -> bool {
     approval_token().is_some_and(|tok| {
@@ -386,7 +466,13 @@ pub(crate) fn is_human_route(path: &str) -> bool {
 /// 8)? With `VEJAS_TOKEN`, the operator's credential, or the approval token,
 /// the person's. The agent reads it with `vejas_proposals`.
 pub(crate) fn queue_reader(request: &tiny_http::Request) -> bool {
-    approval_authorized(request) || write_token().is_some_and(|tok| bearer_authorized(request, &tok))
+    let presents = |token: &str| bearer_authorized(request, token);
+    queue_opens(write_token().as_deref(), presents, approval_authorized(request))
+}
+
+/// `queue_reader` on what the request carries, as `read_refused` takes it.
+pub(crate) fn queue_opens(write: Option<&str>, presents: impl Fn(&str) -> bool, approves: bool) -> bool {
+    approves || write.is_some_and(presents)
 }
 
 /// What `GET /proposals` answers without a credential in governed mode.
@@ -732,5 +818,68 @@ pub(crate) fn cluster_write_guard() -> Result<(), String> {
             .into())
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod read_door_tests {
+    use super::*;
+
+    fn refused(path: &str, sent: Option<&str>, approves: bool) -> bool {
+        read_refused(path, Some("r"), Some("w"), |t| sent == Some(t), approves)
+    }
+
+    #[test]
+    fn each_credential_that_reads_opens_and_no_other() {
+        for path in ["/topology", "/events", "/proposals", "/api/openapi.json", "/metrics"] {
+            assert!(refused(path, None, false), "{path}");
+            assert!(refused(path, Some("wrong"), false), "{path}");
+            assert!(!refused(path, Some("r"), false), "{path}");
+            assert!(!refused(path, Some("w"), false), "{path}");
+            assert!(!refused(path, None, true), "{path}");
+        }
+    }
+
+    #[test]
+    fn three_paths_stay_open_and_any_other_is_closed() {
+        for path in ["/healthz", "/", "/panel"] {
+            assert!(!refused(path, None, false), "{path}");
+        }
+        for path in ["/nowhere", "/healthz/", "/healthz/x", "/panel/x", "//", ""] {
+            assert!(refused(path, None, false), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn without_a_read_token_nothing_is_refused() {
+        assert!(!read_refused("/topology", None, Some("w"), |_| false, false));
+        assert!(!read_refused("/topology", None, None, |_| false, false));
+    }
+
+    #[test]
+    fn a_governed_queue_stays_stricter() {
+        let reader = |t: &str| t == "r";
+        assert!(!read_refused("/proposals", Some("r"), Some("w"), reader, false));
+        assert!(!queue_opens(Some("w"), reader, false));
+        assert!(queue_opens(Some("w"), |t| t == "w", false));
+        assert!(queue_opens(Some("w"), |_| false, true));
+    }
+
+    #[test]
+    fn a_start_is_refused_for_each_setting_that_cannot_hold() {
+        let (w, a, g) = (Some("w"), Some("a"), Some("g"));
+        assert_eq!(read_token_refusal(None, None, None, None, true), None);
+        assert_eq!(read_token_refusal(Some("r"), w, a, g, false), None);
+        assert_eq!(read_token_refusal(Some("r"), w, None, None, false), None);
+        for (read, write, public, said) in [
+            ("r", None, false, "VEJAS_TOKEN is not"),
+            ("w", w, false, "and VEJAS_TOKEN are equal"),
+            ("a", w, false, "and VEJAS_APPROVAL_TOKEN are equal"),
+            ("g", w, false, "and VEJAS_AGENT_TOKEN are equal"),
+            ("r", w, true, "the public mode is on"),
+        ] {
+            let why = read_token_refusal(Some(read), write, a, g, public).unwrap();
+            assert!(why.contains(said) && why.contains("ADR-0048"), "{why}");
+        }
     }
 }
