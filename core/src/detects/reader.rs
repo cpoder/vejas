@@ -1,7 +1,7 @@
 //! The reader of an attempt: the thread that pulls the unit's messages.
 
 use super::*;
-use vejas_connector::Host as _;
+use vejas_connector::{left, Host as _};
 
 /// What reads for an attempt, for as long as it is kept.
 pub(super) struct Reading {
@@ -174,6 +174,24 @@ pub(super) fn read(
     // waited for, before the attempt ends, so that no reader of the
     // unit pulls once its supervisor has exited.
     let mut _readers = Vec::new();
+    // A rule without state keeps what it took and did not ack until it comes
+    // again; one with state reads the stream again from its own place, and
+    // says its own losses.
+    let kept = if stateful {
+        left::forget(&handle.spec.name);
+        None
+    } else {
+        let url = vejas_connector::bus_url!();
+        let kept = left::of(&url, stream, &handle.spec.name, unit.version, left::Kind::Rule);
+        // each subject through a consumer of its own where the unit has one
+        let own = crate::units::reads(&handle.spec);
+        let through = |subject: &String| {
+            let one = vejas_connector::durable::of_subject(&own, subject);
+            (subject.clone(), if begun.read.contains(&one) { one } else { own.clone() })
+        };
+        kept.reads(&unit.filters.iter().map(through).collect::<Vec<_>>());
+        Some(kept)
+    };
     if !consumes {
         _no_reader = Some(tx.clone());
     }
@@ -181,6 +199,10 @@ pub(super) fn read(
         let sub = js
             .pull_durable(&stream, consumer, None)
             .map_err(|e| format!("{consumer}: {e}"))?;
+        let sub = match &kept {
+            Some(kept) => sub.kept_for(kept),
+            None => sub,
+        };
         // A stateless unit shares its consumer: other instances take some
         // of its deliveries.
         let mut in_order = stateful.then(|| InOrder::new(unit, begun));

@@ -84,11 +84,16 @@ After, when the stream let go of messages that the unit was not given, at once,
 then every ten minutes at most while it goes on:
 
 ```text
-[vejas] flow:orders: the stream let go of messages that waited for it, stored from 2026-12-18T08:01:00Z to 2026-12-18T09:30:00Z: they are lost to it
+[vejas] flow:orders: the stream let go of messages that waited for it, stored from 2026-12-18T08:01:00Z to 2026-12-18T09:30:00Z: they are lost to it, 1200 of them at least
 ```
 
 A unit that is slower than what comes, and goes on with later messages, is said
 too: `vejas_unit_unread_let_go_total` grows at the looks that see it.
+
+The number is what waited for the unit at a look and, at the next, was neither
+given to it nor waiting still. It is a lower bound: a copy that another instance
+took counts as a message given, and 1 is said when all that is known is that the
+unit was given a later message than one that waited.
 
 Both are [events on `vx.dlq.events`](dlq-replay.md#being-told) too.
 
@@ -117,17 +122,18 @@ In `/metrics`:
   of while the bus was not reached, at most.
 
 In `/topology`, each unit has `waits_since`, null when nothing waits, and
-`let_go`, the last loss seen since the start as `{"from", "to"}`, or null. With
+`let_go`, the last loss seen since the start as `{"from", "to", "messages"}`, or
+null. With
 no limit on the stream, none of this is there.
 
 What to know when you read them:
 
 - A message that a unit has in hand is not lost when the stream lets go of it:
-  the unit has it. Only what it was not given counts. A message in hand is in
-  the runtime's memory: one that the stream let go of meanwhile is a dead letter
-  if its flow or sink stops before it runs or sends it, and is lost if the
-  runtime is killed. The line said at half of the age limit is the warning for
-  it.
+  the unit has it. Only what it was not given counts. What it was given and
+  does not ack is kept until the bus gives it again, and is a [dead
+  letter](dlq-replay.md#when-the-stream-lets-go-first) if the stream lets go of
+  it first. It is in the runtime's memory, so it is lost if the runtime is
+  killed: the line said at half of the age limit is the warning for it.
 - A consumer that no declared unit has, one of a unit that was removed or
   switched off, goes by its own name (`flow_orders` for `flow:orders`). A
   consumer that a unit keeps for a subject that it reads no more is counted with that unit;
@@ -136,10 +142,6 @@ What to know when you read them:
   (`vejas_detect_aged_out_total`), so only its `waiting` is said here.
 - A loss is seen from one look to the next: what goes while no runtime runs is
   not said. A purge of the stream counts as letting go.
-- A message that a unit gives back to the bus, and that the stream would let go
-  of before the bus gives it again, is a dead letter. When that is, the runtime
-  estimates from the pace of what the unit has in hand
-  ([DLQ](dlq-replay.md#when-the-stream-lets-go-first)).
 
 ## Traces — OTLP
 

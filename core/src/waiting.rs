@@ -7,6 +7,7 @@
 use super::*;
 use std::sync::MutexGuard;
 use vejas_connector::clock::iso8601_utc;
+use vejas_connector::copies;
 use vejas_connector::durable::is_of_subject;
 use vejas_connector::names;
 
@@ -44,6 +45,14 @@ struct Consumer {
     pending: u64,
     /// The number of its last delivery, from 1.
     number: u64,
+    /// The subjects it takes: none for all.
+    filters: Vec<String>,
+    /// The delivery numbers of the copies that this process took, up to
+    /// `number`.
+    copies: Vec<u64>,
+    /// How many of its subjects came after all that waited at the last look,
+    /// asked before the consumer was read.
+    came_after: Option<u64>,
 }
 
 /// What a look keeps of a consumer that messages wait for.
@@ -58,21 +67,42 @@ struct Waited {
     /// The stream's last sequence once the consumer was read: none that
     /// waited is past it.
     last: u64,
+    filters: Vec<String>,
 }
 
 /// Of the messages that waited at a look, how many at least were never given,
-/// by the count: each was delivered since, or waits still, or neither. `now` is
+/// by the count: each was given since, or waits still, or neither. `now` is
 /// the same consumer at the next look, `first_seq` the stream's first message
-/// before it was read. A redelivery counts as a delivery, which only lowers
-/// this.
+/// before it was read. What is not known only lowers this: a copy that another
+/// instance took counts as a message given.
 fn never_given(was: &Waited, now: &Consumer, first_seq: u64) -> u64 {
     // nothing left the stream past what it had been given
     if first_seq <= was.given + 1 {
         return 0;
     }
     let Some(delivered) = now.number.checked_sub(was.number) else { return 0 };
-    let still = now.pending.min(was.last.saturating_sub(now.given.max(first_seq - 1)));
-    was.pending.saturating_sub(delivered).saturating_sub(still)
+    let copies = now.copies.iter().filter(|&&copy| copy > was.number).count() as u64;
+    // none once it was given the last of them
+    let room = was.last.saturating_sub(now.given.max(first_seq - 1));
+    let still = now.pending.saturating_sub(now.came_after.unwrap_or(0)).min(room);
+    was.pending.saturating_sub(delivered.saturating_sub(copies)).saturating_sub(still)
+}
+
+/// What was seen of a loss: the first and last time it is certain of, and how
+/// many messages at least went.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Loss {
+    from: i64,
+    to: i64,
+    messages: u64,
+}
+
+impl Loss {
+    /// One loss that covers both: `messages` adds up.
+    fn and(self, other: Loss) -> Loss {
+        let messages = self.messages.saturating_add(other.messages);
+        Loss { from: self.from.min(other.from), to: self.to.max(other.to), messages }
+    }
 }
 
 #[derive(Default)]
@@ -80,10 +110,10 @@ struct Unit {
     since: Option<i64>,
     /// Said to have waited long, and something still does.
     long: bool,
-    /// The last loss seen: the first and last time it is certain of.
-    let_go: Option<(i64, i64)>,
+    /// The last loss seen.
+    let_go: Option<Loss>,
     looks_that_saw: u64,
-    unsaid: Option<(i64, i64)>,
+    unsaid: Option<Loss>,
     said: Option<Instant>,
 }
 
@@ -109,7 +139,7 @@ struct Looks {
 #[derive(Debug, PartialEq)]
 enum Event {
     Waiting { unit: String, since: i64 },
-    LetGo { unit: String, from: i64, to: i64 },
+    LetGo { unit: String, loss: Loss },
     Unseen { from: i64, to: i64, messages: u64 },
 }
 
@@ -133,6 +163,13 @@ impl Looks {
         })
     }
 
+    /// The consumers of which the next look asks what came after what waited:
+    /// those that the stream, `now`, let go of something past.
+    fn gone_past(&self, now: &bus::StreamState) -> Vec<(String, Vec<String>, u64)> {
+        let past = self.undelivered.iter().filter(|(_, was)| now.first_seq > was.given + 1);
+        past.map(|(name, was)| (name.clone(), was.filters.clone(), was.last + 1)).collect()
+    }
+
     /// Take in what the stream and its consumers are now, and give what there
     /// is to say.
     fn look(
@@ -151,7 +188,7 @@ impl Looks {
         let before = std::mem::take(&mut self.undelivered);
         self.units.values_mut().for_each(|unit| unit.since = None);
         // one loss a look for a unit, whatever says it
-        let mut lost: BTreeMap<&str, (i64, i64)> = BTreeMap::new();
+        let mut lost: BTreeMap<&str, Loss> = BTreeMap::new();
         for consumer in read {
             let unit = self.units.entry(consumer.unit.clone()).or_default();
             unit.since = unit.since.into_iter().chain(consumer.since).min();
@@ -164,26 +201,26 @@ impl Looks {
                 };
                 let first = first.filter(|_| was.seq < stream.first_seq);
                 // and the count says it of those behind `seq`
-                let counted = (never_given(was, consumer, stream.first_seq) > 0)
-                    .then(|| after.first_stored.unwrap_or(was.stored));
-                for to in first.into_iter().chain(counted) {
-                    let (from, until) = lost.entry(&consumer.unit).or_insert((was.stored, was.stored));
-                    *from = (*from).min(was.stored);
-                    *until = (*until).max(to);
+                let counted = never_given(was, consumer, stream.first_seq);
+                let behind = (counted > 0).then(|| after.first_stored.unwrap_or(was.stored));
+                if let Some(to) = first.into_iter().chain(behind).max() {
+                    // the first delivery alone says that one went
+                    let loss = Loss { from: was.stored, to: to.max(was.stored), messages: counted.max(1) };
+                    lost.entry(&consumer.unit).and_modify(|seen| *seen = seen.and(loss)).or_insert(loss);
                 }
             }
             if let Some((seq, stored)) = consumer.undelivered {
                 let (made, pending, number, given) = (consumer.made.clone(), consumer.pending, consumer.number, consumer.given);
-                let waited = Waited { made, seq, stored, pending, number, given, last: after.last_seq };
+                let filters = consumer.filters.clone();
+                let waited = Waited { made, seq, stored, pending, number, given, last: after.last_seq, filters };
                 self.undelivered.insert(consumer.name.clone(), waited);
             }
         }
-        for (name, (from, to)) in lost {
+        for (name, loss) in lost {
             let Some(unit) = self.units.get_mut(name) else { continue };
-            unit.let_go = Some((from, to));
+            unit.let_go = Some(loss);
             unit.looks_that_saw += 1;
-            let (since, until) = unit.unsaid.unwrap_or((from, to));
-            unit.unsaid = Some((since.min(from), until.max(to)));
+            unit.unsaid = Some(unit.unsaid.map_or(loss, |unsaid| unsaid.and(loss)));
         }
         self.units.retain(|name, unit| unit.looks_that_saw > 0 || read.iter().any(|c| &c.unit == name));
         let half = i64::try_from(stream.max_age.as_nanos() / 2).unwrap_or(i64::MAX);
@@ -195,8 +232,8 @@ impl Looks {
             }
             unit.long = long.is_some();
             if unit.said.is_none_or(|said| at.saturating_duration_since(said) >= SAY_EVERY) {
-                if let Some((from, to)) = unit.unsaid.take() {
-                    events.push(Event::LetGo { unit: name.clone(), from, to });
+                if let Some(loss) = unit.unsaid.take() {
+                    events.push(Event::LetGo { unit: name.clone(), loss });
                     unit.said = Some(at);
                 }
             }
@@ -235,13 +272,23 @@ fn units_of(all: &[Value], declared: &[(String, String)]) -> HashMap<String, Opt
 /// first new delivery after it.
 type Asked = BTreeMap<String, bus::Subscription>;
 
-/// The durable consumers of `stream`, with what waits for each, and what the
-/// last look heard of what it `asked`.
+/// Of the consumers of [`Looks::gone_past`], how many messages of their
+/// subjects came after what waited. Asked before the consumers are read: what
+/// comes between the two makes a loss smaller, never made up.
+fn came_after(js: &bus::JetStream, stream: &str, state: &bus::StreamState) -> BTreeMap<String, u64> {
+    // not under the lock while the bus answers
+    let due = seen().as_ref().map(|looks| looks.gone_past(state)).unwrap_or_default();
+    due.into_iter().filter_map(|(name, filters, start)| Some((name, js.pending_from(stream, &filters, start).ok()?))).collect()
+}
+
+/// The durable consumers of `stream`, with what waits for each, what came
+/// after, and what the last look heard of what it `asked`.
 fn read(
     js: &bus::JetStream,
     stream: &str,
     registry: &Registry,
     asked: &mut Asked,
+    came_after: &BTreeMap<String, u64>,
 ) -> Result<(Vec<Consumer>, Asked), String> {
     let all = js.consumers(stream)?;
     let declared: Vec<(String, String)> = registry
@@ -268,10 +315,8 @@ fn read(
             .max(floor)
             .max(count(&info["config"]["opt_start_seq"]).saturating_sub(1));
         let pending = count(&info["num_pending"]);
-        let mut filters = bus::filters_of(&info["config"]);
-        if filters.is_empty() {
-            filters.push(">".to_string());
-        }
+        let own = bus::filters_of(&info["config"]);
+        let filters = if own.is_empty() { vec![">".to_string()] } else { own.clone() };
         let first_after = |seq: u64| -> Result<Option<(u64, i64)>, String> {
             let mut first: Option<(u64, i64)> = None;
             for filter in &filters {
@@ -300,7 +345,10 @@ fn read(
         }
         let first_given = asked.get_mut(name).and_then(bus::Subscription::acked);
         let number = count(&info["delivered"]["consumer_seq"]);
-        read.push(Consumer { name: name.to_string(), unit, given, since, undelivered, made, first_given, pending, number });
+        let copies = copies::taken(name, &made, number);
+        let came_after = came_after.get(name).copied();
+        let name = name.to_string();
+        read.push(Consumer { name, unit, given, since, undelivered, made, first_given, pending, number, filters: own, copies, came_after });
     }
     Ok((read, asks))
 }
@@ -332,14 +380,15 @@ fn say(js: &bus::JetStream, stream: &str, state: &bus::StreamState, event: Event
             said["gone_at"] = goes.into();
             ("waiting", Some(unit), since)
         }
-        Event::LetGo { unit, from, to } => {
+        Event::LetGo { unit, loss: Loss { from, to, messages } } => {
             eprintln!(
-                "[vejas] {unit}: the stream let go of messages that waited for it, stored from {} to {}: they are lost to it",
+                "[vejas] {unit}: the stream let go of messages that waited for it, stored from {} to {}: they are lost to it, {messages} of them at least",
                 iso(from),
                 iso(to)
             );
             said["from"] = iso(from).into();
             said["to"] = iso(to).into();
+            said["messages"] = messages.into();
             ("let_go", Some(unit), from)
         }
     };
@@ -410,10 +459,11 @@ pub(crate) fn watch_what_waits(registry: &Registry) {
                 }
                 pause = every(state.max_age, held.map(|first| Duration::from_nanos(now.saturating_sub(first).max(0) as u64)));
                 looked = None;
+                copies::note_while(limited);
                 if !limited {
                     *seen() = None;
                     asked.clear();
-                } else if let Ok((consumers, asks)) = read(js, stream, registry, &mut asked) {
+                } else if let Ok((consumers, asks)) = read(js, stream, registry, &mut asked, &came_after(js, stream, &state)) {
                     // read again: past all that waited for what was read
                     if let Ok(Some(after)) = js.stream_fill(stream) {
                         reach(js, stream, &after.state, planned);
@@ -450,7 +500,8 @@ pub(crate) fn say_what_waits(entry: &mut Value, name: &str) {
     if let Some(looks) = &*seen() {
         let unit = looks.units.get(name);
         entry["waits_since"] = json!(unit.and_then(|u| u.since).map(iso));
-        entry["let_go"] = json!(unit.and_then(|u| u.let_go).map(|(from, to)| json!({"from": iso(from), "to": iso(to)})));
+        let let_go = unit.and_then(|u| u.let_go);
+        entry["let_go"] = json!(let_go.map(|Loss { from, to, messages }| json!({"from": iso(from), "to": iso(to), "messages": messages})));
     }
 }
 
@@ -499,7 +550,13 @@ mod tests {
         let since = undelivered.map(|(_, at)| at);
         let (made, first_given) = (String::new(), None);
         let (pending, number) = (0, 0);
-        [Consumer { name: "flow_a".into(), unit: "flow:a".into(), given, since, undelivered, made, first_given, pending, number }]
+        let (filters, copies, came_after) = (Vec::new(), Vec::new(), None);
+        [Consumer { name: "flow_a".into(), unit: "flow:a".into(), given, since, undelivered, made, first_given, pending, number, filters, copies, came_after }]
+    }
+
+    /// The event of a loss, its times in seconds.
+    fn lost(from: i64, to: i64, messages: u64) -> Event {
+        Event::LetGo { unit: "flow:a".into(), loss: Loss { from: from * S, to: to * S, messages } }
     }
 
     /// A look at a stream that does not move while it is read.
@@ -526,14 +583,13 @@ mod tests {
         let (mut looks, at) = (Looks::default(), Instant::now());
         // a limit in messages, with no age
         look(&mut looks, &stream(1, Some(10 * S), 0), &consumer(0, Some((1, 10))), 0, at);
-        let lost = |from, to| Event::LetGo { unit: "flow:a".into(), from: from * S, to: to * S };
-        assert_eq!(look(&mut looks, &stream(5, Some(14 * S), 0), &consumer(0, Some((5, 14))), 0, at), [lost(10, 14)]);
+        assert_eq!(look(&mut looks, &stream(5, Some(14 * S), 0), &consumer(0, Some((5, 14))), 0, at), [lost(10, 14, 1)]);
         assert_eq!(look(&mut looks, &stream(7, Some(16 * S), 0), &consumer(0, Some((7, 16))), 0, at), []);
         // nothing left in the stream: certain of the one seen alone
         assert_eq!(look(&mut looks, &stream(101, None, 0), &consumer(0, None), 0, at), []);
-        assert_eq!(look(&mut looks, &stream(101, None, 0), &consumer(0, None), 0, at + SAY_EVERY), [lost(14, 16)]);
+        assert_eq!(look(&mut looks, &stream(101, None, 0), &consumer(0, None), 0, at + SAY_EVERY), [lost(14, 16, 2)]);
         let unit = &looks.units["flow:a"];
-        assert_eq!((unit.looks_that_saw, unit.let_go), (3, Some((16 * S, 16 * S))));
+        assert_eq!((unit.looks_that_saw, unit.let_go), (3, Some(Loss { from: 16 * S, to: 16 * S, messages: 1 })));
     }
 
     #[test]
@@ -559,7 +615,7 @@ mod tests {
             now[0].made = made.into();
             look(&mut looks, &stream(first_seq, Some(20 * S), 100), &now, 0, at)
         };
-        let lost = |to| vec![Event::LetGo { unit: "flow:a".into(), from: 10 * S, to: to * S }];
+        let lost = |to| vec![lost(10, to, 1)];
         assert_eq!(look(5, 9, Some((7, 30)), ""), lost(30), "given a later one, and 3 is gone");
         assert_eq!(look(5, 9, Some((3, 10)), ""), [], "given it");
         assert_eq!(look(3, 9, Some((7, 30)), ""), [], "3 is in the stream still");
@@ -568,27 +624,59 @@ mod tests {
         assert_eq!(look(5, 2, None, ""), lost(20), "given nothing since");
     }
 
+    /// What [`never_given`] says: at the first look the messages that wait,
+    /// the last delivery, the message given last and the stream's last; at the
+    /// next the stream's first, what waits, the last delivery, the message
+    /// given last, the copies and what came after the first look's last.
+    type Then<'a> = (u64, u64, u64, u64, &'a [u64], Option<u64>);
+    fn never((pending, number, given, last): (u64, u64, u64, u64), then: Then) -> u64 {
+        let was = Waited { made: String::new(), seq: given + 1, stored: 0, pending, number, given, last, filters: Vec::new() };
+        let (first_seq, then_pending, then_number, then_given, copies, came_after) = then;
+        let [mut now] = consumer(then_given, None);
+        (now.pending, now.number, now.copies, now.came_after) = (then_pending, then_number, copies.to_vec(), came_after);
+        never_given(&was, &now, first_seq)
+    }
+
     #[test]
     fn what_the_count_says_was_never_given() {
-        // at the first look: messages that wait, the last delivery, the
-        // message given last, the stream's last
-        let never = |(pending, number, given, last), (first_seq, then_pending, then_number, then_given)| {
-            let was = Waited { made: String::new(), seq: given + 1, stored: 0, pending, number, given, last };
-            let [mut now] = consumer(then_given, None);
-            (now.pending, now.number) = (then_pending, then_number);
-            never_given(&was, &now, first_seq)
-        };
         // a burst takes the place of all that waited
-        assert_eq!(never((6000, 2000, 2000, 8000), (20_001, 8000, 2100, 2100)), 5900, "a burst");
+        assert_eq!(never((6000, 2000, 2000, 8000), (20_001, 8000, 2100, 2100, &[], None)), 5900, "a burst");
         // all that waited was given, and what was given left
-        assert_eq!(never((10, 90, 90, 100), (100, 5, 100, 100)), 0, "caught up at the edge");
-        assert_eq!(never((10, 90, 90, 100), (100, 0, 130, 101)), 0, "redeliveries");
-        assert_eq!(never((10, 90, 90, 100), (91, 10, 90, 90)), 0, "nothing left past what it had");
-        // other subjects between: only what cannot wait or have been given
-        assert_eq!(never((50, 0, 0, 1000), (901, 50, 0, 0)), 0, "they may all wait still");
-        assert_eq!(never((50, 0, 0, 1000), (981, 50, 0, 0)), 30, "20 sequences are left");
-        assert_eq!(never((10, 90, 90, 100), (101, 0, 90, 90)), 10, "a purge");
-        assert_eq!(never((10, 90, 90, 100), (101, 0, 4, 94)), 0, "deliveries counted from before");
+        assert_eq!(never((10, 90, 90, 100), (100, 5, 100, 100, &[], None)), 0, "caught up at the edge");
+        assert_eq!(never((10, 90, 90, 100), (100, 0, 130, 101, &[], None)), 0, "redeliveries, none noted");
+        assert_eq!(never((10, 90, 90, 100), (91, 10, 90, 90, &[], None)), 0, "nothing left past what it had");
+        // what came after is not known: only what cannot wait or have been given
+        assert_eq!(never((50, 0, 0, 1000), (901, 50, 0, 0, &[], None)), 0, "they may all wait still");
+        assert_eq!(never((50, 0, 0, 1000), (981, 50, 0, 0, &[], None)), 30, "20 sequences are left");
+        assert_eq!(never((10, 90, 90, 100), (101, 0, 90, 90, &[], None)), 10, "a purge");
+        assert_eq!(never((10, 90, 90, 100), (101, 0, 4, 94, &[], None)), 0, "deliveries counted from before");
+    }
+
+    #[test]
+    fn what_came_after_and_the_copies_are_not_what_waited() {
+        // 100 waited at sequences up to 1000, others' messages among them; 40
+        // went, and 500 of the unit came since
+        let was = (100, 10, 100, 1000);
+        assert_eq!(never(was, (601, 560, 10, 100, &[], None)), 0, "not asked: they pass for what waits");
+        assert_eq!(never(was, (601, 560, 10, 100, &[], Some(500))), 40);
+        // 7 of the deliveries since were copies, one of them taken before
+        assert_eq!(never(was, (601, 560, 20, 620, &[9, 11, 12, 13, 14, 15, 16, 17], Some(500))), 37);
+        assert_eq!(never(was, (601, 560, 17, 620, &[], Some(500))), 33, "copies not noted count as given");
+        // given `last` or later, what waits is none of those
+        assert_eq!(never(was, (601, 30, 70, 1000, &[], Some(30))), 40, "given the last of them");
+        assert_eq!(never(was, (1101, 200, 120, 1200, &[], Some(500))), 0, "110 deliveries");
+        // what came between the question and the listing is in what waits
+        assert_eq!(never(was, (601, 570, 10, 100, &[], Some(500))), 30);
+        assert_eq!(never(was, (601, 700, 10, 100, &[], Some(500))), 0, "never made up");
+        assert_eq!(never(was, (601, 599, 10, 100, &[], Some(500))), 1, "a loss of one");
+    }
+
+    #[test]
+    fn a_look_asks_what_came_after_only_of_what_the_stream_let_go_past() {
+        let mut looks = Looks::default();
+        look(&mut looks, &stream(1, Some(0), 100), &consumer(4, Some((5, 1))), 0, Instant::now());
+        assert_eq!(looks.gone_past(&stream(5, None, 100)), []);
+        assert_eq!(looks.gone_past(&stream(6, None, 100)), [("flow_a".to_string(), Vec::new(), 101)]);
     }
 
     #[test]
@@ -608,7 +696,8 @@ mod tests {
         let mut now = two("", 0);
         now.iter_mut().for_each(|one| (one.given, one.number) = (4, 2));
         let events = looks.look(&stream(101, None, 0), &stream(101, Some(30 * S), 0), &now, 0, at);
-        assert_eq!(events, [Event::LetGo { unit: "flow:a".into(), from: 10 * S, to: 30 * S }]);
+        // five waited for each and two were delivered
+        assert_eq!(events, [lost(10, 30, 6)]);
         assert_eq!(looks.units["flow:a"].looks_that_saw, 1);
         look(&mut looks, &stream(101, None, 0), &two("", 5), 0, at);
         assert_eq!(look(&mut looks, &stream(901, None, 0), &two("again", 0), 0, at), []);
