@@ -162,7 +162,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             .remove(0);
             // what it takes and does not ack is kept until it comes again
             let kept = left::of(&vejas_connector::bus_url!(), &stream, &handle.spec.name, &flow_version, left::Kind::Flow);
-            kept.reads(wanted);
+            kept.reads(&[(source.clone(), durable.clone())]);
             let sub = js.pull_durable(&stream, &durable, Some(&source))?.kept_for(&kept);
             // A clean stop of the process waits for this attempt to end.
             let _owing = Owing::new(&handle.spec.name);

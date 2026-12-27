@@ -339,7 +339,7 @@ impl Ctx {
         let wanted = [subject.to_string()];
         let name = placed(&js, &self.stream, &self.name, &self.durable(), subject, &self.load)?;
         let left = left::of(&self.nats_url, &self.stream, &self.name, "", left::Kind::Sink);
-        left.reads(&wanted);
+        left.reads(&[(subject.to_string(), name.clone())]);
         let sub = js.pull_durable(&self.stream, &name, Some(subject))?.kept_for(&left);
         self.host.reads(&self.name, &wanted);
         eprintln!("[{}] consuming {subject}", self.name);
@@ -674,6 +674,7 @@ impl<'a> Hand<'a> {
             }
             // a copy of one in hand, made while the bus was away
             if self.queue.iter().any(|p| p.mark == mark) {
+                msg.done();
                 return;
             }
         }
@@ -1232,6 +1233,7 @@ mod live {
     use serde_json::json;
 
     use super::{Became, Failed, Hand, Settled};
+    use crate::left;
     use crate::bus::live::Server;
     use crate::durable;
     use crate::bus::{Discard, StreamConfig};
@@ -1536,6 +1538,28 @@ mod live {
             let letter: serde_json::Value = serde_json::from_slice(&letter.data).unwrap();
             assert_eq!(letter["original_subject"], format!("{root}.a.b"), "batched: {batched}");
         }
+    }
+
+    // The bus can give a message again while the sink has it in hand: the
+    // copy is dropped, and is not one that the sink left.
+    #[test]
+    #[ignore]
+    fn consumer_copy_of_a_message_in_hand_is_not_kept() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let server = Server::start();
+        let ctx = sink(&server, "copy_t", json!({}), &Arc::new(AtomicBool::new(true)), &Arc::default());
+        let js = ctx.jetstream().unwrap();
+        js.create_pull_consumer("VEJAS", "copy_t", &["vx.copy.in".into()], Duration::from_secs(30), None).unwrap();
+        let left = left::of(&ctx.nats_url, "VEJAS", &ctx.name, "", left::Kind::Sink);
+        let puller = js.pull_durable("VEJAS", "copy_t", None).unwrap().kept_for(&left);
+        js.publish("vx.copy.in", "one").unwrap();
+        let next = || puller.round_within(1, Duration::from_secs(2)).unwrap().next().expect("the message");
+        let mut hand = Hand::new(&ctx, &js, "copy_t", "vx.copy.in", Sends::Body, None);
+        let first = next();
+        first.keeper().nak().unwrap();
+        hand.add(first);
+        hand.add(next());
+        assert_eq!((hand.queue.len(), left.has_entries()), (1, false));
     }
 
     // A message whose letter is written comes again, as when its ack is lost:

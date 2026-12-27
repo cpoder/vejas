@@ -20,13 +20,22 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - A message that a flow, a sink or a rule without state was given and did not
   ack is kept in memory until the bus gives it again. If the stream lets go of
   it first, it is a dead letter, whose error says so: after a failure, a
-  burst, a cut of the bus, or a stop. The runtime keeps 16 MiB of payloads at
-  most; past that the loss is a line of the log.
+  burst, a cut of the bus, or a stop. A unit whose file is renamed takes what
+  is kept to its new name; a removed unit's is kept for a minute. The runtime
+  keeps 16 MiB of payloads and headers at most; past that the loss is a line of
+  the log, and so is, with its count, what is still kept at a stop.
 - An `oauth-poll` unit reads `failing` while an endpoint or an `EXPAND` leaves
   something out (a page over what the bus takes, missing details, `MAX_PAGES`),
   until a turn of it leaves nothing out.
 - A rule that has not ended when the time of a stop is over says what its engine
   lost last on the log.
+- **A bus of three servers.** A runtime moves to another server 20 to 30 s after
+  the last word of one whose machine vanished. A lease is kept through answers
+  that say nothing of its key, as while the bus elects a leader: its renewal is
+  tried again every second until its deadline. A rule with state finds its
+  snapshots by the names that the bucket's leader gives. The
+  [clustering guide](https://vejas.dev/docs/guides/clustering.html) says how to
+  run on three servers.
 
 ## [0.9.1] — 2026-12-26
 

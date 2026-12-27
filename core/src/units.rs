@@ -869,7 +869,8 @@ pub(crate) fn forget_removed(registry: &Registry) {
         let gone = handle.removed.load(Ordering::SeqCst) && handle.exited.within(Duration::ZERO);
         if gone {
             health::forget(name);
-            vejas_connector::left::forget(name);
+            // one that was stopped before its file went had no run to end
+            vejas_connector::left::removed(name);
         }
         !gone
     });
@@ -955,7 +956,7 @@ fn start_proc_at(registry: &Registry, spec: Spec, root: &Path, at: Option<Instan
     let supervised = handle.clone();
     let exits = Exits(handle.clone());
     let spawned = thread::Builder::new().name(spec.name.clone()).spawn(move || {
-        let _exits = exits;
+        let exits = exits;
         after_the_runs_it_replaces(&handle, &before);
         // the removed run it was put back after has now said its last
         if put_back {
@@ -965,6 +966,12 @@ fn start_proc_at(registry: &Registry, spec: Spec, root: &Path, at: Option<Instan
             Kind::Flow => supervise_vjs(handle, root),
             Kind::Connector => supervise_connector(handle, root),
             Kind::Detect => supervise_detect(handle, root),
+        }
+        // what it left and the stream let go of has its letter before the run
+        // that takes its place reads; at a stop of the process, `last_look`
+        if RUNNING.load(Ordering::SeqCst) {
+            let unit = &exits.0;
+            vejas_connector::left::run_ended(&unit.spec.name, unit.removed.load(Ordering::SeqCst));
         }
     });
     if let Err(e) = spawned {

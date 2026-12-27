@@ -183,7 +183,13 @@ pub(super) fn read(
     } else {
         let url = vejas_connector::bus_url!();
         let kept = left::of(&url, stream, &handle.spec.name, unit.version, left::Kind::Rule);
-        kept.reads(unit.filters);
+        // each subject through a consumer of its own where the unit has one
+        let own = crate::units::reads(&handle.spec);
+        let through = |subject: &String| {
+            let one = vejas_connector::durable::of_subject(&own, subject);
+            (subject.clone(), if begun.read.contains(&one) { one } else { own.clone() })
+        };
+        kept.reads(&unit.filters.iter().map(through).collect::<Vec<_>>());
         Some(kept)
     };
     if !consumes {

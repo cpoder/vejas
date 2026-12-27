@@ -208,9 +208,9 @@ pub fn snapshot_get(store: &bus::Objects, object: &str) -> Result<Option<Snapsho
 /// means, is left aside and said: it stands nowhere, no start restores it,
 /// and no holder deletes it.
 pub fn snapshot_heads(store: &bus::Objects, unit: &str) -> Result<Vec<Head>, String> {
-    let listed = store.list().map_err(|e| format!("snapshot list: {e}"))?;
+    let held = store.held(|name| of_unit(unit, name)).map_err(|e| format!("snapshot list: {e}"))?;
     let mut heads = Vec::new();
-    for entry in listed.iter().filter(|entry| of_unit(unit, &entry.name)) {
+    for entry in &held {
         if let Some(head) = head_in(&entry.name, &entry.metadata) {
             heads.push(head);
             continue;
@@ -247,7 +247,7 @@ pub fn snapshot_heads(store: &bus::Objects, unit: &str) -> Result<Vec<Head>, Str
 /// Nothing else says of such a one when its unit still ran.
 pub fn last_unread(store: &bus::Objects, unit: &str) -> Result<Option<u64>, String> {
     let mut last = None;
-    for entry in store.list().map_err(|e| format!("snapshot list: {e}"))?.iter().filter(|entry| of_unit(unit, &entry.name)) {
+    for entry in store.held(|name| of_unit(unit, name)).map_err(|e| format!("snapshot list: {e}"))? {
         match store.get(&entry.name) {
             Err(unread) if unread.for_good() => last = last.max(entry.stored),
             Err(e) => return Err(format!("snapshot get: {e}")),

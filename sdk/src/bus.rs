@@ -60,6 +60,13 @@ const SEND_WAIT: Duration = Duration::from_secs(5);
 /// How long a barrier may wait for its echo (the sync client's flush timeout).
 const BARRIER_WAIT: Duration = Duration::from_secs(10);
 
+/// How often the client asks a server that has said nothing whether it is
+/// there. It gives the connection up at the third ping with no answer, 20 to
+/// 30 s after the server's last word: a machine that vanishes closes nothing.
+/// Not less: a server frozen, or a link slow, for some seconds is not a server
+/// that is gone, and an ack wait is 30 s.
+const PING: Duration = Duration::from_secs(10);
+
 /// The answers of a stored batch awaited at a time. The JetStream context lends
 /// a permit to each publish that awaits its answer and takes it back once the
 /// answer is awaited: a batch that sent all its publishes before awaiting any
@@ -250,6 +257,7 @@ impl Link {
         let heard_refused = refusals.clone();
         let client = with_url_credentials(ConnectOptions::new(), &servers)
             .name("vejas-runtime")
+            .ping_interval(PING)
             .event_callback(move |event| {
                 let refusals = heard_refused.clone();
                 let shared_as = shared_as.clone();
@@ -1310,6 +1318,9 @@ pub struct Message {
     asked: Option<Moment>,
     /// Where it is kept if it is dropped unacked: set by a unit's puller.
     left: Option<Arc<Left>>,
+    /// When the stream that gave it was made, asked as a unit's puller got it
+    /// ([`Message::place`]).
+    pub(crate) made: Option<i64>,
     acked: AtomicBool,
     why: OnceLock<String>,
 }
@@ -1427,6 +1438,7 @@ impl Message {
             link,
             asked: None,
             left: None,
+            made: None,
             acked: AtomicBool::new(false),
             why: OnceLock::new(),
         }
@@ -1449,7 +1461,9 @@ impl Message {
     }
 
     /// It is done with: it is not kept as it is dropped, nor is a copy of it.
-    fn done(&self) {
+    /// For a copy of a message in hand, and for the delivery in hand that a
+    /// later one takes the place of.
+    pub fn done(&self) {
         if let Some(left) = &self.left {
             self.acked.store(true, Ordering::Relaxed);
             left.acked(self);
@@ -1960,7 +1974,9 @@ impl Puller {
     fn brought(&self, message: async_nats::Message) -> Message {
         let mut message = Message::new(message, self.link.clone());
         message.left = self.left.clone();
-        if self.left.is_some() {
+        if message.left.is_some() {
+            // asked now: the stream may be another by the time it is dropped
+            message.made = message.place().map(|(_, made, _)| made).filter(|&made| made > 0);
             crate::copies::brought(&message);
         }
         message
@@ -3034,6 +3050,28 @@ impl JetStream {
         }
     }
 
+    /// How many messages `stream` holds on each subject that `filter` takes, as
+    /// its leader says: a copy that is behind is not asked.
+    fn subject_counts(&self, stream: &str, filter: &str) -> Result<HashMap<String, u64>, String> {
+        let mut all = HashMap::new();
+        loop {
+            // the server gives 100,000 subjects at once at most
+            let asked = json!({"subjects_filter": filter, "offset": all.len()});
+            let info = self.api(format!("STREAM.INFO.{stream}"), asked.to_string().into())?;
+            let Some(page) = info["state"]["subjects"].as_object().filter(|page| !page.is_empty()) else { return Ok(all) };
+            all.extend(page.iter().map(|(subject, held)| (subject.clone(), held.as_u64().unwrap_or(0))));
+            if all.len() as u64 >= info["total"].as_u64().unwrap_or(0) {
+                return Ok(all);
+            }
+        }
+    }
+
+    /// The subjects that `filter` takes and `stream` holds a message on, as its
+    /// leader says ([`JetStream::subject_counts`]).
+    pub fn subjects_held(&self, stream: &str, filter: &str) -> Result<Vec<String>, String> {
+        Ok(self.subject_counts(stream, filter)?.into_keys().collect())
+    }
+
     /// Tests only: their own tests, and a connector's through the `test-support`
     /// feature. Nothing in a build that runs deletes a stream.
     #[cfg(any(test, feature = "test-support"))]
@@ -3851,6 +3889,8 @@ impl Kv {
 
     /// The writes of a key the bucket keeps, oldest first, its delete markers
     /// included: as many as the bucket's history keeps.
+    /// Just after a server's return it can lack entries, which the next look
+    /// gives.
     pub fn history(&self, key: &str) -> Result<Vec<KvRevision>, String> {
         let collect = async {
             let mut entries = self.store.history(key).await.map_err(|e| e.to_string())?;
@@ -4064,7 +4104,8 @@ impl Kv {
         Ok(KvWatch { watch })
     }
 
-    /// The keys that hold a value now.
+    /// The keys that hold a value now. Just after a server's return the listing
+    /// can lack one, which the next look gives.
     pub fn keys(&self) -> Result<Vec<String>, String> {
         let collect = async {
             let mut keys = self.store.keys().await.map_err(|e| e.to_string())?;
@@ -4077,7 +4118,8 @@ impl Kv {
         wait_for(BARRIER_WAIT, collect).unwrap_or_else(|| Err("timed out listing keys".into()))
     }
 
-    /// Every change to the bucket, starting with its current keys.
+    /// Every change to the bucket, starting with its current keys. Just after a
+    /// server's return it can lack one, which the next watch gives.
     pub fn watch_all(&self) -> Result<KvWatch, String> {
         let watch = wait(self.store.watch_with_history(">")).map_err(|e| e.to_string())?;
         Ok(KvWatch { watch })
@@ -4290,7 +4332,7 @@ pub enum KvWrite {
 
 // ───────────────────────── objects ─────────────────────────
 
-/// An object of a bucket, as [`Objects::list`] describes it.
+/// An object of a bucket, as [`Objects::held`] describes it.
 #[derive(Clone, Debug, Default)]
 pub struct ObjectEntry {
     pub name: String,
@@ -4359,20 +4401,25 @@ impl Objects {
             .map_err(|e| e.to_string())
     }
 
-    /// The objects the bucket holds, each with the metadata it was stored
-    /// with ([`Objects::put_with`]): one read of their descriptions, none of
-    /// their bytes.
-    pub fn list(&self) -> Result<Vec<ObjectEntry>, String> {
-        wait(async {
-            let mut list = in_time(self.store.list()).await?.map_err(|e| e.to_string())?;
-            let mut all = Vec::new();
-            while let Some(info) = in_time(list.next()).await? {
-                let info = info.map_err(|e| e.to_string())?;
+    /// The objects whose name `of` takes, each with the metadata it was stored
+    /// with ([`Objects::put_with`]): their descriptions are read, none of their
+    /// bytes. The bucket's leader names them. A listing is served by any copy of
+    /// the bucket, and one whose server has just come back lacks some, for good
+    /// to who decides on an absence. An error when a copy does not give one that
+    /// the leader named.
+    pub fn held(&self, of: impl Fn(&str) -> bool) -> Result<Vec<ObjectEntry>, String> {
+        let prefix = format!("$O.{}.M.", self.bucket);
+        let mut held = Vec::new();
+        for subject in self.js.subjects_held(&format!("OBJ_{}", self.bucket), &format!("{prefix}*"))? {
+            let Some(name) = subject.strip_prefix(&prefix).and_then(from_base64_url).filter(|name| of(name)) else { continue };
+            let info = wait(self.store.info(&name)).map_err(|e| format!("{name}: {e}"))?;
+            // the NATS client's own delete leaves a description, marked
+            if !info.deleted {
                 let stored = info.modified.and_then(|at| i64::try_from(at.unix_timestamp_nanos()).ok());
-                all.push(ObjectEntry { name: info.name, metadata: info.metadata, stored });
+                held.push(ObjectEntry { name, metadata: info.metadata, stored });
             }
-            Ok(all)
-        })
+        }
+        Ok(held)
     }
 
     /// Delete the object `name`, its description then its bytes. The NATS
@@ -4411,11 +4458,8 @@ impl Objects {
             Err(e) => return Err(failed(e.to_string())),
         };
         let subject = self.chunks_of(&object.info);
-        let stream = self
-            .js
-            .api(format!("STREAM.INFO.OBJ_{}", self.bucket), json!({"subjects_filter": subject}).to_string().into())
-            .map_err(failed)?;
-        let held = stream["state"]["subjects"][&subject].as_u64().unwrap_or(0);
+        let counts = self.js.subject_counts(&format!("OBJ_{}", self.bucket), &subject).map_err(failed)?;
+        let held = counts.get(&subject).copied().unwrap_or(0);
         let chunks = object.info.chunks as u64;
         // unless it was stored again since it was described: its bytes are others
         let nuid = object.info.nuid.clone();
@@ -4446,10 +4490,27 @@ async fn in_time<F: Future>(next: F) -> Result<F::Output, String> {
     timeout(NO_PROGRESS, next).await.map_err(|_| format!("no answer from the bus in {} s", NO_PROGRESS.as_secs()))
 }
 
+const BASE64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
 /// Base64 with the URL alphabet, padded: how a bucket writes an object's
 /// name in the subject of its description.
 fn base64_url(bytes: &[u8]) -> String {
-    base64_with(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", bytes)
+    base64_with(BASE64_URL, bytes)
+}
+
+/// The name that [`base64_url`] writes as `token`; None when it writes none so.
+fn from_base64_url(token: &str) -> Option<String> {
+    let mut name = Vec::with_capacity(token.len());
+    let (mut bits, mut held) = (0u32, 0);
+    for c in token.trim_end_matches('=').bytes() {
+        bits = bits << 6 | BASE64_URL.iter().position(|&digit| digit == c)? as u32;
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            name.push((bits >> held) as u8);
+        }
+    }
+    String::from_utf8(name).ok()
 }
 
 /// Base64, padded: how a dead letter holds bytes that are not text.
@@ -4470,6 +4531,14 @@ fn base64_with(alphabet: &[u8; 64], bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_objects_name_is_read_back_off_its_subject() {
+        for name in ["a", "ab", "abc", "detect:seq/41-00ff", "é?>ÿ"] {
+            assert_eq!(super::from_base64_url(&super::base64_url(name.as_bytes())).as_deref(), Some(name));
+        }
+        assert_eq!(super::from_base64_url("a+b="), None, "another alphabet");
+    }
+
     use super::*;
 
     #[test]
@@ -6194,26 +6263,50 @@ pub(crate) mod live {
         assert!(consumer_created(tagged[0]).is_some(), "{}", tagged[0]["created"]);
     }
 
-    /// An object store's objects, listed with the metadata each was stored
-    /// with, and one of them deleted.
+    /// The connection a consumer is read on gives up a server that says
+    /// nothing and closes nothing (SIGSTOP, as a machine that vanished), and
+    /// comes back once the server does.
     #[test]
     #[ignore]
-    fn objects_are_listed_with_their_metadata_and_deleted() {
+    fn consumer_connection_gives_up_a_server_that_says_nothing() {
+        let server = Server::start();
+        let url = server.url();
+        let _bus = connect(&url).unwrap();
+        server.freeze(true);
+        let frozen = Instant::now();
+        while away_since(&url).is_none() {
+            assert!(frozen.elapsed() < Duration::from_secs(35), "still taken for connected {:?} into the freeze", frozen.elapsed());
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        server.freeze(false);
+        let thawed = Instant::now();
+        while away_since(&url).is_some() {
+            assert!(thawed.elapsed() < Duration::from_secs(10), "not connected again {:?} after the server went on", thawed.elapsed());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// The objects of a store, each with the metadata it was stored with, those
+    /// of some names alone, and one of them deleted, here then by the NATS
+    /// client, which leaves its description.
+    #[test]
+    #[ignore]
+    fn objects_are_held_with_their_metadata_and_deleted() {
         let server = Server::start();
         let js = connect(&server.url()).unwrap().jetstream();
         let store = js.object_store("S").unwrap();
-        assert!(store.list().unwrap().is_empty(), "an empty store lists nothing");
+        assert!(store.held(|_| true).unwrap().is_empty(), "an empty store holds nothing");
         store.put("detect:seq", b"plain").unwrap();
         store.put_with("detect:seq/41-00ff", b"held", &[("vejas_seq", "12")]).unwrap();
         store.put("detect:other", b"another unit").unwrap();
         let names = |store: &Objects| {
-            let mut names: Vec<String> = store.list().unwrap().into_iter().map(|o| o.name).collect();
+            let mut names: Vec<String> = store.held(|_| true).unwrap().into_iter().map(|o| o.name).collect();
             names.sort();
             names
         };
         assert_eq!(names(&store), ["detect:other", "detect:seq", "detect:seq/41-00ff"]);
         let seq_of = |store: &Objects, name: &str| {
-            store.list().unwrap().into_iter().find(|o| o.name == name).and_then(|o| o.metadata.get("vejas_seq").cloned())
+            store.held(|held| held == name).unwrap().pop().and_then(|o| o.metadata.get("vejas_seq").cloned())
         };
         assert_eq!(seq_of(&store, "detect:seq/41-00ff").as_deref(), Some("12"));
         assert_eq!(seq_of(&store, "detect:seq"), None, "stored without");
@@ -6221,11 +6314,14 @@ pub(crate) mod live {
         store.put_with("detect:seq/41-00ff", b"later", &[("vejas_seq", "40")]).unwrap();
         assert_eq!(seq_of(&store, "detect:seq/41-00ff").as_deref(), Some("40"));
         store.delete("detect:seq").unwrap();
-        assert_eq!(names(&store), ["detect:other", "detect:seq/41-00ff"], "a deleted object is not listed");
+        assert_eq!(names(&store), ["detect:other", "detect:seq/41-00ff"], "a deleted object is not held");
         assert_eq!(store.get("detect:seq").unwrap(), None);
         assert_eq!(store.get("detect:seq/41-00ff").unwrap().as_deref(), Some(b"later".as_slice()));
         // and nothing is left of it: a description and one part for each of the two others
         assert_eq!(js.stream_state("OBJ_S").unwrap().messages, 4);
+        wait(store.store.delete("detect:other")).unwrap();
+        assert_eq!(js.subjects_held("OBJ_S", "$O.S.M.*").unwrap().len(), 2);
+        assert_eq!(names(&store), ["detect:seq/41-00ff"]);
     }
 
     /// An object whose bytes are gone is said so at once, and one the bucket
@@ -6251,7 +6347,7 @@ pub(crate) mod live {
         let asked = Instant::now();
         assert_eq!(store.get("detect:seq"), Err(Unread::Gone { held: 0, chunks }));
         assert!(asked.elapsed() < NO_PROGRESS, "known at once");
-        assert_eq!(store.list().unwrap().len(), 2, "it is still described");
+        assert_eq!(store.held(|_| true).unwrap().len(), 2, "it is still described");
         // one byte that is another one, in the only part of another
         store.put("detect:none", b"as it was stored").unwrap();
         let part = store.chunks_of(&wait(store.store.info("detect:none")).unwrap());
@@ -6261,7 +6357,7 @@ pub(crate) mod live {
         assert!(matches!(read, Unread::Damaged(_)) && read.for_good(), "{read}");
         store.delete("detect:seq").unwrap();
         assert_eq!(store.get("detect:seq"), Ok(None));
-        assert_eq!(store.list().unwrap().len(), 1);
+        assert_eq!(store.held(|_| true).unwrap().len(), 1);
     }
 
     /// Headers another client can write, and whether this one takes in a
