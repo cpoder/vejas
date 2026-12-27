@@ -19,10 +19,22 @@ vejas_flow_restarts{unit="order_sync"} 0
 Gauges (up, supervised units by kind, restarts per unit) come live from the
 supervision registry; the flow hot path adds counters and latency
 histograms. Point your Prometheus at the panel port and you have unit
-health, throughput, and error rate with no configuration.
+health, throughput, and error rate with no other setting on the runtime.
 `vejas_runs_held_bytes` is what the runs hold together, counted a MiB at a
 time, against `VEJAS_RUNS_MAX_BYTES`, and `vejas_runs_refused_total` counts
 the runs refused because of it, shown runs included.
+
+With `VEJAS_READ_TOKEN` set, `/metrics` asks for a credential (ADR-0048). Give
+Prometheus the read token, from a file that holds it alone:
+
+```yaml
+scrape_configs:
+  - job_name: vejas
+    static_configs:
+      - targets: ["vejas.example:8686"]
+    authorization:
+      credentials_file: /etc/prometheus/vejas-read-token
+```
 
 The agent's calls (`VEJAS_AGENT_TOKEN`) are counted by what became of them,
 refusals included, and each leaves a line in the log

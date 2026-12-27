@@ -7,6 +7,11 @@ answer with a didactic refusal pointing at the proposal queue. The agent's
 credential, `VEJAS_AGENT_TOKEN`, opens `/mcp` and nothing else: every other
 route answers it `403` (ADR-0045).
 
+The reads are open unless `VEJAS_READ_TOKEN` is set (ADR-0048). Then every `GET`
+and `HEAD` but `/healthz`, `/` and `/panel` asks for `Authorization: Bearer` with
+`VEJAS_READ_TOKEN` or `VEJAS_TOKEN`, or for the approval token. Without one the
+answer is `401`, with `WWW-Authenticate: Bearer realm="vejas-reads"`.
+
 A route that reads a JSON body answers 400, with the reason, to one that is
 not JSON, is cut, too long or too slow. An empty body is no body. Time travel
 and the canary need `candidate`, a golden case `flow` and `seq`.
@@ -38,6 +43,7 @@ is given as its start.
 | Header | On | Purpose |
 |---|---|---|
 | `Authorization: Bearer <token>` | every mutating route, and `/mcp` | Write protection, when `VEJAS_TOKEN` is set. `/mcp` takes `VEJAS_TOKEN` or `VEJAS_AGENT_TOKEN`, and in governed mode `VEJAS_AGENT_TOKEN` alone. |
+| `Authorization: Bearer <token>` | every `GET` and `HEAD` but `/healthz`, `/` and `/panel`, when `VEJAS_READ_TOKEN` is set | Read protection: `VEJAS_READ_TOKEN` or `VEJAS_TOKEN`. `X-Approval-Token` with the approval token reads too. |
 | `X-Approval-Token: <token>` | `/proposals/{id}/approve\|reject`; in governed mode `/dlq/replay\|purge`, `/units/start`, `/hold/release\|probe`, `/connectors/test` | The human approval credential, distinct from `VEJAS_TOKEN` (ADR-0024). |
 | `X-Vejas-Actor: <id>` | any mutating route | *Optional.* Records **who** made the change in the audit trail, on a request that also carries `Authorization: Bearer <VEJAS_TOKEN>`, the credential the enterprise auth proxy holds; it sets the header after authenticating a user (ADR-0030, ADR-0045 point 6). Without that credential, or without the header, the actor is `panel`. Trimmed, capped at 128 chars. |
 

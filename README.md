@@ -181,7 +181,9 @@ and the runtime warns at boot if you did not. With `VEJAS_TOKEN` set, every writ
 (POST, `/mcp` included) requires `Authorization: Bearer <token>`. An agent can hold
 its own credential, `VEJAS_AGENT_TOKEN`, which opens `/mcp` and nothing else, and
 needs `VEJAS_TOKEN` set too. Outside governed mode it does on `/mcp` what
-`VEJAS_TOKEN` does: governed mode is what confines it. The webhook port (8787) only
+`VEJAS_TOKEN` does: governed mode is what confines it. The reads stay open
+unless `VEJAS_READ_TOKEN` is set: then they ask for it, or for `VEJAS_TOKEN` or
+the approval token, and it opens no write. The webhook port (8787) only
 publishes events onto the bus.
 
 Found a vulnerability? [SECURITY.md](SECURITY.md) says how to report it in private,

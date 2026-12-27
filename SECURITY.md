@@ -56,9 +56,10 @@ These are choices, documented, and no vulnerability by themselves:
   `127.0.0.1` until `VEJAS_HTTP_ADDR` says otherwise, the bundled compose file
   publishes the port on localhost only, and the runtime warns when it listens
   further with no token.
-- **`VEJAS_TOKEN` protects what writes.** The reads show messages, dead letters
-  and the code of the workspace to whatever reaches the port. Keep it on
-  localhost, or behind a proxy that asks who is there.
+- **`VEJAS_TOKEN` protects what writes, `VEJAS_READ_TOKEN` what reads.** Without
+  the second, the reads show messages, dead letters and the code of the
+  workspace to whatever reaches the port: set it, or keep the port on localhost
+  or behind a proxy that asks who is there.
 - **Whoever writes the workspace's files can run commands**: an `exec` connector
   is a command. So can the holder of `VEJAS_TOKEN` outside governed mode.
 - **The bus is behind the runtime's doors.** Whoever can publish on it, or read

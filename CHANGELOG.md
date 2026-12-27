@@ -14,6 +14,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   runtime trusts.
 - The binary and the image of a release carry a signed statement of the commit
   and the workflow that built them, which `gh attestation verify` checks.
+- `VEJAS_READ_TOKEN`, optional: when set, every `GET` and `HEAD` of the HTTP API
+  and of the panel's data asks for a credential, but `/healthz`, `/` and
+  `/panel`. It opens reads only. The panel asks for it. Give it to whatever
+  reads `/metrics` too. See ADR-0048.
 
 ### Fixed
 

@@ -27,6 +27,10 @@ refused a shared one.
 would confine nothing. Without it, governed mode keeps `/mcp` closed, and
 says why at start and to each request.
 
+`VEJAS_READ_TOKEN`, when set, closes the reads to whoever holds none of these
+and not this one (ADR-0048): it differs from the three, and the proposal queue
+still takes `VEJAS_TOKEN` or the approval token alone.
+
 ## The agent's credential
 
 - **It opens `/mcp` and nothing else.** In governed mode `/mcp` takes it

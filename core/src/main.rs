@@ -235,12 +235,14 @@ fn main() {
     }
 
     // a token that is set protects: one that holds nothing would be read as unset
-    if env::var_os("VEJAS_TOKEN").is_some_and(|t| t.to_str().map_or(true, |t| t.trim().is_empty())) {
-        eprintln!(
-            "[vejas] VEJAS_TOKEN is set and holds nothing, which would leave every write open: \
-             give it a value, or leave it out"
-        );
-        std::process::exit(1);
+    for (name, what) in [("VEJAS_TOKEN", "write"), ("VEJAS_READ_TOKEN", "read")] {
+        if env::var_os(name).is_some_and(|t| t.to_str().map_or(true, |t| t.trim().is_empty())) {
+            eprintln!(
+                "[vejas] {name} is set and holds nothing, which would leave every {what} open: \
+                 give it a value, or leave it out"
+            );
+            std::process::exit(1);
+        }
     }
     if let Some(why) = wrong_address(&addr) {
         eprintln!("[vejas] {why}");
@@ -272,6 +274,17 @@ fn main() {
         agent_token().as_deref(),
         write_token().as_deref(),
         approval_token().as_deref(),
+    ) {
+        eprintln!("[vejas] {why}");
+        std::process::exit(1);
+    }
+    // The reads' own credential (ADR-0048).
+    if let Some(why) = read_token_refusal(
+        read_token().as_deref(),
+        write_token().as_deref(),
+        approval_token().as_deref(),
+        agent_token().as_deref(),
+        public::on(),
     ) {
         eprintln!("[vejas] {why}");
         std::process::exit(1);
