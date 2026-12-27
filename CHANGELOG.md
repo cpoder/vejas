@@ -18,6 +18,18 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   and of the panel's data asks for a credential, but `/healthz`, `/` and
   `/panel`. It opens reads only. The panel asks for it. Give it to whatever
   reads `/metrics` too. See ADR-0048.
+- [`examples/protected`](https://github.com/cpoder/vejas/tree/master/examples/protected),
+  a deployment to copy: Caddy with TLS in front, the runtime as its own user on
+  a read-only file system, a bus with a password and encryption at rest, and
+  [its guide](https://vejas.dev/docs/guides/protected-deployment.html).
+
+### Changed
+
+- The `docker-compose.yml` of the repository publishes the bus (4222) and the
+  webhook port (8787) on `127.0.0.1` only. If another machine reached them,
+  write `"4222:4222"` or `"8787:8787"` again in your copy. The bus of that file
+  has no password: give it one before you open it
+  ([a protected deployment](https://vejas.dev/docs/guides/protected-deployment.html)).
 
 ### Fixed
 

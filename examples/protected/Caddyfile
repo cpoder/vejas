@@ -14,7 +14,12 @@
 	# .localhost gets one from Caddy's own authority.
 	{$VEJAS_TLS}
 
-	log
+	# one line a request, without its headers: they carry the credentials
+	log {
+		format filter {
+			request>headers delete
+		}
+	}
 
 	# open to every address: the API flows, the health check and the webhooks.
 	# reverse_proxy passes Host and Authorization on as they came.

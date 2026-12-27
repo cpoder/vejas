@@ -164,6 +164,11 @@ drawing the route.
 the volume `bus`, which `docker compose down` leaves and `down -v` removes. A Linux
 x86_64 binary is on [Releases](https://github.com/cpoder/vejas/releases/latest).
 
+That compose file is for trying Vejas, on this machine only. A deployment with
+TLS, credentials and a password on the bus is in
+[`examples/protected`](examples/protected)
+([guide](docs/book/src/guides/protected-deployment.md)).
+
 Develop and test:
 
 ```bash

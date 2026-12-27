@@ -56,6 +56,9 @@ if out=$(docker compose --env-file "$S/no-key.env" config -q 2>&1); then ko "an 
   matches -F "set BUS_KEY in .env" <<< "$out" && ok "an empty BUS_KEY stops the start" || ko "stopped, saying: $out"
 fi
 
+sed 's/^VEJAS_BIND=.*/VEJAS_BIND=/' .env > "$S/open.env"
+is "0.0.0.0 0.0.0.0" "$(docker compose --env-file "$S/open.env" config | grep host_ip | awk '{print $2}' | tr '\n' ' ' | sed 's/ $//')" "published on IPv4 only, unless VEJAS_BIND says otherwise"
+
 docker compose up -d --wait || { ko "the deployment did not come up"; exit 1; }
 ok "up, the runtime healthy"
 
@@ -127,6 +130,11 @@ for _ in $(seq 50); do id=$(trace_of_the_order); [ -n "$id" ] && break; sleep 0.
 [ -n "$id" ] && ok "the flow ran and emitted vx.erp.orders" || ko "no trace of the flow's emit"
 holds_word() { curl -H "Authorization: Bearer $READ" "$SITE/traces/$id" | matches -i -F "$WORD"; }
 holds_word && ok "the bus holds the payload" || ko "the trace does not show the payload"
+code -H "X-Approval-Token: ptarmigan-ptarmigan" "$SITE/proposals" >/dev/null
+mine=$(sed -n 's/^VEJAS_ADMIN_ADDRESSES=//p' .env)
+docker compose logs caddy | grep -o '"remote_ip":"[^"]*"' | sort -u | matches -F "\"$mine\"" && ok "Caddy's log gives the caller's address" || ko "no $mine in Caddy's log"
+docker compose logs caddy | matches -F '"uri":"/proposals"' && ok "and each request" || ko "the request is not logged"
+docker compose logs caddy | matches -F ptarmigan && ko "a header is in Caddy's log" || ok "and no header"
 
 echo "── the runtime's process"
 of_runtime=$(docker compose exec -T vejas bash -c 'for p in /proc/[0-9]*; do grep -qx "Name:.vejas-runtime" $p/status && grep -E "^(Uid|CapEff|CapBnd|NoNewPrivs):" $p/status; done' | tr -s '\t' ' ')
@@ -199,10 +207,10 @@ matches -E '"ref":"slack/webhook"[^}]*"status":"ok"' < "$S/answer" &&
 is 422 "$(post /secrets/set "$SET")" "a secret set through the runtime is refused"
 
 echo "── folders the runtime writes in"
-sed -i 's#:/workspace/flows:ro#:/workspace/flows#' docker-compose.yml
+sed -i 's#:/workspace/flows:ro#:/workspace/flows#; s#:/workspace/connectors:ro#:/workspace/connectors#' docker-compose.yml
 sed -i 's#:/secrets:ro#:/secrets#' docker-compose.override.yml
-# the guide: sudo chown -R 10001:10001 flows secrets
-docker run --rm --network none -v "$D:/d" --entrypoint chown caddy:2.11.9-alpine -R 10001:10001 /d/flows /d/secrets
+# the guide: sudo chown -R 10001:10001 flows connectors secrets
+docker run --rm --network none -v "$D:/d" --entrypoint chown caddy:2.11.9-alpine -R 10001:10001 /d/flows /d/connectors /d/secrets
 docker compose up -d --wait >/dev/null 2>&1 || { ko "not up with writable folders"; exit 1; }
 certificate
 is 200 "$(post /secrets/set "$SET")" "a secret is set"

@@ -22,6 +22,7 @@
 # Guides
 
 - [Expose an API — sync and async](guides/expose-an-api.md)
+- [A protected deployment](guides/protected-deployment.md)
 - [Handle failures: DLQ & replay](guides/dlq-replay.md)
 - [Change safely: versions, time-travel, canary](guides/change-safely.md)
 - [Governed mode: proposals & approvals](guides/governed-mode.md)

@@ -11,6 +11,9 @@ global mode:
 | Backpressure | The stream absorbs bursts; consumers drain at their pace | The caller waits |
 | Use for | Webhooks, events, anything fire-and-forget | Lookups, validations, request/response REST |
 
+To put both behind TLS and credentials, see
+[a protected deployment](protected-deployment.md).
+
 ## Async: a webhook that cannot lose
 
 ```

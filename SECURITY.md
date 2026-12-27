@@ -66,6 +66,10 @@ These are choices, documented, and no vulnerability by themselves:
   it, goes around them. Give it its own credentials, and publish its port to
   nobody who does not need it.
 
+Files that put TLS, these credentials and a password on the bus around the
+runtime are in [`examples/protected`](examples/protected), with
+[their guide](https://vejas.dev/docs/guides/protected-deployment.html).
+
 ## What is in place
 
 - Writes, the agent's calls and the approvals each have a credential of their own.
