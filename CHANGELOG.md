@@ -7,6 +7,16 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-12-27
+
+The reads can ask for a credential, a deployment with TLS and passwords can be
+copied, and a release says where it was built. Then corrections: a stream with a
+limit, an outage of the bus, and a bus of three servers. Nothing to change in a
+project that runs on 0.9.1. If you deploy the repository's `docker-compose.yml`,
+read **Changed**. From 0.9.0, a NATS user with a subscribe allow-list has a line
+to add ([0.9.1](https://github.com/cpoder/vejas/releases/tag/v0.9.1)). From 0.8, read
+[Upgrade from 0.8](https://vejas.dev/docs/guides/upgrading.html) first.
+
 ### Added
 
 - **A security policy**, [SECURITY.md](https://github.com/cpoder/vejas/blob/master/SECURITY.md):
@@ -1150,7 +1160,8 @@ production (NIS2 evidence collection across four EU countries).
   token; governed mode adds a distinct approval token. Path traversal
   (including symlink escape) contained and regression-tested in CI.
 
-[Unreleased]: https://github.com/cpoder/vejas/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/cpoder/vejas/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/cpoder/vejas/releases/tag/v0.10.0
 [0.9.1]: https://github.com/cpoder/vejas/releases/tag/v0.9.1
 [0.9.0]: https://github.com/cpoder/vejas/releases/tag/v0.9.0
 [0.8.0]: https://github.com/cpoder/vejas/releases/tag/v0.8.0
