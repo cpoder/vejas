@@ -7,6 +7,8 @@ on:
 permissions:
   contents: write      # create the GitHub Release, upload assets
   packages: write      # push the container image to ghcr
+  id-token: write      # sign the statement of where each was built
+  attestations: write  # and keep it on this repository
 
 jobs:
   # before anything is published: a version with no section in the changelog,
@@ -39,6 +41,11 @@ jobs:
           files: |
             vejas-runtime-*-linux-x86_64
             vejas-runtime-*-linux-x86_64.sha256
+      # last: a statement that cannot be made holds back no release
+      - name: Say which commit and workflow built the binary
+        uses: actions/attest@v4
+        with:
+          subject-path: vejas-runtime-*-linux-x86_64
 
   image:
     needs: notes
@@ -52,6 +59,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build and push the image
+        id: push
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -59,3 +67,10 @@ jobs:
           tags: |
             ghcr.io/cpoder/vejas-runtime:${{ github.ref_name }}
             ghcr.io/cpoder/vejas-runtime:latest
+      - name: Say which commit and workflow built the image
+        uses: actions/attest@v4
+        with:
+          subject-name: ghcr.io/cpoder/vejas-runtime
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false   # an organisation's page, which this account has not

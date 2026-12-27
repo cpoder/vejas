@@ -186,6 +186,9 @@ unless `VEJAS_READ_TOKEN` is set: then they ask for it, or for `VEJAS_TOKEN` or
 the approval token, and it opens no write. The webhook port (8787) only
 publishes events onto the bus.
 
+Found a vulnerability? [SECURITY.md](SECURITY.md) says how to report it in private,
+and what the runtime trusts.
+
 ## License
 
 Apache-2.0. A platform that argues against proprietary formats has to start with
