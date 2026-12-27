@@ -11,7 +11,7 @@ closed too, without giving every reader the credential that writes.
 
 ## Decision
 
-1. **`VEJAS_READ_TOKEN`, optional.** Unset or empty, the reads are open.
+1. **`VEJAS_READ_TOKEN`, optional.** Unset, the reads are open.
 2. **Set, every `GET` and `HEAD` asks for a credential**: `Authorization:
    Bearer` with `VEJAS_READ_TOKEN` or `VEJAS_TOKEN` (who writes may read), or
    the approval token in `X-Approval-Token` (who approves sees what they
@@ -29,8 +29,8 @@ closed too, without giving every reader the credential that writes.
    `WWW-Authenticate: Bearer realm="vejas-reads"`. The panel knows it by that
    realm. It asks for the token once, keeps it in the page's memory, never in
    storage, and asks nothing more when the question is closed.
-6. **A start that cannot hold is refused**: `VEJAS_READ_TOKEN` without
-   `VEJAS_TOKEN`; equal to `VEJAS_TOKEN`, `VEJAS_APPROVAL_TOKEN` or
+6. **A start that cannot hold is refused**: `VEJAS_READ_TOKEN` set and empty,
+   as for `VEJAS_TOKEN`; without `VEJAS_TOKEN`; equal to `VEJAS_TOKEN`, `VEJAS_APPROVAL_TOKEN` or
    `VEJAS_AGENT_TOKEN`; or with the public mode, whose reads are for everybody.
 7. **A runtime that listens past loopback** with `VEJAS_TOKEN` and no read
    token says at its start that the reads are open.

@@ -147,6 +147,9 @@ refuses "VEJAS_READ_TOKEN is set and VEJAS_TOKEN is not" VEJAS_READ_TOKEN="$READ
 refuses "VEJAS_READ_TOKEN and VEJAS_TOKEN are equal" VEJAS_READ_TOKEN="$OPER" VEJAS_TOKEN="$OPER"
 refuses "VEJAS_READ_TOKEN and VEJAS_APPROVAL_TOKEN are equal" VEJAS_READ_TOKEN="$HUMAN" VEJAS_TOKEN="$OPER" VEJAS_APPROVAL_TOKEN="$HUMAN"
 refuses "VEJAS_READ_TOKEN and VEJAS_AGENT_TOKEN are equal" VEJAS_READ_TOKEN="$AGENT" VEJAS_TOKEN="$OPER" VEJAS_AGENT_TOKEN="$AGENT"
+for empty in '' '  ' $'cl\xe9'; do
+  refuses "VEJAS_READ_TOKEN is set and holds nothing" VEJAS_READ_TOKEN="$empty" VEJAS_TOKEN="$OPER"
+done
 refuses "VEJAS_READ_TOKEN is set and the public mode is on" VEJAS_READ_TOKEN="$READ" VEJAS_TOKEN="$OPER" VEJAS_PUBLIC=1
 
 [ $fail -eq 0 ] && echo "READ GATE HOLDS" || echo "READ GATE REGRESSION — do not ship"
