@@ -365,41 +365,79 @@ for l in json.load(sys.stdin)["dead_letters"]:
 # all_told COUNT UNIT FILE: each of 1..COUNT is in FILE or has its letter
 all_told(){ [ "$( (ids "$2"; grep -o '[0-9]\+' "$3") | sort -u | grep -c .)" -eq "$1" ]; }
 
+# As it thaws, nats-server can give the messages again before it lets go of
+# them, and then no letter comes and the row proves nothing: it is played again,
+# three times at most. That each is sent or has its letter holds every time.
 echo "== the bus frozen for longer than two thirds of the ack wait: a sink's hand"
-VEJAS_ACK_WAIT_SECS=3 begin frozen 8
-slow_sink frozen
-halt
-send sk.slow 2 13
-slow_system 1
-VEJAS_ACK_WAIT_SECS=3 runtime frozen 8
-sleep 3
-kill -STOP $NP
-sleep 9
-kill -CONT $NP
-until_true 25 all_told 12 slow "$S/taken" && ok "12 messages: $(taken) sent, $(letters slow) letters" || ko "12 messages: $(taken) sent, $(letters slow) letters"
-[ "$(letters slow)" -gt 0 ] && ok "what the hand dropped and the stream let go of has its letter" || ko "no letter: the check above proves nothing"
-stop
+for try in 1 2 3; do
+  VEJAS_ACK_WAIT_SECS=3 begin "frozen$try" 8
+  slow_sink "frozen$try"
+  halt
+  send sk.slow 2 13
+  slow_system 1
+  VEJAS_ACK_WAIT_SECS=3 runtime "frozen$try" 8
+  sleep 3
+  kill -STOP $NP
+  sleep 9
+  kill -CONT $NP
+  until_true 25 all_told 12 slow "$S/taken" && ok "12 messages: $(taken) sent, $(letters slow) letters" || ko "12 messages: $(taken) sent, $(letters slow) letters"
+  got=$(letters slow)
+  stop
+  [ "$got" -gt 0 ] && break
+done
+[ "$got" -gt 0 ] && ok "what the hand dropped and the stream let go of has its letter" || ko "no letter: the check above proves nothing"
 
 echo "== the same: a flow's round"
-VEJAS_ACK_WAIT_SECS=3 begin frozenflow 8
-printf 'source "vx.heavy"\nt = "a"\nfor x in event.double:\n    t = t + t\nend\nfor x in event.items:\n    u = upper(t)\nend\nemit "vx.out.heavy", {id: id}\n' > "$S/frozenflow/flows/heavy.vjs"
-curl -s -m 5 -o /dev/null -X POST "$H/reload"
-until_true 10 log "consuming vx.heavy"
-halt
-# the bus freezes in the middle of the runs, and stays frozen until the round
-# under way has waited for its answers in vain, however fast the machine is
-nats -s $URL pub vx.heavy "$(heavy 19)" --count=40 > /dev/null 2>&1
-nats -s $URL sub 'vx.out.heavy' --raw > "$S/heavy.out" 2>/dev/null & SYS=$!
-VEJAS_ACK_WAIT_SECS=3 runtime frozenflow 8
-until_true 10 log "consuming vx.heavy"
-sleep 1
-kill -STOP $NP
-until_true 90 log "flush before ack failed"
-sleep 10
-kill -CONT $NP
-until_true 30 all_told 40 heavy "$S/heavy.out" && ok "40 messages: each run or with its letter" || ko "40 messages: $(sort -u "$S/heavy.out" | grep -c .) run, $(letters heavy) letters"
-[ "$(letters heavy)" -gt 0 ] && ok "letters: $(letters heavy)" || ko "no letter: the check above proves nothing"
-stop
+for try in 1 2 3; do
+  VEJAS_ACK_WAIT_SECS=3 begin "frozenflow$try" 8
+  printf 'source "vx.heavy"\nt = "a"\nfor x in event.double:\n    t = t + t\nend\nfor x in event.items:\n    u = upper(t)\nend\nemit "vx.out.heavy", {id: id}\n' > "$S/frozenflow$try/flows/heavy.vjs"
+  curl -s -m 5 -o /dev/null -X POST "$H/reload"
+  until_true 10 log "consuming vx.heavy"
+  halt
+  # the bus freezes in the middle of the runs, and stays frozen until the round
+  # under way has waited for its answers in vain, however fast the machine is
+  nats -s $URL pub vx.heavy "$(heavy 19)" --count=40 > /dev/null 2>&1
+  nats -s $URL sub 'vx.out.heavy' --raw > "$S/heavy.out" 2>/dev/null & SYS=$!
+  VEJAS_ACK_WAIT_SECS=3 runtime "frozenflow$try" 8
+  until_true 10 log "consuming vx.heavy"
+  sleep 1
+  kill -STOP $NP
+  until_true 90 log "flush before ack failed"
+  sleep 10
+  kill -CONT $NP
+  until_true 30 all_told 40 heavy "$S/heavy.out" && ok "40 messages: each run or with its letter" || ko "40 messages: $(sort -u "$S/heavy.out" | grep -c .) run, $(letters heavy) letters"
+  got=$(letters heavy)
+  stop
+  [ "$got" -gt 0 ] && break
+done
+[ "$got" -gt 0 ] && ok "letters: $got" || ko "no letter: the check above proves nothing"
+
+# A sink's file is renamed, or its subject edited, while it has a hand that the
+# stream has let go of: what it did not send has its letter.
+# changed DIR WHAT COMMAND...
+changed(){
+  local d="$1" what="$2"; shift 2
+  begin "$d" 6
+  slow_sink "$d"
+  halt
+  send sk.slow 2 13
+  slow_system 1
+  runtime "$d" 6
+  sleep 7
+  "$@" "$S/$d/connectors"
+  curl -s -m 5 -o /dev/null -X POST "$H/reload"
+  until_true 12 all_told 12 slow "$S/taken"
+  # no more comes: none is both sent and a letter
+  sleep 2
+  [ $(($(taken) + $(letters slow))) -eq 12 ] && [ "$(letters slow)" -gt 0 ] && ok "$what: 12 messages, $(taken) sent, $(letters slow) letters" || ko "$what: 12 messages, $(taken) sent, $(letters slow) letters"
+  stop
+}
+renames(){ mv "$1/slow.vjs" "$1/slow2.vjs"; }
+edits_subject(){ sed -i 's/"sk.slow"/"sk.slow9"/' "$1/slow.vjs"; }
+echo "== a sink's file renamed with a long hand"
+changed renamed "renamed" renames
+echo "== the same, its subject edited"
+changed resubject "another subject" edits_subject
 
 echo "== a burst takes a failed message before its next run, on a stream of 100 messages"
 fails_one burst
