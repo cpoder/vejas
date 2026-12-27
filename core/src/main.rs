@@ -339,6 +339,8 @@ fn main() {
         record::declare_subjects(move || declared_subjects(&root));
     }
     record::init(&vejas_connector::bus_url!());
+    // the letters of what the stream let go of before the bus gave it again
+    vejas_connector::left::on_letter(metrics::inc_dead_letter);
 
     // Clustering (ADR-0020): singleton sources take a KV lease so exactly one
     // instance runs them; announce this instance's identity for the operator.
@@ -456,6 +458,9 @@ fn main() {
     // exec-source or exec-sink waits on among them: its process group is its
     // own, which a terminal's Ctrl-C does not reach.
     connectors::stop_commands();
+    // Of what the units did not finish, what the stream holds no more: the
+    // process ends, so its dead letters are written now.
+    vejas_connector::left::last_look((stopping + wait).saturating_duration_since(Instant::now()));
     // The dead letters not announced yet, while the connections are open.
     vejas_connector::dlq::announce_at_stop(Duration::from_secs(2));
     // The units have stopped: what they traced last leaves before the process,

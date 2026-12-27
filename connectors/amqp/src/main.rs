@@ -873,6 +873,8 @@ fn main() {
             Err(e) => Err(format!("cannot connect to NATS at {}: {e}", ctx.nats_url)),
         }
     };
+    // of what the sink did not finish, what the stream holds no more
+    vejas_connector::left::last_look(Duration::ZERO);
     match result {
         Ok(()) => eprintln!("[vejas-amqp] stopped cleanly"),
         Err(e) => {

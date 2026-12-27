@@ -121,44 +121,34 @@ not replayed.
 
 ### When the stream lets go first
 
-A message that a unit gives back to the bus, and that the stream would let go of
-before the bus gives it again, is a dead letter. This applies to a flow's failed
-run, to a run whose emit the stream refused and to the message of a sink that
-does not hold, at once, whatever the number of attempts. The letter's error ends
-with `the stream lets go of it before its next run`, or `before its next
-delivery` for a sink.
+The bus gives a message again only while the stream holds it, and a stream with
+a limit (age, messages, bytes) lets go of what it holds. So one rule covers
+what a flow, a sink or a rule without state was given and did not ack, whatever
+left it (a failed run, a refused emit, a batch that the bus did not confirm, a
+hold, a cut of the bus, a panic, a stop): **the runtime keeps it in memory until
+the bus gives it again, and if the stream lets go of it first, it is a dead
+letter.** A rule with state reads the stream again from its own place, and says
+[its own losses](../concepts/detects.md).
 
-When the bus gives a message again is an estimate. The bus does so at the unit's
-next request for messages, once the wait is over, so after what the unit takes
-meanwhile. The runtime counts the wait, plus the time of one message for each
-of the messages that the bus holds behind it when it fails, up to what the unit takes at once: a
-sink what it has in hand, a flow two rounds, one message for a flow that takes
-one at a time. The time of one message is the longer of what this one took and
-the mean of the round so far; for a sink that delivers in batches, it is the
-batch's time divided by its messages. A unit that is up to date has nothing
-behind, and only the wait counts.
+The letter is written when the message is gone, not when it fails: the runtime
+looks every 5 s while it keeps something, and once more as it stops. Its error
+ends with `the stream let go of it before its next run`, or `before its next
+delivery` for a sink, after why the message was left. With no reason known it
+says `the stream let go of it before it was run`, or `before it was sent`. In a
+cluster it adds that another instance may have run it: an instance sees that
+another acked a message only once all that came before it is acked too, and
+while the stream still holds it. What is kept goes with its messages: a unit
+whose file is renamed takes it to its new name, and what a removed unit left is
+kept for a minute, for the unit if it comes back.
 
-The runtime then goes by what the stream says of itself, at most once a second:
-
-- it holds the message no more;
-- its age limit (`VEJAS_STREAM_MAX_AGE_SECS`) ends before the message comes
-  again;
-- a limit in messages or in bytes is reached to a tenth, and what the message
-  has left is at most twice the time until it comes again: the time to fill the
-  room at the pace the stream filled so far, plus the time between the first
-  message it holds and this one. A stream that discards new messages lets go of
-  nothing for these limits. This stays an estimate: with a limit in messages or
-  in bytes, a burst can still take a message before its next run.
-
-A flow or a sink that stops gives back what it took and did not run or send. What
-the stream holds no more, or lets go of within a second, nobody would be given:
-it is a dead letter, whose error says `the unit stopped before its run: the
-stream holds it no more`, or `before it was sent` for a sink. When the stream or
-the bus does not answer, or does not take the letter, the messages are given
-back. What ages out while no runtime runs is not looked at.
-
-A message in hand of a runtime that is killed, and one whose batch the bus did
-not confirm, are given again only if the stream still holds them.
+The runtime keeps 16 MiB of payloads and headers at most. Past that, a message
+that the stream lets go of is counted in a line of the log, with no letter. At a
+stop, what is still kept is a line of the log with its count: the bus gives
+those messages again at the next start if the stream still holds them, else they
+are lost. While no runtime runs, nothing sees what the stream lets go of: what
+was in hand at the stop is said by its log, by count; what waited is not. What a
+unit had in hand when the runtime is killed is not said, nor is the hand of a
+sink whose request is still under way a second into a stop.
 
 ## When the queue refuses a letter
 

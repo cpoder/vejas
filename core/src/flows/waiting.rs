@@ -103,7 +103,7 @@ impl Waiting {
         hand.done(owed.number);
         let _ = msg.in_progress();
         owed.number = hand.keep(msg.keeper(), Moment::now());
-        owed.msg = msg;
+        std::mem::replace(&mut owed.msg, msg).done();
     }
 
     /// Keep them in progress anew once the bus was not reached for most of

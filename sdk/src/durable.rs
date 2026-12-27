@@ -25,7 +25,7 @@ use crate::subject;
 
 /// The ack wait and the pending limit a server gives a consumer that asks for
 /// none.
-pub(crate) const SERVER_ACK_WAIT: Duration = Duration::from_secs(30);
+const SERVER_ACK_WAIT: Duration = Duration::from_secs(30);
 const SERVER_MAX_ACK_PENDING: i64 = 1000;
 
 /// A durable made less than this ago may be one that another instance is about
@@ -105,6 +105,16 @@ static WAS: Mutex<BTreeMap<String, Former>> = Mutex::new(BTreeMap::new());
 
 fn was() -> std::sync::MutexGuard<'static, BTreeMap<String, Former>> {
     WAS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether `unit` goes on for `name`.
+pub(crate) fn went_by(unit: &str, name: &str) -> bool {
+    was().get(unit).is_some_and(|names| names.contains_key(name))
+}
+
+#[cfg(test)]
+pub(crate) fn say_former(unit: &str, name: &str) {
+    was().entry(unit.to_string()).or_default().insert(name.to_string(), None);
 }
 
 /// The second of the bus's clock since when each unit of this process has its

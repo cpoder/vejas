@@ -106,15 +106,6 @@ pub(crate) fn settle(
         };
         metrics::observe(name, false, 0, run.secs);
         unit.memory.release(&run.marks);
-        // a message the bus could not give again is a dead letter at this run
-        let let_go = confirmed.is_ok()
-            && !lasting
-            && run.runs < MAX_DELIVERIES
-            && unit.round.get().lets_go(unit, msg, connectors::redelivered_after(), Duration::from_secs_f64(run.secs));
-        let error = match let_go {
-            true => format!("{error}: the stream lets go of it before its next run"),
-            false => error,
-        };
         let mut said = error.clone();
         let mut dead_lettered = false;
         // An emit the stream refused fails the run, and its runs count; a
@@ -123,7 +114,7 @@ pub(crate) fn settle(
         let mut refused = None;
         if confirmed.is_ok() || never {
             eprintln!("[vejas] {name}: {error}");
-            if lasting || run.runs >= MAX_DELIVERIES || let_go {
+            if lasting || run.runs >= MAX_DELIVERIES {
                 let carried = run.hop.context();
                 match dead_letter(unit, owed, msg, run.mark, run.runs, &error, &carried) {
                     Ok(()) => {
@@ -152,6 +143,9 @@ pub(crate) fn settle(
             acked.push(run.msg);
             continue;
         }
+        // whatever leaves it to the bus: what its letter says, should the
+        // stream let go of it first
+        run.msg.because(&error);
         let end = if run.held.is_some() { End::LeftAfterHold } else { End::Left };
         unit.runs.ended(&run.msg, run.runs, end);
         if let Some((carried, refusal)) = refused {

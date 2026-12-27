@@ -92,6 +92,12 @@ impl Context {
         format!("00-{:032x}-{:016x}-{:02x}", self.trace_id, self.span_id, self.sampled as u8)
     }
 
+    /// The context of the message at `sequence` of `stream` that carries none:
+    /// that of its place, as [`Hop::of`] gives it.
+    pub(crate) fn of_place(stream: &str, made: i64, sequence: u64) -> Context {
+        Hop::root(id_of_place(stream, made, sequence)).context()
+    }
+
     /// A hop under the one this context is of.
     pub fn child(&self) -> Hop {
         Hop {
