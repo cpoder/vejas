@@ -2,7 +2,8 @@
 # The panel keeps what a value was: which fields a value's editor offers, and
 # what is sent for what is typed in them. And what it says of a change: the
 # fields that move, the files that wait for a reload, the day of a time, what
-# differs between two topologies. The panel's own script runs under node.
+# differs between two topologies. And when it asks for the token to read. The
+# panel's own script runs under node.
 #   e2e/panel-values.sh      (needs node)
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -169,7 +170,51 @@ const later = new Function('S', 'typed', 'on', [
   ...['unitStatus', 'changedUnits', 'unitMarks', 'runsNow', 'approvedSays', 'codeSays', 'lettersLeft', 'answers'].map(fn),
   'return {runsNow, approvedSays, codeSays, lettersLeft, answers};',
 ].join('\n'));
+// a runtime whose reads take a token (ADR-0048): `answers` are what the person
+// gives to each question, `taken` the tokens the runtime takes
+const reading = new Function('fetch', 'askToken', 'on', [
+  'let readToken = "", readAsked = null, SHUT = false, writeToken = "";',
+  'const shutReads = () => { SHUT = true; on.shut++; };',
+  line('readsRefused'), ...['askReadToken', 'read'].map(fn),
+  'return {read, holds: (r, w) => { readToken = r; writeToken = w; }};',
+].join('\n'));
+function runtime(answers, taken, challenge = 'Bearer realm="vejas-reads"') {
+  const on = {asked: [], shut: 0, sent: 0};
+  const fetch = async (url, {headers}) => {
+    on.sent++;
+    const open = taken.includes((headers.Authorization || '').replace('Bearer ', ''));
+    return {status: open ? 200 : 401, headers: {get: () => open ? null : challenge}};
+  };
+  const askToken = async (label, refused) => { on.asked.push([label, refused]); return answers.shift() ?? ''; };
+  return {on, taken, ...reading(fetch, askToken, on)};
+}
+const QUESTION = 'Token to read (VEJAS_READ_TOKEN)';
+const three = t => Promise.all(['/topology', '/surface', '/graph'].map(u => t.read(u))).then(all => all.map(r => r.status));
+
 (async () => {
+  const open = runtime(['r', 'new'], ['r']);
+  is('three reads at once, one question', [await three(open), open.on.asked], [[200, 200, 200], [[QUESTION, false]]]);
+  is('the token is kept for the next read', [(await open.read('/dlq')).status, open.on.asked.length], [200, 1]);
+  open.taken.splice(0, 1, 'new');
+  is('a token changed on the runtime is asked again, said refused',
+    [(await open.read('/dlq')).status, open.on.asked.slice(1)], [200, [[QUESTION, true]]]);
+  const closed = runtime([], ['r']);
+  is('a closed question: the reads that wait get their refusal', [await three(closed), closed.on.asked.length, closed.on.shut], [[401, 401, 401], 1, 1]);
+  is('and no read asks again', [(await closed.read('/dlq')).status, closed.on.asked.length], [401, 1]);
+  const wrong = runtime(['no', 'r'], ['r']);
+  is('a refused token is forgotten and asked again', [await three(wrong), wrong.on.asked], [[200, 200, 200], [[QUESTION, false], [QUESTION, true]]]);
+  const queue = runtime(['r'], [], 'Bearer');
+  const none = runtime(['r'], [], null);
+  is("the queue's 401 does not ask for the read token",
+    [(await queue.read('/proposals')).status, (await none.read('/proposals')).status, queue.on.asked, none.on.asked], [401, 401, [], []]);
+  const stale = runtime([], ['r']);
+  stale.holds('r', 'old');
+  is('a write token no longer taken, sent by the caller: the token to read is used',
+    [(await stale.read('/proposals', {headers: {Authorization: 'Bearer old'}})).status, stale.on.asked], [200, []]);
+  const writer = runtime([], ['w']);
+  writer.holds('', 'w');
+  is('the write token reads', [(await writer.read('/topology')).status, writer.on.asked], [200, []]);
+
   const flow = (status, loaded) => ({flows: [unit('/r/flows/a.vjs', loaded, {name: 'flow:a', status})], connectors: []});
   const waits = later({topo: flow('waiting', '1')}, false, {});
   is('a unit that still waits is said to', [await waits.runsNow('flows/a.vjs'), await waits.codeSays('flows/a.vjs'),

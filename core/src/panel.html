@@ -611,7 +611,7 @@ const said = text => { try { return JSON.parse(text).error || text; } catch { re
 // itself, and a bus that does not answer is said first.
 const heldText = (status, text) => status !== 503 && /nats|bus/i.test(text) ? `The bus does not answer: ${text}.` : text;
 async function getJSON(url) {
-  const r = await fetch(url);
+  const r = await read(url);
   if (!r.ok) throw Object.assign(new Error(said(await r.text()) || r.statusText), {status: r.status});
   return r.json();
 }
@@ -633,7 +633,10 @@ const send = (url, payload, headers = {}) => fetch(url, { method: 'POST',
     ...(writeToken ? {Authorization: `Bearer ${writeToken}`} : {}), ...headers},
   body: JSON.stringify(payload) });
 // A token typed in a field that hides it; '' when the person cancels.
-function askToken(label, refused) {
+// One question at a time: the dialog is one, and reads ask while a write does.
+let lastAsk = Promise.resolve();
+const askToken = (label, refused) => lastAsk = lastAsk.then(() => askNow(label, refused));
+function askNow(label, refused) {
   const ask = $('#ask'), field = $('#ask-token');
   $('#ask-label').textContent = label;
   $('#ask-why').hidden = !refused;
@@ -642,6 +645,51 @@ function askToken(label, refused) {
     ask.addEventListener('close', () => done(ask.returnValue === 'use' ? field.value.trim() : ''), {once: true});
     ask.showModal();
   });
+}
+// With VEJAS_READ_TOKEN set every read wants a credential (ADR-0048). The
+// token to read is kept as the write token is: in this page's memory, never in
+// storage. SHUT: the person closed the question, and nothing is asked any more.
+// (reads)
+let readToken = '', readAsked = null, SHUT = false;
+const readsRefused = r => r.status === 401 && /vejas-reads/.test(r.headers.get('WWW-Authenticate') || '');
+// One question for all the reads that wait. `sent` is the credential of the
+// refused read. False when the person closes the question.
+function askReadToken(sent) {
+  if (readAsked) return readAsked;
+  // a token came since this read left: it is tried first
+  const held = readToken || writeToken;
+  if (held && `Bearer ${held}` !== sent) return Promise.resolve(true);
+  readToken = '';
+  return readAsked = askToken('Token to read (VEJAS_READ_TOKEN)', !!sent).then(token => {
+    readAsked = null;
+    readToken = token;
+    if (!token) shutReads();
+    return !!token;
+  });
+}
+// Every read of the page. `wait` bounds each try, not the question.
+async function read(url, {wait, headers, ...init} = {}) {
+  let own = {...headers};
+  for (;;) {
+    const token = readToken || writeToken;
+    const sent = {...(token ? {Authorization: `Bearer ${token}`} : {}), ...own};
+    const r = await fetch(url, {...init, headers: sent, ...(wait ? {signal: AbortSignal.timeout(wait)} : {})});
+    if (!readsRefused(r) || SHUT || !await askReadToken(sent.Authorization)) return r;
+    // the caller's own was not taken: the token of the page from here on
+    delete own.Authorization;
+  }
+}
+// (end of reads)
+// The question closed: nothing of the workspace stays on the page.
+function shutReads() {
+  SHUT = true; pageToken++; SHOWN = PAGE = UNIT = null;
+  for (const id of ['#silent', '#waits', '#banner']) $(id).hidden = true;
+  $('#page').innerHTML = '<p class="lede">This runtime shows nothing without a token.</p><p><button class="btn primary" type="button" data-act="open-reads">Enter a token</button></p>';
+}
+async function openReads() {
+  SHUT = false;
+  try { await loadCore(); await pollReview(); } catch {}
+  await render();
 }
 async function post(url, payload) {
   if (PUBLIC) throw new Error('This is a read-only demo: nothing can be changed here.');
@@ -1243,6 +1291,7 @@ let R = parseRoute();  // the route asked for
 let SHOWN = null;      // the route of the page on screen
 let pageToken = 0;
 async function render(opts = {}) {
+  if (SHUT) return;
   const r = R = parseRoute();
   const token = ++pageToken;
   markRail();
@@ -2525,7 +2574,7 @@ async function toggleTrace(btn) {
   if (!/^[0-9a-f]{32}$/.test(id)) { box.innerHTML = ringHtml(ring); box.dataset.loaded = '1'; return; }
   box.innerHTML = '<p class="muted">Reading the trace record…</p>';
   try {
-    const r = await fetch('/traces/' + enc(id));
+    const r = await read('/traces/' + enc(id));
     if (!r.ok) { box.innerHTML = `<p class="muted">${esc(said(await r.text()))}</p>${ring.length ? ringHtml(ring) : ''}`; return; }
     box.innerHTML = traceHtml(await r.json(), ring);
     box.dataset.loaded = '1';
@@ -2623,7 +2672,7 @@ async function findEvents(q) {
   }
   box.innerHTML = '<p class="muted">Searching…</p>';
   try {
-    const r = await fetch('/traces?search=' + enc(q));
+    const r = await read('/traces?search=' + enc(q));
     if (!r.ok) { box.innerHTML = head(esc(await r.text())); return; }
     const d = await r.json();
     const ts = d.traces || [];
@@ -3067,6 +3116,7 @@ const ACTIONS = {
   'test-con': b => testConnector(b),
   'reload': b => reloadFiles(b),
   'show-now': () => render({keepScroll: true}),
+  'open-reads': () => openReads(),
   'map-clear': () => MAP && MAP.clear(),
   'open-tech': () => { const t = $('#tech'); if (t) { t.open = true; t.scrollIntoView({behavior: smooth(), block: 'start'}); } },
 };
@@ -3119,8 +3169,8 @@ const queueHeaders = () => ({...(approvalToken ? {'X-Approval-Token': approvalTo
 async function pollReview() {
   let opened = false;
   try {
-    const [d, q] = await Promise.all([fetch('/dlq'), PUBLIC ? null : fetch('/proposals', {headers: queueHeaders()})]);
-    const locked = !!q && q.status === 401;
+    const [d, q] = await Promise.all([read('/dlq'), PUBLIC ? null : read('/proposals', {headers: queueHeaders()})]);
+    const locked = !!q && q.status === 401 && !readsRefused(q);
     GOVERNED = GOVERNED || locked;
     // 503: the runtime says why it shows no letter yet, and the proposals are read
     const held = d.status === 503 ? said(await d.text()) : '';
@@ -3172,11 +3222,12 @@ let heard = Date.now(), misses = 0;
 const silent = () => misses >= 2;
 async function pollTopo() {
   let topo = null;
-  try {
-    const r = await fetch('/topology', {signal: AbortSignal.timeout(8000)});
+  if (!SHUT) try {
+    const r = await read('/topology', {wait: 8000});
     // an answer below 500 that is no success is an answer: what was read stands
     if (r.status < 500) topo = r.ok ? await r.json() : S.topo;
   } catch {}
+  if (SHUT) return void setTimeout(pollTopo, 5000);
   if (topo) {
     const was = silent();
     misses = 0; heard = Date.now(); S.topo = topo;
@@ -3236,13 +3287,16 @@ async function answers() {
 (async function start() {
   try { await Promise.all([loadCore(), pollReview()]); }
   catch (e) {
-    $('#page').innerHTML = `<div class="head"><h1>The runtime does not answer</h1></div><p class="lede">${esc(e.message)}. The page asks again every few seconds.</p>`;
-    setTimeout(start, 5000);
-    return;
+    // a closed question is an answer: the polls below wait with the page
+    if (!SHUT) {
+      $('#page').innerHTML = `<div class="head"><h1>The runtime does not answer</h1></div><p class="lede">${esc(e.message)}. The page asks again every few seconds.</p>`;
+      setTimeout(start, 5000);
+      return;
+    }
   }
   await render();
-  pollEvictions();
-  const every = (ms, poll) => setInterval(() => { if (!silent()) poll(); }, ms);
+  if (!SHUT) pollEvictions();
+  const every = (ms, poll) => setInterval(() => { if (!silent() && !SHUT) poll(); }, ms);
   every(4000, pollEvents);
   every(5000, pollReview);
   every(5000, pollEvictions);
