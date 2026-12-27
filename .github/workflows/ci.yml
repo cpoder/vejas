@@ -413,6 +413,8 @@ jobs:
         run: e2e/security-traversal.sh
       - name: Write gate holds across verbs (ADR-0029 R7 — Finding A regression)
         run: e2e/api-write-gate.sh
+      - name: With VEJAS_READ_TOKEN set, the reads ask for a credential (ADR-0048)
+        run: e2e/read-gate.sh
       - name: Governed mode gates every write (ADR-0024/R7 — Finding B regression)
         run: e2e/governed-gate.sh
       - name: Secrets stay write-only in shadow runs (ADR-0008, S4)
