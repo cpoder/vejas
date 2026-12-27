@@ -7,6 +7,14 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ## [Unreleased]
 
+### Added
+
+- **A security policy**, [SECURITY.md](https://github.com/cpoder/vejas/blob/master/SECURITY.md):
+  how to report a vulnerability in private, what is in scope, and what the
+  runtime trusts.
+- The binary and the image of a release carry a signed statement of the commit
+  and the workflow that built them, which `gh attestation verify` checks.
+
 ### Fixed
 
 - What came and went while the runtime did not reach the bus is said: when the

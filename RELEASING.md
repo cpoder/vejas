@@ -29,6 +29,9 @@ Pushing the tag runs `.github/workflows/release.yml`, which:
 - builds and pushes the container image to
   `ghcr.io/cpoder/vejas-runtime:vX.Y.Z` and `:latest`;
 - creates the GitHub Release with the CHANGELOG section as its notes.
+- ends each of the two builds with a signed statement of the commit and the
+  workflow that made it (`gh attestation verify`, see `SECURITY.md`). The step
+  comes last: when it fails, the release is out all the same, without it.
 
 5. Publish what readers see. Nothing does this for you:
    ```bash
