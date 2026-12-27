@@ -18,7 +18,7 @@ that knows `VEJAS_READ_TOKEN`: an older one ignores it, and the reads are open.
 | keep the panel, the reads, the writes and `/mcp` to the addresses you list | limit how often one address asks |
 | keep the bus off the network, behind a password | protect from who administers the machine, who reads `.env` |
 | encrypt what the bus writes on its disk | back anything up |
-| run the runtime as its own user, unable to write its image | confine what a flow sends out to the network |
+| run the runtime as its own user; keep the three containers from writing their image; leave them no capability, but Caddy the one that binds 80 and 443 | run Caddy and the bus as another user than root; confine what a flow sends out to the network |
 | | check who posts a webhook, until a connector has a `SIGNATURE` |
 
 ## Start it
@@ -119,6 +119,8 @@ curl -s -o /dev/null -w '%{http_code}\n' $SITE/healthz
 ```
 
 An API flow asks for the read token: `401` without it, `200` with it.
+The read token opens the API flows and, from a listed address, the reads too,
+so give it only to clients that may have both.
 
 ```bash
 curl -s -o /dev/null -w '%{http_code}\n' $SITE/api/status
@@ -131,8 +133,17 @@ A webhook is taken with `202`, and the flow `flows/orders.vjs` runs on it:
 curl -s -o /dev/null -w '%{http_code}\n' -d '{"id":"o1","email":"a@example.test"}' $SITE/ingest/shop.orders
 ```
 
-Anyone who reaches the site can post there. Give the connector the sender's
-`SIGNATURE` ([settings of `http-in`](../concepts/connectors.md#http-in)).
+Anyone who reaches the site can post there. `ALLOW = ["shop"]` in
+`connectors/http_in.vjs` keeps them to the subjects under `shop`: another suffix
+answers `403` and nothing of it is on the bus. List the suffixes of your own
+webhooks there.
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -d '{}' $SITE/ingest/billing.orders
+```
+
+To check who posts, give the connector the sender's `SIGNATURE`
+([settings of `http-in`](../concepts/connectors.md#http-in)).
 
 ### What only a listed address reaches
 
@@ -171,9 +182,9 @@ The webhook you posted is in the trace record:
 curl -s -H "Authorization: Bearer $READ" "$SITE/traces?search=vx.erp.orders"
 ```
 
-### The runtime's process
+### The containers' processes
 
-It runs as the user 10001, with no capability and no way to gain one
+The runtime runs as the user 10001, with no capability and no way to gain one
 (`Uid: 10001`, `CapEff` and `CapBnd` all zeros, `NoNewPrivs: 1`):
 
 ```bash
@@ -192,6 +203,15 @@ It holds 1 GiB of memory and 1024 processes and threads at most
 
 ```bash
 docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.PidsLimit}}' "$(docker compose ps -q vejas)"
+```
+
+Caddy and the bus cannot write their image either: the bus writes its volume
+`/data`, Caddy `/data` and `/config`. The bus holds no capability and Caddy only
+the one that binds 80 and 443 (`CapEff`, all zeros for `nats`, `...0400` for
+`caddy`):
+
+```bash
+for s in nats caddy; do docker compose exec -T $s grep CapEff /proc/1/status; docker compose exec -T $s touch /usr/x; done
 ```
 
 ### The disk and the logs

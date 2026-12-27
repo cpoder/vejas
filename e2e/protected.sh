@@ -112,6 +112,7 @@ is 404 "$(code --path-as-is -H "Authorization: Bearer $WRITE" "$SITE/api/../topo
 echo "── a webhook"
 WORD=quetzalcoatlus
 is 202 "$(code -d "{\"id\":\"o1\",\"email\":\"$WORD@example.test\"}" "$SITE/ingest/shop.orders")" "posted to /ingest/shop.orders"
+is 403 "$(code -d '{"id":"axolotl"}' "$SITE/ingest/billing.orders")" "posted to a suffix that ALLOW does not list"
 
 echo "── from a listed address"
 list_me
@@ -136,6 +137,10 @@ docker compose logs caddy | grep -o '"remote_ip":"[^"]*"' | sort -u | matches -F
 docker compose logs caddy | matches -F '"uri":"/proposals"' && ok "and each request" || ko "the request is not logged"
 docker compose logs caddy | matches -F ptarmigan && ko "a header is in Caddy's log" || ok "and no header"
 
+curl -H "Authorization: Bearer $READ" "$SITE/events" > "$S/events"
+matches -F "vx.shop.orders" < "$S/events" && ok "the bus's messages show the webhook" || ko "no webhook in /events"
+matches -F axolotl < "$S/events" && ko "the refused request is on the bus" || ok "and nothing of the refused one"
+
 echo "── the runtime's process"
 of_runtime=$(docker compose exec -T vejas bash -c 'for p in /proc/[0-9]*; do grep -qx "Name:.vejas-runtime" $p/status && grep -E "^(Uid|CapEff|CapBnd|NoNewPrivs):" $p/status; done' | tr -s '\t' ' ')
 is "Uid: 10001 10001 10001 10001" "$(grep '^Uid' <<< "$of_runtime")" "not root"
@@ -148,6 +153,20 @@ for f in /usr/x /workspace/x /workspace/flows/x; do
 done
 docker compose exec -T vejas touch /tmp/x && ok "writes in /tmp" || ko "cannot write in /tmp"
 is "1073741824 1024" "$(docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.PidsLimit}}' "$(docker compose ps -q vejas)")" "memory and processes are bounded"
+
+echo "── the other two containers"
+# confined SERVICE CAPABILITIES FOLDER...: what its first process holds, and that it writes in these folders and not in its image
+confined() {
+  local service=$1 caps=$2 said folder; shift 2
+  is "CapEff: $caps" "$(docker compose exec -T "$service" grep '^CapEff' /proc/1/status | tr -s '\t' ' ')" "$service: its capabilities"
+  said=$(docker compose exec -T "$service" touch /usr/x 2>&1)
+  matches -F "Read-only file system" <<< "$said" && ok "$service: cannot write /usr/x" || ko "$service, touch /usr/x: $said"
+  for folder in "$@"; do
+    docker compose exec -T "$service" touch "$folder/x" && ok "$service: writes in $folder" || ko "$service cannot write in $folder"
+  done
+}
+confined nats 0000000000000000 /data
+confined caddy 0000000000000400 /data /config
 
 echo "── on the disk and in the logs"
 [ "$(docker compose exec -T nats sh -c 'find /data -type f -size +0 | wc -l')" -gt 0 ] && ok "the bus has files" || ko "the bus has no file"

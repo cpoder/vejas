@@ -20,6 +20,10 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - certificates:/data
       - caddy-config:/config
+    # writes its two volumes alone; binds 80 and 443
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
     security_opt: ["no-new-privileges:true"]
     networks: [edge]
     depends_on: [vejas]
@@ -74,6 +78,9 @@ services:
     volumes:
       - ./nats.conf:/etc/nats/nats.conf:ro
       - bus:/data
+    # writes its volume alone
+    read_only: true
+    cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     networks: [bus]
 
