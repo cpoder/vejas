@@ -1,4 +1,5 @@
-# The whole deployment story: a bus and a runtime. Two containers, no Python.
+# A bus and a runtime on one machine, to try Vejas. Two containers, no Python.
+# To deploy with TLS and credentials: examples/protected.
 services:
   nats:
     image: nats:2.14-alpine
@@ -8,7 +9,9 @@ services:
     volumes:
       - bus:/data
     ports:
-      - "4222:4222"
+      # this machine only: the bus has no password here. To open it to others,
+      # give it one first (docs/book/src/guides/protected-deployment.md)
+      - "127.0.0.1:4222:4222"
 
   vejas:
     # `docker compose up` pulls the last release, about 40 MB, so the first start
@@ -29,7 +32,11 @@ services:
       # panel + MCP: local-only by default — this surface can write flows and
       # run commands (exec connectors). Expose it deliberately, with VEJAS_TOKEN.
       - "127.0.0.1:8686:8686"
-      - "8787:8787"   # http-in connector: POST /ingest/<subject-suffix> (webhook entry, publish-only)
+      # http-in connector: POST /ingest/<subject-suffix> (webhook entry,
+      # publish-only). This machine only; "8787:8787" opens it to the network,
+      # where anyone who reaches it publishes unless the connector checks a
+      # SIGNATURE (docs/book/src/guides/protected-deployment.md)
+      - "127.0.0.1:8787:8787"
     volumes:
       # your flows live in YOUR repo, not in the container: what an agent
       # writes over MCP lands here, in git, and survives a rebuild

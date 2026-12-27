@@ -1,0 +1,96 @@
+# A protected deployment: Caddy in front, the runtime, a bus with a password.
+# docs/book/src/guides/protected-deployment.md says what each line is for, and
+# e2e/protected.sh plays these files.
+name: ${COMPOSE_PROJECT_NAME:-vejas-protected}
+
+services:
+  caddy:
+    image: caddy:2.11.9-alpine
+    restart: unless-stopped
+    environment:
+      VEJAS_SITE: ${VEJAS_SITE:?set VEJAS_SITE in .env}
+      VEJAS_ADMIN_ADDRESSES: ${VEJAS_ADMIN_ADDRESSES:-127.0.0.1/32}
+      VEJAS_TLS: ${VEJAS_TLS:-}
+    ports:
+      # the only ports of the deployment: HTTPS, and HTTP for the certificate
+      # and the redirection
+      - "${VEJAS_BIND:-0.0.0.0}:${VEJAS_HTTPS_PORT:-443}:443"
+      - "${VEJAS_BIND:-0.0.0.0}:${VEJAS_HTTP_PORT:-80}:80"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - certificates:/data
+      - caddy-config:/config
+    # writes its two volumes alone; binds 80 and 443
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    networks: [edge]
+    depends_on: [vejas]
+
+  vejas:
+    # a version, never `latest`
+    image: ${VEJAS_IMAGE:-ghcr.io/cpoder/vejas-runtime:v0.10.0}
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+    pids_limit: 1024
+    init: true
+    environment:
+      NATS_URL: nats://${BUS_USER:?set BUS_USER in .env}:${BUS_PASSWORD:?set BUS_PASSWORD in .env}@nats:4222
+      VEJAS_ROOT: /workspace
+      VEJAS_HOSTS: ${VEJAS_SITE:?set VEJAS_SITE in .env}
+      VEJAS_TOKEN: ${VEJAS_TOKEN:?set VEJAS_TOKEN in .env}
+      VEJAS_READ_TOKEN: ${VEJAS_READ_TOKEN:?set VEJAS_READ_TOKEN in .env}
+      # every request comes from the proxy's address (guides/public-demo.md)
+      VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS: "0"
+    volumes:
+      # read-only: deploy them from git
+      - ./flows:/workspace/flows:ro
+      - ./connectors:/workspace/connectors:ro
+    healthcheck:
+      # the image has no curl
+      test:
+        - CMD
+        - bash
+        - -c
+        - exec 3<>/dev/tcp/127.0.0.1/8686 && printf 'GET /healthz HTTP/1.0\r\nHost:localhost\r\n\r\n' >&3 && head -n1 <&3 | grep -q ' 200 '
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 1s
+    networks: [edge, bus]
+    depends_on: [nats]
+
+  nats:
+    image: nats:2.14-alpine
+    restart: unless-stopped
+    command: ["-c", "/etc/nats/nats.conf"]
+    environment:
+      BUS_USER: ${BUS_USER:?set BUS_USER in .env}
+      BUS_PASSWORD: ${BUS_PASSWORD:?set BUS_PASSWORD in .env}
+      BUS_KEY: ${BUS_KEY:?set BUS_KEY in .env}
+    volumes:
+      - ./nats.conf:/etc/nats/nats.conf:ro
+      - bus:/data
+    # writes its volume alone
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [bus]
+
+networks:
+  edge:
+  # no route out, and no port of it is published
+  bus:
+    internal: true
+
+volumes:
+  bus:
+  certificates:
+  caddy-config:

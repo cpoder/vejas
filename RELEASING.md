@@ -12,7 +12,8 @@ Versions follow SemVer; the git tag `vX.Y.Z` is the release trigger.
    `scripts/release-notes.sh X.Y.Z` prints it, and refuses one that GitHub
    does not take.
 2. Bump `version` in `core/Cargo.toml` (and any connector crate that
-   changed) to `X.Y.Z`; commit `Cargo.lock`.
+   changed) to `X.Y.Z`; commit `Cargo.lock`. Give the runtime's image in
+   `examples/protected/docker-compose.yml` the tag `vX.Y.Z`.
 3. Commit: `release: vX.Y.Z`.
 4. Tag and push:
    ```bash

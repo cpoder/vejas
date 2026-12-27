@@ -41,6 +41,9 @@ directory is a complete system.
 | `VEJAS_KAFKA_DECODE_BYTES` | `33554432` | The most one fetch of `kafka-in` takes once decoded: a power of two, 1 MiB or more. A batch past it is a dead letter. The runtime refuses to start on any other value. |
 | `VEJAS_KAFKA_DECODES` | `2` | Fetches of `kafka-in` that decode at once in the instance, from 1 to 64. The runtime refuses to start on any other value. |
 
+These variables, set together behind a proxy with TLS, are in
+[a protected deployment](../guides/protected-deployment.md).
+
 ## Numbers and their bounds
 
 A variable that is a number takes it within these bounds. No value, or an

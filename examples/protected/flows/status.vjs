@@ -1,0 +1,2 @@
+api "GET /status"
+respond 200, {ok: true}
