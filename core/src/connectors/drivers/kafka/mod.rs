@@ -586,7 +586,10 @@ impl FirstStarts<'_> {
                 let Some(latest) = self.latest(self.settings.start_latest)? else { return Ok(None) };
                 let first = FirstStart { parts: self.parts, latest };
                 match self.offsets.create(key, self.written(&first, self.log)) {
-                    Ok(_) => return Ok(Some(first)),
+                    Ok(_) => {
+                        self.say_first(&first);
+                        return Ok(Some(first));
+                    }
                     Err(e) => last = e,
                 }
                 continue;
@@ -654,6 +657,28 @@ impl FirstStarts<'_> {
             offsets.insert(part, at);
         }
         Ok(Some(offsets))
+    }
+
+    /// What a first start reads, said once a topic: by the instance whose
+    /// write made the record.
+    fn say_first(&self, first: &FirstStart) {
+        let topic = &self.settings.topic;
+        let from = if self.settings.start_latest {
+            // the count is told when the broker gives the log's starts
+            let asked = bounded(&|| self.ctx.alive(), self.rt, START_BOUND, probe::ranges(self.client, topic, self.parts), String::new);
+            let unread = match asked {
+                Ok(Some(Ok(ranges))) => {
+                    let below = |(part, (earliest, _)): (u32, &(i64, i64))| Some((first.latest.get(&part)? - earliest).max(0));
+                    let count: i64 = (0..).zip(&ranges).filter_map(below).sum();
+                    format!(", {count} earlier records are not read")
+                }
+                _ => String::new(),
+            };
+            format!("from now on (START = \"latest\"){unread}")
+        } else {
+            "from the earliest record".to_string()
+        };
+        eprintln!("[{}] first start on topic {topic}: {from}", self.ctx.name);
     }
 
     /// The event `log_changed`, of the instance whose write replaced the

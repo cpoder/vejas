@@ -69,7 +69,7 @@ fn commits(ctx: &Ctx, keys: &str, parts: u32) -> Result<Vec<Commit>, String> {
 }
 
 /// Each partition's log start and high watermark.
-async fn ranges(client: &Client, topic: &str, parts: u32) -> Result<Vec<(i64, i64)>, String> {
+pub(super) async fn ranges(client: &Client, topic: &str, parts: u32) -> Result<Vec<(i64, i64)>, String> {
     let mut ranges = Vec::with_capacity(parts as usize);
     for part in 0..parts {
         let read = async {
