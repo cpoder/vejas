@@ -203,6 +203,8 @@ pub(super) fn read(
             Some(kept) => sub.kept_for(kept),
             None => sub,
         };
+        // a rule with state finds what never came by its own order
+        let sub = if stateful { sub } else { sub.alone() };
         // A stateless unit shares its consumer: other instances take some
         // of its deliveries.
         let mut in_order = stateful.then(|| InOrder::new(unit, begun));

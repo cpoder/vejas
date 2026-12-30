@@ -1834,6 +1834,54 @@ fn parse_ack_subject(reply: &str) -> Option<Delivery> {
 
 // ───────────────────────── pull rounds ─────────────────────────
 
+/// How many deliveries never came before the one numbered `number`, of the
+/// stream's message `sequence`, for a reader that runs alone: `last` is the
+/// number it received last (0: none yet) and `high` the highest sequence it
+/// received. None when nothing can be named: no number is missing, no message
+/// lies between, or more are missing than a pull brings.
+fn never_came(last: u64, high: u64, number: u64, sequence: u64) -> Option<usize> {
+    if last == 0 || sequence <= high.saturating_add(1) {
+        return None;
+    }
+    let count = usize::try_from(number.checked_sub(last.saturating_add(1))?).ok()?;
+    (1..=PULL_BATCH).contains(&count).then_some(count)
+}
+
+/// The reply subject of the delivery numbered `number` of the stream's message
+/// `sequence`, by that of another delivery of the same consumer: the server
+/// reads the numbers from it.
+fn reply_made(like: &str, sequence: u64, number: u64) -> Option<String> {
+    parse_ack_subject(like)?;
+    let mut tokens: Vec<String> = like.split('.').map(str::to_string).collect();
+    // `$JS.ACK.` and the stream and consumer, behind a domain and an account
+    // in the longer form
+    let tries = if tokens.len() == 9 { 4 } else { 6 };
+    tokens[tries] = "1".into();
+    tokens[tries + 1] = sequence.to_string();
+    tokens[tries + 2] = number.to_string();
+    Some(tokens.join("."))
+}
+
+/// Where a reader that runs alone is in the deliveries of its consumer.
+#[derive(Clone, Copy)]
+struct Followed {
+    /// The number of the delivery received last, 0 before the first.
+    number: u64,
+    /// The highest stream sequence received.
+    sequence: u64,
+    /// How many connections had been made when a number was last missing.
+    connections: u64,
+}
+
+/// Deliveries that never came: how many, after which number and between which
+/// stream sequences.
+struct Missed {
+    count: usize,
+    number: u64,
+    after: u64,
+    before: u64,
+}
+
 /// Messages asked for in one pull request.
 pub const PULL_BATCH: usize = 64;
 
@@ -1936,6 +1984,10 @@ pub struct Puller {
     starts_at: u64,
     /// Of a unit's puller: where its messages are kept when dropped unacked.
     left: Option<Arc<Left>>,
+    /// The subjects its consumer reads, none for all of its stream.
+    filters: Vec<String>,
+    /// Of a reader that runs alone ([`Puller::alone`]).
+    followed: Option<Cell<Followed>>,
 }
 
 /// A pull request, as its puller knows it.
@@ -1970,6 +2022,60 @@ impl Puller {
         crate::left::puller_made();
         self.left = Some(left.clone());
         self
+    }
+
+    /// The puller of the one reader of its consumer, which receives its
+    /// deliveries one after the other: what the bus sent into a connection that
+    /// closed comes back at once, first. Not in a cluster, where a missing
+    /// number is another instance's.
+    pub fn alone(mut self) -> Puller {
+        let none = Followed { number: 0, sequence: 0, connections: self.link.epoch() };
+        self.followed = (!crate::lease::clustered()).then(|| Cell::new(none));
+        self
+    }
+
+    /// Note a delivery, and say what never came before it on a connection made
+    /// since a number was last missing.
+    fn follow(&self, message: &async_nats::Message) -> Option<Missed> {
+        let followed = self.followed.as_ref()?;
+        let delivery = parse_ack_subject(message.reply.as_deref()?)?;
+        let (at, on) = (followed.get(), self.link.epoch());
+        let gap = at.number != 0 && delivery.number != at.number + 1;
+        followed.set(Followed {
+            number: delivery.number,
+            sequence: at.sequence.max(delivery.stream_seq),
+            connections: if gap { on } else { at.connections },
+        });
+        if !gap || on == at.connections {
+            return None;
+        }
+        let count = never_came(at.number, at.sequence, delivery.number, delivery.stream_seq)?;
+        Some(Missed { count, number: at.number, after: at.sequence, before: delivery.stream_seq })
+    }
+
+    /// The sequences of the messages that `missed` were of, in order: those of
+    /// the consumer's subjects that the stream holds between the two.
+    fn between(&self, missed: &Missed) -> Vec<u64> {
+        let all = [">".to_string()];
+        let filters = if self.filters.is_empty() { &all[..] } else { &self.filters[..] };
+        let mut found = Vec::new();
+        for filter in filters {
+            let mut from = missed.after + 1;
+            for _ in 0..missed.count {
+                match self.js.next_message(&self.stream, filter, from) {
+                    Ok(Some(held)) if held.sequence < missed.before => {
+                        found.push(held.sequence);
+                        from = held.sequence + 1;
+                    }
+                    // not said: they come after their ack wait
+                    _ => break,
+                }
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        found.truncate(missed.count);
+        found
     }
 
     /// A message that a request brought.
@@ -2222,6 +2328,7 @@ impl Round<'_> {
         while let Some(message) = puller.receive(over) {
             match classify(&message) {
                 Pulled::Message => {
+                    puller.follow(&message);
                     let mut message = puller.brought(message);
                     if puller.to_be_run(&mut message) {
                         rest.push(message);
@@ -2240,6 +2347,39 @@ impl Round<'_> {
         puller.ended.set(puller.asked.get().number);
         rest.sort_by_key(|msg| msg.delivery().map(|d| d.stream_seq));
         rest
+    }
+}
+
+impl Round<'_> {
+    /// Give back the deliveries `found` never came, then `message` and what
+    /// else this round and the one ahead bring, each as a NAK: the server gives
+    /// them again in that order, before the messages that follow, since no
+    /// request waits there by then. The last NAK is answered once the server
+    /// has taken them all, so that the next pull comes behind them.
+    fn give_back_behind(&mut self, missed: &Missed, found: &[u64], message: Message, run: bool) {
+        let puller = self.puller;
+        let like = message.reply.clone();
+        let rest = self.rest(None);
+        self.taken = self.batch;
+        // not `message` when it is a copy acked since
+        let held: Vec<Message> = run.then_some(message).into_iter().chain(rest).collect();
+        let mut replies: Vec<Subject> = Vec::new();
+        if let Some(like) = like {
+            let numbers = missed.number + 1..;
+            let made = found.iter().zip(numbers).filter_map(|(&sequence, number)| reply_made(&like, sequence, number));
+            replies.extend(made.map(Subject::from));
+        }
+        eprintln!(
+            "[vejas] {}: gives back {} messages that the bus sent into the connection that closed",
+            puller.consumer,
+            replies.len()
+        );
+        replies.extend(held.iter().filter_map(|held| held.reply.clone()));
+        let Some(last) = replies.pop() else { return };
+        for reply in replies {
+            let _ = wait(sent(puller.link.client.publish(reply, Bytes::from_static(b"-NAK"))));
+        }
+        let _ = wait_for(PULL_WAIT, puller.link.client.request(last, Bytes::from_static(b"-NAK")));
     }
 }
 
@@ -2270,8 +2410,17 @@ impl Iterator for Round<'_> {
                         puller.asked.set(Asked { left: asked.left.saturating_sub(1), ..asked });
                     }
                     crate::large::took(message.payload.len());
+                    let missed = puller.follow(&message);
                     let mut message = puller.brought(message);
-                    if !puller.to_be_run(&mut message) {
+                    let run = puller.to_be_run(&mut message);
+                    if let Some(missed) = missed {
+                        let found = puller.between(&missed);
+                        if !found.is_empty() {
+                            self.give_back_behind(&missed, &found, message, run);
+                            return None;
+                        }
+                    }
+                    if !run {
                         continue;
                     }
                     message.asked = Some(self.at);
@@ -3554,13 +3703,15 @@ impl JetStream {
         let info = self
             .api(format!("CONSUMER.INFO.{stream}.{durable}"), Bytes::new())
             .map_err(|e| format!("provided durable consumer doesn't exist: {e}"))?;
+        let filters = filters_of(&info["config"]);
         if let Some(filter) = filter {
-            let filters = filters_of(&info["config"]);
             if !filters.is_empty() && filters != [filter] {
                 return Err("subjects do not match".into());
             }
         }
-        self.puller(stream, durable, None)
+        let mut puller = self.puller(stream, durable, None)?;
+        puller.filters = filters;
+        Ok(puller)
     }
 
     /// A read-only cursor over a stream: a consumer of its own that takes no
@@ -3624,6 +3775,8 @@ impl JetStream {
             pending: 0,
             starts_at: 0,
             left: None,
+            filters: Vec::new(),
+            followed: None,
             js: self.clone(),
         })
     }
@@ -4663,6 +4816,44 @@ fn base64_with(alphabet: &[u8; 64], bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A consumer numbers its deliveries one after the other: whatever run of
+    /// them is lost, the next one that comes says how many.
+    #[test]
+    fn a_missing_number_says_how_many_never_came() {
+        let mut drawn = 0x2545_f491_4f6c_dd1d_u64;
+        let mut draw = |below: u64| {
+            drawn ^= drawn << 13;
+            drawn ^= drawn >> 7;
+            drawn ^= drawn << 17;
+            drawn % below
+        };
+        for _ in 0..10_000 {
+            // the reader received delivery `last`, of message `high`; then
+            // `lost` deliveries of new messages, each with others of the
+            // stream before it that are not the consumer's
+            let (last, high, lost) = (1 + draw(1000), draw(1000), draw(2 * PULL_BATCH as u64));
+            let sequence = (0..=lost).fold(high, |at, _| at + 1 + draw(3));
+            let said = never_came(last, high, last + 1 + lost, sequence);
+            let named = lost >= 1 && lost <= PULL_BATCH as u64;
+            assert_eq!(said, named.then_some(lost as usize), "{last} {high} {lost} {sequence}");
+            // none received yet, nothing between, and a number that goes back
+            assert_eq!(never_came(0, high, last + 1 + lost, sequence), None);
+            assert_eq!(never_came(last, high, last + 1 + lost, draw(high + 2)), None);
+            assert_eq!(never_came(last, high, draw(last + 2), sequence), None);
+        }
+    }
+
+    #[test]
+    fn a_made_reply_subject_says_its_own_numbers() {
+        for (like, made) in [
+            ("$JS.ACK.T.c.3.9.9.17.0", "$JS.ACK.T.c.1.5.6.17.0"),
+            ("$JS.ACK.d.a.T.c.3.9.9.17.0.r", "$JS.ACK.d.a.T.c.1.5.6.17.0.r"),
+        ] {
+            assert_eq!(reply_made(like, 5, 6).as_deref(), Some(made));
+        }
+        assert_eq!(reply_made("_INBOX.a", 5, 6), None);
+    }
+
     #[test]
     fn an_objects_name_is_read_back_off_its_subject() {
         for name in ["a", "ab", "abc", "detect:seq/41-00ff", "é?>ÿ"] {
