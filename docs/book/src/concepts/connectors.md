@@ -173,6 +173,16 @@ HEALTH_URL = "https://crm.example/health"
   that the stream lets go of meanwhile, and the message that was under way as
   it began may be sent twice. So may the last ones sent before the server of the bus was
   killed, when it had not written yet that they were acked.
+- **What the bus had sent into a closed connection comes back at once.** After
+  a cut, or a stop of the bus's server, the sink sees by the consumer's
+  delivery numbers that some never came. It gives them back with what it just
+  received, so they are sent first and in order, and the log says `gives back N
+  messages that the bus sent into the connection that closed`. Flows and rules
+  without state do the same. In a cluster (`VEJAS_CLUSTER=1`) a missing number
+  may be another instance's, so what was given at that moment comes after the
+  ack wait; so does what is missing beyond 64 messages. A message that was
+  under way, or among the last ones sent, before a cut, a stop or a kill of the
+  bus's server may be sent twice, up to some tens of them after a stop.
 - **A stop waits for no system.** What the sink has in hand goes back to the
   bus at once, first to last, and comes before the messages after it. A
   request under way as the runtime stops may be made again at the next

@@ -29,6 +29,11 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   rule's pace. The log says when the pause is longer than
   `VEJAS_SNAPSHOT_SECS`, and `/topology` has `snapshot_seconds`, how long the
   rule's last snapshot took.
+- After the connection to the bus was made again, what the server had sent into
+  the one that closed comes back at once, before the messages that follow,
+  instead of after the ack wait. This applies to sinks, flows and rules without
+  state, outside a cluster (`VEJAS_CLUSTER`), for up to 64 missing messages.
+  The log says `gives back N messages`. Nothing has to be changed.
 - **A snapshot is written faster to a bus that is far.** Up to 16 of its parts
   of 128 KB are on their way at once, fewer on a thin link, where each waited
   for the bus's answer.
