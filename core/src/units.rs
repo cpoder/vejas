@@ -6,6 +6,7 @@ use vejas_connector::settings::letters_apart;
 use vejas_connector::{HopEvent, Host};
 
 use super::*;
+use crate::connectors::places;
 use std::path::Component;
 
 #[derive(Clone, PartialEq)]
@@ -42,6 +43,11 @@ pub(crate) struct ProcState {
     /// under another name. None while it stands by, and for a unit that
     /// reads none.
     pub(crate) consumer: Option<String>,
+    /// The place of a connector that keeps something ([`Ctx::place`]), once
+    /// the bus said it.
+    ///
+    /// [`Ctx::place`]: connectors::Ctx::place
+    pub(crate) place: Option<String>,
     /// The subjects it reads, as it last started to: what a replay of its
     /// dead letter asks. Empty until then.
     pub(crate) reads: Vec<String>,
@@ -926,6 +932,7 @@ fn start_proc_at(registry: &Registry, spec: Spec, root: &Path, at: Option<Instan
             last_error: Default::default(),
             hold: None,
             consumer: None,
+            place: None,
             reads: Vec::new(),
             waiting: None,
             rebuilding: Default::default(),
@@ -990,47 +997,81 @@ fn start_proc_at(registry: &Registry, spec: Spec, root: &Path, at: Option<Instan
 /// the unit does not end the wait: a unit started after it waits for it,
 /// and so for the runs before it too. The end of the process does.
 pub(crate) fn after_the_runs_it_replaces(handle: &Handle, before: &[Arc<Handle>]) {
-    let name = &handle.spec.name;
     let mut waits: Vec<&Arc<Handle>> = before.iter().collect();
-    waits.retain(|before| !before.exited.within(Duration::ZERO));
-    if waits.is_empty() {
+    let left = |within: Duration| {
+        if let Some(first) = waits.first() {
+            first.exited.within(within);
+        }
+        waits.retain(|before| !before.exited.within(Duration::ZERO));
+        waits.iter().map(|before| before.spec.name.as_str()).collect::<Vec<_>>().join(", ")
+    };
+    wait_out(handle, left, || RUNNING.load(Ordering::SeqCst));
+}
+
+/// Wait while `left`, which takes a time to wait at most, names runs that have
+/// not ended, and `goes_on` says so.
+fn wait_out(handle: &Handle, mut left: impl FnMut(Duration) -> String, goes_on: impl Fn() -> bool) {
+    if left(Duration::ZERO).is_empty() {
         return;
     }
+    let name = &handle.spec.name;
     set_state(handle, |st| {
         st.status = "waiting".into();
         st.waiting = Some(now_secs());
     });
     let began = Instant::now();
     let mut said: Option<Instant> = None;
-    while let Some(first) = waits.first() {
-        if first.exited.within(Duration::from_millis(200)) {
-            waits.remove(0);
-            continue;
+    let has_ended = loop {
+        let runs = left(Duration::from_millis(200));
+        if runs.is_empty() || !goes_on() {
+            break runs.is_empty();
         }
-        if !RUNNING.load(Ordering::SeqCst) {
-            return;
-        }
-        let runs = || waits.iter().map(|before| before.spec.name.as_str()).collect::<Vec<_>>().join(", ");
         match said {
             None if began.elapsed() >= Duration::from_secs(1) => {
-                eprintln!("[vejas] {name}: waiting: the run it replaces has not ended ({}); it starts once that run ends", runs());
+                eprintln!("[vejas] {name}: waiting: the run it replaces has not ended ({runs}); it starts once that run ends");
                 said = Some(Instant::now());
             }
             Some(at) if at.elapsed() >= STILL_WAITING_EVERY => {
-                eprintln!(
-                    "[vejas] {name}: waiting for {} s: the run it replaces has not ended ({})",
-                    began.elapsed().as_secs(),
-                    runs()
-                );
+                eprintln!("[vejas] {name}: waiting for {} s: the run it replaces has not ended ({runs})", began.elapsed().as_secs());
                 said = Some(Instant::now());
             }
             _ => {}
         }
-    }
+    };
     set_state(handle, |st| {
-        st.status = "starting".into();
         st.waiting = None;
+        if has_ended {
+            st.status = "starting".into();
+        }
     });
+}
+
+/// The place of a connector that keeps something, and the hold on it, which
+/// lasts as long as its run: the run that had it before, under this name or a
+/// former one, has ended, and given back its lease or its share. None when the
+/// unit is to stop. The log says the place of a renamed one, once (`told`).
+fn placed(handle: &Handle, js: &bus::JetStream, told: &mut bool) -> Result<Option<(String, places::Hold)>, String> {
+    let name = &handle.spec.name;
+    let goes_on = || RUNNING.load(Ordering::SeqCst) && !handle.stop.load(Ordering::SeqCst);
+    let Some(place) = places::FILES.place(js, name, goes_on)? else { return Ok(None) };
+    let mut hold = None;
+    let has_it = |within| {
+        thread::sleep(within);
+        places::Hold::take(&place.name, name).map_or_else(|unit| unit, |taken| {
+            hold = Some(taken);
+            String::new()
+        })
+    };
+    wait_out(handle, has_it, goes_on);
+    let Some(hold) = hold else { return Ok(None) };
+    match place.after {
+        Some(before) => eprintln!("[{name}] goes on where {before} stopped"),
+        None if place.name != *name && !*told => eprintln!("[{name}] what it keeps on the bus is under {}, its place", place.name),
+        None => {}
+    }
+    *told = true;
+    set_state(handle, |st| st.place = Some(place.name.clone()));
+    Ok(Some((place.name, hold)))
 }
 
 /// A unit refused at load: listed with why, and never run. The run it
@@ -1048,6 +1089,7 @@ pub(crate) fn refuse_proc(registry: &Registry, spec: Spec, why: String) {
             last_error: said,
             hold: None,
             consumer: None,
+            place: None,
             reads: Vec::new(),
             waiting: None,
             rebuilding: Default::default(),
@@ -1088,8 +1130,10 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
     let stop = Arc::new(AtomicBool::new(true));
     // the reason its manifest was last refused for, which the log says once
     let mut said = None;
-    // the subject a sink has its place for
-    let mut placed = None;
+    // the subject a sink has its consumer for
+    let mut reads_from = None;
+    // the log has the place of what it keeps
+    let mut told = false;
     loop {
         if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
             break;
@@ -1114,11 +1158,11 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
             // yet (ADR-0047). The driver says what a bus that does not answer
             // has to say.
             if driver.kind().starts_with("sink") {
-                if let Some(subject) = written_subject(&prog, &*driver).filter(|s| placed.as_ref() != Some(s)) {
+                if let Some(subject) = written_subject(&prog, &*driver).filter(|s| reads_from.as_ref() != Some(s)) {
                     let load = vejas_connector::durable::Load::of(handle.loaded, &src);
                     let name = &handle.spec.name;
                     if vejas_connector::take_place(&url, &stream, &subj_root, name, &subject, &load).is_ok() {
-                        placed = Some(subject);
+                        reads_from = Some(subject);
                     }
                 }
             }
@@ -1140,6 +1184,12 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                 None
             };
             said = None;
+            let keeps = driver.keeps() || cluster::is_singleton(driver.kind());
+            let (place, hold) = match keeps.then(|| placed(&handle, &bus::connect(&url)?.jetstream(), &mut told)).transpose()? {
+                Some(None) => return Ok(()), // asked to stop meanwhile
+                Some(Some((place, hold))) => (place, Some(hold)),
+                None => (handle.spec.name.clone(), None),
+            };
             let status = format!("running ({})", driver.kind());
             set_state(&handle, |st| {
                 st.status = status.clone();
@@ -1151,6 +1201,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
             running.store(true, Ordering::SeqCst);
             let ctx = connectors::Ctx {
                 name: handle.spec.name.clone(),
+                place,
                 nats_url: url.clone(),
                 stream: stream.clone(),
                 subj_root: subj_root.clone(),
@@ -1175,7 +1226,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
             let mut standing = None;
             let held = if cluster::is_singleton(driver.kind()) {
                 let js = bus::connect(&url)?.jetstream();
-                let key = connectors::dlq_unit_token(&handle.spec.name);
+                let key = connectors::dlq_unit_token(&ctx.place);
                 set_state(&handle, |st| st.status = format!("standby ({})", driver.kind()));
                 let h3 = handle.clone();
                 let alive = move || RUNNING.load(Ordering::SeqCst) && !h3.stop.load(Ordering::SeqCst);
@@ -1245,6 +1296,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                             if former.zip(made).is_some_and(|(former, made)| (made - former).abs() > ANOTHER_STORE_NANOS) {
                                 if let Some((js, _)) = &standing {
                                     let _ = js.add_stream(&bus_stream);
+                                    places::FILES.again(js);
                                 }
                                 eprintln!("[{name}] the bus came back without what it held: the source starts again");
                                 gives_way.store(true, Ordering::SeqCst);
@@ -1268,6 +1320,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
             health::driver_runs(&handle.spec.name);
             let ran = driver.run(&ctx);
             drop(held);
+            drop(hold);
             ran
         });
         stop.store(false, Ordering::SeqCst);
@@ -2038,8 +2091,10 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
     let all = scan_packages(root, &not_running);
     let not_loaded = unloaded(&all, &not_running);
     // the files of a package that is switched off still give their units
-    let given = scan_packages(root, &HashMap::new()).into_iter().map(|spec| spec.name).collect();
-    vejas_connector::durable::units_given(given);
+    let given = scan_packages(root, &HashMap::new());
+    let digest = |spec: &Spec| Some(places::digest(&fs::read_to_string(&spec.path).ok()?));
+    let texts = given.iter().filter(|spec| matches!(spec.kind, Kind::Connector)).filter_map(|spec| Some((spec.name.clone(), digest(spec)?))).collect();
+    vejas_connector::durable::units_given(given.into_iter().map(|spec| spec.name).collect());
     for why in not_running.values().filter_map(|state| state.as_ref().err()) {
         eprintln!("[vejas] {why}");
     }
@@ -2129,6 +2184,9 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
     for (spec, why) in refusals {
         refuse_proc(registry, spec, why);
     }
+    // once the runs that it replaces are told to stop: none of them takes a
+    // place of this load
+    places::FILES.given(texts);
     for spec in starts {
         start_proc(registry, spec, root);
         started += 1;

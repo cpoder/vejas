@@ -168,6 +168,12 @@ the new files removes the old consumer. When all of them stop at once with a
 message in hand, it stays until the unit is loaded again. A deploy taken back
 goes on where the new name stopped, also when the old consumer is still there.
 
+A source keeps its place through a rename. While an instance still runs the old
+file, the instance with the new name shares the work (`kafka-in`), or waits for
+the lease (the other sources), as two instances of one name do. A release
+before this one knows a source by its file's name alone: see [the
+upgrade](upgrading.md).
+
 **A rolling upgrade from an earlier release:** finish it before a subject
 changes. An earlier release changes a unit's shared durable to its own
 subject, and what comes on the other subject in between is read by nobody. An

@@ -144,6 +144,7 @@ fn state(status: &str) -> ProcState {
         last_error: Default::default(),
         hold: None,
         consumer: None,
+        place: None,
         reads: Vec::new(),
         waiting: None,
         rebuilding: Default::default(),

@@ -279,11 +279,12 @@ impl Link {
                         other => {
                             let said = other.to_string();
                             // one of each, and only those `listed_if_allowed`
-                            // asks about, the pulls, and the acks: each look
+                            // and `refuses` ask about, the pulls, and the acks: each look
                             // asks for these on a subject of its own, and their
                             // refusals are one, said once
                             let acks = said.to_ascii_lowercase().contains("violation for subscription to \"$js.ack.");
-                            let kept = ["CONSUMER.NAMES.", "CONSUMER.LIST.", "CONSUMER.MSG.NEXT."].iter().any(|verb| said.contains(verb));
+                            let kept = ["CONSUMER.NAMES.", "CONSUMER.LIST.", "CONSUMER.MSG.NEXT.", "STREAM.INFO.KV_", ".GET.KV_", "\"$KV."];
+                            let kept = kept.iter().any(|verb| said.contains(verb));
                             let mut said_before = false;
                             if acks || kept {
                                 let refusal = if acks { ACKS_REFUSED.to_string() } else { said.clone() };
@@ -3696,6 +3697,21 @@ impl JetStream {
             current["max_bytes"] = json!(unlimited(config.max_bytes));
         })?;
         self.open_key_value(&config.bucket)
+    }
+
+    /// The server's words when it said since `since` that this user may not
+    /// read `key` of `bucket`, or write it. Such a request has no answer, as
+    /// one to a bus that is away.
+    pub fn refuses(&self, bucket: &str, key: &str, since: Instant) -> Option<String> {
+        let (api, on) = ("$JS.API", format!("$KV.{bucket}.{key}"));
+        let asks = [
+            format!("{api}.STREAM.INFO.KV_{bucket}"),
+            format!("{api}.STREAM.MSG.GET.KV_{bucket}"),
+            format!("{api}.DIRECT.GET.KV_{bucket}.{on}"),
+            on,
+        ];
+        let link = &self.shared().link;
+        asks.iter().filter_map(|subject| link.refusal(subject)).find(|(_, at)| *at >= since).map(|(said, _)| said)
     }
 
     /// Open a bucket that exists, as it is: an error when there is none. It

@@ -1659,6 +1659,33 @@ assert not bad, bad[:2]' > "$S/ks.out" 2>&1 \
   stop KS
 fi
 
+# ------------------------- phase 12: a renamed file goes on from its offsets
+echo "== phase 12: a source whose file is renamed"
+RM="$S/root-m"
+topic moved 1
+{ plain moved moved; echo 'START = "latest"'; } | unit "$RM" moved_a
+start M "$RM" || exit 1
+for _ in $(seq 60); do grep -q "first start on topic $P-moved: from now on" "$S/M.log" && break; sleep 0.5; done
+many moved 3 none
+await_count moved 3 60 || ko "moved_a did not read the first records"
+stop M
+mv "$RM/connectors/moved_a.vjs" "$RM/connectors/moved_b.vjs"
+many moved 3 none --value-prefix 1
+start M "$RM" || exit 1
+await_count moved 6 60
+sleep 3
+check "renamed while stopped: what was published meanwhile is stored once each" moved '
+import json, sys
+got = [json.loads(l)["text"] for l in sys.stdin]
+assert sorted(got) == ["0", "1", "1.0", "1.1", "1.2", "2"], got'
+if grep -q -F "[connector:moved_b] goes on where connector:moved_a stopped" "$S/M.log" \
+  && [ "$(grep -c -F "first start on topic $P-moved" "$S/M.log")" = 1 ]; then
+  ok "the log says that moved_b goes on, and one first start"
+else
+  ko "the log of the rename: $(grep -F 'connector:moved' "$S/M.log" | head -c 600)"
+fi
+stop M
+
 echo
 if [ "$FAILED" = 0 ]; then
   echo "PASS: kafka-in reads Kafka onto the bus, kafka-out writes the bus to Kafka, and neither loses anything in silence"

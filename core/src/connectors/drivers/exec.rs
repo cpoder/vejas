@@ -1262,6 +1262,7 @@ mod tests {
     fn ctx(config: Value) -> Ctx {
         Ctx {
             name: "connector:s".into(),
+            place: "connector:s".into(),
             nats_url: "nats://127.0.0.1:1".into(),
             stream: "VEJAS".into(),
             subj_root: "vx".into(),

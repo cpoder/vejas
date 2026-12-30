@@ -411,18 +411,27 @@ pub(crate) mod tests {
     pub(crate) struct Server {
         child: Child,
         store: std::path::PathBuf,
+        /// `host:port`.
+        pub(crate) at: String,
         pub(crate) nc: bus::Bus,
         pub(crate) js: bus::JetStream,
     }
 
     impl Server {
         pub(crate) fn start() -> Server {
+            Server::start_with(&[], "")
+        }
+
+        /// The same with these arguments more, and connected as `login`, a user
+        /// and a password (`user:password@`).
+        pub(crate) fn start_with(more: &[&str], login: &str) -> Server {
             static STARTED: AtomicUsize = AtomicUsize::new(0);
             let nth = STARTED.fetch_add(1, Ordering::Relaxed);
             let store = std::env::temp_dir().join(format!("vejas-flows-{}-{nth}", std::process::id()));
             let mut child = Command::new("nats-server")
                 .args(["-js", "-a", "127.0.0.1", "-p", "-1", "-sd"])
                 .arg(&store)
+                .args(more)
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -435,11 +444,12 @@ pub(crate) mod tests {
             log.by_ref().find(|l| l.contains("Server is ready")).expect("nats-server ready");
             // read to the end, so that the server never waits on a full pipe
             std::thread::spawn(move || log.count());
-            let nc = bus::connect(&format!("nats://127.0.0.1:{port}")).unwrap();
+            let at = format!("127.0.0.1:{port}");
+            let nc = bus::connect(&format!("nats://{login}{at}")).unwrap();
             let js = nc.jetstream();
             js.add_stream(&bus::StreamConfig::bus("T", "vx")).unwrap();
             js.publish("vx.in", "{}").unwrap();
-            Server { child, store, nc, js }
+            Server { child, store, at, nc, js }
         }
 
         /// The message, given by the durable consumer `durable`.

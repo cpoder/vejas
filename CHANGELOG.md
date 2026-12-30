@@ -20,6 +20,14 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Fixed
 
+- **A source whose file is renamed goes on where it stopped**: the offsets and
+  shares of `kafka-in`, the schedule of a timer or a poll, the lease and the
+  MQTT session follow the file (ADR-0047). `GET /topology` gives each
+  connector's `place`, the name under which they are kept. Upgrade first and
+  rename after; a release before this one knows a source by its file's name
+  alone.
+- `kafka-in` says where it starts at a first start on a topic, and `mqtt-in`
+  says when the broker has no session for it.
 - **A slow snapshot makes the next one wait.** After a snapshot of a rule with
   state, the next one waits nine times as long as that one took, a minute at
   most: a tenth of the rule's time goes to them, more where one takes longer

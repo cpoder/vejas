@@ -113,3 +113,25 @@ got=$(sort -u "$S/out" | wc -l)
 [ "$got" = 100 ] || fail "$got messages of 100 reached the broker's subscriber"
 docker logs "$MOSQ_NAME" 2>&1 | matches -F 'already connected' && fail "one instance took the other's session"
 echo "ok: two instances sent 100 messages of 100, each on its own session"
+stop "$RT"; RT=""; stop "$RTB"; RTB=""
+
+# --- a source whose file is renamed goes on with its session
+W=$(mktemp -d); mkdir -p "$W/connectors"
+printf 'driver "mqtt-in"\nBROKER = "127.0.0.1:%s"\nTOPIC = "moved"\nSUBJECT = "vx.m.in"\nQOS = 1\n' \
+  "$BROKER_PORT" > "$W/connectors/before.vjs"
+start before "$W" "$HTTP_PORT"; RT=$!
+until_ok 20 subscribed before || fail "not subscribed"
+matches -F 'a new session at the broker' < "$S/before.log" || fail "the new session is not said"
+stop "$RT"; RT=""
+mv "$W/connectors/before.vjs" "$W/connectors/after.vjs"
+for n in 201 202 203; do pub -t moved -m "{\"n\":$n}" || fail "publish $n"; done
+start after "$W" "$HTTP_PORT"; RT=$!
+until_ok 20 subscribed after || fail "not subscribed after the rename"
+for n in 201 202 203; do until_ok 20 grep -q -x "{\"n\":$n}" "$S/bus" || fail "message $n is not on the bus"; done
+sleep 1
+for n in 201 202 203; do [ "$(on_bus $n)" = 1 ] || fail "message $n is on the bus $(on_bus $n) times"; done
+matches -F '[connector:after] goes on where connector:before stopped' < "$S/after.log" || fail "the rename is not said"
+matches -F 'a new session at the broker' < "$S/after.log" && fail "the session is a new one"
+rm -rf "$W"
+echo "ok: what was published while the file was renamed is on the bus, once each"
+

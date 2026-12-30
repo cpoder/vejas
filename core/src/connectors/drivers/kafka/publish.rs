@@ -774,7 +774,7 @@ pub(super) mod tests {
 
     pub fn fetch<'a>(host: &'a dyn Host) -> Fetch<'a> {
         Fetch {
-            mapping: Mapping { unit: "connector:orders_in", topic: "orders", partition: 0, time_field: None },
+            mapping: Mapping { unit: "connector:orders_in", place: "connector:orders_in", topic: "orders", partition: 0, time_field: None },
             subject: "vx.orders.in",
             host,
             decode_bytes: 32 << 20,

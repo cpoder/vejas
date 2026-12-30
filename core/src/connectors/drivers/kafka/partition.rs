@@ -662,6 +662,7 @@ impl Task {
             let fetch = Fetch {
                 mapping: super::mapping::Mapping {
                     unit: &unit.name,
+                    place: &unit.place,
                     topic: &unit.settings.topic,
                     partition: part as i32,
                     time_field: unit.settings.time_field.as_deref(),

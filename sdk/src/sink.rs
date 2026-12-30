@@ -1254,6 +1254,7 @@ mod live {
     fn sink(server: &Server, name: &str, config: serde_json::Value, running: &Arc<AtomicBool>, hops: &Arc<Hops>) -> Ctx {
         Ctx {
             name: format!("connector:{name}"),
+            place: format!("connector:{name}"),
             nats_url: server.url(),
             stream: "VEJAS".into(),
             subj_root: "vx".into(),

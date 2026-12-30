@@ -34,7 +34,7 @@ pub(super) fn probe(ctx: &Ctx) -> Result<String, String> {
         Some(Err(e)) => return Err(unmade(&brokers, &e).0),
     };
     let Some((parts, log)) = topic_parts(&alive, &rt, &client, topic, &brokers, "kafka-in")? else { return Err(STOPPED.into()) };
-    let commits = commits(ctx, &keys_of(&ctx.name, topic), parts)?;
+    let commits = commits(ctx, &keys_of(&ctx.place, topic), parts)?;
     let ranges = bounded(&alive, &rt, START_BOUND, ranges(&client, topic, parts), || {
         format!("the offsets of topic {topic} had no answer from {brokers} within {}s", START_BOUND.as_secs())
     })?
@@ -69,7 +69,7 @@ fn commits(ctx: &Ctx, keys: &str, parts: u32) -> Result<Vec<Commit>, String> {
 }
 
 /// Each partition's log start and high watermark.
-async fn ranges(client: &Client, topic: &str, parts: u32) -> Result<Vec<(i64, i64)>, String> {
+pub(super) async fn ranges(client: &Client, topic: &str, parts: u32) -> Result<Vec<(i64, i64)>, String> {
     let mut ranges = Vec::with_capacity(parts as usize);
     for part in 0..parts {
         let read = async {

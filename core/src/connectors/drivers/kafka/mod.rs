@@ -118,7 +118,7 @@ use vejas_connector::hold::HOLD;
 use vejas_connector::settings::{joined, needed, setting, text, whole, Kind, Setting};
 use connection::CONNECTION;
 use crate::connectors::http_client::PROBE;
-use crate::connectors::{Ctx, Driver};
+use crate::connectors::{places, Ctx, Driver};
 use crate::metrics;
 
 use connection::Connection;
@@ -233,6 +233,9 @@ impl Driver for KafkaIn {
     fn settings(&self) -> &'static [Setting] {
         &KAFKA_IN
     }
+    fn keeps(&self) -> bool {
+        true
+    }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         run(ctx)
     }
@@ -313,6 +316,8 @@ impl Settings {
 /// What a unit's tasks share.
 struct Unit {
     pub name: String,
+    /// What it keeps is under this name ([`Ctx::place`]).
+    pub place: String,
     pub subject: String,
     pub subj_root: String,
     pub settings: Settings,
@@ -436,10 +441,10 @@ fn run(ctx: &Ctx) -> Result<(), String> {
     let Some((parts, log)) = topic_parts(&alive, &rt, &client, &settings.topic, &brokers, "kafka-in")? else { return Ok(()) };
     // a broker gave the topic
     ctx.host.works(&ctx.name);
-    let keys = keys_of(&ctx.name, &settings.topic);
+    let keys = keys_of(&ctx.place, &settings.topic);
     let first_start = FirstStarts { ctx, rt: &rt, client: &client, offsets: &offsets, key: format!("{keys}.start"), settings: &settings, log: &log, parts };
     let Some(first) = first_start.take()? else { return Ok(()) };
-    let share = Share::join(&bucket, &ctx.name, "vejas");
+    let share = Share::join(&bucket, &ctx.place, "vejas");
     share.set_parts(parts);
     eprintln!(
         "[{}] kafka-in {} topic {} -> {}: {parts} partitions",
@@ -450,6 +455,7 @@ fn run(ctx: &Ctx) -> Result<(), String> {
     );
     let unit = Arc::new(Unit {
         name: ctx.name.clone(),
+        place: ctx.place.clone(),
         subject: settings.subject.clone(),
         subj_root: ctx.subj_root.clone(),
         settings,
@@ -580,7 +586,10 @@ impl FirstStarts<'_> {
                 let Some(latest) = self.latest(self.settings.start_latest)? else { return Ok(None) };
                 let first = FirstStart { parts: self.parts, latest };
                 match self.offsets.create(key, self.written(&first, self.log)) {
-                    Ok(_) => return Ok(Some(first)),
+                    Ok(_) => {
+                        self.say_first(&first);
+                        return Ok(Some(first));
+                    }
                     Err(e) => last = e,
                 }
                 continue;
@@ -648,6 +657,28 @@ impl FirstStarts<'_> {
             offsets.insert(part, at);
         }
         Ok(Some(offsets))
+    }
+
+    /// What a first start reads, said once a topic: by the instance whose
+    /// write made the record.
+    fn say_first(&self, first: &FirstStart) {
+        let topic = &self.settings.topic;
+        let from = if self.settings.start_latest {
+            // the count is told when the broker gives the log's starts
+            let asked = bounded(&|| self.ctx.alive(), self.rt, START_BOUND, probe::ranges(self.client, topic, self.parts), String::new);
+            let unread = match asked {
+                Ok(Some(Ok(ranges))) => {
+                    let below = |(part, (earliest, _)): (u32, &(i64, i64))| Some((first.latest.get(&part)? - earliest).max(0));
+                    let count: i64 = (0..).zip(&ranges).filter_map(below).sum();
+                    format!(", {count} earlier records are not read")
+                }
+                _ => String::new(),
+            };
+            format!("from now on (START = \"latest\"){unread}")
+        } else {
+            "from the earliest record".to_string()
+        };
+        eprintln!("[{}] first start on topic {topic}: {from}", self.ctx.name);
     }
 
     /// The event `log_changed`, of the instance whose write replaced the
@@ -808,6 +839,7 @@ fn offsets_lost(unit: &Unit, known: &BTreeMap<u32, i64>, ran: Result<(), String>
     if !matches!(unit.js.stream_state_if_any(&format!("KV_{bucket}")), Ok(None)) {
         return ran;
     }
+    places::FILES.again(&unit.js);
     let latest = unit.settings.start_latest;
     let written = match latest {
         false => Ok(()),
@@ -927,6 +959,7 @@ mod tests {
         let config = vejas_connector::settings::read("kafka-in", &KAFKA_IN, m, &Default::default())?;
         Ok(Ctx {
             name: "connector:orders_in".into(),
+            place: "connector:orders_in".into(),
             nats_url: String::new(),
             stream: "VEJAS".into(),
             subj_root: "vx".into(),

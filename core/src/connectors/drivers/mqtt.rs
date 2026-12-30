@@ -79,7 +79,7 @@ fn mqtt_connect(
     keepalive: u16,
     read_timeout: Duration,
     tls: bool,
-) -> Result<crate::mqtt::Client<MqttTransport>, String> {
+) -> Result<(crate::mqtt::Client<MqttTransport>, bool), String> {
     let mut tcp = Err("the broker's name has no address".to_string());
     for address in broker.to_socket_addrs().map_err(|e| e.to_string())? {
         tcp = std::net::TcpStream::connect_timeout(&address, crate::mqtt::ANSWERS_WITHIN).map_err(|e| e.to_string());
@@ -102,14 +102,14 @@ fn mqtt_connect(
         MqttTransport::Plain(tcp)
     };
     let mut client = crate::mqtt::Client::new(transport, keepalive);
-    client.connect(client_id, clean_session, user, pass)?;
-    Ok(client)
+    let had_session = client.connect(client_id, clean_session, user, pass)?;
+    Ok((client, had_session))
 }
 
 fn mqtt_client_id(ctx: &Ctx) -> String {
     ctx.config
         .str("CLIENT_ID")
-        .unwrap_or_else(|| format!("vejas-{}", ctx.name.replace([':', '.'], "-")))
+        .unwrap_or_else(|| format!("vejas-{}", ctx.place.replace([':', '.'], "-")))
 }
 
 /// The read timeout of mqtt-out: how long its broker has for a PUBACK.
@@ -193,7 +193,7 @@ const BROKER_SETTINGS: &[Setting] = &[
     needed("TOPIC", "the topic"),
     needed("SUBJECT", "the subject on this side"),
     whole("QOS", 0, 1, 1, "the quality of service"),
-    text("CLIENT_ID", "`vejas-` and the unit's name when unset; in a cluster a sink adds its instance's name"),
+    text("CLIENT_ID", "default `vejas-<unit>`, which a renamed file keeps; in a cluster a sink adds its instance's name"),
     text("USERNAME", "the user"),
     text("PASSWORD", "its password, given with secret()"),
     whole("KEEPALIVE_SECS", 1, 65_535, 30, "the keepalive of the session"),
@@ -234,10 +234,16 @@ impl Driver for MqttIn {
         while ctx.alive() {
             let before = health::errors(&ctx.name);
             let attempt = (|| -> Result<(), String> {
-                let mut client = mqtt_connect(
+                let (mut client, had_session) = mqtt_connect(
                     &broker, &client_id, false, user.as_deref(), pass.as_deref(),
                     keepalive, Duration::from_millis(500), tls,
                 )?;
+                if !had_session {
+                    eprintln!(
+                        "[{}] a new session at the broker (client id {client_id}): what was published before it does not come",
+                        ctx.name
+                    );
+                }
                 client.hold_at_most(js.max_payload());
                 let asked = client.subscribe(&topic, qos)?;
                 // until the SUBACK: what the session kept may come first
@@ -319,6 +325,11 @@ impl Driver for MqttOut {
     fn settings(&self) -> &'static [Setting] {
         &MQTT_OUT
     }
+    fn keeps(&self) -> bool {
+        // nothing is kept under its session, but its id must not be that of a
+        // source that has moved: a broker closes one of two with one id
+        true
+    }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let broker = ctx.config.need("BROKER")?;
         let topic = ctx.config.need("TOPIC")?;
@@ -350,7 +361,7 @@ impl Driver for MqttOut {
                     *guard = Some(mqtt_connect(
                         &broker, &client_id, true, user.as_deref(), pass.as_deref(),
                         keepalive, PUBACK_WITHIN, tls,
-                    )?);
+                    )?.0);
                 }
                 let client = guard.as_mut().unwrap();
                 let publish = (|| -> Result<(), Failed> {
@@ -379,5 +390,43 @@ impl Driver for MqttOut {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx(name: &str, place: &str, client_id: Option<&str>) -> Ctx {
+        let mut given = serde_json::json!({"BROKER": "b:1", "TOPIC": "t", "SUBJECT": "s"});
+        if let Some(id) = client_id {
+            given["CLIENT_ID"] = id.into();
+        }
+        let given = given.as_object().cloned().unwrap();
+        let config = vejas_connector::settings::read("mqtt-in", MQTT_IN, given, &Default::default()).ok().unwrap();
+        Ctx {
+            name: name.into(),
+            place: place.into(),
+            nats_url: "nats://127.0.0.1:1".into(),
+            stream: "VEJAS".into(),
+            subj_root: "vx".into(),
+            config,
+            running: Default::default(),
+            host: crate::connectors::host(),
+            acts: Default::default(),
+            health: None,
+            durable_as: None,
+            load: vejas_connector::durable::Load::now(),
+        }
+    }
+
+    #[test]
+    fn the_client_id_is_that_of_the_place() {
+        let moved = ctx("connector:b", "connector:a", None);
+        assert_eq!(mqtt_client_id(&moved), "vejas-connector-a");
+        let stayed = ctx("connector:b", "connector:b", None);
+        assert_eq!(mqtt_client_id(&stayed), "vejas-connector-b");
+        let given = ctx("connector:b", "connector:a", Some("plant-3"));
+        assert_eq!(mqtt_client_id(&given), "plant-3");
     }
 }

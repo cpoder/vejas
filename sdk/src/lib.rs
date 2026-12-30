@@ -141,6 +141,10 @@ impl Config {
 /// on, and the host that records its hops.
 pub struct Ctx {
     pub name: String,
+    /// The name that what it keeps is under, its offsets, its turn, the ids of
+    /// what it publishes, its session at a broker: the unit's own, unless its
+    /// file was renamed (ADR-0047).
+    pub place: String,
     pub nats_url: String,
     pub stream: String,
     pub subj_root: String,
@@ -240,6 +244,12 @@ pub trait Driver: Send + Sync {
     /// The subject a sink reads when its manifest names none, if it has one.
     fn default_subject(&self) -> Option<&'static str> {
         None
+    }
+    /// Whether it keeps something under its place ([`Ctx::place`]): it starts
+    /// once the bus said which one it has. A source that runs on one instance
+    /// at a time does, whatever this says. Default: it keeps nothing.
+    fn keeps(&self) -> bool {
+        false
     }
 }
 
