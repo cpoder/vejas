@@ -2,9 +2,10 @@
 //!
 //! What a source keeps outside of its file is kept under its place: its
 //! offsets, its turn, its lease, the ids of what it publishes, its session at
-//! an MQTT broker. So are a rule's snapshots, its lease and its ids. A place has the name of the file that it was made for, and
-//! never another one. The file can be renamed: the record of what ran where,
-//! one key beside the offsets, gives it the place it had.
+//! an MQTT broker. So are a rule's snapshots, its lease and its ids. A place
+//! has the name of the file that it was made for, and never another one. The
+//! file can be renamed: the record of what ran where, one key beside the
+//! offsets, gives it the place it had.
 
 use std::collections::{BTreeMap, BTreeSet};
 

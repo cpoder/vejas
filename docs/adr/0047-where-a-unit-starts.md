@@ -69,8 +69,9 @@ So does a rule with state: its snapshots, its lease, and the ids of its
 alerts and dead letters.
 
 A source, or a rule with state, has a **place**: the name of the file it was
-made for. A place never changes, and what is kept is under it. One record says which text
-ran under which name at which place: the key `places` of `<stream>_OFFSETS`.
+made for. A place never changes, and what is kept is under it. One record says
+which text ran under which name at which place: the key `places` of
+`<stream>_OFFSETS`.
 
 1. A file whose text was running goes on where it ran, whatever its name is now.
 2. An edited file goes on where its name was running.
@@ -91,4 +92,6 @@ taken before snapshots said it is told by the digest of the whole file. A
 rule whose text and name change at once is new, as an edited rule starts
 without its state. Its log, its metrics, its traces and the unit of its dead
 letters stay under the name of its file. After a kill, a renamed rule raises
-again what it raised since its last snapshot, under the same ids.
+again what it raised since its last snapshot, under the same ids. One whose
+file takes the name of a removed rule without state goes on after what that
+one read of the same subjects, without what it held, and the log says it.

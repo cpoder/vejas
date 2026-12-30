@@ -899,8 +899,8 @@ It also reads and writes the record of places, the key `places` of
 `$JS.API.DIRECT.GET.KV_<stream>_OFFSETS.$KV.<stream>_OFFSETS.places`,
 `$KV.<stream>_OFFSETS.places`, and
 `$JS.API.STREAM.CREATE.KV_<stream>_OFFSETS` when the account has no such
-bucket. A user that the bus refuses one of them runs the rule under its
-file's name, and the log says that a renamed one can start anew.
+bucket. Where the bus refuses one of them, the rule runs under its file's
+name, and the log says that a renamed one can start anew.
 
 A start that [reads the state again](#when-a-snapshot-cannot-be-put-back), or
 that finds the bus stream cut back, needs `$JS.API.CONSUMER.CREATE.<stream>`
