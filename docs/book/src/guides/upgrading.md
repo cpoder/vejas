@@ -230,6 +230,11 @@ schedule, its lease and its MQTT session follow the file.
 
 1. **Upgrade first, rename after.** A file renamed in the same deploy as the
    upgrade counts as new.
-2. **Going back to 0.10.0 after a rename**, a source goes on from its file's
-   name, as if the file had been renamed then.
+2. **Going back to 0.10.0 after a rename**, a source starts under its file's
+   name, as 0.10.0 starts a renamed file: `kafka-in` from its `START`, `mqtt-in`
+   with a new session, which holds nothing of what came before.
+3. **Upgrading again after that**, delete the key `places` before the new
+   release starts: `nats kv del <stream>_OFFSETS places`. Each source then goes
+   on from where 0.10.0 left it. With the key, a file renamed since goes on
+   from where the new release had stopped, and reads again what 0.10.0 read.
 
