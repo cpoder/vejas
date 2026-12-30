@@ -163,7 +163,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             // what it takes and does not ack is kept until it comes again
             let kept = left::of(&vejas_connector::bus_url!(), &stream, &handle.spec.name, &flow_version, left::Kind::Flow);
             kept.reads(&[(source.clone(), durable.clone())]);
-            let sub = js.pull_durable(&stream, &durable, Some(&source))?.kept_for(&kept);
+            let sub = js.pull_durable(&stream, &durable, Some(&source))?.kept_for(&kept).alone();
             // A clean stop of the process waits for this attempt to end.
             let _owing = Owing::new(&handle.spec.name);
             // Where the consumer acked everything, as the attempt starts: the

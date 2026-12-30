@@ -340,7 +340,7 @@ impl Ctx {
         let name = placed(&js, &self.stream, &self.name, &self.durable(), subject, &self.load)?;
         let left = left::of(&self.nats_url, &self.stream, &self.name, "", left::Kind::Sink);
         left.reads(&[(subject.to_string(), name.clone())]);
-        let sub = js.pull_durable(&self.stream, &name, Some(subject))?.kept_for(&left);
+        let sub = js.pull_durable(&self.stream, &name, Some(subject))?.kept_for(&left).alone();
         self.host.reads(&self.name, &wanted);
         eprintln!("[{}] consuming {subject}", self.name);
         Ok((js, name, sub))
