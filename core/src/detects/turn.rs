@@ -16,8 +16,8 @@ pub(super) struct Books {
     pub(super) moved: bool,
     /// The dead letters the queue refused: no snapshot is taken past them.
     pub(super) letters: Letters<Unwritten>,
-    /// When the last snapshot was taken, or tried.
-    pub(super) last_try: Instant,
+    /// The last try at a snapshot, which says when the next one can come.
+    pace: Pace,
     /// How many the store refused since the last it took.
     pub(super) refused: u32,
     /// When the unit last asked how far it read the stream ([`Books::look`]).
@@ -45,7 +45,7 @@ impl Books {
             messages: 0,
             moved: begun.owes,
             letters: Letters::default(),
-            last_try: Instant::now(),
+            pace: Pace::new(Instant::now()),
             refused: 0,
             last_look: Instant::now(),
             saved: begun.place.stand.read_to(),
@@ -105,13 +105,15 @@ impl Books {
         program: &varpulis_engine::Program,
         guard: &mut PanicGuard,
     ) -> Result<(), String> {
-        let Attempt { handle, version, store, .. } = *unit;
+        let Attempt { handle, version, store, settings, .. } = *unit;
         let Some(store) = store else { return Ok(()) };
         const SAID: &str = "snapshot: ";
-        self.last_try = Instant::now();
+        let began = Instant::now();
         let taken = snapshot_unit(store, &handle.spec.name, version, begun.place.stream_created, program, &self.stand);
+        let stored = taken.as_ref().ok().copied();
+        self.tried(&handle.spec.name, began, Instant::now(), stored, settings.snapshot_every);
         match &taken {
-            Ok(()) => {
+            Ok(_) => {
                 if self.refused > 1 {
                     health::trouble(&handle.spec.name, "snapshots", None);
                 }
@@ -129,7 +131,16 @@ impl Books {
                 }
             }
         }
-        taken
+        taken.map(drop)
+    }
+
+    /// A try at a snapshot ran from `began` to `ended`: the next one waits for
+    /// its pause. `stored` is the size of the snapshot that it stored.
+    fn tried(&mut self, unit: &str, began: Instant, ended: Instant, stored: Option<usize>, every: Duration) {
+        self.pace.tried(began, ended);
+        if let Some(said) = stored.and_then(|bytes| self.pace.slow(bytes, every)) {
+            eprintln!("[vejas] {unit}: {said}");
+        }
     }
 }
 
@@ -192,6 +203,10 @@ pub(super) fn turns(
     // instance may hold it, and feed the same messages.
     let lease_lost = || lease.as_ref().is_some_and(|held| held.lost());
     let mut at = Books::new(begun);
+    // the snapshot of the start counts as a try
+    if let Some((began, ended, stored)) = begun.tried {
+        at.tried(&handle.spec.name, began, ended, stored, snapshot_every);
+    }
     // The backlog the consumer holds at the start: a timer waits until it is
     // read, so that a replayed event comes before the beats that came due
     // while the unit was down.
@@ -358,10 +373,11 @@ pub(super) fn turns(
         let due = store.is_some()
             && at.owed()
             && at.letters.is_empty()
-            && due(at.messages, at.last_try.elapsed(), at.refused, snapshot_every_acks, snapshot_every);
+            && at.pace.due(Instant::now(), at.messages, at.refused, snapshot_every_acks, snapshot_every);
         if due {
             if let Err(e) = at.snapshot(unit, begun, program, guard) {
-                eprintln!("[vejas] {}: snapshot: {e} (the next try is in {} s)", handle.spec.name, snapshot_every.as_secs());
+                let next = at.pace.wait(snapshot_every).as_secs();
+                eprintln!("[vejas] {}: snapshot: {e} (the next try is in {next} s)", handle.spec.name);
             }
         }
     }

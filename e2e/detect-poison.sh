@@ -153,7 +153,7 @@ start_nats() { "$NATSD" -js -sd "$WORK/js" -a 127.0.0.1 -p "$NATS_P" > /dev/null
 # messages back soon.
 start_rt() {
   env VEJAS_IDLE_CLOSE_SECS=0 "$@" VEJAS_ROOT="$ROOT" NATS_URL="$URL" VEJAS_STREAM=TPOISON VEJAS_SUBJECT_ROOT=vxq \
-    VEJAS_HTTP_ADDR="127.0.0.1:$HTTP_P" VEJAS_ACK_WAIT_SECS=2 VEJAS_SNAPSHOT_SECS=3600 \
+    VEJAS_HTTP_ADDR="127.0.0.1:$HTTP_P" VEJAS_ACK_WAIT_SECS=2 VEJAS_SNAPSHOT_SECS="${SNAP_SECS:-3600}" \
     "$BIN" >> "$WORK/rt.log" 2>&1 &
   RT_PID=$!
   local deadline=$((SECONDS+30))
@@ -914,6 +914,37 @@ copied && unpaid 1 && ok "read again, the alert is raised again and stored once"
   || bad "copies dropped: $(metric vejas_emit_duplicates_total 'flow="detect:unpaid"'); $(unpaid 2 && echo 2) alerts on the stream"
 n=$(letters_with detect:unpaid u-silent)
 [ "$n" = 1 ] && ok "one letter for the payload" || bad "$n letters for the payload"
+
+echo "── a slow snapshot: a long pause before the next, and nothing lost to a kill in it"
+# Each snapshot takes 3 s longer, so the next comes 27 s later at the soonest.
+stop_rt
+SNAP_SECS=1 start_rt VEJAS_TEST_SNAPSHOT_SLOW_MS=3000
+eventually 30 running detect:seq || bad "detect:seq is not running"
+taken() { metric vejas_snapshots_total 'unit="detect:seq"'; }
+for i in 1 2 3 4 5; do pub vxq.opened "{\"event_type\":\"Opened\",\"id\":\"slow-$i\"}"; done
+pub vxq.closed '{"event_type":"Closed","id":"slow-1"}'
+slow_stored() { [ "$(stored vxq.seq_alerts | grep -c '"slow-')" = "$1" ]; }
+eventually 30 slow_stored 1 || { bad "no alert for slow-1"; diag; }
+said() { grep -qE 'detect:seq: its snapshot takes 3\.[0-9] s \([0-9.]+ MB\): one every 3[0-9] s' "$WORK/rt.log"; }
+eventually 40 said && ok "the pause is said" || { bad "nothing is said of the pause"; diag; }
+before=$(taken)
+pub vxq.closed '{"event_type":"Closed","id":"slow-2"}'
+eventually 10 slow_stored 2 || { bad "no alert for slow-2"; diag; }
+sleep 3
+[ "$(taken)" = "$before" ] && ok "no snapshot in the pause, past the cadence" || bad "snapshots: $before then $(taken)"
+curl -s "$API/topology" | python3 -c "
+import json, sys
+d = {u['name']: u for u in json.load(sys.stdin)['detects']}
+sys.exit(0 if d['detect:seq'].get('snapshot_seconds', 0) >= 3 else 1)" \
+  && ok "/topology says how long the snapshot took" || bad "no snapshot_seconds of 3 s in /topology"
+crash_rt
+start_rt
+eventually 40 running detect:seq || bad "detect:seq is not running after the kill"
+for i in 3 4 5; do pub vxq.closed "{\"event_type\":\"Closed\",\"id\":\"slow-$i\"}"; done
+eventually 30 slow_stored 5; sleep 1
+ids=$(stored vxq.seq_alerts | grep -o 'slow-[0-9]' | sort | tr '\n' ' ')
+[ "$ids" = "slow-1 slow-2 slow-3 slow-4 slow-5 " ] && ok "after the kill: each alert on the stream, once" \
+  || { bad "alerts on the stream: $ids"; diag; }
 
 echo
 [ "$fail" -eq 0 ] && echo "detect-poison: all passed" || { echo "detect-poison: FAILED"; tail -30 "$WORK/rt.log"; }

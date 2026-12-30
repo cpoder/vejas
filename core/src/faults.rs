@@ -75,8 +75,12 @@ pub fn letter() -> Result<(), String> {
 }
 
 /// `VEJAS_TEST_SNAPSHOT_REFUSED`: while the file it names exists, the
-/// store refuses every snapshot.
+/// store refuses every snapshot. `VEJAS_TEST_SNAPSHOT_SLOW_MS`: every
+/// snapshot takes that much longer.
 pub fn snapshot() -> Result<(), String> {
+    if let Some(ms) = std::env::var("VEJAS_TEST_SNAPSHOT_SLOW_MS").ok().and_then(|ms| ms.parse().ok()) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
     match std::env::var("VEJAS_TEST_SNAPSHOT_REFUSED") {
         Ok(path) if std::path::Path::new(&path).exists() => Err("test fault: the store refuses the snapshot".into()),
         _ => Ok(()),
