@@ -75,6 +75,6 @@ pub fn catalog() -> Vec<(&'static str, &'static str, String)> {
     .collect();
     // no unit runs it: a service declares it, and `invoke` calls it
     let service = "Declares a service: a flow calls it by the manifest's name with invoke, each call one HTTP request, answered {status, body, headers}.";
-    drivers.push(("http-rpc", "service:http", about(service, &super::answer::HTTP_RPC)));
+    drivers.push(("http-rpc", "rpc:http", about(service, &super::answer::HTTP_RPC)));
     drivers
 }
