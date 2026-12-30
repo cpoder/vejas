@@ -28,6 +28,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   alone.
 - `kafka-in` says where it starts at a first start on a topic, and `mqtt-in`
   says when the broker has no session for it.
+- A run of a rule whose alerts the bus did not confirm counts in
+  `vejas_events_processed_total{result="error"}`, and `GET /drivers` and the
+  tool `vejas_drivers` list `http-rpc`.
+- A reload takes a file whose text changed, whatever its time.
 - **A unit that is behind is said, with or without a limit on the stream.**
   `/topology` has `waits_since` and `waiting_messages` for each unit that reads
   the bus, `/metrics` has `vejas_unit_oldest_waiting_seconds` and

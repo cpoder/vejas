@@ -826,6 +826,12 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             let Some(file) = qparam(&url, "file") else {
                 return respond(request, 400, "missing file".into(), "text/plain");
             };
+            let Some(path) = guard_path(&root, &file) else {
+                return respond(request, 400, "path not allowed".into(), "text/plain");
+            };
+            if let Err(e) = there(&root, &path) {
+                return respond(request, 404, e, "text/plain");
+            }
             match rules_json(&root, &file) {
                 Ok(json) => respond(request, 200, of_the_code(&root, json), "application/json"),
                 Err(err) => failed(request, 500, err),

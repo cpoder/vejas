@@ -7,6 +7,7 @@ use vejas_connector::{HopEvent, Host};
 
 use super::*;
 use crate::connectors::places;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Component;
 
 #[derive(Clone, PartialEq)]
@@ -25,6 +26,15 @@ pub(crate) struct Spec {
     pub(crate) pkg: String,
     pub(crate) kind: Kind,
     pub(crate) mtime: u64,
+    pub(crate) digest: u64,
+}
+
+impl Spec {
+    /// Its file's time and a digest of its text: a file that differs by either
+    /// is another one.
+    pub(crate) fn file(&self) -> (u64, u64) {
+        (self.mtime, self.digest)
+    }
 }
 
 pub(crate) struct ProcState {
@@ -351,7 +361,7 @@ pub(crate) fn now_secs() -> u64 {
 pub(crate) fn mtime_of(path: &Path) -> u64 {
     // Nanoseconds, not seconds: `vejas_set_literal` writes the file and calls
     // reload() in the same wall-clock second, so a second-granularity stamp
-    // collides and reload's `old_mtime != spec.mtime` guard misses the change —
+    // collides and reload's comparison of the two misses the change —
     // the live flow keeps running the pre-promote surface (ADR-0005 no-op).
     fs::metadata(path)
         .and_then(|m| m.modified())
@@ -359,6 +369,12 @@ pub(crate) fn mtime_of(path: &Path) -> u64 {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0)
+}
+
+fn digest_of(path: &Path) -> u64 {
+    let mut digest = DefaultHasher::new();
+    fs::read(path).ok().hash(&mut digest);
+    digest.finish()
 }
 
 // ───────────────────────── package scan ─────────────────────────
@@ -490,6 +506,7 @@ pub(crate) fn scan_units(dir: &Path, pkg: &str, kind: Kind, out: &mut Vec<Spec>)
         out.push(Spec {
             name,
             mtime: mtime_of(&path),
+            digest: digest_of(&path),
             path,
             pkg: pkg.to_string(),
             kind: kind.clone(),
@@ -920,7 +937,7 @@ fn start_proc_at(registry: &Registry, spec: Spec, root: &Path, at: Option<Instan
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&spec.name)
-        .filter(|before| !before.removed.load(Ordering::SeqCst) && !before.stop.load(Ordering::SeqCst) && before.spec.mtime == spec.mtime)
+        .filter(|before| !before.removed.load(Ordering::SeqCst) && !before.stop.load(Ordering::SeqCst) && before.spec.file() == spec.file())
         .map(|before| (before.loaded, before.text.clone()))
         .unwrap_or_else(|| (load_moment(), OnceLock::new()));
     let handle = Arc::new(Handle {
@@ -1903,7 +1920,7 @@ pub(crate) fn not_reloaded(registry: &Registry, root: &Path) -> Vec<String> {
             let refused = not_loaded.contains_key(&spec.name);
             !handle.removed.load(Ordering::SeqCst)
                 && handle.stop.load(Ordering::SeqCst) == refused
-                && (refused || handle.spec.mtime == spec.mtime)
+                && (refused || handle.spec.file() == spec.file())
         })
     };
     let changed = wanted.values().filter(|spec| !runs_as_is(spec)).map(|spec| &spec.name);
@@ -2117,8 +2134,8 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
     }
     let mut started = 0;
     let mut stopped = 0;
-    // of each unit: whether it is stopped, its file's time, and the route refusal it shows
-    let current: HashMap<String, (bool, u64, Option<String>)> = {
+    // of each unit: whether it is stopped, its file, and the route refusal it shows
+    let current: HashMap<String, (bool, (u64, u64), Option<String>)> = {
         let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for (name, handle) in reg.iter() {
             if !wanted.contains_key(name) {
@@ -2132,7 +2149,7 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
             .map(|(n, h)| {
                 let state = h.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let refused = state.last_error.text().filter(|why| why.starts_with("its route, ")).map(String::from);
-                (n.clone(), (h.stop.load(Ordering::SeqCst), h.spec.mtime, refused))
+                (n.clone(), (h.stop.load(Ordering::SeqCst), h.spec.file(), refused))
             })
             .collect()
     };
@@ -2168,7 +2185,7 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
         let restart = match current.get(name) {
             None => true,
             Some((true, ..)) => true,
-            Some((false, old_mtime, refused)) if *old_mtime != spec.mtime || refused.as_ref() != routes.get(&spec.path) => {
+            Some((false, old_file, refused)) if *old_file != spec.file() || refused.as_ref() != routes.get(&spec.path) => {
                 if let Some(handle) = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(name) {
                     handle.stop.store(true, Ordering::SeqCst);
                 }

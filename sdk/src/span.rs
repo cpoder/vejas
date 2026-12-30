@@ -3,7 +3,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::trace;
+use crate::{bus, trace};
 
 pub fn now_nanos() -> u128 {
     SystemTime::now()
@@ -125,6 +125,17 @@ impl Span {
         self.attrs.push(("messaging.system", Attr::Static("nats")));
         self.attrs.push(("messaging.operation.type", Attr::Static(operation)));
         self.attr("messaging.destination.name", subject)
+    }
+
+    /// The attributes of the delivery that brought the message, when one did.
+    pub fn delivery(mut self, delivery: Option<&bus::Delivery>) -> Span {
+        if let Some(d) = delivery {
+            self = self.attr("messaging.message.id", d.stream_seq.to_string()).attr("vejas.delivery.attempt", d.delivered);
+            if let Some(died) = d.replay_of {
+                self = self.attr("vejas.replay_of", died.to_string());
+            }
+        }
+        self
     }
 
     pub fn failed(mut self, error: impl Into<String>) -> Span {

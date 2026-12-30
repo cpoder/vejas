@@ -570,6 +570,7 @@ fn settle(
         Ok(confirmed) => confirmed,
         Err(e) => {
             for a in &alerted {
+                metrics::observe(&handle.spec.name, false, 0, a.secs);
                 if a.observing {
                     let span = hop_span(&a.hop, &handle.spec.name, &code_file, &a.msg, &version, None, a.start_nanos);
                     let span = own_time(span, a.secs, false);

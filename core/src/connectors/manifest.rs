@@ -129,6 +129,12 @@ mod tests {
         answer::settings_of(driver).unwrap_or_else(|| driver_for(driver).unwrap().settings())
     }
 
+    #[test]
+    fn the_catalog_lists_every_driver() {
+        let listed: std::collections::BTreeSet<&str> = crate::connectors::catalog().iter().map(|(name, ..)| *name).collect();
+        assert_eq!(listed, DRIVERS.into_iter().collect());
+    }
+
     /// What a driver asks its `Config` for is in its table, and of the kind
     /// that the getter reads.
     #[test]

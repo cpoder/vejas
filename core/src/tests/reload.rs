@@ -157,7 +157,7 @@ fn state(status: &str) -> ProcState {
 fn missing(root: &Path, name: &str, kind: Kind) -> Spec {
     let file = name.rsplit(':').next().unwrap();
     let dir = if matches!(kind, Kind::Flow) { "flows" } else { "connectors" };
-    Spec { name: name.into(), path: root.join(dir).join(format!("{file}.vjs")), pkg: "default".into(), kind, mtime: 0 }
+    Spec { name: name.into(), path: root.join(dir).join(format!("{file}.vjs")), pkg: "default".into(), kind, mtime: 0, digest: 0 }
 }
 
 /// A unit's run in the hands of a supervisor, listed in the registry and
@@ -412,6 +412,7 @@ fn a_unit_starts_again_only_for_a_version_it_has_not_read() {
             pkg: "default".into(),
             kind: Kind::Flow,
             mtime: 0,
+            digest: 0,
         },
         state: Mutex::new(state("starting")),
         stop: AtomicBool::new(false),
@@ -455,6 +456,7 @@ fn a_version_starts_its_flow_once_whoever_asks() {
                 pkg: "default".into(),
                 kind: Kind::Flow,
                 mtime: 0,
+                digest: 0,
             },
             state: Mutex::new(state("running")),
             stop: AtomicBool::new(false),
@@ -498,6 +500,7 @@ fn a_backoff_ends_on_a_stop() {
             pkg: "default".into(),
             kind: Kind::Connector,
             mtime: 0,
+            digest: 0,
         },
         state: Mutex::new(state("restarting")),
         stop: AtomicBool::new(false),
@@ -577,6 +580,39 @@ fn not_reloaded_names_what_a_reload_would_take() {
     // the refusal solved, it is named until a reload starts it
     write("packages/bad/package.vjs", "");
     assert_eq!(not_reloaded(&registry, &root), ["flow:a", "flow:b", "flow:bad:c", "flow:d"]);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// Two files that swap their names keep their times, and each unit's file is
+/// another: the text tells.
+#[test]
+fn a_file_of_another_text_at_the_same_time_is_changed() {
+    let root = temp_root("swapped");
+    let now = std::time::SystemTime::now();
+    let dirs = ["flows", "connectors", "detects"];
+    let file = |dir: &str, name: &str| root.join(dir).join(format!("{name}.{}", if dir == "detects" { "vpl" } else { "vjs" }));
+    for dir in dirs {
+        fs::create_dir_all(root.join(dir)).unwrap();
+        for name in ["one", "two"] {
+            fs::write(file(dir, name), format!("# {name}\n")).unwrap();
+            fs::File::options().write(true).open(file(dir, name)).unwrap().set_modified(now).unwrap();
+        }
+    }
+    let registry = Registry::default();
+    for spec in scan_all(&root) {
+        refuse_proc(&registry, spec, "as loaded".into());
+    }
+    for handle in registry.lock().unwrap().values() {
+        handle.stop.store(false, Ordering::SeqCst);
+    }
+    assert_eq!(not_reloaded(&registry, &root), Vec::<String>::new());
+    for dir in dirs {
+        let aside = root.join(dir).join("aside");
+        fs::rename(file(dir, "one"), &aside).unwrap();
+        fs::rename(file(dir, "two"), file(dir, "one")).unwrap();
+        fs::rename(&aside, file(dir, "two")).unwrap();
+    }
+    assert_eq!(not_reloaded(&registry, &root).len(), 6);
     fs::remove_dir_all(&root).unwrap();
 }
 

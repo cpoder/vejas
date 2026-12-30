@@ -585,6 +585,9 @@ end_bus -9
 start_bus
 unconfirmed() { matches 'detect:pairs: flush before ack failed' < "$WORK/rt.log"; }
 eventually 30 unconfirmed && ok "the bus stored $STORED alerts, and the unit had no answer to the last ones" || { bad "no batch was left unconfirmed"; diag; }
+failed() { curl -s "$API/metrics" | grep -F 'vejas_events_processed_total{unit="detect:pairs",result="error"} ' | awk '{print $2}'; }
+counted_failed() { [ "$(failed)" -gt 0 ] 2>/dev/null; }
+eventually 5 counted_failed && ok "$(failed) runs of the unit count as errors" || { bad "no run counts as an error"; diag; }
 eventually 40 pairs_read || { bad "the unit never read it all"; diag; }
 once stored- 40
 once after- 10

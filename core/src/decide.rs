@@ -459,7 +459,7 @@ pub(crate) fn proposal_queue(root: &Path) {
                         }
                         let sent = SystemTime::now();
                         if let Ok(Some(bus)) = js.stream_clock(&format!("KV_{}", proposals::bucket())) {
-                            if let Some(said) = clock_ahead(sent, bus, &bounds) {
+                            if let Some(said) = clock_off(sent, SystemTime::now(), bus, &bounds) {
                                 eprintln!("{said}");
                             }
                         }
@@ -665,22 +665,27 @@ pub(crate) fn short_age(bounds: &proposals::Bounds) -> Option<String> {
     })
 }
 
-/// How far this host's clock may run ahead of the bus's before the runtime
-/// says so at start (`clock_ahead`).
+/// How far this host's clock may be from the bus's before the runtime says so
+/// at start (`clock_off`).
 pub(crate) const CLOCK_SLACK: Duration = Duration::from_secs(2);
 
-/// What the runtime says at start when this host's clock, read as it asked
-/// the bus for its time (`sent`), is ahead of the bus's (`bus`) by
-/// `CLOCK_SLACK` or more (ADR-0045 point 8): the queue reads the age of a
-/// record, a claim's included, as this clock's now against the time the bus
-/// stamped on it, so that here a record looks older than it is, by as much.
-pub(crate) fn clock_ahead(sent: SystemTime, bus: SystemTime, bounds: &proposals::Bounds) -> Option<String> {
-    let ahead = sent.duration_since(bus).ok().filter(|ahead| *ahead >= CLOCK_SLACK)?;
+/// What the runtime says at start when this host's clock is `CLOCK_SLACK` or
+/// more from the bus's (`bus`), read before the bus was asked for its time
+/// (`sent`) and once it answered (`got`), so that the time of the answer
+/// counts on neither side. The queue reads the age of a record, a claim's
+/// included, as this clock's now against the time the bus stamped on it
+/// (ADR-0045 point 8); the marks of `remember` and a rule's timers go by this
+/// clock too.
+pub(crate) fn clock_off(sent: SystemTime, got: SystemTime, bus: SystemTime, bounds: &proposals::Bounds) -> Option<String> {
+    let ahead = sent.duration_since(bus).ok().map(|by| (by, "ahead of", "early"));
+    let behind = bus.duration_since(got).ok().map(|by| (by, "behind", "late"));
+    let (by, side, when) = ahead.or(behind).filter(|(by, ..)| *by >= CLOCK_SLACK)?;
     Some(format!(
-        "[vejas] this host's clock is {:.1} s ahead of the bus's: the queue reads a record's age by this clock \
+        "[vejas] this host's clock is {:.1} s {side} the bus's: the queue reads a record's age by this clock \
          against the time the bus stamped on it, so here a pending proposal expires, and a claim is resolved, \
-         that much early. A claim lives {} s. Set the clocks right (NTP)",
-        ahead.as_secs_f64(),
+         that much {when}. A claim lives {} s. `remember`'s windows and a rule's timers go by this clock too. \
+         Set the clocks right (NTP)",
+        by.as_secs_f64(),
         bounds.claim_secs()
     ))
 }

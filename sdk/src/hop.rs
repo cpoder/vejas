@@ -209,7 +209,7 @@ pub fn held(
     let hop = message.child();
     let span = host.wants(hop.sampled, true).then(|| {
         let span = Span::hop(&hop, Kind::Client, unit, now_nanos()).messaging("process", subject);
-        held_span(span, &why)
+        held_span(span.delivery(delivery.as_ref()), &why)
     });
     host.hop(HopEvent {
         unit,
@@ -253,5 +253,42 @@ impl Ctx {
             preview: trace_preview(bytes),
             ..HopEvent::default()
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::span::Attr;
+
+    #[derive(Default)]
+    struct Spans(Mutex<Vec<Span>>);
+
+    impl Host for Spans {
+        fn observing(&self) -> bool {
+            true
+        }
+        fn hop(&self, hop: HopEvent<'_>) {
+            self.0.lock().unwrap().extend(hop.span);
+        }
+    }
+
+    #[test]
+    fn the_hop_of_a_hold_names_its_delivery() {
+        let spans = Spans::default();
+        let delivery = bus::Delivery { delivered: 3, number: 9, stream_seq: 42, replay_of: Some(7), stored: None, more: 0 };
+        let message = trace::Hop::begin(None).context();
+        held(&spans, "crm", &message, "vx.crm", b"{}", Some(delivery), &Envelope::default(), "down".into());
+        let spans = spans.0.lock().unwrap();
+        let attr = |key| spans[0].attrs.iter().find(|(k, _)| *k == key).map(|(_, v)| match v {
+            Attr::Str(s) => s.clone(),
+            Attr::Int(n) => n.to_string(),
+            _ => String::new(),
+        });
+        assert_eq!(attr("messaging.message.id").as_deref(), Some("42"));
+        assert_eq!(attr("vejas.delivery.attempt").as_deref(), Some("3"));
+        assert_eq!(attr("vejas.replay_of").as_deref(), Some("7"));
     }
 }

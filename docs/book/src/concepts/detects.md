@@ -731,6 +731,10 @@ An alert can still come twice after a crash, and in one case after a clean
 stop. What reads it tells the copy by its own key or by the alert's fields.
 It happens:
 
+- **over what is left**: a unit starts again from a snapshot, and the stream
+  has let go of messages that followed it. A window that had closed closes
+  again with the ones that are left: the second alert has other numbers, so it
+  is no copy, and `vejas_detect_aged_out_total` counts what went;
 - **past the duplicate window**: the runtime or the bus was down for longer
   than that, or the stream could not be reached.
   `nats stream edit VEJAS --dupe-window 10m` widens it;

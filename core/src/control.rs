@@ -279,6 +279,7 @@ mod tests {
                 pkg: "default".into(),
                 kind: crate::Kind::Connector,
                 mtime: 0,
+                digest: 0,
             },
             state: Mutex::new(crate::ProcState {
                 status: "running (sink)".into(),

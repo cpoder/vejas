@@ -46,6 +46,65 @@ vejas_agent_calls_total{outcome="door"} 3
 vejas_agent_calls_total{outcome="rate"} 0
 ```
 
+`/topology` and `vejas_topology` give `dead_letters`: `letters`, `limit` and `oldest`, when the stream stored its first (epoch seconds); null before there is a queue.
+
+### Every family
+
+All that `/metrics` writes. A family by unit has no series before a unit of its
+kind has something to count.
+
+The runtime:
+
+- `vejas_up`: 1 while the runtime serves.
+- `vejas_units{kind}`: supervised units, by kind.
+- `vejas_bus_connected`: 0 while the connection to the bus is down.
+- `vejas_runs_held_bytes`: what the runs hold together.
+- `vejas_runs_refused_total`: runs refused for what the runs hold together.
+- `vejas_http_requests_failed_total`: requests of the panel and API server that stopped on an error of the runtime.
+- `vejas_agent_calls_total{outcome}`: calls on the agent's credential, by what became of them.
+
+Units:
+
+- `vejas_unit_up{unit,kind}`: 0 while the unit is stopped.
+- `vejas_unit_failing{unit,kind}`: 1 while the unit is failing, held or waiting.
+- `vejas_flow_restarts{unit}`: restarts by the supervisor since the unit was loaded.
+- `vejas_events_processed_total{unit,result}`: events processed, `ok` or `error`.
+- `vejas_event_duration_seconds{unit}`: time to process an event, a histogram (`_bucket`, `_sum`, `_count`).
+- `vejas_emits_published_total{unit}`: messages the unit published to the bus.
+- `vejas_emit_duplicates_total{flow}`: those the stream dropped as copies, for a rule too (`flow="detect:…"`).
+- `vejas_dead_letters_total{unit}`: messages it dead-lettered.
+- `vejas_flow_held{unit,service}`: 1 while it holds its message.
+- `vejas_hold_probes_total{unit}`: probes made while it held.
+- `vejas_breaker_trips_total{unit}`: times it stopped after dead letters in a row.
+- `vejas_flow_panics_total{unit}`: panics a flow caught.
+- `vejas_fetch_rounds_total{unit}`: pull rounds of its consumer loop.
+- `vejas_fetch_messages_total{unit}`: messages those rounds returned.
+- `vejas_round_seconds_sum{unit,phase}`: time of the loop, by phase: `fetch`, `process`, `barrier`.
+- `vejas_unit_oldest_waiting_seconds{unit}`: how long the oldest message that waits for it has been in the stream.
+- `vejas_unit_waiting_messages{unit}`: how many wait for it.
+- `vejas_unit_unread_let_go_total{unit}`: looks that saw the stream let go of messages it was not given.
+- `vejas_stream_unseen_total`: messages the stream let go of while the bus was not reached, at most.
+
+Rules (`detect` units):
+
+- `vejas_snapshots_total{unit}`: snapshots taken.
+- `vejas_snapshot_seq{unit}`: the stream sequence the latest snapshot stands for.
+- `vejas_snapshot_bytes{unit}`: its size.
+- `vejas_snapshot_seconds_sum{unit}`: time spent taking and storing snapshots.
+- `vejas_restores_total{unit}`: restarts that restored a snapshot.
+- `vejas_restore_seq{unit}`: the sequence the last restore resumed at.
+- `vejas_detect_losses_total{unit,kind}`: what the engine lost without an error.
+- `vejas_detect_timer_emits_total{unit}`: messages its timers published.
+- `vejas_detect_aged_out_total{unit}`: sequences that went from the stream before it read up to them.
+- `vejas_detect_rebuilt_total{unit}`: times its state was read back from the stream.
+- `vejas_detect_panics_total{unit}`: panics it caught.
+
+`http-in`:
+
+- `vejas_http_rejected_total{unit}`: connections or requests refused past a bound, or for want of a thread.
+- `vejas_requests_refused_total{unit,status}`: requests refused, by the status answered.
+- `vejas_signature_failures_total{unit,reason}`: requests refused for their signature.
+
 The dead-letter queue, looked at every 30 s:
 
 - `vejas_dead_letter_queue_letters`: letters it holds.
@@ -53,25 +112,30 @@ The dead-letter queue, looked at every 30 s:
 - `vejas_dead_letter_queue_dropped_total`: letters it dropped, being full, as this runtime saw it.
 - `vejas_dead_letters_refused_total{unit}`: writes of a letter that it refused, by a flow, a rule, a sink or `kafka-in`; a letter tried again counts again.
 
-`/topology` and `vejas_topology` give `dead_letters`: `letters`, `limit` and `oldest`, when the stream stored its first (epoch seconds); null before there is a queue.
+The Kafka units:
 
-The Kafka units are counted by unit:
+- `vejas_kafka_records_in_total{unit}`: records `kafka-in` read.
+- `vejas_kafka_bytes_in_total{unit}`: bytes of key, value and headers it read.
+- `vejas_kafka_fetch_errors_total{unit}`: its fetches that failed.
+- `vejas_kafka_records_out_total{unit}`: records `kafka-out` wrote, acked with `acks=all`.
+- `vejas_kafka_bytes_out_total{unit}`: bytes of key, value and headers it wrote.
+- `vejas_kafka_produce_errors_total{unit}`: its produce requests that failed.
+- `vejas_kafka_auth_errors_total{unit}`: logins the brokers refused.
+- `vejas_kafka_partitions_held{unit}`: partitions `kafka-in` holds on this instance.
+- `vejas_kafka_lag{unit,partition}`: records past its commit, for each partition held here.
+- `vejas_kafka_records_lost_total{unit}`: offsets `kafka-in` skipped with no letter that gives them exactly. After a start it counts from the commit, so a record that was stored and not committed yet is in it.
+- `vejas_kafka_records_refused_total{unit}`: records refused for good and dead-lettered.
+- `vejas_kafka_duplicates_total{unit}`: records the stream dropped as copies.
+- `vejas_kafka_batches_refused_total{unit}`: batches `kafka-in` could not read, dead-lettered and skipped.
+- `vejas_kafka_out_of_order_total{unit}`: records stored out of their order.
+- `vejas_kafka_batches_outside_log_total{unit}`: batches whose offsets a log cannot have, where the partition holds.
 
-- `vejas_kafka_records_in_total`: records `kafka-in` read.
-- `vejas_kafka_bytes_in_total`: bytes of key, value and headers it read.
-- `vejas_kafka_fetch_errors_total`: its fetches that failed.
-- `vejas_kafka_records_out_total`: records `kafka-out` wrote, acked with `acks=all`.
-- `vejas_kafka_bytes_out_total`: bytes of key, value and headers it wrote.
-- `vejas_kafka_produce_errors_total`: its produce requests that failed.
-- `vejas_kafka_auth_errors_total`: logins the brokers refused.
-- `vejas_kafka_partitions_held`: partitions `kafka-in` holds on this instance.
-- `vejas_kafka_lag`: records past its commit, for each partition held here.
-- `vejas_kafka_records_lost_total`: offsets `kafka-in` skipped with no letter that gives them exactly. After a start it counts from the commit, so a record that was stored and not committed yet is in it.
-- `vejas_kafka_records_refused_total`: records refused for good and dead-lettered.
-- `vejas_kafka_duplicates_total`: records the stream dropped as copies.
-- `vejas_kafka_batches_refused_total`: batches `kafka-in` could not read, dead-lettered and skipped.
-- `vejas_kafka_out_of_order_total`: records stored out of their order.
-- `vejas_kafka_batches_outside_log_total`: batches whose offsets a log cannot have, where the partition holds.
+The trace record and the span exporter:
+
+- `vejas_trace_records_total`: hop records the record's stream acknowledged.
+- `vejas_trace_records_dropped_total{reason}`: hop records dropped ([below](#the-trace-record--one-event-hop-by-hop)).
+- `vejas_spans_exported_total`: spans the OTLP exporter delivered.
+- `vejas_spans_dropped_total{reason}`: spans dropped before the collector had them.
 
 ## A unit that is behind
 
@@ -113,7 +177,9 @@ time that the stream keeps when that is less, one second at least. It keeps the
 age limit, or, with a limit in messages or bytes, what came since its oldest
 message. With such a limit it also looks, a second after its last look at the
 earliest, when a tenth of what the stream holds has come since. What comes and
-is let go of within a second is not seen.
+is let go of between two looks, a second apart at the closest and up to five
+when the runtime or the bus stands still, is said by nothing; so is what went
+before the first look after a start.
 
 Before, when the oldest message that waits for a unit has waited more than half
 of the age limit, once until nothing waits that long:
@@ -180,7 +246,8 @@ What to know when you read them:
 - A detect unit with state says what it lost itself
   (`vejas_detect_aged_out_total`), so only its `waiting` is said here.
 - A loss is seen from one look to the next: what goes while no runtime runs is
-  not said. A purge of the stream counts as letting go.
+  not said. For a unit that is renamed, what the stream lets go of between the
+  last look at its former name and the first at the new one is not counted. A purge of the stream counts as letting go.
 
 ## Traces — OTLP
 
@@ -542,7 +609,10 @@ retention policy for it, and `VEJAS_TRACES_PAYLOADS=off` keeps the data out.
 The record writes on a NATS connection of its own, so its traffic never
 queues in front of a unit's emits and acks. A record is lost rather than
 ever holding up a message. The queue holds 4 096 hops and 32 MB at most, and
-a record the stream did not take is dropped and counted. The stream
+a record the stream did not take is dropped and counted. Under
+`reason="publish_failed"` are the records that the bus did not confirm in time:
+the stream may hold them. A runtime that is killed (`kill -9`, a machine that
+stops) loses the hops that waited to be written, and nothing counts them. The stream
 acknowledges the last record of each batch, which confirms the ones before
 it and that the stream is there; when that answer alone does not come, the
 others count as kept. A stream removed by hand, or lost with a NATS store, is
