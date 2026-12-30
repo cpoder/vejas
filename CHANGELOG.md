@@ -18,6 +18,17 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   a `Transfer-Encoding` other than `chunked`, and puts no text of a request in a
   header of its answers.
 
+### Fixed
+
+- **A rule's snapshots take a tenth of its time at most.** After a snapshot of
+  a rule with state, the next one waits nine times as long as that one took,
+  two minutes at most; then it comes `VEJAS_SNAPSHOT_SECS` after the last, or
+  at `VEJAS_SNAPSHOT_ACKS` messages, as before. A large state, or a bus far
+  away, then costs a longer stretch to read again after a crash, instead of the
+  rule's pace. The log says when the pause is longer than
+  `VEJAS_SNAPSHOT_SECS`, and `/topology` has `snapshot_seconds`, how long the
+  rule's last snapshot took.
+
 ## [0.10.0] — 2026-12-27
 
 The reads can ask for a credential, a deployment with TLS and passwords can be

@@ -948,7 +948,7 @@ fn snapshot_unit(
     stream_created: Option<i64>,
     program: &varpulis_engine::Program,
     stand: &Stand,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     #[cfg(feature = "test-faults")]
     faults::snapshot()?;
     let t0 = Instant::now();
@@ -977,7 +977,7 @@ fn snapshot_unit(
             Err(e) => eprintln!("[vejas] {unit}: {e} (its next snapshot tries again)"),
         }
     }
-    Ok(())
+    Ok(bytes)
 }
 
 /// The consumer a detect unit reads under the holding `holding` of its lease

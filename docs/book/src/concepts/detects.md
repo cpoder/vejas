@@ -470,6 +470,20 @@ again. It takes one more as it stops, and one as it starts where none
 stands, so that a crash before the first cadence still has a sequence to
 resume from. It takes none while a message waits for its dead letter.
 
+A rule gives a tenth of its time to its snapshots at most. After one, the
+next waits nine times as long as that one took, two minutes at most, whatever
+else says that it is due. Then it comes as above: `VEJAS_SNAPSHOT_SECS` after
+the end of the last, or at `VEJAS_SNAPSHOT_ACKS` messages. So a unit whose
+snapshot takes 0.2 s takes one every 5 s or so, and one whose snapshot takes
+5 s one every 50 s. Past 13 s the pause stays at two minutes. A
+`VEJAS_SNAPSHOT_SECS` longer than the pause is obeyed as it is. The snapshot
+of a clean stop, of a lease that ends or of a new version waits for no pause.
+When the pause is longer than `VEJAS_SNAPSHOT_SECS`, the log says so, and
+again each time the time between two snapshots has doubled: `its snapshot takes
+5.2 s (220.0 MB): one every 52 s; after a crash the rule reads again what came
+since the last one`. `snapshot_seconds` on `/topology` is how long the unit's
+last snapshot took.
+
 A snapshot says since when each type has been silent. One that 0.8.0 took
 does not: at the first start after the upgrade, silence counts from the first
 message that the unit reads, or from the start when none comes. An absence
@@ -484,7 +498,8 @@ while a message waits for its dead letter, and says why: its next start
 replays what it acked since the snapshot before.
 
 When the store refuses a snapshot, the unit goes on, says it on its log and
-tries again after `VEJAS_SNAPSHOT_SECS`. From the second refusal in a row
+tries again after `VEJAS_SNAPSHOT_SECS`, or after the pause when that is
+longer. From the second refusal in a row
 on, `last_error` says it too: a restart would replay everything since the
 last snapshot taken. A unit with state does not run without its store:
 while `<stream>_DETECT_STATE` does not open, `last_error` says why, and the
@@ -603,8 +618,10 @@ unit stands.
 under a running unit, and stops a unit while events arrive.
 
 After a crash a unit replays everything acked since its last snapshot, up
-to `VEJAS_SNAPSHOT_SECS` of traffic. A lower cadence replays less; a
-snapshot costs a write to the object store at a batch boundary.
+to `VEJAS_SNAPSHOT_SECS` of traffic, or the pause when its snapshots are slow
+(two minutes at most, see [above](#snapshot-and-resume)). A lower cadence
+replays less; a snapshot costs a write to the object store at a batch
+boundary.
 
 `vejas_snapshots_total`, `vejas_snapshot_seq`, `vejas_snapshot_bytes`,
 `vejas_restores_total` and `vejas_restore_seq` on `/metrics` say what a
@@ -1218,7 +1235,11 @@ sequences an event cannot advance (a key of low cardinality, or many orders
 waiting under one key). For that shape the engine's own bench gives one
 event completing a sequence plus one reopening it at 179 µs with 1 000
 sequences in one partition before b09ff7e, and about 2 µs after. What
-bounds a unit is memory, about 3 to 4 KB an open sequence.
+bounds a unit is memory, about 3 to 4 KB an open sequence, and how long its
+snapshot takes on this bus: a large state, or a bus far away, makes snapshots
+rare, and a crash makes the unit read a longer stretch again
+([snapshot and resume](#snapshot-and-resume)). `snapshot_seconds` on
+`/topology` says it.
 
 Before any index (engine 1cb201b, an earlier session on the same box, when
 a unit kept 28 600/s with one sequence open), `.partition_by` was worth

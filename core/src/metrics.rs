@@ -56,6 +56,7 @@ struct Unit {
     snapshot_seq: u64,
     snapshot_bytes: u64,
     snapshot_secs: f64,
+    last_snapshot_secs: f64,
     restores: u64,
     restore_seq: u64,
     /// A flow that holds its message while a system is down (ADR-0040): the
@@ -236,6 +237,12 @@ pub fn observe_snapshot(unit: &str, seq: u64, bytes: usize, secs: f64) {
     u.snapshot_seq = seq;
     u.snapshot_bytes = bytes as u64;
     u.snapshot_secs += secs;
+    u.last_snapshot_secs = secs;
+}
+
+/// How long the unit's latest snapshot took to take and store.
+pub fn snapshot_seconds(unit: &str) -> Option<f64> {
+    units().get(unit).filter(|u| u.snapshots > 0).map(|u| u.last_snapshot_secs)
 }
 
 /// A detect unit restored a snapshot and resumed its consumer at `seq`.

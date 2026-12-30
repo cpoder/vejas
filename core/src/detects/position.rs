@@ -363,11 +363,67 @@ pub(super) fn stand_of(at: Position, stored: Option<i64>, heads: &[Head]) -> Opt
     (!nowhere(&at)).then(|| Stand::at(era, at.seq, stored))
 }
 
-/// A snapshot is due, for a unit that owes one: `every` after the last try,
-/// or once `every_messages` messages moved the state since. Once the store
-/// refused one, the next try waits for its time.
-pub(super) fn due(messages: u64, since: Duration, refused: u32, every_messages: u64, every: Duration) -> bool {
-    since >= every || (refused == 0 && messages >= every_messages)
+/// No try at a snapshot comes sooner after the last than this: nine times as
+/// long as that one took, so that a rule gives a tenth of its time to its
+/// snapshots at most. Never more than two minutes, for what a crash makes it
+/// read again to stay well inside the time for which the bus drops an
+/// alert's copy.
+fn pause(took: Duration) -> Duration {
+    took.saturating_mul(9).min(Duration::from_secs(120))
+}
+
+/// When a unit's last try at a snapshot ended, and how long it took.
+pub(super) struct Pace {
+    ended: Instant,
+    took: Duration,
+    /// The longest time between two snapshots that was said.
+    said: Option<Duration>,
+}
+
+impl Pace {
+    pub(super) fn new(now: Instant) -> Self {
+        Pace { ended: now, took: Duration::ZERO, said: None }
+    }
+
+    /// A try that began at `began` ended at `ended`, stored or refused.
+    pub(super) fn tried(&mut self, began: Instant, ended: Instant) {
+        self.ended = ended;
+        self.took = ended.duration_since(began);
+    }
+
+    /// A snapshot is due, for a unit that owes one: once the pause after the
+    /// last try is over, `every` after that try, or once `every_messages`
+    /// messages moved the state since. Once the store refused one, the next
+    /// try waits for its time.
+    pub(super) fn due(&self, now: Instant, messages: u64, refused: u32, every_messages: u64, every: Duration) -> bool {
+        let since = now.saturating_duration_since(self.ended);
+        since >= pause(self.took) && (since >= every || (refused == 0 && messages >= every_messages))
+    }
+
+    /// How long after the last try the next one comes, when `every` asks
+    /// for it.
+    pub(super) fn wait(&self, every: Duration) -> Duration {
+        every.max(pause(self.took))
+    }
+
+    /// What to say of the snapshot of `bytes` that the last try stored, when
+    /// its pause is longer than `every`: once, and again each time the time
+    /// between two snapshots has doubled.
+    pub(super) fn slow(&mut self, bytes: usize, every: Duration) -> Option<String> {
+        let pause = pause(self.took);
+        let one_every = self.took + pause;
+        if pause <= every || self.said.is_some_and(|said| one_every < said.saturating_mul(2)) {
+            return None;
+        }
+        self.said = Some(one_every);
+        Some(format!(
+            "its snapshot takes {:.1} s ({:.1} MB): one every {:.0} s; after a crash the rule reads again what came \
+             since the last one",
+            self.took.as_secs_f64(),
+            bytes as f64 / 1e6,
+            one_every.as_secs_f64(),
+        ))
+    }
 }
 
 /// The consumer holds nothing more for the unit, by what the server says of
@@ -766,14 +822,89 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_is_due_by_its_time_or_by_the_messages_and_after_a_refusal_by_its_time() {
-        let (short, every) = (Duration::from_secs(1), Duration::from_secs(5));
-        assert!(due(1, every, 0, 1_000, every));
-        assert!(due(0, every, 0, 1_000, every), "a timer or silence moved the state");
-        assert!(!due(999, short, 0, 1_000, every));
-        assert!(due(1_000, short, 0, 1_000, every));
-        assert!(!due(5_000, short, 1, 1_000, every), "the store refused the last one");
-        assert!(due(5_000, every, 3, 1_000, every));
+    fn a_snapshot_waits_nine_times_as_long_as_the_last_took() {
+        let (every, t0) = (Duration::from_secs(5), Instant::now());
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // a try that took no time: the two causes alone decide
+        let pace = Pace::new(t0);
+        let due = |ms, messages, refused| pace.due(at(ms), messages, refused, 1_000, every);
+        assert!(due(5_000, 1, 0));
+        assert!(due(5_000, 0, 0), "a timer or silence moved the state");
+        assert!(!due(4_999, 999, 0));
+        assert!(due(1, 1_000, 0));
+        assert!(!due(4_999, 5_000, 1), "the store refused the last one");
+        assert!(due(5_000, 5_000, 3));
+        // one that took 10 s, from 0 to 10 000: 90 s from its end
+        let mut pace = Pace::new(t0);
+        pace.tried(t0, at(10_000));
+        let due = |ms, messages| pace.due(at(ms), messages, 0, 1_000, every);
+        assert!(!due(99_999, 5_000), "the messages wait too, from the end of the try");
+        assert!(due(100_000, 1_000));
+        assert!(due(100_000, 1));
+        // one that took 0.2 s: a pause of 1.8 s, then the causes as they are
+        let mut pace = Pace::new(t0);
+        pace.tried(t0, at(200));
+        let due = |ms, messages| pace.due(at(ms), messages, 0, 1_000, every);
+        assert!(!due(1_999, 1_000) && due(2_000, 1_000));
+        assert!(!due(5_199, 999) && due(5_200, 999));
+        // two minutes at most
+        let mut pace = Pace::new(t0);
+        pace.tried(t0, at(60_000));
+        assert!(!pace.due(at(179_999), 5_000, 0, 1_000, every));
+        assert!(pace.due(at(180_000), 0, 0, 1_000, every));
+        // a longer cadence is obeyed as it is
+        assert!(!pace.due(at(359_999), 0, 0, 1_000, Duration::from_secs(300)));
+    }
+
+    /// An hour of made-up tries and messages, by the turns of a unit.
+    #[test]
+    fn a_tenth_of_an_hour_at_most_goes_to_snapshots() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut up_to = |most: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % most
+        };
+        let (every, turn) = (Duration::from_secs(5), Duration::from_millis(100));
+        for longest in [20, 1_000, 13_000] {
+            let t0 = Instant::now();
+            let (mut pace, mut now, mut spent) = (Pace::new(t0), t0, Duration::ZERO);
+            while now < t0 + Duration::from_secs(3600) {
+                let took = Duration::from_millis(1 + up_to(longest));
+                pace.tried(now, now + took);
+                now += took;
+                spent += took;
+                let rate = up_to(2_000);
+                let (ended, mut messages) = (now, 0);
+                while !pace.due(now, messages, 0, 1_000, every) {
+                    now += turn;
+                    messages += rate;
+                }
+                let waited = now - ended;
+                let pause = pause(took);
+                assert!(waited >= pause && waited <= every.max(pause) + turn, "{waited:?} after a try of {took:?}");
+            }
+            assert!(spent * 10 <= now - t0, "{spent:?} of {:?}", now - t0);
+        }
+    }
+
+    #[test]
+    fn a_long_pause_is_said_once_and_again_when_it_has_doubled() {
+        let (every, t0) = (Duration::from_secs(5), Instant::now());
+        let mut pace = Pace::new(t0);
+        let mut slow = |ms| {
+            pace.tried(t0, t0 + Duration::from_millis(ms));
+            pace.slow(220_000_000, every)
+        };
+        assert_eq!(slow(500), None, "a pause of 4.5 s");
+        assert_eq!(
+            slow(5_200).as_deref(),
+            Some("its snapshot takes 5.2 s (220.0 MB): one every 52 s; after a crash the rule reads again what came since the last one")
+        );
+        assert_eq!(slow(10_000), None);
+        assert!(slow(10_400).is_some());
+        assert_eq!(slow(5_200), None);
     }
 
     #[test]

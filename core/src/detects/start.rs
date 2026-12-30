@@ -543,6 +543,9 @@ pub(super) struct Begun {
     pub(super) checked_on: Arc<AtomicU64>,
     /// No snapshot of this version stands there: one is owed.
     pub(super) owes: bool,
+    /// The snapshot that the start tried: when it began and ended, and the
+    /// size of what it stored.
+    pub(super) tried: Option<(Instant, Instant, Option<usize>)>,
 }
 
 /// Where a unit begins, before it makes or deletes anything on the bus.
@@ -704,9 +707,13 @@ pub(super) fn begin(
     // the stream as it is now, and when the message it stands at was
     // stored, which a snapshot of an earlier release does not say.
     let mut owes = !from.restored || (consumes && (from.stand != Some(place.stand) || from.snapshot_stream != place.stream_created));
+    let mut tried = None;
     if let (Some(store), true) = (&store, owes) {
-        match snapshot_unit(store, &handle.spec.name, &version, place.stream_created, &program, &place.stand) {
-            Ok(()) => {
+        let began = Instant::now();
+        let taken = snapshot_unit(store, &handle.spec.name, &version, place.stream_created, &program, &place.stand);
+        tried = Some((began, Instant::now(), taken.as_ref().ok().copied()));
+        match taken {
+            Ok(_) => {
                 owes = false;
                 guard.snapshot_at(place.stand.seq);
             }
@@ -716,7 +723,7 @@ pub(super) fn begin(
     if new && stateful && consumes {
         durable::say_new(js, stream, &handle.spec.name, &consumer, filters, place.stand.seq + 1);
     }
-    Ok(Some(Begun { consumer, read, checked_on: Arc::new(AtomicU64::new(place.connection)), place, owes }))
+    Ok(Some(Begun { consumer, read, checked_on: Arc::new(AtomicU64::new(place.connection)), place, owes, tried }))
 }
 
 /// Every consumer the unit read, with where each acked: those its
