@@ -828,14 +828,7 @@ impl<'a> Hand<'a> {
             if !not_sent.is_empty() {
                 span = span.attr("vejas.not_sent", not_sent.join(","));
             }
-            if let Some(d) = &delivery {
-                span = span
-                    .attr("messaging.message.id", d.stream_seq.to_string())
-                    .attr("vejas.delivery.attempt", d.delivered);
-                if let Some(died) = d.replay_of {
-                    span = span.attr("vejas.replay_of", died.to_string());
-                }
-            }
+            span = span.delivery(delivery.as_ref());
             match &note {
                 Some(note) => note.on(span),
                 None => span,
