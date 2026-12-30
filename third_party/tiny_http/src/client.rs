@@ -82,7 +82,8 @@ enum ReadError {
     /// Vejas patch: a declared body past the bound (413)
     BodyTooLarge(HTTPVersion),
     /// Vejas patch: a Content-Length that is not one number, a Content-Length
-    /// with a Transfer-Encoding, or a line that does not end in CRLF (400)
+    /// or HTTP/1.0 with a Transfer-Encoding, or a line that does not end in
+    /// CRLF (400)
     BadFraming(HTTPVersion),
     /// Vejas patch: a body that stops short of its length (400)
     ShortBody(HTTPVersion),
@@ -285,10 +286,11 @@ impl ClientConnection {
                 let line = self.read_next_line(&mut deadline, Some(&mut started))?;
                 head_bytes += line.len() + 2;
 
-                // Vejas patch: a request line is ASCII, from its first byte
+                // Vejas patch: a request line is ASCII, from its first byte,
+                // and holds no CR
                 let line = String::from_utf8(line)
                     .ok()
-                    .filter(|l| l.is_ascii() && !l.starts_with([' ', '\t']))
+                    .filter(|l| l.is_ascii() && !l.starts_with([' ', '\t']) && !l.contains('\r'))
                     .ok_or(ReadError::WrongRequestLine)?;
                 parse_request_line(
                     line.trim(), // TODO: remove this conversion
@@ -328,7 +330,8 @@ impl ClientConnection {
 
         // Vejas patch: a body is framed one way. Transfer-Encoding is chunked
         // (identity before it is allowed) or it is not served; with it, a
-        // Content-Length is an error, not something to ignore.
+        // Content-Length is an error, not something to ignore, and so is
+        // HTTP/1.0, which has no transfer codings.
         let codings: Vec<String> = headers
             .iter()
             .filter(|h| h.field.equiv("Transfer-Encoding"))
@@ -339,7 +342,7 @@ impl ClientConnection {
             if last != "chunked" || before.iter().any(|c| c != "identity") {
                 return Err(ReadError::NotImplemented(version));
             }
-            if headers.iter().any(|h| h.field.equiv("Content-Length")) {
+            if version < (1, 1) || headers.iter().any(|h| h.field.equiv("Content-Length")) {
                 return Err(ReadError::BadFraming(version));
             }
         }
