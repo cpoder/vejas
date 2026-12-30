@@ -38,6 +38,7 @@ use async_nats::{
 };
 use bytes::Bytes;
 use futures_util::{FutureExt, StreamExt};
+use ring::digest;
 use serde_json::{json, Value};
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
@@ -4350,6 +4351,19 @@ pub struct Objects {
     js: JetStream,
 }
 
+/// The size of the parts an object is stored in, the NATS client's own.
+const PART: usize = 128 * 1024;
+
+/// How many parts of an object wait for the bus's answer at most: 2 MB.
+const PARTS_IN_FLIGHT: usize = 16;
+
+async fn answered(sent: Option<jetstream::context::PublishAckFuture>) -> Result<(), String> {
+    match sent {
+        Some(sent) => sent.await.map(drop).map_err(|e| e.to_string()),
+        None => Ok(()),
+    }
+}
+
 /// How long a read of a bucket waits for the next part of its answer.
 const NO_PROGRESS: Duration = Duration::from_secs(10);
 
@@ -4388,17 +4402,68 @@ impl Objects {
         self.put_with(name, bytes, &[])
     }
 
-    /// Store an object with `metadata`, which [`Objects::list`] reads back
+    /// Store an object with `metadata`, which [`Objects::held`] reads back
     /// with its name, without its bytes.
-    pub fn put_with(&self, name: &str, mut bytes: &[u8], metadata: &[(&str, &str)]) -> Result<(), String> {
-        let meta = object_store::ObjectMetadata {
+    ///
+    /// The bytes and their description are stored as the NATS client's own
+    /// `put` stores them, and read by it. That one waits for the bus's answer
+    /// after each part, a round trip every 128 KB: here up to
+    /// `PARTS_IN_FLIGHT` parts go before one is answered. The description is
+    /// written once the bus has answered for all of them.
+    pub fn put_with(&self, name: &str, bytes: &[u8], metadata: &[(&str, &str)]) -> Result<(), String> {
+        let former = wait(self.store.info(name)).ok();
+        let mut nuid = [0; 16];
+        getrandom::getrandom(&mut nuid).map_err(|e| e.to_string())?;
+        let info = object_store::ObjectInfo {
             name: name.to_string(),
+            description: None,
             metadata: metadata.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
-            ..Default::default()
+            headers: None,
+            options: Some(object_store::ObjectOptions { link: None, max_chunk_size: Some(PART) }),
+            bucket: self.bucket.clone(),
+            nuid: format!("{:032x}", u128::from_ne_bytes(nuid)),
+            size: bytes.len(),
+            chunks: bytes.len().div_ceil(PART),
+            modified: Some(async_nats::datetime::now()),
+            digest: Some(format!("SHA-256={}", base64_url(digest::digest(&digest::SHA256, bytes).as_ref()))),
+            deleted: false,
         };
-        wait(self.store.put(meta, &mut bytes))
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        if let Err(e) = self.put_parts(&self.chunks_of(&info), bytes) {
+            // nothing names them
+            let _ = self.purge(&self.chunks_of(&info));
+            return Err(e);
+        }
+        let record = serde_json::to_vec(&info).map_err(|e| e.to_string())?;
+        let subject = format!("$O.{}.M.{}", self.bucket, base64_url(name.as_bytes()));
+        let mut rollup = HeaderMap::new();
+        rollup.insert("Nats-Rollup", "sub");
+        let js = &self.js.shared().js;
+        wait(async { js.publish_with_headers(subject, rollup, record.into()).await?.await }).map_err(|e| e.to_string())?;
+        match former {
+            Some(former) => self.purge(&self.chunks_of(&former)),
+            None => Ok(()),
+        }
+    }
+
+    /// Publish an object's bytes on `subject`, in their order, and see the bus
+    /// answer for each part.
+    fn put_parts(&self, subject: &str, bytes: &[u8]) -> Result<(), String> {
+        let js = &self.js.shared().js;
+        let subject = Subject::from(subject);
+        wait(async {
+            let mut unanswered = std::collections::VecDeque::with_capacity(PARTS_IN_FLIGHT);
+            for part in bytes.chunks(PART) {
+                if unanswered.len() == PARTS_IN_FLIGHT {
+                    answered(unanswered.pop_front()).await?;
+                }
+                let sent = js.publish(subject.clone(), Bytes::copy_from_slice(part)).await;
+                unanswered.push_back(sent.map_err(|e| e.to_string())?);
+            }
+            while !unanswered.is_empty() {
+                answered(unanswered.pop_front()).await?;
+            }
+            Ok(())
+        })
     }
 
     /// The objects whose name `of` takes, each with the metadata it was stored
@@ -6322,6 +6387,55 @@ pub(crate) mod live {
         wait(store.store.delete("detect:other")).unwrap();
         assert_eq!(js.subjects_held("OBJ_S", "$O.S.M.*").unwrap().len(), 2);
         assert_eq!(names(&store), ["detect:seq/41-00ff"]);
+    }
+
+    /// An object of more parts than go unanswered at once, stored here and by
+    /// the NATS client: the same record but for its name, its id and its time,
+    /// and the parts of the former are gone once it is stored again.
+    #[test]
+    #[ignore]
+    fn objects_are_written_as_the_nats_client_writes_them() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        let store = js.object_store("S").unwrap();
+        for size in [0, 1, PART, 40 * PART + 7] {
+            let bytes: Vec<u8> = (0..size as u32).map(|i| (i % 251) as u8).collect();
+            store.put_with("here", &bytes, &[("vejas_seq", "12")]).unwrap();
+            let meta = object_store::ObjectMetadata {
+                name: "there".to_string(),
+                metadata: [("vejas_seq".to_string(), "12".to_string())].into(),
+                ..Default::default()
+            };
+            wait(store.store.put(meta, &mut bytes.as_slice())).unwrap();
+            let record = |name: &str| {
+                let mut info = wait(store.store.info(name)).unwrap();
+                (info.name, info.nuid, info.modified) = (String::new(), String::new(), None);
+                info
+            };
+            assert_eq!(record("here"), record("there"), "{size} bytes");
+            // the client's read checks the digest
+            assert_eq!(store.get("here").unwrap().as_deref(), Some(bytes.as_slice()), "{size} bytes");
+            let parts = 2 * size.div_ceil(PART) as u64;
+            assert_eq!(js.stream_state("OBJ_S").unwrap().messages, 2 + parts, "{size} bytes");
+        }
+    }
+
+    /// A part that the bus refuses fails the write, and leaves no part behind.
+    #[test]
+    #[ignore]
+    fn objects_that_the_bus_refuses_a_part_of_leave_none() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        let store = js.object_store("S").unwrap();
+        let mut config = wait(js.shared().js.get_stream("OBJ_S")).unwrap().cached_info().config.clone();
+        config.max_bytes = 3_000_000;
+        config.discard = jetstream::stream::DiscardPolicy::New;
+        wait(js.shared().js.update_stream(config)).unwrap();
+        store.put("kept", b"before").unwrap();
+        assert!(store.put("big", &vec![7; 40 * PART]).is_err());
+        assert_eq!(store.get("big").unwrap(), None);
+        assert_eq!(js.stream_state("OBJ_S").unwrap().messages, 2, "the parts of the object kept, and its record");
+        assert_eq!(store.get("kept").unwrap().as_deref(), Some(b"before".as_slice()));
     }
 
     /// An object whose bytes are gone is said so at once, and one the bucket
