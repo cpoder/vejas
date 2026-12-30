@@ -73,6 +73,34 @@ The Kafka units are counted by unit:
 - `vejas_kafka_out_of_order_total`: records stored out of their order.
 - `vejas_kafka_batches_outside_log_total`: batches whose offsets a log cannot have, where the partition holds.
 
+## A unit that is behind
+
+On every stream, with a limit or without, the runtime looks at the units'
+durable consumers, every 30 s at most. A unit is behind when the oldest message
+that waits for it has waited more than ten minutes (`VEJAS_BEHIND_SECS`), and
+longer than at the look before. It is said once, until the unit has caught up:
+
+```text
+[vejas] connector:pay: its oldest message waits since 2026-12-18T08:01:00Z, 170000 wait
+```
+
+The event on [`vx.dlq.events`](dlq-replay.md#being-told) is
+`{"transition": "behind", "unit": …, "ts": …, "since": …, "messages": 170000}`.
+A unit that holds a message for a system that is down says the hold, and not
+this line.
+
+In `/topology`, each unit that reads the bus has `waits_since`, null when
+nothing waits, and `waiting_messages`, how many wait: not delivered yet, or
+delivered and not acked. The panel shows on a unit's page since when its oldest
+message waits, once that is more than ten minutes. In `/metrics`:
+
+- `vejas_unit_oldest_waiting_seconds{unit}`: how long the oldest message that
+  waits for the unit has been in the stream, 0 when nothing waits.
+- `vejas_unit_waiting_messages{unit}`: how many wait for it.
+
+With no limit on the stream, a look comes every 30 s: one listing of the
+consumers, and one question for each unit that waits.
+
 ## What waits near the stream's limits
 
 A limit of the stream, `VEJAS_STREAM_MAX_AGE_SECS`, a number of messages or of
@@ -122,21 +150,18 @@ In a cluster the line ends with `, unless another instance ran them`. The event
 on `vx.dlq.events` is
 `{"transition": "unseen", "ts": …, "from": …, "to": …, "messages": 1200}`.
 
-In `/metrics`:
+In `/metrics`, beside [the two of every unit](#a-unit-that-is-behind):
 
-- `vejas_unit_oldest_waiting_seconds{unit}`: how long the oldest message that
-  waits for the unit has been in the stream, 0 when nothing waits. Alert at
-  half of the age limit: with a limit of a week,
-  `vejas_unit_oldest_waiting_seconds > 302400`.
+- Alert on `vejas_unit_oldest_waiting_seconds` at half of the age limit: with a
+  limit of a week, `vejas_unit_oldest_waiting_seconds > 302400`.
 - `vejas_unit_unread_let_go_total{unit}`: looks that saw a loss. It counts
   losses at least, not messages.
 - `vejas_stream_unseen_total`: messages that came to the stream and were let go
   of while the bus was not reached, at most.
 
-In `/topology`, each unit has `waits_since`, null when nothing waits, and
-`let_go`, the last loss seen since the start as `{"from", "to", "messages"}`, or
-null. With
-no limit on the stream, none of this is there.
+In `/topology`, each unit has also `let_go`, the last loss seen since the start
+as `{"from", "to", "messages"}`, or null. With no limit on the stream, nothing
+is said of a loss.
 
 What to know when you read them:
 
