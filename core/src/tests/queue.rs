@@ -23,13 +23,19 @@ fn the_runtime_says_when_a_claim_lives_less_than_a_minute() {
 }
 
 #[test]
-fn the_runtime_says_when_its_clock_is_ahead_of_the_bus() {
+fn the_runtime_says_when_its_clock_is_off_the_bus() {
     let bounds = proposals::Bounds::default();
     let bus = UNIX_EPOCH + Duration::from_secs(1_000_000);
-    let said = clock_ahead(bus + Duration::from_millis(2_500), bus, &bounds).expect("2.5 s ahead");
+    let off = |sent, got| clock_off(sent, got, bus, &bounds);
+    let ms = Duration::from_millis;
+    let said = off(bus + ms(2_500), bus + ms(2_600)).expect("2.5 s ahead");
     assert!(said.contains("2.5 s ahead of the bus's") && said.contains("that much early"), "{said}");
-    assert_eq!(clock_ahead(bus + Duration::from_millis(1_900), bus, &bounds), None);
-    assert_eq!(clock_ahead(bus - Duration::from_secs(30), bus, &bounds), None, "behind it");
+    let said = off(bus - ms(30_100), bus - ms(30_000)).expect("30 s behind");
+    assert!(said.contains("30.0 s behind the bus's") && said.contains("that much late"), "{said}");
+    assert!(said.contains("`remember`'s windows and a rule's timers"), "{said}");
+    assert_eq!(off(bus + ms(1_900), bus + ms(2_100)), None);
+    // a slow answer is no difference between the clocks
+    assert_eq!(off(bus - ms(5_000), bus + ms(10)), None);
 }
 
 // A kafka-in unit in the topology: its topic, each partition's holder as

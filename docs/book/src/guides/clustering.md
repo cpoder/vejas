@@ -217,6 +217,16 @@ getter is a bottleneck, **partition**: one manifest per key range (e.g. one
 Kafka consumer per partition set, each its own offset key). Ordered by
 default; throughput is a choice you make on purpose.
 
+## Clocks
+
+Keep the time of every host by NTP. A mark of
+[`remember`](../reference/vejascript.md) carries the hour of the host that wrote
+it, and is read by the hour of the host that asks: a window shorter than the
+difference between two hosts holds nothing for the one that is ahead. A timer
+of a rule that moves to a host that is behind is silent for that difference.
+The queue of proposals reads a record's age by the host's clock too: a runtime
+says at start when its own is 2 s or more from the bus's.
+
 ## A bus of three servers
 
 A NATS cluster of three servers with JetStream goes on when one of them is
