@@ -2,14 +2,13 @@
 # What waits near the stream's age limit is said, and what the stream lets go
 # of before a unit was given it (VEJAS_STREAM_MAX_AGE_SECS): a sink that holds
 # for a system that is away, and a flow that is removed. A line in the log, an
-# event on vx.dlq.events, /metrics and /topology. With no limit, none of it,
-# and every message arrives. A limit in messages: a sink slower than what
+# event on vx.dlq.events, /metrics and /topology. With no limit, nothing goes. A limit in messages: a sink slower than what
 # comes loses, and it is said; one that is behind and loses nothing is not,
 # until a burst takes the place of all that waited. How many at least went is
 # said, on a stream that others fill. A message that a unit was
 # given and did not ack is a dead letter if the stream lets go of it before the
 # bus gives it again: after a failure, a refused emit, a burst, a stop, or a
-# bus that was frozen.
+# bus that was frozen. With no limit, a unit that is behind is said too.
 #   e2e/what-waits.sh                            (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -117,17 +116,28 @@ until_true 10 grep -qx 1 "$S/taken" && ok "the message in hand reaches the syste
 [ "$(taken)" -lt 10 ] && ok "the sink took $(taken) of 10" || ko "nothing went: the check above proves nothing"
 stop
 
-echo "== no limit"
-begin none
-send sk.pay 1 10
-sleep 12
-system_up
-until_true 20 bash -c "[ \$(sort -u '$S/taken' | wc -l) -eq 10 ]" && ok "all ten arrive" || ko "$(taken) of 10 arrive"
-log "waits since" || log "let go of messages" && ko "something is said" || ok "nothing is said"
-curl -s -m 5 "$H/metrics" | matches -E '^vejas_unit_(oldest_waiting|unread_let_go)' && ko "lines in /metrics" || ok "no line in /metrics"
-[ "$(field connector:pay waits_since)" = '"absent"' ] && ok "no field in /topology" || ko "a field in /topology"
-[ -s "$S/events" ] && ko "an event: $(head -1 "$S/events")" || ok "no event"
-
+echo "== no limit, a sink that takes one message a second: it is behind"
+system_up 1
+# behind after 20 s here, ten minutes unless set
+VEJAS_BEHIND_SECS=20 begin none
+send sk.pay 1 100
+behind="connector:pay: its oldest message waits since"
+# looks come every 30 s
+until_true 75 log "$behind" && ok "said behind" || ko "nothing said of the sink"
+matches -E "waits since .*, [1-9][0-9]* wait\$" < "$S/rt.log" && ok "with how many wait" || ko "no number: $(grep 'waits since' "$S/rt.log")"
+field connector:pay waits_since | matches -E '^"20' && ok "since when, in /topology" || ko "no waits_since in /topology"
+field connector:pay waiting_messages | matches -E '^[1-9]' && ok "how many, in /topology" || ko "no waiting_messages in /topology"
+field connector:pay let_go | matches -F '"absent"' && ok "no let_go without a limit" || ko "a let_go without a limit"
+case "$(metric vejas_unit_waiting_messages connector:pay)" in [1-9]*) ok "how many, in /metrics" ;; *) ko "no count in /metrics" ;; esac
+case "$(metric vejas_unit_oldest_waiting_seconds connector:pay)" in [1-9]*) ok "their age too" ;; *) ko "no age in /metrics" ;; esac
+until_true 3 event behind connector:pay && ok "the event on vx.dlq.events" || ko "no behind event"
+until_true 90 bash -c "[ \$(sort -u '$S/taken' | wc -l) -eq 100 ]" && ok "all 100 arrive" || ko "$(taken) of 100 arrive"
+caught_up(){ [ "$(field connector:pay waiting_messages)" = 0 ] && [ "$(field connector:pay waits_since)" = null ]; }
+until_true 45 caught_up && ok "caught up: nothing waits, and since no time" || ko "still $(field connector:pay waiting_messages) since $(field connector:pay waits_since)"
+[ "$(metric vejas_unit_oldest_waiting_seconds connector:pay)" = 0 ] && ok "the age is 0" || ko "an age with nothing waiting"
+[ "$(grep -cF "$behind" "$S/rt.log")" = 1 ] && ok "said once" || ko "said $(grep -cF "$behind" "$S/rt.log") times"
+log "let go of messages" && ko "a loss is said" || ok "no loss is said"
+curl -s -m 5 "$H/metrics" | matches -E '^vejas_(unit_unread_let_go|stream_unseen)' && ko "lines of a limit in /metrics" || ok "no line of a limit in /metrics"
 stop
 
 echo "== 300 messages, a sink that takes 50 a second"
