@@ -1020,11 +1020,13 @@ function unitState(st) {
   if (!st) return {cls: 'off', label: 'Not running'};
   const s = String(st.status || ''), said = s ? s[0].toUpperCase() + s.slice(1) : 'Not running';
   const h = st.health;
-  if (h === 'ok') return /^(running|serving)/.test(s) ? {cls: 'ok', label: 'Running'} : {cls: 'off', label: said, again: st.rebuilding};
+  // a unit whose oldest message has waited more than ten minutes is behind; one that holds says its hold
+  const behind = !st.hold && Date.now() - Date.parse(st.waits_since) > 600000 ? st.waits_since : null;
+  if (h === 'ok') return /^(running|serving)/.test(s) ? {cls: 'ok', label: 'Running', behind} : {cls: 'off', label: said, again: st.rebuilding, behind};
   const by = st.held_by ? `, held by ${st.held_by}` : '';
   const label = h === 'failing' ? 'Failing' : h === 'waiting' ? 'Waiting' : h === 'standby' ? 'Standing by' + by : said;
   return {cls: h === 'standby' || h === 'disabled' ? 'off' : 'bad', label, health: h, error: st.last_error,
-          wait: st.waiting, hold: st.hold, name: st.name};
+          wait: st.waiting, hold: st.hold, name: st.name, behind};
 }
 const stateOf = file => unitState(unitStatus(file));
 const stateHtml = st => `<span class="state ${st.cls}"><span class="dot"></span>${esc(st.label)}</span>`;
@@ -1073,6 +1075,7 @@ async function reloadFiles(btn) {
 // a unit started takes nothing until the run it replaces has ended; a rule
 // whose snapshot cannot be restored reads its stream again first
 const waitHtml = st => (st.wait ? `<p class="note">Waiting since <b class="num">${clock(st.wait.since)}</b>: ${esc(st.wait.reason)}.</p>` : '')
+  + (st.behind ? `<p class="note">Its oldest message waits since <b class="num">${clock(Date.parse(st.behind) / 1000)}</b>.</p>` : '')
   + (st.again ? `<p class="note">It reads the stream again to have its state back: ${plural(st.again.read, 'message')} so far, at sequence <b class="num">${esc(st.again.at)}</b> of <b class="num">${esc(st.again.to)}</b>.</p>` : '');
 // how a secret reads in /secrets: a store that gives no answer is not a
 // missing value, since the value read last stands

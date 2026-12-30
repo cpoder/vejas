@@ -28,6 +28,14 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   alone.
 - `kafka-in` says where it starts at a first start on a topic, and `mqtt-in`
   says when the broker has no session for it.
+- **A unit that is behind is said, with or without a limit on the stream.**
+  `/topology` has `waits_since` and `waiting_messages` for each unit that reads
+  the bus, `/metrics` has `vejas_unit_oldest_waiting_seconds` and
+  `vejas_unit_waiting_messages`, and the panel shows since when on the unit's
+  page. When the oldest message of a unit has waited more than ten minutes
+  (`VEJAS_BEHIND_SECS`) and longer than at the look before, the log says it
+  once, with a `behind` event on `vx.dlq.events`. With no limit on the stream, a
+  look comes every 30 s.
 - **A slow snapshot makes the next one wait.** After a snapshot of a rule with
   state, the next one waits nine times as long as that one took, a minute at
   most: a tenth of the rule's time goes to them, more where one takes longer

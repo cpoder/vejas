@@ -263,6 +263,12 @@ pub(crate) fn view(name: &str, status: &str, supervision: &Supervision) -> View 
     view_at(name, status, supervision, bus_away(), Instant::now())
 }
 
+/// Whether the unit says that it holds a message for a system that is down.
+pub(crate) fn held(name: &str) -> bool {
+    let units = UNITS.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    units.get(name).is_some_and(|unit| unit.troubles.iter().any(|t| t.key == "hold"))
+}
+
 /// [`view`], with since when the bus is away and the time given.
 pub(crate) fn view_at(name: &str, status: &str, supervision: &Supervision, away: Option<u64>, now: Instant) -> View {
     with(name, |unit| {
