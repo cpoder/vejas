@@ -18,6 +18,22 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   a `Transfer-Encoding` other than `chunked`, and puts no text of a request in a
   header of its answers.
 
+### Fixed
+
+- **A slow snapshot makes the next one wait.** After a snapshot of a rule with
+  state, the next one waits nine times as long as that one took, a minute at
+  most: a tenth of the rule's time goes to them, more where one takes longer
+  than 7 s. Then it comes `VEJAS_SNAPSHOT_SECS` after the last, or at
+  `VEJAS_SNAPSHOT_ACKS` messages, as before. A large state, or a bus far
+  away, then costs a longer stretch to read again after a crash, instead of the
+  rule's pace. The log says when the pause is longer than
+  `VEJAS_SNAPSHOT_SECS`, and `/topology` has `snapshot_seconds`, how long the
+  rule's last snapshot took.
+- **A snapshot is written faster to a bus that is far.** Up to 16 of its parts
+  of 128 KB are on their way at once, fewer on a thin link, where each waited
+  for the bus's answer.
+  What the bucket holds is the same: the `nats` command and 0.10.0 read it.
+
 ## [0.10.0] — 2026-12-27
 
 The reads can ask for a credential, a deployment with TLS and passwords can be

@@ -21,6 +21,9 @@ getrandom = "0.2"
 # The passwords of a URL as a log could show them, for a bridge; in the tree
 # already, under async-nats.
 percent-encoding = "2"
+# The digest of an object's bytes, which the bus keeps beside them; in the
+# tree already, under async-nats.
+ring = "0.17"
 
 [features]
 # What a connector's own tests need of the bus and nothing in a build that runs

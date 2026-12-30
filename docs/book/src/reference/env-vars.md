@@ -56,6 +56,10 @@ MQ and AMQP bridges do the same for those they read (`VEJAS_ACK_WAIT_SECS`,
 `VEJAS_ACK_WAIT_SECS` under 1 is taken as 1, and a `VEJAS_STATUS_SECS` under 5
 as 5.
 
+A detect unit takes a snapshot every `VEJAS_SNAPSHOT_SECS` only as long as
+its snapshots take at most a tenth of the time: a slow one comes less often
+([snapshot and resume](../concepts/detects.md#snapshot-and-resume)).
+
 A variable that begins with `VEJAS_` and is within two letters of a name the
 runtime reads is named once on the log at the start, with the name it may stand
 for. It stops nothing.

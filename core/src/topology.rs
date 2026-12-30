@@ -39,6 +39,9 @@ pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
         // the consumer a detect unit reads now, which a lease names after its holding
         if matches!(handle.spec.kind, Kind::Detect) {
             entry["consumer"] = json!(st.consumer);
+            if let Some(secs) = metrics::snapshot_seconds(&handle.spec.name) {
+                entry["snapshot_seconds"] = json!(secs);
+            }
         }
         if st.status == "rebuilding" {
             let Rebuilding { read, at, to } = st.rebuilding;
