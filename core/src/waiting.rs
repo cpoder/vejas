@@ -1099,6 +1099,11 @@ mod tests {
         look(&mut looks, &stream(1, Some(0), 100), &consumer(4, Some((5, 1))), 0, Instant::now());
         assert_eq!(looks.gone_past(&stream(5, None, 100)), Due::new());
         assert_eq!(looks.gone_past(&stream(6, None, 100)), Due::from([("flow_a".to_string(), (Vec::new(), 101))]));
+        // past the last read beside the consumer, where it was
+        let mut read = consumer(4, Some((5, 1)));
+        read[0].last = Some(50);
+        look(&mut looks, &stream(1, Some(0), 100), &read, 0, Instant::now());
+        assert_eq!(looks.gone_past(&stream(6, None, 100))["flow_a"].1, 51);
     }
 
     #[test]
