@@ -834,7 +834,7 @@ mod tests {
         assert!(due(1, 1_000, 0));
         assert!(!due(4_999, 5_000, 1), "the store refused the last one");
         assert!(due(5_000, 5_000, 3));
-        // one that took 10 s, from 0 to 10 000: 90 s from its end
+        // one that took 5 s, from 0 to 5 000: 45 s from its end
         let mut pace = Pace::new(t0);
         pace.tried(t0, at(5_000));
         let due = |ms, messages| pace.due(at(ms), messages, 0, 1_000, every);
