@@ -78,7 +78,9 @@ The Kafka units are counted by unit:
 On every stream, with a limit or without, the runtime looks at the units'
 durable consumers, every 30 s at most. A unit is behind when the oldest message
 that waits for it has waited more than ten minutes (`VEJAS_BEHIND_SECS`), and
-longer than at the look before. It is said once, until the unit has caught up:
+longer than at the look before. It is said once, and again only after the unit
+has caught up: its oldest message has waited less than a tenth of that time.
+The line:
 
 ```text
 [vejas] connector:pay: its oldest message waits since 2026-12-18T08:01:00Z, 170000 wait

@@ -256,7 +256,8 @@ impl Looks {
             let age = unit.since.map(|since| now.saturating_sub(since));
             let before = std::mem::replace(&mut unit.age, age);
             let late = self.behind_after > 0 && age.is_some_and(|age| age > self.behind_after);
-            unit.behind &= late;
+            // caught up well under the mark: one that hovers around it is said once
+            unit.behind &= age.is_some_and(|age| age > self.behind_after / 10);
             // one that catches up is not said, nor one that says it holds
             let grows = before.is_some() && age > before;
             if let Some(since) = unit.since.filter(|_| late && grows && !unit.behind && !held.contains(name.as_str())) {
@@ -665,7 +666,9 @@ mod tests {
         assert_eq!(at_look(Some(200), 760, 8, true), [], "it says that it holds");
         assert_eq!(at_look(Some(200), 900, 170_000, false), behind(200, 170_000));
         assert_eq!(at_look(Some(200), 930, 170_001, false), [], "once");
-        assert_eq!(at_look(Some(900), 960, 3, false), [], "caught up");
+        assert_eq!(at_look(Some(420), 960, 9, false), [], "nine minutes");
+        assert_eq!(at_look(Some(200), 990, 170_002, false), [], "not caught up in between");
+        assert_eq!(at_look(Some(990), 1020, 3, false), [], "caught up: less than a minute");
         assert_eq!(at_look(Some(900), 1500, 3, false), [], "ten minutes, not more");
         assert_eq!(at_look(Some(900), 1530, 4, false), behind(900, 4));
         assert_eq!(at_look(None, 1560, 0, false), []);
