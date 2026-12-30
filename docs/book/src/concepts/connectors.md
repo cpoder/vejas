@@ -31,9 +31,10 @@ flows ([the certified catalog](../connectors/catalog.md)).
 
 `timer`, `http-poll`, `oauth-poll` and `exec-source` take turns, one every
 `INTERVAL_SECS`.
-The schedule is kept on the bus, in `<stream>_OFFSETS` under `schedule.<unit>`,
-so it holds over a restart, and for the instance that takes over in a
-cluster.
+The schedule is kept on the bus, in `<stream>_OFFSETS` under
+`schedule.<place>`, so it holds over a restart, and for the instance that takes
+over in a cluster. The place is the name of the file that the unit was made for:
+the schedule holds over a new name too.
 
 - A turn is due one interval after the last one was.
 - A turn that fell due while nothing ran goes at once: one, however many were

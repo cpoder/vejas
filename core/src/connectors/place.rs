@@ -8,11 +8,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use vejas_connector::dlq::dlq_unit_token;
+
 /// A text that ran under a name, and the place it had.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Ran {
     pub name: String,
-    /// The digest of the text ([`vejas_connector::durable::Load::text`]).
+    /// The digest of the text ([`vejas_connector::durable::Load::text`]), empty
+    /// for a text that says nothing: no other file is told by it.
     pub text: String,
     pub place: String,
     /// The first load whose files did not give this name with this text, as a
@@ -26,28 +29,51 @@ const FORMER_TEXTS: usize = 2;
 /// How many are kept of all names.
 const FORMER: usize = 1000;
 
+/// Why a file goes on from the place where something ran, the weakest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Claim {
+    /// Its name was there.
+    Name,
+    /// Its text was there, before another one took over.
+    FormerText,
+    /// Its name was there until now, and its text never ran: an edited file.
+    Edited,
+    /// Its text was there until now.
+    Text,
+}
+
 /// What a load makes of the record: a place for each file it gives, `given`
 /// (its name, the digest of its text), and what it does not give marked as
 /// gone.
 ///
 /// A file has the place where its text ran last, whatever its name was then: it
 /// is the text that says what a source reads. One whose text never ran is an
-/// edited one, and has the last place of its name. So a file that is renamed
-/// goes on, also over another one, or while its name goes to a new one. A place
-/// has one file of a load. A file with nothing to go on from gets a place of its
-/// name, with a number where that one is or was another's.
+/// edited one, and has the last place of its name, also when another file comes
+/// with a text that it had before. So a file that is renamed goes on, also over
+/// another one, or while its name goes to a new one. A place has one file of a
+/// load. A file with nothing to go on from gets a place of its name, with a
+/// number where that one is or was another's, or reads as one that is: a lease
+/// and an MQTT session have a name that is shorter than the place's.
+///
+/// Before the first record, each file had the place of its name.
 ///
 /// Instances with other files, in a rolling deploy, load in any order: each
 /// finds its texts where they ran.
 pub(super) fn places(record: &[Ran], given: &BTreeMap<String, String>) -> Vec<Ran> {
-    let mut may_be: Vec<((bool, u64, bool), &str, &str)> = Vec::new();
-    for ran in record {
-        let went = ran.gone.unwrap_or(u64::MAX);
-        for (name, text) in given {
-            let (its_name, its_text) = (ran.name == *name, ran.text == *text);
-            if its_name || its_text {
-                may_be.push(((its_text, went, its_name), name, &ran.place));
-            }
+    let mut may_be: Vec<((Claim, u64, bool), &str, &str)> = Vec::new();
+    for (name, text) in given {
+        let is_its_text = |ran: &Ran| !text.is_empty() && ran.text == *text;
+        let is_edited = !record.iter().any(is_its_text);
+        for ran in record {
+            let its_name = ran.name == *name;
+            let claim = match (is_its_text(ran), ran.gone) {
+                (true, None) => Claim::Text,
+                (true, Some(_)) => Claim::FormerText,
+                (false, None) if its_name && is_edited => Claim::Edited,
+                (false, _) if its_name => Claim::Name,
+                _ => continue,
+            };
+            may_be.push(((claim, ran.gone.unwrap_or(u64::MAX), its_name), name, &ran.place));
         }
     }
     may_be.sort_unstable_by(|a, b| b.0.cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
@@ -59,11 +85,12 @@ pub(super) fn places(record: &[Ran], given: &BTreeMap<String, String>) -> Vec<Ra
             placed.insert(name, place.to_string());
         }
     }
+    let mut read_as: BTreeSet<String> = record.iter().map(|ran| dlq_unit_token(&ran.place)).collect();
     for name in given.keys().filter(|name| !placed.contains_key(name.as_str())).collect::<Vec<_>>() {
-        let is_free = |place: &String| !taken.contains(place) && !record.iter().any(|ran| ran.place == *place);
+        let is_free = |place: &String| record.is_empty() || !read_as.contains(&dlq_unit_token(place));
         let numbered = (2..).map(|n| format!("{name}-{n}"));
         let place = std::iter::once(name.clone()).chain(numbered).find(is_free).expect("the numbers do not end");
-        taken.insert(place.clone());
+        read_as.insert(dlq_unit_token(&place));
         placed.insert(name, place);
     }
     let is_given = |ran: &Ran| given.get(&ran.name) == Some(&ran.text);
@@ -159,6 +186,35 @@ mod tests {
         holds(&[numbered, &[&[("a-2", "W"), ("a", "V")]]].concat(), &[("a-2", "a-2-2"), ("a", "a-2")]);
     }
 
+    #[test]
+    fn an_edited_file_keeps_its_place_beside_a_copy_of_what_it_was() {
+        holds(&[&[("a", "T")], &[("a", "U")], &[("a", "V"), ("b", "T")]], &[("a", "a"), ("b", "b")]);
+        // but the text that it had until now goes on, renamed
+        holds(&[&[("a", "T")], &[("a", "U")], &[("a", "V"), ("b", "U")]], &[("a", "a-2"), ("b", "a")]);
+        // and what went with it goes to its text
+        holds(&[&[("a", "T")], &[], &[("a", "V"), ("b", "T")]], &[("a", "a-2"), ("b", "a")]);
+    }
+
+    // The empty digest: a file commented out, or an empty one.
+    #[test]
+    fn a_text_that_says_nothing_is_no_other_files() {
+        let off: &[&[(&str, &str)]] = &[&[("a", "T"), ("b", "U")], &[("a", ""), ("b", "U")], &[("b", "")]];
+        holds(off, &[("b", "b")]);
+        holds(&[off, &[&[("b", "V")]]].concat(), &[("b", "b")]);
+        holds(&[&[("a", "T")], &[("a", "")], &[("a", "V")]], &[("a", "a")]);
+        holds(&[&[("a", "T")], &[("a", "")], &[("a", ""), ("c", "T")]], &[("a", "a"), ("c", "c")]);
+    }
+
+    #[test]
+    fn two_places_never_read_alike() {
+        holds(&[&[("a-b", "T")], &[("c", "T"), ("a_b", "U")]], &[("c", "a-b"), ("a_b", "a_b-2")]);
+        holds(&[&[("a", "T"), ("a_2", "U")], &[("b", "T"), ("a_2", "U"), ("a", "V")]], &[("a", "a-3"), ("a_2", "a_2"), ("b", "a")]);
+        holds(&[&[("shop:in", "T")], &[("in", "T"), ("shop-in", "U")]], &[("in", "shop:in"), ("shop-in", "shop-in-2")]);
+        // two that ran so before the first record keep what they have
+        holds(&[&[("a-b", "T"), ("a_b", "U")]], &[("a-b", "a-b"), ("a_b", "a_b")]);
+        holds(&[&[("a-b", "T"), ("a_b", "U")], &[("c", "T"), ("a_b", "V")]], &[("c", "a-b"), ("a_b", "a_b")]);
+    }
+
     /// xorshift: the same histories on every run.
     struct Rng(u64);
 
@@ -171,13 +227,19 @@ mod tests {
         }
     }
 
-    const NAMES: [&str; 3] = ["a", "b", "c"];
+    // Some read alike, or as a numbered one.
+    const NAMES: [&str; 4] = ["a", "a_2", "b-1", "b_1"];
+
+    /// The record after a first load of another file.
+    fn begun() -> Vec<Ran> {
+        places(&[], &files(&[("z", "Z")]))
+    }
 
     /// The files after one more edit: a rename, one that another file takes the
     /// name of, a change of text, a new file or a copy, one that goes.
-    fn edited(rng: &mut Rng, files: &Files, text: &mut dyn FnMut(&mut Rng) -> usize) -> Files {
+    fn edited(rng: &mut Rng, files: &Files, text: &mut dyn FnMut(&mut Rng) -> String) -> Files {
         let mut next = files.clone();
-        let name = |rng: &mut Rng| NAMES[rng.below(3)].to_string();
+        let name = |rng: &mut Rng| NAMES[rng.below(4)].to_string();
         for _ in 0..1 + rng.below(2) {
             let (one, other) = (name(rng), name(rng));
             match rng.below(6) {
@@ -193,7 +255,7 @@ mod tests {
                     }
                 }
                 4 => {
-                    next.insert(one, text(rng).to_string());
+                    next.insert(one, text(rng));
                 }
                 _ => {
                     next.remove(&one);
@@ -208,28 +270,34 @@ mod tests {
     }
 
     /// What must hold between two loads of one instance, whatever the loads of
-    /// others in between: a place has one file; a text goes on where it ran, in
-    /// as many files as give it still; and a file whose text never ran, not one
-    /// of `had`, where its name was, unless the text it had went on from there.
-    /// Not when `record` has the name on another place since: another instance
-    /// put it there.
+    /// others in between: no two places read alike; a text goes on where it ran,
+    /// in as many files as give it still; and a file whose text never ran, not
+    /// one of `had`, where its name was, unless what ran there last by the
+    /// `record` went on from there, its text or, put there by another instance,
+    /// its name. Not when the record has the name on another place since.
     fn judge(had: &BTreeSet<String>, record: &[Ran], before: &BTreeMap<String, (String, String)>, after: &BTreeMap<String, (String, String)>) -> Result<(), String> {
         let of = |files: &BTreeMap<String, (String, String)>, text: &String| -> BTreeSet<String> {
             files.values().filter(|(ran, _)| ran == text).map(|(_, place)| place.clone()).collect()
         };
         let last = |name: &str| record.iter().filter(|ran| ran.name == name).max_by_key(|ran| ran.gone.unwrap_or(u64::MAX)).map(|ran| &ran.place);
-        let places: BTreeSet<&String> = after.values().map(|(_, place)| place).collect();
+        let places: BTreeSet<String> = after.values().map(|(_, place)| dlq_unit_token(place)).collect();
         if places.len() < after.len() {
-            return Err("two files on one place".into());
+            return Err("two files on places that read alike".into());
         }
+        let went_on = |from: &String| {
+            let there = || record.iter().filter(|ran| ran.place == *from);
+            let latest = there().map(|ran| ran.gone.unwrap_or(u64::MAX)).max();
+            let mut last = there().filter(|ran| latest == Some(ran.gone.unwrap_or(u64::MAX)));
+            last.any(|ran| after.iter().any(|(name, (text, place))| place == from && (ran.name == *name || ran.text == *text && !text.is_empty())))
+        };
         for (name, (text, place)) in after {
             let (ran, runs) = (of(before, text), of(after, text));
-            if ran.intersection(&runs).count() < ran.len().min(runs.len()) {
+            if !text.is_empty() && ran.intersection(&runs).count() < ran.len().min(runs.len()) {
                 return Err(format!("{text} ran on {ran:?} and is on {runs:?}"));
             }
-            let own = before.get(name).filter(|(_, own)| !had.contains(text) && after.iter().all(|(other, (_, has))| other == name || has != own));
-            if own.is_some_and(|(_, own)| own != place && last(name) == Some(own)) {
-                return Err(format!("{name} is on {place}, and its name was on {}", own.unwrap().1));
+            let own = before.get(name).map(|(_, own)| own).filter(|own| !had.contains(text) && !went_on(own));
+            if let Some(own) = own.filter(|own| *own != place && last(name) == Some(*own)) {
+                return Err(format!("{name} is on {place}, and its name was on {own}"));
             }
         }
         Ok(())
@@ -240,16 +308,16 @@ mod tests {
     fn drawn_histories_of_one_instance_keep_each_place() {
         for seed in 1..=20_000_u64 {
             let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-            let (mut record, mut told, mut files, mut ever) = (Vec::new(), Vec::new(), Files::new(), BTreeSet::new());
+            let (mut record, mut told, mut files, mut ever) = (begun(), Vec::new(), Files::new(), BTreeSet::new());
             for _ in 0..12 {
-                files = edited(&mut rng, &files, &mut |rng| rng.below(4));
+                files = edited(&mut rng, &files, &mut |rng| ["", "T", "U", "V", "W"][rng.below(5)].into());
                 told.push(files.clone());
                 let next = places(&record, &files);
                 if let Err(why) = judge(&ever, &record, &now(&record), &now(&next)) {
                     panic!("seed {seed}: {why}\n{told:#?}");
                 }
                 assert_eq!(places(&next, &files), next, "seed {seed}: a load that changes nothing");
-                ever.extend(files.values().cloned());
+                ever.extend(files.values().filter(|text| !text.is_empty()).cloned());
                 record = next;
             }
         }
@@ -267,10 +335,10 @@ mod tests {
             let mut written = 0;
             let mut text = |_: &mut Rng| {
                 written += 1;
-                written
+                written.to_string()
             };
             let mut deploys = vec![Files::new()];
-            let (mut record, mut told) = (Vec::new(), Vec::new());
+            let (mut record, mut told) = (begun(), Vec::new());
             let (mut at, mut ever) = ([0, 0], BTreeSet::new());
             let mut had = [BTreeMap::new(), BTreeMap::new()];
             for _ in 0..16 {

@@ -25,8 +25,10 @@ is to run one. Drivers today:
 - **timer** (source:interval) — emits PAYLOAD on SUBJECT every INTERVAL_SECS
   (an object payload gains a `ts` field, ISO 8601 UTC, the time the tick was
   due, when absent). It keeps its [schedule](book/src/concepts/connectors.md#the-schedule-of-a-poll-and-of-a-timer)
-  over a restart. A tick has the id `timer:<unit>:<due, in milliseconds>`,
-  which the stream drops a copy by.
+  over a restart. A tick has the id `timer:<place>:<due, in milliseconds>`,
+  which the stream drops a copy by; the place is the name of the file that the
+  timer was made for ([ADR-0047](adr/0047-where-a-unit-starts.md)), its unit's
+  unless the file was renamed.
 - **http-poll** (source:poll) — GETs URL every INTERVAL_SECS → SUBJECT. Optional HEADERS; optional `ENVELOPE = true` publishes `{endpoint, fetched_at, body}` (like oauth-poll) so a stateless flow gets a `collected_at`; `endpoint` is the URL without its user info and its query. Like http-out and oauth-poll, it follows no redirect: a 3xx is an error. An answer that is not JSON is a failure; a byte order mark before the JSON is passed over.
 - **oauth-poll** (source:poll) — OAuth2 client-credentials REST poller: token from
   TOKEN_URL (CLIENT_SECRET via `secret()`), GETs each of ENDPOINTS with the Bearer,

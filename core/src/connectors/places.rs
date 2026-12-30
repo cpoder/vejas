@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use vejas_connector::durable;
 use vejas_connector::names;
 use vejas_connector::offsets::open_offset_store;
 
@@ -29,6 +30,16 @@ fn read(value: &[u8]) -> Option<Vec<Ran>> {
 fn written(record: &[Ran]) -> String {
     let all = record.iter().map(|ran| json!({"name": ran.name, "text": ran.text, "place": ran.place, "gone": ran.gone}));
     Value::from_iter(all).to_string()
+}
+
+/// The digest of the text of a connector's file, empty where it is comments
+/// alone: two files that say nothing are not one that was renamed.
+pub(crate) fn digest(text: &str) -> String {
+    let says = |line: &str| !line.is_empty() && !line.starts_with('#');
+    match text.lines().any(|line| says(line.trim())) {
+        true => durable::Load::of(Instant::now(), text).text,
+        false => String::new(),
+    }
 }
 
 /// The place of a unit, and the name that ran there before this load, when it
@@ -160,7 +171,9 @@ fn recorded(js: &JetStream, given: &BTreeMap<String, String>, last: &[Ran]) -> R
         };
         let revision = entry.as_ref().map(|entry| entry.revision);
         let before = match entry {
-            Some(entry) => read(&entry.value).ok_or_else(|| format!("{KEY} in {bucket} is not the record of the connectors' places"))?,
+            Some(entry) => read(&entry.value).ok_or_else(|| {
+                format!("{KEY} in {bucket} is not the record of the connectors' places: once it is deleted, each has the place of its name")
+            })?,
             None => last.to_vec(),
         };
         let after = places(&before, given);
@@ -241,6 +254,14 @@ pub(crate) mod tests {
 
     fn files(of: &[(&str, &str)]) -> BTreeMap<String, String> {
         of.iter().map(|(name, text)| (name.to_string(), text.to_string())).collect()
+    }
+
+    #[test]
+    fn a_file_of_comments_alone_has_no_text_of_its_own() {
+        for nothing in ["", "\n  \n", "# driver \"timer\"\n\n  # off for now\n"] {
+            assert_eq!(digest(nothing), "", "{nothing:?}");
+        }
+        assert_eq!(digest("# on\ndriver \"timer\"\n").len(), 16);
     }
 
     /// The place of each of `given`, which an instance loads: `name place`, and

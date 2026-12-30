@@ -2092,7 +2092,7 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
     let not_loaded = unloaded(&all, &not_running);
     // the files of a package that is switched off still give their units
     let given = scan_packages(root, &HashMap::new());
-    let digest = |spec: &Spec| Some(vejas_connector::durable::Load::of(Instant::now(), &fs::read_to_string(&spec.path).ok()?).text);
+    let digest = |spec: &Spec| Some(places::digest(&fs::read_to_string(&spec.path).ok()?));
     let texts = given.iter().filter(|spec| matches!(spec.kind, Kind::Connector)).filter_map(|spec| Some((spec.name.clone(), digest(spec)?))).collect();
     vejas_connector::durable::units_given(given.into_iter().map(|spec| spec.name).collect());
     for why in not_running.values().filter_map(|state| state.as_ref().err()) {
