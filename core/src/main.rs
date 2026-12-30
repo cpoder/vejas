@@ -474,6 +474,8 @@ fn main() {
     // Of what the units did not finish, what the stream holds no more: the
     // process ends, so its dead letters are written now.
     vejas_connector::left::last_look((stopping + wait).saturating_duration_since(Instant::now()));
+    // What units lost that no line has said, while the connections are open.
+    say_what_is_unsaid(Duration::from_secs(1));
     // The dead letters not announced yet, while the connections are open.
     vejas_connector::dlq::announce_at_stop(Duration::from_secs(2));
     // The units have stopped: what they traced last leaves before the process,

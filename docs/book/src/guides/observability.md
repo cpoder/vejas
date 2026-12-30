@@ -188,12 +188,20 @@ of the age limit, once until nothing waits that long:
 [vejas] flow:orders: its oldest message waits since 2026-12-18T08:01:00Z; the stream, which keeps a message for 604800 s, lets go of it at 2026-12-25T08:01:00Z
 ```
 
-After, when the stream let go of messages that the unit was not given, at once,
-then every ten minutes at most while it goes on:
+After, when the stream let go of messages that the unit was not given:
 
 ```text
 [vejas] flow:orders: the stream let go of messages that waited for it, stored from 2026-12-18T08:01:00Z to 2026-12-18T09:30:00Z: they are lost to it, 1200 of them at least
 ```
+
+- at once, at the first look that sees a loss;
+- every ten minutes while it goes on;
+- once it is over, when no look has seen it for 30 s;
+- as the runtime stops.
+
+Each line after the first counts what no line said before it, so the numbers add
+up. A stop waits a second at most for its last look: when the bus does not
+answer in time, the lines are written and their events are not sent.
 
 A unit that is slower than what comes, and goes on with later messages, is said
 too: `vejas_unit_unread_let_go_total` grows at the looks that see it.
@@ -201,7 +209,9 @@ too: `vejas_unit_unread_let_go_total` grows at the looks that see it.
 The number is what waited for the unit at a look and, at the next, was neither
 given to it nor waiting still. It is a lower bound: a copy that another instance
 took counts as a message given, and 1 is said when all that is known is that the
-unit was given a later message than one that waited.
+unit was given a later message than one that waited. What came and was let go of
+between two looks is seen by none: the looks are a second apart at least, and
+later on a loaded machine.
 
 Both are [events on `vx.dlq.events`](dlq-replay.md#being-told) too.
 

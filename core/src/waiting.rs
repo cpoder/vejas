@@ -15,12 +15,18 @@ use vejas_connector::names;
 const LOOK_EVERY: Duration = Duration::from_secs(30);
 /// How often at most a unit's loss is said while it goes on.
 const SAY_EVERY: Duration = Duration::from_secs(600);
+/// How long no look sees a loss before it is over.
+const OVER_AFTER: Duration = Duration::from_secs(30);
 /// How long the stream goes unanswered, at least, before what came and went
 /// meanwhile is said.
 const MISSED: Duration = Duration::from_secs(5);
 
 /// What the looks keep. None until the first one.
 static SEEN: Mutex<Option<Looks>> = Mutex::new(None);
+/// The runtime stops and its units have ended: the last look is due.
+static LAST_LOOK: AtomicBool = AtomicBool::new(false);
+/// What the last look had to say is said.
+static LAST_SAID: AtomicBool = AtomicBool::new(false);
 
 fn seen() -> MutexGuard<'static, Option<Looks>> {
     SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -54,6 +60,9 @@ struct Consumer {
     /// How many of its subjects came after all that waited at the last look,
     /// asked before the consumer was read.
     came_after: Option<u64>,
+    /// The stream's last sequence, read just after the consumer, where it was
+    /// asked so.
+    last: Option<u64>,
     /// How many wait for it: not delivered yet, or not acked.
     waiting: u64,
     /// Its unit holds a message for a system that is down.
@@ -70,7 +79,7 @@ struct Waited {
     number: u64,
     given: u64,
     /// The stream's last sequence once the consumer was read: none that
-    /// waited is past it.
+    /// waited is past it. What came in between passes for what waited.
     last: u64,
     filters: Vec<String>,
 }
@@ -87,10 +96,17 @@ fn never_given(was: &Waited, now: &Consumer, first_seq: u64) -> u64 {
     }
     let Some(delivered) = now.number.checked_sub(was.number) else { return 0 };
     let copies = now.copies.iter().filter(|&&copy| copy > was.number).count() as u64;
+    // one that is past what waited was given of what came after it, at least
+    // what of that no longer waits: those deliveries are not of what waited
+    let later = match now.came_after {
+        Some(came) if now.given > was.last => came.saturating_sub(now.pending),
+        _ => 0,
+    };
+    let delivered = delivered.saturating_sub(copies).saturating_sub(later);
     // none once it was given the last of them
     let room = was.last.saturating_sub(now.given.max(first_seq - 1));
     let still = now.pending.saturating_sub(now.came_after.unwrap_or(0)).min(room);
-    was.pending.saturating_sub(delivered.saturating_sub(copies)).saturating_sub(still)
+    was.pending.saturating_sub(delivered).saturating_sub(still)
 }
 
 /// What was seen of a loss: the first and last time it is certain of, and how
@@ -124,8 +140,11 @@ struct Unit {
     /// The last loss seen.
     let_go: Option<Loss>,
     looks_that_saw: u64,
+    /// Of the loss that goes on, what no line said yet, when a line last
+    /// spoke of it, and when a look last saw it.
     unsaid: Option<Loss>,
     said: Option<Instant>,
+    saw: Option<Instant>,
 }
 
 /// When the stream last answered, and the last sequence it had then.
@@ -182,9 +201,9 @@ impl Looks {
 
     /// The consumers of which the next look asks what came after what waited:
     /// those that the stream, `now`, let go of something past.
-    fn gone_past(&self, now: &bus::StreamState) -> Vec<(String, Vec<String>, u64)> {
+    fn gone_past(&self, now: &bus::StreamState) -> Due {
         let past = self.undelivered.iter().filter(|(_, was)| now.first_seq > was.given + 1);
-        past.map(|(name, was)| (name.clone(), was.filters.clone(), was.last + 1)).collect()
+        past.map(|(name, was)| (name.clone(), (was.filters.clone(), was.last + 1))).collect()
     }
 
     /// Take in what the stream and its consumers are now, and give what there
@@ -234,7 +253,8 @@ impl Looks {
             if let Some((seq, stored)) = consumer.undelivered {
                 let (made, pending, number, given) = (consumer.made.clone(), consumer.pending, consumer.number, consumer.given);
                 let filters = consumer.filters.clone();
-                let waited = Waited { made, seq, stored, pending, number, given, last: after.last_seq, filters };
+                let last = consumer.last.unwrap_or(after.last_seq);
+                let waited = Waited { made, seq, stored, pending, number, given, last, filters };
                 self.undelivered.insert(consumer.name.clone(), waited);
             }
         }
@@ -243,6 +263,7 @@ impl Looks {
             unit.let_go = Some(loss);
             unit.looks_that_saw += 1;
             unit.unsaid = Some(unit.unsaid.map_or(loss, |unsaid| unsaid.and(loss)));
+            unit.saw = Some(at);
         }
         self.units.retain(|name, unit| unit.looks_that_saw > 0 || read.iter().any(|c| &c.unit == name));
         let half = i64::try_from(stream.max_age.as_nanos() / 2).unwrap_or(i64::MAX);
@@ -264,15 +285,35 @@ impl Looks {
                 events.push(Event::Behind { unit: name.clone(), since, messages: unit.messages });
                 unit.behind = true;
             }
-            if unit.said.is_none_or(|said| at.saturating_duration_since(said) >= SAY_EVERY) {
+            // at once, every ten minutes while it goes on, and once it is over
+            let over = unit.saw.is_none_or(|saw| at.saturating_duration_since(saw) >= OVER_AFTER);
+            if over || unit.said.is_none_or(|said| at.saturating_duration_since(said) >= SAY_EVERY) {
                 if let Some(loss) = unit.unsaid.take() {
                     events.push(Event::LetGo { unit: name.clone(), loss });
                     unit.said = Some(at);
                 }
             }
+            if over {
+                unit.said = None;
+            }
         }
         events
     }
+
+    /// What no line said yet, taken as the runtime stops.
+    fn unsaid(&mut self) -> Vec<Event> {
+        let units = self.units.iter_mut();
+        units.filter_map(|(name, unit)| Some(Event::LetGo { unit: name.clone(), loss: unit.unsaid.take()? })).collect()
+    }
+}
+
+/// The log's line of what a unit lost.
+fn let_go_line(unit: &str, Loss { from, to, messages }: Loss) {
+    eprintln!(
+        "[vejas] {unit}: the stream let go of messages that waited for it, stored from {} to {}: they are lost to it, {messages} of them at least",
+        iso(from),
+        iso(to)
+    );
 }
 
 fn iso(nanos: i64) -> String {
@@ -305,23 +346,61 @@ fn units_of(all: &[Value], declared: &[(String, String)]) -> HashMap<String, Opt
 /// first new delivery after it.
 type Asked = BTreeMap<String, bus::Subscription>;
 
-/// Of the consumers of [`Looks::gone_past`], how many messages of their
-/// subjects came after what waited. Asked before the consumers are read: what
-/// comes between the two makes a loss smaller, never made up.
-fn came_after(js: &bus::JetStream, stream: &str, state: &bus::StreamState) -> BTreeMap<String, u64> {
-    // not under the lock while the bus answers
-    let due = seen().as_ref().map(|looks| looks.gone_past(state)).unwrap_or_default();
-    due.into_iter().filter_map(|(name, filters, start)| Some((name, js.pending_from(stream, &filters, start).ok()?))).collect()
+/// By consumer, its subjects and the first sequence past all that waited for
+/// it at the last look.
+type Due = BTreeMap<String, (Vec<String>, u64)>;
+
+/// What a look asks of a consumer of [`Looks::gone_past`].
+trait Beside {
+    type Info;
+    /// How many messages of its subjects came after all that waited.
+    fn came_after(&mut self) -> Option<u64>;
+    fn consumer(&mut self) -> Option<Self::Info>;
+    fn last_seq(&mut self) -> Option<u64>;
+}
+
+/// Ask the three beside each other, in this order: what comes between two of
+/// them only makes a loss smaller, by what comes in some milliseconds. What
+/// came after says nothing without the consumer read after it.
+fn beside<B: Beside>(ask: &mut B) -> (Option<u64>, Option<B::Info>, Option<u64>) {
+    let came_after = ask.came_after();
+    let consumer = ask.consumer();
+    (came_after.filter(|_| consumer.is_some()), consumer, ask.last_seq())
+}
+
+struct Asking<'a> {
+    js: &'a bus::JetStream,
+    stream: &'a str,
+    name: &'a str,
+    filters: &'a [String],
+    start: u64,
+}
+
+impl Beside for Asking<'_> {
+    type Info = Value;
+
+    fn came_after(&mut self) -> Option<u64> {
+        self.js.pending_from(self.stream, self.filters, self.start).ok()
+    }
+
+    fn consumer(&mut self) -> Option<Value> {
+        self.js.consumer_info(self.stream, self.name).ok()
+    }
+
+    fn last_seq(&mut self) -> Option<u64> {
+        self.js.stream_fill(self.stream).ok().flatten().map(|fill| fill.state.last_seq)
+    }
 }
 
 /// The durable consumers of `stream`, with what waits for each, what came
-/// after, and what the last look heard of what it `asked`.
+/// after for those that are `due`, and what the last look heard of what it
+/// `asked`.
 fn read(
     js: &bus::JetStream,
     stream: &str,
     registry: &Registry,
     asked: &mut Asked,
-    came_after: &BTreeMap<String, u64>,
+    due: &Due,
     limited: bool,
 ) -> Result<(Vec<Consumer>, Asked), String> {
     let all = js.consumers(stream)?;
@@ -335,8 +414,8 @@ fn read(
     let of = units_of(&all, &declared);
     let mut read = Vec::new();
     let mut asks = Asked::new();
-    for info in all.iter().filter(|info| info["config"]["durable_name"].is_string()) {
-        let Some(name) = info["name"].as_str() else { continue };
+    for listed in all.iter().filter(|info| info["config"]["durable_name"].is_string()) {
+        let Some(name) = listed["name"].as_str() else { continue };
         let unit = match of.get(name) {
             Some(Some(unit)) => unit.clone(),
             Some(None) => continue,
@@ -344,6 +423,10 @@ fn read(
             None if limited => name.to_string(),
             None => continue,
         };
+        // one that is due is read again, beside what is asked of it
+        let asked_beside = due.get(name).map(|(filters, start)| beside(&mut Asking { js, stream, name, filters, start: *start }));
+        let (came_after, fresh, last) = asked_beside.unwrap_or_default();
+        let info = fresh.as_ref().unwrap_or(listed);
         let count = |value: &Value| value.as_u64().unwrap_or(0);
         let floor = bus::consumer_floor(info);
         // a replicated consumer may not say what is below its start
@@ -384,10 +467,9 @@ fn read(
         let first_given = asked.get_mut(name).and_then(bus::Subscription::acked);
         let number = count(&info["delivered"]["consumer_seq"]);
         let copies = copies::taken(name, &made, number);
-        let came_after = came_after.get(name).copied();
         let name = name.to_string();
         let held = health::held(&unit);
-        read.push(Consumer { name, unit, given, since, undelivered, made, first_given, pending, number, filters: own, copies, came_after, waiting, held });
+        read.push(Consumer { name, unit, given, since, undelivered, made, first_given, pending, number, filters: own, copies, came_after, last, waiting, held });
     }
     Ok((read, asks))
 }
@@ -425,12 +507,9 @@ fn say(js: &bus::JetStream, stream: &str, state: &bus::StreamState, event: Event
             said["messages"] = messages.into();
             ("behind", Some(unit), since)
         }
-        Event::LetGo { unit, loss: Loss { from, to, messages } } => {
-            eprintln!(
-                "[vejas] {unit}: the stream let go of messages that waited for it, stored from {} to {}: they are lost to it, {messages} of them at least",
-                iso(from),
-                iso(to)
-            );
+        Event::LetGo { unit, loss } => {
+            let_go_line(&unit, loss);
+            let Loss { from, to, messages } = loss;
             said["from"] = iso(from).into();
             said["to"] = iso(to).into();
             said["messages"] = messages.into();
@@ -475,78 +554,131 @@ fn burst(looked: u64, now: &bus::StreamState) -> bool {
     now.last_seq.saturating_sub(looked) >= (now.messages / 10).max(1)
 }
 
-/// The thread: a look at once, then every [`every`] ([`LOOK_EVERY`] with no
-/// limit), and, with a limit in
-/// messages or bytes, after a [`burst`].
-pub(crate) fn watch_what_waits(registry: &Registry) {
-    let url = vejas_connector::bus_url!();
-    let stream = &names::here().stream;
-    let mut js = None;
-    let mut asked = Asked::new();
-    // the stream's last sequence at the last look, where a burst calls for one
-    let mut looked = None;
-    // the units make the stream as they start: until it is seen, look again soon
-    let mut pause = Duration::from_secs(1);
-    let behind_after = environment::number("VEJAS_BEHIND_SECS").saturating_mul(1_000_000_000);
-    let behind_after = i64::try_from(behind_after).unwrap_or(i64::MAX);
-    while RUNNING.load(Ordering::SeqCst) {
-        if js.is_none() {
-            js = bus::connect(&url).ok().map(|bus| bus.jetstream());
+/// What the thread keeps between two looks.
+struct Watch {
+    js: Option<bus::JetStream>,
+    asked: Asked,
+    /// The stream as the last look that told read it.
+    state: Option<bus::StreamState>,
+    /// The stream's last sequence at the last look, where a burst calls for one.
+    looked: Option<u64>,
+    pause: Duration,
+    behind_after: i64,
+}
+
+impl Watch {
+    fn look(&mut self, registry: &Registry) {
+        let stream = &names::here().stream;
+        if self.js.is_none() {
+            self.js = bus::connect(&vejas_connector::bus_url!()).ok().map(|bus| bus.jetstream());
         }
         // a bus that does not answer leaves what was seen last
-        if let Some(js) = &js {
-            if let Ok(Some(fill)) = js.stream_fill(stream) {
-                let state = fill.state;
-                let now = i64::try_from(vejas_connector::span::now_nanos()).unwrap_or(i64::MAX);
-                let counted = fill.max_msgs.is_some() || fill.max_bytes.is_some();
-                let held = state.first_stored.filter(|_| counted);
-                let limited = counted || !state.max_age.is_zero();
-                let planned = pause;
-                if limited {
-                    reach(js, stream, &state, planned);
-                }
-                pause = every(state.max_age, held.map(|first| Duration::from_nanos(now.saturating_sub(first).max(0) as u64)));
-                looked = None;
-                copies::note_while(limited);
-                // what was seen under a limit says nothing without one
-                if seen().as_ref().is_some_and(|looks| looks.limited != limited) {
-                    *seen() = None;
-                    asked.clear();
-                }
-                let due = if limited { came_after(js, stream, &state) } else { BTreeMap::new() };
-                if let Ok((consumers, asks)) = read(js, stream, registry, &mut asked, &due, limited) {
-                    // read again: past all that waited for what was read
-                    let after = if limited { js.stream_fill(stream).ok().flatten().map(|fill| fill.state) } else { None };
-                    if let Some(after) = &after {
-                        reach(js, stream, after, planned);
-                    }
-                    if after.is_some() || !limited {
-                        // kept with what this look read, or not at all
-                        asked = asks;
-                        let after = after.as_ref().unwrap_or(&state);
-                        looked = counted.then_some(after.last_seq);
-                        let mut seen = seen();
-                        let looks = seen.get_or_insert_with(Looks::default);
-                        (looks.limited, looks.behind_after) = (limited, behind_after);
-                        let events = looks.look(&state, after, &consumers, now, Instant::now());
-                        drop(seen);
-                        for event in events {
-                            say(js, stream, &state, event);
-                        }
-                    }
-                }
+        let Some(js) = &self.js else { return };
+        let Ok(Some(fill)) = js.stream_fill(stream) else { return };
+        let state = fill.state;
+        let now = i64::try_from(vejas_connector::span::now_nanos()).unwrap_or(i64::MAX);
+        let counted = fill.max_msgs.is_some() || fill.max_bytes.is_some();
+        let held = state.first_stored.filter(|_| counted);
+        let limited = counted || !state.max_age.is_zero();
+        let planned = self.pause;
+        if limited {
+            reach(js, stream, &state, planned);
+        }
+        self.pause = every(state.max_age, held.map(|first| Duration::from_nanos(now.saturating_sub(first).max(0) as u64)));
+        self.looked = None;
+        copies::note_while(limited);
+        // what was seen under a limit says nothing without one
+        if seen().as_ref().is_some_and(|looks| looks.limited != limited) {
+            *seen() = None;
+            self.asked.clear();
+        }
+        // not under the lock while the bus answers
+        let due = seen().as_ref().filter(|_| limited).map(|looks| looks.gone_past(&state)).unwrap_or_default();
+        let Ok((consumers, asks)) = read(js, stream, registry, &mut self.asked, &due, limited) else { return };
+        // read again: past all that waited for what was read
+        let after = if limited { js.stream_fill(stream).ok().flatten().map(|fill| fill.state) } else { None };
+        if let Some(after) = &after {
+            reach(js, stream, after, planned);
+        }
+        // kept with what this look read, or not at all
+        if after.is_none() && limited {
+            return;
+        }
+        self.asked = asks;
+        let after = after.as_ref().unwrap_or(&state);
+        self.looked = counted.then_some(after.last_seq);
+        let mut seen = seen();
+        let looks = seen.get_or_insert_with(Looks::default);
+        (looks.limited, looks.behind_after) = (limited, self.behind_after);
+        let events = looks.look(&state, after, &consumers, now, Instant::now());
+        drop(seen);
+        for event in events {
+            say(js, stream, &state, event);
+        }
+        self.state = Some(state);
+    }
+
+    /// The last look, as the runtime stops, where the stream has a limit, and
+    /// what no line said yet.
+    fn end(&mut self, registry: &Registry) {
+        if !seen().as_ref().is_some_and(|looks| looks.limited) {
+            return;
+        }
+        self.look(registry);
+        let unsaid = seen().as_mut().map(Looks::unsaid).unwrap_or_default();
+        if let (Some(js), Some(state)) = (&self.js, &self.state) {
+            for event in unsaid {
+                say(js, &names::here().stream, state, event);
             }
         }
-        let next = Instant::now() + pause;
+    }
+}
+
+/// The thread: a look at once, then every [`every`] ([`LOOK_EVERY`] with no
+/// limit), and, with a limit in
+/// messages or bytes, after a [`burst`]. A last one as the runtime stops.
+pub(crate) fn watch_what_waits(registry: &Registry) {
+    let behind_after = environment::number("VEJAS_BEHIND_SECS").saturating_mul(1_000_000_000);
+    let behind_after = i64::try_from(behind_after).unwrap_or(i64::MAX);
+    // the units make the stream as they start: until it is seen, look again soon
+    let pause = Duration::from_secs(1);
+    let mut watch = Watch { js: None, asked: Asked::new(), state: None, looked: None, pause, behind_after };
+    while RUNNING.load(Ordering::SeqCst) {
+        watch.look(registry);
+        let next = Instant::now() + watch.pause;
         let mut ask = Instant::now() + Duration::from_secs(1);
         while Instant::now() < next && RUNNING.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(200));
-            if let (Some(js), Some(looked)) = (&js, looked.filter(|_| Instant::now() >= ask)) {
+            if let (Some(js), Some(looked)) = (&watch.js, watch.looked.filter(|_| Instant::now() >= ask)) {
                 ask = Instant::now() + Duration::from_secs(1);
-                if matches!(js.stream_fill(stream), Ok(Some(fill)) if burst(looked, &fill.state)) {
+                if matches!(js.stream_fill(&names::here().stream), Ok(Some(fill)) if burst(looked, &fill.state)) {
                     break;
                 }
             }
+        }
+    }
+    let stopping = Instant::now();
+    while !LAST_LOOK.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(20));
+    }
+    // the wait for the units is no silence of the stream
+    watch.pause = watch.pause.saturating_add(stopping.elapsed());
+    watch.end(registry);
+    LAST_SAID.store(true, Ordering::SeqCst);
+}
+
+/// As the runtime stops, before the bus is left: have the last look made and
+/// said, and wait for it `within` that long, no longer.
+pub(crate) fn say_what_is_unsaid(within: Duration) {
+    LAST_LOOK.store(true, Ordering::SeqCst);
+    let until = Instant::now() + within;
+    while !LAST_SAID.load(Ordering::SeqCst) && Instant::now() < until {
+        thread::sleep(Duration::from_millis(10));
+    }
+    // a bus that did not answer in time: the lines at least
+    for event in seen().as_mut().map(Looks::unsaid).unwrap_or_default() {
+        if let Event::LetGo { unit, loss } = event {
+            let_go_line(&unit, loss);
         }
     }
 }
@@ -621,9 +753,9 @@ mod tests {
         let since = undelivered.map(|(_, at)| at);
         let (made, first_given) = (String::new(), None);
         let (pending, number) = (0, 0);
-        let (filters, copies, came_after) = (Vec::new(), Vec::new(), None);
+        let (filters, copies, came_after, last) = (Vec::new(), Vec::new(), None, None);
         let (waiting, held) = (0, false);
-        [Consumer { name: "flow_a".into(), unit: "flow:a".into(), given, since, undelivered, made, first_given, pending, number, filters, copies, came_after, waiting, held }]
+        [Consumer { name: "flow_a".into(), unit: "flow:a".into(), given, since, undelivered, made, first_given, pending, number, filters, copies, came_after, last, waiting, held }]
     }
 
     /// The event of a loss, its times in seconds.
@@ -684,9 +816,27 @@ mod tests {
         assert_eq!(look(&mut looks, &stream(7, Some(16 * S), 0), &consumer(0, Some((7, 16))), 0, at), []);
         // nothing left in the stream: certain of the one seen alone
         assert_eq!(look(&mut looks, &stream(101, None, 0), &consumer(0, None), 0, at), []);
-        assert_eq!(look(&mut looks, &stream(101, None, 0), &consumer(0, None), 0, at + SAY_EVERY), [lost(14, 16, 2)]);
+        // no look has seen a loss for 30 s: it is over, and the rest is said
+        assert_eq!(look(&mut looks, &stream(101, None, 0), &consumer(0, None), 0, at + OVER_AFTER - Duration::from_millis(1)), []);
+        assert_eq!(look(&mut looks, &stream(101, None, 0), &consumer(0, None), 0, at + OVER_AFTER), [lost(14, 16, 2)]);
         let unit = &looks.units["flow:a"];
         assert_eq!((unit.looks_that_saw, unit.let_go), (3, Some(Loss { from: 16 * S, to: 16 * S, messages: 1 })));
+    }
+
+    #[test]
+    fn a_loss_that_goes_on_is_said_every_ten_minutes_and_the_rest_as_the_runtime_stops() {
+        let (mut looks, at) = (Looks::default(), Instant::now());
+        look(&mut looks, &stream(1, Some(0), 0), &consumer(0, Some((1, 1))), 0, at);
+        // a loss every 20 s: the message that waited is gone at the next look
+        let mut said = Vec::new();
+        for n in 1..=32u64 {
+            let next = consumer(0, Some((n + 1, n as i64 + 1)));
+            let events = look(&mut looks, &stream(n + 1, Some(0), 0), &next, 0, at + Duration::from_secs(20 * n));
+            said.extend(events.into_iter().map(|event| (n, event)));
+        }
+        assert_eq!(said, [(1, lost(1, 1, 1)), (31, lost(2, 31, 30))]);
+        assert_eq!(looks.unsaid(), [lost(32, 32, 1)]);
+        assert_eq!(looks.unsaid(), [], "once");
     }
 
     #[test]
@@ -749,6 +899,179 @@ mod tests {
         assert_eq!(never((10, 90, 90, 100), (101, 0, 4, 94, &[], None)), 0, "deliveries counted from before");
     }
 
+    /// A stream that keeps `keeps` messages, and one consumer of it that takes
+    /// its own subjects: some of the messages are others'.
+    struct Model {
+        random: u64,
+        keeps: u64,
+        /// Of each message, by sequence from 1: whether the consumer takes it,
+        /// and whether the stream let go of it before the consumer was given it.
+        messages: Vec<(bool, bool)>,
+        given: u64,
+        number: u64,
+        /// The delivery numbers of the copies noted, and how many were not.
+        copies: Vec<u64>,
+        unnoted: u64,
+    }
+
+    impl Model {
+        /// xorshift: the same draws on every run.
+        fn draw(&mut self, under: u64) -> u64 {
+            self.random ^= self.random << 13;
+            self.random ^= self.random >> 7;
+            self.random ^= self.random << 17;
+            self.random % under.max(1)
+        }
+
+        fn last(&self) -> u64 {
+            self.messages.len() as u64
+        }
+
+        fn first(&self) -> u64 {
+            self.last().saturating_sub(self.keeps) + 1
+        }
+
+        fn held_after(&self, seq: u64) -> u64 {
+            (seq.saturating_add(1).max(self.first())..=self.last()).filter(|&s| self.messages[s as usize - 1].0).count() as u64
+        }
+
+        fn read(&self) -> Read {
+            (self.given, self.number, self.held_after(self.given), self.last(), self.unnoted)
+        }
+
+        /// Messages come, some are given, some again.
+        fn goes_on(&mut self) {
+            for _ in 0..self.draw(4) {
+                match self.draw(4) {
+                    0 => {
+                        for _ in 0..self.draw(self.keeps * 2) {
+                            let first = self.first();
+                            let mine = self.draw(3) > 0;
+                            self.messages.push((mine, false));
+                            if self.first() > first {
+                                let gone = first as usize - 1;
+                                self.messages[gone].1 = self.messages[gone].0 && first > self.given;
+                            }
+                        }
+                    }
+                    1 | 2 => {
+                        for _ in 0..self.draw(self.keeps * 2) {
+                            let next = (self.given + 1).max(self.first())..=self.last();
+                            let Some(next) = next.into_iter().find(|&s| self.messages[s as usize - 1].0) else { break };
+                            (self.given, self.number) = (next, self.number + 1);
+                        }
+                    }
+                    _ => {
+                        self.number += 1;
+                        match self.draw(3) {
+                            0 => self.unnoted += 1,
+                            _ => self.copies.push(self.number),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// What a look asks of the consumer of a [`Model`], which goes on between
+    /// two questions when `goes` says so.
+    struct Asked<'a> {
+        model: &'a mut Model,
+        after: u64,
+        goes: bool,
+    }
+
+    impl Asked<'_> {
+        fn then(&mut self) -> &mut Model {
+            if self.goes {
+                self.model.goes_on();
+            }
+            self.model
+        }
+    }
+
+    impl Beside for Asked<'_> {
+        type Info = Read;
+
+        fn came_after(&mut self) -> Option<u64> {
+            let after = self.after;
+            Some(self.then().held_after(after))
+        }
+
+        fn consumer(&mut self) -> Option<Read> {
+            Some(self.then().read())
+        }
+
+        fn last_seq(&mut self) -> Option<u64> {
+            Some(self.then().last())
+        }
+    }
+
+    /// A consumer as a model has it: the message given last, the last
+    /// delivery, what waits, the stream's last and the copies not noted.
+    type Read = (u64, u64, u64, u64, u64);
+
+    /// Looks at a [`Model`], asking as [`read`] does, and what [`never_given`]
+    /// says between two of them against what the model knows. The model always
+    /// goes on around the questions of a consumer; with `between`, also between
+    /// them.
+    fn against_the_model(seed: u64, between: bool) {
+        let keeps = 1 + seed % 40;
+        let mut model = Model { random: seed * 2_654_435_761 + 1, keeps, messages: Vec::new(), given: 0, number: 0, copies: Vec::new(), unnoted: 0 };
+        // the last look: what it kept, the first and last of what the stream
+        // held as the consumer was read, and the copies not noted till then
+        let mut was: Option<(Waited, (u64, u64), u64)> = None;
+        for nth in 0..8 {
+            model.goes_on();
+            let first_seq = model.first();
+            model.goes_on();
+            let due = was.as_ref().filter(|(was, ..)| first_seq > was.given + 1).map(|(was, ..)| was.last);
+            let (came_after, read, last) = match due {
+                Some(after) => beside(&mut Asked { model: &mut model, after, goes: between }),
+                None => (None, Some(model.read()), None),
+            };
+            let (given, number, pending, read_at, unnoted) = read.expect("a model answers");
+            // the stream's last, read once all consumers were
+            model.goes_on();
+            let last = last.unwrap_or(model.last());
+            let first_at = read_at.saturating_sub(keeps) + 1;
+            if let Some((was, (then_first_at, then_read_at), then_unnoted)) = was.take() {
+                let [mut now] = consumer(given, None);
+                (now.pending, now.number, now.came_after) = (pending, number, came_after);
+                now.copies = model.copies.iter().copied().filter(|&copy| copy <= number).collect();
+                let said = never_given(&was, &now, first_seq);
+                let mine = |from: u64, to: u64| (from..=to).filter(|&s| model.messages[s as usize - 1].0);
+                // let go of before the consumer was read
+                let lost = |from: u64, to: u64| mine(from, to.min(first_at - 1)).filter(|&s| model.messages[s as usize - 1].1).count() as u64;
+                let waited = lost((was.given + 1).max(then_first_at), then_read_at);
+                let came = lost(then_read_at + 1, read_at);
+                let what = format!("seed {seed}, look {nth}: {said} said, {waited} of what waited and {came} of what came after");
+                assert!(said <= waited + came, "never above: {what}");
+                if !between && first_seq > was.given + 1 {
+                    // what nobody can know: given and gone before it was
+                    // counted, and copies that were not noted; and what came
+                    // before the stream's last was read for a consumer that
+                    // was not asked beside
+                    let gone_given = mine(then_read_at + 1, given.min(model.first() - 1)).count();
+                    let unknown = gone_given as u64 + (unnoted - then_unnoted) + mine(then_read_at + 1, was.last).count() as u64;
+                    assert!(said + unknown >= waited, "all that can be known: {what}");
+                }
+            }
+            // what waits, as the look keeps it
+            was = (pending > 0).then(|| {
+                let waited = Waited { made: String::new(), seq: given + 1, stored: 0, pending, number, given, last, filters: Vec::new() };
+                (waited, (first_at, read_at), unnoted)
+            });
+        }
+    }
+
+    #[test]
+    fn the_count_is_never_above_what_a_stream_with_a_limit_let_go_of() {
+        for between in [false, true] {
+            (1..=20_000).for_each(|seed| against_the_model(seed, between));
+        }
+    }
+
     #[test]
     fn what_came_after_and_the_copies_are_not_what_waited() {
         // 100 waited at sequences up to 1000, others' messages among them; 40
@@ -761,7 +1084,10 @@ mod tests {
         assert_eq!(never(was, (601, 560, 17, 620, &[], Some(500))), 33, "copies not noted count as given");
         // given `last` or later, what waits is none of those
         assert_eq!(never(was, (601, 30, 70, 1000, &[], Some(30))), 40, "given the last of them");
-        assert_eq!(never(was, (1101, 200, 120, 1200, &[], Some(500))), 0, "110 deliveries");
+        assert_eq!(never(was, (1101, 450, 120, 1200, &[], Some(500))), 40, "50 of the 110 were of what came");
+        assert_eq!(never(was, (1101, 500, 120, 1200, &[], Some(500))), 0, "110 deliveries");
+        // a unit that waited for 40, was given 1,500 new ones and lost the 40
+        assert_eq!(never((40, 100, 100, 140), (141, 0, 1600, 1640, &[], Some(1500))), 40);
         // what came between the question and the listing is in what waits
         assert_eq!(never(was, (601, 570, 10, 100, &[], Some(500))), 30);
         assert_eq!(never(was, (601, 700, 10, 100, &[], Some(500))), 0, "never made up");
@@ -772,8 +1098,13 @@ mod tests {
     fn a_look_asks_what_came_after_only_of_what_the_stream_let_go_past() {
         let mut looks = Looks::default();
         look(&mut looks, &stream(1, Some(0), 100), &consumer(4, Some((5, 1))), 0, Instant::now());
-        assert_eq!(looks.gone_past(&stream(5, None, 100)), []);
-        assert_eq!(looks.gone_past(&stream(6, None, 100)), [("flow_a".to_string(), Vec::new(), 101)]);
+        assert_eq!(looks.gone_past(&stream(5, None, 100)), Due::new());
+        assert_eq!(looks.gone_past(&stream(6, None, 100)), Due::from([("flow_a".to_string(), (Vec::new(), 101))]));
+        // past the last read beside the consumer, where it was
+        let mut read = consumer(4, Some((5, 1)));
+        read[0].last = Some(50);
+        look(&mut looks, &stream(1, Some(0), 100), &read, 0, Instant::now());
+        assert_eq!(looks.gone_past(&stream(6, None, 100))["flow_a"].1, 51);
     }
 
     #[test]
