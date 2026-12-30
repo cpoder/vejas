@@ -470,14 +470,16 @@ again. It takes one more as it stops, and one as it starts where none
 stands, so that a crash before the first cadence still has a sequence to
 resume from. It takes none while a message waits for its dead letter.
 
-A rule gives a tenth of its time to its snapshots at most. After one, the
-next waits nine times as long as that one took, two minutes at most, whatever
-else says that it is due. Then it comes as above: `VEJAS_SNAPSHOT_SECS` after
-the end of the last, or at `VEJAS_SNAPSHOT_ACKS` messages. So a unit whose
-snapshot takes 0.2 s takes one every 5 s or so, and one whose snapshot takes
-5 s one every 50 s. Past 13 s the pause stays at two minutes. A
-`VEJAS_SNAPSHOT_SECS` longer than the pause is obeyed as it is. The snapshot
-of a clean stop, of a lease that ends or of a new version waits for no pause.
+A rule gives a tenth of its time to its snapshots, as long as one takes less
+than 7 s. After one, the next waits nine times as long as that one took, a
+minute at most, whatever else says that it is due. Then it comes as above:
+`VEJAS_SNAPSHOT_SECS` after the end of the last, or at `VEJAS_SNAPSHOT_ACKS`
+messages. So a unit whose snapshot takes 0.2 s takes one every 5 s or so, and
+one whose snapshot takes 5 s one every 50 s. Past 7 s the pause stays at a
+minute, so that what the rule raises again after a crash comes while the stream
+still [drops the copies](#each-alert-once). A `VEJAS_SNAPSHOT_SECS` longer than
+the pause is obeyed as it is. The snapshot of a clean stop, of a lease that ends
+or of a new version waits for no pause.
 When the pause is longer than `VEJAS_SNAPSHOT_SECS`, the log says so, and
 again each time the time between two snapshots has doubled: `its snapshot takes
 5.2 s (220.0 MB): one every 52 s; after a crash the rule reads again what came
@@ -622,7 +624,7 @@ under a running unit, and stops a unit while events arrive.
 
 After a crash a unit replays everything acked since its last snapshot, up
 to `VEJAS_SNAPSHOT_SECS` of traffic, or the pause when its snapshots are slow
-(two minutes at most, see [above](#snapshot-and-resume)). A lower cadence
+(a minute at most, see [above](#snapshot-and-resume)). A lower cadence
 replays less; a snapshot costs a write to the object store at a batch
 boundary.
 

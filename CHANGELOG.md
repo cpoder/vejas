@@ -20,10 +20,11 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Fixed
 
-- **A rule's snapshots take a tenth of its time at most.** After a snapshot of
-  a rule with state, the next one waits nine times as long as that one took,
-  two minutes at most; then it comes `VEJAS_SNAPSHOT_SECS` after the last, or
-  at `VEJAS_SNAPSHOT_ACKS` messages, as before. A large state, or a bus far
+- **A slow snapshot makes the next one wait.** After a snapshot of a rule with
+  state, the next one waits nine times as long as that one took, a minute at
+  most: a tenth of the rule's time goes to them, more where one takes longer
+  than 7 s. Then it comes `VEJAS_SNAPSHOT_SECS` after the last, or at
+  `VEJAS_SNAPSHOT_ACKS` messages, as before. A large state, or a bus far
   away, then costs a longer stretch to read again after a crash, instead of the
   rule's pace. The log says when the pause is longer than
   `VEJAS_SNAPSHOT_SECS`, and `/topology` has `snapshot_seconds`, how long the

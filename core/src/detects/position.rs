@@ -365,11 +365,11 @@ pub(super) fn stand_of(at: Position, stored: Option<i64>, heads: &[Head]) -> Opt
 
 /// No try at a snapshot comes sooner after the last than this: nine times as
 /// long as that one took, so that a rule gives a tenth of its time to its
-/// snapshots at most. Never more than two minutes, for what a crash makes it
-/// read again to stay well inside the time for which the bus drops an
-/// alert's copy.
+/// snapshots. Never more than a minute, past 7 s of a snapshot: the alerts since
+/// the last one are raised again after a crash, and a stream drops their copies
+/// for two minutes.
 fn pause(took: Duration) -> Duration {
-    took.saturating_mul(9).min(Duration::from_secs(120))
+    took.saturating_mul(9).min(Duration::from_secs(60))
 }
 
 /// When a unit's last try at a snapshot ended, and how long it took.
@@ -836,22 +836,22 @@ mod tests {
         assert!(due(5_000, 5_000, 3));
         // one that took 10 s, from 0 to 10 000: 90 s from its end
         let mut pace = Pace::new(t0);
-        pace.tried(t0, at(10_000));
+        pace.tried(t0, at(5_000));
         let due = |ms, messages| pace.due(at(ms), messages, 0, 1_000, every);
-        assert!(!due(99_999, 5_000), "the messages wait too, from the end of the try");
-        assert!(due(100_000, 1_000));
-        assert!(due(100_000, 1));
+        assert!(!due(49_999, 5_000), "the messages wait too, from the end of the try");
+        assert!(due(50_000, 1_000));
+        assert!(due(50_000, 1));
         // one that took 0.2 s: a pause of 1.8 s, then the causes as they are
         let mut pace = Pace::new(t0);
         pace.tried(t0, at(200));
         let due = |ms, messages| pace.due(at(ms), messages, 0, 1_000, every);
         assert!(!due(1_999, 1_000) && due(2_000, 1_000));
         assert!(!due(5_199, 999) && due(5_200, 999));
-        // two minutes at most
+        // a minute at most
         let mut pace = Pace::new(t0);
         pace.tried(t0, at(60_000));
-        assert!(!pace.due(at(179_999), 5_000, 0, 1_000, every));
-        assert!(pace.due(at(180_000), 0, 0, 1_000, every));
+        assert!(!pace.due(at(119_999), 5_000, 0, 1_000, every));
+        assert!(pace.due(at(120_000), 0, 0, 1_000, every));
         // a longer cadence is obeyed as it is
         assert!(!pace.due(at(359_999), 0, 0, 1_000, Duration::from_secs(300)));
     }
@@ -867,7 +867,7 @@ mod tests {
             seed % most
         };
         let (every, turn) = (Duration::from_secs(5), Duration::from_millis(100));
-        for longest in [20, 1_000, 13_000] {
+        for longest in [20, 1_000, 6_600] {
             let t0 = Instant::now();
             let (mut pace, mut now, mut spent) = (Pace::new(t0), t0, Duration::ZERO);
             while now < t0 + Duration::from_secs(3600) {
@@ -902,8 +902,8 @@ mod tests {
             slow(5_200).as_deref(),
             Some("its snapshot takes 5.2 s (220.0 MB): one every 52 s; after a crash the rule reads again what came since the last one")
         );
-        assert_eq!(slow(10_000), None);
-        assert!(slow(10_400).is_some());
+        assert_eq!(slow(43_900), None);
+        assert!(slow(44_000).is_some());
         assert_eq!(slow(5_200), None);
     }
 
