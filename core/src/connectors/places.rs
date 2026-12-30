@@ -32,7 +32,7 @@ fn written(record: &[Ran]) -> String {
     Value::from_iter(all).to_string()
 }
 
-/// The digest of the text of a connector's file, empty where it is comments
+/// The digest of the text of a connector's or a rule's file, empty where it is comments
 /// alone: two files that say nothing are not one that was renamed.
 pub(crate) fn digest(text: &str) -> String {
     let says = |line: &str| !line.is_empty() && !line.starts_with('#');
@@ -50,7 +50,7 @@ pub(crate) struct Place {
     pub(crate) after: Option<String>,
 }
 
-/// The connector files of the last load, and their places.
+/// The connector and rule files of the last load, and their places.
 pub(crate) struct Files {
     load: Mutex<Load>,
     /// Held by the unit that asks the bus, for all of them.
@@ -172,7 +172,7 @@ fn recorded(js: &JetStream, given: &BTreeMap<String, String>, last: &[Ran]) -> R
         let revision = entry.as_ref().map(|entry| entry.revision);
         let before = match entry {
             Some(entry) => read(&entry.value).ok_or_else(|| {
-                format!("{KEY} in {bucket} is not the record of the connectors' places: once it is deleted, each has the place of its name")
+                format!("{KEY} in {bucket} is not the record of the places of the connectors and rules: once it is deleted, each has the place of its name")
             })?,
             None => last.to_vec(),
         };
@@ -192,7 +192,7 @@ fn recorded(js: &JetStream, given: &BTreeMap<String, String>, last: &[Ran]) -> R
         match write {
             Ok(_) => return Ok((before, after)),
             Err(e) if e.answered || may_not().is_some() => refused = Some((revision.unwrap_or(0), e.error)),
-            Err(e) => return Err(format!("the places of the connectors cannot be written to {bucket}: {}", e.error)),
+            Err(e) => return Err(format!("the places of the connectors and rules cannot be written to {bucket}: {}", e.error)),
         }
     }
 }
@@ -202,7 +202,7 @@ fn unkept(why: &str) {
     static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Ordering::SeqCst) {
         eprintln!(
-            "[vejas] {} does not take the places of the connectors: a source whose file is renamed can start anew ({why})",
+            "[vejas] {} does not take the places of the connectors and rules: a source or a rule with state whose file is renamed can start anew ({why})",
             names::here().offsets
         );
     }

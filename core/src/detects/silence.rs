@@ -120,7 +120,7 @@ impl Books {
         }
         // A program of timers alone takes no message to name them after.
         let raised = if consumes && emit_ids_on() {
-            self.quiet.named(stream, self.stand.fed, name, |ids| Unprompted::hold(outbox, unit, &emits, Some(ids), false))
+            self.quiet.named(stream, self.stand.fed, unit.place, |ids| Unprompted::hold(outbox, unit, &emits, Some(ids), false))
         } else {
             Unprompted::hold(outbox, unit, &emits, None, false)
         };

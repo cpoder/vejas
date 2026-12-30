@@ -1063,11 +1063,11 @@ fn wait_out(handle: &Handle, mut left: impl FnMut(Duration) -> String, goes_on: 
     });
 }
 
-/// The place of a connector that keeps something, and the hold on it, which
+/// The place of a connector that keeps something, or of a rule with state, and the hold on it, which
 /// lasts as long as its run: the run that had it before, under this name or a
 /// former one, has ended, and given back its lease or its share. None when the
 /// unit is to stop. The log says the place of a renamed one, once (`told`).
-fn placed(handle: &Handle, js: &bus::JetStream, told: &mut bool) -> Result<Option<(String, places::Hold)>, String> {
+pub(crate) fn take_place(handle: &Handle, js: &bus::JetStream, told: &mut bool) -> Result<Option<(String, places::Hold)>, String> {
     let name = &handle.spec.name;
     let goes_on = || RUNNING.load(Ordering::SeqCst) && !handle.stop.load(Ordering::SeqCst);
     let Some(place) = places::FILES.place(js, name, goes_on)? else { return Ok(None) };
@@ -1202,7 +1202,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
             };
             said = None;
             let keeps = driver.keeps() || cluster::is_singleton(driver.kind());
-            let (place, hold) = match keeps.then(|| placed(&handle, &bus::connect(&url)?.jetstream(), &mut told)).transpose()? {
+            let (place, hold) = match keeps.then(|| take_place(&handle, &bus::connect(&url)?.jetstream(), &mut told)).transpose()? {
                 Some(None) => return Ok(()), // asked to stop meanwhile
                 Some(Some((place, hold))) => (place, Some(hold)),
                 None => (handle.spec.name.clone(), None),
@@ -2110,7 +2110,7 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
     // the files of a package that is switched off still give their units
     let given = scan_packages(root, &HashMap::new());
     let digest = |spec: &Spec| Some(places::digest(&fs::read_to_string(&spec.path).ok()?));
-    let texts = given.iter().filter(|spec| matches!(spec.kind, Kind::Connector)).filter_map(|spec| Some((spec.name.clone(), digest(spec)?))).collect();
+    let texts = given.iter().filter(|spec| matches!(spec.kind, Kind::Connector | Kind::Detect)).filter_map(|spec| Some((spec.name.clone(), digest(spec)?))).collect();
     vejas_connector::durable::units_given(given.into_iter().map(|spec| spec.name).collect());
     for why in not_running.values().filter_map(|state| state.as_ref().err()) {
         eprintln!("[vejas] {why}");

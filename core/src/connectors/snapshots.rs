@@ -12,6 +12,10 @@ use vejas_connector::{carry, names};
 /// and the engine's bytes.
 pub struct Snapshot {
     pub version: String,
+    /// The digest of the program's text without its comments and blank lines
+    /// ([`vejas_connector::durable::Load::text`]). None in a snapshot taken
+    /// before snapshots said it.
+    pub text: Option<String>,
     pub seq: u64,
     pub taken_at: u64,
     /// The bus stream `seq` is a sequence of, as the server tells one stream
@@ -111,6 +115,8 @@ pub struct Position {
 pub struct Head {
     pub object: String,
     pub version: String,
+    /// As [`Snapshot::text`].
+    pub text: Option<String>,
     pub at: Position,
     /// When the stream stored the message at its sequence, if it says.
     pub stored: Option<i64>,
@@ -137,6 +143,9 @@ fn metadata_of(snap: &Snapshot) -> Vec<(&'static str, String)> {
         ("vejas_seq", snap.seq.to_string()),
         ("vejas_taken_at", snap.taken_at.to_string()),
     ];
+    if let Some(text) = &snap.text {
+        metadata.push(("vejas_text", text.clone()));
+    }
     if let Some(created) = snap.stream_created {
         metadata.push(("vejas_stream_created", created.to_string()));
     }
@@ -172,6 +181,7 @@ fn head_in(object: &str, metadata: &std::collections::HashMap<String, String>) -
     Some(Head {
         object: object.to_string(),
         version: metadata.get("vejas_version")?.clone(),
+        text: metadata.get("vejas_text").cloned(),
         at: Position { stream_created, era, seq: metadata.get("vejas_seq")?.parse().ok()? },
         stored,
         taken_at: metadata.get("vejas_taken_at")?.parse().ok()?,
@@ -228,6 +238,7 @@ pub fn snapshot_heads(store: &bus::Objects, unit: &str) -> Result<Vec<Head>, Str
                 at: snap.at(),
                 stored: snap.stored,
                 version: snap.version,
+                text: snap.text.clone(),
                 taken_at: snap.taken_at,
                 told: snap.told,
                 gone: false,
@@ -334,6 +345,9 @@ fn encode(snap: &Snapshot) -> Vec<u8> {
         "stream_created": snap.stream_created,
         "bytes": snap.state.len(),
     });
+    if let Some(text) = &snap.text {
+        header["text"] = text.as_str().into();
+    }
     if snap.era > 0 {
         header["era"] = snap.era.into();
     }
@@ -366,6 +380,7 @@ fn decode(bytes: &[u8]) -> Result<Snapshot, String> {
         .map_err(|e| format!("snapshot header: {e}"))?;
     Ok(Snapshot {
         version: header["version"].as_str().unwrap_or("").to_string(),
+        text: header["text"].as_str().map(String::from),
         seq: header["seq"].as_u64().unwrap_or(0),
         taken_at: header["taken_at"].as_u64().unwrap_or(0),
         stream_created: header["stream_created"].as_i64(),
@@ -386,6 +401,7 @@ mod tests {
     fn a_snapshot_names_the_stream_its_sequence_is_of() {
         let snap = Snapshot {
             version: "v1".into(),
+            text: None,
             seq: 31,
             taken_at: 1_796_871_108,
             stream_created: Some(1_796_871_108_037_928_507),
@@ -414,6 +430,7 @@ mod tests {
     fn a_snapshot_says_the_last_message_its_engine_was_fed_when_it_stands_past_it() {
         let snap = |fed: Option<MessageMark>| Snapshot {
             version: "v1".into(),
+            text: None,
             seq: 31,
             taken_at: 1_796_871_108,
             stream_created: Some(1_796_871_108_037_928_507),
@@ -443,7 +460,7 @@ mod tests {
     }
 
     fn head(object: &str, version: &str, stream_created: Option<i64>, seq: u64) -> Head {
-        Head { object: object.into(), version: version.into(), at: Position { stream_created, era: 0, seq }, stored: None, taken_at: 0, told: None, gone: false }
+        Head { object: object.into(), version: version.into(), text: None, at: Position { stream_created, era: 0, seq }, stored: None, taken_at: 0, told: None, gone: false }
     }
 
     #[test]
@@ -468,6 +485,7 @@ mod tests {
     fn a_snapshots_header_is_stored_as_its_metadata_too() {
         let snap = Snapshot {
             version: "v1".into(),
+            text: None,
             seq: 31,
             taken_at: 1_796_871_108,
             stream_created: Some(7),
@@ -481,7 +499,7 @@ mod tests {
         let metadata: std::collections::HashMap<String, String> =
             metadata_of(&snap).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
         assert_eq!(head_in("detect:seq/1-ab", &metadata), Some(Head { taken_at: 1_796_871_108, told: snap.told, ..head("detect:seq/1-ab", "v1", Some(7), 31) }));
-        let later = Snapshot { stored: Some(9), era: 3, state: b"{}".to_vec(), version: "v1".into(), ..snap };
+        let later = Snapshot { stored: Some(9), era: 3, state: b"{}".to_vec(), version: "v1".into(), text: None, ..snap };
         let metadata: std::collections::HashMap<String, String> =
             metadata_of(&later).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
         assert_eq!(
@@ -492,6 +510,10 @@ mod tests {
         let metadata: std::collections::HashMap<String, String> =
             metadata_of(&unnamed).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
         assert_eq!(head_in("o", &metadata).map(|h| h.at), Some(Position { stream_created: None, era: 0, seq: 31 }));
+        let said = Snapshot { text: Some("t1".into()), ..decode(&encode(&unnamed)).unwrap() };
+        assert_eq!(decode(&encode(&said)).unwrap().text.as_deref(), Some("t1"));
+        let metadata = metadata_of(&said).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        assert_eq!(head_in("o", &metadata).and_then(|h| h.text).as_deref(), Some("t1"));
         assert_eq!(head_in("o", &Default::default()), None, "stored before snapshots carried it: read off the bytes");
     }
 

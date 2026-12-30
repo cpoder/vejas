@@ -43,8 +43,8 @@ pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
                 entry["snapshot_seconds"] = json!(secs);
             }
         }
-        // what the connector keeps is under this name
-        if matches!(handle.spec.kind, Kind::Connector) {
+        // what the connector, or the rule with state, keeps is under this name
+        if matches!(handle.spec.kind, Kind::Connector) || (matches!(handle.spec.kind, Kind::Detect) && st.place.is_some()) {
             entry["place"] = json!(st.place);
         }
         if st.status == "rebuilding" {
@@ -136,7 +136,7 @@ fn say_holders(connectors: &mut [Value], detects: &mut [Value]) {
         waiting.push((unit, key));
     }
     for unit in detects.iter_mut().filter(|unit| stands_by(unit)) {
-        let key = vejas_connector::lease::unit_key(&name(unit));
+        let key = vejas_connector::lease::unit_key(unit["place"].as_str().unwrap_or(&name(unit)));
         waiting.push((unit, key));
     }
     if waiting.is_empty() {

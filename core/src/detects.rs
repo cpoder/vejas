@@ -592,6 +592,8 @@ pub(crate) fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
     // Where the unit panicked, kept across its attempts: a panic unwinds
     // everything an attempt holds.
     let mut guard = PanicGuard::default();
+    // the log says the place of a renamed rule once
+    let mut told = false;
     'outer: loop {
         if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
             break;
@@ -601,7 +603,7 @@ pub(crate) fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
         // A panic put on a message, and what gives that message back.
         let mut on_message = false;
         let mut give_back: Vec<bus::Keeper> = Vec::new();
-        let attempt = caught(|| attempt(&handle, &root, &settings, &mut guard));
+        let attempt = caught(|| attempt(&handle, &root, &settings, &mut guard, &mut told));
         let failure = match attempt {
             Ok(Ok(Ended::Stopped)) => break 'outer,
             // no restart and no pause: the next attempt stands by
@@ -926,6 +928,10 @@ pub(crate) fn program_is_stateful(program: &varpulis_engine::Program) -> bool {
 /// unleased (`connectors::snapshot_object`).
 pub(crate) struct SnapshotStore<'a> {
     objects: bus::Objects,
+    /// The unit's place, which its snapshots are kept under.
+    place: String,
+    /// The digest of its program's text, which they say ([`connectors::Snapshot::text`]).
+    text: String,
     object: String,
     /// The attempt's lease; none when it runs unleased, and then it deletes
     /// no snapshot.
@@ -956,6 +962,7 @@ fn snapshot_unit(
     let bytes = state.len();
     let snap = connectors::Snapshot {
         version: version.to_string(),
+        text: Some(store.text.clone()),
         seq: stand.seq,
         taken_at: now_secs(),
         stream_created,
@@ -972,7 +979,7 @@ fn snapshot_unit(
     if !store.pruned.get() {
         let fence = || store.lease.is_some_and(|held| held.fence());
         let fence: Option<&dyn Fn() -> bool> = store.lease.map(|_| &fence as &dyn Fn() -> bool);
-        match connectors::snapshot_prune(&store.objects, unit, &store.object, &snap, fence) {
+        match connectors::snapshot_prune(&store.objects, &store.place, &store.object, &snap, fence) {
             Ok(_) => store.pruned.set(true),
             Err(e) => eprintln!("[vejas] {unit}: {e} (its next snapshot tries again)"),
         }
