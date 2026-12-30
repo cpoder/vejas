@@ -20,6 +20,7 @@ impl Ctx {
     /// to show on its log.
     pub fn bridge(name: String, nats_url: String) -> Ctx {
         Ctx {
+            place: name.clone(),
             name,
             nats_url,
             stream: names::here().stream.clone(),

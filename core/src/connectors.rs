@@ -30,6 +30,7 @@ mod host;
 mod http_client;
 pub(crate) mod manifest;
 mod place;
+pub(crate) mod places;
 mod process;
 mod schedule;
 mod slot;

@@ -50,7 +50,7 @@ impl Driver for Timer {
         while let Some(due) = schedule.wait() {
             let bytes = serde_json::to_vec(&stamp_ts(&payload, due / 1000)).unwrap_or_default();
             // the same tick sent twice is one message of the stream
-            let envelope = Envelope { id: Some(format!("timer:{}:{due}", ctx.name)), ..Envelope::default() };
+            let envelope = Envelope { id: Some(format!("timer:{}:{due}", ctx.place)), ..Envelope::default() };
             if !js.fits(bytes.len(), &envelope) {
                 let why = format!("a tick of {} bytes, more than the bus takes: make PAYLOAD smaller", bytes.len());
                 eprintln!("[{}] {why}", ctx.name);

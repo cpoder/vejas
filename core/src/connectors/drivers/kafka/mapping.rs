@@ -57,6 +57,7 @@ pub(super) struct Mapped {
 /// How one unit maps the records of one partition.
 pub(super) struct Mapping<'a> {
     pub unit: &'a str,
+    pub place: &'a str,
     pub topic: &'a str,
     pub partition: i32,
     pub time_field: Option<&'a str>,
@@ -201,7 +202,7 @@ impl Mapping<'_> {
     }
 
     /// The record's id on the bus (ADR-0044, point 3, in the form of
-    /// ADR-0043): `kafka:<unit>:<topic>:<partition>:<offset>:<hash>`. The unit
+    /// ADR-0043): `kafka:<place>:<topic>:<partition>:<offset>:<hash>`. The place
     /// is in it because a stream drops a duplicate across all its subjects,
     /// and two units may read one topic. The hash, FNV-1a of the key, the
     /// value, the headers and the timestamp, keeps a topic that was recreated,
@@ -233,7 +234,7 @@ impl Mapping<'_> {
             }
             None => h.write(b"n"),
         }
-        format!("kafka:{}:{}:{}:{}:{:016x}", self.unit, self.topic, self.partition, record.offset, h.finish())
+        format!("kafka:{}:{}:{}:{}:{:016x}", self.place, self.topic, self.partition, record.offset, h.finish())
     }
 }
 
@@ -458,7 +459,7 @@ mod tests {
     }
 
     fn mapping(time_field: Option<&str>) -> Mapping<'_> {
-        Mapping { unit: "connector:orders_in", topic: "orders", partition: 2, time_field }
+        Mapping { unit: "connector:orders_in", place: "connector:orders_in", topic: "orders", partition: 2, time_field }
     }
 
     #[test]
@@ -497,10 +498,10 @@ mod tests {
     // reading one topic keep both copies, and a topic recreated, whose offsets
     // start again, is no copy of the old one (decision 2 of the plan).
     #[test]
-    fn the_id_names_the_unit_and_hashes_the_record() {
+    fn the_id_names_the_place_and_hashes_the_record() {
         let r = record(41);
         let one = mapping(None).id(&r);
-        let other_unit = Mapping { unit: "connector:audit_in", ..mapping(None) }.id(&r);
+        let other_unit = Mapping { place: "connector:audit_in", ..mapping(None) }.id(&r);
         assert_ne!(one, other_unit);
         let mut recreated = r.clone();
         recreated.value = Some(br#"{"id":8}"#.to_vec());

@@ -50,6 +50,10 @@ pub fn driver_for(name: &str) -> Option<Box<dyn Driver>> {
         "mqtt-out" => Some(Box::new(MqttOut)),
         "kafka-in" => Some(Box::new(KafkaIn)),
         "kafka-out" => Some(Box::new(KafkaOut)),
+        #[cfg(test)]
+        "late" => Some(Box::new(super::places::tests::Late { alone: true })),
+        #[cfg(test)]
+        "late-shared" => Some(Box::new(super::places::tests::Late { alone: false })),
         _ => None,
     }
 }

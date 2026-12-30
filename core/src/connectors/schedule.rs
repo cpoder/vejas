@@ -83,7 +83,7 @@ impl<'a> Schedule<'a> {
             ctx,
             js,
             bucket: None,
-            key: format!("schedule.{}", key_token(&ctx.name)),
+            key: format!("schedule.{}", key_token(&ctx.place)),
             manifest: ctx.host.manifest().to_string(),
             interval: interval_secs.max(1).saturating_mul(1000),
             next: 0,
@@ -242,7 +242,7 @@ pub(super) fn publish_page(ctx: &Ctx, js: &bus::JetStream, subject: &str, label:
     // an id of its own, so that a try the bus took without saying so is not
     // stored twice
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let envelope = Envelope { id: Some(format!("poll:{}:{nanos}", ctx.name)), ..Envelope::default() };
+    let envelope = Envelope { id: Some(format!("poll:{}:{nanos}", ctx.place)), ..Envelope::default() };
     if !js.fits(bytes.len(), &envelope) {
         let why = format!(
             "{label}: a page of {} bytes, more than the bus takes ({} at most): ask for smaller pages",

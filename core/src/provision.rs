@@ -621,6 +621,7 @@ pub(crate) fn probe_connector(root: &Path, file: &str) -> Value {
         let pkg = pkg_of_path(root, &path);
         let name = if pkg == "default" { format!("connector:{stem}") } else { format!("connector:{pkg}:{stem}") };
         let ctx = connectors::Ctx {
+            place: connectors::places::FILES.known(&name),
             name,
             nats_url: vejas_connector::bus_url!(),
             stream: String::new(),

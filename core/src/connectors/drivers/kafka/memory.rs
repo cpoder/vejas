@@ -86,7 +86,7 @@ fn measured(set: Vec<u8>, records: usize) -> (usize, usize) {
     let r = set.len();
     let raw = RawFetch::from_record_set("orders", 0, 0, records as i64, set, B);
     let fetch = Fetch {
-        mapping: Mapping { unit: "connector:orders_in", topic: "orders", partition: 0, time_field: None },
+        mapping: Mapping { unit: "connector:orders_in", place: "connector:orders_in", topic: "orders", partition: 0, time_field: None },
         subject: "vx.orders.in",
         host: &Quiet,
         decode_bytes: B,
@@ -231,7 +231,7 @@ fn one_header_left_in_kafka(unit: &str, byte: u8, name_len: usize, value: &[u8],
     drop(name);
     let raw = RawFetch::from_record_set("orders", 0, 0, 1, set, B);
     let fetch = Fetch {
-        mapping: Mapping { unit, topic: "orders", partition: 0, time_field: None },
+        mapping: Mapping { unit, place: unit, topic: "orders", partition: 0, time_field: None },
         subject: "vx.orders.in",
         host,
         decode_bytes: B,
@@ -284,7 +284,7 @@ fn batches_set_aside_hold_none_of_their_records() {
     let r = set.len();
     let raw = RawFetch::from_record_set("orders", 0, 0, n, set, B);
     let fetch = Fetch {
-        mapping: Mapping { unit: "connector:orders_in", topic: "orders", partition: 0, time_field: None },
+        mapping: Mapping { unit: "connector:orders_in", place: "connector:orders_in", topic: "orders", partition: 0, time_field: None },
         subject: "vx.orders.in",
         host: &Quiet,
         decode_bytes: B,

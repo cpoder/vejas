@@ -291,6 +291,7 @@ mod tests {
                 },
                 hold: None,
                 consumer: None,
+                place: None,
                 reads: Vec::new(),
                 waiting: None,
                 rebuilding: Default::default(),

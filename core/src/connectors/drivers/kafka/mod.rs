@@ -118,7 +118,7 @@ use vejas_connector::hold::HOLD;
 use vejas_connector::settings::{joined, needed, setting, text, whole, Kind, Setting};
 use connection::CONNECTION;
 use crate::connectors::http_client::PROBE;
-use crate::connectors::{Ctx, Driver};
+use crate::connectors::{places, Ctx, Driver};
 use crate::metrics;
 
 use connection::Connection;
@@ -233,6 +233,9 @@ impl Driver for KafkaIn {
     fn settings(&self) -> &'static [Setting] {
         &KAFKA_IN
     }
+    fn keeps(&self) -> bool {
+        true
+    }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         run(ctx)
     }
@@ -313,6 +316,8 @@ impl Settings {
 /// What a unit's tasks share.
 struct Unit {
     pub name: String,
+    /// What it keeps is under this name ([`Ctx::place`]).
+    pub place: String,
     pub subject: String,
     pub subj_root: String,
     pub settings: Settings,
@@ -436,10 +441,10 @@ fn run(ctx: &Ctx) -> Result<(), String> {
     let Some((parts, log)) = topic_parts(&alive, &rt, &client, &settings.topic, &brokers, "kafka-in")? else { return Ok(()) };
     // a broker gave the topic
     ctx.host.works(&ctx.name);
-    let keys = keys_of(&ctx.name, &settings.topic);
+    let keys = keys_of(&ctx.place, &settings.topic);
     let first_start = FirstStarts { ctx, rt: &rt, client: &client, offsets: &offsets, key: format!("{keys}.start"), settings: &settings, log: &log, parts };
     let Some(first) = first_start.take()? else { return Ok(()) };
-    let share = Share::join(&bucket, &ctx.name, "vejas");
+    let share = Share::join(&bucket, &ctx.place, "vejas");
     share.set_parts(parts);
     eprintln!(
         "[{}] kafka-in {} topic {} -> {}: {parts} partitions",
@@ -450,6 +455,7 @@ fn run(ctx: &Ctx) -> Result<(), String> {
     );
     let unit = Arc::new(Unit {
         name: ctx.name.clone(),
+        place: ctx.place.clone(),
         subject: settings.subject.clone(),
         subj_root: ctx.subj_root.clone(),
         settings,
@@ -808,6 +814,7 @@ fn offsets_lost(unit: &Unit, known: &BTreeMap<u32, i64>, ran: Result<(), String>
     if !matches!(unit.js.stream_state_if_any(&format!("KV_{bucket}")), Ok(None)) {
         return ran;
     }
+    places::FILES.again(&unit.js);
     let latest = unit.settings.start_latest;
     let written = match latest {
         false => Ok(()),
@@ -927,6 +934,7 @@ mod tests {
         let config = vejas_connector::settings::read("kafka-in", &KAFKA_IN, m, &Default::default())?;
         Ok(Ctx {
             name: "connector:orders_in".into(),
+            place: "connector:orders_in".into(),
             nats_url: String::new(),
             stream: "VEJAS".into(),
             subj_root: "vx".into(),

@@ -40,6 +40,10 @@ pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
         if matches!(handle.spec.kind, Kind::Detect) {
             entry["consumer"] = json!(st.consumer);
         }
+        // what the connector keeps is under this name
+        if matches!(handle.spec.kind, Kind::Connector) {
+            entry["place"] = json!(st.place);
+        }
         if st.status == "rebuilding" {
             let Rebuilding { read, at, to } = st.rebuilding;
             entry["rebuilding"] = json!({"read": read, "at": at, "to": to});
@@ -125,7 +129,7 @@ fn say_holders(connectors: &mut [Value], detects: &mut [Value]) {
     let name = |unit: &Value| unit["name"].as_str().unwrap_or_default().to_string();
     let mut waiting: Vec<(&mut Value, String)> = Vec::new();
     for unit in connectors.iter_mut().filter(|unit| stands_by(unit)) {
-        let key = connectors::dlq_unit_token(&name(unit));
+        let key = connectors::dlq_unit_token(unit["place"].as_str().unwrap_or(&name(unit)));
         waiting.push((unit, key));
     }
     for unit in detects.iter_mut().filter(|unit| stands_by(unit)) {

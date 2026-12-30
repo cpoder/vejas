@@ -931,6 +931,7 @@ mod tests {
         let config = vejas_connector::settings::read("kafka-out", &KAFKA_OUT, m, &Default::default())?;
         Ok(Ctx {
             name: "connector:orders_out".into(),
+            place: "connector:orders_out".into(),
             nats_url: String::new(),
             stream: "VEJAS".into(),
             subj_root: "vx".into(),
