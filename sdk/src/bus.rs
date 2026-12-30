@@ -48,6 +48,7 @@ use tokio::time::timeout;
 use crate::clock::Moment;
 use crate::envelope::{self, Envelope};
 use crate::left::Left;
+use crate::window::Window;
 
 // ───────────────────────── the runtime ─────────────────────────
 
@@ -146,6 +147,8 @@ struct Link {
     /// each with when it last said so.
     refusals: Arc<Refusals>,
     made: Mutex<HashMap<String, Made>>,
+    /// The parts of objects that are on their way.
+    parts: Window,
     /// The task that hears the inbox. Its subscription holds the connection
     /// open: it ends with the link.
     hearing: tokio::task::JoinHandle<()>,
@@ -330,6 +333,7 @@ impl Link {
             next_id: AtomicU64::new(0),
             waiting,
             made: Mutex::default(),
+            parts: Window::default(),
             refusals,
             hearing,
         }))
@@ -3586,6 +3590,11 @@ impl JetStream {
             [one] => consumer["filter_subject"] = Value::from(*one),
             many => consumer["filter_subjects"] = Value::from(many.to_vec()),
         }
+        // what reads an object's parts needs no copy that outlives its server
+        if stream.starts_with("OBJ_") {
+            consumer["mem_storage"] = Value::from(true);
+            consumer["num_replicas"] = Value::from(1);
+        }
         let body = json!({ "stream_name": stream, "config": consumer }).to_string();
         let info = self.api(format!("CONSUMER.CREATE.{stream}"), body.into())?;
         keeps_filters("a consumer", &info, config.filters.iter().map(|filter| filter.to_string()).collect())?;
@@ -4383,7 +4392,7 @@ const PARTS_IN_FLIGHT: usize = 16;
 /// their way. On a thin link 2 MB would hold it longer than a lease lives, so
 /// the number follows the link. A part that took 100 ms or less held nothing
 /// up.
-fn in_flight(now: usize, took: Duration, quickest: Duration) -> usize {
+pub(crate) fn in_flight(now: usize, took: Duration, quickest: Duration) -> usize {
     if took <= Duration::from_millis(100) || took < quickest.saturating_mul(3) / 2 {
         (now + 1).min(PARTS_IN_FLIGHT)
     } else {
@@ -4479,28 +4488,33 @@ impl Objects {
     fn put_parts(&self, subject: &str, bytes: &[u8]) -> Result<(), String> {
         let js = &self.js.shared().js;
         let subject = Subject::from(subject);
+        let link = &self.js.shared().link;
         wait(async {
-            let mut parts = bytes.chunks(PART);
+            let mut parts = bytes.chunks(PART).peekable();
             let mut unanswered = std::collections::VecDeque::with_capacity(PARTS_IN_FLIGHT);
-            let (mut most, mut quickest) = (1, Duration::MAX);
             loop {
-                while unanswered.len() < most {
+                while parts.peek().is_some() {
+                    let place = match unanswered.is_empty() {
+                        true => link.parts.place().await,
+                        false => match link.parts.try_place() {
+                            Some(place) => place,
+                            None => break,
+                        },
+                    };
                     let Some(part) = parts.next() else { break };
                     let at = Instant::now();
                     let sent = js.publish(subject.clone(), Bytes::copy_from_slice(part)).await;
-                    unanswered.push_back((at, sent.map_err(|e| e.to_string())?));
+                    unanswered.push_back((at, part.len(), place, sent.map_err(|e| e.to_string())?));
                 }
-                let Some((at, answer)) = unanswered.pop_front() else { return Ok(()) };
+                let Some((at, length, place, answer)) = unanswered.pop_front() else { return Ok(()) };
                 if let Err(e) = answer.await {
                     // the parts behind it first: one stored after the purge
                     // that follows would stay. Together, so that a bus that
                     // is away is waited for once, not once a part.
-                    join_all(unanswered.into_iter().map(|(_, behind)| std::future::IntoFuture::into_future(behind))).await;
+                    join_all(unanswered.into_iter().map(|(.., behind)| std::future::IntoFuture::into_future(behind))).await;
                     return Err(e.to_string());
                 }
-                let took = at.elapsed();
-                quickest = quickest.min(took);
-                most = in_flight(most, took, quickest);
+                place.back(at.elapsed(), length == PART, link.epoch());
             }
         })
     }
@@ -4556,20 +4570,20 @@ impl Objects {
     /// of them it holds. So is one whose bytes have another digest than the
     /// one described.
     pub fn get(&self, name: &str) -> Result<Option<Vec<u8>>, Unread> {
-        use object_store::GetErrorKind;
-        use tokio::io::AsyncReadExt;
+        use object_store::InfoErrorKind;
         let failed = |why: String| Unread::Failed(why);
-        let mut object = match wait(self.store.get(name)) {
-            Ok(object) => object,
-            Err(e) if e.kind() == GetErrorKind::NotFound => return Ok(None),
+        let info = match wait(self.store.info(name)) {
+            Ok(info) if info.deleted => return Ok(None),
+            Ok(info) => info,
+            Err(e) if e.kind() == InfoErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(failed(e.to_string())),
         };
-        let subject = self.chunks_of(&object.info);
+        let subject = self.chunks_of(&info);
         let counts = self.js.subject_counts(&format!("OBJ_{}", self.bucket), &subject).map_err(failed)?;
         let held = counts.get(&subject).copied().unwrap_or(0);
-        let chunks = object.info.chunks as u64;
+        let chunks = info.chunks as u64;
         // unless it was stored again since it was described: its bytes are others
-        let nuid = object.info.nuid.clone();
+        let nuid = info.nuid.clone();
         let for_good = |unread: Unread| match wait(self.store.info(name)) {
             Ok(now) if now.nuid == nuid => unread,
             Ok(_) => failed("it was stored again as it was read".into()),
@@ -4578,6 +4592,107 @@ impl Objects {
         if held < chunks {
             return Err(for_good(Unread::Gone { held, chunks }));
         }
+        let plain = &self.js.shared().link.parts.plain;
+        let plain = || plain.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !plain().contains(&self.bucket) {
+            if let Some(bytes) = self.read_parts(&info).map_err(failed)? {
+                let digest = format!("SHA-256={}", base64_url(digest::digest(&digest::SHA256, &bytes).as_ref()));
+                if bytes.len() != info.size || info.digest.as_ref() != Some(&digest) {
+                    return Err(for_good(Unread::Damaged("they are not the bytes that were described".into())));
+                }
+                return Ok(Some(bytes));
+            }
+        }
+        let first = plain().insert(self.bucket.clone());
+        let read = self.get_by_the_client(name, &for_good);
+        match &read {
+            Err(_) if first => {
+                plain().remove(&self.bucket);
+            }
+            Ok(_) if first => eprintln!(
+                "[bus] {bucket}: its objects are read all at once, which holds a thin link; to read them a few parts \
+                 at a time, allow $JS.API.CONSUMER.CREATE.OBJ_{bucket} and $JS.API.CONSUMER.MSG.NEXT.OBJ_{bucket}.*",
+                bucket = self.bucket
+            ),
+            _ => {}
+        }
+        read
+    }
+
+    /// The parts of the object that `info` describes, asked for one a request,
+    /// as many requests at once as the connection's [`Window`] has places.
+    /// None when the bus does not give them this way: no consumer is made, or
+    /// the first part does not come.
+    fn read_parts(&self, info: &object_store::ObjectInfo) -> Result<Option<Vec<u8>>, String> {
+        let link = &self.js.shared().link;
+        let mut bytes = Vec::with_capacity(info.size);
+        if info.chunks == 0 {
+            return Ok(Some(bytes));
+        }
+        let subject = self.chunks_of(info);
+        let config = EphemeralConfig { filters: &[&subject], start: Start::Seq(1), inactive_threshold: 3 * NO_PROGRESS };
+        let Ok(mut consumer) = self.js.pull_ephemeral(&format!("OBJ_{}", self.bucket), &config) else { return Ok(None) };
+        let request = Bytes::from(format!("{{\"batch\":1,\"expires\":{}}}", NO_PROGRESS.as_nanos()));
+        let mut sub = consumer.sub.borrow_mut();
+        let read = wait(async {
+            let mut asked = std::collections::VecDeque::with_capacity(PARTS_IN_FLIGHT);
+            let (mut sent, mut came) = (0, 0);
+            while came < info.chunks {
+                while sent < info.chunks {
+                    let place = match asked.is_empty() {
+                        true => link.parts.place().await,
+                        false => match link.parts.try_place() {
+                            Some(place) => place,
+                            None => break,
+                        },
+                    };
+                    let reply = format!("{}.{sent}", consumer.inbox);
+                    let at = Instant::now();
+                    link.client.publish_with_reply(consumer.next.clone(), reply, request.clone()).await.map_err(|e| e.to_string())?;
+                    asked.push_back((at, place));
+                    sent += 1;
+                }
+                let part = match in_time(sub.next()).await {
+                    // a status says that the request ends without a part
+                    Ok(Some(part)) if part.status.is_none() => part,
+                    _ if came == 0 => return Ok(None),
+                    Ok(_) => return Err("the bus gave no more parts".into()),
+                    Err(e) => return Err(e),
+                };
+                // the consumer's own count of what it gave: a part that was
+                // lost on the way is not taken for bytes that are damaged
+                let number = part.reply.as_deref().and_then(parse_ack_subject).map(|given| given.number);
+                came += 1;
+                if number != Some(came as u64) {
+                    return Err("a part of the object went missing on the way".into());
+                }
+                bytes.extend_from_slice(&part.payload);
+                if let Some((at, place)) = asked.pop_front() {
+                    place.back(at.elapsed(), part.payload.len() == PART, link.epoch());
+                }
+            }
+            Ok(Some(bytes))
+        });
+        drop(sub);
+        if !matches!(read, Ok(Some(_))) {
+            // a bus that gave no part is not waited for again, to delete the
+            // consumer: the server does, once it is left
+            consumer.owned = None;
+        }
+        read
+    }
+
+    /// The object's bytes as the NATS client reads them: through a consumer
+    /// that sends them without being asked, 2 MB ahead.
+    fn get_by_the_client(&self, name: &str, for_good: &dyn Fn(Unread) -> Unread) -> Result<Option<Vec<u8>>, Unread> {
+        use object_store::GetErrorKind;
+        use tokio::io::AsyncReadExt;
+        let failed = |why: String| Unread::Failed(why);
+        let mut object = match wait(self.store.get(name)) {
+            Ok(object) => object,
+            Err(e) if e.kind() == GetErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(failed(e.to_string())),
+        };
         let mut bytes = Vec::with_capacity(object.info.size);
         loop {
             match wait(in_time(object.read_buf(&mut bytes))).map_err(failed)? {
@@ -6481,7 +6596,7 @@ pub(crate) mod live {
         let server = Server::start();
         let js = connect(&server.url()).unwrap().jetstream();
         let store = js.object_store("S").unwrap();
-        for size in [0, 1, PART, 40 * PART + 7] {
+        for size in [0, 1, PART - 1, PART, PART + 1, 40 * PART] {
             let bytes: Vec<u8> = (0..size as u32).map(|i| (i % 251) as u8).collect();
             store.put_with("here", &bytes, &[("vejas_seq", "12")]).unwrap();
             let meta = object_store::ObjectMetadata {
@@ -6498,6 +6613,8 @@ pub(crate) mod live {
             assert_eq!(record("here"), record("there"), "{size} bytes");
             // the client's read checks the digest
             assert_eq!(store.get("here").unwrap().as_deref(), Some(bytes.as_slice()), "{size} bytes");
+            assert_eq!(store.get("there").unwrap().as_deref(), Some(bytes.as_slice()), "{size} bytes");
+            assert!(js.shared().link.parts.plain.lock().unwrap().is_empty(), "read a part a request");
             let parts = 2 * size.div_ceil(PART) as u64;
             assert_eq!(js.stream_state("OBJ_S").unwrap().messages, 2 + parts, "{size} bytes");
         }
@@ -6544,6 +6661,69 @@ pub(crate) mod live {
             assert!(ended - frozen < Duration::from_secs(14), "{:?}", ended - frozen);
             println!("failed {:?} after the bus froze: {stored:?}", ended - frozen);
         });
+    }
+
+    /// Read `big` while `meanwhile` runs, once the consumer of its parts is
+    /// made: what the read gave, and how long after `meanwhile` began.
+    fn get_while(js: &JetStream, store: &Objects, meanwhile: impl FnOnce()) -> (Result<Option<Vec<u8>>, Unread>, Duration) {
+        std::thread::scope(|scope| {
+            let get = scope.spawn(|| (store.get("big"), Instant::now()));
+            while js.stream_state("OBJ_S").unwrap().consumers == 0 {
+                assert!(!get.is_finished(), "read before it was seen");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let began = Instant::now();
+            meanwhile();
+            let (read, ended) = get.join().unwrap();
+            (read, ended.saturating_duration_since(began))
+        })
+    }
+
+    #[test]
+    #[ignore]
+    fn an_object_whose_bus_stops_answering_as_it_is_read_fails_soon() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        let store = js.object_store("S").unwrap();
+        store.put("big", &vec![7; 400 * PART]).unwrap();
+        let (read, took) = get_while(&js, &store, || server.freeze(true));
+        server.freeze(false);
+        assert!(matches!(read, Err(Unread::Failed(_))), "{:?}", read.map(|bytes| bytes.map(|b| b.len())));
+        // a part is waited for, and the description by the client when none came
+        assert!(took < 2 * NO_PROGRESS + Duration::from_secs(4), "{took:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn an_object_stored_again_as_it_is_read_is_not_gone_for_good() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        let store = js.object_store("S").unwrap();
+        store.put("big", &vec![7; 400 * PART]).unwrap();
+        let (read, _) = get_while(&js, &store, || store.put("big", b"another").unwrap());
+        let error = read.map(|bytes| bytes.map(|b| b.len())).unwrap_err();
+        assert!(!error.for_good(), "{error}");
+        assert_eq!(store.get("big").unwrap().as_deref(), Some(&b"another"[..]));
+    }
+
+    /// A user that may make a consumer of a store and not pull from it reads
+    /// its objects as the NATS client does.
+    #[test]
+    #[ignore]
+    fn an_object_is_read_by_the_client_when_its_parts_may_not_be_asked_for() {
+        let conf = std::env::temp_dir().join(format!("vejas-bus-nonext-{}.conf", std::process::id()));
+        let users = "authorization {\n  users = [\n    { user: \"rt\", password: \"rt\", permissions: { publish: { deny: [\"$JS.API.CONSUMER.MSG.NEXT.OBJ_S.*\"] } } }\n  ]\n}\n";
+        std::fs::write(&conf, users).unwrap();
+        let server = Server::start_with(&["-c", conf.to_str().unwrap()]);
+        let _ = std::fs::remove_file(&conf);
+        let js = connect(&format!("nats://rt:rt@127.0.0.1:{}", server.port())).unwrap().jetstream();
+        let store = js.object_store("S").unwrap();
+        let bytes = vec![7; 3 * PART];
+        store.put("big", &bytes).unwrap();
+        assert_eq!(store.get("big").unwrap().as_deref(), Some(bytes.as_slice()));
+        let asked = Instant::now();
+        assert_eq!(store.get("big").unwrap().as_deref(), Some(bytes.as_slice()));
+        assert!(asked.elapsed() < NO_PROGRESS / 2, "waited again: {:?}", asked.elapsed());
     }
 
     /// An object whose bytes are gone is said so at once, and one the bucket
