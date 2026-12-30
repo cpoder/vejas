@@ -483,6 +483,9 @@ again each time the time between two snapshots has doubled: `its snapshot takes
 5.2 s (220.0 MB): one every 52 s; after a crash the rule reads again what came
 since the last one`. `snapshot_seconds` on `/topology` is how long the unit's
 last snapshot took.
+The snapshot goes to the bus in parts of 128 KB, up to 16 on their way at
+once and fewer on a thin link, so that what else the connection carries (the
+renewals of the leases, the emits, the acks) does not wait long behind it.
 
 A snapshot says since when each type has been silent. One that 0.8.0 took
 does not: at the first start after the upgrade, silence counts from the first

@@ -29,7 +29,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `VEJAS_SNAPSHOT_SECS`, and `/topology` has `snapshot_seconds`, how long the
   rule's last snapshot took.
 - **A snapshot is written faster to a bus that is far.** Up to 16 of its parts
-  of 128 KB are on their way at once, where each waited for the bus's answer.
+  of 128 KB are on their way at once, fewer on a thin link, where each waited
+  for the bus's answer.
   What the bucket holds is the same: the `nats` command and 0.10.0 read it.
 
 ## [0.10.0] — 2026-12-27

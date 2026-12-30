@@ -37,6 +37,7 @@ use async_nats::{
     Client, ClientError, ConnectOptions, Event, HeaderMap, HeaderName, ServerAddr, StatusCode, Subject, Subscriber,
 };
 use bytes::Bytes;
+use futures_util::future::join_all;
 use futures_util::{FutureExt, StreamExt};
 use ring::digest;
 use serde_json::{json, Value};
@@ -4357,10 +4358,20 @@ const PART: usize = 128 * 1024;
 /// How many parts of an object wait for the bus's answer at most: 2 MB.
 const PARTS_IN_FLIGHT: usize = 16;
 
-async fn answered(sent: Option<jetstream::context::PublishAckFuture>) -> Result<(), String> {
-    match sent {
-        Some(sent) => sent.await.map(drop).map_err(|e| e.to_string()),
-        None => Ok(()),
+/// How many parts may wait for their answer from now on, after one that was
+/// answered `took` after it was sent, the `quickest` of this object so far
+/// included: one more while the parts do not queue, half once they do.
+///
+/// The parts go on the one connection that also carries the renewals of the
+/// leases, the emits and the acks, and each of those waits behind the parts on
+/// their way. On a thin link 2 MB would hold it longer than a lease lives, so
+/// the number follows the link. A part that took 100 ms or less held nothing
+/// up.
+fn in_flight(now: usize, took: Duration, quickest: Duration) -> usize {
+    if took <= Duration::from_millis(100) || took < quickest.saturating_mul(3) / 2 {
+        (now + 1).min(PARTS_IN_FLIGHT)
+    } else {
+        (now / 2).max(1)
     }
 }
 
@@ -4408,8 +4419,9 @@ impl Objects {
     /// The bytes and their description are stored as the NATS client's own
     /// `put` stores them, and read by it. That one waits for the bus's answer
     /// after each part, a round trip every 128 KB: here up to
-    /// `PARTS_IN_FLIGHT` parts go before one is answered. The description is
-    /// written once the bus has answered for all of them.
+    /// `PARTS_IN_FLIGHT` parts go before one is answered, as many as the link
+    /// takes ([`in_flight`]). The description is written once the bus has
+    /// answered for all of them.
     pub fn put_with(&self, name: &str, bytes: &[u8], metadata: &[(&str, &str)]) -> Result<(), String> {
         let former = wait(self.store.info(name)).ok();
         let mut nuid = [0; 16];
@@ -4429,8 +4441,9 @@ impl Objects {
             deleted: false,
         };
         if let Err(e) = self.put_parts(&self.chunks_of(&info), bytes) {
-            // nothing names them
-            let _ = self.purge(&self.chunks_of(&info));
+            // nothing names them; a bus that is away is not waited for long
+            let brief = self.js.ending_when(|waited| waited >= Duration::from_secs(2));
+            let _ = self.purge_by(&brief, &self.chunks_of(&info));
             return Err(e);
         }
         let record = serde_json::to_vec(&info).map_err(|e| e.to_string())?;
@@ -4451,18 +4464,28 @@ impl Objects {
         let js = &self.js.shared().js;
         let subject = Subject::from(subject);
         wait(async {
+            let mut parts = bytes.chunks(PART);
             let mut unanswered = std::collections::VecDeque::with_capacity(PARTS_IN_FLIGHT);
-            for part in bytes.chunks(PART) {
-                if unanswered.len() == PARTS_IN_FLIGHT {
-                    answered(unanswered.pop_front()).await?;
+            let (mut most, mut quickest) = (1, Duration::MAX);
+            loop {
+                while unanswered.len() < most {
+                    let Some(part) = parts.next() else { break };
+                    let at = Instant::now();
+                    let sent = js.publish(subject.clone(), Bytes::copy_from_slice(part)).await;
+                    unanswered.push_back((at, sent.map_err(|e| e.to_string())?));
                 }
-                let sent = js.publish(subject.clone(), Bytes::copy_from_slice(part)).await;
-                unanswered.push_back(sent.map_err(|e| e.to_string())?);
+                let Some((at, answer)) = unanswered.pop_front() else { return Ok(()) };
+                if let Err(e) = answer.await {
+                    // the parts behind it first: one stored after the purge
+                    // that follows would stay. Together, so that a bus that
+                    // is away is waited for once, not once a part.
+                    join_all(unanswered.into_iter().map(|(_, behind)| std::future::IntoFuture::into_future(behind))).await;
+                    return Err(e.to_string());
+                }
+                let took = at.elapsed();
+                quickest = quickest.min(took);
+                most = in_flight(most, took, quickest);
             }
-            while !unanswered.is_empty() {
-                answered(unanswered.pop_front()).await?;
-            }
-            Ok(())
         })
     }
 
@@ -4498,8 +4521,11 @@ impl Objects {
     }
 
     fn purge(&self, subject: &str) -> Result<(), String> {
-        self.js
-            .api(format!("STREAM.PURGE.OBJ_{}", self.bucket), json!({"filter": subject}).to_string().into())
+        self.purge_by(&self.js, subject)
+    }
+
+    fn purge_by(&self, js: &JetStream, subject: &str) -> Result<(), String> {
+        js.api(format!("STREAM.PURGE.OBJ_{}", self.bucket), json!({"filter": subject}).to_string().into())
             .map(|_| ())
     }
 
@@ -4593,6 +4619,47 @@ fn base64_with(alphabet: &[u8; 64], bytes: &[u8]) -> String {
     }
     text
 }
+
+    /// A link of `rate` bytes a second and a round trip of `round`, which the
+    /// parts cross one after the other: for each part answered, the most that
+    /// had no answer as it was, and the number that may from then on.
+    #[cfg(test)]
+    fn over_a_link(rate: u64, round: Duration, parts: usize) -> Vec<(usize, usize)> {
+        let crossing = Duration::from_secs_f64(PART as f64 / rate as f64);
+        let (mut now, mut free) = (Duration::ZERO, Duration::ZERO);
+        let mut unanswered = std::collections::VecDeque::new();
+        let (mut most, mut quickest, mut seen) = (1, Duration::MAX, Vec::new());
+        while seen.len() < parts {
+            while unanswered.len() < most {
+                free = free.max(now) + crossing;
+                unanswered.push_back((now, free + round));
+            }
+            let waiting = unanswered.len();
+            let Some((sent, answer)) = unanswered.pop_front() else { break };
+            now = now.max(answer);
+            quickest = quickest.min(now - sent);
+            most = in_flight(most, now - sent, quickest);
+            seen.push((waiting, most));
+        }
+        seen
+    }
+
+    #[test]
+    fn the_parts_on_their_way_follow_the_link() {
+        // thin: one on the wire and two behind it at most, 3 s of the link
+        let thin = over_a_link(125_000, Duration::from_millis(30), 500);
+        assert!(thin.iter().all(|&(unanswered, most)| unanswered <= 3 && most <= 3), "{thin:?}");
+        // fast and far: all of them, soon
+        let far = over_a_link(100_000_000, Duration::from_millis(100), 100);
+        assert_eq!(far[19].1, PARTS_IN_FLIGHT, "{far:?}");
+        assert!(far[19..].iter().all(|&(_, most)| most == PARTS_IN_FLIGHT), "{far:?}");
+        let ms = Duration::from_millis;
+        assert_eq!(in_flight(8, ms(100), ms(1)), 9);
+        assert_eq!(in_flight(8, ms(1_499), ms(1_000)), 9);
+        assert_eq!(in_flight(8, ms(1_500), ms(1_000)), 4);
+        assert_eq!(in_flight(1, ms(9_000), ms(1_000)), 1);
+        assert_eq!(in_flight(PARTS_IN_FLIGHT, ms(1), ms(1)), PARTS_IN_FLIGHT);
+    }
 
 #[cfg(test)]
 mod tests {
@@ -6436,6 +6503,31 @@ pub(crate) mod live {
         assert_eq!(store.get("big").unwrap(), None);
         assert_eq!(js.stream_state("OBJ_S").unwrap().messages, 2, "the parts of the object kept, and its record");
         assert_eq!(store.get("kept").unwrap().as_deref(), Some(b"before".as_slice()));
+    }
+
+    /// A bus that stops answering while an object is on its way: the write
+    /// fails after a few waits, not after one for each part on its way.
+    #[test]
+    #[ignore]
+    fn objects_on_their_way_to_a_bus_that_stops_answering_fail_soon() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        let store = js.object_store("S").unwrap();
+        let bytes = vec![7; 400 * PART];
+        std::thread::scope(|scope| {
+            let put = scope.spawn(|| (store.put("big", &bytes), Instant::now()));
+            while js.stream_state("OBJ_S").unwrap().messages < 40 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            server.freeze(true);
+            let frozen = Instant::now();
+            assert!(!put.is_finished(), "the object was stored before the bus froze");
+            let (stored, ended) = put.join().unwrap();
+            server.freeze(false);
+            assert!(stored.is_err());
+            assert!(ended - frozen < Duration::from_secs(14), "{:?}", ended - frozen);
+            println!("failed {:?} after the bus froze: {stored:?}", ended - frozen);
+        });
     }
 
     /// An object whose bytes are gone is said so at once, and one the bucket
