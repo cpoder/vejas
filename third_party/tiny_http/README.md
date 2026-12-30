@@ -48,12 +48,15 @@ Upstream 0.12.0 let one request take the runtime down or pin it:
   sets half of `max_connections`).
 - `ClientConnection` answers before the body is read, then closes: 413 for a
   declared `Content-Length` past the bound, 400 for one that is not one number
-  (or two that differ), for a `Content-Length` with a `Transfer-Encoding`, or for
+  (or two that differ), for a `Content-Length` or HTTP/1.0 with a
+  `Transfer-Encoding`, or for
   a line that ends in a bare LF, 501 for a `Transfer-Encoding` other than
   `chunked` (`identity` before it is allowed), 431 for a line past 8 KiB, more
   than 100 headers or a head past 64 KiB in all, 400 for a request line that is
-  not ASCII or begins with a space or a tab, for a header line that begins with
-  one (no folding), and for a body that ends before its `Content-Length`, 408
+  not ASCII, begins with a space or a tab or holds a CR, for a header line that
+  begins with a space or a tab (no folding), whose name is no token or that
+  holds a control character other than a tab, and for a body that ends before
+  its `Content-Length`, 408
   for a head that does not
   arrive within the head timeout from its first byte. A connection that sends
   no byte of a request within the idle timeout, once accepted or after an
@@ -133,6 +136,11 @@ Upstream 0.12.0 let one request take the runtime down or pin it:
   `f32::total_cmp`.
 - No `Date` header when the clock is before 1970 or past 9999, the years an
   HTTP date can hold.
+- `Header::from_bytes` refuses a name that is no token and a value that holds a
+  control character other than a tab. A response with such a header, made
+  without it, is sent as an empty 500, and `Request::respond` returns an error.
+  With this and the 400s above, the copy has the two fixes of upstream 0.12.2
+  (RUSTSEC-2026-0729, RUSTSEC-2026-0730).
 - `Request::respond` returns an error, and the connection closes, when writing
   the response stops on an error of its own: the thread answering goes on. An
   HTTPS connection ends when a request is dropped unanswered.

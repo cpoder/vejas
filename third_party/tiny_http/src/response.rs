@@ -74,6 +74,18 @@ impl FromStr for TransferEncoding {
 /// 9999 only.
 const FIRST_SECOND_PAST_HTTP_DATES: u64 = 253_402_300_800;
 
+/// Vejas patch (tiny_http 0.12.2): an empty 500 in place of a response one of
+/// whose headers would end its line early, and an error for the caller.
+fn refuse_header<W: Write>(mut writer: W, http_version: &HTTPVersion) -> IoResult<()> {
+    let empty = [Header::from_bytes(&b"Content-Length"[..], &b"0"[..]).unwrap()];
+    write_message_header(&mut writer, http_version, &StatusCode(500), &empty)?;
+    writer.flush()?;
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "a header of the response has no valid name, or a control character in its value",
+    ))
+}
+
 /// Builds a Date: header with the current date.
 ///
 /// Vejas patch: none when the clock reads a time an HTTP date cannot write,
@@ -383,15 +395,20 @@ where
 
         // handling upgrade
         if let Some(upgrade) = upgrade {
-            self.headers.insert(
-                0,
-                Header::from_bytes(&b"Upgrade"[..], upgrade.as_bytes()).unwrap(),
-            );
+            let Ok(upgrade) = Header::from_bytes(&b"Upgrade"[..], upgrade.as_bytes()) else {
+                return refuse_header(writer, &http_version);
+            };
+            self.headers.insert(0, upgrade);
             self.headers.insert(
                 0,
                 Header::from_bytes(&b"Connection"[..], &b"upgrade"[..]).unwrap(),
             );
             transfer_encoding = None;
+        }
+
+        // Vejas patch (tiny_http 0.12.2)
+        if !self.headers.iter().all(Header::is_valid) {
+            return refuse_header(writer, &http_version);
         }
 
         // if the transfer encoding is identity, the content length must be known ; therefore if

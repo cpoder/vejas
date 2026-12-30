@@ -436,8 +436,48 @@ fn transfer_codings_and_line_ends_are_strict() {
         assert!(out.starts_with(&format!("HTTP/1.1 {code}")), "{}: {out}", String::from_utf8_lossy(req));
         assert!(closed);
     }
+    let te_10 = b"POST /x HTTP/1.0\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+    let (out, closed) = exchange(addr, te_10, Duration::from_secs(5));
+    assert!(out.starts_with("HTTP/1.0 400") && closed, "{out}");
     let ok_te = b"POST /x HTTP/1.1\r\nHost: x\r\nConnection: close\r\nTransfer-Encoding: CHUNKED\r\n\r\n0\r\n\r\n";
     assert!(exchange(addr, ok_te, Duration::from_secs(5)).0.starts_with("HTTP/1.1 200"));
+}
+
+#[test]
+fn a_request_header_holds_no_control_character() {
+    let addr = serve(limits(1024, 5000), ok);
+    let get = |line: &[u8], header: &[u8]| {
+        let req = [line, b"\r\nHost: x\r\nConnection: close\r\n", header, b"\r\n\r\n"].concat();
+        exchange(addr, &req, Duration::from_secs(5))
+    };
+    let line = b"GET /x HTTP/1.1";
+    let refused: [&[u8]; 9] =
+        [b"X: a\rb", b"X: \ra", b"X: a\r", b"X: a\0b", b"X: a\x7fb", b"X\r: a", b"X\t: a", b"X(y): a", b": a"];
+    for header in refused {
+        let (out, closed) = get(line, header);
+        assert!(out.starts_with("HTTP/1.1 400") && closed, "{header:?}: {out}");
+    }
+    assert!(get(b"GET /x\r HTTP/1.1", b"X: a").0.contains(" 400 "));
+    for header in [&b"X: a\tb"[..], b"X: caf\xe9", b"X:", b"x!#$%&'*+-.^_`|~9: a"] {
+        let out = get(line, header).0;
+        assert!(out.starts_with("HTTP/1.1 200"), "{header:?}: {out}");
+    }
+}
+
+#[test]
+fn a_response_header_holds_no_control_character() {
+    let of = |name: &str, value: &str| tiny_http::Header::from_bytes(name, value);
+    assert!(of("X", "a\r\nY: b").is_err() && of("X\r\nY", "a").is_err() && of("X", "a\tb").is_ok());
+    fn split(request: tiny_http::Request) {
+        // The fields of a header are public: this one never saw `from_bytes`.
+        let header = tiny_http::Header { field: "X".parse().unwrap(), value: "a\r\nY: b".into() };
+        let sent = request.respond(tiny_http::Response::from_string("body").with_header(header));
+        assert_eq!(sent.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    }
+    let addr = serve(limits(1024, 5000), split);
+    let (out, closed) = exchange(addr, b"GET /x HTTP/1.1\r\nHost: x\r\n\r\n", Duration::from_secs(5));
+    assert!(out.starts_with("HTTP/1.1 500") && out.ends_with("Content-Length: 0\r\n\r\n") && closed, "{out}");
+    assert!(!out.contains("Y: b"), "{out}");
 }
 
 #[test]

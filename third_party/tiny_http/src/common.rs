@@ -159,6 +159,9 @@ pub struct Header {
 impl Header {
     /// Builds a `Header` from two `Vec<u8>`s or two `&[u8]`s.
     ///
+    /// Vejas patch (tiny_http 0.12.2): an error for a name that is no token,
+    /// and for a value that holds a control character other than a tab.
+    ///
     /// Example:
     ///
     /// ```
@@ -170,6 +173,9 @@ impl Header {
         B1: Into<Vec<u8>> + AsRef<[u8]>,
         B2: Into<Vec<u8>> + AsRef<[u8]>,
     {
+        if !is_field_name(header.as_ref()) || !is_field_value(value.as_ref()) {
+            return Err(());
+        }
         let header = HeaderField::from_bytes(header).or(Err(()))?;
         let value = AsciiString::from_ascii(value).or(Err(()))?;
 
@@ -178,6 +184,24 @@ impl Header {
             value: value.into(),
         })
     }
+}
+
+impl Header {
+    /// Vejas patch (tiny_http 0.12.2): whether a response may be sent with
+    /// this header. Its fields are public: it may not come from `from_bytes`.
+    pub(crate) fn is_valid(&self) -> bool {
+        is_field_name(self.field.as_str().as_bytes()) && is_field_value(self.value.as_bytes())
+    }
+}
+
+/// A name of a header: a token (RFC 9110, section 5.6.2).
+fn is_field_name(name: &[u8]) -> bool {
+    !name.is_empty() && name.iter().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b))
+}
+
+/// No control character of ASCII but the tab.
+fn is_field_value(value: &[u8]) -> bool {
+    value.iter().all(|&b| b == b'\t' || !b.is_ascii_control())
 }
 
 /// Vejas patch: the white space of ASCII, which is what may stand around a
@@ -190,6 +214,10 @@ impl FromStr for Header {
     type Err = ();
 
     fn from_str(input: &str) -> Result<Header, ()> {
+        // Vejas patch (tiny_http 0.12.2): before the trim, which takes a CR
+        if !is_field_value(input.as_bytes()) {
+            return Err(());
+        }
         let mut elems = input.splitn(2, ':');
 
         let field = elems.next().and_then(|f| f.parse().ok()).ok_or(())?;
@@ -236,10 +264,10 @@ impl FromStr for HeaderField {
     type Err = ();
 
     fn from_str(s: &str) -> Result<HeaderField, ()> {
-        if s.contains(char::is_whitespace) {
-            Err(())
-        } else {
+        if is_field_name(s.as_bytes()) {
             AsciiString::from_ascii(s).map(HeaderField).map_err(|_| ())
+        } else {
+            Err(())
         }
     }
 }

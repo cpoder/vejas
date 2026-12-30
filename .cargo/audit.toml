@@ -15,4 +15,13 @@ ignore = [
     # origin(). The runtime and the other connectors are on url 2.5.9, which
     # fixes it. Leaves with amiquip.
     "RUSTSEC-2026-0592",
+    # tiny_http before 0.12.2 reads a body as chunked whatever its
+    # Transfer-Encoding says. The runtime is built with the copy in
+    # third_party/tiny_http, patched from 0.12.0, which frames a body one way
+    # (core/src/tests/http_limits.rs, `transfer_codings_and_line_ends_are_strict`).
+    "RUSTSEC-2026-0730",
+    # tiny_http before 0.12.2 takes a CR or an LF in a header. The same copy
+    # refuses it (same file, `a_request_header_holds_no_control_character` and
+    # `a_response_header_holds_no_control_character`).
+    "RUSTSEC-2026-0729",
 ]

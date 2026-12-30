@@ -7,6 +7,16 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ## [Unreleased]
 
+### Security
+
+- **The HTTP server has the two fixes of tiny_http 0.12.2** (RUSTSEC-2026-0729,
+  RUSTSEC-2026-0730), in the copy of that library that the runtime is built
+  with. A request whose header holds a control character other than a tab, a CR
+  alone included, is answered 400, and so is a `Transfer-Encoding` in an
+  HTTP/1.0 request. 0.10.0 is affected by neither: it answers 501 to a
+  `Transfer-Encoding` other than `chunked`, puts no text of a request in a
+  header of its answers, and passes no header on with a line break in it.
+
 ## [0.10.0] — 2026-12-27
 
 The reads can ask for a credential, a deployment with TLS and passwords can be
