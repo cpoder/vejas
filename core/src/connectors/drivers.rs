@@ -21,6 +21,7 @@ mod slack_out;
 mod timer;
 
 use crate::connectors::Driver;
+use vejas_connector::settings::Setting;
 use exec::{ExecSink, ExecSource, ExecStreamSource};
 use exec_rpc::ExecRpc;
 use http_in::HttpIn;
@@ -60,17 +61,20 @@ pub fn driver_for(name: &str) -> Option<Box<dyn Driver>> {
 
 /// Each driver: its name, its kind, and what it does with each of its settings.
 pub fn catalog() -> Vec<(&'static str, &'static str, String)> {
-    [
+    let about = |about: &str, settings: &[Setting]| {
+        let settings: Vec<String> = settings.iter().map(|s| s.line()).collect();
+        format!("{about} Settings: {}.", settings.join("; "))
+    };
+    let mut drivers: Vec<_> = [
         "http-in", "timer", "http-poll", "oauth-poll", "slack-out", "http-out",
         "exec-source", "exec-sink", "exec-stream-source", "exec-rpc",
         "mqtt-in", "mqtt-out", "kafka-in", "kafka-out",
     ]
     .iter()
-    .filter_map(|n| {
-        driver_for(n).map(|d| {
-            let settings: Vec<String> = d.settings().iter().map(|s| s.line()).collect();
-            (*n, d.kind(), format!("{} Settings: {}.", d.about(), settings.join("; ")))
-        })
-    })
-    .collect()
+    .filter_map(|n| driver_for(n).map(|d| (*n, d.kind(), about(d.about(), d.settings()))))
+    .collect();
+    // no unit runs it: a service declares it, and `invoke` calls it
+    let service = "Declares a service: a flow calls it by the manifest's name with invoke, each call one HTTP request, answered {status, body, headers}.";
+    drivers.push(("http-rpc", "service:http", about(service, &super::answer::HTTP_RPC)));
+    drivers
 }

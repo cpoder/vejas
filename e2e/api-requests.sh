@@ -153,6 +153,9 @@ name = b"flows%2Fcaf%C3%A9%20au%20lait.vjs"
 for path in (b"/file?path=", b"/preview?file=", b"/shape?file="):
     got = send(request("GET", path + name))
     check(f"{path.decode()}a name with an accent and spaces", status(got) == 200, got)
+for query, wanted in ((b"/rules?file=../outside", 400), (b"/rules?file=flows/none.vjs", 404)):
+    got = send(request("GET", query))
+    check(f"GET {query.decode()}: {wanted}", status(got) == wanted, got)
 for query in (b"/file?path=flows%2", b"/events?flow=%E9", b"/traces?search=%zz"):
     got = send(request("GET", query))
     check(f"GET {query.decode()}: 400", status(got) == 400, got)
