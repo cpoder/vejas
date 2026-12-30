@@ -206,6 +206,10 @@ Without `$JS.API.CONSUMER.NAMES.<stream>` a unit reads as if it had no durable o
 a subject beside its own, and says so once. A rule of permissions cannot name the durables of
 one unit alone: their names differ in one token.
 
+A rule with state also reads its snapshots from the store of the deployment,
+which takes `$JS.API.CONSUMER.CREATE.OBJ_<stream>_DETECT_STATE` and
+`$JS.API.CONSUMER.MSG.NEXT.OBJ_<stream>_DETECT_STATE.*`.
+
 ## Sending outside the root
 
 A listener that lives on other subjects reads them from the bus stream. A unit

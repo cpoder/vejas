@@ -63,6 +63,7 @@ pub mod settings;
 pub mod span;
 pub mod subject;
 pub mod trace;
+mod window;
 
 mod hop;
 mod sink;

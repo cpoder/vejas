@@ -33,6 +33,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   of 128 KB are on their way at once, fewer on a thin link, where each waited
   for the bus's answer.
   What the bucket holds is the same: the `nats` command and 0.10.0 read it.
+- **A lease is renewed while a rule restores on a thin link.** A snapshot is
+  read as it is written, a few parts at a time, and all the snapshots of a
+  runtime share those places. A NATS user with a publish allow-list gives a
+  unit with state `$JS.API.CONSUMER.CREATE.OBJ_<stream>_DETECT_STATE` and
+  `$JS.API.CONSUMER.MSG.NEXT.OBJ_<stream>_DETECT_STATE.*`: without them a
+  snapshot is read all at once, and the log says so.
 
 ## [0.10.0] — 2026-12-27
 
