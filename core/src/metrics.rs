@@ -767,7 +767,7 @@ pub fn render(gauges: &[Gauge]) -> String {
     out.push_str("# HELP vejas_trace_records_total Hop records the trace record's stream acknowledged (ADR-0034).\n");
     out.push_str("# TYPE vejas_trace_records_total counter\n");
     out.push_str(&format!("vejas_trace_records_total {kept}\n"));
-    out.push_str("# HELP vejas_trace_records_dropped_total Hop records lost: the record's queue was full (by count or by bytes), one could not be written, or the stream did not take them.\n");
+    out.push_str("# HELP vejas_trace_records_dropped_total Hop records lost: the record's queue was full (by count or by bytes), one could not be written, or the bus did not confirm them in time.\n");
     out.push_str("# TYPE vejas_trace_records_dropped_total counter\n");
     out.push_str(&format!("vejas_trace_records_dropped_total{{reason=\"queue_full\"}} {queue_full}\n"));
     out.push_str(&format!("vejas_trace_records_dropped_total{{reason=\"publish_failed\"}} {publish_failed}\n"));
@@ -1534,6 +1534,34 @@ mod tests {
         assert!(held.is_err());
         inc_flow_panic("flow:poisoned_t");
         assert!(render(&[]).contains("vejas_flow_panics_total{unit=\"flow:poisoned_t\"} 1"));
+    }
+
+    /// The families that the sources of `/metrics` write, and those that the
+    /// page lists under "Every family", are the same.
+    #[test]
+    fn the_page_lists_every_family() {
+        let sources = [include_str!("metrics.rs"), include_str!("dlq_gauge.rs"), include_str!("waiting.rs")];
+        let mut written = std::collections::BTreeSet::new();
+        for source in sources {
+            let source = source.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+            // a family's `# TYPE` line, or its name handed to what writes one
+            for (before, after) in [("# TYPE ", ' '), ("(\"", '"')] {
+                for found in source.split(before).skip(1) {
+                    let name: String = found.chars().take_while(|c| c.is_ascii_lowercase() || *c == '_').collect();
+                    if name.starts_with("vejas_") && found[name.len()..].starts_with(after) {
+                        written.insert(name);
+                    }
+                }
+            }
+        }
+        let page = include_str!("../../docs/book/src/guides/observability.md");
+        let listed = page.split("\n### Every family\n").nth(1).expect("the list").split("\n## ").next().unwrap();
+        let listed: std::collections::BTreeSet<String> = listed
+            .lines()
+            .filter_map(|line| line.strip_prefix("- `"))
+            .map(|line| line.chars().take_while(|c| c.is_ascii_lowercase() || *c == '_').collect())
+            .collect();
+        assert_eq!(written, listed, "docs/book/src/guides/observability.md, Every family");
     }
 
     #[test]
