@@ -902,6 +902,14 @@ It also reads and writes the record of places, the key `places` of
 bucket. Where the bus refuses one of them, the rule runs under its file's
 name, and the log says that a renamed one can start anew.
 
+A runtime that stops as it writes or deletes a snapshot can leave parts of it
+in the store. A runtime with a unit with state looks at its start, then once a
+day, for the parts that no snapshot names and whose last was stored more than a
+day ago, purges them, and says how many MB it took away. That takes
+`$JS.API.STREAM.MSG.GET.OBJ_<stream>_DETECT_STATE` and
+`$JS.API.STREAM.PURGE.OBJ_<stream>_DETECT_STATE`: without them the parts stay,
+the log says so once, and nothing else changes.
+
 A start that [reads the state again](#when-a-snapshot-cannot-be-put-back), or
 that finds the bus stream cut back, needs `$JS.API.CONSUMER.CREATE.<stream>`
 too. Without it, that start fails and is tried again until the user has it.
