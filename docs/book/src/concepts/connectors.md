@@ -156,6 +156,10 @@ HEALTH_URL = "https://crm.example/health"
   the bus until each is settled, so no other instance is given one, however
   long the system takes. An instance that dies gives them back after the ack
   wait (`VEJAS_ACK_WAIT_SECS`): the messages that follow them go out first.
+  A restart of the bus's server is the exception: it gives again at once what
+  an instance had in hand and that was stored longer ago than the ack wait, to
+  whichever instance asks first. With several instances such a message can be
+  sent twice.
 - **Its name is its place on the bus.** Two sinks named `to-erp` and `to_erp`
   would read one durable consumer, and each send part of the other's messages:
   neither is loaded, and `/topology` says why. Rename one of the two files.
@@ -171,9 +175,10 @@ HEALTH_URL = "https://crm.example/health"
   takes it again from the bus, first and in order, if no other instance did.
   So a cut costs a delay, or a [dead
   letter](../guides/dlq-replay.md#when-the-stream-lets-go-first) for a message
-  that the stream lets go of meanwhile, and the message that was under way as
-  it began may be sent twice. So may the last ones sent before the server of the bus was
-  killed, when it had not written yet that they were acked.
+  that the stream lets go of meanwhile. At a cut, the message under way may be
+  sent twice, and so may the last ones sent, whose acks were on the way. The
+  same holds for the last ones sent before the server of the bus is stopped,
+  or killed before it wrote that they were acked.
 - **What the bus had sent into a closed connection comes back at once.** After
   a cut, or a stop of the bus's server, the sink sees by the consumer's
   delivery numbers that some never came. It gives them back with what it just
