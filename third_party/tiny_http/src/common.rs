@@ -263,6 +263,7 @@ impl HeaderField {
 impl FromStr for HeaderField {
     type Err = ();
 
+    // Vejas patch: a token, as in upstream 0.12.2.
     fn from_str(s: &str) -> Result<HeaderField, ()> {
         if is_field_name(s.as_bytes()) {
             AsciiString::from_ascii(s).map(HeaderField).map_err(|_| ())
