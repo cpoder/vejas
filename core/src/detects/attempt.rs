@@ -41,6 +41,48 @@ pub(super) struct Attempt<'a> {
     pub(super) reader_waits: &'a Arc<AtomicBool>,
 }
 
+/// An object that no description names is purged once its last part is a day
+/// old, as no write lasts that long. Also the time between two looks.
+const A_DAY: Duration = Duration::from_secs(86_400);
+
+/// Purge the parts of snapshots that no description names, which a runtime
+/// stopped as it wrote or deleted one leaves (`bus::Objects::purge_unnamed`):
+/// at the first rule with state that opens its store, then once a day, from a
+/// thread of its own, so that a look holds back no rule nor its lease.
+fn look_for_unnamed_parts(store: &bus::Objects) {
+    static LOOKS: std::sync::Once = std::sync::Once::new();
+    LOOKS.call_once(|| {
+        let store = store.clone();
+        std::thread::spawn(move || {
+            let bucket = &vejas_connector::names::here().detect_state;
+            let mut said = false;
+            loop {
+                let why = match store.purge_unnamed(A_DAY) {
+                    Ok(purged) => {
+                        if purged.objects > 0 {
+                            eprintln!(
+                                "[vejas] {bucket}: {} objects that no description names are taken away, {:.1} MB",
+                                purged.objects,
+                                purged.bytes as f64 / 1e6
+                            );
+                        }
+                        purged.stopped
+                    }
+                    Err(why) => Some(why),
+                };
+                if let (Some(why), false) = (why, said) {
+                    said = true;
+                    eprintln!(
+                        "[vejas] {bucket}: what no description names stays in it for now: {why} (a NATS user with a \
+                         publish allow-list needs $JS.API.STREAM.MSG.GET.OBJ_{bucket} and $JS.API.STREAM.PURGE.OBJ_{bucket})"
+                    );
+                }
+                std::thread::sleep(A_DAY);
+            }
+        });
+    });
+}
+
 /// One attempt, from the unit's text to its end.
 pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, guard: &mut PanicGuard, told: &mut bool) -> Result<Ended, String> {
     let Settings { url, stream, subj_root, .. } = settings;
@@ -191,6 +233,9 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
     } else {
         None
     };
+    if let Some(store) = &store {
+        look_for_unnamed_parts(&store.objects);
+    }
     // The unit's snapshots, each where it stands, of every holding
     // and version: read once, without their bytes.
     let heads = match &store {

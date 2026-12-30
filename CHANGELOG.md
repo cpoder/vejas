@@ -63,6 +63,13 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   of 128 KB are on their way at once, fewer on a thin link, where each waited
   for the bus's answer.
   What the bucket holds is the same: the `nats` command and 0.10.0 read it.
+- **Parts of a snapshot that nothing names are taken away.** A runtime stopped
+  as it writes or deletes a snapshot can leave parts of it in
+  `<stream>_DETECT_STATE`. A runtime with a unit with state purges those that
+  are more than a day old, at its start and then once a day, and the log says
+  how many MB. A NATS user with a publish allow-list adds
+  `$JS.API.STREAM.MSG.GET.OBJ_<stream>_DETECT_STATE` and
+  `$JS.API.STREAM.PURGE.OBJ_<stream>_DETECT_STATE`.
 - **A lease is renewed while a rule restores on a thin link.** A snapshot is
   read as it is written, a few parts at a time, and all the snapshots of a
   runtime share those places. A NATS user with a publish allow-list gives a
