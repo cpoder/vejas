@@ -175,13 +175,14 @@ impl<S: Read + Write> Client<S> {
 
     /// CONNECT + wait for CONNACK. `clean_session=false` keeps the broker's
     /// subscription+inflight across reconnects (ADR-0025 at-least-once).
+    /// Gives back whether the broker had a session under `client_id`.
     pub fn connect(
         &mut self,
         client_id: &str,
         clean_session: bool,
         user: Option<&str>,
         pass: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let mut body = Vec::new();
         put_str(&mut body, "MQTT");
         body.push(4); // protocol level (3.1.1)
@@ -207,7 +208,7 @@ impl<S: Read + Write> Client<S> {
         }
         self.send(&frame(CONNECT, 0, &body)).map_err(|e| e.to_string())?;
         match self.read_packet_blocking()? {
-            Packet::ConnAck { code: 0, .. } => Ok(()),
+            Packet::ConnAck { code: 0, session_present } => Ok(session_present),
             Packet::ConnAck { code, .. } => Err(format!("CONNACK refused (code {code})")),
             other => Err(format!("expected CONNACK, got {}", other.kind())),
         }
@@ -456,6 +457,14 @@ mod tests {
         assert_eq!(c.stream.out[0] >> 4, CONNECT);
         // "MQTT" protocol name appears in the variable header
         assert!(c.stream.out.windows(4).any(|w| w == b"MQTT"));
+    }
+
+    #[test]
+    fn connect_says_whether_the_broker_had_the_session() {
+        for (flag, present) in [(0, false), (1, true)] {
+            let mut c = client(vec![Some(vec![0x20, 0x02, flag, 0x00])]);
+            assert_eq!(c.connect("vejas-test", false, None, None), Ok(present));
+        }
     }
 
     #[test]

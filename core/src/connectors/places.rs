@@ -429,7 +429,7 @@ pub(crate) mod tests {
         reload_now(&registry, &root);
         let runs = |want: &[(&str, &str)]| {
             let until = Instant::now() + Duration::from_secs(20);
-            let at = |key: &str| (format!("connector:{key}"));
+            let at = |key: &str| format!("connector:{key}");
             let want: BTreeMap<_, _> = want.iter().map(|(key, name)| (at(key), (at(name), key.to_string()))).collect();
             while AT.lock().unwrap().0 != want {
                 assert!(Instant::now() < until, "{want:?}: {:?}", AT.lock().unwrap());
