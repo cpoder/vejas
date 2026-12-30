@@ -488,6 +488,8 @@ last snapshot took.
 The snapshot goes to the bus in parts of 128 KB, up to 16 on their way at
 once and fewer on a thin link, so that what else the connection carries (the
 renewals of the leases, the emits, the acks) does not wait long behind it.
+It is read back the same way, and all the snapshots of a runtime share those
+places.
 
 A snapshot says since when each type has been silent. One that 0.8.0 took
 does not: at the first start after the upgrade, silence counts from the first
@@ -867,6 +869,10 @@ deployment's buckets):
 - `$JS.API.STREAM.INFO.OBJ_<stream>_DETECT_STATE`: it opens the store of its
   snapshots, and `$JS.API.STREAM.CREATE.OBJ_<stream>_DETECT_STATE` makes it
   when the account has none.
+- `$JS.API.CONSUMER.CREATE.OBJ_<stream>_DETECT_STATE` and
+  `$JS.API.CONSUMER.MSG.NEXT.OBJ_<stream>_DETECT_STATE.*`: the unit reads its
+  snapshot a few parts at a time, so that its lease is renewed meanwhile.
+  Without them it reads the snapshot all at once, and the log says so once.
 
 Without one of them, a unit with state does not start, and `last_error` on
 `/topology` names the subject it waits for.
