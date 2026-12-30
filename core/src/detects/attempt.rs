@@ -38,9 +38,8 @@ pub(super) struct Attempt<'a> {
     pub(super) reader_waits: &'a Arc<AtomicBool>,
 }
 
-/// How long ago the last part of an object that no description names was stored
-/// at least, when it is purged, as no write lasts that long: and how long
-/// between two looks for them.
+/// An object that no description names is purged once its last part is a day
+/// old, as no write lasts that long. Also the time between two looks.
 const A_DAY: Duration = Duration::from_secs(86_400);
 
 /// Purge the parts of snapshots that no description names, which a runtime

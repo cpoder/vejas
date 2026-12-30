@@ -4729,10 +4729,12 @@ impl Objects {
         }
         for subject in self.js.subjects_held(&stream, &format!("$O.{}.M.*", self.bucket))? {
             // of the leader, as a copy that is behind names former parts
-            let nuid = self.last_held(&subject)?.and_then(|held| {
+            // one deleted since the listing names nothing
+            let Some(held) = self.last_held(&subject)? else { continue };
+            let nuid = (|| {
                 let record = from_base64_url(&held["data"].as_str()?.replace('+', "-").replace('/', "_"))?;
                 serde_json::from_str::<Value>(&record).ok()?["nuid"].as_str().map(str::to_string)
-            });
+            })();
             let Some(nuid) = nuid else { return Err(format!("the description on {subject} cannot be read")) };
             unnamed.remove(&format!("{parts}{nuid}"));
         }
