@@ -66,6 +66,7 @@ pub const NUMBERS: &[Variable] = &[
     unless_set(whole("VEJAS_STREAM_MAX_AGE_SECS", "seconds", 0, 0, KEPT_SECS, Kit), "for ever"),
     fraction("OTEL_TRACES_SAMPLER_ARG", "fraction", "1", 0.0, 1.0, Kit),
     whole("VEJAS_STATUS_SECS", "seconds", 60, 1, YEAR_SECS, Runtime),
+    whole("VEJAS_BEHIND_SECS", "seconds", 600, 1, YEAR_SECS, Runtime),
     whole("VEJAS_SNAPSHOT_SECS", "seconds", 5, 1, YEAR_SECS, Runtime),
     whole("VEJAS_SNAPSHOT_ACKS", "messages", 10_000, 1, ANY, Runtime),
     whole("VEJAS_IDLE_CLOSE_SECS", "seconds", 60, 0, YEAR_SECS, Runtime),
