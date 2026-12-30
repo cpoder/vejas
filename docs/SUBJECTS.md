@@ -117,10 +117,12 @@ subject of the day.)
   count as `older_left`, and `POST /units/start` gives them. A sink that
   cannot start yet (a secret that is missing, a setting that is refused) has
   its place all the same, unless its `SUBJECT` is computed.
-- **A renamed source goes on** where the old one stopped, also with what it
-  keeps outside the bus stream. It has a place, the name of the file it was
+- **A renamed source or rule with state goes on** where the old one stopped,
+  also with what it keeps outside the bus stream: a rule with state goes on
+  with what it held. It has a place, the name of the file it was
   made for, which never changes: its Kafka offsets and shares, its schedule,
-  its lease and its MQTT client id are under it. The key `places` of
+  its lease and its MQTT client id are under it, and so are a rule's
+  snapshots and the ids of its alerts. The key `places` of
   `<stream>_OFFSETS` records which text ran under which name at which place
   (ADR-0047).
 - **A renamed file goes on** where the old one stopped. A durable of a flow, a
@@ -142,7 +144,8 @@ subject of the day.)
   read is read from its load on. The new unit starts after the last message
   with none in hand before it, so what the former unit had acked after a
   message still in hand comes again. A file that takes back a name it had goes
-  on the same way. A detect unit with state does not go on: it is new.
+  on the same way. A detect unit with state goes on by its place and its snapshots, as said
+  above.
 - **Two files that give both names are two units**, also when one of them goes
   or is renamed later: each goes on at its own consumer, and the word that ties
   the two (`vejas_now`) is taken from all their consumers as either is loaded.
