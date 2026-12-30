@@ -40,6 +40,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   (`VEJAS_BEHIND_SECS`) and longer than at the look before, the log says it
   once, with a `behind` event on `vx.dlq.events`. With no limit on the stream, a
   look comes every 30 s.
+- **What a unit lost is counted more closely and said to its end.** The number
+  of messages that the stream let go of before a unit was given them comes
+  closer to what went, still as a lower bound, where a unit goes on with later
+  messages or new ones come during a look. After the first line of the log and
+  its `let_go` event, the rest is said once no look has seen a loss for 30 s,
+  every ten minutes while it goes on, and as the runtime stops.
 - **A slow snapshot makes the next one wait.** After a snapshot of a rule with
   state, the next one waits nine times as long as that one took, a minute at
   most: a tenth of the rule's time goes to them, more where one takes longer
