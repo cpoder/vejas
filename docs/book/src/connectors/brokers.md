@@ -20,7 +20,12 @@ spike-then-decide per broker (ADRs 0022, 0023, 0025, 0026, 0027):
   back. A session also keeps the subscriptions of an earlier `TOPIC`: their
   messages are acknowledged and not published, and the log says so once. A
   new `CLIENT_ID` makes a new session, and leaves the old one to the broker's
-  expiry.
+  expiry. When the broker has no session under the id, the log says `a new
+  session at the broker (client id vejas-connector-x): what was published
+  before it does not come`.
+- **A renamed file.** The source goes on with its session: without a
+  `CLIENT_ID`, the id is that of its place, the name of the file it was made
+  for, which `GET /topology` gives as `place`.
 - **Retained messages.** A message the broker keeps for new subscribers comes
   again each time the source connects. It has the header
   `mqtt-retained: true`, so a flow can tell it from a new one.
@@ -157,6 +162,12 @@ Operational notes that matter:
   or other white space does not go on them. `kafka-in` leaves it out and the
   hop names it (`key (a space at one of its ends)`); the record goes on
   without it. The AMQP bridge leaves such a header in AMQP.
+- **A renamed `kafka-in` file** goes on from its offsets. They are kept under
+  the source's place, the name of the file it was made for, which `GET
+  /topology` gives as `place`: read it there before you put an offset back by
+  hand. At a first start of a topic the log says `first start on topic orders:
+  from now on (START = "latest"), 12340 earlier records are not read`, or
+  `from the earliest record`.
 - **The log a `kafka-in` offset belongs to** (ADR-0044, point 2). A commit
   in `<stream>_OFFSETS` is the next offset to read, a whole number, and the
   header `Vejas-Log` of its write names the cluster's id and the topic's id.
@@ -169,7 +180,8 @@ Operational notes that matter:
     the first records. It says `log_changed` too.
   - To go on from an offset you choose, stop the unit on every instance that
     runs it, then `nats kv put VEJAS_OFFSETS
-    'kafka.connector=3Aorders_in.orders.0' 5`, and start it again. A value
+    'kafka.connector=3Aorders_in.orders.0' 5`, and start it again (the key
+    holds the unit's `place`). A value
     written so names no log: it is taken for the topic in front, and gets
     its name. A value that is no whole number holds the partition, which
     says it in `last_error`, and the unit goes on once it is one.

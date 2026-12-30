@@ -115,6 +115,12 @@ subject of the day.)
   count as `older_left`, and `POST /units/start` gives them. A sink that
   cannot start yet (a secret that is missing, a setting that is refused) has
   its place all the same, unless its `SUBJECT` is computed.
+- **A renamed source goes on** where the old one stopped, also with what it
+  keeps outside the bus stream. It has a place, the name of the file it was
+  made for, which never changes: its Kafka offsets and shares, its schedule,
+  its lease and its MQTT client id are under it. The key `places` of
+  `<stream>_OFFSETS` records which text ran under which name at which place
+  (ADR-0047).
 - **A renamed file goes on** where the old one stopped. A durable of a flow, a
   sink or a detect unit without state says in its metadata (`vejas_text`) a
   digest of the file without its comment lines and blank lines, then the

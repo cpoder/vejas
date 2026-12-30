@@ -222,3 +222,14 @@ saved itself, and leaves what the new release added.
 
 Make whatever receives the alerts ready for copies. Upgrading again takes up
 the state where 0.8.0 left it.
+
+## From 0.10.0 to the next release
+
+A source whose file is renamed goes on where it stopped: its offsets, its
+schedule, its lease and its MQTT session follow the file.
+
+1. **Upgrade first, rename after.** A file renamed in the same deploy as the
+   upgrade counts as new.
+2. **Going back to 0.10.0 after a rename**, a source goes on from its file's
+   name, as if the file had been renamed then.
+

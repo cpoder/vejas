@@ -57,3 +57,19 @@ does not take over a renamed rule's state.
   former one stopped.
 - A NATS user with a list of permissions needs to create and delete
   consumers of the bus stream and to list them.
+
+## Amendment, 30 December 2026: what a source keeps follows its file
+
+A source keeps things on the bus outside the bus stream: the offsets and the
+shares of `kafka-in`, the schedule of a timer or of a poll, the lease of a
+source that runs on one instance, the id of an MQTT session. They follow the
+file through its names too.
+
+A source has a **place**: the name of the file it was made for. A place never
+changes, and what the source keeps is under it. One record says which text
+ran under which name at which place: the key `places` of `<stream>_OFFSETS`.
+
+1. A file whose text ran before goes on where that text ran last.
+2. An edited file goes on where its name was.
+3. Otherwise the source gets a place of its own.
+4. One place has one source.

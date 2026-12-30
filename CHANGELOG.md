@@ -18,6 +18,17 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   a `Transfer-Encoding` other than `chunked`, and puts no text of a request in a
   header of its answers.
 
+### Fixed
+
+- **A source whose file is renamed goes on where it stopped**: the offsets and
+  shares of `kafka-in`, the schedule of a timer or a poll, the lease and the
+  MQTT session follow the file (ADR-0047). `GET /topology` gives each
+  connector's `place`, the name under which they are kept. Upgrade first and
+  rename after; a release before this one knows a source by its file's name
+  alone.
+- `kafka-in` says where it starts at a first start on a topic, and `mqtt-in`
+  says when the broker has no session for it.
+
 ## [0.10.0] — 2026-12-27
 
 The reads can ask for a credential, a deployment with TLS and passwords can be
