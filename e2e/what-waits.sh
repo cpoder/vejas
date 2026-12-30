@@ -151,6 +151,29 @@ field connector:pay let_go | matches -F '"from": "20' && ok "/topology gives wha
 [ "$(taken)" -lt 2000 ] && ok "the sink took $(taken) of 2000" || ko "nothing went: the checks above prove nothing"
 stop
 
+echo "== a loss that ends, then a stop within ten minutes of its first line"
+begin stopped
+bounded stopped 300 || ko "the stream has no limit: the checks below prove nothing"
+system_up 0.02
+flood 1500
+kill $RT; wait $RT 2>/dev/null; RT=""
+sleep 0.5
+# what the lines say, and the events: each line counts what none said before
+# it. What came and went between two looks is in none: a loaded machine looks
+# late, and half is asked for
+lines=$(grep -c 'connector:pay: the stream let go' "$S/rt.log")
+said=$(sed -n 's/.*connector:pay: the stream let go.* \([0-9]*\) of them at least.*/\1/p' "$S/rt.log" | awk '{n += $1} END {print n + 0}')
+told=$(grep -F '"unit":"connector:pay"' "$S/events" | grep -o '{[^{}]*"transition":"let_go"[^{}]*}' | grep -o '"messages":[0-9]*' | awk -F: '{n += $2} END {print n + 0}')
+waits=$(nats -s $URL consumer info VEJAS connector_pay --json | python3 -c 'import json,sys
+c = json.load(sys.stdin)
+print(c["num_pending"] + c["num_ack_pending"])')
+lost=$((1500 - $(taken) - ${waits:-0}))
+[ "$lost" -gt 200 ] && ok "$lost went that the sink was not given" || ko "$lost went: the checks below prove nothing"
+[ "$lines" -ge 2 ] && ok "$lines lines, one as the runtime stopped among them" || ko "$lines line: nothing said at the stop"
+[ "$said" -le "$lost" ] && [ "$said" -ge $((lost / 2)) ] && ok "the lines add up to $said of $lost" || ko "the lines add up to $said, $lost went"
+[ "$told" = "$said" ] && ok "and the events to the same" || ko "the events add up to $told, the lines to $said"
+stop
+
 echo "== 10000 messages, the same sink, behind"
 begin behind
 bounded behind 10000 || ko "the stream has no limit"
@@ -203,7 +226,8 @@ sleep 1
 went=$((650 - $(taken) - $(letter pay | grep -c .)))
 n=$(sed -n 's/.*connector:pay: .*, \([0-9]*\) of them at least$/\1/p' "$S/rt.log" | head -1)
 [ "${n:-0}" -le "$went" ] && [ "$((${n:-0} * 2))" -ge "$went" ] && [ "$went" -gt 0 ] && ok "$n of the $went that went" || ko "said ${n:-none}, $went went"
-field connector:pay let_go | matches -F "\"messages\": $n" && ok "/topology gives the number" || ko "no number in /topology: $(field connector:pay let_go)"
+# the last loss seen: a second look can find some more of it
+field connector:pay let_go | matches -E '"messages": [1-9]' && ok "/topology gives a number" || ko "no number in /topology: $(field connector:pay let_go)"
 until_true 3 grep -q "\"messages\":$n" "$S/events" && ok "the event too" || ko "no number in the event"
 stop
 
