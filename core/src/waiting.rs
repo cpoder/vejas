@@ -994,7 +994,8 @@ mod tests {
         type Info = Read;
 
         fn came_after(&mut self) -> Option<u64> {
-            Some(self.model.held_after(self.after))
+            let after = self.after;
+            Some(self.then().held_after(after))
         }
 
         fn consumer(&mut self) -> Option<Read> {
