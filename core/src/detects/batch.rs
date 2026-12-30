@@ -126,7 +126,7 @@ pub(super) fn feed(
                 // a run passed: no dead letter in a row stands
                 guard.message.ran();
                 let first = outbox.held();
-                let mut ids = AlertIds::of(&msg, stream, &handle.spec.name).filter(|_| !emits.is_empty());
+                let mut ids = AlertIds::of(&msg, stream, unit.place).filter(|_| !emits.is_empty());
                 let (held, parked) = match hold_alerts(outbox, &emits, &subj_root, &stem, &carried, ids.as_mut()) {
                     Ok(mut held) => {
                         let stray = park_stray(&js, &handle.spec.name, &mut held, &version, &carried)?;
@@ -289,7 +289,7 @@ fn letter_of_a_panic(
         consumer: &consumer,
         stored: msg.delivery().and_then(|d| d.stored),
         carried: &msg.envelope(),
-    }, &letter_id(&handle.spec.name, &version, &stream, mark)) {
+    }, &letter_id(unit.place, &version, &stream, mark)) {
         Ok(stored) => stored,
         Err(de) => {
             guard.message.refused(seq);
@@ -439,7 +439,7 @@ fn letter(
         consumer: msg.consumer().unwrap_or(&begun.consumer),
         stored: msg.delivery().and_then(|d| d.stored),
         carried: &msg.envelope(),
-    }, &letter_id(name, version, stream, mark));
+    }, &letter_id(unit.place, version, stream, mark));
     match written {
         Ok(stored) => {
             if stored {

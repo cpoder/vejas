@@ -24,6 +24,9 @@ pub(super) struct Attempt<'a> {
     pub(super) stream: &'a str,
     pub(super) subj_root: &'a str,
     pub(super) stem: &'a str,
+    /// What the unit keeps on the bus is under this name: its place (ADR-0047)
+    /// for a unit with state, else its own name.
+    pub(super) place: &'a str,
     pub(super) version: &'a Arc<str>,
     pub(super) code_file: &'a Arc<str>,
     pub(super) sources: &'a [(String, String)],
@@ -39,7 +42,7 @@ pub(super) struct Attempt<'a> {
 }
 
 /// One attempt, from the unit's text to its end.
-pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, guard: &mut PanicGuard) -> Result<Ended, String> {
+pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, guard: &mut PanicGuard, told: &mut bool) -> Result<Ended, String> {
     let Settings { url, stream, subj_root, .. } = settings;
     after_the_attempt_stopping(&handle.spec.name);
     let src = handle.text()?;
@@ -111,6 +114,23 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
     // A timer's schedule is state too: a restart resumes it where it
     // was rather than from the restart.
     let stateful = timed || program_is_stateful(&program);
+    // A unit with state takes a place (ADR-0047): what it keeps on the bus is
+    // under that name, which its file leaves as it is renamed. The hold on it
+    // is dropped last, once the last snapshot is stored and the lease given
+    // back.
+    let (place, _hold) = if stateful {
+        set_state(&handle, |st| {
+            st.status = "standby".into();
+            st.consumer = None;
+            st.last_error.say(None);
+        });
+        match take_place(handle, &js, told)? {
+            Some((place, hold)) => (place, Some(hold)),
+            None => return Ok(Ended::Stopped),
+        }
+    } else {
+        (handle.spec.name.clone(), None)
+    };
     // A clean stop waits for the last snapshot of this attempt, then
     // for the release of its lease: `lease`, made after this, is
     // dropped before it.
@@ -126,14 +146,9 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
     // module says so. A stateless unit shares its consumer with the
     // other instances that run it, with no lease.
     let lease = if stateful {
-        set_state(&handle, |st| {
-            st.status = "standby".into();
-            st.consumer = None;
-            st.last_error.say(None);
-        });
         let unit = handle.clone();
         let alive = move || RUNNING.load(Ordering::SeqCst) && !unit.stop.load(Ordering::SeqCst);
-        match lease::stand_by(&js, &lease::unit_key(&handle.spec.name), "vejas", alive) {
+        match lease::stand_by(&js, &lease::unit_key(&place), "vejas", alive) {
             Some(lease::Singleton::Leased(held)) => Some(held),
             Some(lease::Singleton::Unleased) => None,
             None => return Ok(Ended::Stopped),
@@ -141,6 +156,10 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
     } else {
         None
     };
+    // a bus that came back without what it held has lost the record of places
+    if place != handle.spec.name {
+        connectors::places::FILES.again(&js);
+    }
     // Once the lease is lost, the unit feeds nothing more: another
     // instance may hold it, and feed the same messages.
     let lease_lost = || lease.as_ref().is_some_and(|held| held.lost());
@@ -151,6 +170,7 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
     // What names this holding of the lease, its own and no other's:
     // its consumer and its snapshot's object are named after it.
     let holding = lease.as_ref().map(|held| held.holding().to_string());
+    let load = vejas_connector::durable::Load::of(handle.loaded, &src);
     // Without its store, a unit with state would set aside what its
     // snapshots hold, and raise it again at the next start that finds them:
     // it starts once the store opens.
@@ -162,7 +182,9 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
         })?;
         Some(SnapshotStore {
             objects,
-            object: connectors::snapshot_object(&handle.spec.name, holding.as_deref()),
+            place: place.clone(),
+            text: load.text.clone(),
+            object: connectors::snapshot_object(&place, holding.as_deref()),
             lease: lease.as_ref(),
             pruned: std::cell::Cell::new(false),
         })
@@ -172,10 +194,9 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
     // The unit's snapshots, each where it stands, of every holding
     // and version: read once, without their bytes.
     let heads = match &store {
-        Some(store) => connectors::snapshot_heads(&store.objects, &handle.spec.name)?,
+        Some(store) => connectors::snapshot_heads(&store.objects, &place)?,
         None => Vec::new(),
     };
-    let load = vejas_connector::durable::Load::of(handle.loaded, &src);
     let unit = Attempt {
         handle,
         load: &load,
@@ -185,6 +206,7 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
         stream,
         subj_root,
         stem: &stem,
+        place: &place,
         version: &version,
         code_file: &code_file,
         sources: &sources,

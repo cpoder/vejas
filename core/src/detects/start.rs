@@ -101,7 +101,7 @@ pub(super) fn restore(
     // under it is not read again, also for a rule put back as it was.
     let decides = loop {
         let Some(store) = &store else { break None };
-        let (head, ours) = match choice(&heads, &version, consumes, now.and_then(|now| now.state.created)) {
+        let (head, ours) = match choice(&heads, &version, &unit.load.text, consumes, now.and_then(|now| now.state.created)) {
             None => break None,
             Some(Choice::Restore(head)) => (head.clone(), true),
             Some(Choice::After(head)) => (head.clone(), false),
@@ -329,7 +329,7 @@ fn pass_unreadable(unit: &Attempt, consumer: &str, stand: &mut Stand, guard: &mu
         let Some(err) = next.unreadable else { break };
         let seq = next.mark.seq;
         if !guard.was_lettered(next.mark) {
-            let id = letter_id(name, version, stream, next.mark);
+            let id = letter_id(unit.place, version, stream, next.mark);
             let headers = vejas_connector::Envelope::default();
             let stored = letter_once(js, &connectors::Died {
                 unit: name,
@@ -400,7 +400,7 @@ fn place(
         let store = &vejas_connector::names::here().detect_state;
         let why = format!("it read {stream} up to seq {floor}, and {store} holds no snapshot of it");
         let taken_at = match unit.store {
-            Some(store) => connectors::last_unread(&store.objects, name)?,
+            Some(store) => connectors::last_unread(&store.objects, unit.place)?,
             None => None,
         };
         from.lost = Some(Lost { why, streams: u64::from(theirs.iter().any(|c| c.held)), taken_at, told: None });

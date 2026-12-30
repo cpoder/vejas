@@ -26,6 +26,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   connector's `place`, the name under which they are kept. Upgrade first and
   rename after; a release before this one knows a source by its file's name
   alone.
+- **A rule with state keeps what it holds as its file is renamed**, and as a
+  comment or a blank line is added to it: a half-made sequence, a window, a
+  join. It takes a `place` as a source does, and its snapshots, its lease and
+  the ids of its alerts are under it. A rule whose text and name change at once
+  is new. A NATS allow-list for a rule with state now lets it read and write the
+  key `places` of `<stream>_OFFSETS`.
 - `kafka-in` says where it starts at a first start on a topic, and `mqtt-in`
   says when the broker has no session for it.
 - A run of a rule whose alerts the bus did not confirm counts in

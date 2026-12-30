@@ -531,7 +531,19 @@ subject the rule reads, the rule put back starts after what that one read,
 without what it held before. When a message was left to that version, the rule
 starts right before the first of them. A unit of
 timers alone reads no stream: the last snapshot of its own version decides,
-and its schedule goes on from there. A **stateless** detection (a threshold,
+and its schedule goes on from there.
+
+The program is its file without comment lines and blank lines: add or change a
+comment and the state is kept. A rule with state also keeps it when its file is
+renamed or moved into a package: it has a **place**, the name of the file it
+was made for, and its snapshots, its lease and the ids of its alerts are under
+that name (`place` on `/topology`,
+[ADR-0047](https://github.com/cpoder/vejas/blob/master/docs/adr/0047-where-a-unit-starts.md)).
+Named as before, it goes on from where the other name stopped. Two files that
+give both names are two rules: one keeps the state, the other is new. A rule
+whose text and name change at once is new.
+
+A **stateless** detection (a threshold,
 a filter) keeps no snapshot and resumes at its ack floor, as a flow does.
 A snapshot of the unit's version that cannot be put back does not stop the
 unit: it reads its state again from the stream
@@ -880,6 +892,15 @@ deployment's buckets):
 
 Without one of them, a unit with state does not start, and `last_error` on
 `/topology` names the subject it waits for.
+
+It also reads and writes the record of places, the key `places` of
+`<stream>_OFFSETS`: `$JS.API.STREAM.INFO.KV_<stream>_OFFSETS`,
+`$JS.API.STREAM.MSG.GET.KV_<stream>_OFFSETS`,
+`$JS.API.DIRECT.GET.KV_<stream>_OFFSETS.$KV.<stream>_OFFSETS.places`,
+`$KV.<stream>_OFFSETS.places`, and
+`$JS.API.STREAM.CREATE.KV_<stream>_OFFSETS` when the account has no such
+bucket. Where the bus refuses one of them, the rule runs under its file's
+name, and the log says that a renamed one can start anew.
 
 A start that [reads the state again](#when-a-snapshot-cannot-be-put-back), or
 that finds the bus stream cut back, needs `$JS.API.CONSUMER.CREATE.<stream>`

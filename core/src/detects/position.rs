@@ -339,8 +339,10 @@ fn nowhere(at: &Position) -> bool {
 ///
 /// For a unit that reads no stream, no place says anything: one of its
 /// version comes first, whatever the others stand at.
-pub(super) fn choice<'a>(heads: &'a [Head], version: &str, reads: bool, now: Option<i64>) -> Option<Choice<'a>> {
-    let ours = |head: &Head| head.version == version;
+pub(super) fn choice<'a>(heads: &'a [Head], version: &str, text: &str, reads: bool, now: Option<i64>) -> Option<Choice<'a>> {
+    // a comment more or less is the same program; a snapshot that does not say
+    // its text is told by its version
+    let ours = |head: &Head| head.text.as_ref().map_or(head.version == version, |of| of == text);
     let named = heads.iter().filter(|head| head.at.stream_created.is_some()).map(|head| head.taken_at).max();
     let place = |head: &Head| {
         let since = head.at.stream_created.is_none() && !nowhere(&head.at) && named.is_none_or(|named| head.taken_at > named);
@@ -727,7 +729,7 @@ mod tests {
 
     fn head(object: &str, version: &str, era: u64, seq: u64, taken_at: u64) -> Head {
         let at = Position { stream_created: Some(7), era, seq };
-        Head { object: object.into(), version: version.into(), at, stored: None, taken_at, told: None, gone: false }
+        Head { object: object.into(), version: version.into(), text: None, at, stored: None, taken_at, told: None, gone: false }
     }
 
     /// The same, of the stream made at `created`, or of none it names.
@@ -736,8 +738,19 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_is_told_by_its_text_and_else_by_its_version() {
+        let said = |text: &str, head: Head| Head { text: Some(text.into()), ..of(Some(7), head) };
+        let heads = [said("t1", head("a", "v1", 0, 5, 1))];
+        assert_eq!(choice(&heads, "v2", "t1", true, Some(7)), Some(Choice::Restore(&heads[0])), "a comment added");
+        assert_eq!(choice(&heads, "v1", "t2", true, Some(7)), Some(Choice::After(&heads[0])));
+        let before = [of(Some(7), head("a", "v1", 0, 5, 1))];
+        assert_eq!(choice(&before, "v1", "t1", true, Some(7)), Some(Choice::Restore(&before[0])), "it says no text");
+        assert_eq!(choice(&before, "v2", "t1", true, Some(7)), Some(Choice::After(&before[0])));
+    }
+
+    #[test]
     fn the_furthest_snapshot_decides_whatever_its_version() {
-        let choice = |heads, version| choice(heads, version, true, Some(7));
+        let choice = |heads, version| choice(heads, version, "", true, Some(7));
         let (one, two) = (head("u/1", "v1", 0, 29, 100), head("u/2", "v2", 0, 120, 100));
         let heads = [one.clone(), two.clone()];
         assert_eq!(choice(&heads, "v2"), Some(Choice::Restore(&heads[1])));
@@ -766,10 +779,10 @@ mod tests {
     #[test]
     fn a_snapshot_of_the_stream_as_it_is_now_comes_before_any_of_another() {
         let heads = [head("u/1", "v1", 0, 40, 100), of(Some(9), head("u/2", "v1", 0, 3, 160))];
-        assert_eq!(choice(&heads, "v1", true, Some(7)), Some(Choice::Restore(&heads[0])));
-        assert_eq!(choice(&heads, "v1", true, Some(9)), Some(Choice::Restore(&heads[1])));
-        assert_eq!(choice(&heads, "v1", true, Some(12)), Some(Choice::Restore(&heads[1])), "of two others, the one made last");
-        assert_eq!(choice(&heads, "v1", true, None), Some(Choice::Restore(&heads[1])), "a server that does not say");
+        assert_eq!(choice(&heads, "v1", "", true, Some(7)), Some(Choice::Restore(&heads[0])));
+        assert_eq!(choice(&heads, "v1", "", true, Some(9)), Some(Choice::Restore(&heads[1])));
+        assert_eq!(choice(&heads, "v1", "", true, Some(12)), Some(Choice::Restore(&heads[1])), "of two others, the one made last");
+        assert_eq!(choice(&heads, "v1", "", true, None), Some(Choice::Restore(&heads[1])), "a server that does not say");
     }
 
     /// An earlier release keeps one snapshot that names no stream.
@@ -777,9 +790,9 @@ mod tests {
     fn a_snapshot_that_names_no_stream_decides_once_it_was_taken_after_the_others() {
         let named = head("u/1", "v1", 2, 123, 100);
         let before = [named.clone(), of(None, head("u", "v1", 0, 90, 80)), of(None, head("u/0", "v1", 0, 99, 100))];
-        assert_eq!(choice(&before, "v1", true, Some(7)), Some(Choice::Restore(&before[0])), "an upgrade");
+        assert_eq!(choice(&before, "v1", "", true, Some(7)), Some(Choice::Restore(&before[0])), "an upgrade");
         let since = [named.clone(), of(None, head("u", "v1", 0, 240, 134)), of(Some(9), head("u/3", "v1", 0, 4, 90))];
-        assert_eq!(choice(&since, "v1", true, Some(7)), Some(Choice::Restore(&since[1])), "a release put back since");
+        assert_eq!(choice(&since, "v1", "", true, Some(7)), Some(Choice::Restore(&since[1])), "a release put back since");
         // it stands past those that name the stream, in whatever era
         assert_eq!(stand_of(since[1].at, None, &since), Some(Stand::at(3, 240, None)));
         assert_eq!(stand_of(named.at, Some(9_000), &since), Some(Stand::at(2, 123, Some(9_000))));
@@ -787,8 +800,8 @@ mod tests {
         // one of a unit that read no stream says of none where to start
         let nowhere = of(None, head("u/2", "v2", 0, 0, 500));
         let heads = [named, nowhere.clone()];
-        assert_eq!(choice(&heads, "v1", true, Some(7)), Some(Choice::Restore(&heads[0])));
-        assert_eq!(choice(&heads[1..], "v1", true, Some(7)), Some(Choice::After(&heads[1])));
+        assert_eq!(choice(&heads, "v1", "", true, Some(7)), Some(Choice::Restore(&heads[0])));
+        assert_eq!(choice(&heads[1..], "v1", "", true, Some(7)), Some(Choice::After(&heads[1])));
         assert_eq!(stand_of(nowhere.at, None, &heads), None);
     }
 
@@ -798,27 +811,27 @@ mod tests {
     fn a_holders_snapshot_comes_before_the_one_an_earlier_release_left_and_it_keeps() {
         let theirs = of(None, head("u", "v1", 0, 90, 80));
         let heads = [theirs.clone(), head("u/1", "v1", 0, 123, 100)];
-        assert_eq!(choice(&heads, "v1", true, Some(7)), Some(Choice::Restore(&heads[1])));
+        assert_eq!(choice(&heads, "v1", "", true, Some(7)), Some(Choice::Restore(&heads[1])));
         // whatever sequence theirs stands at, and on a stream made again
         let heads = [of(None, head("u", "v1", 0, 900, 80)), head("u/1", "v1", 0, 4, 100)];
-        assert_eq!(choice(&heads, "v1", true, Some(7)), Some(Choice::Restore(&heads[1])));
-        assert_eq!(choice(&heads, "v1", true, Some(9)), Some(Choice::Restore(&heads[1])));
+        assert_eq!(choice(&heads, "v1", "", true, Some(7)), Some(Choice::Restore(&heads[1])));
+        assert_eq!(choice(&heads, "v1", "", true, Some(9)), Some(Choice::Restore(&heads[1])));
         // of a unit of timers alone, whose snapshots all name no stream
         let heads = [of(None, head("u", "v1", 0, 0, 80)), of(None, head("u/1", "v1", 0, 0, 100))];
-        assert_eq!(choice(&heads, "v1", false, None), Some(Choice::Restore(&heads[1])));
+        assert_eq!(choice(&heads, "v1", "", false, None), Some(Choice::Restore(&heads[1])));
     }
 
     #[test]
     fn a_unit_that_reads_no_stream_restores_the_last_snapshot_of_its_version() {
         let timer = |object: &str, version: &str, taken_at: u64| of(None, head(object, version, 0, 0, taken_at));
         let heads = [head("u/1", "v1", 0, 123, 100), timer("u/2", "v2", 130), timer("u/3", "v2", 160), timer("u/4", "v3", 190)];
-        assert_eq!(choice(&heads, "v2", false, None), Some(Choice::Restore(&heads[2])));
-        assert_eq!(choice(&heads, "v4", false, None), Some(Choice::After(&heads[3])), "none of its version");
+        assert_eq!(choice(&heads, "v2", "", false, None), Some(Choice::Restore(&heads[2])));
+        assert_eq!(choice(&heads, "v4", "", false, None), Some(Choice::After(&heads[3])), "none of its version");
         let gone = [heads[0].clone(), heads[1].clone(), Head { gone: true, ..heads[2].clone() }];
-        assert_eq!(choice(&gone, "v2", false, None), Some(Choice::Restore(&gone[1])));
-        assert_eq!(choice(&gone[2..], "v2", false, None), Some(Choice::Restore(&gone[2])));
+        assert_eq!(choice(&gone, "v2", "", false, None), Some(Choice::Restore(&gone[1])));
+        assert_eq!(choice(&gone[2..], "v2", "", false, None), Some(Choice::Restore(&gone[2])));
         // the version that read the stream, put back
-        assert_eq!(choice(&heads, "v1", true, Some(7)), Some(Choice::Restore(&heads[0])));
+        assert_eq!(choice(&heads, "v1", "", true, Some(7)), Some(Choice::Restore(&heads[0])));
     }
 
     #[test]

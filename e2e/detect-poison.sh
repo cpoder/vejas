@@ -736,7 +736,7 @@ pub vxq.closed '{"event_type":"Closed","id":"s5"}'
 pub vxq.opened '{"event_type":"Opened","id":"s6"}'
 pub vxq.closed '{"event_type":"Closed","id":"s6"}'
 # A new version of the program: no snapshot of it, so it starts at the ack floor.
-echo "# version 2" >> "$ROOT/detects/seq.vpl"
+sed -i "s/within(10m)/within(11m)/" "$ROOT/detects/seq.vpl"
 LOG_AT=$(wc -l < "$WORK/rt.log")
 start_rt
 eventually 20 running detect:seq || bad "detect:seq is not running"

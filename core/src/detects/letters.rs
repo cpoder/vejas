@@ -30,7 +30,7 @@ impl Letters<Unwritten> {
         let Attempt { handle, js, stream, version, .. } = *unit;
         let name = &handle.spec.name;
         self.write_each(|mark, kept| {
-            let id = letter_id(name, version, stream, mark);
+            let id = letter_id(unit.place, version, stream, mark);
             let (attempts, message) = kept.msg.delivery().map_or((1, None), |d| (d.delivered, Some(d.message())));
             let stored = letter_once(js, &connectors::Died {
                 unit: name,

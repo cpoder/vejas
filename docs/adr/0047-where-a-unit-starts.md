@@ -38,8 +38,8 @@ renamed or moved into a package.
    rule without state what its subjects hold from the first message, a
    sequence or a time on.
 
-A rule with state is new when it has neither a consumer nor a snapshot. It
-does not take over a renamed rule's state.
+A rule with state is new when it has neither a consumer nor a snapshot. What
+it keeps follows its file (the amendment below).
 
 ## Weighed
 
@@ -58,16 +58,20 @@ does not take over a renamed rule's state.
 - A NATS user with a list of permissions needs to create and delete
   consumers of the bus stream and to list them.
 
-## Amendment, 30 December 2026: what a source keeps follows its file
+## Amendment, 30 December 2026: what a source or a rule keeps follows its file
 
 A source keeps things on the bus outside the bus stream: the offsets and the
 shares of `kafka-in`, the schedule of a timer or of a poll, the lease of a
 source that runs on one instance, the id of an MQTT session. They follow the
 file through its names too.
 
-A source has a **place**: the name of the file it was made for. A place never
-changes, and what the source keeps is under it. One record says which text
-ran under which name at which place: the key `places` of `<stream>_OFFSETS`.
+So does a rule with state: its snapshots, its lease, and the ids of its
+alerts and dead letters.
+
+A source, or a rule with state, has a **place**: the name of the file it was
+made for. A place never changes, and what is kept is under it. One record says
+which text ran under which name at which place: the key `places` of
+`<stream>_OFFSETS`.
 
 1. A file whose text was running goes on where it ran, whatever its name is now.
 2. An edited file goes on where its name was running.
@@ -77,7 +81,17 @@ ran under which name at which place: the key `places` of `<stream>_OFFSETS`.
    number where that place is another's or reads as another's: a lease writes
    `:`, `.`, `-` and `_` alike, so no new place differs from another by these
    alone.
-5. One place has one source.
+5. One place has one source or rule.
 
 A file of comments alone keeps the place of its name, and no other file is
 taken for it.
+
+A rule's text is its file without comment lines and blank lines, and its
+snapshots say a digest of it: a comment added keeps the state. A snapshot
+taken before snapshots said it is told by the digest of the whole file. A
+rule whose text and name change at once is new, as an edited rule starts
+without its state. Its log, its metrics, its traces and the unit of its dead
+letters stay under the name of its file. After a kill, a renamed rule raises
+again what it raised since its last snapshot, under the same ids. One whose
+file takes the name of a removed rule without state goes on after what that
+one read of the same subjects, without what it held, and the log says it.
