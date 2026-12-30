@@ -4522,6 +4522,15 @@ pub struct ObjectEntry {
     pub stored: Option<i64>,
 }
 
+/// What [`Objects::purge_unnamed`] took away.
+#[derive(Debug, Default, PartialEq)]
+pub struct Purged {
+    pub objects: u64,
+    pub bytes: u64,
+    /// Why it ended before all were looked at.
+    pub stopped: Option<String>,
+}
+
 /// A JetStream object bucket.
 #[derive(Clone)]
 pub struct Objects {
@@ -4703,6 +4712,75 @@ impl Objects {
         self.purge(&self.chunks_of(&info))
     }
 
+    /// Purge the parts that no description names, the last of which the bus
+    /// stored more than `older_than` ago: a write or a delete that stopped
+    /// half-way leaves such. `older_than` is longer than any write lasts.
+    ///
+    /// An error when what is named cannot be told: nothing is purged then. A
+    /// failure after that ends the look and is in [`Purged::stopped`].
+    pub fn purge_unnamed(&self, older_than: Duration) -> Result<Purged, String> {
+        let stream = format!("OBJ_{}", self.bucket);
+        let parts = format!("$O.{}.C.", self.bucket);
+        // the parts before the descriptions: one written meanwhile is read
+        let mut unnamed = self.js.subject_counts(&stream, &format!("{parts}*"))?;
+        let mut purged = Purged::default();
+        if unnamed.is_empty() {
+            return Ok(purged);
+        }
+        for subject in self.js.subjects_held(&stream, &format!("$O.{}.M.*", self.bucket))? {
+            // of the leader, as a copy that is behind names former parts
+            let nuid = self.last_held(&subject)?.and_then(|held| {
+                let record = from_base64_url(&held["data"].as_str()?.replace('+', "-").replace('/', "_"))?;
+                serde_json::from_str::<Value>(&record).ok()?["nuid"].as_str().map(str::to_string)
+            });
+            let Some(nuid) = nuid else { return Err(format!("the description on {subject} cannot be read")) };
+            unnamed.remove(&format!("{parts}{nuid}"));
+        }
+        // the server's time, taken before the parts are asked for theirs
+        let now = self.js.api(format!("STREAM.INFO.{stream}"), Bytes::new())?;
+        for (subject, count) in unnamed {
+            match self.purge_if_older(&subject, count, &now, older_than) {
+                Ok(Some(bytes)) => {
+                    purged.objects += 1;
+                    purged.bytes += bytes;
+                }
+                Ok(None) => {}
+                Err(why) => {
+                    purged.stopped = Some(why);
+                    break;
+                }
+            }
+        }
+        Ok(purged)
+    }
+
+    /// Purge `subject`, of `count` parts, if its last one was stored more than
+    /// `older_than` before the server answered `now`: the bytes it held.
+    fn purge_if_older(&self, subject: &str, count: u64, now: &Value, older_than: Duration) -> Result<Option<u64>, String> {
+        let Some(last) = self.last_held(subject)? else { return Ok(None) };
+        let old = age(now, &last["time"]).ok_or_else(|| format!("the server does not say when it stored {subject}"))?;
+        if old <= older_than {
+            return Ok(None);
+        }
+        // every part but the last is as long as the first
+        let first = self.js.next_message(&format!("OBJ_{}", self.bucket), subject, 1)?;
+        let Some(first) = first else { return Ok(None) };
+        let bytes = count.saturating_sub(1) * decoded_len(&first.payload) + decoded_len(last["data"].as_str().unwrap_or_default());
+        self.purge(subject)?;
+        Ok(Some(bytes))
+    }
+
+    /// The last message of `subject` in the bucket's stream, as its leader
+    /// gives it. None when it holds none.
+    fn last_held(&self, subject: &str) -> Result<Option<Value>, String> {
+        let body = json!({"last_by_subj": subject}).to_string();
+        match self.js.api_coded(format!("STREAM.MSG.GET.OBJ_{}", self.bucket), body.into()) {
+            Ok(mut reply) => Ok(Some(reply["message"].take())),
+            Err((Some(MESSAGE_NOT_FOUND), _)) => Ok(None),
+            Err((_, what)) => Err(what),
+        }
+    }
+
     fn purge(&self, subject: &str) -> Result<(), String> {
         self.purge_by(&self.js, subject)
     }
@@ -4863,6 +4941,11 @@ impl Objects {
 /// [`NO_PROGRESS`].
 async fn in_time<F: Future>(next: F) -> Result<F::Output, String> {
     timeout(NO_PROGRESS, next).await.map_err(|_| format!("no answer from the bus in {} s", NO_PROGRESS.as_secs()))
+}
+
+/// How many bytes the server's base64 of a message's payload holds.
+fn decoded_len(data: &str) -> u64 {
+    data.trim_end_matches('=').len() as u64 * 3 / 4
 }
 
 const BASE64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -6915,6 +6998,96 @@ pub(crate) mod live {
         let asked = Instant::now();
         assert_eq!(store.get("big").unwrap().as_deref(), Some(bytes.as_slice()));
         assert!(asked.elapsed() < NO_PROGRESS / 2, "waited again: {:?}", asked.elapsed());
+    }
+
+    /// `parts` parts of 1000 bytes and one of 10 on `$O.<bucket>.C.<nuid>`,
+    /// as a write that stopped before its description leaves them.
+    fn leave_parts(js: &JetStream, bucket: &str, nuid: &str, parts: usize) {
+        let subject = format!("$O.{bucket}.C.{nuid}");
+        for _ in 0..parts {
+            js.publish(&subject, [7; 1000]).unwrap();
+        }
+        js.publish(&subject, [7; 10]).unwrap();
+    }
+
+    fn parts_of(js: &JetStream, bucket: &str) -> Vec<String> {
+        let mut subjects = js.subjects_held(&format!("OBJ_{bucket}"), &format!("$O.{bucket}.C.*")).unwrap();
+        subjects.sort();
+        subjects
+    }
+
+    const OLD: Duration = Duration::from_secs(3);
+
+    #[test]
+    #[ignore]
+    fn parts_that_no_description_names_are_purged_once_old() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        let store = js.object_store("S").unwrap();
+        js.object_store("T").unwrap();
+        assert_eq!(store.purge_unnamed(OLD).unwrap(), Purged::default(), "an empty store");
+        store.put("kept", &vec![1; 2 * PART + 5]).unwrap();
+        store.put("lost", b"its parts go").unwrap();
+        let lost = wait(store.store.info("lost")).unwrap();
+        store.purge(&store.chunks_of(&lost)).unwrap();
+        leave_parts(&js, "S", "old", 40);
+        leave_parts(&js, "T", "other", 2);
+        std::thread::sleep(OLD + Duration::from_secs(1));
+        // a write under way: its parts are there, its description is not yet
+        leave_parts(&js, "S", "young", 2);
+        let others = parts_of(&js, "T");
+        let kept = wait(store.store.info("kept")).unwrap();
+        let mut asked = wait(js.shared().link.client.subscribe("$JS.API.>")).unwrap();
+        let purged = store.purge_unnamed(OLD).unwrap();
+        assert_eq!(purged, Purged { objects: 1, bytes: 40_010, stopped: None });
+        // by pages and by object, never by part: 2 listings, 2 descriptions,
+        // the time, and for the unnamed ones 2 last parts, 1 first and 1 purge
+        let mut requests = 0;
+        while wait(async { timeout(Duration::from_millis(500), asked.next()).await }).is_ok() {
+            requests += 1;
+        }
+        assert_eq!(requests, 9);
+        let mut left = vec![store.chunks_of(&kept), "$O.S.C.young".to_string()];
+        left.sort();
+        assert_eq!(parts_of(&js, "S"), left);
+        assert_eq!(parts_of(&js, "T"), others, "another bucket's");
+        assert!(wait(store.store.info("lost")).is_ok(), "a description without parts stays");
+        assert_eq!(store.get("kept").unwrap(), Some(vec![1; 2 * PART + 5]));
+    }
+
+    #[test]
+    #[ignore]
+    fn nothing_is_purged_when_a_description_cannot_be_read() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        let store = js.object_store("S").unwrap();
+        leave_parts(&js, "S", "old", 1);
+        js.publish("$O.S.M.eA==", b"no description").unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        let why = store.purge_unnamed(Duration::ZERO).unwrap_err();
+        assert!(why.contains("$O.S.M.eA=="), "{why}");
+        assert_eq!(parts_of(&js, "S"), ["$O.S.C.old"]);
+    }
+
+    #[test]
+    #[ignore]
+    fn a_purge_that_is_refused_ends_the_look() {
+        let conf = std::env::temp_dir().join(format!("vejas-bus-nopurge-{}.conf", std::process::id()));
+        let users = "authorization {\n  users = [\n    { user: \"rt\", password: \"rt\", permissions: { publish: { deny: [\"$JS.API.STREAM.PURGE.OBJ_S\"] } } }\n  ]\n}\n";
+        std::fs::write(&conf, users).unwrap();
+        let server = Server::start_with(&["-c", conf.to_str().unwrap()]);
+        let _ = std::fs::remove_file(&conf);
+        let js = connect(&format!("nats://rt:rt@127.0.0.1:{}", server.port())).unwrap().jetstream();
+        let store = js.object_store("S").unwrap();
+        leave_parts(&js, "S", "a", 1);
+        leave_parts(&js, "S", "b", 1);
+        std::thread::sleep(Duration::from_secs(1));
+        let asked = Instant::now();
+        let purged = store.purge_unnamed(Duration::ZERO).unwrap();
+        assert_eq!((purged.objects, purged.bytes, purged.stopped.is_some()), (0, 0, true));
+        // one refusal is waited for, not one for each object
+        assert!(asked.elapsed() < Duration::from_secs(15), "{:?}", asked.elapsed());
+        assert_eq!(parts_of(&js, "S"), ["$O.S.C.a", "$O.S.C.b"]);
     }
 
     /// An object whose bytes are gone is said so at once, and one the bucket
