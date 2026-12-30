@@ -949,9 +949,9 @@ fn snapshot_unit(
     program: &varpulis_engine::Program,
     stand: &Stand,
 ) -> Result<usize, String> {
+    let t0 = Instant::now();
     #[cfg(feature = "test-faults")]
     faults::snapshot()?;
-    let t0 = Instant::now();
     let state = program.snapshot().map_err(|e| e.to_string())?;
     let bytes = state.len();
     let snap = connectors::Snapshot {
