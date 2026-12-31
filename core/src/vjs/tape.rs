@@ -18,7 +18,7 @@ use crate::tool_reach::Snapshot;
 
 const DIFFERS: &str = "the run does not go as its preview went";
 
-/// A call as the code wrote it.
+/// A call of a service, by its resolved name: `package:service`.
 #[derive(Clone, Debug)]
 pub(crate) struct Call {
     pub service: String,
@@ -138,6 +138,8 @@ pub(crate) struct Acting {
     pub(super) expected: Option<String>,
     /// The call a preview stopped at, or the one an action made.
     pub(super) act: Option<Call>,
+    /// The name that the code calls it by.
+    pub(super) written: String,
     /// What the call of an action gave: the status that its service took, or
     /// its failure.
     pub(super) gave: Option<Result<u16, Failure>>,
@@ -145,11 +147,11 @@ pub(crate) struct Acting {
 
 impl Acting {
     pub(crate) fn preview() -> Acting {
-        Acting { tape: VecDeque::new(), went: Went::new(), expected: None, act: None, gave: None }
+        Acting { tape: VecDeque::new(), went: Went::new(), expected: None, act: None, written: String::new(), gave: None }
     }
 
     pub(crate) fn action(tape: Vec<Taken>, went: String) -> Acting {
-        Acting { tape: tape.into(), went: Went::new(), expected: Some(went), act: None, gave: None }
+        Acting { tape: tape.into(), went: Went::new(), expected: Some(went), act: None, written: String::new(), gave: None }
     }
 
     /// Whether an action has taken its whole tape and gone as its preview.
@@ -179,6 +181,11 @@ impl Engine {
     pub(crate) fn act(&self) -> Option<&Call> {
         self.acting.as_ref().and_then(|acting| acting.act.as_ref())
     }
+    /// The name that the code gives the call a preview stopped at: the word of
+    /// its errors.
+    pub(crate) fn act_written(&self) -> Option<&str> {
+        self.acting.as_ref().filter(|acting| acting.act.is_some()).map(|acting| acting.written.as_str())
+    }
     /// What the call of an action gave, whether a `catch` took it or not: the
     /// status that its service took, or its failure. None: it was not made.
     pub(crate) fn gave(&self) -> Option<&Result<u16, Failure>> {
@@ -206,7 +213,7 @@ impl Engine {
     ) -> Result<Map<String, Value>, String> {
         if !declared.reads {
             if let Some(what) = self.writing {
-                return Err(self.meter.refuse(format!(
+                return Err(self.meter.end(format!(
                     "{name} acts, and is called in the values of this {what}: call it on a line of its own, after every emit and every remember"
                 )));
             }
@@ -217,11 +224,12 @@ impl Engine {
         }
         let kind = if declared.reads { "read" } else { "act" };
         self.holds().went.part(kind, &[piece(resolved), piece(args)]);
-        let call = || Call { service: name.to_string(), args: args.clone() };
+        let call = || Call { service: resolved.to_string(), args: args.clone() };
         match self.calls {
             Calls::Previews { .. } if !declared.reads => {
                 self.holds().act = Some(call());
-                Err(self.meter.refuse(format!("{name} acts: the run stops before it")))
+                self.holds().written = name.to_string();
+                Err(self.meter.end(format!("{name} acts: the run stops before it")))
             }
             Calls::Previews { left } => {
                 self.calls = Calls::Previews { left: self.one_call_less(left, name)? };
@@ -232,11 +240,11 @@ impl Engine {
             }
             Calls::Acts { acted: false, .. } if declared.reads => match self.holds().tape.pop_front() {
                 Some(Taken::Answer { answer, .. }) => self.taken(answer),
-                _ => Err(self.meter.refuse(DIFFERS.to_string())),
+                _ => Err(self.meter.end(DIFFERS.to_string())),
             },
             Calls::Acts { left, acted: false } => {
                 if !self.holds().as_previewed() {
-                    return Err(self.meter.refuse(DIFFERS.to_string()));
+                    return Err(self.meter.end(DIFFERS.to_string()));
                 }
                 // from here, whatever the call gives, the run has acted; what
                 // it gives is noted here, where no `catch` hides it
@@ -249,7 +257,7 @@ impl Engine {
             }
             Calls::Acts { left, acted: true } => {
                 if !declared.reads {
-                    return Err(self.meter.refuse(format!("a run acts once: {name} is not called")));
+                    return Err(self.meter.end(format!("a run acts once: {name} is not called")));
                 }
                 self.calls = Calls::Acts { left: self.one_call_less(left, name)?, acted: true };
                 let answer = self.reach(name, declared, args, hop, false);
@@ -264,11 +272,11 @@ impl Engine {
         match self.calls {
             Calls::Acts { acted: false, .. } => match self.holds().tape.pop_front() {
                 Some(Taken::Seen { held, .. }) => Ok(held),
-                _ => Err(self.meter.refuse(DIFFERS.to_string())),
+                _ => Err(self.meter.end(DIFFERS.to_string())),
             },
             Calls::Previews { .. } => {
                 // a memory that did not answer is nothing a card can show
-                let held = self.remembered(key).map_err(|why| self.meter.refuse(why))?;
+                let held = self.remembered(key).map_err(|why| self.meter.end(why))?;
                 self.holds().tape.push_back(Taken::Seen { key: key.to_string(), held });
                 Ok(held)
             }

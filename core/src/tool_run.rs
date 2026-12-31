@@ -117,9 +117,10 @@ impl Checked {
         self.prog.tool.clone().unwrap_or_default()
     }
 
-    /// The variables a run of this tool is given beside its arguments.
-    pub(crate) fn given(&self) -> Map<String, Value> {
-        envelope_given(&self.prog, None, true)
+    /// The variables a run of this tool is given beside its arguments: with
+    /// `envelope`, the id and the time of an action; else an empty one.
+    pub(crate) fn given(&self, envelope: Option<&Value>) -> Map<String, Value> {
+        envelope_given(&self.prog, envelope, true)
     }
 
     /// The package the tool's own calls are read from.
@@ -162,7 +163,7 @@ impl Checked {
     pub(crate) fn run(self, root: &Path, args: &Value, incoming: Option<&trace::Context>) -> ToolAnswer {
         let hop = trace::Hop::begin(None);
         let engine = vjs::Engine::of_tool(root.to_path_buf(), self.pkg(root), self.snapshot.clone());
-        let given = self.given();
+        let given = self.given(None);
         let ran = self.on(root, &hop, incoming, engine, |prog, engine| vjs::run_with(prog, args, given, engine));
         let Told { text, is_error, answered, span } = told(&self.unit, ran.span, ran.out.map(|run| run.response));
         let extras = record::Extras::new().input_value(args).answer(Some(&answered)).steps(ran.steps);

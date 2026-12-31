@@ -40,8 +40,6 @@ use vejas_connector::subject;
 mod numbers;
 #[cfg(test)]
 mod acting_tests;
-// nothing outside the tests asks for a run of these two kinds yet
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod tape;
 #[cfg(test)]
 pub(crate) mod tool_tests;
@@ -3955,7 +3953,7 @@ impl Engine {
     fn may(&mut self, what: &str) -> Result<(), String> {
         match self.calls {
             Calls::Reads { .. } => Err(self.meter.refuse(format!("this tool only reads: {what} is refused"))),
-            Calls::Acts { acted: true, .. } => Err(self.meter.refuse(format!(
+            Calls::Acts { acted: true, .. } => Err(self.meter.end(format!(
                 "after the call that acts, a run sends and remembers nothing: write this {what} before it"
             ))),
             Calls::Made | Calls::Shown | Calls::Previews { .. } | Calls::Acts { .. } => Ok(()),

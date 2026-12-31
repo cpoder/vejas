@@ -12,6 +12,7 @@ use vejas_connector::hold::{Down, Health, Pace, HOLD};
 use vejas_connector::settings::{joined, needed, setting, whole, Kind, Setting, DAY_MS};
 
 use super::http_client::{act_agent_of, call_agent, call_agent_of, excerpt, http_call, requestable, urlencode, NoAnswer, Unanswered};
+pub(crate) use super::audit::reads_the_same;
 use super::trust;
 use super::Config;
 use crate::trace;

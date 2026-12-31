@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 use vejas_connector::{bus::Refused, trace, Envelope};
 
 use crate::api::{publish_each, send_then_remember, Marks, Unsent};
-use crate::connectors::answer::Failure;
+use crate::connectors::answer::{reads_the_same, Failure};
 use crate::events::record_trace;
 use crate::files::relative_to;
 use crate::record::Shown;
@@ -24,6 +24,8 @@ use crate::{memory, metrics, proposals, record, vjs};
 pub(crate) mod door;
 pub(crate) mod queue;
 
+/// Where what a card cuts is read whole.
+const WHOLE: &str = "read the proposal by its id (GET /proposals/{id})";
 /// The lines of one fact a card shows, and the characters of one of them.
 const FACT_LINES: usize = 40;
 const LINE_KEPT: usize = 200;
@@ -97,7 +99,11 @@ fn preview_in(
     incoming: Option<&trace::Context>,
 ) -> Previewed {
     let hop = trace::Hop::begin(None);
-    let given = tool.given();
+    // before the run, which both the preview and the action are given: a
+    // service can send the id for its system to know the call by
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let id = proposals::new_id(now.as_secs());
+    let given = tool.given(Some(&json!({"id": id, "time": u64::try_from(now.as_millis()).unwrap_or(u64::MAX)})));
     let mut engine = vjs::Engine::of_action(root.to_path_buf(), tool.pkg(root), tool.snapshot.clone(), Acting::preview());
     engine.remember_in(Some(world.memory(&tool.unit)));
     let mut ran = tool.on(root, &hop, incoming, engine, |prog, engine| run_acting(prog, args, given.clone(), engine));
@@ -109,9 +115,10 @@ fn preview_in(
             return Ok(None);
         }
         let took = ran.engine.take_tape();
-        let shown = shown_parts(&record::shown(), name, args, ran.engine.act(), &ctx, &took, &tool)?;
+        let act = ran.engine.act().zip(ran.engine.act_written());
+        let shown = shown_parts(&record::shown(), name, args, act, &ctx, &took, &tool)?;
         let asked = Asked {
-            id: proposals::new_id(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()),
+            id: id.clone(),
             tool: name.to_string(),
             about: about.to_string(),
             unit: tool.unit.clone(),
@@ -148,9 +155,10 @@ fn preview_in(
 }
 
 /// Where what is shown of `value` differs from it, as a path under `at`. A
-/// name the masks would change is not part of the path.
+/// name the masks would change is not part of the path. A text that is JSON
+/// and that the masks wrote anew is the same.
 fn differs(value: &Value, shown: &Value, at: &str) -> Option<String> {
-    if value == shown {
+    if reads_the_same(value, shown) {
         return None;
     }
     let below = match (value, shown) {
@@ -219,19 +227,19 @@ fn shown_parts(
     masks: &Shown,
     tool: &str,
     args: &Value,
-    act: Option<&Call>,
+    act: Option<(&Call, &str)>,
     ctx: &vjs::Ctx,
     took: &[Taken],
     checked: &Checked,
 ) -> Result<Value, String> {
     let what = match act {
-        Some(call) => format!("{tool}: {}", call.service),
+        Some((_, written)) => format!("{tool}: {written}"),
         None => tool.to_string(),
     };
     let hidden = |path: String| {
         format!(
-            "{what} cannot be asked: {path} is a value that the card hides, and a person cannot approve what \
-             they cannot read. Put a secret in the settings of the service"
+            "{what} cannot be asked: {path} is not shown as it is, being masked or nested too deep, and a person \
+             cannot approve what they cannot read. A secret goes in the settings of the service"
         )
     };
     let readable = |value: &Value, at: &str| match differs(value, &masks.json(value), at) {
@@ -239,7 +247,7 @@ fn shown_parts(
         None => Ok(()),
     };
     let calls = match act {
-        Some(call) => {
+        Some((call, _)) => {
             let args = Value::Object(call.args.clone());
             readable(&args, "args")?;
             json!({"service": call.service, "args": args})
@@ -288,14 +296,18 @@ fn shown_parts(
 
 /// Whether `asked` can be kept, and its card read before it is approved.
 fn small_enough(asked: &Asked) -> Result<(), String> {
-    let kept = asked.json().to_string().len();
-    let tool = &asked.tool;
-    if kept > proposals::RECORD_MAX {
+    let text = asked.json().to_string();
+    let (kept, most, tool) = (text.len().div_ceil(1024), proposals::RECORD_MAX / 1024, &asked.tool);
+    if text.len() > proposals::RECORD_MAX {
         return Err(format!(
-            "{tool} read {} KiB, too much to keep until a person decides ({} KiB at most)",
-            kept.div_ceil(1024),
-            proposals::RECORD_MAX / 1024
+            "{tool} takes {kept} KiB to keep until a person decides, {most} KiB at most: what it read is kept twice, as it came and \
+             masked, so it may read some {} KiB",
+            most / 20 * 10
         ));
+    }
+    // JSON is read back to 128 levels, those of the record among them
+    if serde_json::from_str(&text).ok().and_then(|doc| Asked::read(&doc).ok()).is_none() {
+        return Err(format!("{tool} read an answer nested too deep to keep until a person decides"));
     }
     let card = card(&asked.shown);
     let lines = card.lines.len();
@@ -419,7 +431,8 @@ impl Card {
 
     fn more(&mut self, lines: usize) {
         if lines > 0 {
-            self.line(' ', format!("… {lines} more lines, in the trace of this run"));
+            let s = if lines == 1 { "" } else { "s" };
+            self.line(' ', format!("… {lines} more line{s}: {WHOLE}"));
         }
     }
 
@@ -436,7 +449,7 @@ impl Card {
         let left_out = |parts: usize| {
             let mut last = Card::default();
             let s = if parts == 1 { "" } else { "s" };
-            last.head(format!("and {parts} more part{s} of what it read, in the trace of this run"));
+            last.head(format!("and {parts} more part{s} of what it read: {WHOLE}"));
             last
         };
         let (mut bytes, total) = (self.bytes(), facts.len());
@@ -484,9 +497,9 @@ fn facts(shown: &Value) -> Vec<Card> {
             let held = if took["held"] == Value::Bool(true) { "yes" } else { "no" };
             card.head(format!("it asked seen {}: {held}", quoted(key)));
         } else {
-            let at = took["at"].as_u64().unwrap_or_default() % 86_400;
-            let (service, h, m, s) = (name(&text(&took["service"])), at / 3600, at / 60 % 60, at % 60);
-            card.head(format!("it read {service}, at {h:02}:{m:02}:{s:02} UTC, with"));
+            let at = vejas_connector::clock::iso8601_utc(took["at"].as_u64().unwrap_or_default());
+            let at = at.trim_end_matches('Z').replace('T', " ");
+            card.head(format!("it read {}, at {at} UTC, with", name(&text(&took["service"]))));
             card.fact(&took["args"]);
             match took.get("answer") {
                 Some(answer) => {

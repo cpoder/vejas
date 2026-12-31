@@ -308,7 +308,8 @@ pub struct Meter {
     max: u64,
     /// The bytes of JSON the run's emits are sent as.
     emitted: usize,
-    /// Whether the run went past its budget: a `catch` does not take that.
+    /// Whether the run went past its budget, or was ended: a `catch` does not
+    /// take that.
     over: bool,
     /// What the run added to `pool`, in whole steps of [`SHARED_STEP`].
     shared: usize,
@@ -389,7 +390,7 @@ impl Meter {
         ))
     }
 
-    /// Whether the run went past its budget. It ends: a `catch` does not
+    /// Whether the run went past its budget, or was ended. A `catch` does not
     /// take that error, and any step after it would be refused as well.
     pub fn over(&self) -> bool {
         self.over
@@ -397,8 +398,14 @@ impl Meter {
 
     /// The run went past its budget, for `why`.
     pub fn refuse(&mut self, why: String) -> String {
-        self.over = true;
         note();
+        self.end(why)
+    }
+
+    /// The run ends there, for `why`, and no `catch` takes it: a refusal that
+    /// is about no bound.
+    pub fn end(&mut self, why: String) -> String {
+        self.over = true;
         why
     }
 

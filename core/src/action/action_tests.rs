@@ -81,7 +81,8 @@ impl World for Fake {
 
 /// A system, and a project with a tool `t` on it: `get` reads, `close` acts.
 /// A path with `fail` is refused, one with `long` answers 2,000 lines, one
-/// with `wide` a text of 600 KiB; any other says which request it is.
+/// with `wide` a text of 600 KiB, one with `deep` 100 lists one in the other
+/// and with `deeper` 125; any other says which request it is.
 pub(super) struct System {
     pub(super) stand: Stand,
     pub(super) root: PathBuf,
@@ -99,6 +100,8 @@ impl System {
                 _ if head.contains("cred") => json!({"password": "Tn19hush"}),
                 _ if head.contains("long") => json!({"list": vec![0; 2000]}),
                 _ if head.contains("wide") => json!({"text": "x".repeat(600 * 1024)}),
+                _ if head.contains("deeper") => return Some((200, nested(125))),
+                _ if head.contains("deep") => return Some((200, nested(100))),
                 _ => json!({ "n": n }),
             };
             Some((200, body.to_string()))
@@ -162,6 +165,11 @@ impl Drop for System {
     }
 }
 
+/// `n` lists, one in the other, as JSON.
+fn nested(n: usize) -> String {
+    format!("{}{}", "[".repeat(n), "]".repeat(n))
+}
+
 /// The status of an outcome, what its call came to, and the status that the
 /// system answered.
 fn came(outcome: &Outcome) -> (&'static str, Option<(Went, Option<u16>)>) {
@@ -176,10 +184,10 @@ fn a_preview_asks_each_read_once_and_the_act_never() {
     let system = System::new("action-preview", CLOSE);
     let asked = system.waits(json!({"ticket": 7}));
     assert_eq!((system.asked("GET"), system.asked("POST")), (1, 0));
-    assert_eq!(asked.shown["calls"], json!({"service": "close", "args": {"id": 7}}));
+    assert_eq!(asked.shown["calls"], json!({"service": "default:close", "args": {"id": 7}}));
     assert_eq!(asked.shown["sends"], json!([{"subject": "vx.closed", "payload": {"ticket": 7, "was": 0}, "key": "7"}]));
     assert_eq!(asked.shown["remembers"], json!([{"key": "close", "for": "7d"}]));
-    assert_eq!((&asked.shown["took"][0]["service"], &asked.shown["took"][0]["answer"]["body"]), (&json!("get"), &json!({"n": 0})));
+    assert_eq!((&asked.shown["took"][0]["service"], &asked.shown["took"][0]["answer"]["body"]), (&json!("default:get"), &json!({"n": 0})));
     assert_eq!(asked.shown["files"].as_array().unwrap().len(), 3, "{}", asked.shown);
     assert_eq!((asked.tool.as_str(), asked.file.as_str(), asked.about.as_str()), ("t", "flows/action_t.vjs", "about"));
     assert!(asked.id.starts_with("p-") && asked.trace_id.len() == 32, "{} {}", asked.id, asked.trace_id);
@@ -226,8 +234,8 @@ fn an_effect_that_the_card_would_hide_is_not_asked_and_its_value_is_not_said() {
         let system = System::new(&format!("action-hidden-{n}"), src);
         let (why, is_error) = system.answered(secret.clone());
         let expected = format!(
-            "{what} cannot be asked: {path} is a value that the card hides, and a person cannot approve what they \
-             cannot read. Put a secret in the settings of the service"
+            "{what} cannot be asked: {path} is not shown as it is, being masked or nested too deep, and a person cannot \
+             approve what they cannot read. A secret goes in the settings of the service"
         );
         assert_eq!((why.as_str(), is_error), (expected.as_str(), true), "{src}");
         assert_eq!(system.asked("POST"), 0);
@@ -244,7 +252,7 @@ fn effects_of_499_lines_are_asked_and_of_500_are_not() {
     let asked = system.waits(list(499 - around));
     let card = system.card(&asked);
     assert_eq!(card.lines().count(), 501, "{card}");
-    assert!(card.ends_with("\n@ and 2 more parts of what it read, in the trace of this run"), "{card}");
+    assert!(card.ends_with("\n@ and 2 more parts of what it read: read the proposal by its id (GET /proposals/{id})"), "{card}");
     let (why, is_error) = system.answered(list(500 - around));
     assert_eq!((why.as_str(), is_error), ("t is too big to read before approving it (501 lines): 500 lines and 64 KiB at most", true));
     let (why, _) = system.answered(json!({"list": ["x".repeat(MAX_BYTES)]}));
@@ -266,13 +274,13 @@ fn facts_are_put_in_order_while_the_card_has_room() {
     // each read cut at 40 lines takes 44: eleven fit, with the last line
     let card = card_of(1, vec![read(100); 30]);
     assert_eq!(card.matches("@ it read get").count(), 11, "{card}");
-    assert!(card.ends_with("\n@ and 19 more parts of what it read, in the trace of this run"), "{card}");
+    assert!(card.ends_with("\n@ and 19 more parts of what it read: read the proposal by its id (GET /proposals/{id})"), "{card}");
     assert!(card.lines().count() <= MAX_LINES + 1);
     // one that does not fit ends the facts, also before one that would
     let card = card_of(1, [vec![read(100); 11], vec![json!({"seen": "k", "held": true})]].concat());
     assert!(card.ends_with("\n@ it asked seen \"k\": yes"), "{card}");
     let card = card_of(1, [vec![read(100); 12], vec![json!({"seen": "k", "held": true})]].concat());
-    assert!(card.ends_with("\n@ and 2 more parts of what it read, in the trace of this run"), "{card}");
+    assert!(card.ends_with("\n@ and 2 more parts of what it read: read the proposal by its id (GET /proposals/{id})"), "{card}");
 }
 
 /// Whatever the effects take, the facts and their last line fit, also when the
@@ -291,7 +299,7 @@ fn the_facts_stay_within_the_lines() {
     let files: Vec<Value> = (0..FACT_LINES + 1).map(|n| json!({"path": format!("f{n}"), "sha256": "a"})).collect();
     let shown = json!({"calls": null, "sends": [], "remembers": [], "input": {}, "took": [], "files": files});
     let card = card(&shown).text("action", "t");
-    assert!(card.contains(" f39 a\n … 1 more lines, in the trace of this run\n@ the agent gave"), "{card}");
+    assert!(card.contains(" f39 a\n … 1 more line: read the proposal by its id (GET /proposals/{id})\n@ the agent gave"), "{card}");
 }
 
 #[test]
@@ -318,7 +326,7 @@ fn a_line_of_a_fact_is_cut_and_the_facts_stay_within_the_bytes() {
         assert!(card.len() <= MAX_BYTES, "{effect}: {}", card.len());
     }
     let (card, facts) = (card_of(MAX_BYTES - 120, vec![]), "@ files");
-    assert!(!card.contains(facts) && card.ends_with("@ and 2 more parts of what it read, in the trace of this run"), "{card}");
+    assert!(!card.contains(facts) && card.ends_with("@ and 2 more parts of what it read: read the proposal by its id (GET /proposals/{id})"), "{card}");
 }
 
 #[test]
@@ -326,16 +334,17 @@ fn a_long_read_is_cut_on_the_card_which_says_so() {
     let system = System::new("action-long", "o = invoke get(id: \"long\")\ninvoke close(id: 1)");
     let card = system.card(&*system.waits(json!({})));
     // 2,000 items, and the lines around them
-    assert!(card.ends_with("more lines, in the trace of this run"), "{card}");
+    assert!(card.ends_with("more lines: read the proposal by its id (GET /proposals/{id})"), "{card}");
     assert!(card.lines().count() < 100, "{card}");
-    assert!(card.contains("@ calls close, with\n+{\n+  \"id\": 1\n+}"), "{card}");
+    assert!(card.contains("@ calls default:close, with\n+{\n+  \"id\": 1\n+}"), "{card}");
 }
 
 #[test]
 fn a_run_that_read_too_much_is_not_kept() {
     let system = System::new("action-wide", "o = invoke get(id: \"wide\")\ninvoke close(id: 1)");
     let (why, is_error) = system.answered(json!({}));
-    assert!(is_error && why.starts_with("t read ") && why.ends_with("KiB, too much to keep until a person decides (512 KiB at most)"), "{why}");
+    let ends = " KiB to keep until a person decides, 512 KiB at most: what it read is kept twice, as it came and masked, so it may read some 250 KiB";
+    assert!(is_error && why.starts_with("t takes ") && why.ends_with(ends), "{why}");
 }
 
 /// The whole text of a card, which an approval names by its hash.
@@ -383,13 +392,13 @@ fn a_card_reads_so() {
  {{
    "ticket": 7
  }}
-@ it read crm:get, at 10:31:02 UTC, with
+@ it read crm:get, at 2027-01-15 10:31:02 UTC, with
  {{
    "id": 7
  }}
 @ it was answered{facts}
- … 12 more lines, in the trace of this run
-@ it read crm:list, at 00:00:00 UTC, with
+ … 12 more lines: read the proposal by its id (GET /proposals/{{id}})
+@ it read crm:list, at 1970-01-01 00:00:00 UTC, with
  {{}}
 @ it failed
  "crm:list: HTTP 503"
@@ -414,7 +423,7 @@ fn an_action_asks_the_act_once_and_no_read_then_sends_and_remembers() {
     assert!(trace_id.len() == 32 && trace_id != asked.trace_id, "{trace_id}");
     assert_eq!(
         outcome.json(),
-        json!({"status": "done", "call": {"service": "close", "went": "accepted", "status": 200, "error": null},
+        json!({"status": "done", "call": {"service": "default:close", "went": "accepted", "status": 200, "error": null},
                "answered": {"status": 200, "body": "{}"}, "error": null, "sent": ["vx.closed"], "not_sent": [], "unconfirmed": [],
                "remembered": ["close"], "not_remembered": [], "trace_id": trace_id})
     );
@@ -750,7 +759,7 @@ fn what_the_call_came_to_is_in_the_outcome_caught_or_not() {
             let ran_well = caught || why.is_empty();
             let holds = [
                 outcome["status"] == status,
-                call["service"] == "close" && call["went"] == went && call["status"] == answered,
+                call["service"] == "default:close" && call["went"] == went && call["status"] == answered,
                 call["error"].as_str().map(|e| e.starts_with(why)) == (!why.is_empty()).then_some(true),
                 // the tool's own answer, and its own error, are as they were
                 outcome["answered"]["status"] == if ran_well { json!(200) } else { Value::Null },
@@ -792,7 +801,7 @@ fn a_run_that_fails_after_its_call_says_that_it_was_made() {
     let system = System::new("action-late", "emit \"vx.a\", {a: 1}\nremember \"k\" for \"1d\"\ninvoke close(id: 1)\nx = 1 / 0");
     let outcome = system.perform(&*system.waits(json!({}))).json();
     assert_eq!(outcome["status"], "failed", "{outcome}");
-    assert_eq!(outcome["call"], json!({"service": "close", "went": "accepted", "status": 200, "error": null}));
+    assert_eq!(outcome["call"], json!({"service": "default:close", "went": "accepted", "status": 200, "error": null}));
     assert_eq!((&outcome["not_sent"], &outcome["not_remembered"]), (&json!(["vx.a"]), &json!(["k"])));
     assert!(outcome["error"].as_str().is_some_and(|e| !e.contains("nothing was made")), "{outcome}");
 }
@@ -845,6 +854,112 @@ fn a_call_that_cannot_be_made_is_not_asked_for() {
         let outcome = system.perform(&asked).json();
         assert_eq!((&outcome["status"], system.asked("POST")), (&json!("done"), 1), "{outcome}");
     }
+}
+
+/// Two packages have a service of the same name: the card, the outcome and the
+/// record say which one acts, and which one was read.
+#[test]
+fn a_service_is_named_with_its_package() {
+    let system = System::new("action-packages", "invoke bank:wrap(id: 1)");
+    let read = fs::read_to_string(system.root.join("services/get.vjs")).unwrap();
+    let act = fs::read_to_string(system.root.join("services/close.vjs")).unwrap();
+    for package in ["bank", "crm"] {
+        let services = system.root.join(format!("packages/{package}/services"));
+        fs::create_dir_all(&services).unwrap();
+        fs::write(system.root.join(format!("packages/{package}/package.vjs")), "EXPORTS = [\"wrap\"]\n").unwrap();
+        fs::write(services.join("look.vjs"), &read).unwrap();
+        fs::write(services.join("send.vjs"), &act).unwrap();
+        fs::write(services.join("wrap.vjs"), "o = invoke look(id: event.id)\ninvoke send(id: event.id)\n").unwrap();
+    }
+    let asked = system.waits(json!({}));
+    assert_eq!((&asked.shown["calls"]["service"], &asked.shown["took"][0]["service"]), (&json!("bank:send"), &json!("bank:look")));
+    let card = system.card(&asked);
+    assert!(card.contains("@ calls bank:send, with\n") && card.contains("@ after bank:send it reads and answers"), "{card}");
+    assert!(card.contains("@ it read bank:look, at "), "{card}");
+    let outcome = system.perform(&asked).json();
+    assert_eq!((&outcome["call"]["service"], &outcome["status"]), (&json!("bank:send"), &json!("done")), "{outcome}");
+}
+
+/// The action has its id and its time before its preview: both runs are given
+/// them, and a service can send the id for a system to know a call by.
+#[test]
+fn an_action_is_given_its_id_and_its_time() {
+    let system = System::new("action-envelope", "invoke close(id: envelope.id, body: {at: envelope.time})\nrespond 200, {id: envelope.id, at: envelope.time}");
+    let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+    let before = now();
+    let asked = system.waits(json!({}));
+    let args = &asked.shown["calls"]["args"];
+    assert_eq!(args["id"], json!(asked.id));
+    let at = args["body"]["at"].as_u64().unwrap();
+    assert!((before..=now()).contains(&at), "{before} {at}");
+    let outcome = system.perform(&asked);
+    assert_eq!(came(&outcome).0, "done", "{:?}", outcome.error);
+    assert_eq!(outcome.answered, Some((200, json!({"at": at, "id": asked.id}).to_string())));
+    assert!(system.stand.heads()[0].starts_with(&format!("POST /x/{} ", asked.id)), "{:?}", system.stand.heads());
+    let other = system.waits(json!({}));
+    assert_ne!(other.shown["calls"]["args"]["id"], json!(asked.id));
+}
+
+/// What is kept of a preview is read again when a person decides: one that
+/// could not be is not asked.
+#[test]
+fn an_answer_nested_too_deep_to_be_kept_is_not_asked() {
+    let of = |id: &str| System::new(&format!("action-{id}"), &format!("o = invoke get(id: \"{id}\")\ninvoke close(id: 1)"));
+    let system = of("deeper");
+    let why = "t read an answer nested too deep to keep until a person decides";
+    assert_eq!(system.answered(json!({})), (why.to_string(), true));
+    let system = of("deep");
+    assert_eq!(system.perform(&*system.waits(json!({}))).status(), "done");
+}
+
+/// The masks write a text that is JSON anew: the same document hides nothing,
+/// and the card lists the text as it is sent.
+#[test]
+fn a_json_text_in_an_effect_is_asked_as_it_is_sent() {
+    let system = System::new("action-json-text", "emit \"vx.a\", {text: event.text}\ninvoke close(id: 1, body: {text: event.text})");
+    for text in ["{\"a\": 1}", "[1, 2]", "{\"b\": 1, \"a\" : [ 1 ]}", "{\"a\": 1", "[1, "] {
+        let asked = system.waits(json!({"text": text}));
+        assert_eq!(asked.shown["sends"][0]["payload"], json!({"text": text}));
+        assert_eq!(asked.shown["calls"]["args"]["body"], json!({"text": text}));
+        assert!(system.card(&asked).contains(&format!("+  \"text\": {}\n", json!(text))), "{}", system.card(&asked));
+        assert_eq!(system.perform(&asked).status(), "done", "{text}");
+    }
+    for text in ["{\"password\": \"Wq71hush\"}", "{\"a\": 1, \"password\": \"Wq71hush\""] {
+        let (why, is_error) = system.answered(json!({"text": text}));
+        assert!(is_error && why.starts_with("t: close cannot be asked: args.body.text is not shown as it is, "), "{why}");
+        assert!(!why.contains("Wq71hush"), "{why}");
+    }
+}
+
+/// An effect that the masks cut for its depth is refused in the same words.
+#[test]
+fn an_effect_nested_too_deep_to_be_shown_is_not_asked() {
+    let system = System::new("action-deep-effect", "emit \"vx.a\", event.list");
+    let list: Value = serde_json::from_str(&nested(110)).unwrap();
+    let (why, is_error) = system.answered(json!({ "list": list }));
+    let ends = " is not shown as it is, being masked or nested too deep, and a person cannot approve what they cannot read. \
+                A secret goes in the settings of the service";
+    assert!(is_error && why.starts_with("t cannot be asked: sends[0].payload") && why.ends_with(ends), "{why}");
+}
+
+/// The trace of the agent's calls says which of them a bound stopped: a
+/// preview that stops at its call is none, nor is an action that differs.
+#[test]
+fn a_run_that_stops_at_its_call_is_past_no_budget() {
+    let system = System::new("action-noted", &format!("{CLOSE}\nif event.again:\n    invoke close(id: 9)\nend"));
+    crate::budget::noted();
+    let asked = system.waits(json!({"ticket": 7, "again": true}));
+    assert!(!crate::budget::noted(), "the stop at the call");
+    let outcome = system.perform(&asked);
+    assert_eq!(outcome.error.as_deref(), Some("a run acts once: close is not called"));
+    assert!(!crate::budget::noted(), "the second call");
+    let mut other = system.waits(json!({"ticket": 7}));
+    other.input = json!({"ticket": 8});
+    assert!(system.perform(&other).error.unwrap().starts_with("the run does not go as its preview went"));
+    assert!(!crate::budget::noted(), "the other way");
+    let ids = vec!["1"; 21].join(", ");
+    let many = System::new("action-noted-many", &format!("for i in [{ids}]:\n    o = invoke get(id: i)\nend\ninvoke close(id: 1)"));
+    assert!(many.answered(json!({})).0.contains("VEJAS_TOOL_CALLS_MAX") && crate::budget::noted());
 }
 
 const THREE: &str = "emit \"vx.a\", {a: 1}\nemit \"vx.b\", {a: 2}\nemit \"vx.c\", {a: 3}\nremember \"k\" for \"1d\"";

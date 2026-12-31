@@ -67,7 +67,7 @@ pub(crate) fn masked(record: &Value) -> Value {
 /// the masks' marks, since a document keeps one of two entries of a key. One
 /// that is JSON left open is written anew too: two texts that do not read
 /// are compared without their white space.
-fn reads_the_same(value: &Value, shown: &Value) -> bool {
+pub(crate) fn reads_the_same(value: &Value, shown: &Value) -> bool {
     match (value, shown) {
         (Value::String(a), Value::String(b)) if a != b => {
             let marks = |s: &str| s.matches(MASKED).count() + s.matches("<secret>").count();

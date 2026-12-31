@@ -290,7 +290,7 @@ ID=$(echo "$got" | get action)
 [ "$(echo "$got" | get status)" = pending ] && [ "$(echo "$got" | get read_it_with)" = vejas_proposals ] \
   && ok "it answers an action that is pending" || ko "$got"
 preview=$(echo "$got" | get preview)
-echo "$preview" | matches -F 'calls close, with' && echo "$preview" | matches -F 'then sends vx.tools.closed' \
+echo "$preview" | matches -F 'calls default:close, with' && echo "$preview" | matches -F 'then sends vx.tools.closed' \
   && echo "$preview" | matches -F 'then remembers "closed" for 1d' \
   && ! echo "$preview" | matches -F "$MARK" && ok "its card lists the call, the message and the mark, masked" || ko "$preview"
 [ "$(posted hold-1)" = 0 ] && ! grep -qF '"was"' "$S/out" && [ "$(asked ticket)" = $((reads + 1)) ] \

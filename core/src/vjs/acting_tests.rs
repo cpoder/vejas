@@ -155,7 +155,7 @@ fn a_preview_reads_and_stops_and_its_action_acts_once_on_the_same_reads() {
     let src = "a = invoke get(id: 1)\ns = seen(\"k\")\nemit \"vx.a\", {n: a.body.n, s: s}\nremember \"m\" for \"1d\"\n\
                o = invoke close(id: 2)\nb = invoke get(id: 3)\nt = seen(\"later\")\n";
     let card = system.preview(src).unwrap();
-    assert_eq!(card.act.as_deref(), Some("close {\"id\":2}"));
+    assert_eq!(card.act.as_deref(), Some("default:close {\"id\":2}"));
     assert_eq!((system.asked("GET"), system.asked("POST")), (1, 0));
     assert_eq!((card.sent.clone(), card.remembered.clone()), (vec![("vx.a".into(), json!({"n": 0, "s": true}))], vec!["m".into()]));
     // the memory says otherwise now; the action takes what the preview took
@@ -268,7 +268,7 @@ fn the_act_beside_an_effect_or_in_the_answer_is_asked() {
     ];
     for (n, src) in rows.into_iter().enumerate() {
         let card = system.preview(src).unwrap();
-        assert_eq!((card.act.as_deref(), system.asked("POST")), (Some("close {\"id\":1}"), n), "{src}");
+        assert_eq!((card.act.as_deref(), system.asked("POST")), (Some("default:close {\"id\":1}"), n), "{src}");
         assert_eq!((system.act(&card, src).ran, system.asked("POST")), (Ok(()), n + 1), "{src}");
     }
     let _ = fs::remove_dir_all(&system.root);
@@ -311,7 +311,7 @@ fn a_preview_stops_wherever_the_call_is_and_holds_what_came_before() {
     for (src, sent) in rows {
         let card = system.preview(src).unwrap();
         assert_eq!(subjects(&card.sent), sent, "{src}");
-        assert_eq!(card.act.as_deref(), Some("close {\"id\":1}"), "{src}");
+        assert_eq!(card.act.as_deref(), Some("default:close {\"id\":1}"), "{src}");
     }
     let card = system.preview("invoke outer()\n").unwrap();
     assert_eq!(card.remembered, ["outer"]);

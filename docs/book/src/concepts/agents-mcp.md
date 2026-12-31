@@ -98,7 +98,10 @@ else.**
    ([what the card shows](../guides/governed-mode.md#actions-a-tool-that-acts)).
 4. Approved, the action runs on the arguments and on what the preview read. It
    makes its call, once, then sends its messages and writes its `remember`
-   marks. Nothing runs it a second time.
+   marks. Nothing runs it a second time. Both runs read the action's id in
+   `envelope.id`, and in `envelope.time` when it was asked: sent in the URL or
+   the body, as in `invoke close(id: event.ticket, body: {request: envelope.id})`,
+   the id lets the system know a request that it already took.
 5. The agent reads what became of it with `vejas_proposals` and the action's
    `id`: its `status` is `pending`, `running`, `done`, `failed`, `rejected`,
    `expired` or `unknown`, and `outcome` says what was made, what the system

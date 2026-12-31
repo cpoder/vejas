@@ -297,7 +297,7 @@ fn an_approved_action_is_made_once_and_the_queue_and_the_audit_say_so() {
     let running = bench.audited("proposal-running");
     assert_eq!((&running["actor"], &running["proposal"], &running["tool"]), (&json!("ana"), &json!(id), &json!("t")));
     assert_eq!(running["diff_sha256"], bench.sha(&id).as_str());
-    assert_eq!(running["calls"]["service"], "close");
+    assert_eq!(running["calls"]["service"], "default:close");
     assert_eq!(running["sends"][0]["subject"], "vx.closed");
     assert_eq!(running["file"], "flows/action_t.vjs");
     for part in ["write", "version", "baseline", "remembers", "trace_id", "claimed_on"] {
