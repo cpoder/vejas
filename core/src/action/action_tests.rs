@@ -91,12 +91,12 @@ impl System {
         let reads = stand.service("READS = true\n");
         let acts = stand.service("").replace("\"GET\"", "\"POST\"");
         let flow = format!("tool \"t\"\n{src}\n");
-        let root = workspace(name, &[("services/get.vjs", &reads), ("services/close.vjs", &acts), ("flows/t.vjs", &flow)]);
+        let root = workspace(name, &[("services/get.vjs", &reads), ("services/close.vjs", &acts), ("flows/action_t.vjs", &flow)]);
         System { stand, root, world: Fake::default() }
     }
 
     fn tool(&self) -> Checked {
-        match check_tool(&self.root, &self.root.join("flows/t.vjs").display().to_string()) {
+        match check_tool(&self.root, &self.root.join("flows/action_t.vjs").display().to_string()) {
             Ok(Tool::Acts(_, tool)) => tool,
             Ok(Tool::Reads(tool)) => tool,
             Err(why) => panic!("{why}"),
@@ -160,7 +160,7 @@ fn a_preview_asks_each_read_once_and_the_act_never() {
     assert_eq!(asked.shown["remembers"], json!([{"key": "close", "for": "7d"}]));
     assert_eq!((&asked.shown["took"][0]["service"], &asked.shown["took"][0]["answer"]["body"]), (&json!("get"), &json!({"n": 0})));
     assert_eq!(asked.shown["files"].as_array().unwrap().len(), 3, "{}", asked.shown);
-    assert_eq!((asked.tool.as_str(), asked.file.as_str(), asked.about.as_str()), ("t", "flows/t.vjs", "about"));
+    assert_eq!((asked.tool.as_str(), asked.file.as_str(), asked.about.as_str()), ("t", "flows/action_t.vjs", "about"));
     assert!(asked.id.starts_with("p-") && asked.trace_id.len() == 32, "{} {}", asked.id, asked.trace_id);
     let text = asked.json().to_string();
     let back = Asked::read(&serde_json::from_str(&text).unwrap()).unwrap();

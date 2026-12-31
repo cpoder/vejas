@@ -657,4 +657,4 @@ fn perform_in(world: &impl World, root: &Path, tool: Checked, asked: &Asked) -> 
 }
 
 #[cfg(test)]
-mod tests;
+mod action_tests;
