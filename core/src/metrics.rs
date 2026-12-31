@@ -507,6 +507,12 @@ pub fn render(gauges: &[Gauge]) -> String {
     out.push_str("# TYPE vejas_runs_refused_total counter\n");
     out.push_str(&format!("vejas_runs_refused_total {}\n", crate::budget::runs_refused()));
 
+    if let Some(end) = crate::tls::certificate_end() {
+        out.push_str("# HELP vejas_tls_certificate_end_timestamp_seconds When the certificate served ends.\n");
+        out.push_str("# TYPE vejas_tls_certificate_end_timestamp_seconds gauge\n");
+        out.push_str(&format!("vejas_tls_certificate_end_timestamp_seconds {end}\n"));
+    }
+
     out.push_str("# HELP vejas_units Supervised units by kind.\n");
     out.push_str("# TYPE vejas_units gauge\n");
     for kind in ["flow", "connector", "detect"] {

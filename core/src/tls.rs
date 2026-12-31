@@ -3,7 +3,7 @@
 //! 1.2 and 1.3 and nothing else. A certificate that is renewed is taken with no
 //! restart: the files are looked at once a minute and at each reload. With
 //! `VEJAS_TLS_CLIENT_CA_FILE` every client presents a certificate of one of its
-//! authorities.
+//! authorities. The log and `/metrics` say when the certificate served ends.
 
 use std::ffi::OsString;
 use std::net::SocketAddr;
@@ -18,12 +18,20 @@ use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::{RootCertStore, ServerConfig};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use varpulis_engine::{DateTime, Utc};
 
 const CERT: &str = "VEJAS_TLS_CERT_FILE";
 const KEY: &str = "VEJAS_TLS_KEY_FILE";
 const CLIENT_CA: &str = "VEJAS_TLS_CLIENT_CA_FILE";
 
 const LOOK_EVERY: Duration = Duration::from_secs(60);
+const SAY_END_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// Near its end: this many seconds left or less, and a fifth of its life or
+/// less, so that a short-lived one is not said from its first hour.
+const NEAR_END: i64 = 14 * 24 * 60 * 60;
+
+/// From when and until when a certificate holds.
+type Validity = (DateTime<Utc>, DateTime<Utc>);
 
 /// The files the settings name.
 struct Files {
@@ -60,6 +68,106 @@ struct Look {
     at: Instant,
     /// Why what the files hold now is not served, and whether it was said.
     kept: Option<(String, bool)>,
+    /// The dates of the certificate served, when they could be read.
+    validity: Option<Validity>,
+    /// The line on its end that was said last, and when.
+    end_said: Option<(Instant, String)>,
+}
+
+impl Look {
+    fn new(held: Contents) -> Look {
+        let validity = validity_of(&held.cert);
+        Look { held, at: Instant::now(), kept: None, validity, end_said: None }
+    }
+
+    /// The line on the end of the certificate served, when one is due: once a
+    /// day, and at once when it says something else.
+    fn end_due(&mut self, now: DateTime<Utc>, at: Instant) -> Option<String> {
+        let line = end_line(self.validity?, now)?;
+        let said = self.end_said.as_ref();
+        if said.is_some_and(|(when, was)| *was == line && at.duration_since(*when) < SAY_END_EVERY) {
+            return None;
+        }
+        self.end_said = Some((at, line.clone()));
+        Some(line)
+    }
+}
+
+fn end_line((begins, ends): Validity, now: DateTime<Utc>) -> Option<String> {
+    let date = |at: DateTime<Utc>| at.format("%Y-%m-%d %H:%M UTC");
+    let left = ends.timestamp() - now.timestamp();
+    let life = ends.timestamp() - begins.timestamp();
+    if now < begins {
+        Some(format!("TLS: the certificate served begins on {}: clients refuse it until then", date(begins)))
+    } else if left < 0 {
+        Some(format!("TLS: the certificate served ended on {}: clients refuse it", date(ends)))
+    } else if left <= NEAR_END && left.saturating_mul(5) <= life {
+        Some(format!(
+            "TLS: the certificate served ends on {}: write the next one over {CERT} and {KEY}",
+            date(ends)
+        ))
+    } else {
+        None
+    }
+}
+
+/// The DER element at the head of `der`: its tag, what it holds and what
+/// follows it.
+fn element(der: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = der.split_first()?;
+    let (&first, mut rest) = rest.split_first()?;
+    let mut length = usize::from(first);
+    if first >= 0x80 {
+        let bytes = usize::from(first & 0x7f);
+        if !(1..=4).contains(&bytes) {
+            return None;
+        }
+        length = rest.get(..bytes)?.iter().fold(0, |length, &b| length << 8 | usize::from(b));
+        rest = &rest[bytes..];
+    }
+    Some((tag, rest.get(..length)?, &rest[length..]))
+}
+
+/// A UTCTime or a GeneralizedTime, as certificates write them.
+fn time(tag: u8, held: &[u8]) -> Option<DateTime<Utc>> {
+    let digits = std::str::from_utf8(held.strip_suffix(b"Z")?).ok()?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let century = match (tag, digits.len()) {
+        (0x17, 12) if digits < "50" => "20",
+        (0x17, 12) => "19",
+        (0x18, 14) => "",
+        _ => return None,
+    };
+    let at = DateTime::parse_from_str(&format!("{century}{digits}+0000"), "%Y%m%d%H%M%S%z").ok()?;
+    Some(at.into())
+}
+
+/// The validity of a certificate: a walk of its DER as far as that, `None` on
+/// anything unexpected.
+fn validity(der: &[u8]) -> Option<Validity> {
+    let sequence = |der| element(der).filter(|(tag, ..)| *tag == 0x30);
+    let (_, certificate, _) = sequence(der)?;
+    let (_, mut rest, _) = sequence(certificate)?;
+    // the version, when there is one
+    if rest.first() == Some(&0xa0) {
+        rest = element(rest)?.2;
+    }
+    // the serial number, the signature's algorithm and the issuer
+    for _ in 0..3 {
+        rest = element(rest)?.2;
+    }
+    let (_, dates, _) = sequence(rest)?;
+    let (tag, from, rest) = element(dates)?;
+    let begins = time(tag, from)?;
+    let (tag, until, _) = element(rest)?;
+    Some((begins, time(tag, until)?))
+}
+
+/// The validity of the first certificate of a PEM file.
+fn validity_of(pem: &[u8]) -> Option<Validity> {
+    validity(&CertificateDer::pem_slice_iter(pem).next()?.ok()?)
 }
 
 impl Listener {
@@ -84,6 +192,9 @@ impl Listener {
                 *self.current.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(config);
                 let pair = (held.cert != look.held.cert || held.key != look.held.key)
                     .then_some("TLS: a new certificate is served");
+                if pair.is_some() {
+                    (look.validity, look.end_said) = (validity_of(&held.cert), None);
+                }
                 // The configuration FIRST (above), then the epoch: an accept
                 // reads them the other way round, so no connection made under
                 // the former authorities ever counts as a new one.
@@ -113,11 +224,18 @@ impl Listener {
             if let Some(line) = self.look(&mut look) {
                 eprintln!("[vejas] {line}");
             }
+            say_end(&mut look);
         }
     }
 }
 
 static LISTENER: OnceLock<Listener> = OnceLock::new();
+
+fn say_end(look: &mut Look) {
+    if let Some(line) = look.end_due(Utc::now(), Instant::now()) {
+        eprintln!("[vejas] {line}");
+    }
+}
 
 /// The clients refused for their certificate that no line has said yet.
 struct Refusals {
@@ -265,7 +383,7 @@ fn listener_of(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Listener
     let Some(files) = settings(env)? else { return Ok(None) };
     let held = read(&files)?;
     let current = Arc::new(RwLock::new(Arc::new(config(&files, &held)?)));
-    let look = Mutex::new(Look { held, at: Instant::now(), kept: None });
+    let look = Mutex::new(Look::new(held));
     Ok(Some(Listener { files, current, epoch: Arc::default(), look }))
 }
 
@@ -275,6 +393,7 @@ fn listener_of(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Listener
 pub(crate) fn start_or_exit() {
     match listener_of(|name| std::env::var_os(name)) {
         Ok(Some(listener)) => {
+            say_end(&mut listener.look.lock().unwrap_or_else(PoisonError::into_inner));
             let _ = LISTENER.set(listener);
         }
         Ok(None) => {}
@@ -304,6 +423,12 @@ pub(crate) fn look_if_due() {
 /// What the HTTP server is given.
 pub(crate) fn listener() -> Option<tiny_http::SslConfig> {
     LISTENER.get().map(Listener::ssl)
+}
+
+/// When the certificate served ends, in seconds since 1970; none in clear.
+pub(crate) fn certificate_end() -> Option<i64> {
+    let look = LISTENER.get()?.look.lock().unwrap_or_else(PoisonError::into_inner);
+    look.validity.map(|(_, ends)| ends.timestamp())
 }
 
 pub(crate) fn scheme() -> &'static str {
@@ -689,6 +814,82 @@ mod tests {
                 assert_eq!(kinds, [Full, second], "{version:?}, authorities: {}", authorities.is_some());
             }
         }
+    }
+
+    fn at(rfc3339: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(rfc3339).unwrap().into()
+    }
+
+    /// A span of that many seconds, as dates take one.
+    fn span(seconds: i64) -> std::time::Duration {
+        std::time::Duration::from_secs(seconds as u64)
+    }
+
+    #[test]
+    fn the_validity_of_a_certificate_is_read_from_its_der() {
+        // UTCTime both, then a UTCTime and a GeneralizedTime past 2049
+        assert_eq!(
+            validity(&chain("ended.pem")[0]),
+            Some((at("2020-01-01T00:00:00Z"), at("2020-01-08T00:00:00Z")))
+        );
+        for pair in ["server.pem", "rsa.pem"] {
+            let (begins, ends) = validity(&chain(pair)[0]).unwrap();
+            assert!(begins > at("2026-01-01T00:00:00Z") && begins < at("2050-01-01T00:00:00Z"), "{begins}");
+            assert_eq!((ends - begins).num_days(), 36500, "{pair}");
+        }
+        let whole = chain("rsa.pem").remove(0);
+        for cut in 0..whole.len() {
+            assert_eq!(validity(&whole[..cut]), None, "cut at {cut}");
+        }
+        assert_eq!(time(0x17, b"500101000000Z"), Some(at("1950-01-01T00:00:00Z")));
+        assert_eq!(time(0x17, b"491231235959Z"), Some(at("2049-12-31T23:59:59Z")));
+        assert_eq!(time(0x18, b"20500101000000Z"), Some(at("2050-01-01T00:00:00Z")));
+        for bad in [&b"200101000000"[..], b"2001010000Z", b"+00101000000Z", b"201301000000Z"] {
+            assert_eq!(time(0x17, bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_end_of_the_certificate_is_said_when_it_is_due() {
+        let (day, second) = (span(24 * 60 * 60), span(1));
+        let (begins, ends) = (at("2030-01-01T00:00:00Z"), at("2031-01-01T00:00:00Z"));
+        let line = |now| end_line((begins, ends), now);
+        assert_eq!(
+            line(begins - second),
+            Some("TLS: the certificate served begins on 2030-01-01 00:00 UTC: clients refuse it until then".into())
+        );
+        assert_eq!(line(begins), None);
+        assert_eq!(line(ends - day * 14 - second), None);
+        let near = "TLS: the certificate served ends on 2031-01-01 00:00 UTC: write the next one over \
+                    VEJAS_TLS_CERT_FILE and VEJAS_TLS_KEY_FILE";
+        assert_eq!(line(ends - day * 14), Some(near.into()));
+        assert_eq!(line(ends), Some(near.into()));
+        assert_eq!(
+            line(ends + second),
+            Some("TLS: the certificate served ended on 2031-01-01 00:00 UTC: clients refuse it".into())
+        );
+        // a life of seven days: its last fifth
+        let short = (begins, begins + day * 7);
+        let fifth = span(7 * 24 * 60 * 60 / 5);
+        assert_eq!(end_line(short, short.1 - fifth - second), None);
+        assert!(end_line(short, short.1 - fifth).is_some());
+
+        // once a day, and at once when there is something else to say
+        let held = read(&settings(|name| match name {
+            CERT => Some(test_file("ended.pem").into()),
+            KEY => Some(test_file("ended-key.pem").into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap())
+        .unwrap();
+        let mut look = Look::new(held);
+        let start = Instant::now();
+        let now = at("2020-01-07T00:00:00Z");
+        assert!(look.end_due(now, start).unwrap().contains(" ends on "));
+        assert_eq!(look.end_due(now, start + SAY_END_EVERY - Duration::from_secs(1)), None);
+        assert!(look.end_due(now, start + SAY_END_EVERY).is_some());
+        assert!(look.end_due(now + day * 2, start + SAY_END_EVERY).unwrap().contains(" ended on "));
     }
 
     #[test]

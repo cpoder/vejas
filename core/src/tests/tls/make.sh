@@ -28,4 +28,13 @@ ec client-key.pem && leaf client client-ca 'a test client' "$client"
 # a client of an authority the runtime is not given
 ec stranger-ca-key.pem && authority stranger-ca 'another authority'
 ec stranger-key.pem && leaf stranger stranger-ca 'a stranger' "$client"
+# a pair whose certificate has ended, signed by itself: a life of seven days in
+# 2020, its two dates UTCTime (the others end after 2049: GeneralizedTime)
+ec ended-key.pem
+openssl req -new -key ended-key.pem -subj /CN=localhost -out leaf.csr
+printf '[ca]\ndefault_ca=c\n[c]\ndatabase=index\nnew_certs_dir=.\nserial=serial\ndefault_md=sha256\npolicy=p\nx509_extensions=e\n[p]\ncommonName=supplied\n[e]\n%s\n' "$server" >ca.cnf
+: >index && echo 01 >serial
+openssl ca -batch -notext -config ca.cnf -selfsign -keyfile ended-key.pem \
+  -startdate 200101000000Z -enddate 200108000000Z -in leaf.csr -out ended.pem
+rm leaf.csr ca.cnf index* serial* 01.pem
 rm ca-key.pem client-ca-key.pem stranger-ca-key.pem

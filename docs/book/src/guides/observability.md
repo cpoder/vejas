@@ -63,6 +63,7 @@ The runtime:
 - `vejas_runs_refused_total`: runs refused for what the runs hold together.
 - `vejas_http_requests_failed_total`: requests of the panel and API server that stopped on an error of the runtime.
 - `vejas_agent_calls_total{outcome}`: calls on the agent's credential, by what became of them.
+- `vejas_tls_certificate_end_timestamp_seconds`: when the certificate the runtime serves ends, in seconds since 1970; absent when it speaks in clear.
 
 Units:
 
@@ -733,6 +734,16 @@ memory of large messages once they have passed.
           for: 2m
           annotations:
             summary: "{{ $labels.unit }} is stopped"
+  ```
+
+- With [TLS](protected-deployment.md#without-a-proxy), a rule on the
+  certificate's end, here ten days ahead:
+
+  ```yaml
+  - alert: VejasCertificateEnding
+    expr: vejas_tls_certificate_end_timestamp_seconds - time() < 10 * 86400
+    annotations:
+      summary: "the certificate Vejas serves ends within ten days"
   ```
 
 - A source's events count in `vejas_events_processed_total{unit,result}`,
