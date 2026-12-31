@@ -51,7 +51,6 @@ pub(crate) enum Files {
     /// From the disk, once each, kept for the runs that follow the check.
     Gathering(Snapshot),
     /// From what was checked, and never the disk.
-    #[cfg_attr(not(test), allow(dead_code))] // a run on what was checked
     Checked(Arc<Snapshot>),
 }
 
@@ -123,7 +122,9 @@ impl Walk {
 
     // As on `Program::writes_bus`: the matches name every variant (no `_`), so
     // that a new statement or expression does not compile until it is judged
-    // here. A new primitive with an effect is classified here too.
+    // here. A new primitive with an effect is classified here too, and in the
+    // engine of a tool that reads (`vjs.rs`, `Calls::Reads`), which refuses it
+    // during the run.
     fn block(&mut self, file: &str, block: &Block) {
         for (line, stmt) in block.numbered() {
             match stmt {

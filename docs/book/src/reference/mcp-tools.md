@@ -56,6 +56,9 @@ served. The runtime says why at start, and so does a call of the name.
 `tools/list` marks each of them with `annotations.readOnlyHint`: true when its
 code and every service it can call only read
 ([tools that only read](../concepts/agents-mcp.md#tools-that-only-read)).
+A call of a tool that only reads runs it and answers the body of its
+`respond`; a call of one that acts answers what it would emit, and sends
+nothing.
 
 `vejas_new_flow` and `vejas_new_connector` are listed only where an agent CLI
 is installed (`VEJAS_AGENT_CMD`). The program has 5 minutes to answer: past
@@ -184,7 +187,7 @@ Send an IDoc INTO SAP via transactional RFC, once for one `tid`. `control` is th
 
 ## `vejas_trace`
 
-What happened to one business event, end to end, from the trace record (ADR-0034). With `trace_id` (32 hex digits, as /events, vejas_events and every dead letter give it): the hops the event went through, in the order they started (200 and 1 MB at most: those that failed, then the first and the last; `hops_in_record`, `not_shown` and `failed` count them all, and `read` says where the reading of a longer trace stopped), each with unit, subject, delivery attempt, flow version, the subjects it emitted, the payload it received (credential-named keys masked, vault values taken out), the statements each flow ran with their line of code, a sink's downstream answer, the error and whether it was dead-lettered. With `search` instead (an order number, a customer id, any text): the latest traces whose payloads, subjects, units or errors mention it, newest first; read one of them by its trace_id. `ok`, `error` and `failed` (the unit) of each are those of its whole event, `found` says how many events mention the text, whatever `limit` is, and `cut` how many of the hops read carried a long message, of which the record keeps the first 2 KB: what comes after is not searched. `unread` counts the hops of the traces listed that were not read: an event that failed there still shows `ok`. Answer from the record, not from a guess.
+What happened to one business event, end to end, from the trace record (ADR-0034). With `trace_id` (32 hex digits, as /events, vejas_events and every dead letter give it): the hops the event went through, in the order they started (200 and 1 MB at most: those that failed, then the first and the last; `hops_in_record`, `not_shown` and `failed` count them all, and `read` says where the reading of a longer trace stopped), each with unit, subject, delivery attempt, flow version, the subjects it emitted, the payload it received (credential-named keys masked, vault values taken out), the statements each flow ran with their line of code, a sink's downstream answer, the error and whether it was dead-lettered. With `search` instead (an order number, a customer id, any text): the latest traces whose payloads, subjects, units or errors mention it (a tool's run also by the tool's name and by its caller's trace id), newest first; read one of them by its trace_id. `ok`, `error` and `failed` (the unit) of each are those of its whole event, `found` says how many events mention the text, whatever `limit` is, and `cut` how many of the hops read carried a long message, of which the record keeps the first 2 KB: what comes after is not searched. `unread` counts the hops of the traces listed that were not read: an event that failed there still shows `ok`. Answer from the record, not from a guess.
 
 ## `vejas_dlq`
 

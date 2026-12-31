@@ -106,10 +106,13 @@ nothing else:
   `vejas_drivers`, `vejas_secrets` (statuses, never values), `vejas_trace`,
   `vejas_dlq`, `vejas_propose`, `vejas_proposals`, and `sap_list` and
   `sap_describe`, which read the remote system's catalog. A tool a flow
-  declares (`tool "…"`) runs in shadow, a dry run. It lives in a file the
-  runtime runs: a file of a disabled package, or whose name starts with
-  `_`, gives no tool. When two files give one name, neither is served, and
-  a call names both ([MCP tools](../reference/mcp-tools.md)).
+  declares (`tool "…"`) that only reads
+  [runs, and is recorded](../concepts/agents-mcp.md#a-call-of-a-tool-that-reads):
+  with the trace record off it is refused. One that acts runs in shadow, a dry
+  run. A tool lives in a file the runtime runs: a file of a disabled package,
+  or whose name starts with `_`, gives no tool. When two files give one name,
+  neither is served, and a call names both
+  ([MCP tools](../reference/mcp-tools.md)).
 - **Proposed instead:** the tools that change a literal
   (`vejas_set_literal`, `vejas_rollback_literal`) answer:
 
