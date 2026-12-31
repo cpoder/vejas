@@ -5899,9 +5899,8 @@ pub(crate) mod live {
         let js = bus.jetstream();
         js.add_stream(&StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
         for subject in ["t.a", "t.b", "t.c", "t.a", "t.c", "t.b"] {
-            bus.publish(subject, "x").unwrap();
+            js.publish(subject, "x").unwrap();
         }
-        bus.read_by_the_server().unwrap();
         let from = |filters: &[&str], start| {
             let filters: Vec<String> = filters.iter().map(|one| one.to_string()).collect();
             js.pending_from("T", &filters, start).unwrap()
