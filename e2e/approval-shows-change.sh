@@ -557,9 +557,9 @@ PY
 cat > "$S/act_run.js" <<'JS'
 const fs = require('fs');
 const crypto = require('crypto');
-const page = new Function(fs.readFileSync(process.argv[2], 'utf8') + `
+const page = new Function(fs.readFileSync(process.argv[2], 'utf8').replace('const $$ = () => [];', () => 'const $$ = s => ELS[s] || [];') + `
 return {reviewRefresh, renderReviewCount, approvedSays, proposalCard, confirmAction, reviewText, sha256Hex, cardParts,
-  timeLeft, actionState, outcomeSays, nextEntry, decidedRow, actionAnswer, S, ELS,
+  timeLeft, actionState, outcomeSays, nextEntry, decidedRow, actionAnswer, paintActions, ACT_FULL, S, ELS,
   setRead: v => { REVIEW_READ = v; }, setLocked: v => { QUEUE_LOCKED = v; }, reopen: () => { REVIEW = null; }};`)();
 const check = (good, what, got) => console.log(good ? 'ok ' + what : `ko ${what}: ${JSON.stringify(got)}`.replace(/\n/g, ' '));
 const cyrA = String.fromCodePoint(0x0430), mark = `<span class="rv-na" title="U+0430">${cyrA}</span>`;
@@ -663,6 +663,28 @@ const where = part => both.indexOf(part);
 check(where('Actions waiting <span class="count" id="act-count">1<') >= 0 && where('Actions waiting') < where('Proposed changes <span class="count">1<')
   && both.split('id="approval-token"').length === 2 && where('id="approval-token"') < where('class="it prop act'),
   'the actions come above the changes, the token once, above the first card', both.slice(0, 600));
+
+// the card where it stands, painted again as its time goes
+const node = more => ({textContent: '', innerHTML: '', classList: {toggle() {}}, ...more});
+let times = 0;
+// as a browser does, it gives its text back written otherwise
+const whole = {get innerHTML() { return this.text; }, set innerHTML(v) { times++; this.text = v.replace(/&quot;/g, '"'); }};
+Object.assign(page.ELS, {'.act': [node({dataset: {id: 'p-1', state: 'pending'}})], '.act-full': whole,
+  '.act-left': node(), '.act-lead': node(), '.gone-as': node(), '.act-end': node({innerHTML: 'its buttons'}), '#act-count': node()});
+page.ACT_FULL.set('p-1', '<pre>{&quot;id&quot;: 42}</pre>');
+const paint = later => { now += later; page.paintActions(page.ELS['#review-body']); };
+paint(0);
+paint(595000);
+check(times === 1, 'what `Show all of it` read is drawn once: a person reads in it', times);
+check(page.ELS['.act-left'].textContent === 'expires in 5 s' && page.ELS['.act-end'].innerHTML === 'its buttons' && page.ELS['#act-count'].textContent === 1,
+  'the time left goes down on the card, and its buttons stay', [page.ELS['.act-left'], page.ELS['.act-end']]);
+paint(5000);
+check(page.ELS['.gone-as'].textContent === 'expired' && has(page.ELS['.act-end'].innerHTML, 'it can no longer be approved')
+  && page.ELS['.act-lead'].textContent === 'What it asked for' && page.ELS['#act-count'].textContent === 0,
+  'at the end of its time the card says so where its buttons were', [page.ELS['.gone-as'], page.ELS['.act-end']]);
+now -= 600000;
+page.ACT_FULL.clear();
+for (const sel of ['.act', '.act-full', '.act-left', '.act-lead', '.gone-as', '.act-end', '#act-count']) delete page.ELS[sel];
 
 // what became of it, from the outcome alone
 const outcome = more => ({status: 'done', call: {service: 'default:close', went: 'accepted', status: 200, error: null},

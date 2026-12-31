@@ -3240,7 +3240,8 @@ function paintActions(body) {
   if (count && count.textContent !== String(waiting)) count.textContent = waiting;
   for (const [id, html] of ACT_FULL) {
     const card = $$('.act', body).find(c => c.dataset.id === id), box = card && $('.act-full', card);
-    if (box && box.innerHTML !== html) box.innerHTML = html;
+    // drawn once: a person scrolls and selects in it
+    if (box && box.drawn !== html) { box.drawn = html; box.innerHTML = html; }
   }
 }
 // `Show all of it`: what the card leaves out, read from the queue. It is not
