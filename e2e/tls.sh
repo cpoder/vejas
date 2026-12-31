@@ -2,7 +2,8 @@
 # The runtime serves TLS itself (ADR-0050): with a certificate and its key the
 # panel, the API and /mcp answer a client that trusts the authority, a request
 # in clear is answered 400, a renewed pair is served with no restart, and with
-# the clients' authorities a client presents a certificate.
+# the clients' authorities a client presents a certificate, one that is taken
+# out of them is refused, and a certificate that has ended is said.
 #   e2e/tls.sh            (VEJAS_BIN=path/to/vejas-runtime to test another build)
 # NP_PORT and PORT are asked of the system unless they are set. The test
 # certificates are those of core/src/tests/tls. The last check waits for the
@@ -98,16 +99,39 @@ cp "$C/rsa.pem" "$S/cert.pem"; cp "$C/rsa-key.pem" "$S/key.pem"
 for _ in $(seq 1 150); do [ "$(shown)" = "$(of rsa)" ] && break; sleep 0.5; done
 [ "$(shown)" = "$(of rsa)" ] && ok "with no reload, within the minute" || ko "the minute's look took nothing"
 
+echo "── a certificate that has ended is said, in the log and in /metrics"
+kill $RT; wait $RT 2>/dev/null
+cp "$C/ended.pem" "$S/cert.pem"; cp "$C/ended-key.pem" "$S/key.pem"
+# no client trusts it: these two ask without looking
+AS=(-k)
+start_runtime
+[ "$(said 'the certificate served ended on 2020-01-08 00:00 UTC: clients refuse it')" = 1 ] \
+  && ok "the log" || ko "the log: $(grep -e certificate "$S/rt.log")"
+OUT=$(c -k "$H/metrics")
+printf '%s' "$OUT" | matches -Fx 'vejas_tls_certificate_end_timestamp_seconds 1578441600' \
+  && ok "the metric" || ko "the metric: $(printf '%s' "$OUT" | grep -e tls_)"
+
 echo "── with the clients' authorities, a client presents a certificate"
 kill $RT; wait $RT 2>/dev/null
+cp "$C/server.pem" "$S/cert.pem"; cp "$C/server-key.pem" "$S/key.pem"
+cat "$C/client-ca.pem" "$C/stranger-ca.pem" > "$S/clients.pem"
 AS=(--cert "$C/client.pem" --key "$C/client-key.pem")
-start_runtime VEJAS_TLS_CLIENT_CA_FILE="$C/client-ca.pem"
+start_runtime VEJAS_TLS_CLIENT_CA_FILE="$S/clients.pem"
 [ "$(status "${AS[@]}" "$H/healthz")" = 200 ] && ok "a client of the authority is served" || ko "the client is refused"
 [ "$(status "$H/healthz")" = 000 ] && ok "a client with no certificate is not" || ko "no certificate: $(status "$H/healthz")"
-[ "$(status --cert "$C/stranger.pem" --key "$C/stranger-key.pem" "$H/healthz")" = 000 ] \
-  && ok "nor one of another authority" || ko "a stranger is served"
+OTHER=(--cert "$C/stranger.pem" --key "$C/stranger-key.pem")
+[ "$(status "${OTHER[@]}" "$H/healthz")" = 200 ] && ok "one of the second authority too" || ko "the second authority is refused"
 sleep 0.5
 [ "$(said 'clients refused for their certificate')" = 1 ] && grep -q 'peer sent no certificates' "$S/rt.log" \
   && ok "the log says it, once in the minute" || ko "the log: $(grep -e refused "$S/rt.log")"
+
+echo "── a client taken out of the authorities is refused"
+cp "$C/stranger-ca.pem" "$S/clients.pem"
+AS=("${OTHER[@]}")
+[ "$(reload)" = 200 ] && [ "$(said 'those of open connections too')" = 1 ] \
+  && ok "the new authorities are taken" || ko "the authorities: $(tail -3 "$S/rt.log")"
+[ "$(status --cert "$C/client.pem" --key "$C/client-key.pem" "$H/healthz")" = 000 ] \
+  && ok "the removed client is refused" || ko "the removed client is served"
+[ "$(status "${OTHER[@]}" "$H/healthz")" = 200 ] && ok "the kept one is served" || ko "the kept client is refused"
 
 exit $fail

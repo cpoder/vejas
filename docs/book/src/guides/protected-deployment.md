@@ -411,16 +411,28 @@ openssl req -x509 -CA tls/ca.pem -CAkey tls/ca-key.pem -newkey ec -pkeyopt ec_pa
 
 The runtime reads them again once a minute and at `POST /reload`, with no
 restart. New connections get the new certificate and open ones keep theirs.
-While the two files are not a pair, the former one stays. The file of the
-clients' authorities is read the same way.
+While the two files are not a pair, the former one stays.
+
+The file of the clients' authorities is read the same way. When it changes,
+connections that are already open are held to it too: one that is answering
+gives its answer whole and closes, and the next request on one that waits is
+answered `421 Misdirected Request` and it closes. The client opens a new
+connection, which is checked against the new authorities.
 
 ```bash
 curl --cacert tls/ca.pem --cert tls/client.pem --key tls/client-key.pem \
   -H "Authorization: Bearer $VEJAS_TOKEN" -X POST https://localhost:8686/reload
 ```
 
-The log then says `TLS: a new certificate is served`. Nothing warns before a
-certificate ends: put its date in your calendar.
+The log then says `TLS: a new certificate is served`.
+
+The log also says when the certificate served ends within 14 days and within
+the last fifth of its life, when it has ended and when it has not begun: at the
+start, when a new pair is taken and once a day. `/metrics` gives its end as
+`vejas_tls_certificate_end_timestamp_seconds`
+([an alert on it](observability.md#health-and-failures)). This is the server's
+own certificate: the dates of your authorities and of your clients'
+certificates are yours to follow. To read the date in a file:
 
 ```bash
 openssl x509 -noout -enddate -in tls/cert.pem
@@ -441,5 +453,6 @@ outside and put a proxy with TLS in front of it.
   `certbot` or from a proxy.
 - No second port in clear and no redirect.
 - No HTTP/2.
-- No revocation lists: a certificate that must no longer be taken is dealt with
-  by changing the authority.
+- No revocation lists: for a certificate that must no longer be taken, change
+  the authority. A client's certificate is looked at when a connection opens, so
+  one that ends meanwhile is served until its connection closes.

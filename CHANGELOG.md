@@ -43,6 +43,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   on disk is taken with no restart, within a minute or at `POST /reload`.
   With `VEJAS_TLS_CLIENT_CA_FILE`, every client presents a certificate that one
   of its authorities signed. The ports of `http-in` sources stay in clear.
+  A change of those authorities reaches the connections that are open, and the
+  log and `/metrics` say when the served certificate ends.
 
 ### Fixed
 

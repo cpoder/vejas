@@ -28,11 +28,21 @@ binary already, so TLS adds no crate.
 5. **A renewed certificate is taken with no restart.** The files are read
    again once a minute and at each reload. A pair that matches replaces the
    whole TLS configuration, so no session resumes across a change. Otherwise
-   the former one stays, and the log says why at the second look.
+   the former one stays, and the log says why at the second look. Open
+   connections keep the pair they were opened with.
 6. **`VEJAS_TLS_CLIENT_CA_FILE`**, beside the two: every client presents a
    certificate that one of these authorities signed. It says who may connect;
    the tokens say what they may do. A refused client is logged, one line a
-   minute at most.
+   minute at most. No session is resumed, so that every connection is asked
+   for its certificate. When the file changes, a connection opened before
+   serves no more requests: it closes after the answer it is on, and a request
+   that comes on it is answered 421, which a client may send again on a new
+   connection whatever its method (RFC 9110, 15.5.20).
+7. **The end of the server's certificate is said.** When it ends within 14
+   days and the last fifth of its life, has ended or has not begun, the log
+   says so at the start, when a new pair is taken and once a day.
+   `vejas_tls_certificate_end_timestamp_seconds` gives its end to an alert. Its
+   two dates are read by a short walk of its DER, with no added crate.
 
 ## Consequences
 
@@ -40,7 +50,9 @@ binary already, so TLS adds no crate.
 - No second port in clear, no HTTP/2, no revocation lists.
 - The ports of `http-in` sources stay in clear.
 - With client certificates, a health probe needs one too.
-- Nothing warns before a certificate ends.
+- A client's certificate that ends while its connection is open is served
+  until the connection closes.
+- With client certificates, every connection pays a full handshake.
 - The vendored `tiny_http` takes rustls 0.23.
 
 ## Alternatives considered
