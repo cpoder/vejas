@@ -163,9 +163,11 @@ fn every(bus: &Bus) -> Option<(Vec<String>, Vec<(String, String)>)> {
 /// whether it is. The error says what to wait for.
 pub(crate) fn remove(folder: &Folder, name: &str, id: &str) -> Result<(), String> {
     let sys = connect(folder, &folder.servers, "sys", &folder.cluster.passwords.sys).map_err(|_| "no server answers".to_string())?;
-    let asked = json!({"peer": name, "peer_id": id}).to_string();
-    let answer = sys.request("$JS.API.SERVER.REMOVE", asked, ANSWERS_WITHIN).map_err(|_| "the servers have not answered".to_string())?;
-    removed(&serde_json::from_slice(&answer.data).unwrap_or_default())
+    // Not by `Bus::request`, which adds a header: nats-server 2.14.11 neither
+    // answers a removal that has one, nor does it.
+    let asked = json!({"peer": name, "peer_id": id});
+    let answers = each(&sys, "$JS.API.SERVER.REMOVE", asked, |all| !all.is_empty());
+    removed(answers.first().ok_or_else(|| "the servers have not answered".to_string())?)
 }
 
 /// What the leader of the servers answered. One that is not a member is
