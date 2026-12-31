@@ -591,9 +591,9 @@ what its card lists, once, and nothing else.**
 - **The id of the action** is made before the preview, and both runs read it in
   `envelope.id`: a tool can send it in the URL or the body as an idempotency
   key. `HEADERS` are settings and take no argument.
-- **An action cannot be asked** when the masks would change what it does or that
-  is nested too deep to be shown, when its card is past its bound, when what is
-  to be kept is past 512 KiB (what was read is kept twice), or when an answer
+- **An action cannot be asked** when the masks would change what it does, when
+  that is nested too deep to be shown, when its card is past its bound, when what
+  is to be kept is past 512 KiB (what was read is kept twice), or when an answer
   read is nested too deep to keep.
 - **`VEJAS_TOOL_CALLS_MAX` counts each run**, the preview's and the action's
   apart. A setting from the secret store is read by each run and is not on the
