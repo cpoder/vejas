@@ -7742,6 +7742,25 @@ pub(crate) mod live {
 
     #[test]
     #[ignore]
+    fn a_rollup_write_leaves_the_key_its_only_revision() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        let kv = js.key_value(&KvConfig { bucket: "R".into(), history: 8, ..Default::default() }).unwrap();
+        let rollup = [("Nats-Rollup", "sub")];
+        let other = kv.create("other", b"o").unwrap();
+        let first = kv.create("k", b"raw").unwrap();
+        let second = kv.update_answered("k", b"raw too", first).unwrap();
+        // refused on an earlier revision, and nothing is dropped
+        assert!(kv.write_with("k", Some(b"done"), first, &rollup).unwrap_err().answered);
+        assert_eq!(kv.header_after("k", 0, "None").unwrap(), Some((first, None)));
+        let last = kv.write_with("k", Some(b"done"), second, &rollup).unwrap();
+        assert_eq!(kv.header_after("k", 0, "None").unwrap(), Some((last, None)));
+        assert_eq!(kv.entry("k").unwrap().unwrap().value.as_ref(), b"done");
+        assert_eq!(kv.header_after("other", 0, "None").unwrap(), Some((other, None)));
+    }
+
+    #[test]
+    #[ignore]
     fn an_entry_gives_the_revision_and_a_header_of_the_write_after_another() {
         let server = Server::start();
         let js = connect(&server.url()).unwrap().jetstream();

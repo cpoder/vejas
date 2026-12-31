@@ -315,7 +315,7 @@ pub(crate) fn submit_proposal(
     author: &str,
     evidence: Value,
 ) -> Result<Value, String> {
-    if !proposals::known(kind) {
+    if !proposals::a_change(kind) {
         return Err("kind must be set_literal or version".into());
     }
     let mut payload = payload;
@@ -625,12 +625,13 @@ pub(crate) fn say_queue_bounds(bounds: &proposals::Bounds, size: bus::KvSize) {
     let max = size.max_bytes.unwrap_or(bounds.max_bytes);
     eprintln!(
         "[vejas] proposal queue {}: {} of {max} bytes held, {} kept for decisions; a record kept {} s, \
-         a pending one expires after {} s, a claim is resolved after {} s; at most {} wait at once",
+         a pending one expires after {} s, an action after {} s, a claim is resolved after {} s; at most {} wait at once",
         proposals::bucket(),
         size.bytes,
         bounds.reserve(),
         bounds.max_age_secs,
         bounds.ttl_secs(),
+        bounds.action_ttl_secs,
         bounds.claim_secs(),
         bounds.pending_max,
     );
