@@ -99,6 +99,10 @@ fn each_statement_and_expression_is_judged() {
     for (src, why) in own {
         assert_eq!(reached(&root, src).1, acts(why), "{src}");
     }
+    let Reach::Acts(why) = reached(&root, "if event.a:\n  x = 1\nelif invoke none():\n  x = 2\nend").1 else {
+        panic!("a service that is not there");
+    };
+    assert!(why.starts_with("flows/t.vjs:4: calls none, "), "at the line of the elif: {why}");
 }
 
 #[test]
@@ -157,6 +161,9 @@ fn a_chain_is_followed_as_deep_as_a_run_goes() {
     };
     assert_eq!(chain(vjs::INVOKE_DEPTH), Reach::Reads);
     assert_eq!(chain(vjs::INVOKE_DEPTH + 1), acts("services/s32.vjs:1: calls too deep"));
+    // the end of the chain was walked before, from nearer
+    assert_eq!(reached(&root, "invoke s20()\ninvoke s1()").1, acts("services/s32.vjs:1: calls too deep"));
+    assert_eq!(reached(&root, "invoke s20()\ninvoke s3()").1, Reach::Reads);
 }
 
 #[test]
@@ -255,10 +262,16 @@ fn the_hash_moves_with_each_file_that_was_read() {
 
 #[test]
 fn a_verdict_shows_in_check_in_the_list_of_tools_and_in_the_topology() {
+    let refused = |line: &str| READS.replace("URL = \"http://h/{id}\"", line);
     let root = workspace(
         "shown",
         &[
             ("services/get.vjs", READS),
+            // what the runtime refuses answers no call
+            ("services/no_url.vjs", &refused("")),
+            ("services/another_setting.vjs", &refused("URL = \"http://h/\"\nBODY = \"b\"")),
+            ("services/emits.vjs", &refused("URL = \"http://h/\"\nemit \"vx.a\", 1")),
+            ("services/a_sink.vjs", &refused("URL = \"http://h/\"").replace("http-rpc", "http-out")),
             ("services/post.vjs", "driver \"http-rpc\"\nMETHOD = \"POST\"\nURL = \"http://h/\"\n"),
             ("flows/look.vjs", "tool \"looks\"\no = invoke get(id: 1)\n"),
             ("flows/send.vjs", "tool \"sends\"\no = invoke post()\n"),
@@ -272,8 +285,9 @@ fn a_verdict_shows_in_check_in_the_list_of_tools_and_in_the_topology() {
     assert_eq!((hint("flow_look"), hint("flow_send")), (json!(true), json!(false)));
 
     let topology = crate::topology::topology_json(&Default::default(), &root);
-    let reads: Vec<bool> = topology["services"].as_array().unwrap().iter().map(|s| s["reads"] == true).collect();
-    assert_eq!(reads, [true, false]);
+    let services = topology["services"].as_array().unwrap();
+    let reads: Vec<&str> = services.iter().filter(|s| s["reads"] == true).map(|s| s["file"].as_str().unwrap()).collect();
+    assert_eq!((services.len(), reads), (6, vec![root.join("services/get.vjs").to_str().unwrap()]));
 
     assert_eq!(
         crate::workspace::tool_lines(&root),

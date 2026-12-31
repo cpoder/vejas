@@ -2,7 +2,7 @@
 //! the files of every service it can call, taken once, and the verdict read
 //! from them.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -94,7 +94,7 @@ pub(crate) fn reach(root: &Path, path: &Path, src: &str) -> (Snapshot, Reach) {
     snapshot.files.insert(file.to_path_buf(), src.into());
     let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(root, path));
     engine.files = Files::Gathering(snapshot);
-    let mut walk = Walk { engine, stack: Vec::new(), seen: HashSet::new(), found: None };
+    let mut walk = Walk { engine, stack: Vec::new(), seen: HashMap::new(), found: None };
     let file = file.display().to_string();
     match vjs::parse(src) {
         Ok(prog) => walk.block(&file, &prog.stmts),
@@ -111,7 +111,8 @@ struct Walk {
     engine: vjs::Engine,
     /// The services being walked, the outermost first.
     stack: Vec<String>,
-    seen: HashSet<String>,
+    /// Each service walked, and the most services that were above it.
+    seen: HashMap<String, usize>,
     found: Option<String>,
 }
 
@@ -128,7 +129,8 @@ impl Walk {
             match stmt {
                 Stmt::Assign(_, e) => self.expr(file, line, e),
                 Stmt::If(arms, otherwise) => {
-                    for (condition, _, body) in arms {
+                    for (i, (condition, (start, _), body)) in arms.iter().enumerate() {
+                        let line = if i == 0 { line } else { self.line_at(file, *start) };
                         self.expr(file, line, condition);
                         self.block(file, body);
                     }
@@ -170,6 +172,13 @@ impl Walk {
         }
     }
 
+    /// The line of what starts at the byte `start` of a file that was read.
+    fn line_at(&self, file: &str, start: usize) -> u32 {
+        let Files::Gathering(read) = &self.engine.files else { return 0 };
+        let text = read.files.get(Path::new(file)).and_then(|text| text.get(..start)).unwrap_or("");
+        text.bytes().filter(|b| *b == b'\n').count() as u32 + 1
+    }
+
     fn expr(&mut self, file: &str, line: u32, e: &Expr) {
         let mut calls = Vec::new();
         vjs::each_expr(e, &mut |e| match e {
@@ -206,9 +215,12 @@ impl Walk {
         if self.stack.len() >= vjs::INVOKE_DEPTH {
             return self.found(file, line, || "calls too deep".into());
         }
-        if !self.seen.insert(key.clone()) {
+        // Under more services than before, what it calls can be too deep.
+        let above = self.stack.len();
+        if self.seen.get(&key).is_some_and(|most| above <= *most) {
             return;
         }
+        self.seen.insert(key.clone(), above);
         let (path, prog) = match self.engine.program_of(&pkg, &svc) {
             Ok(read) => read,
             Err(why) => return self.found(file, line, || unread(why)),

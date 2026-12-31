@@ -3566,6 +3566,25 @@ struct Declared {
     url: Option<String>,
 }
 
+/// A service that declares a driver answers a call only as a declaration can.
+pub(crate) fn answers_calls(prog: &Program, key: &str) -> Result<(), String> {
+    let Some(driver) = &prog.driver else { return Ok(()) };
+    if !crate::connectors::answer::DRIVERS.contains(&driver.as_str()) {
+        return Err(format!(
+            "service {key} declares driver {driver:?}, which answers no call: a service declares {}",
+            crate::connectors::answer::DRIVERS.join(", ")
+        ));
+    }
+    // Its file holds settings. One that invoked a service would call it each
+    // time it loads, itself included.
+    if prog.writes_bus() {
+        return Err(format!(
+            "service {key} declares driver {driver:?}: its file holds settings, and invokes and emits nothing"
+        ));
+    }
+    Ok(())
+}
+
 /// The settings a declaration names, and its URL when written as a literal.
 fn declared_shape(prog: &Program) -> (Vec<String>, Option<String>) {
     let settings = prog
@@ -4322,21 +4341,7 @@ impl Engine {
             _ => format!("unknown service {key:?} (no {})", path.display()),
         })?;
         let prog = parse_as(&src, Some(svc)).map_err(|e| format!("service {key}: {e}"))?;
-        if let Some(driver) = &prog.driver {
-            if !crate::connectors::answer::DRIVERS.contains(&driver.as_str()) {
-                return Err(format!(
-                    "service {key} declares driver {driver:?}, which answers no call: a service declares {}",
-                    crate::connectors::answer::DRIVERS.join(", ")
-                ));
-            }
-            // Its file holds settings. One that invoked a service would
-            // call it each time it loads, itself included.
-            if prog.writes_bus() {
-                return Err(format!(
-                    "service {key} declares driver {driver:?}: its file holds settings, and invokes and emits nothing"
-                ));
-            }
-        }
+        answers_calls(&prog, key)?;
         Ok((src, prog))
     }
 

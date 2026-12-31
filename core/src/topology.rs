@@ -115,7 +115,13 @@ fn declares_reads(path: &Path) -> bool {
     // a file that does not name READS is not parsed
     let Ok(src) = fs::read_to_string(path) else { return false };
     src.contains("READS")
-        && vjs::parse(&src).is_ok_and(|prog| prog.driver.is_some() && tool_reach::reads_claim(&prog) == Some(Ok(())))
+        && vjs::parse(&src).is_ok_and(|prog| {
+            prog.driver.is_some()
+                && tool_reach::reads_claim(&prog) == Some(Ok(()))
+                // one that the runtime refuses answers no call
+                && vjs::answers_calls(&prog, "").is_ok()
+                && connectors::manifest::check(&prog).is_ok()
+        })
 }
 
 /// The unit's health beside its status (`health`).
