@@ -300,6 +300,9 @@ fn a_file_held_reads_its_keys_and_keeps_them_for_the_same_provider() {
     // the loop of `main` looks at what is due
     crate::access::api_token_keys_look_if_due();
     assert!(!tokens().state().reading);
+    tokens().state().next = Some(Instant::now());
+    crate::access::api_token_keys_look_if_due();
+    ended(&tokens(), 2);
 }
 
 #[test]
@@ -315,6 +318,8 @@ fn a_client_is_named_by_the_claims_of_a_token() {
     };
     assert_eq!(named(json!({"azp": "crm-backend", "role": "buyer"})), Some(true));
     assert_eq!(named(json!({"azp": "shop", "role": ["viewer", "buyer"]})), Some(false));
+    // claims that two clients hold name the first of the file
+    assert_eq!(named(json!({"azp": ["shop", "crm-backend"], "role": "buyer"})), Some(true));
     assert_eq!(named(json!({"azp": "shop"})), None);
     assert_eq!(named(json!({})), None);
 }

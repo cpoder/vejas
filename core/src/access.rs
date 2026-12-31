@@ -1538,6 +1538,11 @@ mod api_clients_tests {
         cases.push((one(azp.clone()), client("it has \"token\" and the file has no \"@tokens\"")));
         let token = |claims: Value| file(at.clone(), json!({"token": claims, "routes": ["GET /a"]}));
         cases.push((token(json!(secret)), client("\"token\" takes an object of claims")));
+        // keys that are written are keys, a token beside them or not
+        for keys in [json!([]), json!(secret)] {
+            let entry = json!({"keys": keys, "token": {"azp": "a"}, "routes": ["GET /a"]});
+            cases.push((file(at.clone(), entry), client("\"keys\" takes a list of one SHA-256 or more")));
+        }
         cases.push((token(json!({})), client("\"token\" takes one claim or more, and it has none")));
         for claim in ["iss", "aud", "exp", "nbf", "iat", "jti"] {
             let why = format!("\"token\" has \"{claim}\": iss, aud, exp, nbf, iat and jti name no client");
