@@ -27,6 +27,8 @@ pub struct Variable {
     default: Option<u64>,
     /// What holds with no value, where that is no number of the table's.
     unset: &'static str,
+    /// The only values taken within the bounds; empty for every one of them.
+    among: &'static [u64],
     by: CheckedBy,
 }
 
@@ -44,7 +46,7 @@ const DAY_SECS: u64 = 86_400;
 const KEPT_SECS: u64 = 100 * YEAR_SECS;
 
 const fn whole(name: &'static str, unit: &'static str, default: u64, least: u64, most: u64, by: CheckedBy) -> Variable {
-    Variable { name, unit, fraction: false, least: least as f64, most: Most::Whole(most), default: Some(default), unset: "", by }
+    Variable { name, unit, fraction: false, least: least as f64, most: Most::Whole(most), default: Some(default), unset: "", among: &[], by }
 }
 
 const fn unless_set(mut variable: Variable, unset: &'static str) -> Variable {
@@ -53,8 +55,14 @@ const fn unless_set(mut variable: Variable, unset: &'static str) -> Variable {
     variable
 }
 
+/// A whole number that is one of `among`, listed from the smallest.
+const fn one_of(mut variable: Variable, among: &'static [u64]) -> Variable {
+    variable.among = among;
+    variable
+}
+
 const fn fraction(name: &'static str, unit: &'static str, unset: &'static str, least: f64, most: f64, by: CheckedBy) -> Variable {
-    Variable { name, unit, fraction: true, least, most: Most::Fraction(most), default: None, unset, by }
+    Variable { name, unit, fraction: true, least, most: Most::Fraction(most), default: None, unset, among: &[], by }
 }
 
 use CheckedBy::{Kit, Reader, Runtime};
@@ -65,6 +73,8 @@ pub const NUMBERS: &[Variable] = &[
     whole("VEJAS_LEASE_TTL_SECS", "seconds", 10, 1, YEAR_SECS, Kit),
     unless_set(whole("VEJAS_STREAM_MAX_AGE_SECS", "seconds", 0, 0, KEPT_SECS, Kit), "for ever"),
     fraction("OTEL_TRACES_SAMPLER_ARG", "fraction", "1", 0.0, 1.0, Kit),
+    // an even number of copies stops as soon as the odd one below it does
+    one_of(whole("VEJAS_REPLICAS", "copies", 1, 1, 5, Kit), &[1, 3, 5]),
     whole("VEJAS_STATUS_SECS", "seconds", 60, 1, YEAR_SECS, Runtime),
     whole("VEJAS_BEHIND_SECS", "seconds", 600, 1, YEAR_SECS, Runtime),
     whole("VEJAS_SNAPSHOT_SECS", "seconds", 5, 1, YEAR_SECS, Runtime),
@@ -195,6 +205,10 @@ fn variable(name: &str) -> &'static Variable {
 
 impl Variable {
     fn takes(&self) -> String {
+        if let [first @ .., last] = self.among {
+            let first: Vec<String> = first.iter().map(u64::to_string).collect();
+            return format!("{} or {last}", first.join(", "));
+        }
         let most = match self.most {
             Most::Whole(n) => n.to_string(),
             Most::Fraction(n) => n.to_string(),
@@ -221,7 +235,8 @@ impl Variable {
 
     fn whole_of(&self, value: Option<&str>) -> Result<Option<u64>, String> {
         let Most::Whole(most) = self.most else { panic!("{} takes a fraction", self.name) };
-        self.read(value, |n: u64| n >= self.least as u64 && n <= most)
+        let listed = |n| self.among.is_empty() || self.among.contains(&n);
+        self.read(value, |n: u64| n >= self.least as u64 && n <= most && listed(n))
     }
 
     fn fraction_of(&self, value: Option<&str>) -> Result<Option<f64>, String> {
@@ -361,6 +376,18 @@ mod tests {
         assert_eq!(number_of("VEJAS_IDLE_CLOSE_SECS", None), 60);
         assert_eq!(set_of("VEJAS_STREAM_MAX_AGE_SECS", None), None);
         assert_eq!(bounds("VEJAS_SNAPSHOT_ACKS").1, i64::MAX as u64);
+    }
+
+    #[test]
+    fn a_number_of_copies_is_one_three_or_five() {
+        for good in ["1", "3", " 5 ", ""] {
+            assert_eq!(variable("VEJAS_REPLICAS").check(Some(good)), Ok(()), "{good}");
+        }
+        for bad in ["0", "2", "4", "6", "7", "three"] {
+            let why = variable("VEJAS_REPLICAS").check(Some(bad)).unwrap_err();
+            assert_eq!(why, "VEJAS_REPLICAS is not 1, 3 or 5: refusing to start", "{bad}");
+        }
+        assert_eq!(number_of("VEJAS_REPLICAS", None), 1);
     }
 
     #[test]
