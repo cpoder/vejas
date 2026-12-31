@@ -80,6 +80,13 @@ or its bucket: where there is none, or the bus refuses the read, its place is
 its name. So a new file under a former name of a rule is a new rule, and takes
 nothing of what the renamed one read or raised.
 
+What a rule without state read is on its consumers, as for a flow and a sink,
+and these go by name (point 2). A name keeps its consumer when its unit is
+removed: a file that takes this name later reads on from there. It also does
+where the unit of that name is renamed in the same load: what waited there is
+then read by the new file, and the renamed one starts as a new unit. A rename
+in a load of its own, the new file in the next, gives each its own.
+
 A source, or a rule with state, has a **place**: the name of the file it was
 made for. A place never changes, and what is kept is under it. One record says
 which text ran under which name at which place: the key `places` of

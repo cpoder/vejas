@@ -1034,10 +1034,10 @@ static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// Those that are not there are made, with `ack_wait` (zero: the server's)
 /// and `max_ack_pending` (None: the server's). `start` is asked only when one
 /// is to be made: the first sequence that the unit has not read by another
-/// account, a rule's snapshots. Where there is no such account, what is to be
-/// made goes on where a renamed unit stopped ([`goes_on`]), if there is one; a
-/// unit that has nothing on the bus starts else with what was stored after it
-/// was loaded (`load`).
+/// account, a rule's snapshots. What is to be made goes on where a renamed unit
+/// stopped ([`goes_on`]), if there is one that did not stop before that; a unit
+/// that has nothing on the bus and neither of the two starts with what was
+/// stored after it was loaded (`load`).
 ///
 /// A bus that does not answer is an error: nothing is made of a consumer
 /// that was not heard of.
@@ -1165,10 +1165,13 @@ pub fn shared(
             // the stream first: what comes after it is still to be read
             let last_seq = js.stream_state(stream)?.last_seq;
             there = theirs()?;
-            let mut start = if renamed.is_none() { start()? } else { None };
-            if start.is_none() && renamed.is_none() {
-                renamed = goes_on(js, stream, unit, durable, wanted, load)?;
-                if there.is_empty() && renamed.is_none() {
+            let mut from = None;
+            if renamed.is_none() {
+                // the further of what a version with state read and of what this
+                // text read under another name, which it did since
+                from = start()?;
+                renamed = goes_on(js, stream, unit, durable, wanted, load)?.filter(|on| from.is_none_or(|from| from <= on.from));
+                if there.is_empty() && renamed.is_none() && from.is_none() {
                     // another instance that took the former unit over made the
                     // consumers before it deleted that unit's
                     if !theirs()?.is_empty() {
@@ -1176,14 +1179,14 @@ pub fn shared(
                         continue;
                     }
                     new = Some(starts_at(js, stream, load.at)?);
-                    start = new;
+                    from = new;
                 }
             }
             // what came since the load is still to be read on a new subject,
             // until the unit has read it: a consumer that goes later was removed
             let since_load = !there.is_empty() && first;
             let end = if since_load { last_seq.min(starts_at(js, stream, load.at)?.saturating_sub(1)) } else { last_seq };
-            choice = choose(durable, wanted, &there, end, start);
+            choice = choose(durable, wanted, &there, end, from);
             if let Some(on) = &renamed {
                 // a durable for all would read again what one subject had read further
                 if there.is_empty() && !on.together() {
@@ -2457,6 +2460,36 @@ mod tests {
         units_given(BTreeSet::from(["flow:edited".to_string()]));
         let edited = reads("flow:edited", &Load::of(Instant::now(), "source t.a\nmore"));
         assert_eq!(next(&edited)["num_pending"], json!(0));
+    }
+
+    #[test]
+    #[ignore]
+    fn consumer_of_a_renamed_rule_stands_where_its_text_or_the_version_with_state_read_further() {
+        let _one = ONE_INSTANCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = bus::live::Server::start();
+        let js = bus::connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&bus::StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        // `kept`: the first sequence that a version with state did not read
+        let waits = |unit: &str, source: &str, kept: Option<u64>| {
+            units_given(BTreeSet::from([unit.to_string()]));
+            let (load, durable) = (Load::of(Instant::now(), source), unit.replace(':', "_"));
+            let read = shared(&js, "T", unit, &durable, &texts(&["t.a"]), Duration::ZERO, None, &|| Ok(kept), &load).unwrap();
+            js.consumer_info("T", &read[0]).unwrap()["num_pending"].as_u64()
+        };
+        let publish = |count: usize| (0..count).for_each(|_| js.publish("t.a", "x".to_string()).map(|_| ()).unwrap());
+        let take = |name: &str, count: usize| {
+            let puller = js.pull_durable("T", name, None).unwrap();
+            puller.round_within(count, Duration::from_secs(1)).unwrap().for_each(|message| message.ack().unwrap());
+        };
+        // the version with state read two of them, the one without the others
+        publish(6);
+        assert_eq!(waits("detect:was", "stream A", Some(3)), Some(4));
+        take("detect_was", 3);
+        assert_eq!(waits("detect:is", "stream A", Some(3)), Some(1), "it goes on where its text stopped");
+        assert!(js.consumer_info_if_any("T", "detect_was").unwrap().is_none());
+        // the version with state ran after the one without
+        assert_eq!(waits("detect:next", "stream A", Some(7)), Some(0), "it goes on where the version with state stopped");
+        assert!(js.consumer_info_if_any("T", "detect_is").unwrap().is_some());
     }
 
     #[test]

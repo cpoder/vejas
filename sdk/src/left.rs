@@ -156,6 +156,13 @@ pub fn of(url: &str, stream: &str, unit: &str, version: &str, kind: Kind) -> Arc
     left
 }
 
+/// The consumers through which `unit` reads, as its run that last began to read
+/// says ([`Left::reads`]); none before that, and for a rule with state.
+pub fn read_through(unit: &str) -> Vec<String> {
+    let of_unit = units().into_iter().filter(|left| left.unit == unit);
+    of_unit.flat_map(|left| locked(&left.state).subjects.iter().map(|(_, consumer)| consumer.clone()).collect::<Vec<_>>()).collect()
+}
+
 /// Forget what `unit` left: it says its losses itself.
 pub fn forget(unit: &str) {
     locked(&UNITS).retain(|left| {

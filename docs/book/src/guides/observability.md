@@ -251,9 +251,10 @@ What to know when you read them:
   it first. It is in the runtime's memory, so it is lost if the runtime is
   killed: the line said at half of the age limit is the warning for it.
 - A consumer that no declared unit has, one of a unit that was removed or
-  switched off, goes by its own name (`flow_orders` for `flow:orders`). A
-  consumer that a unit keeps for a subject that it reads no more is counted with that unit;
-  `nats consumer rm` forgets it.
+  switched off, goes by its own name (`flow_orders` for `flow:orders`). So does
+  one that a unit keeps for a subject that it reads no more, so that a version
+  put back reads on from there. `nats consumer rm` forgets it. With no limit on
+  the stream, nothing is said of either.
 - A detect unit with state says what it lost itself
   (`vejas_detect_aged_out_total`), so only its `waiting` is said here.
 - A loss is seen from one look to the next: what goes while no runtime runs is

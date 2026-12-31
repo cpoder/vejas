@@ -19,6 +19,8 @@
 #   R11 without the same, the new rule without state
 #   R12 letter  a dead letter of a rule, replayed after a rename and a restart
 #               with a new rule under the former name: the renamed one runs it
+#   R13 without a rule edited to hold no state, then renamed: it raises nothing
+#               again
 #
 # Throwaway nats(-js)+runtime on ports the system picks; teardown by PID.
 #   e2e/detect-renamed.sh                   (needs nats-server and the nats CLI)
@@ -94,6 +96,22 @@ stream Out = A as a
     -> B where k == a.k as b
     .within(1h)
     .emit(rule: "$2", k: a.k)
+    .to(Bus, topic: "vxr.out.$2")
+VPL
+}
+# plain FILE TAG: a rule without state on the B of TAG
+plain() {
+  cat > "$D/$1.vpl" <<VPL
+connector Bus = nats (
+    url: "x"
+)
+
+event B:
+    k: int
+
+stream Out = B
+    .from(Bus, topic: "vxr.in.$2.b")
+    .emit(rule: "$2", k: k)
     .to(Bus, topic: "vxr.out.$2")
 VPL
 }
@@ -234,20 +252,7 @@ a w 31; b w 31; stored w 1
 mv "$D/i.vpl" "$D/j.vpl"; reload j
 # the renamed one reads this and keeps no snapshot of it yet
 b w 30
-cat > "$D/i.vpl" <<VPL
-connector Bus = nats (
-    url: "x"
-)
-
-event B:
-    k: int
-
-stream Out = B
-    .from(Bus, topic: "vxr.in.w.b")
-    .emit(rule: "w", k: k)
-    .to(Bus, topic: "vxr.out.w")
-VPL
-reload i j; stored w 1
+plain i w; reload i j; stored w 1
 a w 32; b w 32; stored w 3
 [ "$(field i place)" = detect:i-2 ] && ok "a place of its own" || ko "place: $(field i place)"
 readers w 2
@@ -286,6 +291,19 @@ for _ in $(seq 100); do
 done
 sleep 1
 [ "$(letters | awk '{ print $2 }')" = detect:l ] && ok "detect:l runs it, detect:k does not" || ko "letters: $(letters)"
+
+echo "R13: edited to hold no state, then renamed"
+rule m u; reload m
+a u 41; b u 41; stored u 1
+plain m u; reload m
+b u 42; b u 43; stored u 3
+# an alert raised twice is stored twice, whatever its id
+N stream edit TREN --dupe-window 500ms -f > /dev/null 2>&1 || ko "the duplicate window"
+sleep 1
+mv "$D/m.vpl" "$D/n.vpl"; reload n
+stored u 3
+b u 44; stored u 4
+said "[vejas] detect:n goes on where detect:m stopped"
 
 stop
 [ "$FAILED" = 0 ] && echo "PASS" || { echo "--- runtime log:"; tail -40 "$LOG"; exit 1; }

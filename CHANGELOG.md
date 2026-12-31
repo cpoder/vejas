@@ -58,7 +58,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   page. When the oldest message of a unit has waited more than ten minutes
   (`VEJAS_BEHIND_SECS`) and longer than at the look before, the log says it
   once, with a `behind` event on `vx.dlq.events`. With no limit on the stream, a
-  look comes every 30 s.
+  look comes every 30 s. What a unit keeps for a subject that it reads no more
+  is not counted with it: under a limit on the stream, that consumer goes by its
+  own name, as that of a removed unit.
 - **What a unit lost is counted more closely and said to its end.** The number
   of messages that the stream let go of before a unit was given them comes
   closer to what went, still as a lower bound, where a unit goes on with later
