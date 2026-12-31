@@ -75,10 +75,9 @@ mod canary;
 mod files;
 mod decide;
 mod access;
-// step 2 of ADR-0051 calls it: the allow goes then
-#[allow(dead_code)]
 mod jwt;
 mod members;
+mod tokens;
 mod panel;
 mod flows;
 mod health;

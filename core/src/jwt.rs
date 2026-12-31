@@ -27,6 +27,7 @@ enum Alg {
     Es256,
 }
 
+#[derive(PartialEq)]
 enum Public {
     Rsa { n: Vec<u8>, e: Vec<u8> },
     /// The uncompressed point: 4, x, y.
@@ -53,12 +54,14 @@ impl Public {
     }
 }
 
+#[derive(PartialEq)]
 struct Key {
     kid: Option<String>,
     public: Public,
 }
 
 /// The keys of a provider that can serve here: one at least.
+#[derive(PartialEq)]
 pub(crate) struct Keys(Vec<Key>);
 
 impl Keys {
@@ -98,6 +101,10 @@ impl Keys {
             return Err(format!("no key of the set can serve here{first}"));
         }
         Ok((Keys(keys), aside))
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
     }
 
     /// The key a token names, of its algorithm's type; without a name, the only
