@@ -124,6 +124,8 @@ pub const TEXTS: &[&str] = &[
     "OTEL_TRACES_SAMPLER",
     "PATH",
     "SLACK_WEBHOOK_URL",
+    "SSL_CERT_DIR",
+    "SSL_CERT_FILE",
     "VAULT_ADDR",
     "VAULT_TOKEN",
     "VEJAS_AGENT_CMD",

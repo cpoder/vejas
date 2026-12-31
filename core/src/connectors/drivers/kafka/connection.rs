@@ -15,13 +15,12 @@ use rskafka::client::{
     Client, ClientBuilder, Credentials, OauthBearerCredentials, OauthCallback, SaslConfig,
 };
 use rskafka::BackoffConfig;
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 use vejas_connector::settings::{needed, setting, text, Kind, Setting};
-use crate::connectors::Config;
+use crate::connectors::{trust, Config};
 
 use super::super::client_credentials;
+use crate::connectors::http_client::http_agent;
 
 /// How the client talks to the brokers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,7 +56,6 @@ pub(crate) struct Connection {
 
 /// Settings a manifest may give that only some securities read: given with
 /// another, they would be left unread in silence.
-const TLS_ONLY: [&str; 3] = ["CA", "CLIENT_CERT", "CLIENT_KEY"];
 /// What kafka-in and kafka-out read of their cluster.
 pub(super) const CONNECTION: &[Setting] = &[
     needed("BROKERS", "host:port of one broker or more, comma-separated"),
@@ -73,9 +71,9 @@ pub(super) const CONNECTION: &[Setting] = &[
     text("CLIENT_ID", "who asks for it"),
     text("CLIENT_SECRET", "its secret, given with secret()"),
     text("SCOPE", "the scope asked for"),
-    text("CA", "a PEM file of the authority that signed the brokers'; the public roots when unset"),
-    text("CLIENT_CERT", "the client certificate of mutual TLS, a PEM file or its text"),
-    text("CLIENT_KEY", "its key, the PEM text given with secret()"),
+    trust::CA,
+    trust::CLIENT_CERT,
+    trust::CLIENT_KEY,
 ];
 
 const SASL_ONLY: [&str; 7] = ["SASL_MECHANISM", "USERNAME", "PASSWORD", "TOKEN_URL", "CLIENT_ID", "CLIENT_SECRET", "SCOPE"];
@@ -101,7 +99,7 @@ impl Connection {
         };
         let given = |names: &[&'static str]| names.iter().copied().filter(|n| config.value(n).is_some()).collect::<Vec<_>>();
         if !security.tls() {
-            if let Some(name) = given(&TLS_ONLY).first() {
+            if let Some(name) = given(&trust::TLS_ONLY).first() {
                 return Err(format!("{name} goes with SECURITY = SSL or SASL_SSL: over {security:?} nothing would read it"));
             }
         }
@@ -111,7 +109,7 @@ impl Connection {
             }
         }
         let sasl = if security.sasl() { Some(sasl(config)?) } else { None };
-        let tls = if security.tls() { Some(tls(config)?) } else { None };
+        let tls = if security.tls() { Some(trust::tls(config)?) } else { None };
         Ok(Connection { brokers, security, sasl, tls })
     }
 
@@ -205,59 +203,6 @@ fn sasl(config: &Config) -> Result<Sasl, String> {
     Ok(Sasl::Password { mechanism, username: required("USERNAME")?, password: required("PASSWORD")? })
 }
 
-/// The TLS config: a private CA (`CA`, a PEM file) or the public roots, and
-/// for mutual TLS a client certificate (`CLIENT_CERT`, a PEM file or its
-/// text) with its key (`CLIENT_KEY`, its PEM text, given with `secret()`).
-fn tls(config: &Config) -> Result<Arc<rustls::ClientConfig>, String> {
-    let mut roots = rustls::RootCertStore::empty();
-    match config.str("CA") {
-        Some(path) => {
-            let mut n = 0;
-            for cert in CertificateDer::pem_file_iter(&path).map_err(|e| format!("CA {path:?} cannot be read: {e}"))? {
-                let cert = cert.map_err(|e| format!("CA {path:?} holds no PEM certificate: {e}"))?;
-                roots.add(cert).map_err(|e| format!("CA {path:?}: {e}"))?;
-                n += 1;
-            }
-            if n == 0 {
-                return Err(format!("CA {path:?} holds no certificate"));
-            }
-        }
-        None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
-    }
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())?
-        .with_root_certificates(roots);
-    let config = match (config.str("CLIENT_CERT"), config.str("CLIENT_KEY")) {
-        (None, None) => builder.with_no_client_auth(),
-        (Some(cert), Some(key)) => {
-            let certs: Vec<CertificateDer<'static>> = if cert.contains("-----BEGIN") {
-                CertificateDer::pem_slice_iter(cert.as_bytes()).collect::<Result<_, _>>()
-            } else {
-                CertificateDer::pem_file_iter(&cert)
-                    .map_err(|e| format!("CLIENT_CERT {cert:?} cannot be read: {e}"))?
-                    .collect::<Result<_, _>>()
-            }
-            .map_err(|e| format!("CLIENT_CERT holds no PEM certificate: {e}"))?;
-            if certs.is_empty() {
-                return Err("CLIENT_CERT holds no certificate".into());
-            }
-            // nothing of the key's text goes into a message
-            if !key.contains("-----BEGIN") {
-                return Err("CLIENT_KEY is the key's PEM text, given with secret(): it is no path, and never written in a manifest".into());
-            }
-            let key = PrivateKeyDer::from_pem_slice(key.as_bytes())
-                .map_err(|_| "CLIENT_KEY holds no private key in PEM (PKCS#8, PKCS#1 or SEC1)".to_string())?;
-            builder
-                .with_client_auth_cert(certs, key)
-                .map_err(|e| format!("CLIENT_CERT and CLIENT_KEY do not make a client identity: {e}"))?
-        }
-        (Some(_), None) => return Err("CLIENT_CERT needs CLIENT_KEY, its key, given with secret()".into()),
-        (None, Some(_)) => return Err("CLIENT_KEY needs CLIENT_CERT, its certificate".into()),
-    };
-    Ok(Arc::new(config))
-}
-
 /// The OAUTHBEARER token: a client-credentials token, kept for its lifetime
 /// less a tenth, a minute at most, as oauth-poll keeps its own, and fetched
 /// off the unit's runtime (the HTTP client blocks). It is masked in the
@@ -277,7 +222,7 @@ fn oauth(holder: &str, token_url: &str, client_id: &str, client_secret: &str, sc
                 return Ok(token.clone());
             }
             let (token, life) = tokio::task::spawn_blocking(move || {
-                client_credentials::token(&holder, &token_url, &client_id, &client_secret, &scope)
+                client_credentials::token(http_agent(), &holder, &token_url, &client_id, &client_secret, &scope)
             })
             .await
             .map_err(|e| e.to_string())??;

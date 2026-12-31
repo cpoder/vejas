@@ -61,6 +61,7 @@ the old one.
 | [0049](0049-the-clients-of-the-api-flows-have-a-key-each.md) | The clients of the API flows have a key each | Accepted |
 | [0050](0050-the-runtime-serves-tls.md) | The runtime serves TLS from a certificate and its key | Accepted |
 | [0051](0051-a-token-of-an-identity-provider-names-a-client.md) | A token of an identity provider names a client | Accepted |
+| [0052](0052-whom-the-runtime-trusts-when-it-calls.md) | Whom the runtime trusts when it calls, and how it says who it is | Accepted |
 
 ## Template
 

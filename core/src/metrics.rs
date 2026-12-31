@@ -1183,7 +1183,8 @@ fn ship(
 /// OTEL_EXPORTER_OTLP_HEADERS, an API key among them, to wherever the
 /// collector's answer points.
 fn export_agent(config: &ExportConfig) -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(config.timeout).redirects(0).build()
+    let tls = crate::connectors::trust::default_tls();
+    ureq::AgentBuilder::new().tls_config(tls).timeout(config.timeout).redirects(0).build()
 }
 
 /// One POST, retried with backoff on what the OTLP specification calls
@@ -1235,6 +1236,9 @@ fn export(agent: &ureq::Agent, config: &ExportConfig, body: &str) -> Result<u64,
                     // The kind, and the detail only where it is the network's:
                     // a bad header's detail is the whole header line, which may
                     // be a credential, and the Display prints the URL.
+                    if let Some(do_this) = crate::connectors::trust::said(&t) {
+                        return Err(do_this.to_string());
+                    }
                     return Err(match (transient, t.message()) {
                         (true, Some(detail)) => format!("{:?}: {detail} after {ATTEMPTS} attempts", t.kind()),
                         (true, None) => format!("{:?} after {ATTEMPTS} attempts", t.kind()),

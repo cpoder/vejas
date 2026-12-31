@@ -5,7 +5,8 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 use vejas_connector::Failed;
 
-use super::Config;
+use super::{trust, Config};
+use trust::Calls;
 use vejas_connector::settings::{setting, whole, Kind, Setting, DAY_MS};
 use crate::trace;
 
@@ -17,18 +18,26 @@ use crate::trace;
 /// A pooled, blocking HTTP(S) agent shared by http-poll / oauth-poll and the
 /// drivers' probes, so connections stay alive across requests. Pure-Rust
 /// TLS (rustls); credentials ride in the headers, in memory, never argv. It
-/// follows no redirect, as the calls of a flow do not: ureq would take every
-/// header but `Authorization` to wherever the answer points, an `X-Api-Key`
-/// among them. A redirect is an error that says so (see [`refused`]).
+/// follows no redirect (see [`refused`]).
 static HTTP_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-fn http_agent() -> &'static ureq::Agent {
-    HTTP_AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(30))
-            .redirects(0)
-            .user_agent("vejas")
-            .build()
-    })
+pub(crate) fn http_agent() -> &'static ureq::Agent {
+    HTTP_AGENT.get_or_init(|| Calls::Poll.agent(trust::default_tls()))
+}
+
+/// The agent of a connector that polls: [`http_agent`], or one of its own.
+pub(super) fn poll_agent(config: &Config) -> Result<ureq::Agent, String> {
+    trust::agent(config, Calls::Poll, http_agent())
+}
+
+/// [`poll_agent`] as the connector starts: files that cannot be read stop it.
+pub(super) fn poll_starts(config: &Config) -> Result<(), String> {
+    trust::agent_at_start(config, Calls::Poll, http_agent()).map(drop)
+}
+
+/// The agent of a connector's test, which a person asks for: of its files as
+/// they are now, and nothing else keeps it.
+pub(super) fn probe_agent(config: &Config) -> Result<ureq::Agent, String> {
+    Ok(Calls::Poll.agent(trust::tls(config)?))
 }
 
 /// What a URL a secret store handed out is named: none of its parts, since
@@ -338,8 +347,13 @@ pub(super) fn refused(code: u16, url: &str, body: &[u8], most: usize, also: &[&s
 /// wherever the answer points. A service that takes a 3xx lists it in ANSWERS
 /// and reads `location` itself.
 static CALL_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-fn call_agent() -> &'static ureq::Agent {
-    CALL_AGENT.get_or_init(|| ureq::AgentBuilder::new().redirects(0).user_agent("vejas").build())
+pub(super) fn call_agent() -> &'static ureq::Agent {
+    CALL_AGENT.get_or_init(|| Calls::Call.agent(trust::default_tls()))
+}
+
+/// The agent of a service's calls: the one of all calls, or one of its own.
+pub(super) fn call_agent_of(config: &Config) -> Result<ureq::Agent, String> {
+    trust::agent(config, Calls::Call, call_agent())
 }
 
 /// What a request to `url` that did not get through says: the host it went
@@ -349,6 +363,7 @@ fn call_agent() -> &'static ureq::Agent {
 /// reach the run's error, its span, the log and the dead letter. Nothing of a
 /// URL a store handed out.
 fn transport_error(t: &ureq::Transport, url: &str) -> String {
+    trust::refused_one(t);
     let mut text = String::new();
     if crate::secrets::is_stored_url(url) {
         text.push_str(STORED_URL);
@@ -359,6 +374,10 @@ fn transport_error(t: &ureq::Transport, url: &str) -> String {
             text.push_str(&format!(":{port}"));
         }
         text.push_str(": ");
+    }
+    if let Some(do_this) = trust::said(t) {
+        text.push_str(do_this);
+        return text;
     }
     text.push_str(&t.kind().to_string());
     if let Some(cause) = std::error::Error::source(t) {
@@ -376,11 +395,12 @@ pub fn http_request(
     headers: &[(String, String)],
     body: Option<&[u8]>,
 ) -> Result<(u16, Vec<u8>), String> {
-    http_request_within(method, url, headers, body, ANSWER_MAX)
+    http_request_within(http_agent(), method, url, headers, body, ANSWER_MAX)
 }
 
 /// [`http_request`], with a 2xx answer of `bound` bytes at most.
 pub(super) fn http_request_within(
+    agent: &ureq::Agent,
     method: &str,
     url: &str,
     headers: &[(String, String)],
@@ -388,7 +408,7 @@ pub(super) fn http_request_within(
     bound: u64,
 ) -> Result<(u16, Vec<u8>), String> {
     use std::io::Read as _;
-    let mut req = authorized(http_agent().request(method, url), url, headers);
+    let mut req = authorized(agent.request(method, url), url, headers);
     for (k, v) in headers {
         req = req.set(k, v);
     }
@@ -426,8 +446,8 @@ fn over(bound: u64) -> String {
     }
 }
 
-pub(super) fn http_get(url: &str, headers: &[(String, String)], bound: u64) -> Result<Vec<u8>, String> {
-    match http_request_within("GET", url, headers, None, bound)? {
+pub(super) fn http_get(agent: &ureq::Agent, url: &str, headers: &[(String, String)], bound: u64) -> Result<Vec<u8>, String> {
+    match http_request_within(agent, "GET", url, headers, None, bound)? {
         (code, body) if (200..300).contains(&code) => Ok(body),
         (code, body) => Err(refused(code, url, &body, 300, &[])),
     }
@@ -642,6 +662,7 @@ impl<R: std::io::BufRead> std::io::Read for Body<R> {
 /// run's trace carried on. Every status is an answer here; the service decides
 /// which ones it takes.
 pub(crate) fn http_call(
+    agent: &ureq::Agent,
     method: &str,
     url: &str,
     headers: &[(String, String)],
@@ -649,7 +670,7 @@ pub(crate) fn http_call(
     timeout: Duration,
     trace: Option<&trace::Context>,
 ) -> Result<Answer, NoAnswer> {
-    let req = call_agent().request(method, url).timeout(timeout);
+    let req = agent.request(method, url).timeout(timeout);
     let (answer, cut) = ask(req, url, headers, body, trace, |_| (true, ANSWER_MAX + 1)).map_err(|no| no.why)?;
     if let Some(cut) = cut {
         return Err(cut);
@@ -692,7 +713,8 @@ pub(super) fn requestable(url: &str) -> Result<(), String> {
 /// Where a sink that speaks HTTP sends its messages, and what an answer says
 /// of the message it sent (ADR-0040): http-out, slack-out.
 pub(super) struct Outlet {
-    agent: ureq::Agent,
+    /// The agent of a sink that gives no certificate of its own.
+    plain: ureq::Agent,
     url: String,
     timeout: Duration,
     /// Its manifest's `RETRY_ON`: statuses that say the system is down, beside
@@ -709,9 +731,12 @@ impl Outlet {
             return Err(format!("its HEADERS set {name:?} to what an HTTP header cannot carry (a line's end, say)"));
         }
         let timeout = Duration::from_millis(config.whole("TIMEOUT_MS").unwrap_or(SINK_TIMEOUT_MS));
+        trust::refused_of(config, &[url])?;
         // a request's own timeout bounds all but its connection
-        let agent = ureq::AgentBuilder::new().redirects(0).user_agent("vejas").timeout_connect(timeout).build();
-        Ok(Outlet { agent, url: url.to_string(), timeout, config: config.clone() })
+        let plain = Calls::Sink(timeout).agent(trust::default_tls());
+        // files that cannot be read stop the sink as it starts
+        trust::agent_at_start(config, Calls::Sink(timeout), &plain)?;
+        Ok(Outlet { plain, url: url.to_string(), timeout, config: config.clone() })
     }
 
     /// POST one message: what the system answered, as much of it as came, or
@@ -732,7 +757,9 @@ impl Outlet {
     pub(super) fn post(&self, headers: &[(String, String)], body: &[u8], trace: &trace::Context) -> Result<Vec<u8>, Failed> {
         // of an answer that took the message, only the body is of use
         let reads = |status: u16| if (200..300).contains(&status) { (false, ANSWER_MAX) } else { (true, ERROR_BODY_MOST) };
-        let req = self.agent.post(&self.url).timeout(self.timeout);
+        // the files of its certificates, read again within the hour
+        let agent = trust::agent(&self.config, Calls::Sink(self.timeout), &self.plain).map_err(Failed::down)?;
+        let req = agent.post(&self.url).timeout(self.timeout);
         let answer = match ask(req, &self.url, headers, Some(body), Some(trace), reads) {
             Ok((answer, _)) => answer,
             Err(Unanswered { connected, why }) => {
@@ -929,7 +956,7 @@ mod tests {
         // a port nothing listens on any more: the connection is refused
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let url = format!("http://svc:pw-SECRET-1@127.0.0.1:{port}/orders/1?api_key=SECRET-2");
-        let Err(NoAnswer::Network(e)) = http_call("GET", &url, &[], None, Duration::from_secs(2), None) else {
+        let Err(NoAnswer::Network(e)) = http_call(call_agent(), "GET", &url, &[], None, Duration::from_secs(2), None) else {
             panic!("the connection was not refused")
         };
         assert!(e.starts_with(&format!("127.0.0.1:{port}: Connection Failed: ")), "{e}");
@@ -938,7 +965,7 @@ mod tests {
         assert!(e.starts_with("http: 127.0.0.1:") && !e.contains("SECRET"), "{e}");
         // a header that cannot be sent is not quoted, value included
         let headers = [("Authorization".to_string(), "Bearer SECRET-3\n".to_string())];
-        let Err(NoAnswer::Broken(e)) = http_call("GET", &url, &headers, None, Duration::from_secs(2), None) else {
+        let Err(NoAnswer::Broken(e)) = http_call(call_agent(), "GET", &url, &headers, None, Duration::from_secs(2), None) else {
             panic!("the header was sent")
         };
         assert!(e.contains("Bad Header") && !e.contains("SECRET"), "{e}");
@@ -1111,7 +1138,7 @@ mod tests {
         let at = echoing();
         let got = |url: &str, headers: &[(String, String)]| {
             let (_, body) = http_request("GET", url, headers, None).unwrap();
-            let answer = http_call("GET", url, headers, None, Duration::from_secs(5), None).ok().unwrap();
+            let answer = http_call(call_agent(), "GET", url, headers, None, Duration::from_secs(5), None).ok().unwrap();
             assert_eq!(body, answer.body);
             String::from_utf8(body).unwrap()
         };
@@ -1265,7 +1292,7 @@ mod tests {
         });
         let headers = [("X-Api-Key".to_string(), "SECRET-4".to_string())];
         let url = format!("http://127.0.0.1:{here}/orders");
-        let get = http_get(&url, &headers, ANSWER_MAX).unwrap_err();
+        let get = http_get(http_agent(), &url, &headers, ANSWER_MAX).unwrap_err();
         let post = match post(&url, &headers, json!({})) {
             Err(Failed::Lasting(why)) => why,
             other => panic!("{other:?}"),
@@ -1331,7 +1358,7 @@ mod tests {
         let Err(Failed::Down { why, status, after }) = post(&system(&[&busy]), &[], json!({})) else { panic!("down") };
         assert_eq!((why.as_str(), status, after), ("HTTP 503: wait", Some(503), Some(Duration::from_secs(7))));
         // a flow's call reads the same answer, and one cut is none
-        let call = |answer: &str| http_call("GET", &system(&[answer]), &[], None, Duration::from_secs(5), None);
+        let call = |answer: &str| http_call(call_agent(), "GET", &system(&[answer]), &[], None, Duration::from_secs(5), None);
         let whole = call(&format!("{interim}HTTP/1.1 200 OK\r\nX-A: 1\r\nX-A: 2\r\nContent-Length: 2\r\n\r\nok")).ok().unwrap();
         assert_eq!((whole.status, whole.headers["x-a"].as_str(), whole.body.as_slice()), (200, Some("1, 2"), &b"ok"[..]));
         for cut in ["Content-Length: 9\r\n\r\nok", "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n", ""] {

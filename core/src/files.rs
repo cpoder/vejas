@@ -212,10 +212,11 @@ pub(crate) fn checked_edit(root: &Path, path: &Path, before: &str, after: &str, 
 }
 
 /// Each text that `prog` writes out under a name that ends as a credential's
-/// does (ADR-0017).
+/// does (ADR-0017), and each private key in PEM, whatever its name.
 fn credentials_written(prog: &vjs::Program) -> Vec<vjs::WrittenText> {
     let mut written = prog.written_texts();
-    written.retain(|w| !w.text.is_empty() && secrets::names_a_credential(&w.name));
+    let credential = |w: &vjs::WrittenText| secrets::names_a_credential(&w.name) || w.text.contains("PRIVATE KEY-----");
+    written.retain(|w| !w.text.is_empty() && credential(w));
     written
 }
 
@@ -1192,7 +1193,7 @@ mod tests {
     #[test]
     fn a_credential_is_read_wherever_a_script_gives_a_name_a_text() {
         // (the script, the places refused)
-        let rows: [(&str, &[&str]); 16] = [
+        let rows: [(&str, &[&str]); 18] = [
             (
                 "HEADERS = {Authorization: \"Bearer made-1\", \"X-Env\": secret(\"a/b\")}\n",
                 &["HEADERS.Authorization"],
@@ -1212,6 +1213,9 @@ mod tests {
             ("x = lower(invoke login(api_key: \"made-1\"))\n", &["api_key"]),
             ("TEST_BODY = {token: \"made-1\"}\nSIGNED_PAYLOAD = {a: [{token: \"made-1\", b: secret(\"a/b\")}]}\n", &[]),
             ("API_TOKEN = \"\"\nPASSWORD = 7\nSECRET = true\nTOKEN = null\nAUTH = [\"made-1\"]\n", &[]),
+            // a private key, whatever its name; a certificate is none
+            ("CLIENT_KEY = \"-----BEGIN PRIVATE KEY-----made-----END PRIVATE KEY-----\"\n", &["CLIENT_KEY"]),
+            ("CLIENT_CERT = \"-----BEGIN CERTIFICATE-----made-----END CERTIFICATE-----\"\n", &[]),
         ];
         for (src, places) in rows {
             assert_eq!(said(src), (places.iter().map(|at| at.to_string()).collect(), vec![]), "{src}");
