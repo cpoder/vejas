@@ -427,6 +427,12 @@ its own.
 `http-rpc` is the driver a service declares (`services/`); the settings that
 its URL names are its own.
 
+On its port, `http-in` answers `GET /healthz`, that it listens, and
+`GET /readyz`, whether the instance takes a request, for a load balancer in
+front of several
+([behind a load balancer](../guides/clustering.md#behind-a-load-balancer)).
+Neither asks for a signature.
+
 ### `http-in`
 
 | Setting | Value | Unless set | What it does |
@@ -441,11 +447,6 @@ its URL names are its own.
 | `SIGNATURE_ENCODING` | hex or base64 |  | how hmac-sha256 writes it (hex when unset) |
 | `SIGNATURE_PREFIX` | a text |  | what the header holds before it, for hmac-sha256 |
 | `SIGNATURE_TOLERANCE_SECS` | a whole number, 0 to 31536000 |  | how far a signed timestamp may be from now (300 when unset) |
-
-`GET /healthz` on its port says that it listens. `GET /readyz` says whether the
-instance takes a request, for a load balancer in front of several
-([behind a load balancer](../guides/clustering.md#behind-a-load-balancer)).
-Neither asks for a signature.
 
 ### `timer`
 
