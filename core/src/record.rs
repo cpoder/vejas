@@ -459,9 +459,17 @@ pub fn end(span: Span, extras: Extras) {
     if !span.sampled && span.error.is_none() && !kept_unsampled(&span) {
         return;
     }
+    // one the record does not take is counted, or the record is off
+    let _ = keep(span, extras);
+}
+
+/// The record of a hop whose answer waits for it (ADR-0045): the sampler has
+/// no say on the record, and keeps its own on the exporter (`metrics::span`).
+/// Err says why the record did not take the hop.
+pub fn keep(span: Span, extras: Extras) -> Result<(), &'static str> {
     let Some(Some(tx)) = TX.get() else {
         metrics::span(span);
-        return;
+        return Err("it is off");
     };
     let kept = if metrics::tracing() {
         let copy = span.clone();
@@ -470,16 +478,18 @@ pub fn end(span: Span, extras: Extras) {
     } else {
         span
     };
-    let weight = queued_weight(&kept, &extras);
-    if QUEUED.fetch_add(weight, Ordering::Relaxed) + weight > QUEUE_BYTES {
+    queue(tx, kept, extras)
+}
+
+fn queue(tx: &SyncSender<(Span, Extras)>, span: Span, extras: Extras) -> Result<(), &'static str> {
+    let weight = queued_weight(&span, &extras);
+    let full = QUEUED.fetch_add(weight, Ordering::Relaxed) + weight > QUEUE_BYTES;
+    if full || tx.try_send((span, extras)).is_err() {
         QUEUED.fetch_sub(weight, Ordering::Relaxed);
         DROPPED_QUEUE.fetch_add(1, Ordering::Relaxed);
-        return;
+        return Err("its queue is full");
     }
-    if tx.try_send((kept, extras)).is_err() {
-        QUEUED.fetch_sub(weight, Ordering::Relaxed);
-        DROPPED_QUEUE.fetch_add(1, Ordering::Relaxed);
-    }
+    Ok(())
 }
 
 /// Publish what the queue holds, waiting at most `within`. The runtime calls it
@@ -1704,6 +1714,12 @@ impl Scrub {
     /// price.
     fn names_credential(&self, name: &str) -> bool {
         key_shaped(name) && self.hides(name)
+    }
+
+    /// Is `name`, under a key `headers`, a header's that carries a credential:
+    /// `Set-Cookie`, `X-Session-Id`?
+    fn names_header(&self, name: &str) -> bool {
+        self.names && key_shaped(name) && crate::secrets::header_carries_credential(name)
     }
 
     /// Does a JSON text hold, as it is, a value handed out that is a JSON
@@ -2933,7 +2949,7 @@ fn clip(text: &str, max: usize) -> Cow<'_, str> {
 fn scrubbed_json(bytes: &[u8], out: &mut String, scrub: &Scrub, nest: u8) -> bool {
     let mark = out.len();
     let mut de = serde_json::Deserializer::from_slice(bytes);
-    let ok = Json { out: &mut *out, scrub, depth: 0, nest }.deserialize(&mut de).is_ok() && de.end().is_ok();
+    let ok = Json { out: &mut *out, scrub, depth: 0, nest, under: Under::Other }.deserialize(&mut de).is_ok() && de.end().is_ok();
     if !ok {
         out.truncate(mark);
     }
@@ -2945,12 +2961,24 @@ struct Json<'a> {
     scrub: &'a Scrub,
     depth: u16,
     nest: u8,
+    under: Under,
+}
+
+/// What a value is to a key `headers`, whatever its case: under it, a name is
+/// read as a header's too (`header_carries_credential`).
+#[derive(Clone, Copy, PartialEq)]
+enum Under {
+    Other,
+    /// Its value: the names of an object's members are headers'.
+    Headers,
+    /// An element of its list: the name of a pair is a header's.
+    HeaderItem,
 }
 
 impl Json<'_> {
     /// For a value inside this array or object.
     fn inner(&mut self) -> Json<'_> {
-        Json { out: &mut *self.out, scrub: self.scrub, depth: self.depth + 1, nest: self.nest }
+        Json { out: &mut *self.out, scrub: self.scrub, depth: self.depth + 1, nest: self.nest, under: Under::Other }
     }
 }
 
@@ -2996,7 +3024,8 @@ impl<'de> Visitor<'de> for Json<'_> {
         }
         self.out.push('[');
         let mut comma = false;
-        while seq.next_element_seed(Element { to: self.inner(), comma, base64: false })?.is_some() {
+        let under = if self.under == Under::Headers { Under::HeaderItem } else { Under::Other };
+        while seq.next_element_seed(Element { to: Json { under, ..self.inner() }, comma, base64: false })?.is_some() {
             comma = true;
         }
         self.out.push(']');
@@ -3023,10 +3052,11 @@ impl<'de> Visitor<'de> for Json<'_> {
             let key = key.as_str();
             self.scrub.write_name(self.out, key, usize::MAX);
             self.out.push(':');
-            if self.scrub.hides(key) {
+            if self.scrub.hides(key) || self.under == Under::Headers && self.scrub.names_header(key) {
                 map.next_value_seed(Hidden(&mut *self.out))?;
             } else if PAIR_NAMES.iter().any(|name| key.eq_ignore_ascii_case(name)) {
-                named |= map.next_value_seed(Name(self.inner()))?;
+                let header = self.under == Under::HeaderItem;
+                named |= map.next_value_seed(Name { to: self.inner(), header })?;
             } else if PAIR_VALUES.iter().any(|value| key.eq_ignore_ascii_case(value)) {
                 let from = self.out.len();
                 map.next_value_seed(self.inner())?;
@@ -3034,7 +3064,8 @@ impl<'de> Visitor<'de> for Json<'_> {
             } else if names_base64(key) {
                 map.next_value_seed(Base64(self.inner()))?;
             } else {
-                map.next_value_seed(self.inner())?;
+                let under = if key.eq_ignore_ascii_case("headers") { Under::Headers } else { Under::Other };
+                map.next_value_seed(Json { under, ..self.inner() })?;
             }
         }
         if named {
@@ -3237,8 +3268,12 @@ pub fn masks_in(value: &Value) -> bool {
 }
 
 /// The value of a key that names the other half of a pair: written as any value
-/// is, and read for whether it names a credential.
-struct Name<'a>(Json<'a>);
+/// is, and read for whether it names a credential, as a header's name too in
+/// a pair of a `headers` list.
+struct Name<'a> {
+    to: Json<'a>,
+    header: bool,
+}
 
 impl<'de> DeserializeSeed<'de> for Name<'_> {
     type Value = bool;
@@ -3253,29 +3288,30 @@ impl<'de> Visitor<'de> for Name<'_> {
         f.write_str("a JSON value")
     }
     fn visit_unit<E: de::Error>(self) -> Result<bool, E> {
-        self.0.visit_unit().map(|()| false)
+        self.to.visit_unit().map(|()| false)
     }
     fn visit_bool<E: de::Error>(self, v: bool) -> Result<bool, E> {
-        self.0.visit_bool(v).map(|()| false)
+        self.to.visit_bool(v).map(|()| false)
     }
     fn visit_i64<E: de::Error>(self, v: i64) -> Result<bool, E> {
-        self.0.visit_i64(v).map(|()| false)
+        self.to.visit_i64(v).map(|()| false)
     }
     fn visit_u64<E: de::Error>(self, v: u64) -> Result<bool, E> {
-        self.0.visit_u64(v).map(|()| false)
+        self.to.visit_u64(v).map(|()| false)
     }
     fn visit_f64<E: de::Error>(self, v: f64) -> Result<bool, E> {
-        self.0.visit_f64(v).map(|()| false)
+        self.to.visit_f64(v).map(|()| false)
     }
     fn visit_str<E: de::Error>(self, v: &str) -> Result<bool, E> {
-        let named = self.0.scrub.names_credential(v);
-        self.0.visit_str(v).map(|()| named)
+        let scrub = self.to.scrub;
+        let named = scrub.names_credential(v) || self.header && scrub.names_header(v);
+        self.to.visit_str(v).map(|()| named)
     }
     fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<bool, A::Error> {
-        self.0.visit_seq(seq).map(|()| false)
+        self.to.visit_seq(seq).map(|()| false)
     }
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<bool, A::Error> {
-        self.0.visit_map(map).map(|()| false)
+        self.to.visit_map(map).map(|()| false)
     }
 }
 
@@ -4444,7 +4480,8 @@ impl Judged {
 }
 
 /// The traces with a hop that mentions `needle` in its payload, subject, unit,
-/// emits, error or answer, newest first, at most `limit`, each judged from all
+/// emits, error or answer, or in the name of the tool it ran or its caller's
+/// trace id, newest first, at most `limit`, each judged from all
 /// its hops ([`Judged`]). A scan of the last `window` hops of the stream: an
 /// operator's or an agent's question, never the hot path. The ids and the
 /// timings of a record are not searched, so a number finds the order that
@@ -4530,6 +4567,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 fn mentions(hop: &Value, needle: &str) -> bool {
     let text = |v: &Value| v.as_str().is_some_and(|s| s.contains(needle));
     ["unit", "subject", "error", "answer"].iter().any(|k| text(&hop[*k]))
+        || ["vejas.tool", "vejas.caller.trace_id"].iter().any(|k| text(&hop["attributes"][*k]))
         || hop["emits"].as_array().is_some_and(|a| a.iter().any(text))
         || match &hop["input"] {
             Value::Null => false,
@@ -4559,6 +4597,20 @@ fn summary(hop: &Value, failed: Option<Value>) -> Value {
 
 #[cfg(test)]
 mod tests {
+    /// The test process starts no record; a queue of one stands for a full one.
+    #[test]
+    fn a_hop_the_record_does_not_take_is_said_and_counted() {
+        assert_eq!(keep(span(), Extras::new()), Err("it is off"));
+        let (tx, rx) = sync_channel(1);
+        let before = counters().1;
+        // one the sampler left out is taken like any other
+        let unsampled = Span { sampled: false, ..span() };
+        assert_eq!(queue(&tx, unsampled, Extras::new()), Ok(()));
+        assert_eq!(queue(&tx, span(), Extras::new()), Err("its queue is full"));
+        assert!(counters().1 > before);
+        assert!(rx.try_recv().is_ok() && rx.try_recv().is_err());
+    }
+
     use super::*;
     use crate::metrics::Kind;
 
@@ -5572,6 +5624,51 @@ mod tests {
     }
 
     #[test]
+    fn under_headers_a_name_is_read_as_a_headers() {
+        let i = input_of(
+            br#"{"headers":{"set-cookie":"sid=1","X-Session-Id":"s-1","Accept":"*/*","nested":{"cookie":"deep"}},
+               "body":{"HEADERS":[{"value":"sid=2","name":"Cookie"},{"name":"X-Trace","value":"t1"}]},
+               "cookie":"oatmeal","pair":{"name":"Cookie","value":"sid=4"},
+               "headers2":{"cookie":"kept"},"list":[{"name":"Cookie","value":"sid=5"}]}"#,
+            &[],
+        );
+        let masked = json!({"set-cookie": MASKED, "X-Session-Id": MASKED, "Accept": "*/*", "nested": {"cookie": "deep"}});
+        assert_eq!(i["headers"], masked);
+        assert_eq!(i["body"]["HEADERS"][0], json!({"value": MASKED, "name": "Cookie"}));
+        assert_eq!(i["body"]["HEADERS"][1], json!({"name": "X-Trace", "value": "t1"}));
+        // no `headers` just above: the names are a payload's
+        assert_eq!(i["cookie"], "oatmeal");
+        assert_eq!(i["pair"]["value"], "sid=4");
+        assert_eq!(i["headers2"]["cookie"], "kept");
+        assert_eq!(i["list"][0]["value"], "sid=5");
+        // a JSON document inside a string is read the same way
+        let i = input_of(br#"{"body":"{\"headers\":{\"cookie\":\"sid=6\"}}"}"#, &[]);
+        assert!(!i["body"].as_str().unwrap().contains("sid=6"), "{i}");
+
+        // a text these masks wrote is not read by name again
+        let event = json!({"headers": {"set-cookie": "sid=7"}, "answer": {"headers": [{"name": "Cookie", "value": "sid=8"}]}});
+        let again = Scrub { names: false, ..scrub(&[]) };
+        assert_eq!(shown_json(&again, &event), event);
+    }
+
+    /// A header hidden by its name under `headers` is named to a shadow run
+    /// and masked in a dead letter's doc as any hidden value is.
+    #[test]
+    fn a_header_hidden_under_headers_is_named_to_a_shadow_run_and_masked_in_a_letter() {
+        let shown = Shown(Arc::new(scrub(&[])));
+        let event = json!({"o": {"headers": {"set-cookie": "sid=1", "x-session-id": null, "Accept": "*/*"}}});
+        let (read, hidden) = shown.shadow_input(&event, &|_| true);
+        assert_eq!(read["o"]["headers"], json!({"set-cookie": MASKED, "x-session-id": null, "Accept": "*/*"}));
+        assert_eq!(hidden, ["o.headers.set-cookie"]);
+
+        let carried = json!({"key": "k", "headers": {"X-Session-Id": "s-1"},
+            "meta": {"headers": [{"name": "Cookie", "value": "sid=2"}]}});
+        let kept = shown.carried(&carried, false);
+        assert_eq!(kept["headers"]["X-Session-Id"], MASKED);
+        assert_eq!(kept["meta"]["headers"][0]["value"], MASKED);
+    }
+
+    #[test]
     fn a_pair_that_names_a_credential_hides_its_value() {
         let i = input_of(
             br#"{"headers":[{"name":"Authorization","value":"Bearer abc"},{"name":"Accept","value":"*/*"},
@@ -5587,7 +5684,7 @@ mod tests {
         assert_eq!(i["headers"][1], json!({"name": "Accept", "value": "*/*"}));
         // the value first, the name after: masked all the same
         assert_eq!(i["headers"][2], json!({"value": MASKED, "name": "x-api-key"}));
-        assert_eq!(i["headers"][3]["value"], "sid=1");
+        assert_eq!(i["headers"][3], json!({"name": "Cookie", "value": MASKED}));
         // an object or an array goes whole, and nothing hides in a null
         assert_eq!(i["env"][0]["value"], MASKED);
         assert_eq!(i["env"][1]["value"], "db");
@@ -6572,6 +6669,11 @@ mod tests {
         quiet["input"] = json!({"order": 1});
         assert!(!mentions(&quiet, "4711"));
         assert!(!mentions(&quiet, "4bf92f35"));
+        // a tool's run, by its name and its caller's trace; no other attribute
+        quiet["attributes"] = json!({"vejas.tool": "flow_look", "vejas.caller.trace_id": "7af7651916cd43dd",
+            "vejas.flow.version": "c0ffee"});
+        assert!(mentions(&quiet, "flow_look") && mentions(&quiet, "7af76519"));
+        assert!(!mentions(&quiet, "c0ffee"));
         assert!(contains(b"abc", b"") && contains(b"abc", b"bc") && !contains(b"abc", b"cd"));
     }
 

@@ -53,9 +53,9 @@ fn each_call_says_what_became_of_it() {
     }
     let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
     let call = |name: &str, args: Value| {
-        mcp_dispatch(&root, &registry, &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}))
+        mcp_dispatch(&root, &registry, &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}), None)
     };
-    let (_, outcome) = mcp_dispatch(&root, &registry, &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+    let (_, outcome) = mcp_dispatch(&root, &registry, &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), None);
     assert_eq!(outcome, AgentOutcome::Served);
     // a name two files give: refused by the door, in every mode
     let (reply, outcome) = call("flow_x", json!({}));
@@ -340,11 +340,11 @@ fn a_key_that_is_no_text_is_refused() {
     let registry: Registry = Default::default();
     let args = json!({"file": "flows/x.vjs", "name": "T", "key": 5, "value": 1});
     for tool in ["vejas_set_literal", "vejas_replay_literal"] {
-        assert_eq!(mcp_call(&root, &registry, tool, &args, None), Err(refused.to_string()), "{tool}");
+        assert_eq!(mcp_call(&root, &registry, tool, &args, None, None), Err(refused.to_string()), "{tool}");
     }
     // a rollback reads no value
     let unvalued = json!({"file": "flows/x.vjs", "name": "T", "key": 5});
-    assert_eq!(mcp_call(&root, &registry, "vejas_rollback_literal", &unvalued, None), Err(refused.to_string()));
+    assert_eq!(mcp_call(&root, &registry, "vejas_rollback_literal", &unvalued, None, None), Err(refused.to_string()));
     let table = "T = {\"5\": 0}\n";
     assert_eq!(proposed_source("set_literal", &args, table), Err(refused.to_string()));
 }

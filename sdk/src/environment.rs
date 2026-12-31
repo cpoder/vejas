@@ -73,6 +73,7 @@ pub const NUMBERS: &[Variable] = &[
     unless_set(whole("VEJAS_DETECT_MAX_RUNS", "runs", 0, 1, ANY, Runtime), "10000"),
     whole("VEJAS_RUN_SECS", "seconds", 300, 1, YEAR_SECS, Runtime),
     whole("VEJAS_RUNS_MAX_BYTES", "bytes", 1 << 30, 1, ANY, Runtime),
+    whole("VEJAS_TOOL_CALLS_MAX", "calls", 20, 1, 1000, Runtime),
     whole("VEJAS_EVENTS_MAX_BYTES", "bytes", 32 << 20, 1, ANY, Runtime),
     whole("VEJAS_HTTP_MAX_INFLIGHT", "requests", 256, 1, 65_536, Runtime),
     whole("VEJAS_HTTP_MAX_BODY_BYTES", "bytes", 8 << 20, 1, 1 << 30, Runtime),

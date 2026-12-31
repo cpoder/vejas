@@ -64,8 +64,12 @@ severity = SEVERITY_CODES[priority] ?? "P3"
 emit "vx.classify.result", {severity: severity}
 ```
 
-`tools/list` now includes `flow_classify_ticket`; calling it runs the flow on
-the arguments and returns its emits. The MCP surface grows as you write flows —
+`tools/list` now includes `flow_classify_ticket`. This one emits, so a call of
+it is shown: the answer lists what it would emit on the arguments, and nothing
+is sent. A tool that only reads runs, answers the body of its `respond`, and is
+kept in the trace record
+([tools that only read](book/src/concepts/agents-mcp.md#tools-that-only-read)).
+The MCP surface grows as you write flows —
 no server code to touch. A tool lives in a file the runtime runs: a file of a
 disabled package, or whose name starts with `_`, gives none, and when two
 files give one name, neither is served.

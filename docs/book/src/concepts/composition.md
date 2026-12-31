@@ -62,7 +62,9 @@ writes it:
 Otherwise the service counts as acting, and `vejas-runtime check` and the load
 say why (`READS = true does not hold: METHOD is POST`). It answers flows as
 before. The runtime cannot know what a `GET` does at the other end: the line is
-its author's word for that.
+its author's word for that. Do not write it for a system that sends a secret
+back: a tool that calls it answers an agent, and the masks know a secret only
+as it is.
 
 - `{name}` in `URL` takes the argument `name`, percent-encoded, or the
   setting `name` as written. Every argument must appear in the URL, except

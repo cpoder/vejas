@@ -1,8 +1,8 @@
 # 0045 — A tool reads at once, and a tool that acts waits for a human
 
 - Status: Accepted. Point 9 is built (#92, #94), point 8 for the kinds
-  `set_literal` and `version` (step 1 of point 10), and part of point 7; the
-  rest is not.
+  `set_literal` and `version` (step 1 of point 10), points 1 to 3, and part of
+  point 7; the rest is not. See the amendment of 2026-12-31.
 - Date: 2026-12-03
 - Amends: ADR-0006 (what calling a tool does), ADR-0024 (a new kind in the
   queue, atomic transitions, retention)
@@ -524,3 +524,22 @@ review before it merges.
   read. Replays, time travel and the canary keep the rule.
 - **Act at once, and let the human undo.** Most actions have no undo: a page
   sent, or an account disabled during a meeting.
+
+## Amendment, 2026-12-31: tools that read are built
+
+- **The record off.** Governed mode starts with the trace record off, and its
+  tools that read are refused then, before anything is called, in place of
+  "refuses to start" (point 3). A runtime that already runs goes on starting.
+  Outside governed mode they are refused too, and so is every call while the
+  bus refuses the record's stream.
+- **A run's time.** A run begins no call once 60 s have passed
+  (`VEJAS_RUN_SECS` when it is lower), and a call that is out ends by the
+  service's `TIMEOUT_MS`.
+- **A stop of the runtime** during a run gives the caller no answer and the
+  record no hop, though the system may have been read.
+- **A second guard.** Beside the walk of point 1, the engine of a tool's run
+  refuses by itself an `emit`, a `remember`, and a call of a declaration that
+  does not say `READS = true`.
+- **The public mode** has no `/mcp`; every tool there is one that is shown.
+- **Taken by the record** means held in its queue. A record that the stream
+  then does not take is counted, as any hop's is.

@@ -444,7 +444,7 @@ impl Drop for HeldMarks<'_> {
 
 /// The longest a request's run has, whatever `VEJAS_RUN_SECS` gives a flow: a
 /// caller waits for it, and it holds a request slot.
-const API_RUN_TIME: Duration = Duration::from_secs(60);
+pub(crate) const API_RUN_TIME: Duration = Duration::from_secs(60);
 
 /// Run an API flow on the request event; map its `respond` to (status, body).
 /// `flow` is the source its route was read from (`match_api_route`).
