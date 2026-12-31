@@ -64,6 +64,7 @@ The runtime:
 - `vejas_http_requests_failed_total`: requests of the panel and API server that stopped on an error of the runtime.
 - `vejas_agent_calls_total{outcome}`: calls on the agent's credential, by what became of them.
 - `vejas_tls_certificate_end_timestamp_seconds`: when the certificate the runtime serves ends, in seconds since 1970; absent when it speaks in clear.
+- `vejas_api_token_keys_read_timestamp_seconds`: when the keys of the identity provider whose tokens open the API were last read, in seconds since 1970; absent without `@tokens` in the file of clients, or before they are read once.
 
 Units:
 
@@ -595,8 +596,9 @@ whichever limit comes first, oldest out first.
 
 The limits are applied to the stream at each start, so a change holds from
 the next restart; in a cluster, give every instance the same values. The
-stream starts with one replica. Raise it with `nats stream edit`: the runtime
-changes only the three limits and keeps everything else you set.
+stream is made with `VEJAS_REPLICAS` copies. Raise one that exists with fewer
+with `nats stream edit`: the runtime changes only the three limits and keeps
+everything else you set.
 
 **What it costs NATS.** One subject per trace kept, which the server indexes
 in memory. Measured on NATS 2.10 and 2.15 with 100 000 hops kept, that is

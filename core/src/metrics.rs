@@ -513,6 +513,12 @@ pub fn render(gauges: &[Gauge]) -> String {
         out.push_str(&format!("vejas_tls_certificate_end_timestamp_seconds {end}\n"));
     }
 
+    if let Some(read) = crate::access::api_token_keys_read() {
+        out.push_str("# HELP vejas_api_token_keys_read_timestamp_seconds When the identity provider's keys were last read.\n");
+        out.push_str("# TYPE vejas_api_token_keys_read_timestamp_seconds gauge\n");
+        out.push_str(&format!("vejas_api_token_keys_read_timestamp_seconds {read}\n"));
+    }
+
     out.push_str("# HELP vejas_units Supervised units by kind.\n");
     out.push_str("# TYPE vejas_units gauge\n");
     for kind in ["flow", "connector", "detect"] {

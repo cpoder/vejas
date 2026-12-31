@@ -1,6 +1,12 @@
 //! Who may do what: tokens, agents' limits and gates.
 
 use super::*;
+use serde_json::value::RawValue;
+
+use crate::jwt::{Claims, Why};
+use crate::members::Members;
+use crate::refusals::Refusals;
+use crate::tokens::{Judged, Source, Tokens};
 
 /// The actor to attribute a mutation to in the audit trail (ADR-0030): the
 /// `X-Vejas-Actor` header, on a request that also carries `VEJAS_TOKEN`, the
@@ -938,6 +944,8 @@ pub(crate) struct Client {
     pub(crate) name: String,
     /// The SHA-256 of each of its keys, in hex.
     hashes: Vec<String>,
+    /// The claims of its tokens; none when empty.
+    token: BTreeMap<String, String>,
     routes: Vec<Route>,
 }
 
@@ -948,31 +956,85 @@ impl Client {
     }
 }
 
-/// The clients of the API flows, in the order of their file.
-pub(crate) struct Clients(Vec<Client>);
+/// The clients of the API flows, in the order of their file, and the identity
+/// provider whose tokens name some of them, when the file has `@tokens`.
+pub(crate) struct Clients {
+    clients: Vec<Client>,
+    tokens: Option<Arc<Tokens>>,
+}
 
-/// The members of a JSON object as written, a name written twice kept twice.
-struct Members<T>(Vec<(String, T)>);
+/// A claim of these names every token alike, or says no one in particular.
+const NOT_A_CLIENT: [&str; 6] = ["iss", "aud", "exp", "nbf", "iat", "jti"];
 
-impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Members<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
-        struct Object<T>(std::marker::PhantomData<T>);
-        impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
-            type Value = Members<T>;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("an object")
-            }
-            fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Members<T>, M::Error> {
-                let mut members = Vec::new();
-                while let Some(member) = map.next_entry()? {
-                    members.push(member);
-                }
-                Ok(Members(members))
-            }
-        }
-        from.deserialize_map(Object(std::marker::PhantomData))
+/// A field that has no place, shown only when it reads as a field's name.
+fn unknown_field(field: &str, neither: &str) -> String {
+    if (1..=20).contains(&field.len()) && field.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_') {
+        format!("unknown field \"{field}\"")
+    } else {
+        format!("a field that is neither {neither}")
     }
 }
+
+/// The fields of the object `text`, each one of `known` and written once. None
+/// when it is not an object.
+fn fields(text: &str, known: [&str; 3], neither: &str) -> Option<Result<BTreeMap<String, Box<RawValue>>, String>> {
+    let Members::<Box<RawValue>>(written) = serde_json::from_str(text).ok()?;
+    let mut entry = BTreeMap::new();
+    for (field, value) in written {
+        if !known.contains(&field.as_str()) {
+            return Some(Err(unknown_field(&field, neither)));
+        }
+        if entry.contains_key(&field) {
+            return Some(Err(format!("\"{field}\" is written twice")));
+        }
+        entry.insert(field, value);
+    }
+    Some(Ok(entry))
+}
+
+/// The provider that `@tokens` names. No sentence shows what is written there.
+fn tokens_of(text: &str) -> Result<Tokens, String> {
+    let known = ["issuer", "audience", "keys"];
+    let entry = fields(text, known, "issuer, audience nor keys")
+        .ok_or("it takes an object with \"issuer\", \"audience\" and \"keys\"")??;
+    let text = |field: &str| {
+        entry
+            .get(field)
+            .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| format!("\"{field}\" takes a text that is not empty, and it has none"))
+    };
+    let (issuer, audience, keys) = (text("issuer")?, text("audience")?, text("keys")?);
+    let from = Source::of(&keys).ok_or(
+        "\"keys\" is neither an https:// address, an http:// one on the loopback, nor an absolute path, \
+         where an address names no user",
+    )?;
+    Ok(Tokens::new(issuer, audience, from))
+}
+
+/// The claims of a client's `token`.
+fn claims_of(text: &str) -> Result<BTreeMap<String, String>, String> {
+    let Ok(Members::<Value>(written)) = serde_json::from_str(text) else {
+        return Err("\"token\" takes an object of claims, as {\"azp\": \"orders\"}".into());
+    };
+    if written.is_empty() {
+        return Err("\"token\" takes one claim or more, and it has none".into());
+    }
+    let mut claims = BTreeMap::new();
+    for (at, (claim, value)) in written.into_iter().enumerate() {
+        if NOT_A_CLIENT.contains(&claim.as_str()) {
+            return Err(format!("\"token\" has \"{claim}\": iss, aud, exp, nbf, iat and jti name no client"));
+        }
+        let Some(text) = value.as_str().filter(|text| !text.is_empty()) else {
+            return Err(format!("claim {} of \"token\" takes a text that is not empty", at + 1));
+        };
+        if claims.insert(claim, text.to_string()).is_some() {
+            return Err(format!("claim {} of \"token\" is written twice", at + 1));
+        }
+    }
+    Ok(claims)
+}
+
 
 impl Clients {
     /// The clients `text` names. `taken` are the runtime's own credentials, by
@@ -990,7 +1052,16 @@ impl Clients {
         let taken: Vec<(&str, String)> =
             taken.iter().filter_map(|(name, token)| Some((*name, review::sha256_hex(token.as_deref()?)))).collect();
         let mut clients: Vec<Client> = Vec::new();
+        let mut tokens: Option<Tokens> = None;
         for (at, (name, entry)) in members.into_iter().enumerate() {
+            if name == "@tokens" {
+                let provider = match tokens {
+                    Some(_) => Err("it is written twice".into()),
+                    None => tokens_of(entry.get()),
+                };
+                tokens = Some(provider.map_err(|why| format!("\"@tokens\" is refused: {why}"))?);
+                continue;
+            }
             // a key written where a name goes: said by its place alone
             if name.len() >= 32 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(format!("the name of client {} reads as a key, and is not shown", at + 1));
@@ -1008,31 +1079,40 @@ impl Clients {
             if clients.iter().any(|c| c.name == name) {
                 return wrong("it is named twice".into());
             }
-            let Ok(Members::<Value>(fields)) = serde_json::from_str(entry.get()) else {
-                return wrong("it takes an object with \"keys\" and \"routes\"".into());
+            let entry = match fields(entry.get(), ["keys", "routes", "token"], "keys, routes nor token") {
+                None => return wrong("it takes an object with \"routes\" and \"keys\" or \"token\"".into()),
+                Some(Err(what)) => return wrong(what),
+                Some(Ok(entry)) => entry,
             };
-            let mut entry = serde_json::Map::new();
-            for (field, value) in fields {
-                if !matches!(field.as_str(), "keys" | "routes") {
-                    // shown only when it reads as a field's name
-                    let shown = (1..=20).contains(&field.len()) && field.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_');
-                    return wrong(if shown {
-                        format!("unknown field \"{field}\"")
-                    } else {
-                        "a field that is neither keys nor routes".into()
-                    });
+            let texts = |field: &str| -> Option<Vec<String>> { serde_json::from_str(entry.get(field)?.get()).ok() };
+            let token = match entry.get("token").map(|raw| claims_of(raw.get())) {
+                Some(Err(what)) => return wrong(what),
+                Some(Ok(claims)) => claims,
+                None => BTreeMap::new(),
+            };
+            let keys = match texts("keys").filter(|keys| !keys.is_empty()) {
+                Some(keys) => keys,
+                None if entry.contains_key("keys") => {
+                    return wrong("\"keys\" takes a list of one SHA-256 or more, and it has no key".into())
                 }
-                if entry.contains_key(&field) {
-                    return wrong(format!("\"{field}\" is written twice"));
-                }
-                entry.insert(field, value);
+                None if token.is_empty() => return wrong("it has neither \"keys\" nor \"token\"".into()),
+                None => Vec::new(),
+            };
+            // one token would be both: the second would never be named by it
+            let within = |a: &BTreeMap<String, String>, b: &BTreeMap<String, String>| {
+                a.iter().all(|(claim, text)| b.get(claim) == Some(text))
+            };
+            let both = |other: &&Client| {
+                !token.is_empty() && !other.token.is_empty() && (within(&token, &other.token) || within(&other.token, &token))
+            };
+            if let Some(other) = clients.iter().find(both) {
+                return wrong(format!(
+                    "its \"token\" and that of client {} are the same, or one is a part of the other",
+                    other.name
+                ));
             }
-            let texts = |field: &str| -> Option<Vec<&str>> { entry.get(field)?.as_array()?.iter().map(Value::as_str).collect() };
-            let Some(keys) = texts("keys").filter(|keys| !keys.is_empty()) else {
-                return wrong("\"keys\" takes a list of one SHA-256 or more, and it has no key".into());
-            };
             let mut hashes = Vec::new();
-            for key in keys {
+            for key in &keys {
                 if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return wrong("a key is not 64 hex digits: put the SHA-256 of the key here, never the key".into());
                 }
@@ -1055,9 +1135,20 @@ impl Clients {
                 };
                 routes.push(route);
             }
-            clients.push(Client { name, hashes, routes });
+            clients.push(Client { name, hashes, token, routes });
         }
-        Ok(Clients(clients))
+        let by_token = clients.iter().find(|c| !c.token.is_empty());
+        match (&tokens, by_token) {
+            (None, Some(client)) => {
+                return Err(format!(
+                    "client {} is refused: it has \"token\" and the file has no \"@tokens\"",
+                    client.name
+                ))
+            }
+            (Some(_), None) => return Err("\"@tokens\" is refused: no client has a \"token\"".into()),
+            _ => {}
+        }
+        Ok(Clients { clients, tokens: tokens.map(Arc::new) })
     }
 
     /// The clients of the file at `path`.
@@ -1086,7 +1177,7 @@ impl Clients {
     pub(crate) fn client_of(&self, presented: &str) -> Option<&Client> {
         let hash = review::sha256_hex(presented);
         let mut found = None;
-        for client in &self.0 {
+        for client in &self.clients {
             for held in &client.hashes {
                 if ct_eq(held, &hash) {
                     found = Some(client);
@@ -1096,19 +1187,33 @@ impl Clients {
         found
     }
 
+    /// The provider of `@tokens`: none without it.
+    pub(crate) fn tokens(&self) -> Option<&Arc<Tokens>> {
+        self.tokens.as_ref()
+    }
+
+    /// The first client of the file whose `token` the claims hold.
+    pub(crate) fn client_of_claims(&self, claims: &Claims) -> Option<&Client> {
+        self.clients.iter().find(|client| claims.hold(&client.token))
+    }
+
     fn named(&self) -> String {
-        let each = self.0.iter().map(|c| {
+        let each = self.clients.iter().map(|c| {
             let n = c.routes.len();
             format!("{} ({n} route{})", c.name, if n == 1 { "" } else { "s" })
         });
-        each.collect::<Vec<_>>().join(", ")
+        let clients = each.collect::<Vec<_>>().join(", ");
+        match &self.tokens {
+            Some(tokens) => format!("{clients}; tokens of {} for {}", tokens.issuer, tokens.audience),
+            None => clients,
+        }
     }
 
     /// A line for each route of a client that none of `declared` is, ten at
     /// most, then the count of the others.
     pub(crate) fn undeclared(&self, declared: &[String]) -> Vec<String> {
         let unused: Vec<String> = self
-            .0
+            .clients
             .iter()
             .flat_map(|c| c.routes.iter().map(move |r| (c, r)))
             .filter(|(_, route)| !declared.iter().any(|d| route.takes(d)))
@@ -1133,8 +1238,38 @@ pub(crate) fn api_clients() -> Option<Arc<Clients>> {
     API_CLIENTS.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 }
 
-fn hold_api_clients(clients: Clients) {
-    *API_CLIENTS.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(clients));
+/// Hold `clients`, and read the keys of their provider: with the three
+/// settings of the former list, its keys serve until that reading ends.
+pub(crate) fn hold_api_clients(mut clients: Clients) {
+    let mut held = API_CLIENTS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let former = held.as_ref().and_then(|c| c.tokens.as_ref());
+    if let Some(new) = &mut clients.tokens {
+        if let Some(former) = former.filter(|former| former.same(new)) {
+            *new = former.clone();
+        }
+    }
+    let tokens = clients.tokens.clone();
+    *held = Some(Arc::new(clients));
+    drop(held);
+    if let Some(tokens) = tokens {
+        tokens.read_now();
+    }
+}
+
+/// The reading of the provider's keys that is due, asked for by the loop of
+/// `main`.
+pub(crate) fn api_token_keys_look_if_due() {
+    if let Some(tokens) = api_clients().and_then(|c| c.tokens.clone()) {
+        tokens.look_if_due();
+    }
+    say_refused_tokens(&mut refused_tokens());
+}
+
+/// The last reading that gave the provider's keys, in seconds since 1970, for
+/// `/metrics`.
+pub(crate) fn api_token_keys_read() -> Option<u64> {
+    let read = api_clients()?.tokens.as_ref()?.keys_read()?;
+    Some(read.duration_since(UNIX_EPOCH).ok()?.as_secs())
 }
 
 fn api_clients_file() -> Option<PathBuf> {
@@ -1188,7 +1323,7 @@ pub(crate) fn api_clients_reload() -> Option<Value> {
     Some(match api_clients_of_the_file()? {
         Ok(clients) => {
             eprintln!("[vejas] api clients: {}", clients.named());
-            let count = clients.0.len();
+            let count = clients.clients.len();
             hold_api_clients(clients);
             json!({"clients": count})
         }
@@ -1205,6 +1340,8 @@ pub(crate) struct Presented<'a> {
     pub(crate) write: bool,
     pub(crate) read: bool,
     pub(crate) approves: bool,
+    /// Why no client was named, when a request says it.
+    pub(crate) refused: Option<TokenRefused>,
 }
 
 impl Presented<'_> {
@@ -1213,9 +1350,60 @@ impl Presented<'_> {
     }
 }
 
+/// Why the token of a request, or the want of keys to judge it by, names no
+/// client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TokenRefused {
+    NoKeys,
+    Token(Why),
+    /// The token holds and no client of the file has its claims.
+    NoClient,
+}
+
+impl std::fmt::Display for TokenRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TokenRefused::NoKeys => f.write_str("the keys of the identity provider are not here yet"),
+            TokenRefused::Token(why) => why.fmt(f),
+            TokenRefused::NoClient => f.write_str("no client of this API has its claims"),
+        }
+    }
+}
+
+/// The client that a request's bearer texts name. Each is tried as a key; when
+/// none is one, the first with two dots is judged as a token of the provider of
+/// `@tokens`, if the file has one. It may wait for the provider's keys.
+fn client_named<'a, 'b>(
+    clients: &'a Clients,
+    bearers: impl Iterator<Item = &'b str>,
+) -> Result<Option<&'a Client>, TokenRefused> {
+    let mut token = None;
+    for bearer in bearers {
+        if let Some(client) = clients.client_of(bearer) {
+            return Ok(Some(client));
+        }
+        if token.is_none() && bearer.matches('.').count() == 2 {
+            token = Some(bearer);
+        }
+    }
+    let Some((tokens, token)) = clients.tokens().zip(token) else {
+        return Ok(None);
+    };
+    match tokens.judge(token) {
+        Judged::Claims(claims) => clients.client_of_claims(&claims).map(Some).ok_or(TokenRefused::NoClient),
+        Judged::Refused(why) => Err(TokenRefused::Token(why)),
+        Judged::NoKeys => Err(TokenRefused::NoKeys),
+    }
+}
+
 pub(crate) fn presented<'a>(clients: &'a Clients, request: &tiny_http::Request) -> Presented<'a> {
+    let (client, refused) = match client_named(clients, bearers(request)) {
+        Ok(client) => (client, None),
+        Err(why) => (None, Some(why)),
+    };
     Presented {
-        client: bearers(request).find_map(|token| clients.client_of(token)),
+        client,
+        refused,
         write: write_token().is_some_and(|t| bearer_authorized(request, &t)),
         read: read_token().is_some_and(|t| bearer_authorized(request, &t)),
         approves: approval_authorized(request),
@@ -1255,13 +1443,53 @@ pub(crate) fn api_door<'a>(who: &Presented<'a>, route: Option<&str>, writes: boo
 /// The `WWW-Authenticate` of a request to `/api/...` with no known credential.
 const API_CHALLENGE: &str = "Bearer realm=\"vejas-api\"";
 
-pub(crate) fn api_unauthorized(request: tiny_http::Request) {
-    let header = |name: &[u8], value: &str| tiny_http::Header::from_bytes(name, value.as_bytes()).ok();
-    let mut answer = tiny_http::Response::from_string(
-        "unauthorized: this API takes a credential, sent as a bearer token in the Authorization header",
-    )
-    .with_status_code(401);
-    for h in [header(b"Content-Type", "text/plain"), header(b"WWW-Authenticate", API_CHALLENGE)].into_iter().flatten() {
+/// The answer to a request to `/api/...` that no credential opens: its status,
+/// its text, and the header that says what to do. Why a token is refused is
+/// told only when its signature held.
+fn api_refusal(refused: Option<TokenRefused>) -> (u16, String, &'static str, String) {
+    let said = match refused {
+        Some(why @ TokenRefused::NoKeys) => return (503, why.to_string(), "Retry-After", "10".into()),
+        Some(TokenRefused::Token(why)) if !why.signed() => ", error=\"invalid_token\"".into(),
+        Some(why) => format!(", error=\"invalid_token\", error_description=\"{why}\""),
+        None => String::new(),
+    };
+    let text = "unauthorized: this API takes a credential, sent as a bearer token in the Authorization header";
+    (401, text.into(), "WWW-Authenticate", format!("{API_CHALLENGE}{said}"))
+}
+
+/// The refused tokens that no line has said yet, by reason.
+type RefusedTokens = BTreeMap<String, Refusals<()>>;
+
+static REFUSED_TOKENS: std::sync::Mutex<RefusedTokens> = std::sync::Mutex::new(BTreeMap::new());
+
+fn refused_tokens() -> std::sync::MutexGuard<'static, RefusedTokens> {
+    REFUSED_TOKENS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The lines that are due: for each reason, one a minute at most.
+fn refused_token_lines(refused: &mut RefusedTokens, now: std::time::Instant) -> Vec<String> {
+    let line = |(why, r): (&String, &mut Refusals<()>)| {
+        r.due(now).map(|count| format!("[vejas] api tokens: {count} refused: {why}"))
+    };
+    refused.iter_mut().filter_map(line).collect()
+}
+
+fn say_refused_tokens(refused: &mut RefusedTokens) {
+    for line in refused_token_lines(refused, std::time::Instant::now()) {
+        eprintln!("{line}");
+    }
+}
+
+pub(crate) fn api_unauthorized(request: tiny_http::Request, refused: Option<TokenRefused>) {
+    if let Some(why) = refused {
+        let mut by_reason = refused_tokens();
+        by_reason.entry(why.to_string()).or_default().count += 1;
+        say_refused_tokens(&mut by_reason);
+    }
+    let (status, text, name, value) = api_refusal(refused);
+    let header = |name: &str, value: &str| tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()).ok();
+    let mut answer = tiny_http::Response::from_string(text).with_status_code(status);
+    for h in [header("Content-Type", "text/plain"), header(name, &value)].into_iter().flatten() {
         answer = answer.with_header(h);
     }
     let _ = request.respond(answer);
@@ -1270,6 +1498,8 @@ pub(crate) fn api_unauthorized(request: tiny_http::Request) {
 #[cfg(test)]
 mod api_clients_tests {
     use super::*;
+    use crate::tokens::tests::{set, token_with, ISSUER};
+    use std::time::Duration;
 
     fn hash(key: &str) -> String {
         review::sha256_hex(key)
@@ -1342,16 +1572,16 @@ mod api_clients_tests {
             (json!({DRAWN: "crm"}).to_string(), place(1, "reads as a key, and is not shown")),
             (json!({&DRAWN[..32]: entry}).to_string(), place(1, "reads as a key, and is not shown")),
             (format!("{{\"a\":{entry},\"{}\":{entry}}}", DRAWN.to_uppercase()), place(2, "reads as a key, and is not shown")),
-            (one(json!({DRAWN: ["GET /a"]})), client("a field that is neither keys nor routes")),
-            (one(json!({"f".repeat(21): 1})), client("a field that is neither keys nor routes")),
-            (one(json!({"sk-live": 1})), client("a field that is neither keys nor routes")),
+            (one(json!({DRAWN: ["GET /a"]})), client("a field that is neither keys, routes nor token")),
+            (one(json!({"f".repeat(21): 1})), client("a field that is neither keys, routes nor token")),
+            (one(json!({"sk-live": 1})), client("a field that is neither keys, routes nor token")),
             (one(json!({"keys": [key], "routes": ["GET /a"], "quota": 1})), client("unknown field \"quota\"")),
             (one(json!({"keys": [key], "routes": ["GET /a"], "key": secret})), client("unknown field \"key\"")),
             (one(json!({"password": secret})), client("unknown field \"password\"")),
             (twice("keys"), client("\"keys\" is written twice")),
             (twice("routes"), client("\"routes\" is written twice")),
             (one(json!(secret)), client("it takes an object")),
-            (one(json!({"routes": ["GET /a"]})), client("\"keys\" takes a list of one SHA-256 or more, and it has no key")),
+            (one(json!({"routes": ["GET /a"]})), client("it has neither \"keys\" nor \"token\"")),
             (ok(json!([])), client("\"keys\" takes")),
             (ok(json!(secret)), client("\"keys\" takes")),
             (ok(json!([secret])), client("a key is not 64 hex digits: put the SHA-256 of the key here, never the key")),
@@ -1362,6 +1592,82 @@ mod api_clients_tests {
             (one(json!({"keys": [key], "routes": ["GET /a", "/orders"]})), client("route 2 is not a verb and a path")),
             (one(json!({"keys": [key], "routes": [DRAWN]})), client("route 1 is not a verb and a path")),
         ];
+        // `@tokens` and the clients that a token names
+        let at = json!({"issuer": "https://login.test", "audience": "vejas", "keys": "/etc/vejas/keys.json"});
+        let azp = json!({"token": {"azp": "a"}, "routes": ["GET /a"]});
+        let file = |provider: Value, entry: Value| json!({"@tokens": provider, name: entry}).to_string();
+        let provider = |why: &str| format!("\"@tokens\" is refused: {why}");
+        let changed = |field: &str, value: Option<Value>| {
+            let mut at = at.clone();
+            match value {
+                Some(value) => at[field] = value,
+                None => drop(at.as_object_mut().unwrap().remove(field)),
+            }
+            file(at, azp.clone())
+        };
+        for field in ["issuer", "audience", "keys"] {
+            let why = provider(&format!("\"{field}\" takes a text that is not empty, and it has none"));
+            for value in [None, Some(json!("")), Some(json!(1)), Some(json!([secret]))] {
+                cases.push((changed(field, value), why.clone()));
+            }
+            let again = format!("{{\"@tokens\":{{\"{field}\":\"a\",\"{field}\":\"b\"}},\"{name}\":{azp}}}");
+            cases.push((again, provider(&format!("\"{field}\" is written twice"))));
+        }
+        for keys in [
+            "keys.json",
+            "http://in-the-address.example.com/keys",
+            "ftp://in-the-address/keys",
+            "https://in-the-address:pw@login.test/keys",
+        ] {
+            cases.push((changed("keys", Some(json!(keys))), provider("\"keys\" is neither an https:// address")));
+        }
+        cases.push((changed("jwks", Some(json!(secret))), provider("unknown field \"jwks\"")));
+        cases.push((changed("sk-live", Some(json!(1))), provider("a field that is neither issuer, audience nor keys")));
+        cases.push((file(json!(secret), azp.clone()), provider("it takes an object with")));
+        cases.push((
+            format!("{{\"@tokens\":{at},\"{name}\":{azp},\"@tokens\":{at}}}"),
+            provider("it is written twice"),
+        ));
+        cases.push((file(at.clone(), json!({"keys": [key], "routes": ["GET /a"]})), provider("no client has a \"token\"")));
+        cases.push((json!({"@tokens": at}).to_string(), provider("no client has a \"token\"")));
+        cases.push((one(azp.clone()), client("it has \"token\" and the file has no \"@tokens\"")));
+        let token = |claims: Value| file(at.clone(), json!({"token": claims, "routes": ["GET /a"]}));
+        cases.push((token(json!(secret)), client("\"token\" takes an object of claims")));
+        // keys that are written are keys, a token beside them or not
+        for keys in [json!([]), json!(secret)] {
+            let entry = json!({"keys": keys, "token": {"azp": "a"}, "routes": ["GET /a"]});
+            cases.push((file(at.clone(), entry), client("\"keys\" takes a list of one SHA-256 or more")));
+        }
+        cases.push((token(json!({})), client("\"token\" takes one claim or more, and it has none")));
+        for claim in ["iss", "aud", "exp", "nbf", "iat", "jti"] {
+            let why = format!("\"token\" has \"{claim}\": iss, aud, exp, nbf, iat and jti name no client");
+            cases.push((token(json!({"azp": "a", claim: "b"})), client(&why)));
+        }
+        for value in [json!(""), json!(1), json!([secret]), json!({"a": "b"})] {
+            let why = "claim 2 of \"token\" takes a text that is not empty";
+            cases.push((token(json!({"azp": "a", "role": value})), client(why)));
+        }
+        let entry = format!("{{\"token\":{{\"azp\":\"a\",\"azp\":\"b\"}},\"routes\":[\"GET /a\"]}}");
+        cases.push((format!("{{\"@tokens\":{at},\"{name}\":{entry}}}"), client("claim 2 of \"token\" is written twice")));
+        let entry = format!("{{\"token\":{{\"azp\":\"a\"}},\"token\":{{\"azp\":\"b\"}},\"routes\":[\"GET /a\"]}}");
+        cases.push((format!("{{\"@tokens\":{at},\"{name}\":{entry}}}"), client("\"token\" is written twice")));
+        for (first, second) in [
+            (json!({"azp": "a"}), json!({"azp": "a"})),
+            (json!({"azp": "a"}), json!({"azp": "a", "role": "r"})),
+            (json!({"azp": "a", "role": "r"}), json!({"role": "r"})),
+        ] {
+            let text = json!({
+                "@tokens": at,
+                "first": {"token": first, "routes": ["GET /a"]},
+                name: {"token": second, "routes": ["GET /a"]},
+            });
+            // written in this order: a map would sort the names
+            let text = format!(
+                "{{\"@tokens\":{},\"first\":{},\"{name}\":{}}}",
+                text["@tokens"], text["first"], text[name]
+            );
+            cases.push((text, client("its \"token\" and that of client first are the same, or one is a part of the other")));
+        }
         for (token, _) in taken() {
             let why = format!("a key of its own is needed, this one is that of {token}");
             cases.push((ok(json!([hash(&format!("the {token}"))])), client(&why)));
@@ -1383,7 +1689,7 @@ mod api_clients_tests {
         for (text, why) in wrong_files("crm") {
             let said = refusal(&text);
             assert!(said.contains(&why), "{text}: {said}");
-            for held in ["not-a-hash-but-a-key", &hash("k"), DRAWN, &DRAWN[..32], "sk_live", "sk-live"] {
+            for held in ["not-a-hash-but-a-key", &hash("k"), DRAWN, &DRAWN[..32], "sk_live", "sk-live", "in-the-address"] {
                 assert!(!said.to_lowercase().contains(held), "{said}");
             }
         }
@@ -1412,13 +1718,50 @@ mod api_clients_tests {
         }
     }
 
+    #[test]
+    fn a_client_has_keys_a_token_or_both() {
+        let text = format!(
+            r#"{{"both": {{"keys": ["{}"], "token": {{"azp": "a", "role": "r"}}, "routes": ["GET /a"]}},
+                "@tokens": {{"issuer": "https://login.test", "audience": "vejas", "keys": "/k"}},
+                "token": {{"token": {{"azp": "b", "role": "r"}}, "routes": ["GET /b"]}}}}"#,
+            hash("k")
+        );
+        let clients = Clients::parse(text.as_bytes(), &[]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(clients.client_of("k").map(|c| c.name.as_str()), Some("both"));
+        assert!(clients.client_of("").is_none());
+        assert_eq!(
+            clients.named(),
+            "both (1 route), token (1 route); tokens of https://login.test for vejas"
+        );
+        assert!(clients.tokens().is_some() && two_clients().tokens().is_none());
+    }
+
+    /// The line of the start and of a reload keeps the provider as written.
+    #[test]
+    fn the_provider_goes_to_the_log_whole() {
+        for (issuer, audience) in [
+            ("https://login.microsoftonline.com/9f4e2a7c-1b3d-4c8e-a5f6-0d2b7e9c4a11/v2.0", "api://9f4e2a7c-1b3d-4c8e-a5f6-0d2b7e9c4a11"),
+            ("https://acme.okta.com/oauth2/default", "api://default"),
+            ("https://acme.eu.auth0.com/", "https://api.acme.com"),
+            ("https://keycloak.acme.com/realms/acme", "vejas"),
+        ] {
+            let text = json!({
+                "@tokens": {"issuer": issuer, "audience": audience, "keys": "/k"},
+                "crm": {"token": {"azp": "a"}, "routes": ["GET /a"]},
+            });
+            let clients = Clients::parse(text.to_string().as_bytes(), &[]).unwrap_or_else(|e| panic!("{e}"));
+            let line = format!("[vejas] api clients: {}", clients.named());
+            assert_eq!(crate::log_line(&line), line);
+        }
+    }
+
     /// Every credential, verb and kind of route at the door. Without a file
     /// nothing asks the door (`api_clients` is None).
     #[test]
     fn the_door_of_the_api() {
         let clients = two_clients();
         let crm = clients.client_of("crm-key");
-        let with = |client, write, read, approves| Presented { client, write, read, approves };
+        let with = |client, write, read, approves| Presented { client, write, read, approves, refused: None };
         let credentials = [
             ("none", with(None, false, false, false)),
             ("client", with(crm, false, false, false)),
@@ -1476,5 +1819,152 @@ mod api_clients_tests {
         assert_eq!(lines.len(), 11);
         assert_eq!(lines[0], "[vejas] api client crm has a route that no flow declares, GET /r1");
         assert_eq!(lines[10], "[vejas] api clients: 2 more routes that no flow declares");
+    }
+
+    /// Two clients by claims, one of them by a key too, and the keys of their
+    /// provider in the file `name`: there, or not there yet.
+    fn token_clients(name: &str, there: bool) -> Clients {
+        let keys = std::env::temp_dir().join(format!("vejas-door-{}-{name}.json", std::process::id()));
+        if there {
+            std::fs::write(&keys, set(&["k1"])).unwrap();
+        }
+        let text = json!({
+            "@tokens": {"issuer": ISSUER, "audience": "vejas", "keys": keys},
+            "crm": {"keys": [hash("crm-key")], "token": {"azp": "crm"}, "routes": ["GET /orders/*"]},
+            "shop": {"token": {"azp": "shop"}, "routes": ["GET /stock"]},
+        });
+        let clients = Clients::parse(text.to_string().as_bytes(), &[]).unwrap_or_else(|e| panic!("{e}"));
+        if there {
+            let tokens = clients.tokens().unwrap();
+            tokens.read_now();
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while tokens.keys_read().is_none() {
+                assert!(std::time::Instant::now() < deadline, "the keys were never read");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let _ = std::fs::remove_file(&keys);
+        }
+        clients
+    }
+
+    fn named_by<'a>(clients: &'a Clients, bearers: &[&str]) -> Result<Option<&'a str>, TokenRefused> {
+        client_named(clients, bearers.iter().copied()).map(|c| c.map(|c| c.name.as_str()))
+    }
+
+    fn token_of(azp: &str, left: i64) -> String {
+        token_with("k1", left, json!({"azp": azp}))
+    }
+
+    #[test]
+    fn a_token_names_the_client_that_its_claims_are() {
+        let clients = token_clients("named", true);
+        let (crm, shop, old) = (token_of("crm", 600), token_of("shop", 600), token_of("shop", -600));
+        let expired = Err(TokenRefused::Token(Why::Expired));
+        assert_eq!(named_by(&clients, &[&crm]), Ok(Some("crm")));
+        assert_eq!(named_by(&clients, &[&shop]), Ok(Some("shop")));
+        assert_eq!(named_by(&clients, &[&old]), expired);
+        assert_eq!(named_by(&clients, &[&token_of("other", 600)]), Err(TokenRefused::NoClient));
+        // a key opens whatever the token beside it is, on either side
+        assert_eq!(named_by(&clients, &["crm-key", &old]), Ok(Some("crm")));
+        assert_eq!(named_by(&clients, &[&old, "crm-key"]), Ok(Some("crm")));
+        // one token is judged: the first with two dots
+        assert_eq!(named_by(&clients, &[&old, &shop]), expired);
+        assert_eq!(named_by(&clients, &[&shop, &old]), Ok(Some("shop")));
+        assert_eq!(named_by(&clients, &["one.dot", "th.ree.do.ts", &shop]), Ok(Some("shop")));
+        for none in [&[][..], &["not-a-key"], &["one.dot"], &["th.ree.do.ts"]] {
+            assert_eq!(named_by(&clients, none), Ok(None), "{none:?}");
+        }
+        assert_eq!(named_by(&clients, &["a.b.c"]), Err(TokenRefused::Token(Why::Header)));
+    }
+
+    #[test]
+    fn a_file_without_tokens_judges_none() {
+        let clients = two_clients();
+        assert_eq!(named_by(&clients, &[&token_of("crm", 600)]), Ok(None));
+        assert_eq!(named_by(&clients, &["a.b.c"]), Ok(None));
+    }
+
+    #[test]
+    fn without_keys_a_token_is_not_judged() {
+        let clients = token_clients("no-keys", false);
+        assert_eq!(named_by(&clients, &[&token_of("crm", 600)]), Err(TokenRefused::NoKeys));
+        assert_eq!(named_by(&clients, &["crm-key", &token_of("crm", 600)]), Ok(Some("crm")));
+        assert_eq!(named_by(&clients, &["shop-key"]), Ok(None));
+    }
+
+    #[test]
+    fn a_refusal_says_why_only_once_the_signature_held() {
+        let text = "unauthorized: this API takes a credential, sent as a bearer token in the Authorization header";
+        let unauthorized = |said: &str| {
+            (401, text.to_string(), "WWW-Authenticate", format!("Bearer realm=\"vejas-api\"{said}"))
+        };
+        assert_eq!(api_refusal(None), unauthorized(""));
+        for why in [Why::Header, Why::Algorithm(Some("HS256")), Why::UnknownKey, Why::Signature] {
+            assert_eq!(api_refusal(Some(TokenRefused::Token(why))), unauthorized(", error=\"invalid_token\""), "{why:?}");
+        }
+        for (refused, sentence) in [
+            (TokenRefused::Token(Why::Expired), "the token has expired"),
+            (TokenRefused::Token(Why::Audience), "its audience is not this API's"),
+            (TokenRefused::NoClient, "no client of this API has its claims"),
+        ] {
+            let said = format!(", error=\"invalid_token\", error_description=\"{sentence}\"");
+            assert_eq!(api_refusal(Some(refused)), unauthorized(&said));
+        }
+        let later = "the keys of the identity provider are not here yet";
+        assert_eq!(api_refusal(Some(TokenRefused::NoKeys)), (503, later.to_string(), "Retry-After", "10".to_string()));
+    }
+
+    #[test]
+    fn a_read_token_beside_a_refused_token_does_not_write() {
+        let clients = token_clients("read", true);
+        let old = token_of("crm", -600);
+        let refused = client_named(&clients, ["the-read-token", old.as_str()].into_iter()).err();
+        assert_eq!(refused, Some(TokenRefused::Token(Why::Expired)));
+        let who = Presented { client: None, write: false, read: true, approves: false, refused };
+        assert_eq!(api_door(&who, Some("POST /orders"), true), ApiDoor::Unknown);
+        assert_eq!(api_door(&who, Some("GET /stock"), false), ApiDoor::Open(None));
+    }
+
+    #[test]
+    fn refused_tokens_are_said_once_a_minute_for_each_reason() {
+        let start = std::time::Instant::now();
+        let after = |secs| start + Duration::from_secs(secs);
+        let mut refused = RefusedTokens::new();
+        let add = |refused: &mut RefusedTokens, why: TokenRefused| {
+            refused.entry(why.to_string()).or_default().count += 1;
+        };
+        let (expired, nobody) = (TokenRefused::Token(Why::Expired), TokenRefused::NoClient);
+        add(&mut refused, expired);
+        add(&mut refused, expired);
+        let line = |count: u64, why: TokenRefused| format!("[vejas] api tokens: {count} refused: {why}");
+        assert_eq!(refused_token_lines(&mut refused, start), [line(2, expired)]);
+        add(&mut refused, expired);
+        add(&mut refused, nobody);
+        // another reason has its own minute
+        assert_eq!(refused_token_lines(&mut refused, after(1)), [line(1, nobody)]);
+        assert!(refused_token_lines(&mut refused, after(59)).is_empty());
+        assert_eq!(refused_token_lines(&mut refused, after(60)), [line(1, expired)]);
+        assert!(refused_token_lines(&mut refused, after(600)).is_empty());
+    }
+
+    #[test]
+    fn a_line_of_refused_tokens_reaches_the_log_whole() {
+        use Why::*;
+        let whys = [
+            TooLong, Parts, Header, Algorithm(None), Algorithm(Some("HS256")), Algorithm(Some("none")), Critical,
+            UnknownKey, Signature, Payload, Issuer, Audience, NoExpiry, Expired, NotBeforeUnread, NotYet,
+        ];
+        for why in whys.into_iter().map(TokenRefused::Token).chain([TokenRefused::NoKeys, TokenRefused::NoClient]) {
+            let line = format!("[vejas] api tokens: 12 refused: {why}");
+            assert_eq!(crate::log_line(&line), line);
+        }
+    }
+
+    /// The loop of `main` says what a minute's line still owes.
+    #[test]
+    fn the_loop_says_the_refusals_that_are_owed() {
+        refused_tokens().entry("owed, in a test".into()).or_default().count = 3;
+        api_token_keys_look_if_due();
+        assert_eq!(refused_tokens()["owed, in a test"].count, 0);
     }
 }

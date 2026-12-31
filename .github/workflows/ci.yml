@@ -397,6 +397,9 @@ jobs:
         run: e2e/flow-owns-failures.sh
       - name: Two deployments on one bus keep their own leases, state and letters
         run: e2e/two-deployments.sh
+      - name: With VEJAS_REPLICAS=3 a deployment goes on over the loss of one of three NATS servers, its disk included (ADR-0046)
+        timeout-minutes: 6
+        run: e2e/three-servers.sh
       - name: A flow holds its source while a system is down (ADR-0040)
         run: e2e/flow-holds.sh
       - name: The runs of a flow's message are counted, and one that ends the process becomes a dead letter (ADR-0015)

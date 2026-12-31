@@ -220,7 +220,7 @@ With the file, every request to `/api/…` asks for a credential:
 
 | Sent | Opens |
 |---|---|
-| a client's key | the client's routes, and nothing else of the runtime |
+| a client's key, or its [token](#with-an-identity-provider) | the client's routes, and nothing else of the runtime |
 | `VEJAS_TOKEN` | every flow |
 | the read token, or the approval token | a `GET` flow that writes nothing |
 
@@ -250,6 +250,137 @@ follows a write made through the runtime.
 - `vejas-runtime check` counts a wrong file as refused, and ends with 1.
 
 The file needs `VEJAS_TOKEN`, and does not go with the public mode.
+
+### With an identity provider
+
+A company that runs an identity provider (Keycloak, Microsoft Entra ID, Okta,
+Auth0 and others) gives its programs short-lived tokens that the provider signs.
+A client can be known by such a token, so there is no key to hand out and change
+on each side. The token only says who calls. What that client may call stays in
+your file.
+
+```json
+{
+  "@tokens": {
+    "issuer": "https://login.example.com/realms/acme",
+    "audience": "vejas",
+    "keys": "https://login.example.com/realms/acme/protocol/openid-connect/certs"
+  },
+  "crm":     {"token": {"azp": "crm-backend"}, "routes": ["GET /orders/*", "POST /orders"]},
+  "shop-eu": {"keys": ["<sha256 of the key>"], "routes": ["POST /orders"]}
+}
+```
+
+`@tokens` says whose tokens are taken. All three members are required:
+
+- `issuer`: the `iss` of the provider's tokens.
+- `audience`: the `aud` that the provider puts in a token meant for this API.
+- `keys`: where the provider's public keys are, as a JWK Set. It is an
+  `https://` address, an `http://` address on the loopback, or the absolute path
+  of a file.
+
+A client has `keys`, `token`, or both. `token` names one claim or more, each with
+a text. A token is that client's when it has all of them; a claim that is a list
+has the text when one of its items is that text. `iss`, `aud`, `exp`, `nbf`,
+`iat` and `jti` name no client. Two clients whose claims are equal, or one a part
+of the other, are refused. When a token has the claims of two clients, the first
+of the file is taken.
+
+#### Where the three values are
+
+A provider publishes a discovery document at
+`<issuer>/.well-known/openid-configuration`. Its `issuer` is your `issuer`: copy
+it to the character, since a `/` at its end counts. Its `jwks_uri` is your
+`keys`.
+
+| Provider | Discovery document | `audience` | Claim that names the program | Also |
+|---|---|---|---|---|
+| [Keycloak](https://www.keycloak.org/docs/latest/server_admin/index.html#audience-support) | `https://<host>/realms/<realm>/.well-known/openid-configuration` | the value that an *Audience* mapper adds to the token (*Included Custom Audience* for a value of your own) | `azp` | put the mapper on the calling client, or on a client scope |
+| [Microsoft Entra ID](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens) | `https://login.microsoftonline.com/<tenant>/v2.0/.well-known/openid-configuration` | [the client ID of the API](https://learn.microsoft.com/en-us/entra/identity-platform/access-token-claims-reference) | `azp` | set `requestedAccessTokenVersion` to `2` in the app manifest of the API's registration: `null` or `1` give v1.0 tokens, which name the program in `appid` |
+| [Okta](https://developer.okta.com/docs/concepts/auth-servers/) | `https://<domain>/oauth2/<server>/.well-known/openid-configuration`, of a custom authorization server (`default` is one) | the *Audience* of that server | [`cid`](https://developer.okta.com/docs/api/openapi/okta-oauth/guides/overview/#reserved-claims-in-the-payload-section) | the tokens of the org authorization server are not for your own APIs |
+| [Auth0](https://auth0.com/docs/secure/tokens/access-tokens/access-token-profiles) | `https://<tenant>/.well-known/openid-configuration` | the Identifier of the API | `azp`, or `client_id` with the RFC 9068 profile | the issuer ends with `/`; sign the API's tokens with RS256 |
+
+#### What a token must be
+
+The client sends it as `Authorization: Bearer <token>`. A bearer with two dots
+is read as a token, unless it is a key of a client. One token is judged in a
+request, the first.
+
+- three parts, 8,169 bytes at most: the server takes a header line of 8,192
+  bytes, `Authorization: Bearer ` included, and answers `431` past it
+- `alg` is `RS256` or `ES256`, and the header has no `crit`
+- signed by the provider's key that `kid` names, or by its only key of that type
+  when there is no `kid`; an RSA key has 2048 to 8192 bits, an EC key is P-256
+- `iss` equal to `issuer`
+- `aud` equal to `audience`, or a list that holds it
+- `exp` is there and not past; `nbf`, when there, is not to come; the two clocks
+  may differ by 60 s
+- the claims of one client
+
+#### What the caller gets
+
+| Case | Status | Header |
+|---|---|---|
+| no credential, or one that is not known | 401 | `WWW-Authenticate: Bearer realm="vejas-api"` |
+| a token whose signature is not verified | 401 | the same, with `error="invalid_token"` |
+| a signed token that is refused | 401 | the same, with `error="invalid_token"` and an `error_description`: `the token has expired`, `its audience is not this API's`, `no client of this API has its claims`, ... |
+| a client on a route that is not its own | 403 | |
+| no key of the provider at hand | 503 | `Retry-After: 10` |
+| a header line over 8,192 bytes | 431 | |
+
+A client known by its token is like one known by its key: `request.caller` and
+`vejas.caller` hold its name, no claim goes to the flow, `GET /api/openapi.json`
+gives it its own routes, and it opens nothing else of the runtime.
+
+#### When the keys are read
+
+At the start, then every hour, at a reload, and when a token names a key that is
+not among them. For an unknown key, there is no new reading if one began less
+than a minute before: a key that the provider has just put in place can be
+refused for that minute. A key that the provider takes out is taken until the
+next reading.
+
+A token of a key that the runtime does not know waits for one reading of the
+keys when one is under way or starts for it, six seconds at most. The requests
+that wait count in their address's share of the connections
+([`VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS`](../reference/env-vars.md#core-runtime)).
+
+A reading takes 5 s at most once the provider's name is resolved, takes 1 MB at
+most, and follows no redirect. An `https://`
+address is checked as [every connection of the runtime
+is](../concepts/connectors.md#certificates), and no proxy is used. For a
+provider with a private authority, add that authority to the machine's store or
+name it with `SSL_CERT_FILE`, or give the keys as a file.
+
+The runtime starts whether the provider answers or not. A reading that fails
+keeps the keys read before, for a day after the last good reading, and is tried
+again: every minute, or every 10 s while there is no key. The log says it, and
+says which tokens were refused:
+
+```text
+[vejas] api tokens: the keys of <host or path> cannot be read, <why>; <what holds>
+[vejas] api tokens: <n> refused: <reason>
+```
+
+The first line comes when its reason changes, after a reload, and every ten
+minutes while the failure lasts. The second line comes once a minute at most for each reason. It holds no token
+and no claim. The metric
+[`vejas_api_token_keys_read_timestamp_seconds`](observability.md#metrics--prometheus)
+says when the keys were last read.
+
+#### From a key to a token
+
+Add `token` beside `keys` and reload. Move the client to its token. Then take
+`keys` out and reload.
+
+#### What it does not do
+
+- It takes the tokens of one identity provider.
+- It reads no scope or role as a right: the routes are in your file.
+- It reads no claim inside another, such as `realm_access.roles`.
+- It does not revoke a token before its `exp`. Keep tokens short. To stop a
+  client now, take it out of the file and reload.
+- It does not log a person in to the panel.
 
 ## Mixing them
 

@@ -1,9 +1,15 @@
 # 0046 — A cluster loses a machine and nothing else
 
-- Status: Proposed. Nothing is built; the bench of point 7 gives the
+- Status: Proposed; points 2 and 3 are built. The bench of point 7 gives the
   numbers before it is accepted.
 - Date: 2026-12-16
 - Amends: ADR-0020 (the bus itself is replicated, and how a machine joins)
+
+Amendment, 2026-12-31. Points 2 and 3 are built. What exists with fewer copies
+is not raised by the runtime (point 2). For point 3, `NATS_URL` takes the
+servers, a connection pings its server every 10 s and reconnects to another,
+and a message whose emit no server stored is not acked: it comes again, within
+the unit's attempts, and the run that failed is counted.
 
 ## Context
 
@@ -38,9 +44,9 @@ The need, in order: survive the loss of a machine, then add capacity.
    - `VEJAS_REPLICAS` sets it: 1 by default, 3 in a cluster.
    - It is set in one place, the SDK's bus layer, so every unit, connector and
      store gets it.
-   - A stream or bucket that exists with fewer replicas is raised to the count
-     on start, and the runtime says so once. The bench checks that the server
-     allows it; if it does not, a one-off command does it.
+   - What exists with fewer replicas is left as it is, and the runtime names it
+     at its start. A person raises it and waits, since a copy that has just
+     been added is not yet as good as the others.
    - With 1, a single instance is unchanged.
 
 3. **The client knows every server.**
