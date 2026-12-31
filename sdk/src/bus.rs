@@ -3719,9 +3719,10 @@ impl JetStream {
         }
     }
 
-    /// Give a consumer the `config` it has with what was changed in it.
+    /// Give a consumer the `config` it has with what was changed in it. One
+    /// that went meanwhile is not made again.
     pub(crate) fn update_consumer(&self, stream: &str, consumer: &str, config: &Value) -> Result<(), String> {
-        let body = json!({ "stream_name": stream, "config": config }).to_string();
+        let body = json!({ "stream_name": stream, "action": "update", "config": config }).to_string();
         self.api(format!("CONSUMER.DURABLE.CREATE.{stream}.{consumer}"), body.into())
             .map(|_| ())
     }
@@ -5898,9 +5899,8 @@ pub(crate) mod live {
         let js = bus.jetstream();
         js.add_stream(&StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
         for subject in ["t.a", "t.b", "t.c", "t.a", "t.c", "t.b"] {
-            bus.publish(subject, "x").unwrap();
+            js.publish(subject, "x").unwrap();
         }
-        bus.read_by_the_server().unwrap();
         let from = |filters: &[&str], start| {
             let filters: Vec<String> = filters.iter().map(|one| one.to_string()).collect();
             js.pending_from("T", &filters, start).unwrap()

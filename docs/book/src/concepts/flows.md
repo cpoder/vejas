@@ -53,4 +53,8 @@ that the stream holds. The log says how many older messages are there, and
 consumers](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#durable-consumers)).
 A renamed file, or one moved into a package, goes on where it stopped, as long
 as its text, comments and blank lines aside, is the same. What a flow
-remembered (`remember`, `seen`) stays under its old name.
+remembered (`remember`, `seen`) stays under its old name. A name that another
+file had before has a consumer of its own on the bus: the file that takes the
+name reads on from there, not from where it stopped itself. Remove that
+consumer first (`nats consumer rm VEJAS flow_orders`), and give a name that a
+load frees to a new file in the next one.

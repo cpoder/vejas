@@ -540,8 +540,11 @@ was made for, and its snapshots, its lease and the ids of its alerts are under
 that name (`place` on `/topology`,
 [ADR-0047](https://github.com/cpoder/vejas/blob/master/docs/adr/0047-where-a-unit-starts.md)).
 Named as before, it goes on from where the other name stopped. Two files that
-give both names are two rules: one keeps the state, the other is new. A rule
-whose text and name change at once is new.
+give both names are two rules: one keeps the state, the other is new, and
+starts with what comes after its load, its alerts under ids of their own. A
+rule's consumers say its place, and a rule without state has one too, for the
+ids of its alerts and dead letters. A rule whose text and name change at once
+is new.
 
 A **stateless** detection (a threshold,
 a filter) keeps no snapshot and resumes at its ack floor, as a flow does.
@@ -915,6 +918,12 @@ It also reads and writes the record of places, the key `places` of
 bucket. Where the bus refuses one of them, the rule runs under its file's name
 once its questions have had no answer, up to half a minute after each start,
 and the log says that a renamed one can start anew.
+
+A rule without state reads that record too, and never makes it or its bucket:
+`$JS.API.STREAM.INFO.KV_<stream>_OFFSETS`,
+`$JS.API.STREAM.MSG.GET.KV_<stream>_OFFSETS` and
+`$JS.API.DIRECT.GET.KV_<stream>_OFFSETS.$KV.<stream>_OFFSETS.places`. Without
+them it runs under its file's name.
 
 A runtime that stops as it writes or deletes a snapshot can leave parts of it
 in the store. A runtime with a unit with state looks at its start, then once a

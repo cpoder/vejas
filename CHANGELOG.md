@@ -31,10 +31,17 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   that share one.
 - **A rule with state keeps what it holds as its file is renamed**, and as a
   comment or a blank line is added to it: a half-made sequence, a window, a
-  join. It takes a `place` as a source does, and its snapshots, its lease and
-  the ids of its alerts are under it. A rule whose text and name change at once
-  is new. A NATS allow-list for a rule with state now lets it read and write the
-  key `places` of `<stream>_OFFSETS`.
+  join. It takes a `place` as a source does: its snapshots, its lease, its
+  consumers and the ids of its alerts are under it, and the dead letters of its
+  former names are its own. A new rule under a former name starts with what
+  comes after its load, its alerts under ids of their own. A rule whose text and
+  name change at once is new. A NATS allow-list for a rule with state now lets
+  it read and write the key `places` of `<stream>_OFFSETS`, and one for a rule
+  without state lets it read it.
+- **A rename that a kill of the runtime cuts short is finished at the next
+  start**, for flows, sinks and rules without state. The consumer of the former
+  name says which unit goes on from it before the new one is made, so a file
+  given its first name back goes on where the other name stopped.
 - A replayed letter is deleted without the server writing over it first, and a
   replay of many letters is far quicker. A letter discarded one by one is
   still written over.
@@ -51,7 +58,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   page. When the oldest message of a unit has waited more than ten minutes
   (`VEJAS_BEHIND_SECS`) and longer than at the look before, the log says it
   once, with a `behind` event on `vx.dlq.events`. With no limit on the stream, a
-  look comes every 30 s.
+  look comes every 30 s. What a unit keeps for a subject that it reads no more
+  is not counted with it: under a limit on the stream, that consumer goes by its
+  own name, as that of a removed unit.
 - **What a unit lost is counted more closely and said to its end.** The number
   of messages that the stream let go of before a unit was given them comes
   closer to what went, still as a lower bound, where a unit goes on with later
