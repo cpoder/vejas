@@ -288,6 +288,12 @@ On two machines, give their two addresses in place of these.
 `health_interval` is how often Caddy asks, and `lb_try_duration` how long a
 request waits for an instance when none is ready.
 
+On the runtime's port, every request then comes from the balancer's address, and
+one address has a share alone of the connections and of the requests in flight.
+Set `VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS=0` on each instance, and let the
+balancer bound its clients. An instance whose request slots are all taken
+(`VEJAS_HTTP_MAX_INFLIGHT`) answers `503` to `/readyz` as to anything else.
+
 So that a deploy refuses no request, a stop has to be seen before it begins.
 Set `VEJAS_DRAIN_SECS` on each instance to a little more than the balancer
 takes to notice, which is its interval times the failures it waits for: 1 s
