@@ -237,7 +237,14 @@ const TOOLS_THAT_SHOW_MESSAGES: [&str; 8] = [
 
 /// Call the tool `name`, past its door (`mcp_tool_door`): `flow_file` is the
 /// flow whose tool it is, None for a built-in tool.
-pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Value, flow_file: Option<String>) -> Result<Value, String> {
+pub(crate) fn mcp_call(
+    root: &Path,
+    registry: &Registry,
+    name: &str,
+    args: &Value,
+    flow_file: Option<String>,
+    incoming: Option<&trace::Context>,
+) -> Result<Value, String> {
     let text = |v: String| Ok(json!({"content": [{"type": "text", "text": v}]}));
     // as the HTTP routes: no message is shown before every secret had an answer
     if TOOLS_THAT_SHOW_MESSAGES.contains(&name) {
@@ -451,8 +458,12 @@ pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Valu
             text(dlq_purge(root, &Asked::read(args)?, "mcp")?.to_string())
         }
         other => {
-            // flow-as-tool: run the declaring flow on the arguments
+            // flow-as-tool: a tool that only reads runs (ADR-0045), any other
+            // is shown what the declaring flow would emit on the arguments
             if let Some(file) = flow_file {
+                if let Some(tool) = tool_run::to_run(root, &file, public::on())? {
+                    return tool_run::call(root, other, tool, args, incoming);
+                }
                 let emits = run_flow_on_input(root, &file, args, None)?;
                 text(json!({"emits": emits}).to_string())
             } else {
@@ -464,7 +475,13 @@ pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Valu
 
 /// Answer one JSON-RPC call, and say what became of it for the agent's
 /// trace: served, refused by the door, or served and stopped by a bound.
-pub(crate) fn mcp_dispatch(root: &Path, registry: &Registry, req: &Value) -> (Option<Value>, AgentOutcome) {
+/// `incoming` is the trace of the request the call came in.
+pub(crate) fn mcp_dispatch(
+    root: &Path,
+    registry: &Registry,
+    req: &Value,
+    incoming: Option<&trace::Context>,
+) -> (Option<Value>, AgentOutcome) {
     let id = req.get("id").cloned();
     let method = req["method"].as_str().unwrap_or("");
     let ok = |result: Value| {
@@ -497,7 +514,7 @@ pub(crate) fn mcp_dispatch(root: &Path, registry: &Registry, req: &Value) -> (Op
             // what an earlier call left noted is not this one's
             budget::noted();
             noted_no_place();
-            let reply = match mcp_call(root, registry, name, &args, flow_file) {
+            let reply = match mcp_call(root, registry, name, &args, flow_file, incoming) {
                 Ok(result) => ok(result),
                 Err(e) => failed(e),
             };
@@ -561,6 +578,8 @@ pub(crate) fn serve_mcp(mut request: tiny_http::Request, registry: &Registry, ro
         Ok(caller) => caller,
         Err((code, why)) => return respond(request, code, why, "text/plain"),
     };
+    // for a tool that reads, whose run names its caller's trace
+    let incoming = request_trace(&request);
     let body = match read_body(&mut request) {
         Ok(body) => body,
         Err(why) => return respond(request, 400, why, "text/plain"),
@@ -605,7 +624,7 @@ pub(crate) fn serve_mcp(mut request: tiny_http::Request, registry: &Registry, ro
                     return Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": why}}));
                 }
             }
-            let (reply, outcome) = mcp_dispatch(root, registry, call);
+            let (reply, outcome) = mcp_dispatch(root, registry, call, incoming.as_ref());
             if agent {
                 agent_trace(&mcp_named(call), outcome);
             }

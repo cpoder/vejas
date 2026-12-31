@@ -1,4 +1,5 @@
-//! What `run_tool` gives for each way the run of a tool can end.
+//! What the run of a tool gives for each way it can end, and what the call of
+//! one answers.
 
 use std::fs;
 use std::path::PathBuf;
@@ -17,8 +18,20 @@ fn project(name: &str, stand: &Stand, lines: &str, src: &str) -> PathBuf {
 }
 
 fn run(root: &Path, args: Value) -> ToolAnswer {
-    let file = root.join("flows/t.vjs").display().to_string();
-    run_tool(root, &file, &args, None)
+    reading(root).run(root, &args, None)
+}
+
+fn file(root: &Path) -> String {
+    root.join("flows/t.vjs").display().to_string()
+}
+
+/// The tool of the project, which is judged to only read.
+fn reading(root: &Path) -> Checked {
+    match check_tool(root, &file(root)) {
+        Ok(Tool::Reads(tool)) => tool,
+        Ok(Tool::Acts(why)) => panic!("judged to act: {why}"),
+        Err(why) => panic!("{why}"),
+    }
 }
 
 /// What the caller reads, and the run's project removed.
@@ -112,8 +125,8 @@ fn a_run_past_its_budget_of_steps_fails() {
 fn a_tool_refused_at_load_says_why() {
     let stand = Stand::ok("{}");
     let root = project("unparsed", &stand, "", "x = (");
-    let (text, is_error) = answered(root, json!({}));
-    assert!(is_error && text.starts_with("this tool does not start: "), "{text}");
+    assert!(matches!(check_tool(&root, &file(&root)), Err(why) if why.starts_with("this tool does not start: ")));
+    let _ = fs::remove_dir_all(root);
     // a declaration that the load refuses fails the run that invokes it
     let root = project("declared", &stand, "METHOD_X = 1\n", ASKS);
     let (text, is_error) = answered(root, json!({"id": 1}));
@@ -125,9 +138,10 @@ fn a_tool_refused_at_load_says_why() {
 fn a_tool_that_acts_is_not_run() {
     let stand = Stand::ok("{}");
     let root = project("acting", &stand, "", "o = invoke get(id: 1)\nemit \"vx.a\", o");
-    let (text, is_error) = answered(root, json!({}));
-    assert!(is_error && text.starts_with("this tool does not only read, so it is not run: "), "{text}");
+    assert!(matches!(check_tool(&root, &file(&root)), Ok(Tool::Acts(why)) if why.contains("emit")));
+    assert!(matches!(to_run(&root, &file(&root), false), Ok(None)));
     assert_eq!(stand.calls(), 0);
+    let _ = fs::remove_dir_all(root);
 }
 
 /// What the run reaches after a call is what was checked, whatever the disk
@@ -181,11 +195,60 @@ fn the_hop_is_a_trace_of_its_own_that_names_its_callers() {
     let stand = Stand::ok("{}");
     let root = project("traced", &stand, "", ASKS);
     let caller = trace::Context { trace_id: 0x1234, span_id: 9, sampled: false, state: None };
-    let file = root.join("flows/t.vjs").display().to_string();
-    let answer = run_tool(&root, &file, &json!({"id": 1}), Some(caller));
+    let answer = reading(&root).run(&root, &json!({"id": 1}), Some(&caller));
     assert_ne!(answer.span.trace_id, 0x1234);
     let attr = answer.span.attrs.iter().find(|(key, _)| *key == "vejas.caller.trace_id");
     assert!(matches!(attr, Some((_, metrics::Attr::Str(id))) if id == "00000000000000000000000000001234"));
     assert!(stand.heads()[0].contains(&format!("{:032x}", answer.span.trace_id)), "{}", stand.heads()[0]);
+    let _ = fs::remove_dir_all(root);
+}
+
+/// A public runtime shows every tool, and reads no source to say so.
+#[test]
+fn a_public_runtime_runs_no_tool() {
+    let stand = Stand::ok("{}");
+    let root = project("public", &stand, "", ASKS);
+    assert!(matches!(to_run(&root, &file(&root), false), Ok(Some(_))));
+    assert!(matches!(to_run(&root, &file(&root), true), Ok(None)));
+    fs::write(root.join("flows/t.vjs"), "tool \"t\"\n(\n").unwrap();
+    assert!(matches!(to_run(&root, &file(&root), true), Ok(None)));
+    assert!(matches!(to_run(&root, &file(&root), false), Err(why) if why.starts_with("this tool does not start: ")));
+    assert_eq!(stand.calls(), 0);
+    let _ = fs::remove_dir_all(root);
+}
+
+/// The record of these tests is off.
+#[test]
+fn with_the_record_off_nothing_is_called() {
+    let stand = Stand::ok("{}");
+    let root = project("unrecorded", &stand, "", ASKS);
+    let refused = call(&root, "t", reading(&root), &json!({"id": 1}), None).unwrap_err();
+    assert_eq!(refused, RECORD_OFF);
+    assert_eq!(stand.calls(), 0);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_answer_whose_run_the_record_did_not_take_does_not_leave() {
+    let stand = Stand::ok(r#"{"name": "Ada"}"#);
+    let root = project("untaken", &stand, "", ASKS);
+    let refused = recorded("t", run(&root, json!({"id": 1})), |_, _| Err("its queue is full")).unwrap_err();
+    assert!(refused.contains("(its queue is full)") && !refused.contains("Ada"), "{refused}");
+    let given = recorded("t", run(&root, json!({"id": 1})), |span, _| {
+        let attr = span.attrs.iter().find(|(key, _)| *key == "vejas.tool");
+        assert!(matches!(attr, Some((_, metrics::Attr::Computed(name))) if &**name == "t"));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(given, json!({"content": [{"type": "text", "text": r#"{"name":"Ada"}"#}]}));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_error_of_the_tool_is_a_result_that_says_so() {
+    let stand = Stand::ok("{}");
+    let root = project("status", &stand, "", "respond 404, {why: \"none\"}");
+    let given = recorded("t", run(&root, json!({})), |_, _| Ok(())).unwrap();
+    assert_eq!(given["isError"], true, "{given}");
     let _ = fs::remove_dir_all(root);
 }

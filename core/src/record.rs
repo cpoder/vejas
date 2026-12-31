@@ -459,9 +459,17 @@ pub fn end(span: Span, extras: Extras) {
     if !span.sampled && span.error.is_none() && !kept_unsampled(&span) {
         return;
     }
+    // one the record does not take is counted, or the record is off
+    let _ = keep(span, extras);
+}
+
+/// The record of a hop whose answer waits for it (ADR-0045): the sampler has
+/// no say on the record, and keeps its own on the exporter (`metrics::span`).
+/// Err says why the record did not take the hop.
+pub fn keep(span: Span, extras: Extras) -> Result<(), &'static str> {
     let Some(Some(tx)) = TX.get() else {
         metrics::span(span);
-        return;
+        return Err("it is off");
     };
     let kept = if metrics::tracing() {
         let copy = span.clone();
@@ -470,16 +478,18 @@ pub fn end(span: Span, extras: Extras) {
     } else {
         span
     };
-    let weight = queued_weight(&kept, &extras);
-    if QUEUED.fetch_add(weight, Ordering::Relaxed) + weight > QUEUE_BYTES {
+    queue(tx, kept, extras)
+}
+
+fn queue(tx: &SyncSender<(Span, Extras)>, span: Span, extras: Extras) -> Result<(), &'static str> {
+    let weight = queued_weight(&span, &extras);
+    let full = QUEUED.fetch_add(weight, Ordering::Relaxed) + weight > QUEUE_BYTES;
+    if full || tx.try_send((span, extras)).is_err() {
         QUEUED.fetch_sub(weight, Ordering::Relaxed);
         DROPPED_QUEUE.fetch_add(1, Ordering::Relaxed);
-        return;
+        return Err("its queue is full");
     }
-    if tx.try_send((kept, extras)).is_err() {
-        QUEUED.fetch_sub(weight, Ordering::Relaxed);
-        DROPPED_QUEUE.fetch_add(1, Ordering::Relaxed);
-    }
+    Ok(())
 }
 
 /// Publish what the queue holds, waiting at most `within`. The runtime calls it
@@ -4559,6 +4569,20 @@ fn summary(hop: &Value, failed: Option<Value>) -> Value {
 
 #[cfg(test)]
 mod tests {
+    /// The test process starts no record; a queue of one stands for a full one.
+    #[test]
+    fn a_hop_the_record_does_not_take_is_said_and_counted() {
+        assert_eq!(keep(span(), Extras::new()), Err("it is off"));
+        let (tx, rx) = sync_channel(1);
+        let before = counters().1;
+        // one the sampler left out is taken like any other
+        let unsampled = Span { sampled: false, ..span() };
+        assert_eq!(queue(&tx, unsampled, Extras::new()), Ok(()));
+        assert_eq!(queue(&tx, span(), Extras::new()), Err("its queue is full"));
+        assert!(counters().1 > before);
+        assert!(rx.try_recv().is_ok() && rx.try_recv().is_err());
+    }
+
     use super::*;
     use crate::metrics::Kind;
 
