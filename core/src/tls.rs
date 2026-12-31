@@ -250,7 +250,15 @@ fn config(files: &Files, held: &Contents) -> Result<ServerConfig, String> {
         (Some(path), Some(pem)) => builder.with_client_cert_verifier(verifier(path, pem)?),
         _ => builder.with_no_client_auth(),
     };
-    Ok(builder.with_cert_resolver(Arc::new(SingleCertAndKey::from(certified))))
+    let mut config = builder.with_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
+    // A resumed session is not asked for its certificate again, so one that
+    // has ended would still be let in: with client authorities none is kept,
+    // and no ticket is sent (there is no ticketer by default).
+    if files.client_ca.is_some() {
+        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        config.send_tls13_tickets = 0;
+    }
+    Ok(config)
 }
 
 fn listener_of(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Listener>, String> {
@@ -350,10 +358,21 @@ mod tests {
     /// A client that trusts the test authority and presents the pair of that
     /// name, if one is given.
     fn client_of(pair: Option<&str>) -> rustls::ClientConnection {
+        client_with(client_config(pair, rustls::DEFAULT_VERSIONS))
+    }
+
+    fn client_with(config: Arc<rustls::ClientConfig>) -> rustls::ClientConnection {
+        rustls::ClientConnection::new(config, "localhost".try_into().unwrap()).unwrap()
+    }
+
+    fn client_config(
+        pair: Option<&str>,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> Arc<rustls::ClientConfig> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(chain("ca.pem").remove(0)).unwrap();
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(versions)
             .unwrap()
             .with_root_certificates(roots);
         let config = match pair {
@@ -363,7 +382,7 @@ mod tests {
             }
             None => config.with_no_client_auth(),
         };
-        rustls::ClientConnection::new(Arc::new(config), "localhost".try_into().unwrap()).unwrap()
+        Arc::new(config)
     }
 
     fn accepted(listener: &Listener) -> rustls::ServerConnection {
@@ -642,6 +661,34 @@ mod tests {
         server.unblock();
         thread.join().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn no_session_is_resumed_with_client_authorities() {
+        use rustls::HandshakeKind::{Full, Resumed};
+        let (cert, key, ca) = (test_file("server.pem"), test_file("server-key.pem"), test_file("client-ca.pem"));
+        for (authorities, second) in [(Some(&ca), Full), (None, Resumed)] {
+            let listener = listener_of(|name| match name {
+                CERT => Some(cert.clone().into()),
+                KEY => Some(key.clone().into()),
+                CLIENT_CA => authorities.map(OsString::from),
+                _ => None,
+            })
+            .unwrap()
+            .unwrap();
+            for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+                // one configuration, which keeps what a handshake gives it
+                let config = client_config(authorities.map(|_| "client"), &[version]);
+                let kinds: Vec<_> = (0..2)
+                    .map(|_| {
+                        let (mut client, mut server) = (client_with(config.clone()), accepted(&listener));
+                        shake(&mut client, &mut server).unwrap();
+                        server.handshake_kind().unwrap()
+                    })
+                    .collect();
+                assert_eq!(kinds, [Full, second], "{version:?}, authorities: {}", authorities.is_some());
+            }
+        }
     }
 
     #[test]
