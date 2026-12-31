@@ -1,0 +1,69 @@
+# A machine of a Vejas cluster: its bus and its runtime, on the machine's own network (Linux).
+# Written by `vejas-runtime cluster`. The same file on every machine.
+services:
+  nats:
+    image: ${NATS_IMAGE:?set NATS_IMAGE in .env}
+    restart: unless-stopped
+    network_mode: host
+    user: ${OWNER:?set OWNER in .env}
+    working_dir: /node/machine
+    command: ["-c", "nats.conf"]
+    volumes:
+      # writes what it keeps in machine/data
+      - ./machine:/node/machine
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  vejas:
+    image: ${VEJAS_IMAGE:?set VEJAS_IMAGE in .env}
+    restart: unless-stopped
+    network_mode: host
+    user: ${OWNER:?set OWNER in .env}
+    working_dir: /node
+    env_file: [vejas.env, machine/machine.env]
+    volumes:
+      # the flows and the connectors, and nothing else of this folder
+      - ./workspace:/node/workspace:ro
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    init: true
+    # VEJAS_DRAIN_SECS, then the 5 s of the stop, and a margin
+    stop_grace_period: 15s
+    # short of memory, the machine ends the runtime before the bus
+    oom_score_adj: 500
+    healthcheck:
+      # the image has no curl; an IPv6 address loses its brackets
+      test:
+        - CMD
+        - bash
+        - -c
+        - >-
+          a=$${VEJAS_HTTP_ADDR%:*}; a=$${a#[};
+          exec 3<>"/dev/tcp/$${a%]}/$${VEJAS_HTTP_ADDR##*:}"
+          && printf 'GET /healthz HTTP/1.0\r\nHost:localhost\r\n\r\n' >&3
+          && head -n1 <&3 | grep -q ' 200 '
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 1s
+    depends_on: [nats]
+
+  # the commands of the cluster, for a machine without the program:
+  #   docker compose run --rm cluster status
+  cluster:
+    profiles: [tools]
+    image: ${VEJAS_IMAGE:?set VEJAS_IMAGE in .env}
+    network_mode: host
+    user: ${OWNER:?set OWNER in .env}
+    working_dir: /node
+    entrypoint: ["vejas-runtime", "cluster"]
+    volumes:
+      - .:/node
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    init: true

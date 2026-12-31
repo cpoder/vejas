@@ -1,0 +1,2 @@
+{"servers":[{"data":{"server_name":"m1","host":"10.0.0.2","connect_urls":[]}}],"kept":[
+{"server":{"name":"m1"},"data":{"meta_cluster":{"leader":null,"cluster_size":2},"account_details":[{"name":"VEJAS","stream_detail":[]}]}}]}

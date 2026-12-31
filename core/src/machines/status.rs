@@ -1,0 +1,547 @@
+//! How a cluster is. [`Seen`] is what its servers and its runtimes answered,
+//! [`Seen::said`] what a person reads of it: one sentence, a line a machine,
+//! what to do. Nothing here asks: that is `asking.rs`.
+
+use std::net::IpAddr;
+use std::time::Duration;
+
+use serde_json::Value;
+
+use super::folder::Machine;
+
+/// What the servers answered, one document each.
+#[derive(Default)]
+pub(crate) struct Answers {
+    /// `$SYS.REQ.SERVER.PING.VARZ`: who each one is.
+    pub(crate) servers: Vec<Value>,
+    /// `$SYS.REQ.SERVER.PING.JSZ`: what each one keeps, and what it knows of
+    /// the copies that the others have.
+    pub(crate) kept: Vec<Value>,
+    /// The names of every stream, those that no server above keeps among them.
+    /// None when the bus did not say.
+    pub(crate) streams: Option<Vec<String>>,
+}
+
+/// A cluster, as it is now.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Seen {
+    /// Its machines, in the order they came.
+    pub(crate) machines: Vec<There>,
+    /// The name of the one whose folder is looked at.
+    here: String,
+    /// How many servers the bus counts: more than half must be up.
+    counted: usize,
+    /// They have a leader. Without one, the bus makes nothing and takes nothing.
+    pub(crate) led: bool,
+    /// The streams, and the consumers that a unit comes back to.
+    pub(crate) kept: Vec<Kept>,
+    /// The streams that no machine that is up has a copy of; None when the bus
+    /// did not give the list.
+    pub(crate) hidden: Option<Vec<String>>,
+    /// Every server that is up has said what it keeps.
+    complete: bool,
+    /// How many copies `VEJAS_REPLICAS` asks for.
+    asked: u64,
+}
+
+/// A machine of the cluster.
+#[derive(Debug, PartialEq)]
+pub(crate) struct There {
+    pub(crate) name: String,
+    /// Where it is reached. The others do not say it of one that is gone.
+    pub(crate) address: Option<IpAddr>,
+    pub(crate) server: Server,
+    pub(crate) runtime: Runtime,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Server {
+    Up,
+    /// It answers, and keeps no streams: it could not open its folder, or the
+    /// disk is full.
+    WithoutStreams,
+    /// It does not answer, and how long ago another one last heard from it.
+    Gone(Option<Duration>),
+}
+
+/// What `GET /readyz` of a runtime gave.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Runtime {
+    Ready,
+    /// It answers that it takes no request, and why.
+    NotReady(String),
+    Silent,
+    /// The machine is gone, and nobody says where it was.
+    NotAsked,
+    /// The runtimes answer over TLS, which this command does not speak.
+    OverTls,
+}
+
+/// A stream, or a consumer of one: its copies, as the one that leads them sees
+/// them.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Kept {
+    pub(crate) stream: String,
+    pub(crate) consumer: Option<String>,
+    /// How many it should have.
+    copies: u64,
+    /// The machines that are up and have a copy, and whether it has everything.
+    /// Empty when no copy leads: nobody can say then.
+    on: Vec<(String, bool)>,
+}
+
+/// Why no server said anything.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Quiet {
+    /// No connection, and what the machine says of it.
+    Unreached(String),
+    /// The server does not take the password.
+    Refused,
+    /// It took the connection, and gave no answer to the user `sys`.
+    Mute,
+}
+
+impl Seen {
+    /// What the servers' answers say, seen from the machine `me`: the runtimes
+    /// are not asked yet.
+    pub(crate) fn of(answers: &Answers, me: &Machine, asked: u64) -> Seen {
+        let mut machines: Vec<There> = Vec::new();
+        for server in &answers.servers {
+            let data = &server["data"];
+            let Some(name) = data["server_name"].as_str() else { continue };
+            // where the others reach it, whatever it listens on
+            let address = [&data["host"], &data["cluster"]["addr"]].into_iter().find_map(|address| {
+                address.as_str()?.parse::<IpAddr>().ok().filter(|address| !address.is_unspecified())
+            });
+            let without = answers.kept.iter().any(|kept| kept["server"]["name"] == name && kept["data"]["disabled"] == true);
+            let server = if without { Server::WithoutStreams } else { Server::Up };
+            machines.push(There { name: name.into(), address, server, runtime: Runtime::NotAsked });
+        }
+        let up: Vec<String> = machines.iter().filter(|m| m.server == Server::Up).map(|m| m.name.clone()).collect();
+        let kept = kept_of(&answers.kept, &up);
+
+        // a machine that is gone is known by what the others keep with it
+        let mut gone: Vec<(String, Duration)> = Vec::new();
+        for peer in answers.kept.iter().flat_map(|kept| peers_of(&kept["data"])) {
+            let (name, heard) = (name_of(peer), Duration::from_nanos(peer["active"].as_u64().unwrap_or(0)));
+            if machines.iter().any(|m| m.name == name) {
+                continue;
+            }
+            match gone.iter_mut().find(|(known, _)| *known == name) {
+                Some((_, ago)) => *ago = heard.max(*ago),
+                None => gone.push((name, heard)),
+            }
+        }
+        machines.extend(gone.into_iter().map(|(name, ago)| There {
+            address: None,
+            server: Server::Gone(Some(ago).filter(|ago| !ago.is_zero())),
+            runtime: Runtime::NotAsked,
+            name,
+        }));
+        match machines.iter_mut().find(|m| m.name == me.name) {
+            Some(here) => here.address = here.address.or(Some(me.address)),
+            None => machines.push(There {
+                name: me.name.clone(),
+                address: Some(me.address),
+                server: Server::Gone(None),
+                runtime: Runtime::NotAsked,
+            }),
+        }
+        machines.sort_by(|a, b| (a.name.len(), &a.name).cmp(&(b.name.len(), &b.name)));
+
+        let meta = || answers.kept.iter().map(|kept| (&kept["server"]["name"], &kept["data"]["meta_cluster"]));
+        // a machine whose word is missing may have what the others do not
+        let all_said = up.iter().all(|name| answers.kept.iter().any(|kept| kept["server"]["name"] == name.as_str()));
+        let hidden = answers.streams.as_ref().filter(|_| all_said).map(|names| {
+            names.iter().filter(|name| !kept.iter().any(|kept| kept.stream == **name)).cloned().collect()
+        });
+        Seen {
+            machines,
+            here: me.name.clone(),
+            counted: meta().filter_map(|(_, meta)| meta["cluster_size"].as_u64()).max().unwrap_or(0) as usize,
+            led: meta().any(|(name, meta)| name.is_string() && *name == meta["leader"]),
+            kept,
+            hidden,
+            complete: all_said,
+            asked,
+        }
+    }
+}
+
+/// What a cluster is made of.
+const MACHINES: usize = 3;
+
+impl Seen {
+    /// The sentence, a line a machine, the streams, and what there is to do.
+    pub(crate) fn said(&self) -> String {
+        let mut lines = vec![self.sentence()];
+        lines.extend(self.machine_lines());
+        lines.extend(self.stream_lines());
+        lines.extend(self.to_do());
+        lines.into_iter().map(|line| line + "\n").collect()
+    }
+
+    /// Every machine is up and ready, and every copy is current.
+    pub(crate) fn well(&self) -> bool {
+        self.built()
+            && self.up().len() == self.total()
+            && self.led
+            && self.machines.iter().all(|machine| machine.runtime == Runtime::Ready)
+            && self.complete
+            && self.hidden.as_ref().is_some_and(Vec::is_empty)
+            && self.leaderless().is_empty()
+            && self.behind().is_empty()
+            && !self.short()
+    }
+
+    fn sentence(&self) -> String {
+        if self.counted == 0 {
+            return "The servers say nothing of their streams yet: ask again in a few seconds.".into();
+        }
+        let (up, total) = (self.up().len(), self.total());
+        let count = match up {
+            1 => format!("1 machine of {total} is up."),
+            up => format!("{up} machines of {total} are up."),
+        };
+        if !self.built() && up < total {
+            return format!("{count} Nothing runs before {} are: each stream has {} copies.", word(total), word(MACHINES));
+        }
+        let needed = total / 2 + 1;
+        if up < needed {
+            return format!("{count} Everything waits until {} are.", word(needed));
+        }
+        if !self.led {
+            return "They are choosing a leader: ask again in a few seconds.".into();
+        }
+        let hidden = self.hidden.as_deref().unwrap_or_default();
+        let waits = match hidden {
+            [] => String::new(),
+            [one] => format!("{one} waits for one that is not. "),
+            few if few.len() <= 4 => format!("{} wait for one that is not. ", named(few)),
+            many => format!("{} streams wait for one that is not. ", many.len()),
+        };
+        if up < total {
+            let spare = if up == needed { "If another one stops, everything waits." } else { "Another one can stop." };
+            let runtimes = self.runtimes().map(|(who, state)| format!(" The {who} {state}.")).unwrap_or_default();
+            return format!("{count} {waits}{spare}{runtimes}");
+        }
+        if !hidden.is_empty() {
+            return format!("{total} machines are up, but {}.", waits.trim_end_matches([' ', '.']));
+        }
+        if let Some((who, state)) = self.runtimes() {
+            let none = self.machines.iter().all(|m| matches!(m.runtime, Runtime::Silent | Runtime::NotReady(_)));
+            return match none {
+                true => format!("{total} machines are up, but no runtime is ready: no flow runs."),
+                false => format!("{total} machines are up, but the {who} {state}."),
+            };
+        }
+        let behind = self.behind();
+        if !behind.is_empty() {
+            let takes = if behind.len() == 1 { "takes" } else { "take" };
+            return format!("Wait before another one stops: {} still {takes} what the others have.", named(&behind));
+        }
+        if !self.leaderless().is_empty() || self.short() || !self.complete {
+            return "Wait before another one stops: not every copy is known to be current.".into();
+        }
+        match self.streams().count() {
+            _ if self.hidden.is_none() => format!("{total} machines, all up."),
+            0 => format!("{total} machines, all up. No stream yet."),
+            _ if self.streams().all(|kept| kept.copies >= self.asked) => {
+                format!("{total} machines, all up. {}, all current.", self.with_copies())
+            }
+            _ => format!("{total} machines, all up."),
+        }
+    }
+
+    fn built(&self) -> bool {
+        self.counted >= MACHINES
+    }
+
+    fn total(&self) -> usize {
+        self.machines.len().max(self.counted).max(MACHINES)
+    }
+
+    /// The machines whose server is up and keeps streams.
+    fn up(&self) -> Vec<&str> {
+        self.machines.iter().filter(|m| m.server == Server::Up).map(|m| m.name.as_str()).collect()
+    }
+
+    fn streams(&self) -> impl Iterator<Item = &Kept> {
+        self.kept.iter().filter(|kept| kept.consumer.is_none())
+    }
+
+    /// "14 streams with three copies", of those that have what is asked.
+    fn with_copies(&self) -> String {
+        let count = self.streams().filter(|kept| kept.copies >= self.asked).count();
+        let streams = if count == 1 { "stream" } else { "streams" };
+        format!("{count} {streams} with {} {}", word(self.asked as usize), if self.asked == 1 { "copy" } else { "copies" })
+    }
+
+    /// What no copy leads.
+    fn leaderless(&self) -> Vec<String> {
+        let name = |kept: &Kept| match &kept.consumer {
+            Some(consumer) => format!("the consumer {consumer} of {}", kept.stream),
+            None => kept.stream.clone(),
+        };
+        self.kept.iter().filter(|kept| kept.on.is_empty()).map(name).collect()
+    }
+
+    /// The machines that are up and have a copy that is late.
+    fn behind(&self) -> Vec<String> {
+        let late = |name: &str| self.kept.iter().any(|kept| kept.on.iter().any(|(on, current)| on == name && !current));
+        self.up().into_iter().filter(|name| late(name)).map(String::from).collect()
+    }
+
+    /// Every machine is up, and a stream or a consumer has a copy less than it
+    /// should.
+    fn short(&self) -> bool {
+        self.up().len() == self.total()
+            && self.kept.iter().any(|kept| !kept.on.is_empty() && (kept.on.len() as u64) < kept.copies)
+    }
+
+    /// The runtimes of the machines that are up, when some take no request:
+    /// whose they are, and what is wrong.
+    fn runtimes(&self) -> Option<(String, &'static str)> {
+        let not: Vec<&There> = self
+            .machines
+            .iter()
+            .filter(|m| m.server == Server::Up && matches!(m.runtime, Runtime::Silent | Runtime::NotReady(_)))
+            .collect();
+        let names: Vec<String> = not.iter().map(|m| m.name.clone()).collect();
+        let silent = not.iter().all(|m| m.runtime == Runtime::Silent);
+        let (who, state) = match (names.len(), silent) {
+            (0, _) => return None,
+            (1, true) => ("runtime", "does not answer"),
+            (1, false) => ("runtime", "is not ready"),
+            (_, true) => ("runtimes", "do not answer"),
+            (_, false) => ("runtimes", "are not ready"),
+        };
+        Some((format!("{who} of {}", named(&names)), state))
+    }
+
+    fn machine_lines(&self) -> Vec<String> {
+        let name = self.machines.iter().map(|m| m.name.len()).max().unwrap_or(0);
+        let addresses: Vec<String> =
+            self.machines.iter().map(|m| m.address.map(|a| a.to_string()).unwrap_or_default()).collect();
+        let address = addresses.iter().map(String::len).max().unwrap_or(0);
+        let line = |(machine, at): (&There, &String)| {
+            let server = match &machine.server {
+                Server::Up => "up",
+                Server::WithoutStreams => "up, keeps no streams",
+                Server::Gone(_) => "gone",
+            };
+            let runtime = match (&machine.runtime, &machine.server) {
+                (Runtime::Ready, _) => "ready".to_string(),
+                (Runtime::NotReady(why), _) => format!("not ready: {why}"),
+                (Runtime::Silent, _) => "runtime does not answer".into(),
+                (Runtime::OverTls, _) => "runtime not asked (TLS)".into(),
+                (Runtime::NotAsked, Server::Gone(Some(ago))) => format!("last heard {} ago", long(*ago)),
+                (Runtime::NotAsked, _) => String::new(),
+            };
+            let here = if machine.name == self.here { "   (this machine)" } else { "" };
+            let line = format!("  {:name$}  {at:address$}  {server:4}    {runtime}{here}", machine.name);
+            line.trim_end().to_string()
+        };
+        self.machines.iter().zip(&addresses).map(line).collect()
+    }
+
+    fn stream_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        let full = self.streams().filter(|kept| kept.copies >= self.asked).count();
+        let total = self.total();
+        if !self.led || self.up().len() < total / 2 + 1 {
+            // without a leader of the whole, a stream may still have its own
+            if full > 0 && self.up().len() < total / 2 + 1 {
+                lines.push(format!("{}: none takes a message now.", self.with_copies()));
+            }
+            return lines;
+        }
+        let behind = self.behind();
+        let current: Vec<String> =
+            self.up().into_iter().map(String::from).filter(|name| !behind.contains(name)).collect();
+        let all = self.up().len() == total && behind.is_empty() && !self.short() && self.leaderless().is_empty();
+        // the sentence of a cluster that is well has said it already, and what
+        // no copy leads is named below
+        let said = self.well() && self.streams().count() == full;
+        if full > 0 && !said && self.leaderless().is_empty() {
+            lines.push(match all {
+                true => format!("{}, all current.", self.with_copies()),
+                false if current.is_empty() => format!("{}.", self.with_copies()),
+                false => {
+                    let not = match behind.is_empty() {
+                        true => String::new(),
+                        false => format!(", those on {} not yet", named(&behind)),
+                    };
+                    format!("{}: those on {} are current{not}.", self.with_copies(), named(&current))
+                }
+            });
+        }
+        for kept in self.streams().filter(|kept| kept.copies < self.asked) {
+            let copies = if kept.copies == 1 { "copy" } else { "copies" };
+            lines.push(format!(
+                "{} has {} {copies}, not {}: losing a machine can stop it.",
+                kept.stream,
+                word(kept.copies as usize),
+                word(self.asked as usize)
+            ));
+        }
+        for name in self.leaderless() {
+            lines.push(format!("No copy leads {name}: ask again in a few seconds."));
+        }
+        match &self.hidden {
+            Some(hidden) => {
+                for name in hidden {
+                    lines.push(format!("{name} has no copy on a machine that is up: it waits."));
+                }
+            }
+            None => lines.push("The bus did not give the list of its streams: ask again.".into()),
+        }
+        lines
+    }
+
+    fn to_do(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for machine in &self.machines {
+            let on = if machine.name == self.here { "Here".to_string() } else { format!("On {}", machine.name) };
+            let log = match (&machine.server, &machine.runtime) {
+                (Server::Gone(_) | Server::WithoutStreams, _) => "nats",
+                (_, Runtime::Silent | Runtime::NotReady(_)) => "vejas",
+                _ => continue,
+            };
+            lines.push(format!("{on}: `docker compose up -d`, then `docker compose logs {log}`."));
+        }
+        if self.machines.iter().any(|machine| machine.runtime == Runtime::OverTls) {
+            lines.push("The runtimes answer over TLS, which this command does not speak: ask each `/readyz` yourself.".into());
+        }
+        lines
+    }
+}
+
+impl Quiet {
+    /// What a person reads when no server said anything.
+    pub(crate) fn said(&self) -> String {
+        match self {
+            Quiet::Unreached(why) => format!(
+                "No server that this folder knows can be reached ({why}): how the cluster is cannot be said from here.\n\
+                 Here: `docker compose up -d`, then `docker compose logs nats`. Or ask from another machine.\n"
+            ),
+            Quiet::Refused => "A server refuses the password of cluster.json: how the cluster is cannot be said.\n\
+                 Is it the cluster.json of this cluster? Every machine has the same one.\n"
+                .into(),
+            Quiet::Mute => "A server takes the connection and tells `sys` nothing: how the cluster is cannot be said.\n\
+                 Ask again in a few seconds; then look at `docker compose logs nats`.\n"
+                .into(),
+        }
+    }
+}
+
+fn word(number: usize) -> String {
+    match number {
+        1 => "one".into(),
+        2 => "two".into(),
+        3 => "three".into(),
+        4 => "four".into(),
+        5 => "five".into(),
+        number => number.to_string(),
+    }
+}
+
+/// "m1", "m1 and m3", "m1, m2 and m3".
+fn named(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
+fn long(time: Duration) -> String {
+    match time.as_secs() {
+        seconds @ 0..120 => format!("{seconds} s"),
+        seconds @ 120..7200 => format!("{} min", seconds / 60),
+        seconds => format!("{} h", seconds / 3600),
+    }
+}
+
+/// The streams of the account and the durable consumers, each with its copies
+/// on the machines that are `up`. The one that leads knows them; the others see
+/// each other as late.
+fn kept_of(answers: &[Value], up: &[String]) -> Vec<Kept> {
+    let mut all: Vec<Kept> = Vec::new();
+    let mut add = |stream: &Value, consumer: Option<&str>, copies: u64, on: Option<Vec<(String, bool)>>| {
+        let stream = stream["name"].as_str().unwrap_or_default();
+        let at = all.iter().position(|kept| kept.stream == stream && kept.consumer.as_deref() == consumer);
+        let at = at.unwrap_or_else(|| {
+            all.push(Kept { stream: stream.into(), consumer: consumer.map(String::from), copies, on: Vec::new() });
+            all.len() - 1
+        });
+        if let Some(on) = on {
+            all[at].on = on;
+        }
+    };
+    for answer in answers {
+        let me = answer["server"]["name"].as_str().unwrap_or_default();
+        let seen_by_the_leader = |group: &Value, copies: u64| {
+            let others = list(&group["replicas"]);
+            // a server that has just started, and finds no other, says that it
+            // leads what it keeps: a true leader names the others
+            if group["leader"] != me || (copies > 1 && others.is_empty()) {
+                return None;
+            }
+            let others = others.iter().map(|peer| (name_of(peer), peer["current"] == true));
+            Some([(me.to_string(), true)].into_iter().chain(others.filter(|(name, _)| up.contains(name))).collect())
+        };
+        let streams = list(&answer["data"]["account_details"]).iter().filter(|account| account["name"] == ACCOUNT);
+        for stream in streams.flat_map(|account| list(&account["stream_detail"])) {
+            let copies = stream["config"]["num_replicas"].as_u64().unwrap_or(1);
+            add(stream, None, copies, seen_by_the_leader(&stream["cluster"], copies));
+            for consumer in list(&stream["consumer_detail"]) {
+                // a reader of the moment has none, and is made again elsewhere
+                let Some(name) = consumer["config"]["durable_name"].as_str() else { continue };
+                // 0: as many as its stream
+                let own = consumer["config"]["num_replicas"].as_u64().filter(|own| *own > 0).unwrap_or(copies);
+                add(stream, Some(name), own, seen_by_the_leader(&consumer["cluster"], own));
+            }
+        }
+    }
+    all.sort_by(|a, b| (&a.stream, &a.consumer).cmp(&(&b.stream, &b.consumer)));
+    all
+}
+
+/// The account of the bus that has the streams.
+const ACCOUNT: &str = "VEJAS";
+
+/// The other servers that one names: those of its own group, and those that
+/// have a copy of what it keeps.
+fn peers_of(data: &Value) -> Vec<&Value> {
+    let streams = || list(&data["account_details"]).iter().flat_map(|account| list(&account["stream_detail"]));
+    let consumers = streams().flat_map(|stream| list(&stream["consumer_detail"]));
+    let groups = [&data["meta_cluster"]].into_iter().chain(streams().chain(consumers).map(|kept| &kept["cluster"]));
+    groups.flat_map(|group| list(&group["replicas"])).collect()
+}
+
+fn list(value: &Value) -> &[Value] {
+    value.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+/// The name of a server of a group. One that another has not seen since it
+/// started has its id alone, which the bus makes from the name: the names of a
+/// cluster's machines are tried.
+fn name_of(peer: &Value) -> String {
+    let (name, id) = (peer["name"].as_str().unwrap_or_default(), peer["peer"].as_str().unwrap_or_default());
+    if !name.is_empty() && !name.starts_with("Server name unknown") {
+        return name.into();
+    }
+    (1..100).map(|n| format!("m{n}")).find(|name| peer_id(name) == id).unwrap_or_else(|| format!("server {id}"))
+}
+
+/// The id that a NATS server has in a group (`getHash`).
+fn peer_id(name: &str) -> String {
+    const DIGITS: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let hash = ring::digest::digest(&ring::digest::SHA256, name.as_bytes());
+    hash.as_ref()[..8].iter().map(|byte| DIGITS[*byte as usize % 62] as char).collect()
+}
+
+#[cfg(test)]
+#[path = "../tests/machines/status.rs"]
+mod tests;
