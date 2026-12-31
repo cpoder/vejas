@@ -82,6 +82,14 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `respond`s write, with their usual reasons, and `default` where one is
   computed. `API_RESPONSE` types the lowest of the 2xx, else what is computed.
   A client generated from the description sees these statuses.
+- **The Varpulis engine moves from 3a52f17f to 38961a92**, the code of 0.13.0.
+  No rule has to change. A rule with an `and` between steps counts an event
+  that comes late, as a sequence does, so on late events it can raise other
+  alerts than before. `.latest()` gives one alert for an event that completes
+  many matches, and `each` and `strict` say which events a step takes. Two
+  counts are new in what a unit says of its losses. Before going back to
+  0.10.0, remove the snapshots of the units that have an `and`
+  ([upgrading](docs/book/src/guides/upgrading.md#the-rules-engine)).
 - **What the runtime calls over TLS trusts the machine's certificate
   authorities** beside the public ones (ADR-0052): the HTTP drivers and
   services, MQTT and Kafka over TLS where no `CA` is given, the OTLP export and

@@ -119,7 +119,7 @@ These rules load, and give other results than with 0.8.0.
   `vx.detect.<package>.<unit>.<stream>`. To keep the old subject, write it in
   `.to()`.
 
-The [engine's CHANGELOG](https://github.com/varpulis/varpulis/blob/3a52f17fea08758b222cdcf879a6087f2efa19e0/CHANGELOG.md)
+The [engine's CHANGELOG](https://github.com/varpulis/varpulis/blob/38961a92e1000aa812c41b5321726093f6ccfd6f/CHANGELOG.md)
 has every change of the rules.
 
 ## Flows and connectors
@@ -260,3 +260,29 @@ reads](../concepts/agents-mcp.md#a-call-of-a-tool-that-reads) runs it and
 answers the body of its `respond`. A client that reads the list `emits` from
 such a tool reads the body instead. With `VEJAS_TRACES=off` those calls are
 refused: keep the trace record on to make them.
+
+### The rules' engine
+
+The engine of the detect units moves to the code of Varpulis 0.13. No rule has to
+change, and a unit goes on from the snapshot 0.10.0 wrote. A rule with an `and`
+between steps now counts an event that comes late, as a sequence of plain steps
+does ([Sources that lag](../concepts/detects.md#sources-that-lag-sources-that-catch-up)).
+On late events, such a rule can raise alerts that 0.10.0 did not, and leave out
+some that it did.
+
+Going back to 0.10.0: rules without an `and` between steps go on from their
+snapshot. For a rule that has one, remove its snapshot before 0.10.0 starts: it
+then reads its state again from the stream
+([When a snapshot cannot be put back](../concepts/detects.md#when-a-snapshot-cannot-be-put-back)).
+Left there, the snapshot can be refused, which does the same, or be taken with
+matches missing where events had come out of time order. With the runtime
+stopped, list the snapshots and remove those of each such unit, where `VEJAS` is
+your `VEJAS_STREAM`:
+
+```sh
+nats object ls VEJAS_DETECT_STATE
+nats object rm VEJAS_DETECT_STATE detect:pair/2-babf60375d91f638 -f
+```
+
+A name is the unit's, `detect:<file>` (the `place` that `/topology` gives a
+renamed rule), then `/` and the holding of its lease.
