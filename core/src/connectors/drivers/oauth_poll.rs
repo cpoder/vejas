@@ -8,8 +8,9 @@ use vejas_connector::clock::iso8601_utc;
 use vejas_connector::settings::{needed, setting, text, whole, Kind, Setting, YEAR_SECS};
 
 use crate::bus;
+use crate::connectors::trust;
 use crate::connectors::http_client::{
-    answered_json, host_of, http_request, http_request_within, join_url, link_url, next_url, path_segment, path_shown,
+    answered_json, host_of, http_request_within, poll_agent, poll_starts, probe_agent, join_url, link_url, next_url, path_segment, path_shown,
     refused, ANSWER_MAX,
 };
 use crate::connectors::schedule::{publish_page, First, Schedule, Through};
@@ -31,6 +32,8 @@ pub(super) struct OAuthPoll;
 /// Client-credentials token cache: refreshed before it runs out, and on a 401
 /// of a route that has not refused a token fetched for it (`authed_get`).
 struct TokenCache {
+    /// Its manifest's `CA`, `CLIENT_CERT` and `CLIENT_KEY`.
+    config: Config,
     /// The connector: its tokens are masked as its own (`secrets::hold`).
     holder: String,
     token_url: String,
@@ -57,7 +60,8 @@ impl TokenCache {
         if let Some((token, _)) = self.cached.as_ref().filter(|(_, deadline)| Instant::now() < *deadline) {
             return Ok(token.clone());
         }
-        let (token, life) = client_credentials::token(&self.holder, &self.token_url, &self.client_id, &self.client_secret, &self.scope)?;
+        let agent = poll_agent(&self.config)?;
+        let (token, life) = client_credentials::token(&agent, &self.holder, &self.token_url, &self.client_id, &self.client_secret, &self.scope)?;
         self.cached = Some((token.clone(), Instant::now() + life));
         self.items_refused.clear();
         Ok(token)
@@ -77,7 +81,8 @@ impl TokenCache {
 /// token revoked meanwhile is replaced at the next list.
 fn authed_get(tc: &mut TokenCache, url: &str, route: &str, item: bool) -> Result<(u16, Vec<u8>), String> {
     let bound = tc.bound;
-    let get = |tok: &str| http_request_within("GET", url, &[("Authorization".to_string(), format!("Bearer {tok}"))], None, bound);
+    let agent = poll_agent(&tc.config)?;
+    let get = |tok: &str| http_request_within(&agent, "GET", url, &[("Authorization".to_string(), format!("Bearer {tok}"))], None, bound);
     let answer = get(&tc.bearer()?)?;
     if answer.0 != 401 {
         if !item {
@@ -305,6 +310,9 @@ fn parse_expands(cfg: &Config) -> Result<Vec<Expand>, String> {
 }
 
 static OAUTH_POLL: &[Setting] = &[
+    trust::CA,
+    trust::CLIENT_CERT,
+    trust::CLIENT_KEY,
     needed("TOKEN_URL", "where the token is asked"),
     needed("CLIENT_ID", "who asks for it"),
     needed("CLIENT_SECRET", "its secret, given with secret()"),
@@ -349,11 +357,13 @@ impl Driver for OAuthPoll {
             .ok_or("ENDPOINTS or EXPAND required")?;
         // a holder of its own, so that a test never lets go of the token the
         // running connector still sends
-        let (tok, _) = client_credentials::token(&format!("{}:test", ctx.name), &token_url, &client_id, &client_secret, &scope)
+        trust::refused_of(&ctx.config, &[&token_url, &base])?;
+        let agent = probe_agent(&ctx.config)?;
+        let (tok, _) = client_credentials::token(&agent, &format!("{}:test", ctx.name), &token_url, &client_id, &client_secret, &scope)
             .map_err(|e| humanize(&e))?;
         let url = join_url(&base, &ep);
         let headers = [("Authorization".to_string(), format!("Bearer {tok}"))];
-        match http_request("GET", &url, &headers, None) {
+        match http_request_within(&agent, "GET", &url, &headers, None, ANSWER_MAX) {
             Ok((code, body)) if (200..300).contains(&code) => {
                 let items = serde_json::from_slice::<Value>(&body)
                     .ok()
@@ -381,6 +391,8 @@ impl Driver for OAuthPoll {
         if endpoints.is_empty() && expands.is_empty() {
             return Err("ENDPOINTS or EXPAND required".into());
         }
+        trust::refused_of(&ctx.config, &[&token_url, &base])?;
+        poll_starts(&ctx.config)?;
         let subject = ctx.subject(&ctx.config.need("SUBJECT")?)?;
         let interval = ctx.config.whole("INTERVAL_SECS")?;
         let max_pages = ctx.config.whole("MAX_PAGES")?;
@@ -394,6 +406,7 @@ impl Driver for OAuthPoll {
             host_of(&base)
         );
         let mut tc = TokenCache {
+            config: ctx.config.clone(),
             holder: ctx.name.clone(),
             token_url,
             client_id,
@@ -482,6 +495,7 @@ mod tests {
     #[test]
     fn a_401_draws_another_token_once_a_token() {
         let cache = |holder: &str, base: &str| TokenCache {
+            config: Default::default(),
             holder: holder.into(),
             token_url: format!("{base}/token"),
             client_id: "c".into(),

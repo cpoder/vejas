@@ -1201,7 +1201,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                 })?;
             // what a sink asks while its system is down (ADR-0040)
             let health = if driver.kind().starts_with("sink") {
-                connectors::answer::health(&config, connectors::SINK_TIMEOUT_MS)?
+                connectors::answer::sink_health(&driver_name, &config)?
             } else {
                 None
             };
