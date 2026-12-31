@@ -56,6 +56,9 @@ served. The runtime says why at start, and so does a call of the name.
 `tools/list` marks each of them with `annotations.readOnlyHint`: true when its
 code and every service it can call only read
 ([tools that only read](../concepts/agents-mcp.md#tools-that-only-read)).
+A call of a tool that only reads runs it and answers the body of its
+`respond`; a call of one that acts answers what it would emit, and sends
+nothing.
 
 `vejas_new_flow` and `vejas_new_connector` are listed only where an agent CLI
 is installed (`VEJAS_AGENT_CMD`). The program has 5 minutes to answer: past

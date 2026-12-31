@@ -43,6 +43,39 @@ goes (32 services) counts as acting.
 
 `vejas-runtime check` prints a line for each tool, `tool flow_order: reads` or
 `tool flow_close: acts:` with the first thing found, its file and line, and
-`tools/list` gives it as `annotations.readOnlyHint`. The verdict changes
-nothing in how a tool runs: a call of it is a run that is shown, which emits
-nothing and calls no system.
+`tools/list` gives it as `annotations.readOnlyHint`.
+
+### A call of a tool that reads
+
+`tools/call` over `/mcp` runs it, on the files as they were judged, with the
+arguments as its message. The result's text is the body of its `respond`, `{}`
+without one. A status of 400 or more, and a run that fails, give a result with
+`isError: true`. A run emits nothing and remembers nothing, calls a system
+`VEJAS_TOOL_CALLS_MAX` times at most (20), takes 60 s at most, and a call that
+gets no answer is not tried again. A file changed during a run changes nothing
+of it.
+
+Each run is a hop in the [trace record](../guides/observability.md),
+whatever the sampler and the flags of the caller's `traceparent` say. It begins
+a trace of its own and keeps the tool's name (`vejas.tool`) and the caller's
+trace id (`vejas.caller.trace_id`). The answer leaves once the record has taken
+the run: with the record off (`VEJAS_TRACES=off`) nothing is called and the
+call is an error, and a run that the record's queue has no room for is not
+answered. A record that the stream then does not take is counted in
+`vejas_trace_records_dropped_total`. With `VEJAS_TRACES_PAYLOADS=off` the hop
+is kept without data. A call is refused while a secret of the workspace has not
+been read.
+
+In the code of a tool, and in a service of code that it calls, `secret()` gives
+the placeholder `<secret:path/key>`, also when the value is passed on as an
+argument: a secret that a system needs goes in the settings of its
+declaration. The answer goes through the
+[masks](secrets.md) of the record, which know the values of the secrets as they
+are. A tool that rewrites one before answering gets past them, so do not write
+`READS = true` on a system that sends a secret back.
+
+### A call of a tool that acts
+
+The run is shown: the answer lists what it would emit, nothing is sent and no
+system is called, so a run that needs a system's answer is an error. A public
+runtime has no `/mcp`.

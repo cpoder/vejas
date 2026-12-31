@@ -247,3 +247,9 @@ A deploy that starts the new runtime while the former one still runs takes
    from where the new release had stopped, and reads again what 0.10.0 read; a
    rule raises a second time the alerts of what it reads again.
 
+
+A call over `/mcp` of a [flow's tool that only
+reads](../concepts/agents-mcp.md#a-call-of-a-tool-that-reads) runs it and
+answers the body of its `respond`. A client that reads the list `emits` from
+such a tool reads the body instead. With `VEJAS_TRACES=off` those calls are
+refused: keep the trace record on to make them.
