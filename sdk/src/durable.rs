@@ -1739,6 +1739,13 @@ mod tests {
         names_at(&js, "T", a, &[]);
         let later = Some((this_second(&js, "T") + 1) as i64 * 1_000_000_000);
         assert_eq!((now_called(a, before).as_deref(), now_called(a, later)), (Some(b), None));
+        // also where the renamed one took over some seconds after the new one came
+        given(&["detect:ruled_c", "detect:ruled_d"]);
+        names_at(&js, "T", "detect:ruled_c", &[]);
+        let between = Some(this_second(&js, "T") as i64 * 1_000_000_000);
+        std::thread::sleep(Duration::from_millis(2100));
+        names_at(&js, "T", "detect:ruled_d", &[&says(json!({"vejas_unit": "detect:ruled_c"}))]);
+        assert_eq!(now_called("detect:ruled_c", between), None);
         // the consumer of the renamed rule says it all to another process
         let mut metadata = vec![("vejas_unit", b)];
         metadata.extend(said.iter().map(|(key, says)| (*key, says.as_str())));
