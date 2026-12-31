@@ -427,6 +427,12 @@ its own.
 `http-rpc` is the driver a service declares (`services/`); the settings that
 its URL names are its own.
 
+On its port, `http-in` answers `GET /healthz`, that it listens, and
+`GET /readyz`, whether the instance takes a request, for a load balancer in
+front of several
+([behind a load balancer](../guides/clustering.md#behind-a-load-balancer)).
+Neither asks for a signature.
+
 ### `http-in`
 
 | Setting | Value | Unless set | What it does |

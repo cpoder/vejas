@@ -263,6 +263,7 @@ fn handle_http_in(
         // A query is no part of the subject, and nothing here reads one.
         let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
         let ingest = method == "POST" && path.starts_with("/ingest/");
+        let readiness = (method == "GET" || method == "HEAD") && path == "/readyz";
         // The run that opened this connection is over: its ALLOW and SIGNATURE
         // may not be the ones of now, so nothing more is taken with them.
         let stopped = !alive();
@@ -284,6 +285,11 @@ fn handle_http_in(
                 ("503 Service Unavailable", error("http-in is stopping: send it again"))
             } else if method == "GET" && path == "/healthz" {
                 ("200 OK", json!({ "ok": true }).to_string())
+            } else if readiness {
+                match crate::ready::not_ready() {
+                    None => ("200 OK", json!({ "ok": true }).to_string()),
+                    Some(why) => ("503 Service Unavailable", error(format!("not ready: {why}"))),
+                }
             } else if !ingest {
                 ("404 Not Found", error("POST /ingest/<subject-suffix>"))
             } else if framing == Framing::Chunked {
@@ -391,10 +397,13 @@ fn handle_http_in(
         // One buffer, one write: with TCP_NODELAY `write!` puts each piece of the
         // format string in a segment of its own.
         let response = format!(
-            "HTTP/1.1 {code}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{json}",
+            "HTTP/1.1 {code}\r\n{}{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{}",
             if stopped && !short { "Retry-After: 1\r\n" } else { "" },
+            if readiness { "Cache-Control: no-store\r\n" } else { "" },
             json.len(),
-            if close { "close" } else { "keep-alive" }
+            if close { "close" } else { "keep-alive" },
+            // a HEAD is answered with the head alone
+            if method == "HEAD" { "" } else { &json }
         );
         let _ = sock.write_all(response.as_bytes());
         if close {

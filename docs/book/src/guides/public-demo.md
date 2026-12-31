@@ -6,13 +6,14 @@ runtime, and the public sees them run.
 
 ## What it serves
 
-GET on the reads the console makes, and nothing else. The runtime answers no
-HEAD, so the mode refuses one too:
+GET on the reads the console makes, and nothing else. HEAD is refused, except on
+`/readyz`:
 
 | Read | For |
 |---|---|
 | `/`, `/panel` | the console |
 | `/healthz` | the probe a proxy or an orchestrator polls |
+| `/readyz` | what a load balancer asks, with `HEAD` too |
 | `/topology`, `/graph` | the map: the units, their state, how they connect |
 | `/surface` | the business values each flow carries, shown, never changed, masked by the runtime as the trace record masks (ADR-0017) |
 | `/events` | what went through the bus, masked as the console masks it |

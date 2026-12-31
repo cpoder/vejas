@@ -579,6 +579,13 @@ pub fn server_version(url: &str) -> Option<String> {
     Some(link.client.server_info().version).filter(|version| link.up() && !version.is_empty())
 }
 
+/// The `Bus` of `url` if the process has opened it, whether or not it is up
+/// now: nothing is dialled, and it waits for none that is.
+pub fn opened(url: &str) -> Option<Bus> {
+    let registry = buses().try_lock().ok()?;
+    registry.open.get(url).cloned()
+}
+
 /// The `Bus` of `url`, connecting on first use. `url` is what `NATS_URL` holds:
 /// one server or a comma-separated list, with or without a scheme. Once it has
 /// connected, a `Bus` reconnects on its own for as long as the process lives,
@@ -685,6 +692,15 @@ impl Bus {
     /// long as its own bound lets it, before it fails.
     pub fn connected(&self) -> bool {
         self.0.link.up()
+    }
+
+    /// Whether the server of this connection gives a round trip back within
+    /// `within`. No stream takes part in it, and it says nothing of the other
+    /// servers of a cluster. A server that is frozen, or a machine that went
+    /// without closing anything, gives nothing back while [`Bus::connected`]
+    /// still says yes.
+    pub fn answers_within(&self, within: Duration) -> bool {
+        wait_for(within, self.0.link.barrier()).is_some_and(|heard| heard.is_ok())
     }
 
     /// Publish one message now, with no promise: for what stands for nothing to

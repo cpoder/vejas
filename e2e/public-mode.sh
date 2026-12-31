@@ -25,7 +25,7 @@ die(){ echo "  ✗ $1"; echo "PUBLIC MODE NOT TESTED"; tail -20 "$S/rt.log" 2>/d
 URL=nats://127.0.0.1:4307
 H="http://127.0.0.1:8792"
 TOK="public-tok-$$"
-ALLOWED="/ /panel /healthz /topology /graph /surface /events /dlq /traces /file /shape /rules /drivers /evictions"
+ALLOWED="/ /panel /healthz /readyz /topology /graph /surface /events /dlq /traces /file /shape /rules /drivers /evictions"
 
 mkdir -p "$R/flows" "$R/services" "$R/connectors"
 printf '# flow: demo\nsource "vx.demo.in"\nTIER = "gold"\nemit "vx.demo.out", {id: event.id, tier: TIER}\n' > "$R/flows/demo.vjs"
@@ -106,6 +106,8 @@ while read -r m p; do
     refused "$c" || { ko "POST $p with the token answered $c"; wrong=1; }
     continue
   fi
+  # a balancer may ask with HEAD: the one that is served (e2e/readyz.sh)
+  [ "$M $p" = "HEAD /readyz" ] && continue
   c1=$(call -X "$M" -d '{}' "$H$p"); r1=0; refused "$c1" && r1=1
   c2=$(call -X "$M" -d '{}' -H "Authorization: Bearer $TOK" -H "X-Approval-Token: approve-$$" "$H$p"); r2=0; refused "$c2" && r2=1
   if [ $r1 = 1 ] && [ $r2 = 1 ]; then refused_n=$((refused_n + 1)); else ko "$M $p answered $c1 without and $c2 with the token"; wrong=1; fi

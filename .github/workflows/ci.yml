@@ -474,6 +474,8 @@ jobs:
         run: e2e/tool-actions.sh
       - name: The HTTP server answers to its own names, and takes a browser's writes from its own pages
         run: e2e/server-names.sh
+      - name: /readyz says whether an instance takes a request, and a drained stop refuses none (ADR-0046)
+        run: e2e/readyz.sh
       - name: A request that fails ends that request alone (a dead letter past the masks' bound, a TE header whose weights are not numbers)
         run: e2e/http-contained.sh
       - name: The server keeps accepting connections when it runs out of file descriptors
