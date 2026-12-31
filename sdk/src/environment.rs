@@ -176,6 +176,8 @@ pub const TEXTS: &[&str] = &[
     "VEJAS_SUBJECT_ROOT",
     "VEJAS_TENANT",
     "VEJAS_TIME",
+    "VEJAS_TLS_CERT_FILE",
+    "VEJAS_TLS_KEY_FILE",
     "VEJAS_TOKEN",
     "VEJAS_TRACES",
     "VEJAS_TRACES_PAYLOADS",

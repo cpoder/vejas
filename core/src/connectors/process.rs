@@ -21,7 +21,7 @@ use nix::unistd::Pid;
 
 /// The variables of the runtime's own that hold a credential, or may hold one
 /// in a URL, beside the secrets of the environment store (`VEJAS_SECRET_*`).
-pub(crate) const RUNTIME_CREDENTIALS: [&str; 11] = [
+pub(crate) const RUNTIME_CREDENTIALS: [&str; 12] = [
     "NATS_URL",
     "VEJAS_TOKEN",
     "VEJAS_APPROVAL_TOKEN",
@@ -33,6 +33,8 @@ pub(crate) const RUNTIME_CREDENTIALS: [&str; 11] = [
     "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
     "VEJAS_AMQP_URL",
     "VEJAS_MQ_PASSWORD",
+    // where the listener's private key is
+    "VEJAS_TLS_KEY_FILE",
 ];
 
 /// Is this variable a credential of the runtime itself?

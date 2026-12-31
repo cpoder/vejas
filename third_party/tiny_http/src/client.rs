@@ -51,6 +51,8 @@ pub struct ClientConnection {
 
     // true if the connection goes through SSL
     secure: bool,
+    /// Vejas patch: over TLS, the first head is still to come.
+    handshake_counts: bool,
 
     // Vejas patch: the bounds this connection is held to, and the flag a
     // request sets when it leaves its body unread.
@@ -113,6 +115,7 @@ impl ClientConnection {
             next_header_source: first_header,
             no_more_requests: false,
             secure,
+            handshake_counts: secure,
             limits,
             abandon: Abandon::new(),
             clock,
@@ -240,7 +243,10 @@ impl ClientConnection {
                 if let Some(started) = started.take() {
                     *started = Some(Instant::now());
                 }
-                *deadline = self.read_within(self.limits.head());
+                // (over TLS the first head's time runs already)
+                if !self.handshake_counts {
+                    *deadline = self.read_within(self.limits.head());
+                }
             }
 
             // Vejas patch: only CRLF ends a line.
@@ -277,7 +283,14 @@ impl ClientConnection {
         // Vejas patch: idle until the first byte, for the idle timeout; from
         // it, the head is due within the head timeout, and the head and the
         // body within the timeout.
-        let mut deadline = self.read_within(self.limits.idle());
+        // Over TLS the handshake counts in the time of the first head, which
+        // runs from here.
+        let wait = if self.handshake_counts {
+            self.limits.head().into_iter().chain(self.limits.idle()).min()
+        } else {
+            self.limits.idle()
+        };
+        let mut deadline = self.read_within(wait);
         let mut started = None;
         let mut head_bytes = 0usize;
         let (method, path, version, headers) = {
@@ -327,6 +340,7 @@ impl ClientConnection {
 
             (method, path, version, headers)
         };
+        self.handshake_counts = false;
 
         // Vejas patch: a body is framed one way. Transfer-Encoding is chunked
         // (identity before it is allowed) or it is not served; with it, a

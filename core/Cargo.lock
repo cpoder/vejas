@@ -1374,6 +1374,7 @@ dependencies = [
  "httpdate",
  "libc",
  "log",
+ "rustls",
 ]
 
 [[package]]
@@ -1687,6 +1688,7 @@ dependencies = [
  "ring",
  "rskafka",
  "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tiny_http",

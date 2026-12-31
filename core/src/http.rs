@@ -1244,7 +1244,7 @@ pub(crate) fn serve_http(registry: Registry, root: PathBuf, addr: String) {
     let mut said = false;
     let server = loop {
         let made = tiny_http::ConfigListenAddr::from_socket_addrs(addr.as_str()).map_err(Into::into).and_then(|listen| {
-            tiny_http::Server::new(tiny_http::ServerConfig { addr: listen, ssl: None, limits: limits.clone() })
+            tiny_http::Server::new(tiny_http::ServerConfig { addr: listen, ssl: tls::listener(), limits: limits.clone() })
         });
         match made {
             Ok(server) => break server,
@@ -1275,7 +1275,7 @@ pub(crate) fn serve_http(registry: Registry, root: PathBuf, addr: String) {
              this port. Set VEJAS_READ_TOKEN to close them."
         );
     }
-    eprintln!("[vejas] panel + monitoring on http://{addr}");
+    eprintln!("[vejas] panel + monitoring on {}://{addr}", tls::scheme());
     // One thread per request, so a slow /flows/new never blocks monitoring, and a
     // bound on them, so a burst costs a 503 instead of this loop.
     let max_inflight = http_max_inflight();

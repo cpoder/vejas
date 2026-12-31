@@ -18,6 +18,13 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   a `Transfer-Encoding` other than `chunked`, and puts no text of a request in a
   header of its answers.
 
+### Added
+
+- **The runtime serves TLS from a certificate and its key**
+  (`VEJAS_TLS_CERT_FILE`, `VEJAS_TLS_KEY_FILE`): the panel, the API and `/mcp`
+  speak TLS 1.2 and 1.3, under the same limits as in clear. The handshake
+  counts in the time of the first request's head.
+
 ### Fixed
 
 - **A source whose file is renamed goes on where it stopped**: the offsets and

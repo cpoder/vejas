@@ -48,6 +48,7 @@ mod record;
 mod review;
 mod secrets;
 mod signature;
+mod tls;
 mod versions;
 mod vjs;
 mod waiting;
@@ -317,6 +318,8 @@ fn main() {
         eprintln!("[vejas] {e}. Refusing to start.");
         std::process::exit(1);
     }
+    // the listener's certificate and key (ADR-0050)
+    tls::start_or_exit();
     // every other number of the environment, within its bounds (the table of
     // the kit)
     if let Err(why) = vejas_connector::environment::check_runtime() {
