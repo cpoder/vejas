@@ -9,12 +9,29 @@ use std::net::{IpAddr, SocketAddr};
 
 use serde_json::{json, Value};
 
-/// The file that holds what the cluster shares, its passwords among it.
+/// What the cluster shares, its passwords among it. A folder that has it is a
+/// machine's.
 pub(crate) const CLUSTER_FILE: &str = "cluster.json";
 /// The folder of what is the machine's own.
 pub(crate) const MACHINE_FOLDER: &str = "machine";
 pub(crate) const MACHINE_FILE: &str = "machine/machine.env";
+/// The containers: the file, and what `docker compose` reads beside it.
+const COMPOSE_FILE: &str = "compose.yml";
+const CONTAINERS_FILE: &str = ".env";
 pub(crate) const SETTINGS_FILE: &str = "vejas.env";
+/// The other files at the top of the folder.
+pub(crate) const TOP: [&str; 3] = [COMPOSE_FILE, SETTINGS_FILE, CONTAINERS_FILE];
+/// What the runtime runs, a person's own: the folder that is `VEJAS_ROOT`.
+pub(crate) const WORKSPACE_FOLDER: &str = "workspace";
+/// The folders that are made empty: the workspace's, and what the server keeps.
+pub(crate) const EMPTY: [&str; 6] = [
+    "workspace/flows",
+    "workspace/connectors",
+    "workspace/services",
+    "workspace/packages",
+    "workspace/detects",
+    "machine/data",
+];
 
 /// The bus's image, on the version that `scripts/nats-server.sh` installs.
 const NATS_IMAGE: &str = "nats:2.14.11-alpine";
@@ -108,7 +125,7 @@ impl Cluster {
     /// two tokens of the runtime.
     pub(crate) fn files(&self, write: &str, read: &str) -> Vec<File> {
         vec![
-            File { path: "compose.yml", mode: PLAIN, text: COMPOSE.into() },
+            File { path: COMPOSE_FILE, mode: PLAIN, text: COMPOSE.into() },
             File { path: CLUSTER_FILE, mode: SECRET, text: self.json() },
             File { path: SETTINGS_FILE, mode: SECRET, text: settings(write, read) },
         ]
@@ -138,7 +155,7 @@ impl Cluster {
     /// The first machine has none, and dials itself.
     pub(crate) fn files_of(&self, machine: &Machine, before: &[Machine], owner: (u32, u32)) -> Vec<File> {
         vec![
-            File { path: ".env", mode: PLAIN, text: containers(owner) },
+            File { path: CONTAINERS_FILE, mode: PLAIN, text: containers(owner) },
             File { path: "machine/nats.conf", mode: SECRET, text: self.server(machine, before) },
             File { path: MACHINE_FILE, mode: SECRET, text: self.runtime(machine) },
         ]

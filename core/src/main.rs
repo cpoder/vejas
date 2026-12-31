@@ -218,7 +218,7 @@ fn main() {
         Ok(None) => {}
         Ok(Some(command)) => std::process::exit(command.run()),
         Err(why) => {
-            eprint!("{why}\n\n{}", command_line::usage());
+            eprint!("{why}\n\n{}", command_line::usage_after(&arguments));
             std::process::exit(2);
         }
     }

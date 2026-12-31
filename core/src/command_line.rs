@@ -15,7 +15,7 @@ use crate::canary::envelope_given;
 use crate::detects::check_detect;
 use crate::files::checked_script;
 use crate::units::{clean_root, pkg_of_path, project_of, vejas_root};
-use crate::{secrets, vjs, workspace};
+use crate::{machines, secrets, vjs, workspace};
 
 /// What the arguments ask for.
 #[derive(Debug, PartialEq)]
@@ -25,6 +25,7 @@ pub(crate) enum Command {
     VjsRun { flow: PathBuf, input: PathBuf },
     VjsTest(PathBuf),
     Check(PathBuf),
+    Cluster(machines::command::Asked),
     SecretPattern,
     Version,
     Help,
@@ -39,52 +40,66 @@ struct Row {
     arguments: &'static [&'static str],
     /// What it does, in one line.
     does: &'static str,
-    /// The command, given as many arguments as it takes.
-    of: fn(Vec<PathBuf>) -> Command,
+    of: Of,
 }
+
+/// How a row gives its command.
+enum Of {
+    /// From as many files as it takes.
+    Files(fn(Vec<PathBuf>) -> Command),
+    /// From its arguments, options among them, which a table of its own reads.
+    Its(fn(&[OsString]) -> Result<Command, String>),
+}
+use Of::{Files, Its};
 
 const TABLE: &[Row] = &[
     Row {
         names: &["check"],
         arguments: &["[<dir>]"],
         does: "checks a whole workspace, VEJAS_ROOT when no folder is given",
-        of: |mut dir| {
+        of: Files(|mut dir| {
             let given = dir.pop().map(|dir| clean_root(&dir.to_string_lossy()));
             Command::Check(given.unwrap_or_else(vejas_root))
-        },
+        }),
     },
     Row {
         names: &["vjs-check"],
         arguments: &["<file>..."],
         does: "checks each VejasScript file: ok, or the error",
-        of: Command::VjsCheck,
+        of: Files(Command::VjsCheck),
     },
     Row {
         names: &["vpl-check"],
         arguments: &["<file>..."],
         does: "checks each detect as its unit loads it: ok, or the refusal",
-        of: Command::VplCheck,
+        of: Files(Command::VplCheck),
     },
     Row {
         names: &["vjs-run"],
         arguments: &["<file>", "<input.json>"],
         does: "runs a flow on an input and prints its emits; its invokes are real calls",
-        of: |files| Command::VjsRun { flow: files[0].clone(), input: files[1].clone() },
+        of: Files(|files| Command::VjsRun { flow: files[0].clone(), input: files[1].clone() }),
     },
     Row {
         names: &["vjs-test"],
         arguments: &["[<dir>]"],
         does: "runs the golden cases of a folder, tests/vjs when none is given",
-        of: |mut dir| Command::VjsTest(dir.pop().unwrap_or_else(|| "tests/vjs".into())),
+        of: Files(|mut dir| Command::VjsTest(dir.pop().unwrap_or_else(|| "tests/vjs".into()))),
+    },
+    Row {
+        names: &["cluster"],
+        arguments: &["<command>..."],
+        does: "prepares a cluster of three machines: `cluster --help` says how",
+        of: Its(|given| machines::command::asked(given).map(Command::Cluster)),
     },
     Row {
         names: &["secret-pattern"],
         arguments: &[],
         does: "prints the pattern of the names whose values are masked",
-        of: |_| Command::SecretPattern,
+        of: Files(|_| Command::SecretPattern),
     },
-    Row { names: &["--version", "-V", "version"], arguments: &[], does: "prints the version", of: |_| Command::Version },
-    Row { names: &["--help", "-h", "help"], arguments: &[], does: "prints this text", of: |_| Command::Help },
+    Row { names: &["--version", "-V", "version"], arguments: &[], does: "prints the version", of: Files(|_| Command::Version) },
+    Row { names: &["--help", "-h", "help"], arguments: &[], does: "prints this text", of: Files(|_| Command::Help) },
 ];
 
 /// A command under a name, with its arguments.
@@ -103,6 +118,10 @@ pub(crate) fn parse(arguments: &[OsString]) -> Result<Option<Command>, String> {
     let Some(row) = TABLE.iter().find(|row| row.names.contains(&name.as_ref())) else {
         return Err(unknown(&name));
     };
+    let of = match row.of {
+        Files(of) => of,
+        Its(read) => return read(given).map(Some),
+    };
     let command = format!("vejas-runtime {}", written(&name, row.arguments));
     let least = row.arguments.iter().filter(|a| !a.starts_with('[')).count();
     let most = if row.arguments.iter().any(|a| a.ends_with("...")) { usize::MAX } else { row.arguments.len() };
@@ -115,27 +134,39 @@ pub(crate) fn parse(arguments: &[OsString]) -> Result<Option<Command>, String> {
     if let Some(more) = given.get(most) {
         return Err(format!("`{}` is one argument too many: the command is `{command}`", more.to_string_lossy()));
     }
-    Ok(Some((row.of)(given.iter().map(PathBuf::from).collect())))
+    Ok(Some(of(given.iter().map(PathBuf::from).collect())))
 }
 
-/// The line on a name the table does not have, with the closest it has within
-/// two letters. `-h` and `-V` are that close to every short word: they are not
-/// offered.
+/// The line on a name the table does not have, with the closest it has.
 fn unknown(name: &str) -> String {
     let kind = if name.starts_with('-') { "option" } else { "command" };
-    let closest = TABLE
-        .iter()
-        .flat_map(|row| row.names)
+    let meant = meant(name, TABLE.iter().flat_map(|row| row.names).copied());
+    format!("`{name}` is no {kind} of vejas-runtime{meant}")
+}
+
+/// What ends the line on a name that is not one of `known`: the closest of them
+/// within two letters. `-h` and `-V` are that close to every short word: they
+/// are not offered.
+pub(crate) fn meant<'a>(name: &str, known: impl Iterator<Item = &'a str>) -> String {
+    let closest = known
         .filter(|known| known.len() > 2)
         .map(|known| (letters_apart(name, known), known))
         .filter(|(apart, _)| *apart <= 2)
         .min_by_key(|(apart, _)| *apart);
-    let meant = closest.map(|(_, known)| format!("; did you mean `{known}`?")).unwrap_or_default();
-    format!("`{name}` is no {kind} of vejas-runtime{meant}")
+    closest.map(|(_, known)| format!("; did you mean `{known}`?")).unwrap_or_default()
+}
+
+/// The usage that follows the line on arguments that were not understood: that
+/// of the command that has a table of its own, or the whole.
+pub(crate) fn usage_after(arguments: &[OsString]) -> String {
+    match arguments.first() {
+        Some(name) if name == "cluster" => machines::command::usage(),
+        _ => usage(),
+    }
 }
 
 /// The usage: what no argument does, then each command on a line.
-pub(crate) fn usage() -> String {
+fn usage() -> String {
     let rows: Vec<(String, &str)> =
         TABLE.iter().map(|row| (written(&row.names.join(", "), row.arguments), row.does)).collect();
     let width = rows.iter().map(|(command, _)| command.len()).max().unwrap_or(0);
@@ -159,6 +190,7 @@ impl Command {
             Command::VjsRun { flow, input } => return ended(vjs_run(&flow, &input)),
             Command::VjsTest(dir) => return ended(vjs_test(&dir)),
             Command::Check(root) => return workspace::check(&root),
+            Command::Cluster(asked) => return asked.run(),
             // The one pattern of credential names, which the panel masks with:
             // the admission lint (ADR-0017) reads it here.
             Command::SecretPattern => println!("{}", secrets::SECRET_KEY_PATTERN),
@@ -416,10 +448,11 @@ mod tests {
         assert!(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(settings).exists(), "{settings}");
     }
 
-    /// The book's page lists the commands of the table, in the usage's words.
+    /// The book's page lists the commands of the table, in the usage's words,
+    /// before its first section.
     #[test]
     fn the_book_lists_the_commands_of_the_table() {
-        let book = include_str!("../../docs/book/src/reference/command-line.md");
+        let book = include_str!("../../docs/book/src/reference/command-line.md").split("\n## ").next().unwrap();
         let listed: Vec<String> =
             book.lines().filter_map(|l| Some(l.strip_prefix("| `")?.split(" | ").next()?.replace('`', ""))).collect();
         let commands: Vec<String> = TABLE.iter().map(|row| written(&row.names.join(", "), row.arguments)).collect();

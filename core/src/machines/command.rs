@@ -1,0 +1,302 @@
+//! The commands of `vejas-runtime cluster`: what their arguments ask for, what
+//! each does, and what it says. [`TABLE`] is what [`asked`] reads and what
+//! [`usage`] prints.
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::net::IpAddr;
+use std::path::PathBuf;
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use ring::rand::{SecureRandom as _, SystemRandom};
+
+use super::folder::{Cluster, Machine, Passwords, Ports, EMPTY, SETTINGS_FILE};
+use super::here::{self, New};
+use crate::command_line::meant;
+
+/// What the arguments after `cluster` ask for.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Asked {
+    Init(Init),
+    Help,
+}
+
+/// The first machine of a cluster that is not there yet.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Init {
+    address: IpAddr,
+    name: String,
+    dir: PathBuf,
+    ports: Ports,
+    /// The address may be one that anyone reaches.
+    public: bool,
+}
+
+/// A command of the table.
+struct Row {
+    name: &'static str,
+    /// Its argument as the usage writes it; without one, it takes none.
+    argument: Option<&'static str>,
+    does: &'static str,
+    options: &'static [Choice],
+    of: fn(&Given) -> Result<Asked, String>,
+}
+
+/// An option of a command.
+struct Choice {
+    name: &'static str,
+    /// Its value as the usage writes it, and the one it has when it is not
+    /// given. A switch has none.
+    value: Option<(&'static str, &'static str)>,
+    does: &'static str,
+}
+
+const PUBLIC: &str = "--clear-on-a-public-network";
+
+const TABLE: &[Row] = &[Row {
+    name: "init",
+    argument: Some("<address>"),
+    does: "writes the folder of the first machine, at its private address",
+    options: &[
+        Choice { name: "--name", value: Some(("<name>", "vejas")), does: "the name of the cluster" },
+        Choice { name: "--dir", value: Some(("<dir>", ".")), does: "the folder" },
+        Choice { name: "--bus-port", value: Some(("<port>", "4222")), does: "the port of the bus" },
+        Choice { name: "--route-port", value: Some(("<port>", "6222")), does: "the port between the bus's servers" },
+        Choice { name: "--http-port", value: Some(("<port>", "8686")), does: "the port of the runtime" },
+        Choice { name: PUBLIC, value: None, does: "takes an address that is not of a private network" },
+    ],
+    of: |given| {
+        Ok(Asked::Init(Init {
+            address: given.address()?,
+            name: given.text("--name"),
+            dir: given.dir(),
+            ports: Ports {
+                bus: given.port("--bus-port")?,
+                routes: given.port("--route-port")?,
+                http: given.port("--http-port")?,
+            },
+            public: given.options.contains_key(PUBLIC),
+        }))
+    },
+}];
+
+/// What a command was given: its argument, and the value of each option, the
+/// one that the table gives included.
+struct Given {
+    argument: OsString,
+    options: HashMap<&'static str, OsString>,
+}
+
+impl Given {
+    fn text(&self, option: &str) -> String {
+        self.options[option].to_string_lossy().into_owned()
+    }
+
+    fn dir(&self) -> PathBuf {
+        PathBuf::from(&self.options["--dir"])
+    }
+
+    fn port(&self, option: &str) -> Result<u16, String> {
+        let given = self.text(option);
+        given.parse().ok().filter(|port| *port > 0).ok_or_else(|| format!("`{option} {given}`: a port is a number from 1 to 65535"))
+    }
+
+    fn address(&self) -> Result<IpAddr, String> {
+        let given = self.argument.to_string_lossy();
+        given.parse().map_err(|_| format!("`{given}` is not an IP address: give the one that the other machines reach this one at"))
+    }
+}
+
+/// What the arguments after `cluster` ask for, or a line on what was not
+/// understood. `--option value` and `--option=value` are the same.
+pub(crate) fn asked(arguments: &[OsString]) -> Result<Asked, String> {
+    if arguments.iter().any(|a| a == "--help" || a == "-h") || arguments.first().is_some_and(|a| a == "help") {
+        return Ok(Asked::Help);
+    }
+    let Some((name, given)) = arguments.split_first() else {
+        return Err("a command is missing after `vejas-runtime cluster`".into());
+    };
+    let name = name.to_string_lossy();
+    let Some(row) = TABLE.iter().find(|row| row.name == name) else {
+        let kind = if name.starts_with('-') { "option" } else { "command" };
+        return Err(format!("`{name}` is no {kind} of `vejas-runtime cluster`{}", meant(&name, TABLE.iter().map(|row| row.name))));
+    };
+    let command = format!("vejas-runtime cluster {}", row.written());
+    let mut argument = None;
+    let mut options: HashMap<&'static str, OsString> = HashMap::new();
+    let mut given = given.iter();
+    while let Some(a) = given.next() {
+        let text = a.to_string_lossy();
+        if !text.starts_with('-') {
+            if row.argument.is_none() || argument.is_some() {
+                return Err(format!("`{text}` is one argument too many: the command is `{command}`"));
+            }
+            argument = Some(a.clone());
+            continue;
+        }
+        let (option, value) = match a.to_str().and_then(|a| a.split_once('=')) {
+            Some((option, value)) => (option.to_string(), Some(OsString::from(value))),
+            None => (text.into_owned(), None),
+        };
+        let Some(choice) = row.options.iter().find(|choice| choice.name == option) else {
+            let meant = meant(&option, row.options.iter().map(|choice| choice.name));
+            return Err(format!("`{option}` is no option of `cluster {}`{meant}", row.name));
+        };
+        let value = match (choice.value, value) {
+            (Some(_), Some(value)) => value,
+            (Some((written, _)), None) => given
+                .next()
+                .cloned()
+                .ok_or_else(|| format!("`{option}` has no value: it is written `{option} {written}`"))?,
+            (None, None) => OsString::new(),
+            (None, Some(_)) => return Err(format!("`{option}` takes no value")),
+        };
+        if options.insert(choice.name, value).is_some() {
+            return Err(format!("`{option}` is given twice"));
+        }
+    }
+    if row.argument.is_some() && argument.is_none() {
+        return Err(format!("an argument is missing: the command is `{command}`"));
+    }
+    for choice in row.options {
+        if let Some((_, value)) = choice.value {
+            options.entry(choice.name).or_insert_with(|| value.into());
+        }
+    }
+    (row.of)(&Given { argument: argument.unwrap_or_default(), options })
+}
+
+impl Row {
+    fn written(&self) -> String {
+        [self.name].into_iter().chain(self.argument).collect::<Vec<_>>().join(" ")
+    }
+}
+
+impl Choice {
+    fn written(&self) -> String {
+        [self.name].into_iter().chain(self.value.map(|(value, _)| value)).collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// The usage of the commands of a cluster, with each option and the value it
+/// has when it is not given.
+pub(crate) fn usage() -> String {
+    let mut lines: Vec<(String, String)> = Vec::new();
+    for row in TABLE {
+        lines.push((format!("  {}", row.written()), row.does.into()));
+        lines.extend(row.options.iter().map(|choice| {
+            let otherwise = choice.value.map(|(_, value)| format!(" ({value})")).unwrap_or_default();
+            (format!("      {}", choice.written()), format!("{}{otherwise}", choice.does))
+        }));
+    }
+    let width = lines.iter().map(|(written, _)| written.len()).max().unwrap_or(0);
+    let lines: String = lines.iter().map(|(written, does)| format!("{written:width$}  {does}\n")).collect();
+    format!(
+        "usage: vejas-runtime cluster <command>\n\n\
+         Three machines that hold the same streams go on when one of them is lost. Each\n\
+         has a folder, which starts it.\n\n{lines}"
+    )
+}
+
+impl Asked {
+    /// Run the command. Gives the status the process ends with.
+    pub(crate) fn run(self) -> i32 {
+        let ran = match self {
+            Asked::Init(init) => init.run(),
+            Asked::Help => {
+                print!("{}", usage());
+                Ok(0)
+            }
+        };
+        ran.unwrap_or_else(|why| {
+            eprintln!("{why}");
+            1
+        })
+    }
+}
+
+impl Init {
+    fn run(&self) -> Result<i32, String> {
+        self.may_be()?;
+        let new = New::begin(&self.dir)?;
+        here::can_listen(self.address, self.ports)?;
+        let cluster = Cluster {
+            name: self.name.clone(),
+            ports: self.ports,
+            passwords: Passwords { vejas: random::<32>()?, sys: random::<32>()?, route: random::<32>()?, join: random::<16>()? },
+        };
+        let first = Machine { name: "m1".into(), address: self.address };
+        let (write, read) = (random::<32>()?, random::<32>()?);
+        for file in cluster.files(&write, &read).iter().chain(&cluster.files_of(&first, &[], new.owner()?)) {
+            new.write(file.path, file.mode, file.text.as_bytes())?;
+        }
+        for folder in EMPTY {
+            new.make(folder)?;
+        }
+        let kept = new.in_place()?;
+        print!("{}", self.said(kept));
+        Ok(0)
+    }
+
+    /// Whether the machine may be a cluster's: its address, the name, the ports.
+    fn may_be(&self) -> Result<(), String> {
+        let Init { address, name, ports, .. } = self;
+        let of_a_name = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+        if name.is_empty() || name.len() > 64 || !name.chars().all(of_a_name) {
+            return Err(format!("`{name}` cannot name a cluster: a name has letters, digits, `-`, `_` and `.`, 64 at most"));
+        }
+        if ports.bus == ports.routes || ports.bus == ports.http || ports.routes == ports.http {
+            return Err(format!("the bus, its servers and the runtime each have a port of their own, not {}, {} and {}", ports.bus, ports.routes, ports.http));
+        }
+        if address.is_unspecified() || address.is_multicast() {
+            return Err(format!("{address} is not the address of one machine: give the one that the others reach this one at"));
+        }
+        if !self.public && !here::private(*address) {
+            return Err(format!(
+                "{address} is not an address of a private network, and the machines of a cluster speak to each other in clear. \
+                 Give a private one, that of a VPN for instance, or add {PUBLIC}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// What is said once the folder is there. `kept`: its workspace was there.
+    fn said(&self, kept: bool) -> String {
+        let workspace = if kept { "yours, as it was" } else { "your flows, connectors, services, packages and detects" };
+        let trial = if self.address.is_loopback() {
+            format!("\n{} is reached from this machine alone: this is a trial.\n", self.address)
+        } else {
+            String::new()
+        };
+        format!(
+            "m1, the first machine of the cluster {name}, is in {dir}:\n\n  \
+               compose.yml    its two containers, the bus and the runtime\n  \
+               .env           their images, and whose files these are\n  \
+               vejas.env      the settings of the runtime: add yours\n  \
+               cluster.json   the cluster's name, ports and passwords: keep it to yourself\n  \
+               machine/       the server's configuration, this machine's address, its data\n  \
+               workspace/     {workspace}\n\
+             {trial}\n\
+             The panel: http://{panel}/, with the token VEJAS_TOKEN of {SETTINGS_FILE}\n\
+             Nothing runs before the second machine is there.\n\n\
+             Next, in that folder:\n\n  \
+               docker compose up -d\n",
+            name = self.name,
+            dir = here::shown(&self.dir),
+            panel = std::net::SocketAddr::new(self.address, self.ports.http),
+        )
+    }
+}
+
+/// `N` random bytes, as a text that a URL, a shell and the server's
+/// configuration all take as it is.
+fn random<const N: usize>() -> Result<String, String> {
+    let mut bytes = [0; N];
+    SystemRandom::new().fill(&mut bytes).map_err(|_| "this machine gives no random bytes")?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+#[cfg(test)]
+#[path = "../tests/machines/command.rs"]
+mod tests;

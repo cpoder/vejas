@@ -1,0 +1,182 @@
+use super::*;
+use crate::machines::here::tests::Scratch;
+use std::fs;
+use std::net::{SocketAddr, TcpListener};
+
+fn asks(arguments: &[&str]) -> Result<Asked, String> {
+    asked(&arguments.iter().map(OsString::from).collect::<Vec<_>>())
+}
+
+fn init(address: &str) -> Init {
+    Init {
+        address: address.parse().unwrap(),
+        name: "vejas".into(),
+        dir: ".".into(),
+        ports: Ports { bus: 4222, routes: 6222, http: 8686 },
+        public: false,
+    }
+}
+
+#[test]
+fn an_option_that_is_not_given_has_the_value_of_the_table() {
+    assert_eq!(asks(&["init", "10.0.0.1"]), Ok(Asked::Init(init("10.0.0.1"))));
+    assert_eq!(asks(&["init", "fd00::1"]), Ok(Asked::Init(init("fd00::1"))));
+}
+
+#[test]
+fn the_options_come_in_any_order_and_in_both_writings() {
+    let all = Init {
+        name: "north".into(),
+        dir: "/srv/node 1".into(),
+        ports: Ports { bus: 1, routes: 2, http: 65535 },
+        public: true,
+        ..init("10.0.0.1")
+    };
+    let apart = [
+        "init", "--name", "north", "--dir", "/srv/node 1", "10.0.0.1", "--bus-port", "1", "--route-port", "2", "--http-port",
+        "65535", "--clear-on-a-public-network",
+    ];
+    assert_eq!(asks(&apart), Ok(Asked::Init(all)));
+    let together = asks(&["init", "--dir=a=b", "--bus-port=1", "10.0.0.1"]);
+    let given = Init { dir: "a=b".into(), ports: Ports { bus: 1, ..init("10.0.0.1").ports }, ..init("10.0.0.1") };
+    assert_eq!(together, Ok(Asked::Init(given)));
+}
+
+#[test]
+fn what_is_not_understood_is_said_with_the_closest_there_is() {
+    for (writing, line) in [
+        (&[][..], "a command is missing after `vejas-runtime cluster`"),
+        (&["inti", "10.0.0.1"], "`inti` is no command of `vejas-runtime cluster`; did you mean `init`?"),
+        (&["remove", "m2"], "`remove` is no command of `vejas-runtime cluster`"),
+        (&["--dir", "."], "`--dir` is no option of `vejas-runtime cluster`"),
+        (&["init"], "an argument is missing: the command is `vejas-runtime cluster init <address>`"),
+        (&["init", "--dir", "a"], "an argument is missing: the command is `vejas-runtime cluster init <address>`"),
+        (&["init", "10.0.0.1", "10.0.0.2"], "`10.0.0.2` is one argument too many: the command is `vejas-runtime cluster init <address>`"),
+        (&["init", "10.0.0.1", "--dri", "a"], "`--dri` is no option of `cluster init`; did you mean `--dir`?"),
+        (&["init", "10.0.0.1", "--bus_port=1"], "`--bus_port` is no option of `cluster init`; did you mean `--bus-port`?"),
+        (&["init", "10.0.0.1", "--port", "1"], "`--port` is no option of `cluster init`"),
+        (&["init", "10.0.0.1", "--dir"], "`--dir` has no value: it is written `--dir <dir>`"),
+        (&["init", "10.0.0.1", "--dir", "a", "--dir=b"], "`--dir` is given twice"),
+        (&["init", "10.0.0.1", "--clear-on-a-public-network=yes"], "`--clear-on-a-public-network` takes no value"),
+        (&["init", "10.0.0.1", "--bus-port", "0"], "`--bus-port 0`: a port is a number from 1 to 65535"),
+        (&["init", "10.0.0.1", "--http-port=65536"], "`--http-port 65536`: a port is a number from 1 to 65535"),
+        (&["init", "10.0.0.1", "--route-port", "nats"], "`--route-port nats`: a port is a number from 1 to 65535"),
+        (&["init", "db1"], "`db1` is not an IP address: give the one that the other machines reach this one at"),
+        (&["init", "10.0.0.1:4222"], "`10.0.0.1:4222` is not an IP address: give the one that the other machines reach this one at"),
+        (&["init", "10.0.0.0/24"], "`10.0.0.0/24` is not an IP address: give the one that the other machines reach this one at"),
+    ] {
+        assert_eq!(asks(writing), Err(line.to_string()), "{writing:?}");
+    }
+}
+
+#[test]
+fn help_is_given_wherever_it_is_asked() {
+    for writing in [&["help"][..], &["--help"], &["-h"], &["init", "--help"], &["init", "10.0.0.1", "-h"]] {
+        assert_eq!(asks(writing), Ok(Asked::Help), "{writing:?}");
+    }
+    let usage = usage();
+    for row in TABLE {
+        let lines = |what: &str| usage.lines().filter(|line| line.trim_start().starts_with(what)).count();
+        assert_eq!(lines(&format!("{}  ", row.written())), 1, "{} in:\n{usage}", row.name);
+        for choice in row.options {
+            assert!(lines(&format!("{}  ", choice.written())) >= 1, "{} in:\n{usage}", choice.name);
+        }
+    }
+    assert!(usage.lines().all(|line| line.len() <= 100), "{usage}");
+}
+
+/// A machine that a cluster cannot have is refused before anything is written.
+#[test]
+fn what_cannot_be_the_first_machine_is_refused() {
+    let public = "is not an address of a private network, and the machines of a cluster speak to each other in clear. \
+                  Give a private one, that of a VPN for instance, or add --clear-on-a-public-network";
+    let one = "is not the address of one machine: give the one that the others reach this one at";
+    for (address, why) in [("203.0.113.5", public), ("2001:db8::1", public), ("0.0.0.0", one), ("::", one), ("224.0.0.1", one)] {
+        assert_eq!(init(address).may_be(), Err(format!("{address} {why}")));
+    }
+    assert_eq!(Init { public: true, ..init("203.0.113.5") }.may_be(), Ok(()));
+    assert!(Init { public: true, ..init("0.0.0.0") }.may_be().is_err());
+    for name in ["", "a b", "a\"b", "a\nb", "é", &"a".repeat(65)] {
+        let why = format!("`{name}` cannot name a cluster: a name has letters, digits, `-`, `_` and `.`, 64 at most");
+        assert_eq!(Init { name: name.into(), ..init("10.0.0.1") }.may_be(), Err(why));
+    }
+    for name in ["a", "north-1", "eu_west.2", &"a".repeat(64)] {
+        assert_eq!(Init { name: name.into(), ..init("10.0.0.1") }.may_be(), Ok(()), "{name}");
+    }
+    for (bus, routes, http) in [(1, 1, 2), (1, 2, 1), (2, 1, 1)] {
+        let why = format!("the bus, its servers and the runtime each have a port of their own, not {bus}, {routes} and {http}");
+        assert_eq!(Init { ports: Ports { bus, routes, http }, ..init("10.0.0.1") }.may_be(), Err(why));
+    }
+}
+
+#[test]
+fn what_is_said_once_the_folder_is_there() {
+    let expected = "\
+m1, the first machine of the cluster vejas, is in this folder:
+
+  compose.yml    its two containers, the bus and the runtime
+  .env           their images, and whose files these are
+  vejas.env      the settings of the runtime: add yours
+  cluster.json   the cluster's name, ports and passwords: keep it to yourself
+  machine/       the server's configuration, this machine's address, its data
+  workspace/     your flows, connectors, services, packages and detects
+
+The panel: http://10.0.0.1:8686/, with the token VEJAS_TOKEN of vejas.env
+Nothing runs before the second machine is there.
+
+Next, in that folder:
+
+  docker compose up -d
+";
+    assert_eq!(init("10.0.0.1").said(false), expected);
+    let own = "your flows, connectors, services, packages and detects";
+    assert_eq!(init("10.0.0.1").said(true), expected.replace(own, "yours, as it was"));
+    let trial = "\n\n127.0.0.2 is reached from this machine alone: this is a trial.\n\nThe panel";
+    assert_eq!(init("127.0.0.2").said(false), expected.replace("10.0.0.1", "127.0.0.2").replacen("\n\nThe panel", trial, 1));
+}
+
+/// Three ports that nobody has now.
+fn free_ports(address: IpAddr) -> Ports {
+    let held: Vec<TcpListener> = (0..3).map(|_| TcpListener::bind(SocketAddr::new(address, 0)).unwrap()).collect();
+    let port = |n: usize| held[n].local_addr().unwrap().port();
+    Ports { bus: port(0), routes: port(1), http: port(2) }
+}
+
+/// The command as a person runs it: the folder is there, each password and
+/// each token its own, and none of them in what is printed.
+#[test]
+fn init_writes_the_folder_of_a_machine() {
+    let scratch = Scratch::new("init");
+    let first = init("127.0.0.1");
+    let first = Init { dir: scratch.0.join("node"), ports: free_ports(first.address), ..first };
+    assert_eq!(first.run(), Ok(0));
+    let text = |path: &str| fs::read_to_string(first.dir.join(path)).unwrap();
+    let cluster = Cluster::read(&text("cluster.json")).unwrap_or_else(|why| panic!("{why}"));
+    assert_eq!((cluster.name.as_str(), cluster.ports), ("vejas", first.ports));
+    let Passwords { vejas, sys, route, join } = &cluster.passwords;
+    let settings = text("vejas.env");
+    let set = |name: &str| settings.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix('=')).unwrap().to_string();
+    let secrets = [vejas.clone(), sys.clone(), route.clone(), join.clone(), set("VEJAS_TOKEN"), set("VEJAS_READ_TOKEN")];
+    assert_eq!(secrets.each_ref().map(|secret| secret.len()), [43, 43, 43, 22, 43, 43]);
+    assert_eq!(std::collections::HashSet::from(secrets.clone()).len(), 6, "each its own");
+    assert!(secrets.iter().all(|secret| !first.said(false).contains(secret.as_str())));
+    assert!(text("machine/machine.env").contains(&format!("NATS_URL=nats://vejas:{vejas}@127.0.0.1:{}\n", first.ports.bus)));
+    assert!(text("machine/nats.conf").contains(&format!("password: \"{join}\"")));
+    let owner = std::os::unix::fs::MetadataExt::uid(&fs::metadata(&first.dir).unwrap());
+    assert!(text(".env").contains(&format!("\nOWNER={owner}:")));
+    // a second time, the folder is a machine's
+    let again = first.run().unwrap_err();
+    assert_eq!(again, format!("{} is a machine's already, it has `cluster.json`: give another one with --dir", first.dir.display()));
+}
+
+/// The book's page has a line for each command and each option of the table.
+#[test]
+fn the_book_lists_the_commands_and_their_options() {
+    let book = include_str!("../../../../docs/book/src/reference/command-line.md");
+    let page = book.split_once("\n## A cluster of three machines\n").expect("the section").1;
+    let page = page.split_once("\n## ").map_or(page, |(section, _)| section);
+    let listed: Vec<&str> = page.lines().filter_map(|line| line.strip_prefix("| `")?.split_once("` | ").map(|(name, _)| name)).collect();
+    let written: Vec<String> =
+        TABLE.iter().flat_map(|row| [row.written()].into_iter().chain(row.options.iter().map(Choice::written))).collect();
+    assert_eq!(listed, written, "docs/book/src/reference/command-line.md");
+}
