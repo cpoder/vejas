@@ -38,6 +38,8 @@ use vejas_connector::pull::subject_matches;
 use vejas_connector::subject;
 
 mod numbers;
+#[cfg(test)]
+mod acting_tests;
 // nothing outside the tests asks for a run of these two kinds yet
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod tape;
