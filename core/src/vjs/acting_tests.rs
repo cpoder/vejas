@@ -84,6 +84,7 @@ fn system(name: &str) -> System {
             ("services/inner.vjs", "emit \"vx.inner\", {a: 1}\ninvoke close(id: 1)\n"),
             ("services/outer.vjs", "emit \"vx.outer\", {a: 1}\nremember \"outer\" for \"1d\"\ninvoke inner()\n"),
             ("services/late.vjs", "emit \"vx.late\", {a: 1}\n"),
+            ("services/within.vjs", "emit \"vx.within\", {a: (invoke close(id: 1)).body.n}\n"),
         ],
     );
     System { stand, root, keys: Arc::default() }
@@ -209,6 +210,66 @@ fn after_the_act_nothing_is_sent_remembered_or_done_again() {
             assert_eq!(acted.ran, Err(why.clone()), "{src}");
             assert_eq!((system.asked("POST") - before, acted.sent.len(), acted.remembered.len()), (1, 0, 0), "{src}");
         }
+    }
+    let _ = fs::remove_dir_all(&system.root);
+}
+
+/// In the values of an `emit` or of a `remember` the act would be made before
+/// the card lists them: it is refused there, whatever holds it, and no `catch`
+/// takes that.
+#[test]
+fn the_act_in_the_values_of_an_effect_is_refused() {
+    let system = system("acting-values");
+    let says = |what: &str| format!("close acts, and is called in the values of this {what}: call it on a line of its own, after every emit and every remember");
+    let rows = [
+        ("emit f\"vx.{(invoke close(id: 1)).body.n}\", {a: 1}", "emit"),
+        ("emit \"vx.\" + (invoke close(id: 1)).body.n, {a: 1}", "emit"),
+        ("emit \"vx.a\", {a: (invoke close(id: 1)).body.n}", "emit"),
+        ("emit \"vx.a\", {a: f\"n {(invoke close(id: 1)).body.n}\"}", "emit"),
+        ("emit \"vx.a\", {a: 1}, {key: f\"{(invoke close(id: 1)).body.n}\"}", "emit"),
+        ("emit \"vx.a\", {a: 1}, {headers: {h: f\"{(invoke close(id: 1)).body.n}\"}}", "emit"),
+        ("emit \"vx.a\", {a: 1}, {time: (invoke close(id: 1)).body.n}", "emit"),
+        // its window is a constant: no call can be written there
+        ("remember f\"k{(invoke close(id: 1)).body.n}\" for \"1d\"", "remember"),
+        // through a service, whose call is a statement of its own
+        ("emit \"vx.a\", invoke inner()", "emit"),
+        ("remember f\"k{(invoke outer()).a}\" for \"1d\"", "remember"),
+        // in the values of a service's own effect
+        ("invoke within()", "emit"),
+        ("remember f\"k{(invoke within()).a}\" for \"1d\"", "emit"),
+        // the word is the outer statement's again once the inner one ended
+        ("remember f\"k{(invoke late()).a}{(invoke close(id: 1)).body.n}\" for \"1d\"", "remember"),
+    ];
+    let card = system.preview("invoke close(id: 1)\n").unwrap();
+    for (statement, what) in rows {
+        let caught = format!("try:\n    {statement}\ncatch e:\n    x = e\nend\n");
+        for src in [format!("{statement}\n"), caught] {
+            assert_eq!(system.preview(&src).map(|card| card.act), Err(says(what)), "{src}");
+            let acted = system.act(&card, &src);
+            assert_eq!((acted.ran, acted.act), (Err(says(what)), None), "{src}");
+        }
+    }
+    assert_eq!(system.asked("POST"), 0);
+    let _ = fs::remove_dir_all(&system.root);
+}
+
+#[test]
+fn the_act_beside_an_effect_or_in_the_answer_is_asked() {
+    let system = system("acting-beside");
+    let rows = [
+        "emit \"vx.a\", {a: 1}\nremember \"k\" for \"1d\"\ninvoke close(id: 1)\n",
+        // the effect failed as its values were written
+        "try:\n    emit \"vx.a\", {a: 1 / 0}\ncatch e:\n    x = e\nend\ninvoke close(id: 1)\n",
+        "try:\n    remember 1 / 0 for \"1d\"\ncatch e:\n    x = e\nend\ninvoke close(id: 1)\n",
+        // what is answered goes to who called, once the run is over
+        "respond 200, (invoke close(id: 1)).body\n",
+        // a read in the values of an effect is one like another
+        "emit \"vx.a\", (invoke get(id: 1)).body\ninvoke close(id: 1)\n",
+    ];
+    for (n, src) in rows.into_iter().enumerate() {
+        let card = system.preview(src).unwrap();
+        assert_eq!((card.act.as_deref(), system.asked("POST")), (Some("close {\"id\":1}"), n), "{src}");
+        assert_eq!((system.act(&card, src).ran, system.asked("POST")), (Ok(()), n + 1), "{src}");
     }
     let _ = fs::remove_dir_all(&system.root);
 }

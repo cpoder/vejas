@@ -3380,6 +3380,9 @@ pub struct Engine {
     /// The tape and the digest of a preview or of an action; None for every
     /// other run.
     acting: Option<Box<tape::Acting>>,
+    /// The effect, `emit` or `remember`, whose values are being written: the
+    /// call that acts is refused among them (`tape`).
+    writing: Option<&'static str>,
     /// Why a call of the last run got no answer: what its message does next.
     failure: Option<crate::connectors::answer::Failure>,
     /// The trace a call carries when the run's invokes have no span.
@@ -3907,6 +3910,7 @@ impl Engine {
             in_service: None,
             calls: Calls::Made,
             acting: None,
+            writing: None,
             failure: None,
             carried: None,
             loaded_at: std::time::Instant::now(),
@@ -3956,6 +3960,14 @@ impl Engine {
             ))),
             Calls::Made | Calls::Shown | Calls::Previews { .. } | Calls::Acts { .. } => Ok(()),
         }
+    }
+    /// The values of an effect `what`, which `write` evaluates: a call that
+    /// acts among them would be made before the card lists the effect.
+    fn while_writing<T>(&mut self, what: &'static str, write: impl FnOnce(&mut Engine) -> Result<T, String>) -> Result<T, String> {
+        let outer = self.writing.replace(what);
+        let written = write(self);
+        self.writing = outer;
+        written
     }
     /// The calls a tool's run has left after this one of `name`.
     fn one_call_less(&mut self, left: u32, name: &str) -> Result<u32, String> {
@@ -5141,22 +5153,27 @@ fn exec_stmt(stmt: &Stmt, line: u32, step: Option<u64>, ctx: &mut Ctx, engine: &
         },
         Stmt::Emit(subj, payload, options, named) => {
             engine.may("emit")?;
-            let s = match eval(subj, ctx, engine)? {
-                Value::String(s) => s,
-                other => return Err(format!("emit subject must be a string, got {}", told(Some(subj), &other))),
-            };
-            subject::own(subject::root(), &s).map_err(|e| format!("emit {e}"))?;
-            let p = eval(payload, ctx, engine)?;
-            if let Some(at) = named.as_ref().filter(|_| p.is_null()) {
-                let subject = crate::record::shown().text(&s, false);
-                return Err(at.say(format_args!("emit \"{subject}\": {} is null", at.code())));
-            }
-            // what the run emits is held, and sent as JSON, once it ends
-            engine.meter.emit(&p)?;
-            let options = match options {
-                Some(o) => emit_options(Some(o), eval(o, ctx, engine)?)?,
-                None => None,
-            };
+            let (s, p, options) = engine.while_writing("emit", |engine| {
+                let s = match eval(subj, ctx, engine)? {
+                    Value::String(s) => s,
+                    other => return Err(format!("emit subject must be a string, got {}", told(Some(subj), &other))),
+                };
+                subject::own(subject::root(), &s).map_err(|e| format!("emit {e}"))?;
+                let p = eval(payload, ctx, engine)?;
+                if let Some(at) = named.as_ref().filter(|_| p.is_null()) {
+                    let subject = crate::record::shown().text(&s, false);
+                    return Err(at.say(format_args!("emit \"{subject}\": {} is null", at.code())));
+                }
+                // what the run emits is held, and sent as JSON, once it ends
+                engine.meter.emit(&p)?;
+                let options = match options {
+                    Some(o) => emit_options(Some(o), eval(o, ctx, engine)?)?,
+                    None => None,
+                };
+                Ok((s, p, options))
+            })?;
+            // asked again: what the values called is done by now
+            engine.may("emit")?;
             engine.mark(step, |line| What::Emit(line, s.clone()));
             if let Some(acting) = engine.acting.as_mut() {
                 let options = options.as_ref().map(|o| (&o.key, &o.headers, &o.time));
@@ -5190,13 +5207,17 @@ fn exec_stmt(stmt: &Stmt, line: u32, step: Option<u64>, ctx: &mut Ctx, engine: &
         Stmt::Remember(key, window) => {
             engine.may("remember")?;
             engine.in_time("remember")?;
-            let key = eval(key, ctx, engine)?;
-            let key = key_of(key, "remember", &mut engine.meter)?;
-            let written = window;
-            let window = match eval(window, ctx, engine)? {
-                Value::String(text) => window_of(&text)?,
-                other => return Err(format!("the window of remember is a duration, as \"7d\": got {}", told(Some(written), &other))),
-            };
+            let (key, window) = engine.while_writing("remember", |engine| {
+                let key = eval(key, ctx, engine)?;
+                let key = key_of(key, "remember", &mut engine.meter)?;
+                let written = window;
+                let window = match eval(window, ctx, engine)? {
+                    Value::String(text) => window_of(&text)?,
+                    other => return Err(format!("the window of remember is a duration, as \"7d\": got {}", told(Some(written), &other))),
+                };
+                Ok((key, window))
+            })?;
+            engine.may("remember")?;
             if let Some(acting) = engine.acting.as_mut() {
                 acting.went.part("remember", &[tape::piece(&key), tape::piece(&window.as_secs())]);
             }

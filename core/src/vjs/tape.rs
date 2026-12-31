@@ -195,6 +195,11 @@ impl Engine {
         args: &Map<String, Value>,
         hop: Option<&crate::trace::Hop>,
     ) -> Result<Map<String, Value>, String> {
+        if let Some(what) = self.writing.filter(|_| !declared.reads) {
+            return Err(self.meter.refuse(format!(
+                "{name} acts, and is called in the values of this {what}: call it on a line of its own, after every emit and every remember"
+            )));
+        }
         let kind = if declared.reads { "read" } else { "act" };
         self.holds().went.part(kind, &[piece(resolved), piece(args)]);
         let call = || Call { service: name.to_string(), args: args.clone() };

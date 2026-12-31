@@ -520,6 +520,44 @@ fn a_run_that_does_not_go_as_its_preview_makes_nothing() {
     assert_eq!((system.asked("POST"), system.world.published.lock().unwrap().len()), (0, 0));
 }
 
+/// Before anything leaves, the run is held against its card: what the card does
+/// not list is not made, and nothing else is then.
+#[test]
+fn a_run_that_holds_what_its_card_does_not_list_sends_nothing() {
+    let src = "emit \"vx.a\", {a: 1}, {key: \"k\", headers: {h: \"1\"}, time: 5}\nemit \"vx.b\", {a: 2}\n\
+               remember \"one\" for \"1d\"\nremember \"two\" for \"2d\"\ninvoke close(id: 1)";
+    let system = System::new("action-card", src);
+    type Edit = fn(&mut Value);
+    let rows: [(&str, Edit); 12] = [
+        ("message", |shown| shown["sends"][0]["subject"] = "vx.c".into()),
+        ("message", |shown| shown["sends"][0]["payload"] = json!({"a": 9})),
+        ("message", |shown| shown["sends"][0]["key"] = "z".into()),
+        ("message", |shown| shown["sends"][0]["headers"] = json!({"h": "2"})),
+        ("message", |shown| shown["sends"][0]["time"] = 6.into()),
+        ("message", |shown| drop(shown["sends"][0].as_object_mut().unwrap().remove("time"))),
+        ("message", |shown| shown["sends"][1]["key"] = "z".into()),
+        ("message", |shown| drop(shown["sends"].as_array_mut().unwrap().remove(1))),
+        ("message", |shown| shown["sends"].as_array_mut().unwrap().reverse()),
+        ("key to remember", |shown| shown["remembers"][1]["key"] = "three".into()),
+        ("key to remember", |shown| shown["remembers"][1]["for"] = "3d".into()),
+        ("key to remember", |shown| shown["remembers"].as_array_mut().unwrap().reverse()),
+    ];
+    for (n, (what, edit)) in rows.into_iter().enumerate() {
+        let mut asked = system.waits(json!({}));
+        edit(&mut asked.shown);
+        let outcome = system.perform(&asked).json();
+        let why = format!("the run held a {what} that its card does not list: nothing was sent");
+        assert_eq!((&outcome["status"], &outcome["error"]), (&json!("failed"), &json!(why)), "{n}: {outcome}");
+        assert_eq!((&outcome["sent"], &outcome["remembered"]), (&json!([]), &json!([])), "{n}: {outcome}");
+        // the act was asked before
+        assert_eq!(system.asked("POST"), n + 1);
+        assert!(record(&system).contains(&why), "{}", record(&system));
+    }
+    assert!(system.world.published.lock().unwrap().is_empty() && system.world.keys.0.lock().unwrap().is_empty());
+    let asked = system.waits(json!({}));
+    assert_eq!(system.perform(&asked).json()["status"], "done");
+}
+
 const THREE: &str = "emit \"vx.a\", {a: 1}\nemit \"vx.b\", {a: 2}\nemit \"vx.c\", {a: 3}\nremember \"k\" for \"1d\"";
 
 #[test]

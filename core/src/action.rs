@@ -163,6 +163,21 @@ fn differs(value: &Value, shown: &Value, at: &str) -> Option<String> {
     Some(below.unwrap_or_else(|| at.to_string()))
 }
 
+/// The messages a run holds, each as a card lists it.
+fn sends(ctx: &vjs::Ctx) -> Vec<Value> {
+    let mut options = ctx.options.iter().peekable();
+    let send = |(n, (subject, payload)): (usize, &(String, Value))| {
+        let mut send = Map::new();
+        if let Some((_, own)) = options.next_if(|(i, _)| *i == n) {
+            options_shown(own, &mut send);
+        }
+        send.insert("subject".into(), subject.clone().into());
+        send.insert("payload".into(), payload.clone());
+        Value::Object(send)
+    };
+    ctx.emits.iter().enumerate().map(send).collect()
+}
+
 /// The options of an emit as a card lists them.
 fn options_shown(options: &Envelope, send: &mut Map<String, Value>) {
     if let Some(key) = &options.key {
@@ -175,6 +190,18 @@ fn options_shown(options: &Envelope, send: &mut Map<String, Value>) {
     if let Some(time) = options.time {
         send.insert("time".into(), time.into());
     }
+}
+
+/// What a run remembers, each key as a card lists it.
+fn remembers(marks: &[(String, Duration)]) -> Vec<Value> {
+    marks.iter().map(|(key, for_)| json!({"key": key, "for": window(*for_)})).collect()
+}
+
+/// Where on the card each of `held` is: `listed` in its order, of which a
+/// `catch` may have dropped some. None when one of them is not there.
+fn places(held: &[Value], listed: &Value) -> Option<Vec<usize>> {
+    let mut listed = listed.as_array()?.iter().enumerate();
+    held.iter().map(|one| listed.find(|(_, on)| *on == one).map(|(n, _)| n)).collect()
 }
 
 /// The window of a `remember`, as it is written.
@@ -217,28 +244,21 @@ fn shown_parts(
         }
         None => Value::Null,
     };
-    let mut options = ctx.options.iter().peekable();
-    let mut sends = Vec::new();
     for (n, (subject, payload)) in ctx.emits.iter().enumerate() {
         if masks.name(subject) != *subject {
             return Err(hidden(format!("sends[{n}].subject")));
         }
         readable(payload, &format!("sends[{n}].payload"))?;
-        let mut send = Map::new();
-        if let Some((_, own)) = options.next_if(|(i, _)| *i == n) {
-            options_shown(own, &mut send);
-        }
-        readable(&Value::Object(send.clone()), &format!("sends[{n}]"))?;
-        send.insert("subject".into(), subject.clone().into());
-        send.insert("payload".into(), payload.clone());
-        sends.push(Value::Object(send));
     }
-    let mut remembers = Vec::new();
-    for (n, (key, for_)) in ctx.marks.iter().enumerate() {
+    for (n, own) in &ctx.options {
+        let mut options = Map::new();
+        options_shown(own, &mut options);
+        readable(&Value::Object(options), &format!("sends[{n}]"))?;
+    }
+    for (n, (key, _)) in ctx.marks.iter().enumerate() {
         if masks.text(key, false) != *key {
             return Err(hidden(format!("remembers[{n}].key")));
         }
-        remembers.push(json!({"key": key, "for": window(*for_)}));
     }
     let mut taken = tape::to_json(took);
     for took in taken.as_array_mut().into_iter().flatten() {
@@ -258,7 +278,7 @@ fn shown_parts(
     let files = checked.snapshot.hashes();
     let files: Vec<Value> = files.into_iter().map(|(path, sha256)| json!({"path": path, "sha256": sha256})).collect();
     let shown = json!({
-        "calls": calls, "sends": sends, "remembers": remembers,
+        "calls": calls, "sends": sends(ctx), "remembers": remembers(&ctx.marks),
         "input": masks.json(args), "took": taken, "files": files,
     });
     Ok(shown)
@@ -563,10 +583,13 @@ impl Outcome {
     }
 }
 
-/// The subjects of the messages a card lists.
-fn listed(shown: &Value) -> impl Iterator<Item = (&str, &Value)> {
-    let sends = shown["sends"].as_array().into_iter().flatten();
-    sends.map(|send| (send["subject"].as_str().unwrap_or_default(), &send["payload"]))
+/// The place on the card of each message that a run holds, once each of its
+/// keys to remember is found there too. Else what is wrong: the run then sends
+/// and remembers nothing.
+fn on_card(shown: &Value, ctx: &vjs::Ctx) -> Result<Vec<usize>, String> {
+    let not_there = |what: &str| format!("the run held a {what} that its card does not list: nothing was sent");
+    places(&remembers(&ctx.marks), &shown["remembers"]).ok_or_else(|| not_there("key to remember"))?;
+    places(&sends(ctx), &shown["sends"]).ok_or_else(|| not_there("message"))
 }
 
 /// Where a message of an action's run got.
@@ -580,19 +603,18 @@ enum Got {
 }
 
 /// The subjects of the card's messages, by where they got: stored, nowhere,
-/// unsaid. A `catch` drops those of its `try`, so the run holds some of them,
-/// in the card's order, and `got` says where each held one did.
-fn sent_and_not(shown: &Value, held: &[(String, Value)], got: &[Got]) -> [Vec<String>; 3] {
-    let mut held = held.iter().enumerate().peekable();
+/// unsaid. The run holds those at `held` (`on_card`), and `got` says where each
+/// of them did.
+fn sent_and_not(shown: &Value, held: &[usize], got: &[Got]) -> [Vec<String>; 3] {
+    let mut held = held.iter().zip(got).peekable();
     let [mut sent, mut not_sent, mut unconfirmed] = <[Vec<String>; 3]>::default();
-    for (subject, payload) in listed(shown) {
-        let kept = held.next_if(|(_, (s, p))| s == subject && p == payload);
-        let list = match kept.and_then(|(n, _)| got.get(n)) {
-            Some(Got::Stored) => &mut sent,
-            Some(Got::Unsaid) => &mut unconfirmed,
+    for (n, send) in shown["sends"].as_array().into_iter().flatten().enumerate() {
+        let list = match held.next_if(|(at, _)| **at == n) {
+            Some((_, Got::Stored)) => &mut sent,
+            Some((_, Got::Unsaid)) => &mut unconfirmed,
             _ => &mut not_sent,
         };
-        list.push(subject.to_string());
+        list.push(send["subject"].as_str().unwrap_or_default().to_string());
     }
     [sent, not_sent, unconfirmed]
 }
@@ -666,7 +688,9 @@ fn perform_in(world: &impl World, root: &Path, tool: Checked, asked: &Asked) -> 
     let (ctx, result) = ran.out;
     let made = ran.engine.act().map(|call| call.service.clone());
 
-    // a run that failed sends and remembers nothing
+    // a run that failed sends and remembers nothing, nor one that holds what
+    // its card does not list
+    let result = result.and_then(|()| on_card(&asked.shown, &ctx));
     let marks: &[(String, Duration)] = if result.is_ok() { &ctx.marks } else { &[] };
     let mut got = Vec::new();
     let (unsent, not_remembered) = send_then_remember(marks, || world.marks(&tool.unit), &[], || {
@@ -677,7 +701,8 @@ fn perform_in(world: &impl World, root: &Path, tool: Checked, asked: &Asked) -> 
     });
     let ran_well = result.is_ok();
     let left = ran_well && unsent.is_none();
-    let [sent, not_sent, unconfirmed] = sent_and_not(&asked.shown, &ctx.emits, &got);
+    let held = result.as_deref().unwrap_or_default();
+    let [sent, not_sent, unconfirmed] = sent_and_not(&asked.shown, held, &got);
     let remembered = match left && not_remembered.is_none() {
         true => marks.iter().map(|(key, _)| key.clone()).collect(),
         false => Vec::new(),
@@ -698,7 +723,7 @@ fn perform_in(world: &impl World, root: &Path, tool: Checked, asked: &Asked) -> 
         .attr("vejas.action", asked.id.clone())
         // the preview's, so that a search for it finds the action too
         .attr("vejas.caller.trace_id", asked.trace_id.clone());
-    let Told { text, answered, mut span, .. } = told(unit, span, result.map(|()| ctx.response));
+    let Told { text, answered, mut span, .. } = told(unit, span, result.map(|_| ctx.response));
     if let Some(unsent) = &unsent {
         eprintln!("[vejas] {unit}: {}", unsent.error());
         span = span.failed(unsent.error().to_string());
@@ -725,7 +750,7 @@ fn perform_in(world: &impl World, root: &Path, tool: Checked, asked: &Asked) -> 
 
     let mut error = failure.map(|why| record::shown().error(&why));
     if let Some(why) = &mut error {
-        if !ran_well && made.is_none() && !why.ends_with("nothing was made") {
+        if !ran_well && made.is_none() && !["nothing was made", "nothing was sent"].iter().any(|end| why.ends_with(end)) {
             why.push_str(": nothing was made");
         }
     }
