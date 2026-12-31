@@ -200,7 +200,7 @@ printf '{"id":"%s","kind":"set_literal","payload":{"file":"flows/route.vjs","nam
   "$OLD" "$NOW" "$MARK" "$NOW" | N kv put VEJAS_PROPOSALS "$OLD" > /dev/null
 # two records a later release made: a kind this one does not know
 for n in 1 2; do
-  printf '{"id":"p-later-%s","kind":"action","tool":"isolate_host","input":{"host":"%s"},"author":"mcp","created_at":%s,"status":"pending"}' \
+  printf '{"id":"p-later-%s","kind":"of-a-later-release","tool":"isolate_host","input":{"host":"%s"},"author":"mcp","created_at":%s,"status":"pending"}' \
     "$n" "$MARK" "$NOW" | N kv put VEJAS_PROPOSALS "p-later-$n" > /dev/null
 done
 
@@ -227,7 +227,7 @@ grep -q probe "$S/events" || { echo "the events never reached the subscriber" >&
 echo "── a kind this release does not know expires, audited, when decided and when listed"
 ZERO=$(printf '0%.0s' $(seq 64))
 C=$(code -X POST "${J[@]}" -H "X-Approval-Token: $HUMAN" -d "{\"diff_sha256\":\"$ZERO\"}" "$A/proposals/p-later-2/approve")
-[ "$C" = 422 ] && grep -q 'the kind "action" is not one this release knows' "$S/body" \
+[ "$C" = 422 ] && grep -q 'the kind "of-a-later-release" is not one this release knows' "$S/body" \
   && ok "approving one is refused ($C), with why" || ko "approving p-later-2 answered $C: $(head -c 200 "$S/body")"
 [ "$(status p-later-2)" = expired ] && [ "$(audits proposal-expired p-later-2)" = 1 ] \
   && ok "it expires, audited" || ko "p-later-2 is $(status p-later-2), audited $(audits proposal-expired p-later-2) times"
@@ -498,7 +498,7 @@ start a "$PA" VEJAS_PROPOSALS_MAX_AGE_SECS=10; RA=$LAST
 start b "$PB" VEJAS_PROPOSALS_MAX_AGE_SECS=10; RB=$LAST
 WHY=$(bounded 10 134217728) && ok "the bucket takes the new bounds: max_age 10 s, max_bytes 128 MiB" || ko "the bucket's bounds: $WHY"
 # a record of a later kind, which no one lists here: it waits as long as any
-printf '{"id":"p-later-3","kind":"action","tool":"isolate_host","input":{"host":"%s"},"author":"mcp","created_at":%s,"status":"pending"}' \
+printf '{"id":"p-later-3","kind":"of-a-later-release","tool":"isolate_host","input":{"host":"%s"},"author":"mcp","created_at":%s,"status":"pending"}' \
   "$MARK" "$(date +%s)" | N kv put VEJAS_PROPOSALS p-later-3 > /dev/null
 q "$A" <<'PY' > "$S/wait.out"
 import sys

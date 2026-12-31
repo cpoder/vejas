@@ -391,6 +391,8 @@ jobs:
       - uses: ./.github/actions/runtime
       - name: Detect-unit invariants (ADR-0031, embedded engine)
         run: e2e/detect/run.sh
+      - name: A rule over two logs raises the same alert when one comes late (e2e/detect/late-log.sh)
+        run: e2e/detect/late-log.sh
       - name: Detect demo — signature vs behaviour, across a kill -9
         run: e2e/detect-demo/run.sh
       - name: A flow owns its failures and its duplicates (ADR-0039)
