@@ -4480,7 +4480,8 @@ impl Judged {
 }
 
 /// The traces with a hop that mentions `needle` in its payload, subject, unit,
-/// emits, error or answer, newest first, at most `limit`, each judged from all
+/// emits, error or answer, or in the name of the tool it ran or its caller's
+/// trace id, newest first, at most `limit`, each judged from all
 /// its hops ([`Judged`]). A scan of the last `window` hops of the stream: an
 /// operator's or an agent's question, never the hot path. The ids and the
 /// timings of a record are not searched, so a number finds the order that
@@ -4566,6 +4567,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 fn mentions(hop: &Value, needle: &str) -> bool {
     let text = |v: &Value| v.as_str().is_some_and(|s| s.contains(needle));
     ["unit", "subject", "error", "answer"].iter().any(|k| text(&hop[*k]))
+        || ["vejas.tool", "vejas.caller.trace_id"].iter().any(|k| text(&hop["attributes"][*k]))
         || hop["emits"].as_array().is_some_and(|a| a.iter().any(text))
         || match &hop["input"] {
             Value::Null => false,
@@ -6667,6 +6669,11 @@ mod tests {
         quiet["input"] = json!({"order": 1});
         assert!(!mentions(&quiet, "4711"));
         assert!(!mentions(&quiet, "4bf92f35"));
+        // a tool's run, by its name and its caller's trace; no other attribute
+        quiet["attributes"] = json!({"vejas.tool": "flow_look", "vejas.caller.trace_id": "7af7651916cd43dd",
+            "vejas.flow.version": "c0ffee"});
+        assert!(mentions(&quiet, "flow_look") && mentions(&quiet, "7af76519"));
+        assert!(!mentions(&quiet, "c0ffee"));
         assert!(contains(b"abc", b"") && contains(b"abc", b"bc") && !contains(b"abc", b"cd"));
     }
 

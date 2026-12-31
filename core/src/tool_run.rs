@@ -17,8 +17,6 @@ use crate::units::pkg_of_path;
 use crate::{budget, metrics, public, record, secrets, versions, vjs};
 use vejas_connector::trace;
 
-const RECORD_OFF: &str = "this tool reads systems, and each of its runs is recorded: the trace record is off (VEJAS_TRACES)";
-
 /// What a run gives its caller, with its hop for the record.
 pub(crate) struct ToolAnswer {
     /// The body of `respond`, `{}` without one, or why the run failed; both
@@ -77,8 +75,8 @@ pub(crate) fn to_run(root: &Path, file: &str, public: bool) -> Result<Option<Che
 }
 
 /// The result of a call of the tool `name`, which reads. Nothing is called
-/// while a secret is unread or the record is off, and the answer leaves once
-/// the record has taken the run.
+/// while a secret is unread or the runs are not recorded, and the answer
+/// leaves once the record has taken the run.
 pub(crate) fn call(
     root: &Path,
     name: &str,
@@ -89,10 +87,17 @@ pub(crate) fn call(
     if let Some(why) = secrets::withheld(public::on()) {
         return Err(why);
     }
-    if !record::on() {
-        return Err(RECORD_OFF.into());
+    if let Some(why) = unrecorded(record::on(), record::not_kept()) {
+        return Err(why);
     }
     recorded(name, tool.run(root, args, incoming), record::keep)
+}
+
+/// Why a run would not be in the record, if it would not: the record is off,
+/// or the bus refuses its stream.
+fn unrecorded(on: bool, not_kept: Option<String>) -> Option<String> {
+    let why = if on { not_kept? } else { "the trace record is off (VEJAS_TRACES)".to_string() };
+    Some(format!("this tool reads systems, and each of its runs is recorded: {why}"))
 }
 
 fn recorded(
@@ -138,6 +143,9 @@ impl Checked {
         // the record masks what it keeps by itself; the caller is given it masked
         let (text, is_error, answered) = match run {
             Ok(run) => {
+                if let Some((status, ..)) = &run.response {
+                    span = span.attr("http.response.status_code", i64::from(*status));
+                }
                 let (status, body) = run.response.map_or_else(|| (200, json!({})), |(status, body, _)| (status, body));
                 let body = body.to_string();
                 (record::shown().text(&body, false), status >= 400, body)

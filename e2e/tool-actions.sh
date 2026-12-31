@@ -138,6 +138,9 @@ hop=$(grep "$CALLER" "$S/hops")
 echo "$hop" | matches -F "\"vejas.caller.trace_id\":\"$CALLER\"" && ok "with its caller's trace id" || ko "no hop of this caller: $(cut -c1-400 "$S/hops")"
 echo "$hop" | matches -F '"vejas.tool":"flow_look"' && ok "and the tool's name" || ko "$hop"
 [ -n "$hop" ] && ! echo "$hop" | matches -F "\"trace_id\":\"$CALLER\"" && ok "in a trace of its own" || ko "the run is in its caller's trace"
+for _ in $(seq 1 50); do curl -s "$H/traces?search=$CALLER" | matches -F '"trace_id"' && break; sleep 0.2; done
+curl -s "$H/traces?search=$CALLER" | matches -F '"trace_id"' && curl -s "$H/traces?search=flow_look" | matches -F '"trace_id"' \
+  && ok "a search finds it by the caller's trace id and by the tool's name" || ko "no search finds the run"
 grep -q flow_look "$S/hops" && ! grep -q "$SECRET" "$S/hops" && ok "no record holds the secret" || ko "a record holds the secret"
 
 echo "── a service changed on the disk during the run"
@@ -169,6 +172,17 @@ start "${governed[@]}" VEJAS_TRACES=off
 before=$(asked person)
 got=$(mcp flow_look -H "Authorization: Bearer $AGENT" | said)
 echo "$got" | matches -F 'the trace record is off (VEJAS_TRACES)' && echo "$got" | matches -x error \
+  && ok "the call is refused, and says why" || ko "$got"
+[ "$(asked person)" = "$before" ] && ok "and the system is not asked" || ko "the system was asked"
+stop
+
+echo "── while the bus refuses the record's stream, nothing is called"
+nats -s $URL stream rm VEJAS_TRACES -f > /dev/null 2>&1
+start VEJAS_TRACES_MAX_BYTES=1000000000000000
+until_ok grep -q 'the trace record is not kept' "$S/rt.log" || ko "the stream was made: $(tail -3 "$S/rt.log")"
+before=$(asked person)
+got=$(mcp flow_look | said)
+echo "$got" | matches -F 'the trace record is not kept: ' && echo "$got" | matches -x error \
   && ok "the call is refused, and says why" || ko "$got"
 [ "$(asked person)" = "$before" ] && ok "and the system is not asked" || ko "the system was asked"
 stop

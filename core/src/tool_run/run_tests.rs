@@ -69,6 +69,25 @@ fn a_status_of_400_or_more_is_an_error_with_its_body() {
 }
 
 #[test]
+fn the_status_of_a_respond_is_on_the_hop() {
+    let stand = Stand::ok("{}");
+    let status = |src: &str| {
+        let root = project("hop-status", &stand, "", src);
+        let answer = run(&root, json!({}));
+        let attr = answer.span.attrs.iter().find(|(key, _)| *key == "http.response.status_code");
+        let status = attr.map(|(_, value)| match value {
+            metrics::Attr::Int(status) => *status,
+            _ => panic!("not a number"),
+        });
+        let _ = fs::remove_dir_all(root);
+        status
+    };
+    assert_eq!(status("respond 404, {}"), Some(404));
+    assert_eq!(status("o = invoke get(id: 1)"), None);
+    assert_eq!(status("x = 1 - event.name\nrespond 200, x"), None);
+}
+
+#[test]
 fn a_run_without_respond_answers_an_empty_object() {
     let stand = Stand::ok("{}");
     let root = project("silent", &stand, "", "o = invoke get(id: 1)");
@@ -217,13 +236,23 @@ fn a_public_runtime_runs_no_tool() {
     let _ = fs::remove_dir_all(root);
 }
 
+#[test]
+fn a_run_that_would_not_be_recorded_says_why() {
+    let begins = "this tool reads systems, and each of its runs is recorded: ";
+    let refused = |on, not_kept: Option<&str>| unrecorded(on, not_kept.map(str::to_string));
+    assert_eq!(refused(true, None), None);
+    assert_eq!(refused(false, None).unwrap(), format!("{begins}the trace record is off (VEJAS_TRACES)"));
+    let not_kept = "the trace record is not kept: no room";
+    assert_eq!(refused(true, Some(not_kept)).unwrap(), format!("{begins}{not_kept}"));
+}
+
 /// The record of these tests is off.
 #[test]
 fn with_the_record_off_nothing_is_called() {
     let stand = Stand::ok("{}");
     let root = project("unrecorded", &stand, "", ASKS);
     let refused = call(&root, "t", reading(&root), &json!({"id": 1}), None).unwrap_err();
-    assert_eq!(refused, RECORD_OFF);
+    assert_eq!(Some(refused), unrecorded(false, None));
     assert_eq!(stand.calls(), 0);
     let _ = fs::remove_dir_all(root);
 }
