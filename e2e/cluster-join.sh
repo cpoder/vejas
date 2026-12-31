@@ -4,9 +4,10 @@
 # each other one, from the folders that they write. A message that comes in goes
 # out once. A machine is lost, its folder too, and another takes its place with
 # `--in-place-of`: its copies are current again, and nothing is lost. The former
-# one, started again, changes nothing. An invitation serves once: used,
-# withdrawn, past its time, cut or of another cluster, it writes nothing. No
-# password is in what a command, a server or a runtime says.
+# one is started again: the others let it in, `status` says that two machines
+# have one name, and each message still comes out once. An invitation serves
+# once: used, withdrawn, past its time, cut or of another cluster, it writes
+# nothing. No password is in what a command, a server or a runtime says.
 #
 # The machines are 127.0.0.2 to 127.0.0.5, with the same ports and no container.
 #   e2e/cluster-join.sh      (needs nats-server and the nats CLI; BIN=path/to/vejas-runtime)
@@ -151,7 +152,7 @@ print("vj1" + base64.urlsafe_b64encode(said + hashlib.sha256(said).digest()[:4])
 refused "$NOBODY" "one of another key" "$(of_another 40)" --address 127.0.0.5
 refused "127.0.0.2:$BUS does not take this invitation" "one of another cluster" "$(of_another 10)" --address 127.0.0.5
 # this one waits for its time to be over while the others go on
-invites m3 --for 1m; LATE=$INVITE; LATE_OUT=$OUT; LATE_WORD=$WORD; FROM=$SECONDS
+invites m3 --for 1m; LATE=$INVITE; LATE_OUT=$OUT; LATE_WORD=$WORD
 invites m1; kill -INT "$INVITE"
 ends "$INVITE" 130 && [ "$(cat "$OUT.err")" = "stopped: the invitation serves nobody now" ] && ok "Ctrl+C: $(cat "$OUT.err")" || ko "Ctrl+C: $(cat "$OUT.err")"
 refused "$NOBODY" "one that was withdrawn" "$WORD" --address 127.0.0.5
@@ -161,7 +162,8 @@ mkdir "$W/many"; (cd "$W/many" && seq 4000 | split -l 1 -a 4 -); chmod -R go-rwx
 invites m1; mkdir "$S/cut"
 (cd "$S/cut" && trap '' INT && exec "$BIN" cluster join "$WORD" --address 127.0.0.5) > "$S/cut.join" 2>&1 < /dev/null & CUT=$!; P[cut]=$CUT
 writes(){ [ -e "$S/cut/.cluster.new/workspace/many" ] || gone "$CUT"; }
-until_ok 60 writes; kill -INT "$CUT" 2>/dev/null
+# with no pause: on a fast disk the rest takes less than a tenth of a second
+until writes; do :; done; kill -INT "$CUT" 2>/dev/null
 ends "$CUT" 130 && [ -z "$(ls -A "$S/cut")" ] && ok "$(tail -1 "$S/cut.join"); the folder is empty" || ko "$(cat "$S/cut.join"), files: $(ls -A "$S/cut")"
 kill -INT "$INVITE"; ends "$INVITE" 130; rm -r "$W/many"
 
@@ -197,7 +199,7 @@ said "$S/status" "m2  127.0.0.5  up" && ok "m2 is the new one" || ko "$(cat "$S/
 came_out 70 "after all this"
 
 echo "── an invitation past its time"
-ends "$LATE" 1 && said "$LATE_OUT.err" "nobody used the invitation in 1 minute: it is withdrawn" && ok "invite ends after $((SECONDS - FROM)) s at most: $(cat "$LATE_OUT.err")" || ko "$(cat "$LATE_OUT.out" "$LATE_OUT.err")"
+ends "$LATE" 1 && said "$LATE_OUT.err" "nobody used the invitation in 1 minute: it is withdrawn" && ok "invite ends by itself: $(cat "$LATE_OUT.err")" || ko "$(cat "$LATE_OUT.out" "$LATE_OUT.err")"
 refused "nobody waits for this invitation at 127.0.0.4" "one whose time is over" "$LATE_WORD" --address 127.0.0.6
 
 echo "── no secret is said"

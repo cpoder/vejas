@@ -28,7 +28,7 @@ pub(crate) struct Folder {
     pub(crate) cluster: Cluster,
     pub(crate) me: Machine,
     /// Where servers are asked: this machine's, and those that it dials.
-    pub(crate) servers: Vec<IpAddr>,
+    servers: Vec<IpAddr>,
     copies: u64,
     /// The runtimes answer over TLS.
     pub(crate) tls: bool,
