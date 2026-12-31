@@ -180,3 +180,12 @@ fn the_book_lists_the_commands_and_their_options() {
         TABLE.iter().flat_map(|row| [row.written()].into_iter().chain(row.options.iter().map(Choice::written))).collect();
     assert_eq!(listed, written, "docs/book/src/reference/command-line.md");
 }
+
+#[test]
+fn status_takes_the_folder() {
+    let status = |arguments: &[&str]| asked(&arguments.iter().map(OsString::from).collect::<Vec<_>>());
+    assert_eq!(status(&["status"]), Ok(Asked::Status(".".into())));
+    assert_eq!(status(&["status", "--dir", "/srv/m1"]), Ok(Asked::Status("/srv/m1".into())));
+    assert!(status(&["status", "m2"]).unwrap_err().contains("one argument too many"));
+    assert!(status(&["stat"]).unwrap_err().contains("status"));
+}

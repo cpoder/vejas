@@ -11,7 +11,7 @@ and ends. No command starts a runtime.
 | `vpl-check <file>...` | Checks each detect as its unit loads it: `ok`, or the refusal. The engine's warnings come before the `ok`, on stderr. |
 | `vjs-run <file> <input.json>` | Runs a flow once on an input and prints its emits, which are not sent. The systems it invokes are called for real, with their credentials. |
 | `vjs-test [<dir>]` | Runs the golden cases of a folder, `tests/vjs` when none is given. |
-| `cluster <command>...` | Prepares [a cluster of three machines](#a-cluster-of-three-machines). |
+| `cluster <command>...` | Prepares and looks at [a cluster of three machines](#a-cluster-of-three-machines). |
 | `secret-pattern` | Prints the pattern of the names whose values are masked. |
 | `--version`, `-V`, `version` | Prints the version. |
 | `--help`, `-h`, `help` | Prints the usage, with a line for each command. |
@@ -21,7 +21,7 @@ It ends with one of these statuses:
 | Status | When |
 |---|---|
 | 0 | The command did what it says. |
-| 1 | A file is refused or cannot be read, a run or a case failed, the folder holds no case, or `cluster init` wrote nothing. A line on stderr says why. |
+| 1 | A file is refused or cannot be read, a run or a case failed, the folder holds no case, or `cluster init` wrote nothing. A line on stderr says why. `cluster status` ends with 1 too when the cluster is not all well. |
 | 2 | The command line was not understood: an unknown command or option, a value that an option does not take, an argument missing, empty or one too many. A line on stderr says which, and the usage follows it. |
 
 Given several files, `vjs-check` and `vpl-check` put the file's name before
@@ -104,6 +104,8 @@ configuration of its NATS server, and what that server keeps.
 | `--route-port <port>` | The port that the bus's servers speak to each other on, 6222 by default. |
 | `--http-port <port>` | The port of the runtime, 8686 by default. |
 | `--clear-on-a-public-network` | Takes an address that is not of a private network. The machines speak to each other in clear, their passwords too. |
+| `status` | Says how the cluster is, from the folder of one of its machines. |
+| `--dir <dir>` | The folder, the current one by default. |
 
 `cluster init` changes nothing that is there: it refuses a folder that has one
 of its files, and keeps a `workspace/` as it is. It looks first whether the
@@ -122,3 +124,20 @@ machine/data/        what its server keeps
 
 `cluster.json`, `vejas.env` and what is in `machine/` hold passwords: they are
 made for their owner alone to read.
+
+`cluster status` asks the servers, then `/readyz` of each runtime. It begins
+with a sentence on what the state means, then has a line for each machine, the
+streams, and what there is to do:
+
+```
+2 machines of 3 are up. If another one stops, everything waits.
+  m1  10.0.0.1  up      ready   (this machine)
+  m2            gone    last heard 14 s ago
+  m3  10.0.0.3  up      ready
+4 streams with three copies: those on m1 and m3 are current.
+On m2: `docker compose up -d`, then `docker compose logs nats`.
+```
+
+It ends with 0 when every machine is up and ready and every copy is current,
+and with 1 otherwise. A machine that does not answer delays it a few seconds at
+most. A runtime that answers over TLS is not asked.
