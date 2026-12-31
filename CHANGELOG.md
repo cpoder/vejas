@@ -82,6 +82,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **The start refuses a `VEJAS_SUBJECT_ROOT` that cannot begin a subject**
   (white space, `*`, `>`, an empty token, a `$` at its beginning) and says why.
   A root of several tokens, such as `acme.prod`, is taken.
+- **The MQ and RabbitMQ bridges refuse their own numbers at the start**:
+  `VEJAS_AMQP_WAIT_SECS`, `VEJAS_MQ_WAIT_SECS` and, for RabbitMQ,
+  `VEJAS_STOP_SECS` take what the page of the variables says, and any other
+  value stops the bridge with the variable's name.
 - **A unit that is behind is said, with or without a limit on the stream.**
   `/topology` has `waits_since` and `waiting_messages` for each unit that reads
   the bus, `/metrics` has `vejas_unit_oldest_waiting_seconds` and

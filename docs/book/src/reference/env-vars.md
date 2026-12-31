@@ -55,7 +55,8 @@ empty one, is the value unless set. Any other one ends the runtime at its
 start, before anything runs, with the variable's name and what it takes; the
 MQ and AMQP bridges do the same for those they read (`VEJAS_ACK_WAIT_SECS`,
 `VEJAS_DLQ_EVENT_SECS`, `VEJAS_LEASE_TTL_SECS`, `VEJAS_STREAM_MAX_AGE_SECS`,
-`OTEL_TRACES_SAMPLER_ARG`). `VEJAS_AGENT_INFLIGHT` is also at most
+`OTEL_TRACES_SAMPLER_ARG`, and each its own `VEJAS_AMQP_WAIT_SECS` and
+`VEJAS_STOP_SECS`, or `VEJAS_MQ_WAIT_SECS`). `VEJAS_AGENT_INFLIGHT` is also at most
 `VEJAS_HTTP_MAX_INFLIGHT`, and `VEJAS_KAFKA_DECODE_BYTES` a power of two. A
 `VEJAS_ACK_WAIT_SECS` under 1 is taken as 1, and a `VEJAS_STATUS_SECS` under 5
 as 5.
