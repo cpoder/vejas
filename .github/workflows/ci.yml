@@ -161,6 +161,9 @@ jobs:
       - name: An event too large to be kept is read on the stream
         run: "cargo test --manifest-path core/Cargo.toml events::tests -- --ignored"
 
+      - name: The decisions on an action, each test on a bus of its own (ADR-0045)
+        run: "cargo test --manifest-path core/Cargo.toml action::queue -- --ignored"
+
       - name: The places of the connectors, their record and a rename, against a real server (ADR-0047)
         run: "cargo test --manifest-path core/Cargo.toml places::tests -- --ignored --test-threads=1"
 

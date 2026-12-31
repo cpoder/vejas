@@ -388,6 +388,10 @@ pub(crate) fn reconcile(
     if stored.status() != "pending" {
         return stored.record;
     }
+    // an action's transitions are ordered by their compare-and-set alone
+    if stored.kind() == "action" {
+        return action::queue::listed(store, js, root, bounds, stored);
+    }
     let expire = |read: &proposals::Stored, reason: &str, why: Value| {
         expire_with(store, js, read, reason, why)
             .ok()
@@ -481,6 +485,7 @@ pub(crate) fn proposal_queue(root: &Path) {
         let until = Instant::now() + every;
         while RUNNING.load(Ordering::SeqCst) && Instant::now() < until {
             thread::sleep(Duration::from_millis(200).min(every));
+            action::queue::expire_due();
         }
     }
 }
@@ -694,13 +699,17 @@ pub(crate) fn clock_off(sent: SystemTime, got: SystemTime, bus: SystemTime, boun
 /// The queue's sweep (ADR-0045 point 8): the pending records that waited past
 /// their wait expire, and the claims older than their life are resolved
 /// (`resolve_claim`), each under its file's lock and read again under it.
-/// Every kind waits as long: a record of a kind this release does not know
-/// expires at once when it is listed or decided, and one no one lists expires
+/// An action waits its own time and locks no file. A record of a kind this
+/// release does not know waits as a change does: it expires at once when it is listed or decided, and one no one lists expires
 /// here, audited, before the bucket drops it.
 pub(crate) fn sweep_queue(store: &bus::Kv, js: &bus::JetStream, root: &Path, bounds: &proposals::Bounds) {
     let Ok(listed) = proposals::list(store) else { return };
     for stored in listed {
         let now = now_secs();
+        if stored.kind() == "action" {
+            action::queue::swept(store, js, bounds, &stored);
+            continue;
+        }
         if stored.claim_stale(bounds, now) && proposals::known(stored.kind()) {
             resolve_claim(store, js, root, bounds, &stored);
             continue;
@@ -882,6 +891,10 @@ fn decide_held(
         }
         let why = unknown_kind(first.kind());
         return Err(refused_expired(&store, &js, &first, &why, json!({"refused": why}), why.clone()).into());
+    }
+    // an action locks no file: its claim and its run are its own
+    if first.kind() == "action" {
+        return action::queue::decide(&store, &js, root, id, approve, decided_by, shown);
     }
     // the checks, the change, the claim, the write and the outcome under the
     // file's lock, and the proposal read under it: a decision made while this

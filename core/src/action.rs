@@ -19,6 +19,8 @@ use crate::tool_run::{told, Checked, ToolAnswer, Told};
 use crate::vjs::tape::{self, run_acting, Acting, Call, Taken};
 use crate::{memory, metrics, proposals, record, vjs};
 
+pub(crate) mod queue;
+
 /// The lines of one fact a card shows, and the characters of one of them.
 const FACT_LINES: usize = 40;
 const LINE_KEPT: usize = 200;
@@ -71,6 +73,7 @@ impl World for Live {
 }
 
 /// What the preview of a call gives.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum Previewed {
     /// Nothing to send, to remember or to call: the run answers as that of a
     /// tool that reads. Also a run that failed, and one that cannot be asked.
@@ -82,6 +85,8 @@ pub(crate) enum Previewed {
 /// Run the tool `name` on `args` up to the call that acts, and say what a
 /// person would approve. Nothing is sent, remembered or acted. `tool_run::may_run`
 /// is the caller's to ask.
+// the door that asks is not built yet
+#[allow(dead_code)]
 pub(crate) fn preview(
     root: &Path,
     name: &str,
@@ -548,6 +553,14 @@ pub(crate) struct Outcome {
 }
 
 impl Outcome {
+    /// Nothing ran: no message of the card left, and `why`.
+    fn unrun(shown: &Value, why: &str) -> Outcome {
+        let [sent, not_sent, unconfirmed] = sent_and_not(shown, &[], &[]);
+        let (made, answered, remembered, trace_id) = (None, None, Vec::new(), None);
+        let error = Some(why.to_string());
+        Outcome { done: false, made, answered, error, sent, not_sent, unconfirmed, remembered, trace_id }
+    }
+
     pub(crate) fn json(&self) -> Value {
         json!({
             "status": if self.done { "done" } else { "failed" },
@@ -653,24 +666,9 @@ fn cut(mut text: String) -> String {
 /// Run the action that was approved: the files of its preview, as its preview
 /// went, the call that acts once, then its messages and its marks.
 /// `tool_run::may_run` is the caller's to ask.
-pub(crate) fn perform(root: &Path, tool: Checked, asked: &Asked) -> Outcome {
-    perform_in(&Live, root, tool, asked)
-}
-
 fn perform_in(world: &impl World, root: &Path, tool: Checked, asked: &Asked) -> Outcome {
     if tool.snapshot.sha() != asked.baseline {
-        let [sent, not_sent, unconfirmed] = sent_and_not(&asked.shown, &[], &[]);
-        return Outcome {
-            done: false,
-            made: None,
-            answered: None,
-            error: Some("the files have changed since this was asked: nothing was made".to_string()),
-            sent,
-            not_sent,
-            unconfirmed,
-            remembered: Vec::new(),
-            trace_id: None,
-        };
+        return Outcome::unrun(&asked.shown, "the files have changed since this was asked: nothing was made");
     }
     let started = Instant::now();
     let hop = trace::Hop::begin(None);

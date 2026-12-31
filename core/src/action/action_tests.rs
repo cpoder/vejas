@@ -11,7 +11,7 @@ use crate::vjs::tool_tests::{workspace, Stand};
 
 /// The memory of a flow, held here.
 #[derive(Default)]
-struct Keys(Mutex<HashSet<String>>);
+pub(super) struct Keys(pub(super) Mutex<HashSet<String>>);
 
 impl vjs::Memory for Keys {
     fn seen(&self, key: &str) -> Result<bool, String> {
@@ -35,12 +35,12 @@ impl Marks for Keys {
 /// confirmed; then each takes the next of `refused`, the subjects it refuses
 /// and whether for good. Each is kept with its id.
 #[derive(Default)]
-struct Fake {
-    keys: Arc<Keys>,
+pub(super) struct Fake {
+    pub(super) keys: Arc<Keys>,
     refusing: AtomicUsize,
     refused: Mutex<VecDeque<Vec<(&'static str, bool)>>>,
-    published: Mutex<Vec<(String, Vec<String>)>>,
-    waited: Mutex<Vec<u64>>,
+    pub(super) published: Mutex<Vec<(String, Vec<String>)>>,
+    pub(super) waited: Mutex<Vec<u64>>,
     /// The record of each action's run, as it would be written.
     kept: Mutex<Vec<Value>>,
 }
@@ -80,14 +80,14 @@ impl World for Fake {
 /// A system, and a project with a tool `t` on it: `get` reads, `close` acts.
 /// A path with `fail` is refused, one with `long` answers 2,000 lines, one
 /// with `wide` a text of 600 KiB; any other says which request it is.
-struct System {
-    stand: Stand,
-    root: PathBuf,
-    world: Fake,
+pub(super) struct System {
+    pub(super) stand: Stand,
+    pub(super) root: PathBuf,
+    pub(super) world: Fake,
 }
 
 impl System {
-    fn new(name: &str, src: &str) -> System {
+    pub(super) fn new(name: &str, src: &str) -> System {
         let asked = AtomicUsize::new(0);
         let stand = Stand::new(move |head| {
             let n = asked.fetch_add(1, Ordering::SeqCst);
@@ -120,7 +120,7 @@ impl System {
         preview_in(&self.world, &self.root, "t", "about", self.tool(), &args, None)
     }
 
-    fn waits(&self, args: Value) -> Box<Asked> {
+    pub(super) fn waits(&self, args: Value) -> Box<Asked> {
         match self.preview(args) {
             Previewed::Waits(asked, span, _) => {
                 assert_eq!(span.error, None);
@@ -149,7 +149,7 @@ impl System {
     }
 
     /// The requests whose head starts with `method`.
-    fn asked(&self, method: &str) -> usize {
+    pub(super) fn asked(&self, method: &str) -> usize {
         self.stand.heads().iter().filter(|head| head.starts_with(method)).count()
     }
 }
@@ -160,7 +160,7 @@ impl Drop for System {
     }
 }
 
-const CLOSE: &str = "o = invoke get(id: event.ticket)\nemit \"vx.closed\", {ticket: event.ticket, was: o.body.n}, {key: \"7\"}\n\
+pub(super) const CLOSE: &str = "o = invoke get(id: event.ticket)\nemit \"vx.closed\", {ticket: event.ticket, was: o.body.n}, {key: \"7\"}\n\
                      remember \"close\" for \"7d\"\ninvoke close(id: event.ticket)";
 
 #[test]

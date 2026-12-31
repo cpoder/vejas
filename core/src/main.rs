@@ -87,8 +87,6 @@ mod provision;
 mod letters;
 mod traces;
 mod api;
-// nothing outside the tests asks for an action yet: the queue and the doors do
-#[cfg_attr(not(test), allow(dead_code))]
 mod action;
 mod mcp;
 mod http;

@@ -1,0 +1,555 @@
+use std::cell::{Cell, RefCell};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+use super::super::action_tests::{Fake, System, CLOSE};
+use super::*;
+use crate::flows::hold::tests::Server;
+use crate::proposals::Entry;
+
+/// What a write of the status it is set for does.
+#[derive(Clone, Copy)]
+enum Fault {
+    /// Nothing lands, and no answer comes.
+    Unanswered,
+    /// It lands, and its answer is lost.
+    Lost,
+    /// Another decision moved the record first.
+    Beaten,
+    /// The instance dies before it, or once it landed.
+    DiesBefore,
+    DiesAfter,
+}
+
+struct Records {
+    kv: bus::Kv,
+    faults: RefCell<Vec<(&'static str, Fault)>>,
+}
+
+impl Records {
+    fn write(
+        &self,
+        value: &[u8],
+        write: impl Fn(&[u8]) -> Result<u64, bus::KvUnwritten>,
+    ) -> Result<u64, bus::KvUnwritten> {
+        let to = serde_json::from_slice::<Value>(value).unwrap()["status"].as_str().unwrap().to_string();
+        let found = self.faults.borrow().iter().position(|(status, _)| *status == to);
+        let fault = found.map(|at| self.faults.borrow_mut().remove(at).1);
+        let unanswered = || bus::KvUnwritten { error: "no answer".into(), answered: false };
+        match fault {
+            None => write(value),
+            Some(Fault::Unanswered) => Err(unanswered()),
+            Some(Fault::Lost) => {
+                write(value)?;
+                Err(unanswered())
+            }
+            Some(Fault::Beaten) => {
+                let mut other: Value = serde_json::from_slice(value).unwrap();
+                other["status"] = json!("rejected");
+                other["write_id"] = json!("other");
+                write(&serde_json::to_vec(&other).unwrap())?;
+                write(value)
+            }
+            Some(Fault::DiesBefore) => panic!("the instance dies"),
+            Some(Fault::DiesAfter) => {
+                write(value)?;
+                panic!("the instance dies")
+            }
+        }
+    }
+}
+
+impl Queue for Records {
+    fn entry(&self, id: &str) -> Result<Option<Entry>, String> {
+        Queue::entry(&self.kv, id)
+    }
+    fn create(&self, id: &str, value: &[u8]) -> Result<u64, String> {
+        Queue::create(&self.kv, id, value)
+    }
+    fn update(&self, id: &str, value: &[u8], revision: u64) -> Result<u64, bus::KvUnwritten> {
+        // the write after another moved the record is refused by the bus
+        self.write(value, |value| Queue::update(&self.kv, id, value, revision))
+    }
+    fn only(&self, id: &str, value: &[u8], revision: u64) -> Result<u64, bus::KvUnwritten> {
+        self.write(value, |value| Queue::only(&self.kv, id, value, revision))
+    }
+    fn keys(&self) -> Result<Vec<String>, String> {
+        Queue::keys(&self.kv)
+    }
+    fn size(&self) -> Result<bus::KvSize, String> {
+        Queue::size(&self.kv)
+    }
+}
+
+/// A queue on a bus of its own, and a project with a tool that acts.
+struct Bench {
+    server: Server,
+    records: Records,
+    system: System,
+    bounds: Bounds,
+    /// The kind of audit record that is refused, and that at which the
+    /// instance dies, once written.
+    refuses: Cell<&'static str>,
+    dies_at: Cell<&'static str>,
+    secret_unread: Cell<bool>,
+}
+
+impl Desk for Bench {
+    type Records = Records;
+    type World = Fake;
+    fn bucket(&self) -> &bus::Kv {
+        &self.records.kv
+    }
+    fn records(&self) -> &Records {
+        &self.records
+    }
+    fn js(&self) -> &bus::JetStream {
+        &self.server.js
+    }
+    fn world(&self) -> &Fake {
+        &self.system.world
+    }
+    fn audit(&self, record: &Value) -> Result<(), String> {
+        if record["kind"] == self.refuses.get() {
+            return Err("the audit is full".into());
+        }
+        connectors::to_audit(&self.server.js, "proposals", record)?;
+        if record["kind"] == self.dies_at.get() {
+            panic!("the instance dies");
+        }
+        Ok(())
+    }
+    fn may_run(&self) -> Result<(), String> {
+        match self.secret_unread.get() {
+            true => Err("a secret is unread".into()),
+            false => Ok(()),
+        }
+    }
+}
+
+impl Bench {
+    fn new(name: &str) -> Bench {
+        let server = Server::start();
+        let kv = proposals::open_store(&server.js).unwrap();
+        Bench {
+            server,
+            records: Records { kv, faults: Default::default() },
+            system: System::new(name, CLOSE),
+            bounds: Bounds::default(),
+            refuses: Cell::new(""),
+            dies_at: Cell::new(""),
+            secret_unread: Cell::new(false),
+        }
+    }
+
+    fn asked(&self) -> String {
+        // the marks of the run before are forgotten: each call asks anew
+        self.system.world.keys.0.lock().unwrap().clear();
+        let asked = self.system.waits(json!({"ticket": "T1"}));
+        submit_at(self, &self.bounds, &asked, "mcp").unwrap();
+        asked.id.clone()
+    }
+
+    fn stored(&self, id: &str) -> Stored {
+        proposals::read(&self.records.kv, id).unwrap().unwrap()
+    }
+
+    fn record(&self, id: &str) -> Value {
+        self.stored(id).record
+    }
+
+    fn status(&self, id: &str) -> String {
+        self.stored(id).status().to_string()
+    }
+
+    fn sha(&self, id: &str) -> String {
+        card(&self.record(id)["shown"]).sha256("action", "t")
+    }
+
+    fn approve(&self, id: &str) -> Result<Value, (u16, String)> {
+        let sha = self.sha(id);
+        self.decide(&self.bounds, id, true, Some(&sha))
+    }
+
+    fn decide(&self, bounds: &Bounds, id: &str, approve: bool, shown: Option<&str>) -> Result<Value, (u16, String)> {
+        decide_at(self, &self.system.root, bounds, id, approve, "ana", shown).map_err(|Refused(code, why)| (code, why))
+    }
+
+    /// How many times the act was made.
+    fn made(&self) -> usize {
+        self.system.asked("POST")
+    }
+
+    fn audit_records(&self) -> Vec<Value> {
+        connectors::audit_recent(&self.server.js, "proposals", 50).unwrap_or_default()
+    }
+
+    fn audit_kinds(&self) -> Vec<String> {
+        self.audit_records().iter().map(|r| r["kind"].as_str().unwrap().to_string()).collect()
+    }
+
+    fn audited(&self, kind: &str) -> Value {
+        let found = self.audit_records().into_iter().find(|r| r["kind"] == kind);
+        found.unwrap_or_else(|| panic!("no {kind}"))
+    }
+
+    fn waited(&self) -> Vec<u64> {
+        std::mem::take(&mut self.system.world.waited.lock().unwrap())
+    }
+
+    /// The record is the only revision its key holds, and nothing raw is in it.
+    fn ended(&self, id: &str, status: &str) {
+        let stored = self.stored(id);
+        assert_eq!(stored.status(), status, "{}", stored.record);
+        assert!(stored.record.get("raw").is_none(), "{}", stored.record);
+        let first = self.records.kv.header_after(id, 0, "None").unwrap().unwrap().0;
+        assert_eq!(first, stored.revision, "{}", stored.record);
+    }
+
+    /// The sweep, once the claim is past its life of one second.
+    fn sweep_after_the_claim(&self, id: &str) {
+        pass();
+        swept_at(self, &short_claim(), &self.stored(id));
+    }
+}
+
+/// Long enough for an age of whole seconds to be past one.
+fn pass() {
+    std::thread::sleep(Duration::from_millis(2100));
+}
+
+fn short_claim() -> Bounds {
+    Bounds { max_age_secs: 2, ..Bounds::default() }
+}
+
+/// An action is past its time at once.
+fn no_wait() -> Bounds {
+    Bounds { action_ttl_secs: 0, ..Bounds::default() }
+}
+
+fn said(events: &mut bus::Subscription) -> Vec<String> {
+    std::iter::from_fn(|| events.next_timeout(Duration::from_millis(200)).ok())
+        .map(|m| serde_json::from_slice::<Value>(&m.data).unwrap()["transition"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn an_action_is_shown_from_nothing() {
+    let parts = json!({"calls": {"service": "close", "args": {}}, "sends": [], "remembers": [],
+        "input": {}, "took": [], "files": []});
+    let record = json!({"id": "p-1-a", "kind": "action", "status": "pending", "author": "mcp", "created_at": 100,
+        "tool": "t", "about": "closes", "version": "v", "trace_id": "0a", "baseline": "b",
+        "payload": {"file": "flows/t.vjs", "other": "Wk3marker"}, "shown": parts,
+        "raw": {"input": "Wk3marker"}, "to_come": "Wk3marker"});
+    let view = shown(record.clone(), &Bounds::default());
+    assert!(!view.to_string().contains("Wk3marker"), "{view}");
+    assert_eq!((&view["tool"], &view["payload"]), (&json!("t"), &json!({"file": "flows/t.vjs"})));
+    assert_eq!((&view["about"], &view["version"], &view["trace_id"]), (&json!("closes"), &json!("v"), &json!("0a")));
+    assert_eq!(view["expires_at"], 1000);
+    assert_eq!(view["change"]["sha256"], card(&record["shown"]).sha256("action", "t").as_str());
+    assert!(view.get("shown").is_none() && view.get("baseline").is_none() && view.get("outcome").is_none());
+    // the same through the one place that shows a proposal, and to a release
+    // that does not know the kind
+    let scrubbed = crate::proposal_shown(record.clone(), &crate::record::shown());
+    assert_eq!(scrubbed["change"], view["change"]);
+    assert!(!scrubbed.to_string().contains("Wk3marker"), "{scrubbed}");
+    let older = proposals::common(record.clone());
+    assert!(!older.to_string().contains("Wk3marker") && older.get("tool").is_none(), "{older}");
+    let mut ended = record;
+    ended["status"] = json!("done");
+    ended["outcome"] = json!({"status": "done"});
+    let view = shown(ended, &Bounds::default());
+    assert!(view.get("expires_at").is_none() && view["outcome"]["status"] == "done", "{view}");
+}
+
+#[test]
+fn an_action_is_looked_at_when_its_time_has_come() {
+    due().push(("p-due-past".into(), 1));
+    due().push(("p-due-later".into(), u64::MAX));
+    let late = come(100);
+    assert!(late.contains(&"p-due-past".to_string()) && !late.contains(&"p-due-later".to_string()));
+    assert!(!come(100).contains(&"p-due-past".to_string()));
+    due().retain(|(id, _)| id != "p-due-later");
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn an_approved_action_is_made_once_and_the_queue_and_the_audit_say_so() {
+    let bench = Bench::new("queue-once");
+    let mut events = bench.server.nc.subscribe("vx.proposals.events").unwrap();
+    let id = bench.asked();
+    let record = bench.record(&id);
+    assert_eq!((&record["status"], &record["author"], &record["tool"]), (&json!("pending"), &json!("mcp"), &json!("t")));
+    assert_eq!(record["payload"]["file"], "flows/action_t.vjs");
+    assert_eq!(record["raw"]["input"]["ticket"], "T1");
+    // the instance that stored it keeps its time
+    let kept = due().iter().find(|(held, _)| *held == id).map(|(_, until)| *until);
+    assert_eq!(kept, Some(record["created_at"].as_u64().unwrap() + 900));
+
+    let answer = bench.approve(&id).unwrap();
+    assert_eq!((&answer["ok"], &answer["proposal"]["status"]), (&json!(true), &json!("done")), "{answer}");
+    assert!(answer.get("recorded").is_none(), "{answer}");
+    assert_eq!(answer["proposal"]["outcome"]["made"], "close");
+    assert_eq!(answer["proposal"]["outcome"]["sent"], json!(["vx.closed"]));
+    assert_eq!(answer["proposal"]["decided_by"], "ana");
+    assert_eq!(bench.made(), 1);
+    bench.ended(&id, "done");
+
+    let running = bench.audited("proposal-running");
+    assert_eq!((&running["actor"], &running["proposal"], &running["tool"]), (&json!("ana"), &json!(id), &json!("t")));
+    assert_eq!(running["diff_sha256"], bench.sha(&id).as_str());
+    assert_eq!(running["calls"]["service"], "close");
+    assert_eq!(running["sends"][0]["subject"], "vx.closed");
+    assert_eq!(running["file"], "flows/action_t.vjs");
+    for part in ["write", "version", "baseline", "remembers", "trace_id", "claimed_on"] {
+        assert!(!running[part].is_null(), "{part}: {running}");
+    }
+    let done = bench.audited("proposal-done");
+    assert_eq!(done["outcome"]["status"], "done");
+    assert_eq!(done["write"], bench.record(&id)["write_id"]);
+    assert_eq!(bench.audit_kinds(), ["proposal-running", "proposal-done"]);
+    assert_eq!(said(&mut events), ["submitted", "done"]);
+
+    let (_, why) = bench.approve(&id).unwrap_err();
+    assert_eq!((why.as_str(), bench.made()), ("proposal already \"done\"", 1));
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn each_step_of_an_approval_can_refuse_and_then_nothing_is_made() {
+    let bench = Bench::new("queue-steps");
+    let id = bench.asked();
+    let pending = |why: &str| assert_eq!((bench.status(&id).as_str(), bench.made()), ("pending", 0), "{why}");
+
+    // the card read
+    for read in [None, Some("z".repeat(64)), Some("0".repeat(63))] {
+        let (_, why) = bench.decide(&bench.bounds, &id, true, read.as_deref()).unwrap_err();
+        assert!(why.contains("diff_sha256"), "{why}");
+        pending(&why);
+    }
+    // a run of the tool
+    bench.secret_unread.set(true);
+    let (code, why) = bench.approve(&id).unwrap_err();
+    assert!(code == 503 && why.starts_with("a secret is unread"), "{code} {why}");
+    pending(&why);
+    bench.secret_unread.set(false);
+    // the audit
+    bench.refuses.set("proposal-running");
+    let (code, why) = bench.approve(&id).unwrap_err();
+    assert!(code == 503 && why.contains("the audit is full"), "{code} {why}");
+    pending(&why);
+    bench.refuses.set("");
+    // the claim
+    bench.records.faults.borrow_mut().push(("running", Fault::Unanswered));
+    let (code, why) = bench.approve(&id).unwrap_err();
+    assert!(code == 503 && why.contains("Nothing was made"), "{code} {why}");
+    pending(&why);
+    bench.records.faults.borrow_mut().push(("running", Fault::Beaten));
+    let (_, why) = bench.approve(&id).unwrap_err();
+    assert!(why.contains("decided elsewhere"), "{why}");
+    assert_eq!((bench.status(&id).as_str(), bench.made()), ("rejected", 0));
+    // the status
+    let (_, why) = bench.approve(&id).unwrap_err();
+    assert_eq!((why.as_str(), bench.made()), ("proposal already \"rejected\"", 0));
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn a_claim_that_took_half_its_life_runs_nothing() {
+    let mut bench = Bench::new("queue-slow");
+    let id = bench.asked();
+    bench.bounds.max_age_secs = 0;
+    let answer = bench.approve(&id).unwrap();
+    assert_eq!((&answer["ok"], bench.made()), (&json!(false), 0), "{answer}");
+    assert!(answer["proposal"]["outcome"]["error"].as_str().unwrap().starts_with("not run"), "{answer}");
+    assert_eq!(answer["proposal"]["outcome"]["not_sent"], json!(["vx.closed"]));
+    bench.ended(&id, "failed");
+    assert_eq!(bench.audit_kinds(), ["proposal-running", "proposal-failed"]);
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn an_action_that_cannot_be_approved_expires_and_nothing_is_made() {
+    let bench = Bench::new("queue-expired");
+    // another card
+    let id = bench.asked();
+    let other = "0".repeat(64);
+    let (_, why) = bench.decide(&bench.bounds, &id, true, Some(&other)).unwrap_err();
+    assert!(why.contains("asked again"), "{why}");
+    bench.ended(&id, "expired");
+    let audit = bench.audited("proposal-expired");
+    assert_eq!(audit["diff_sha256_approved"], other.as_str());
+    assert_eq!(audit["diff_sha256_now"], bench.sha(&id).as_str());
+
+    // a record the run cannot take
+    let id = bench.asked();
+    let stored = bench.stored(&id);
+    let mut record = stored.record.clone();
+    record.as_object_mut().unwrap().remove("about");
+    bench.records.kv.update_answered(&id, &serde_json::to_vec(&record).unwrap(), stored.revision).unwrap();
+    let (_, why) = bench.approve(&id).unwrap_err();
+    assert_eq!(why, "the record of this action lacks about");
+    bench.ended(&id, "expired");
+
+    // past its time, asked to approve or to reject
+    for approve in [true, false] {
+        let id = bench.asked();
+        pass();
+        let sha = bench.sha(&id);
+        let (_, why) = bench.decide(&no_wait(), &id, approve, Some(&sha)).unwrap_err();
+        assert!(why.contains("VEJAS_ACTION_TTL_SECS"), "{why}");
+        bench.ended(&id, "expired");
+    }
+
+    // the tool changed
+    let id = bench.asked();
+    let file = bench.system.root.join("flows/action_t.vjs");
+    let source = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("{source}# changed\n")).unwrap();
+    let (_, why) = bench.approve(&id).unwrap_err();
+    assert_eq!(why, CHANGED);
+    bench.ended(&id, "expired");
+    assert_eq!(bench.made(), 0);
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn a_rejected_action_makes_nothing_and_keeps_nothing_raw() {
+    let bench = Bench::new("queue-rejected");
+    let id = bench.asked();
+    assert_eq!(bench.decide(&bench.bounds, &id, false, None).unwrap()["status"], "rejected");
+    bench.ended(&id, "rejected");
+    assert_eq!(bench.made(), 0);
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn an_outcome_the_audit_or_the_bus_did_not_take_is_still_said() {
+    let bench = Bench::new("queue-outcome");
+    // the audit is not a gate
+    let id = bench.asked();
+    bench.refuses.set("proposal-done");
+    let answer = bench.approve(&id).unwrap();
+    assert_eq!((&answer["ok"], &answer["proposal"]["audit"]), (&json!(true), &json!("refused: the audit is full")));
+    assert_eq!(bench.waited(), [1, 2, 4, 8, 15]);
+    bench.ended(&id, "done");
+    bench.refuses.set("");
+
+    let run = |faults: &[Fault]| {
+        let id = bench.asked();
+        bench.records.faults.borrow_mut().extend(faults.iter().map(|&fault| ("done", fault)));
+        (bench.approve(&id).unwrap(), id)
+    };
+    let (answer, id) = run(&[Fault::Unanswered, Fault::Unanswered]);
+    assert!(answer.get("recorded").is_none(), "{answer}");
+    assert_eq!(bench.waited(), [1, 2]);
+    bench.ended(&id, "done");
+    // its own write, known
+    let (answer, id) = run(&[Fault::Lost]);
+    assert!(answer.get("recorded").is_none() && bench.waited().is_empty(), "{answer}");
+    bench.ended(&id, "done");
+    // no answer at all
+    let (answer, id) = run(&[Fault::Unanswered; 6]);
+    assert!(answer["recorded"].as_str().unwrap().contains("did not answer"), "{answer}");
+    assert_eq!((&answer["ok"], &answer["proposal"]["outcome"]["status"]), (&json!(true), &json!("done")));
+    assert_eq!(bench.status(&id), "running");
+    // another moved it first
+    let (answer, id) = run(&[Fault::Beaten]);
+    assert!(answer["recorded"].as_str().unwrap().contains("decided elsewhere"), "{answer}");
+    assert_eq!(answer["proposal"]["outcome"]["made"], "close");
+    assert_eq!(bench.status(&id), "rejected");
+    assert_eq!(bench.made(), 5);
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn an_instance_that_dies_between_two_steps_makes_nothing_twice() {
+    let bench = Bench::new("queue-dies");
+    let dies = |id: &str| assert!(catch_unwind(AssertUnwindSafe(|| bench.approve(id))).is_err());
+    let at = |id: &str| (bench.status(id), bench.made());
+    let given_up = |id: &str, made: usize| {
+        assert_eq!(at(id), ("running".to_string(), made));
+        assert_eq!(bench.approve(id).unwrap_err().1, "proposal already \"running\"");
+        bench.sweep_after_the_claim(id);
+        bench.ended(id, "unknown");
+        assert!(bench.record(id)["reason"].as_str().unwrap().contains("nothing runs it again"));
+        assert_eq!(bench.approve(id).unwrap_err().1, "proposal already \"unknown\"");
+        assert_eq!(bench.made(), made);
+    };
+    // audited, and the claim not made: it waits still
+    let id = bench.asked();
+    bench.dies_at.set("proposal-running");
+    dies(&id);
+    bench.dies_at.set("");
+    assert_eq!(at(&id), ("pending".to_string(), 0));
+    bench.records.faults.borrow_mut().push(("running", Fault::DiesBefore));
+    dies(&id);
+    assert_eq!(at(&id), ("pending".to_string(), 0));
+    // claimed, not run
+    bench.records.faults.borrow_mut().push(("running", Fault::DiesAfter));
+    dies(&id);
+    given_up(&id, 0);
+    let unknown = bench.audited("proposal-unknown");
+    assert_eq!((&unknown["actor"], &unknown["write"]), (&json!("sweep"), &bench.record(&id)["write_id"]));
+    // run, its outcome audited and the instance gone
+    let id = bench.asked();
+    bench.dies_at.set("proposal-done");
+    dies(&id);
+    bench.dies_at.set("");
+    given_up(&id, 1);
+    let id = bench.asked();
+    bench.records.faults.borrow_mut().push(("done", Fault::DiesBefore));
+    dies(&id);
+    given_up(&id, 2);
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn the_sweep_moves_an_action_once_and_audits_it_first() {
+    let bench = Bench::new("queue-sweep");
+    let id = bench.asked();
+    bench.records.faults.borrow_mut().push(("running", Fault::DiesAfter));
+    assert!(catch_unwind(AssertUnwindSafe(|| bench.approve(&id))).is_err());
+    // within the claim's life it runs on
+    swept_at(&bench, &bench.bounds, &bench.stored(&id));
+    assert_eq!(bench.status(&id), "running");
+    bench.refuses.set("proposal-unknown");
+    bench.sweep_after_the_claim(&id);
+    assert_eq!(bench.status(&id), "running");
+    bench.refuses.set("");
+    // two instances read it, one moves it
+    let mut events = bench.server.nc.subscribe("vx.proposals.events").unwrap();
+    let stale = bench.stored(&id);
+    swept_at(&bench, &short_claim(), &stale);
+    swept_at(&bench, &short_claim(), &stale);
+    bench.ended(&id, "unknown");
+    assert_eq!(said(&mut events), ["unknown"]);
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn a_pending_action_expires_when_it_is_listed_or_swept() {
+    let bench = Bench::new("queue-listed");
+    let (store, js, root) = (&bench.records.kv, &bench.server.js, &bench.system.root);
+    let listed = |bounds: &Bounds, id: &str| crate::reconcile(store, js, root, bounds, bench.stored(id));
+
+    let id = bench.asked();
+    pass();
+    assert_eq!(listed(&bench.bounds, &id)["status"], "pending");
+    crate::sweep_queue(store, js, root, &bench.bounds);
+    assert_eq!(bench.status(&id), "pending");
+    assert_eq!(listed(&no_wait(), &id)["status"], "expired");
+    bench.ended(&id, "expired");
+
+    let id = bench.asked();
+    pass();
+    crate::sweep_queue(store, js, root, &no_wait());
+    bench.ended(&id, "expired");
+    // as an action, not as a change past its wait
+    assert!(bench.record(&id)["reason"].as_str().unwrap().contains("VEJAS_ACTION_TTL_SECS"));
+
+    let id = bench.asked();
+    std::fs::write(root.join("flows/action_t.vjs"), "tool \"t\"\nrespond 200 {}\n").unwrap();
+    assert_eq!(listed(&bench.bounds, &id)["status"], "expired");
+    bench.ended(&id, "expired");
+    assert_eq!(bench.record(&id)["reason"], CHANGED);
+}
