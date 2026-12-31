@@ -705,7 +705,8 @@ check(page.actionAnswer(card, {proposal: {status: 'running', outcome: {status: '
 // what ended badly, for who has not seen it
 const failed = {...card, id: 'p-bad', status: 'failed', decided_at: at - 60, decided_by: 'ann', outcome: cases[1][1]};
 const fine = {...card, id: 'p-fine', status: 'done', decided_at: at - 60, outcome: cases[0][1]};
-page.S.proposals = [failed, fine];
+// listed after more than the list holds of the others
+page.S.proposals = [...[1, 2, 3, 4, 5, 6, 7, 8].map(n => ({...fine, id: `p-fine${n}`})), failed];
 el = pill();
 page.renderReviewCount();
 check(!el.hidden && el.textContent === '!' && el.attrs['aria-label'] === 'An action failed, or its end is not known',
