@@ -36,7 +36,8 @@ impl From<Connection> for Stream {
 }
 
 impl Stream {
-    /// Vejas patch: the socket's timeouts (a no-op over TLS).
+    /// Vejas patch: the socket's timeouts. Over TLS the socket under the
+    /// stream sets them (ssl/rustls.rs); a no-op over OpenSSL.
     fn set_read_timeout(&self, t: Duration) {
         match self {
             Stream::Http(c) => c.set_read_timeout(t),
@@ -54,13 +55,19 @@ impl Stream {
     }
 
     /// Vejas patch: what the socket still holds of what was written to it;
-    /// None over TLS, where the bytes written are not the bytes sent.
+    /// None over TLS, where the socket under the stream asks for itself.
     fn unsent(&self) -> Option<u64> {
         match self {
             Stream::Http(c) => c.unsent(),
             #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
             Stream::Https(_) => None,
         }
+    }
+
+    /// Vejas patch: the clock is applied to the socket under the stream, to
+    /// the bytes that cross it, not to what is given to the stream.
+    fn clocked_below(&self) -> bool {
+        cfg!(feature = "ssl-rustls") && self.secure()
     }
 
     fn secure(&self) -> bool {
@@ -139,9 +146,11 @@ const MIN_WRITE_RATE: u64 = 16 * 1024;
 /// however it is spread. What has left is what was written, less what the
 /// socket still holds (`Connection::unsent`), so a client that takes nothing
 /// in gets the timeout, however much the server's kernel took. Where the
-/// socket does not say what it holds (over TLS, or off Linux), what was
-/// written counts. Each read and write also waits at most the timeout. Over
-/// TLS, only the socket's own timeouts apply.
+/// socket does not say what it holds (off Linux), what was written counts.
+/// Each read and write also waits at most the timeout. Over TLS the same
+/// clock holds the socket under the stream, and counts its bytes
+/// (ssl/rustls.rs); over OpenSSL, nothing applies but what was set when the
+/// connection was accepted.
 pub(crate) struct Clock {
     base: Instant,
     timeout: Option<Duration>,
@@ -216,7 +225,7 @@ impl Clock {
     }
 
     /// What a read may still wait; past the deadline, `TimedOut`.
-    fn read_budget(&self) -> IoResult<Option<Duration>> {
+    pub(crate) fn read_budget(&self) -> IoResult<Option<Duration>> {
         let left = match self.at(self.read_by.load(Ordering::SeqCst)) {
             Some(by) => match by.checked_duration_since(Instant::now()) {
                 Some(left) if !left.is_zero() => Some(left),
@@ -233,7 +242,7 @@ impl Clock {
 
     /// What a write may still wait; past the allowance, `TimedOut`. `unsent`
     /// asks the socket what it still holds of what was written to it.
-    fn write_budget(&self, unsent: impl FnOnce() -> Option<u64>) -> IoResult<Option<Duration>> {
+    pub(crate) fn write_budget(&self, unsent: impl FnOnce() -> Option<u64>) -> IoResult<Option<Duration>> {
         let timeout = match self.timeout {
             Some(t) => t,
             None => return Ok(None),
@@ -262,6 +271,13 @@ impl Clock {
             None if by.is_none() => Ok(Some(timeout)),
             _ => Err(IoError::new(ErrorKind::TimedOut, "write deadline passed")),
         }
+    }
+}
+
+impl Clock {
+    /// Bytes of the write in progress that the socket took.
+    pub(crate) fn wrote(&self, n: usize) {
+        self.written.fetch_add(n as u64, Ordering::SeqCst);
     }
 }
 
@@ -356,15 +372,15 @@ impl Read for RefinedTcpStream {
 
 impl Write for RefinedTcpStream {
     fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
-        if let Some(clock) = &self.clock {
+        if let Some(clock) = self.clock.as_ref().filter(|_| !self.stream.clocked_below()) {
             let stream = &self.stream;
             if let Some(wait) = clock.write_budget(|| stream.unsent())? {
                 self.stream.set_write_timeout(wait);
             }
         }
         let n = self.stream.write(buf).map_err(timed_out)?;
-        if let Some(clock) = &self.clock {
-            clock.written.fetch_add(n as u64, Ordering::SeqCst);
+        if let Some(clock) = self.clock.as_ref().filter(|_| !self.stream.clocked_below()) {
+            clock.wrote(n);
         }
         Ok(n)
     }

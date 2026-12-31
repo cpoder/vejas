@@ -129,6 +129,25 @@ impl Connection {
         }
     }
 
+    /// Vejas patch: the socket's blocking mode.
+    #[cfg(feature = "ssl-rustls")]
+    pub(crate) fn set_nonblocking(&self, on: bool) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_nonblocking(on),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_nonblocking(on),
+        }
+    }
+
+    /// Vejas patch: what is written leaves at once, and does not wait for the
+    /// client to acknowledge what left before.
+    #[cfg(feature = "ssl-rustls")]
+    pub(crate) fn set_nodelay(&self) {
+        if let Self::Tcp(s) = self {
+            s.set_nodelay(true).ok();
+        }
+    }
+
     /// Vejas patch: the read and write timeouts of the socket.
     pub(crate) fn set_timeouts(&self, timeout: Option<std::time::Duration>) {
         match self {

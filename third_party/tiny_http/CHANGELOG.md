@@ -1,5 +1,9 @@
 # Changes
 
+## 0.12.0, Vejas patch
+* The `ssl-rustls` module is upstream 0.12.2's, on rustls 0.23, with the
+  listener's limits held over TLS (README.md, "TLS").
+
 ## 0.12.0
 * Bumped the minimum compiler version tested by CI to 1.56 - this is necessary due to an increasing number of dependencies
   introducing Cargo manifest features only supported on newer versions of Rust.

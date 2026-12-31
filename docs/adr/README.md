@@ -59,6 +59,7 @@ the old one.
 | [0047](0047-where-a-unit-starts.md) | Where a unit starts: a new one with what comes next, a renamed one where it stopped | Accepted |
 | [0048](0048-the-reads-take-a-credential.md) | The reads take a credential of their own, `VEJAS_READ_TOKEN` | Accepted |
 | [0049](0049-the-clients-of-the-api-flows-have-a-key-each.md) | The clients of the API flows have a key each | Accepted |
+| [0050](0050-the-runtime-serves-tls.md) | The runtime serves TLS from a certificate and its key | Accepted |
 
 ## Template
 
