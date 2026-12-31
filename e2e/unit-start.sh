@@ -301,6 +301,8 @@ VEJAS_SECRET_LATE_KEY=k start_runtime "$R" "$PORT" "$S/rt.log"; RT=$STARTED
 sent late "a secret set, then a restart"
 
 echo "U10 the runtime killed in the middle of a rename"
+# the second runtime still runs the former name: it would run what comes too
+kill "$RT2"; wait "$RT2" 2>/dev/null; RT2=""
 rm "$R/connectors/late.vjs" "$R/connectors/bad.vjs"; mkdir "$S/cut"; echo '[]' > "$S/cut/rules.json"
 python3 e2e/nats-proxy.py "$S/cut" "$NPORT" 2> "$S/cut/log" & PX=$!
 for _ in $(seq 100); do [ -s "$S/cut/port" ] && break; sleep 0.1; done
