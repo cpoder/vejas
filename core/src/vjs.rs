@@ -27,7 +27,7 @@
 // service starts with exactly its named arguments as pipeline and returns
 // its whole final pipeline.
 
-use crate::tool_reach::{reads_claim, Files};
+use crate::tool_reach::{reads_claim, Files, Snapshot};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -38,6 +38,8 @@ use vejas_connector::pull::subject_matches;
 use vejas_connector::subject;
 
 mod numbers;
+#[cfg(test)]
+pub(crate) mod tool_tests;
 use numbers::num;
 
 // ───────────────────────────── lexer ─────────────────────────────
@@ -3048,7 +3050,9 @@ impl Program {
     /// (fail-closed — the operator adds the token); resolving invoked services
     /// transitively to un-gate those is a later refinement. Exhaustive matches
     /// (no `_`) so a new Stmt/Expr variant fails to compile here rather than
-    /// silently escaping the gate.
+    /// silently escaping the gate. What acts is named in two more places:
+    /// `tool_reach`, which judges a tool before its run, and the engine of a
+    /// tool that reads (`Calls::Reads`), which refuses it during the run.
     pub fn writes_bus(&self) -> bool {
         let mut writes = false;
         walk(&self.stmts, &mut |node| {
@@ -3338,6 +3342,9 @@ pub struct Engine {
     /// What each package's manifest exports, or why it refuses the package.
     exports: HashMap<String, Result<Option<Vec<String>>, String>>,
     secrets: Arc<dyn crate::secrets::SecretStore>,
+    /// What resolves the settings of a declaration: `secrets`, except for a
+    /// tool that reads, whose code reads placeholders.
+    declared: Arc<dyn crate::secrets::SecretStore>,
     /// Where the services and the manifests are read.
     pub(crate) files: Files,
     depth: usize,
@@ -3352,8 +3359,8 @@ pub struct Engine {
     /// The service whose statements are running, for `steps`; None in the
     /// flow itself.
     in_service: Option<Arc<str>>,
-    /// Whether an invoke of a service that answers reaches its system: never
-    /// in a run that is shown (ADR-0032).
+    /// Which invokes of a service that answers reach its system (ADR-0032,
+    /// ADR-0045), and whether the run may act.
     calls: Calls,
     /// Why a call of the last run got no answer: what its message does next.
     failure: Option<crate::connectors::answer::Failure>,
@@ -3536,6 +3543,14 @@ enum Calls {
     /// A run that is shown (a preview, a replay, the canary): it reads the
     /// answers recorded with the event, and calls nothing.
     Shown,
+    /// The run of a tool that only reads (ADR-0045): it calls the services
+    /// that hold `READS = true`, `left` times more, and nothing in it acts.
+    Reads { left: u32 },
+}
+
+/// The most calls of a system the run of a tool that only reads makes.
+fn tool_calls_max() -> u32 {
+    u32::try_from(vejas_connector::environment::number("VEJAS_TOOL_CALLS_MAX")).unwrap_or(u32::MAX)
 }
 
 /// A service as the engine runs it: its statements, and the version of the
@@ -3562,6 +3577,8 @@ struct Declared {
     config: crate::connectors::Config,
     /// Every setting the declaration names, resolved or not.
     settings: Vec<String>,
+    /// Whether the declaration holds `READS = true`.
+    reads: bool,
     /// Its URL, when the declaration writes it as a literal.
     url: Option<String>,
 }
@@ -3830,6 +3847,18 @@ impl Engine {
         engine.calls = Calls::Shown;
         engine
     }
+    /// An engine for the run of a tool that only reads, on the files it was
+    /// checked on: its calls are made, `secret()` yields a placeholder as in a
+    /// shown run, and the settings of a declaration resolve with the store.
+    pub(crate) fn of_tool(project_root: PathBuf, caller_pkg: String, snapshot: Arc<Snapshot>) -> Self {
+        let store = crate::secrets::default_store();
+        let shown = crate::secrets::RedactedStore::new(store.clone());
+        let mut engine = Self::with_secrets(project_root, caller_pkg, Arc::new(shown));
+        engine.declared = store;
+        engine.files = Files::Checked(snapshot);
+        engine.calls = Calls::Reads { left: tool_calls_max() };
+        engine
+    }
     pub fn with_secrets(
         project_root: PathBuf,
         caller_pkg: String,
@@ -3840,6 +3869,7 @@ impl Engine {
             caller_pkg,
             cache: HashMap::new(),
             exports: HashMap::new(),
+            declared: secrets.clone(),
             secrets,
             files: Files::Disk,
             depth: 0,
@@ -3884,6 +3914,15 @@ impl Engine {
     pub fn spent(&self) -> u64 {
         self.meter.spent()
     }
+    /// Under a tool that only reads, `what` ends the run, and no `catch` takes
+    /// it: `tool_reach` judged that the tool does not reach it, and the engine
+    /// holds that by itself.
+    fn only_reads(&mut self, what: impl std::fmt::Display) -> Result<(), String> {
+        match self.calls {
+            Calls::Reads { .. } => Err(self.meter.refuse(format!("this tool only reads: {what} is refused"))),
+            Calls::Made | Calls::Shown => Ok(()),
+        }
+    }
     /// Call a service that answers (ADR-0032), carrying the trace of `hop`, the
     /// invoke's span, or else of the run. A run that is shown calls nothing: it
     /// says which arguments the service does not take, if any, and otherwise
@@ -3919,6 +3958,17 @@ impl Engine {
             let error = failure.error.clone();
             self.failure = Some(failure);
             return Err(error);
+        }
+        if let Calls::Reads { left } = self.calls {
+            if !declared.reads {
+                self.only_reads(format_args!("the call of {name}, which does not hold READS = true,"))?;
+            }
+            let Some(left) = left.checked_sub(1) else {
+                let max = tool_calls_max();
+                let why = format!("a tool's run makes {max} calls of a system at most (VEJAS_TOOL_CALLS_MAX): {name} is not called");
+                return Err(self.meter.refuse(why));
+            };
+            self.calls = Calls::Reads { left };
         }
         self.called = true;
         let trace = hop.map(|hop| hop.context()).or_else(|| self.carried.clone());
@@ -3959,7 +4009,8 @@ impl Engine {
     /// Whether the flow's runs remembered `key`. A run that is shown reads no
     /// state: a key is new to it.
     fn seen(&mut self, key: &str) -> Result<bool, String> {
-        if self.calls == Calls::Shown {
+        // a tool that remembers is not one that reads, so it reads no memory
+        if matches!(self.calls, Calls::Shown | Calls::Reads { .. }) {
             return Ok(false);
         }
         let memory = self.memory.as_ref().ok_or("seen() reads what a flow on the bus or an api flow remembered: this run has no memory")?;
@@ -4347,7 +4398,7 @@ impl Engine {
 
     fn load(&mut self, pkg: &str, svc: &str, key: &str) -> Result<Arc<Service>, String> {
         let (src, prog) = self.source_of(pkg, svc, key)?;
-        if self.calls == Calls::Made {
+        if self.calls != Calls::Shown {
             if let Some(Err(why)) = prog.driver.as_ref().and_then(|_| reads_claim(&prog)) {
                 said_once(format!("[vejas] service {key}: {why}"));
             }
@@ -4361,9 +4412,9 @@ impl Engine {
                 // is shown calls nothing, so it resolves nothing either.
                 let config = match self.calls {
                     Calls::Shown => Map::new(),
-                    Calls::Made => {
+                    Calls::Made | Calls::Reads { .. } => {
                         let mut resolving =
-                            Engine::with_secrets(self.project_root.clone(), pkg.to_string(), self.secrets.clone());
+                            Engine::with_secrets(self.project_root.clone(), pkg.to_string(), self.declared.clone());
                         // on the meter of the run that invokes
                         std::mem::swap(&mut self.meter, &mut resolving.meter);
                         let settings = run_on(&prog, &Value::Object(Map::new()), Map::new(), &mut resolving);
@@ -4389,6 +4440,7 @@ impl Engine {
                     }
                 };
                 Some(Declared {
+                    reads: matches!(reads_claim(&prog), Some(Ok(()))),
                     driver: Arc::from(driver.as_str()),
                     config: crate::connectors::Config(config),
                     settings,
@@ -4986,6 +5038,7 @@ fn exec_stmt(stmt: &Stmt, line: u32, step: Option<u64>, ctx: &mut Ctx, engine: &
             other => return Err(not_a_list("for", &format!("one {var} alone"), list, iter, &other)),
         },
         Stmt::Emit(subj, payload, options, named) => {
+            engine.only_reads("emit")?;
             let s = match eval(subj, ctx, engine)? {
                 Value::String(s) => s,
                 other => return Err(format!("emit subject must be a string, got {}", told(Some(subj), &other))),
@@ -5029,6 +5082,7 @@ fn exec_stmt(stmt: &Stmt, line: u32, step: Option<u64>, ctx: &mut Ctx, engine: &
             }
         }
         Stmt::Remember(key, window) => {
+            engine.only_reads("remember")?;
             engine.in_time("remember")?;
             let key = eval(key, ctx, engine)?;
             let key = key_of(key, "remember", &mut engine.meter)?;
