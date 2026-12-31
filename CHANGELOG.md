@@ -29,6 +29,14 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   a wrong file as refused. See
   [who may call](https://vejas.dev/docs/guides/expose-an-api.html#who-may-call)
   and ADR-0049.
+- **Tokens of an identity provider on the API's routes.** In the file of
+  clients, `@tokens` names a provider (`issuer`, `audience`, `keys`) and a client
+  says with `token` which claims are its own. An `RS256` or `ES256` token of the
+  provider then opens that client's routes, and nothing else. The metric
+  `vejas_api_token_keys_read_timestamp_seconds` says when the provider's keys
+  were last read. See
+  [with an identity provider](https://vejas.dev/docs/guides/expose-an-api.html#with-an-identity-provider)
+  and ADR-0051.
 - **The runtime says whether a tool only reads** (ADR-0045).
   `vejas-runtime check` prints a line for each flow's tool, `tools/list` gives
   `annotations.readOnlyHint`, and a service of `http-rpc` that says
