@@ -25,13 +25,19 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   MQTT session follow the file (ADR-0047). `GET /topology` gives each
   connector's `place`, the name under which they are kept. Upgrade first and
   rename after; a release before this one knows a source by its file's name
-  alone.
+  alone. Two sources that run on one instance and whose names read alike to a
+  lease or an MQTT session (`:`, `.`, `-` and `_` are one there) share a turn:
+  a file renamed there starts at a place of its own, and the log names two
+  that share one.
 - **A rule with state keeps what it holds as its file is renamed**, and as a
   comment or a blank line is added to it: a half-made sequence, a window, a
   join. It takes a `place` as a source does, and its snapshots, its lease and
   the ids of its alerts are under it. A rule whose text and name change at once
   is new. A NATS allow-list for a rule with state now lets it read and write the
   key `places` of `<stream>_OFFSETS`.
+- A replayed letter is deleted without the server writing over it first, and a
+  replay of many letters is far quicker. A letter discarded one by one is
+  still written over.
 - `kafka-in` says where it starts at a first start on a topic, and `mqtt-in`
   says when the broker has no session for it.
 - A run of a rule whose alerts the bus did not confirm counts in

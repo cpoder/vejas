@@ -2,13 +2,14 @@
 //! the bus keeps it, and who has a place now.
 
 use std::collections::btree_map::Entry;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use vejas_connector::dlq::dlq_unit_token;
 use vejas_connector::durable;
 use vejas_connector::names;
 use vejas_connector::offsets::open_offset_store;
@@ -60,6 +61,8 @@ pub(crate) struct Files {
 struct Load {
     /// Of each file, its unit's name and the digest of its text.
     given: BTreeMap<String, String>,
+    /// Those of them with a name that is shorter than their place.
+    alone: BTreeSet<String>,
     /// Whether `record` holds the places of `given`.
     is_known: bool,
     /// The record as this process last knew it.
@@ -73,7 +76,7 @@ pub(crate) static FILES: Files = Files::new();
 
 impl Files {
     const fn new() -> Files {
-        let load = Load { given: BTreeMap::new(), is_known: false, record: Vec::new(), after: BTreeMap::new() };
+        let load = Load { given: BTreeMap::new(), alone: BTreeSet::new(), is_known: false, record: Vec::new(), after: BTreeMap::new() };
         Files { load: Mutex::new(load), asks: Mutex::new(()) }
     }
 
@@ -83,10 +86,10 @@ impl Files {
 
     /// A load gives these files, sinks and files that do not run too. Nothing
     /// is asked of the bus: the first unit that needs its place does it.
-    pub(crate) fn given(&self, given: BTreeMap<String, String>) {
+    pub(crate) fn given(&self, given: BTreeMap<String, String>, alone: BTreeSet<String>) {
         let mut load = self.load();
-        if load.given != given {
-            (load.given, load.is_known) = (given, false);
+        if load.given != given || load.alone != alone {
+            (load.given, load.alone, load.is_known) = (given, alone, false);
         }
     }
 
@@ -106,11 +109,14 @@ impl Files {
         };
         let mut load = self.load();
         if !load.is_known && load.given.contains_key(name) {
-            let (given, last) = (load.given.clone(), load.record.clone());
+            let (given, alone, last) = (load.given.clone(), load.alone.clone(), load.record.clone());
             drop(load);
-            let (before, record) = recorded(js, &given, &last)?;
+            let (before, record) = recorded(js, &given, &alone, &last)?;
             load = self.load();
-            load.is_known = load.given == given;
+            load.is_known = load.given == given && load.alone == alone;
+            if load.is_known {
+                alike(&record, &alone).iter().for_each(|line| eprintln!("{line}"));
+            }
             load.after = renamed(&before, &record);
             load.record = record;
         }
@@ -139,6 +145,20 @@ impl Load {
     }
 }
 
+/// What the log says of each two files of `alone` whose places read alike: a
+/// lease and an MQTT session fold `:`, `.`, `-` and `_`.
+fn alike(record: &[Ran], alone: &BTreeSet<String>) -> Vec<String> {
+    let mut of: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    let mut said = Vec::new();
+    for ran in record.iter().filter(|ran| ran.gone.is_none() && alone.contains(&ran.name)) {
+        let before = of.entry(dlq_unit_token(&ran.place)).or_default();
+        let line = |one: &&str| format!("[{one}] its name reads like {} where a unit has a shorter one (its lease, its MQTT session): one of the two waits, or its broker closes it. Give one another name.", ran.name);
+        said.extend(before.iter().map(line));
+        before.push(&ran.name);
+    }
+    said
+}
+
 /// Of the files that `after` gives, those at a place where another name ran
 /// last in `before`, with that name.
 fn renamed(before: &[Ran], after: &[Ran]) -> BTreeMap<String, String> {
@@ -153,7 +173,7 @@ fn renamed(before: &[Ran], after: &[Ran]) -> BTreeMap<String, String> {
 ///
 /// A bus that refuses the bucket holds no record: each file has the place of
 /// its name. One that refuses the write has given the places all the same.
-fn recorded(js: &JetStream, given: &BTreeMap<String, String>, last: &[Ran]) -> Result<(Vec<Ran>, Vec<Ran>), String> {
+fn recorded(js: &JetStream, given: &BTreeMap<String, String>, alone: &BTreeSet<String>, last: &[Ran]) -> Result<(Vec<Ran>, Vec<Ran>), String> {
     let bucket = &names::here().offsets;
     let began = Instant::now();
     let may_not = || js.refuses(bucket, KEY, began);
@@ -166,7 +186,7 @@ fn recorded(js: &JetStream, given: &BTreeMap<String, String>, last: &[Ran]) -> R
                 let has_none = matches!(js.stream_state_if_any(&format!("KV_{bucket}")), Ok(None));
                 let Some(no) = may_not().or(has_none.then(|| why.clone())) else { return Err(why) };
                 unkept(&no);
-                return Ok((Vec::new(), places(&[], given)));
+                return Ok((Vec::new(), places(&[], given, alone)));
             }
         };
         let revision = entry.as_ref().map(|entry| entry.revision);
@@ -176,7 +196,7 @@ fn recorded(js: &JetStream, given: &BTreeMap<String, String>, last: &[Ran]) -> R
             })?,
             None => last.to_vec(),
         };
-        let after = places(&before, given);
+        let after = places(&before, given, alone);
         if revision.is_some() && after == before {
             return Ok((before, after));
         }
@@ -264,10 +284,30 @@ pub(crate) mod tests {
         assert_eq!(digest("# on\ndriver \"timer\"\n").len(), 16);
     }
 
+    fn names(of: &[(&str, &str)]) -> BTreeSet<String> {
+        of.iter().map(|(name, _)| name.to_string()).collect()
+    }
+
+    /// As where each file has a name shorter than its place.
+    fn places(record: &[Ran], given: &BTreeMap<String, String>) -> Vec<Ran> {
+        super::places(record, given, &given.keys().cloned().collect())
+    }
+
+    #[test]
+    fn two_places_that_read_alike_are_said_once() {
+        let of = |all: &[(&str, &str)], alone: &[(&str, &str)]| alike(&places(&[], &files(all)), &names(alone));
+        let all = [("connector:shop-in", "1"), ("connector:shop:in", "2"), ("detect:shop-in", "3")];
+        assert_eq!(of(&all, &all), ["[connector:shop-in] its name reads like connector:shop:in where a unit has a shorter one (its lease, its MQTT session): one of the two waits, or its broker closes it. Give one another name."]);
+        let three = [("connector:a-b", "1"), ("connector:a_b", "2"), ("connector:a.b", "3")];
+        assert_eq!(of(&three, &three).len(), 3, "each pair");
+        // both have to have such a name
+        assert_eq!(of(&three, &three[..1]), [""; 0]);
+    }
+
     /// The place of each of `given`, which an instance loads: `name place`, and
     /// ` after x` where it is told.
     fn loads(instance: &Files, js: &JetStream, given: &[(&str, &str)]) -> Vec<String> {
-        instance.given(files(given));
+        instance.given(files(given), names(given));
         let said = |name: &str| {
             let place = instance.place(js, name, || true).unwrap().unwrap();
             format!("{name} {}{}", place.name, place.after.map_or(String::new(), |after| format!(" after {after}")))
@@ -311,8 +351,17 @@ pub(crate) mod tests {
         // a value that is no record
         open_offset_store(js).unwrap().put(KEY, "{}").unwrap();
         assert!(Files::new().place(js, "e", || true).is_ok(), "nothing asked");
-        two.given(files(&[("a", "9")]));
+        two.given(files(&[("a", "9")]), names(&[("a", "9")]));
         assert!(two.place(js, "a", || true).unwrap_err().contains("not the record"));
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_rename_brings_no_file_to_share_a_turn() {
+        let server = Server::start();
+        let (js, one) = (&server.js, Files::new());
+        assert_eq!(loads(&one, js, &[("connector:a-b", "1"), ("connector:a_b", "2")]), ["connector:a-b connector:a-b", "connector:a_b connector:a_b"]);
+        assert_eq!(loads(&one, js, &[("connector:a-b", "1"), ("connector:c", "2")]), ["connector:a-b connector:a-b", "connector:c connector:c"]);
     }
 
     /// Two instances with other files load at once: the record is that of one
@@ -383,7 +432,7 @@ pub(crate) mod tests {
         assert_eq!(loads(&Files::new(), &full, &[("b", "1")]), ["b b"]);
         let (away, one) = (user("all"), Files::new());
         drop(server);
-        one.given(files(&[("b", "1")]));
+        one.given(files(&[("b", "1")]), names(&[("b", "1")]));
         assert!(one.place(&away, "b", || true).is_err());
     }
 
