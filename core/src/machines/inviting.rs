@@ -6,6 +6,7 @@
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
@@ -25,6 +26,22 @@ use super::status::Runtime;
 const SILENT: Duration = Duration::from_secs(60);
 /// When a person is told what can keep a machine from coming.
 const LATE: Duration = Duration::from_secs(60);
+
+/// What an `invite` that is stopped leaves to be done. The handler of Ctrl+C
+/// reads it from a thread of its own, hence the lock.
+static LEFT: Mutex<String> = Mutex::new(String::new());
+
+/// The last words of an `invite` that is stopped.
+pub(crate) fn stopped() -> String {
+    format!("stopped: the invitation serves nobody now{}", LEFT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+}
+
+/// Say from now on that the machine `lost` is still to be forgotten, or, with
+/// none, that nothing is.
+fn leaves(lost: Option<&str>) {
+    let left = lost.map(|lost| format!(". {lost} is not forgotten yet: `vejas-runtime cluster status` says what to do"));
+    *LEFT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = left.unwrap_or_default();
+}
 
 /// What `cluster invite` is asked.
 #[derive(Debug, PartialEq)]
@@ -175,6 +192,7 @@ impl Serving<'_> {
     fn replaces(&mut self, lost: &str, only: &[String], folder: &Folder) -> Result<(), String> {
         let (name, mut back) = (self.name, false);
         let accepted = |kept: &str| only.iter().any(|said| said == kept);
+        leaves(Some(lost));
         self.until(
             || match forgetting::step(folder, lost, Some(name), &accepted) {
                 Step::Forgotten => Ok(()),
@@ -187,6 +205,7 @@ impl Serving<'_> {
             &format!("{lost} is not forgotten"),
             |why| format!("{lost} is not forgotten yet: {why}"),
         )?;
+        leaves(None);
         println!("{}", if back { stays(lost) } else { format!("{lost} is forgotten: its copies go to {name}") });
         Ok(())
     }

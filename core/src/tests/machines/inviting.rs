@@ -52,6 +52,16 @@ fn a_successor_and_what_it_cannot_have_are_said_first() {
 }
 
 #[test]
+fn an_invite_that_is_stopped_says_what_it_leaves() {
+    let plain = "stopped: the invitation serves nobody now";
+    assert_eq!(stopped(), plain);
+    leaves(Some("m2"));
+    assert_eq!(stopped(), format!("{plain}. m2 is not forgotten yet: `vejas-runtime cluster status` says what to do"));
+    leaves(None);
+    assert_eq!(stopped(), plain);
+}
+
+#[test]
 fn a_time_is_written_as_a_person_says_it() {
     for (minutes, written) in [(1, "1 minute"), (15, "15 minutes"), (60, "1 hour"), (90, "90 minutes"), (120, "2 hours"), (1440, "24 hours")] {
         assert_eq!(lasting(Duration::from_secs(minutes * 60)), written);

@@ -64,12 +64,17 @@ impl Forget {
             Leaving::Up => return Err(up(name)),
             Leaving::Unknown => return Err(format!("the bus knows no machine {name}, only {}", seen.names())),
         }
+        let highest = seen.highest(name);
         let (since, mut last) = (Instant::now(), String::new());
         while since.elapsed() < WITHIN {
             match step(&folder, name, None, &accepted) {
                 Step::Forgotten => {
                     println!("{name} is forgotten.\n");
-                    return asking::status(&self.dir);
+                    let ended = asking::status(&self.dir);
+                    if highest {
+                        println!("{}", again(name));
+                    }
+                    return ended;
                 }
                 Step::Up => return Err(up(name)),
                 Step::Waits(why) => last = why,
@@ -82,6 +87,12 @@ impl Forget {
 
 fn up(name: &str) -> String {
     format!("{name} is up. If it is to go, there first: `docker compose down`")
+}
+
+/// What is said when the machine of the highest number is forgotten: the next
+/// new machine is given its name.
+fn again(name: &str) -> String {
+    format!("If {name} is started again, it comes back as one more machine: remove its folder there before another machine gets its name.")
 }
 
 #[cfg(test)]

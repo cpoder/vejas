@@ -194,6 +194,13 @@ fn a_new_machine_has_a_name_that_none_had() {
 }
 
 #[test]
+fn the_name_of_the_highest_number_is_given_again_once_forgotten() {
+    let seen = seen(state!("three"), Some(FOUR));
+    assert!(seen.highest("m3") && !seen.highest("m2") && !seen.highest("m1"));
+    assert!(seen.highest("m7") && !seen.highest("north"), "a name of no number is never given");
+}
+
+#[test]
 fn a_new_machine_takes_the_place_of_one_that_is_lost_under_a_name_of_its_own() {
     assert_eq!(place(state!("gone-10s"), Some(FOUR), Some("m3")), Ok("m4 beside m1 m2".into()));
     assert_eq!(place(&with_a_fourth(Some(true)).to_string(), Some(FOUR), Some("m3")), Ok("m5 beside m1 m2 m4".into()));

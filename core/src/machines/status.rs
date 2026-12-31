@@ -275,6 +275,13 @@ impl Seen {
         Ok(Place { name: self.next(), others })
     }
 
+    /// Whether no known machine has a number as high as `name`: once it is
+    /// forgotten, the name is given again.
+    pub(crate) fn highest(&self, name: &str) -> bool {
+        let number = |name: &str| name.strip_prefix('m')?.parse::<u32>().ok();
+        number(name).is_some_and(|own| self.machines.iter().all(|machine| number(&machine.name).is_none_or(|other| other <= own)))
+    }
+
     /// The name of a new machine: its number is above that of every machine
     /// that is known, up or gone. One that is started again is alone to have
     /// its own.

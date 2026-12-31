@@ -292,10 +292,10 @@ pub(crate) fn usage() -> String {
 /// `Ctrl+C` ends the command, which says so, unless it had done what it was run
 /// for. By itself it would not end one that is the first process of a container,
 /// or that a script started aside.
-fn ends_when_asked(says: &'static str) {
+fn ends_when_asked(says: impl Fn() -> String + Send + 'static) {
     let _ = ctrlc::set_handler(move || {
         if !here::stopped() {
-            eprintln!("{says}");
+            eprintln!("{}", says());
         }
         std::process::exit(130)
     });
@@ -307,11 +307,11 @@ impl Asked {
         let ran = match self {
             Asked::Init(init) => init.run(),
             Asked::Invite(invite) => {
-                ends_when_asked("stopped: the invitation serves nobody now");
+                ends_when_asked(super::inviting::stopped);
                 invite.run()
             }
             Asked::Join(join) => {
-                ends_when_asked("stopped: to run `join` again, make another invitation");
+                ends_when_asked(|| "stopped: to run `join` again, make another invitation".into());
                 join.run()
             }
             Asked::Status(dir) => asking::status(&dir),
