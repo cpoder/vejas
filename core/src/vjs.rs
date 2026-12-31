@@ -4406,6 +4406,21 @@ impl Engine {
         Ok((src, prog))
     }
 
+    /// Run a declaration's file for its settings, and say whether a store
+    /// did not answer. Under a tool that only reads, the file does nothing
+    /// either, whatever it holds: no emit, no memory, no call.
+    fn run_settings(&mut self, pkg: &str, prog: &Program) -> (Result<Ctx, String>, bool) {
+        let mut resolving = Engine::with_secrets(self.project_root.clone(), pkg.to_string(), self.declared.clone());
+        if matches!(self.calls, Calls::Reads { .. }) {
+            resolving.calls = Calls::Reads { left: 0 };
+        }
+        // on the meter of the run that invokes
+        std::mem::swap(&mut self.meter, &mut resolving.meter);
+        let settings = run_on(prog, &Value::Object(Map::new()), Map::new(), &mut resolving);
+        std::mem::swap(&mut self.meter, &mut resolving.meter);
+        (settings, resolving.failure.is_some())
+    }
+
     fn load(&mut self, pkg: &str, svc: &str, key: &str) -> Result<Arc<Service>, String> {
         let (src, prog) = self.source_of(pkg, svc, key)?;
         if self.calls != Calls::Shown {
@@ -4423,12 +4438,7 @@ impl Engine {
                 let config = match self.calls {
                     Calls::Shown => Map::new(),
                     Calls::Made | Calls::Reads { .. } => {
-                        let mut resolving =
-                            Engine::with_secrets(self.project_root.clone(), pkg.to_string(), self.declared.clone());
-                        // on the meter of the run that invokes
-                        std::mem::swap(&mut self.meter, &mut resolving.meter);
-                        let settings = run_on(&prog, &Value::Object(Map::new()), Map::new(), &mut resolving);
-                        std::mem::swap(&mut self.meter, &mut resolving.meter);
+                        let (settings, later) = self.run_settings(pkg, &prog);
                         match settings {
                             Ok(ctx) => {
                                 let table = crate::connectors::answer::settings_of(driver).unwrap_or_default();
@@ -4439,7 +4449,6 @@ impl Engine {
                             // a store that did not answer may answer a later
                             // delivery; a secret it does not have will not
                             Err(e) => {
-                                let later = resolving.failure.is_some();
                                 let failure =
                                     crate::connectors::answer::Failure::unresolved(key, format!("service {key}: {e}"), later);
                                 let error = failure.error.clone();

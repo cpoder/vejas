@@ -119,6 +119,29 @@ fn what_acts_is_refused_by_the_engine_and_nothing_leaves() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// A load refuses such a file before it reads its settings (`answers_calls`);
+/// the run of its settings holds by itself.
+#[test]
+fn the_settings_of_a_declaration_do_nothing_either() {
+    let stand = Stand::ok("{}");
+    let root = workspace("settings", &[("services/asks.vjs", &stand.service("READS = true\n"))]);
+    let (snapshot, _) = crate::tool_reach::reach(&root, &root.join("flows/t.vjs"), "");
+    let snapshot = Arc::new(snapshot);
+    let rows = [
+        ("emit \"vx.a\", {a: 1}", "this tool only reads: emit is refused"),
+        ("remember \"k\" for \"1d\"", "this tool only reads: remember is refused"),
+        ("invoke asks(id: 1)", "a tool's run makes"),
+    ];
+    for (statement, why) in rows {
+        let prog = parse(&format!("driver \"http-rpc\"\n{statement}\n")).unwrap();
+        let mut engine = Engine::of_tool(root.clone(), "default".into(), snapshot.clone());
+        let refused = engine.run_settings("default", &prog).0.err().unwrap_or_else(|| panic!("{statement} ran"));
+        assert!(refused.starts_with(why), "{statement}: {refused}");
+    }
+    assert_eq!(stand.calls(), 0);
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn a_tool_reads_no_memory() {
     let root = workspace("seen", &[]);
