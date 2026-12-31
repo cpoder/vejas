@@ -170,6 +170,7 @@ r = json.load(sys.stdin)["result"]
 print(r["content"][0]["text"])
 if r.get("isError"): print("error")'; }
 asked(){ local n; n=$(grep -c "^/$1/" "$S/calls" 2>/dev/null); echo "${n:-0}"; }
+answers(){ mcp flow_look | said | matches -F '"name":"Ada"'; }
 
 start
 until_ok grep -q 'trace record -> stream' "$S/rt.log" || ko "the trace record did not start"
@@ -249,6 +250,17 @@ got=$(mcp flow_look | said)
 echo "$got" | matches -F 'the trace record is not kept: ' && echo "$got" | matches -x error \
   && ok "the call is refused, and says why" || ko "$got"
 [ "$(asked person)" = "$before" ] && ok "and the system is not asked" || ko "the system was asked"
+stop
+
+echo "── once the bus takes the record's stream, the call is answered"
+nats -s $URL stream add OTHER --subjects 'vxtrace.>' --defaults > /dev/null 2>&1
+start
+until_ok grep -q 'the trace record is not kept' "$S/rt.log" || ko "the stream was made: $(tail -3 "$S/rt.log")"
+got=$(mcp flow_look | said)
+echo "$got" | matches -F 'the trace record is not kept: ' && ok "refused at first" || ko "$got"
+nats -s $URL stream rm OTHER -f > /dev/null 2>&1
+# nothing runs meanwhile: the runtime asks for its stream by itself
+until_ok answers && ok "then answered, though nothing else ran" || ko "$(mcp flow_look | said)"
 stop
 
 echo "── while a secret of the workspace is not read, nothing is called"
