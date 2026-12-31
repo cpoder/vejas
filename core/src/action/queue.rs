@@ -42,6 +42,10 @@ pub(super) trait Desk {
     fn audit(&self, record: &Value) -> Result<(), String> {
         connectors::to_audit(self.js(), "proposals", record)
     }
+    /// Say on the bus what the action became.
+    fn announce(&self, transition: &str, record: &Value) {
+        emit_proposal_event(transition, record)
+    }
     fn may_run(&self) -> Result<(), String> {
         tool_run::may_run()
     }
@@ -86,7 +90,7 @@ fn submit_at(desk: &impl Desk, bounds: &Bounds, asked: &Asked, author: &str) -> 
     let record = proposals::submit_as(desk.records(), bounds, &asked.id, fields)?;
     let until = record["created_at"].as_u64().unwrap_or_default() + bounds.wait_of("action");
     due().push((asked.id.clone(), until));
-    emit_proposal_event(desk.js(), "submitted", &record);
+    desk.announce("submitted", &record);
     Ok(record)
 }
 
@@ -204,7 +208,7 @@ fn unknown(desk: &impl Desk, bounds: &Bounds, stored: &Stored) {
     );
     let fields = [("reason".to_string(), proposals::note(&reason))].into_iter().collect();
     match proposals::transition_as(desk.records(), stored, "unknown", fields, &write) {
-        Ok(ended) => emit_proposal_event(desk.js(), "unknown", &ended.record),
+        Ok(ended) => desk.announce("unknown", &ended.record),
         Err(e) => eprintln!("[vejas] {e}"),
     }
 }
@@ -398,7 +402,7 @@ fn recorded(desk: &impl Desk, claimed: &Stored, decided_by: &str, outcome: &Outc
     });
     match moved {
         Ok(ended) => {
-            emit_proposal_event(desk.js(), status, &ended.record);
+            desk.announce(status, &ended.record);
             json!({"ok": done, "proposal": ended.record})
         }
         Err(not) => {

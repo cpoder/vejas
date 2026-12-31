@@ -110,7 +110,7 @@ pub(crate) fn expire_with(
     })?;
     record["kind"] = json!("proposal-expired");
     audit_proposal(js, &record);
-    emit_proposal_event(js, "expired", &expired.record);
+    emit_proposal_event("expired", &expired.record);
     Ok(expired.record)
 }
 
@@ -299,11 +299,20 @@ fn left_open(store: &bus::Kv, read: &proposals::Stored, why: &str) -> Refused {
 /// Announce a proposal's transition on the bus, so that a notification flow
 /// routes it (ADR-0024): the id, the kind, the file, the status and the
 /// times, never the payload, the evidence or the change (ADR-0045 point 8).
-pub(crate) fn emit_proposal_event(js: &bus::JetStream, transition: &str, proposal: &Value) {
-    let subj_root = vejas_connector::names::here().root.clone();
-    let subject = format!("{subj_root}.proposals.events");
+/// It waits for no answer: the queue and the audit say the same to who did
+/// not hear it.
+pub(crate) fn emit_proposal_event(transition: &str, proposal: &Value) {
+    if let Ok(nc) = bus::connect(&vejas_connector::bus_url!()) {
+        announce_on(&nc, transition, proposal);
+    }
+}
+
+/// `emit_proposal_event` on the connection `nc`. A stream that takes the
+/// subject stores it.
+pub(crate) fn announce_on(nc: &bus::Bus, transition: &str, proposal: &Value) {
+    let subject = format!("{}.proposals.events", vejas_connector::names::here().root);
     let ev = proposals::event(transition, now_secs(), proposal);
-    let _ = js.publish(&subject, serde_json::to_vec(&ev).unwrap_or_default());
+    let _ = nc.publish(&subject, serde_json::to_vec(&ev).unwrap_or_default());
 }
 
 /// Submit a proposal (ADR-0024): an agent proposes a mutation, pinned to the
@@ -347,7 +356,7 @@ pub(crate) fn submit_proposal(
     });
     let fields = fields.as_object().cloned().unwrap_or_default();
     let rec = proposals::submit(&store, &proposals::bounds(), fields, now_secs())?;
-    emit_proposal_event(&js, "submitted", &rec);
+    emit_proposal_event("submitted", &rec);
     Ok(rec)
 }
 
@@ -596,7 +605,7 @@ pub(crate) fn resolve_claim(store: &bus::Kv, js: &bus::JetStream, root: &Path, b
         Ok(moved) => {
             record["kind"] = json!("proposal-resolved");
             audit_proposal(js, &record);
-            emit_proposal_event(js, status, &moved.record);
+            emit_proposal_event(status, &moved.record);
         }
         // another sweep, or the approval, moved it first
         Err(proposals::Unmoved::Refused(_)) => {}
@@ -1087,7 +1096,7 @@ fn decide_held(
             let applied = [("applied".to_string(), proposals::bounded(result.clone()))].into_iter().collect();
             match proposals::transition_as(&store, &claimed, "approved", applied, &write) {
                 Ok(approved) => {
-                    emit_proposal_event(&js, "approved", &approved.record);
+                    emit_proposal_event("approved", &approved.record);
                     Ok(json!({"ok": true, "proposal": approved.record, "applied": result}))
                 }
                 Err(e) => {
@@ -1135,7 +1144,7 @@ pub(crate) fn reject(
         Ok(rejected) => {
             record["kind"] = json!("proposal-rejected");
             audit_proposal(js, &record);
-            emit_proposal_event(js, "rejected", &rejected.record);
+            emit_proposal_event("rejected", &rejected.record);
             Ok(rejected.record)
         }
         Err(proposals::Unmoved::Refused(e)) => Err(e.into()),
@@ -1178,7 +1187,7 @@ pub(crate) fn fail_claim(
     let reason = [("reason".to_string(), proposals::note(why))].into_iter().collect();
     match proposals::transition_as(store, claimed, "failed", reason, &write) {
         Ok(failed) => {
-            emit_proposal_event(js, "failed", &failed.record);
+            emit_proposal_event("failed", &failed.record);
             Ok(())
         }
         Err(e) => {

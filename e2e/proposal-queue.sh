@@ -527,6 +527,12 @@ for _ in $(seq 100); do [ "$(status "$WAITED")" = gone ] && [ "$(status p-later-
   || ko "the audit holds $(audits proposal-expired "$WAITED") and $(audits proposal-expired p-later-3) records of them"
 
 echo "── vx.proposals.events carries no payload"
+# an announcement is heard some time after the move it says
+announced(){
+  local what
+  for what in submitted approved rejected expired; do grep -qF "\"transition\":\"$what\"" "$S/events" || return 1; done
+}
+for _ in $(seq 100); do announced && break; sleep 0.1; done
 kill $SUB 2>/dev/null; wait $SUB 2>/dev/null; SUB=""
 python3 - "$S/events" "$MARK" <<'PY' > "$S/events.out"
 import json, sys

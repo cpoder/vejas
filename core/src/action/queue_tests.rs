@@ -118,6 +118,9 @@ impl Desk for Bench {
         }
         Ok(())
     }
+    fn announce(&self, transition: &str, record: &Value) {
+        crate::announce_on(&self.server.nc, transition, record)
+    }
     fn may_run(&self) -> Result<(), String> {
         match self.secret_unread.get() {
             true => Err("a secret is unread".into()),
@@ -528,6 +531,28 @@ fn the_sweep_moves_an_action_once_and_audits_it_first() {
     swept_at(&bench, &short_claim(), &stale);
     bench.ended(&id, "unknown");
     assert_eq!(said(&mut events), ["unknown"]);
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn an_announcement_waits_for_nothing_and_a_stream_that_takes_it_stores_it() {
+    let server = Server::start();
+    let mut events = server.nc.subscribe("vx.proposals.events").unwrap();
+    let record = json!({"id": "p-1-a", "kind": "action", "status": "done"});
+    let held = || server.js.stream_state("T").unwrap().messages;
+    let before = held();
+    crate::announce_on(&server.nc, "done", &record);
+    let asked = Instant::now();
+    while held() == before && asked.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(held(), before + 1);
+    // no stream takes it, and someone hears it: no answer comes
+    server.nc.request("$JS.API.STREAM.DELETE.T", "", Duration::from_secs(5)).unwrap();
+    let asked = Instant::now();
+    crate::announce_on(&server.nc, "failed", &record);
+    assert!(asked.elapsed() < Duration::from_secs(3), "{:?}", asked.elapsed());
+    assert_eq!(said(&mut events), ["done", "failed"]);
 }
 
 #[test]
