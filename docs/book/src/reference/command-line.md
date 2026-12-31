@@ -164,16 +164,30 @@ m2: its runtime is ready
 - `join` that is killed as it moves the files into place is run again in the same
   folder: it ends the move.
 
-**A machine that is lost** is replaced under its name, and the copies that it had
-are made again on the new one: `cluster invite --in-place-of m2`. The other
-machines must be up, and their copies current. A stream whose only copy was on the
-lost machine is named: it begins empty.
+**A machine that is lost** is replaced by one with a name of its own: after `m1`,
+`m2` and `m3`, `cluster invite --in-place-of m2` invites `m4`. The other machines
+must be up, and their copies current. Once `m4` is there, `m2` is forgotten: the
+servers stop counting it and make its copies on `m4`. A stream or a consumer whose
+only copy was on `m2` is named before: it begins again with nothing.
 
-**The former machine must not be started again.** The others would let it in, and
-take what it says for what its successor says: if the network is cut while both are
-there, messages that the bus has taken can be lost. Its containers start with the
-machine: run `docker compose down` in its folder, or remove the folder. `status` says
-when two machines have one name, and `invite` waits until one of them is stopped.
+`cluster forget <name>` does the forgetting alone: for an `invite` that was stopped
+before its end, or for one machine too many. It is run on another machine, once the
+one to forget is down (`docker compose down` there). As many machines must be up as
+a stream has copies, three at least, and their copies current. When the machine that
+was forgotten has the highest number, the next new machine is given its name.
+
+**A former machine that is started again** comes back as one more machine, and the
+servers remove what it kept. Its containers start with the machine.
+
+- To take it away, run `docker compose down` on it, then `cluster forget` on
+  another one.
+- Its `workspace/` is what it was when it stopped, so its runtime would run former
+  flows beside the others: bring it up to date first, or do not start it. The same
+  holds for any machine that was away while flows changed.
+
+`status` says when two machines have one name, which a folder that is copied or an
+invitation that is given twice can do, and `invite` waits until one of them is
+stopped.
 
 `cluster status` asks the servers, then `/readyz` of each runtime. It begins
 with a sentence on what the state means, then has a line for each machine, the
