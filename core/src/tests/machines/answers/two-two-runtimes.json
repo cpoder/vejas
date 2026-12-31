@@ -1,0 +1,4 @@
+{"servers":[{"data":{"server_name":"m1","host":"10.0.0.2","connect_urls":["10.0.0.2:32412","10.0.0.3:32412"]}},
+{"data":{"server_name":"m2","host":"10.0.0.3","connect_urls":["10.0.0.3:32412","10.0.0.2:32412"]}}],"kept":[
+{"server":{"name":"m1"},"data":{"meta_cluster":{"leader":"m1","replicas":[{"name":"m2","current":true,"active":596621195,"peer":"f7sDjKXP"}],"cluster_size":2},"account_details":[{"name":"VEJAS","stream_detail":[{"name":"NOTES","config":{"num_replicas":1},"cluster":{"leader":"m1"}}]}]}},
+{"server":{"name":"m2"},"data":{"meta_cluster":{"leader":"m1","cluster_size":2},"account_details":[{"name":"VEJAS","stream_detail":[]}]}}]}

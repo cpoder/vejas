@@ -2,7 +2,7 @@
 
 `vejas-runtime` with no argument starts the runtime, set by its
 [environment](env-vars.md). With arguments it runs the one command they name,
-and ends. No command starts a runtime or connects to the bus.
+and ends. No command starts a runtime.
 
 | Command | What it does |
 |---|---|
@@ -11,6 +11,7 @@ and ends. No command starts a runtime or connects to the bus.
 | `vpl-check <file>...` | Checks each detect as its unit loads it: `ok`, or the refusal. The engine's warnings come before the `ok`, on stderr. |
 | `vjs-run <file> <input.json>` | Runs a flow once on an input and prints its emits, which are not sent. The systems it invokes are called for real, with their credentials. |
 | `vjs-test [<dir>]` | Runs the golden cases of a folder, `tests/vjs` when none is given. |
+| `cluster <command>...` | Prepares and looks at [a cluster of three machines](#a-cluster-of-three-machines). |
 | `secret-pattern` | Prints the pattern of the names whose values are masked. |
 | `--version`, `-V`, `version` | Prints the version. |
 | `--help`, `-h`, `help` | Prints the usage, with a line for each command. |
@@ -20,8 +21,8 @@ It ends with one of these statuses:
 | Status | When |
 |---|---|
 | 0 | The command did what it says. |
-| 1 | A file is refused or cannot be read, a run or a case failed, or the folder holds no case. |
-| 2 | The command line was not understood: an unknown command or option, an argument missing, empty or one too many. A line on stderr says which, and the usage follows it. |
+| 1 | A file is refused or cannot be read, a run or a case failed, the folder holds no case, or `cluster init` wrote nothing. A line on stderr says why. `cluster status` ends with 1 too when the cluster is not all well. |
+| 2 | The command line was not understood: an unknown command or option, a value that an option does not take, an argument missing, empty or one too many. A line on stderr says which, and the usage follows it. |
 
 Given several files, `vjs-check` and `vpl-check` put the file's name before
 each line they print. A file whose name begins with `-` is written `./-name`.
@@ -87,3 +88,56 @@ A case is a `.json` file:
 The paths are read from the current folder: run the command from the root of
 the project. A case that is no JSON, names no `flow`, or has an `input_file`
 that cannot be read fails under its own name, and the others run.
+
+## A cluster of three machines
+
+Three machines whose buses hold the same streams go on when one of them is
+lost. Each has a folder, which starts it: its containers, its settings, the
+configuration of its NATS server, and what that server keeps.
+
+| After `vejas-runtime cluster` | What it does |
+|---|---|
+| `init <address>` | Writes the folder of the first machine. The address is the one that the others reach it at, on a private network. |
+| `--name <name>` | The name of the cluster, `vejas` by default. |
+| `--dir <dir>` | The folder, the current one by default. |
+| `--bus-port <port>` | The port of the bus, 4222 by default. Each port is the same on the three machines. |
+| `--route-port <port>` | The port that the bus's servers speak to each other on, 6222 by default. |
+| `--http-port <port>` | The port of the runtime, 8686 by default. |
+| `--clear-on-a-public-network` | Takes an address that is not of a private network. The machines speak to each other in clear, their passwords too. |
+| `status` | Says how the cluster is, from the folder of one of its machines. |
+| `--dir <dir>` | The folder, the current one by default. |
+
+`cluster init` changes nothing that is there: it refuses a folder that has one
+of its files, and keeps a `workspace/` as it is. It looks first whether the
+address is one of this machine and whether the three ports are free.
+
+```
+compose.yml          the two containers                         the same on every machine
+vejas.env            the settings of the runtime: add yours     the same on every machine
+cluster.json         the cluster's name, ports and passwords    the same on every machine
+workspace/           flows, connectors, services, packages      the same on every machine
+.env                 the images, and whose files these are
+machine/nats.conf    the configuration of its server
+machine/machine.env  its address and its name, for its runtime
+machine/data/        what its server keeps
+```
+
+`cluster.json`, `vejas.env` and what is in `machine/` hold passwords: they are
+made for their owner alone to read.
+
+`cluster status` asks the servers, then `/readyz` of each runtime. It begins
+with a sentence on what the state means, then has a line for each machine, the
+streams, and what there is to do:
+
+```
+2 machines of 3 are up. If another one stops, everything waits.
+  m1  10.0.0.1  up      ready   (this machine)
+  m2            gone    last heard 14 s ago
+  m3  10.0.0.3  up      ready
+4 streams with three copies: those on m1 and m3 are current.
+On m2: `docker compose up -d`, then `docker compose logs nats`.
+```
+
+It ends with 0 when every machine is up and ready and every copy is current,
+and with 1 otherwise. A machine that does not answer delays it a few seconds at
+most. A runtime that answers over TLS is not asked.

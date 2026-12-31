@@ -986,6 +986,42 @@ impl Bus {
         Ok(Message::new(answer, self.0.link.clone()))
     }
 
+    /// A core request that several answer, as the servers of a cluster do: the
+    /// answers that came until they are `enough`, or for as long as `within`.
+    /// The list is empty when nobody answers.
+    pub fn request_all(
+        &self,
+        subject: &str,
+        payload: impl Into<Bytes>,
+        within: Duration,
+        enough: impl Fn(&[Message]) -> bool,
+    ) -> Result<Vec<Message>, String> {
+        self.request_all_bytes(subject, payload.into(), within, &enough)
+    }
+
+    fn request_all_bytes(
+        &self,
+        subject: &str,
+        payload: Bytes,
+        within: Duration,
+        enough: &dyn Fn(&[Message]) -> bool,
+    ) -> Result<Vec<Message>, String> {
+        let client = &self.0.link.client;
+        let inbox = client.new_inbox();
+        let mut heard = wait(sent(client.subscribe(inbox.clone())))?;
+        wait(sent(client.publish_with_reply(subject.to_string(), inbox, payload)))?;
+        let until = Instant::now() + within;
+        let mut answers = Vec::new();
+        while !enough(&answers) {
+            match wait_for(until.saturating_duration_since(Instant::now()), heard.next()) {
+                // a status says that nobody took what was asked (a 503)
+                Some(Some(answer)) if answer.status.is_none() => answers.push(Message::new(answer, self.0.link.clone())),
+                _ => break,
+            }
+        }
+        Ok(answers)
+    }
+
     pub fn subscribe(&self, subject: &str) -> Result<Subscription, String> {
         let client = &self.0.link.client;
         let sub = wait(sent(client.subscribe(subject.to_string())))?;
@@ -6021,6 +6057,43 @@ pub(crate) mod live {
         assert_eq!(connections_to(server.port()), 1, "the connections left open: the kept one alone");
         kept.publish("own.x", "x").unwrap();
         assert!(kept.connected());
+    }
+
+    /// Each of the subscriptions of a subject answers a request, and all the
+    /// answers come back, or those that came in time.
+    #[test]
+    #[ignore]
+    fn a_request_that_several_answer_gives_each_answer() {
+        let server = Server::start();
+        let (asker, answerer) = (connect_own(&server.url()).unwrap(), connect_own(&server.url()).unwrap());
+        let mut subscriptions: Vec<Subscription> = (0..3).map(|_| answerer.subscribe("several.x").unwrap()).collect();
+        answerer.publish("several.none", "").unwrap();
+        answerer.read_by_the_server().unwrap();
+        let answering = std::thread::spawn(move || {
+            for _ in 0..2 {
+                for (n, subscription) in subscriptions.iter_mut().enumerate() {
+                    let asked = subscription.next_timeout(Duration::from_secs(5)).unwrap();
+                    asked.respond(format!("{} {n}", String::from_utf8_lossy(&asked.data))).unwrap();
+                }
+            }
+        });
+        let ask = |within: u64, enough: usize| {
+            let start = Instant::now();
+            let answers = asker.request_all("several.x", "hello", Duration::from_millis(within), |all| all.len() >= enough).unwrap();
+            let mut texts: Vec<String> = answers.iter().map(|a| String::from_utf8_lossy(&a.data).into_owned()).collect();
+            texts.sort();
+            (texts, start.elapsed())
+        };
+        let (texts, took) = ask(20_000, 3);
+        assert_eq!(texts, ["hello 0", "hello 1", "hello 2"]);
+        assert!(took < Duration::from_secs(10), "{took:?}: three are enough");
+        let (texts, took) = ask(700, 4);
+        assert_eq!(texts.len(), 3);
+        assert!(took >= Duration::from_millis(700), "{took:?}: a fourth is waited for");
+        answering.join().unwrap();
+        let start = Instant::now();
+        let nobody = asker.request_all("several.none", "", Duration::from_secs(20), |all| !all.is_empty()).unwrap();
+        assert!(nobody.is_empty() && start.elapsed() < Duration::from_secs(10), "{:?}: the server says it at once", start.elapsed());
     }
 
     #[test]

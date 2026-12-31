@@ -35,6 +35,9 @@ jobs:
       - name: A publish no one answers while its stream has no leader, against a server that answers as a cluster does
         run: cargo test --manifest-path sdk/Cargo.toml no_leader_ -- --ignored
 
+      - name: Every server that answers a request is heard, against a real server
+        run: cargo test --manifest-path sdk/Cargo.toml a_request_that_several_answer -- --ignored
+
       - name: A large batch waits for each group of the stream's answers, against a real server
         run: cargo test --manifest-path sdk/Cargo.toml a_batch_waits -- --ignored
 
