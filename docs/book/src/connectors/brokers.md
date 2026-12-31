@@ -358,7 +358,7 @@ codes is not yet seen on a real queue manager.
 | `SASL_MECHANISM` | required with SASL | `PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512` or `OAUTHBEARER`. |
 | `USERNAME`, `PASSWORD` | | The login of `PLAIN` and SCRAM; the password is a `secret()`. |
 | `TOKEN_URL`, `CLIENT_ID`, `CLIENT_SECRET`, `SCOPE` | | The token of `OAUTHBEARER`; the client's secret is a `secret()`. |
-| `CA` | the public roots | A PEM file of the authorities that sign the brokers' certificates. |
+| `CA` | the public roots and the machine's | A PEM file of the authorities that sign the brokers' certificates. They alone then say who signs ([Certificates](../concepts/connectors.md#certificates)). |
 | `CLIENT_CERT`, `CLIENT_KEY` | | A client certificate, for mutual TLS; each a `secret()`. |
 | `START` | `earliest` | `earliest` or `latest`: where the unit's first start reads from. A rule that counts over the history of several partitions: [sources that lag](../concepts/detects.md#sources-that-lag-sources-that-catch-up). |
 | `TIME_FIELD` | | A top-level field of the records' JSON values that gives the message's time, an RFC 3339 text or milliseconds since 1970, in place of the record's. A number below 100000000000 is read as milliseconds too, and the hop says so. |

@@ -60,6 +60,7 @@ the old one.
 | [0048](0048-the-reads-take-a-credential.md) | The reads take a credential of their own, `VEJAS_READ_TOKEN` | Accepted |
 | [0049](0049-the-clients-of-the-api-flows-have-a-key-each.md) | The clients of the API flows have a key each | Accepted |
 | [0050](0050-the-runtime-serves-tls.md) | The runtime serves TLS from a certificate and its key | Accepted |
+| [0052](0052-whom-the-runtime-trusts-when-it-calls.md) | Whom the runtime trusts when it calls, and how it says who it is | Accepted |
 
 ## Template
 

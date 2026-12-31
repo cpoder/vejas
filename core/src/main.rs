@@ -327,6 +327,8 @@ fn main() {
     }
     // the listener's certificate and key (ADR-0050)
     tls::start_or_exit();
+    // what the machine trusts (SSL_CERT_FILE is said of at the start)
+    connectors::trust::authorities();
     // every other number of the environment, within its bounds (the table of
     // the kit)
     if let Err(why) = vejas_connector::environment::check_runtime() {

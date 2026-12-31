@@ -125,7 +125,8 @@ HEALTH_URL = "https://crm.example/health"
 - Then the sink is **held**. It probes after `DELAY_MS`, then twice as long
   each time, up to `PROBE_MAX_MS` (60 s). A probe is the message itself;
   with `HEALTH_URL`, it is first a GET with the sink's headers, and the
-  message is sent once that answers 2xx.
+  message is sent once that answers 2xx ([which certificates](#certificates)
+  it goes by).
 - **Whose fault an error is.** After a 500, the last try of the message is
   followed at once by the first try of the message behind it. If that one
   passes, the system is well: the first is a dead letter, whose error ends
@@ -298,6 +299,104 @@ subject computed at run time or a sink added later, the sink names on its
 hop: `vejas.not_sent` in the trace record, `not sent: key` in `/events`, and
 once on the log.
 
+## Certificates
+
+### Whom the runtime trusts
+
+Every TLS connection that the runtime opens to call a system trusts the public
+certificate authorities that the binary carries and, beside them, those of the
+machine's store: the HTTP drivers and services, MQTT and Kafka over TLS, the
+OTLP export and the Vault secret store. So a system whose certificate is signed
+by your company's authority is called with no setting on a machine that trusts
+it.
+
+[`SSL_CERT_FILE` and `SSL_CERT_DIR`](../reference/env-vars.md) take the place of
+the machine's store, not of the public authorities. In a container, mount your
+authority's file and name it with `SSL_CERT_FILE`. The store is read once, at
+its first use: after a change to it, restart the runtime.
+
+The bus connection goes by the machine's store or by these two variables alone,
+and the [standalone bridges](../connectors/brokers.md) have settings of their
+own.
+
+### A connector's own authority and certificate
+
+`http-poll`, `oauth-poll`, `http-rpc`, `http-out`, `mqtt-in`, `mqtt-out`,
+`kafka-in` and `kafka-out` take three settings:
+
+| Setting | What it is |
+|---|---|
+| `CA` | A PEM file of the authority that signed the system's certificate. It alone then says who signs: neither the public authorities nor the machine's. |
+| `CLIENT_CERT` | The certificate the runtime presents to a system that asks for one: a PEM file, or its text. |
+| `CLIENT_KEY` | Its key: the PEM text, given with `secret()`. A path is refused. |
+
+```
+# connector: crm_out
+driver "http-out"
+URL = "https://crm.internal/events"
+SUBJECT = "vx.crm.out"
+CA = "/etc/vejas/company-ca.pem"
+CLIENT_CERT = "/etc/vejas/crm-client.pem"
+CLIENT_KEY = secret("crm/client-key")
+```
+
+A file that `CA` or `CLIENT_CERT` names is a file of the machine or the
+container that runs the runtime. The three go with `https://`, with
+`TLS = true` for MQTT, and with `SECURITY = SSL` or `SASL_SSL` for Kafka:
+where nothing would read them, the unit does not start. `oauth-poll` uses them
+for `TOKEN_URL` and `BASE_URL` alike. With Kafka they are the brokers': the
+`TOKEN_URL` of `OAUTHBEARER` goes by the first rule above. So does the
+`HEALTH_URL` of `mqtt-out` and `kafka-out`, while `http-out` and `http-rpc` ask
+theirs with these settings, as they call.
+
+### Renewed files
+
+The HTTP drivers and services read the files again within the hour, with no
+restart, and within a minute once a certificate was refused, the system's or
+theirs. MQTT reads them at each connection. Kafka reads them when the unit
+starts: restart the runtime, or change the manifest (a comment counts).
+
+**A certificate with a new key**: write the file first, then the secret. Until
+the secret changes, a connector that runs over HTTP goes on with the pair it has,
+and so do the calls of a service. When it changes, in Vault or in the secrets
+file, the connector [is started again](secrets.md) within 30 seconds, the
+service reads it at its next call, and both read the file then. The other way
+round they stop until the file is there. With the environment store, a new key
+takes a restart of the runtime.
+
+**Another authority**: put the new one in the file of `CA` beside the former,
+then change the system's certificate, and take the former out after that.
+
+### What an error says
+
+An error of HTTP or MQTT begins with the host and port called. The OTLP export
+says the sentence alone on the log. Kafka's errors keep the words of its client.
+
+| The error | What to do |
+|---|---|
+| `its certificate is signed by no authority this runtime knows: name it with CA in the connector, or for every connection with SSL_CERT_FILE; if that is done, the system does not send its intermediate certificate` | Give the authority's certificate with `CA`, or `SSL_CERT_FILE` for every connection. If you gave it, have the system send its intermediate certificates, or add them to that file. |
+| `its certificate is for another name than the one called` | Call the system by a name its certificate has, or have it issued for this one. |
+| `its certificate has ended` | Renew it at the system. |
+| `its certificate is not valid yet` | Look at the clocks of the two machines, and at the certificate's first day. |
+| `its certificate is an authority's own (CA:TRUE), which is refused as a server's: give the system one with CA:FALSE` | Give the system a certificate with `CA:FALSE`, as below. |
+| `CA "…" cannot be read`, `holds no certificate` or `holds no PEM certificate` | Check the path and the file, on the machine that runs the runtime. |
+| `received fatal alert: CertificateRequired`, or another alert about the certificate | The system asks for a client certificate, or does not take yours: check `CLIENT_CERT` and `CLIENT_KEY`. |
+
+### A self-signed certificate
+
+A system with no authority can sign its own certificate. Name that certificate
+with `CA`, or with `SSL_CERT_FILE`. It has to say `CA:FALSE`, which
+`openssl req -x509` does not say by itself:
+
+```
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 825 \
+  -subj /CN=crm.internal -addext subjectAltName=DNS:crm.internal \
+  -addext basicConstraints=critical,CA:FALSE -keyout key.pem -out cert.pem
+```
+
+`subjectAltName` lists the names the system is called by (`DNS:`, or `IP:` for
+an address).
+
 ## The settings of each driver
 
 A manifest's settings are its names in capitals. Each driver reads the ones of
@@ -355,6 +454,9 @@ its URL names are its own.
 
 | Setting | Value | Unless set | What it does |
 |---|---|---|---|
+| `CA` | a text |  | a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset |
+| `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
+| `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
 | `URL` | a text | needed | what it GETs |
 | `SUBJECT` | a text | needed | where it publishes the body |
 | `INTERVAL_SECS` | a whole number, 1 to 31536000 | `60` | the seconds between two turns |
@@ -365,6 +467,9 @@ its URL names are its own.
 
 | Setting | Value | Unless set | What it does |
 |---|---|---|---|
+| `CA` | a text |  | a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset |
+| `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
+| `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
 | `TOKEN_URL` | a text | needed | where the token is asked |
 | `CLIENT_ID` | a text | needed | who asks for it |
 | `CLIENT_SECRET` | a text | needed | its secret, given with secret() |
@@ -402,6 +507,9 @@ its URL names are its own.
 | `FORWARD_HEADERS` | a text |  | the credential headers a message may set, comma-separated ("Authorization"); none when unset |
 | `OPTIONS` | a text |  | "body" sends the body alone, without the headers a flow set |
 | `TEST_BODY` | any value |  | a harmless payload, which makes the test probe possible |
+| `CA` | a text |  | a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset |
+| `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
+| `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
 | `TIMEOUT_MS` | a whole number, 1 to 86400000 | `30000` | how long a request waits for its answer |
 | `RETRY_ON` | a list of statuses, 100 to 599 |  | statuses that say the system is down, beside 408, 425, 429 and 503 |
 | `WHEN_DOWN` | hold or dead-letter | `hold` | what becomes of a message while the system is down |
@@ -473,6 +581,9 @@ its URL names are its own.
 | `PASSWORD` | a text |  | its password, given with secret() |
 | `KEEPALIVE_SECS` | a whole number, 1 to 65535 | `30` | the keepalive of the session |
 | `TLS` | true or false | `false` | speak TLS |
+| `CA` | a text |  | a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset |
+| `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
+| `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
 
 ### `mqtt-out`
 
@@ -487,6 +598,9 @@ its URL names are its own.
 | `PASSWORD` | a text |  | its password, given with secret() |
 | `KEEPALIVE_SECS` | a whole number, 1 to 65535 | `30` | the keepalive of the session |
 | `TLS` | true or false | `false` | speak TLS |
+| `CA` | a text |  | a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset |
+| `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
+| `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
 | `HEADERS` | a map of texts, numbers and booleans |  | the headers of the request to HEALTH_URL |
 | `TIMEOUT_MS` | a whole number, 1 to 86400000 |  | how long the request to HEALTH_URL waits (30000 when unset) |
 | `WHEN_DOWN` | hold or dead-letter | `hold` | what becomes of a message while the system is down |
@@ -513,7 +627,7 @@ its URL names are its own.
 | `CLIENT_ID` | a text |  | who asks for it |
 | `CLIENT_SECRET` | a text |  | its secret, given with secret() |
 | `SCOPE` | a text |  | the scope asked for |
-| `CA` | a text |  | a PEM file of the authority that signed the brokers'; the public roots when unset |
+| `CA` | a text |  | a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset |
 | `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
 | `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
 
@@ -534,7 +648,7 @@ its URL names are its own.
 | `CLIENT_ID` | a text |  | who asks for it |
 | `CLIENT_SECRET` | a text |  | its secret, given with secret() |
 | `SCOPE` | a text |  | the scope asked for |
-| `CA` | a text |  | a PEM file of the authority that signed the brokers'; the public roots when unset |
+| `CA` | a text |  | a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset |
 | `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
 | `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
 | `HEADERS` | a map of texts, numbers and booleans |  | the headers of the request to HEALTH_URL |
@@ -556,6 +670,9 @@ its URL names are its own.
 | `TIMEOUT_MS` | a whole number, 1 to 86400000 | `10000` | how long a call waits for its answer |
 | `ANSWERS` | a list of statuses, 100 to 599 |  | the statuses that are an answer; 200 to 299 when unset |
 | `RETRY_ON` | a list of statuses, 100 to 599 |  | the statuses a later delivery may pass, in place of 401, 407, 429 and 500 and over |
+| `CA` | a text |  | a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset |
+| `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
+| `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
 | `WHEN_DOWN` | hold or dead-letter | `hold` | what becomes of a message while the system is down |
 | `ATTEMPTS` | a whole number, 1 to 1000000 | `3` | the tries in hand, the first one included, before the unit says that it holds |
 | `DELAY_MS` | a whole number, 1 to 86400000 | `1000` | the wait between two tries in hand, and before the first probe |

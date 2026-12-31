@@ -37,4 +37,9 @@ printf '[ca]\ndefault_ca=c\n[c]\ndatabase=index\nnew_certs_dir=.\nserial=serial\
 openssl ca -batch -notext -config ca.cnf -selfsign -keyfile ended-key.pem \
   -startdate 200101000000Z -enddate 200108000000Z -in leaf.csr -out ended.pem
 rm leaf.csr ca.cnf index* serial* 01.pem
+# signed by themselves, as a system with no authority has them: `req -x509`
+# alone makes one that is an authority's own (CA:TRUE)
+names='subjectAltName=DNS:localhost,IP:127.0.0.1'
+ec self-ca-key.pem && openssl req -x509 -new -key self-ca-key.pem -days 36500 -subj /CN=localhost -addext "$names" -out self-ca.pem
+ec self-key.pem && openssl req -x509 -new -key self-key.pem -days 36500 -subj /CN=localhost -addext basicConstraints=critical,CA:FALSE -addext "$names" -out self.pem
 rm ca-key.pem client-ca-key.pem stranger-ca-key.pem
