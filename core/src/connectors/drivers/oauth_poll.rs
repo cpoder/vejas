@@ -10,7 +10,7 @@ use vejas_connector::settings::{needed, setting, text, whole, Kind, Setting, YEA
 use crate::bus;
 use crate::connectors::trust;
 use crate::connectors::http_client::{
-    answered_json, host_of, http_request_within, poll_agent, join_url, link_url, next_url, path_segment, path_shown,
+    answered_json, host_of, http_request_within, poll_agent, poll_starts, probe_agent, join_url, link_url, next_url, path_segment, path_shown,
     refused, ANSWER_MAX,
 };
 use crate::connectors::schedule::{publish_page, First, Schedule, Through};
@@ -358,7 +358,7 @@ impl Driver for OAuthPoll {
         // a holder of its own, so that a test never lets go of the token the
         // running connector still sends
         trust::refused_of(&ctx.config, &[&token_url, &base])?;
-        let agent = poll_agent(&ctx.config)?;
+        let agent = probe_agent(&ctx.config)?;
         let (tok, _) = client_credentials::token(&agent, &format!("{}:test", ctx.name), &token_url, &client_id, &client_secret, &scope)
             .map_err(|e| humanize(&e))?;
         let url = join_url(&base, &ep);
@@ -392,7 +392,7 @@ impl Driver for OAuthPoll {
             return Err("ENDPOINTS or EXPAND required".into());
         }
         trust::refused_of(&ctx.config, &[&token_url, &base])?;
-        poll_agent(&ctx.config)?;
+        poll_starts(&ctx.config)?;
         let subject = ctx.subject(&ctx.config.need("SUBJECT")?)?;
         let interval = ctx.config.whole("INTERVAL_SECS")?;
         let max_pages = ctx.config.whole("MAX_PAGES")?;

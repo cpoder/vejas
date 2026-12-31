@@ -29,6 +29,17 @@ pub(super) fn poll_agent(config: &Config) -> Result<ureq::Agent, String> {
     trust::agent(config, Calls::Poll, http_agent())
 }
 
+/// [`poll_agent`] as the connector starts: files that cannot be read stop it.
+pub(super) fn poll_starts(config: &Config) -> Result<(), String> {
+    trust::agent_at_start(config, Calls::Poll, http_agent()).map(drop)
+}
+
+/// The agent of a connector's test, which a person asks for: of its files as
+/// they are now, and nothing else keeps it.
+pub(super) fn probe_agent(config: &Config) -> Result<ureq::Agent, String> {
+    Ok(Calls::Poll.agent(trust::tls(config)?))
+}
+
 /// What a URL a secret store handed out is named: none of its parts, since
 /// its host may be the credential (`<id>.m.pipedream.net`).
 const STORED_URL: &str = "a URL a secret store holds";
@@ -723,7 +734,7 @@ impl Outlet {
         // a request's own timeout bounds all but its connection
         let plain = Calls::Sink(timeout).agent(trust::default_tls());
         // files that cannot be read stop the sink as it starts
-        trust::agent(config, Calls::Sink(timeout), &plain)?;
+        trust::agent_at_start(config, Calls::Sink(timeout), &plain)?;
         Ok(Outlet { plain, url: url.to_string(), timeout, config: config.clone() })
     }
 

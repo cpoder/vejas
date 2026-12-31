@@ -355,10 +355,12 @@ The HTTP drivers and services read the files again within the hour, with no
 restart. MQTT reads them at each connection. Kafka reads them when the unit
 starts: restart the runtime, or change the manifest (a comment counts).
 
-A connector reads the secrets of its settings when it starts. So a new
-`CLIENT_KEY` is taken at the unit's next start: when you renew a certificate
-together with its key, change the manifest or restart the runtime. A
-certificate renewed for the same key is taken as any other file.
+When a certificate is renewed with a new key, write both, the file and the
+secret, in any order. A connector whose secret changes in Vault or in the
+secrets file [is started again](secrets.md) within 30 seconds, and reads the
+files then. Until the two go together, a connector that runs over HTTP goes on
+with the pair it has, one that starts waits and tries again, and the log says
+why. With the environment store, a new key takes a restart of the runtime.
 
 ### What an error says
 

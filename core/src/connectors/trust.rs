@@ -68,7 +68,8 @@ pub(crate) fn tls(config: &Config) -> Result<Arc<ClientConfig>, String> {
     let (Some(cert), Some(key)) = (config.str(CLIENT_CERT.name), config.str(CLIENT_KEY.name)) else {
         return Ok(Arc::new(builder.with_no_client_auth()));
     };
-    let certs: Vec<CertificateDer<'static>> = if cert.contains("-----BEGIN") {
+    let inline = cert.contains("-----BEGIN");
+    let certs: Vec<CertificateDer<'static>> = if inline {
         CertificateDer::pem_slice_iter(cert.as_bytes()).collect::<Result<_, _>>()
     } else {
         CertificateDer::pem_file_iter(&cert)
@@ -85,7 +86,10 @@ pub(crate) fn tls(config: &Config) -> Result<Arc<ClientConfig>, String> {
     builder
         .with_client_auth_cert(certs, key)
         .map(Arc::new)
-        .map_err(|e| format!("CLIENT_CERT and CLIENT_KEY do not make a client identity: {e}"))
+        .map_err(|e| {
+            let file = if inline { String::new() } else { format!(" {cert:?}") };
+            format!("CLIENT_CERT{file} and CLIENT_KEY do not make a client identity: {e}")
+        })
 }
 
 /// Who signs the certificate of a connector's system: its `CA` alone, or
@@ -143,35 +147,65 @@ const MOST_KEPT: usize = 32;
 /// Two connectors share one only when they are the same in all of these.
 type Made = (Calls, [Option<String>; 3]);
 
-static KEPT: Mutex<Vec<(Made, Instant, ureq::Agent)>> = Mutex::new(Vec::new());
+struct Kept {
+    of: Made,
+    agent: ureq::Agent,
+    /// When its files are read again.
+    due: Instant,
+    /// When the log last said that they could not serve.
+    said: Option<Instant>,
+}
+
+static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 
 /// The agent of a connector's requests: `plain`, when it gives none of the
 /// three; else one made from them, which serves an hour and is then made
-/// again from the files as they are.
+/// again from the files as they are. Files that make none then (a certificate
+/// renewed before its key is in the secret store) leave the one that is there:
+/// it serves on, and they are read again a minute later.
 pub(crate) fn agent(config: &Config, calls: Calls, plain: &ureq::Agent) -> Result<ureq::Agent, String> {
-    agent_for(SERVES, config, calls, plain)
+    agent_for(SERVES, false, config, calls, plain)
 }
 
-fn agent_for(serves: Duration, config: &Config, calls: Calls, plain: &ureq::Agent) -> Result<ureq::Agent, String> {
+/// [`agent`] for a connector that starts: its files are read, whatever was
+/// made from them before.
+pub(crate) fn agent_at_start(config: &Config, calls: Calls, plain: &ureq::Agent) -> Result<ureq::Agent, String> {
+    agent_for(SERVES, true, config, calls, plain)
+}
+
+fn agent_for(serves: Duration, anew: bool, config: &Config, calls: Calls, plain: &ureq::Agent) -> Result<ureq::Agent, String> {
     if given(config).is_none() {
         return Ok(plain.clone());
     }
     let made = (calls, TLS_ONLY.map(|name| config.str(name)));
     let kept = || KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    {
-        let kept = kept();
-        if let Some((.., agent)) = kept.iter().find(|(of, at, _)| *of == made && at.elapsed() < serves) {
-            return Ok(agent.clone());
-        }
+    if let Some(it) = kept().iter().find(|it| it.of == made && !anew && Instant::now() < it.due) {
+        return Ok(it.agent.clone());
     }
     // the files are read with nothing held
-    let agent = calls.agent(tls(config)?);
+    let read = tls(config);
+    let now = Instant::now();
     let mut kept = kept();
-    kept.retain(|(of, ..)| *of != made);
-    if kept.len() >= MOST_KEPT {
+    let there = kept.iter().position(|it| it.of == made);
+    let agent = match (read, there) {
+        (Ok(tls), _) => calls.agent(tls),
+        (Err(why), None) => return Err(why),
+        (Err(why), Some(at)) => {
+            let it = &mut kept[at];
+            it.due = now + serves / 60;
+            if it.said.is_none_or(|said| now - said >= serves) {
+                it.said = Some(now);
+                eprintln!("[vejas] {why}. The files read before serve on");
+            }
+            return Ok(it.agent.clone());
+        }
+    };
+    if let Some(at) = there {
+        kept.remove(at);
+    } else if kept.len() >= MOST_KEPT {
         kept.remove(0);
     }
-    kept.push((made, Instant::now(), agent.clone()));
+    kept.push(Kept { of: made, agent: agent.clone(), due: now + serves, said: None });
     Ok(agent)
 }
 
@@ -365,9 +399,15 @@ mod tests {
         vejas_connector::Config(settings.as_object().cloned().unwrap())
     }
 
+    /// One at a time for the tests that count on what [`KEPT`] holds.
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static ALONE: Mutex<()> = Mutex::new(());
+        ALONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// GET `url` as http-poll does with `settings`, the agent kept `serves`.
     fn get_within(serves: Duration, settings: &Config, url: &str) -> Result<u16, String> {
-        let agent = agent_for(serves, settings, Calls::Poll, &Calls::Poll.agent(default_tls()))?;
+        let agent = agent_for(serves, false, settings, Calls::Poll, &Calls::Poll.agent(default_tls()))?;
         match agent.get(url).call() {
             Ok(response) => Ok(response.status()),
             Err(ureq::Error::Status(code, _)) => Ok(code),
@@ -437,6 +477,7 @@ mod tests {
 
     #[test]
     fn files_renewed_are_read_again_when_the_agent_has_served() {
+        let _alone = alone();
         let dir = std::env::temp_dir().join(format!("vejas-renewal-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let ca = dir.join("ca.pem");
@@ -452,17 +493,69 @@ mod tests {
         assert!(get_within(Duration::from_secs(3600), &settings, &url).is_err());
         std::thread::sleep(serves);
         assert_eq!(get_within(serves, &settings, &url), Ok(200));
+        // a file that is gone, or half written, leaves the agent that serves
         std::fs::remove_file(&ca).unwrap();
         std::thread::sleep(serves);
-        let why = get_within(serves, &settings, &url).unwrap_err();
-        assert!(why.starts_with("CA ") && why.contains("cannot be read"), "{why}");
-        write("ca.pem");
         assert_eq!(get_within(serves, &settings, &url), Ok(200));
+        // and is read again soon after: this one signs no longer
+        write("client-ca.pem");
+        std::thread::sleep(serves / 60);
+        assert!(get_within(serves, &settings, &url).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_connector_that_starts_and_a_test_of_it_read_the_files() {
+        let _alone = alone();
+        let dir = std::env::temp_dir().join(format!("vejas-starts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = dir.join("ca.pem");
+        let write = |name: &str| std::fs::copy(file(name), &ca).unwrap();
+        let port = serve("127.0.0.1", SERVER, None, HTTP_OK);
+        let url = format!("https://localhost:{port}/");
+        let settings = config(serde_json::json!({"CA": ca.to_str().unwrap()}));
+        write("ca.pem");
+        assert_eq!(get_within(SERVES, &settings, &url), Ok(200));
+        write("client-ca.pem");
+        assert_eq!(get_within(SERVES, &settings, &url), Ok(200));
+        let tested = || crate::connectors::http_client::probe_agent(&settings).map(|agent| agent.get(&url).call().is_ok());
+        assert_eq!(tested(), Ok(false));
+        let starts = || agent_at_start(&settings, Calls::Poll, &Calls::Poll.agent(default_tls()));
+        assert!(starts().unwrap().get(&url).call().is_err());
+        assert!(get_within(SERVES, &settings, &url).is_err());
+        // files that make none: a start goes on with what is there, a test says so
+        write("ca.pem");
+        starts().unwrap();
+        std::fs::write(&ca, "").unwrap();
+        assert!(starts().unwrap().get(&url).call().is_ok());
+        assert!(tested().unwrap_err().contains("holds no certificate"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_certificate_renewed_with_another_key_leaves_the_pair_that_serves() {
+        let _alone = alone();
+        let dir = std::env::temp_dir().join(format!("vejas-pair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert = dir.join("client.pem");
+        std::fs::write(&cert, CLIENT.0).unwrap();
+        let port = serve("127.0.0.1", SERVER, Some(CLIENT_CA), HTTP_OK);
+        let url = format!("https://localhost:{port}/");
+        let of = |key: &str| config(serde_json::json!({"CA": file("ca.pem"), "CLIENT_CERT": cert.to_str().unwrap(), "CLIENT_KEY": key}));
+        let serves = Duration::from_millis(300);
+        assert_eq!(get_within(serves, &of(CLIENT.1), &url), Ok(200));
+        std::fs::write(&cert, STRANGER.0).unwrap();
+        std::thread::sleep(serves);
+        assert_eq!(get_within(serves, &of(CLIENT.1), &url), Ok(200));
+        // a connector that starts then has no pair to go on with
+        let why = get_within(serves, &of(&format!("{}\n", CLIENT.1)), &url).unwrap_err();
+        assert!(why.contains("client.pem\" and CLIENT_KEY do not make a client identity"), "{why}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn past_32_the_oldest_agent_leaves() {
+        let _alone = alone();
         let text = std::fs::read_to_string(file("ca.pem")).unwrap();
         let dir = std::env::temp_dir().join(format!("vejas-kept-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -478,7 +571,7 @@ mod tests {
             agent(&config(serde_json::json!({"CA": path})), Calls::Sink(Duration::from_secs(9)), &plain).unwrap();
         }
         let kept = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let holds = |path: &String| kept.iter().any(|((_, [ca, ..]), ..)| ca.as_ref() == Some(path));
+        let holds = |path: &String| kept.iter().any(|it| it.of.1[0].as_ref() == Some(path));
         assert!(kept.len() <= MOST_KEPT);
         assert!(!holds(&paths[0]) && holds(&paths[MOST_KEPT]));
         drop(kept);

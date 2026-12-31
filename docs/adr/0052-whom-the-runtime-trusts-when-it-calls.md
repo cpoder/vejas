@@ -20,7 +20,9 @@ certificate.
    alone then says who signs. The key is a text given with `secret()`.
 3. **They go with TLS.** Where nothing would read them, they are refused.
 4. **Renewed files are taken with no restart** by the HTTP drivers, within the
-   hour, and by MQTT at each connection.
+   hour, and by MQTT at each connection. A new key in the secret store starts
+   the connector again. Files that do not go together leave an HTTP connector
+   on those it read before.
 5. **An error of a certificate says what to do.**
 
 ## Why
@@ -36,7 +38,7 @@ connector trust one authority and no other.
 - The machine's store is read once: a change to it takes a restart.
 - A connector that gives any of the three has an HTTP agent of its own. 32 are
   kept, and each serves an hour.
-- Kafka reads its files when the unit starts, and a connector its key too.
+- Kafka reads its files when the unit starts.
 - Kafka's errors keep the words of its client.
 
 ## Left out
