@@ -29,7 +29,7 @@ fn file(root: &Path) -> String {
 fn reading(root: &Path) -> Checked {
     match check_tool(root, &file(root)) {
         Ok(Tool::Reads(tool)) => tool,
-        Ok(Tool::Acts(why)) => panic!("judged to act: {why}"),
+        Ok(Tool::Acts(why, _)) => panic!("judged to act: {why}"),
         Err(why) => panic!("{why}"),
     }
 }
@@ -157,7 +157,7 @@ fn a_tool_refused_at_load_says_why() {
 fn a_tool_that_acts_is_not_run() {
     let stand = Stand::ok("{}");
     let root = project("acting", &stand, "", "o = invoke get(id: 1)\nemit \"vx.a\", o");
-    assert!(matches!(check_tool(&root, &file(&root)), Ok(Tool::Acts(why)) if why.contains("emit")));
+    assert!(matches!(check_tool(&root, &file(&root)), Ok(Tool::Acts(why, _)) if why.contains("emit")));
     assert!(matches!(to_run(&root, &file(&root), false), Ok(None)));
     assert_eq!(stand.calls(), 0);
     let _ = fs::remove_dir_all(root);
