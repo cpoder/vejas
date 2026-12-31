@@ -289,6 +289,11 @@ fn main() {
         eprintln!("[vejas] {why}");
         std::process::exit(1);
     }
+    // The clients of the API flows (ADR-0049).
+    if let Err(why) = api_clients_start(public::on()) {
+        eprintln!("[vejas] {why}");
+        std::process::exit(1);
+    }
     if let Err(why) = agent_rate_set() {
         eprintln!("[vejas] {why}");
         std::process::exit(1);
@@ -382,8 +387,9 @@ fn main() {
     versions_read(Duration::from_secs(2));
 
     // flows AND declared connector instances start here (reload supervises both)
-    let (total, started, _) = reload(&registry, &root);
+    let (total, started, _) = reload_units(&registry, &root);
     eprintln!("[vejas] supervising {total} units ({started} started)");
+    say_undeclared(&root);
 
     // a value changed in the store restarts the units that read it at their
     // start, as a set from the panel does

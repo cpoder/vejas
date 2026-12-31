@@ -37,7 +37,8 @@ pub(crate) const RUNTIME_CREDENTIALS: [&str; 11] = [
 
 /// Is this variable a credential of the runtime itself?
 fn is_runtime_credential(name: &str) -> bool {
-    RUNTIME_CREDENTIALS.contains(&name) || name.starts_with("VEJAS_SECRET_")
+    // the file of the API's clients holds no key, and a command has no use for it
+    RUNTIME_CREDENTIALS.contains(&name) || name.starts_with("VEJAS_SECRET_") || name == "VEJAS_API_CLIENTS_FILE"
 }
 
 /// Keep the runtime's own credentials out of a child's environment. A child gets

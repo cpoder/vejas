@@ -177,7 +177,7 @@ pub(crate) fn builtin_tools(with_agent: bool) -> Vec<Value> {
         json!({"name": "vejas_preview", "description": "Run a flow on its fixture and return the emitted messages plus the final pipeline.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
         json!({"name": "vejas_run_flow", "description": "Run any flow on a supplied input event and return its emits with their options (does not touch the bus). A flow that reads `envelope` is given the optional envelope ({key, headers, time, id, subject}), else an empty one.", "inputSchema": obj(json!({"file": {"type": "string"}, "input": {"type": "object"}, "envelope": {"type": "object"}}), vec!["file", "input"])}),
         json!({"name": "vejas_events", "description": "The most recent events processed by the flows — subject, ok/error, emitted subjects, payload preview — newest first: the newest 100 of all units, or 50 of one, since the runtime started. Optional filter: flow (e.g. \"flow:stripe_alerts\").", "inputSchema": obj(json!({"flow": {"type": "string"}}), vec![])}),
-        json!({"name": "vejas_reload", "description": "Rescan flows and packages; start new, stop removed, restart changed. It waits on no run: a unit restarted starts once the run it replaces has ended, and says `waiting` until then. Refused in governed mode, where a human decides when code starts: a change an approval applies reloads on its own. A unit runs the text it was loaded with until a reload takes its file.", "inputSchema": obj(json!({}), vec![])}),
+        json!({"name": "vejas_reload", "description": "Rescan flows and packages; start new, stop removed, restart changed. It waits on no run: a unit restarted starts once the run it replaces has ended, and says `waiting` until then. Refused in governed mode, where a human decides when code starts: a change an approval applies reloads on its own. A unit runs the text it was loaded with until a reload takes its file. With VEJAS_API_CLIENTS_FILE set, it reads that file again too and answers `api_clients`.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_drivers", "description": "List the available connector drivers (name, kind, description) for writing connector manifests.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_secrets", "description": "The secret references declared by flows and connectors, who uses each, and whether it RESOLVES against the store — references and statuses only, never values.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_set_secret", "description": "Write one secret value into the store (rotation included) and restart the units that reference it. WRITE-ONLY: no surface ever returns the value.", "inputSchema": obj(json!({"ref": {"type": "string", "description": "the secret(\"path/key\") reference"}, "value": {"type": "string"}}), vec!["ref", "value"])}),
@@ -350,10 +350,7 @@ pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Valu
             let res = generate_connector(root, prompt, "mcp")?;
             text(run_generated(registry, root, res).to_string())
         }
-        "vejas_reload" => {
-            let (total, started, stopped) = reload(registry, root);
-            text(json!({"total": total, "started": started, "stopped": stopped}).to_string())
-        }
+        "vejas_reload" => text(reload_answer(registry, root).to_string()),
         "vejas_drivers" => {
             let list: Vec<Value> = connectors::catalog()
                 .into_iter()

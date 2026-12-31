@@ -93,7 +93,7 @@ authentication.
 | 1 telemetry | `status` | — | topology (flows, connectors and rules: statuses, health, restarts, last_error and its time), whether the bus is connected, versions, secret references with resolve-status (**statuses only, never values**), pending proposal count |
 | 1 telemetry | `events` | `{unit?, n?}` | trace-ring excerpt (same shape as `GET /events`, and refused with the same text while a secret has had no answer) |
 | 1 telemetry | `probe` | `{file}` | connector test verdict (same as `POST /connectors/test`) |
-| 2 operations | `reload` | — | `{total, started, stopped}` |
+| 2 operations | `reload` | — | `{total, started, stopped}`, and `api_clients` when `VEJAS_API_CLIENTS_FILE` is set (as `POST /reload`, ADR-0049) |
 | 2 operations | `restart` | `{unit}` | `{ok}` |
 | 2 operations | `rotate_requested` | `{ref}` | `{ok}` — flags the reference in the panel's Secrets card ("rotation requested by the operator"); the new value is typed locally, never transmitted |
 | 3 content | `propose` | see below | `{proposal_id, state: "pending" \| "applied"}` |

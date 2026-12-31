@@ -483,12 +483,14 @@ pub(crate) const QUEUE_CLOSED: &str = "unauthorized: in governed mode the propos
 /// is compared in constant time; the scheme's name is read whatever its case
 /// (RFC 9110, 11.1).
 pub(crate) fn bearer_authorized(request: &tiny_http::Request, token: &str) -> bool {
-    request.headers().iter().any(|h| {
-        h.field.equiv("authorization")
-            && h.value
-                .as_str()
-                .split_once(' ')
-                .is_some_and(|(scheme, t)| scheme.eq_ignore_ascii_case("bearer") && ct_eq(t, token))
+    bearers(request).any(|t| ct_eq(t, token))
+}
+
+/// The tokens of the request's `Authorization: Bearer` headers.
+fn bearers(request: &tiny_http::Request) -> impl Iterator<Item = &str> {
+    request.headers().iter().filter(|h| h.field.equiv("authorization")).filter_map(|h| {
+        let (scheme, token) = h.value.as_str().split_once(' ')?;
+        scheme.eq_ignore_ascii_case("bearer").then_some(token)
     })
 }
 
@@ -881,5 +883,598 @@ mod read_door_tests {
             let why = read_token_refusal(Some(read), write, a, g, public).unwrap();
             assert!(why.contains(said) && why.contains("ADR-0048"), "{why}");
         }
+    }
+}
+
+// ── The clients of the API flows (ADR-0049) ─────────────────────────────
+
+/// The most `VEJAS_API_CLIENTS_FILE` holds.
+const API_CLIENTS_MAX: u64 = 1 << 20;
+
+/// The lines that name routes no flow declares, before the count of the rest.
+const UNDECLARED_LINES: usize = 10;
+
+/// A client's route: a verb, and a path or what paths begin with.
+struct Route {
+    verb: String,
+    path: String,
+    begins: bool,
+}
+
+impl Route {
+    fn read(written: &str) -> Option<Route> {
+        let mut words = written.split_whitespace();
+        let (verb, path) = (words.next()?, words.next()?);
+        if words.next().is_some() || !verb.bytes().all(|b| b.is_ascii_alphabetic()) || !path.starts_with('/') {
+            return None;
+        }
+        let (path, begins) = match path.strip_suffix("/*") {
+            Some("") => ("/", true),
+            Some(before) => (before, true),
+            None => (path, false),
+        };
+        let (verb, segs) = parse_api_spec(&format!("{verb} {path}"))?;
+        let mut path = path_of(&segs);
+        if begins && !path.ends_with('/') {
+            path.push('/');
+        }
+        Some(Route { verb, path, begins })
+    }
+
+    /// Is `declared`, a flow's `VERB /path`, this route?
+    fn takes(&self, declared: &str) -> bool {
+        declared.split_once(' ').is_some_and(|(verb, path)| {
+            verb == self.verb && if self.begins { path.starts_with(&self.path) } else { path == self.path }
+        })
+    }
+
+    fn written(&self) -> String {
+        format!("{} {}{}", self.verb, self.path, if self.begins { "*" } else { "" })
+    }
+}
+
+/// One client of `VEJAS_API_CLIENTS_FILE`.
+pub(crate) struct Client {
+    pub(crate) name: String,
+    /// The SHA-256 of each of its keys, in hex.
+    hashes: Vec<String>,
+    routes: Vec<Route>,
+}
+
+impl Client {
+    /// Is the flow's route, `VERB /path` as declared, one of this client's?
+    pub(crate) fn allows(&self, declared: &str) -> bool {
+        self.routes.iter().any(|r| r.takes(declared))
+    }
+}
+
+/// The clients of the API flows, in the order of their file.
+pub(crate) struct Clients(Vec<Client>);
+
+/// The members of a JSON object as written, a name written twice kept twice.
+struct Members<T>(Vec<(String, T)>);
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Members<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        struct Object<T>(std::marker::PhantomData<T>);
+        impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+            type Value = Members<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Members<T>, M::Error> {
+                let mut members = Vec::new();
+                while let Some(member) = map.next_entry()? {
+                    members.push(member);
+                }
+                Ok(Members(members))
+            }
+        }
+        from.deserialize_map(Object(std::marker::PhantomData))
+    }
+}
+
+impl Clients {
+    /// The clients `text` names. `taken` are the runtime's own credentials, by
+    /// name, which no client's key may be. What is wrong is said with the
+    /// client's name, or its place in the file when the name may not be shown,
+    /// and never with a value that may be a key. No text of these is one the
+    /// log's masks would cut: a test reads each through them.
+    pub(crate) fn parse(text: &[u8], taken: &[(&str, Option<String>)]) -> Result<Clients, String> {
+        let Members::<Box<serde_json::value::RawValue>>(members) = serde_json::from_slice(text).map_err(|e| {
+            format!("it is not a JSON object of clients (line {}, column {})", e.line(), e.column())
+        })?;
+        if members.is_empty() {
+            return Err("it names no client".into());
+        }
+        let taken: Vec<(&str, String)> =
+            taken.iter().filter_map(|(name, token)| Some((*name, review::sha256_hex(token.as_deref()?)))).collect();
+        let mut clients: Vec<Client> = Vec::new();
+        for (at, (name, entry)) in members.into_iter().enumerate() {
+            // a key written where a name goes: said by its place alone
+            if name.len() >= 32 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("the name of client {} reads as a key, and is not shown", at + 1));
+            }
+            let plain = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+            if name.is_empty() || name.len() > 64 || !name.bytes().all(plain) {
+                return Err(format!(
+                    "the name of client {} is not 1 to 64 letters, digits, '.', '_' or '-'",
+                    at + 1
+                ));
+            }
+            // "is refused" stands between: the log cuts what follows a
+            // credential's name and a colon, and a client may be named "token"
+            let wrong = |what: String| Err(format!("client {name} is refused: {what}"));
+            if clients.iter().any(|c| c.name == name) {
+                return wrong("it is named twice".into());
+            }
+            let Ok(Members::<Value>(fields)) = serde_json::from_str(entry.get()) else {
+                return wrong("it takes an object with \"keys\" and \"routes\"".into());
+            };
+            let mut entry = serde_json::Map::new();
+            for (field, value) in fields {
+                if !matches!(field.as_str(), "keys" | "routes") {
+                    // shown only when it reads as a field's name
+                    let shown = (1..=20).contains(&field.len()) && field.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_');
+                    return wrong(if shown {
+                        format!("unknown field \"{field}\"")
+                    } else {
+                        "a field that is neither keys nor routes".into()
+                    });
+                }
+                if entry.contains_key(&field) {
+                    return wrong(format!("\"{field}\" is written twice"));
+                }
+                entry.insert(field, value);
+            }
+            let texts = |field: &str| -> Option<Vec<&str>> { entry.get(field)?.as_array()?.iter().map(Value::as_str).collect() };
+            let Some(keys) = texts("keys").filter(|keys| !keys.is_empty()) else {
+                return wrong("\"keys\" takes a list of one SHA-256 or more, and it has no key".into());
+            };
+            let mut hashes = Vec::new();
+            for key in keys {
+                if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return wrong("a key is not 64 hex digits: put the SHA-256 of the key here, never the key".into());
+                }
+                let hash = key.to_ascii_lowercase();
+                if hashes.contains(&hash) || clients.iter().any(|c| c.hashes.contains(&hash)) {
+                    return wrong("one of its keys is in the file twice".into());
+                }
+                if let Some((token, _)) = taken.iter().find(|(_, h)| *h == hash) {
+                    return wrong(format!("a key of its own is needed, this one is that of {token}"));
+                }
+                hashes.push(hash);
+            }
+            let Some(written) = texts("routes").filter(|routes| !routes.is_empty()) else {
+                return wrong("\"routes\" takes a list of one route or more, and it has no route".into());
+            };
+            let mut routes = Vec::new();
+            for (at, route) in written.iter().enumerate() {
+                let Some(route) = Route::read(route) else {
+                    return wrong(format!("route {} is not a verb and a path, as \"GET /orders/{{id}}\"", at + 1));
+                };
+                routes.push(route);
+            }
+            clients.push(Client { name, hashes, routes });
+        }
+        Ok(Clients(clients))
+    }
+
+    /// The clients of the file at `path`.
+    fn read(path: &Path) -> Result<Clients, String> {
+        use std::io::Read;
+        let mut text = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|file| file.take(API_CLIENTS_MAX + 1).read_to_end(&mut text))
+            .map_err(|e| format!("it cannot be read: {e}"))?;
+        if text.len() as u64 > API_CLIENTS_MAX {
+            return Err("it is over 1 MiB".into());
+        }
+        Clients::parse(
+            &text,
+            &[
+                ("VEJAS_TOKEN", write_token()),
+                ("VEJAS_READ_TOKEN", read_token()),
+                ("VEJAS_APPROVAL_TOKEN", approval_token()),
+                ("VEJAS_AGENT_TOKEN", agent_token()),
+            ],
+        )
+    }
+
+    /// The client whose key `presented` is: its hash is compared with every
+    /// hash of the file.
+    pub(crate) fn client_of(&self, presented: &str) -> Option<&Client> {
+        let hash = review::sha256_hex(presented);
+        let mut found = None;
+        for client in &self.0 {
+            for held in &client.hashes {
+                if ct_eq(held, &hash) {
+                    found = Some(client);
+                }
+            }
+        }
+        found
+    }
+
+    fn named(&self) -> String {
+        let each = self.0.iter().map(|c| {
+            let n = c.routes.len();
+            format!("{} ({n} route{})", c.name, if n == 1 { "" } else { "s" })
+        });
+        each.collect::<Vec<_>>().join(", ")
+    }
+
+    /// A line for each route of a client that none of `declared` is, ten at
+    /// most, then the count of the others.
+    pub(crate) fn undeclared(&self, declared: &[String]) -> Vec<String> {
+        let unused: Vec<String> = self
+            .0
+            .iter()
+            .flat_map(|c| c.routes.iter().map(move |r| (c, r)))
+            .filter(|(_, route)| !declared.iter().any(|d| route.takes(d)))
+            .map(|(client, route)| {
+                let route = agent_named(&route.written());
+                format!("[vejas] api client {} has a route that no flow declares, {route}", client.name)
+            })
+            .collect();
+        let more = unused.len().saturating_sub(UNDECLARED_LINES);
+        let mut lines: Vec<String> = unused.into_iter().take(UNDECLARED_LINES).collect();
+        if more > 0 {
+            lines.push(format!("[vejas] api clients: {more} more routes that no flow declares"));
+        }
+        lines
+    }
+}
+
+/// The clients that hold: None without `VEJAS_API_CLIENTS_FILE`.
+static API_CLIENTS: std::sync::RwLock<Option<Arc<Clients>>> = std::sync::RwLock::new(None);
+
+pub(crate) fn api_clients() -> Option<Arc<Clients>> {
+    API_CLIENTS.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
+fn hold_api_clients(clients: Clients) {
+    *API_CLIENTS.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(clients));
+}
+
+fn api_clients_file() -> Option<PathBuf> {
+    env::var_os("VEJAS_API_CLIENTS_FILE").map(PathBuf::from)
+}
+
+/// The clients of the file the environment names, None when it names none.
+pub(crate) fn api_clients_of_the_file() -> Option<Result<Clients, String>> {
+    let path = api_clients_file()?;
+    Some(Clients::read(&path).map_err(|why| format!("VEJAS_API_CLIENTS_FILE {}: {why}", path.display())))
+}
+
+/// Why the file of the clients cannot go with the rest of the settings.
+fn api_clients_setting_refusal(write: bool, public: bool) -> Option<&'static str> {
+    if public {
+        return Some(
+            "VEJAS_API_CLIENTS_FILE is set and the public mode is on: a public runtime's /api is \
+             shut (ADR-0041). Leave one of them out.",
+        );
+    }
+    (!write).then_some(
+        "VEJAS_API_CLIENTS_FILE is set and VEJAS_TOKEN is not: every other write would be open. \
+         Set VEJAS_TOKEN too.",
+    )
+}
+
+/// At the start: hold the clients of the file, when there is one, and say who
+/// they are. An error is why the runtime does not start.
+pub(crate) fn api_clients_start(public: bool) -> Result<(), String> {
+    if api_clients_file().is_none() {
+        return Ok(());
+    }
+    if let Some(why) = api_clients_setting_refusal(write_token().is_some(), public) {
+        return Err(format!("{why} Refusing to start."));
+    }
+    if let Some(read) = api_clients_of_the_file() {
+        let clients = read.map_err(|why| format!("{why}. Refusing to start."))?;
+        eprintln!("[vejas] api clients: {}", clients.named());
+        hold_api_clients(clients);
+    }
+    Ok(())
+}
+
+/// Read the file again, at a reload (`units::reload`): what the answer says
+/// of it, None without a file. A file that is wrong leaves the former list in
+/// place.
+pub(crate) fn api_clients_reload() -> Option<Value> {
+    // one reading at a time, so that an older one never replaces a newer
+    static READING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _reading = READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some(match api_clients_of_the_file()? {
+        Ok(clients) => {
+            eprintln!("[vejas] api clients: {}", clients.named());
+            let count = clients.0.len();
+            hold_api_clients(clients);
+            json!({"clients": count})
+        }
+        Err(why) => {
+            eprintln!("[vejas] {why}. The former list of clients holds.");
+            json!({"kept": true, "why": why})
+        }
+    })
+}
+
+/// What a request to `/api/...` carries, of the credentials that may open it.
+pub(crate) struct Presented<'a> {
+    pub(crate) client: Option<&'a Client>,
+    pub(crate) write: bool,
+    pub(crate) read: bool,
+    pub(crate) approves: bool,
+}
+
+impl Presented<'_> {
+    pub(crate) fn known(&self) -> bool {
+        self.client.is_some() || self.write || self.read || self.approves
+    }
+}
+
+pub(crate) fn presented<'a>(clients: &'a Clients, request: &tiny_http::Request) -> Presented<'a> {
+    Presented {
+        client: bearers(request).find_map(|token| clients.client_of(token)),
+        write: write_token().is_some_and(|t| bearer_authorized(request, &t)),
+        read: read_token().is_some_and(|t| bearer_authorized(request, &t)),
+        approves: approval_authorized(request),
+    }
+}
+
+/// What the door of `/api/...` answers.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ApiDoor<'a> {
+    /// Served, with the name of the client that asked, if one did.
+    Open(Option<&'a str>),
+    /// No credential that opens it: 401.
+    Unknown,
+    /// A client, on a route that is not its own: 403.
+    NotYours,
+}
+
+/// The door of `/api/...` once a file of clients is set (ADR-0049). `route` is
+/// the flow's `VERB /path` as declared, None when no flow has the path;
+/// `writes` is a verb that writes, or a flow that does.
+pub(crate) fn api_door<'a>(who: &Presented<'a>, route: Option<&str>, writes: bool) -> ApiDoor<'a> {
+    if who.write {
+        return ApiDoor::Open(None);
+    }
+    let client = who.client.filter(|c| route.is_none_or(|r| c.allows(r)));
+    if let Some(client) = client {
+        ApiDoor::Open(Some(&client.name))
+    } else if !writes && (who.read || who.approves) {
+        ApiDoor::Open(None)
+    } else if who.client.is_some() {
+        ApiDoor::NotYours
+    } else {
+        ApiDoor::Unknown
+    }
+}
+
+/// The `WWW-Authenticate` of a request to `/api/...` with no known credential.
+const API_CHALLENGE: &str = "Bearer realm=\"vejas-api\"";
+
+pub(crate) fn api_unauthorized(request: tiny_http::Request) {
+    let header = |name: &[u8], value: &str| tiny_http::Header::from_bytes(name, value.as_bytes()).ok();
+    let mut answer = tiny_http::Response::from_string(
+        "unauthorized: this API takes a credential, sent as a bearer token in the Authorization header",
+    )
+    .with_status_code(401);
+    for h in [header(b"Content-Type", "text/plain"), header(b"WWW-Authenticate", API_CHALLENGE)].into_iter().flatten() {
+        answer = answer.with_header(h);
+    }
+    let _ = request.respond(answer);
+}
+
+#[cfg(test)]
+mod api_clients_tests {
+    use super::*;
+
+    fn hash(key: &str) -> String {
+        review::sha256_hex(key)
+    }
+
+    fn two_clients() -> Clients {
+        let text = json!({
+            "crm": {"keys": [hash("crm-key")], "routes": ["GET /orders/*", "POST /orders"]},
+            "shop-eu": {"keys": [hash("shop-1"), hash("shop-2").to_uppercase()], "routes": ["post /orders/"]},
+        });
+        Clients::parse(text.to_string().as_bytes(), &[]).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn a_key_names_its_client() {
+        let clients = two_clients();
+        let named = |key: &str| clients.client_of(key).map(|c| c.name.as_str());
+        assert_eq!(named("crm-key"), Some("crm"));
+        assert_eq!((named("shop-1"), named("shop-2")), (Some("shop-eu"), Some("shop-eu")));
+        assert_eq!((named("crm-ke"), named(""), named(&hash("crm-key"))), (None, None, None));
+        assert_eq!(clients.named(), "crm (2 routes), shop-eu (1 route)");
+    }
+
+    #[test]
+    fn a_route_is_compared_with_the_one_the_flow_declares() {
+        let clients = two_clients();
+        let crm = clients.client_of("crm-key").unwrap();
+        for (declared, allowed) in [
+            ("GET /orders/{id}", true),
+            ("GET /orders/{id}/lines", true),
+            ("GET /orders/open", true),
+            ("GET /orders", false),
+            ("GET /ordersheet", false),
+            ("POST /orders", true),
+            ("POST /orders/{id}", false),
+            ("DELETE /orders/{id}", false),
+        ] {
+            assert_eq!(crm.allows(declared), allowed, "{declared}");
+        }
+        assert!(clients.client_of("shop-1").unwrap().allows("POST /orders"));
+        assert!(Route::read("GET /*").unwrap().takes("GET /") && Route::read("GET /*").unwrap().takes("GET /a/{b}"));
+    }
+
+    /// A key drawn as the guide draws one, written where it does not go.
+    const DRAWN: &str = "f3a9c0d417b25e86f3a9c0d417b25e86f3a9c0d417b25e86f3a9c0d417b25e86";
+
+    /// Files that are wrong, each with a text of its refusal. `name` is the
+    /// client's, where the client has one that is shown.
+    fn wrong_files(name: &str) -> Vec<(String, String)> {
+        let key = hash("k");
+        let secret = "not-a-hash-but-a-key";
+        let one = |entry: Value| json!({ name: entry }).to_string();
+        let ok = |keys: Value| one(json!({"keys": keys, "routes": ["GET /a"]}));
+        let entry = json!({"keys": [key], "routes": ["GET /a"]});
+        let twice = |field: &str| format!("{{\"{name}\":{{\"keys\":[\"{key}\"],\"routes\":[\"GET /a\"],\"{field}\":[\"GET /b\"]}}}}");
+        let client = |why: &str| format!("client {name} is refused: {why}");
+        let place = |n: usize, why: &str| format!("the name of client {n} {why}");
+        let rule = "is not 1 to 64 letters, digits, '.', '_' or '-'";
+        let mut cases = vec![
+            ("{".to_string(), "not a JSON object".to_string()),
+            ("[]".to_string(), "not a JSON object".into()),
+            (format!("\"{secret}\""), "not a JSON object".into()),
+            ("{}".to_string(), "no client".into()),
+            (json!({"a b": {}}).to_string(), place(1, rule)),
+            (json!({"": entry}).to_string(), place(1, rule)),
+            (json!({"n".repeat(65): entry}).to_string(), place(1, rule)),
+            (json!({format!("sk_live+{}", DRAWN.repeat(3)): entry}).to_string(), place(1, rule)),
+            // the file written the wrong way round
+            (json!({DRAWN: {"routes": ["GET /a"]}}).to_string(), place(1, "reads as a key, and is not shown")),
+            (json!({DRAWN: "crm"}).to_string(), place(1, "reads as a key, and is not shown")),
+            (json!({&DRAWN[..32]: entry}).to_string(), place(1, "reads as a key, and is not shown")),
+            (format!("{{\"a\":{entry},\"{}\":{entry}}}", DRAWN.to_uppercase()), place(2, "reads as a key, and is not shown")),
+            (one(json!({DRAWN: ["GET /a"]})), client("a field that is neither keys nor routes")),
+            (one(json!({"f".repeat(21): 1})), client("a field that is neither keys nor routes")),
+            (one(json!({"sk-live": 1})), client("a field that is neither keys nor routes")),
+            (one(json!({"keys": [key], "routes": ["GET /a"], "quota": 1})), client("unknown field \"quota\"")),
+            (one(json!({"keys": [key], "routes": ["GET /a"], "key": secret})), client("unknown field \"key\"")),
+            (one(json!({"password": secret})), client("unknown field \"password\"")),
+            (twice("keys"), client("\"keys\" is written twice")),
+            (twice("routes"), client("\"routes\" is written twice")),
+            (one(json!(secret)), client("it takes an object")),
+            (one(json!({"routes": ["GET /a"]})), client("\"keys\" takes a list of one SHA-256 or more, and it has no key")),
+            (ok(json!([])), client("\"keys\" takes")),
+            (ok(json!(secret)), client("\"keys\" takes")),
+            (ok(json!([secret])), client("a key is not 64 hex digits: put the SHA-256 of the key here, never the key")),
+            (ok(json!([key, key])), client("one of its keys is in the file twice")),
+            (format!("{{\"{name}\":{entry},\"{name}\":{{}}}}"), client("it is named twice")),
+            (one(json!({"keys": [key]})), client("\"routes\" takes a list of one route or more, and it has no route")),
+            (one(json!({"keys": [key], "routes": []})), client("\"routes\" takes")),
+            (one(json!({"keys": [key], "routes": ["GET /a", "/orders"]})), client("route 2 is not a verb and a path")),
+            (one(json!({"keys": [key], "routes": [DRAWN]})), client("route 1 is not a verb and a path")),
+        ];
+        for (token, _) in taken() {
+            let why = format!("a key of its own is needed, this one is that of {token}");
+            cases.push((ok(json!([hash(&format!("the {token}"))])), client(&why)));
+        }
+        cases
+    }
+
+    fn taken() -> [(&'static str, Option<String>); 4] {
+        ["VEJAS_TOKEN", "VEJAS_READ_TOKEN", "VEJAS_APPROVAL_TOKEN", "VEJAS_AGENT_TOKEN"]
+            .map(|name| (name, Some(format!("the {name}"))))
+    }
+
+    fn refusal(text: &str) -> String {
+        Clients::parse(text.as_bytes(), &taken()).err().unwrap_or_else(|| panic!("taken: {text}"))
+    }
+
+    #[test]
+    fn a_file_that_is_wrong_is_refused_with_why() {
+        for (text, why) in wrong_files("crm") {
+            let said = refusal(&text);
+            assert!(said.contains(&why), "{text}: {said}");
+            for held in ["not-a-hash-but-a-key", &hash("k"), DRAWN, &DRAWN[..32], "sk_live", "sk-live"] {
+                assert!(!said.to_lowercase().contains(held), "{said}");
+            }
+        }
+    }
+
+    /// The log cuts what follows the name of a credential: no refusal of the
+    /// file loses a word there, however the client is named.
+    #[test]
+    fn a_refusal_goes_to_the_log_whole() {
+        for name in ["crm", "token", "password", "api_key", "client-secret", "Authorization", "VEJAS_TOKEN"] {
+            let routes = json!({name: {"keys": [hash("k")], "routes": ["GET /nowhere"]}}).to_string();
+            let clients = Clients::parse(routes.as_bytes(), &[]).unwrap_or_else(|e| panic!("{e}"));
+            for line in clients.undeclared(&[]) {
+                assert_eq!(crate::log_line(&line), line);
+            }
+            for (text, _) in wrong_files(name) {
+                let why = format!("VEJAS_API_CLIENTS_FILE /etc/vejas/clients.json: {}", refusal(&text));
+                for line in [
+                    format!("[vejas] {why}. Refusing to start."),
+                    format!("[vejas] {why}. The former list of clients holds."),
+                    format!("[vejas] {why}"),
+                ] {
+                    assert_eq!(crate::log_line(&line), line, "{text}");
+                }
+            }
+        }
+    }
+
+    /// Every credential, verb and kind of route at the door. Without a file
+    /// nothing asks the door (`api_clients` is None).
+    #[test]
+    fn the_door_of_the_api() {
+        let clients = two_clients();
+        let crm = clients.client_of("crm-key");
+        let with = |client, write, read, approves| Presented { client, write, read, approves };
+        let credentials = [
+            ("none", with(None, false, false, false)),
+            ("client", with(crm, false, false, false)),
+            ("write", with(None, true, false, false)),
+            ("read", with(None, false, true, false)),
+            ("approval", with(None, false, false, true)),
+            ("client and read", with(crm, false, true, false)),
+        ];
+        // (verb, path, the flow writes the bus)
+        let routes = [
+            Some(("GET", "/orders/{id}", false)),
+            Some(("GET", "/orders/{id}", true)),
+            Some(("POST", "/orders", true)),
+            Some(("GET", "/stock", false)),
+            Some(("GET", "/stock", true)),
+            Some(("HEAD", "/stock", false)),
+            Some(("DELETE", "/orders", false)),
+            None,
+        ];
+        let (open, ours, no, not) = (ApiDoor::Open(None), ApiDoor::Open(Some("crm")), ApiDoor::Unknown, ApiDoor::NotYours);
+        // in the order of `routes`; the last is a path that no flow declares, asked with GET
+        let answers: [[&ApiDoor; 8]; 6] = [
+            [&no, &no, &no, &no, &no, &no, &no, &no],
+            [&ours, &ours, &ours, &not, &not, &not, &not, &ours],
+            [&open, &open, &open, &open, &open, &open, &open, &open],
+            [&open, &no, &no, &open, &no, &open, &no, &open],
+            [&open, &no, &no, &open, &no, &open, &no, &open],
+            [&ours, &ours, &ours, &open, &not, &open, &not, &ours],
+        ];
+        for ((who, presented), expected) in credentials.iter().zip(answers) {
+            for (route, expected) in routes.iter().zip(expected) {
+                let declared = route.map(|(verb, path, _)| format!("{verb} {path}"));
+                let writes = route.is_some_and(|(verb, _, emits)| !matches!(verb, "GET" | "HEAD") || emits);
+                assert_eq!(&api_door(presented, declared.as_deref(), writes), expected, "{who}: {route:?}");
+            }
+        }
+        // a path that no flow declares, asked with a verb that writes
+        assert_eq!(api_door(&credentials[3].1, None, true), ApiDoor::Unknown);
+        assert_eq!(api_door(&credentials[1].1, None, true), ApiDoor::Open(Some("crm")));
+    }
+
+    #[test]
+    fn a_file_of_clients_needs_the_write_token_and_no_public_mode() {
+        assert!(api_clients_setting_refusal(true, false).is_none());
+        assert!(api_clients_setting_refusal(false, false).unwrap().contains("VEJAS_TOKEN"));
+        assert!(api_clients_setting_refusal(true, true).unwrap().contains("public"));
+    }
+
+    #[test]
+    fn routes_that_no_flow_declares_are_ten_lines_then_a_count() {
+        let routes: Vec<String> = (0..13).map(|n| format!("GET /r{n}")).collect();
+        let text = json!({"crm": {"keys": [hash("k")], "routes": routes}}).to_string();
+        let clients = Clients::parse(text.as_bytes(), &[]).unwrap_or_else(|e| panic!("{e}"));
+        let lines = clients.undeclared(&["GET /r0".to_string()]);
+        assert_eq!(lines.len(), 11);
+        assert_eq!(lines[0], "[vejas] api client crm has a route that no flow declares, GET /r1");
+        assert_eq!(lines[10], "[vejas] api clients: 2 more routes that no flow declares");
     }
 }
