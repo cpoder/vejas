@@ -633,7 +633,8 @@ pub(crate) fn resolve_claim(store: &bus::Kv, js: &bus::JetStream, root: &Path, b
             audit_proposal(js, read.kind(), &record);
             emit_proposal_event(status, &moved.record);
         }
-        // another sweep, or the approval, moved it first
+        // another sweep, or the approval, moved it first, or the bus did not
+        // take it, and the next sweep reads the claim again
         Err(proposals::Unmoved::Moved(..) | proposals::Unmoved::Refused(_)) => {}
         Err(proposals::Unmoved::Unknown(e)) => eprintln!(
             "[vejas] {e}: the audit names the resolution's write ({write}), and the next sweep reads the claim again"

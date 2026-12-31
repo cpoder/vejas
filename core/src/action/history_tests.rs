@@ -86,6 +86,10 @@ impl<'a> Desk for History<'a> {
         self.meanwhile();
         if record.get("outcome").is_some() {
             self.met.set(0);
+            // in some, the bus is lost once the action is made
+            if self.seed % 8 == 0 {
+                self.faults.set(95);
+            }
         }
         let id = audited_as(record);
         let (fault, stored) = (self.fault(), self.below(2) == 0);
@@ -200,19 +204,21 @@ impl History<'_> {
             return;
         }
         self.depth.set(self.depth.get() + 1);
-        while self.below(100) < 35 {
-            match self.below(8) {
-                0 | 1 => self.arrives(),
-                2 => self.pass(250),
+        while self.below(100) < 40 {
+            match self.below(10) {
+                0 => self.arrives(),
+                1 | 2 => self.pass([250, 601][self.below(2) as usize]),
                 3 | 4 => self.sweep(),
                 5 => self.approve("bob"),
                 6 => {
                     let read = self.read();
                     self.reads.borrow_mut().push(read);
                 }
+                // the bus gets worse, or better
+                7 | 8 => self.faults.set([0, 15, 50, 95][self.below(4) as usize]),
                 _ => {
                     let read = self.read();
-                    if read.status() == "pending" && self.below(8) == 0 {
+                    if read.status() == "pending" && self.below(4) == 0 {
                         let _ = proposals::transition_as(self, &read, "rejected", Default::default(), &proposals::write_id());
                     }
                 }
@@ -226,9 +232,13 @@ impl History<'_> {
             self.approve("ana");
             self.meanwhile();
         }
-        // then the faults end, and the sweep passes after the claim's life
+        // then the faults end, what is on its way lands or is lost, and the
+        // sweep passes after the claim's life
         self.faults.set(0);
         self.depth.set(3);
+        if self.below(2) == 0 {
+            self.late.borrow_mut().clear();
+        }
         while !self.late.borrow().is_empty() {
             self.arrives();
         }
@@ -236,7 +246,9 @@ impl History<'_> {
         swept_at(self, &self.bounds, &self.read());
     }
 
-    fn judged(&self, made: usize) {
+    /// What the record became, and whether an approval said that its outcome
+    /// was not recorded.
+    fn judged(&self, made: usize) -> (String, bool) {
         let (landed, ran) = (self.landed.borrow(), self.ran.borrow());
         let of = |field: &'static str| landed.iter().map(move |record| record[field].as_str().unwrap_or_default());
         let path: Vec<&str> = of("status").collect();
@@ -291,19 +303,21 @@ impl History<'_> {
             let outcome = audited.iter().any(|(_, record)| record["outcome"] == answer["proposal"]["outcome"]);
             assert!(outcome || answer["proposal"]["audit"].is_string(), "{told}");
         }
+        (path.join(" "), ran.iter().any(|answer| answer.get("recorded").is_some()))
     }
 }
 
 #[test]
 fn whatever_comes_in_between_an_action_is_made_once_and_said_as_it_was() {
-    // ACTION_HISTORIES=20000 for a longer run
-    let histories: u64 = std::env::var("ACTION_HISTORIES").ok().and_then(|n| n.parse().ok()).unwrap_or(400);
+    // VEJAS_TEST_HISTORIES=20000 for a longer run
+    let histories: u64 = std::env::var("VEJAS_TEST_HISTORIES").ok().and_then(|n| n.parse().ok()).unwrap_or(400);
     let system = System::new("queue-histories", CLOSE);
     let asked = system.waits(json!({"ticket": "T1"}));
     let mut kept = asked.json();
     kept["id"] = json!(ID);
     let asked = Asked::read(&kept).unwrap();
     let card = card(&asked.shown).json("action", "t");
+    let mut met = std::collections::BTreeMap::<(String, bool), u32>::new();
     for seed in 1..=histories {
         let history = History {
             seed,
@@ -329,6 +343,18 @@ fn whatever_comes_in_between_an_action_is_made_once_and_said_as_it_was() {
         history.said.borrow_mut().clear();
         let before = system.asked("POST");
         history.play();
-        history.judged(system.asked("POST") - before);
+        *met.entry(history.judged(system.asked("POST") - before)).or_default() += 1;
     }
+    // these are what the histories are for: each was drawn
+    for (path, unsaid) in [
+        ("running done", false),
+        ("running unknown done", false),
+        ("running unknown", false),
+        ("running unknown", true),
+        ("running done", true),
+        ("rejected", false),
+    ] {
+        assert!(met.contains_key(&(path.to_string(), unsaid)), "no history went {path}, unsaid {unsaid}: {met:?}");
+    }
+    println!("{met:?}");
 }

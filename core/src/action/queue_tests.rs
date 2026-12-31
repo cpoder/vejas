@@ -729,6 +729,15 @@ fn the_sweep_moves_an_action_once_and_audits_it_first() {
     swept_at(&bench, &short_claim(), &stale);
     bench.ended(&id, "unknown");
     assert_eq!(said(&mut events), ["unknown"]);
+    // one that ended since the sweep listed it is not said to be given up
+    let id = bench.asked();
+    bench.approve(&id).unwrap();
+    let mut listed = bench.stored(&id);
+    (listed.record["status"], listed.stamped) = (json!("running"), 0);
+    let before = bench.audit_kinds();
+    swept_at(&bench, &bench.bounds, &listed);
+    bench.ended(&id, "done");
+    assert_eq!(bench.audit_kinds(), before);
 }
 
 #[test]

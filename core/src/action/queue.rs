@@ -414,7 +414,7 @@ fn retried<T, E>(
 /// Whether the sweep gave up the run that made `claimed`, which lasts longer
 /// than its claim lives.
 fn given_up(claimed: &Stored, now: &Stored) -> bool {
-    now.status() == "unknown" && now.record["claim"].is_string() && now.record["claim"] == claimed.record["claim"]
+    now.status() == "unknown" && now.record["claim"] == claimed.record["claim"]
 }
 
 /// Audit the outcome of the run, write it on the record, and answer with it.
@@ -505,8 +505,8 @@ pub(crate) fn went_by(record: &Value) -> Option<serde_json::Map<String, Value>> 
 }
 
 #[cfg(test)]
-#[path = "queue_histories.rs"]
-mod queue_histories;
+#[path = "history_tests.rs"]
+mod history_tests;
 #[cfg(test)]
 #[path = "queue_tests.rs"]
 mod queue_tests;
