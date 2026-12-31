@@ -352,15 +352,20 @@ theirs with these settings, as they call.
 ### Renewed files
 
 The HTTP drivers and services read the files again within the hour, with no
-restart. MQTT reads them at each connection. Kafka reads them when the unit
+restart, and within a minute once a certificate was refused, the system's or
+theirs. MQTT reads them at each connection. Kafka reads them when the unit
 starts: restart the runtime, or change the manifest (a comment counts).
 
-When a certificate is renewed with a new key, write both, the file and the
-secret, in any order. A connector whose secret changes in Vault or in the
-secrets file [is started again](secrets.md) within 30 seconds, and reads the
-files then. Until the two go together, a connector that runs over HTTP goes on
-with the pair it has, one that starts waits and tries again, and the log says
-why. With the environment store, a new key takes a restart of the runtime.
+**A certificate with a new key**: write the file first, then the secret. Until
+the secret changes, a connector that runs over HTTP goes on with the pair it has,
+and so do the calls of a service. When it changes, in Vault or in the secrets
+file, the connector [is started again](secrets.md) within 30 seconds, the
+service reads it at its next call, and both read the file then. The other way
+round they stop until the file is there. With the environment store, a new key
+takes a restart of the runtime.
+
+**Another authority**: put the new one in the file of `CA` beside the former,
+then change the system's certificate, and take the former out after that.
 
 ### What an error says
 
@@ -369,7 +374,7 @@ says the sentence alone on the log. Kafka's errors keep the words of its client.
 
 | The error | What to do |
 |---|---|
-| `its certificate is signed by no authority this runtime knows: name it with CA in the connector, or for every connection with SSL_CERT_FILE` | Give the authority's certificate with `CA`, or `SSL_CERT_FILE` for every connection. |
+| `its certificate is signed by no authority this runtime knows: name it with CA in the connector, or for every connection with SSL_CERT_FILE; if that is done, the system does not send its intermediate certificate` | Give the authority's certificate with `CA`, or `SSL_CERT_FILE` for every connection. If you gave it, have the system send its intermediate certificates, or add them to that file. |
 | `its certificate is for another name than the one called` | Call the system by a name its certificate has, or have it issued for this one. |
 | `its certificate has ended` | Renew it at the system. |
 | `its certificate is not valid yet` | Look at the clocks of the two machines, and at the certificate's first day. |

@@ -48,8 +48,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **A connector's own authority and client certificate** (ADR-0052). `CA`,
   `CLIENT_CERT` and `CLIENT_KEY`, the settings of `kafka-in` and `kafka-out`,
   are now read by `http-poll`, `oauth-poll`, `http-rpc`, `http-out`, `mqtt-in`
-  and `mqtt-out` too. The HTTP drivers take renewed files within the hour. An
-  error of a system's certificate says what to do. See
+  and `mqtt-out` too. The HTTP drivers take renewed files within the hour, or
+  within a minute once a certificate was refused. An error of a system's
+  certificate says what to do. See
   [certificates](https://vejas.dev/docs/concepts/connectors.html#certificates).
 
 ### Changed

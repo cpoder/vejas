@@ -363,6 +363,7 @@ pub(super) fn call_agent_of(config: &Config) -> Result<ureq::Agent, String> {
 /// reach the run's error, its span, the log and the dead letter. Nothing of a
 /// URL a store handed out.
 fn transport_error(t: &ureq::Transport, url: &str) -> String {
+    trust::refused_one(t);
     let mut text = String::new();
     if crate::secrets::is_stored_url(url) {
         text.push_str(STORED_URL);

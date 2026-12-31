@@ -150,19 +150,27 @@ type Made = (Calls, [Option<String>; 3]);
 struct Kept {
     of: Made,
     agent: ureq::Agent,
-    /// When its files are read again.
-    due: Instant,
+    /// When its files were read last.
+    read: Instant,
+    /// They are read again a minute after that, not an hour: they made none,
+    /// or a certificate has been refused since.
+    soon: bool,
     /// When the log last said that they could not serve.
     said: Option<Instant>,
 }
 
 static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 
+fn kept() -> std::sync::MutexGuard<'static, Vec<Kept>> {
+    KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The agent of a connector's requests: `plain`, when it gives none of the
 /// three; else one made from them, which serves an hour and is then made
 /// again from the files as they are. Files that make none then (a certificate
 /// renewed before its key is in the secret store) leave the one that is there:
-/// it serves on, and they are read again a minute later.
+/// it serves on, and they are read again a minute later. So they are once a
+/// certificate was refused ([`refused_one`]).
 pub(crate) fn agent(config: &Config, calls: Calls, plain: &ureq::Agent) -> Result<ureq::Agent, String> {
     agent_for(SERVES, false, config, calls, plain)
 }
@@ -178,8 +186,8 @@ fn agent_for(serves: Duration, anew: bool, config: &Config, calls: Calls, plain:
         return Ok(plain.clone());
     }
     let made = (calls, TLS_ONLY.map(|name| config.str(name)));
-    let kept = || KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(it) = kept().iter().find(|it| it.of == made && !anew && Instant::now() < it.due) {
+    let serves_yet = |it: &Kept| it.read.elapsed() < if it.soon { serves / 60 } else { serves };
+    if let Some(it) = kept().iter().find(|it| it.of == made && !anew && serves_yet(it)) {
         return Ok(it.agent.clone());
     }
     // the files are read with nothing held
@@ -192,7 +200,7 @@ fn agent_for(serves: Duration, anew: bool, config: &Config, calls: Calls, plain:
         (Err(why), None) => return Err(why),
         (Err(why), Some(at)) => {
             let it = &mut kept[at];
-            it.due = now + serves / 60;
+            (it.read, it.soon) = (now, true);
             if it.said.is_none_or(|said| now - said >= serves) {
                 it.said = Some(now);
                 eprintln!("[vejas] {why}. The files read before serve on");
@@ -205,7 +213,7 @@ fn agent_for(serves: Duration, anew: bool, config: &Config, calls: Calls, plain:
     } else if kept.len() >= MOST_KEPT {
         kept.remove(0);
     }
-    kept.push(Kept { of: made, agent: agent.clone(), due: now + serves, said: None });
+    kept.push(Kept { of: made, agent: agent.clone(), read: now, soon: false, said: None });
     Ok(agent)
 }
 
@@ -215,8 +223,10 @@ fn agent_for(serves: Duration, anew: bool, config: &Config, calls: Calls, plain:
 pub(crate) fn authorities() -> Arc<RootCertStore> {
     static READ: OnceLock<Arc<RootCertStore>> = OnceLock::new();
     READ.get_or_init(|| {
-        if let Some(why) = std::env::var_os("SSL_CERT_FILE").and_then(|file| unusable(Path::new(&file))) {
-            eprintln!("[vejas] {why}");
+        let file = std::env::var_os("SSL_CERT_FILE").and_then(|file| unusable(Path::new(&file)));
+        let folders = std::env::var_os("SSL_CERT_DIR").unwrap_or_default();
+        for why in file.into_iter().chain(std::env::split_paths(&folders).filter_map(|folder| barren(&folder))) {
+            eprintln!("[vejas] {why}. Without it, the public authorities serve");
         }
         Arc::new(beside_public(rustls_native_certs::load_native_certs().certs))
     })
@@ -240,7 +250,17 @@ fn unusable(file: &Path) -> Option<String> {
             None => "holds no certificate".into(),
         },
     };
-    Some(format!("SSL_CERT_FILE {file:?} {why}. Without it, the public authorities serve"))
+    Some(format!("SSL_CERT_FILE {file:?} {why}"))
+}
+
+/// What the log says of a folder of `SSL_CERT_DIR` that gives none.
+fn barren(folder: &Path) -> Option<String> {
+    let found = rustls_native_certs::load_certs_from_paths(None, Some(folder));
+    if folder.as_os_str().is_empty() || !found.certs.is_empty() {
+        return None;
+    }
+    let why = found.errors.first().map_or_else(|| "it holds no certificate".to_string(), ToString::to_string);
+    Some(format!("SSL_CERT_DIR {folder:?} gives no authority: {why}"))
 }
 
 /// The client config of a connection that has no `CA` of its own.
@@ -253,23 +273,42 @@ pub(crate) fn default_tls() -> Arc<ClientConfig> {
     .clone()
 }
 
-/// What `error`, or one of its causes, says to do when it is about the
-/// certificate of the system called. Nothing of the certificate is quoted.
-pub(crate) fn said(mut error: &(dyn Error + 'static)) -> Option<&'static str> {
-    let tls = loop {
+/// The TLS error that `error` is, or that one of its causes is.
+fn of_tls<'a>(mut error: &'a (dyn Error + 'static)) -> Option<&'a rustls::Error> {
+    loop {
         if let Some(tls) = error.downcast_ref::<rustls::Error>() {
-            break tls;
+            return Some(tls);
         }
         // an io::Error gives its inner error's cause, not the inner error
         error = match error.downcast_ref::<std::io::Error>().and_then(|io| io.get_ref()) {
             Some(inner) => inner,
             None => error.source()?,
         };
-    };
-    let rustls::Error::InvalidCertificate(why) = tls else { return None };
+    }
+}
+
+/// A call ended with `error`. When it is one side's certificate that the other
+/// refused, the files may have been renewed since they were read: each kept
+/// agent reads its own again at its next call, once a minute at most.
+pub(crate) fn refused_one(error: &(dyn Error + 'static)) {
+    if is_a_refusal(error) {
+        kept().iter_mut().for_each(|it| it.soon = true);
+    }
+}
+
+/// The alert of the other side may be about another thing than a certificate:
+/// a reading for nothing costs little.
+fn is_a_refusal(error: &(dyn Error + 'static)) -> bool {
+    matches!(of_tls(error), Some(rustls::Error::AlertReceived(_) | rustls::Error::InvalidCertificate(_)))
+}
+
+/// What `error`, or one of its causes, says to do when it is about the
+/// certificate of the system called. Nothing of the certificate is quoted.
+pub(crate) fn said(error: &(dyn Error + 'static)) -> Option<&'static str> {
+    let rustls::Error::InvalidCertificate(why) = of_tls(error)? else { return None };
     use CertificateError as C;
     Some(match why {
-        C::UnknownIssuer => "its certificate is signed by no authority this runtime knows: name it with CA in the connector, or for every connection with SSL_CERT_FILE",
+        C::UnknownIssuer => "its certificate is signed by no authority this runtime knows: name it with CA in the connector, or for every connection with SSL_CERT_FILE; if that is done, the system does not send its intermediate certificate",
         // webpki's word for a server's certificate that says `CA:TRUE`
         C::Other(other) if format!("{other:?}").contains("CaUsedAsEndEntity") => {
             "its certificate is an authority's own (CA:TRUE), which is refused as a server's: give the system one with CA:FALSE"
@@ -383,6 +422,17 @@ mod tests {
         assert!(cut.contains("cut.pem") && cut.contains("holds no PEM certificate"), "{cut}");
         let gone = unusable(&dir.join("gone.pem")).unwrap();
         assert!(gone.contains("gone.pem") && gone.contains("cannot be read"), "{gone}");
+        // a folder of SSL_CERT_DIR: one file with a certificate is enough
+        assert_eq!(barren(&dir), None);
+        std::fs::remove_file(dir.join("ca.pem")).unwrap();
+        let cut = barren(&dir).unwrap();
+        assert!(cut.starts_with(&format!("SSL_CERT_DIR {dir:?} gives no authority: ")), "{cut}");
+        std::fs::remove_file(dir.join("cut.pem")).unwrap();
+        assert!(barren(&dir).unwrap().ends_with("it holds no certificate"));
+        let gone = barren(&dir.join("gone")).unwrap();
+        assert!(gone.contains("No such file"), "{gone}");
+        // what an unset variable gives
+        assert_eq!(barren(Path::new("")), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -505,6 +555,31 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_certificate_has_the_files_read_again_at_the_next_call() {
+        let _alone = alone();
+        let dir = std::env::temp_dir().join(format!("vejas-refused-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = dir.join("ca.pem");
+        let write = |name: &str| std::fs::copy(file(name), &ca).unwrap();
+        let port = serve("127.0.0.1", SERVER, None, HTTP_OK);
+        let url = format!("https://localhost:{port}/");
+        let settings = config(serde_json::json!({"CA": ca.to_str().unwrap()}));
+        // the minute is half a second here
+        let serves = Duration::from_secs(30);
+        let ask = || {
+            let agent = agent_for(serves, false, &settings, Calls::Poll, &Calls::Poll.agent(default_tls())).unwrap();
+            crate::connectors::http_client::http_request_within(&agent, "GET", &url, &[], None, 64).map(|(code, _)| code)
+        };
+        write("client-ca.pem");
+        assert!(ask().unwrap_err().contains("signed by no authority"));
+        write("ca.pem");
+        assert!(ask().is_err(), "once a minute at most");
+        std::thread::sleep(serves / 60);
+        assert_eq!(ask(), Ok(200));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_connector_that_starts_and_a_test_of_it_read_the_files() {
         let _alone = alone();
         let dir = std::env::temp_dir().join(format!("vejas-starts-{}", std::process::id()));
@@ -570,7 +645,7 @@ mod tests {
         for path in &paths {
             agent(&config(serde_json::json!({"CA": path})), Calls::Sink(Duration::from_secs(9)), &plain).unwrap();
         }
-        let kept = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let kept = kept();
         let holds = |path: &String| kept.iter().any(|it| it.of.1[0].as_ref() == Some(path));
         assert!(kept.len() <= MOST_KEPT);
         assert!(!holds(&paths[0]) && holds(&paths[MOST_KEPT]));
@@ -698,5 +773,11 @@ mod tests {
         assert!(of(rustls::Error::InvalidCertificate(CertificateError::Expired)).unwrap().contains("has ended"));
         assert_eq!(of(rustls::Error::HandshakeNotComplete), None);
         assert_eq!(said(&std::io::Error::other("reset")), None);
+
+        let refused = |e: rustls::Error| is_a_refusal(&std::io::Error::other(e));
+        assert!(refused(rustls::Error::InvalidCertificate(CertificateError::Expired)));
+        // the system's word on the client's certificate
+        assert!(refused(rustls::Error::AlertReceived(rustls::AlertDescription::CertificateExpired)));
+        assert!(!refused(rustls::Error::HandshakeNotComplete) && !is_a_refusal(&std::io::Error::other("reset")));
     }
 }

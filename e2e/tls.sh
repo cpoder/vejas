@@ -188,7 +188,7 @@ called(){ curl -sS -m 20 -w ' %{http_code}' -H 'Content-Type: application/json' 
   "http://127.0.0.1:$CALLER_PORT/api/call" 2>&1; }
 answered(){ OUT=$(called); [[ "$OUT" == *'"n":7'*' 200' ]] && ok "$1" || ko "$1: $OUT"; }
 refused(){ OUT=$(called); [[ "$OUT" == *"$2"*' 502' ]] && ok "$1" || ko "$1: $OUT"; }
-UNKNOWN='its certificate is signed by no authority this runtime knows: name it with CA in the connector, or for every connection with SSL_CERT_FILE'
+UNKNOWN='its certificate is signed by no authority this runtime knows: name it with CA in the connector, or for every connection with SSL_CERT_FILE; if that is done, the system does not send its intermediate certificate'
 
 declare_echo "CA = \"$S/own-ca.pem\""
 start_caller
