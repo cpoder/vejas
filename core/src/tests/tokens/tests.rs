@@ -1,4 +1,5 @@
 use super::*;
+use crate::connectors::trust::testing::{serve as serve_tls, HTTP_OK, SERVER};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use ring::rand::SystemRandom;
@@ -623,4 +624,12 @@ fn a_failure_is_said_again_as_it_lasts_and_when_the_keys_end() {
     rarely.state().failing = Some((Instant::now(), true));
     assert!(down(&rarely)[0].ends_with("no token is taken until then"));
     assert!(down(&rarely).is_empty());
+}
+
+#[test]
+fn a_certificate_of_an_unknown_authority_is_said() {
+    let port = serve_tls("127.0.0.1", SERVER, None, HTTP_OK);
+    let tokens = tokens(Source::of(&format!("https://localhost:{port}/keys")).unwrap(), |_| {});
+    let said = tokens.fetch().unwrap_err();
+    assert!(said.starts_with("its certificate is signed by no authority this runtime knows: name it with SSL_CERT_FILE;"), "{said}");
 }

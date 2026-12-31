@@ -29,9 +29,9 @@ token too.
    is used or said before the signature is verified.
 4. **The keys** are a JWK Set, at an `https://` address (`http://` on the
    loopback alone) or in a file. One reading at a time, in a thread of its own:
-   5 s, 1 MB, no redirect, the public authorities. They are read at the start,
-   at each reload, every hour, and for an unknown key unless a reading began in
-   the minute before. A failed reading keeps them for a day after the last good
+   5 s, 1 MB, no redirect, the authorities of every connection (ADR-0052). They
+   are read at the start, at each reload, every hour, and for an unknown key
+   unless a reading began in the minute before. A failed reading keeps them for a day after the last good
    one.
 5. **The runtime starts whether the provider answers or not.** With no key, a
    token is answered 503 with `Retry-After: 10`, and no request waits.
@@ -60,7 +60,8 @@ token too.
   read before hold for a day; a runtime started then takes no token.
 - A token is good until its `exp`. To stop a client, take it out of the file and
   reload.
-- A provider with a private authority gives its keys as a file.
+- A provider with a private authority has it in the machine's store or in
+  `SSL_CERT_FILE` (ADR-0052), or gives its keys as a file.
 - A key that the provider takes out is taken until the next reading, an hour
   later when the readings succeed.
 

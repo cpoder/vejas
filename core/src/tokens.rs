@@ -7,6 +7,7 @@
 //! in a thread of its own, which no request waits for unless its token names a
 //! key that is not there.
 
+use crate::connectors::trust;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -331,10 +332,11 @@ impl Tokens {
                     .timeout(self.pace.read)
                     .timeout_connect(self.pace.read)
                     .redirects(0)
+                    .tls_config(trust::default_tls())
                     .build();
                 let answer = agent.get(url.as_str()).call().map_err(|e| match e {
                     ureq::Error::Status(code, _) => format!("it answers {code}"),
-                    ureq::Error::Transport(t) => format!("it cannot be reached ({})", t.kind()),
+                    ureq::Error::Transport(t) => unreached(&t),
                 })?;
                 if answer.status() != 200 {
                     return Err(format!("it answers {}, and 200 alone is taken", answer.status()));
@@ -350,6 +352,15 @@ impl Tokens {
                 bounded(std::fs::File::open(path).map_err(cannot)?)
             }
         }
+    }
+}
+
+/// Why no answer came, never with the address. A certificate that is refused is
+/// said as for a connector, but no connector's `CA` serves here.
+fn unreached(t: &ureq::Transport) -> String {
+    match trust::said(t) {
+        Some(said) => said.replace("CA in the connector, or for every connection with ", ""),
+        None => format!("it cannot be reached ({})", t.kind()),
     }
 }
 

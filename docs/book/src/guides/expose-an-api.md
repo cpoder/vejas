@@ -339,8 +339,10 @@ refused for that minute. A key that the provider takes out is taken until the
 next reading.
 
 A reading takes 5 s and 1 MB at most and follows no redirect. An `https://`
-address is checked against the public authorities, and no proxy is used: for a
-provider with a private authority, give the keys as a file.
+address is checked as [every connection of the runtime
+is](../concepts/connectors.md#certificates), and no proxy is used. For a
+provider with a private authority, add that authority to the machine's store or
+name it with `SSL_CERT_FILE`, or give the keys as a file.
 
 The runtime starts whether the provider answers or not. A reading that fails
 keeps the keys read before, for a day after the last good reading, and is tried
