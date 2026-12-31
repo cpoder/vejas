@@ -452,6 +452,8 @@ struct Shared {
     /// here at any flow count (ADR-0035).
     link: Arc<Link>,
     js: jetstream::Context,
+    /// How many copies what is made here has, `VEJAS_REPLICAS` (ADR-0046).
+    replicas: AtomicU64,
     /// The account's streams, as last read.
     streams: Mutex<StreamsSeen>,
 }
@@ -589,11 +591,16 @@ fn open(url: &str, shared_as: Option<String>) -> Result<Bus, String> {
         let js = jetstream::ContextBuilder::new()
             .max_ack_inflight(ACKS_IN_FLIGHT)
             .build(link.client.clone());
-        Ok(Bus(Arc::new(Shared { link, js, streams: Mutex::default() })))
+        let replicas = AtomicU64::new(crate::environment::number("VEJAS_REPLICAS"));
+        Ok(Bus(Arc::new(Shared { link, js, replicas, streams: Mutex::default() })))
     })
 }
 
 impl Bus {
+    fn replicas(&self) -> u64 {
+        self.0.replicas.load(Ordering::Relaxed)
+    }
+
     pub fn jetstream(&self) -> JetStream {
         JetStream(self.clone(), None)
     }
@@ -2644,8 +2651,9 @@ pub enum Discard {
 }
 
 /// What a stream is created with. The fields not named here keep the server's
-/// defaults, and `add_stream` sends these and only these, so a stream comes out
-/// the same as one made by any earlier release of the runtime.
+/// defaults, and `add_stream` sends these, and the number of copies when
+/// `VEJAS_REPLICAS` is above 1, so that with one copy a stream comes out the
+/// same as one made by any earlier release of the runtime.
 #[derive(Clone, Default)]
 pub struct StreamConfig {
     pub name: String,
@@ -3254,7 +3262,7 @@ impl JetStream {
         }
         self.api_coded(
             format!("STREAM.CREATE.{}", config.name),
-            create_body(config).to_string().into(),
+            create_body(config, self.0.replicas()).to_string().into(),
         )?;
         self.0.stream_made(&config.name, &config.subjects);
         Ok(())
@@ -3925,6 +3933,7 @@ impl JetStream {
     pub fn number(&self, kept: &mut Option<Kv>, config: &KvConfig, key: &str, change: Number, within: Duration) -> Result<u64, String> {
         let shared = self.shared();
         let (js, client) = (&shared.js, &shared.link.client);
+        let replicas = self.0.replicas();
         let both = async {
             let mut again = false;
             loop {
@@ -3936,7 +3945,7 @@ impl JetStream {
                             Err(_) => {
                                 let made = kv_stream(config);
                                 let ask = format!("$JS.API.STREAM.CREATE.{}", made.name);
-                                let reply = client.request(ask, create_body(&made).to_string().into()).await;
+                                let reply = client.request(ask, create_body(&made, replicas).to_string().into()).await;
                                 let refused = reply
                                     .map_err(|e| e.to_string())
                                     .and_then(|r| answer_of(&r.payload).map_err(|(_, why)| why));
@@ -3997,13 +4006,7 @@ impl JetStream {
 
     /// Open an object bucket, creating it if it is not there.
     pub fn object_store(&self, bucket: &str) -> Result<Objects, String> {
-        let made = self.add_stream(&StreamConfig {
-            name: format!("OBJ_{bucket}"),
-            subjects: vec![format!("$O.{bucket}.C.>"), format!("$O.{bucket}.M.>")],
-            discard: Discard::New,
-            allow_rollup: true,
-            ..Default::default()
-        });
+        let made = self.add_stream(&object_stream(bucket));
         match (wait(self.shared().js.get_object_store(bucket)), made) {
             (Ok(store), _) => Ok(Objects { store, bucket: bucket.to_string(), js: self.clone() }),
             (Err(e), Ok(_)) => Err(e.to_string()),
@@ -4041,8 +4044,9 @@ async fn change_number(store: &kv::Store, key: &str, change: Number) -> Result<u
     Ok(held)
 }
 
-/// The body of a request that makes the stream of `config`.
-fn create_body(config: &StreamConfig) -> Value {
+/// The body of a request that makes the stream of `config` with `replicas`
+/// copies. One copy is the server's default and is not written.
+fn create_body(config: &StreamConfig, replicas: u64) -> Value {
     let discard = match config.discard {
         Discard::Old => "old",
         Discard::New => "new",
@@ -4060,6 +4064,9 @@ fn create_body(config: &StreamConfig) -> Value {
     if config.max_bytes != 0 {
         body["max_bytes"] = json!(config.max_bytes);
     }
+    if replicas > 1 {
+        body["num_replicas"] = json!(replicas);
+    }
     if config.allow_rollup {
         body["allow_rollup_hdrs"] = json!(true);
     }
@@ -4075,6 +4082,17 @@ fn create_body(config: &StreamConfig) -> Value {
         body["duplicate_window"] = json!(window.as_nanos() as u64);
     }
     body
+}
+
+/// The stream behind an object bucket.
+fn object_stream(bucket: &str) -> StreamConfig {
+    StreamConfig {
+        name: format!("OBJ_{bucket}"),
+        subjects: vec![format!("$O.{bucket}.C.>"), format!("$O.{bucket}.M.>")],
+        discard: Discard::New,
+        allow_rollup: true,
+        ..Default::default()
+    }
 }
 
 /// The stream behind a bucket, as the sync client made it.
@@ -5663,9 +5681,27 @@ mod window {
         assert_eq!(duplicate_window(s(3)), s(120));
         assert_eq!(duplicate_window(s(60)), s(360));
         let config = StreamConfig { max_age: s(60), duplicate_window: s(180), ..Default::default() };
-        assert_eq!(create_body(&config)["duplicate_window"], json!(60_000_000_000_u64), "no longer than the age");
-        assert!(create_body(&StreamConfig::default()).get("duplicate_window").is_none());
+        assert_eq!(create_body(&config, 1)["duplicate_window"], json!(60_000_000_000_u64), "no longer than the age");
+        assert!(create_body(&StreamConfig::default(), 1).get("duplicate_window").is_none());
     }
+
+    #[test]
+    fn the_copies_are_written_above_one_alone() {
+        let stream = StreamConfig::bus("T", "vx");
+        let bucket = kv_stream(&KvConfig { bucket: "B".into(), history: 1, ..Default::default() });
+        for (config, one) in [(stream, STREAM), (bucket, BUCKET), (object_stream("O"), OBJECTS)] {
+            assert_eq!(create_body(&config, 1).to_string(), one);
+            for copies in [3, 5] {
+                let mut made = create_body(&config, copies);
+                let written = made.as_object_mut().unwrap().remove("num_replicas");
+                assert_eq!((written, made.to_string()), (Some(json!(copies)), one.to_string()));
+            }
+        }
+    }
+
+    const STREAM: &str = r#"{"discard":"old","duplicate_window":180000000000,"max_age":0,"max_msgs":0,"max_msgs_per_subject":0,"name":"T","retention":"limits","storage":"file","subjects":["vx.>"]}"#;
+    const BUCKET: &str = r#"{"allow_rollup_hdrs":true,"deny_delete":true,"discard":"new","max_age":0,"max_msgs":0,"max_msgs_per_subject":1,"name":"KV_B","retention":"limits","storage":"file","subjects":["$KV.B.>"]}"#;
+    const OBJECTS: &str = r#"{"allow_rollup_hdrs":true,"discard":"new","max_age":0,"max_msgs":0,"max_msgs_per_subject":0,"name":"OBJ_O","retention":"limits","storage":"file","subjects":["$O.O.C.>","$O.O.M.>"]}"#;
 }
 
 #[cfg(test)]
