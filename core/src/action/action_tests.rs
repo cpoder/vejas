@@ -1028,6 +1028,68 @@ fn a_mark_not_written_and_a_message_not_sent_are_on_the_record_of_the_run() {
     assert!(record(&system).contains("which no later try changes"), "{}", record(&system));
 }
 
+/// A message that did not leave, or that the bus did not confirm, is enough: the
+/// outcome is no `done`, though the tool answered and had nothing to remember.
+/// "nothing was made" is said only when none of them left or may have.
+#[test]
+fn a_message_not_known_to_be_stored_is_no_done() {
+    let two = "emit \"vx.a\", {a: 1}\nemit \"vx.b\", {a: 2}";
+    let system = System::new("action-half-sent", two);
+    let asked = system.waits(json!({}));
+    system.world.refused.lock().unwrap().push_back(vec![("vx.b", true)]);
+    let outcome = system.perform(&asked);
+    assert_eq!((outcome.status(), outcome.sent.len(), outcome.not_sent.len()), ("failed", 1, 1));
+    assert_eq!(outcome.error.as_deref(), Some("publish vx.b: refused, which no later try changes"));
+
+    let system = System::new("action-none-sent", "emit \"vx.a\", {a: 1}");
+    let asked = system.waits(json!({}));
+    system.world.refused.lock().unwrap().push_back(vec![("vx.a", true)]);
+    let outcome = system.perform(&asked);
+    assert_eq!(outcome.error.as_deref(), Some("publish vx.a: refused, which no later try changes: nothing was made"));
+    // not confirmed: it may be there
+    system.world.refusing.store(99, Ordering::SeqCst);
+    let outcome = system.perform(&asked);
+    assert_eq!((outcome.status(), outcome.not_sent.len(), outcome.unconfirmed.len()), ("failed", 0, 1));
+    assert_eq!(outcome.error.as_deref(), Some("NATS unreachable"));
+}
+
+/// A mark that was tried may be written: "nothing was made" is not said. And a
+/// refusal that says by itself that nothing was sent says it once.
+#[test]
+fn nothing_was_made_is_said_when_it_is_known_and_once() {
+    let system = System::new("action-mark-only", "remember \"unwritable\" for \"1d\"");
+    let outcome = system.perform(&*system.waits(json!({})));
+    assert_eq!(outcome.error.as_deref(), Some("remember: the bucket is away"));
+
+    let system = System::new("action-unlisted-alone", "emit \"vx.a\", {a: 1}");
+    let mut asked = system.waits(json!({}));
+    asked.shown["sends"] = json!([]);
+    let outcome = system.perform(&asked);
+    assert_eq!(outcome.error.as_deref(), Some("the run held a message that its card does not list: nothing was sent"));
+}
+
+/// A `catch` that drops a message alone, or a key alone, is said.
+#[test]
+fn what_a_catch_dropped_is_said_for_a_message_and_for_a_key() {
+    for (n, effect) in ["emit \"vx.a\", {a: 1}", "remember \"k\" for \"1d\""].into_iter().enumerate() {
+        let src = format!("try:\n    {effect}\n    invoke close(id: \"fail\")\ncatch e:\n    x = e\nend");
+        let system = System::new(&format!("action-dropped-{n}"), &src);
+        let outcome = system.perform(&*system.waits(json!({})));
+        assert_eq!(outcome.error.as_deref(), Some("a catch of the run dropped what its try sent and remembered"), "{src}");
+    }
+}
+
+/// The 30 seconds are those that pass, a try that waits for the bus among them,
+/// and not the pauses alone.
+#[test]
+fn the_time_that_a_try_takes_counts_in_the_30_seconds() {
+    let world = Fake::default();
+    let mut tries = Tries::begin();
+    tries.started -= SEND_FOR;
+    assert!(!tries.again(&world));
+    assert!(world.waited.lock().unwrap().is_empty());
+}
+
 #[test]
 fn the_hop_of_a_preview_names_its_action() {
     let system = System::new("action-hop", CLOSE);
