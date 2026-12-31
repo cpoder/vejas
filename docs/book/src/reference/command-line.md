@@ -146,7 +146,8 @@ m2: its runtime is ready
 
 - **An invitation is a secret**: whoever has it gets the passwords of the
   cluster. It is kept in no file. It serves one run of `join`, which must begin
-  before its time is over; `Ctrl+C` withdraws it.
+  before its time is over; `Ctrl+C` withdraws it. It stays a secret once it has
+  served: with it, whoever recorded the network can read what was sent.
 - **What is sent** is `compose.yml`, `cluster.json`, `vejas.env`, `.env` and all of
   `workspace/`, hidden files too: 64 MiB at most, and no symbolic link. It goes
   over the bus of the cluster, sealed with a key that is in the invitation alone.
