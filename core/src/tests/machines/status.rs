@@ -57,13 +57,16 @@ fn a_cluster_that_is_being_built_runs_nothing_before_its_third_machine() {
 
 #[test]
 fn one_machine_of_three_is_lost() {
-    for answers in [state!("gone-1s"), state!("gone-10s")] {
+    for (answers, streams) in [
+        // the stream that the lost machine led has no leader yet
+        (state!("gone-1s"), "\nNo copy leads KV_PRICES: ask again in a few seconds.\n"),
+        (state!("gone-10s"), "\n4 streams with three copies: those on m1 and m2 are current.\n"),
+    ] {
         let seen = seen(answers, Some(FOUR));
         let said = seen.said();
-        let mut lines = said.lines();
-        assert_eq!(lines.next().unwrap(), "2 machines of 3 are up. If another one stops, everything waits.", "{said}");
+        assert_eq!(sentence(&seen), "2 machines of 3 are up. If another one stops, everything waits.", "{said}");
         assert!(said.contains("\n  m3            gone    last heard "), "{said}");
-        assert!(said.contains("\n4 streams with three copies: those on m1 and m2 are current.\n"), "{said}");
+        assert!(said.contains(streams), "{said}");
         assert!(said.ends_with("On m3: `docker compose up -d`, then `docker compose logs nats`.\n"), "{said}");
         assert!(!seen.well());
     }
@@ -114,7 +117,9 @@ fn a_stream_with_one_copy_is_named_and_the_cluster_is_well() {
     let names = ["INVOICES", "KV_PRICES", "KV_STOCK", "LABELS", "ORDERS"];
     let seen = seen(state!("three-one-copy"), Some(&names));
     assert_eq!(sentence(&seen), "3 machines, all up.");
-    assert!(seen.said().contains("\nLABELS has one copy, not three: losing a machine can stop it.\n"), "{}", seen.said());
+    let said = seen.said();
+    assert!(said.contains("\n4 streams with three copies, all current.\nLABELS has one copy, not three: "), "{said}");
+    assert!(seen.well());
 }
 
 #[test]
@@ -141,7 +146,7 @@ fn without_the_names_of_the_streams_nothing_is_called_current() {
 #[test]
 fn why_nothing_answers() {
     let said = [Quiet::Unreached("10.0.0.2:4222: refused".into()), Quiet::Refused, Quiet::Mute].map(|quiet| quiet.said());
-    assert!(said[0].starts_with("No server of the cluster can be reached from here (10.0.0.2:4222: refused)"));
+    assert!(said[0].starts_with("No server that this folder knows can be reached (10.0.0.2:4222: refused)"));
     assert!(said[1].starts_with("A server refuses the password of cluster.json"));
     assert!(said[2].starts_with("A server takes the connection and tells `sys` nothing"));
 }

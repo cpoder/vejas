@@ -126,7 +126,11 @@ fn ask(folder: &Folder) -> Result<Answers, Quiet> {
     }
     let asked = json!({"accounts": true, "streams": true, "consumer": true, "config": true});
     let kept = each(&sys, "$SYS.REQ.SERVER.PING.JSZ", asked, |all| all.len() >= servers.len());
-    let streams = connect(folder, "vejas", &passwords.vejas).ok().and_then(|bus| names(&bus));
+    let streams = match connect(folder, "vejas", &passwords.vejas) {
+        Ok(bus) => names(&bus),
+        Err(Quiet::Refused) => return Err(Quiet::Refused),
+        Err(_) => None,
+    };
     Ok(Answers { servers, kept, streams })
 }
 

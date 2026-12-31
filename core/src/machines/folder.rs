@@ -271,7 +271,7 @@ pub(crate) fn dialled(text: &str) -> Vec<IpAddr> {
 /// What `name` is set to: the last line that sets it, as a shell reads them.
 fn setting<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     let set = |line: &'a str| line.trim().strip_prefix(name)?.strip_prefix('=');
-    text.lines().filter_map(set).last().map(|value| value.trim_matches(['"', '\''])).filter(|value| !value.is_empty())
+    text.lines().filter_map(set).next_back().map(|value| value.trim_matches(['"', '\''])).filter(|value| !value.is_empty())
 }
 
 /// The address in a URL of the bus that has a user and a port.

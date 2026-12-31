@@ -349,7 +349,8 @@ impl Seen {
         let full = self.streams().filter(|kept| kept.copies >= self.asked).count();
         let total = self.total();
         if !self.led || self.up().len() < total / 2 + 1 {
-            if full > 0 {
+            // without a leader of the whole, a stream may still have its own
+            if full > 0 && self.up().len() < total / 2 + 1 {
                 lines.push(format!("{}: none takes a message now.", self.with_copies()));
             }
             return lines;
@@ -358,8 +359,10 @@ impl Seen {
         let current: Vec<String> =
             self.up().into_iter().map(String::from).filter(|name| !behind.contains(name)).collect();
         let all = self.up().len() == total && behind.is_empty() && !self.short() && self.leaderless().is_empty();
-        // the sentence of a cluster that is well has said it already
-        if full > 0 && !self.well() {
+        // the sentence of a cluster that is well has said it already, and what
+        // no copy leads is named below
+        let said = self.well() && self.streams().count() == full;
+        if full > 0 && !said && self.leaderless().is_empty() {
             lines.push(match all {
                 true => format!("{}, all current.", self.with_copies()),
                 false if current.is_empty() => format!("{}.", self.with_copies()),
@@ -418,7 +421,7 @@ impl Quiet {
     pub(crate) fn said(&self) -> String {
         match self {
             Quiet::Unreached(why) => format!(
-                "No server of the cluster can be reached from here ({why}): how it is cannot be said.\n\
+                "No server that this folder knows can be reached ({why}): how the cluster is cannot be said from here.\n\
                  Here: `docker compose up -d`, then `docker compose logs nats`. Or ask from another machine.\n"
             ),
             Quiet::Refused => "A server refuses the password of cluster.json: how the cluster is cannot be said.\n\
