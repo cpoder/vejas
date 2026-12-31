@@ -69,8 +69,11 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   rule's last snapshot took.
 - **What the bus sent into a connection that closed comes back at once.**
   Sinks, flows and rules without state give it back before the messages that
-  follow, for up to 64 messages, outside a cluster (`VEJAS_CLUSTER`), and the
-  log says `gives back N messages`.
+  follow, for up to 64 messages, and the log says `gives back N messages`. Not
+  in a cluster (`VEJAS_CLUSTER`), nor where another runtime reads beside this
+  one: nothing is given back for five minutes after a start that finds messages
+  under way or a request waiting, nor for an hour after another reader showed.
+  What is not given back comes after its ack wait.
 - **A snapshot is written faster to a bus that is far.** Up to 16 of its parts
   of 128 KB are on their way at once, fewer on a thin link, where each waited
   for the bus's answer.

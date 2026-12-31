@@ -186,7 +186,11 @@ HEALTH_URL = "https://crm.example/health"
   messages that the bus sent into the connection that closed`. Flows and rules
   without state do the same. In a cluster (`VEJAS_CLUSTER=1`) a missing number
   may be another instance's, so what was given at that moment comes after the
-  ack wait; so does what is missing beyond 64 messages. A message that was
+  ack wait. It does too where another runtime reads beside this one without it:
+  nothing is given back for five minutes after a start that finds messages
+  under way or a request waiting, nor for an hour after the other reader
+  showed. So does what is missing beyond 64 messages, and what is missing when
+  the first message that comes after the cut is one given again. A message that was
   under way, or among the last ones sent, before a cut, a stop or a kill of the
   bus's server may be sent twice, up to some tens of them after a stop.
 - **A stop waits for no system.** What the sink has in hand goes back to the

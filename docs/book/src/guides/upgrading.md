@@ -229,6 +229,8 @@ A source whose file is renamed goes on where it stopped: its offsets, its
 schedule, its lease and its MQTT session follow the file. So does a rule with
 state, with what it holds. A NATS allow-list for such a rule now lets it
 [read and write the record of places](../concepts/detects.md#several-runtimes).
+A deploy that starts the new runtime while the former one still runs takes
+[one setting on both](clustering.md).
 
 1. **Upgrade first, rename after.** A file renamed in the same deploy as the
    upgrade counts as new.
