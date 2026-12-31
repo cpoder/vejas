@@ -489,6 +489,72 @@ struct Listed {
 struct Stream {
     name: String,
     subjects: Vec<String>,
+    /// How many copies it has, `num_replicas`.
+    replicas: u64,
+}
+
+/// The line that names the streams of the deployment `names` that have fewer
+/// copies than `asked`, the first time `looked` sees a list: None afterwards,
+/// with one copy asked, and when each has as many.
+fn fewer_copies(looked: &AtomicBool, names: &names::Names, streams: &[Stream], asked: u64) -> Option<String> {
+    if asked <= 1 || looked.swap(true, Ordering::Relaxed) {
+        return None;
+    }
+    let fewer: Vec<String> = streams
+        .iter()
+        .filter(|s| s.replicas < asked && names.keeps(&s.name))
+        .map(|s| format!("{} {}", s.name, s.replicas))
+        .collect();
+    (!fewer.is_empty()).then(|| {
+        format!(
+            "[vejas] VEJAS_REPLICAS is {asked} and these have fewer: {}. They stay as they are: \
+             \"A bus of three servers\" in the guide says how to raise them",
+            fewer.join(", ")
+        )
+    })
+}
+
+/// JSStreamReplicasNotSupportedErr: more than one copy asked of one server.
+const NOT_CLUSTERED: u64 = 10074;
+/// JSClusterNoPeersErr: not enough servers for the copies asked.
+const NO_PEERS: u64 = 10005;
+/// JSClusterNotAvailErr: the cluster cannot place a stream now.
+const NOT_AVAILABLE: u64 = 10008;
+
+/// What is said when the bus refuses to make `stream` with `replicas` copies,
+/// and which of the two kinds of refusal it is. None for a refusal that the
+/// copies have no part in.
+fn refused_copies(stream: &str, replicas: u64, code: Option<u64>, why: &str) -> Option<(usize, String)> {
+    if replicas <= 1 {
+        return None;
+    }
+    match code? {
+        NOT_CLUSTERED => Some((
+            0,
+            format!("[vejas] the bus is one server, not a cluster: it makes no stream with VEJAS_REPLICAS={replicas}"),
+        )),
+        NO_PEERS | NOT_AVAILABLE => {
+            let servers = if replicas == 5 { "five" } else { "three" };
+            Some((
+                1,
+                format!(
+                    "[vejas] {stream} is not made yet with VEJAS_REPLICAS={replicas}, the bus says \"{why}\": \
+                     {servers} servers of the cluster must be up. It is asked again"
+                ),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// [`refused_copies`], each kind said once in the life of the process.
+fn say_refused_copies(stream: &str, replicas: u64, code: Option<u64>, why: &str) {
+    static SAID: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+    if let Some((kind, line)) = refused_copies(stream, replicas, code, why) {
+        if !SAID[kind].swap(true, Ordering::Relaxed) {
+            eprintln!("{line}");
+        }
+    }
 }
 
 #[derive(Default)]
@@ -750,6 +816,10 @@ impl Bus {
         let made = std::mem::take(&mut seen.made_while_reading);
         match read {
             Ok(Listed { mut streams, missing }) => {
+                static LOOKED: AtomicBool = AtomicBool::new(false);
+                if let Some(line) = fewer_copies(&LOOKED, crate::names::here(), &streams, self.replicas()) {
+                    eprintln!("{line}");
+                }
                 for stream in made {
                     if !streams.iter().any(|s| s.name == stream.name) {
                         streams.push(stream);
@@ -764,7 +834,8 @@ impl Bus {
                     if let Some(stream) = known {
                         streams.push(stream.clone());
                     } else if name == here.stream {
-                        streams.push(Stream { name, subjects: vec![format!("{}.>", here.root)] });
+                        let subjects = vec![format!("{}.>", here.root)];
+                        streams.push(Stream { name, subjects, replicas: self.replicas() });
                     } else if !seen.left_out.contains(&name) {
                         eprintln!(
                             "[vejas] the bus has a stream without a leader, {name}: its subjects are not known until it has one, \
@@ -792,7 +863,7 @@ impl Bus {
     /// it. One already known changes nothing.
     fn stream_made(&self, name: &str, subjects: &[String]) {
         let mut seen = self.streams_lock();
-        let stream = Stream { name: name.to_string(), subjects: subjects.to_vec() };
+        let stream = Stream { name: name.to_string(), subjects: subjects.to_vec(), replicas: self.replicas() };
         if seen.reading && !seen.made_while_reading.iter().any(|s| s.name == name) {
             seen.made_while_reading.push(stream.clone());
         }
@@ -834,6 +905,7 @@ impl Bus {
                 streams.push(Stream {
                     name: stream["config"]["name"].as_str().unwrap_or_default().to_string(),
                     subjects: subjects_of(&stream["config"]),
+                    replicas: stream["config"]["num_replicas"].as_u64().unwrap_or(1),
                 });
             }
             if (listed.is_empty() && silent.is_empty()) || offset as u64 >= page["total"].as_u64().unwrap_or(0) {
@@ -3260,10 +3332,10 @@ impl JetStream {
         if config.name == names::here().stream {
             crate::carry::ran_before(self).map_err(|why| (None, why))?;
         }
-        self.api_coded(
-            format!("STREAM.CREATE.{}", config.name),
-            create_body(config, self.0.replicas()).to_string().into(),
-        )?;
+        let replicas = self.0.replicas();
+        let body = create_body(config, replicas).to_string().into();
+        self.api_coded(format!("STREAM.CREATE.{}", config.name), body)
+            .inspect_err(|(code, why)| say_refused_copies(&config.name, replicas, *code, why))?;
         self.0.stream_made(&config.name, &config.subjects);
         Ok(())
     }
@@ -3948,7 +4020,12 @@ impl JetStream {
                                 let reply = client.request(ask, create_body(&made, replicas).to_string().into()).await;
                                 let refused = reply
                                     .map_err(|e| e.to_string())
-                                    .and_then(|r| answer_of(&r.payload).map_err(|(_, why)| why));
+                                    .and_then(|r| {
+                                        answer_of(&r.payload).map_err(|(code, why)| {
+                                            say_refused_copies(&made.name, replicas, code, &why);
+                                            why
+                                        })
+                                    });
                                 // another instance may have made it
                                 let opened = js.get_key_value(config.bucket.clone()).await;
                                 opened.map_err(|e| refused.err().unwrap_or_else(|| e.to_string()))?
@@ -7897,6 +7974,54 @@ pub(crate) mod live {
 
     fn stream(name: &str, subjects: &str) -> Value {
         json!({"config": {"name": name, "subjects": [subjects]}})
+    }
+
+    #[test]
+    #[ignore]
+    fn the_streams_with_fewer_copies_are_named_once() {
+        let server = Server::without_jetstream();
+        let of = |name: &str, copies: u64| json!({"config": {"name": name, "subjects": [name], "num_replicas": copies}});
+        let listed = [of("VEJAS", 1), of("KV_VEJAS_LEASES", 3), of("OBJ_VEJAS_DETECT_STATE", 1), of("B", 1), of("KV_B_LEASES", 1)];
+        Cluster::on(&server, json!({"total": 5, "streams": listed}));
+        let bus = connect_own(&server.url()).unwrap();
+        bus.read_streams();
+        let streams = bus.streams_seen().unwrap();
+        let (names, looked) = (names::Names::new("VEJAS", "vx"), AtomicBool::new(false));
+        assert_eq!(fewer_copies(&looked, &names, &streams, 1), None);
+        assert_eq!(
+            fewer_copies(&looked, &names, &streams, 3).unwrap(),
+            "[vejas] VEJAS_REPLICAS is 3 and these have fewer: VEJAS 1, OBJ_VEJAS_DETECT_STATE 1. They stay as they are: \
+             \"A bus of three servers\" in the guide says how to raise them"
+        );
+        assert_eq!(fewer_copies(&looked, &names, &streams, 3), None, "once");
+        assert_eq!(fewer_copies(&AtomicBool::new(false), &names, &streams[1..2], 3), None, "none has fewer");
+    }
+
+    #[test]
+    fn a_refusal_of_the_copies_is_told_apart_from_the_others() {
+        let said = |replicas, code| refused_copies("T", replicas, code, "said");
+        assert_eq!(said(3, Some(10074)).unwrap().0, 0);
+        assert!(said(3, Some(10005)).unwrap().1.contains("T is not made yet with VEJAS_REPLICAS=3, the bus says \"said\": three"));
+        assert!(said(5, Some(10008)).unwrap().1.contains("five servers of the cluster must be up"));
+        assert_eq!((said(3, Some(10058)), said(3, None), said(1, Some(10008))), (None, None, None));
+    }
+
+    /// One server makes nothing that was asked with several copies, and
+    /// nothing is asked of it again with fewer.
+    #[test]
+    #[ignore]
+    fn one_server_makes_nothing_with_three_copies() {
+        let server = Server::start();
+        let bus = connect_own(&server.url()).unwrap();
+        bus.0.replicas.store(3, Ordering::Relaxed);
+        let js = bus.jetstream();
+        let bucket = KvConfig { bucket: "B".into(), history: 1, ..Default::default() };
+        assert!(js.add_stream(&StreamConfig::bus("T", "vx")).unwrap_err().contains("non-clustered"));
+        assert!(js.try_key_value(&bucket).is_err());
+        assert!(js.object_store("O").is_err());
+        let count = js.number(&mut None, &bucket, "k", Number::Up { most: 1 }, Duration::from_secs(5));
+        assert!(count.unwrap_err().contains("non-clustered"));
+        assert_eq!(js.api("STREAM.NAMES".into(), Bytes::new()).unwrap()["total"], json!(0));
     }
 
     fn error(code: u64) -> Value {
