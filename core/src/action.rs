@@ -5,11 +5,13 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use vejas_connector::{trace, Envelope};
 
+use crate::api::{publish_emits_as, send_then_remember, Marks, Unsent};
+use crate::events::record_trace;
 use crate::files::relative_to;
 use crate::record::Shown;
 use crate::review::{Change, Line, MAX_BYTES, MAX_LINES};
@@ -19,19 +21,47 @@ use crate::{memory, metrics, proposals, record, vjs};
 
 /// The lines of one fact a card shows.
 const FACT_LINES: usize = 40;
+/// The most bytes of an answer an outcome keeps: the trace record has more.
+const ANSWER_KEPT: usize = 16 * 1024;
+/// How long the messages of an action are published again, when the bus does
+/// not confirm them.
+const SEND_FOR: Duration = Duration::from_secs(30);
 
 /// What an action touches that is not a system of its tool: the memory of the
-/// tool's flow.
+/// tool's flow, and the bus its messages leave on.
 pub(crate) trait World {
+    type Marks: Marks;
+    /// What a run reads `seen` from.
     fn memory(&self, unit: &str) -> Arc<dyn vjs::Memory>;
+    /// Where the marks of a run are written.
+    fn marks(&self, unit: &str) -> Result<Arc<Self::Marks>, String>;
+    /// The messages of `ctx`, each with the id `<id>:<n>`.
+    fn publish(&self, ctx: &vjs::Ctx, carried: &trace::Context, id: &str) -> Result<(), Unsent>;
+    fn wait(&self, time: Duration);
+    /// The hop of an action's run, for the trace record.
+    fn keep(&self, unit: &str, span: metrics::Span, extras: record::Extras) {
+        if let Err(why) = record::keep(span, extras) {
+            eprintln!("[vejas] {unit}: the trace record did not take the action's run ({why})");
+        }
+    }
 }
 
 /// The bus this runtime is on.
 struct Live;
 
 impl World for Live {
+    type Marks = memory::Bucket;
     fn memory(&self, unit: &str) -> Arc<dyn vjs::Memory> {
         Arc::new(memory::OfApi(unit.to_string()))
+    }
+    fn marks(&self, unit: &str) -> Result<Arc<memory::Bucket>, String> {
+        memory::of_api(unit)
+    }
+    fn publish(&self, ctx: &vjs::Ctx, carried: &trace::Context, id: &str) -> Result<(), Unsent> {
+        publish_emits_as(ctx, carried, Some(id))
+    }
+    fn wait(&self, time: Duration) {
+        std::thread::sleep(time)
     }
 }
 
@@ -248,7 +278,7 @@ fn small_enough(asked: &Asked) -> Result<(), String> {
             proposals::RECORD_MAX / 1024
         ));
     }
-    let card = card(tool, &asked.shown);
+    let card = card(&asked.shown);
     let lines = card.lines.len();
     if lines > MAX_LINES || card.text("action", tool).len() > MAX_BYTES {
         return Err(format!(
@@ -347,7 +377,8 @@ impl Card {
     }
 
     fn head(&mut self, text: String) {
-        self.line('@', text);
+        // a space after the `@`, as in a change's
+        self.line('@', format!(" {text}"));
     }
 
     /// A line of an effect for each line of `value`: all of them.
@@ -374,9 +405,9 @@ impl Card {
     }
 }
 
-/// The card of `tool`, from the parts kept of its preview: what approving
+/// The card of an action, from the parts kept of its preview: what approving
 /// does, whole, then what the preview went by.
-pub(crate) fn card(tool: &str, shown: &Value) -> Change {
+pub(crate) fn card(shown: &Value) -> Change {
     let mut card = Card::default();
     let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
     let list = |part: &str| shown[part].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -436,6 +467,193 @@ pub(crate) fn card(tool: &str, shown: &Value) -> Change {
     }
     card.more(files.len().saturating_sub(FACT_LINES));
     Change { lines: card.0 }
+}
+
+/// What became of an approved action.
+pub(crate) struct Outcome {
+    /// Not `done`: the run failed or answered 400 or more, or its messages did
+    /// not all leave.
+    pub(crate) done: bool,
+    /// The service that acts, once it is called, whatever it gave.
+    pub(crate) made: Option<String>,
+    /// The status and the body of the run, masked and cut.
+    pub(crate) answered: Option<(u16, String)>,
+    pub(crate) error: Option<String>,
+    /// The subjects of the card's messages, those the bus confirmed and the
+    /// others.
+    pub(crate) sent: Vec<String>,
+    pub(crate) not_sent: Vec<String>,
+    /// The keys that are marked.
+    pub(crate) remembered: Vec<String>,
+    /// The action's run; None when nothing ran.
+    pub(crate) trace_id: Option<String>,
+}
+
+impl Outcome {
+    pub(crate) fn json(&self) -> Value {
+        json!({
+            "status": if self.done { "done" } else { "failed" },
+            "made": self.made,
+            "answered": self.answered.as_ref().map(|(status, body)| json!({"status": status, "body": body})),
+            "error": self.error,
+            "sent": self.sent,
+            "not_sent": self.not_sent,
+            "remembered": self.remembered,
+            "trace_id": self.trace_id,
+        })
+    }
+}
+
+/// The subjects of the messages a card lists.
+fn listed(shown: &Value) -> impl Iterator<Item = (&str, &Value)> {
+    let sends = shown["sends"].as_array().into_iter().flatten();
+    sends.map(|send| (send["subject"].as_str().unwrap_or_default(), &send["payload"]))
+}
+
+/// Which messages of the card left: those the run still holds, when the bus
+/// confirmed them. A `catch` drops those of its `try`, so the run holds some
+/// of them, in the card's order.
+fn sent_and_not(shown: &Value, held: &[(String, Value)], confirmed: bool) -> (Vec<String>, Vec<String>) {
+    let mut held = held.iter().peekable();
+    let (mut sent, mut not_sent) = (Vec::new(), Vec::new());
+    for (subject, payload) in listed(shown) {
+        let left = held.next_if(|(s, p)| s == subject && p == payload).is_some() && confirmed;
+        if left { &mut sent } else { &mut not_sent }.push(subject.to_string());
+    }
+    (sent, not_sent)
+}
+
+/// Publish the messages of an action. Nobody sends an action again, so a batch
+/// the bus did not confirm is published again with the same ids, which the
+/// stream keeps once, after 1, 2, 4… s, for `SEND_FOR`.
+fn publish(world: &impl World, ctx: &vjs::Ctx, carried: &trace::Context, id: &str) -> Result<(), Unsent> {
+    let (started, mut waited, mut wait) = (Instant::now(), Duration::ZERO, Duration::from_secs(1));
+    loop {
+        match world.publish(ctx, carried, id) {
+            Err(Unsent::Unconfirmed(why)) => {
+                let left = SEND_FOR.saturating_sub(waited.max(started.elapsed()));
+                if left.is_zero() {
+                    return Err(Unsent::Unconfirmed(why));
+                }
+                world.wait(wait.min(left));
+                waited += wait.min(left);
+                wait *= 2;
+            }
+            settled => return settled,
+        }
+    }
+}
+
+/// `text` up to `ANSWER_KEPT` bytes.
+fn cut(mut text: String) -> String {
+    if text.len() > ANSWER_KEPT {
+        let end = (0..=ANSWER_KEPT).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
+        text.truncate(end);
+        text.push('…');
+    }
+    text
+}
+
+/// Run the action that was approved: the files of its preview, as its preview
+/// went, the call that acts once, then its messages and its marks.
+/// `tool_run::may_run` is the caller's to ask.
+pub(crate) fn perform(root: &Path, tool: Checked, asked: &Asked) -> Outcome {
+    perform_in(&Live, root, tool, asked)
+}
+
+fn perform_in(world: &impl World, root: &Path, tool: Checked, asked: &Asked) -> Outcome {
+    if tool.snapshot.sha() != asked.baseline {
+        let (sent, not_sent) = sent_and_not(&asked.shown, &[], false);
+        return Outcome {
+            done: false,
+            made: None,
+            answered: None,
+            error: Some("the files have changed since this was asked: nothing was made".to_string()),
+            sent,
+            not_sent,
+            remembered: Vec::new(),
+            trace_id: None,
+        };
+    }
+    let started = Instant::now();
+    let hop = trace::Hop::begin(None);
+    let acting = Acting::action(asked.took.clone(), asked.went.clone());
+    let mut engine = vjs::Engine::of_action(root.to_path_buf(), tool.pkg(root), tool.snapshot.clone(), acting);
+    engine.remember_in(Some(world.memory(&tool.unit)));
+    let ran = tool.on(root, &hop, None, engine, |prog, engine| run_acting(prog, &asked.input, asked.given.clone(), engine));
+    let (ctx, result) = ran.out;
+    let made = ran.engine.act().map(|call| call.service.clone());
+
+    // a run that failed sends and remembers nothing
+    let marks: &[(String, Duration)] = if result.is_ok() { &ctx.marks } else { &[] };
+    let (unsent, not_remembered) = send_then_remember(marks, || world.marks(&tool.unit), &[], || {
+        result.as_ref().ok().and_then(|()| publish(world, &ctx, &hop.context(), &asked.id).err())
+    });
+    let ran_well = result.is_ok();
+    let left = ran_well && unsent.is_none();
+    let (sent, not_sent) = sent_and_not(&asked.shown, &ctx.emits, left);
+    let remembered = match left && not_remembered.is_none() {
+        true => marks.iter().map(|(key, _)| key.clone()).collect(),
+        false => Vec::new(),
+    };
+
+    let unit = &tool.unit;
+    let subjects: Vec<String> = if ran_well { ctx.emits.iter().map(|(s, _)| s.clone()).collect() } else { Vec::new() };
+    let status = ran_well.then(|| ctx.response.as_ref().map_or(200, |(status, ..)| *status));
+    // what failed, said to who runs the flow
+    let failure = result.as_ref().err().cloned().or_else(|| unsent.as_ref().map(|u| u.error().to_string()));
+    metrics::observe(unit, left, if left { ctx.emits.len() as u64 } else { 0 }, started.elapsed().as_secs_f64());
+    let subject = format!("action {}", asked.tool);
+    record_trace(unit, &subject, left, failure.clone(), subjects.clone(), String::new(), None, Some(&hop), None);
+
+    let span = ran
+        .span
+        .attr("vejas.tool", metrics::Attr::Computed(asked.tool.clone().into()))
+        .attr("vejas.action", asked.id.clone())
+        // the preview's, so that a search for it finds the action too
+        .attr("vejas.caller.trace_id", asked.trace_id.clone());
+    let Told { text, answered, mut span, .. } = told(unit, span, result.map(|()| ctx.response));
+    if let Some(unsent) = &unsent {
+        eprintln!("[vejas] {unit}: {}", unsent.error());
+        span = span.failed(unsent.error().to_string());
+    }
+    if let Some(why) = &not_remembered {
+        eprintln!("[vejas] {unit}: remember: {why}");
+        span = span.attr("vejas.remember.error", why.clone());
+    }
+    let options = (!ctx.options.is_empty()).then(|| record::EmitOptions {
+        ids: None,
+        numbers: Vec::new(),
+        hashes: Vec::new(),
+        duplicates: Vec::new(),
+        count: ctx.emits.len(),
+        options: ctx.options,
+    });
+    let extras = record::Extras::new()
+        .emits(subjects)
+        .input_value(&asked.input)
+        .answer(Some(&answered))
+        .steps(ran.steps)
+        .options(options);
+    world.keep(unit, span, extras);
+
+    let mut error = failure.map(|why| record::shown().error(&why));
+    if let Some(why) = &mut error {
+        if !ran_well && made.is_none() && !why.ends_with("nothing was made") {
+            why.push_str(": nothing was made");
+        }
+    }
+    let error = error.or_else(|| not_remembered.map(|why| format!("remember: {}", record::shown().error(&why))));
+    Outcome {
+        done: left && status.is_some_and(|status| status < 400),
+        made,
+        answered: status.map(|status| (status, cut(text))),
+        error,
+        sent,
+        not_sent,
+        remembered,
+        trace_id: Some(format!("{:032x}", hop.context().trace_id)),
+    }
 }
 
 #[cfg(test)]
