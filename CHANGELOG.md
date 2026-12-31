@@ -90,7 +90,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   runtime share those places. A NATS user with a publish allow-list gives a
   unit with state `$JS.API.CONSUMER.CREATE.OBJ_<stream>_DETECT_STATE` and
   `$JS.API.CONSUMER.MSG.NEXT.OBJ_<stream>_DETECT_STATE.*`: without them a
-  snapshot is read all at once, and the log says so.
+  snapshot is read all at once, and the log says so. With
+  them goes `$JS.API.CONSUMER.DELETE.OBJ_<stream>_DETECT_STATE.*`: without it
+  the consumer of a read goes by itself after 30 s, and the log says each
+  refusal.
 
 ## [0.10.0] — 2026-12-27
 

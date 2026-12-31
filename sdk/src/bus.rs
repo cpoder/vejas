@@ -2369,7 +2369,10 @@ impl Drop for Puller {
         }
         if let Some((stream, consumer)) = self.owned.take() {
             if self.link.up() {
-                let _ = self.js.delete_consumer(&stream, &consumer);
+                // no wait for an answer: a user that may not ask gets none,
+                // and the server ends the consumer once it is left
+                let ask = format!("$JS.API.CONSUMER.DELETE.{stream}.{consumer}");
+                let _ = wait(sent(self.link.client.publish(ask, Bytes::new())));
             }
         }
     }
@@ -7209,6 +7212,32 @@ pub(crate) mod live {
         drop(former);
         let _held = js.pull_durable("T", "quiet", None).unwrap().round_of(1).unwrap().next().unwrap();
         assert!(!shared_with_another("quiet"));
+    }
+
+    /// The consumer that read an object's parts is asked away, and nobody
+    /// waits for the answer: a user that may not ask reads as soon.
+    #[test]
+    #[ignore]
+    fn an_object_read_by_its_parts_waits_for_no_answer_to_the_deletion() {
+        let conf = std::env::temp_dir().join(format!("vejas-bus-nodelete-{}.conf", std::process::id()));
+        let users = "authorization {\n  users = [\n    { user: \"rt\", password: \"rt\", permissions: { publish: { deny: [\"$JS.API.CONSUMER.DELETE.OBJ_S.*\"] } } }\n    { user: \"all\", password: \"all\" }\n  ]\n}\n";
+        std::fs::write(&conf, users).unwrap();
+        let server = Server::start_with(&["-c", conf.to_str().unwrap()]);
+        let _ = std::fs::remove_file(&conf);
+        let bytes = vec![7; 3 * PART];
+        for (user, left) in [("all", 0), ("rt", 1)] {
+            let js = connect(&format!("nats://{user}:{user}@127.0.0.1:{}", server.port())).unwrap().jetstream();
+            let store = js.object_store("S").unwrap();
+            store.put("big", &bytes).unwrap();
+            let asked = Instant::now();
+            assert_eq!(store.get("big").unwrap().as_deref(), Some(bytes.as_slice()));
+            assert!(asked.elapsed() < NO_PROGRESS / 2, "{user} waited: {:?}", asked.elapsed());
+            let start = Instant::now();
+            while js.consumers("OBJ_S").unwrap().len() != left {
+                assert!(start.elapsed() < Duration::from_secs(5), "{user}: {left} consumers are left");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
 
     /// `parts` parts of 1000 bytes and one of 10 on `$O.<bucket>.C.<nuid>`,
