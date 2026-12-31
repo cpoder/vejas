@@ -105,6 +105,7 @@ pub const NUMBERS: &[Variable] = &[
     whole("OTEL_EXPORTER_OTLP_TIMEOUT", "milliseconds", 10_000, 1, DAY_SECS * 1000, Runtime),
     whole("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "milliseconds", 10_000, 1, DAY_SECS * 1000, Runtime),
     whole("VEJAS_STOP_SECS", "seconds", 5, 1, 600, Reader),
+    whole("VEJAS_DRAIN_SECS", "seconds", 0, 0, 300, Runtime),
     // the standalone connectors
     whole("VEJAS_AMQP_WAIT_SECS", "seconds", 3, 1, 3600, Reader),
     whole("VEJAS_MQ_WAIT_SECS", "seconds", 3, 1, 3600, Reader),
@@ -355,6 +356,18 @@ pub fn check_runtime() -> Result<(), String> {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn a_drain_out_of_its_bounds_ends_the_start() {
+        let set = |value: &'static str| move |name: &str| (name == "VEJAS_DRAIN_SECS").then(|| value.to_string());
+        for taken in ["0", "300", ""] {
+            assert_eq!(check_in(&[Runtime], &[], set(taken)), Ok(()), "{taken:?}");
+        }
+        for refused in ["301", "-1", "1.5", "5s"] {
+            let why = check_in(&[Runtime], &[], set(refused)).unwrap_err();
+            assert!(why.contains("VEJAS_DRAIN_SECS") && why.contains("from 0 to 300"), "{why}");
+        }
+    }
 
     #[test]
     fn a_number_is_taken_within_its_bounds_and_refused_past_them() {

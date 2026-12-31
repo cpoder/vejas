@@ -65,6 +65,21 @@ pub(crate) fn respond(request: tiny_http::Request, code: u16, body: String, ctyp
     answer(request, code, body, ctype)
 }
 
+/// `200 ready`, or `503 not ready: <why>`, which no cache keeps.
+fn answer_ready(request: tiny_http::Request) {
+    let (code, body) = match ready::not_ready() {
+        None => (200, "ready".to_string()),
+        Some(why) => (503, format!("not ready: {why}")),
+    };
+    let header = |name: &[u8], value: &[u8]| tiny_http::Header::from_bytes(name, value).unwrap();
+    let _ = request.respond(
+        tiny_http::Response::from_string(body)
+            .with_status_code(code)
+            .with_header(header(b"Content-Type", b"text/plain"))
+            .with_header(header(b"Cache-Control", b"no-store")),
+    );
+}
+
 /// A text, or the `error` of a document, as it is shown.
 fn refusal(body: String, ctype: &str) -> String {
     if ctype.starts_with("text/") {
@@ -336,7 +351,9 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
     // The public mode (ADR-0041) serves the console's reads and nothing else,
     // before any credential is looked at: the same 404 for a write, `/mcp`, an
     // `api` flow, a route that is not listed and one that does not exist.
-    if public::on() && !public::allows(method == tiny_http::Method::Get, &path_only) {
+    // a balancer may probe with HEAD
+    let get = method == tiny_http::Method::Get || (method == tiny_http::Method::Head && path_only == "/readyz");
+    if public::on() && !public::allows(get, &path_only) {
         return respond(request, 404, "not found".into(), "text/plain");
     }
     // The name the request asks for, then the page a write comes from; an
@@ -344,7 +361,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
     // serves its reads to all.
     if !public::on() {
         // what an orchestrator asks by address
-        if path_only != "/healthz" {
+        if path_only != "/healthz" && path_only != "/readyz" {
             if let Some(why) = pages::strange_name(&request) {
                 return respond(request, 403, why, "text/plain");
             }
@@ -640,6 +657,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             "text/html; charset=utf-8",
         ),
         (tiny_http::Method::Get, "/healthz") => respond(request, 200, "ok".into(), "text/plain"),
+        (tiny_http::Method::Get | tiny_http::Method::Head, "/readyz") => answer_ready(request),
         (tiny_http::Method::Get, "/evictions") => respond(
             request,
             200,

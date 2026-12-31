@@ -1,6 +1,6 @@
 # 0046 — A cluster loses a machine and nothing else
 
-- Status: Proposed; points 2 and 3 are built. The bench of point 7 gives the
+- Status: Proposed; points 2, 3 and 4 are built. The bench of point 7 gives the
   numbers before it is accepted.
 - Date: 2026-12-16
 - Amends: ADR-0020 (the bus itself is replicated, and how a machine joins)
@@ -10,6 +10,16 @@ is not raised by the runtime (point 2). For point 3, `NATS_URL` takes the
 servers, a connection pings its server every 10 s and reconnects to another,
 and a message whose emit no server stored is not acked: it comes again, within
 the unit's attempts, and the run that failed is counted.
+the unit's attempts, and the run that failed is counted.
+
+Amendment, 2026-12-31. Point 4 is built. `/readyz` is on the runtime's port and
+on an `http-in` port. It answers `503` while the units load, once a stop is
+asked, while the connection to the bus is down, and when the server of that
+connection gives nothing back within a second to a round trip of the connection
+(a message to its own inbox), asked once a second at most. It does not say what
+every instance shares, a stream's leader for one. `VEJAS_DRAIN_SECS` keeps an
+instance serving for that long once a stop is asked. The address that moves is
+the operator's balancer.
 
 ## Context
 

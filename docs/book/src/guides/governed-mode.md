@@ -163,7 +163,7 @@ them. Its own credential is refused there, as everywhere but `/mcp`.
 | Read | What it shows |
 |---|---|
 | `GET /`, `GET /panel` | the panel |
-| `GET /healthz`, `GET /metrics`, `GET /evictions` | health, metrics, version evictions |
+| `GET /healthz`, `GET /readyz`, `GET /metrics`, `GET /evictions` | health, readiness, metrics, version evictions |
 | `GET /topology`, `GET /graph`, `GET /drivers` | what runs, how it connects, the drivers |
 | `GET /surface`, `GET /surface/canary` | the business surface, the canary's state |
 | `GET /file`, `GET /fixture`, `GET /preview`, `GET /rules`, `GET /shape` | a file under the root as written, its fixture, and what the runtime reads of it |

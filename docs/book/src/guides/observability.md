@@ -678,7 +678,10 @@ memory of large messages once they have passed.
 
 ## Health and failures
 
-- `GET /healthz` — liveness for a load balancer or k8s probe.
+- `GET /healthz`: liveness, the process is there.
+- `GET /readyz`: whether this instance takes a request, for a load balancer or
+  a readiness probe ([behind a load balancer](clustering.md#behind-a-load-balancer)).
+  `vejas_bus_connected` in `/metrics` says the bus part of it over time.
 - `GET /topology` gives each unit its `health`:
 
   | `health` | The unit |

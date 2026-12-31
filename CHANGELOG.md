@@ -67,6 +67,14 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   is lost. What exists keeps the copies it has: the runtime names at its start
   those of the deployment that have fewer, and the guide "A bus of three
   servers" says how to raise them.
+- **`GET /readyz`, for a load balancer** (ADR-0046). On the runtime's port and
+  on an `http-in` port: `200` when the instance takes requests, or `503` with
+  why (starting, stopping, the bus is not reached, the bus does not answer).
+  `VEJAS_DRAIN_SECS`, 0 by default, keeps an instance serving for that long once
+  a stop is asked, `/readyz` answering `503` from its start: with a balancer in
+  front, set it, and give the orchestrator longer than the drain and the stop
+  together. See
+  [behind a load balancer](https://vejas.dev/docs/guides/clustering.html#behind-a-load-balancer).
 - **The runtime serves TLS from a certificate and its key**
   (`VEJAS_TLS_CERT_FILE`, `VEJAS_TLS_KEY_FILE`): the panel, the API and `/mcp`
   speak TLS 1.2 and 1.3, under the same limits as in clear. The handshake

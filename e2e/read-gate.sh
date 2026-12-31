@@ -1,6 +1,6 @@
 #!/bin/bash
 # The reads take a credential of their own (ADR-0048). With VEJAS_READ_TOKEN
-# set, every GET and HEAD asks for one, but /healthz and the panel's page:
+# set, every GET and HEAD asks for one, but /healthz, /readyz and the panel's page:
 # VEJAS_READ_TOKEN or VEJAS_TOKEN as a bearer token, or the approval token. It
 # opens no write, not /mcp, and not the queue of a governed runtime. Each route
 # that the page of the HTTP API lists under GET is asked, read from the page, so
@@ -71,7 +71,7 @@ for route in $routes; do
   agent=$(code -H "$(bearer "$AGENT")" "$H$route")
   got="none $none, wrong $wrong, read $read, VEJAS_TOKEN $oper, agent $agent"
   case "$route" in
-    /healthz|/|/panel) [ "$none $wrong $read $oper $agent" = "200 200 200 200 403" ] && ok "$route open" || ko "$route: $got" ;;
+    /healthz|/readyz|/|/panel) [ "$none $wrong $read $oper $agent" = "200 200 200 200 403" ] && ok "$route open" || ko "$route: $got" ;;
     *)
       if [ "$none $wrong $agent" = "401 401 403" ] && [[ ! "$read $oper" =~ (000|401|403) ]]; then
         ok "$route closed ($read with the read token)"

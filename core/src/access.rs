@@ -422,7 +422,7 @@ pub(crate) fn read_token_refusal(
 /// The reads that ask for no credential: an orchestrator's probe, and the
 /// panel's page, which holds nothing of the workspace. Every other path is
 /// closed, one that does not exist too.
-const OPEN_READS: [&str; 3] = ["/healthz", "/", "/panel"];
+const OPEN_READS: [&str; 4] = ["/healthz", "/readyz", "/", "/panel"];
 
 /// Is the read of `path` refused (ADR-0048)? `presents(token)` says whether the
 /// request carries `Authorization: Bearer <token>`, `approves` whether it
@@ -850,7 +850,7 @@ mod read_door_tests {
 
     #[test]
     fn three_paths_stay_open_and_any_other_is_closed() {
-        for path in ["/healthz", "/", "/panel"] {
+        for path in ["/healthz", "/readyz", "/", "/panel"] {
             assert!(!refused(path, None, false), "{path}");
         }
         for path in ["/nowhere", "/healthz/", "/healthz/x", "/panel/x", "//", ""] {
