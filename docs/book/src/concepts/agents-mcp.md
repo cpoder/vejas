@@ -43,7 +43,9 @@ goes (32 services) counts as acting.
 
 `vejas-runtime check` prints a line for each tool, `tool flow_order: reads` or
 `tool flow_close: acts:` with the first thing found, its file and line, and
-`tools/list` gives it as `annotations.readOnlyHint`.
+`tools/list` gives it as `annotations.readOnlyHint`. The description of a tool
+that acts ends there with `A call waits for a person's approval: its answer
+names an action, whose outcome vejas_proposals gives.`, where one can approve.
 
 ### A call of a tool that reads
 
@@ -79,6 +81,42 @@ are. A tool that rewrites one before answering gets past them, so do not write
 
 ### A call of a tool that acts
 
-The run is shown: the answer lists what it would emit, nothing is sent and no
-system is called, so a run that needs a system's answer is an error. A public
-runtime has no `/mcp`.
+With `VEJAS_APPROVAL_TOKEN` set, in governed mode or not, a call that acts waits
+for a person. **An approved action does what its card lists, once, and nothing
+else.**
+
+1. The agent calls the tool. The runtime runs it up to the call that acts: the
+   reads are made, and nothing is sent, remembered or acted on. A run that ends
+   with no such call, no message and no mark answers as a tool that reads.
+2. The runtime keeps the action in the [proposal queue](../guides/governed-mode.md)
+   and answers `{"action", "status": "pending", "expires_at", "preview",
+   "read_it_with": "vejas_proposals"}`. `preview` is the card as text, and
+   `expires_at` is in seconds since the epoch. The same tool with the same
+   arguments, while that action waits, answers that action and reads nothing.
+3. A person reads the card, in the panel's **To review** page or in
+   `GET /proposals`, and approves or rejects it with the approval token
+   ([what the card shows](../guides/governed-mode.md#actions-a-tool-that-acts)).
+4. Approved, the action runs on the arguments and on what the preview read. It
+   makes its call, once, then sends its messages and writes its `remember`
+   marks. Nothing runs it a second time.
+5. The agent reads what became of it with `vejas_proposals` and the action's
+   `id`: its `status` is `pending`, `running`, `done`, `failed`, `rejected`,
+   `expired` or `unknown`, and `outcome` says what was made, what the system
+   answered and which messages left.
+
+The card lists everything, so a tool that acts is written for it. It makes one
+call that acts, and after that call it reads and answers. A second call that
+acts, an `emit` or a `remember` there fails the approved run: the first call was
+made, no message is sent and the action is `failed`. A message written before the
+call is on the card, and is sent once the call was made and the run ended well.
+An action is refused, and nothing is kept, when the masks would change something
+it does or when its card is past 500 lines or 64 KiB.
+
+As for a tool that reads, the runs are recorded: while the record cannot take
+them, the call is refused and nothing is called.
+
+Without `VEJAS_APPROVAL_TOKEN` no one can approve, and the run is shown: the
+answer lists what it would emit (`emits`) and a `note` that says why, nothing is
+sent and no system is called, so a run that needs a system's answer is an error.
+`vejas_run_flow` shows a tool's run in every case. A public runtime has no
+`/mcp`.

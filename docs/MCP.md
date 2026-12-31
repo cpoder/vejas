@@ -64,9 +64,11 @@ severity = SEVERITY_CODES[priority] ?? "P3"
 emit "vx.classify.result", {severity: severity}
 ```
 
-`tools/list` now includes `flow_classify_ticket`. This one emits, so a call of
-it is shown: the answer lists what it would emit on the arguments, and nothing
-is sent. A tool that only reads runs, answers the body of its `respond`, and is
+`tools/list` now includes `flow_classify_ticket`. This one emits, so with
+`VEJAS_APPROVAL_TOKEN` set a call of it waits for a person, and the approved
+action sends the message, once
+([a tool that acts](book/src/concepts/agents-mcp.md#a-call-of-a-tool-that-acts));
+without the token the run is shown, and nothing is sent. A tool that only reads runs, answers the body of its `respond`, and is
 kept in the trace record
 ([tools that only read](book/src/concepts/agents-mcp.md#tools-that-only-read)).
 The MCP surface grows as you write flows —

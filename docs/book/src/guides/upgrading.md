@@ -260,3 +260,13 @@ reads](../concepts/agents-mcp.md#a-call-of-a-tool-that-reads) runs it and
 answers the body of its `respond`. A client that reads the list `emits` from
 such a tool reads the body instead. With `VEJAS_TRACES=off` those calls are
 refused: keep the trace record on to make them.
+
+### A tool that acts waits for a person
+
+With `VEJAS_APPROVAL_TOKEN` set, a call over `/mcp` of a [tool that
+acts](../concepts/agents-mcp.md#a-call-of-a-tool-that-acts) no longer answers
+`emits`: it answers an action that waits for an approval, and the approved
+action makes the call and sends the messages. A client that wants to see what a
+run would emit calls `vejas_run_flow`. In a cluster, upgrade every instance
+before an agent asks: an instance of an earlier release expires an action that
+it lists.

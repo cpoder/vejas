@@ -108,8 +108,8 @@ nothing else:
   `sap_describe`, which read the remote system's catalog. A tool a flow
   declares (`tool "…"`) that only reads
   [runs, and is recorded](../concepts/agents-mcp.md#a-call-of-a-tool-that-reads):
-  with the trace record off it is refused. One that acts runs in shadow, a dry
-  run. A tool lives in a file the runtime runs: a file of a disabled package,
+  with the trace record off it is refused. One that acts
+  [waits for a person](#actions-a-tool-that-acts). A tool lives in a file the runtime runs: a file of a disabled package,
   or whose name starts with `_`, gives no tool. When two files give one name,
   neither is served, and a call names both
   ([MCP tools](../reference/mcp-tools.md)).
@@ -247,6 +247,47 @@ proxy in front that lets the agent's network reach `/mcp` alone.
    `http-rpc` one. A driver decides what a unit reaches and with which
    credentials, and a version cannot add one to a file. In a cluster only a
    flow reads its version, so a change to a service goes through git too.
+
+## Actions: a tool that acts
+
+A call of a [flow's tool that acts](../concepts/agents-mcp.md#a-call-of-a-tool-that-acts)
+is queued beside the proposals, as an action. It takes `VEJAS_APPROVAL_TOKEN`,
+in governed mode or not. **An approved action does what its card lists, once,
+and nothing else.**
+
+**Who approves.** A person with the approval token, in the panel's **To
+review** page or with `POST /proposals/{id}/approve|reject`, naming the card
+they read: `{"diff_sha256": "<hex>"}`, the SHA-256 the queue gives in
+`change.sha256`. An agent's credential cannot approve.
+
+**What the card shows.** First what approving does, whole: the call that acts
+with its arguments, each message with its subject, payload and options, and each
+`remember` mark. Then what the preview went by: the files of the tool, the
+arguments, and each read with its time and its answer. Values that the
+[masks](../concepts/secrets.md) hide are hidden there.
+
+**What is cut.** The card holds 500 lines and 64 KiB at most. What the action
+does is never cut: an action too big to show is refused. What it read gives way:
+a line is cut at 200 characters, a value at 40 lines, and what has no room is
+counted in one line, `and N more parts of what it read, in the trace of this
+run`.
+
+**How long it waits.** `VEJAS_ACTION_TTL_SECS`, 15 minutes by default. Past it
+the action expires, audited and announced. It expires too when the files of its
+tool changed since the call: the agent asks again.
+
+**What is recorded.** The audit takes the approval, with the call, the messages
+and the marks, before anything runs (`proposal-running`), then the outcome
+(`proposal-done` or `proposal-failed`). `vx.proposals.events` announces each
+step. While the action waits or runs, the queue keeps its arguments and what it
+read as they are; once it ends, the record is left without them, and the bucket
+keeps no earlier revision of it.
+
+**When the outcome is not known.** A runtime stopped during an action leaves it
+`running`. Once the claim's life is past (ten minutes, or half
+`VEJAS_PROPOSALS_MAX_AGE_SECS` when that is shorter), it becomes `unknown`,
+audited (`proposal-unknown`), and nothing runs it again: look at the system it
+acts on.
 
 ## Three safeguards
 
