@@ -28,6 +28,7 @@ pub(crate) static HTTP_RPC: LazyLock<Vec<Setting>> = LazyLock::new(|| {
         setting("METHOD", Kind::Text { default: Some("GET") }, "the method of the request"),
         needed("URL", "the URL, each {name} an argument of the call or a setting"),
         setting("HEADERS", Kind::Fields, "the headers of the request: credentials go here, with secret()"),
+        setting("READS", Kind::Switch { default: false }, "true: the call changes nothing at its system; METHOD is then GET or HEAD"),
         whole("TIMEOUT_MS", 1, DAY_MS, TIMEOUT_MS, "how long a call waits for its answer"),
         setting("ANSWERS", Kind::Statuses, "the statuses that are an answer; 200 to 299 when unset"),
         setting("RETRY_ON", Kind::Statuses, "the statuses a later delivery may pass, in place of 401, 407, 429 and 500 and over"),

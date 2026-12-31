@@ -28,3 +28,18 @@ reads `vejas_dlq`, drafts a candidate, proves it on real traffic
 approves → cluster-wide promote in 20 ms → replay, from the panel in governed
 mode, `vejas_dlq_replay` otherwise. A replay or a purge names its letters:
 one by `seq`, a unit's by `unit`, or `all: true`.
+
+## Tools that only read
+
+The runtime says of each flow's tool whether it only reads: it emits nothing,
+remembers nothing, and every service it can call, on any branch, is code that
+does the same or a
+[declaration that says `READS = true`](composition.md#a-service-that-only-reads).
+A service that cannot be read, that calls itself, or a chain deeper than a run
+goes (32 services) counts as acting.
+
+`vejas-runtime check` prints a line for each tool, `tool flow_order: reads` or
+`tool flow_close: acts:` with the first thing found, its file and line, and
+`tools/list` gives it as `annotations.readOnlyHint`. The verdict changes
+nothing in how a tool runs: a call of it is a run that is shown, which emits
+nothing and calls no system.

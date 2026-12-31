@@ -104,6 +104,13 @@ to add ([0.9.1](https://github.com/cpoder/vejas/releases/tag/v0.9.1)). From 0.8,
 - **A security policy**, [SECURITY.md](https://github.com/cpoder/vejas/blob/master/SECURITY.md):
   how to report a vulnerability in private, what is in scope, and what the
   runtime trusts.
+- **The runtime says whether a tool only reads** (ADR-0045).
+  `vejas-runtime check` prints a line for each flow's tool, `tools/list` gives
+  `annotations.readOnlyHint`, and a service of `http-rpc` that says
+  `READS = true` (with `METHOD` `"GET"` or `"HEAD"`) has `reads: true` in
+  `/topology` and a mark on its page in the panel. A tool runs as before. A
+  declaration that already sets a name `READS` of its own now sets this
+  setting.
 - The binary and the image of a release carry a signed statement of the commit
   and the workflow that built them, which `gh attestation verify` checks.
 - `VEJAS_READ_TOKEN`, optional: when set, every `GET` and `HEAD` of the HTTP API

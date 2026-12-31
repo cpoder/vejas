@@ -45,6 +45,25 @@ o = invoke get_order(id: data.orderId)
 emit "vx.orders.ready", {id: data.orderId, state: o.body.status}
 ```
 
+### A service that only reads
+
+A declaration whose call changes nothing at its system says so with
+`READS = true`, and a [tool](agents-mcp.md#tools-that-only-read) that calls it
+can then be one that only reads. The runtime takes the line only as the file
+writes it:
+
+- `READS` and `METHOD` are each written once, at the top of the file, as they
+  are: `READS = true`, and `METHOD` `"GET"` or `"HEAD"`, written even though
+  `GET` is the default;
+- `HEADERS`, when the file has it, is one table with its names written out,
+  none of them `X-HTTP-Method-Override`, `X-HTTP-Method` or
+  `X-Method-Override`.
+
+Otherwise the service counts as acting, and `vejas-runtime check` and the load
+say why (`READS = true does not hold: METHOD is POST`). It answers flows as
+before. The runtime cannot know what a `GET` does at the other end: the line is
+its author's word for that.
+
 - `{name}` in `URL` takes the argument `name`, percent-encoded, or the
   setting `name` as written. Every argument must appear in the URL, except
   `body`, which is sent as the JSON body. `METHOD` is `GET` unless set.

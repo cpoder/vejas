@@ -388,12 +388,17 @@ pub(crate) struct Manifest {
 /// The manifest of the package in `pkg_dir`, `shown` naming it, None with no
 /// file. An error is one that cannot be read as meant: its package is refused.
 pub(crate) fn package_manifest(pkg_dir: &Path, shown: &str) -> Result<Option<Manifest>, String> {
-    let src = match fs::read_to_string(pkg_dir.join("package.vjs")) {
+    manifest_read(fs::read_to_string(pkg_dir.join("package.vjs")), shown)
+}
+
+/// `package_manifest`, of what reading the file gave.
+pub(crate) fn manifest_read<S: AsRef<str>>(read: std::io::Result<S>, shown: &str) -> Result<Option<Manifest>, String> {
+    let src = match read {
         Ok(src) => src,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{shown}: cannot be read: {e}")),
     };
-    let manifest = vjs::parse(&src).and_then(|prog| manifest_of(&prog));
+    let manifest = vjs::parse(src.as_ref()).and_then(|prog| manifest_of(&prog));
     manifest.map(Some).map_err(|why| format!("{shown}: {why}"))
 }
 
