@@ -75,6 +75,14 @@ until_ok 30 says "$API1" "200 ready" && until_ok 10 says "$IN1" '200 {"ok":true}
 curl -s -m 3 -I "http://127.0.0.1:$API1/readyz" | tr -d '\r' > "$S/head"
 matches -F "200 OK" < "$S/head" && matches -i -x "Cache-Control: no-store" < "$S/head" \
   && ok "HEAD is answered, and no cache keeps it" || ko "HEAD: $(cat "$S/head")"
+exec 3<>"/dev/tcp/127.0.0.1/$IN1"
+printf 'HEAD /readyz HTTP/1.1\r\nConnection: close\r\n\r\n' >&3
+timeout 5 cat <&3 | tr -d '\r' > "$S/head"
+exec 3<&-
+matches -F "200 OK" < "$S/head" && matches -x "Cache-Control: no-store" < "$S/head" && ! matches -F '{' < "$S/head" \
+  && ok "http-in answers a HEAD with its head alone" || ko "HEAD on http-in: $(cat "$S/head")"
+[ "$(curl -s -m 3 -o /dev/null -w '%{http_code}' -H 'Host: balancer.example' "http://127.0.0.1:$API1/readyz")" = 200 ] \
+  && ok "asked by any name" || ko "refused for the name asked"
 
 kill -STOP "$NS"
 within 3 "$API1" "503 not ready: the bus does not answer" "the bus frozen"
@@ -99,6 +107,12 @@ wait "${RT[1]}" 2>/dev/null; RT[1]=""
 took=$(($(now_ms) - asked))
 [ $took -ge 3000 ] && [ $took -lt 9000 ] && ok "the process ended after $took ms, its drain of 3 s first" || ko "the process ended after $took ms"
 matches -F "shutdown requested: not ready, stops in 3 s" < "$S/r1.log" && ok "the log says so" || ko "no line of the wait"
+
+echo "a public runtime"
+runtime 1 VEJAS_PUBLIC=1
+until_ok 30 says "$API1" "200 ready" && [ "$(curl -s -m 3 -o /dev/null -w '%{http_code}' -I "http://127.0.0.1:$API1/readyz")" = 200 ] \
+  && ok "it says it is ready, to a GET and a HEAD" || { ko "public: $(ready "$API1")"; tail -5 "$S/r1.log"; }
+kill "${RT[1]}"; wait "${RT[1]}" 2>/dev/null; RT[1]=""
 
 echo "two instances behind a balancer"
 start_balancer(){
@@ -211,6 +225,8 @@ else ko "with a drain: $sent requests, $refused refused, $lost lost, $twice twic
 turns at_once 100000 0
 if [ "$refused" -gt 0 ]; then ok "without it, the check finds: $sent requests, $refused refused, $lost lost, $twice twice"
 else ko "without the drain nothing failed in $sent requests: the check finds nothing"; fi
+
+kill "${RT[1]}" "${RT[2]}"; wait "${RT[1]}" "${RT[2]}" 2>/dev/null; RT=("" "" "")
 
 [ $fail = 0 ] && echo "PASS" || echo "FAIL"
 exit $fail
