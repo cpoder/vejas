@@ -489,6 +489,8 @@ struct Listed {
 struct Stream {
     name: String,
     subjects: Vec<String>,
+    /// Whether it answers a publish: one with `no_ack` stores it without a word.
+    answers: bool,
     /// How many copies it has, `num_replicas`.
     replicas: u64,
 }
@@ -749,11 +751,11 @@ impl Bus {
 
     /// The same, for the emits of units: a publish to a subject a stream
     /// stores waits for that stream's answer, and its batch is confirmed once
-    /// the stream has said it stored it. The others keep the barrier. The
-    /// subjects under `root` are taken for stored ones as long as the bus has
-    /// not seen the runtime's stream, which holds them: until it has read the
-    /// account's streams, which takes a permission to list them, and where that
-    /// stream could not be made.
+    /// the stream has said it stored it. The others keep the barrier. Those
+    /// under `root` that no stream stores are taken for stored ones as long as
+    /// the bus has not seen the runtime's stream, which holds them: until it has
+    /// read the account's streams, which takes a permission to list them, and
+    /// where that stream could not be made.
     pub fn batch_stored(&self, root: &str) -> Batch {
         Batch {
             bus: self.clone(),
@@ -852,7 +854,7 @@ impl Bus {
                         streams.push(stream.clone());
                     } else if name == here.stream {
                         let subjects = vec![format!("{}.>", here.root)];
-                        streams.push(Stream { name, subjects, replicas: self.replicas() });
+                        streams.push(Stream { name, subjects, answers: true, replicas: self.replicas() });
                     } else if !seen.left_out.contains(&name) {
                         eprintln!(
                             "[vejas] the bus has a stream without a leader, {name}: its subjects are not known until it has one, \
@@ -880,12 +882,13 @@ impl Bus {
     /// it. One already known changes nothing.
     fn stream_made(&self, name: &str, subjects: &[String]) {
         let mut seen = self.streams_lock();
-        let stream = Stream { name: name.to_string(), subjects: subjects.to_vec(), replicas: self.replicas() };
-        if seen.reading && !seen.made_while_reading.iter().any(|s| s.name == name) {
+        let (name, subjects) = (name.to_string(), subjects.to_vec());
+        let stream = Stream { name, subjects, answers: true, replicas: self.replicas() };
+        if seen.reading && !seen.made_while_reading.iter().any(|s| s.name == stream.name) {
             seen.made_while_reading.push(stream.clone());
         }
         if let Some(streams) = &seen.streams {
-            if !streams.iter().any(|s| s.name == name) {
+            if !streams.iter().any(|s| s.name == stream.name) {
                 let mut more = streams.to_vec();
                 more.push(stream);
                 seen.streams = Some(more.into());
@@ -893,9 +896,7 @@ impl Bus {
         }
     }
 
-    /// The account's streams, every page of the server's list. One that stores
-    /// without answering, `no_ack`, is there without its subjects: they keep
-    /// the barrier, since no answer would come.
+    /// The account's streams, every page of the server's list.
     async fn list_streams(&self) -> Result<Listed, String> {
         let client = &self.0.link.client;
         let mut streams = Vec::new();
@@ -917,10 +918,10 @@ impl Bus {
             offset += listed.len() + silent.len();
             for stream in listed {
                 let config = &stream["config"];
-                let answers = config["no_ack"].as_bool() != Some(true);
                 streams.push(Stream {
                     name: config["name"].as_str().unwrap_or_default().to_string(),
-                    subjects: if answers { subjects_of(config) } else { Vec::new() },
+                    subjects: subjects_of(config),
+                    answers: config["no_ack"].as_bool() != Some(true),
                     replicas: config["num_replicas"].as_u64().unwrap_or(1),
                 });
             }
@@ -983,6 +984,42 @@ impl Bus {
             _ => e.to_string(),
         })?;
         Ok(Message::new(answer, self.0.link.clone()))
+    }
+
+    /// A core request that several answer, as the servers of a cluster do: the
+    /// answers that came until they are `enough`, or for as long as `within`.
+    /// The list is empty when nobody answers.
+    pub fn request_all(
+        &self,
+        subject: &str,
+        payload: impl Into<Bytes>,
+        within: Duration,
+        enough: impl Fn(&[Message]) -> bool,
+    ) -> Result<Vec<Message>, String> {
+        self.request_all_bytes(subject, payload.into(), within, &enough)
+    }
+
+    fn request_all_bytes(
+        &self,
+        subject: &str,
+        payload: Bytes,
+        within: Duration,
+        enough: &dyn Fn(&[Message]) -> bool,
+    ) -> Result<Vec<Message>, String> {
+        let client = &self.0.link.client;
+        let inbox = client.new_inbox();
+        let mut heard = wait(sent(client.subscribe(inbox.clone())))?;
+        wait(sent(client.publish_with_reply(subject.to_string(), inbox, payload)))?;
+        let until = Instant::now() + within;
+        let mut answers = Vec::new();
+        while !enough(&answers) {
+            match wait_for(until.saturating_duration_since(Instant::now()), heard.next()) {
+                // a status says that nobody took what was asked (a 503)
+                Some(Some(answer)) if answer.status.is_none() => answers.push(Message::new(answer, self.0.link.clone())),
+                _ => break,
+            }
+        }
+        Ok(answers)
     }
 
     pub fn subscribe(&self, subject: &str) -> Result<Subscription, String> {
@@ -1254,15 +1291,16 @@ pub struct Answered {
     pub duplicates: Vec<usize>,
 }
 
-/// The stream that takes `subject`, as the bus last read the streams. The
-/// runtime's own takes those of the root (`root` is its filter) as long as the
-/// bus has not seen it, or no stream yet: nothing else would keep them.
+/// The stream that takes `subject` and answers for it, as the bus last read the
+/// streams. A subject of the root (`root` is its filter) that none takes is the
+/// runtime's own stream's as long as the bus has not seen that one, or no stream
+/// yet: nothing else would keep it.
 fn taker<'a>(streams: Option<&'a [Stream]>, root: &str, subject: &str) -> Option<&'a str> {
     use crate::pull::subject_matches;
     let own = crate::names::here().stream.as_str();
     let streams = streams.unwrap_or_default();
     match streams.iter().find(|s| s.subjects.iter().any(|f| subject_matches(f, subject))) {
-        Some(stream) => Some(&stream.name),
+        Some(stream) => stream.answers.then_some(stream.name.as_str()),
         None if streams.iter().any(|s| s.name == own) => None,
         None => subject_matches(root, subject).then_some(own),
     }
@@ -6021,6 +6059,43 @@ pub(crate) mod live {
         assert!(kept.connected());
     }
 
+    /// Each of the subscriptions of a subject answers a request, and all the
+    /// answers come back, or those that came in time.
+    #[test]
+    #[ignore]
+    fn a_request_that_several_answer_gives_each_answer() {
+        let server = Server::start();
+        let (asker, answerer) = (connect_own(&server.url()).unwrap(), connect_own(&server.url()).unwrap());
+        let mut subscriptions: Vec<Subscription> = (0..3).map(|_| answerer.subscribe("several.x").unwrap()).collect();
+        answerer.publish("several.none", "").unwrap();
+        answerer.read_by_the_server().unwrap();
+        let answering = std::thread::spawn(move || {
+            for _ in 0..2 {
+                for (n, subscription) in subscriptions.iter_mut().enumerate() {
+                    let asked = subscription.next_timeout(Duration::from_secs(5)).unwrap();
+                    asked.respond(format!("{} {n}", String::from_utf8_lossy(&asked.data))).unwrap();
+                }
+            }
+        });
+        let ask = |within: u64, enough: usize| {
+            let start = Instant::now();
+            let answers = asker.request_all("several.x", "hello", Duration::from_millis(within), |all| all.len() >= enough).unwrap();
+            let mut texts: Vec<String> = answers.iter().map(|a| String::from_utf8_lossy(&a.data).into_owned()).collect();
+            texts.sort();
+            (texts, start.elapsed())
+        };
+        let (texts, took) = ask(20_000, 3);
+        assert_eq!(texts, ["hello 0", "hello 1", "hello 2"]);
+        assert!(took < Duration::from_secs(10), "{took:?}: three are enough");
+        let (texts, took) = ask(700, 4);
+        assert_eq!(texts.len(), 3);
+        assert!(took >= Duration::from_millis(700), "{took:?}: a fourth is waited for");
+        answering.join().unwrap();
+        let start = Instant::now();
+        let nobody = asker.request_all("several.none", "", Duration::from_secs(20), |all| !all.is_empty()).unwrap();
+        assert!(nobody.is_empty() && start.elapsed() < Duration::from_secs(10), "{:?}: the server says it at once", start.elapsed());
+    }
+
     #[test]
     #[ignore]
     fn consumer_from_a_sequence_is_counted_what_of_its_filters_came_since() {
@@ -8113,8 +8188,10 @@ pub(crate) mod live {
         let stream = |name: &str, subjects: &[&str]| Stream {
             name: name.into(),
             subjects: subjects.iter().map(|s| s.to_string()).collect(),
+            answers: true,
             replicas: 1,
         };
+        let mute = |name: &str, subjects: &[&str]| Some(vec![Stream { answers: false, ..stream(name, subjects) }]);
         let other = || Some(vec![stream("OTHER", &["vx.other.>", "u.>"])]);
         for (streams, subject, taken) in [
             (None, "vx.a", Some(own)),
@@ -8125,10 +8202,13 @@ pub(crate) mod live {
             (other(), "vx.other.a", Some("OTHER")),
             (other(), "u.a", Some("OTHER")),
             (other(), "w.a", None),
-            // it is there: what it does not take, or takes without a word
+            // it is there, and takes a part of the root
             (Some(vec![stream(own, &["vx.orders.>"])]), "vx.orders.a", Some(own)),
             (Some(vec![stream(own, &["vx.orders.>"])]), "vx.a", None),
-            (Some(vec![stream(own, &[])]), "vx.a", None),
+            // one that stores without a word: no answer is waited for
+            (mute(own, &["vx.>"]), "vx.a", None),
+            (mute("LOGS", &["vx.logs.>"]), "vx.logs.a", None),
+            (mute("LOGS", &["vx.logs.>"]), "vx.a", Some(own)),
         ] {
             assert_eq!(taker(streams.as_deref(), "vx.>", subject), taken, "{subject}");
         }
@@ -8148,15 +8228,18 @@ pub(crate) mod live {
         assert!(confirmed(bus.batch_stored("vx"), &emits).unwrap().is_empty());
         assert_eq!(bus.jetstream().stream_state(own).unwrap().messages, 1);
 
-        // one that stores without a word keeps the barrier
+        // one that stores without a word keeps the barrier, the runtime's own or another
         bus.jetstream().delete_stream(own).unwrap();
-        let mute = json!({"name": own, "subjects": ["vx.>"], "no_ack": true, "storage": "memory"});
-        bus.jetstream().api(format!("STREAM.CREATE.{own}"), mute.to_string().into()).unwrap();
-        let fresh = connect_own(&server.url()).unwrap();
-        fresh.read_streams();
-        assert!(fresh.has_stream(own));
-        assert!(confirmed(fresh.batch_stored("vx"), &emits).unwrap().is_empty());
-        assert_eq!(fresh.jetstream().stream_state(own).unwrap().messages, 1);
+        for name in [own.as_str(), "LOGS"] {
+            let mute = json!({"name": name, "subjects": ["vx.>"], "no_ack": true, "storage": "memory"});
+            bus.jetstream().api(format!("STREAM.CREATE.{name}"), mute.to_string().into()).unwrap();
+            let fresh = connect_own(&server.url()).unwrap();
+            fresh.read_streams();
+            assert_eq!(fresh.has_stream(own), name == own);
+            assert!(confirmed(fresh.batch_stored("vx"), &emits).unwrap().is_empty(), "{name}");
+            assert_eq!(fresh.jetstream().stream_state(name).unwrap().messages, 1, "{name}");
+            bus.jetstream().delete_stream(name).unwrap();
+        }
     }
 
     #[test]

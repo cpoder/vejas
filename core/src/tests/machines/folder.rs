@@ -1,0 +1,262 @@
+use super::*;
+
+fn cluster() -> Cluster {
+    Cluster {
+        name: "vejas".into(),
+        ports: Ports { bus: 4222, routes: 6222, http: 8686 },
+        passwords: Passwords {
+            vejas: "pass-vejas".into(),
+            sys: "pass-sys".into(),
+            route: "pass-route".into(),
+            join: "pass-join".into(),
+        },
+    }
+}
+
+fn machine(name: &str, address: &str) -> Machine {
+    Machine { name: name.into(), address: address.parse().unwrap() }
+}
+
+/// The files that a machine has of its own, given those before it.
+fn own(me: &Machine, before: &[Machine]) -> Vec<File> {
+    cluster().files_of(me, before, (1000, 1001))
+}
+
+fn text<'a>(files: &'a [File], path: &str) -> &'a str {
+    &files.iter().find(|file| file.path == path).unwrap_or_else(|| panic!("no {path}")).text
+}
+
+/// The lines of the server's configuration that say what `machine` is, and
+/// what it dials.
+const FIRST: &str = r#"# The bus of m1, one server of the cluster "vejas". It is started in this folder: nats-server -c nats.conf
+# Written by `vejas-runtime cluster`.
+server_name: "m1"
+listen: "10.0.0.1:4222"
+client_advertise: "10.0.0.1:4222"
+
+# what it keeps: the streams, their messages, the state of the units
+jetstream {
+  store_dir: "data"
+}
+
+cluster {
+  name: "vejas"
+  listen: "10.0.0.1:6222"
+  advertise: "10.0.0.1:6222"
+  authorization {
+    user: "route"
+    password: "pass-route"
+  }
+  # a server that keeps streams asks for a route: the first machine's is to itself
+  routes: [
+    "nats://route:pass-route@10.0.0.1:6222"  # m1
+  ]
+}
+
+# SYS asks the servers how they are. VEJAS has the streams. JOIN is a machine
+# that joins: it reaches one door of VEJAS, and hears nothing of the rest.
+accounts {
+  SYS {
+    users: [{user: "sys", password: "pass-sys"}]
+  }
+  VEJAS {
+    jetstream: enabled
+    users: [{user: "vejas", password: "pass-vejas"}]
+    exports: [{service: "vejas.join.>", accounts: [JOIN]}]
+  }
+  JOIN {
+    users: [{user: "join", password: "pass-join"}]
+    imports: [{service: {account: VEJAS, subject: "vejas.join.>"}}]
+  }
+}
+system_account: SYS
+"#;
+
+/// [`FIRST`] for another machine: its name, its address, and its routes.
+fn other(name: &str, address: &str, routes: &str) -> String {
+    let own = "  # a server that keeps streams asks for a route: the first machine's is to itself\n  routes: [\n    \
+               \"nats://route:pass-route@10.0.0.1:6222\"  # m1\n  ]";
+    let (head, tail) = FIRST.split_once(own).unwrap();
+    let head = head.replace("m1", name).replace("10.0.0.1", address);
+    format!("{head}  # the machines that were there before this one, which it dials\n  routes: [\n{routes}  ]{tail}")
+}
+
+#[test]
+fn the_server_of_the_first_machine_dials_itself() {
+    let files = own(&machine("m1", "10.0.0.1"), &[]);
+    assert_eq!(text(&files, "machine/nats.conf"), FIRST);
+}
+
+#[test]
+fn the_server_of_a_machine_dials_each_one_that_was_there_before_it() {
+    let (m1, m2, m3) = (machine("m1", "10.0.0.1"), machine("m2", "10.0.0.2"), machine("m3", "10.0.0.3"));
+    let to_m1 = "    \"nats://route:pass-route@10.0.0.1:6222\"  # m1\n";
+    let to_m2 = "    \"nats://route:pass-route@10.0.0.2:6222\"  # m2\n";
+    let second = own(&m2, &[m1.clone()]);
+    assert_eq!(text(&second, "machine/nats.conf"), other("m2", "10.0.0.2", to_m1));
+    let third = own(&m3, &[m1, m2]);
+    assert_eq!(text(&third, "machine/nats.conf"), other("m3", "10.0.0.3", &format!("{to_m1}{to_m2}")));
+}
+
+#[test]
+fn what_the_runtime_of_a_machine_alone_is_told() {
+    let expected = "\
+# What the runtime of m2 alone is told. vejas.env has the rest.
+# Written by `vejas-runtime cluster`.
+# the server of this machine: the runtime learns the others from it, and goes over to them when it stops
+NATS_URL=nats://vejas:pass-vejas@10.0.0.2:4222
+VEJAS_INSTANCE=m2
+VEJAS_HTTP_ADDR=10.0.0.2:8686
+";
+    let files = own(&machine("m2", "10.0.0.2"), &[machine("m1", "10.0.0.1")]);
+    assert_eq!(text(&files, "machine/machine.env"), expected);
+    // the address of its server and its own, whoever was there before it
+    let files = own(&machine("m1", "10.0.0.1"), &[]);
+    assert_eq!(text(&files, "machine/machine.env"), expected.replace("m2", "m1").replace("10.0.0.2", "10.0.0.1"));
+}
+
+#[test]
+fn what_the_containers_of_a_machine_are_told() {
+    let expected = "\
+# What the containers of this machine run, and as whom: compose.yml reads it.
+# Written by `vejas-runtime cluster`.
+VEJAS_IMAGE=ghcr.io/cpoder/vejas-runtime:v{VERSION}
+NATS_IMAGE=nats:2.14.11-alpine
+# the user and the group whose folder this is
+OWNER=1000:1001
+"
+    .replace("{VERSION}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(text(&own(&machine("m1", "10.0.0.1"), &[]), ".env"), expected);
+}
+
+#[test]
+fn an_ipv6_address_is_in_brackets_wherever_a_port_follows_it() {
+    let (m1, m2) = (machine("m1", "fd00::1"), machine("m2", "fd00::2"));
+    let files = own(&m2, &[m1]);
+    let server = text(&files, "machine/nats.conf");
+    for line in [
+        "\nlisten: \"[fd00::2]:4222\"\n",
+        "\nclient_advertise: \"[fd00::2]:4222\"\n",
+        "\n  listen: \"[fd00::2]:6222\"\n",
+        "\n  advertise: \"[fd00::2]:6222\"\n",
+        "\n    \"nats://route:pass-route@[fd00::1]:6222\"  # m1\n",
+    ] {
+        assert!(server.contains(line), "no {line:?} in:\n{server}");
+    }
+    let runtime = text(&files, "machine/machine.env");
+    for line in ["\nNATS_URL=nats://vejas:pass-vejas@[fd00::2]:4222\n", "\nVEJAS_HTTP_ADDR=[fd00::2]:8686\n"] {
+        assert!(runtime.contains(line), "no {line:?} in:\n{runtime}");
+    }
+}
+
+#[test]
+fn what_the_machines_share() {
+    let files = cluster().files("token-to-write", "token-to-read");
+    assert_eq!(files.iter().map(|f| (f.path, f.mode)).collect::<Vec<_>>(), [
+        ("compose.yml", 0o644),
+        ("cluster.json", 0o600),
+        ("vejas.env", 0o600)
+    ]);
+    let expected = r#"{
+  "//": [
+    "What the machines of this cluster share. Whoever has its passwords is in: keep the file to yourself.",
+    "Written by `vejas-runtime cluster`. The same file on every machine."
+  ],
+  "name": "vejas",
+  "passwords": {
+    "join": "pass-join",
+    "route": "pass-route",
+    "sys": "pass-sys",
+    "vejas": "pass-vejas"
+  },
+  "ports": {
+    "bus": 4222,
+    "http": 8686,
+    "routes": 6222
+  }
+}
+"#;
+    assert_eq!(text(&files, "cluster.json"), expected);
+    let set: Vec<&str> =
+        text(&files, "vejas.env").lines().filter(|line| !line.is_empty() && !line.starts_with('#')).collect();
+    assert_eq!(set, [
+        "VEJAS_CLUSTER=1",
+        "VEJAS_REPLICAS=3",
+        "VEJAS_ROOT=workspace",
+        "VEJAS_TOKEN=token-to-write",
+        "VEJAS_READ_TOKEN=token-to-read",
+        "VEJAS_DRAIN_SECS=3",
+        "VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS=0",
+    ]);
+}
+
+/// Two lines at the head of each say what it is and who wrote it, and what
+/// holds a password or a token is its owner's to read.
+#[test]
+fn each_file_says_what_it_is_and_who_may_read_it() {
+    let me = machine("m1", "10.0.0.1");
+    let files = cluster().files("token-to-write", "token-to-read").into_iter().chain(own(&me, &[]));
+    for File { path, mode, text } in files {
+        let head: Vec<&str> = match path {
+            "cluster.json" => text.lines().skip(2).map(str::trim_start).take(2).collect(),
+            _ => text.lines().take(2).collect(),
+        };
+        let [what, who] = head[..] else { panic!("{path} has no two lines") };
+        assert!(what.starts_with(['#', '"']) && who.contains("ritten by `vejas-runtime cluster`"), "{path}: {head:?}");
+        let secret = ["pass-", "token-to-"].iter().any(|secret| text.contains(secret));
+        assert_eq!(mode, if secret { 0o600 } else { 0o644 }, "{path}");
+        assert!(text.ends_with('\n') && !text.contains("\n\n\n") && !text.contains(" \n"), "{path}");
+    }
+}
+
+#[test]
+fn what_the_machines_share_is_read_as_it_was_written() {
+    let given = Cluster { ports: Ports { bus: 14222, routes: 16222, http: 18686 }, ..cluster() };
+    let files = given.files("a", "b");
+    let read = Cluster::read(text(&files, "cluster.json")).unwrap_or_else(|why| panic!("{why}"));
+    assert!(read == given);
+}
+
+/// The error names what is missing, and quotes nothing of the file.
+#[test]
+fn a_file_of_the_cluster_that_lacks_something_says_what() {
+    let files = cluster().files("a", "b");
+    let whole = text(&files, "cluster.json");
+    for (from, to, why) in [
+        ("\"name\": \"vejas\"", "\"nom\": \"vejas\"", "it has no `name`"),
+        ("\"name\": \"vejas\"", "\"name\": \"\"", "it has no `name`"),
+        ("\"sys\": \"pass-sys\"", "\"sys\": 12", "it has no `passwords.sys`"),
+        ("\"join\": \"pass-join\"", "\"joins\": \"pass-join\"", "it has no `passwords.join`"),
+        ("4222", "\"4222\"", "its `ports.bus` is not a port"),
+        ("6222", "0", "its `ports.routes` is not a port"),
+        ("8686", "65536", "its `ports.http` is not a port"),
+        ("\"pass-sys\",", "\"pass-sys\"", "it is not JSON, line 11 column 5"),
+        (whole, "", "it is not JSON, line 1 column 0"),
+    ] {
+        assert!(whole.contains(from), "{from}");
+        assert_eq!(Cluster::read(&whole.replacen(from, to, 1)).err().as_deref(), Some(why), "{from} -> {to}");
+    }
+}
+
+/// The bus's image is on the version that the runtime's own checks run on.
+#[test]
+fn the_image_of_the_bus_is_on_the_version_that_the_scripts_install() {
+    let script = include_str!("../../../../scripts/nats-server.sh");
+    let version = script.lines().find_map(|line| line.trim().strip_prefix("VERSION=")).unwrap();
+    assert_eq!(NATS_IMAGE, format!("nats:{version}-alpine"));
+}
+
+/// The containers are told where they run by what `.env` and `machine/` hold.
+#[test]
+fn the_file_of_the_containers_names_no_machine() {
+    let env = containers((1000, 1000));
+    for (variable, _) in COMPOSE.match_indices("${") {
+        // `$${` is the shell's, in the health check
+        if COMPOSE.as_bytes()[variable - 1] == b'$' {
+            continue;
+        }
+        let name = COMPOSE[variable + 2..].split([':', '}']).next().unwrap();
+        assert!(env.lines().any(|line| line.starts_with(&format!("{name}="))), "{name} is not in .env");
+    }
+    assert!(!COMPOSE.contains("4222") && !COMPOSE.contains("8686") && !COMPOSE.contains("10.0.0."));
+}
