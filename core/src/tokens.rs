@@ -114,9 +114,10 @@ struct State {
     /// The readings that have ended.
     ended: u64,
     waiting: usize,
-    /// The last line of the failure under way, and whether it said that keys
-    /// hold.
-    failing: Option<(Instant, bool)>,
+    /// The last line said of the failure under way, and when.
+    failing: Option<(Instant, String)>,
+    /// The reading under way is one that the start or a reload asked for.
+    asked: bool,
 }
 
 /// Of the request slots, half may wait for a reading, one at least.
@@ -183,6 +184,7 @@ impl Tokens {
         if state.reading {
             state.again = true;
         } else {
+            state.asked = true;
             self.begin(state);
         }
     }
@@ -270,6 +272,7 @@ impl Tokens {
         let lines = self.ended(&mut state, read);
         state.reading = false;
         if std::mem::take(&mut state.again) {
+            state.asked = true;
             self.begin(state);
         } else {
             drop(state);
@@ -286,6 +289,7 @@ impl Tokens {
         let counted = |n: usize| format!("{n} key{}", if n == 1 { "" } else { "s" });
         let mut lines = Vec::new();
         state.ended += 1;
+        let asked = std::mem::take(&mut state.asked);
         match read {
             Ok((keys, aside)) => {
                 if state.failing.take().is_some() {
@@ -307,17 +311,16 @@ impl Tokens {
             Err(why) => {
                 let held = self.held(state);
                 state.next = Some(now + if held.is_some() { self.pace.failed } else { self.pace.without_keys });
-                let due = |(at, held_then): (Instant, bool)| {
-                    now.duration_since(at) >= self.pace.say || held_then != held.is_some()
+                let holds = match held.map(|keys| keys.len()) {
+                    Some(1) => "the key read before holds".to_string(),
+                    Some(n) => format!("the {n} keys read before hold"),
+                    None => "no token is taken until then".to_string(),
                 };
-                if state.failing.is_none_or(due) {
-                    state.failing = Some((now, held.is_some()));
-                    let holds = match held.map(|keys| keys.len()) {
-                        Some(1) => "the key read before holds".to_string(),
-                        Some(n) => format!("the {n} keys read before hold"),
-                        None => "no token is taken until then".to_string(),
-                    };
-                    lines.push(format!("[vejas] api tokens: the keys of {from} cannot be read, {why}; {holds}"));
+                let line = format!("[vejas] api tokens: the keys of {from} cannot be read, {why}; {holds}");
+                let due = |(at, said): &(Instant, String)| *said != line || now.duration_since(*at) >= self.pace.say;
+                if asked || state.failing.as_ref().is_none_or(due) {
+                    state.failing = Some((now, line.clone()));
+                    lines.push(line);
                 }
             }
         }

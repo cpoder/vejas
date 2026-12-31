@@ -585,6 +585,13 @@ fn what_the_log_says_of_the_readings() {
     let cannot = "[vejas] api tokens: the keys of login.example.com cannot be read, it answers 500; ";
     assert_eq!(said(&tokens, down()), [format!("{cannot}no token is taken until then")]);
     assert!(said(&tokens, down()).is_empty());
+    // another reason is said at once, and the same one again after a reload
+    let other = || Err("it answers 404".to_string());
+    assert_eq!(said(&tokens, other()).len(), 1);
+    assert!(said(&tokens, other()).is_empty());
+    tokens.state().asked = true;
+    assert_eq!(said(&tokens, other()).len(), 1);
+    assert!(said(&tokens, other()).is_empty());
     assert_eq!(
         said(&tokens, Ok(keys(&["k1", "k2"]))),
         [
@@ -621,7 +628,7 @@ fn a_failure_is_said_again_as_it_lasts_and_when_the_keys_end() {
     rarely.ended(&mut rarely.state(), Ok(keys(&["k1"])));
     // said when it begins, and again when what holds is no longer what was said
     assert!(down(&rarely)[0].ends_with("no token is taken until then"));
-    rarely.state().failing = Some((Instant::now(), true));
+    rarely.state().failing = Some((Instant::now(), "the line that said that keys hold".into()));
     assert!(down(&rarely)[0].ends_with("no token is taken until then"));
     assert!(down(&rarely).is_empty());
 }
@@ -632,4 +639,27 @@ fn a_certificate_of_an_unknown_authority_is_said() {
     let tokens = tokens(Source::of(&format!("https://localhost:{port}/keys")).unwrap(), |_| {});
     let said = tokens.fetch().unwrap_err();
     assert!(said.starts_with("its certificate is signed by no authority this runtime knows: name it with SSL_CERT_FILE;"), "{said}");
+}
+
+#[test]
+fn a_reading_that_is_asked_for_says_its_failure_again() {
+    let tokens = tokens(Source::of("/no/such/keys.json").unwrap(), |_| {});
+    let said_at = |readings| {
+        ended(&tokens, readings);
+        tokens.state().failing.as_ref().unwrap().0
+    };
+    tokens.read_now();
+    let first = said_at(1);
+    tokens.state().next = None;
+    tokens.look_if_due();
+    assert_eq!(said_at(2), first);
+    tokens.read_now();
+    let second = said_at(3);
+    assert!(second > first);
+    // asked while another reading is under way: the one that follows it says it
+    tokens.state().reading = true;
+    tokens.read_now();
+    tokens.end(Err("another reading".into()));
+    assert!(said_at(5) > second);
+    assert!(tokens.state().failing.as_ref().unwrap().1.contains("the file cannot be read"));
 }

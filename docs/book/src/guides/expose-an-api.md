@@ -296,8 +296,8 @@ it to the character, since a `/` at its end counts. Its `jwks_uri` is your
 | Provider | Discovery document | `audience` | Claim that names the program | Also |
 |---|---|---|---|---|
 | [Keycloak](https://www.keycloak.org/docs/latest/server_admin/index.html#audience-support) | `https://<host>/realms/<realm>/.well-known/openid-configuration` | the value that an *Audience* mapper adds to the token (*Included Custom Audience* for a value of your own) | `azp` | put the mapper on the calling client, or on a client scope |
-| [Microsoft Entra ID](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens) | `https://login.microsoftonline.com/<tenant>/v2.0/.well-known/openid-configuration` | the client ID of the API | `azp` | set `requestedAccessTokenVersion` to `2` in the app manifest of the API's registration: `null` or `1` give v1.0 tokens, which name the program in `appid` |
-| [Okta](https://developer.okta.com/docs/concepts/auth-servers/) | `https://<domain>/oauth2/<server>/.well-known/openid-configuration`, of a custom authorization server (`default` is one) | the *Audience* of that server | `cid` | the tokens of the org authorization server are not for your own APIs |
+| [Microsoft Entra ID](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens) | `https://login.microsoftonline.com/<tenant>/v2.0/.well-known/openid-configuration` | [the client ID of the API](https://learn.microsoft.com/en-us/entra/identity-platform/access-token-claims-reference) | `azp` | set `requestedAccessTokenVersion` to `2` in the app manifest of the API's registration: `null` or `1` give v1.0 tokens, which name the program in `appid` |
+| [Okta](https://developer.okta.com/docs/concepts/auth-servers/) | `https://<domain>/oauth2/<server>/.well-known/openid-configuration`, of a custom authorization server (`default` is one) | the *Audience* of that server | [`cid`](https://developer.okta.com/docs/api/openapi/okta-oauth/guides/overview/#reserved-claims-in-the-payload-section) | the tokens of the org authorization server are not for your own APIs |
 | [Auth0](https://auth0.com/docs/secure/tokens/access-tokens/access-token-profiles) | `https://<tenant>/.well-known/openid-configuration` | the Identifier of the API | `azp`, or `client_id` with the RFC 9068 profile | the issuer ends with `/`; sign the API's tokens with RS256 |
 
 #### What a token must be
@@ -306,7 +306,8 @@ The client sends it as `Authorization: Bearer <token>`. A bearer with two dots
 is read as a token, unless it is a key of a client. One token is judged in a
 request, the first.
 
-- three parts, 8 KB at most
+- three parts, 8,169 bytes at most: the server takes a header line of 8,192
+  bytes, `Authorization: Bearer ` included, and answers `431` past it
 - `alg` is `RS256` or `ES256`, and the header has no `crit`
 - signed by the provider's key that `kid` names, or by its only key of that type
   when there is no `kid`; an RSA key has 2048 to 8192 bits, an EC key is P-256
@@ -325,6 +326,7 @@ request, the first.
 | a signed token that is refused | 401 | the same, with `error="invalid_token"` and an `error_description`: `the token has expired`, `its audience is not this API's`, `no client of this API has its claims`, ... |
 | a client on a route that is not its own | 403 | |
 | no key of the provider at hand | 503 | `Retry-After: 10` |
+| a header line over 8,192 bytes | 431 | |
 
 A client known by its token is like one known by its key: `request.caller` and
 `vejas.caller` hold its name, no claim goes to the flow, `GET /api/openapi.json`
@@ -338,7 +340,13 @@ than a minute before: a key that the provider has just put in place can be
 refused for that minute. A key that the provider takes out is taken until the
 next reading.
 
-A reading takes 5 s and 1 MB at most and follows no redirect. An `https://`
+A token of a key that the runtime does not know waits for one reading of the
+keys when one is under way or starts for it, six seconds at most. The requests
+that wait count in their address's share of the connections
+([`VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS`](../reference/env-vars.md#core-runtime)).
+
+A reading takes 5 s at most once the provider's name is resolved, takes 1 MB at
+most, and follows no redirect. An `https://`
 address is checked as [every connection of the runtime
 is](../concepts/connectors.md#certificates), and no proxy is used. For a
 provider with a private authority, add that authority to the machine's store or
@@ -354,7 +362,8 @@ says which tokens were refused:
 [vejas] api tokens: <n> refused: <reason>
 ```
 
-The second line comes once a minute at most for each reason. It holds no token
+The first line comes when its reason changes, after a reload, and every ten
+minutes while the failure lasts. The second line comes once a minute at most for each reason. It holds no token
 and no claim. The metric
 [`vejas_api_token_keys_read_timestamp_seconds`](observability.md#metrics--prometheus)
 says when the keys were last read.

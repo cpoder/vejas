@@ -21,7 +21,7 @@ token too.
    refused; otherwise the first of the file that a token satisfies is taken.
 2. **What a client may call stays in the file**, never in the token.
 3. **A token** (RFC 7519, 8725, 9068) is checked in this order: three parts, 8 KB
-   at most; `alg` `RS256` or `ES256` and no `crit`; its signature, by the
+   at most (the server's header line leaves 8,169 bytes); `alg` `RS256` or `ES256` and no `crit`; its signature, by the
    provider's key that `kid` names, of the type of that `alg` (RSA of 2048 to
    8192 bits, P-256), or by the only key of that type; `iss` equal to `issuer`;
    `aud` equal to `audience` or a list that holds it; `exp`, required, and `nbf`,
@@ -29,7 +29,7 @@ token too.
    is used or said before the signature is verified.
 4. **The keys** are a JWK Set, at an `https://` address (`http://` on the
    loopback alone) or in a file. One reading at a time, in a thread of its own:
-   5 s, 1 MB, no redirect, the authorities of every connection (ADR-0052). They
+   5 s once the name is resolved, 1 MB, no redirect, the authorities of every connection (ADR-0052). They
    are read at the start, at each reload, every hour, and for an unknown key
    unless a reading began in the minute before. A failed reading keeps them for a day after the last good
    one.
