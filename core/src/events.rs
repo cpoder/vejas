@@ -415,6 +415,9 @@ pub(crate) fn proposal_shown(mut p: Value, scrub: &record::Shown) -> Value {
     if p["kind"].as_str().is_some_and(|kind| !proposals::known(kind)) {
         return proposals::common(p);
     }
+    if p["kind"] == "action" {
+        return crate::action::queue::shown(p, &proposals::bounds());
+    }
     // the candidate is shown as its change is, its credentials masked: the
     // queue keeps it whole, since an approval writes it
     if let Some(candidate) = p.get_mut("payload").and_then(|payload| payload.get_mut("candidate")) {

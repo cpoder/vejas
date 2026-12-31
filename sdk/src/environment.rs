@@ -116,6 +116,8 @@ pub const NUMBERS: &[Variable] = &[
     whole("VEJAS_PROPOSALS_PENDING_MAX", "proposals", 20, 1, 10_000, Reader),
     whole("VEJAS_PROPOSALS_MAX_AGE_SECS", "seconds", 7 * DAY_SECS, 10, 10 * YEAR_SECS, Reader),
     whole("VEJAS_PROPOSALS_MAX_BYTES", "bytes", 128 << 20, 1, ANY, Reader),
+    // and no more than half VEJAS_PROPOSALS_MAX_AGE_SECS
+    whole("VEJAS_ACTION_TTL_SECS", "seconds", 900, 30, 5 * YEAR_SECS, Reader),
     // and a power of two
     whole("VEJAS_KAFKA_DECODE_BYTES", "bytes", 32 << 20, 1 << 20, ANY, Reader),
     whole("VEJAS_KAFKA_DECODES", "fetches", 2, 1, 64, Reader),

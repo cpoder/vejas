@@ -41,9 +41,21 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   or while the bus refuses the record's stream, the call is refused and nothing
   is called. A search of the record finds a run by the tool's name and by the
   caller's trace id. One run calls a system
-  `VEJAS_TOOL_CALLS_MAX` times at most (20). A tool that acts is shown. A
+  `VEJAS_TOOL_CALLS_MAX` times at most (20). A tool that acts: below. A
   declaration that already sets a name `READS` of its own now sets this
   setting.
+- **A flow's tool that acts waits for a person** (ADR-0045). With
+  `VEJAS_APPROVAL_TOKEN` set, a call over `/mcp` runs the tool up to the call
+  that acts and answers an action, with the card a person reads: the call, the
+  messages and the marks, and what was read. Approved once, it makes the call,
+  sends and remembers, and the queue and the audit say what was done. The
+  outcome is `done`, `failed` or `unknown`, and says what became of the call
+  (`accepted`, `refused`, `no answer`, `not sent`) and which messages and marks
+  got there. `GET /proposals/{id}` gives whole what a card may cut while the
+  action waits or runs; an ended action keeps its card, and nothing it read.
+  An action expires after `VEJAS_ACTION_TTL_SECS` (900). `vejas_proposals` takes an `id`.
+  Without the token the run is shown, with a `note`. In a cluster, upgrade
+  every instance before an agent asks.
 - **Tokens of an identity provider on the API's routes.** In the file of
   clients, `@tokens` names a provider (`issuer`, `audience`, `keys`) and a client
   says with `token` which claims are its own. An `RS256` or `ES256` token of the

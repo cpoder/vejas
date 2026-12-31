@@ -543,3 +543,58 @@ review before it merges.
 - **The public mode** has no `/mcp`; every tool there is one that is shown.
 - **Taken by the record** means held in its queue. A record that the stream
   then does not take is counted, as any hop's is.
+
+## Amendment, 2026-12-31: actions are built
+
+Where this differs from points 4 to 8, this holds. **An approved action does
+what its card lists, once, and nothing else.**
+
+- **After the call that acts, a run reads and answers.** It sends and remembers
+  nothing more: an `emit` or a `remember` there fails the run. A message written
+  before the call is on the card, and is sent once the run ended well. A message
+  that holds the call's own answer cannot be written.
+- **No lock**, on the files or on the action. The run executes the texts that
+  the approval checked, held in memory, and the compare-and-set of the record
+  orders its transitions.
+- **A flow can be a tool that acts and an `api` route.** The agent's credential
+  opens `/mcp` alone, so the door says who acts with an approval and who by the
+  API.
+- **One mask.** What the trace record hides is hidden in every part of the card.
+- **Two records in the audit**: the approval, with the call and the messages,
+  before anything runs, then the outcome. One without the other is an outcome
+  unknown. An approval that ran nothing, another having come first, is followed
+  by a record that says so (`proposal-not-run`).
+- **A `running` action whose runtime stopped** becomes `unknown` after the
+  claim's life, audited and announced. Nothing runs it again.
+- **Who can ask.** Without `VEJAS_APPROVAL_TOKEN`, and on a public runtime, a
+  tool that acts is shown, and its answer says why.
+- **The setting** of an action's wait is `VEJAS_ACTION_TTL_SECS` (900, from 30
+  to half `VEJAS_PROPOSALS_MAX_AGE_SECS`).
+- **The same call while one waits is that one**: the same tool with the same
+  arguments, on the same files. Two calls that arrive together, before either
+  is queued, can give two actions.
+- **The card gives way.** The effects are whole, within 500 lines and 64 KiB,
+  or the action is refused. What was read is cut: a line at 200 characters, a
+  value at 40 lines, and the rest is counted in one line. `GET /proposals/{id}`
+  gives it whole while the action waits or runs. An ended action keeps its card
+  and nothing of what it read.
+- **The outcome** has a `status` (`done`, `failed` or `unknown`) and the `call`,
+  with `went`: `accepted`, `refused`, `no answer` or `not sent`. It is noted
+  where the call is made, so a `catch` does not hide it. `done` is all that the
+  card lists made and an answer under 400. It lists the messages and the marks
+  that got there and those that did not.
+- **Three causes of `unknown`**: the runtime stopped during the action; the
+  system gave no answer to the call; the run lasts longer than the claim, and
+  its outcome then replaces `unknown`.
+- **The messages leave when the run ends well**, which a tool that catches the
+  failure of its call does.
+- **The id of the action** is made before the preview, and both runs read it in
+  `envelope.id`: a tool can send it in the URL or the body as an idempotency
+  key. `HEADERS` are settings and take no argument.
+- **An action cannot be asked** when the masks would change what it does, when
+  that is nested too deep to be shown, when its card is past its bound, when what
+  is to be kept is past 512 KiB (what was read is kept twice), or when an answer
+  read is nested too deep to keep.
+- **`VEJAS_TOOL_CALLS_MAX` counts each run**, the preview's and the action's
+  apart. A setting from the secret store is read by each run and is not on the
+  card.

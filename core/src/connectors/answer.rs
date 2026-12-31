@@ -11,7 +11,8 @@ use serde_json::{Map, Value};
 use vejas_connector::hold::{Down, Health, Pace, HOLD};
 use vejas_connector::settings::{joined, needed, setting, whole, Kind, Setting, DAY_MS};
 
-use super::http_client::{call_agent, call_agent_of, excerpt, http_call, requestable, urlencode, NoAnswer};
+use super::http_client::{act_agent_of, call_agent, call_agent_of, excerpt, http_call, requestable, urlencode, NoAnswer, Unanswered};
+pub(crate) use super::audit::reads_the_same;
 use super::trust;
 use super::Config;
 use crate::trace;
@@ -51,6 +52,9 @@ pub struct Failure {
     pub service: String,
     /// The status the system answered with, when it answered.
     pub status: Option<u16>,
+    /// Whether a request left. One without a `status` may have been taken or
+    /// not: nobody knows.
+    pub left: bool,
     /// A later delivery may get an answer: by default after a 401, a 407, a
     /// 429, a 5xx, a timeout or a network error. The message is then delivered again after
     /// `delay`, while it has had fewer deliveries than `attempts`; otherwise it
@@ -95,7 +99,7 @@ fn probe(config: &Config, timeout_ms: u64, own_tls: bool, up: fn(u16) -> bool) -
     Ok(Some(Arc::new(move || {
         let agent = if own_tls { call_agent_of(&config) } else { Ok(call_agent().clone()) };
         let agent = agent.map_err(|e| shown(format!("HEALTH_URL: {e}")))?;
-        match http_call(&agent, "GET", &url, &headers, None, timeout, None) {
+        match http_call(&agent, "GET", &url, &headers, None, timeout, None).map_err(|no| no.why) {
             Ok(answer) if up(answer.status) => Ok(()),
             Ok(answer) => Err(format!("HEALTH_URL answered {}", answer.status)),
             Err(NoAnswer::TimedOut) => Err(format!("HEALTH_URL: timeout after {} ms", timeout.as_millis())),
@@ -146,6 +150,7 @@ impl Failure {
                 error: shown(error),
                 service: String::new(),
                 status: None,
+                left: false,
                 retry: false,
                 timed_out: false,
                 attempts: 1,
@@ -167,6 +172,7 @@ impl Failure {
             error: shown(error),
             service: String::new(),
             status: None,
+            left: false,
             retry: true,
             timed_out: false,
             attempts: vejas_connector::MAX_DELIVERIES,
@@ -193,12 +199,13 @@ struct Why {
     retry: bool,
     timed_out: bool,
     status: Option<u16>,
+    left: bool,
 }
 
 impl Why {
-    /// A cause no later try can change.
+    /// A cause no later try can change, known before a request leaves.
     fn fixed(error: String) -> Self {
-        Why { error, retry: false, timed_out: false, status: None }
+        Why { error, retry: false, timed_out: false, status: None, left: false }
     }
 }
 
@@ -212,8 +219,33 @@ pub fn call(
     args: &Map<String, Value>,
     trace: Option<&trace::Context>,
 ) -> Result<Map<String, Value>, Failure> {
+    called(name, driver, config, args, trace, call_agent_of)
+}
+
+/// [`call`], for the call that an approved action makes: its request is sent
+/// once, whatever becomes of it.
+pub fn act(
+    name: &str,
+    driver: &str,
+    config: &Config,
+    args: &Map<String, Value>,
+    trace: Option<&trace::Context>,
+) -> Result<Map<String, Value>, Failure> {
+    called(name, driver, config, args, trace, act_agent_of)
+}
+
+type AgentOf = fn(&Config) -> Result<ureq::Agent, String>;
+
+fn called(
+    name: &str,
+    driver: &str,
+    config: &Config,
+    args: &Map<String, Value>,
+    trace: Option<&trace::Context>,
+    agent_of: AgentOf,
+) -> Result<Map<String, Value>, Failure> {
     let answered = match driver {
-        "http-rpc" => http_rpc(config, args, trace),
+        "http-rpc" => http_rpc(config, args, trace, agent_of),
         other => Err(Why::fixed(format!("no driver {other:?} answers a call; a service declares http-rpc"))),
     };
     answered.map_err(|why| {
@@ -222,6 +254,7 @@ pub fn call(
             error: shown(format!("{name}: {}", why.error)),
             service: name.to_string(),
             status: why.status,
+            left: why.left,
             retry: why.retry,
             timed_out: why.timed_out,
             attempts: pace.attempts,
@@ -231,29 +264,46 @@ pub fn call(
     })
 }
 
+/// The URL of a call with `args`, unless the declaration or they say that no
+/// request can be made of it.
+fn url_of(config: &Config, args: &Map<String, Value>) -> Result<String, String> {
+    let template = config.str("URL").ok_or("its declaration has no URL")?;
+    let url = filled(&template, args, config)?;
+    trust::refused_of(config, &[&url])?;
+    Ok(url)
+}
+
+/// The failure of a call of the service the flow names `name` that cannot be
+/// made with `args`: the one that making it would give.
+pub fn callable(name: &str, config: &Config, args: &Map<String, Value>) -> Result<(), Failure> {
+    url_of(config, args).map(drop).map_err(|e| Failure::unresolved(name, format!("{name}: {e}"), false))
+}
+
 /// `driver "http-rpc"`: one HTTP request, its answer `{status, body, headers}`.
 fn http_rpc(
     config: &Config,
     args: &Map<String, Value>,
     trace: Option<&trace::Context>,
+    agent_of: AgentOf,
 ) -> Result<Map<String, Value>, Why> {
     let method = config.str("METHOD").unwrap_or_default().to_ascii_uppercase();
-    let template = config.str("URL").ok_or_else(|| Why::fixed("its declaration has no URL".into()))?;
-    let url = filled(&template, args, config).map_err(Why::fixed)?;
+    let url = url_of(config, args).map_err(Why::fixed)?;
     let body = args.get("body").map(|b| serde_json::to_vec(b).unwrap_or_default());
     let mut headers = config.fields("HEADERS");
     if body.is_some() && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
         headers.push(("Content-Type".into(), "application/json".into()));
     }
     let timeout = config.whole("TIMEOUT_MS").unwrap_or(TIMEOUT_MS);
-    trust::refused_of(config, &[&url]).map_err(Why::fixed)?;
     // files that cannot be read: a later delivery may find them written
-    let agent = call_agent_of(config).map_err(|error| Why { error, retry: true, timed_out: false, status: None })?;
+    let agent = agent_of(config).map_err(|error| Why { retry: true, ..Why::fixed(error) })?;
     let answer = http_call(&agent, &method, &url, &headers, body.as_deref(), Duration::from_millis(timeout), trace)
-        .map_err(|no| match no {
-            NoAnswer::TimedOut => Why { error: format!("timeout after {timeout} ms"), retry: true, timed_out: true, status: None },
-            NoAnswer::Network(e) => Why { error: format!("network: {e}"), retry: true, timed_out: false, status: None },
-            NoAnswer::Broken(e) => Why::fixed(e),
+        .map_err(|Unanswered { connected, why }| {
+            let why = match why {
+                NoAnswer::TimedOut => Why { retry: true, timed_out: true, ..Why::fixed(format!("timeout after {timeout} ms")) },
+                NoAnswer::Network(e) => Why { retry: true, ..Why::fixed(format!("network: {e}")) },
+                NoAnswer::Broken(e) => Why::fixed(e),
+            };
+            Why { left: connected, ..why }
         })?;
     let status = answer.status;
     if !config.lists("ANSWERS", status).unwrap_or((200..300).contains(&status)) {
@@ -262,6 +312,7 @@ fn http_rpc(
             retry: config.lists("RETRY_ON", status).unwrap_or(retried(status)),
             timed_out: false,
             status: Some(status),
+            left: true,
         });
     }
     let mut out = Map::new();
@@ -494,6 +545,14 @@ mod tests {
         assert!(fits("{BASE_URL}/orders/{id}", &["id", "body"], &["BASE_URL"]).is_ok());
         assert!(fits("{BASE_URL}/orders/{id}", &["idd"], &["BASE_URL"]).unwrap_err().contains("idd appears nowhere"));
         assert!(fits("{BASE_URL}/orders/{id}", &[], &["BASE_URL"]).unwrap_err().contains("{id}"));
+    }
+
+    #[test]
+    fn a_failure_with_a_status_says_that_its_request_left() {
+        let stand = crate::vjs::tool_tests::Stand::new(|_| Some((500, "{}".into())));
+        let declared = config(json!({"METHOD": "GET", "URL": stand.url.clone()}));
+        let failure = call("s", "http-rpc", &declared, &Map::new(), None).unwrap_err();
+        assert_eq!((failure.status, failure.left), (Some(500), true), "{}", failure.error);
     }
 
     #[test]

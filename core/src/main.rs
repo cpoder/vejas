@@ -93,6 +93,7 @@ mod provision;
 mod letters;
 mod traces;
 mod api;
+mod action;
 mod mcp;
 mod http;
 mod rollback;

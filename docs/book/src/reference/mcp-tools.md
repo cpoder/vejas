@@ -127,7 +127,7 @@ Submit a governed change PROPOSAL for a human to approve in the panel (ADR-0024)
 
 ## `vejas_proposals`
 
-List the proposal queue with status (pending/approving/approved/failed/rejected/expired) and evidence; an expired or failed one says why in `reason`, and so does a pending one that an approval did not apply, or that was made on another file than the one here. Read-only. Approve/reject are human panel actions, not tools.
+List the proposal queue with status (pending/approving/approved/failed/rejected/expired) and evidence, or with `id` that one entry alone. The action of a tool that acts goes pending/running/done/failed/rejected/expired/unknown, and shows its card as `change` and, once made, its `outcome`; an expired or failed one says why in `reason`, and so does a pending one that an approval did not apply, or that was made on another file than the one here. Read-only. Approve/reject are human panel actions, not tools.
 
 ## `vejas_replay_literal`
 

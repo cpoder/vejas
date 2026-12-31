@@ -356,6 +356,13 @@ pub(super) fn call_agent_of(config: &Config) -> Result<ureq::Agent, String> {
     trust::agent(config, Calls::Call, call_agent())
 }
 
+/// The agent of the call that acts, made once: of all those that approved
+/// actions make, or of a service of its own (`Calls::Act`).
+pub(super) fn act_agent_of(config: &Config) -> Result<ureq::Agent, String> {
+    static ACT_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    trust::agent(config, Calls::Act, ACT_AGENT.get_or_init(|| Calls::Act.agent(trust::default_tls())))
+}
+
 /// What a request to `url` that did not get through says: the host it went
 /// to, the kind of failure and its cause. Never the URL or a header: ureq's
 /// own text starts with the whole URL, its query and user info included, and
@@ -503,11 +510,11 @@ pub(crate) enum NoAnswer {
     Broken(String),
 }
 
-/// A request without an answer: whether a connection was made for it, and why
-/// none came.
-struct Unanswered {
-    connected: bool,
-    why: NoAnswer,
+/// A request without an answer: whether a connection was made for it, so that
+/// it may have reached its system, and why none came.
+pub(crate) struct Unanswered {
+    pub connected: bool,
+    pub why: NoAnswer,
 }
 
 /// The most of an answer a call reads.
@@ -538,17 +545,25 @@ fn ask(
     let response = match sent {
         Ok(r) | Err(ureq::Error::Status(_, r)) => r,
         Err(ureq::Error::Transport(t)) => {
-            use ureq::ErrorKind::{BadStatus, ConnectionFailed, Dns, Io, ProxyConnect, ProxyUnauthorized};
+            use ureq::ErrorKind::{BadHeader, BadStatus, ConnectionFailed, Dns, Io, ProxyConnect, ProxyUnauthorized};
+            use ureq::ErrorKind::{InsecureRequestHttpsOnly, InvalidProxyUrl, InvalidUrl, UnknownScheme};
             let cause = std::error::Error::source(&t).and_then(|s| s.downcast_ref::<std::io::Error>());
             // `ConnectionFailed` is the TLS handshake's too
-            let connected = !matches!(t.kind(), Dns | ConnectionFailed | ProxyConnect | ProxyUnauthorized);
+            let refused = matches!(t.kind(), Dns | ConnectionFailed | ProxyConnect | ProxyUnauthorized);
+            // no connection is made for a request that cannot be sent
+            let unsendable = match t.kind() {
+                InvalidUrl | UnknownScheme | InvalidProxyUrl | InsecureRequestHttpsOnly => true,
+                // one of its own, or of the answer's
+                BadHeader => !traced(headers, trace).iter().all(|(name, value)| carried(name, value)),
+                _ => false,
+            };
             let why = match t.kind() {
                 _ if cause.is_some_and(timed_out) => NoAnswer::TimedOut,
                 Io | BadStatus => NoAnswer::Network(transport_error(&t, url)),
-                _ if !connected => NoAnswer::Network(transport_error(&t, url)),
+                _ if refused => NoAnswer::Network(transport_error(&t, url)),
                 _ => NoAnswer::Broken(transport_error(&t, url)),
             };
-            return Err(Unanswered { connected, why });
+            return Err(Unanswered { connected: !refused && !unsendable, why });
         }
     };
     let mut status = response.status();
@@ -669,16 +684,14 @@ pub(crate) fn http_call(
     body: Option<&[u8]>,
     timeout: Duration,
     trace: Option<&trace::Context>,
-) -> Result<Answer, NoAnswer> {
+) -> Result<Answer, Unanswered> {
     let req = agent.request(method, url).timeout(timeout);
-    let (answer, cut) = ask(req, url, headers, body, trace, |_| (true, ANSWER_MAX + 1)).map_err(|no| no.why)?;
-    if let Some(cut) = cut {
-        return Err(cut);
+    let (answer, cut) = ask(req, url, headers, body, trace, |_| (true, ANSWER_MAX + 1))?;
+    let too_long = (answer.body.len() as u64 > ANSWER_MAX).then(|| NoAnswer::Broken(over(ANSWER_MAX)));
+    match cut.or(too_long) {
+        Some(why) => Err(Unanswered { connected: true, why }),
+        None => Ok(answer),
     }
-    if answer.body.len() as u64 > ANSWER_MAX {
-        return Err(NoAnswer::Broken(over(ANSWER_MAX)));
-    }
-    Ok(answer)
 }
 
 /// How long a sink waits for an answer when its manifest has no `TIMEOUT_MS`.
@@ -956,7 +969,7 @@ mod tests {
         // a port nothing listens on any more: the connection is refused
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let url = format!("http://svc:pw-SECRET-1@127.0.0.1:{port}/orders/1?api_key=SECRET-2");
-        let Err(NoAnswer::Network(e)) = http_call(call_agent(), "GET", &url, &[], None, Duration::from_secs(2), None) else {
+        let Err(Unanswered { connected: false, why: NoAnswer::Network(e) }) = http_call(call_agent(), "GET", &url, &[], None, Duration::from_secs(2), None) else {
             panic!("the connection was not refused")
         };
         assert!(e.starts_with(&format!("127.0.0.1:{port}: Connection Failed: ")), "{e}");
@@ -965,7 +978,7 @@ mod tests {
         assert!(e.starts_with("http: 127.0.0.1:") && !e.contains("SECRET"), "{e}");
         // a header that cannot be sent is not quoted, value included
         let headers = [("Authorization".to_string(), "Bearer SECRET-3\n".to_string())];
-        let Err(NoAnswer::Broken(e)) = http_call(call_agent(), "GET", &url, &headers, None, Duration::from_secs(2), None) else {
+        let Err(Unanswered { connected: false, why: NoAnswer::Broken(e) }) = http_call(call_agent(), "GET", &url, &headers, None, Duration::from_secs(2), None) else {
             panic!("the header was sent")
         };
         assert!(e.contains("Bad Header") && !e.contains("SECRET"), "{e}");
@@ -1362,7 +1375,7 @@ mod tests {
         let whole = call(&format!("{interim}HTTP/1.1 200 OK\r\nX-A: 1\r\nX-A: 2\r\nContent-Length: 2\r\n\r\nok")).ok().unwrap();
         assert_eq!((whole.status, whole.headers["x-a"].as_str(), whole.body.as_slice()), (200, Some("1, 2"), &b"ok"[..]));
         for cut in ["Content-Length: 9\r\n\r\nok", "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n", ""] {
-            assert!(matches!(call(&format!("{interim}HTTP/1.1 200 OK\r\n{cut}")), Err(NoAnswer::Network(_))), "{cut:?}");
+            assert!(matches!(call(&format!("{interim}HTTP/1.1 200 OK\r\n{cut}")), Err(Unanswered { connected: true, why: NoAnswer::Network(_) })), "{cut:?}");
         }
     }
 

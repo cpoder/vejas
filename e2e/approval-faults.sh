@@ -753,7 +753,7 @@ print(rec["id"], sha(get(sys.argv[1], rec["id"])), two["id"])
 PY
 read -r ID DIGEST ID2 < "$S/aud.p"
 # a record of a later release, which a decision expires
-printf '{"id":"p-later-aud","kind":"action","tool":"isolate_host","input":{"host":"h"},"author":"mcp","created_at":%s,"status":"pending"}' \
+printf '{"id":"p-later-aud","kind":"of-a-later-release","tool":"isolate_host","input":{"host":"h"},"author":"mcp","created_at":%s,"status":"pending"}' \
   "$(date +%s)" | N kv put VEJAS_PROPOSALS p-later-aud > /dev/null
 HELD=$(held)
 N stream edit VEJAS_AUDIT --discard new --max-msgs "$HELD" -f > /dev/null

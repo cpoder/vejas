@@ -48,14 +48,20 @@ pub fn bucket() -> &'static str {
 /// submitted, claimed by an approval, decided.
 const HISTORY: i64 = 64;
 
-/// The kinds this release knows: a literal set in a file, and a new version
-/// of a file. A record of another kind, from a later release, expires when
+/// The kinds this release knows: a literal set in a file, a new version of a
+/// file, and an action a tool asked for. A record of another kind, from a later release, expires when
 /// this one lists it (ADR-0045 point 8), so a cluster takes a new kind once
 /// every instance runs a release that knows it.
-pub const KINDS: [&str; 2] = ["set_literal", "version"];
+pub const KINDS: [&str; 3] = ["set_literal", "version", "action"];
 
 pub fn known(kind: &str) -> bool {
     KINDS.contains(&kind)
+}
+
+/// A change of a file, which an agent or a person proposes. An action's
+/// record is the door's to write, from a preview it ran.
+pub fn a_change(kind: &str) -> bool {
+    matches!(kind, "set_literal" | "version")
 }
 
 /// The fields every record has, whatever its kind: what the queue shows of a
@@ -70,8 +76,10 @@ pub fn common(record: Value) -> Value {
 }
 
 /// The statuses a record waits in, counted against the cap: submitted, and
-/// claimed by an approval that applies it.
-const WAITING: [&str; 2] = ["pending", "approving"];
+/// claimed by an approval that applies it, or runs it.
+const WAITING: [&str; 3] = ["pending", "approving", "running"];
+/// The statuses an action ends in.
+const ENDED: [&str; 5] = ["done", "failed", "rejected", "expired", "unknown"];
 
 /// The most bytes a record takes when it is submitted, as JSON: its payload,
 /// the change a person reads and the evidence included. Past it nothing is
@@ -96,6 +104,7 @@ const MAX_AGE_SECS: u64 = 7 * 24 * 3600;
 /// an approval take, each bounded by the bus's timeouts.
 const CLAIM_SECS: u64 = 600;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
+const ACTION_TTL_SECS: u64 = 900;
 /// The shortest age the bucket takes: a record expires at half of it, and the
 /// runtime looks for one past its wait once a second at most.
 const MAX_AGE_LEAST: u64 = 10;
@@ -115,11 +124,19 @@ pub struct Bounds {
     /// The most bytes the bucket holds, every revision counted
     /// (`VEJAS_PROPOSALS_MAX_BYTES`).
     pub max_bytes: u64,
+    /// How long an action waits for its approval, in seconds
+    /// (`VEJAS_ACTION_TTL_SECS`): no longer than any record does.
+    pub action_ttl_secs: u64,
 }
 
 impl Default for Bounds {
     fn default() -> Bounds {
-        Bounds { pending_max: PENDING_MAX, max_age_secs: MAX_AGE_SECS, max_bytes: MAX_BYTES }
+        Bounds {
+            pending_max: PENDING_MAX,
+            max_age_secs: MAX_AGE_SECS,
+            max_bytes: MAX_BYTES,
+            action_ttl_secs: ACTION_TTL_SECS,
+        }
     }
 }
 
@@ -137,11 +154,14 @@ impl Bounds {
                 )),
             },
         };
-        let bounds = Bounds {
+        let mut bounds = Bounds {
+            action_ttl_secs: 0,
             pending_max: number("VEJAS_PROPOSALS_PENDING_MAX", PENDING_MAX, 1, 10_000)?,
             max_age_secs: number("VEJAS_PROPOSALS_MAX_AGE_SECS", MAX_AGE_SECS, MAX_AGE_LEAST, 3650 * 24 * 3600)?,
             max_bytes: number("VEJAS_PROPOSALS_MAX_BYTES", MAX_BYTES, 1, i64::MAX as u64)?,
         };
+        let ttl = bounds.ttl_secs();
+        bounds.action_ttl_secs = number("VEJAS_ACTION_TTL_SECS", ACTION_TTL_SECS.min(ttl), 30, ttl)?;
         let least = bounds.reserve().saturating_add(WRITE_MAX);
         if bounds.max_bytes < least {
             return Err(format!(
@@ -178,6 +198,14 @@ impl Bounds {
     /// bucket keeps it, so that it expires, audited, before the bucket drops it.
     pub fn ttl_secs(&self) -> u64 {
         self.max_age_secs / 2
+    }
+
+    /// How long a record of `kind` waits before it expires, in seconds.
+    pub fn wait_of(&self, kind: &str) -> u64 {
+        match kind {
+            "action" => self.action_ttl_secs,
+            _ => self.ttl_secs(),
+        }
     }
 
     /// How long a claim lives, in seconds: ten minutes, or the wait when it
@@ -252,6 +280,9 @@ pub trait Queue {
     /// Write `id` only if `revision` is still its latest. When it does not
     /// come back written, whether the bus answered.
     fn update(&self, id: &str, value: &[u8], revision: u64) -> Result<u64, bus::KvUnwritten>;
+    /// `update`, the value then being the only one the key holds: no earlier
+    /// revision stays.
+    fn only(&self, id: &str, value: &[u8], revision: u64) -> Result<u64, bus::KvUnwritten>;
     fn keys(&self) -> Result<Vec<String>, String>;
     fn size(&self) -> Result<bus::KvSize, String>;
 }
@@ -271,6 +302,10 @@ impl Queue for bus::Kv {
 
     fn update(&self, id: &str, value: &[u8], revision: u64) -> Result<u64, bus::KvUnwritten> {
         bus::Kv::update_answered(self, id, value, revision)
+    }
+
+    fn only(&self, id: &str, value: &[u8], revision: u64) -> Result<u64, bus::KvUnwritten> {
+        bus::Kv::write_with(self, id, Some(value), revision, &[("Nats-Rollup", "sub")])
     }
 
     fn keys(&self) -> Result<Vec<String>, String> {
@@ -313,13 +348,13 @@ impl Stored {
     /// A pending record that waited past its wait, by this host's clock
     /// against the bus's stamp.
     pub fn past_wait(&self, bounds: &Bounds, now: u64) -> bool {
-        self.status() == "pending" && now.saturating_sub(self.created_at()) > bounds.ttl_secs()
+        self.status() == "pending" && now.saturating_sub(self.created_at()) > bounds.wait_of(self.kind())
     }
 
     /// A claim older than its life, by this host's clock against the bus's
     /// stamp on the claim: the approval that made it did not finish.
     pub fn claim_stale(&self, bounds: &Bounds, now: u64) -> bool {
-        self.status() == "approving" && now.saturating_sub(self.stamped) > bounds.claim_secs()
+        matches!(self.status(), "approving" | "running") && now.saturating_sub(self.stamped) > bounds.claim_secs()
     }
 }
 
@@ -359,6 +394,12 @@ pub fn list<Q: Queue + ?Sized>(q: &Q) -> Result<Vec<Stored>, String> {
 /// two instances in one second differ (ADR-0045 point 8).
 pub fn new_id(now: u64) -> String {
     format!("p-{now}-{}", random_hex())
+}
+
+/// Whether `id` can be the id of a record: a key of the bucket, of letters,
+/// digits, `-` and `_`.
+pub fn an_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 /// The id a transition's write carries (`transition_as`): an intent audited
@@ -436,7 +477,8 @@ pub fn submit<Q: Queue + ?Sized>(q: &Q, bounds: &Bounds, fields: Map<String, Val
 /// still admit at the same moment, one each, which `Bounds::reserve` covers.
 static ADMISSION: Mutex<()> = Mutex::new(());
 
-fn submit_as<Q: Queue + ?Sized>(q: &Q, bounds: &Bounds, id: &str, fields: Map<String, Value>) -> Result<Value, String> {
+/// `submit`, under an id the caller made.
+pub fn submit_as<Q: Queue + ?Sized>(q: &Q, bounds: &Bounds, id: &str, fields: Map<String, Value>) -> Result<Value, String> {
     let mut record = pending_record(id, fields);
     let bytes = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
     if bytes.len() > RECORD_MAX {
@@ -473,8 +515,11 @@ fn too_big(record: &Value, size: usize) -> String {
 /// A move of a record that did not come back written (`transition`).
 #[derive(Debug)]
 pub enum Unmoved {
-    /// It did not land, and it will not: the bus refused it, or the record
-    /// moved since, or is gone.
+    /// It did not land, and it will not: the record moved since, and is this
+    /// one now, or is gone.
+    Moved(String, Option<Stored>),
+    /// The bus did not take the write, and nothing says that the record moved:
+    /// the same move can be made again.
     Refused(String),
     /// No answer came, and the record is as it was read, or could not be
     /// read: the move may land still, later.
@@ -484,7 +529,7 @@ pub enum Unmoved {
 impl std::fmt::Display for Unmoved {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Unmoved::Refused(why) | Unmoved::Unknown(why) => f.write_str(why),
+            Unmoved::Moved(why, _) | Unmoved::Refused(why) | Unmoved::Unknown(why) => f.write_str(why),
         }
     }
 }
@@ -509,9 +554,12 @@ pub fn transition<Q: Queue + ?Sized>(q: &Q, read: &Stored, to: &str, fields: Map
 /// write carries `write` (`write_id`), so that a write whose answer was lost
 /// is known as this one when the record is read again, and an intent
 /// audited before it names it. A record moved since is not written, and the
-/// error says what it became; one that did not move says that the bus
-/// refused the write, and why, or that no answer came, and then the move may
-/// land still, later (`Unmoved::Unknown`).
+/// error says what it became (`Unmoved::Moved`); one that did not move says
+/// that the bus refused the write, and why, or that no answer came, and then
+/// the move may land still, later (`Unmoved::Unknown`). An action that ends
+/// keeps the card that a person read, as `card`, and nothing of what its
+/// preview read nor of what its run takes: its record loses `shown` and
+/// `raw`, and no earlier revision of it stays.
 pub fn transition_as<Q: Queue + ?Sized>(
     q: &Q,
     read: &Stored,
@@ -526,8 +574,21 @@ pub fn transition_as<Q: Queue + ?Sized>(
         record.insert("status".into(), json!(to));
         record.insert("write_id".into(), json!(write));
     }
+    let ends = read.kind() == "action" && ENDED.contains(&to);
+    if let Some(record) = record.as_object_mut().filter(|_| ends) {
+        record.remove("raw");
+        if let Some(shown) = record.remove("shown") {
+            let tool = record.get("tool").and_then(Value::as_str).unwrap_or_default();
+            let card = crate::action::card(&shown).json("action", tool);
+            record.insert("card".into(), card);
+        }
+    }
     let bytes = serde_json::to_vec(&record).map_err(|e| Unmoved::Refused(e.to_string()))?;
-    let unwritten = match q.update(id, &bytes, read.revision) {
+    let written = match ends {
+        true => q.only(id, &bytes, read.revision),
+        false => q.update(id, &bytes, read.revision),
+    };
+    let unwritten = match written {
         Ok(revision) => return Ok(Stored { record, revision, stamped: now_secs() }),
         Err(unwritten) => unwritten,
     };
@@ -545,17 +606,19 @@ pub fn transition_as<Q: Queue + ?Sized>(
             "proposal {id} was not moved to {to}, and is as it was read: the bus did not take the \
              write ({refused})"
         ))),
-        Ok(Some(now)) if now.status() == read.status() => Err(Unmoved::Refused(format!(
-            "proposal {id} changed since it was read, and was not moved to {to}: read it again"
-        ))),
+        Ok(Some(now)) if now.status() == read.status() => {
+            let why = format!("proposal {id} changed since it was read, and was not moved to {to}: read it again");
+            Err(Unmoved::Moved(why, Some(now)))
+        }
         Ok(Some(now)) => {
             let by = now.record["decided_by"].as_str().map(|by| format!(" by {by}")).unwrap_or_default();
-            Err(Unmoved::Refused(format!(
+            let why = format!(
                 "proposal {id} is {} already{by}, decided elsewhere: it was not moved to {to}",
                 now.status()
-            )))
+            );
+            Err(Unmoved::Moved(why, Some(now)))
         }
-        Ok(None) => Err(Unmoved::Refused(format!("proposal {id} is gone"))),
+        Ok(None) => Err(Unmoved::Moved(format!("proposal {id} is gone"), None)),
         Err(e) if unwritten.answered => Err(Unmoved::Refused(format!(
             "proposal {id} was not moved to {to}: the bus did not take the write ({refused}), and the \
              record could not be read again ({e})"
@@ -636,7 +699,7 @@ fn now_secs() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
@@ -645,16 +708,18 @@ mod tests {
     /// the whole bucket, every write adds its bytes, and a full bucket
     /// refuses every write.
     #[derive(Default)]
-    struct Memory {
-        keys: RefCell<BTreeMap<String, Entry>>,
+    pub(crate) struct Memory {
+        pub(crate) keys: RefCell<BTreeMap<String, Entry>>,
         seq: Cell<u64>,
         bytes: Cell<u64>,
         max: Option<u64>,
-        clock: Cell<u64>,
+        pub(crate) clock: Cell<u64>,
         /// The next update lands, and its answer is lost.
         lose_answer: Cell<bool>,
         /// The next update gets no answer, and has not landed yet.
         unanswered: Cell<bool>,
+        /// The keys written as their only revision.
+        only: RefCell<Vec<String>>,
     }
 
     /// The bytes a write takes besides its value: its subject, its headers.
@@ -705,6 +770,12 @@ mod tests {
             Ok(written)
         }
 
+        fn only(&self, id: &str, value: &[u8], revision: u64) -> Result<u64, bus::KvUnwritten> {
+            let written = self.update(id, value, revision)?;
+            self.only.borrow_mut().push(id.to_string());
+            Ok(written)
+        }
+
         fn keys(&self) -> Result<Vec<String>, String> {
             Ok(self.keys.borrow().keys().cloned().collect())
         }
@@ -733,7 +804,7 @@ mod tests {
     }
 
     fn capped(pending_max: u64, max_bytes: u64) -> Bounds {
-        Bounds { pending_max, max_age_secs: 3600, max_bytes }
+        Bounds { pending_max, max_age_secs: 3600, max_bytes, ..Bounds::default() }
     }
 
     /// Claim a record and decide it, each write checked.
@@ -758,6 +829,14 @@ mod tests {
         let ids: Vec<u64> = (0..64).map(|_| bits(&new_id(7))).collect();
         let close = ids.windows(2).filter(|pair| (pair[0] ^ pair[1]).count_ones() < 8).count();
         assert_eq!(close, 0, "{close} of 63 ids differ from the one before in fewer than 8 bits: counted, not random");
+    }
+
+    #[test]
+    fn an_id_names_one_key_and_no_other_does() {
+        assert!(an_id(&new_id(1)) && an_id("p-later-1") && an_id("p_1"));
+        for not in ["", "*", ">", "p-1.>", "p-1/approve", "p 1", "p-1%2e", "é"] {
+            assert!(!an_id(not), "{not:?}");
+        }
     }
 
     #[test]
@@ -809,15 +888,21 @@ mod tests {
         let claimed = transition(&q, &first, "approving", decided(Some("alice"), 10)).unwrap();
         assert_eq!(claimed.status(), "approving");
         // the second changes nothing, and says what the record became
-        let why = transition(&q, &second, "expired", decided(None, 11)).unwrap_err().to_string();
-        assert!(why.contains("is approving already by alice"), "{why}");
+        let why = transition(&q, &second, "expired", decided(None, 11)).unwrap_err();
+        assert!(matches!(&why, Unmoved::Moved(_, Some(now)) if now.revision == claimed.revision), "{why:?}");
+        assert!(why.to_string().contains("is approving already by alice"), "{why}");
         let now = read(&q, "p-1-a").unwrap().unwrap();
         assert_eq!((now.status(), now.revision), ("approving", claimed.revision));
         // a decision on what was read before a rewrite
         let stale = now.clone();
         q.write("p-1-a", &serde_json::to_vec(&now.record).unwrap()).unwrap();
-        let why = transition(&q, &stale, "approved", Map::new()).unwrap_err().to_string();
-        assert!(why.contains("changed since it was read"), "{why}");
+        let why = transition(&q, &stale, "approved", Map::new()).unwrap_err();
+        assert!(matches!(&why, Unmoved::Moved(_, Some(now)) if now.status() == "approving"), "{why:?}");
+        assert!(why.to_string().contains("changed since it was read"), "{why}");
+        // or on one that the bucket dropped
+        q.keys.borrow_mut().clear();
+        let why = transition(&q, &stale, "approved", Map::new()).unwrap_err();
+        assert!(matches!(&why, Unmoved::Moved(_, None)) && why.to_string().contains("is gone"), "{why:?}");
     }
 
     #[test]
@@ -851,7 +936,7 @@ mod tests {
         // and no move made on the read before it can land any more
         q.unanswered.set(true);
         let after = transition(&q, &pending, "expired", decided(None, 11)).unwrap_err();
-        assert!(matches!(after, Unmoved::Refused(_)) && after.to_string().contains("rejected already by alice"), "{after}");
+        assert!(matches!(after, Unmoved::Moved(..)) && after.to_string().contains("rejected already by alice"), "{after}");
     }
 
     #[test]
@@ -1100,6 +1185,10 @@ mod tests {
             Err(bus::KvUnwritten { error: "a submission never updates".into(), answered: true })
         }
 
+        fn only(&self, id: &str, value: &[u8], revision: u64) -> Result<u64, bus::KvUnwritten> {
+            self.update(id, value, revision)
+        }
+
         fn keys(&self) -> Result<Vec<String>, String> {
             let keys = self.keys.lock().unwrap().keys().cloned().collect();
             std::thread::sleep(Duration::from_millis(50));
@@ -1173,5 +1262,83 @@ mod tests {
         assert!(claimed.claim_stale(&short, 2006));
         let decided = transition(&q, &claimed, "approved", Map::new()).unwrap();
         assert!(!decided.claim_stale(&defaults, 9000), "a decided record holds no claim");
+    }
+
+    #[test]
+    fn an_action_waits_its_own_time() {
+        let from = |age: &str, ttl: Option<&str>| {
+            Bounds::from(|name| match name {
+                "VEJAS_PROPOSALS_MAX_AGE_SECS" => Some(age.to_string()),
+                "VEJAS_ACTION_TTL_SECS" => ttl.map(str::to_string),
+                _ => None,
+            })
+        };
+        let wait = |age, ttl| from(age, ttl).map(|b| (b.wait_of("action"), b.wait_of("version")));
+        assert_eq!(wait("604800", None), Ok((900, 302_400)));
+        assert_eq!(wait("100", None), Ok((50, 50)));
+        assert_eq!(wait("100", Some("30")), Ok((30, 50)));
+        assert_eq!(wait("100", Some("50")), Ok((50, 50)));
+        for ttl in ["29", "51"] {
+            assert!(wait("100", Some(ttl)).unwrap_err().starts_with("VEJAS_ACTION_TTL_SECS="), "{ttl}");
+        }
+        let q = Memory::default();
+        q.clock.set(100);
+        let b = from("7200", Some("60")).unwrap();
+        submit_as(&q, &b, "p-1-a", action("m")).unwrap();
+        let pending = read(&q, "p-1-a").unwrap().unwrap();
+        assert!(!pending.past_wait(&b, 160) && pending.past_wait(&b, 161));
+        q.clock.set(200);
+        transition(&q, &pending, "running", Map::new()).unwrap();
+        let running = read(&q, "p-1-a").unwrap().unwrap();
+        assert!(!running.claim_stale(&b, 800) && running.claim_stale(&b, 801));
+    }
+
+    fn action(marker: &str) -> Map<String, Value> {
+        let record = json!({"kind": "action", "tool": "t", "payload": {"file": "flows/t.vjs"},
+            "shown": {"input": {"ticket": 7}}, "raw": {"input": marker}});
+        record.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn an_action_that_ends_keeps_nothing_raw_and_one_revision() {
+        for end in ["done", "failed", "rejected", "expired", "unknown"] {
+            let q = Memory::default();
+            submit_as(&q, &Bounds::default(), "p-1-a", action("Wk3marker")).unwrap();
+            let pending = read(&q, "p-1-a").unwrap().unwrap();
+            let running = transition(&q, &pending, "running", Map::new()).unwrap();
+            assert_eq!(running.record["raw"]["input"], "Wk3marker");
+            assert!(q.only.borrow().is_empty(), "{end}");
+            let ended = transition(&q, &running, end, Map::new()).unwrap();
+            let kept = read(&q, "p-1-a").unwrap().unwrap().record;
+            assert!(ended.record.get("raw").is_none() && !kept.to_string().contains("Wk3marker"), "{end}: {kept}");
+            let card = crate::action::card(&running.record["shown"]).json("action", "t");
+            assert!(ended.record["card"] == card && ended.record.get("shown").is_none(), "{end}: {kept}");
+            assert_eq!(*q.only.borrow(), ["p-1-a"], "{end}");
+        }
+        // a change keeps what it holds, and its revisions
+        let q = Memory::default();
+        let mut fields = change("x");
+        fields.insert("raw".into(), json!(1));
+        submit_as(&q, &Bounds::default(), "p-1-a", fields).unwrap();
+        let pending = read(&q, "p-1-a").unwrap().unwrap();
+        let rejected = transition(&q, &pending, "rejected", Map::new()).unwrap();
+        assert!(rejected.record["raw"] == 1 && q.only.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_running_action_counts_as_waiting() {
+        let q = Memory::default();
+        let b = capped(1, MAX_BYTES);
+        submit_as(&q, &b, "p-1-a", action("a")).unwrap();
+        let pending = read(&q, "p-1-a").unwrap().unwrap();
+        transition(&q, &pending, "running", Map::new()).unwrap();
+        assert!(submit_as(&q, &b, "p-1-b", action("b")).unwrap_err().starts_with("1 proposals wait already"));
+    }
+
+    #[test]
+    fn an_action_is_not_submitted_as_a_change_is() {
+        let refused = crate::submit_proposal(std::path::Path::new("."), "action", json!({"file": "flows/a.vjs"}), "mcp", Value::Null);
+        assert_eq!(refused.unwrap_err(), "kind must be set_literal or version");
+        assert!(known("action") && !a_change("action"));
     }
 }
