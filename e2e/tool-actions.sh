@@ -74,12 +74,28 @@ respond 200, {done: true}'
 tool masked 'emit "vx.tools.masked", {password: event.ticket}'
 tool big 't = invoke ticket(id: "long")
 emit "vx.tools.big", {list: t.body.list}'
+tool inside 'emit "vx.tools.inside", {was: (invoke close(id: "inside")).body.name}'
+# a read over a connection that the system keeps, then a DELETE that it takes
+# and closes on
+service kept kept $'READS = true\n'
+service drop drop ''
+sed -i 's/^METHOD = "GET"$/METHOD = "DELETE"/' "$R/services/drop.vjs"
+tool drop 'k = invoke kept(id: 1)
+o = invoke drop(id: 1)'
+tool caught 'try:
+    o = invoke close(id: "fail-1")
+catch e:
+    why = e.error
+end
+respond 200, {done: true}'
 
 # The stand-in system: one line per call, its path and its Authorization. It
 # answers a name and sends the header back. /slow answers once `release` is
 # there. /ticket/ answers a password too, and /ticket/long 2,000 lines. A
 # POST is written as `POST <path>`; one whose path holds `hold` answers once
-# the file `go` is there.
+# the file `go` is there, one whose path holds `fail` answers 500. A read of
+# /kept/ keeps its connection; a DELETE is written, then its connection closed
+# with no answer.
 python3 -c '
 import http.server, json, os, sys, time
 class H(http.server.BaseHTTPRequestHandler):
@@ -94,7 +110,13 @@ class H(http.server.BaseHTTPRequestHandler):
         said = {"name": "Ada", "echo": auth}
         if self.path.startswith("/ticket/"): said["password"] = sys.argv[4]
         if self.path == "/ticket/long": said["list"] = [0] * 2000
+        if self.path.startswith("/kept/"):
+            self.protocol_version, self.close_connection = "HTTP/1.1", False
         self.answer(said)
+    def do_DELETE(self):
+        with open(sys.argv[2], "a") as f:
+            f.write("DELETE %s\n" % self.path)
+        self.close_connection = True
     def do_POST(self):
         self.rfile.read(int(self.headers.get("Content-Length") or 0))
         with open(sys.argv[2], "a") as f:
@@ -103,10 +125,10 @@ class H(http.server.BaseHTTPRequestHandler):
             for _ in range(1200):
                 if os.path.exists(sys.argv[5]): break
                 time.sleep(0.05)
-        self.answer({"name": "closed"})
-    def answer(self, said):
+        self.answer({"name": "closed"}, 500 if "fail" in self.path else 200)
+    def answer(self, said, status=200):
         body = json.dumps(said).encode()
-        self.send_response(200); self.send_header("Content-Type", "application/json")
+        self.send_response(status); self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body))); self.end_headers()
         # a caller that was stopped hears no answer
         try: self.wfile.write(body)
@@ -367,12 +389,30 @@ got=$(act flow_masked '{"ticket":"Zq81hush"}')
 echo "$got" | matches -x error && [ "$(queued)" = "$before" ] && ok "an effect that the card would mask is refused" || ko "$got"
 got=$(act flow_big '{}')
 echo "$got" | matches -x error && [ "$(queued)" = "$before" ] && ok "a card past its bound is refused" || ko "$got"
+got=$(act flow_inside '{}')
+echo "$got" | matches -x error && echo "$got" | matches -F 'called in the values of this emit' && [ "$(queued)" = "$before" ] \
+  && [ "$(posted inside)" = 0 ] && ok "a call that acts in the values of an emit is refused, and not made" \
+  || ko "posted $(posted inside): $got"
 
 echo "── a second call that acts is not made"
 ID5=$(act flow_twice '{}' | get action)
 code=$(approve "$ID5" "$(record "$ID5" change sha256)")
 [ "$code" = 200 ] && [ "$(posted first)" = 1 ] && [ "$(posted second)" = 0 ] && status_is "$ID5" failed \
   && ok "the run fails before it, and the action says so" || ko "$code: $(record "$ID5")"
+
+echo "── a DELETE that the system takes and closes on is sent once"
+ID8=$(act flow_drop '{}' | get action)
+code=$(approve "$ID8" "$(record "$ID8" change sha256)")
+sent=$(grep -cx 'DELETE /drop/1' "$S/calls")
+[ "$code" = 200 ] && [ "$sent" = 1 ] && ok "the system takes it once" || ko "$code, taken $sent times"
+[ "$(record "$ID8" outcome call went)" = "no answer" ] && status_is "$ID8" unknown && ok "and its outcome is unknown" \
+  || ko "$(record "$ID8")"
+
+echo "── a refusal that the tool catches"
+ID9=$(act flow_caught '{}' | get action)
+code=$(approve "$ID9" "$(record "$ID9" change sha256)")
+[ "$code" = 200 ] && [ "$(posted fail-1)" = 1 ] && [ "$(record "$ID9" outcome call status)" = 500 ] && status_is "$ID9" failed \
+  && ok "the action reads failed, with the 500 of the system" || ko "$code: $(record "$ID9")"
 stop
 
 echo "── an expired action is announced at its time, and never runs"

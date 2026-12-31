@@ -5,6 +5,7 @@ use super::super::action_tests::{Fake, System, CLOSE};
 use super::*;
 use crate::flows::hold::tests::Server;
 use crate::proposals::Entry;
+use crate::vjs::tool_tests::Stand;
 
 /// What a write of the status it is set for does.
 #[derive(Clone, Copy)]
@@ -670,6 +671,30 @@ fn the_outcome_of_a_run_that_outlives_its_claim_replaces_what_the_sweep_said() {
     let answer = recorded(&bench, &mine, "ana", &Outcome::unrun(&mine.record["shown"], "not run"));
     assert!(answer["recorded"].as_str().unwrap().contains("is unknown already"), "{answer}");
     assert_eq!(bench.record(&id), other);
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn a_run_whose_call_gets_no_answer_ends_as_unknown_with_its_outcome() {
+    let bench = Bench::new("queue-no-answer");
+    // a system that takes the call and answers nothing
+    let mute = Stand::new(|_| None);
+    let close = mute.service("TIMEOUT_MS = 300\n").replace("\"GET\"", "\"POST\"");
+    std::fs::write(bench.system.root.join("services/close.vjs"), close).unwrap();
+    let mut events = bench.server.nc.subscribe("vx.proposals.events").unwrap();
+    let id = bench.asked();
+    let answer = bench.approve(&id).unwrap();
+    assert!(answer["ok"] == false && answer.get("recorded").is_none(), "{answer}");
+    assert_eq!(mute.calls(), 1);
+    bench.ended(&id, "unknown");
+    let record = bench.record(&id);
+    let outcome = &record["outcome"];
+    assert_eq!((&outcome["status"], &outcome["call"]["went"]), (&json!("unknown"), &json!("no answer")), "{record}");
+    assert_eq!(outcome["not_sent"], json!(["vx.closed"]));
+    let audited = bench.audited("proposal-unknown");
+    assert_eq!((&audited["actor"], &audited["write"], &audited["outcome"]), (&json!("ana"), &record["write_id"], outcome));
+    assert_eq!(bench.audit_kinds(), ["proposal-running", "proposal-unknown"]);
+    assert_eq!(said(&mut events), ["submitted", "unknown"]);
 }
 
 #[test]
