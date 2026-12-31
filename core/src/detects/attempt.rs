@@ -268,9 +268,16 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
         store: &store,
         reader_waits: &reader_waits,
     };
-    // A unit with state says where it starts by what its readers acked too.
+    // A unit with state says where it starts by what its readers acked too,
+    // and keeps the names they say: what it reads again is asked about them.
+    let mut names = Vec::new();
     let theirs = match stateful && consumes {
-        true => Some(before_what_is_left(&unit, readers(&unit)?)?),
+        true => {
+            let theirs = readers(&unit)?;
+            let there: Vec<&Value> = theirs.iter().map(|c| &c.info).collect();
+            names = vejas_connector::durable::names_at(&js, &unit.stream, &handle.spec.name, &there);
+            Some(before_what_is_left(&unit, theirs)?)
+        }
         false => None,
     };
     let mut from = restore(&unit, heads, theirs.as_deref().unwrap_or_default(), &mut program, &mut losses, guard)?;
@@ -278,7 +285,7 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
     if let Some(ended) = rebuild(&unit, &mut from, &mut placed.place, &mut program, &mut losses, guard)? {
         return Ok(ended);
     }
-    let Some(begun) = begin(&unit, &from, placed, &program, guard)? else {
+    let Some(begun) = begin(&unit, &from, placed, &names, &program, guard)? else {
         return Ok(Ended::LeaseLost);
     };
     let reading = read(&unit, &begun, tx, &attempt_stop, &gone)?;

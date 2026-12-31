@@ -135,12 +135,59 @@ fn former(config: &Value) -> Former {
 pub fn learn_names(js: &JetStream, stream: &str) -> Result<(), String> {
     for info in js.consumers_if_allowed(stream)?.unwrap_or_default() {
         let config = &info["config"];
-        let mark = config["metadata"]["vejas_text"].as_str().and_then(|mark| mark.split_once(' '));
-        if let Some((_, unit)) = mark {
+        if let Some(unit) = named(config) {
             add_former(was().entry(unit.to_string()).or_default(), unit, former(config));
         }
     }
     Ok(())
+}
+
+/// The unit that a consumer of this config names: that of its `vejas_text`,
+/// else its `vejas_unit`, which is all that a rule with state says.
+fn named(config: &Value) -> Option<&str> {
+    let metadata = &config["metadata"];
+    let mark = metadata["vejas_text"].as_str().and_then(|mark| mark.split_once(' '));
+    mark.map(|(_, unit)| unit).or_else(|| metadata["vejas_unit"].as_str())
+}
+
+/// What the consumer of `unit`, a rule with state, says of its names beside
+/// its place: those it had (`vejas_was`) and since when it has its own
+/// (`vejas_since`). `there` are the consumers at its place, as the bus
+/// describes them: a unit that one of them names had it until now. This
+/// process knows both from here on ([`now_called`]).
+pub fn names_at(js: &JetStream, stream: &str, unit: &str, there: &[&Value]) -> Vec<(&'static str, String)> {
+    // at a place where nothing is, this process has no name of it to keep
+    let had = if there.is_empty() { Former::new() } else { was().get(unit).cloned().unwrap_or_default() };
+    let mut now = None;
+    let (names, own_since) = names_of(unit, had, there, &mut || *now.get_or_insert_with(|| this_second(js, stream)));
+    let mut says: Vec<(&str, String)> = listed(&names).map(|names| ("vejas_was", names)).into_iter().collect();
+    says.push(("vejas_since", own_since.to_string()));
+    made().insert(unit.to_string(), own_since);
+    was().insert(unit.to_string(), names);
+    says
+}
+
+/// The names that `unit` had, with those that the consumers `there` say or
+/// name, and the second since which it has its own: that of its oldest one
+/// there, else the present one. `now` gives the second that ends the present
+/// one.
+fn names_of(unit: &str, mut names: Former, there: &[&Value], now: &mut dyn FnMut() -> u64) -> (Former, u64) {
+    let (mut before, mut own_since) = (BTreeSet::new(), None);
+    for info in there {
+        add_former(&mut names, unit, former(&info["config"]));
+        match named(&info["config"]) {
+            Some(of) if of != unit => {
+                before.insert(of);
+            }
+            _ => own_since = since(info).into_iter().chain(own_since).min(),
+        }
+    }
+    // a second that is said already stands: a former consumer can stay a while
+    for name in before {
+        names.entry(name.to_string()).or_default().get_or_insert_with(&mut *now);
+    }
+    let own_since = own_since.unwrap_or_else(|| now().saturating_sub(1));
+    (names, own_since)
 }
 
 /// Add to the former names of `unit` those of `more`, each until the later of
@@ -1648,6 +1695,64 @@ mod tests {
 
     /// The live tests that say which units are given, one at a time.
     static ONE_INSTANCE: Mutex<()> = Mutex::new(());
+
+    /// A consumer as the bus describes it, of this metadata alone.
+    fn says(metadata: Value) -> Value {
+        json!({"config": {"metadata": metadata}})
+    }
+
+    #[test]
+    fn a_rule_has_the_names_that_the_consumers_at_its_place_say_and_name() {
+        let of = |names: &[(&str, u64)]| names.iter().map(|(name, until)| (name.to_string(), Some(*until))).collect::<Former>();
+        let former = says(json!({"vejas_unit": "detect:a", "vejas_since": "10", "vejas_was": r#"{"detect:z":20}"#}));
+        let own = says(json!({"vejas_unit": "detect:b", "vejas_since": "40", "vejas_was": r#"{"detect:a":30,"detect:b":5}"#}));
+        let stateless = says(json!({"vejas_text": "0123 detect:c", "vejas_since": "35"}));
+        let found = |had: Former, there: &[&Value]| names_of("detect:b", had, there, &mut || 100);
+        // it took over now: the former unit had the name until then
+        assert_eq!(found(Former::new(), &[&former]), (of(&[("detect:a", 100), ("detect:z", 20)]), 99));
+        // a second that is said stays, and since when the rule has its own
+        assert_eq!(found(Former::new(), &[&former, &own]), (of(&[("detect:a", 30), ("detect:z", 20)]), 40));
+        assert_eq!(found(of(&[("detect:a", 50)]), &[&former]).0, of(&[("detect:a", 50), ("detect:z", 20)]));
+        assert_eq!(found(Former::new(), &[&stateless]), (of(&[("detect:c", 100)]), 99));
+        // what 0.8.0 made says nothing: it is the rule's own
+        let bare = says(json!({}));
+        assert_eq!(found(Former::new(), &[&bare]), (Former::new(), 99));
+    }
+
+    #[test]
+    #[ignore]
+    fn consumer_of_a_rule_says_the_names_that_its_unit_had() {
+        let _one = ONE_INSTANCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = bus::live::Server::start();
+        let js = bus::connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&bus::StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        let [a, b] = ["detect:ruled_a", "detect:ruled_b"];
+        let given = |units: &[&str]| units_given(units.iter().map(|unit| unit.to_string()).collect());
+        let before = Some((this_second(&js, "T") - 100) as i64 * 1_000_000_000);
+        given(&[b]);
+        let there = says(json!({"vejas_unit": a}));
+        let said = names_at(&js, "T", b, &[&there]);
+        assert_eq!(now_called(a, before).as_deref(), Some(b));
+        // a new rule under the former name: there since now, and no other was
+        given(&[a, b]);
+        assert_eq!(now_called(a, before).as_deref(), Some(b), "it did not start yet");
+        names_at(&js, "T", a, &[]);
+        let later = Some((this_second(&js, "T") + 1) as i64 * 1_000_000_000);
+        assert_eq!((now_called(a, before).as_deref(), now_called(a, later)), (Some(b), None));
+        // the consumer of the renamed rule says it all to another process
+        let mut metadata = vec![("vejas_unit", b)];
+        metadata.extend(said.iter().map(|(key, says)| (*key, says.as_str())));
+        js.create_new_consumer("T", "detect_ruled", &texts(&["t.a"]), Duration::ZERO, None, None, &metadata).unwrap();
+        given(&[]);
+        given(&[b]);
+        assert_eq!(now_called(a, before), None);
+        learn_names(&js, "T").unwrap();
+        assert_eq!(now_called(a, before).as_deref(), Some(b));
+        // and at its next start, when the former consumer is gone
+        std::thread::sleep(Duration::from_millis(1100));
+        let own = js.consumer_info("T", "detect_ruled").unwrap();
+        assert_eq!(names_at(&js, "T", b, &[&own]), said);
+    }
 
     #[test]
     #[ignore]

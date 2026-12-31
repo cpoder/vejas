@@ -1023,6 +1023,8 @@ pub(crate) struct UnitConsumer {
     acked: bool,
     /// When the server made it.
     created: Option<std::time::SystemTime>,
+    /// As the bus describes it.
+    pub(crate) info: Value,
 }
 
 /// Of the consumers `all` describes (`JetStream::consumers`), those of the
@@ -1054,6 +1056,7 @@ pub(crate) fn unit_consumers(all: &[Value], unit: &str, place: &str, durable: &s
                 stateless: of_subject || !metadata["vejas_text"].is_null(),
                 acked,
                 created: bus::consumer_created(c),
+                info: c.clone(),
             })
         })
         .collect();
