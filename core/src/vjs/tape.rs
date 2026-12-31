@@ -4,13 +4,19 @@
 //! acts only if the digest of its way is the preview's.
 
 use std::collections::VecDeque;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use vejas_connector::hold::Pace;
 
+use super::{ctx_of, exec_block, start, tool_calls_max, Calls, Ctx, Declared, Engine, Program};
 use crate::connectors::answer::Failure;
+use crate::tool_reach::Snapshot;
+
+const DIFFERS: &str = "the run does not go as its preview went";
 
 /// A call as the code wrote it.
 #[derive(Clone, Debug)]
@@ -146,6 +152,123 @@ impl Acting {
     pub(super) fn as_previewed(&self) -> bool {
         self.tape.is_empty() && self.expected.as_deref() == Some(self.went.hex().as_str())
     }
+}
+
+impl Engine {
+    /// An engine for the preview of a tool that acts, or for its action, on
+    /// the files checked, as `of_tool`. It makes one run (`run_acting`).
+    pub(crate) fn of_action(project_root: PathBuf, caller_pkg: String, snapshot: Arc<Snapshot>, acting: Acting) -> Engine {
+        let mut engine = Engine::checked(project_root, caller_pkg, snapshot);
+        let left = tool_calls_max();
+        engine.calls = match acting.expected {
+            None => Calls::Previews { left },
+            Some(_) => Calls::Acts { left, acted: false },
+        };
+        engine.acting = Some(Box::new(acting));
+        engine
+    }
+    /// The digest of the way the run has gone so far.
+    pub(crate) fn went(&self) -> Option<String> {
+        self.acting.as_ref().map(|acting| acting.went.hex())
+    }
+    /// The call a preview stopped at, or the one an action made.
+    pub(crate) fn act(&self) -> Option<&Call> {
+        self.acting.as_ref().and_then(|acting| acting.act.as_ref())
+    }
+    /// What the preview took from outside.
+    pub(crate) fn take_tape(&mut self) -> Vec<Taken> {
+        self.acting.as_mut().map(|acting| std::mem::take(&mut acting.tape).into()).unwrap_or_default()
+    }
+    /// Whether the run is a preview that stopped at its call that acts.
+    pub(super) fn stopped(&self) -> bool {
+        matches!(self.calls, Calls::Previews { .. }) && self.act().is_some()
+    }
+    fn holds(&mut self) -> &mut Acting {
+        self.acting.as_mut().expect("asked by a preview or an action only")
+    }
+    /// `answer`, in a preview or an action.
+    pub(super) fn acting_answer(
+        &mut self,
+        name: &str,
+        resolved: &str,
+        declared: &Declared,
+        args: &Map<String, Value>,
+        hop: Option<&crate::trace::Hop>,
+    ) -> Result<Map<String, Value>, String> {
+        let kind = if declared.reads { "read" } else { "act" };
+        self.holds().went.part(kind, &[piece(resolved), piece(args)]);
+        let call = || Call { service: name.to_string(), args: args.clone() };
+        match self.calls {
+            Calls::Previews { .. } if !declared.reads => {
+                self.holds().act = Some(call());
+                Err(self.meter.refuse(format!("{name} acts: the run stops before it")))
+            }
+            Calls::Previews { left } => {
+                self.calls = Calls::Previews { left: self.one_call_less(left, name)? };
+                let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+                let answer = self.reach(name, declared, args, hop);
+                self.holds().tape.push_back(Taken::Answer { call: call(), at, answer: answer.clone() });
+                self.taken(answer)
+            }
+            Calls::Acts { acted: false, .. } if declared.reads => match self.holds().tape.pop_front() {
+                Some(Taken::Answer { answer, .. }) => self.taken(answer),
+                _ => Err(self.meter.refuse(DIFFERS.to_string())),
+            },
+            Calls::Acts { left, acted: false } => {
+                if !self.holds().as_previewed() {
+                    return Err(self.meter.refuse(DIFFERS.to_string()));
+                }
+                // from here, whatever the call gives, the run has acted
+                self.calls = Calls::Acts { left, acted: true };
+                self.holds().act = Some(call());
+                let answer = self.reach(name, declared, args, hop);
+                self.taken(answer)
+            }
+            Calls::Acts { left, acted: true } => {
+                if !declared.reads {
+                    return Err(self.meter.refuse(format!("a run acts once: {name} is not called")));
+                }
+                self.calls = Calls::Acts { left: self.one_call_less(left, name)?, acted: true };
+                let answer = self.reach(name, declared, args, hop);
+                self.taken(answer)
+            }
+            Calls::Made | Calls::Shown | Calls::Reads { .. } => unreachable!("no tape under these"),
+        }
+    }
+    /// `seen`, in a preview or an action.
+    pub(super) fn acting_seen(&mut self, key: &str) -> Result<bool, String> {
+        self.holds().went.part("seen", &[piece(key)]);
+        match self.calls {
+            Calls::Acts { acted: false, .. } => match self.holds().tape.pop_front() {
+                Some(Taken::Seen { held, .. }) => Ok(held),
+                _ => Err(self.meter.refuse(DIFFERS.to_string())),
+            },
+            Calls::Previews { .. } => {
+                // a memory that did not answer is nothing a card can show
+                let held = self.remembered(key).map_err(|why| self.meter.refuse(why))?;
+                self.holds().tape.push_back(Taken::Seen { key: key.to_string(), held });
+                Ok(held)
+            }
+            _ => self.remembered(key),
+        }
+    }
+}
+
+/// `run_with` for a preview or an action: what the run holds comes back also
+/// when it stopped or failed. A preview that stopped at its call that acts has
+/// not failed (`Engine::act`). An action that ends without acting has to have
+/// gone as its preview, before anything it holds is sent.
+pub(crate) fn run_acting(prog: &Program, event: &Value, given: Map<String, Value>, engine: &mut Engine) -> (Ctx, Result<(), String>) {
+    start(engine);
+    let mut ctx = ctx_of(prog, event, given);
+    let mut ran = exec_block(&prog.stmts, &mut ctx, engine);
+    engine.meter.release();
+    if engine.stopped() {
+        ran = Ok(());
+    } else if ran.is_ok() && matches!(engine.calls, Calls::Acts { acted: false, .. }) && !engine.holds().as_previewed() {
+        ran = Err(DIFFERS.to_string());
+    }
+    (ctx, ran)
 }
 
 #[cfg(test)]
