@@ -387,3 +387,24 @@ fn the_settings_of_a_declaration_do_nothing_under_these_runs() {
     }
     let _ = fs::remove_dir_all(&system.root);
 }
+
+/// The stop of a preview is where it ends, not a failure of its run.
+#[test]
+fn the_spans_and_steps_of_a_preview_that_stops_say_no_failure() {
+    let system = system("acting-stop-traced");
+    let src = "invoke outer()\n";
+    let snapshot = system.snapshot(src);
+    let mut engine = Engine::of_action(system.root.clone(), "default".into(), snapshot, Acting::preview());
+    engine.remember_in(Some(system.keys.clone()));
+    let hop = crate::trace::Hop::begin(None);
+    engine.trace_under(Some(&hop));
+    engine.record_steps(true);
+    let (_, ran) = run_acting(&parse(src).unwrap(), &json!({}), Map::new(), &mut engine);
+    assert_eq!(ran, Ok(()));
+    assert!(engine.act().is_some());
+    let spans = engine.take_spans();
+    assert_eq!(spans.len(), 3);
+    assert!(spans.iter().all(|span| span.error.is_none()));
+    assert!(!engine.take_steps().unwrap().failed);
+    let _ = fs::remove_dir_all(&system.root);
+}

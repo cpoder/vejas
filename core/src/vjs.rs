@@ -4326,6 +4326,10 @@ impl Engine {
     /// statement inside it failed first and said so, the steps end on it: an
     /// `invoke` in the statement may have added steps of its own after it.
     fn failed_on(&mut self, k: Option<u64>, line: u32) {
+        // a preview that stops at its call that acts has not failed there
+        if self.stopped() {
+            return;
+        }
         let Some(steps) = self.steps.as_mut() else { return };
         if std::mem::replace(&mut steps.failed, true) {
             return;
@@ -5013,6 +5017,8 @@ fn run_service(name: &str, args: Map<String, Value>, engine: &mut Engine, caller
     engine.depth -= 1;
     if let (Some((hop, start_nanos)), Some((service, file))) = (span, names) {
         let file = file.strip_prefix(&engine.project_root).unwrap_or(&file).display().to_string();
+        // the stop of a preview goes up as an error, and is none
+        let stopped = engine.stopped();
         let t = engine.trace.as_mut().expect("a span was opened, so the engine traces");
         t.stack.pop();
         t.done.push(InvokeSpan {
@@ -5021,7 +5027,7 @@ fn run_service(name: &str, args: Map<String, Value>, engine: &mut Engine, caller
             file,
             start_nanos,
             end_nanos: crate::metrics::now_nanos(),
-            error: result.as_ref().err().cloned(),
+            error: result.as_ref().err().filter(|_| !stopped).cloned(),
         });
     }
     if result.is_err() && engine.stopped() {

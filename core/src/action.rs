@@ -3,13 +3,261 @@
 //! does nothing that its card does not list, makes its call once, and its
 //! outcome says what was done and what was not.
 
-use serde_json::{json, Map, Value};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::review::{Change, Line};
-use crate::vjs::tape::{self, Taken};
+use serde_json::{json, Map, Value};
+use vejas_connector::{trace, Envelope};
+
+use crate::files::relative_to;
+use crate::record::Shown;
+use crate::review::{Change, Line, MAX_BYTES, MAX_LINES};
+use crate::tool_run::{told, Checked, ToolAnswer, Told};
+use crate::vjs::tape::{self, run_acting, Acting, Call, Taken};
+use crate::{memory, metrics, proposals, record, vjs};
 
 /// The lines of one fact a card shows.
 const FACT_LINES: usize = 40;
+
+/// What an action touches that is not a system of its tool: the memory of the
+/// tool's flow.
+pub(crate) trait World {
+    fn memory(&self, unit: &str) -> Arc<dyn vjs::Memory>;
+}
+
+/// The bus this runtime is on.
+struct Live;
+
+impl World for Live {
+    fn memory(&self, unit: &str) -> Arc<dyn vjs::Memory> {
+        Arc::new(memory::OfApi(unit.to_string()))
+    }
+}
+
+/// What the preview of a call gives.
+pub(crate) enum Previewed {
+    /// Nothing to send, to remember or to call: the run answers as that of a
+    /// tool that reads. Also a run that failed, and one that cannot be asked.
+    Answered(ToolAnswer),
+    /// What a person has to approve, with the preview's hop for the record.
+    Waits(Box<Asked>, metrics::Span, record::Extras),
+}
+
+/// Run the tool `name` on `args` up to the call that acts, and say what a
+/// person would approve. Nothing is sent, remembered or acted. `tool_run::may_run`
+/// is the caller's to ask.
+pub(crate) fn preview(
+    root: &Path,
+    name: &str,
+    about: &str,
+    tool: Checked,
+    args: &Value,
+    incoming: Option<&trace::Context>,
+) -> Previewed {
+    preview_in(&Live, root, name, about, tool, args, incoming)
+}
+
+fn preview_in(
+    world: &impl World,
+    root: &Path,
+    name: &str,
+    about: &str,
+    tool: Checked,
+    args: &Value,
+    incoming: Option<&trace::Context>,
+) -> Previewed {
+    let hop = trace::Hop::begin(None);
+    let given = tool.given();
+    let mut engine = vjs::Engine::of_action(root.to_path_buf(), tool.pkg(root), tool.snapshot.clone(), Acting::preview());
+    engine.remember_in(Some(world.memory(&tool.unit)));
+    let mut ran = tool.on(root, &hop, incoming, engine, |prog, engine| run_acting(prog, args, given.clone(), engine));
+    let (ctx, result) = ran.out;
+    let act = ran.engine.act();
+    let holds = act.is_some() || !ctx.emits.is_empty() || !ctx.marks.is_empty();
+    let asked = result.and_then(|()| {
+        if !holds {
+            return Ok(None);
+        }
+        let took = ran.engine.take_tape();
+        let shown = shown_parts(&record::shown(), name, args, ran.engine.act(), &ctx, &took, &tool)?;
+        let asked = Asked {
+            id: proposals::new_id(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()),
+            tool: name.to_string(),
+            about: about.to_string(),
+            unit: tool.unit.clone(),
+            file: relative_to(root, &tool.path),
+            version: tool.version.clone(),
+            baseline: tool.snapshot.sha(),
+            trace_id: format!("{:032x}", hop.context().trace_id),
+            shown,
+            input: args.clone(),
+            given,
+            took,
+            went: ran.engine.went().unwrap_or_default(),
+        };
+        small_enough(&asked)?;
+        Ok(Some(Box::new(asked)))
+    });
+    let extras = record::Extras::new().input_value(args);
+    match asked {
+        Ok(Some(asked)) => {
+            let span = ran
+                .span
+                .attr("vejas.tool", metrics::Attr::Computed(name.into()))
+                .attr("vejas.action", asked.id.clone());
+            Previewed::Waits(asked, span, extras.steps(ran.steps))
+        }
+        // it answers as a tool that reads
+        other => {
+            let outcome = other.map(|_| ctx.response);
+            let Told { text, is_error, answered, span } = told(&tool.unit, ran.span, outcome);
+            let extras = extras.answer(Some(&answered)).steps(ran.steps);
+            Previewed::Answered(ToolAnswer { text, is_error, span, extras })
+        }
+    }
+}
+
+/// Where what is shown of `value` differs from it, as a path under `at`. A
+/// name the masks would change is not part of the path.
+fn differs(value: &Value, shown: &Value, at: &str) -> Option<String> {
+    if value == shown {
+        return None;
+    }
+    let below = match (value, shown) {
+        (Value::Object(value), Value::Object(shown)) if value.keys().eq(shown.keys()) => {
+            value.iter().find_map(|(key, v)| differs(v, &shown[key], &format!("{at}.{}", name(key))))
+        }
+        (Value::Array(value), Value::Array(shown)) if value.len() == shown.len() => {
+            value.iter().zip(shown).enumerate().find_map(|(i, (v, s))| differs(v, s, &format!("{at}[{i}]")))
+        }
+        _ => None,
+    };
+    Some(below.unwrap_or_else(|| at.to_string()))
+}
+
+/// The options of an emit as a card lists them.
+fn options_shown(options: &Envelope, send: &mut Map<String, Value>) {
+    if let Some(key) = &options.key {
+        send.insert("key".into(), key.clone().into());
+    }
+    if !options.headers.is_empty() {
+        let headers: Map<String, Value> = options.headers.iter().map(|(n, v)| (n.clone(), v.clone().into())).collect();
+        send.insert("headers".into(), headers.into());
+    }
+    if let Some(time) = options.time {
+        send.insert("time".into(), time.into());
+    }
+}
+
+/// The window of a `remember`, as it is written.
+fn window(window: std::time::Duration) -> String {
+    let secs = window.as_secs();
+    let (unit, each) = [("d", 86_400), ("h", 3600), ("m", 60)].into_iter().find(|(_, each)| secs % each == 0).unwrap_or(("s", 1));
+    format!("{}{unit}", secs / each)
+}
+
+/// The parts of the card of a preview, masked. Refused when an effect holds
+/// what the masks would change, or when the card is too big to read.
+fn shown_parts(
+    masks: &Shown,
+    tool: &str,
+    args: &Value,
+    act: Option<&Call>,
+    ctx: &vjs::Ctx,
+    took: &[Taken],
+    checked: &Checked,
+) -> Result<Value, String> {
+    let what = match act {
+        Some(call) => format!("{tool}: {}", call.service),
+        None => tool.to_string(),
+    };
+    let hidden = |path: String| {
+        format!(
+            "{what} cannot be asked: {path} is a value that the card hides, and a person cannot approve what \
+             they cannot read. Put a secret in the settings of the service"
+        )
+    };
+    let readable = |value: &Value, at: &str| match differs(value, &masks.json(value), at) {
+        Some(path) => Err(hidden(path)),
+        None => Ok(()),
+    };
+    let calls = match act {
+        Some(call) => {
+            let args = Value::Object(call.args.clone());
+            readable(&args, "args")?;
+            json!({"service": call.service, "args": args})
+        }
+        None => Value::Null,
+    };
+    let mut options = ctx.options.iter().peekable();
+    let mut sends = Vec::new();
+    for (n, (subject, payload)) in ctx.emits.iter().enumerate() {
+        if masks.name(subject) != *subject {
+            return Err(hidden(format!("sends[{n}].subject")));
+        }
+        readable(payload, &format!("sends[{n}].payload"))?;
+        let mut send = Map::new();
+        if let Some((_, own)) = options.next_if(|(i, _)| *i == n) {
+            options_shown(own, &mut send);
+        }
+        readable(&Value::Object(send.clone()), &format!("sends[{n}]"))?;
+        send.insert("subject".into(), subject.clone().into());
+        send.insert("payload".into(), payload.clone());
+        sends.push(Value::Object(send));
+    }
+    let mut remembers = Vec::new();
+    for (n, (key, for_)) in ctx.marks.iter().enumerate() {
+        if masks.text(key, false) != *key {
+            return Err(hidden(format!("remembers[{n}].key")));
+        }
+        remembers.push(json!({"key": key, "for": window(*for_)}));
+    }
+    let mut taken = tape::to_json(took);
+    for took in taken.as_array_mut().into_iter().flatten() {
+        if let Some(entry) = took.as_object_mut() {
+            if let Some(answer) = entry.remove("ok") {
+                entry.insert("answer".into(), answer);
+            }
+            // the card says what failed, not how the run takes it
+            if let Some(failure) = entry.get_mut("failed") {
+                *failure = masks.error(failure["error"].as_str().unwrap_or_default()).into();
+            }
+            // each part by itself, so that one value taken out whole leaves
+            // the others to read
+            entry.values_mut().for_each(|part| *part = masks.json(part));
+        }
+    }
+    let files = checked.snapshot.hashes();
+    let files: Vec<Value> = files.into_iter().map(|(path, sha256)| json!({"path": path, "sha256": sha256})).collect();
+    let shown = json!({
+        "calls": calls, "sends": sends, "remembers": remembers,
+        "input": masks.json(args), "took": taken, "files": files,
+    });
+    Ok(shown)
+}
+
+/// Whether `asked` can be kept, and its card read before it is approved.
+fn small_enough(asked: &Asked) -> Result<(), String> {
+    let kept = asked.json().to_string().len();
+    let tool = &asked.tool;
+    if kept > proposals::RECORD_MAX {
+        return Err(format!(
+            "{tool} read {} KiB, too much to keep until a person decides ({} KiB at most)",
+            kept.div_ceil(1024),
+            proposals::RECORD_MAX / 1024
+        ));
+    }
+    let card = card(tool, &asked.shown);
+    let lines = card.lines.len();
+    if lines > MAX_LINES || card.text("action", tool).len() > MAX_BYTES {
+        return Err(format!(
+            "{tool} is too big to read before approving it ({lines} lines): {MAX_LINES} lines and {} KiB at most",
+            MAX_BYTES / 1024
+        ));
+    }
+    Ok(())
+}
 
 /// What is kept of a preview until a person decides.
 pub(crate) struct Asked {
