@@ -380,8 +380,8 @@ fn retried<T, E>(
 /// Audit the outcome of the run, write it on the record, and answer with it.
 /// The action is made by now, so nothing here refuses the decision.
 fn recorded(desk: &impl Desk, claimed: &Stored, decided_by: &str, outcome: &Outcome) -> Value {
-    let (id, write, done) = (claimed.id(), proposals::write_id(), outcome.done);
-    let status = if done { "done" } else { "failed" };
+    let (id, write, status) = (claimed.id(), proposals::write_id(), outcome.status());
+    let done = status == "done";
     let made = outcome.json();
     let record = json!({
         "ts": now_secs(), "actor": decided_by, "kind": format!("proposal-{status}"), "proposal": id, "write": write,

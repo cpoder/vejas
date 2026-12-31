@@ -3,6 +3,7 @@
 //! does nothing that its card does not list, makes its call once, and its
 //! outcome says what was done and what was not.
 
+use std::cell::{Cell, OnceCell, RefCell};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -11,6 +12,7 @@ use serde_json::{json, Map, Value};
 use vejas_connector::{bus::Refused, trace, Envelope};
 
 use crate::api::{publish_each, send_then_remember, Marks, Unsent};
+use crate::connectors::answer::Failure;
 use crate::events::record_trace;
 use crate::files::relative_to;
 use crate::record::Shown;
@@ -30,8 +32,8 @@ const LINE_KEPT: usize = 200;
 const HEADER: usize = 72;
 /// The most bytes of an answer an outcome keeps: the trace record has more.
 const ANSWER_KEPT: usize = 16 * 1024;
-/// How long the messages of an action are published again, when the bus does
-/// not confirm them.
+/// How long the messages of an action are published again, and its marks
+/// written again, when the bus does not confirm them.
 const SEND_FOR: Duration = Duration::from_secs(30);
 
 /// What an action touches that is not a system of its tool: the memory of the
@@ -538,58 +540,128 @@ pub(crate) fn card(shown: &Value) -> Change {
     Change { lines: card.0 }
 }
 
+/// What became of the call that a card lists.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Went {
+    /// The system answered, with a status that the service takes.
+    Accepted,
+    /// The system answered another status.
+    Refused,
+    /// The request left and no answer came: whether the call was made is not
+    /// known.
+    NoAnswer,
+    /// No request left.
+    NotSent,
+}
+
+pub(crate) struct Called {
+    pub(crate) service: String,
+    pub(crate) went: Went,
+    /// The status that the system answered.
+    pub(crate) status: Option<u16>,
+    pub(crate) error: Option<String>,
+}
+
+impl Called {
+    /// The call that the card `shown` lists, by what it `gave` the run that
+    /// made it.
+    fn of(shown: &Value, gave: Option<&Result<u16, Failure>>) -> Option<Called> {
+        let service = shown["calls"]["service"].as_str()?.to_string();
+        let (went, status, error) = match gave {
+            None => (Went::NotSent, None, None),
+            Some(Ok(status)) => (Went::Accepted, Some(*status), None),
+            Some(Err(failure)) => {
+                let went = match failure.status {
+                    Some(_) => Went::Refused,
+                    None if failure.left => Went::NoAnswer,
+                    None => Went::NotSent,
+                };
+                (went, failure.status, Some(failure.error.clone()))
+            }
+        };
+        Some(Called { service, went, status, error })
+    }
+
+    fn json(&self) -> Value {
+        let went = match self.went {
+            Went::Accepted => "accepted",
+            Went::Refused => "refused",
+            Went::NoAnswer => "no answer",
+            Went::NotSent => "not sent",
+        };
+        json!({"service": self.service, "went": went, "status": self.status, "error": self.error})
+    }
+}
+
 /// What became of an approved action.
 pub(crate) struct Outcome {
-    /// Not `done`: the run failed or answered 400 or more, or its messages did
-    /// not all leave.
-    pub(crate) done: bool,
-    /// The service that acts, once it is called, whatever it gave.
-    pub(crate) made: Option<String>,
-    /// The status and the body of the run, masked and cut.
+    /// None when the card lists no call.
+    pub(crate) call: Option<Called>,
+    /// The status and the body that the tool answered, masked and cut; None
+    /// when its run failed.
     pub(crate) answered: Option<(u16, String)>,
+    /// Why the run failed, or else why a message or a mark did not get there.
     pub(crate) error: Option<String>,
     /// The subjects of the card's messages: those the bus stored, those that
     /// did not leave, and those published that it did not confirm.
     pub(crate) sent: Vec<String>,
     pub(crate) not_sent: Vec<String>,
     pub(crate) unconfirmed: Vec<String>,
-    /// The keys that are marked.
+    /// The keys of the card: those that are marked, and those that are not
+    /// known to be.
     pub(crate) remembered: Vec<String>,
+    pub(crate) not_remembered: Vec<String>,
     /// The action's run; None when nothing ran.
     pub(crate) trace_id: Option<String>,
 }
 
 impl Outcome {
-    /// Nothing ran: no message of the card left, and `why`.
+    /// Nothing ran, and `why`: what the card lists is not made.
     fn unrun(shown: &Value, why: &str) -> Outcome {
         let [sent, not_sent, unconfirmed] = sent_and_not(shown, &[], &[]);
-        let (made, answered, remembered, trace_id) = (None, None, Vec::new(), None);
+        let [remembered, not_remembered] = marked_and_not(shown, &[]);
+        let (call, answered, trace_id) = (Called::of(shown, None), None, None);
         let error = Some(why.to_string());
-        Outcome { done: false, made, answered, error, sent, not_sent, unconfirmed, remembered, trace_id }
+        Outcome { call, answered, error, sent, not_sent, unconfirmed, remembered, not_remembered, trace_id }
+    }
+
+    /// `done`: all that the card lists is made, and the tool answered under
+    /// 400. `unknown`: whether its call was made is not known. `failed`: all
+    /// else.
+    pub(crate) fn status(&self) -> &'static str {
+        let made = self.not_sent.is_empty() && self.unconfirmed.is_empty() && self.not_remembered.is_empty();
+        let fine = self.answered.as_ref().is_some_and(|(status, _)| *status < 400);
+        match self.call.as_ref().map(|call| call.went) {
+            Some(Went::NoAnswer) => "unknown",
+            None | Some(Went::Accepted) if made && fine => "done",
+            _ => "failed",
+        }
     }
 
     pub(crate) fn json(&self) -> Value {
         json!({
-            "status": if self.done { "done" } else { "failed" },
-            "made": self.made,
+            "status": self.status(),
+            "call": self.call.as_ref().map(Called::json),
             "answered": self.answered.as_ref().map(|(status, body)| json!({"status": status, "body": body})),
             "error": self.error,
             "sent": self.sent,
             "not_sent": self.not_sent,
             "unconfirmed": self.unconfirmed,
             "remembered": self.remembered,
+            "not_remembered": self.not_remembered,
             "trace_id": self.trace_id,
         })
     }
 }
 
-/// The place on the card of each message that a run holds, once each of its
-/// keys to remember is found there too. Else what is wrong: the run then sends
-/// and remembers nothing.
-fn on_card(shown: &Value, ctx: &vjs::Ctx) -> Result<Vec<usize>, String> {
+/// The places on the card of the messages that a run holds, and those of its
+/// keys to remember. When one of them is not there, what is wrong: the run then
+/// sends and remembers nothing.
+fn on_card(shown: &Value, ctx: &vjs::Ctx) -> Result<[Vec<usize>; 2], String> {
     let not_there = |what: &str| format!("the run held a {what} that its card does not list: nothing was sent");
-    places(&remembers(&ctx.marks), &shown["remembers"]).ok_or_else(|| not_there("key to remember"))?;
-    places(&sends(ctx), &shown["sends"]).ok_or_else(|| not_there("message"))
+    let messages = places(&sends(ctx), &shown["sends"]).ok_or_else(|| not_there("message"))?;
+    let keys = places(&remembers(&ctx.marks), &shown["remembers"]).ok_or_else(|| not_there("key to remember"))?;
+    Ok([messages, keys])
 }
 
 /// Where a message of an action's run got.
@@ -619,15 +691,102 @@ fn sent_and_not(shown: &Value, held: &[usize], got: &[Got]) -> [Vec<String>; 3] 
     [sent, not_sent, unconfirmed]
 }
 
+/// The keys that a card lists: those marked, at the places `marked`, and the
+/// others. A `catch` drops those of its `try`, as it does messages.
+fn marked_and_not(shown: &Value, marked: &[usize]) -> [Vec<String>; 2] {
+    let [mut remembered, mut not_remembered] = <[Vec<String>; 2]>::default();
+    for (n, mark) in shown["remembers"].as_array().into_iter().flatten().enumerate() {
+        let list = if marked.contains(&n) { &mut remembered } else { &mut not_remembered };
+        list.push(mark["key"].as_str().unwrap_or_default().to_string());
+    }
+    [remembered, not_remembered]
+}
+
+/// The tries of what an action sends and remembers: nobody makes an action
+/// again, so what the bus does not confirm is tried again after 1, 2, 4… s,
+/// for `SEND_FOR` in all.
+struct Tries {
+    started: Instant,
+    waited: Duration,
+    next: Duration,
+}
+
+impl Tries {
+    const FIRST: Duration = Duration::from_secs(1);
+
+    fn begin() -> Tries {
+        Tries { started: Instant::now(), waited: Duration::ZERO, next: Tries::FIRST }
+    }
+
+    /// Wait for the next try. False when no time is left for one.
+    fn again(&mut self, world: &impl World) -> bool {
+        let left = SEND_FOR.saturating_sub(self.waited.max(self.started.elapsed()));
+        if left.is_zero() {
+            return false;
+        }
+        let pause = self.next.min(left);
+        world.wait(pause);
+        self.waited += pause;
+        self.next *= 2;
+        true
+    }
+}
+
+/// The memory of an action's flow, as its run marks it: each key by itself, in
+/// order, and again as long as `tries` has time. Written twice, a mark is the
+/// same.
+struct Memory<'a, W: World> {
+    world: &'a W,
+    unit: &'a str,
+    tries: &'a RefCell<Tries>,
+    /// Its bucket, once the bus gave it.
+    bucket: OnceCell<Arc<W::Marks>>,
+    /// How many of the marks are written: the first ones.
+    written: Cell<usize>,
+}
+
+impl<W: World> Memory<'_, W> {
+    fn bucket(&self) -> Result<&W::Marks, String> {
+        if self.bucket.get().is_none() {
+            let _ = self.bucket.set(self.world.marks(self.unit)?);
+        }
+        self.bucket.get().map(|bucket| &**bucket).ok_or_else(|| "no bucket".into())
+    }
+}
+
+impl<W: World> Marks for Memory<'_, W> {
+    fn hold(&self, marks: &[(String, Duration)]) {
+        // one that does not open yet is opened as the marks are written
+        if let Ok(bucket) = self.bucket() {
+            bucket.hold(marks);
+        }
+    }
+    fn write(&self, marks: &[(String, Duration)]) -> Result<(), String> {
+        self.tries.borrow_mut().next = Tries::FIRST;
+        while let Some(mark) = marks.get(self.written.get()) {
+            match self.bucket().and_then(|bucket| bucket.write(std::slice::from_ref(mark))) {
+                Ok(()) => self.written.set(self.written.get() + 1),
+                Err(why) if !self.tries.borrow_mut().again(self.world) => return Err(why),
+                Err(_) => {}
+            }
+        }
+        Ok(())
+    }
+    fn release(&self, marks: &[(String, Duration)]) {
+        if let Some(bucket) = self.bucket.get() {
+            bucket.release(marks);
+        }
+    }
+}
+
 /// Publish the messages of an action, and say where each got and why they are
-/// not all stored. Nobody sends an action again, so those not known to be
-/// stored are published again with the same ids, which the stream keeps once,
-/// after 1, 2, 4… s, for `SEND_FOR`; not one that no later try can store.
-fn publish(world: &impl World, ctx: &vjs::Ctx, carried: &trace::Context, id: &str) -> (Vec<Got>, Option<String>) {
+/// not all stored. Those not known to be stored are published again with the
+/// same ids, which the stream keeps once, as long as `tries` has time; not one
+/// that no later try can store.
+fn publish(world: &impl World, ctx: &vjs::Ctx, carried: &trace::Context, id: &str, tries: &RefCell<Tries>) -> (Vec<Got>, Option<String>) {
     let mut got = vec![Got::Nowhere; ctx.emits.len()];
     let mut pending: Vec<usize> = (0..got.len()).collect();
     let (mut for_good, mut for_now) = (None, None);
-    let (started, mut waited, mut wait) = (Instant::now(), Duration::ZERO, Duration::from_secs(1));
     while !pending.is_empty() {
         match world.publish(ctx, carried, id, &pending) {
             Ok(refused) => {
@@ -650,13 +809,9 @@ fn publish(world: &impl World, ctx: &vjs::Ctx, carried: &trace::Context, id: &st
                 for_now = Some(unsent.error().to_string());
             }
         }
-        let left = SEND_FOR.saturating_sub(waited.max(started.elapsed()));
-        if pending.is_empty() || left.is_zero() {
+        if pending.is_empty() || !tries.borrow_mut().again(world) {
             break;
         }
-        world.wait(wait.min(left));
-        waited += wait.min(left);
-        wait *= 2;
     }
     let all = got.iter().all(|got| *got == Got::Stored);
     (got, for_good.or(for_now).filter(|_| !all))
@@ -686,27 +841,27 @@ fn perform_in(world: &impl World, root: &Path, tool: Checked, asked: &Asked) -> 
     engine.remember_in(Some(world.memory(&tool.unit)));
     let ran = tool.on(root, &hop, None, engine, |prog, engine| run_acting(prog, &asked.input, asked.given.clone(), engine));
     let (ctx, result) = ran.out;
-    let made = ran.engine.act().map(|call| call.service.clone());
+    let call = Called::of(&asked.shown, ran.engine.gave());
 
     // a run that failed sends and remembers nothing, nor one that holds what
     // its card does not list
     let result = result.and_then(|()| on_card(&asked.shown, &ctx));
     let marks: &[(String, Duration)] = if result.is_ok() { &ctx.marks } else { &[] };
     let mut got = Vec::new();
-    let (unsent, not_remembered) = send_then_remember(marks, || world.marks(&tool.unit), &[], || {
+    let tries = RefCell::new(Tries::begin());
+    let memory = Memory { world, unit: &tool.unit, tries: &tries, bucket: OnceCell::new(), written: Cell::new(0) };
+    let (unsent, unmarked) = send_then_remember(marks, || Ok(&memory), &[], || {
         result.as_ref().ok()?;
-        let (reached, why) = publish(world, &ctx, &hop.context(), &asked.id);
+        let (reached, why) = publish(world, &ctx, &hop.context(), &asked.id, &tries);
         got = reached;
         why.map(Unsent::Unconfirmed)
     });
     let ran_well = result.is_ok();
     let left = ran_well && unsent.is_none();
-    let held = result.as_deref().unwrap_or_default();
-    let [sent, not_sent, unconfirmed] = sent_and_not(&asked.shown, held, &got);
-    let remembered = match left && not_remembered.is_none() {
-        true => marks.iter().map(|(key, _)| key.clone()).collect(),
-        false => Vec::new(),
-    };
+    let [messages, keys] = result.as_ref().ok().cloned().unwrap_or_default();
+    let [sent, not_sent, unconfirmed] = sent_and_not(&asked.shown, &messages, &got);
+    let written = memory.written.get();
+    let [remembered, not_remembered] = marked_and_not(&asked.shown, &keys[..written]);
 
     let unit = &tool.unit;
     let subjects: Vec<String> = if ran_well { ctx.emits.iter().map(|(s, _)| s.clone()).collect() } else { Vec::new() };
@@ -728,7 +883,7 @@ fn perform_in(world: &impl World, root: &Path, tool: Checked, asked: &Asked) -> 
         eprintln!("[vejas] {unit}: {}", unsent.error());
         span = span.failed(unsent.error().to_string());
     }
-    if let Some(why) = &not_remembered {
+    if let Some(why) = &unmarked {
         eprintln!("[vejas] {unit}: remember: {why}");
         span = span.attr("vejas.remember.error", why.clone());
     }
@@ -748,22 +903,29 @@ fn perform_in(world: &impl World, root: &Path, tool: Checked, asked: &Asked) -> 
         .options(options);
     world.keep(unit, span, extras);
 
-    let mut error = failure.map(|why| record::shown().error(&why));
+    let marks_tried = written > 0 || unmarked.is_some();
+    let why = failure.or(unmarked.map(|why| format!("remember: {why}")));
+    let mut error = why.map(|why| record::shown().error(&why));
+    if error.is_none() && !(not_sent.is_empty() && not_remembered.is_empty()) {
+        error = Some("a catch of the run dropped what its try sent and remembered".into());
+    }
     if let Some(why) = &mut error {
-        if !ran_well && made.is_none() && !["nothing was made", "nothing was sent"].iter().any(|end| why.ends_with(end)) {
+        let request_left = call.as_ref().is_some_and(|call| call.went != Went::NotSent);
+        let nothing = !request_left && !marks_tried && sent.is_empty() && unconfirmed.is_empty();
+        // a refusal of the run may say it by itself
+        if nothing && !["nothing was made", "nothing was sent"].iter().any(|end| why.ends_with(end)) {
             why.push_str(": nothing was made");
         }
     }
-    let error = error.or_else(|| not_remembered.map(|why| format!("remember: {}", record::shown().error(&why))));
     Outcome {
-        done: left && status.is_some_and(|status| status < 400),
-        made,
+        call,
         answered: status.map(|status| (status, cut(text))),
         error,
         sent,
         not_sent,
         unconfirmed,
         remembered,
+        not_remembered,
         trace_id: Some(format!("{:032x}", hop.context().trace_id)),
     }
 }

@@ -288,7 +288,7 @@ fn an_approved_action_is_made_once_and_the_queue_and_the_audit_say_so() {
     let answer = bench.approve(&id).unwrap();
     assert_eq!((&answer["ok"], &answer["proposal"]["status"]), (&json!(true), &json!("done")), "{answer}");
     assert!(answer.get("recorded").is_none(), "{answer}");
-    assert_eq!(answer["proposal"]["outcome"]["made"], "close");
+    assert_eq!(answer["proposal"]["outcome"]["call"]["went"], "accepted");
     assert_eq!(answer["proposal"]["outcome"]["sent"], json!(["vx.closed"]));
     assert_eq!(answer["proposal"]["decided_by"], "ana");
     assert_eq!(bench.made(), 1);
@@ -460,7 +460,7 @@ fn an_outcome_the_audit_or_the_bus_did_not_take_is_still_said() {
     // another moved it first
     let (answer, id) = run(&[Fault::Beaten]);
     assert!(answer["recorded"].as_str().unwrap().contains("decided elsewhere"), "{answer}");
-    assert_eq!(answer["proposal"]["outcome"]["made"], "close");
+    assert_eq!(answer["proposal"]["outcome"]["call"]["went"], "accepted");
     assert_eq!(bench.status(&id), "rejected");
     assert_eq!(bench.made(), 5);
 }

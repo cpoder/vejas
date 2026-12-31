@@ -9,9 +9,10 @@ use super::*;
 use crate::tool_run::{check_tool, Tool};
 use crate::vjs::tool_tests::{workspace, Stand};
 
-/// The memory of a flow, held here.
+/// The memory of a flow, held here: the keys that are marked, and how many of
+/// the next writes it refuses.
 #[derive(Default)]
-pub(super) struct Keys(pub(super) Mutex<HashSet<String>>);
+pub(super) struct Keys(pub(super) Mutex<HashSet<String>>, AtomicUsize);
 
 impl vjs::Memory for Keys {
     fn seen(&self, key: &str) -> Result<bool, String> {
@@ -22,7 +23,8 @@ impl vjs::Memory for Keys {
 impl Marks for Keys {
     fn hold(&self, _: &[(String, Duration)]) {}
     fn write(&self, marks: &[(String, Duration)]) -> Result<(), String> {
-        if marks.iter().any(|(key, _)| key == "unwritable") {
+        let refuses = self.1.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
+        if refuses || marks.iter().any(|(key, _)| key == "unwritable") {
             return Err("the bucket is away".into());
         }
         self.0.lock().unwrap().extend(marks.iter().map(|(key, _)| key.clone()));
@@ -160,6 +162,12 @@ impl Drop for System {
     }
 }
 
+/// The status of an outcome, what its call came to, and the status that the
+/// system answered.
+fn came(outcome: &Outcome) -> (&'static str, Option<(Went, Option<u16>)>) {
+    (outcome.status(), outcome.call.as_ref().map(|call| (call.went, call.status)))
+}
+
 pub(super) const CLOSE: &str = "o = invoke get(id: event.ticket)\nemit \"vx.closed\", {ticket: event.ticket, was: o.body.n}, {key: \"7\"}\n\
                      remember \"close\" for \"7d\"\ninvoke close(id: event.ticket)";
 
@@ -206,7 +214,7 @@ fn an_effect_that_the_card_would_hide_is_not_asked_and_its_value_is_not_said() {
     std::env::set_var("VEJAS_SECRET_ACTION_HIDDEN_KEY", "hidden-value-Qz7pLm2x");
     let secret = json!({"v": "hidden-value-Qz7pLm2x"});
     let rows = [
-        ("invoke close(id: 1, a: {password: event.v})", "t: close", "args.a.password"),
+        ("invoke close(id: 1, body: {password: event.v})", "t: close", "args.body.password"),
         ("emit \"vx.a\", {a: [{password: event.v}]}", "t", "sends[0].payload.a[0].password"),
         ("emit \"vx.a\", {a: 1}, {headers: {authorization: event.v}}", "t", "sends[0].headers.authorization"),
         ("remember event.v for \"1d\"", "t", "remembers[0].key"),
@@ -406,8 +414,9 @@ fn an_action_asks_the_act_once_and_no_read_then_sends_and_remembers() {
     assert!(trace_id.len() == 32 && trace_id != asked.trace_id, "{trace_id}");
     assert_eq!(
         outcome.json(),
-        json!({"status": "done", "made": "close", "answered": {"status": 200, "body": "{}"}, "error": null,
-               "sent": ["vx.closed"], "not_sent": [], "unconfirmed": [], "remembered": ["close"], "trace_id": trace_id})
+        json!({"status": "done", "call": {"service": "close", "went": "accepted", "status": 200, "error": null},
+               "answered": {"status": 200, "body": "{}"}, "error": null, "sent": ["vx.closed"], "not_sent": [], "unconfirmed": [],
+               "remembered": ["close"], "not_remembered": [], "trace_id": trace_id})
     );
     assert_eq!(*system.world.published.lock().unwrap(), vec![(asked.id.clone(), vec!["vx.closed".to_string()])]);
     assert!(system.world.keys.0.lock().unwrap().contains("close"));
@@ -431,7 +440,7 @@ fn a_call_that_failed_in_a_try_is_made_and_the_messages_of_the_try_do_not_leave(
     let system = System::new("action-caught", src);
     let asked = system.waits(json!({}));
     let outcome = system.perform(&asked);
-    assert_eq!((outcome.done, outcome.made.as_deref()), (false, Some("close")));
+    assert_eq!(came(&outcome), ("failed", Some((Went::Refused, Some(500)))));
     assert_eq!(outcome.answered, Some((502, r#"{"why":"refused"}"#.to_string())));
     assert_eq!((outcome.sent, outcome.not_sent), (vec!["vx.before".to_string()], vec!["vx.closed".to_string()]));
     assert!(outcome.remembered.is_empty() && system.world.keys.0.lock().unwrap().is_empty());
@@ -443,7 +452,8 @@ fn a_call_that_fails_is_not_tried_again_and_nothing_leaves() {
     let system = System::new("action-fails", "emit \"vx.a\", {a: 1}\nremember \"k\" for \"1d\"\ninvoke close(id: \"fail\")");
     let asked = system.waits(json!({}));
     let outcome = system.perform(&asked);
-    assert_eq!((outcome.done, outcome.made.as_deref(), outcome.answered), (false, Some("close"), None));
+    assert_eq!(came(&outcome), ("failed", Some((Went::Refused, Some(500)))));
+    assert!(outcome.answered.is_none() && outcome.not_remembered == ["k"]);
     assert!(outcome.error.as_deref().is_some_and(|e| e.contains("500") && !e.contains("nothing was made")), "{:?}", outcome.error);
     assert_eq!((outcome.sent.len(), outcome.not_sent), (0, vec!["vx.a".to_string()]));
     assert!(outcome.remembered.is_empty() && system.world.published.lock().unwrap().is_empty());
@@ -454,7 +464,7 @@ fn a_call_that_fails_is_not_tried_again_and_nothing_leaves() {
 fn an_answer_of_409_is_a_failed_action_that_was_made() {
     let system = System::new("action-409", "emit \"vx.a\", {a: 1}\ninvoke close(id: 1)\nrespond 409, {text: \"taken\"}");
     let outcome = system.perform(&*system.waits(json!({})));
-    assert_eq!((outcome.done, outcome.made.as_deref(), outcome.error.as_deref()), (false, Some("close"), None));
+    assert_eq!((came(&outcome), outcome.error.as_deref()), (("failed", Some((Went::Accepted, Some(200)))), None));
     assert_eq!(outcome.answered, Some((409, r#"{"text":"taken"}"#.to_string())));
     // the run ended: its message leaves, as an api flow's does
     assert_eq!(outcome.sent, vec!["vx.a".to_string()]);
@@ -474,8 +484,8 @@ fn messages_that_the_bus_does_not_confirm_are_published_again_with_the_same_ids(
     let asked = system.waits(json!({}));
     system.world.refusing.store(2, Ordering::SeqCst);
     let outcome = system.perform(&asked);
-    assert!(outcome.done, "{:?}", outcome.error);
-    assert_eq!((outcome.made, outcome.sent), (None, vec!["vx.a".to_string()]));
+    assert_eq!((came(&outcome), outcome.error), (("done", None), None));
+    assert_eq!(outcome.sent, vec!["vx.a".to_string()]);
     let once = (asked.id.clone(), vec!["vx.a".to_string()]);
     assert_eq!(*system.world.published.lock().unwrap(), vec![once; 3]);
     assert_eq!(*system.world.waited.lock().unwrap(), vec![1, 2]);
@@ -487,7 +497,7 @@ fn with_the_bus_away_the_act_is_made_and_the_outcome_says_what_did_not_leave() {
     let asked = system.waits(json!({}));
     system.world.refusing.store(usize::MAX, Ordering::SeqCst);
     let outcome = system.perform(&asked);
-    assert_eq!((outcome.done, outcome.made.as_deref()), (false, Some("close")));
+    assert_eq!(came(&outcome), ("failed", Some((Went::Accepted, Some(200)))));
     assert_eq!(outcome.error.as_deref(), Some("NATS unreachable"));
     assert_eq!((outcome.sent.len(), outcome.not_sent.len(), outcome.unconfirmed), (0, 0, vec!["vx.a".to_string()]));
     assert!(outcome.remembered.is_empty() && system.world.keys.0.lock().unwrap().is_empty());
@@ -502,7 +512,8 @@ fn files_changed_since_the_preview_run_nothing() {
     let asked = system.waits(json!({"ticket": 7}));
     fs::write(system.root.join("services/close.vjs"), "emit \"vx.other\", {a: 1}\n").unwrap();
     let outcome = system.perform(&asked);
-    assert_eq!((outcome.done, outcome.made, outcome.trace_id), (false, None, None));
+    assert_eq!((came(&outcome), &outcome.trace_id), (("failed", Some((Went::NotSent, None))), &None));
+    assert_eq!(outcome.not_remembered, vec!["close".to_string()]);
     assert_eq!(outcome.error.as_deref(), Some("the files have changed since this was asked: nothing was made"));
     assert_eq!(outcome.not_sent, vec!["vx.closed".to_string()]);
     assert_eq!((system.asked("POST"), system.world.published.lock().unwrap().len()), (0, 0));
@@ -515,7 +526,7 @@ fn a_run_that_does_not_go_as_its_preview_makes_nothing() {
     let mut asked = system.waits(json!({"ticket": 7}));
     asked.input = json!({"ticket": 8});
     let outcome = system.perform(&asked);
-    assert_eq!((outcome.done, outcome.made), (false, None));
+    assert_eq!(came(&outcome), ("failed", Some((Went::NotSent, None))));
     assert_eq!(outcome.error.as_deref(), Some("the run does not go as its preview went: nothing was made"));
     assert_eq!((system.asked("POST"), system.world.published.lock().unwrap().len()), (0, 0));
 }
@@ -568,7 +579,8 @@ struct Open {
 
 impl Open {
     /// The requests of one connection: a path under `/drop/` is taken, and the
-    /// connection closed without an answer; any other is answered.
+    /// connection closed without an answer; under `/half/`, with half of one;
+    /// under `/none/` and `/many/`, with what is none. Any other is answered.
     fn serve(&self, stream: &mut (impl std::io::Read + std::io::Write)) {
         let mut last = String::new();
         loop {
@@ -583,8 +595,16 @@ impl Open {
             }
             last = String::from_utf8_lossy(&head).lines().next().unwrap_or_default().to_string();
             self.heads.lock().unwrap().push(last.clone());
-            if last.contains("/drop/") {
-                return;
+            match () {
+                _ if last.contains("/drop/") => return,
+                _ if last.contains("/half/") => return stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{}").unwrap(),
+                _ if last.contains("/none/") => return stream.write_all(b"220 ready\r\n\r\n").unwrap(),
+                // more headers than an answer may have
+                _ if last.contains("/many/") => {
+                    let head = format!("HTTP/1.1 200 OK\r\n{}\r\n", "X-A: 1\r\n".repeat(200));
+                    return stream.write_all(head.as_bytes()).unwrap();
+                }
+                _ => {}
             }
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap();
             stream.flush().unwrap();
@@ -680,6 +700,153 @@ fn the_act_leaves_no_connection_open() {
     }
 }
 
+/// A tool whose act, a service that holds `declaration`, is caught or not.
+fn act_of(name: &str, declaration: &str, caught: bool) -> System {
+    let act = match caught {
+        true => "try:\n    invoke close(id: 7)\ncatch e:\n    x = e\nend\nrespond 200, {fine: true}\n",
+        false => "invoke close(id: 7)\n",
+    };
+    let close = format!("driver \"http-rpc\"\nMETHOD = \"POST\"\n{declaration}\n");
+    let root = workspace(name, &[("services/close.vjs", &close), ("flows/action_t.vjs", &format!("tool \"t\"\n{act}"))]);
+    System { stand: Stand::ok("{}"), root, world: Fake::default() }
+}
+
+/// What the call came to is noted where it is made: a tool that catches its
+/// failure and answers 200 hides none of it.
+#[test]
+fn what_the_call_came_to_is_in_the_outcome_caught_or_not() {
+    use crate::connectors::trust::testing::{file, serve_each, SERVER};
+    let status = |status: u16| Stand::new(move |_| Some((status, "{}".into())));
+    let (fails, lacks, mute) = (status(500), status(404), Stand::new(|_| None));
+    let open = open_systems().remove(0).1;
+    let tls = serve_each("127.0.0.1", SERVER, None, |_| {});
+    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let at = |url: &str| format!("URL = \"{url}/x/{{id}}\"\n");
+    let on = |path: &str| open.replace("PATH", path);
+    let rows = [
+        (on("act"), "done", "accepted", json!(200), ""),
+        (at(&lacks.url) + "ANSWERS = [200, 404]", "done", "accepted", json!(404), ""),
+        (at(&lacks.url), "failed", "refused", json!(404), "close: HTTP 404"),
+        (at(&fails.url), "failed", "refused", json!(500), "close: HTTP 500"),
+        (at(&mute.url) + "TIMEOUT_MS = 300", "unknown", "no answer", Value::Null, "close: timeout after 300 ms"),
+        (on("drop"), "unknown", "no answer", Value::Null, "close: network: "),
+        (on("half"), "unknown", "no answer", Value::Null, "close: network: "),
+        (on("none"), "unknown", "no answer", Value::Null, "close: network: "),
+        (on("many"), "unknown", "no answer", Value::Null, "close: "),
+        (at(&format!("http://127.0.0.1:{gone}")), "failed", "not sent", Value::Null, "close: network: "),
+        // the handshake fails: on a system that speaks no TLS, and on one of an unknown authority
+        (at(&fails.url.replace("http:", "https:")) + "TIMEOUT_MS = 300", "failed", "not sent", Value::Null, "close: network: "),
+        (at(&format!("https://localhost:{tls}")), "failed", "not sent", Value::Null, "close: network: "),
+        (at(&format!("https://localhost:{tls}")) + &format!("CA = \"{}\"", file("none.pem")), "failed", "not sent", Value::Null, "close: CA "),
+        (at("smtp://localhost"), "failed", "not sent", Value::Null, "close: "),
+        (at(&fails.url) + "HEADERS = {x: \"a\\nb\"}", "failed", "not sent", Value::Null, "close: "),
+    ];
+    let mut wrong = Vec::new();
+    for (n, (declaration, status, went, answered, why)) in rows.into_iter().enumerate() {
+        for caught in [false, true] {
+            let system = act_of(&format!("action-went-{n}-{caught}"), &declaration, caught);
+            let outcome = system.perform(&*system.waits(json!({}))).json();
+            let call = &outcome["call"];
+            let ran_well = caught || why.is_empty();
+            let holds = [
+                outcome["status"] == status,
+                call["service"] == "close" && call["went"] == went && call["status"] == answered,
+                call["error"].as_str().map(|e| e.starts_with(why)) == (!why.is_empty()).then_some(true),
+                // the tool's own answer, and its own error, are as they were
+                outcome["answered"]["status"] == if ran_well { json!(200) } else { Value::Null },
+                outcome["error"].is_null() == ran_well,
+                outcome["error"].as_str().is_some_and(|e| e.ends_with(": nothing was made")) == (!caught && went == "not sent"),
+            ];
+            if holds != [true; 6] {
+                wrong.push(format!("{n} {caught} {went}: {holds:?} {outcome}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The run ended well, the call was refused and a `catch` took it: what the
+/// card listed in that `try` did not leave, and the outcome is no `done`.
+#[test]
+fn an_outcome_is_done_when_all_that_the_card_lists_is() {
+    let src = "emit \"vx.before\", {a: 1}\nremember \"before\" for \"1d\"\ntry:\n    emit \"vx.closed\", {a: 2}\n    \
+               remember \"closed\" for \"1d\"\n    invoke close(id: event.id)\n    x = 1 / event.zero\ncatch e:\n    x = e\nend\n\
+               respond 200, {fine: true}";
+    let system = System::new("action-all", src);
+    // refused; and accepted, the run failing after it in the same `try`
+    for (args, went) in [(json!({"id": "fail", "zero": 1}), "refused"), (json!({"id": 1, "zero": 0}), "accepted")] {
+        let outcome = system.perform(&*system.waits(args)).json();
+        assert_eq!((&outcome["status"], &outcome["call"]["went"]), (&json!("failed"), &json!(went)), "{outcome}");
+        assert_eq!((&outcome["sent"], &outcome["not_sent"]), (&json!(["vx.before"]), &json!(["vx.closed"])), "{outcome}");
+        assert_eq!((&outcome["remembered"], &outcome["not_remembered"]), (&json!(["before"]), &json!(["closed"])), "{outcome}");
+        assert_eq!(outcome["error"], "a catch of the run dropped what its try sent and remembered", "{outcome}");
+        assert_eq!(outcome["answered"], json!({"status": 200, "body": "{\"fine\":true}"}));
+    }
+    let outcome = system.perform(&*system.waits(json!({"id": 1, "zero": 1}))).json();
+    assert_eq!((&outcome["status"], &outcome["error"]), (&json!("done"), &Value::Null), "{outcome}");
+    assert_eq!((&outcome["not_sent"], &outcome["not_remembered"]), (&json!([]), &json!([])), "{outcome}");
+}
+
+#[test]
+fn a_run_that_fails_after_its_call_says_that_it_was_made() {
+    let system = System::new("action-late", "emit \"vx.a\", {a: 1}\nremember \"k\" for \"1d\"\ninvoke close(id: 1)\nx = 1 / 0");
+    let outcome = system.perform(&*system.waits(json!({}))).json();
+    assert_eq!(outcome["status"], "failed", "{outcome}");
+    assert_eq!(outcome["call"], json!({"service": "close", "went": "accepted", "status": 200, "error": null}));
+    assert_eq!((&outcome["not_sent"], &outcome["not_remembered"]), (&json!(["vx.a"]), &json!(["k"])));
+    assert!(outcome["error"].as_str().is_some_and(|e| !e.contains("nothing was made")), "{outcome}");
+}
+
+/// A mark that the bucket does not take is tried again while the messages would
+/// be: written later it is there, and else the outcome names its key.
+#[test]
+fn a_mark_that_is_not_written_is_tried_again_for_30_seconds_in_all() {
+    let src = "emit \"vx.a\", {a: 1}\nremember \"one\" for \"1d\"\nremember event.key for \"1d\"\nremember \"three\" for \"1d\"\ninvoke close(id: 1)";
+    let system = System::new("action-marks", src);
+    let asked = system.waits(json!({"key": "two"}));
+    system.world.keys.1.store(2, Ordering::SeqCst);
+    let outcome = system.perform(&asked).json();
+    assert_eq!((&outcome["status"], &outcome["error"]), (&json!("done"), &Value::Null), "{outcome}");
+    assert_eq!((&outcome["remembered"], &outcome["not_remembered"]), (&json!(["one", "two", "three"]), &json!([])));
+    assert_eq!(*system.world.waited.lock().unwrap(), [1, 2]);
+
+    let asked = system.waits(json!({"key": "unwritable"}));
+    system.world.waited.lock().unwrap().clear();
+    // the messages take 3 s of the 30
+    system.world.refusing.store(2, Ordering::SeqCst);
+    let outcome = system.perform(&asked).json();
+    assert_eq!((&outcome["status"], &outcome["call"]["went"]), (&json!("failed"), &json!("accepted")), "{outcome}");
+    assert_eq!((&outcome["sent"], &outcome["error"]), (&json!(["vx.a"]), &json!("remember: the bucket is away")));
+    assert_eq!((&outcome["remembered"], &outcome["not_remembered"]), (&json!(["one"]), &json!(["unwritable", "three"])));
+    assert_eq!(*system.world.waited.lock().unwrap(), [1, 2, 1, 2, 4, 8, 12]);
+    assert_eq!(system.asked("POST"), 2);
+}
+
+/// What the URL of the service says of the arguments is known before it is
+/// called: a person is asked for no call that cannot be made.
+#[test]
+fn a_call_that_cannot_be_made_is_not_asked_for() {
+    let rows = [
+        ("id: 1, key: 2", "close: the argument key appears nowhere in its URL"),
+        ("key: 2, id: 1, URL: 3", "close: the argument URL has the name of a setting of the service"),
+        ("body: {a: 1}", "close: its URL names {id}, which is no argument and no setting of the service"),
+        ("id: null", "close: the argument id is null"),
+        ("id: \"..\"", "close: the argument id makes the path segment \"..\", which would move the call to another path"),
+    ];
+    for (n, (args, why)) in rows.into_iter().enumerate() {
+        let system = System::new(&format!("action-unfit-{n}"), &format!("emit \"vx.a\", {{a: 1}}\ninvoke close({args})"));
+        assert_eq!(system.answered(json!({})), (why.to_string(), true), "{args}");
+        assert_eq!(system.asked("POST"), 0);
+        // caught, it is one failure like another: the run goes on, and so does its action
+        let src = format!("try:\n    invoke close({args})\ncatch e:\n    emit \"vx.a\", {{service: e.service, why: e.error}}\nend\ninvoke close(id: 1)");
+        let system = System::new(&format!("action-unfit-caught-{n}"), &src);
+        let asked = system.waits(json!({}));
+        assert_eq!(asked.shown["sends"][0]["payload"], json!({"service": "close", "why": why}));
+        let outcome = system.perform(&asked).json();
+        assert_eq!((&outcome["status"], system.asked("POST")), (&json!("done"), 1), "{outcome}");
+    }
+}
+
 const THREE: &str = "emit \"vx.a\", {a: 1}\nemit \"vx.b\", {a: 2}\nemit \"vx.c\", {a: 3}\nremember \"k\" for \"1d\"";
 
 #[test]
@@ -689,9 +856,9 @@ fn a_message_refused_for_now_is_sent_again_alone_and_one_refused_for_good_is_not
     system.world.refused.lock().unwrap().extend([vec![("vx.b", false), ("vx.c", true)], vec![("vx.b", false)]]);
     let outcome = system.perform(&asked);
     assert_eq!(outcome.sent, ["vx.a", "vx.b"]);
-    assert_eq!((outcome.not_sent, outcome.unconfirmed.len()), (vec!["vx.c".to_string()], 0));
+    assert_eq!((&outcome.not_sent, outcome.unconfirmed.len()), (&vec!["vx.c".to_string()], 0));
     assert_eq!(outcome.error.as_deref(), Some("publish vx.c: refused, which no later try changes"));
-    assert!(!outcome.done && outcome.remembered.is_empty());
+    assert!(came(&outcome) == ("failed", None) && outcome.remembered.is_empty());
     let tried: Vec<Vec<String>> = system.world.published.lock().unwrap().iter().map(|(_, s)| s.clone()).collect();
     assert_eq!(tried, [vec!["vx.a", "vx.b", "vx.c"], vec!["vx.b"], vec!["vx.b"]]);
     assert_eq!(*system.world.waited.lock().unwrap(), [1, 2]);
@@ -715,8 +882,8 @@ fn a_message_refused_from_the_first_try_is_not_sent() {
     let asked = system.waits(json!({}));
     system.world.refused.lock().unwrap().extend(vec![vec![("vx.a", false)]; 9]);
     let outcome = system.perform(&asked);
-    assert_eq!((outcome.sent, outcome.not_sent), (vec!["vx.b".to_string(), "vx.c".to_string()], vec!["vx.a".to_string()]));
-    assert!(outcome.unconfirmed.is_empty() && !outcome.done);
+    assert_eq!((&outcome.sent, &outcome.not_sent), (&vec!["vx.b".to_string(), "vx.c".to_string()], &vec!["vx.a".to_string()]));
+    assert!(outcome.unconfirmed.is_empty() && came(&outcome) == ("failed", None));
 }
 
 /// The record of the last action's run, as text.
@@ -728,7 +895,7 @@ fn record(system: &System) -> String {
 fn a_run_that_failed_marks_nothing() {
     let system = System::new("action-unmarked", "remember \"k\" for \"1d\"\ninvoke close(id: \"fail\")");
     let outcome = system.perform(&*system.waits(json!({})));
-    assert!(!outcome.done && outcome.remembered.is_empty());
+    assert!(outcome.status() == "failed" && outcome.remembered.is_empty());
     assert!(system.world.keys.0.lock().unwrap().is_empty());
 }
 
@@ -737,7 +904,7 @@ fn a_mark_not_written_and_a_message_not_sent_are_on_the_record_of_the_run() {
     let system = System::new("action-mark-away", "remember \"unwritable\" for \"1d\"\ninvoke close(id: 1)");
     let outcome = system.perform(&*system.waits(json!({})));
     assert_eq!(outcome.error.as_deref(), Some("remember: the bucket is away"));
-    assert!(outcome.done && outcome.remembered.is_empty());
+    assert!(outcome.status() == "failed" && outcome.remembered.is_empty());
     assert!(record(&system).contains("vejas.remember.error"), "{}", record(&system));
     let system = System::new("action-unsent", "emit \"vx.a\", {a: 1}");
     let asked = system.waits(json!({}));

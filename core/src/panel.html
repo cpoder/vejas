@@ -3027,12 +3027,18 @@ async function decideProposal(id, action, sha) {
 
 // (end of the review page)
 
+// What became of the call of an action, from its outcome.
+function callSays({went, status}) {
+  if (went === 'not sent') return 'was not called';
+  return went === 'no answer' ? 'was called and gave no answer: whether it was made is not known' : `was called and answered ${status}`;
+}
+
 // The words of an approval that was taken: what the runtime says when it did
 // not apply it, else whether the unit of the file it changed runs.
 async function approvedSays({outcome, proposal}) {
   if (proposal?.kind === 'action') {
-    const {status, made, error} = proposal.outcome || {};
-    return `Approved. ${proposal.tool}: ${status}, ${made ? `${made} was called` : 'nothing was called'}.${error ? ` ${error}` : ''}`;
+    const {status, call, error} = proposal.outcome || {};
+    return `Approved. ${proposal.tool}: ${status}${call ? `, ${call.service} ${callSays(call)}` : ''}.${error ? ` ${error}` : ''}`;
   }
   if (outcome && !/^applied\b/.test(outcome)) return outcome;
   const rel = String(proposal?.payload?.file || ''), [, kind] = /(?:^|\/)(flow|connector)s\//.exec(rel) || [];

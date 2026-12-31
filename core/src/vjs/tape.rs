@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 use vejas_connector::hold::Pace;
 
 use super::{ctx_of, exec_block, start, tool_calls_max, Calls, Ctx, Declared, Engine, Program};
-use crate::connectors::answer::Failure;
+use crate::connectors::answer::{self, Failure};
 use crate::tool_reach::Snapshot;
 
 const DIFFERS: &str = "the run does not go as its preview went";
@@ -74,7 +74,7 @@ fn millis(time: Duration) -> u64 {
 fn failure_json(f: &Failure) -> Value {
     let hold = f.hold.as_ref().map(|p| json!({"attempts": p.attempts, "delay_ms": millis(p.delay), "max_ms": millis(p.max)}));
     json!({
-        "error": f.error, "service": f.service, "status": f.status, "retry": f.retry,
+        "error": f.error, "service": f.service, "status": f.status, "left": f.left, "retry": f.retry,
         "timed_out": f.timed_out, "attempts": f.attempts, "delay_ms": millis(f.delay), "hold": hold,
     })
 }
@@ -92,6 +92,7 @@ fn failure_of(doc: &Value) -> Option<Failure> {
             Value::Null => None,
             status => Some(u16::try_from(status.as_u64()?).ok()?),
         },
+        left: doc["left"].as_bool()?,
         retry: doc["retry"].as_bool()?,
         timed_out: doc["timed_out"].as_bool()?,
         attempts: doc["attempts"].as_i64()?,
@@ -137,15 +138,18 @@ pub(crate) struct Acting {
     pub(super) expected: Option<String>,
     /// The call a preview stopped at, or the one an action made.
     pub(super) act: Option<Call>,
+    /// What the call of an action gave: the status that its service took, or
+    /// its failure.
+    pub(super) gave: Option<Result<u16, Failure>>,
 }
 
 impl Acting {
     pub(crate) fn preview() -> Acting {
-        Acting { tape: VecDeque::new(), went: Went::new(), expected: None, act: None }
+        Acting { tape: VecDeque::new(), went: Went::new(), expected: None, act: None, gave: None }
     }
 
     pub(crate) fn action(tape: Vec<Taken>, went: String) -> Acting {
-        Acting { tape: tape.into(), went: Went::new(), expected: Some(went), act: None }
+        Acting { tape: tape.into(), went: Went::new(), expected: Some(went), act: None, gave: None }
     }
 
     /// Whether an action has taken its whole tape and gone as its preview.
@@ -175,6 +179,11 @@ impl Engine {
     pub(crate) fn act(&self) -> Option<&Call> {
         self.acting.as_ref().and_then(|acting| acting.act.as_ref())
     }
+    /// What the call of an action gave, whether a `catch` took it or not: the
+    /// status that its service took, or its failure. None: it was not made.
+    pub(crate) fn gave(&self) -> Option<&Result<u16, Failure>> {
+        self.acting.as_ref().and_then(|acting| acting.gave.as_ref())
+    }
     /// What the preview took from outside.
     pub(crate) fn take_tape(&mut self) -> Vec<Taken> {
         self.acting.as_mut().map(|acting| std::mem::take(&mut acting.tape).into()).unwrap_or_default()
@@ -195,10 +204,16 @@ impl Engine {
         args: &Map<String, Value>,
         hop: Option<&crate::trace::Hop>,
     ) -> Result<Map<String, Value>, String> {
-        if let Some(what) = self.writing.filter(|_| !declared.reads) {
-            return Err(self.meter.refuse(format!(
-                "{name} acts, and is called in the values of this {what}: call it on a line of its own, after every emit and every remember"
-            )));
+        if !declared.reads {
+            if let Some(what) = self.writing {
+                return Err(self.meter.refuse(format!(
+                    "{name} acts, and is called in the values of this {what}: call it on a line of its own, after every emit and every remember"
+                )));
+            }
+            // a call that cannot be made is not the act: it fails in both runs
+            if let Err(failure) = answer::callable(name, &declared.config, args) {
+                return self.taken(Err(failure));
+            }
         }
         let kind = if declared.reads { "read" } else { "act" };
         self.holds().went.part(kind, &[piece(resolved), piece(args)]);
@@ -223,10 +238,13 @@ impl Engine {
                 if !self.holds().as_previewed() {
                     return Err(self.meter.refuse(DIFFERS.to_string()));
                 }
-                // from here, whatever the call gives, the run has acted
+                // from here, whatever the call gives, the run has acted; what
+                // it gives is noted here, where no `catch` hides it
                 self.calls = Calls::Acts { left, acted: true };
                 self.holds().act = Some(call());
                 let answer = self.reach(name, declared, args, hop, true);
+                let status = |answer: &Map<String, Value>| answer["status"].as_u64().and_then(|s| u16::try_from(s).ok()).unwrap_or(0);
+                self.holds().gave = Some(answer.as_ref().map(status).map_err(Failure::clone));
                 self.taken(answer)
             }
             Calls::Acts { left, acted: true } => {
@@ -299,13 +317,14 @@ mod tests {
             error: "crm:get: HTTP 503".into(),
             service: "crm:get".into(),
             status: Some(503),
+            left: true,
             retry: true,
             timed_out: true,
             attempts: 7,
             delay: Duration::from_millis(1500),
             hold: Some(Pace { attempts: 3, delay: Duration::from_millis(20), max: Duration::from_secs(60), health: None }),
         };
-        let bare = Failure { status: None, hold: None, ..failure.clone() };
+        let bare = Failure { status: None, left: false, hold: None, ..failure.clone() };
         let tape = vec![
             Taken::Answer { call: call.clone(), at: 1_800_000_000, answer: Ok(args) },
             Taken::Answer { call: call.clone(), at: 1, answer: Err(failure) },
