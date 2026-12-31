@@ -596,8 +596,9 @@ whichever limit comes first, oldest out first.
 
 The limits are applied to the stream at each start, so a change holds from
 the next restart; in a cluster, give every instance the same values. The
-stream starts with one replica. Raise it with `nats stream edit`: the runtime
-changes only the three limits and keeps everything else you set.
+stream is made with `VEJAS_REPLICAS` copies. Raise one that exists with fewer
+with `nats stream edit`: the runtime changes only the three limits and keeps
+everything else you set.
 
 **What it costs NATS.** One subject per trace kept, which the server indexes
 in memory. Measured on NATS 2.10 and 2.15 with 100 000 hops kept, that is

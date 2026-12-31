@@ -74,6 +74,18 @@ impl Names {
         }
     }
 
+    /// Whether `stream` is one that this deployment keeps: its own, that of a
+    /// bucket or object store of its, or one of its records under its own
+    /// name.
+    pub fn keeps(&self, stream: &str) -> bool {
+        let buckets = [&self.leases, &self.offsets, &self.versions, &self.proposals, &self.runs];
+        let records = [Record::Letters, Record::Audit, Record::Traces, Record::PublicTraces];
+        stream == self.stream
+            || stream.strip_prefix("KV_").is_some_and(|b| buckets.iter().any(|own| *own == b) || b.starts_with(&self.seen))
+            || stream.strip_prefix("OBJ_") == Some(self.detect_state.as_str())
+            || records.iter().any(|record| stream == format!("{}_{}", self.stream, record.ends().0))
+    }
+
     /// The subjects under which this deployment's records are read: those of
     /// its root. A deployment of the default stream with another root reads
     /// those of the default root beside them, where its stream holds them too.
@@ -190,6 +202,33 @@ pub fn stream_of(js: &bus::JetStream, record: Record) -> Result<&'static str, St
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn a_deployment_keeps_its_own_streams_and_no_other_ones() {
+        let own = [
+            "A",
+            "KV_A_LEASES",
+            "KV_A_OFFSETS",
+            "KV_A_VERSIONS",
+            "KV_A_PROPOSALS",
+            "KV_A_RUNS",
+            "KV_A_SEEN_orders",
+            "OBJ_A_DETECT_STATE",
+            "A_DLQ",
+            "A_AUDIT",
+            "A_TRACES",
+            "A_TRACES_PUBLIC",
+        ];
+        let (a, b) = (Names::new("A", "a"), Names::new("A_B", "b"));
+        for stream in own {
+            assert!(a.keeps(stream), "{stream}");
+            assert!(!b.keeps(stream), "{stream}");
+            assert!(!a.keeps(&stream.replacen('A', "A_B", 1)), "{stream}");
+        }
+        for stream in ["KV_A_OTHER", "OBJ_A_LEASES", "A_LEASES", "VEJAS_DLQ"] {
+            assert!(!a.keeps(stream), "{stream}");
+        }
+    }
 
     #[test]
     fn the_default_names() {
