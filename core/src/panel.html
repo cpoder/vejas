@@ -1066,11 +1066,12 @@ function outcomeSays(p) {
       : p.status === 'done' ? 'Done.' : `It ${p.status === 'failed' ? 'failed' : p.status}.`);
   }
   const {call} = o, list = name => o[name] || [];
-  // the call's error without what the sentence has said: the service's name
-  // and the status, at its head
+  // the call's error without what the sentence has said: the service's name,
+  // with its package or without, and the status, at its head
   const bare = text => {
     let t = String(text || '');
-    if (t.startsWith(call.service + ': ')) t = t.slice(call.service.length + 2);
+    const named = [call.service, call.service.slice(call.service.indexOf(':') + 1)].find(n => t.startsWith(n + ': '));
+    if (named) t = t.slice(named.length + 2);
     return call.status ? t.replace(new RegExp(`^HTTP ${Number(call.status)}(?!\\d)(: )?`), '') : t;
   };
   const through = list('sent').length + list('unconfirmed').length + list('remembered').length;
@@ -3217,7 +3218,7 @@ function paintActions(body) {
       }
     }
     // the same state, said the same, is left alone
-    const key = `${state} ${p.status} ${JSON.stringify(p.outcome || (state === 'pending' ? '' : p.reason) || '')}`;
+    const key = `${state} ${p.status} ${p.decided_by || ''} ${JSON.stringify(p.outcome || (state === 'pending' ? '' : p.reason) || '')}`;
     if (card.dataset.said === key) continue;
     const was = card.dataset.state;
     card.dataset.said = key;
@@ -3334,6 +3335,9 @@ function askApprove(b, ev) {
       : `<p><code>${rawHtml(CONFIRM.file)}</code>, ${esc(CONFIRM.kind)}, proposal <code>${esc(CONFIRM.id)}</code>: ${plural(CONFIRM.added, 'line')} added, ${CONFIRM.removed} removed.</p>`}
     <div class="acts"><button class="btn small primary" type="button" data-act="approve-confirm" disabled>${action ? 'Do it once' : 'Approve it'}</button><button class="btn small quiet" type="button" data-act="approve-cancel">Cancel</button></div>`;
   el.hidden = false;
+  // opened by a key, an action's confirmation takes the focus, so that its
+  // buttons come next
+  if (action && ev.detail === 0) { el.tabIndex = -1; el.focus(); }
   // it takes a click in its second second, not the one that opened it
   const opened = CONFIRM;
   setTimeout(() => { const go = $('[data-act="approve-confirm"]', el); if (go && CONFIRM === opened) go.disabled = false; }, SETTLE_MS);
@@ -3349,9 +3353,14 @@ function confirmAction(p) {
     <p class="muted">Proposal <code>${esc(p.id)}</code></p>`;
 }
 function closeConfirm() {
+  const was = CONFIRM;
   CONFIRM = null;
   const el = $('#confirm');
-  if (el) { el.hidden = true; el.innerHTML = ''; }
+  if (!el) return;
+  // the focus goes back to the action's Approve, where it came from
+  const back = was && was.kind === 'action' && el.contains && el.contains(document.activeElement);
+  el.hidden = true; el.innerHTML = '';
+  if (back) { const b = $$('[data-act="approve-ask"]').find(x => x.dataset.id === was.id); if (b) b.focus(); }
 }
 // Approve, second step: what the confirmation names, and nothing else.
 function confirmApprove(ev) {
