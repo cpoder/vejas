@@ -18,6 +18,16 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   a `Transfer-Encoding` other than `chunked`, and puts no text of a request in a
   header of its answers.
 
+### Added
+
+- **Named clients of the API flows.** `VEJAS_API_CLIENTS_FILE`, optional, names
+  each client with the SHA-256 of its keys and the routes it may call. With it,
+  `/api/…` asks every request for a credential, and a client's key opens its own
+  routes and nothing else. The flow reads `request.caller`, the trace of a run
+  holds `vejas.caller`, and `POST /reload` reads the file again. See
+  [who may call](https://vejas.dev/docs/guides/expose-an-api.html#who-may-call)
+  and ADR-0049.
+
 ### Fixed
 
 - **A source whose file is renamed goes on where it stopped**: the offsets and

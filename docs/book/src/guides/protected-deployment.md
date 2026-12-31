@@ -14,7 +14,7 @@ that knows `VEJAS_READ_TOKEN`: an older one ignores it, and the reads are open.
 | It does | It does not |
 |---|---|
 | encrypt what goes between a client and the site | encrypt what goes between the containers of the machine |
-| ask a credential for each read and each write | know users or roles: each credential is one shared value |
+| ask a credential for each read and each write | know users or roles: a credential is a shared value |
 | keep the panel, the reads, the writes and `/mcp` to the addresses you list | limit how often one address asks |
 | keep the bus off the network, behind a password | protect from who administers the machine, who reads `.env` |
 | encrypt what the bus writes on its disk | back anything up |
@@ -120,7 +120,9 @@ curl -s -o /dev/null -w '%{http_code}\n' $SITE/healthz
 
 An API flow asks for the read token: `401` without it, `200` with it.
 The read token opens the API flows and, from a listed address, the reads too,
-so give it only to clients that may have both.
+so give it only to clients that may have both. To give each client of the API a
+key of its own, for its own routes only, see
+[who may call](expose-an-api.md#who-may-call).
 
 ```bash
 curl -s -o /dev/null -w '%{http_code}\n' $SITE/api/status

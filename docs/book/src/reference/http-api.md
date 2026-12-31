@@ -12,6 +12,13 @@ and `HEAD` but `/healthz`, `/` and `/panel` asks for `Authorization: Bearer` wit
 `VEJAS_READ_TOKEN` or `VEJAS_TOKEN`, or for the approval token. Without one the
 answer is `401`, with `WWW-Authenticate: Bearer realm="vejas-reads"`.
 
+With `VEJAS_API_CLIENTS_FILE` set (ADR-0049), `/api/…` asks every request for a
+credential: a [client's key](../guides/expose-an-api.md#who-may-call) on its own
+routes, `VEJAS_TOKEN`, or, for a `GET` flow that writes nothing, the read token or
+the approval token. Without one the answer is `401`, with
+`WWW-Authenticate: Bearer realm="vejas-api"`; a client on another's route gets
+`403`. A client's key opens nothing else.
+
 A route that reads a JSON body answers 400, with the reason, to one that is
 not JSON, is cut, too long or too slow. An empty body is no body. Time travel
 and the canary need `candidate`, a golden case `flow` and `seq`.
@@ -44,6 +51,7 @@ is given as its start.
 |---|---|---|
 | `Authorization: Bearer <token>` | every mutating route, and `/mcp` | Write protection, when `VEJAS_TOKEN` is set. `/mcp` takes `VEJAS_TOKEN` or `VEJAS_AGENT_TOKEN`, and in governed mode `VEJAS_AGENT_TOKEN` alone. |
 | `Authorization: Bearer <token>` | every `GET` and `HEAD` but `/healthz`, `/` and `/panel`, when `VEJAS_READ_TOKEN` is set | Read protection: `VEJAS_READ_TOKEN` or `VEJAS_TOKEN`. `X-Approval-Token` with the approval token reads too. |
+| `Authorization: Bearer <key>` | `/api/…`, when `VEJAS_API_CLIENTS_FILE` is set | A client of the API flows (ADR-0049). |
 | `X-Approval-Token: <token>` | `/proposals/{id}/approve\|reject`; in governed mode `/dlq/replay\|purge`, `/units/start`, `/hold/release\|probe`, `/connectors/test` | The human approval credential, distinct from `VEJAS_TOKEN` (ADR-0024). |
 | `X-Vejas-Actor: <id>` | any mutating route | *Optional.* Records **who** made the change in the audit trail, on a request that also carries `Authorization: Bearer <VEJAS_TOKEN>`, the credential the enterprise auth proxy holds; it sets the header after authenticating a user (ADR-0030, ADR-0045 point 6). Without that credential, or without the header, the actor is `panel`. Trimmed, capped at 128 chars. |
 
@@ -128,7 +136,7 @@ read the versions yet answers 503 with `Retry-After: 1` and
 | `GET /preview?file=<path>` | Run a flow against its fixture without publishing. |
 | `POST /flows/new` · `POST /connectors/new` | Create from the panel/agent. The agent program has 5 minutes to answer: past them it is stopped with all it started, and the answer (422) says so. Refused (409) while a file that changed on the disk waits for a reload, before the agent is asked. A file that changes while the program is at work makes no reload: the new file is written and does not run, and `not_running` names the units that wait. Else the answer says `not_running` or `starting` as any write does. |
 | `POST /connectors/test` | Connector probe: reaches the system with the real secrets, and some probes act there (an `http-out` probe POSTs its `TEST_BODY`, an exec probe runs its `CMD`). In governed mode it wants `X-Approval-Token`. |
-| `POST /reload` | Reload units after a change of files on the disk. A unit runs the text that the start of the runtime, or the last reload that took its file, read, and whatever starts it again (a secret set, a version written, a restart) keeps that text. A service, and what a flow answers over `api` or `tool`, are read at each call. |
+| `POST /reload` | With `VEJAS_API_CLIENTS_FILE` set, reads that file again too, and answers `api_clients`: `{"clients": 2}`, or `{"kept": true, "why": "..."}` when the file is wrong. Reload units after a change of files on the disk. A unit runs the text that the start of the runtime, or the last reload that took its file, read, and whatever starts it again (a secret set, a version written, a restart) keeps that text. A service, and what a flow answers over `api` or `tool`, are read at each call. |
 
 ## Failure handling
 
