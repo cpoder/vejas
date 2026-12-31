@@ -222,7 +222,6 @@ pub(crate) enum Why {
 impl Why {
     /// Whether the signature had held: only then may the sentence be told to who
     /// sent the token.
-    #[allow(dead_code)] // the door of `/api/...` asks it
     pub(crate) fn signed(&self) -> bool {
         use Why::*;
         match self {

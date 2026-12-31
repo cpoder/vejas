@@ -412,16 +412,17 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
     let actor = header_actor(&request, "panel");
     // ── HTTP API surface: flows declared `api "VERB /path"`, served under /api/ ──
     let who = clients.as_deref().map(|clients| presented(clients, &request));
+    let refused = who.as_ref().and_then(|who| who.refused);
     // the same answer whether or not a route is there
     if who.as_ref().is_some_and(|who| !who.known()) {
-        return api_unauthorized(request);
+        return api_unauthorized(request, refused);
     }
     if path_only == "/api/openapi.json" {
         let only = match who.as_ref().map(|who| (who, api_door(who, None, !is_read_method(&method)))) {
             None => None,
             // a client reads of its own routes only
             Some((who, ApiDoor::Open(caller))) => caller.and(who.client),
-            Some(_) => return api_unauthorized(request),
+            Some(_) => return api_unauthorized(request, refused),
         };
         return match openapi_json(&root, only) {
             Ok(doc) => respond(request, 200, doc.to_string(), "application/json"),
@@ -442,7 +443,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 let caller = match who.as_ref().map(|who| api_door(who, Some(&declared), !is_read_method(&method) || emitting_read)) {
                     None => None,
                     Some(ApiDoor::Open(caller)) => Some(caller),
-                    Some(ApiDoor::Unknown) => return api_unauthorized(request),
+                    Some(ApiDoor::Unknown) => return api_unauthorized(request, refused),
                     Some(ApiDoor::NotYours) => {
                         let why = json!({"error": "this route is not one of this client's", "route": declared});
                         return respond(request, 403, why.to_string(), "application/json");
@@ -496,7 +497,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 answer(request, code, out, "application/json")
             }
             Ok(None) if who.as_ref().is_some_and(|who| api_door(who, None, !is_read_method(&method)) == ApiDoor::Unknown) => {
-                api_unauthorized(request)
+                api_unauthorized(request, refused)
             }
             Ok(None) => respond(
                 request,

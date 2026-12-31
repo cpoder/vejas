@@ -3,9 +3,10 @@
 use super::*;
 use serde_json::value::RawValue;
 
-use crate::jwt::Claims;
+use crate::jwt::{Claims, Why};
 use crate::members::Members;
-use crate::tokens::{Source, Tokens};
+use crate::refusals::Refusals;
+use crate::tokens::{Judged, Source, Tokens};
 
 /// The actor to attribute a mutation to in the audit trail (ADR-0030): the
 /// `X-Vejas-Actor` header, on a request that also carries `VEJAS_TOKEN`, the
@@ -1187,13 +1188,11 @@ impl Clients {
     }
 
     /// The provider of `@tokens`: none without it.
-    #[allow(dead_code)] // the door of `/api/...` asks it
     pub(crate) fn tokens(&self) -> Option<&Arc<Tokens>> {
         self.tokens.as_ref()
     }
 
     /// The first client of the file whose `token` the claims hold.
-    #[allow(dead_code)] // the door of `/api/...` asks it
     pub(crate) fn client_of_claims(&self, claims: &Claims) -> Option<&Client> {
         self.clients.iter().find(|client| claims.hold(&client.token))
     }
@@ -1263,6 +1262,7 @@ pub(crate) fn api_token_keys_look_if_due() {
     if let Some(tokens) = api_clients().and_then(|c| c.tokens.clone()) {
         tokens.look_if_due();
     }
+    say_refused_tokens(&mut refused_tokens());
 }
 
 /// The last reading that gave the provider's keys, in seconds since 1970, for
@@ -1340,6 +1340,8 @@ pub(crate) struct Presented<'a> {
     pub(crate) write: bool,
     pub(crate) read: bool,
     pub(crate) approves: bool,
+    /// Why no client was named, when a request says it.
+    pub(crate) refused: Option<TokenRefused>,
 }
 
 impl Presented<'_> {
@@ -1348,9 +1350,60 @@ impl Presented<'_> {
     }
 }
 
+/// Why the token of a request, or the want of keys to judge it by, names no
+/// client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TokenRefused {
+    NoKeys,
+    Token(Why),
+    /// The token holds and no client of the file has its claims.
+    NoClient,
+}
+
+impl std::fmt::Display for TokenRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TokenRefused::NoKeys => f.write_str("the keys of the identity provider are not here yet"),
+            TokenRefused::Token(why) => why.fmt(f),
+            TokenRefused::NoClient => f.write_str("no client of this API has its claims"),
+        }
+    }
+}
+
+/// The client that a request's bearer texts name. Each is tried as a key; when
+/// none is one, the first with two dots is judged as a token of the provider of
+/// `@tokens`, if the file has one. It may wait for the provider's keys.
+fn client_named<'a, 'b>(
+    clients: &'a Clients,
+    bearers: impl Iterator<Item = &'b str>,
+) -> Result<Option<&'a Client>, TokenRefused> {
+    let mut token = None;
+    for bearer in bearers {
+        if let Some(client) = clients.client_of(bearer) {
+            return Ok(Some(client));
+        }
+        if token.is_none() && bearer.matches('.').count() == 2 {
+            token = Some(bearer);
+        }
+    }
+    let Some((tokens, token)) = clients.tokens().zip(token) else {
+        return Ok(None);
+    };
+    match tokens.judge(token) {
+        Judged::Claims(claims) => clients.client_of_claims(&claims).map(Some).ok_or(TokenRefused::NoClient),
+        Judged::Refused(why) => Err(TokenRefused::Token(why)),
+        Judged::NoKeys => Err(TokenRefused::NoKeys),
+    }
+}
+
 pub(crate) fn presented<'a>(clients: &'a Clients, request: &tiny_http::Request) -> Presented<'a> {
+    let (client, refused) = match client_named(clients, bearers(request)) {
+        Ok(client) => (client, None),
+        Err(why) => (None, Some(why)),
+    };
     Presented {
-        client: bearers(request).find_map(|token| clients.client_of(token)),
+        client,
+        refused,
         write: write_token().is_some_and(|t| bearer_authorized(request, &t)),
         read: read_token().is_some_and(|t| bearer_authorized(request, &t)),
         approves: approval_authorized(request),
@@ -1390,13 +1443,53 @@ pub(crate) fn api_door<'a>(who: &Presented<'a>, route: Option<&str>, writes: boo
 /// The `WWW-Authenticate` of a request to `/api/...` with no known credential.
 const API_CHALLENGE: &str = "Bearer realm=\"vejas-api\"";
 
-pub(crate) fn api_unauthorized(request: tiny_http::Request) {
-    let header = |name: &[u8], value: &str| tiny_http::Header::from_bytes(name, value.as_bytes()).ok();
-    let mut answer = tiny_http::Response::from_string(
-        "unauthorized: this API takes a credential, sent as a bearer token in the Authorization header",
-    )
-    .with_status_code(401);
-    for h in [header(b"Content-Type", "text/plain"), header(b"WWW-Authenticate", API_CHALLENGE)].into_iter().flatten() {
+/// The answer to a request to `/api/...` that no credential opens: its status,
+/// its text, and the header that says what to do. Why a token is refused is
+/// told only when its signature held.
+fn api_refusal(refused: Option<TokenRefused>) -> (u16, String, &'static str, String) {
+    let said = match refused {
+        Some(why @ TokenRefused::NoKeys) => return (503, why.to_string(), "Retry-After", "10".into()),
+        Some(TokenRefused::Token(why)) if !why.signed() => ", error=\"invalid_token\"".into(),
+        Some(why) => format!(", error=\"invalid_token\", error_description=\"{why}\""),
+        None => String::new(),
+    };
+    let text = "unauthorized: this API takes a credential, sent as a bearer token in the Authorization header";
+    (401, text.into(), "WWW-Authenticate", format!("{API_CHALLENGE}{said}"))
+}
+
+/// The refused tokens that no line has said yet, by reason.
+type RefusedTokens = BTreeMap<String, Refusals<()>>;
+
+static REFUSED_TOKENS: std::sync::Mutex<RefusedTokens> = std::sync::Mutex::new(BTreeMap::new());
+
+fn refused_tokens() -> std::sync::MutexGuard<'static, RefusedTokens> {
+    REFUSED_TOKENS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The lines that are due: for each reason, one a minute at most.
+fn refused_token_lines(refused: &mut RefusedTokens, now: std::time::Instant) -> Vec<String> {
+    let line = |(why, r): (&String, &mut Refusals<()>)| {
+        r.due(now).map(|count| format!("[vejas] api tokens: {count} refused: {why}"))
+    };
+    refused.iter_mut().filter_map(line).collect()
+}
+
+fn say_refused_tokens(refused: &mut RefusedTokens) {
+    for line in refused_token_lines(refused, std::time::Instant::now()) {
+        eprintln!("{line}");
+    }
+}
+
+pub(crate) fn api_unauthorized(request: tiny_http::Request, refused: Option<TokenRefused>) {
+    if let Some(why) = refused {
+        let mut by_reason = refused_tokens();
+        by_reason.entry(why.to_string()).or_default().count += 1;
+        say_refused_tokens(&mut by_reason);
+    }
+    let (status, text, name, value) = api_refusal(refused);
+    let header = |name: &str, value: &str| tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()).ok();
+    let mut answer = tiny_http::Response::from_string(text).with_status_code(status);
+    for h in [header("Content-Type", "text/plain"), header(name, &value)].into_iter().flatten() {
         answer = answer.with_header(h);
     }
     let _ = request.respond(answer);
@@ -1405,6 +1498,8 @@ pub(crate) fn api_unauthorized(request: tiny_http::Request) {
 #[cfg(test)]
 mod api_clients_tests {
     use super::*;
+    use crate::tokens::tests::{set, token_with, ISSUER};
+    use std::time::Duration;
 
     fn hash(key: &str) -> String {
         review::sha256_hex(key)
@@ -1666,7 +1761,7 @@ mod api_clients_tests {
     fn the_door_of_the_api() {
         let clients = two_clients();
         let crm = clients.client_of("crm-key");
-        let with = |client, write, read, approves| Presented { client, write, read, approves };
+        let with = |client, write, read, approves| Presented { client, write, read, approves, refused: None };
         let credentials = [
             ("none", with(None, false, false, false)),
             ("client", with(crm, false, false, false)),
@@ -1724,5 +1819,152 @@ mod api_clients_tests {
         assert_eq!(lines.len(), 11);
         assert_eq!(lines[0], "[vejas] api client crm has a route that no flow declares, GET /r1");
         assert_eq!(lines[10], "[vejas] api clients: 2 more routes that no flow declares");
+    }
+
+    /// Two clients by claims, one of them by a key too, and the keys of their
+    /// provider in the file `name`: there, or not there yet.
+    fn token_clients(name: &str, there: bool) -> Clients {
+        let keys = std::env::temp_dir().join(format!("vejas-door-{}-{name}.json", std::process::id()));
+        if there {
+            std::fs::write(&keys, set(&["k1"])).unwrap();
+        }
+        let text = json!({
+            "@tokens": {"issuer": ISSUER, "audience": "vejas", "keys": keys},
+            "crm": {"keys": [hash("crm-key")], "token": {"azp": "crm"}, "routes": ["GET /orders/*"]},
+            "shop": {"token": {"azp": "shop"}, "routes": ["GET /stock"]},
+        });
+        let clients = Clients::parse(text.to_string().as_bytes(), &[]).unwrap_or_else(|e| panic!("{e}"));
+        if there {
+            let tokens = clients.tokens().unwrap();
+            tokens.read_now();
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while tokens.keys_read().is_none() {
+                assert!(std::time::Instant::now() < deadline, "the keys were never read");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let _ = std::fs::remove_file(&keys);
+        }
+        clients
+    }
+
+    fn named_by<'a>(clients: &'a Clients, bearers: &[&str]) -> Result<Option<&'a str>, TokenRefused> {
+        client_named(clients, bearers.iter().copied()).map(|c| c.map(|c| c.name.as_str()))
+    }
+
+    fn token_of(azp: &str, left: i64) -> String {
+        token_with("k1", left, json!({"azp": azp}))
+    }
+
+    #[test]
+    fn a_token_names_the_client_that_its_claims_are() {
+        let clients = token_clients("named", true);
+        let (crm, shop, old) = (token_of("crm", 600), token_of("shop", 600), token_of("shop", -600));
+        let expired = Err(TokenRefused::Token(Why::Expired));
+        assert_eq!(named_by(&clients, &[&crm]), Ok(Some("crm")));
+        assert_eq!(named_by(&clients, &[&shop]), Ok(Some("shop")));
+        assert_eq!(named_by(&clients, &[&old]), expired);
+        assert_eq!(named_by(&clients, &[&token_of("other", 600)]), Err(TokenRefused::NoClient));
+        // a key opens whatever the token beside it is, on either side
+        assert_eq!(named_by(&clients, &["crm-key", &old]), Ok(Some("crm")));
+        assert_eq!(named_by(&clients, &[&old, "crm-key"]), Ok(Some("crm")));
+        // one token is judged: the first with two dots
+        assert_eq!(named_by(&clients, &[&old, &shop]), expired);
+        assert_eq!(named_by(&clients, &[&shop, &old]), Ok(Some("shop")));
+        assert_eq!(named_by(&clients, &["one.dot", "th.ree.do.ts", &shop]), Ok(Some("shop")));
+        for none in [&[][..], &["not-a-key"], &["one.dot"], &["th.ree.do.ts"]] {
+            assert_eq!(named_by(&clients, none), Ok(None), "{none:?}");
+        }
+        assert_eq!(named_by(&clients, &["a.b.c"]), Err(TokenRefused::Token(Why::Header)));
+    }
+
+    #[test]
+    fn a_file_without_tokens_judges_none() {
+        let clients = two_clients();
+        assert_eq!(named_by(&clients, &[&token_of("crm", 600)]), Ok(None));
+        assert_eq!(named_by(&clients, &["a.b.c"]), Ok(None));
+    }
+
+    #[test]
+    fn without_keys_a_token_is_not_judged() {
+        let clients = token_clients("no-keys", false);
+        assert_eq!(named_by(&clients, &[&token_of("crm", 600)]), Err(TokenRefused::NoKeys));
+        assert_eq!(named_by(&clients, &["crm-key", &token_of("crm", 600)]), Ok(Some("crm")));
+        assert_eq!(named_by(&clients, &["shop-key"]), Ok(None));
+    }
+
+    #[test]
+    fn a_refusal_says_why_only_once_the_signature_held() {
+        let text = "unauthorized: this API takes a credential, sent as a bearer token in the Authorization header";
+        let unauthorized = |said: &str| {
+            (401, text.to_string(), "WWW-Authenticate", format!("Bearer realm=\"vejas-api\"{said}"))
+        };
+        assert_eq!(api_refusal(None), unauthorized(""));
+        for why in [Why::Header, Why::Algorithm(Some("HS256")), Why::UnknownKey, Why::Signature] {
+            assert_eq!(api_refusal(Some(TokenRefused::Token(why))), unauthorized(", error=\"invalid_token\""), "{why:?}");
+        }
+        for (refused, sentence) in [
+            (TokenRefused::Token(Why::Expired), "the token has expired"),
+            (TokenRefused::Token(Why::Audience), "its audience is not this API's"),
+            (TokenRefused::NoClient, "no client of this API has its claims"),
+        ] {
+            let said = format!(", error=\"invalid_token\", error_description=\"{sentence}\"");
+            assert_eq!(api_refusal(Some(refused)), unauthorized(&said));
+        }
+        let later = "the keys of the identity provider are not here yet";
+        assert_eq!(api_refusal(Some(TokenRefused::NoKeys)), (503, later.to_string(), "Retry-After", "10".to_string()));
+    }
+
+    #[test]
+    fn a_read_token_beside_a_refused_token_does_not_write() {
+        let clients = token_clients("read", true);
+        let old = token_of("crm", -600);
+        let refused = client_named(&clients, ["the-read-token", old.as_str()].into_iter()).err();
+        assert_eq!(refused, Some(TokenRefused::Token(Why::Expired)));
+        let who = Presented { client: None, write: false, read: true, approves: false, refused };
+        assert_eq!(api_door(&who, Some("POST /orders"), true), ApiDoor::Unknown);
+        assert_eq!(api_door(&who, Some("GET /stock"), false), ApiDoor::Open(None));
+    }
+
+    #[test]
+    fn refused_tokens_are_said_once_a_minute_for_each_reason() {
+        let start = std::time::Instant::now();
+        let after = |secs| start + Duration::from_secs(secs);
+        let mut refused = RefusedTokens::new();
+        let add = |refused: &mut RefusedTokens, why: TokenRefused| {
+            refused.entry(why.to_string()).or_default().count += 1;
+        };
+        let (expired, nobody) = (TokenRefused::Token(Why::Expired), TokenRefused::NoClient);
+        add(&mut refused, expired);
+        add(&mut refused, expired);
+        let line = |count: u64, why: TokenRefused| format!("[vejas] api tokens: {count} refused: {why}");
+        assert_eq!(refused_token_lines(&mut refused, start), [line(2, expired)]);
+        add(&mut refused, expired);
+        add(&mut refused, nobody);
+        // another reason has its own minute
+        assert_eq!(refused_token_lines(&mut refused, after(1)), [line(1, nobody)]);
+        assert!(refused_token_lines(&mut refused, after(59)).is_empty());
+        assert_eq!(refused_token_lines(&mut refused, after(60)), [line(1, expired)]);
+        assert!(refused_token_lines(&mut refused, after(600)).is_empty());
+    }
+
+    #[test]
+    fn a_line_of_refused_tokens_reaches_the_log_whole() {
+        use Why::*;
+        let whys = [
+            TooLong, Parts, Header, Algorithm(None), Algorithm(Some("HS256")), Algorithm(Some("none")), Critical,
+            UnknownKey, Signature, Payload, Issuer, Audience, NoExpiry, Expired, NotBeforeUnread, NotYet,
+        ];
+        for why in whys.into_iter().map(TokenRefused::Token).chain([TokenRefused::NoKeys, TokenRefused::NoClient]) {
+            let line = format!("[vejas] api tokens: 12 refused: {why}");
+            assert_eq!(crate::log_line(&line), line);
+        }
+    }
+
+    /// The loop of `main` says what a minute's line still owes.
+    #[test]
+    fn the_loop_says_the_refusals_that_are_owed() {
+        refused_tokens().entry("owed, in a test".into()).or_default().count = 3;
+        api_token_keys_look_if_due();
+        assert_eq!(refused_tokens()["owed, in a test"].count, 0);
     }
 }

@@ -125,7 +125,6 @@ fn most_waiting(slots: usize) -> usize {
 
 /// What the keys say of a token.
 pub(crate) enum Judged {
-    #[allow(dead_code)] // the door of `/api/...` reads them
     Claims(Claims),
     Refused(Why),
     /// No key to judge it by, or none that came in time.
@@ -197,7 +196,6 @@ impl Tokens {
 
     /// Whether `token` is one that the provider signed for this API and holds
     /// now. A token that names an unknown key waits for a reading.
-    #[allow(dead_code)] // the door of `/api/...` calls it
     pub(crate) fn judge(self: &Arc<Self>, token: &str) -> Judged {
         let (keys, seen) = {
             let state = self.state();
@@ -367,4 +365,4 @@ fn bounded(from: impl Read) -> Result<String, String> {
 
 #[cfg(test)]
 #[path = "tests/tokens/tests.rs"]
-mod tests;
+pub(crate) mod tests;

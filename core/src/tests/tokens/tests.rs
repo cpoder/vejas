@@ -8,7 +8,7 @@ use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const ISSUER: &str = "https://login.test/realms/acme";
+pub(crate) const ISSUER: &str = "https://login.test/realms/acme";
 const HOUR: Duration = Duration::from_secs(3600);
 
 /// The test key of `jwt.rs`'s tests (`core/src/tests/jwt/`).
@@ -30,7 +30,7 @@ fn jwk(kid: &str) -> Value {
     json!({"kty": "EC", "crv": "P-256", "kid": kid, "x": b64(&point[1..33]), "y": b64(&point[33..])})
 }
 
-fn set(kids: &[&str]) -> String {
+pub(crate) fn set(kids: &[&str]) -> String {
     json!({"keys": kids.iter().map(|kid| jwk(kid)).collect::<Vec<_>>()}).to_string()
 }
 
@@ -43,7 +43,7 @@ fn token_ending(kid: &str, left: i64) -> String {
     token_with(kid, left, json!({}))
 }
 
-fn token_with(kid: &str, left: i64, mut claims: Value) -> String {
+pub(crate) fn token_with(kid: &str, left: i64, mut claims: Value) -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
     let header = json!({"alg": "ES256", "kid": kid}).to_string();
     claims["iss"] = json!(ISSUER);
