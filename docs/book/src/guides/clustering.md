@@ -250,8 +250,8 @@ lost, its disk included, when what it holds has three copies. In order:
    soon as one does, and four as soon as three do.
 
    What cannot be made with that many is not made with fewer. The log says why,
-   and the runtime asks again. A NATS server before 2.12 makes one only while
-   its three servers are up.
+   and the runtime asks again. A NATS server before 2.12 can refuse to make one
+   while one of the three is down.
 3. On a bus that Vejas already uses, nothing is raised by itself: a stream,
    bucket or store that is there keeps the copies it has, and the start names
    those of the deployment that have fewer. Raise them. On a bus that is
