@@ -73,6 +73,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - A replayed letter is deleted without the server writing over it first, and a
   replay of many letters is far quicker. A letter discarded one by one is
   still written over.
+- **A replay waits for a unit that was just loaded** to say which subjects it
+  reads, five seconds at most for the whole request. Past that the letter
+  stays, and the answer says to replay it again in a moment.
 - `kafka-in` says where it starts at a first start on a topic, and `mqtt-in`
   says when the broker has no session for it.
 - A run of a rule whose alerts the bus did not confirm counts in
