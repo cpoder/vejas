@@ -37,8 +37,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   such a tool over `/mcp` runs it: it calls its systems and answers the body of
   its `respond`, `{}` without one, in place of `{"emits": []}`, with
   `isError: true` for a status of 400 or more and for a run that fails. Each run
-  is in the trace record whatever the sampler says, and with `VEJAS_TRACES=off`
-  the call is refused and nothing is called. One run calls a system
+  is in the trace record whatever the sampler says, and with `VEJAS_TRACES=off`,
+  or while the bus refuses the record's stream, the call is refused and nothing
+  is called. A search of the record finds a run by the tool's name and by the
+  caller's trace id. One run calls a system
   `VEJAS_TOOL_CALLS_MAX` times at most (20). A tool that acts is shown. A
   declaration that already sets a name `READS` of its own now sets this
   setting.
@@ -58,6 +60,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `respond`s write, with their usual reasons, and `default` where one is
   computed. `API_RESPONSE` types the lowest of the 2xx, else what is computed.
   A client generated from the description sees these statuses.
+- **Under a key `headers`, the masks read a name as a header's**: the value of
+  `Set-Cookie`, `Cookie` or `X-Session-Id`, in an object or in a list of
+  `{name, value}` pairs, is masked in what is shown, recorded and told to an
+  agent. A flow reads it as before.
 
 ### Fixed
 

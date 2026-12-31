@@ -520,6 +520,9 @@ is cut to 256 bytes once scrubbed.
   `{"name": "DB_PASSWORD", "value": "…"}` in an environment list. JSON that
   was cut is read as JSON as far as it goes, so a pair is masked in it as in
   the whole.
+- Under a key `headers` (an object, or a list of pairs), a name is also read as
+  a header's: the value of `Set-Cookie`, `Cookie` or `X-Session-Id` is masked in
+  what is shown, recorded and told to an agent. A flow reads it as it is.
 - Every value a secret store handed out in this process, the runtime's own
   credentials included, becomes `<secret>`,
   wherever it appears: in a string, an object key or a number, as it is or

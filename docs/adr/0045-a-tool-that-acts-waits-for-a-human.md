@@ -530,7 +530,13 @@ review before it merges.
 - **The record off.** Governed mode starts with the trace record off, and its
   tools that read are refused then, before anything is called, in place of
   "refuses to start" (point 3). A runtime that already runs goes on starting.
-  Outside governed mode they are refused too.
+  Outside governed mode they are refused too, and so is every call while the
+  bus refuses the record's stream.
+- **A run's time.** A run begins no call once 60 s have passed
+  (`VEJAS_RUN_SECS` when it is lower), and a call that is out ends by the
+  service's `TIMEOUT_MS`.
+- **A stop of the runtime** during a run gives the caller no answer and the
+  record no hop, though the system may have been read.
 - **A second guard.** Beside the walk of point 1, the engine of a tool's run
   refuses by itself an `emit`, a `remember`, and a call of a declaration that
   does not say `READS = true`.

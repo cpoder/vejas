@@ -51,17 +51,20 @@ goes (32 services) counts as acting.
 arguments as its message. The result's text is the body of its `respond`, `{}`
 without one. A status of 400 or more, and a run that fails, give a result with
 `isError: true`. A run emits nothing and remembers nothing, calls a system
-`VEJAS_TOOL_CALLS_MAX` times at most (20), takes 60 s at most, and a call that
-gets no answer is not tried again. A file changed during a run changes nothing
-of it.
+`VEJAS_TOOL_CALLS_MAX` times at most (20), and a call that gets no answer is
+not tried again. It begins no call once 60 s have passed (`VEJAS_RUN_SECS` when
+that is lower), and a call that is out ends by the service's `TIMEOUT_MS`. A file
+changed during a run changes nothing of it.
 
 Each run is a hop in the [trace record](../guides/observability.md),
 whatever the sampler and the flags of the caller's `traceparent` say. It begins
 a trace of its own and keeps the tool's name (`vejas.tool`) and the caller's
 trace id (`vejas.caller.trace_id`). The answer leaves once the record has taken
-the run: with the record off (`VEJAS_TRACES=off`) nothing is called and the
-call is an error, and a run that the record's queue has no room for is not
-answered. A record that the stream then does not take is counted in
+the run: with the record off (`VEJAS_TRACES=off`), or while the bus refuses the
+record's stream, nothing is called and the call is an error, and a run that the
+record's queue has no room for is not answered. When the runtime stops during a
+run, the caller gets no answer and the record no hop, though the system may have
+been read. A record that the stream then does not take is counted in
 `vejas_trace_records_dropped_total`. With `VEJAS_TRACES_PAYLOADS=off` the hop
 is kept without data. A call is refused while a secret of the workspace has not
 been read.
