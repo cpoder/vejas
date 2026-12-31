@@ -2530,6 +2530,16 @@ type EndsWaits = Arc<dyn Fn(Duration) -> bool + Send + Sync>;
 /// How often such a question is asked.
 const ASKED_EVERY: Duration = Duration::from_millis(50);
 
+/// What a deleted message leaves on the disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Erase {
+    /// The server writes over it before it answers, which takes it tens of
+    /// milliseconds: for what is deleted for what it holds.
+    WrittenOver,
+    /// It goes from the stream; its bytes stay until the disk is used again.
+    AsItIs,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Discard {
     #[default]
@@ -3397,8 +3407,9 @@ impl JetStream {
         Ok(made)
     }
 
-    pub fn delete_message(&self, stream: &str, sequence: u64) -> Result<(), String> {
-        let body = json!({"seq": sequence}).to_string();
+    /// Delete the message at `sequence`; `disk` says what it leaves there.
+    pub fn delete_message(&self, stream: &str, sequence: u64, disk: Erase) -> Result<(), String> {
+        let body = json!({"seq": sequence, "no_erase": disk == Erase::AsItIs}).to_string();
         self.api(format!("STREAM.MSG.DELETE.{stream}"), body.into())
             .map(|_| ())
     }
@@ -7108,7 +7119,7 @@ pub(crate) mod live {
         assert!(info.chunks > 1, "{} parts", info.chunks);
         // one part of several, then all of them
         let first = js.stream_state("OBJ_S").unwrap().first_seq;
-        js.delete_message("OBJ_S", first).unwrap();
+        js.delete_message("OBJ_S", first, Erase::WrittenOver).unwrap();
         let chunks = info.chunks as u64;
         assert_eq!(store.get("detect:seq"), Err(Unread::Gone { held: chunks - 1, chunks }));
         store.purge(&store.chunks_of(&info)).unwrap();
@@ -7230,7 +7241,7 @@ pub(crate) mod live {
         assert_eq!(next("t.in", 0).map(|m| m.0), Some(1));
         assert_eq!((next("t.other", 1), next("t.in", 7)), (None, None));
         assert!(js.next_message("nowhere", "t.in", 1).is_err());
-        js.delete_message("T", 4).unwrap();
+        js.delete_message("T", 4, Erase::WrittenOver).unwrap();
         assert_eq!(js.message_stored("T", 4).unwrap(), None, "deleted");
         assert_eq!(next("t.in", 4).map(|m| m.0), Some(5), "past the one deleted");
         assert_eq!(js.message_stored("T", 7).unwrap(), None, "past the end");

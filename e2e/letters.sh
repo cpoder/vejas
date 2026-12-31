@@ -12,8 +12,8 @@ cd "$(dirname "$0")/.."
 BIN="${BIN:-$PWD/core/target/release/vejas-runtime}"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 S=$(mktemp -d); R=$(mktemp -d)
-RT=""; NP=""
-trap 'kill $RT $NP 2>/dev/null; wait $RT $NP 2>/dev/null; rm -rf "$S" "$R"' EXIT
+RT=""; NP=""; SUB=""
+trap 'kill $RT $SUB $NP 2>/dev/null; wait $RT $SUB $NP 2>/dev/null; rm -rf "$S" "$R"' EXIT
 fail=0
 ok(){ echo "  ✓ $1"; }
 ko(){ echo "  ✗ $1"; fail=1; }
@@ -31,6 +31,9 @@ pick two zone; pick five zone
 
 nats-server -js -sd "$S/n" -a 127.0.0.1 -p "$PORT" > /dev/null 2>&1 & NP=$!
 for _ in $(seq 1 50); do nats -s $URL server check connection > /dev/null 2>&1 && break; sleep 0.1; done
+# what the bus is asked as a letter goes
+nats -s $URL sub '$JS.API.STREAM.MSG.DELETE.>' --raw > "$S/deletes" 2>/dev/null & SUB=$!
+deleted(){ sleep 0.3; tail -1 "$S/deletes"; }
 start(){
   NATS_URL=$URL VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1:$HTTP VEJAS_ACK_WAIT_SECS=1 \
     "$BIN" >> "$S/rt.log" 2>&1 & RT=$!
@@ -75,6 +78,7 @@ read -r SEQ BYTES HAS <<< "$(letters raw | head -1)"
 printf '# flow: raw\nsource "vx.raw.in"\nif unreadable:\n    emit "vx.raw.out", {base64: unreadable.base64}\nend\n' > "$R/flows/raw.vjs"
 reload
 post /dlq/replay "{\"seq\":$SEQ}" | matches '"replayed":1' && ok "replayed" || ko "not replayed"
+deleted | matches '"no_erase":true' && ok "the replayed letter goes without being written over" || ko "asked: $(deleted)"
 OUT=""; for _ in $(seq 1 50); do OUT=$(last VEJAS vx.raw.out); [ -n "$OUT" ] && break; sleep 0.1; done
 echo "$OUT" | matches -F "\"$(printf 'M\374ller;12' | base64)\"" && ok "the flow got the bytes that were sent" || ko "got: $OUT"
 last VEJAS_AUDIT '>' | matches -E '"died_under":\{"[^"]*":1\}' && ok "the audit says the version it died under" || ko "audit: $(last VEJAS_AUDIT '>')"
@@ -108,6 +112,7 @@ for body in '{}' '{"flow":"flow:five"}' '{"seq":1,"all":true}' '{"all":false}' '
 done
 [ "$(letters five | wc -l)" = "5" ] && ok "none was touched" || ko "letters: $(letters five)"
 post /dlq/purge "{\"seq\":\"$(seq_of five)\"}" | matches '"purged":1' && ok "one purged" || ko "not purged"
+deleted | matches '"no_erase":false' && ok "a letter discarded by itself is written over" || ko "asked: $(deleted)"
 [ "$(letters five | wc -l)" = "4" ] && ok "the four others stay" || ko "letters: $(letters five)"
 post /dlq/purge '{"unit":"flow:five"}' | matches '"purged":4' && ok "the unit's purged" || ko "unit not purged"
 

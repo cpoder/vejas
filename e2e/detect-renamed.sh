@@ -11,6 +11,8 @@
 #   R6 stopped  renamed while the runtime is stopped
 #   R7 killed   renamed after a kill -9: the pair half made is kept
 #   R8 edited   edited and renamed at once: a new rule
+#   R9 alike    two sources whose names read alike to a lease: the log says once
+#               that one waits; renamed, one starts at a place of its own
 #
 # Throwaway nats(-js)+runtime on ports the system picks; teardown by PID.
 #   e2e/detect-renamed.sh                   (needs nats-server and the nats CLI)
@@ -168,6 +170,29 @@ a x 9
 sed 's/within(1h)/within(2h)/' "$D/r7.vpl" > "$D/r8.vpl"; rm "$D/r7.vpl"; reload r8
 b x 9; raised x 9 0
 [ "$(field r8 place)" = detect:r8 ] && ok "a place of its own" || ko "place: $(field r8 place)"
+
+echo "R9: two sources whose names read alike"
+source_of() { printf 'driver "timer"\nSUBJECT = "vxr.tick.%s"\nINTERVAL_SECS = 1\n' "$2" > "$R/connectors/$1.vjs"; }
+# of_source NAME FIELD: what /topology says of the connector NAME
+of_source() {
+  curl -sf --max-time 5 "$API/topology" | python3 -c '
+import json, sys
+print(next((u.get(sys.argv[2]) or "" for u in json.load(sys.stdin)["connectors"] if u["name"] == "connector:" + sys.argv[1]), ""))' "$1" "$2"
+}
+line="[connector:a-b] its name reads like connector:a_b where"
+# as two files that ran before a record was: each has the place of its name
+stop; N kv del TREN_OFFSETS places -f > /dev/null 2>&1 || ko "the record is not removed"
+mkdir -p "$R/connectors"
+source_of a-b one; source_of a_b two; start; running r8
+sleep 5; reload r8
+said "$line"
+[ "$(grep -cF -- "its name reads like" "$LOG")" = 1 ] && ok "once" || ko "said $(grep -cF -- "its name reads like" "$LOG") times"
+mv "$R/connectors/a_b.vjs" "$R/connectors/c.vjs"; reload r8
+both() { case "$(of_source a-b status)/$(of_source c status)" in running*/running*) true ;; *) false ;; esac; }
+for _ in $(seq 100); do [ "$(of_source c place)" = connector:c ] && both && break; sleep 0.1; done
+[ "$(of_source c place)" = connector:c ] && ok "the renamed one has a place of its own" || ko "place: $(of_source c place)"
+both && ok "both run" || ko "$(of_source a-b status) $(of_source c status)"
+[ "$(grep -cF -- "its name reads like" "$LOG")" = 1 ] && ok "nothing more to say" || ko "said again"
 
 stop
 [ "$FAILED" = 0 ] && echo "PASS" || { echo "--- runtime log:"; tail -40 "$LOG"; exit 1; }
