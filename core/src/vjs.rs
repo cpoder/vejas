@@ -5173,8 +5173,6 @@ fn exec_stmt(stmt: &Stmt, line: u32, step: Option<u64>, ctx: &mut Ctx, engine: &
                 };
                 Ok((s, p, options))
             })?;
-            // asked again: what the values called is done by now
-            engine.may("emit")?;
             engine.mark(step, |line| What::Emit(line, s.clone()));
             if let Some(acting) = engine.acting.as_mut() {
                 let options = options.as_ref().map(|o| (&o.key, &o.headers, &o.time));
@@ -5218,7 +5216,6 @@ fn exec_stmt(stmt: &Stmt, line: u32, step: Option<u64>, ctx: &mut Ctx, engine: &
                 };
                 Ok((key, window))
             })?;
-            engine.may("remember")?;
             if let Some(acting) = engine.acting.as_mut() {
                 acting.went.part("remember", &[tape::piece(&key), tape::piece(&window.as_secs())]);
             }

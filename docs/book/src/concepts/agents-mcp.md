@@ -160,7 +160,8 @@ system answered, the `error`, and `went`:
 messages and marks got there and the tool answered under 400, else `failed`.
 
 Beside it, `sent`, `not_sent` and `unconfirmed` list the subjects of the card's
-messages (stored by the bus, not sent, published with no confirmation),
+messages (stored by the bus, or read by it on a subject that no stream stores;
+not sent; published with no confirmation),
 `remembered` and `not_remembered` the keys of its marks (written, not known to
 be), `answered` the tool's own `status` and `body` when its run ended well, and
 `error` why the run failed, or else why a message or a mark did not get there
