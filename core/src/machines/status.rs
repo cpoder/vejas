@@ -217,7 +217,8 @@ impl Seen {
         let waits = match hidden {
             [] => String::new(),
             [one] => format!("{one} waits for one that is not. "),
-            _ => format!("{} wait for one that is not. ", named(hidden)),
+            few if few.len() <= 4 => format!("{} wait for one that is not. ", named(few)),
+            many => format!("{} streams wait for one that is not. ", many.len()),
         };
         if up < total {
             let spare = if up == needed { "If another one stops, everything waits." } else { "Another one can stop." };
@@ -445,13 +446,12 @@ fn word(number: usize) -> String {
     }
 }
 
-/// "m1", "m1 and m3", "m1, m2 and m3"; the number of them past four.
+/// "m1", "m1 and m3", "m1, m2 and m3".
 fn named(names: &[String]) -> String {
     match names {
         [] => String::new(),
         [one] => one.clone(),
-        [first @ .., last] if names.len() <= 4 => format!("{} and {last}", first.join(", ")),
-        _ => format!("{} streams", names.len()),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
     }
 }
 

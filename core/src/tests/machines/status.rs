@@ -75,6 +75,9 @@ fn one_machine_of_three_is_lost() {
 #[test]
 fn a_stream_whose_only_copy_is_on_the_lost_machine_is_named() {
     let names = ["INVOICES", "KV_PRICES", "KV_STOCK", "LABELS", "ORDERS"];
+    let with = |more: &[&'static str]| sentence(&seen(state!("hidden"), Some(&[&names[..], more].concat())));
+    assert!(with(&["TAXES"]).contains(" LABELS and TAXES wait for one that is not. "));
+    assert!(with(&["TAXES", "A", "B", "C"]).contains(" 5 streams wait for one that is not. "));
     let seen = seen(state!("hidden"), Some(&names));
     assert_eq!(
         sentence(&seen),
