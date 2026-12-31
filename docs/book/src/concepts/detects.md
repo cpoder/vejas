@@ -287,10 +287,52 @@ event has its own time, and what becomes of it depends on the rule.
 
 | The rule | An event that comes behind the others |
 |---|---|
-| A sequence whose steps each take one event, `A -> B`, and absences at its end, `A -> NOT B` | counts as if it had come on time, whichever source lags |
-| A sequence with a `NOT` between two steps, `all`, `and` or `or` | what was read before the event that opens it does not count for it, and no counter says so |
+| A sequence whose steps each take one event, `A -> B`, or are an `and` of such steps, and absences at its end, `A -> NOT B` | counts as if it had come on time, whichever source lags |
+| A sequence with a `NOT` between two steps, `all` or `or` | what was read before the event that opens it does not count for it, and no counter says so |
 | A window with an `.aggregate()` | counts while its window is open; after that it is dropped, and counted in `late_events` |
 | A `join()` | finds the other side while the window and its `lag:` hold it ([Joins](#joins)) |
+
+The engine lists the forms for which this holds, and those for which an `and`
+keeps nothing
+([Timeout Handling](https://github.com/varpulis/varpulis/blob/38961a92e1000aa812c41b5321726093f6ccfd6f/docs/guides/sase-patterns.md#timeout-handling)).
+
+Where one event completes many matches,
+[`.latest()`](https://github.com/varpulis/varpulis/blob/38961a92e1000aa812c41b5321726093f6ccfd6f/docs/guides/sase-patterns.md#latest-one-match-per-event) gives one: the match that began
+last. This rule reads two logs. It gives one alert for a remote logon, then an
+archive made with a password and a file wiped on the same host, however many
+logons came before:
+
+```vpl
+stream RemoteLogon = Security
+    .where(EventID == 4624 and LogonType == 3)
+
+stream ArchiveWithPassword = Process
+    .where(contains(lower(CommandLine), ' -hp'))
+
+stream FileWiped = Process
+    .where(lower(OriginalFileName) == 'sdelete.exe')
+
+stream Chain = RemoteLogon as a
+    -> ArchiveWithPassword where Host == a.Host as b
+    -> FileWiped where Host == a.Host as c
+    .within(10m)
+    .partition_by(Host)
+    .latest()
+    .watermark(out_of_order: 1h)
+    .emit(rule: "remote_logon_archive_wipe", host: a.Host)
+    .to(Bus, topic: "vx.alerts.chain")
+```
+
+The `.watermark()` is for a log that says nothing for longer than
+`VEJAS_IDLE_CLOSE_SECS`. The rule then stops waiting for it, and lets go of what
+the other log had given. With `out_of_order: 1h` it keeps an hour of it, so a
+logon that comes after the silence still finds the archive and the file wiped.
+`e2e/detect/late-log.sh` plays this rule with the line and without.
+
+Two more words say which events a step takes:
+[`each`](https://github.com/varpulis/varpulis/blob/38961a92e1000aa812c41b5321726093f6ccfd6f/docs/guides/sase-patterns.md#every-event-that-follows-each), as in `A -> each B`, goes on with
+every B that follows, and [`strict`](https://github.com/varpulis/varpulis/blob/38961a92e1000aa812c41b5321726093f6ccfd6f/docs/guides/sase-patterns.md#the-very-next-event-strict), as in
+`A -> strict B`, with the event that comes right after, or not at all.
 
 A rule that can be written as a sequence of plain steps needs nothing more. A
 rule that counts says how far behind its events may come:
@@ -1160,11 +1202,18 @@ as `vejas_detect_losses_total{unit, kind}` and under `losses` in
   Where nothing asks each of them, a closure still lists its first 20 events:
   the matches of those past them do not come and nothing counts them. The
   check says it (W003), and so does the unit's log as it loads.
-- `late_runs_cut`: open sequences that may miss an event which had left for
-  want of room. A sequence keeps what it has read for a later step until the
-  sources of the steps before have caught up: about 100,000 events for a
-  program and 10,000 for a step, the earliest leaving first. Counted when a
-  sequence takes an event stamped before one that left.
+- `late_runs_cut`: open sequences that may miss an event for want of room. A
+  sequence keeps what it has read for a later step until the sources of the
+  steps before have caught up: about 100,000 events for a program and 10,000
+  for a step, the earliest leaving first. Counted when a sequence takes an
+  event stamped before one that left. A sequence that came late and waits past
+  its deadline, for an absence or for the end of a closure, also counts here
+  when it ends to make room at the maximum of open ones: its alert is given
+  though an event still to come could forbid it.
+- `events_by_one_name`: Windows events that name no type and that the engine
+  could name in two ways, after their log or after their `EventID`, so that
+  some streams do not see them. A unit names each event by its `event_type`,
+  or by its `.from()`, so this count stays at 0.
 
 The totals count since the runtime started and do not go back when a unit
 restarts or reloads. Every kind but `filters_without_value`,
@@ -1237,7 +1286,7 @@ What a join holds is part of the unit's state: its snapshot keeps it across a
 restart. It holds 1 000 events of one key at most for each source, and the
 earliest leave first, counted in `join_events_evicted`. `left_join`,
 `right_join` and `full_join` also give an event that found no match, once none
-can come ([the engine's reference](https://github.com/varpulis/varpulis/blob/3a52f17fea08758b222cdcf879a6087f2efa19e0/docs/reference/joins.md#outer-joins)).
+can come ([the engine's reference](https://github.com/varpulis/varpulis/blob/38961a92e1000aa812c41b5321726093f6ccfd6f/docs/reference/joins.md#outer-joins)).
 
 Write a sequence instead when the order of the two events matters, or when
 each `A` that waits must give its own result.

@@ -62,7 +62,7 @@ file packages/off/package.vjs 'ENABLED = false'
 file packages/off/flows/old.vjs 'source "vx.old.in"' 'x = )'
 
 wrong='ENABLED is true or false, not "yes"'
-vpl='VPL does not parse: Line 8, column 6: unknown stream operation hint: valid operations: .where(), .select(), .emit(), .window(), .aggregate(), .partition_by(), .on(), .within(), .having(), .to(), .not(), .process(), .pattern(), .log(), .print(), .alert(), .watermark(), .allowed_lateness(), .strict(), .stnm(), .stam(), .each(), .longest(), .subsets()'
+vpl='VPL does not parse: Line 8, column 6: unknown stream operation hint: valid operations: .where(), .select(), .emit(), .window(), .aggregate(), .partition_by(), .on(), .within(), .having(), .to(), .not(), .process(), .pattern(), .log(), .print(), .alert(), .watermark(), .allowed_lateness(), .strict(), .stnm(), .stam(), .each(), .longest(), .subsets(), .latest()'
 clash='not loaded: it reads the durable consumer detect_shop_stock as'
 gives 1 "$W" <<EOF
 connectors/gone.vjs: unknown driver "carrier-pigeon"
