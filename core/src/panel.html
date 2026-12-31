@@ -372,6 +372,43 @@
      a word written in more than one script */
   .rv-na { text-decoration: underline dotted var(--warn-ink); text-decoration-thickness: 2px; text-underline-offset: 3px; }
   .rv-mix { background: var(--warn); border-radius: 3px; outline: 1px solid var(--warn-ink); }
+  /* An action (ADR-0045): what approving does is the card, then how long is
+     left; what it went by is folded away. */
+  .act-top { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; }
+  .act-tool { font: 700 16px var(--mono); overflow-wrap: anywhere; }
+  .act-left { margin-left: auto; font-size: 14px; font-weight: 600; color: var(--ink2); }
+  .act-left.soon { background: var(--warn); color: var(--warn-ink); border-radius: 4px; padding: 0 8px; }
+  .act-left:empty { display: none; }
+  .act-about { margin: 2px 0 0; color: var(--ink3); font-size: 14px; overflow: hidden; white-space: nowrap;
+               text-overflow: ellipsis; }
+  .act-lead { margin: 12px 0 0; font-weight: 700; }
+  .fx { margin-top: 8px; padding-left: 12px; }
+  .fx-h { display: grid; grid-template-columns: 104px minmax(0, 1fr); column-gap: 8px; font-weight: 700; }
+  .fx-n { font: 700 14px/1.6 var(--mono); }
+  .fx-b { margin-left: 112px; font: 12.5px/1.6 var(--mono); }
+  .fx-n, .fx-b > div, .went-l, .fx-h.one { white-space: pre-wrap; overflow-wrap: anywhere; direction: ltr;
+                                          unicode-bidi: bidi-override; }
+  .fx-after { margin: 8px 0 0; color: var(--ink2); }
+  .went .went { margin: 6px 0 0 12px; }
+  .went-l, .went-t { font: 12.5px/1.6 var(--mono); }
+  .went-t { margin: 4px 0 0; color: var(--ink2); font-weight: 600; }
+  .went > .went-t, .went > .went-plain { margin-left: 12px; }
+  .act-full { margin: 8px 0 0 12px; }
+  .act-full pre { margin: 4px 0 0; }
+  .act-end { margin-top: 14px; min-height: 34px; }
+  .act-end .acts { margin-top: 0; flex-wrap: wrap; align-items: center; }
+  .act-by { font-size: 13.5px; margin-left: 8px; }
+  .act-said, .act-warn { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+  .act-warn { color: var(--edit-ink); }
+  .act-end > .muted { margin: 2px 0 0; font-size: 13.5px; }
+  .act.over > .act-top, .act.over > .act-body { opacity: .45; }
+  @media (max-width: 600px) {
+    .fx { padding-left: 0; }
+    .fx-h { grid-template-columns: minmax(0, 1fr); }
+    .fx-b { margin-left: 12px; }
+  }
+  .unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .cf { max-height: 45vh; overflow-y: auto; margin: 6px 0; }
   .ev-by { margin: 12px 0 0; font-size: 13.5px; font-weight: 600; color: var(--ink2); }
   .dl-err { margin-top: 2px; }
   .token { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 0 12px; font-size: 14px; }
@@ -898,24 +935,189 @@ function evidenceBlock(p) {
 // a confirmation bound to the change shown: the SHA-256 of its text as this
 // page read it, which the runtime checks against the change approving makes
 // (ADR-0024).
-function proposalCard(p) {
+function proposalCard(p, now) {
+  if (p.kind === 'action') return actionCard(p, typeof now === 'number' ? now : Date.now());
   const pl = p.payload || {};
   const lines = p.change && Array.isArray(p.change.lines) ? p.change.lines : null;
   const sha = lines ? sha256Hex(reviewText(p)) : '';
   const intact = !!lines && sha === p.change.sha256;
   const count = op => lines ? lines.filter(l => l[0] === op).length : 0;
-  const act = p.kind === 'action';
-  const what = act ? `A call of the tool <code>${rawHtml(p.tool || '?')}</code>`
-    : p.kind === 'version' ? `A new version of <code>${rawHtml(pl.file || '?')}</code>`
+  const what = p.kind === 'version' ? `A new version of <code>${rawHtml(pl.file || '?')}</code>`
     : `<code>${rawHtml(pl.name || '?')}${pl.key && pl.key !== '-' ? '.' + rawHtml(pl.key) : ''}</code> in <code>${rawHtml(pl.file || '?')}</code>`;
   const change = !lines ? `<p class="noev">${icon('alert')}This proposal holds no change to show, as it was made before proposals carried one. It cannot be approved: reject it, and propose it again.</p>`
     : !intact ? `<p class="noev">${icon('alert')}The change shown here does not match the change the runtime holds. Reload the page before deciding.</p>`
     : changeHtml(lines);
   return `<div class="it prop" data-key="p-${esc(p.id)}"><span class="gone-as"></span>
       <div>${what}</div>
-      <div class="muted">Proposal <code>${esc(p.id)}</code> by <code>${esc(p.author || '?')}</code>, ${ago(p.created_at)} ago${lines && !act ? ` · ${plural(count('+'), 'line')} added, ${count('-')} removed` : ''}</div>
-      ${p.reason ? `<p class="noev">${icon('alert')}${esc(p.reason)}</p>` : ''}${change}${act ? '' : evidenceBlock(p)}
-      <div class="acts"><button class="btn small primary" type="button" data-act="approve-ask" data-id="${esc(p.id)}" data-sha="${esc(sha)}" data-file="${esc((act ? p.tool : pl.file) || '')}" data-kind="${esc(p.kind)}" data-added="${count('+')}" data-removed="${count('-')}"${intact ? '' : ' disabled'}>Approve…</button><button class="btn small quiet" type="button" data-act="decide" data-id="${esc(p.id)}" data-do="reject">Reject</button></div></div>`;
+      <div class="muted">Proposal <code>${esc(p.id)}</code> by <code>${esc(p.author || '?')}</code>, ${ago(p.created_at)} ago${lines ? ` · ${plural(count('+'), 'line')} added, ${count('-')} removed` : ''}</div>
+      ${p.reason ? `<p class="noev">${icon('alert')}${esc(p.reason)}</p>` : ''}${change}${evidenceBlock(p)}
+      <div class="acts"><button class="btn small primary" type="button" data-act="approve-ask" data-id="${esc(p.id)}" data-sha="${esc(sha)}" data-file="${esc(pl.file || '')}" data-kind="${esc(p.kind)}" data-added="${count('+')}" data-removed="${count('-')}"${intact ? '' : ' disabled'}>Approve…</button><button class="btn small quiet" type="button" data-act="decide" data-id="${esc(p.id)}" data-do="reject">Reject</button></div></div>`;
+}
+// The card of an action (ADR-0045): its lines as the runtime wrote them, those
+// of what approving does first, then those of what its preview went by.
+const headText = parts => parts.map(x => x === null ? 'hidden' : x).join('');
+const FACT_HEAD = /^ (files$|the agent gave$|it read |it asked seen |and \d+ more parts? of what it read)/;
+function cardParts(lines) {
+  const effects = [], facts = [];
+  let into = effects;
+  for (const line of lines) {
+    const [op, parts] = line;
+    if (op !== '@') {
+      if (!into.length) into.push({parts: [], lines: []});
+      into[into.length - 1].lines.push(line);
+      continue;
+    }
+    const t = headText(parts);
+    if (FACT_HEAD.test(t)) into = facts;
+    if (into === facts && facts.length && /^ it (was answered|failed)$/.test(t)) facts[facts.length - 1].lines.push(line);
+    else into.push({parts, lines: []});
+  }
+  return {effects, facts};
+}
+const shownLine = parts => parts.map(x => x === null ? '<span class="rv-mask">hidden</span>' : changedHtml(x)).join('');
+// One thing approving does: its verb first, then its lines, all of them.
+function effectHtml({parts, lines}, keep) {
+  const t = headText(parts).trim().replace(/^then /, '');
+  if (/^after .* it reads and answers: it sends and remembers nothing more$/.test(t)) {
+    return '<p class="fx-after">then it reads and answers, and sends and remembers nothing more.</p>';
+  }
+  const [, verb, rest] = /^(calls|sends|remembers) (.*)$/s.exec(t) || [];
+  const head = verb ? `<div class="fx-h"><span class="fx-v">${verb}</span><span class="fx-n">${changedHtml(verb === 'calls' ? rest.replace(/, with$/, '') : rest)}</span></div>`
+    : `<div class="fx-h one">${changedHtml(t)}</div>`;
+  const shown = lines.slice(0, keep);
+  const more = lines.length - shown.length;
+  return `<div class="fx">${head}${shown.length ? `<div class="fx-b">${shown.map(([, p]) => `<div>${shownLine(p)}</div>`).join('')}</div>` : ''}${keep !== 0 && more ? `<div class="muted">and ${plural(more, 'more line')} on the card</div>` : ''}</div>`;
+}
+// Whether the card says that it leaves lines out of what it went by.
+const isCut = lines => lines.some(([op, parts]) => {
+  const t = headText(parts);
+  return op === '@' ? / more parts? of what it read: /.test(t)
+    : op === ' ' && (/^… \d+ more lines?: read the proposal by its id/.test(t) || / … \d+ more characters$/.test(t));
+});
+// A part's title: a read's, with the day left out when it is today.
+function factTitle(parts, today) {
+  const t = headText(parts).trim().replace(/, at (\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d) UTC, with$/,
+    (_, day, hour) => ` at ${day === today ? '' : day + ' '}${hour} UTC, with …`);
+  return changedHtml(t);
+}
+const factLine = ([op, parts]) => op === '@' ? `<p class="went-t">${esc(headText(parts).trim())}</p>`
+  : `<div class="went-l">${parts.map(x => x === null ? '<span class="rv-mask">hidden</span>' : rawHtml(x)).join('')}</div>`;
+// What the preview went by: a count of it, and under it a fold for each part, a
+// short one open.
+function wentHtml(p, facts, today) {
+  if (!facts.length) return '';
+  const head = f => headText(f.parts).trim();
+  const given = facts.find(f => head(f) === 'the agent gave');
+  const files = facts.find(f => head(f) === 'files');
+  const reads = facts.filter(f => /^it (read|asked seen) /.test(head(f))).length;
+  const filed = files ? files.lines.reduce((n, [, parts]) => {
+    const more = /^… (\d+) more lines?:/.exec(headText(parts));
+    return n + (more ? Number(more[1]) : 1);
+  }, 0) : 0;
+  const left = facts.map(f => /^and (\d+) more parts? /.exec(head(f))).find(Boolean);
+  const counts = [given && 'what the agent gave', reads && plural(reads, 'read'), filed && plural(filed, 'file'),
+    left && plural(Number(left[1]), 'more part')].filter(Boolean).join(', ');
+  const order = [given, ...facts.filter(f => f !== given && f !== files), files].filter(Boolean);
+  const part = (f, n) => f.lines.length
+    ? `<details class="more went" data-key="${esc(p.id)}-f${n}"${f.lines.length <= 6 ? ' open' : ''}><summary>${factTitle(f.parts, today)}</summary>${f.lines.map(factLine).join('')}</details>`
+    : `<p class="went-t went-plain">${factTitle(f.parts, today)}</p>`;
+  const all = isCut(p.change.lines) && (p.status === 'pending' || p.status === 'running')
+    ? `<div class="act-full"><button class="btn small" type="button" data-act="act-full" data-id="${esc(p.id)}">Show all of it</button></div>` : '';
+  return `<details class="more went" data-key="${esc(p.id)}-went"><summary>What it went by: ${esc(counts)}</summary>${order.map(part).join('')}${all}</details>`;
+}
+// The time an action has left, by the runtime's clock; `until` in seconds since
+// 1970, `now` in milliseconds.
+function timeLeft(until, now) {
+  const ms = until * 1000 - now;
+  if (!(ms > 0)) return {over: true, soon: true, text: 'expired'};
+  const s = Math.ceil(ms / 1000);
+  return {over: false, soon: ms < 120000, text: s < 60 ? `expires in ${s} s` : `expires in ${Math.floor(s / 60)} min`};
+}
+// An entry's state as the page shows it: `running` while its approval is out,
+// `expired` once its time is up, else its status.
+function actionState(p, now, busy) {
+  if (busy) return 'running';
+  if (p.status === 'pending' && p.expires_at && timeLeft(p.expires_at, now).over) return 'expired';
+  return p.status;
+}
+const sentence = text => { const t = String(text).trim(); return /[.!?…]$/.test(t) ? t : t + '.'; };
+const capital = text => text.charAt(0).toUpperCase() + text.slice(1);
+// What became of an action, in the words of its outcome and no more: a
+// sentence, and those of what did not get there.
+function outcomeSays(p) {
+  const o = p.outcome, warn = [];
+  const said = (main) => ({main, warn});
+  if (p.status === 'running') return said('running…');
+  if (p.status === 'rejected') return said(p.decided_by ? `Rejected by ${p.decided_by}.` : 'Rejected.');
+  if (p.status === 'gone') return said('The queue no longer holds it.');
+  if (p.audit) warn.push('The audit refused the record of this outcome.');
+  if (!o) {
+    if (p.reason) return said(sentence(capital(p.reason)));
+    return said(p.status === 'unknown' ? 'Whether it was done is not known. Look there before you ask again.'
+      : p.status === 'done' ? 'Done.' : `It ${p.status === 'failed' ? 'failed' : p.status}.`);
+  }
+  const {call} = o, list = name => o[name] || [];
+  const through = list('sent').length + list('unconfirmed').length + list('remembered').length;
+  const main = [];
+  let why = null;
+  if (call) {
+    const s = call.service;
+    if (call.went === 'accepted') main.push(`${s} answered ${call.status}.`);
+    else if (call.went === 'refused') main.push(sentence(`${s} answered ${call.status}${call.error ? `: ${call.error}` : ''}`));
+    else if (call.went === 'no answer') main.push(`${s} gave no answer: whether it was done is not known. Look there before you ask again.`);
+    else if (call.went === 'not sent') { why = call.error || o.error; main.push(sentence(`${s} was not called${why ? `: ${why}` : ''}`)); }
+    else main.push(`${s}: ${call.went}.`);
+    if (call.went === 'refused' && !list('sent').length && !list('unconfirmed').length) main.push('Nothing was sent.');
+  }
+  const counts = [list('sent').length && `${plural(list('sent').length, 'message')} sent`,
+    list('remembered').length && `${plural(list('remembered').length, 'mark')} kept`].filter(Boolean).join(', ');
+  if (counts) main.push(counts + '.');
+  // a call that was refused or never left, and nothing else got through: what
+  // was not sent is all of it, and the sentence has said so
+  const quiet = call && (call.went === 'refused' || call.went === 'not sent') && !through;
+  if (!quiet) {
+    if (list('not_sent').length) warn.push(`Not sent: ${list('not_sent').join(', ')}.`);
+    if (list('unconfirmed').length) warn.push(`Sent, and not confirmed by the bus: ${list('unconfirmed').join(', ')}.`);
+    if (list('not_remembered').length) warn.push(`Not known to be remembered: ${list('not_remembered').map(k => JSON.stringify(k)).join(', ')}.`);
+  }
+  if (o.error && o.error !== why && !(call && call.error && o.error.includes(call.error))) warn.push(sentence(o.error));
+  if (o.answered && o.answered.status >= 400 && (!call || call.went === 'accepted')) warn.push(`The tool answered ${o.answered.status}.`);
+  if (!main.length) main.push(p.status === 'done' ? 'Done.' : 'It failed.');
+  return said(main.join(' '));
+}
+// An action that ended is not read back to a state it had before.
+const ENDED = ['done', 'failed', 'unknown', 'expired', 'rejected', 'gone'];
+function nextEntry(held, now) {
+  if (!now) return ENDED.includes(held.status) ? held : {...held, status: 'gone'};
+  return ENDED.includes(held.status) && !ENDED.includes(now.status) ? held : now;
+}
+// The end of an action's card: its two buttons while it waits, then what became
+// of it.
+function actionEnd(p, state, sha, intact) {
+  const by = `Proposal <code>${esc(p.id)}</code> by <code>${esc(p.author || '?')}</code>, ${ago(p.created_at)} ago`;
+  if (state === 'pending') {
+    return `<div class="acts"><button class="btn small primary" type="button" data-act="approve-ask" data-id="${esc(p.id)}" data-sha="${esc(sha)}" data-file="${esc(p.tool || '')}" data-kind="action"${intact ? '' : ' disabled'}>Approve…</button><button class="btn small quiet" type="button" data-act="decide" data-id="${esc(p.id)}" data-do="reject">Reject</button><span class="muted act-by">${by}</span></div>`;
+  }
+  const {main, warn} = p.status === 'pending' && state === 'expired'
+    ? {main: 'The time to decide ran out: it can no longer be approved.', warn: []} : outcomeSays({...p, status: state});
+  return `<p class="act-said">${rawHtml(main)}</p>${warn.map(w => `<p class="act-warn">${rawHtml(w)}</p>`).join('')}<p class="muted">${by}</p>`;
+}
+const isOver = state => state !== 'pending' && state !== 'running';
+function actionCard(p, now) {
+  const lines = p.change && Array.isArray(p.change.lines) ? p.change.lines : null;
+  const sha = lines ? sha256Hex(reviewText(p)) : '';
+  const intact = !!lines && sha === p.change.sha256;
+  const state = actionState(p, now);
+  const left = state === 'pending' && p.expires_at ? timeLeft(p.expires_at, now) : null;
+  const {effects, facts} = cardParts(lines || []);
+  const body = !lines ? `<p class="noev">${icon('alert')}This action holds no card to show. It cannot be approved: reject it.</p>`
+    : !intact ? `<p class="noev">${icon('alert')}The card shown here does not match the one the runtime holds. Reload the page before deciding.</p>`
+    : `<div class="act-lead">If you approve, it</div>${effects.map(e => effectHtml(e)).join('')}${wentHtml(p, facts, new Date(now).toISOString().slice(0, 10))}`;
+  return `<div class="it prop act${isOver(state) ? ' over' : ''}" data-key="p-${esc(p.id)}" data-id="${esc(p.id)}" data-state="${esc(state)}" data-sha="${esc(sha)}" data-intact="${intact ? 1 : ''}">
+      <span class="gone-as">${state === 'pending' || state === 'running' ? '' : esc(state)}</span>
+      <div class="act-top"><code class="act-tool">${changedHtml(p.tool || '?')}</code><span class="act-left num${left && left.soon ? ' soon' : ''}">${left ? left.text : ''}</span></div>
+      <div class="act-body">${p.about ? `<p class="act-about" title="${esc(p.about)}">${rawHtml(p.about)}</p>` : ''}${p.status === 'pending' && p.reason ? `<p class="noev">${icon('alert')}${esc(p.reason)}</p>` : ''}${body}</div>
+      <div class="act-end">${actionEnd(p, state, sha, intact)}</div></div>`;
 }
 // A decision takes a deliberate click (ADR-0024): never the second click of a
 // double click, nor one within a second of `since`: a decision made here, the
@@ -1277,6 +1479,12 @@ function renderReviewCount() {
   const n = Math.max(S.letters || 0, S.dlq.length) + S.proposals.filter(p => p.status === 'pending').length;
   // at most three characters, the width the pill keeps
   el.textContent = n > 99 ? '99+' : n; el.hidden = !n;
+  // nothing waits, and an action that nobody has seen here ended badly
+  if (!n && S.proposals.some(p => badAction(p) && !READ_ACTS.has(p.id))) {
+    el.textContent = '!'; el.hidden = false;
+    el.title = 'An action failed, or its result is not known: see To review';
+    el.setAttribute('aria-label', el.title);
+  }
 }
 
 /* ---------- routes ---------- */
@@ -2718,6 +2926,14 @@ let approvalToken = '';
 // moves under the pointer. Only the person's "show" draws it again, every
 // card where it stood and the new ones after them all.
 let REVIEW = null;
+// The actions whose approval is out, those seen as failed or unknown on the
+// page, and what `Show all of it` read, by id.
+const BUSY = new Set(), READ_ACTS = new Set(), ACT_FULL = new Map();
+// The runtime's clock, as the last answer of the queue gave it.
+const serverNow = () => Date.now() + (S.skew || 0);
+// Whether an action ended badly within the last day.
+const badAction = p => p.kind === 'action' && (p.status === 'failed' || p.status === 'unknown')
+  && serverNow() / 1000 - (p.decided_at || p.created_at || 0) < 86400;
 // Whether the dead letters and the proposals were read once: a page drawn
 // before that is drawn again, whole, by the poll that first reads them.
 let REVIEW_READ = false;
@@ -2735,13 +2951,15 @@ async function pageReview(view, r, hooks) {
   document.title = 'To review · Vejas';
   REVIEW = null; CONFIRM = null;
   view.innerHTML = `<div class="head"><h1>To review</h1></div>
-    <p class="lede">What needs a person: proposed changes, and events that could not be handled.</p>
+    <p class="lede">What needs a person: actions that wait, proposed changes, and events that could not be handled.</p>
     <div id="review-held" role="alert"></div>
     <div id="review-body"></div>
+    <div id="act-said" class="unseen" role="status"></div>
     <div id="review-new" class="review-new" aria-live="polite"></div>
     <div id="confirm" class="confirm" role="dialog" aria-labelledby="confirm-title" hidden></div>`;
   hooks.after = () => {
     reviewRefresh(true);
+    renderReviewCount();
     // a link to one proposal brings its card into view
     const card = r.q.get('p') && $$('.prop').find(c => c.dataset.key === 'p-' + r.q.get('p'));
     if (card) card.scrollIntoView({block: 'center'});
@@ -2758,6 +2976,19 @@ function proposalChange(p) {
     return `<code>${rawHtml(baseName(pl.file || '?'))}: ${rawHtml(pl.name || '?')}${pl.key && pl.key !== '-' ? '.' + rawHtml(pl.key) : ''}</code>${size}`;
   }
   return `<code>${esc(p.kind)}</code>`;
+}
+// A decided proposal as `Decided recently` lists it: what, the word of how it
+// ended, who and when, and why it did not do what it listed.
+function decidedRow(p) {
+  const by = p.decided_by ? ` by <code>${esc(p.decided_by)}</code>` : '';
+  const at = p.decided_at ? `, ${ago(p.decided_at)} ago` : '';
+  if (p.kind !== 'action') {
+    return `<li>${proposalChange(p)}: <b class="${p.status === 'approved' ? '' : p.status === 'expired' || p.status === 'failed' ? 'bad' : 'muted'}">${esc(p.status)}</b>${by}${at}${p.reason ? ` <span class="muted">${esc(p.reason)}</span>` : ''}</li>`;
+  }
+  const bad = p.status === 'failed' || p.status === 'unknown';
+  const o = p.outcome || {};
+  const why = p.status === 'done' || p.status === 'rejected' ? '' : (o.call && o.call.error) || o.error || p.reason || '';
+  return `<li><code>${rawHtml(p.tool || '?')}</code>: <b class="${bad ? 'bad' : p.status === 'done' ? '' : 'muted'}">${esc(p.status)}</b>${by}${at}${why ? ` <span class="${bad ? 'bad' : 'muted'}">${rawHtml(why)}</span>` : ''}</li>`;
 }
 // The review page: drawn whole when forced (the page opens, the person asks
 // to see what is new), else what changed since marked where it stands.
@@ -2776,7 +3007,14 @@ function reviewRefresh(force) {
   if (S.reviewHeld && !REVIEW) return;
   if (force || !REVIEW || !REVIEW.read) { reviewDraw(body); return; }
   const d = reviewDelta(REVIEW, S);
+  for (const [id, held] of REVIEW.acts) {
+    const p = nextEntry(held, S.proposals.find(x => x.id === id));
+    REVIEW.acts.set(id, p);
+    REVIEW.proposals.set(id, p.status);
+  }
+  paintActions(body);
   for (const [id, status] of d.gone) {
+    if (REVIEW.acts.has(id)) continue;
     REVIEW.proposals.set(id, status);
     markGone($$('.prop', body).find(c => c.dataset.key === 'p-' + id), status);
     if (CONFIRM && CONFIRM.id === id) closeConfirm();
@@ -2833,15 +3071,21 @@ function reviewDraw(body) {
   const status = new Map(S.proposals.map(p => [p.id, p.status]));
   const held = stillHeld(S);
   const pending = S.proposals.filter(p => p.status === 'pending');
-  const cards = was ? was.cards : pending;
+  const isAct = p => p.kind === 'action';
+  const fromQueue = S.proposals.filter(p => isAct(p) && (p.status === 'pending' || p.status === 'running'));
+  // an action that arrives joins the others, above the changes: it expires
+  const cards = was ? [...was.cards, ...fromQueue.filter(p => !was.proposals.has(p.id))]
+    : [...pending.filter(p => !isAct(p)), ...fromQueue];
   // a letter from below, that entered the newest as others left, ends the rows
   const rows = was ? [...was.rows, ...S.dlq.filter(d => Number(d.seq) <= was.upTo && !was.dlq.has(Number(d.seq)))] : S.dlq;
-  const later = was ? [...was.later, ...pending.filter(p => !was.proposals.has(p.id)).map(p => ({p})),
+  const later = was ? [...was.later, ...pending.filter(p => !isAct(p) && !was.proposals.has(p.id)).map(p => ({p})),
                        ...S.dlq.filter(d => Number(d.seq) > was.upTo).map(d => ({d}))] : [];
-  const props = was ? was.props : !!S.proposals.length || QUEUE_LOCKED;
+  const props = was ? was.props : S.proposals.some(p => !isAct(p));
   const laterCards = later.filter(x => x.p).map(x => x.p);
-  REVIEW = {cards, rows, later, props, read: REVIEW_READ,
-            proposals: new Map([...cards, ...laterCards].map(p => [p.id, status.get(p.id) || 'gone'])),
+  const acts = new Map(cards.filter(isAct).map(p => [p.id,
+    was && was.acts.has(p.id) ? nextEntry(was.acts.get(p.id), S.proposals.find(x => x.id === p.id)) : p]));
+  REVIEW = {cards, rows, later, props, acts, read: REVIEW_READ,
+            proposals: new Map([...cards, ...laterCards].map(p => [p.id, acts.has(p.id) ? acts.get(p.id).status : status.get(p.id) || 'gone'])),
             dlq: new Set([...rows, ...later.filter(x => x.d).map(x => x.d)].map(d => Number(d.seq)).filter(held))};
   // what a button on all of them says and sends: the queue as this list found it
   REVIEW.letters = Math.max(S.letters || 0, REVIEW.dlq.size);
@@ -2851,22 +3095,35 @@ function reviewDraw(body) {
   if (fresh) fresh.innerHTML = '';
   if (!REVIEW_READ) { body.innerHTML = '<p class="muted">Reading what needs a person…</p>'; return; }
   if (!cards.length && !rows.length && !later.length && !S.proposals.length && !QUEUE_LOCKED && !S.dlqHeld) {
-    body.innerHTML = `<div class="empty">${icon('inbox')}<p><b>Nothing to review.</b> Changes agents propose, and events that could not be handled, land here.</p></div>`;
+    body.innerHTML = `<div class="empty">${icon('inbox')}<p><b>Nothing to review.</b> Actions and changes that wait, and events that could not be handled, land here.</p></div>`;
     return;
   }
-  // what a person reads before deciding, and the token, where the first card is
-  const intro = `<p>An agent or a person proposes, and a person decides. Read the whole change before approving it: approving applies exactly the change shown, at once, and is refused if the file moved since. A proposal never changes a credential: a person changes one in the secret store or in the repository. Approving takes the approval token, which is not the agent's: the agent that proposed cannot approve itself.</p>
-      <div class="token"><label for="approval-token">Approval token</label><input type="password" id="approval-token" autocomplete="off" value="${esc(approvalToken)}"><span class="muted">Kept in this tab only, never stored.</span><span class="bad" id="token-why" role="alert"></span></div>`;
-  let html = '';
-  if (props) {
-    html += `<section class="section" style="margin-top:0"><h2>Proposed changes <span class="count">${pending.length}</span></h2>
-      ${intro}
-      ${QUEUE_LOCKED ? '<p class="bad">In governed mode the queue is read with the approval token: enter it above, then press Enter.</p>' : ''}
-      ${cards.length ? `<div class="list">${cards.map(proposalCard).join('')}</div>`
-        : QUEUE_LOCKED ? '' : '<p class="muted">None when the page opened.</p>'}
+  // where the first card that a token approves is
+  const token = `<div class="token"><label for="approval-token">Approval token</label><input type="password" id="approval-token" autocomplete="off" value="${esc(approvalToken)}"><span class="muted">Kept in this tab only, never stored.</span><span class="bad" id="token-why" role="alert"></span></div>`;
+  const intro = `<p>An agent or a person proposes, and a person decides. Read the whole change before approving it: approving applies exactly the change shown, at once, and is refused if the file moved since. A proposal never changes a credential: a person changes one in the secret store or in the repository. Approving takes the approval token, which is not the agent's: the agent that proposed cannot approve itself.</p>`;
+  const actions = cards.filter(isAct), changes = cards.filter(p => !isAct(p));
+  const locked = QUEUE_LOCKED && !cards.length;
+  const now = serverNow();
+  let html = '', tokenShown = false;
+  const top = () => html ? '' : ' style="margin-top:0"';
+  const tokenHere = () => { if (tokenShown) return ''; tokenShown = true; return token; };
+  if (locked) {
+    html += `<section class="section"${top()}><h2>The queue is locked</h2>
+      <p>In governed mode the queue is read with the approval token: enter it, then press Enter.</p>${tokenHere()}</section>`;
+  }
+  if (actions.length) {
+    html += `<section class="section"${top()}><h2>Actions waiting <span class="count" id="act-count">${actions.filter(p => actionState(acts.get(p.id), now) === 'pending').length}</span></h2>
+      <p>A tool that acts waits here. Approving does what the card lists, once; what became of it stays on the card.</p>
+      ${tokenHere()}
+      <div class="list">${actions.map(p => proposalCard(acts.get(p.id), now)).join('')}</div></section>`;
+  }
+  if (props && !locked) {
+    html += `<section class="section"${top()}><h2>Proposed changes <span class="count">${pending.filter(p => !isAct(p)).length}</span></h2>
+      ${intro}${tokenHere()}
+      ${changes.length ? `<div class="list">${changes.map(p => proposalCard(p)).join('')}</div>` : '<p class="muted">None when the page opened.</p>'}
     </section>`;
   }
-  html += `<section class="section"${html ? '' : ' style="margin-top:0"'}><h2>Dead letters <span class="count" id="dl-count">${counted(REVIEW.letters)}</span></h2>
+  html += `<section class="section"${top()}><h2>Dead letters <span class="count" id="dl-count">${counted(REVIEW.letters)}</span></h2>
     <p>Events a connector or a flow could not handle, kept instead of lost. ${PUBLIC ? 'On this demo they stay as they are.' : 'Fix the cause first, then replay them. Discarding deletes them for good.'}</p>`;
   html += fillingHtml((S.topo || {}).dead_letters);
   if (REVIEW.letters > REVIEW.dlq.size) html += `<p>The newest ${counted(REVIEW.dlq.size)} of ${counted(REVIEW.letters)} are below.</p>`;
@@ -2877,23 +3134,28 @@ function reviewDraw(body) {
   html += '</section>';
   if (later.length) {
     html += `<section class="section" data-key="later"><h2>New since the page opened <span class="count">${later.length}</span></h2>
-      ${!props && laterCards.length ? intro : ''}
+      ${laterCards.length && !props ? intro + tokenHere() : ''}
       <div class="list">${later.map(x => x.p ? proposalCard(x.p) : dlRow(x.d)).join('')}</div>
     </section>`;
   }
-  const decided = S.proposals.filter(p => p.status !== 'pending' && !REVIEW.proposals.has(p.id)).slice(0, 8);
+  // what failed or is not known within a day comes first, and opens the list
+  const ended = S.proposals.filter(p => p.status !== 'pending' && p.status !== 'running' && !REVIEW.proposals.has(p.id));
+  const bad = ended.filter(badAction);
+  const decided = [...bad, ...ended.filter(p => !badAction(p)).slice(0, 8)];
+  for (const p of [...bad, ...[...acts.values()].filter(badAction)]) READ_ACTS.add(p.id);
   if (decided.length) {
-    html += `<section class="section"><details class="more" data-key="decided"><summary>Changes decided recently</summary><ul class="history">${decided.map(p => `<li>${proposalChange(p)}: <b class="${p.status === 'approved' ? '' : p.status === 'expired' || p.status === 'failed' ? 'bad' : 'muted'}">${esc(p.status)}</b>${p.decided_by ? ` by <code>${esc(p.decided_by)}</code>` : ''}${p.reason ? ` <span class="muted">${esc(p.reason)}</span>` : ''}</li>`).join('')}</ul></details></section>`;
+    html += `<section class="section"><details class="more" data-key="decided"${bad.length ? ' open' : ''}><summary>Decided recently</summary><ul class="history">${decided.map(decidedRow).join('')}</ul></details></section>`;
   }
   const restore = holdPlace(body);
   body.innerHTML = html;
   restore();
   for (const [id, st] of REVIEW.proposals) {
-    if (st !== 'pending') markGone($$('.prop', body).find(c => c.dataset.key === 'p-' + id), st);
+    if (st !== 'pending' && !REVIEW.acts.has(id)) markGone($$('.prop', body).find(c => c.dataset.key === 'p-' + id), st);
   }
   for (const d of [...rows, ...later.filter(x => x.d).map(x => x.d)]) {
     if (!held(Number(d.seq))) markGone($$('.dl', body).find(c => c.dataset.key === 'dl-' + Number(d.seq)), 'handled');
   }
+  paintActions(body);
   const tok = $('#approval-token');
   if (tok) tok.addEventListener('input', ev => { approvalToken = ev.target.value.trim(); $('#token-why').textContent = ''; });
   // the queue the runtime refused is read again with the token entered
@@ -2902,6 +3164,68 @@ function reviewDraw(body) {
     await pollReview();
     if (QUEUE_LOCKED && approvalToken) forgetApproval(true);
   });
+}
+// Each action's card as it stands now: the time it has left, and once it no
+// longer waits, what became of it where its buttons were. No request is made.
+function paintActions(body) {
+  if (!REVIEW) return;
+  const now = serverNow();
+  let waiting = 0;
+  for (const card of $$('.act', body)) {
+    const p = REVIEW.acts.get(card.dataset.id);
+    if (!p) continue;
+    if (badAction(p)) READ_ACTS.add(p.id);
+    const state = actionState(p, now, BUSY.has(p.id));
+    if (state === 'pending') waiting++;
+    const left = state === 'pending' && p.expires_at ? timeLeft(p.expires_at, now) : null;
+    const time = $('.act-left', card), text = left ? left.text : '';
+    if (time.textContent !== text) time.textContent = text;
+    time.classList.toggle('soon', !!(left && left.soon));
+    if (CONFIRM && CONFIRM.id === p.id) {
+      const el = $('#confirm .act-left');
+      if (el) { el.textContent = text; el.classList.toggle('soon', !!(left && left.soon)); }
+      if (state !== 'pending') {
+        closeConfirm();
+        toast(state === 'expired' ? 'It expired: the confirmation is closed.' : 'It was decided elsewhere: the confirmation is closed.', true);
+      }
+    }
+    // the same state, said the same, is left alone
+    const key = `${state} ${p.status} ${JSON.stringify(p.outcome || (state === 'pending' ? '' : p.reason) || '')}`;
+    if (card.dataset.said === key) continue;
+    const was = card.dataset.state;
+    card.dataset.said = key;
+    if (was === state && state === 'pending') continue;
+    card.dataset.state = state;
+    card.classList.toggle('over', isOver(state));
+    $('.gone-as', card).textContent = isOver(state) ? state : '';
+    $('.act-end', card).innerHTML = actionEnd(p, state, card.dataset.sha, !!card.dataset.intact);
+    if (was !== state) {
+      // the card's height changed: a click just after does not act
+      DRAWN_AT = Date.now();
+      const said = $('#act-said');
+      if (said && state === 'expired') said.textContent = `${p.tool} expired.`;
+    }
+  }
+  const count = $('#act-count', body);
+  if (count && count.textContent !== String(waiting)) count.textContent = waiting;
+  for (const [id, html] of ACT_FULL) {
+    const card = $$('.act', body).find(c => c.dataset.id === id), box = card && $('.act-full', card);
+    if (box && box.innerHTML !== html) box.innerHTML = html;
+  }
+}
+// `Show all of it`: what the card leaves out, read from the queue. It is not
+// part of the text that is approved.
+async function showAll(id) {
+  try {
+    const res = await read('/proposals/' + enc(id), {headers: queueHeaders()});
+    if (!res.ok) throw new Error(said(await res.text()));
+    const e = await res.json();
+    const whole = [['What the agent gave', e.input], ['Each read', e.reads], ['Files', e.files]].filter(([, v]) => v !== undefined);
+    ACT_FULL.set(id, whole.length ? '<p class="muted">Whole, as the queue holds it. Not part of the text that you approve.</p>'
+      + whole.map(([title, v]) => `<p class="went-t">${title}</p><pre class="json rv-raw">${rawHtml(JSON.stringify(v, null, 2))}</pre>`).join('')
+      : '<p class="muted">The queue keeps no more of it.</p>');
+    paintActions($('#review-body'));
+  } catch (e) { fail(e); }
 }
 // An approval token that the runtime refused is forgotten, and its field on the
 // review page says so: what was asked for stays as it was.
@@ -2974,15 +3298,26 @@ function askApprove(b, ev) {
   if (!el) return;
   const d = b.dataset;
   CONFIRM = {id: d.id, sha: d.sha, file: d.file, kind: d.kind, added: Number(d.added), removed: Number(d.removed), at: Date.now()};
-  const act = CONFIRM.kind === 'action';
-  const made = act ? '' : `: ${plural(CONFIRM.added, 'line')} added, ${CONFIRM.removed} removed`;
-  el.innerHTML = `<p id="confirm-title"><b>Approve this ${act ? 'action' : 'change'}?</b></p>
-    <p><code>${rawHtml(CONFIRM.file)}</code>, ${esc(CONFIRM.kind)}, proposal <code>${esc(CONFIRM.id)}</code>${made}.</p>
-    <div class="acts"><button class="btn small primary" type="button" data-act="approve-confirm" disabled>Approve it</button><button class="btn small quiet" type="button" data-act="approve-cancel">Cancel</button></div>`;
+  const action = CONFIRM.kind === 'action' && REVIEW && REVIEW.acts.get(d.id);
+  if (CONFIRM.kind === 'action' && !action) return closeConfirm();
+  el.innerHTML = `<p id="confirm-title"><b>Approve this ${action ? 'action' : 'change'}?</b></p>
+    ${action ? confirmAction(action)
+      : `<p><code>${rawHtml(CONFIRM.file)}</code>, ${esc(CONFIRM.kind)}, proposal <code>${esc(CONFIRM.id)}</code>: ${plural(CONFIRM.added, 'line')} added, ${CONFIRM.removed} removed.</p>`}
+    <div class="acts"><button class="btn small primary" type="button" data-act="approve-confirm" disabled>${action ? 'Do it once' : 'Approve it'}</button><button class="btn small quiet" type="button" data-act="approve-cancel">Cancel</button></div>`;
   el.hidden = false;
   // it takes a click in its second second, not the one that opened it
   const opened = CONFIRM;
   setTimeout(() => { const go = $('[data-act="approve-confirm"]', el); if (go && CONFIRM === opened) go.disabled = false; }, SETTLE_MS);
+}
+// What the confirmation of an action names: the tool, the call with its first
+// lines, each message, each mark, the time left.
+function confirmAction(p) {
+  const effects = cardParts(p.change.lines).effects.filter(e => !/^ after /.test(headText(e.parts)));
+  const left = p.expires_at ? timeLeft(p.expires_at, serverNow()) : null;
+  return `<p><code class="act-tool">${changedHtml(p.tool || '?')}</code></p>
+    <div class="cf">${effects.map(e => effectHtml(e, / calls /.test(headText(e.parts)) ? 5 : 0)).join('')}</div>
+    <p><span class="act-left num${left && left.soon ? ' soon' : ''}">${left ? left.text : ''}</span></p>
+    <p class="muted">Proposal <code>${esc(p.id)}</code></p>`;
 }
 function closeConfirm() {
   CONFIRM = null;
@@ -3001,6 +3336,9 @@ async function decideProposal(id, action, sha) {
   // an approval names the change shown, by the SHA-256 the card computed
   if (action === 'approve' && !/^[0-9a-f]{64}$/.test(sha || '')) { toast('This change cannot be approved from here: reload the page.', true); return; }
   DECIDING = true; DECIDED_AT = Date.now();
+  // an action's card stays, and says what became of it where it stands
+  const held = REVIEW && REVIEW.acts.get(id);
+  if (held && action === 'approve') { BUSY.add(id); paintActions($('#review-body')); }
   try {
     const res = await fetch('/proposals/' + enc(id) + '/' + action, {method: 'POST',
       headers: {'X-Approval-Token': approvalToken, 'Content-Type': 'application/json'},
@@ -3008,6 +3346,16 @@ async function decideProposal(id, action, sha) {
     if (res.status === 401) forgetApproval(true);
     if (!res.ok) throw new Error(said(await res.text()));
     if (action !== 'approve') toast('Rejected.');
+    if (held) {
+      const answer = await res.json().catch(() => ({}));
+      const p = actionAnswer(REVIEW.acts.get(id), answer, action);
+      REVIEW.acts.set(id, p);
+      REVIEW.proposals.set(id, p.status);
+      BUSY.delete(id);
+      paintActions($('#review-body'));
+      if (action === 'approve') { await loadCore(); toast(await approvedSays({...answer, proposal: p}), p.status !== 'done'); }
+      return;
+    }
     // greyed where it stands: the list does not move
     const status = action === 'approve' ? 'approved' : 'rejected';
     if (REVIEW) REVIEW.proposals.set(id, status);
@@ -3020,27 +3368,33 @@ async function decideProposal(id, action, sha) {
     }
   } catch (e) { fail(e); }
   finally {
+    BUSY.delete(id);
+    if (held) paintActions($('#review-body'));
     DECIDING = false; DECIDED_AT = Date.now();
     await pollReview();
   }
 }
 
-// (end of the review page)
-
-// What became of the call of an action, from its outcome.
-function callSays({went, status}) {
-  if (went === 'not sent') return 'was not called';
-  return went === 'no answer' ? 'was called and gave no answer: whether it was made is not known' : `was called and answered ${status}`;
+// The entry that a decision on an action answered. When the queue did not take
+// the outcome, its status is the outcome's own.
+function actionAnswer(held, {proposal, recorded}, decision) {
+  if (!proposal) return decision === 'approve' ? held : {...held, status: 'rejected'};
+  const status = recorded && proposal.outcome ? proposal.outcome.status : proposal.status;
+  return {...held, ...proposal, status};
 }
 
-// The words of an approval that was taken: what the runtime says when it did
-// not apply it, else whether the unit of the file it changed runs.
+// (end of the review page)
+
+// The words of an approval that was taken: of an action, what became of it; of
+// a change, what the runtime says about it, else whether the unit of the file
+// it changed runs.
 async function approvedSays({outcome, proposal}) {
   if (proposal?.kind === 'action') {
-    const {status, call, error} = proposal.outcome || {};
-    return `Approved. ${proposal.tool}: ${status}${call ? `, ${call.service} ${callSays(call)}` : ''}.${error ? ` ${error}` : ''}`;
+    const {main, warn} = outcomeSays(proposal);
+    return `${proposal.tool}: ${main}${warn.length ? ' See the card.' : ''}`;
   }
-  if (outcome && !/^applied\b/.test(outcome)) return outcome;
+  // whatever the runtime adds to "applied" is what there is to say
+  if (outcome && outcome !== 'applied') return outcome;
   const rel = String(proposal?.payload?.file || ''), [, kind] = /(?:^|\/)(flow|connector)s\//.exec(rel) || [];
   const runs = !kind || await runsNow(rel);
   if (runs === 'waits') return `Approved. ${waitsSays(kind)}`;
@@ -3130,6 +3484,7 @@ const ACTIONS = {
   'approve-ask': (b, ev) => askApprove(b, ev),
   'approve-confirm': (b, ev) => confirmApprove(ev),
   'approve-cancel': () => closeConfirm(),
+  'act-full': b => showAll(b.dataset.id),
   'review-show': () => reviewRefresh(true),
   'secret-set': b => setSecretRow(b),
   'test-con': b => testConnector(b),
@@ -3190,6 +3545,8 @@ async function pollReview() {
   try {
     const [d, q] = await Promise.all([read('/dlq'), PUBLIC ? null : read('/proposals', {headers: queueHeaders()})]);
     const locked = !!q && q.status === 401 && !readsRefused(q);
+    const date = q && Date.parse(q.headers.get('Date'));
+    if (date) S.skew = date - Date.now();
     GOVERNED = GOVERNED || locked;
     // 503: the runtime says why it shows no letter yet, and the proposals are read
     const held = d.status === 503 ? said(await d.text()) : '';
@@ -3211,6 +3568,7 @@ async function pollReview() {
     // the queue read at last: the page is drawn again, as when it opens
     if (opened) REVIEW = null;
     reviewRefresh(opened);
+    renderReviewCount();
   }
 }
 // A live promote superseded by a git deploy (ADR-0021). Not on the review
@@ -3318,6 +3676,8 @@ async function answers() {
   const every = (ms, poll) => setInterval(() => { if (!silent() && !SHUT) poll(); }, ms);
   every(4000, pollEvents);
   every(5000, pollReview);
+  // the time an action has left is counted here, without a request
+  setInterval(() => { if (SHOWN && SHOWN.page === 'review' && !SHUT) paintActions($('#review-body')); }, 500);
   every(5000, pollEvictions);
   setTimeout(pollTopo, 10000);
 })();
