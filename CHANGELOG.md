@@ -26,7 +26,7 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   counts in the time of the first request's head. A certificate that is renewed
   on disk is taken with no restart, within a minute or at `POST /reload`.
   With `VEJAS_TLS_CLIENT_CA_FILE`, every client presents a certificate that one
-  of its authorities signed.
+  of its authorities signed. The ports of `http-in` sources stay in clear.
 
 ### Fixed
 

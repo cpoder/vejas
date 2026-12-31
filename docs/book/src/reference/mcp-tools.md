@@ -2,7 +2,8 @@
 
 The runtime **is** the MCP server: JSON-RPC 2.0 over `POST /mcp` (ADR-0006).
 Point any MCP client at `http://<host>:8686/mcp`, with its credential as
-`Authorization: Bearer <token>`.
+`Authorization: Bearer <token>`. It is `https` when the runtime serves TLS
+itself ([without a proxy](../guides/protected-deployment.md#without-a-proxy)).
 
 `/mcp` takes a `POST`: a `GET` or a `DELETE` is answered 405 with
 `Allow: POST`.

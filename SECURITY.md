@@ -69,6 +69,8 @@ These are choices, documented, and no vulnerability by themselves:
 Files that put TLS, these credentials and a password on the bus around the
 runtime are in [`examples/protected`](examples/protected), with
 [their guide](https://vejas.dev/docs/guides/protected-deployment.html).
+Where no proxy stands, the runtime serves TLS itself from a certificate and its
+key (`VEJAS_TLS_CERT_FILE`, `VEJAS_TLS_KEY_FILE`).
 
 ## What is in place
 
