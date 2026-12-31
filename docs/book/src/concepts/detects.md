@@ -1164,7 +1164,15 @@ as `vejas_detect_losses_total{unit, kind}` and under `losses` in
   want of room. A sequence keeps what it has read for a later step until the
   sources of the steps before have caught up: about 100,000 events for a
   program and 10,000 for a step, the earliest leaving first. Counted when a
-  sequence takes an event stamped before one that left.
+  sequence takes an event stamped before one that left. Also a sequence that
+  gives its alert before its time, at the maximum of open sequences: one that
+  waits past its `within` for an absence, or in a closure that ends the
+  pattern, because its events came behind others of their type. An event read
+  later could have forbidden that alert.
+- `events_by_one_name`: Windows events that name no type and that the engine
+  could name in two ways, after their log or after their `EventID`, so that
+  some streams do not see them. A unit names each event by its `event_type`,
+  or by its `.from()`, so this count stays at 0.
 
 The totals count since the runtime started and do not go back when a unit
 restarts or reloads. Every kind but `filters_without_value`,
