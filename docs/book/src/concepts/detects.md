@@ -298,9 +298,9 @@ keeps nothing
 
 Where one event completes many matches,
 [`.latest()`](https://github.com/varpulis/varpulis/blob/38961a92e1000aa812c41b5321726093f6ccfd6f/docs/guides/sase-patterns.md#latest-one-match-per-event) gives one: the match that began
-last. Here are three rules' steps over two logs, a remote logon, then an archive
-made with a password and a file wiped, with one alert however many logons came
-before:
+last. This rule reads two logs. It gives one alert for a remote logon, then an
+archive made with a password and a file wiped on the same host, however many
+logons came before:
 
 ```vpl
 stream RemoteLogon = Security
@@ -323,9 +323,11 @@ stream Chain = RemoteLogon as a
     .to(Bus, topic: "vx.alerts.chain")
 ```
 
-The `.watermark()` is for when the log of the first step is cut off: without it,
-once that log's silence has taken its time past the events of the other one, its
-late logon finds them gone. `e2e/detect/late-log.sh` plays this rule.
+The `.watermark()` is for a log that says nothing for longer than
+`VEJAS_IDLE_CLOSE_SECS`. The rule then stops waiting for it, and lets go of what
+the other log had given. With `out_of_order: 1h` it keeps an hour of it, so a
+logon that comes after the silence still finds the archive and the file wiped.
+`e2e/detect/late-log.sh` plays this rule with the line and without.
 
 Two more words say which events a step takes:
 [`each`](https://github.com/varpulis/varpulis/blob/38961a92e1000aa812c41b5321726093f6ccfd6f/docs/guides/sase-patterns.md#every-event-that-follows-each), as in `A -> each B`, goes on with
@@ -1200,11 +1202,14 @@ as `vejas_detect_losses_total{unit, kind}` and under `losses` in
   Where nothing asks each of them, a closure still lists its first 20 events:
   the matches of those past them do not come and nothing counts them. The
   check says it (W003), and so does the unit's log as it loads.
-- `late_runs_cut`: open sequences that may miss an event which had left for
-  want of room. A sequence keeps what it has read for a later step until the
-  sources of the steps before have caught up: about 100,000 events for a
-  program and 10,000 for a step, the earliest leaving first. Counted when a
-  sequence takes an event stamped before one that left.
+- `late_runs_cut`: open sequences that may miss an event for want of room. A
+  sequence keeps what it has read for a later step until the sources of the
+  steps before have caught up: about 100,000 events for a program and 10,000
+  for a step, the earliest leaving first. Counted when a sequence takes an
+  event stamped before one that left. A sequence that came late and waits past
+  its deadline, for an absence or for the end of a closure, also counts here
+  when it ends to make room at the maximum of open ones: its alert is given
+  though an event still to come could forbid it.
 - `events_by_one_name`: Windows events that name no type and that the engine
   could name in two ways, after their log or after their `EventID`, so that
   some streams do not see them. A unit names each event by its `event_type`,

@@ -86,9 +86,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   No rule has to change. A rule with an `and` between steps counts an event
   that comes late, as a sequence does, so on late events it can raise other
   alerts than before. `.latest()` gives one alert for an event that completes
-  many matches, and `each` and `strict` say which events a step takes. Two
-  counts are new in what a unit says of its losses. Before going back to
-  0.10.0, remove the snapshots of the units that have an `and`
+  many matches, and `each` and `strict` say which events a step takes. Of the
+  losses of a unit, `events_by_one_name` is new, and `late_runs_cut` counts one
+  more case. Before going back to 0.10.0, remove the snapshots of the units
+  that have an `and`
   ([upgrading](docs/book/src/guides/upgrading.md#the-rules-engine)).
 - **What the runtime calls over TLS trusts the machine's certificate
   authorities** beside the public ones (ADR-0052): the HTTP drivers and
