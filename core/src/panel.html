@@ -1003,9 +1003,11 @@ const isCut = lines => lines.some(([op, parts]) => {
 });
 // A part's title: a read's, with the day left out when it is today.
 function factTitle(parts, today) {
+  let cut = false;
   const t = headText(parts).trim().replace(/, at (\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d) UTC, with$/,
-    (_, day, hour) => ` at ${day === today ? '' : day + ' '}${hour} UTC, with …`);
-  return changedHtml(t);
+    (_, day, hour) => { cut = true; return ` at ${day === today ? '' : day + ' '}${hour} UTC, with`; });
+  // the page's own ellipsis is not marked as a character of the card's
+  return changedHtml(t) + (cut ? ' …' : '');
 }
 const factLine = ([op, parts]) => op === '@' ? `<p class="went-t">${esc(headText(parts).trim())}</p>`
   : `<div class="went-l">${parts.map(x => x === null ? '<span class="rv-mask">hidden</span>' : rawHtml(x)).join('')}</div>`;

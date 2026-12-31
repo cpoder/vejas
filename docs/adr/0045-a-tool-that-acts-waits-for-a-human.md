@@ -598,3 +598,5 @@ what its card lists, once, and nothing else.**
 - **`VEJAS_TOOL_CALLS_MAX` counts each run**, the preview's and the action's
   apart. A setting from the secret store is read by each run and is not on the
   card.
+
+The page of an action is built.

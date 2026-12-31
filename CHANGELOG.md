@@ -55,7 +55,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   action waits or runs; an ended action keeps its card, and nothing it read.
   An action expires after `VEJAS_ACTION_TTL_SECS` (900). `vejas_proposals` takes an `id`.
   Without the token the run is shown, with a `note`. In a cluster, upgrade
-  every instance before an agent asks.
+  every instance before an agent asks. In the panel's **To review** page, an
+  action's card says what approving does and the time left, and once decided
+  what became of it.
 - **Tokens of an identity provider on the API's routes.** In the file of
   clients, `@tokens` names a provider (`issuer`, `audience`, `keys`) and a client
   says with `token` which claims are its own. An `RS256` or `ES256` token of the

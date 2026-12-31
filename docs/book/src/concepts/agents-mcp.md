@@ -94,7 +94,9 @@ else.**
    `expires_at` is in seconds since the epoch. The same tool with the same
    arguments, while that action waits, answers that action and reads nothing.
 3. A person reads the card, in the panel's **To review** page or in
-   `GET /proposals`, and approves or rejects it with the approval token
+   `GET /proposals`, and approves or rejects it with the approval token. The
+   page shows what approving does and the time left, then keeps on the card
+   what became of it
    ([what the card shows](../guides/governed-mode.md#actions-a-tool-that-acts)).
 4. Approved, the action runs on the arguments and on what the preview read. It
    makes its call, once, then sends its messages and writes its `remember`
