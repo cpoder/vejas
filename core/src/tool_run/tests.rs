@@ -164,6 +164,8 @@ fn a_secret_that_a_system_sends_back_does_not_reach_the_caller() {
         (200, "o = invoke get(id: 1)\nrespond 200, {echo: o.body.echo}"),
         (500, "o = invoke get(id: 1)"),
         (200, "o = invoke get(id: 1)\nrespond o.body.echo, {}"),
+        // an error that quotes the name it was given
+        (200, "o = invoke get(id: 1)\nx = secret(o.body.echo)"),
     ];
     for (status, src) in rows {
         let stand = Stand::new(move |_| Some((status, r#"{"echo": "blue-walrus-sings-Kd93vQ"}"#.to_string())));
