@@ -167,8 +167,10 @@ machines must be up, and their copies current. A stream whose only copy was on t
 lost machine is named: it begins empty.
 
 **The former machine must not be started again.** The others would let it in, and
-take what it says for what its successor says. `status` then says that two machines
-have one name, and `invite` waits until one of them is stopped.
+take what it says for what its successor says: if the network is cut while both are
+there, messages that the bus has taken can be lost. Its containers start with the
+machine: run `docker compose down` in its folder, or remove the folder. `status` says
+when two machines have one name, and `invite` waits until one of them is stopped.
 
 `cluster status` asks the servers, then `/readyz` of each runtime. It begins
 with a sentence on what the state means, then has a line for each machine, the
