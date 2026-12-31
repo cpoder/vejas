@@ -91,4 +91,4 @@ pub(crate) fn run_tool(root: &Path, file: &str, args: &Value, incoming: Option<t
 }
 
 #[cfg(test)]
-mod tests;
+mod run_tests;
