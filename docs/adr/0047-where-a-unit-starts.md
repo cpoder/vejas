@@ -70,12 +70,14 @@ alerts and dead letters.
 
 The consumers of a rule with state go with its place: each says it
 (`vejas_place`), and a rule finds its own by it, or by the unit it names where
-it says no place. A rule without state has a place too, for the ids of its
-alerts and dead letters and for where it starts. It keeps nothing under it,
-takes no hold on it, and reads the record without making it or its bucket:
-where there is none, or the bus refuses the read, its place is its name. So a
-new file under a former name of a rule is a new rule, and takes nothing of
-what the renamed one read or raised.
+it says no place. The names go with the place: a rule with state says on its
+consumers those it had (`vejas_was`) and since when it has its own
+(`vejas_since`), as the other units do. A rule without state has a place too,
+for the ids of its alerts and dead letters and for where it starts. It keeps
+nothing under it, takes no hold on it, and reads the record without making it
+or its bucket: where there is none, or the bus refuses the read, its place is
+its name. So a new file under a former name of a rule is a new rule, and takes
+nothing of what the renamed one read or raised.
 
 A source, or a rule with state, has a **place**: the name of the file it was
 made for. A place never changes, and what is kept is under it. One record says

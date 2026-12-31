@@ -32,7 +32,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **A rule with state keeps what it holds as its file is renamed**, and as a
   comment or a blank line is added to it: a half-made sequence, a window, a
   join. It takes a `place` as a source does, and its snapshots, its lease and
-  the ids of its alerts are under it, and its consumers go with it: a new rule
+  the ids of its alerts are under it, and its consumers go with it, as do its
+  dead letters and their replays: a new rule
   under the former name starts with what comes after its load, in the ids of
   its alerts too. A rule whose text and name change at once is new. A NATS
   allow-list for a rule with state now lets it read and write the key `places`

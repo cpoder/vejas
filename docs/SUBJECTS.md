@@ -162,7 +162,9 @@ subject of the day.)
   of them that is replayed goes to it. When several units had a name in turn,
   each has what was stored in its time: a new unit under a former name, what is
   stored since its consumers were made first (`vejas_since` on one that was
-  made again, in the same seconds).
+  made again, in the same seconds). A detect unit with state says both on the
+  consumers of its place, and takes a name from the unit that a consumer
+  there names.
 - A subject that none of the unit's durables reads gets one of its own,
   `<kind>-<name>-<12 hex>`: the kind and name of the durable above, then the
   low 48 bits of the FNV-1a of the subject (`flow_orders` reading `vx.a`:

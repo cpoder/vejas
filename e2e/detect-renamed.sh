@@ -17,6 +17,8 @@
 #               one raises nothing of before its load, each alert of both is
 #               stored, and each has one consumer
 #   R11 without the same, the new rule without state
+#   R12 letter  a dead letter of a rule, replayed after a rename and a restart
+#               with a new rule under the former name: the renamed one runs it
 #
 # Throwaway nats(-js)+runtime on ports the system picks; teardown by PID.
 #   e2e/detect-renamed.sh                   (needs nats-server and the nats CLI)
@@ -249,6 +251,41 @@ reload i j; stored w 1
 a w 32; b w 32; stored w 3
 [ "$(field i place)" = detect:i-2 ] && ok "a place of its own" || ko "place: $(field i place)"
 readers w 2
+
+# letters: the units of the dead letters, each as "seq unit"
+letters() {
+  curl -sf --max-time 5 "$API/dlq" | python3 -c '
+import json, sys
+for letter in json.load(sys.stdin)["dead_letters"]:
+    print(letter["seq"], letter["unit"])'
+}
+# held UNIT: waits for one dead letter, of UNIT; says its seq
+held() {
+  for _ in $(seq 100); do
+    letters | grep -q . && break
+    sleep 0.1
+  done
+  sleep 1
+  letters | awk -v unit="$1" 'NR == 1 && $2 == unit { seq = $1 } END { if (NR == 1) print seq }'
+}
+
+echo "R12: a letter of the former name, with a new rule under it"
+rule k v; reload k
+# an array is no event: a dead letter of the rule
+N pub vxr.in.v.a '[1, 2]' > /dev/null 2>&1 || ko "publish"
+[ -n "$(held detect:k)" ] && ok "a letter of detect:k" || ko "letters: $(letters)"
+mv "$D/k.vpl" "$D/l.vpl"; reload l
+rule k v; sed -i 's/within(1h)/within(2h)/' "$D/k.vpl"; reload k l
+stop; start; running k l
+seq=$(held detect:k)
+curl -sf --max-time 30 -X POST "$API/dlq/replay" -d "{\"seq\": ${seq:-0}}" > /dev/null || ko "replay of seq $seq"
+# the replay is no event either: who ran it says so in a letter of its own
+for _ in $(seq 100); do
+  letters | grep -q "detect:l" && break
+  sleep 0.1
+done
+sleep 1
+[ "$(letters | awk '{ print $2 }')" = detect:l ] && ok "detect:l runs it, detect:k does not" || ko "letters: $(letters)"
 
 stop
 [ "$FAILED" = 0 ] && echo "PASS" || { echo "--- runtime log:"; tail -40 "$LOG"; exit 1; }
