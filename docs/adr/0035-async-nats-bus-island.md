@@ -235,7 +235,9 @@ so that no batch waits for it, and told at once of a stream the runtime makes.
 A stream that stores without answering (`no_ack`) is left out: its subjects keep
 the barrier. Without the permission to list them, the subjects under the root
 are taken for the ones `VEJAS` stores, as the first version of this amendment
-did for every subject. An answer that is an error, or no stream for the subject,
+did for every subject, and so they are as long as `VEJAS` is not among those
+listed: an `api` flow can publish before it is made, or where it cannot be made.
+An answer that is an error, or no stream for the subject,
 refuses that emit: its run fails as a run that errs does, and the other runs of
 the batch stand (`Batch::confirm_each`). A message over the server's or the
 stream's size limit, headers over the stream's, or a sealed stream, is a refusal
