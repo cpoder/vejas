@@ -387,7 +387,7 @@ fn main() {
     versions_read(Duration::from_secs(2));
 
     // flows AND declared connector instances start here (reload supervises both)
-    let (total, started, _) = reload(&registry, &root);
+    let (total, started, _) = reload_units(&registry, &root);
     eprintln!("[vejas] supervising {total} units ({started} started)");
     say_undeclared(&root);
 

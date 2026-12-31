@@ -48,7 +48,9 @@ flows/orders.vjs:4: unexpected RParen in expression
 Each problem is a line, `<file>:<line>: <reason>`, with no line number when
 the reason has none. The last line counts the files read and those refused.
 Warnings go to stderr. It ends with 0 when nothing is refused, 1 when a file
-is, and 2 when a folder cannot be read.
+is, and 2 when a folder cannot be read. With `VEJAS_API_CLIENTS_FILE` set, a
+wrong [file of clients](../guides/expose-an-api.md#who-may-call) is one refused
+more.
 
 A secret is not read, so what needs one is not judged: the names of the
 settings are checked, and the values that are written out. Give the command

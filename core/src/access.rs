@@ -952,17 +952,17 @@ impl Client {
 pub(crate) struct Clients(Vec<Client>);
 
 /// The members of a JSON object as written, a name written twice kept twice.
-struct Members(Vec<(String, Value)>);
+struct Members<T>(Vec<(String, T)>);
 
-impl<'de> serde::Deserialize<'de> for Members {
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Members<T> {
     fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
-        struct Object;
-        impl<'de> serde::de::Visitor<'de> for Object {
-            type Value = Members;
+        struct Object<T>(std::marker::PhantomData<T>);
+        impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+            type Value = Members<T>;
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("an object")
             }
-            fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Members, M::Error> {
+            fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Members<T>, M::Error> {
                 let mut members = Vec::new();
                 while let Some(member) = map.next_entry()? {
                     members.push(member);
@@ -970,16 +970,18 @@ impl<'de> serde::Deserialize<'de> for Members {
                 Ok(Members(members))
             }
         }
-        from.deserialize_map(Object)
+        from.deserialize_map(Object(std::marker::PhantomData))
     }
 }
 
 impl Clients {
     /// The clients `text` names. `taken` are the runtime's own credentials, by
     /// name, which no client's key may be. What is wrong is said with the
-    /// client's name, and never with a value that may be a key.
+    /// client's name, or its place in the file when the name may not be shown,
+    /// and never with a value that may be a key. No text of these is one the
+    /// log's masks would cut: a test reads each through them.
     pub(crate) fn parse(text: &[u8], taken: &[(&str, Option<String>)]) -> Result<Clients, String> {
-        let Members(members) = serde_json::from_slice(text).map_err(|e| {
+        let Members::<Box<serde_json::value::RawValue>>(members) = serde_json::from_slice(text).map_err(|e| {
             format!("it is not a JSON object of clients (line {}, column {})", e.line(), e.column())
         })?;
         if members.is_empty() {
@@ -988,23 +990,42 @@ impl Clients {
         let taken: Vec<(&str, String)> =
             taken.iter().filter_map(|(name, token)| Some((*name, review::sha256_hex(token.as_deref()?)))).collect();
         let mut clients: Vec<Client> = Vec::new();
-        for (name, entry) in members {
+        for (at, (name, entry)) in members.into_iter().enumerate() {
+            // a key written where a name goes: said by its place alone
+            if name.len() >= 32 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("the name of client {} reads as a key, and is not shown", at + 1));
+            }
             let plain = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
             if name.is_empty() || name.len() > 64 || !name.bytes().all(plain) {
                 return Err(format!(
-                    "client \"{}\": a name is 1 to 64 letters, digits, '.', '_' or '-'",
-                    agent_named(&name)
+                    "the name of client {} is not 1 to 64 letters, digits, '.', '_' or '-'",
+                    at + 1
                 ));
             }
-            let wrong = |what: String| Err(format!("client {name}: {what}"));
+            // "is refused" stands between: the log cuts what follows a
+            // credential's name and a colon, and a client may be named "token"
+            let wrong = |what: String| Err(format!("client {name} is refused: {what}"));
             if clients.iter().any(|c| c.name == name) {
                 return wrong("it is named twice".into());
             }
-            let Value::Object(entry) = entry else {
+            let Ok(Members::<Value>(fields)) = serde_json::from_str(entry.get()) else {
                 return wrong("it takes an object with \"keys\" and \"routes\"".into());
             };
-            if let Some(field) = entry.keys().find(|f| !matches!(f.as_str(), "keys" | "routes")) {
-                return wrong(format!("unknown field \"{}\"", agent_named(field)));
+            let mut entry = serde_json::Map::new();
+            for (field, value) in fields {
+                if !matches!(field.as_str(), "keys" | "routes") {
+                    // shown only when it reads as a field's name
+                    let shown = (1..=20).contains(&field.len()) && field.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_');
+                    return wrong(if shown {
+                        format!("unknown field \"{field}\"")
+                    } else {
+                        "a field that is neither keys nor routes".into()
+                    });
+                }
+                if entry.contains_key(&field) {
+                    return wrong(format!("\"{field}\" is written twice"));
+                }
+                entry.insert(field, value);
             }
             let texts = |field: &str| -> Option<Vec<&str>> { entry.get(field)?.as_array()?.iter().map(Value::as_str).collect() };
             let Some(keys) = texts("keys").filter(|keys| !keys.is_empty()) else {
@@ -1020,7 +1041,7 @@ impl Clients {
                     return wrong("one of its keys is in the file twice".into());
                 }
                 if let Some((token, _)) = taken.iter().find(|(_, h)| *h == hash) {
-                    return wrong(format!("one of its keys is {token}: a client has a key of its own"));
+                    return wrong(format!("a key of its own is needed, this one is that of {token}"));
                 }
                 hashes.push(hash);
             }
@@ -1092,7 +1113,8 @@ impl Clients {
             .flat_map(|c| c.routes.iter().map(move |r| (c, r)))
             .filter(|(_, route)| !declared.iter().any(|d| route.takes(d)))
             .map(|(client, route)| {
-                format!("[vejas] api client {}: no flow declares {}", client.name, agent_named(&route.written()))
+                let route = agent_named(&route.written());
+                format!("[vejas] api client {} has a route that no flow declares, {route}", client.name)
             })
             .collect();
         let more = unused.len().saturating_sub(UNDECLARED_LINES);
@@ -1156,9 +1178,13 @@ pub(crate) fn api_clients_start(public: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Read the file again (`POST /reload`): what the answer says of it, None
-/// without a file. A file that is wrong leaves the former list in place.
+/// Read the file again, at a reload (`units::reload`): what the answer says
+/// of it, None without a file. A file that is wrong leaves the former list in
+/// place.
 pub(crate) fn api_clients_reload() -> Option<Value> {
+    // one reading at a time, so that an older one never replaces a newer
+    static READING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _reading = READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     Some(match api_clients_of_the_file()? {
         Ok(clients) => {
             eprintln!("[vejas] api clients: {}", clients.named());
@@ -1287,39 +1313,102 @@ mod api_clients_tests {
         assert!(Route::read("GET /*").unwrap().takes("GET /") && Route::read("GET /*").unwrap().takes("GET /a/{b}"));
     }
 
+    /// A key drawn as the guide draws one, written where it does not go.
+    const DRAWN: &str = "f3a9c0d417b25e86f3a9c0d417b25e86f3a9c0d417b25e86f3a9c0d417b25e86";
+
+    /// Files that are wrong, each with a text of its refusal. `name` is the
+    /// client's, where the client has one that is shown.
+    fn wrong_files(name: &str) -> Vec<(String, String)> {
+        let key = hash("k");
+        let secret = "not-a-hash-but-a-key";
+        let one = |entry: Value| json!({ name: entry }).to_string();
+        let ok = |keys: Value| one(json!({"keys": keys, "routes": ["GET /a"]}));
+        let entry = json!({"keys": [key], "routes": ["GET /a"]});
+        let twice = |field: &str| format!("{{\"{name}\":{{\"keys\":[\"{key}\"],\"routes\":[\"GET /a\"],\"{field}\":[\"GET /b\"]}}}}");
+        let client = |why: &str| format!("client {name} is refused: {why}");
+        let place = |n: usize, why: &str| format!("the name of client {n} {why}");
+        let rule = "is not 1 to 64 letters, digits, '.', '_' or '-'";
+        let mut cases = vec![
+            ("{".to_string(), "not a JSON object".to_string()),
+            ("[]".to_string(), "not a JSON object".into()),
+            (format!("\"{secret}\""), "not a JSON object".into()),
+            ("{}".to_string(), "no client".into()),
+            (json!({"a b": {}}).to_string(), place(1, rule)),
+            (json!({"": entry}).to_string(), place(1, rule)),
+            (json!({"n".repeat(65): entry}).to_string(), place(1, rule)),
+            (json!({format!("sk_live+{}", DRAWN.repeat(3)): entry}).to_string(), place(1, rule)),
+            // the file written the wrong way round
+            (json!({DRAWN: {"routes": ["GET /a"]}}).to_string(), place(1, "reads as a key, and is not shown")),
+            (json!({DRAWN: "crm"}).to_string(), place(1, "reads as a key, and is not shown")),
+            (json!({&DRAWN[..32]: entry}).to_string(), place(1, "reads as a key, and is not shown")),
+            (format!("{{\"a\":{entry},\"{}\":{entry}}}", DRAWN.to_uppercase()), place(2, "reads as a key, and is not shown")),
+            (one(json!({DRAWN: ["GET /a"]})), client("a field that is neither keys nor routes")),
+            (one(json!({"f".repeat(21): 1})), client("a field that is neither keys nor routes")),
+            (one(json!({"sk-live": 1})), client("a field that is neither keys nor routes")),
+            (one(json!({"keys": [key], "routes": ["GET /a"], "quota": 1})), client("unknown field \"quota\"")),
+            (one(json!({"keys": [key], "routes": ["GET /a"], "key": secret})), client("unknown field \"key\"")),
+            (one(json!({"password": secret})), client("unknown field \"password\"")),
+            (twice("keys"), client("\"keys\" is written twice")),
+            (twice("routes"), client("\"routes\" is written twice")),
+            (one(json!(secret)), client("it takes an object")),
+            (one(json!({"routes": ["GET /a"]})), client("\"keys\" takes a list of one SHA-256 or more, and it has no key")),
+            (ok(json!([])), client("\"keys\" takes")),
+            (ok(json!(secret)), client("\"keys\" takes")),
+            (ok(json!([secret])), client("a key is not 64 hex digits: put the SHA-256 of the key here, never the key")),
+            (ok(json!([key, key])), client("one of its keys is in the file twice")),
+            (format!("{{\"{name}\":{entry},\"{name}\":{{}}}}"), client("it is named twice")),
+            (one(json!({"keys": [key]})), client("\"routes\" takes a list of one route or more, and it has no route")),
+            (one(json!({"keys": [key], "routes": []})), client("\"routes\" takes")),
+            (one(json!({"keys": [key], "routes": ["GET /a", "/orders"]})), client("route 2 is not a verb and a path")),
+            (one(json!({"keys": [key], "routes": [DRAWN]})), client("route 1 is not a verb and a path")),
+        ];
+        for (token, _) in taken() {
+            let why = format!("a key of its own is needed, this one is that of {token}");
+            cases.push((ok(json!([hash(&format!("the {token}"))])), client(&why)));
+        }
+        cases
+    }
+
+    fn taken() -> [(&'static str, Option<String>); 4] {
+        ["VEJAS_TOKEN", "VEJAS_READ_TOKEN", "VEJAS_APPROVAL_TOKEN", "VEJAS_AGENT_TOKEN"]
+            .map(|name| (name, Some(format!("the {name}"))))
+    }
+
+    fn refusal(text: &str) -> String {
+        Clients::parse(text.as_bytes(), &taken()).err().unwrap_or_else(|| panic!("taken: {text}"))
+    }
+
     #[test]
     fn a_file_that_is_wrong_is_refused_with_why() {
-        let key = hash("k");
-        let one = |entry: Value| json!({ "crm": entry }).to_string();
-        let ok = |keys: Value| one(json!({"keys": keys, "routes": ["GET /a"]}));
-        let secret = "not-a-hash-but-a-key";
-        let cases = [
-            ("{".to_string(), "not a JSON object"),
-            ("[]".to_string(), "not a JSON object"),
-            (format!("\"{secret}\""), "not a JSON object"),
-            ("{}".to_string(), "no client"),
-            (json!({"a b": {}}).to_string(), "a name is"),
-            (json!({"x".repeat(65): {}}).to_string(), "a name is"),
-            (one(json!(secret)), "client crm: it takes an object"),
-            (one(json!({"keys": [key], "routes": ["GET /a"], "quota": 1})), "client crm: unknown field \"quota\""),
-            (one(json!({"routes": ["GET /a"]})), "it has no key"),
-            (ok(json!([])), "it has no key"),
-            (ok(json!(secret)), "it has no key"),
-            (ok(json!([secret])), "never the key"),
-            (ok(json!([key, key])), "in the file twice"),
-            (json!({"a": {"keys": [key], "routes": ["GET /a"]}, "b": {"keys": [key], "routes": ["GET /a"]}}).to_string(), "client b: one of its keys is in the file twice"),
-            (format!("{{\"a\":{{\"keys\":[\"{key}\"],\"routes\":[\"GET /a\"]}},\"a\":{{}}}}"), "client a: it is named twice"),
-            (ok(json!([hash("the-write-token")])), "is VEJAS_TOKEN"),
-            (one(json!({"keys": [key]})), "it has no route"),
-            (one(json!({"keys": [key], "routes": []})), "it has no route"),
-            (one(json!({"keys": [key], "routes": ["GET /a", "/orders"]})), "route 2 is not a verb and a path"),
-            (one(json!({"keys": [key], "routes": [secret]})), "route 1 is not a verb and a path"),
-        ];
-        let taken = [("VEJAS_TOKEN", Some("the-write-token".to_string())), ("VEJAS_READ_TOKEN", None)];
-        for (text, why) in cases {
-            let said = Clients::parse(text.as_bytes(), &taken).err().unwrap_or_else(|| panic!("taken: {text}"));
-            assert!(said.contains(why), "{text}: {said}");
-            assert!(!said.contains(secret) && !said.contains(&key), "{said}");
+        for (text, why) in wrong_files("crm") {
+            let said = refusal(&text);
+            assert!(said.contains(&why), "{text}: {said}");
+            for held in ["not-a-hash-but-a-key", &hash("k"), DRAWN, &DRAWN[..32], "sk_live", "sk-live"] {
+                assert!(!said.to_lowercase().contains(held), "{said}");
+            }
+        }
+    }
+
+    /// The log cuts what follows the name of a credential: no refusal of the
+    /// file loses a word there, however the client is named.
+    #[test]
+    fn a_refusal_goes_to_the_log_whole() {
+        for name in ["crm", "token", "password", "api_key", "client-secret", "Authorization", "VEJAS_TOKEN"] {
+            let routes = json!({name: {"keys": [hash("k")], "routes": ["GET /nowhere"]}}).to_string();
+            let clients = Clients::parse(routes.as_bytes(), &[]).unwrap_or_else(|e| panic!("{e}"));
+            for line in clients.undeclared(&[]) {
+                assert_eq!(crate::log_line(&line), line);
+            }
+            for (text, _) in wrong_files(name) {
+                let why = format!("VEJAS_API_CLIENTS_FILE /etc/vejas/clients.json: {}", refusal(&text));
+                for line in [
+                    format!("[vejas] {why}. Refusing to start."),
+                    format!("[vejas] {why}. The former list of clients holds."),
+                    format!("[vejas] {why}"),
+                ] {
+                    assert_eq!(crate::log_line(&line), line, "{text}");
+                }
+            }
         }
     }
 
@@ -1385,7 +1474,7 @@ mod api_clients_tests {
         let clients = Clients::parse(text.as_bytes(), &[]).unwrap_or_else(|e| panic!("{e}"));
         let lines = clients.undeclared(&["GET /r0".to_string()]);
         assert_eq!(lines.len(), 11);
-        assert_eq!(lines[0], "[vejas] api client crm: no flow declares GET /r1");
+        assert_eq!(lines[0], "[vejas] api client crm has a route that no flow declares, GET /r1");
         assert_eq!(lines[10], "[vejas] api clients: 2 more routes that no flow declares");
     }
 }

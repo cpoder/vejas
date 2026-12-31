@@ -204,7 +204,7 @@ The file holds the SHA-256 of each key, never the key. Draw a key at random,
 since one chosen by hand can be found from its hash:
 
 ```bash
-KEY=$(openssl rand -hex 32); echo "$KEY"; printf %s "$KEY" | sha256sum
+KEY=$(openssl rand -hex 32); echo "$KEY"; printf %s "$KEY" | sha256sum | cut -d' ' -f1
 ```
 
 Give the first line to the client, which sends it as
@@ -231,15 +231,22 @@ A flow reads who called in `request.caller`: the client's name, or null for
 another credential. The trace of the run holds it too, as `vejas.caller`, and a
 search of the traces finds it.
 
-The runtime reads the file at its start and at each `POST /reload`:
+The runtime reads the file at its start and at every reload: `POST /reload`,
+the agents' `vejas_reload`, the control subject's `reload`, and the reload that
+follows a write made through the runtime.
 
 - To change a client's key, add the new hash beside the old one, reload, move
   the client, then take the old hash out and reload.
 - A client taken out of the file is refused from the reload on.
-- A file that is wrong stops the start. At a reload the former list holds, and
-  the log and the answer of the reload say why.
+- A file that is wrong stops the start. At a reload the former list holds and
+  the log says why; `POST /reload`, `vejas_reload` and the control subject say
+  it in their answer too, as `api_clients`.
+- A refusal does not show what may be a key: a client whose name is 32
+  hexadecimal digits or more, or does not follow the rule of names (1 to 64
+  letters, digits, `.`, `_` or `-`), is given by its place in the file.
 - A route that no flow declares is a line of the log, and of
   `vejas-runtime check`.
+- `vejas-runtime check` counts a wrong file as refused, and ends with 1.
 
 The file needs `VEJAS_TOKEN`, and does not go with the public mode.
 

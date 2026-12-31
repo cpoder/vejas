@@ -1117,15 +1117,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             }
         }
         (tiny_http::Method::Post, "/reload") => {
-            // first, so that a client taken out of the file is refused at once
-            let api_clients = api_clients_reload();
-            let (total, started, stopped) = reload(&registry, &root);
-            let mut said = json!({"total": total, "started": started, "stopped": stopped});
-            if let Some(of_the_file) = api_clients {
-                said["api_clients"] = of_the_file;
-                say_undeclared(&root);
-            }
-            respond(request, 200, said.to_string(), "application/json")
+            respond(request, 200, reload_answer(&registry, &root).to_string(), "application/json")
         }
         _ => respond(request, 404, "not found".into(), "text/plain"),
     }

@@ -32,7 +32,7 @@ struct Report {
 /// stderr. 0 with nothing refused, 1 with something, 2 for a folder that
 /// cannot be read.
 pub(crate) fn check(root: &Path) -> i32 {
-    let report = match read(root) {
+    let mut report = match read(root) {
         Ok(report) => report,
         Err(why) => {
             eprintln!("{why}");
@@ -45,7 +45,11 @@ pub(crate) fn check(root: &Path) -> i32 {
     // the routes of the API's clients that no flow declares (ADR-0049)
     match api_clients_of_the_file() {
         Some(Ok(clients)) => clients.undeclared(&report.declared).iter().for_each(|line| eprintln!("{line}")),
-        Some(Err(why)) => eprintln!("[vejas] {why}"),
+        // refused, as the start would refuse it
+        Some(Err(why)) => {
+            report.refused += 1;
+            report.problems.push(why);
+        }
         None => {}
     }
     for problem in &report.problems {
