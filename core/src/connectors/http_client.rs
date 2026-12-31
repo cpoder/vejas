@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 use vejas_connector::Failed;
 
-use super::Config;
+use super::{trust, Config};
 use vejas_connector::settings::{setting, whole, Kind, Setting, DAY_MS};
 use crate::trace;
 
@@ -24,6 +24,7 @@ static HTTP_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new()
 fn http_agent() -> &'static ureq::Agent {
     HTTP_AGENT.get_or_init(|| {
         ureq::AgentBuilder::new()
+            .tls_config(trust::default_tls())
             .timeout(Duration::from_secs(30))
             .redirects(0)
             .user_agent("vejas")
@@ -339,7 +340,7 @@ pub(super) fn refused(code: u16, url: &str, body: &[u8], most: usize, also: &[&s
 /// and reads `location` itself.
 static CALL_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
 fn call_agent() -> &'static ureq::Agent {
-    CALL_AGENT.get_or_init(|| ureq::AgentBuilder::new().redirects(0).user_agent("vejas").build())
+    CALL_AGENT.get_or_init(|| ureq::AgentBuilder::new().tls_config(trust::default_tls()).redirects(0).user_agent("vejas").build())
 }
 
 /// What a request to `url` that did not get through says: the host it went
@@ -359,6 +360,10 @@ fn transport_error(t: &ureq::Transport, url: &str) -> String {
             text.push_str(&format!(":{port}"));
         }
         text.push_str(": ");
+    }
+    if let Some(do_this) = trust::said(t) {
+        text.push_str(do_this);
+        return text;
     }
     text.push_str(&t.kind().to_string());
     if let Some(cause) = std::error::Error::source(t) {
@@ -710,7 +715,7 @@ impl Outlet {
         }
         let timeout = Duration::from_millis(config.whole("TIMEOUT_MS").unwrap_or(SINK_TIMEOUT_MS));
         // a request's own timeout bounds all but its connection
-        let agent = ureq::AgentBuilder::new().redirects(0).user_agent("vejas").timeout_connect(timeout).build();
+        let agent = ureq::AgentBuilder::new().tls_config(trust::default_tls()).redirects(0).user_agent("vejas").timeout_connect(timeout).build();
         Ok(Outlet { agent, url: url.to_string(), timeout, config: config.clone() })
     }
 

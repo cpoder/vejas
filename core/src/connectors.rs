@@ -29,6 +29,7 @@ mod drivers;
 mod host;
 mod http_client;
 pub(crate) mod manifest;
+pub(crate) mod trust;
 mod place;
 pub(crate) mod places;
 mod process;

@@ -222,7 +222,7 @@ fn tls(config: &Config) -> Result<Arc<rustls::ClientConfig>, String> {
                 return Err(format!("CA {path:?} holds no certificate"));
             }
         }
-        None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+        None => roots = Arc::unwrap_or_clone(crate::connectors::trust::authorities()),
     }
     let builder = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions()

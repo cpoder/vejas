@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 use vejas_connector::hold::HOLD;
 use vejas_connector::settings::{joined, needed, setting, text, whole, Kind as Takes, Setting};
 use crate::connectors::http_client::PROBE;
-use crate::connectors::{Ctx, Driver};
+use crate::connectors::{trust, Ctx, Driver};
 use crate::health;
 use crate::metrics::Kind;
 
@@ -51,21 +51,6 @@ impl std::io::Write for MqttTransport {
     }
 }
 
-/// Shared rustls client config (Mozilla roots via webpki-roots), built once.
-fn mqtt_tls_config() -> std::sync::Arc<rustls::ClientConfig> {
-    static CFG: std::sync::OnceLock<std::sync::Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
-    CFG.get_or_init(|| {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        std::sync::Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        )
-    })
-    .clone()
-}
-
 /// Connect an MQTT session (plain TCP or TLS) with the given read timeout (drives
 /// the keepalive tick / PUBACK wait). The read timeout is set on the underlying
 /// TcpStream before the TLS wrap, so an idle keepalive read times out cleanly
@@ -95,8 +80,17 @@ fn mqtt_connect(
         let host = broker.rsplit_once(':').map(|(h, _)| h).unwrap_or(broker);
         let name = rustls::pki_types::ServerName::try_from(host.to_string())
             .map_err(|e| format!("bad TLS host {host:?}: {e}"))?;
-        let conn = rustls::ClientConnection::new(mqtt_tls_config(), name)
-            .map_err(|e| e.to_string())?;
+        let mut conn = rustls::ClientConnection::new(trust::default_tls(), name).map_err(|e| e.to_string())?;
+        // the handshake now, so that its error can say what to do
+        let mut tcp = tcp;
+        tcp.set_read_timeout(Some(crate::mqtt::ANSWERS_WITHIN)).ok();
+        while conn.is_handshaking() {
+            conn.complete_io(&mut tcp).map_err(|e| match trust::said(&e) {
+                Some(do_this) => format!("{broker}: {do_this}"),
+                None => format!("TLS handshake: {e}"),
+            })?;
+        }
+        tcp.set_read_timeout(Some(read_timeout)).ok();
         MqttTransport::Tls(Box::new(rustls::StreamOwned::new(conn, tcp)))
     } else {
         MqttTransport::Plain(tcp)
@@ -396,6 +390,14 @@ impl Driver for MqttOut {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connectors::trust::testing::{serve, CONNACK, SERVER};
+
+    #[test]
+    fn a_broker_of_an_unknown_authority_is_named_with_what_to_do() {
+        let broker = format!("localhost:{}", serve("127.0.0.1", SERVER, None, CONNACK));
+        let why = mqtt_connect(&broker, "vejas-test", true, None, None, 30, Duration::from_millis(500), true).err().unwrap();
+        assert!(why.starts_with(&format!("{broker}: its certificate is signed by no authority")), "{why}");
+    }
 
     fn ctx(name: &str, place: &str, client_id: Option<&str>) -> Ctx {
         let mut given = serde_json::json!({"BROKER": "b:1", "TOPIC": "t", "SUBJECT": "s"});

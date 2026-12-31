@@ -31,6 +31,8 @@ url = "2"
 # the hand-rolled MQTT client can wrap its stream in TLS. No new binary weight.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "0.26"
+# the machine's certificate authorities; in the tree already, under async-nats
+rustls-native-certs = "0.8"
 # The PEM of the listener's certificate and key; in the tree already, under rustls
 rustls-pki-types = { version = "1", features = ["std"] }
 # The trace record's scrub (ADR-0034): the credential mask, compiled from the
