@@ -27,6 +27,7 @@
 // service starts with exactly its named arguments as pipeline and returns
 // its whole final pipeline.
 
+use crate::tool_reach::{reads_claim, Files};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -670,6 +671,13 @@ impl std::ops::Deref for Block {
     type Target = [Stmt];
     fn deref(&self) -> &[Stmt] {
         &self.stmts
+    }
+}
+
+impl Block {
+    /// Each statement with its line, 0 for a business-surface constant.
+    pub(crate) fn numbered(&self) -> impl Iterator<Item = (u32, &Stmt)> {
+        self.lines.iter().copied().zip(&self.stmts)
     }
 }
 
@@ -1894,6 +1902,11 @@ impl<'a> Parser<'a> {
         collect_static(&prog.stmts, &consts, &mut emits, &mut invokes);
         prog.emit_subjects = emits.list;
         prog.invokes = invokes.list;
+        if prog.driver.as_deref() == Some("http-rpc") {
+            if let Some(Err(why)) = reads_claim(&prog) {
+                prog.warnings.push(why);
+            }
+        }
         // static secret references: EVERY secret("path/key") call, wherever it
         // sits — a direct assignment, a HEADERS doc, an f-string, a condition.
         // The panel's Secrets inventory depends on this being exhaustive.
@@ -2815,6 +2828,15 @@ fn walk<'a>(stmts: &'a [Stmt], see: &mut impl FnMut(Node<'a>)) {
     }
 }
 
+/// `e` and every expression in it, as `walk` meets them.
+pub(crate) fn each_expr<'a>(e: &'a Expr, see: &mut impl FnMut(&'a Expr)) {
+    walk_expr(e, &mut |node| {
+        if let Node::Expr(e) = node {
+            see(e);
+        }
+    });
+}
+
 fn walk_expr<'a>(e: &'a Expr, see: &mut impl FnMut(Node<'a>)) {
     see(Node::Expr(e));
     match e {
@@ -3285,6 +3307,20 @@ fn to_display(v: &Value) -> String {
     }
 }
 
+/// How many services one run may be in at once.
+pub(crate) const INVOKE_DEPTH: usize = 32;
+
+/// A line on stderr that each load would say again, said once.
+fn said_once(line: String) {
+    static SAID: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
+    let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let said = said.get_or_insert_with(HashSet::new);
+    if !said.contains(&line) {
+        eprintln!("{line}");
+        said.insert(line);
+    }
+}
+
 /// Loads and caches composed services.
 ///
 /// Resolution (package-scoped, with a strict coupling rule):
@@ -3302,6 +3338,8 @@ pub struct Engine {
     /// What each package's manifest exports, or why it refuses the package.
     exports: HashMap<String, Result<Option<Vec<String>>, String>>,
     secrets: Arc<dyn crate::secrets::SecretStore>,
+    /// Where the services and the manifests are read.
+    pub(crate) files: Files,
     depth: usize,
     /// While spans are exported: the hop a run belongs to and the `invoke`
     /// spans it left (ADR-0034). None otherwise, so an untraced run pays one
@@ -3526,6 +3564,25 @@ struct Declared {
     settings: Vec<String>,
     /// Its URL, when the declaration writes it as a literal.
     url: Option<String>,
+}
+
+/// A service that declares a driver answers a call only as a declaration can.
+pub(crate) fn answers_calls(prog: &Program, key: &str) -> Result<(), String> {
+    let Some(driver) = &prog.driver else { return Ok(()) };
+    if !crate::connectors::answer::DRIVERS.contains(&driver.as_str()) {
+        return Err(format!(
+            "service {key} declares driver {driver:?}, which answers no call: a service declares {}",
+            crate::connectors::answer::DRIVERS.join(", ")
+        ));
+    }
+    // Its file holds settings. One that invoked a service would call it each
+    // time it loads, itself included.
+    if prog.writes_bus() {
+        return Err(format!(
+            "service {key} declares driver {driver:?}: its file holds settings, and invokes and emits nothing"
+        ));
+    }
+    Ok(())
 }
 
 /// The settings a declaration names, and its URL when written as a literal.
@@ -3784,6 +3841,7 @@ impl Engine {
             cache: HashMap::new(),
             exports: HashMap::new(),
             secrets,
+            files: Files::Disk,
             depth: 0,
             trace: None,
             steps: None,
@@ -4194,7 +4252,8 @@ impl Engine {
             "default" => "package.vjs".to_string(),
             _ => format!("packages/{pkg}/package.vjs"),
         };
-        let read = crate::units::package_manifest(&self.pkg_dir(pkg), &shown).map(|m| m.map(|m| m.exports));
+        let src = self.files.read(&self.project_root, &self.pkg_dir(pkg).join("package.vjs"));
+        let read = crate::units::manifest_read(src, &shown).map(|m| m.map(|m| m.exports));
         self.exports.insert(pkg.to_string(), read.clone());
         read
     }
@@ -4211,7 +4270,7 @@ impl Engine {
         Ok(own.list)
     }
     /// Resolve an invoke target to (package, service) and enforce EXPORTS.
-    fn resolve(&mut self, name: &str) -> Result<(String, String), String> {
+    pub(crate) fn resolve(&mut self, name: &str) -> Result<(String, String), String> {
         let (pkg, svc) = match name.split_once(':') {
             Some((p, s)) => (p.to_string(), s.to_string()),
             None => (self.caller_pkg.clone(), name.to_string()),
@@ -4266,21 +4325,36 @@ impl Engine {
         }
     }
 
-    fn load(&mut self, pkg: &str, svc: &str, key: &str) -> Result<Arc<Service>, String> {
+    /// The file of a service, parsed, with its path from the root: that of a
+    /// declaration only when a service can be one.
+    pub(crate) fn program_of(&mut self, pkg: &str, svc: &str) -> Result<(String, Program), String> {
         let path = self.pkg_dir(pkg).join("services").join(format!("{svc}.vjs"));
-        let src = std::fs::read_to_string(&path)
-            .map_err(|_| format!("unknown service {key:?} (no {})", path.display()))?;
+        let (_, prog) = self.source_of(pkg, svc, &format!("{pkg}:{svc}"))?;
+        let from_root = path.strip_prefix(&self.project_root).unwrap_or(&path);
+        Ok((from_root.display().to_string(), prog))
+    }
+
+    fn source_of(&mut self, pkg: &str, svc: &str, key: &str) -> Result<(Arc<str>, Program), String> {
+        let path = self.pkg_dir(pkg).join("services").join(format!("{svc}.vjs"));
+        let src = self.files.read(&self.project_root, &path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::Unsupported => format!("service {key}: {e}"),
+            _ => format!("unknown service {key:?} (no {})", path.display()),
+        })?;
         let prog = parse_as(&src, Some(svc)).map_err(|e| format!("service {key}: {e}"))?;
+        answers_calls(&prog, key)?;
+        Ok((src, prog))
+    }
+
+    fn load(&mut self, pkg: &str, svc: &str, key: &str) -> Result<Arc<Service>, String> {
+        let (src, prog) = self.source_of(pkg, svc, key)?;
+        if self.calls == Calls::Made {
+            if let Some(Err(why)) = prog.driver.as_ref().and_then(|_| reads_claim(&prog)) {
+                said_once(format!("[vejas] service {key}: {why}"));
+            }
+        }
         let answers = match &prog.driver {
             None => None,
-            Some(driver) if crate::connectors::answer::DRIVERS.contains(&driver.as_str()) => {
-                // Its file holds settings. One that invoked a service would
-                // call it each time it loads, itself included.
-                if prog.writes_bus() {
-                    return Err(format!(
-                        "service {key} declares driver {driver:?}: its file holds settings, and invokes and emits nothing"
-                    ));
-                }
+            Some(driver) => {
                 let (settings, url) = declared_shape(&prog);
                 // Its settings are its UPPERCASE names, evaluated as a
                 // connector's manifest is: secret() resolves here. A run that
@@ -4321,12 +4395,6 @@ impl Engine {
                     url,
                 })
             }
-            Some(driver) => {
-                return Err(format!(
-                    "service {key} declares driver {driver:?}, which answers no call: a service declares {}",
-                    crate::connectors::answer::DRIVERS.join(", ")
-                ))
-            }
         };
         let service = Arc::new(Service {
             answers,
@@ -4334,7 +4402,7 @@ impl Engine {
             constants: prog.constants,
             keeps_merged: prog.keeps_merged,
             name: Arc::from(key),
-            src: src.into_boxed_str(),
+            src: Box::from(&*src),
             version: std::sync::OnceLock::new(),
         });
         Ok(service)
@@ -4744,7 +4812,7 @@ fn invoke(name: &str, args: &[(String, Expr)], ctx: &mut Ctx, engine: &mut Engin
 }
 
 fn run_service(name: &str, args: Map<String, Value>, engine: &mut Engine, caller: &mut Ctx) -> Result<Value, String> {
-    if engine.depth >= 32 {
+    if engine.depth >= INVOKE_DEPTH {
         return Err(format!("invoke depth exceeded at {name}"));
     }
     engine.in_time(name)?;

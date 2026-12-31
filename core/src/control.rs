@@ -152,7 +152,7 @@ fn id_of(req: &Value) -> Value {
 /// envelope and a one-line audit summary. Pure with respect to the wire:
 /// testable without NATS.
 pub fn dispatch(registry: &Registry, root: &std::path::Path, req: &Value) -> (Value, String) {
-    answer(registry, root, req, crate::reload)
+    answer(registry, root, req, crate::reload_answer)
 }
 
 /// [`dispatch`], with the reload it runs. A command that fails, a reload
@@ -172,7 +172,7 @@ fn answer(registry: &Registry, root: &std::path::Path, req: &Value, reload: Relo
 }
 
 /// What reloads the units, and answers what a reload does.
-type Reload = fn(&Registry, &std::path::Path) -> crate::Counts;
+type Reload = fn(&Registry, &std::path::Path) -> Value;
 
 fn run(registry: &Registry, root: &std::path::Path, req: &Value, reload: Reload) -> (Value, String) {
     let id = id_of(req);
@@ -233,11 +233,9 @@ fn run(registry: &Registry, root: &std::path::Path, req: &Value, reload: Reload)
             None => fail("probe: file required".into()),
         },
         "reload" => {
-            let (total, started, stopped) = reload(registry, root);
-            done(
-                json!({"total": total, "started": started, "stopped": stopped}),
-                format!("{total} units, {started} started, {stopped} stopped"),
-            )
+            let said = reload(registry, root);
+            let summary = format!("{} units, {} started, {} stopped", said["total"], said["started"], said["stopped"]);
+            done(said, summary)
         }
         "restart" => match args["unit"].as_str() {
             Some(unit) if crate::restart_unit(registry, root, unit) => {
@@ -357,7 +355,7 @@ mod tests {
         let (r, s) = answer(&reg, &root, &json!({"id": "7", "cmd": "reload"}), fails);
         assert_eq!(r, json!({"id": "7", "ok": false, "error": "reload failed: the scan of the files stopped"}));
         assert_eq!(s, "reload failed: the scan of the files stopped");
-        let (r, _) = answer(&reg, &root, &json!({"id": "8", "cmd": "reload"}), |_, _| (3, 1, 0));
+        let (r, _) = answer(&reg, &root, &json!({"id": "8", "cmd": "reload"}), |_, _| json!({"total": 3, "started": 1, "stopped": 0}));
         assert_eq!(r, json!({"id": "8", "ok": true, "result": {"total": 3, "started": 1, "stopped": 0}}));
     }
 }

@@ -388,12 +388,17 @@ pub(crate) struct Manifest {
 /// The manifest of the package in `pkg_dir`, `shown` naming it, None with no
 /// file. An error is one that cannot be read as meant: its package is refused.
 pub(crate) fn package_manifest(pkg_dir: &Path, shown: &str) -> Result<Option<Manifest>, String> {
-    let src = match fs::read_to_string(pkg_dir.join("package.vjs")) {
+    manifest_read(fs::read_to_string(pkg_dir.join("package.vjs")), shown)
+}
+
+/// `package_manifest`, of what reading the file gave.
+pub(crate) fn manifest_read<S: AsRef<str>>(read: std::io::Result<S>, shown: &str) -> Result<Option<Manifest>, String> {
+    let src = match read {
         Ok(src) => src,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{shown}: cannot be read: {e}")),
     };
-    let manifest = vjs::parse(&src).and_then(|prog| manifest_of(&prog));
+    let manifest = vjs::parse(src.as_ref()).and_then(|prog| manifest_of(&prog));
     manifest.map(Some).map_err(|why| format!("{shown}: {why}"))
 }
 
@@ -1898,9 +1903,39 @@ pub(crate) fn reloads() -> u64 {
     RELOADED.load(Ordering::SeqCst)
 }
 
-/// Rescan the files and run the units they give ([`reload_now`]), one reload
-/// at a time ([`Reloads`]).
+/// A reload, by whatever way it comes: the file of the API's clients is read
+/// again (ADR-0049), then the units ([`reload_units`]), and the routes of a
+/// client that no flow declares are said.
 pub(crate) fn reload(registry: &Registry, root: &Path) -> Counts {
+    reload_with_clients(registry, root).0
+}
+
+/// What a way of reloading answers (`POST /reload`, `vejas_reload`, the control
+/// subject): the counts, and `api_clients` when there is a file of clients.
+pub(crate) fn reload_answer(registry: &Registry, root: &Path) -> Value {
+    let ((total, started, stopped), api_clients) = reload_with_clients(registry, root);
+    let mut said = json!({"total": total, "started": started, "stopped": stopped});
+    if let Some(of_the_file) = api_clients {
+        said["api_clients"] = of_the_file;
+    }
+    said
+}
+
+fn reload_with_clients(registry: &Registry, root: &Path) -> (Counts, Option<Value>) {
+    // a certificate renewed on disk is taken at every reload
+    crate::tls::look();
+    // first, so that a client taken out of the file is refused at once
+    let api_clients = api_clients_reload();
+    let counts = reload_units(registry, root);
+    if api_clients.is_some() {
+        say_undeclared(root);
+    }
+    (counts, api_clients)
+}
+
+/// Rescan the files and run the units they give ([`reload_now`]), one reload
+/// at a time ([`Reloads`]). The clients are not read: the start has read them.
+pub(crate) fn reload_units(registry: &Registry, root: &Path) -> Counts {
     RELOADS.reload(|| reload_now(registry, root))
 }
 

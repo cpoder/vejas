@@ -81,14 +81,13 @@ Upstream 0.12.0 let one request take the runtime down or pin it:
   also waits at most the body's pause bound for its next byte, past which it
   fails with `TimedOut`. Before the first byte, the connection
   waits the idle timeout at most. A socket timeout (`WouldBlock` on Linux) reads as
-  `TimedOut`. Over TLS only the plain socket timeouts apply.
+  `TimedOut`.
 - A response may take the timeout, plus one second per 16 KiB that has left
   the socket since it began, up to its flush; each write waits at most the
   timeout. On Linux, what has left is what was written less what the socket
   still holds (`TIOCOUTQ`, through `libc`), the bytes the client has not
   acknowledged: a client that takes nothing in gets the timeout, however much
-  the kernel's send buffer took. Elsewhere, and over TLS, what was written
-  counts. A response that could not be written ends the connection. That
+  the kernel's send buffer took. Elsewhere, what was written counts. A response that could not be written ends the connection. That
   `ioctl` is the crate's one `unsafe` call: the crate denies `unsafe_code`
   (upstream forbade it) and allows it there.
 - No request head is read before the previous response on the connection is
@@ -163,6 +162,35 @@ and the connection closes. Upstream wrote the 505 with the writer after the
 request's own, while the request lived, so that write waited for good and held
 the connection's thread and slot. As a backstop, a response's writer now waits
 at most the timeout for the one before it, then fails with `TimedOut`.
+
+## TLS
+
+The `ssl-rustls` feature takes rustls 0.23, after upstream 0.12.2's
+`src/ssl/rustls.rs`, the release that module comes from. `SslConfig` holds a
+`rustls::ServerConfig` that the caller makes, behind a lock: a connection takes
+the one that is there when it is accepted. Its `refused` is told why a rustls
+error ended a connection, with the client's address. `ssl-openssl` is as
+published.
+
+- `SslConfig::epoch` is raised by the caller when the new configuration no
+  longer admits the same clients. A connection accepted before waits for no
+  more requests, and one whose head came all the same is answered `421
+  Misdirected Request` with `Connection: close`, its body unread; the request
+  in hand is served whole. The caller writes the configuration, then raises
+  the epoch; an accept reads the epoch, then the configuration.
+
+- The clock above holds the socket under the TLS stream: every read and write,
+  the handshake's included, and `TIOCOUTQ` counts the bytes that cross it.
+- A new connection's handshake and first head are due within the head timeout
+  (the idle timeout if it is shorter), from the accept. Nothing of a handshake
+  happens in the accept thread.
+- The socket has `TCP_NODELAY`: the first answer would otherwise wait for the
+  client's delayed acknowledgement of the session tickets.
+- A connection whose first byte is a letter is answered `400`, `this port
+  speaks TLS`, in clear, and closes.
+- A connection closed by the server says so (`close_notify`), without waiting
+  for a client that takes nothing in. One closed by the client without it ends
+  as in clear.
 
 ## Upgrading
 

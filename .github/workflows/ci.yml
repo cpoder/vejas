@@ -304,6 +304,10 @@ jobs:
         run: VEJAS_BIN=core/target/debug/vejas-runtime e2e/letters-owed.sh
       - name: A request that fails is answered 500, counted and said once, and gives back what it held
         run: VEJAS_BIN=core/target/debug/vejas-runtime e2e/http-contained.sh
+      - name: Each named client of the API flows has its key and its routes (ADR-0049, e2e/api-clients.sh)
+        run: VEJAS_BIN=core/target/debug/vejas-runtime e2e/api-clients.sh
+      - name: The runtime serves TLS from a certificate and its key (ADR-0050)
+        run: VEJAS_BIN=core/target/debug/vejas-runtime e2e/tls.sh
       - name: Transport invariants, on the oldest server
         run: VEJAS_BIN=core/target/debug/vejas-runtime e2e/transport/run.sh
 

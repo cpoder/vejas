@@ -366,9 +366,13 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
         agent_trace(&agent_request(&root, &method_str(&method), &path_only), AgentOutcome::Closed);
         return respond(request, 403, AGENT_ONLY_MCP.into(), "text/plain");
     }
+    // With VEJAS_API_CLIENTS_FILE set, `/api/...` has one door of its own
+    // (ADR-0049), further down: the two doors below let it through.
+    let clients = api_clients().filter(|_| path_only.starts_with("/api/"));
     // With VEJAS_READ_TOKEN set a read asks for a credential (ADR-0048). Here,
     // before any route is named: one added later is closed too.
-    if is_read_method(&method)
+    if clients.is_none()
+        && is_read_method(&method)
         && read_refused(
             &path_only,
             read_token().as_deref(),
@@ -390,7 +394,8 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
     // an emitting `api "GET /x"` slipped past — a bus write with no token.)
     let wtoken = write_token();
     if let Some(tok) = &wtoken {
-        if !is_read_method(&method)
+        if clients.is_none()
+            && !is_read_method(&method)
             && !bearer_authorized(&request, tok)
             && !(is_human_route(&path_only) && approval_authorized(&request))
         {
@@ -406,8 +411,19 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
     // X-Vejas-Actor, else "panel". Extracted once; the immutable borrow ends here.
     let actor = header_actor(&request, "panel");
     // ── HTTP API surface: flows declared `api "VERB /path"`, served under /api/ ──
+    let who = clients.as_deref().map(|clients| presented(clients, &request));
+    // the same answer whether or not a route is there
+    if who.as_ref().is_some_and(|who| !who.known()) {
+        return api_unauthorized(request);
+    }
     if path_only == "/api/openapi.json" {
-        return match openapi_json(&root) {
+        let only = match who.as_ref().map(|who| (who, api_door(who, None, !is_read_method(&method)))) {
+            None => None,
+            // a client reads of its own routes only
+            Some((who, ApiDoor::Open(caller))) => caller.and(who.client),
+            Some(_) => return api_unauthorized(request),
+        };
+        return match openapi_json(&root, only) {
             Ok(doc) => respond(request, 200, doc.to_string(), "application/json"),
             Err(why) => failed(request, 500, why),
         };
@@ -416,20 +432,30 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
         let m = method_str(&method);
         return match match_api_route(&root, &m, rel) {
             Err(why) => failed(request, 500, why),
-            Ok(Some((file, params, recorded_path, flow))) => {
+            Ok(Some((file, params, recorded_path, flow, declared))) => {
                 // Finding A (volet-2, +A'/A''): a read-method route that writes the
                 // bus — via emit OR a service invoke — is a mutation; gate it. A
                 // pure read-only flow (no emit, no invoke) stays open, as does a
                 // writing read once authorized.
                 let emitting_read =
                     is_read_method(&method) && flow.prog.as_ref().is_ok_and(|prog| prog.writes_bus());
+                let caller = match who.as_ref().map(|who| api_door(who, Some(&declared), !is_read_method(&method) || emitting_read)) {
+                    None => None,
+                    Some(ApiDoor::Open(caller)) => Some(caller),
+                    Some(ApiDoor::Unknown) => return api_unauthorized(request),
+                    Some(ApiDoor::NotYours) => {
+                        let why = json!({"error": "this route is not one of this client's", "route": declared});
+                        return respond(request, 403, why.to_string(), "application/json");
+                    }
+                };
                 if !public::on() && (!is_read_method(&method) || emitting_read) {
                     if let Some(why) = pages::strange_api_page(&request) {
                         return respond(request, 403, why, "text/plain");
                     }
                 }
                 if let Some(tok) = &wtoken {
-                    if emitting_read
+                    if who.is_none()
+                        && emitting_read
                         && !bearer_authorized(&request, tok)
                     {
                         return respond(
@@ -442,12 +468,16 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 }
                 let params: serde_json::Map<String, Value> =
                     params.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
-                let given = json!({
+                let mut given = json!({
                     "method": m,
                     "path": format!("/{rel}"),
                     "params": params.clone(),
                     "query": parse_query(&url),
                 });
+                // who called: a client's name, or null for another credential
+                if let Some(caller) = caller {
+                    given["caller"] = json!(caller);
+                }
                 let headers = request
                     .headers()
                     .iter()
@@ -464,6 +494,9 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                     return again(request, out);
                 }
                 answer(request, code, out, "application/json")
+            }
+            Ok(None) if who.as_ref().is_some_and(|who| api_door(who, None, !is_read_method(&method)) == ApiDoor::Unknown) => {
+                api_unauthorized(request)
             }
             Ok(None) => respond(
                 request,
@@ -1084,13 +1117,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             }
         }
         (tiny_http::Method::Post, "/reload") => {
-            let (total, started, stopped) = reload(&registry, &root);
-            respond(
-                request,
-                200,
-                json!({"total": total, "started": started, "stopped": stopped}).to_string(),
-                "application/json",
-            )
+            respond(request, 200, reload_answer(&registry, &root).to_string(), "application/json")
         }
         _ => respond(request, 404, "not found".into(), "text/plain"),
     }
@@ -1203,7 +1230,7 @@ pub(crate) fn agent_inflight_refusal(agent_max: usize, slots: usize) -> String {
 fn agent_request(root: &Path, method: &str, path: &str) -> String {
     let matched = path.strip_prefix("/api/").and_then(|rel| match_api_route(root, method, rel).ok().flatten());
     match matched {
-        Some((_, _, recorded, _)) => format!("{method} /api{recorded}"),
+        Some((_, _, recorded, _, _)) => format!("{method} /api{recorded}"),
         None => format!("{method} {}", record::shown().text(path, false)),
     }
 }
@@ -1244,7 +1271,7 @@ pub(crate) fn serve_http(registry: Registry, root: PathBuf, addr: String) {
     let mut said = false;
     let server = loop {
         let made = tiny_http::ConfigListenAddr::from_socket_addrs(addr.as_str()).map_err(Into::into).and_then(|listen| {
-            tiny_http::Server::new(tiny_http::ServerConfig { addr: listen, ssl: None, limits: limits.clone() })
+            tiny_http::Server::new(tiny_http::ServerConfig { addr: listen, ssl: tls::listener(), limits: limits.clone() })
         });
         match made {
             Ok(server) => break server,
@@ -1275,7 +1302,7 @@ pub(crate) fn serve_http(registry: Registry, root: PathBuf, addr: String) {
              this port. Set VEJAS_READ_TOKEN to close them."
         );
     }
-    eprintln!("[vejas] panel + monitoring on http://{addr}");
+    eprintln!("[vejas] panel + monitoring on {}://{addr}", tls::scheme());
     // One thread per request, so a slow /flows/new never blocks monitoring, and a
     // bound on them, so a burst costs a 503 instead of this loop.
     let max_inflight = http_max_inflight();

@@ -9,7 +9,8 @@ license = "Apache-2.0"
 description = "Vejas runtime: supervises agent-written integration flows and bus connectors. No builder UI."
 
 [dependencies]
-tiny_http = "=0.12.0"  # exactly the patched copy below, as for rskafka
+# `ssl-rustls`: the listener serves TLS when a certificate is given (ADR-0050)
+tiny_http = { version = "=0.12.0", features = ["ssl-rustls"] }  # exactly the patched copy below, as for rskafka
 # `float_roundtrip`: a number is read as it was written, to its last digit, in a
 # payload and in the engine's snapshot, so that an alert raised again after a
 # restart is the same.
@@ -30,6 +31,8 @@ url = "2"
 # the hand-rolled MQTT client can wrap its stream in TLS. No new binary weight.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "0.26"
+# The PEM of the listener's certificate and key; in the tree already, under rustls
+rustls-pki-types = { version = "1", features = ["std"] }
 # The trace record's scrub (ADR-0034): the credential mask, compiled from the
 # one pattern the panel and the admission lint use; the values the secret
 # stores handed out, found in one pass however many there are; and JSON read

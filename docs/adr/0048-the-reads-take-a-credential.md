@@ -41,5 +41,6 @@ closed too, without giving every reader the credential that writes.
   runtime names them (ADR-0030).
 - A probe or a scraper of `/metrics` needs the token once it is set.
 - The `api` flows' own clients, a credential for each of them, come later.
-- The listener speaks HTTP: TLS is the proxy's. There is no limit on tries, so
+- The listener speaks HTTP: TLS is the proxy's (ADR-0050 has since let the
+  listener serve its own). There is no limit on tries, so
   the token is a long random value.

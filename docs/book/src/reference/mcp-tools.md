@@ -2,7 +2,8 @@
 
 The runtime **is** the MCP server: JSON-RPC 2.0 over `POST /mcp` (ADR-0006).
 Point any MCP client at `http://<host>:8686/mcp`, with its credential as
-`Authorization: Bearer <token>`.
+`Authorization: Bearer <token>`. It is `https` when the runtime serves TLS
+itself ([without a proxy](../guides/protected-deployment.md#without-a-proxy)).
 
 `/mcp` takes a `POST`: a `GET` or a `DELETE` is answered 405 with
 `Allow: POST`.
@@ -51,6 +52,10 @@ another name and the whole server with it. A file whose name gives another
 is no tool. A name is unique, even to a client that ignores case: when two
 files give the same name, or two that differ only in case, neither is
 served. The runtime says why at start, and so does a call of the name.
+
+`tools/list` marks each of them with `annotations.readOnlyHint`: true when its
+code and every service it can call only read
+([tools that only read](../concepts/agents-mcp.md#tools-that-only-read)).
 
 `vejas_new_flow` and `vejas_new_connector` are listed only where an agent CLI
 is installed (`VEJAS_AGENT_CMD`). The program has 5 minutes to answer: past
@@ -139,7 +144,7 @@ The most recent events processed by the flows — subject, ok/error, emitted sub
 
 ## `vejas_reload`
 
-Rescan flows and packages; start new, stop removed, restart changed. It waits on no run: a unit restarted starts once the run it replaces has ended, and says `waiting` until then. Refused in governed mode, where a human decides when code starts: a change an approval applies reloads on its own. A unit runs the text it was loaded with until a reload takes its file.
+Rescan flows and packages; start new, stop removed, restart changed. It waits on no run: a unit restarted starts once the run it replaces has ended, and says `waiting` until then. Refused in governed mode, where a human decides when code starts: a change an approval applies reloads on its own. A unit runs the text it was loaded with until a reload takes its file. With VEJAS_API_CLIENTS_FILE set, it reads that file again too and answers `api_clients`.
 
 ## `vejas_drivers`
 

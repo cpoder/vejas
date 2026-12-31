@@ -18,6 +18,34 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   a `Transfer-Encoding` other than `chunked`, and puts no text of a request in a
   header of its answers.
 
+### Added
+
+- **Named clients of the API flows.** `VEJAS_API_CLIENTS_FILE`, optional, names
+  each client with the SHA-256 of its keys and the routes it may call. With it,
+  `/api/…` asks every request for a credential, and a client's key opens its own
+  routes and nothing else. The flow reads `request.caller`, the trace of a run
+  holds `vejas.caller`, and every reload (`POST /reload`, `vejas_reload`, the
+  control subject's `reload`) reads the file again. `vejas-runtime check` counts
+  a wrong file as refused. See
+  [who may call](https://vejas.dev/docs/guides/expose-an-api.html#who-may-call)
+  and ADR-0049.
+- **The runtime says whether a tool only reads** (ADR-0045).
+  `vejas-runtime check` prints a line for each flow's tool, `tools/list` gives
+  `annotations.readOnlyHint`, and a service of `http-rpc` that says
+  `READS = true` (with `METHOD` `"GET"` or `"HEAD"`) has `reads: true` in
+  `/topology` and a mark on its page in the panel. A tool runs as before. A
+  declaration that already sets a name `READS` of its own now sets this
+  setting.
+- **The runtime serves TLS from a certificate and its key**
+  (`VEJAS_TLS_CERT_FILE`, `VEJAS_TLS_KEY_FILE`): the panel, the API and `/mcp`
+  speak TLS 1.2 and 1.3, under the same limits as in clear. The handshake
+  counts in the time of the first request's head. A certificate that is renewed
+  on disk is taken with no restart, within a minute or at `POST /reload`.
+  With `VEJAS_TLS_CLIENT_CA_FILE`, every client presents a certificate that one
+  of its authorities signed. The ports of `http-in` sources stay in clear.
+  A change of those authorities reaches the connections that are open, and the
+  log and `/metrics` say when the served certificate ends.
+
 ### Fixed
 
 - **A source whose file is renamed goes on where it stopped**: the offsets and

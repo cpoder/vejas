@@ -2296,7 +2296,8 @@ async function pageService(view, r, hooks) {
   const ctx = makeCtx(s.file, 'service');
   hooks.ctx = ctx;
   const callers = callersOf(s);
-  let html = `<div class="head"><h1>${esc(shortName(s.name))}</h1><span class="tag">service</span>${s.pkg && s.pkg !== 'default' ? `<span class="tag">package ${esc(s.pkg)}</span>` : ''}
+  const readsOnly = (S.topo.services || []).some(x => x.file === s.file && x.reads);
+  let html = `<div class="head"><h1>${esc(shortName(s.name))}</h1><span class="tag">service</span>${readsOnly ? '<span class="tag" title="Its call changes nothing at its system (READS = true)">reads only</span>' : ''}${s.pkg && s.pkg !== 'default' ? `<span class="tag">package ${esc(s.pkg)}</span>` : ''}
     <div class="actions"><button class="btn" type="button" data-act="open-code">${icon('code')}Open the code</button></div></div>
     <p class="lede">${callers.length ? `Called by ${orList(callers.map(f => `<a href="${hrefFlow(f.name)}">${esc(shortName(f.name))}</a>`), 'and')}.` : 'No flow calls it.'} It runs inside the flow that calls it, on that flow's event.</p>`;
   if (!shape.error) {
@@ -2607,6 +2608,7 @@ function traceHtml(view, ring) {
     const keys = Number(a['vejas.remembered']) || 0;
     const kept = a['vejas.remember.error'] ? ` <span class="bad">It could not remember its keys: ${esc(trunc(String(a['vejas.remember.error']), 200))}</span>`
       : keys > 0 ? ` <span class="tag">remembered ${plural(keys, 'key')}</span>` : '';
+    const caller = a['vejas.caller'] ? ` <span class="tag">asked by ${esc(trunc(String(a['vejas.caller']), 64))}</span>` : '';
     const outcome = h.ok
       ? (emits.length ? `sent to ${emits.map(s => `<span class="subject out">${esc(s)}</span>`).join(' ')}` : answer ? '' : 'done')
       : `<span class="bad">${esc(trunc(h.error || 'failed', 300))}${a['vejas.dlq'] ? '. Kept as a dead letter.' : ''}</span>`;
@@ -2629,7 +2631,7 @@ function traceHtml(view, ring) {
     const step = ring.find(e => e.flow === h.unit && e.span_id === h.span_id) || ring.find(e => e.flow === h.unit);
     return `<div class="hop" style="--d:${depth[h.span_id] || 0}">
       <span class="at num">+${((h.start_us - t0) / 1000).toFixed(1)} ms</span>
-      <div class="who">${icon(h.ok ? 'check' : 'x', h.ok ? 'ok-i' : 'err-i')}${unitHtml(h.unit)}${h.subject ? ` on <span class="subject">${esc(h.subject)}</span>` : ''}${attempt}${version}</div>
+      <div class="who">${icon(h.ok ? 'check' : 'x', h.ok ? 'ok-i' : 'err-i')}${unitHtml(h.unit)}${h.subject ? ` on <span class="subject">${esc(h.subject)}</span>` : ''}${attempt}${version}${caller}</div>
       <span class="took num">${(h.duration_us / 1000).toFixed(1)} ms</span>
       <div class="what">${outcome}${answer}${kept}${Array.isArray(h.cut) ? ` <span class="muted">Too large to keep whole, left out: ${esc(h.cut.join(', '))}.</span>` : ''}</div>
       <div class="extra">${input}${stepsHtml}${h.ok ? goldenBtn(h.unit, step) : ''}</div>

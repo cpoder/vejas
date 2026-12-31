@@ -18,7 +18,7 @@ fn read(root: &Path) -> Vec<(&'static str, Result<String, String>)> {
     };
     vec![
         ("the api route", api),
-        ("the OpenAPI document", openapi_json(root).map(|doc| doc["paths"]["/level"]["get"]["summary"].to_string())),
+        ("the OpenAPI document", openapi_json(root, None).map(|doc| doc["paths"]["/level"]["get"]["summary"].to_string())),
         ("the flow's tool", flow_tools(root).map(|(tools, _)| tools[0].2.clone())),
         ("a shown run", run_flow_on_input(root, FILE, &json!({}), None).map(|emits| emits[0]["subject"].to_string())),
         ("the surface", surface_json(root).map(level_of)),

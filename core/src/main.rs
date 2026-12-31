@@ -48,6 +48,7 @@ mod record;
 mod review;
 mod secrets;
 mod signature;
+mod tls;
 mod versions;
 mod vjs;
 mod waiting;
@@ -83,6 +84,7 @@ mod flows;
 mod health;
 mod guard;
 mod detects;
+mod tool_reach;
 mod topology;
 mod provision;
 mod letters;
@@ -293,6 +295,11 @@ fn main() {
         eprintln!("[vejas] {why}");
         std::process::exit(1);
     }
+    // The clients of the API flows (ADR-0049).
+    if let Err(why) = api_clients_start(public::on()) {
+        eprintln!("[vejas] {why}");
+        std::process::exit(1);
+    }
     if let Err(why) = agent_rate_set() {
         eprintln!("[vejas] {why}");
         std::process::exit(1);
@@ -321,6 +328,8 @@ fn main() {
         eprintln!("[vejas] {e}. Refusing to start.");
         std::process::exit(1);
     }
+    // the listener's certificate and key (ADR-0050)
+    tls::start_or_exit();
     // every other number of the environment, within its bounds (the table of
     // the kit)
     if let Err(why) = vejas_connector::environment::check_runtime() {
@@ -386,8 +395,9 @@ fn main() {
     versions_read(Duration::from_secs(2));
 
     // flows AND declared connector instances start here (reload supervises both)
-    let (total, started, _) = reload(&registry, &root);
+    let (total, started, _) = reload_units(&registry, &root);
     eprintln!("[vejas] supervising {total} units ({started} started)");
+    say_undeclared(&root);
 
     // a value changed in the store restarts the units that read it at their
     // start, as a set from the panel does
@@ -449,6 +459,7 @@ fn main() {
             }
         }
         thread::sleep(Duration::from_millis(300));
+        tls::look_if_due();
         // what large messages left with the allocator, once they have passed
         if vejas_connector::large::due() {
             give_back_freed_memory();

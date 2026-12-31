@@ -60,11 +60,10 @@ enum Claim {
 /// reads like one that this load gives already, or like one that another file
 /// keeps by its name: the place of its first claim, under that name. And no
 /// file takes a place under its own name that reads like one given under
-/// another name. Files that keep their names keep their places.
+/// another name. Files that keep their names keep their places. That holds
+/// between the files of `alone`, which have such a name.
 ///
 /// Before the first record, each file had the place of its name.
-///
-/// That holds between the files of `alone`, which have such a name.
 ///
 /// Instances with other files, in a rolling deploy, load in any order: each
 /// finds its texts where they ran.

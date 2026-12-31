@@ -21,7 +21,7 @@ use nix::unistd::Pid;
 
 /// The variables of the runtime's own that hold a credential, or may hold one
 /// in a URL, beside the secrets of the environment store (`VEJAS_SECRET_*`).
-pub(crate) const RUNTIME_CREDENTIALS: [&str; 11] = [
+pub(crate) const RUNTIME_CREDENTIALS: [&str; 12] = [
     "NATS_URL",
     "VEJAS_TOKEN",
     "VEJAS_APPROVAL_TOKEN",
@@ -33,11 +33,14 @@ pub(crate) const RUNTIME_CREDENTIALS: [&str; 11] = [
     "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
     "VEJAS_AMQP_URL",
     "VEJAS_MQ_PASSWORD",
+    // where the listener's private key is
+    "VEJAS_TLS_KEY_FILE",
 ];
 
 /// Is this variable a credential of the runtime itself?
 fn is_runtime_credential(name: &str) -> bool {
-    RUNTIME_CREDENTIALS.contains(&name) || name.starts_with("VEJAS_SECRET_")
+    // the file of the API's clients holds no key, and a command has no use for it
+    RUNTIME_CREDENTIALS.contains(&name) || name.starts_with("VEJAS_SECRET_") || name == "VEJAS_API_CLIENTS_FILE"
 }
 
 /// Keep the runtime's own credentials out of a child's environment. A child gets

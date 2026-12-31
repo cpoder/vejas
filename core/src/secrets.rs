@@ -401,6 +401,8 @@ fn hold_credentials(env: impl Fn(&str) -> String) {
                     hold_exporter_key(&header, &value);
                 }
             }
+            // a path, which a refusal of the start names
+            "VEJAS_TLS_KEY_FILE" => {}
             _ => hold(name, &value),
         }
     }
@@ -1443,6 +1445,7 @@ mod tests {
                 "SLACK_WEBHOOK_URL" => ("https://hooks.example/services/T0/B0/heldHookKey".into(), one("services/T0/B0/heldHookKey")),
                 "OTEL_EXPORTER_OTLP_HEADERS" => ("x-scope=ops,authorization=Bearer%20held-otlp-key".into(), one("held-otlp-key")),
                 "OTEL_EXPORTER_OTLP_TRACES_HEADERS" => ("x-api-key=held-traces-key".into(), one("held-traces-key")),
+                "VEJAS_TLS_KEY_FILE" => ("/etc/vejas/key.pem".into(), vec![]),
                 _ => (format!("held-{name}-value"), vec![format!("held-{name}-value")]),
             }
         };
