@@ -304,21 +304,32 @@ fn near(set: impl Iterator<Item = String>) -> Vec<(String, &'static str)> {
         .collect()
 }
 
-fn check_those(checked: &[CheckedBy]) -> Result<(), String> {
+/// Those checked by `checked`, and those named in `own`, as `value` gives them.
+fn check_in(checked: &[CheckedBy], own: &[&str], value: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    NUMBERS.iter().filter(|v| checked.contains(&v.by) || own.contains(&v.name)).try_for_each(|v| v.check(value(v.name).as_deref()))
+}
+
+fn check_those(checked: &[CheckedBy], own: &[&str]) -> Result<(), String> {
     for (name, meant) in near(std::env::vars_os().filter_map(|(name, _)| name.into_string().ok())) {
         eprintln!("[vejas] {name} is no variable of Vejas; did you mean {meant}?");
     }
-    NUMBERS.iter().filter(|v| checked.contains(&v.by)).try_for_each(|v| v.check(set_as(v.name).as_deref()))
+    check_in(checked, own, set_as)
 }
 
 /// At the start of a standalone connector: what the kit reads.
 pub fn check() -> Result<(), String> {
-    check_those(&[Kit])
+    check_with(&[])
+}
+
+/// [`check`], and the numbers named in `own`: those that a connector reads
+/// itself.
+pub fn check_with(own: &[&str]) -> Result<(), String> {
+    check_those(&[Kit], own)
 }
 
 /// At the start of the runtime: every number whose reader does not refuse it.
 pub fn check_runtime() -> Result<(), String> {
-    check_those(&[Kit, Runtime])
+    check_those(&[Kit, Runtime], &[])
 }
 
 #[cfg(test)]
@@ -348,6 +359,14 @@ mod tests {
         assert_eq!(number_of("VEJAS_IDLE_CLOSE_SECS", None), 60);
         assert_eq!(set_of("VEJAS_STREAM_MAX_AGE_SECS", None), None);
         assert_eq!(bounds("VEJAS_SNAPSHOT_ACKS").1, i64::MAX as u64);
+    }
+
+    #[test]
+    fn a_connector_refuses_the_numbers_it_names_as_its_own() {
+        let set = |name: &str| (name == "VEJAS_AMQP_WAIT_SECS").then(|| "abc".to_string());
+        assert_eq!(check_in(&[Kit], &[], set), Ok(()));
+        let why = check_in(&[Kit], &["VEJAS_AMQP_WAIT_SECS"], set).unwrap_err();
+        assert!(why.starts_with("VEJAS_AMQP_WAIT_SECS is not a "), "{why}");
     }
 
     #[test]

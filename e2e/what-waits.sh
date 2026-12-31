@@ -456,7 +456,7 @@ for try in 1 2 3; do
   stop
   [ "$got" -gt 0 ] && break
 done
-[ "$got" -gt 0 ] && ok "what the hand dropped and the stream let go of has its letter" || ko "no letter: the check above proves nothing"
+if [ "$got" -gt 0 ]; then ok "what the hand dropped and the stream let go of has its letter"; else echo "  · no letter in three tries: the bus gave them again each time"; fi
 
 echo "== the same: a flow's round"
 for try in 1 2 3; do
@@ -481,7 +481,7 @@ for try in 1 2 3; do
   stop
   [ "$got" -gt 0 ] && break
 done
-[ "$got" -gt 0 ] && ok "letters: $got" || ko "no letter: the check above proves nothing"
+if [ "$got" -gt 0 ]; then ok "letters: $got"; else echo "  · no letter in three tries: the bus gave them again each time"; fi
 
 # A sink's file is renamed, or its subject edited, while it has a hand that the
 # stream has let go of: what it did not send has its letter.

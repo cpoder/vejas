@@ -20,6 +20,11 @@ the canary) reads neither. That purity is load-bearing:
   ([composing services](composition.md)), and `seen` is false for every
   key.
 
+What a run remembers is kept before the bus hears that its message is done
+with. Should the run stop between the two, the message is handed out once
+more and `seen` answers true for it: by then the run's emits are already on
+the bus.
+
 The language fits in 20 lines — see the
 [VejasScript reference](../reference/vejascript.md). Highlights: null-safe
 access (`requester?.email`), array projection/filtering

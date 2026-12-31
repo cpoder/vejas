@@ -733,9 +733,19 @@ pub struct Program {
 }
 
 impl Program {
-    /// Whether the flow has a `respond` at all.
-    pub fn responds(&self) -> bool {
-        last_respond(&self.stmts).is_some()
+    /// The statuses of the `respond`s, wherever they are written: the literal
+    /// ones, and whether one is computed.
+    pub fn statuses(&self) -> (std::collections::BTreeSet<u16>, bool) {
+        let (mut written, mut computed) = (std::collections::BTreeSet::new(), false);
+        walk(&self.stmts, &mut |node| {
+            if let Node::Stmt(Stmt::Respond(status, _)) = node {
+                match status {
+                    Expr::Lit(status) => written.extend(http_status(status)),
+                    _ => computed = true,
+                }
+            }
+        });
+        (written, computed)
     }
 
     /// How many statements set the variable `name`.

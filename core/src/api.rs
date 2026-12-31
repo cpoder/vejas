@@ -677,6 +677,44 @@ pub(crate) fn say_undeclared(root: &Path) {
     clients.undeclared(&declared).iter().for_each(|line| eprintln!("{line}"));
 }
 
+/// What a route answers: the statuses its flow writes, `default` for one it
+/// computes, 202 for a flow with no `respond`, and what the runtime answers
+/// itself. `API_RESPONSE` types the lowest of the 2xx, else what is computed.
+fn responses(route: &ApiRoute) -> Value {
+    let (written, computed) = route.flow.prog.as_ref().map(|prog| prog.statuses()).unwrap_or_default();
+    let content = || {
+        let schema = route.resp_schema.as_ref().map(json_schema_from_literal).unwrap_or_else(|| json!({"type": "object"}));
+        json!({"application/json": {"schema": schema}})
+    };
+    let mut all = json!({});
+    for &status in &written {
+        all[status.to_string()] = json!({"description": tiny_http::StatusCode(status).default_reason_phrase()});
+    }
+    let success = written.iter().find(|status| (200..300).contains(*status));
+    if let Some(status) = success {
+        all[status.to_string()]["content"] = content();
+    }
+    if computed {
+        all["default"] = json!({"description": "The status that the flow computes"});
+        if success.is_none() {
+            all["default"]["content"] = content();
+        }
+    } else if written.is_empty() {
+        all["202"] = json!({"description": "Accepted", "content": content()});
+    }
+    // a body that is not JSON, whatever the method, unless the flow reads
+    // `unreadable`
+    let not_json = (!route.takes_unreadable).then_some(("400", "The body is not JSON", "the body is not JSON"));
+    for (status, alone, beside) in not_json.into_iter().chain([("500", "Flow error", "flow error")]) {
+        let description = &mut all[status]["description"];
+        *description = match description.as_str() {
+            Some(reason) => format!("{reason}, or {beside}").into(),
+            None => alone.into(),
+        };
+    }
+    all
+}
+
 /// The OpenAPI 3.0 document for every `api` flow, or for the routes of the
 /// client `only` (ADR-0049). Info configurable via env.
 pub(crate) fn openapi_json(root: &Path, only: Option<&Client>) -> Result<Value, String> {
@@ -714,28 +752,14 @@ pub(crate) fn openapi_json(root: &Path, only: Option<&Client>) -> Result<Value, 
                 _ => None,
             })
             .unwrap_or_else(|| "default".into());
-        let ok_schema = r
-            .resp_schema
-            .as_ref()
-            .map(json_schema_from_literal)
-            .unwrap_or_else(|| json!({"type": "object"}));
         let mut op = json!({
             "summary": r.summary,
             "operationId": r.op_id,
             "tags": [tag],
-            "responses": {"500": {"description": "Flow error"}},
+            "responses": responses(&r),
         });
-        // a flow with no `respond` at all answers 202
-        let responds = r.flow.prog.as_ref().is_ok_and(|prog| prog.responds());
-        let (status, description) = if responds { ("200", "OK") } else { ("202", "Accepted") };
-        op["responses"][status] = json!({"description": description, "content": {"application/json": {"schema": ok_schema}}});
         if !params.is_empty() {
             op["parameters"] = Value::Array(params);
-        }
-        // a body that is not JSON, whatever the method, unless the flow
-        // reads `unreadable`
-        if !r.takes_unreadable {
-            op["responses"]["400"] = json!({"description": "The body is not JSON"});
         }
         if matches!(r.method.as_str(), "POST" | "PUT" | "PATCH") {
             // the body as sent (ADR-0039): any JSON, none at all, and any
