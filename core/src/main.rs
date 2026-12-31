@@ -448,6 +448,7 @@ fn main() {
             }
         }
         thread::sleep(Duration::from_millis(300));
+        tls::look_if_due();
         // what large messages left with the allocator, once they have passed
         if vejas_connector::large::due() {
             give_back_freed_memory();

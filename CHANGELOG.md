@@ -23,7 +23,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **The runtime serves TLS from a certificate and its key**
   (`VEJAS_TLS_CERT_FILE`, `VEJAS_TLS_KEY_FILE`): the panel, the API and `/mcp`
   speak TLS 1.2 and 1.3, under the same limits as in clear. The handshake
-  counts in the time of the first request's head.
+  counts in the time of the first request's head. A certificate that is renewed
+  on disk is taken with no restart, within a minute or at `POST /reload`.
 
 ### Fixed
 

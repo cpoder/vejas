@@ -1901,6 +1901,8 @@ pub(crate) fn reloads() -> u64 {
 /// Rescan the files and run the units they give ([`reload_now`]), one reload
 /// at a time ([`Reloads`]).
 pub(crate) fn reload(registry: &Registry, root: &Path) -> Counts {
+    // a certificate renewed on disk is taken at every reload, too
+    crate::tls::look();
     RELOADS.reload(|| reload_now(registry, root))
 }
 
