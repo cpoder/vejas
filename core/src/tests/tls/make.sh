@@ -28,4 +28,4 @@ ec client-key.pem && leaf client client-ca 'a test client' "$client"
 # a client of an authority the runtime is not given
 ec stranger-ca-key.pem && authority stranger-ca 'another authority'
 ec stranger-key.pem && leaf stranger stranger-ca 'a stranger' "$client"
-rm ca-key.pem client-ca-key.pem stranger-ca-key.pem stranger-ca.pem
+rm ca-key.pem client-ca-key.pem stranger-ca-key.pem

@@ -8,6 +8,7 @@
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -45,6 +46,8 @@ type Current = Arc<RwLock<Arc<ServerConfig>>>;
 struct Listener {
     files: Files,
     current: Current,
+    /// Raised when the clients' authorities are others (`SslConfig::epoch`).
+    epoch: Arc<AtomicU64>,
     /// Held for a whole look, so that what an older read gave never replaces
     /// what a newer one did.
     look: Mutex<Look>,
@@ -61,11 +64,12 @@ struct Look {
 
 impl Listener {
     fn ssl(&self) -> tiny_http::SslConfig {
-        tiny_http::SslConfig { config: self.current.clone(), refused }
+        tiny_http::SslConfig { config: self.current.clone(), epoch: self.epoch.clone(), refused }
     }
 
     /// Read the files again. Connections accepted from now on take what they
-    /// hold when it is a pair; an open one keeps its own. A renewal writes one
+    /// hold when it is a pair; an open one keeps its own, and serves no more
+    /// requests when the clients' authorities are others. A renewal writes one
     /// file after the other, so a pair that does not match is said only when
     /// the next look finds the same. The answer is the line to say, if any.
     fn look(&self, look: &mut Look) -> Option<String> {
@@ -80,8 +84,14 @@ impl Listener {
                 *self.current.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(config);
                 let pair = (held.cert != look.held.cert || held.key != look.held.key)
                     .then_some("TLS: a new certificate is served");
-                let authorities = (held.client_ca != look.held.client_ca)
-                    .then_some("TLS: clients are now held to the new authorities of VEJAS_TLS_CLIENT_CA_FILE");
+                // The configuration FIRST (above), then the epoch: an accept
+                // reads them the other way round, so no connection made under
+                // the former authorities ever counts as a new one.
+                let authorities = (held.client_ca != look.held.client_ca).then(|| {
+                    self.epoch.fetch_add(1, Ordering::SeqCst);
+                    "TLS: clients are now held to the new authorities of VEJAS_TLS_CLIENT_CA_FILE, \
+                     those of open connections too"
+                });
                 (look.held, look.kept) = (held, None);
                 return Some(pair.into_iter().chain(authorities).collect::<Vec<_>>().join(". "));
             }
@@ -248,7 +258,7 @@ fn listener_of(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Listener
     let held = read(&files)?;
     let current = Arc::new(RwLock::new(Arc::new(config(&files, &held)?)));
     let look = Mutex::new(Look { held, at: Instant::now(), kept: None });
-    Ok(Some(Listener { files, current, look }))
+    Ok(Some(Listener { files, current, epoch: Arc::default(), look }))
 }
 
 /// Every refusal of the start that TLS has: the process ends with its
@@ -535,7 +545,10 @@ mod tests {
         written("authorities.pem", &pem("ca.pem"));
         assert_eq!(
             look(&listener).as_deref(),
-            Some("TLS: clients are now held to the new authorities of VEJAS_TLS_CLIENT_CA_FILE")
+            Some(
+                "TLS: clients are now held to the new authorities of VEJAS_TLS_CLIENT_CA_FILE, \
+                 those of open connections too"
+            )
         );
         assert!(!answered(addr, Some("client")));
         unsaid(3);
@@ -550,6 +563,81 @@ mod tests {
         assert!(answered(addr, Some("client")));
         assert!(!answered(addr, None));
         unsaid(4);
+
+        server.unblock();
+        thread.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A connection of that client, and the status of the answer to one
+    /// request on it.
+    fn open(addr: SocketAddr, pair: &str) -> rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream> {
+        let socket = std::net::TcpStream::connect(addr).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        rustls::StreamOwned::new(client_of(Some(pair)), socket)
+    }
+
+    fn status(tls: &mut rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>) -> String {
+        let mut got = Vec::new();
+        tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").ok();
+        let mut buf = [0u8; 1024];
+        // both answers, the 200 and the 421, end with their body
+        while !got.ends_with(b"ok") && !got.ends_with(b"new one") {
+            match tls.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+            }
+        }
+        String::from_utf8_lossy(&got).chars().skip("HTTP/1.1 ".len()).take(3).collect()
+    }
+
+    #[test]
+    fn open_connections_are_held_to_new_authorities_and_keep_a_renewed_pair() {
+        let (dir, written) = scratch("open");
+        let authorities = written("authorities.pem", &(pem("client-ca.pem") + &pem("stranger-ca.pem")));
+        let cert = written("cert.pem", &pem("server.pem"));
+        let key = written("key.pem", &pem("server-key.pem"));
+        let listener = listener_of(|name| match name {
+            CERT => Some(cert.clone().into()),
+            KEY => Some(key.clone().into()),
+            CLIENT_CA => Some(authorities.clone().into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        // (its refusals are not counted beside those of the test above)
+        let ssl = tiny_http::SslConfig { refused: |_, _| (), ..listener.ssl() };
+        let server = Arc::new(
+            tiny_http::Server::new(tiny_http::ServerConfig {
+                addr: tiny_http::ConfigListenAddr::from_socket_addrs("127.0.0.1:0").unwrap(),
+                ssl: Some(ssl),
+                limits: Default::default(),
+            })
+            .unwrap(),
+        );
+        let addr = server.server_addr().to_ip().unwrap();
+        let answering = server.clone();
+        let thread = std::thread::spawn(move || {
+            for request in answering.incoming_requests() {
+                request.respond(tiny_http::Response::from_string("ok")).ok();
+            }
+        });
+
+        let (mut removed, mut kept) = (open(addr, "client"), open(addr, "stranger"));
+        assert_eq!((status(&mut removed), status(&mut kept)), ("200".into(), "200".into()));
+        // the next request is waited for
+        std::thread::sleep(Duration::from_millis(200));
+        written("cert.pem", &pem("other.pem"));
+        written("key.pem", &pem("other-key.pem"));
+        assert_eq!(look(&listener).as_deref(), Some("TLS: a new certificate is served"));
+        assert_eq!(status(&mut removed), "200");
+        std::thread::sleep(Duration::from_millis(200));
+
+        written("authorities.pem", &pem("stranger-ca.pem"));
+        assert!(look(&listener).unwrap().ends_with(", those of open connections too"));
+        assert_eq!((status(&mut removed), status(&mut kept)), ("421".into(), "421".into()));
+        assert!(!answered(addr, Some("client")));
+        assert!(answered(addr, Some("stranger")));
 
         server.unblock();
         thread.join().unwrap();

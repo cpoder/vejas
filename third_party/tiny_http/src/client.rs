@@ -3,6 +3,7 @@ use std::io::{BufReader, BufWriter, ErrorKind, Read};
 
 use std::net::SocketAddr;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -26,6 +27,28 @@ const MAX_HEAD: usize = 64 * 1024;
 const LINGER_BYTES: usize = 64 * 1024;
 const LINGER_TIME: Duration = Duration::from_secs(2);
 const LINGER_PAUSE: Duration = Duration::from_millis(250);
+
+/// Vejas patch: the answer to a request on a connection that was opened under
+/// other client authorities.
+const MISDIRECTED: &str = "this connection was opened under other client authorities: open a new one";
+
+/// Vejas patch: under which client authorities a connection was opened: the
+/// caller's epoch (`SslConfig::epoch`) and what it held at the accept. None in
+/// clear.
+#[derive(Default)]
+pub(crate) struct Opened(Option<(Arc<AtomicU64>, u64)>);
+
+impl Opened {
+    #[cfg(feature = "ssl-rustls")]
+    pub(crate) fn under(epoch: &Arc<AtomicU64>) -> Self {
+        Opened(Some((epoch.clone(), epoch.load(Ordering::SeqCst))))
+    }
+
+    /// Whether the authorities are others now.
+    fn superseded(&self) -> bool {
+        self.0.as_ref().is_some_and(|(epoch, at)| epoch.load(Ordering::SeqCst) != *at)
+    }
+}
 
 /// A ClientConnection is an object that will store a socket to a client
 /// and return Request objects.
@@ -53,6 +76,8 @@ pub struct ClientConnection {
     secure: bool,
     /// Vejas patch: over TLS, the first head is still to come.
     handshake_counts: bool,
+    /// Vejas patch: under which client authorities it was opened.
+    opened: Opened,
 
     // Vejas patch: the bounds this connection is held to, and the flag a
     // request sets when it leaves its body unread.
@@ -91,6 +116,9 @@ enum ReadError {
     ShortBody(HTTPVersion),
     /// Vejas patch: a Transfer-Encoding other than chunked (501)
     NotImplemented(HTTPVersion),
+    /// Vejas patch: a request, a `HEAD` or not, on a connection opened under
+    /// other client authorities (421)
+    Misdirected(HTTPVersion, bool),
 }
 
 impl ClientConnection {
@@ -116,12 +144,19 @@ impl ClientConnection {
             no_more_requests: false,
             secure,
             handshake_counts: secure,
+            opened: Opened::default(),
             limits,
             abandon: Abandon::new(),
             clock,
             prev_response: None,
             leftover: channel(),
         }
+    }
+
+    /// Vejas patch: the client authorities the connection was accepted under.
+    pub(crate) fn opened(mut self, opened: Opened) -> Self {
+        self.opened = opened;
+        self
     }
 
     /// Vejas patch: reads from now on are due by `by` (none: no deadline),
@@ -160,10 +195,20 @@ impl ClientConnection {
     /// may still be sending, a little and briefly, and ends the connection.
     fn refuse(&mut self, code: u16, version: HTTPVersion, linger: bool) -> Option<Request> {
         use crate::{Response, StatusCode};
+        let response = Response::new_empty(StatusCode(code));
+        self.refuse_with(response, version, false, linger)
+    }
+
+    fn refuse_with<R: Read>(
+        &mut self,
+        response: crate::Response<R>,
+        version: HTTPVersion,
+        head: bool,
+        linger: bool,
+    ) -> Option<Request> {
         use std::io::Write;
         let mut writer = self.sink.next().unwrap();
-        let response = Response::new_empty(StatusCode(code));
-        if response.raw_print(&mut writer, version, &[], false, None).is_ok()
+        if response.raw_print(&mut writer, version, &[], head, None).is_ok()
             && writer.flush().is_ok()
             && linger
         {
@@ -280,6 +325,11 @@ impl ClientConnection {
             let e = IoError::new(ErrorKind::ConnectionAborted, "previous body left unread");
             return Err(ReadError::ReadIoError(e));
         }
+        // Vejas patch: no request is waited for once the client authorities
+        // are others: the connection closes as an idle one does.
+        if self.opened.superseded() {
+            return Err(ReadError::Idle);
+        }
         // Vejas patch: idle until the first byte, for the idle timeout; from
         // it, the head is due within the head timeout, and the head and the
         // body within the timeout.
@@ -341,6 +391,10 @@ impl ClientConnection {
             (method, path, version, headers)
         };
         self.handshake_counts = false;
+        // Vejas patch: nor is one served that came all the same.
+        if self.opened.superseded() {
+            return Err(ReadError::Misdirected(version, method == Method::Head));
+        }
 
         // Vejas patch: a body is framed one way. Transfer-Encoding is chunked
         // (identity before it is allowed) or it is not served; with it, a
@@ -511,6 +565,13 @@ impl Iterator for ClientConnection {
                 Err(ReadError::BadFraming(ver)) => return self.refuse(400, ver, true),
 
                 Err(ReadError::NotImplemented(ver)) => return self.refuse(501, ver, true),
+
+                // Vejas patch: 421 lets a client send the same request again
+                // on a new connection, whatever its method (RFC 9110, 15.5.20)
+                Err(ReadError::Misdirected(ver, head)) => {
+                    let response = Response::from_string(MISDIRECTED).with_status_code(StatusCode(421));
+                    return self.refuse_with(response.closing(), ver, head, true);
+                }
 
                 Ok(rq) => rq,
             };

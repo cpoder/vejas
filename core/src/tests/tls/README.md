@@ -12,4 +12,5 @@ and are for the tests of this repository alone: `core/src/tests/http_limits.rs`,
 | `rsa.pem`, `rsa-key.pem` | an RSA pair (key in PKCS#1) |
 | `client-ca.pem` | the authority of the clients |
 | `client.pem`, `client-key.pem` | a client's pair |
-| `stranger.pem`, `stranger-key.pem` | a client of another authority |
+| `stranger-ca.pem` | another authority of clients |
+| `stranger.pem`, `stranger-key.pem` | a client of that authority |

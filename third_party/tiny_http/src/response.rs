@@ -314,6 +314,13 @@ where
         self.headers.push(header);
     }
 
+    /// Vejas patch: says that the connection closes after this answer, which
+    /// `add_header` keeps a caller from saying.
+    pub(crate) fn closing(mut self) -> Response<R> {
+        self.headers.extend(Header::from_bytes(&b"Connection"[..], &b"close"[..]));
+        self
+    }
+
     /// Returns the same request, but with an additional header.
     ///
     /// Some headers cannot be modified and some other have a

@@ -1,7 +1,7 @@
 use super::*;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
@@ -119,9 +119,14 @@ impl Served {
 
 /// A server whose every request goes to `handler` on a thread of its own.
 fn serve(tls: bool, limits: tiny_http::Limits, handler: fn(tiny_http::Request)) -> Served {
+    serve_under(Arc::default(), tls, limits, handler)
+}
+
+/// As `serve`, with the epoch of the client authorities in the test's hands.
+fn serve_under(epoch: Arc<AtomicU64>, tls: bool, limits: tiny_http::Limits, handler: fn(tiny_http::Request)) -> Served {
     let config = tiny_http::ServerConfig {
         addr: tiny_http::ConfigListenAddr::from_socket_addrs("127.0.0.1:0").unwrap(),
-        ssl: tls.then(|| tiny_http::SslConfig { config: server_config(), refused: |_, _| () }),
+        ssl: tls.then(|| tiny_http::SslConfig { config: server_config(), epoch: epoch.clone(), refused: |_, _| () }),
         limits,
     };
     let server = tiny_http::Server::new(config).unwrap();
@@ -800,6 +805,57 @@ fn a_request_in_clear_on_the_tls_port_is_400_and_closed() {
         assert!(closed && start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
     }
     assert!(healthz(addr).contains("200 OK"));
+}
+
+#[test]
+fn a_connection_opened_under_other_client_authorities_serves_no_more_requests() {
+    fn slow(request: tiny_http::Request) {
+        if request.url() == "/slow" {
+            thread::sleep(Duration::from_millis(600));
+        }
+        ok(request);
+    }
+    let epoch = Arc::<AtomicU64>::default();
+    let addr = serve_under(epoch.clone(), true, limits(1024, 5000), slow);
+    // a connection that has had an answer and waits for its next request
+    let waiting = || {
+        let mut s = addr.connect();
+        s.sock().set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        s.write_all(b"GET /x HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let (mut got, mut buf) = (Vec::new(), [0u8; 1024]);
+        while !got.ends_with(b"ok") {
+            let n = s.read(&mut buf).unwrap();
+            assert!(n > 0);
+            got.extend_from_slice(&buf[..n]);
+        }
+        thread::sleep(Duration::from_millis(200));
+        s
+    };
+    let text = "this connection was opened under other client authorities: open a new one";
+    for (request, body) in [
+        (&b"GET /x HTTP/1.1\r\nHost: x\r\n\r\n"[..], text),
+        (b"POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 500\r\n\r\nonly a part", text),
+        (b"HEAD /x HTTP/1.1\r\nHost: x\r\n\r\n", ""),
+    ] {
+        let mut s = waiting();
+        epoch.fetch_add(1, Ordering::SeqCst);
+        let start = Instant::now();
+        s.write_all(request).unwrap();
+        let (out, closed) = until_closed(&mut s);
+        assert!(out.starts_with("HTTP/1.1 421 Misdirected Request\r\n"), "{out}");
+        assert!(out.contains("\r\nConnection: close\r\n") && out.ends_with(&format!("\r\n\r\n{body}")), "{out}");
+        assert!(closed && start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
+    }
+    // the request in hand is answered whole, and nothing is waited for after
+    let mut s = waiting();
+    s.write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    thread::sleep(Duration::from_millis(200));
+    epoch.fetch_add(1, Ordering::SeqCst);
+    let start = Instant::now();
+    let (out, closed) = until_closed(&mut s);
+    assert!(out.starts_with("HTTP/1.1 200") && out.ends_with("ok"), "{out}");
+    assert!(closed && start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
+    assert!(healthz(addr).contains("200 OK"), "a new connection is served");
 }
 
 #[test]

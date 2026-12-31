@@ -3,11 +3,13 @@
 //! over TLS: the connection's clock holds every read and write of the socket
 //! under the stream, the handshake's included.
 
+use crate::client::Opened;
 use crate::connection::Connection;
 use crate::util::refined_tcp_stream::{Clock, Stream as RefinedStream};
 use std::error::Error;
 use std::io::{Error as IoError, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -183,12 +185,17 @@ impl Write for RustlsStream {
 
 pub(crate) struct RustlsContext {
     config: Arc<std::sync::RwLock<Arc<rustls::ServerConfig>>>,
+    epoch: Arc<AtomicU64>,
     refused: Refused,
 }
 
 impl RustlsContext {
-    pub(crate) fn new(config: Arc<std::sync::RwLock<Arc<rustls::ServerConfig>>>, refused: Refused) -> Self {
-        RustlsContext { config, refused }
+    pub(crate) fn new(
+        config: Arc<std::sync::RwLock<Arc<rustls::ServerConfig>>>,
+        epoch: Arc<AtomicU64>,
+        refused: Refused,
+    ) -> Self {
+        RustlsContext { config, epoch, refused }
     }
 
     /// Nothing is read or written here: the handshake is made by the first
@@ -197,7 +204,10 @@ impl RustlsContext {
         &self,
         conn: Connection,
         clock: Arc<Clock>,
-    ) -> Result<RustlsStream, Box<dyn Error + Send + Sync + 'static>> {
+    ) -> Result<(RustlsStream, Opened), Box<dyn Error + Send + Sync + 'static>> {
+        // The epoch FIRST, then the configuration: the caller writes the one
+        // and then raises the other (`SslConfig::epoch`).
+        let opened = Opened::under(&self.epoch);
         let config = self.config.read().unwrap_or_else(PoisonError::into_inner).clone();
         let connection = rustls::ServerConnection::new(config)?;
         // TLS 1.3's session tickets leave before the first answer, and a
@@ -210,9 +220,10 @@ impl RustlsContext {
             unseen: true,
             refused: Some(self.refused),
         };
-        Ok(RustlsStream(Arc::new(Mutex::new(rustls::StreamOwned::new(
+        let stream = RustlsStream(Arc::new(Mutex::new(rustls::StreamOwned::new(
             connection, socket,
-        )))))
+        ))));
+        Ok((stream, opened))
     }
 }
 

@@ -283,6 +283,14 @@ pub struct SslConfig {
     /// another in its place when its certificate is renewed.
     #[cfg(feature = "ssl-rustls")]
     pub config: Arc<std::sync::RwLock<Arc<rustls::ServerConfig>>>,
+    /// Vejas patch: raised by the caller when the configuration it has just
+    /// put in `config` no longer admits the same clients: a connection
+    /// accepted before serves no more requests. The caller writes `config`
+    /// FIRST and raises this after; an accept reads this FIRST and `config`
+    /// after, so that no connection made with a former configuration ever
+    /// counts as one made with the new.
+    #[cfg(feature = "ssl-rustls")]
+    pub epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Vejas patch: told of a connection that a rustls error ended (a client's
     /// certificate that is refused, say), so that the caller can log it: the
     /// server has nothing else to tell it with.
@@ -380,7 +388,7 @@ impl Server {
         let ssl: Option<SslContext> = {
             match ssl_config {
                 #[cfg(feature = "ssl-rustls")]
-                Some(config) => Some(SslContext::new(config.config, config.refused)),
+                Some(config) => Some(SslContext::new(config.config, config.epoch, config.refused)),
                 #[cfg(feature = "ssl-openssl")]
                 Some(config) => Some(SslContext::from_pem(
                     config.certificate,
@@ -445,8 +453,8 @@ impl Server {
                             // Vejas patch: the two halves of a connection take
                             // two descriptors; with none left, that connection
                             // closes and the loop goes on.
-                            let (read_closable, write_closable) = match ssl {
-                                None => RefinedTcpStream::new(sock, Some(clock))?,
+                            let ((read_closable, write_closable), opened) = match ssl {
+                                None => (RefinedTcpStream::new(sock, Some(clock))?, Default::default()),
                                 #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
                                 Some(ref ssl) => {
                                     // trying to apply SSL over the connection
@@ -454,19 +462,19 @@ impl Server {
                                     #[cfg(feature = "ssl-rustls")]
                                     let accepted = ssl.accept(sock, clock.clone());
                                     #[cfg(feature = "ssl-openssl")]
-                                    let accepted = ssl.accept(sock);
-                                    let sock = match accepted {
+                                    let accepted = ssl.accept(sock).map(|s| (s, Default::default()));
+                                    let (sock, opened) = match accepted {
                                         Ok(s) => s,
                                         Err(_) => return Ok(Taken::Served),
                                     };
 
-                                    RefinedTcpStream::new(sock, Some(clock))?
+                                    (RefinedTcpStream::new(sock, Some(clock))?, opened)
                                 }
                                 #[cfg(not(any(feature = "ssl-openssl", feature = "ssl-rustls")))]
                                 Some(ref _ssl) => unreachable!(),
                             };
 
-                            let client = ClientConnection::new(write_closable, read_closable, limits.clone());
+                            let client = ClientConnection::new(write_closable, read_closable, limits.clone()).opened(opened);
                             let messages = inside_messages.clone();
                             let mut client = Some(client);
                             let mut slots = Some((util::Slot::take(&open), address_slot));
