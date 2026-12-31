@@ -86,14 +86,24 @@ impl Names {
         filters
     }
 
-    /// The stream's name starts the name of every bucket: one the bus does not
-    /// take is said at the start.
+    /// The stream's name starts the name of every bucket, and the root every
+    /// subject: one the bus does not take is said at the start.
     pub fn check(&self) -> Result<(), String> {
         let takes = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-        if !self.stream.is_empty() && self.stream.chars().all(takes) {
-            return Ok(());
+        if self.stream.is_empty() || !self.stream.chars().all(takes) {
+            return Err(format!("VEJAS_STREAM={:?} is not a stream's name: letters, digits, '-' and '_' only", self.stream));
         }
-        Err(format!("VEJAS_STREAM={:?} is not a stream's name: letters, digits, '-' and '_' only", self.stream))
+        let root = &self.root;
+        let why = if root.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            "a subject holds no white space nor control character"
+        } else if root.split('.').any(|token| matches!(token, "" | "*" | ">")) {
+            "no token of it is empty, `*` or `>`"
+        } else if root.starts_with('$') {
+            "what begins with `$` is the bus's own"
+        } else {
+            return Ok(());
+        };
+        Err(format!("VEJAS_SUBJECT_ROOT={root:?} cannot begin a subject: {why}"))
     }
 }
 
@@ -202,6 +212,17 @@ mod tests {
         assert!(a.check().is_ok() && Names::new("prod-2_eu", "vx").check().is_ok());
         for bad in ["", "a.b", "a b", "a>", "a*", "é"] {
             assert!(Names::new(bad, "vx").check().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_root_that_cannot_begin_a_subject_is_said() {
+        for good in ["vx", "acme.prod", "a-1_b", "a.$b"] {
+            assert!(Names::new("S", good).check().is_ok(), "{good}");
+        }
+        for bad in ["", "a b", "a\tb", "*", "a.>", "a.*.b", ".a", "a.", "a..b", "$a", "$JS.API"] {
+            let why = Names::new("S", bad).check().expect_err(bad);
+            assert!(why.starts_with(&format!("VEJAS_SUBJECT_ROOT={bad:?} ")), "{why}");
         }
     }
 

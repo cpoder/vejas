@@ -79,6 +79,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `vejas_events_processed_total{result="error"}`, and `GET /drivers` and the
   tool `vejas_drivers` list `http-rpc`.
 - A reload takes a file whose text changed, whatever its time.
+- **The start refuses a `VEJAS_SUBJECT_ROOT` that cannot begin a subject**
+  (white space, `*`, `>`, an empty token, a `$` at its beginning) and says why.
+  A root of several tokens, such as `acme.prod`, is taken.
 - **A unit that is behind is said, with or without a limit on the stream.**
   `/topology` has `waits_since` and `waiting_messages` for each unit that reads
   the bus, `/metrics` has `vejas_unit_oldest_waiting_seconds` and
