@@ -11,4 +11,6 @@ mod files;
 mod folder;
 mod here;
 mod invitation;
+mod inviting;
+mod joining;
 mod status;

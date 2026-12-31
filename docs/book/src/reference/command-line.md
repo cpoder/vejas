@@ -104,6 +104,13 @@ configuration of its NATS server, and what that server keeps.
 | `--route-port <port>` | The port that the bus's servers speak to each other on, 6222 by default. |
 | `--http-port <port>` | The port of the runtime, 8686 by default. |
 | `--clear-on-a-public-network` | Takes an address that is not of a private network. The machines speak to each other in clear, their passwords too. |
+| `invite` | Invites a new machine: prints the line to run on it, gives it the files, and ends once it is in the cluster and its runtime is ready. |
+| `--in-place-of <name>` | The new machine takes the place of this one, which is lost. |
+| `--for <time>` | How long the invitation serves, `15m` by default, from `1m` to `24h`. |
+| `--dir <dir>` | The folder of the machine that invites, the current one by default. |
+| `join <invitation>` | Writes the folder of a new machine, on that machine. |
+| `--address <address>` | The address that the others reach it at. By default, the one that it reaches the inviting machine from. |
+| `--dir <dir>` | The folder, the current one by default. |
 | `status` | Says how the cluster is, from the folder of one of its machines. |
 | `--dir <dir>` | The folder, the current one by default. |
 
@@ -124,6 +131,43 @@ machine/data/        what its server keeps
 
 `cluster.json`, `vejas.env` and what is in `machine/` hold passwords: they are
 made for their owner alone to read.
+
+`cluster invite` is run on a machine of the cluster, once all of them are up. It
+prints the line to run on the new machine, says what happens, and ends with what
+`status` says. Start each machine before you invite the next, since a new one
+dials every other:
+
+```
+10.0.0.2 asks to join: it is m2
+sent: 214 files, 1.2 MiB
+m2: its server is in the cluster
+m2: its runtime is ready
+```
+
+- **An invitation is a secret**: whoever has it gets the passwords of the
+  cluster. It is kept in no file. It serves one run of `join`, which must begin
+  before its time is over; `Ctrl+C` withdraws it.
+- **What is sent** is `compose.yml`, `cluster.json`, `vejas.env`, `.env` and all of
+  `workspace/`, hidden files too: 64 MiB at most, and no symbolic link. It goes
+  over the bus of the cluster, sealed with a key that is in the invitation alone.
+- `cluster join` **writes nothing before it has everything**, its three ports are
+  free, and it reaches each of the other machines. It refuses a folder that has a
+  `workspace/` or one of the files. It says so when the clocks of the two machines
+  are more than 2 seconds apart.
+- **When `join` is stopped, or fails once it has its name**, make another
+  invitation: the first one answers no other run. A machine that is refused for
+  its address can ask again with `--address`, and the same invitation.
+- `join` that is killed as it moves the files into place is run again in the same
+  folder: it ends the move.
+
+**A machine that is lost** is replaced under its name, and the copies that it had
+are made again on the new one: `cluster invite --in-place-of m2`. The other
+machines must be up, and their copies current. A stream whose only copy was on the
+lost machine is named: it begins empty.
+
+**The former machine must not be started again.** The others would let it in, and
+take what it says for what its successor says. `status` then says that two machines
+have one name, and `invite` waits until one of them is stopped.
 
 `cluster status` asks the servers, then `/readyz` of each runtime. It begins
 with a sentence on what the state means, then has a line for each machine, the

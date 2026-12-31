@@ -1,6 +1,6 @@
-//! What `cluster status` asks: the folder of the machine, its servers, then
-//! each runtime. Nothing waits long for a machine that does not answer, and no
-//! error quotes a password.
+//! What a command asks of a cluster: the folder of the machine, its servers,
+//! then each runtime. Nothing waits long for a machine that does not answer, and
+//! no error quotes a password.
 
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
@@ -14,7 +14,7 @@ use vejas_connector::bus::{self, Bus, Message};
 
 use super::folder::{copies_asked, dialled, Cluster, Machine, CLUSTER_FILE, MACHINE_FILE, SERVER_FILE, SETTINGS_FILE};
 use super::here;
-use super::status::{Answers, Quiet, Runtime, Seen};
+use super::status::{led, Answers, Quiet, Runtime, Seen};
 
 /// How long a server is given to take a connection.
 const CONNECTS_WITHIN: Duration = Duration::from_secs(5);
@@ -24,13 +24,14 @@ const ANSWERS_WITHIN: Duration = Duration::from_secs(2);
 const READY_WITHIN: Duration = Duration::from_secs(3);
 
 /// What is read in the folder of a machine.
-struct Folder {
-    cluster: Cluster,
-    me: Machine,
+pub(crate) struct Folder {
+    pub(crate) cluster: Cluster,
+    pub(crate) me: Machine,
     /// Where servers are asked: this machine's, and those that it dials.
-    servers: Vec<IpAddr>,
+    pub(crate) servers: Vec<IpAddr>,
     copies: u64,
-    tls: bool,
+    /// The runtimes answer over TLS.
+    pub(crate) tls: bool,
 }
 
 /// The cluster of the folder `dir` as it is now, printed. Gives the status the
@@ -38,9 +39,8 @@ struct Folder {
 /// current.
 pub(crate) fn status(dir: &Path) -> Result<i32, String> {
     let folder = read(dir)?;
-    match ask(&folder) {
-        Ok(answers) => {
-            let mut seen = Seen::of(&answers, &folder.me, folder.copies);
+    match look(&folder) {
+        Ok(mut seen) => {
             ready(&mut seen, folder.cluster.ports.http, folder.tls);
             print!("{}", seen.said());
             Ok(i32::from(!seen.well()))
@@ -52,7 +52,12 @@ pub(crate) fn status(dir: &Path) -> Result<i32, String> {
     }
 }
 
-fn read(dir: &Path) -> Result<Folder, String> {
+/// The cluster of `folder` as its servers say it is. No runtime is asked.
+pub(crate) fn look(folder: &Folder) -> Result<Seen, Quiet> {
+    ask(folder).map(|answers| Seen::of(&answers, &folder.me, folder.copies))
+}
+
+pub(crate) fn read(dir: &Path) -> Result<Folder, String> {
     let shown = here::shown(dir);
     let text = |file: &str| {
         fs::read_to_string(dir.join(file)).map_err(|e| {
@@ -73,10 +78,10 @@ fn read(dir: &Path) -> Result<Folder, String> {
     Ok(Folder { cluster, me, servers, copies: copies_asked(&settings), tls })
 }
 
-/// A connection as `user` to the first of the servers that takes one.
-fn connect(folder: &Folder, user: &str, password: &str) -> Result<Bus, Quiet> {
+/// A connection as `user` to the first of `servers` that takes one.
+pub(crate) fn connect(folder: &Folder, servers: &[IpAddr], user: &str, password: &str) -> Result<Bus, Quiet> {
     let (tx, rx) = mpsc::channel();
-    for address in &folder.servers {
+    for address in servers {
         let server = SocketAddr::new(*address, folder.cluster.ports.bus);
         let url = format!("nats://{user}:{password}@{server}");
         let tx = tx.clone();
@@ -106,7 +111,7 @@ fn connect(folder: &Folder, user: &str, password: &str) -> Result<Bus, Quiet> {
 }
 
 /// The documents that the servers answer to `subject`, until they are `enough`.
-fn each(bus: &Bus, subject: &str, asked: Value, enough: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+pub(crate) fn each(bus: &Bus, subject: &str, asked: Value, enough: impl Fn(&[Value]) -> bool) -> Vec<Value> {
     let read = |all: &[Message]| all.iter().filter_map(|one| serde_json::from_slice(&one.data).ok()).collect::<Vec<Value>>();
     let answers = bus.request_all(subject, asked.to_string(), ANSWERS_WITHIN, |all| enough(&read(all)));
     read(&answers.unwrap_or_default())
@@ -114,7 +119,7 @@ fn each(bus: &Bus, subject: &str, asked: Value, enough: impl Fn(&[Value]) -> boo
 
 fn ask(folder: &Folder) -> Result<Answers, Quiet> {
     let passwords = &folder.cluster.passwords;
-    let sys = connect(folder, "sys", &passwords.sys)?;
+    let sys = connect(folder, &folder.servers, "sys", &passwords.sys)?;
     // each server says how many clients can reach: that many are in the mesh
     let all_of_the_mesh = |all: &[Value]| {
         let known = all.iter().filter_map(|one| one["data"]["connect_urls"].as_array().map(Vec::len)).max();
@@ -126,8 +131,10 @@ fn ask(folder: &Folder) -> Result<Answers, Quiet> {
     }
     let asked = json!({"accounts": true, "streams": true, "consumer": true, "config": true});
     let kept = each(&sys, "$SYS.REQ.SERVER.PING.JSZ", asked, |all| all.len() >= servers.len());
-    let streams = match connect(folder, "vejas", &passwords.vejas) {
-        Ok(bus) => names(&bus),
+    let streams = match connect(folder, &folder.servers, "vejas", &passwords.vejas) {
+        // without a leader nobody gives them
+        Ok(bus) if led(&kept) => names(&bus),
+        Ok(_) => None,
         Err(Quiet::Refused) => return Err(Quiet::Refused),
         Err(_) => None,
     };

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use super::exchange::Place;
 use super::folder::Machine;
 
 /// What the servers answered, one document each.
@@ -27,8 +28,8 @@ pub(crate) struct Answers {
 pub(crate) struct Seen {
     /// Its machines, in the order they came.
     pub(crate) machines: Vec<There>,
-    /// The name of the one whose folder is looked at.
-    here: String,
+    /// The one whose folder is looked at.
+    here: Machine,
     /// How many servers the bus counts: more than half must be up.
     counted: usize,
     /// They have a leader. Without one, the bus makes nothing and takes nothing.
@@ -157,9 +158,9 @@ impl Seen {
         });
         Seen {
             machines,
-            here: me.name.clone(),
+            here: me.clone(),
             counted: meta().filter_map(|(_, meta)| meta["cluster_size"].as_u64()).max().unwrap_or(0) as usize,
-            led: meta().any(|(name, meta)| name.is_string() && *name == meta["leader"]),
+            led: led(&answers.kept),
             kept,
             hidden,
             complete: all_said,
@@ -168,10 +169,88 @@ impl Seen {
     }
 }
 
+/// Whether the servers have a leader, from what each says it keeps
+/// ([`Answers::kept`]).
+pub(crate) fn led(kept: &[Value]) -> bool {
+    kept.iter().any(|kept| kept["server"]["name"].is_string() && kept["server"]["name"] == kept["data"]["meta_cluster"]["leader"])
+}
+
 /// What a cluster is made of.
 const MACHINES: usize = 3;
 
 impl Seen {
+    /// The place of a new machine, or why it cannot come now and what to do.
+    /// `instead` is the machine that it replaces.
+    ///
+    /// It dials every other machine, so each must be up. One that replaces
+    /// another begins empty and has its vote: what the others keep must be led
+    /// and current before, or it could outvote the one copy that has everything.
+    pub(crate) fn place(&self, instead: Option<&str>) -> Result<Place, String> {
+        let replaced = |machine: &There| Some(machine.name.as_str()) == instead;
+        if self.twins().is_some() {
+            return Err(self.sentence());
+        }
+        if let Some(name) = instead {
+            match self.machines.iter().find(|machine| replaced(machine)) {
+                None => {
+                    let known: Vec<String> = self.machines.iter().map(|m| m.name.clone()).collect();
+                    return Err(format!(
+                        "the bus knows no machine {name}, only {}. A new machine that replaces none is invited without --in-place-of",
+                        named(&known)
+                    ));
+                }
+                Some(machine) if !matches!(machine.server, Server::Gone(_)) => {
+                    return Err(format!("{name} is up, so its place is taken. If it is to be replaced, there first: `docker compose down`"));
+                }
+                Some(_) => {}
+            }
+        }
+        if let Some(away) = self.machines.iter().find(|m| m.server != Server::Up && !replaced(m)) {
+            let name = &away.name;
+            return Err(match away.server {
+                Server::WithoutStreams => {
+                    format!("{name} is up and keeps no streams, and a new machine needs every other. There: `docker compose logs nats`")
+                }
+                _ if *name == self.here.name => "the server of this machine does not answer. Here: `docker compose up -d`, then invite".into(),
+                _ if instead.is_some() => format!("{name} is gone too, and a new machine needs every other. There first: `docker compose up -d`"),
+                _ => format!(
+                    "{name} is gone, and a new machine needs every other. There first: `docker compose up -d`. \
+                     If {name} is lost, the new machine takes its place: `vejas-runtime cluster invite --in-place-of {name}`"
+                ),
+            });
+        }
+        if self.counted == 0 || (self.built() && !self.led) {
+            return Err(self.sentence());
+        }
+        if instead.is_some() {
+            let first = if !self.complete {
+                "a machine has not said what it keeps".to_string()
+            } else if let Some(name) = self.leaderless().first() {
+                format!("no copy leads {name}")
+            } else if let [_, ..] = self.behind()[..] {
+                let behind = self.behind();
+                format!("{} still {} what the others have", named(&behind), if behind.len() == 1 { "takes" } else { "take" })
+            } else if self.hidden.is_none() {
+                "the bus did not give the list of its streams".into()
+            } else {
+                String::new()
+            };
+            if !first.is_empty() {
+                return Err(format!("{first}, and the new machine begins empty: ask again in a few seconds"));
+            }
+        }
+        let mut others = Vec::new();
+        for machine in self.machines.iter().filter(|m| !replaced(m)) {
+            let address = machine.address.ok_or_else(|| {
+                format!("nobody says where {} is reached: `listen` in its machine/nats.conf has no address", machine.name)
+            })?;
+            others.push(Machine { name: machine.name.clone(), address });
+        }
+        let free = || (1..).map(|n| format!("m{n}")).find(|name| self.machines.iter().all(|m| m.name != *name));
+        let name = instead.map(String::from).or_else(free).unwrap_or_default();
+        Ok(Place { name, others })
+    }
+
     /// The sentence, a line a machine, the streams, and what there is to do.
     pub(crate) fn said(&self) -> String {
         let mut lines = vec![self.sentence()];
@@ -184,6 +263,7 @@ impl Seen {
     /// Every machine is up and ready, and every copy is current.
     pub(crate) fn well(&self) -> bool {
         self.built()
+            && self.twins().is_none()
             && self.up().len() == self.total()
             && self.led
             && self.machines.iter().all(|machine| machine.runtime == Runtime::Ready)
@@ -195,6 +275,13 @@ impl Seen {
     }
 
     fn sentence(&self) -> String {
+        if let Some((name, at)) = self.twins() {
+            return format!(
+                "{} machines are named {name}, {}, and the bus counts them as one. On the one that was replaced: `docker compose down`.",
+                at.len(),
+                named(&at)
+            );
+        }
         if self.counted == 0 {
             return "The servers say nothing of their streams yet: ask again in a few seconds.".into();
         }
@@ -259,6 +346,20 @@ impl Seen {
 
     fn total(&self) -> usize {
         self.machines.len().max(self.counted).max(MACHINES)
+    }
+
+    /// The name that several machines have, and where each is: one that was
+    /// replaced is back. The others let it in, and take what it says for what
+    /// its successor says.
+    fn twins(&self) -> Option<(&str, Vec<String>)> {
+        let of = |name: &str| self.machines.iter().filter(|m| m.name == name).collect::<Vec<_>>();
+        let twins = self.machines.iter().map(|m| of(&m.name)).find(|same| same.len() > 1)?;
+        let at = |m: &&There| m.address.map_or("an address that is not known".into(), |at| at.to_string());
+        Some((twins[0].name.as_str(), twins.iter().map(at).collect()))
+    }
+
+    fn is_here(&self, machine: &There) -> bool {
+        machine.name == self.here.name && (self.twins().is_none() || machine.address == Some(self.here.address))
     }
 
     /// The machines whose server is up and keeps streams.
@@ -338,7 +439,7 @@ impl Seen {
                 (Runtime::NotAsked, Server::Gone(Some(ago))) => format!("last heard {} ago", long(*ago)),
                 (Runtime::NotAsked, _) => String::new(),
             };
-            let here = if machine.name == self.here { "   (this machine)" } else { "" };
+            let here = if self.is_here(machine) { "   (this machine)" } else { "" };
             let line = format!("  {:name$}  {at:address$}  {server:4}    {runtime}{here}", machine.name);
             line.trim_end().to_string()
         };
@@ -401,14 +502,25 @@ impl Seen {
 
     fn to_do(&self) -> Vec<String> {
         let mut lines = Vec::new();
+        if self.twins().is_some() {
+            // the sentence says it, and nothing is to be started before
+            return lines;
+        }
         for machine in &self.machines {
-            let on = if machine.name == self.here { "Here".to_string() } else { format!("On {}", machine.name) };
+            let on = if self.is_here(machine) { "Here".to_string() } else { format!("On {}", machine.name) };
             let log = match (&machine.server, &machine.runtime) {
                 (Server::Gone(_) | Server::WithoutStreams, _) => "nats",
                 (_, Runtime::Silent | Runtime::NotReady(_)) => "vejas",
                 _ => continue,
             };
             lines.push(format!("{on}: `docker compose up -d`, then `docker compose logs {log}`."));
+        }
+        // a new machine needs every other
+        let mut away = self.machines.iter().filter(|machine| machine.server != Server::Up);
+        if let (Some(There { name, server: Server::Gone(_), .. }), None) = (away.next(), away.next()) {
+            if self.built() && *name != self.here.name {
+                lines.push(format!("Replace {name}, if it is lost: `vejas-runtime cluster invite --in-place-of {name}`."));
+            }
         }
         if self.machines.iter().any(|machine| machine.runtime == Runtime::OverTls) {
             lines.push("The runtimes answer over TLS, which this command does not speak: ask each `/readyz` yourself.".into());

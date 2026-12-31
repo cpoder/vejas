@@ -4,8 +4,10 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::io::Write;
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -13,12 +15,19 @@ use base64::Engine as _;
 use super::asking;
 use super::folder::{is_a_name, Cluster, Machine, Passwords, Ports, EMPTY, SETTINGS_FILE, TOP};
 use super::here::{self, New};
+use super::invitation::HEAD;
+use super::inviting::Invite;
+use super::joining::Join;
 use crate::command_line::meant;
 
 /// What the arguments after `cluster` ask for.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Asked {
     Init(Init),
+    /// An invitation for a new machine.
+    Invite(Invite),
+    /// The folder of a new machine.
+    Join(Join),
     /// How the cluster of a machine's folder is.
     Status(PathBuf),
     Help,
@@ -49,12 +58,14 @@ struct Row {
 struct Choice {
     name: &'static str,
     /// Its value as the usage writes it, and the one it has when it is not
-    /// given. A switch has none.
+    /// given: empty, it has none. A switch takes no value.
     value: Option<(&'static str, &'static str)>,
     does: &'static str,
 }
 
 const PUBLIC: &str = "--clear-on-a-public-network";
+/// The argument of `join`: what is given to it is never quoted.
+const INVITATION: &str = "<invitation>";
 
 const TABLE: &[Row] = &[Row {
     name: "init",
@@ -79,6 +90,35 @@ const TABLE: &[Row] = &[Row {
                 http: given.port("--http-port")?,
             },
             public: given.options.contains_key(PUBLIC),
+        }))
+    },
+}, Row {
+    name: "invite",
+    argument: None,
+    does: "invites a new machine, and waits until it is in the cluster",
+    options: &[
+        Choice { name: "--in-place-of", value: Some(("<name>", "")), does: "the lost machine whose place it takes" },
+        Choice { name: "--for", value: Some(("<time>", "15m")), does: "how long the invitation serves, 1m to 24h" },
+        Choice { name: "--dir", value: Some(("<dir>", ".")), does: "the folder of this machine" },
+    ],
+    of: |given| {
+        let (instead, within) = (given.text("--in-place-of"), given.time("--for")?);
+        Ok(Asked::Invite(Invite { dir: given.dir(), instead: Some(instead).filter(|name| !name.is_empty()), within }))
+    },
+}, Row {
+    name: "join",
+    argument: Some(INVITATION),
+    does: "writes the folder of a new machine, on that machine",
+    options: &[
+        Choice { name: "--address", value: Some(("<address>", "")), does: "where the others reach it, if not where it calls from" },
+        Choice { name: "--dir", value: Some(("<dir>", ".")), does: "the folder" },
+    ],
+    of: |given| {
+        let address = Some(given.text("--address")).filter(|address| !address.is_empty());
+        Ok(Asked::Join(Join {
+            invitation: given.argument.to_string_lossy().into_owned(),
+            address: address.map(|address| address_of(&address)).transpose()?,
+            dir: given.dir(),
         }))
     },
 }, Row {
@@ -111,9 +151,26 @@ impl Given {
     }
 
     fn address(&self) -> Result<IpAddr, String> {
-        let given = self.argument.to_string_lossy();
-        given.parse().map_err(|_| format!("`{given}` is not an IP address: give the one that the other machines reach this one at"))
+        address_of(&self.argument.to_string_lossy())
     }
+
+    /// A time of minutes, `15m`, or of hours, `2h`.
+    fn time(&self, option: &str) -> Result<Duration, String> {
+        let given = self.text(option);
+        let count = |unit: char, minutes: u64| given.strip_suffix(unit)?.parse::<u64>().ok()?.checked_mul(minutes);
+        let minutes = count('m', 1).or_else(|| count('h', 60)).filter(|minutes| (1..=24 * 60).contains(minutes));
+        let minutes = minutes.ok_or_else(|| format!("`{option} {given}`: a time is written 15m or 2h, from 1m to 24h"))?;
+        Ok(Duration::from_secs(minutes * 60))
+    }
+}
+
+fn address_of(given: &str) -> Result<IpAddr, String> {
+    given.parse().map_err(|_| format!("{} is not an IP address: give the one that the other machines reach this one at", quoted(given)))
+}
+
+/// What a person wrote, as a line shows it: an invitation is a secret.
+pub(crate) fn quoted(given: &str) -> String {
+    if given.starts_with(HEAD) { "an invitation".into() } else { format!("`{given}`") }
 }
 
 /// What the arguments after `cluster` ask for, or a line on what was not
@@ -128,6 +185,9 @@ pub(crate) fn asked(arguments: &[OsString]) -> Result<Asked, String> {
     let name = name.to_string_lossy();
     let Some(row) = TABLE.iter().find(|row| row.name == name) else {
         let kind = if name.starts_with('-') { "option" } else { "command" };
+        if name.starts_with(HEAD) {
+            return Err("an invitation is for `vejas-runtime cluster join <invitation>`".into());
+        }
         return Err(format!("`{name}` is no {kind} of `vejas-runtime cluster`{}", meant(&name, TABLE.iter().map(|row| row.name))));
     };
     let command = format!("vejas-runtime cluster {}", row.written());
@@ -138,7 +198,9 @@ pub(crate) fn asked(arguments: &[OsString]) -> Result<Asked, String> {
         let text = a.to_string_lossy();
         if !text.starts_with('-') {
             if row.argument.is_none() || argument.is_some() {
-                return Err(format!("`{text}` is one argument too many: the command is `{command}`"));
+                // what a copy cut in two lines gives has the end of an invitation
+                let more = if row.argument == Some(INVITATION) { "an invitation is one word, and there".into() } else { quoted(&text) };
+                return Err(format!("{more} is one argument too many: the command is `{command}`"));
             }
             argument = Some(a.clone());
             continue;
@@ -149,7 +211,10 @@ pub(crate) fn asked(arguments: &[OsString]) -> Result<Asked, String> {
         };
         let Some(choice) = row.options.iter().find(|choice| choice.name == option) else {
             let meant = meant(&option, row.options.iter().map(|choice| choice.name));
-            return Err(format!("`{option}` is no option of `cluster {}`{meant}", row.name));
+            // the end of an invitation can begin with a `-`
+            let shown = row.argument != Some(INVITATION) || !meant.is_empty() || !option.contains(|c: char| c != '-' && !c.is_ascii_lowercase());
+            let option = if shown { format!("`{option}`") } else { "what begins with a `-`".into() };
+            return Err(format!("{option} is no option of `cluster {}`{meant}", row.name));
         };
         let value = match (choice.value, value) {
             (Some(_), Some(value)) => value,
@@ -194,7 +259,8 @@ pub(crate) fn usage() -> String {
     for row in TABLE {
         lines.push((format!("  {}", row.written()), row.does.into()));
         lines.extend(row.options.iter().map(|choice| {
-            let otherwise = choice.value.map(|(_, value)| format!(" ({value})")).unwrap_or_default();
+            let value = choice.value.map(|(_, value)| value).filter(|value| !value.is_empty());
+            let otherwise = value.map(|value| format!(" ({value})")).unwrap_or_default();
             (format!("      {}", choice.written()), format!("{}{otherwise}", choice.does))
         }));
     }
@@ -207,11 +273,29 @@ pub(crate) fn usage() -> String {
     )
 }
 
+/// `Ctrl+C` ends the command, which says so. By itself it would not end one that
+/// is the first process of a container, or that a script started aside.
+fn ends_when_asked(says: &'static str) {
+    let _ = ctrlc::set_handler(move || {
+        // the terminal may be what is gone, and `eprintln!` would panic
+        let _ = writeln!(std::io::stderr(), "{says}");
+        std::process::exit(130)
+    });
+}
+
 impl Asked {
     /// Run the command. Gives the status the process ends with.
     pub(crate) fn run(self) -> i32 {
         let ran = match self {
             Asked::Init(init) => init.run(),
+            Asked::Invite(invite) => {
+                ends_when_asked("stopped: the invitation serves nobody now");
+                invite.run()
+            }
+            Asked::Join(join) => {
+                ends_when_asked("stopped: to run `join` again, make another invitation");
+                join.run()
+            }
             Asked::Status(dir) => asking::status(&dir),
             Asked::Help => {
                 print!("{}", usage());

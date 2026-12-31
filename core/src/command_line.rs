@@ -141,7 +141,7 @@ pub(crate) fn parse(arguments: &[OsString]) -> Result<Option<Command>, String> {
 fn unknown(name: &str) -> String {
     let kind = if name.starts_with('-') { "option" } else { "command" };
     let meant = meant(name, TABLE.iter().flat_map(|row| row.names).copied());
-    format!("`{name}` is no {kind} of vejas-runtime{meant}")
+    format!("{} is no {kind} of vejas-runtime{meant}", machines::command::quoted(name))
 }
 
 /// What ends the line on a name that is not one of `known`: the closest of them

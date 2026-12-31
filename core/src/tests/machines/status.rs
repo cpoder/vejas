@@ -67,7 +67,9 @@ fn one_machine_of_three_is_lost() {
         assert_eq!(sentence(&seen), "2 machines of 3 are up. If another one stops, everything waits.", "{said}");
         assert!(said.contains("\n  m3            gone    last heard "), "{said}");
         assert!(said.contains(streams), "{said}");
-        assert!(said.ends_with("On m3: `docker compose up -d`, then `docker compose logs nats`.\n"), "{said}");
+        let to_do = "\nOn m3: `docker compose up -d`, then `docker compose logs nats`.\n\
+                     Replace m3, if it is lost: `vejas-runtime cluster invite --in-place-of m3`.\n";
+        assert!(said.ends_with(to_do), "{said}");
         assert!(!seen.well());
     }
 }
@@ -93,6 +95,7 @@ fn a_machine_that_is_left_alone_waits_for_a_second() {
         let said = seen.said();
         assert_eq!(sentence(&seen), "1 machine of 3 is up. Everything waits until two are.", "{said}");
         assert!(!said.contains("current"), "{said}");
+        assert!(!said.contains("--in-place-of"), "a new machine needs every other: {said}");
         assert!(!seen.well());
     }
 }
@@ -152,4 +155,110 @@ fn why_nothing_answers() {
     assert!(said[0].starts_with("No server that this folder knows can be reached (10.0.0.2:4222: refused)"));
     assert!(said[1].starts_with("A server refuses the password of cluster.json"));
     assert!(said[2].starts_with("A server takes the connection and tells `sys` nothing"));
+}
+
+/// `answers` without what the machine `name` said, as when it is gone.
+fn without(answers: &str, name: &str) -> String {
+    let mut all: Value = serde_json::from_str(answers).unwrap();
+    all["servers"].as_array_mut().unwrap().retain(|server| server["data"]["server_name"] != name);
+    all["kept"].as_array_mut().unwrap().retain(|kept| kept["server"]["name"] != name);
+    all.to_string()
+}
+
+/// The place that a new machine gets, as "m3 beside m1 m2".
+fn place(answers: &str, streams: Option<&[&str]>, instead: Option<&str>) -> Result<String, String> {
+    let place = seen(answers, streams).place(instead)?;
+    assert!(place.others.iter().all(|other| other.address.is_ipv4()));
+    let others: Vec<String> = place.others.into_iter().map(|other| other.name).collect();
+    Ok(format!("{} beside {}", place.name, others.join(" ")))
+}
+
+#[test]
+fn a_new_machine_has_the_first_name_that_none_has() {
+    // while the cluster is built the bus has no leader, or keeps nothing
+    assert_eq!(place(state!("one"), None, None), Ok("m2 beside m1".into()));
+    assert_eq!(place(state!("two-two-runtimes"), None, None), Ok("m3 beside m1 m2".into()));
+    assert_eq!(place(state!("three"), Some(FOUR), None), Ok("m4 beside m1 m2 m3".into()));
+    // a copy that is late stops none that comes besides
+    assert_eq!(place(state!("catch-a"), Some(FOUR), None), Ok("m4 beside m1 m2 m3".into()));
+}
+
+#[test]
+fn a_new_machine_takes_the_place_of_one_that_is_lost() {
+    assert_eq!(place(state!("gone-10s"), Some(FOUR), Some("m3")), Ok("m3 beside m1 m2".into()));
+    // the stream whose only copy it had is said, and does not stop it
+    let names = ["INVOICES", "KV_PRICES", "KV_STOCK", "LABELS", "ORDERS"];
+    assert_eq!(place(state!("hidden"), Some(&names), Some("m3")), Ok("m3 beside m1 m2".into()));
+    assert_eq!(seen(state!("hidden"), Some(&names)).hidden, Some(vec!["LABELS".to_string()]));
+}
+
+#[test]
+fn a_machine_that_is_down_is_started_or_replaced_first() {
+    assert_eq!(
+        place(state!("gone-10s"), Some(FOUR), None).unwrap_err(),
+        "m3 is gone, and a new machine needs every other. There first: `docker compose up -d`. \
+         If m3 is lost, the new machine takes its place: `vejas-runtime cluster invite --in-place-of m3`"
+    );
+    assert_eq!(
+        place(state!("gone-10s"), Some(FOUR), Some("m2")).unwrap_err(),
+        "m2 is up, so its place is taken. If it is to be replaced, there first: `docker compose down`"
+    );
+    assert_eq!(
+        place(state!("three"), Some(FOUR), Some("m7")).unwrap_err(),
+        "the bus knows no machine m7, only m1, m2 and m3. A new machine that replaces none is invited without --in-place-of"
+    );
+    // two are gone, whether the bus names them or not
+    for (answers, instead) in [(state!("alone-15s"), None), (state!("alone-restarted"), None), (state!("alone-15s"), Some("m2"))] {
+        let why = place(answers, None, instead).unwrap_err();
+        assert!(["m2 is gone", "m3 is gone too", "the bus knows no machine m2", "1 machine of 3 is up."].iter().any(|line| why.starts_with(line)), "{why}");
+    }
+    // this machine's own server, from another's answers
+    let here = place(&without(state!("three"), "m1"), Some(FOUR), None).unwrap_err();
+    assert_eq!(here, "the server of this machine does not answer. Here: `docker compose up -d`, then invite");
+}
+
+/// An empty machine has a vote: it comes once the others have everything.
+#[test]
+fn a_successor_waits_for_the_copies_of_the_others() {
+    let first = |answers: &str, streams: Option<&[&str]>, instead: &str| {
+        let why = place(answers, streams, Some(instead)).unwrap_err();
+        why.strip_suffix(", and the new machine begins empty: ask again in a few seconds").unwrap_or(&why).to_string()
+    };
+    assert_eq!(first(state!("gone-1s"), Some(FOUR), "m3"), "no copy leads KV_PRICES");
+    assert_eq!(first(state!("gone-10s"), None, "m3"), "the bus did not give the list of its streams");
+    assert_eq!(first(&without(state!("catch-a"), "m2"), Some(FOUR), "m2"), "m3 still takes what the others have");
+    // one that is up has not said what it keeps
+    let mut mute: Value = serde_json::from_str(state!("gone-10s")).unwrap();
+    mute["kept"].as_array_mut().unwrap().retain(|kept| kept["server"]["name"] != "m1");
+    assert_eq!(first(&mute.to_string(), Some(FOUR), "m3"), "a machine has not said what it keeps");
+}
+
+/// A machine that was replaced and is started again is let in by the others,
+/// and answers under the name that its successor has.
+#[test]
+fn a_machine_that_was_replaced_and_is_back_is_said_first() {
+    let mut both: Value = serde_json::from_str(state!("three")).unwrap();
+    let servers = both["servers"].as_array_mut().unwrap();
+    let mut former = servers.iter().find(|server| server["data"]["server_name"] == "m2").unwrap().clone();
+    former["data"]["host"] = "10.0.0.9".into();
+    servers.push(former);
+    let mut seen = seen(&both.to_string(), Some(FOUR));
+    for machine in &mut seen.machines {
+        machine.runtime = Runtime::Ready;
+    }
+    let at = seen.machines[1].address.unwrap();
+    let sentence = format!(
+        "2 machines are named m2, {at} and 10.0.0.9, and the bus counts them as one. On the one that was replaced: `docker compose down`."
+    );
+    let said = seen.said();
+    assert_eq!(said.lines().next(), Some(sentence.as_str()));
+    assert!(!said.contains("up -d") && !said.contains("all up"), "nothing is to be started before: {said}");
+    assert!(!seen.well());
+    // neither a machine more nor a successor comes before it is settled
+    assert_eq!(seen.place(None).unwrap_err(), sentence);
+    assert_eq!(seen.place(Some("m2")).unwrap_err(), sentence);
+    // of the two, this machine is the one at the address of its folder
+    seen.here = Machine { name: "m2".into(), address: "10.0.0.9".parse().unwrap() };
+    let here: Vec<String> = seen.said().lines().filter(|line| line.contains("(this machine)")).map(String::from).collect();
+    assert!(here.len() == 1 && here[0].contains("10.0.0.9"), "{here:?}");
 }
