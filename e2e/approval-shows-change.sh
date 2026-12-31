@@ -673,6 +673,8 @@ const cases = [
   ['failed', outcome({call: call('refused', 422, 'default:close: HTTP 422: the ticket is closed already'), answered: null,
     error: 'default:close: HTTP 422: the ticket is closed already', not_sent: ['vx.a'], not_remembered: ['closed']}),
     'default:close answered 422: the ticket is closed already. Nothing was sent.', []],
+  ['failed', outcome({call: call('refused', 422, 'close: HTTP 422: {"error":"closed"}'), answered: null, error: 'close: HTTP 422: {"error":"closed"}'}),
+    'default:close answered 422: {&quot;error&quot;:&quot;closed&quot;}. Nothing was sent.', []],
   ['failed', outcome({call: call('refused', 503, 'default:close: HTTP 503'), answered: null, error: 'default:close: HTTP 503'}),
     'default:close answered 503. Nothing was sent.', []],
   ['failed', outcome({call: call('not sent', null, 'default:close: network: refused'), answered: null,
