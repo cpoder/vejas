@@ -67,20 +67,28 @@ pub use vejas_connector::trace_preview;
 /// be made, or streams that cannot be listed, are tried again at that pace,
 /// not at every call.
 pub(crate) fn ensure_stream(nc: &vejas_connector::bus::Bus, root: &str) {
+    static TRIED: Tried = Tried::new(None);
+    ensure_stream_tried(nc, root, &TRIED);
+}
+
+/// When the stream was last tried.
+type Tried = std::sync::Mutex<Option<std::time::Instant>>;
+
+fn ensure_stream_tried(nc: &vejas_connector::bus::Bus, root: &str, tried: &Tried) {
     use vejas_connector::bus;
-    static TRIED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-    let name = vejas_connector::names::here().stream.clone();
-    if nc.has_stream(&name) {
+    let name = &vejas_connector::names::here().stream;
+    if nc.has_stream(name) {
         return;
     }
-    {
-        let mut tried = TRIED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if tried.is_some_and(|at| at.elapsed() < bus::STREAMS_SEEN_FOR) {
-            return;
-        }
-        *tried = Some(std::time::Instant::now());
+    let mut tried = tried.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if tried.is_some_and(|at| at.elapsed() < bus::STREAMS_SEEN_FOR) {
+        return;
     }
-    let _ = nc.jetstream().add_stream(&bus::StreamConfig::bus(&name, root));
+    // The first try is waited for by those that come meanwhile: the stream is
+    // there for them too. A later one is not, as it may take the whole time
+    // given to a request.
+    let _first = tried.replace(std::time::Instant::now()).is_none().then_some(tried);
+    let _ = nc.jetstream().add_stream(&bus::StreamConfig::bus(name, root));
 }
 
 /// Plain-words prefix for the errors an admin actually meets.
@@ -93,5 +101,37 @@ pub fn humanize(e: &str) -> String {
         format!("unreachable (network, URL, proxy?) — {e}")
     } else {
         e.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first requests of a runtime can come together, on a bus that has no
+    /// stream yet: each finds it made.
+    #[test]
+    #[ignore]
+    fn those_that_come_as_the_stream_is_first_made_wait_for_it() {
+        use vejas_connector::bus;
+        let server = crate::flows::hold::tests::Server::start();
+        let name = &vejas_connector::names::here().stream;
+        for _ in 0..20 {
+            let nc = bus::connect_own(&format!("nats://{}", server.at)).unwrap();
+            nc.read_streams();
+            assert!(!nc.has_stream(name));
+            let (tried, together) = (Tried::new(None), std::sync::Barrier::new(8));
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        together.wait();
+                        // the server's own stream takes `vx`
+                        ensure_stream_tried(&nc, "first", &tried);
+                        assert!(nc.has_stream(name));
+                    });
+                }
+            });
+            nc.request(&format!("$JS.API.STREAM.DELETE.{name}"), "", std::time::Duration::from_secs(5)).unwrap();
+        }
     }
 }

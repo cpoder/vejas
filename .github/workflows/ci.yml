@@ -167,6 +167,9 @@ jobs:
       - name: The places of the connectors, their record and a rename, against a real server (ADR-0047)
         run: "cargo test --manifest-path core/Cargo.toml places::tests -- --ignored --test-threads=1"
 
+      - name: The first requests find the runtime's stream made, against a real server
+        run: "cargo test --manifest-path core/Cargo.toml connectors::tests -- --ignored"
+
       - name: What a unit whose state is lost reads again of its stream, against a real server
         run: "cargo test --manifest-path core/Cargo.toml rebuild::tests -- --ignored"
 
