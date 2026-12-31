@@ -211,7 +211,7 @@ impl Engine {
             Calls::Previews { left } => {
                 self.calls = Calls::Previews { left: self.one_call_less(left, name)? };
                 let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-                let answer = self.reach(name, declared, args, hop);
+                let answer = self.reach(name, declared, args, hop, false);
                 self.holds().tape.push_back(Taken::Answer { call: call(), at, answer: answer.clone() });
                 self.taken(answer)
             }
@@ -226,7 +226,7 @@ impl Engine {
                 // from here, whatever the call gives, the run has acted
                 self.calls = Calls::Acts { left, acted: true };
                 self.holds().act = Some(call());
-                let answer = self.reach(name, declared, args, hop);
+                let answer = self.reach(name, declared, args, hop, true);
                 self.taken(answer)
             }
             Calls::Acts { left, acted: true } => {
@@ -234,7 +234,7 @@ impl Engine {
                     return Err(self.meter.refuse(format!("a run acts once: {name} is not called")));
                 }
                 self.calls = Calls::Acts { left: self.one_call_less(left, name)?, acted: true };
-                let answer = self.reach(name, declared, args, hop);
+                let answer = self.reach(name, declared, args, hop, false);
                 self.taken(answer)
             }
             Calls::Made | Calls::Shown | Calls::Reads { .. } => unreachable!("no tape under these"),

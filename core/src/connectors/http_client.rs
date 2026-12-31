@@ -356,6 +356,13 @@ pub(super) fn call_agent_of(config: &Config) -> Result<ureq::Agent, String> {
     trust::agent(config, Calls::Call, call_agent())
 }
 
+/// The agent of the call that acts, made once: of all those that approved
+/// actions make, or of a service of its own (`Calls::Act`).
+pub(super) fn act_agent_of(config: &Config) -> Result<ureq::Agent, String> {
+    static ACT_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    trust::agent(config, Calls::Act, ACT_AGENT.get_or_init(|| Calls::Act.agent(trust::default_tls())))
+}
+
 /// What a request to `url` that did not get through says: the host it went
 /// to, the kind of failure and its cause. Never the URL or a header: ureq's
 /// own text starts with the whole URL, its query and user info included, and

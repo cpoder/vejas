@@ -120,6 +120,10 @@ pub(crate) enum Calls {
     Poll,
     /// The calls a flow makes (ADR-0032).
     Call,
+    /// The call of an approved action, sent once (ADR-0045). A request without
+    /// a body that a kept connection took and then ended would be sent again on
+    /// a new one: this agent keeps none.
+    Act,
     /// A sink's, which waits this long for a connection.
     Sink(Duration),
 }
@@ -132,6 +136,7 @@ impl Calls {
         match self {
             Calls::Poll => agent.timeout(Duration::from_secs(30)),
             Calls::Call => agent,
+            Calls::Act => agent.max_idle_connections(0),
             Calls::Sink(connect) => agent.timeout_connect(connect),
         }
         .build()
@@ -360,6 +365,23 @@ pub(crate) mod testing {
     /// connection sends first. `clients`: the authority of the certificate it
     /// asks a client for.
     pub(crate) fn serve(address: &str, pair: (&str, &str), clients: Option<&str>, answer: &'static [u8]) -> u16 {
+        serve_each(address, pair, clients, move |stream| {
+            let mut first = [0u8; 4096];
+            // a connection serves as many requests as it is sent
+            while stream.read(&mut first).is_ok_and(|n| n > 0) && stream.write_all(answer).is_ok() {
+                let _ = stream.flush();
+            }
+        })
+    }
+
+    /// The port of a listener on `address` that gives each of its connections
+    /// to `each`, then closes it as TLS does.
+    pub(crate) fn serve_each(
+        address: &str,
+        pair: (&str, &str),
+        clients: Option<&str>,
+        each: impl Fn(&mut StreamOwned<ServerConnection, std::net::TcpStream>) + Send + Sync + 'static,
+    ) -> u16 {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let builder = ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions().unwrap();
         let builder = match clients {
@@ -375,17 +397,16 @@ pub(crate) mod testing {
         let config = Arc::new(builder.with_single_cert(certificates(pair.0), key).unwrap());
         let listener = std::net::TcpListener::bind((address, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
+        let each = Arc::new(each);
         std::thread::spawn(move || {
             for socket in listener.incoming().flatten() {
-                let config = config.clone();
+                let (config, each) = (config.clone(), each.clone());
                 std::thread::spawn(move || {
                     socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
                     let mut stream = StreamOwned::new(ServerConnection::new(config).unwrap(), socket);
-                    let mut first = [0u8; 4096];
-                    // a connection serves as many requests as it is sent
-                    while stream.read(&mut first).is_ok_and(|n| n > 0) && stream.write_all(answer).is_ok() {
-                        let _ = stream.flush();
-                    }
+                    each(&mut stream);
+                    stream.conn.send_close_notify();
+                    let _ = stream.flush();
                 });
             }
         });

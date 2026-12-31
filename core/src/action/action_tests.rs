@@ -558,6 +558,128 @@ fn a_run_that_holds_what_its_card_does_not_list_sends_nothing() {
     assert_eq!(system.perform(&asked).json()["status"], "done");
 }
 
+/// What a system that keeps its connections open was asked, and which of them
+/// its client closed.
+#[derive(Default)]
+struct Open {
+    heads: Mutex<Vec<String>>,
+    closed: Mutex<Vec<String>>,
+}
+
+impl Open {
+    /// The requests of one connection: a path under `/drop/` is taken, and the
+    /// connection closed without an answer; any other is answered.
+    fn serve(&self, stream: &mut (impl std::io::Read + std::io::Write)) {
+        let mut last = String::new();
+        loop {
+            let (mut head, mut byte) = (Vec::new(), [0]);
+            while !head.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut byte) {
+                    Ok(1) => head.push(byte[0]),
+                    // still open after 5 s
+                    Err(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => return,
+                    _ => return self.closed.lock().unwrap().push(last),
+                }
+            }
+            last = String::from_utf8_lossy(&head).lines().next().unwrap_or_default().to_string();
+            self.heads.lock().unwrap().push(last.clone());
+            if last.contains("/drop/") {
+                return;
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+            stream.flush().unwrap();
+        }
+    }
+
+    /// The first line of each request whose path is under `path`.
+    fn asked(&self, path: &str) -> Vec<String> {
+        self.heads.lock().unwrap().iter().filter(|head| head.contains(path)).cloned().collect()
+    }
+
+    /// Whether its client closes the connection of a request to `path`.
+    fn closes(&self, path: &str) -> bool {
+        (0..500).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            self.closed.lock().unwrap().iter().any(|last| last.contains(path))
+        })
+    }
+}
+
+/// The systems of the tests that follow, each with the lines that a service on
+/// it has, its URL first: over HTTP, over TLS with an authority of its own, and
+/// over TLS with a client's certificate as well.
+fn open_systems() -> Vec<(Arc<Open>, String)> {
+    use crate::connectors::trust::testing::{file, serve_each, CLIENT, CLIENT_CA, SERVER};
+    let plain = Arc::new(Open::default());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let serves = plain.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let serves = serves.clone();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            std::thread::spawn(move || serves.serve(&mut stream));
+        }
+    });
+    let mut systems = vec![(plain, format!("URL = \"{url}/PATH/{{id}}\"\n"))];
+    std::env::set_var("VEJAS_SECRET_ACTION_OPEN_KEY", CLIENT.1);
+    let pair = format!("CLIENT_CERT = \"{}\"\nCLIENT_KEY = secret(\"action/open/key\")\n", file("client.pem"));
+    for (clients, more) in [(None, ""), (Some(CLIENT_CA), pair.as_str())] {
+        let system = Arc::new(Open::default());
+        let serves = system.clone();
+        let port = serve_each("127.0.0.1", SERVER, clients, move |stream| serves.serve(stream));
+        let url = format!("URL = \"https://localhost:{port}/PATH/{{id}}\"\nCA = \"{}\"\n{more}", file("ca.pem"));
+        systems.push((system, url));
+    }
+    systems
+}
+
+/// A tool that reads a system and acts on it with `method` at `path`.
+fn open_tool(name: &str, lines: &str, method: &str, path: &str) -> System {
+    let service = |method: &str, path: &str, more: &str| {
+        format!("driver \"http-rpc\"\nMETHOD = \"{method}\"\n{}{more}", lines.replace("PATH", path))
+    };
+    let root = workspace(
+        name,
+        &[
+            ("services/get.vjs", &service("GET", "read", "READS = true\n")),
+            ("services/close.vjs", &service(method, path, "")),
+            ("flows/action_t.vjs", "tool \"t\"\no = invoke get(id: 1)\ninvoke close(id: 7)\n"),
+        ],
+    );
+    System { stand: Stand::ok("{}"), root, world: Fake::default() }
+}
+
+/// A connection that a system keeps open serves reads alone: a request sent on
+/// one that ends without an answer could be sent again on a new one.
+#[test]
+fn a_system_that_takes_the_act_and_closes_is_asked_once() {
+    let mut again = Vec::new();
+    for (n, (open, lines)) in open_systems().into_iter().enumerate() {
+        for method in ["DELETE", "PUT", "GET", "OPTIONS"] {
+            let system = open_tool(&format!("action-drop-{n}-{method}"), &lines, method, "drop");
+            let asked = system.waits(json!({}));
+            open.heads.lock().unwrap().clear();
+            system.perform(&asked);
+            if open.asked("/") != [format!("{method} /drop/7 HTTP/1.1")] {
+                again.push(format!("{n} {:?}", open.asked("/")));
+            }
+        }
+    }
+    assert!(again.is_empty(), "{again:#?}");
+}
+
+#[test]
+fn the_act_leaves_no_connection_open() {
+    for (n, (open, lines)) in open_systems().into_iter().enumerate() {
+        let system = open_tool(&format!("action-open-{n}"), &lines, "DELETE", "act");
+        let outcome = system.perform(&*system.waits(json!({}))).json();
+        assert_eq!((&outcome["status"], open.asked("/act/").len()), (&json!("done"), 1), "{n}: {outcome}");
+        assert!(open.closes("/act/"), "{n}");
+        assert!(!open.closed.lock().unwrap().iter().any(|last| last.contains("/read/")), "{n}");
+    }
+}
+
 const THREE: &str = "emit \"vx.a\", {a: 1}\nemit \"vx.b\", {a: 2}\nemit \"vx.c\", {a: 3}\nremember \"k\" for \"1d\"";
 
 #[test]

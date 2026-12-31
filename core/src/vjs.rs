@@ -4023,20 +4023,23 @@ impl Engine {
             }
             self.calls = Calls::Reads { left: self.one_call_less(left, name)? };
         }
-        let answer = self.reach(name, declared, args, hop);
+        let answer = self.reach(name, declared, args, hop, false);
         self.taken(answer)
     }
-    /// The call, made.
+    /// The call, made: the one that acts by `answer::act`.
     fn reach(
         &mut self,
         name: &str,
         declared: &Declared,
         args: &Map<String, Value>,
         hop: Option<&crate::trace::Hop>,
+        acts: bool,
     ) -> Result<Map<String, Value>, crate::connectors::answer::Failure> {
+        use crate::connectors::answer::{act, call};
         self.called = true;
         let trace = hop.map(|hop| hop.context()).or_else(|| self.carried.clone());
-        crate::connectors::answer::call(name, &declared.driver, &declared.config, args, trace.as_ref())
+        let made = if acts { act } else { call };
+        made(name, &declared.driver, &declared.config, args, trace.as_ref())
     }
     /// What a call gave, its failure kept for what takes the run's error.
     fn taken(

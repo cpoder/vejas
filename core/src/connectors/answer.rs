@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use vejas_connector::hold::{Down, Health, Pace, HOLD};
 use vejas_connector::settings::{joined, needed, setting, whole, Kind, Setting, DAY_MS};
 
-use super::http_client::{call_agent, call_agent_of, excerpt, http_call, requestable, urlencode, NoAnswer};
+use super::http_client::{act_agent_of, call_agent, call_agent_of, excerpt, http_call, requestable, urlencode, NoAnswer};
 use super::trust;
 use super::Config;
 use crate::trace;
@@ -212,8 +212,33 @@ pub fn call(
     args: &Map<String, Value>,
     trace: Option<&trace::Context>,
 ) -> Result<Map<String, Value>, Failure> {
+    called(name, driver, config, args, trace, call_agent_of)
+}
+
+/// [`call`], for the call that an approved action makes: its request is sent
+/// once, whatever becomes of it.
+pub fn act(
+    name: &str,
+    driver: &str,
+    config: &Config,
+    args: &Map<String, Value>,
+    trace: Option<&trace::Context>,
+) -> Result<Map<String, Value>, Failure> {
+    called(name, driver, config, args, trace, act_agent_of)
+}
+
+type AgentOf = fn(&Config) -> Result<ureq::Agent, String>;
+
+fn called(
+    name: &str,
+    driver: &str,
+    config: &Config,
+    args: &Map<String, Value>,
+    trace: Option<&trace::Context>,
+    agent_of: AgentOf,
+) -> Result<Map<String, Value>, Failure> {
     let answered = match driver {
-        "http-rpc" => http_rpc(config, args, trace),
+        "http-rpc" => http_rpc(config, args, trace, agent_of),
         other => Err(Why::fixed(format!("no driver {other:?} answers a call; a service declares http-rpc"))),
     };
     answered.map_err(|why| {
@@ -236,6 +261,7 @@ fn http_rpc(
     config: &Config,
     args: &Map<String, Value>,
     trace: Option<&trace::Context>,
+    agent_of: AgentOf,
 ) -> Result<Map<String, Value>, Why> {
     let method = config.str("METHOD").unwrap_or_default().to_ascii_uppercase();
     let template = config.str("URL").ok_or_else(|| Why::fixed("its declaration has no URL".into()))?;
@@ -248,7 +274,7 @@ fn http_rpc(
     let timeout = config.whole("TIMEOUT_MS").unwrap_or(TIMEOUT_MS);
     trust::refused_of(config, &[&url]).map_err(Why::fixed)?;
     // files that cannot be read: a later delivery may find them written
-    let agent = call_agent_of(config).map_err(|error| Why { error, retry: true, timed_out: false, status: None })?;
+    let agent = agent_of(config).map_err(|error| Why { error, retry: true, timed_out: false, status: None })?;
     let answer = http_call(&agent, &method, &url, &headers, body.as_deref(), Duration::from_millis(timeout), trace)
         .map_err(|no| match no {
             NoAnswer::TimedOut => Why { error: format!("timeout after {timeout} ms"), retry: true, timed_out: true, status: None },
