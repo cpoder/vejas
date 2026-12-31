@@ -11,13 +11,14 @@ use std::borrow::Cow;
 use std::path::{Component, Path};
 use std::sync::OnceLock;
 
-/// The reads the console makes, each for one part of it. GET only: the
-/// runtime answers no HEAD, so the gate does not pass one either.
+/// The reads the console makes, each for one part of it. GET only, but
+/// `HEAD /readyz`, which `http` lets through.
 pub const READS: &[&str] = &[
     // the panel itself, and the probe a proxy or an orchestrator polls
     "/",
     "/panel",
     "/healthz",
+    "/readyz",
     // the map: units, their state, and how they connect
     "/topology",
     "/graph",
@@ -231,7 +232,7 @@ mod tests {
     /// The reads a public runtime serves, written a second time: widening
     /// `READS` is a change made twice, on purpose.
     const SERVED: &[&str] = &[
-        "/", "/panel", "/healthz", "/topology", "/graph", "/surface", "/events", "/dlq", "/traces", "/file", "/shape", "/rules",
+        "/", "/panel", "/healthz", "/readyz", "/topology", "/graph", "/surface", "/events", "/dlq", "/traces", "/file", "/shape", "/rules",
         "/drivers", "/evictions",
     ];
 
