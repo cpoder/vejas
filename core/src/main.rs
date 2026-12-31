@@ -13,7 +13,7 @@
 // connectors in any language remain possible over the bus (docs/SUBJECTS.md).
 //
 // HTTP surface (one request = one thread; /flows/new can take minutes):
-//   GET  /            panel        GET /healthz        GET /topology
+//   GET  /            panel        GET /healthz  GET /readyz  GET /topology
 //   GET  /metrics     Prometheus exposition (OTLP traces: OTEL_EXPORTER_OTLP_ENDPOINT)
 //   GET  /graph       pipeline     GET /surface        business surface
 //   GET  /events?flow=             last processed events (in-memory ring)
@@ -42,6 +42,7 @@ mod mqtt;
 mod owed;
 mod proposals;
 mod public;
+mod ready;
 mod refusals;
 mod pages;
 mod dlq_gauge;
@@ -380,10 +381,8 @@ fn main() {
         );
     }
 
-    ctrlc::set_handler(|| {
-        eprintln!("[vejas] shutdown requested");
-        RUNNING.store(false, Ordering::SeqCst);
-    })
+    let drain = Duration::from_secs(vejas_connector::environment::number("VEJAS_DRAIN_SECS"));
+    ctrlc::set_handler(move || ready::stop_asked(drain))
     .expect("signal handler");
 
     // watch VEJAS_VERSIONS: a promote on any instance fans out here (ADR-0021)
@@ -399,6 +398,7 @@ fn main() {
 
     // flows AND declared connector instances start here (reload supervises both)
     let (total, started, _) = reload_units(&registry, &root);
+    ready::loaded();
     eprintln!("[vejas] supervising {total} units ({started} started)");
     say_undeclared(&root);
 

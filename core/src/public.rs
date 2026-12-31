@@ -18,6 +18,7 @@ pub const READS: &[&str] = &[
     "/",
     "/panel",
     "/healthz",
+    "/readyz",
     // the map: units, their state, and how they connect
     "/topology",
     "/graph",
@@ -231,7 +232,7 @@ mod tests {
     /// The reads a public runtime serves, written a second time: widening
     /// `READS` is a change made twice, on purpose.
     const SERVED: &[&str] = &[
-        "/", "/panel", "/healthz", "/topology", "/graph", "/surface", "/events", "/dlq", "/traces", "/file", "/shape", "/rules",
+        "/", "/panel", "/healthz", "/readyz", "/topology", "/graph", "/surface", "/events", "/dlq", "/traces", "/file", "/shape", "/rules",
         "/drivers", "/evictions",
     ];
 
