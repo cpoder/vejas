@@ -135,12 +135,59 @@ fn former(config: &Value) -> Former {
 pub fn learn_names(js: &JetStream, stream: &str) -> Result<(), String> {
     for info in js.consumers_if_allowed(stream)?.unwrap_or_default() {
         let config = &info["config"];
-        let mark = config["metadata"]["vejas_text"].as_str().and_then(|mark| mark.split_once(' '));
-        if let Some((_, unit)) = mark {
+        if let Some(unit) = named(config) {
             add_former(was().entry(unit.to_string()).or_default(), unit, former(config));
         }
     }
     Ok(())
+}
+
+/// The unit that a consumer of this config names: that of its `vejas_text`,
+/// else its `vejas_unit`, which is all that a rule with state says.
+fn named(config: &Value) -> Option<&str> {
+    let metadata = &config["metadata"];
+    let mark = metadata["vejas_text"].as_str().and_then(|mark| mark.split_once(' '));
+    mark.map(|(_, unit)| unit).or_else(|| metadata["vejas_unit"].as_str())
+}
+
+/// What the consumer of `unit`, a rule with state, says of its names beside
+/// its place: those it had (`vejas_was`) and since when it has its own
+/// (`vejas_since`). `there` are the consumers at its place, as the bus
+/// describes them: a unit that one of them names had it until now. This
+/// process knows both from here on ([`now_called`]).
+pub fn names_at(js: &JetStream, stream: &str, unit: &str, there: &[&Value]) -> Vec<(&'static str, String)> {
+    // at a place where nothing is, this process has no name of it to keep
+    let had = if there.is_empty() { Former::new() } else { was().get(unit).cloned().unwrap_or_default() };
+    let mut now = None;
+    let (names, own_since) = names_of(unit, had, there, &mut || *now.get_or_insert_with(|| this_second(js, stream)));
+    let mut says: Vec<(&str, String)> = listed(&names).map(|names| ("vejas_was", names)).into_iter().collect();
+    says.push(("vejas_since", own_since.to_string()));
+    made().insert(unit.to_string(), own_since);
+    was().insert(unit.to_string(), names);
+    says
+}
+
+/// The names that `unit` had, with those that the consumers `there` say or
+/// name, and the second since which it has its own: that of its oldest one
+/// there, else the present one. `now` gives the second that ends the present
+/// one.
+fn names_of(unit: &str, mut names: Former, there: &[&Value], now: &mut dyn FnMut() -> u64) -> (Former, u64) {
+    let (mut before, mut own_since) = (BTreeSet::new(), None);
+    for info in there {
+        add_former(&mut names, unit, former(&info["config"]));
+        match named(&info["config"]) {
+            Some(of) if of != unit => {
+                before.insert(of);
+            }
+            _ => own_since = since(info).into_iter().chain(own_since).min(),
+        }
+    }
+    // a second that is said already stands: a former consumer can stay a while
+    for name in before {
+        names.entry(name.to_string()).or_default().get_or_insert_with(&mut *now);
+    }
+    let own_since = own_since.unwrap_or_else(|| now().saturating_sub(1));
+    (names, own_since)
 }
 
 /// Add to the former names of `unit` those of `more`, each until the later of
@@ -863,7 +910,9 @@ fn other_names(
 }
 
 /// Say that `unit` goes on, and delete the consumers it goes on from but those
-/// that stay for another instance: a file renamed back finds no old place.
+/// that stay for another instance: a file renamed back finds no old place. What
+/// stays says it again: an instance that loaded the former files since may have
+/// found no unit yet that went on from it.
 fn took_over(js: &JetStream, stream: &str, unit: &str, GoesOn { from, of, consumers, why, stays, .. }: GoesOn) {
     let mut kept = Vec::new();
     for (name, there) in consumers {
@@ -985,10 +1034,10 @@ static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// Those that are not there are made, with `ack_wait` (zero: the server's)
 /// and `max_ack_pending` (None: the server's). `start` is asked only when one
 /// is to be made: the first sequence that the unit has not read by another
-/// account, a rule's snapshots. Where there is no such account, what is to be
-/// made goes on where a renamed unit stopped ([`goes_on`]), if there is one; a
-/// unit that has nothing on the bus starts else with what was stored after it
-/// was loaded (`load`).
+/// account, a rule's snapshots. What is to be made goes on where a renamed unit
+/// stopped ([`goes_on`]), if there is one that did not stop before that; a unit
+/// that has nothing on the bus and neither of the two starts with what was
+/// stored after it was loaded (`load`).
 ///
 /// A bus that does not answer is an error: nothing is made of a consumer
 /// that was not heard of.
@@ -1116,10 +1165,13 @@ pub fn shared(
             // the stream first: what comes after it is still to be read
             let last_seq = js.stream_state(stream)?.last_seq;
             there = theirs()?;
-            let mut start = if renamed.is_none() { start()? } else { None };
-            if start.is_none() && renamed.is_none() {
-                renamed = goes_on(js, stream, unit, durable, wanted, load)?;
-                if there.is_empty() && renamed.is_none() {
+            let mut from = None;
+            if renamed.is_none() {
+                // the further of what a version with state read and of what this
+                // text read under another name, which it did since
+                from = start()?;
+                renamed = goes_on(js, stream, unit, durable, wanted, load)?.filter(|on| from.is_none_or(|from| from <= on.from));
+                if there.is_empty() && renamed.is_none() && from.is_none() {
                     // another instance that took the former unit over made the
                     // consumers before it deleted that unit's
                     if !theirs()?.is_empty() {
@@ -1127,14 +1179,14 @@ pub fn shared(
                         continue;
                     }
                     new = Some(starts_at(js, stream, load.at)?);
-                    start = new;
+                    from = new;
                 }
             }
             // what came since the load is still to be read on a new subject,
             // until the unit has read it: a consumer that goes later was removed
             let since_load = !there.is_empty() && first;
             let end = if since_load { last_seq.min(starts_at(js, stream, load.at)?.saturating_sub(1)) } else { last_seq };
-            choice = choose(durable, wanted, &there, end, start);
+            choice = choose(durable, wanted, &there, end, from);
             if let Some(on) = &renamed {
                 // a durable for all would read again what one subject had read further
                 if there.is_empty() && !on.together() {
@@ -1151,6 +1203,12 @@ pub fn shared(
         match &renamed {
             Some(on) => add_former(&mut names_before, unit, on.was.clone()),
             None => drop_left(js, stream, unit, durable, &mut names_before, load),
+        }
+        // the former ones say it before the new ones are there: a stop between
+        // the two leaves none that a file which takes that name back would read
+        // on from. What the bus refuses here is said below, where they stay.
+        for (name, there) in renamed.iter().flat_map(|on| &on.consumers) {
+            let _ = is_behind(js, stream, unit, name, there);
         }
         let before = listed(&names_before);
         let mut taken = false;
@@ -1648,6 +1706,71 @@ mod tests {
 
     /// The live tests that say which units are given, one at a time.
     static ONE_INSTANCE: Mutex<()> = Mutex::new(());
+
+    /// A consumer as the bus describes it, of this metadata alone.
+    fn says(metadata: Value) -> Value {
+        json!({"config": {"metadata": metadata}})
+    }
+
+    #[test]
+    fn a_rule_has_the_names_that_the_consumers_at_its_place_say_and_name() {
+        let of = |names: &[(&str, u64)]| names.iter().map(|(name, until)| (name.to_string(), Some(*until))).collect::<Former>();
+        let former = says(json!({"vejas_unit": "detect:a", "vejas_since": "10", "vejas_was": r#"{"detect:z":20}"#}));
+        let own = says(json!({"vejas_unit": "detect:b", "vejas_since": "40", "vejas_was": r#"{"detect:a":30,"detect:b":5}"#}));
+        let stateless = says(json!({"vejas_text": "0123 detect:c", "vejas_since": "35"}));
+        let found = |had: Former, there: &[&Value]| names_of("detect:b", had, there, &mut || 100);
+        // it took over now: the former unit had the name until then
+        assert_eq!(found(Former::new(), &[&former]), (of(&[("detect:a", 100), ("detect:z", 20)]), 99));
+        // a second that is said stays, and since when the rule has its own
+        assert_eq!(found(Former::new(), &[&former, &own]), (of(&[("detect:a", 30), ("detect:z", 20)]), 40));
+        assert_eq!(found(of(&[("detect:a", 50)]), &[&former]).0, of(&[("detect:a", 50), ("detect:z", 20)]));
+        assert_eq!(found(Former::new(), &[&stateless]), (of(&[("detect:c", 100)]), 99));
+        // what 0.8.0 made says nothing: it is the rule's own
+        let bare = says(json!({}));
+        assert_eq!(found(Former::new(), &[&bare]), (Former::new(), 99));
+    }
+
+    #[test]
+    #[ignore]
+    fn consumer_of_a_rule_says_the_names_that_its_unit_had() {
+        let _one = ONE_INSTANCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = bus::live::Server::start();
+        let js = bus::connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&bus::StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        let [a, b] = ["detect:ruled_a", "detect:ruled_b"];
+        let given = |units: &[&str]| units_given(units.iter().map(|unit| unit.to_string()).collect());
+        let before = Some((this_second(&js, "T") - 100) as i64 * 1_000_000_000);
+        given(&[b]);
+        let there = says(json!({"vejas_unit": a}));
+        let said = names_at(&js, "T", b, &[&there]);
+        assert_eq!(now_called(a, before).as_deref(), Some(b));
+        // a new rule under the former name: there since now, and no other was
+        given(&[a, b]);
+        assert_eq!(now_called(a, before).as_deref(), Some(b), "it did not start yet");
+        names_at(&js, "T", a, &[]);
+        let later = Some((this_second(&js, "T") + 1) as i64 * 1_000_000_000);
+        assert_eq!((now_called(a, before).as_deref(), now_called(a, later)), (Some(b), None));
+        // also where the renamed one took over some seconds after the new one came
+        given(&["detect:ruled_c", "detect:ruled_d"]);
+        names_at(&js, "T", "detect:ruled_c", &[]);
+        let between = Some(this_second(&js, "T") as i64 * 1_000_000_000);
+        std::thread::sleep(Duration::from_millis(2100));
+        names_at(&js, "T", "detect:ruled_d", &[&says(json!({"vejas_unit": "detect:ruled_c"}))]);
+        assert_eq!(now_called("detect:ruled_c", between), None);
+        // the consumer of the renamed rule says it all to another process
+        let mut metadata = vec![("vejas_unit", b)];
+        metadata.extend(said.iter().map(|(key, says)| (*key, says.as_str())));
+        js.create_new_consumer("T", "detect_ruled", &texts(&["t.a"]), Duration::ZERO, None, None, &metadata).unwrap();
+        given(&[]);
+        given(&[b]);
+        assert_eq!(now_called(a, before), None);
+        learn_names(&js, "T").unwrap();
+        assert_eq!(now_called(a, before).as_deref(), Some(b));
+        // and at its next start, when the former consumer is gone
+        std::thread::sleep(Duration::from_millis(1100));
+        let own = js.consumer_info("T", "detect_ruled").unwrap();
+        assert_eq!(names_at(&js, "T", b, &[&own]), said);
+    }
 
     #[test]
     #[ignore]
@@ -2341,6 +2464,36 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn consumer_of_a_renamed_rule_stands_where_its_text_or_the_version_with_state_read_further() {
+        let _one = ONE_INSTANCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = bus::live::Server::start();
+        let js = bus::connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&bus::StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        // `kept`: the first sequence that a version with state did not read
+        let waits = |unit: &str, source: &str, kept: Option<u64>| {
+            units_given(BTreeSet::from([unit.to_string()]));
+            let (load, durable) = (Load::of(Instant::now(), source), unit.replace(':', "_"));
+            let read = shared(&js, "T", unit, &durable, &texts(&["t.a"]), Duration::ZERO, None, &|| Ok(kept), &load).unwrap();
+            js.consumer_info("T", &read[0]).unwrap()["num_pending"].as_u64()
+        };
+        let publish = |count: usize| (0..count).for_each(|_| js.publish("t.a", "x".to_string()).map(|_| ()).unwrap());
+        let take = |name: &str, count: usize| {
+            let puller = js.pull_durable("T", name, None).unwrap();
+            puller.round_within(count, Duration::from_secs(1)).unwrap().for_each(|message| message.ack().unwrap());
+        };
+        // the version with state read two of them, the one without the others
+        publish(6);
+        assert_eq!(waits("detect:was", "stream A", Some(3)), Some(4));
+        take("detect_was", 3);
+        assert_eq!(waits("detect:is", "stream A", Some(3)), Some(1), "it goes on where its text stopped");
+        assert!(js.consumer_info_if_any("T", "detect_was").unwrap().is_none());
+        // the version with state ran after the one without
+        assert_eq!(waits("detect:next", "stream A", Some(7)), Some(0), "it goes on where the version with state stopped");
+        assert!(js.consumer_info_if_any("T", "detect_is").unwrap().is_some());
+    }
+
+    #[test]
+    #[ignore]
     fn consumer_of_a_renamed_unit_is_made_once_by_instances_that_start_together() {
         let _one = ONE_INSTANCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let server = bus::live::Server::start();
@@ -2376,6 +2529,41 @@ mod tests {
         let waits = of_each.map(|name| js.consumer_info("T", &name).unwrap()["num_pending"].as_u64());
         assert_eq!(waits, [Some(1), Some(2)]);
         assert!(js.consumer_info_if_any("T", "flow_is").unwrap().is_none());
+    }
+
+    #[test]
+    #[ignore]
+    fn consumer_of_a_renamed_unit_says_who_goes_on_before_the_new_one_is_there() {
+        let _one = ONE_INSTANCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // a bus with no room for the new one stops the rename where a kill would
+        let conf = std::env::temp_dir().join(format!("vejas-durable-one-{}.conf", std::process::id()));
+        let account = "accounts { A { jetstream { max_streams: 1, max_consumers: 1 }, users: [{ user: rt, password: rt }] } }\n";
+        std::fs::write(&conf, account).unwrap();
+        let server = bus::live::Server::start_with(&["-c", conf.to_str().unwrap()]);
+        let _ = std::fs::remove_file(&conf);
+        let js = bus::connect(&format!("nats://rt:rt@127.0.0.1:{}", server.port())).unwrap().jetstream();
+        js.add_stream(&bus::StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        let reads = |unit: &str| {
+            units_given(BTreeSet::from([unit.to_string()]));
+            let load = Load::of(Instant::now(), "source t.a");
+            shared(&js, "T", unit, &unit.replace(':', "_"), &texts(&["t.a"]), Duration::ZERO, None, &|| Ok(None), &load)
+        };
+        let says = || js.consumer_info("T", "flow_was").unwrap()["config"]["metadata"]["vejas_now"].clone();
+        assert_eq!(reads("flow:was").unwrap(), ["flow_was"]);
+        assert_eq!(says(), Value::Null);
+        for _ in 0..2 {
+            let no_room = reads("flow:is").unwrap_err();
+            assert!(no_room.contains("maximum consumers"), "{no_room}");
+            assert_eq!(says(), "0 flow:is");
+        }
+        // the file has its first name again: nobody went on from it
+        assert_eq!(reads("flow:was").unwrap(), ["flow_was"]);
+        assert_eq!(says(), Value::Null);
+        // what goes between the question and the word is not made again
+        let config = js.consumer_info("T", "flow_was").unwrap()["config"].take();
+        js.delete_consumer("T", "flow_was").unwrap();
+        js.update_consumer("T", "flow_was", &config).unwrap_err();
+        assert!(js.consumer_info_if_any("T", "flow_was").unwrap().is_none());
     }
 
     #[test]

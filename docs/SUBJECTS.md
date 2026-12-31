@@ -122,30 +122,34 @@ subject of the day.)
   with what it held. It has a place, the name of the file it was
   made for, which never changes: its Kafka offsets and shares, its schedule,
   its lease and its MQTT client id are under it, and so are a rule's
-  snapshots and the ids of its alerts. The key `places` of
-  `<stream>_OFFSETS` records which text ran under which name at which place
-  (ADR-0047).
+  snapshots, the ids of its alerts and its consumers, which say it
+  (`vejas_place`). The key `places` of `<stream>_OFFSETS` records which text
+  ran under which name at which place (ADR-0047). A new rule under a former
+  name of another is new. A rule without state has a place too, for the ids
+  of its alerts and dead letters and for where it starts: it reads that key
+  and makes neither it nor its bucket, and its place is its name where there
+  is none or the bus refuses the read.
 - **A renamed file goes on** where the old one stopped. A durable of a flow, a
   sink or a detect unit without state says in its metadata (`vejas_text`) a
-  digest of the file without its comment lines and blank lines, then the
-  unit's name. A former unit, one that no file gives, is known by those of its
+  digest of the file without its comment lines and blank lines, then the unit's
+  name. A former unit, one that no file gives, is known by those of its
   consumers that carry the new unit's text: when they read the new unit's
-  subjects, it looks at them for 3 s at most, starts where they stand, and
-  deletes all that the former unit has when nobody read it meanwhile. When
-  another instance may still do, its consumers stay and say it (`vejas_now`:
-  how many deliveries they had made, and the unit that went on): both read
-  what comes until that instance runs the new files. Once nobody asks for
-  messages under that name, the next instance that loads the unit deletes
-  those of the unit's text, and one of an older text says again how many
-  deliveries it had made; the log gives the `nats consumer rm` that does it at
-  once. A unit that finds a consumer of its own left in this way, on whatever
-  subject, goes on where the furthest of the two names stopped, whatever the
-  text and the subjects were then. A part of its subjects that neither name
-  read is read from its load on. The new unit starts after the last message
-  with none in hand before it, so what the former unit had acked after a
-  message still in hand comes again. A file that takes back a name it had goes
-  on the same way. A detect unit with state goes on by its place and its snapshots, as said
-  above.
+  subjects, it looks at them for 3 s at most, has them say that it goes on from
+  them (`vejas_now`: how many deliveries they had made, and the unit that goes
+  on), makes its own where they stand, and deletes all that the former unit has
+  when nobody read it meanwhile. When another instance may still do, its
+  consumers stay: both read what comes until that instance runs the new files.
+  Once nobody asks for messages under that name, the next instance that loads
+  the unit deletes those of the unit's text, and one of an older text says
+  again how many deliveries it had made; the log gives the `nats consumer rm`
+  that does it at once. A unit that finds a consumer of its own left in this
+  way, on whatever subject, goes on where the furthest of the two names
+  stopped, whatever the text and the subjects were then. A part of its subjects
+  that neither name read is read from its load on. The new unit starts after
+  the last message with none in hand before it, so what the former unit had
+  acked after a message still in hand comes again. A file that takes back a
+  name it had goes on the same way. A detect unit with state goes on by its
+  place and its snapshots, as said above.
 - **Two files that give both names are two units**, also when one of them goes
   or is renamed later: each goes on at its own consumer, and the word that ties
   the two (`vejas_now`) is taken from all their consumers as either is loaded.
@@ -158,7 +162,9 @@ subject of the day.)
   of them that is replayed goes to it. When several units had a name in turn,
   each has what was stored in its time: a new unit under a former name, what is
   stored since its consumers were made first (`vejas_since` on one that was
-  made again, in the same seconds).
+  made again, in the same seconds). A detect unit with state says both on the
+  consumers of its place, and takes a name from the unit that a consumer
+  there names.
 - A subject that none of the unit's durables reads gets one of its own,
   `<kind>-<name>-<12 hex>`: the kind and name of the durable above, then the
   low 48 bits of the FNV-1a of the subject (`flow_orders` reading `vx.a`:
@@ -217,9 +223,8 @@ Without `$JS.API.CONSUMER.NAMES.<stream>` a unit reads as if it had no durable o
 a subject beside its own, and says so once. A rule of permissions cannot name the durables of
 one unit alone: their names differ in one token.
 
-A rule with state also reads its snapshots from the store of the deployment,
-which takes `$JS.API.CONSUMER.CREATE.OBJ_<stream>_DETECT_STATE` and
-`$JS.API.CONSUMER.MSG.NEXT.OBJ_<stream>_DETECT_STATE.*`.
+A rule with state needs more, for its snapshots and the record of its place:
+[the page on rules](book/src/concepts/detects.md#several-runtimes) has the list.
 
 ## Sending outside the root
 

@@ -13,6 +13,29 @@ fn a_holdings_consumer_is_no_other_units() {
     assert_ne!(holding_consumer("detect_seq", "1-0a"), holding_consumer("detect_seq", "1-0b"));
 }
 
+/// A consumer that says a place is of the unit at that place, whoever it
+/// names; one that names a unit and says no place is of that name's; one that
+/// says neither is of the unit whose durable it is.
+#[test]
+fn a_consumer_is_of_the_place_it_says() {
+    let ours = |name: &str, metadata: Value| {
+        let all = [json!({"name": name, "config": {"metadata": metadata}})];
+        !unit_consumers(&all, "detect:b", "detect:a", "detect_b").is_empty()
+    };
+    let rows = [
+        ("our place, under another name", "x", json!({"vejas_unit": "detect:a", "vejas_place": "detect:a"}), true),
+        ("another's place, under our name", "x", json!({"vejas_unit": "detect:b", "vejas_place": "detect:b"}), false),
+        ("another's place, our durable", "detect_b", json!({"vejas_unit": "detect:b", "vejas_place": "detect:b"}), false),
+        ("no place, our name", "x", json!({"vejas_unit": "detect:b"}), true),
+        ("no place, the name of our place", "x", json!({"vejas_unit": "detect:a"}), false),
+        ("neither, our durable", "detect_b", json!({}), true),
+        ("neither, another's durable", "detect_a", json!({}), false),
+    ];
+    for (what, name, metadata, is) in rows {
+        assert_eq!(ours(name, metadata), is, "{what}");
+    }
+}
+
 /// A unit's consumers are those its metadata names, of any holding, and
 /// its durable unless another unit's metadata is on it: a durable that
 /// only looks like one of its holdings' is another unit's. The one the
@@ -33,9 +56,9 @@ fn a_unit_owns_the_consumers_its_metadata_names_and_its_durable() {
         json!({"name": "flow_orders", "config": {}}),
     ];
     let names = |unit: &str, durable: &str| -> Vec<String> {
-        unit_consumers(&all, unit, durable).into_iter().map(|c| c.name).collect()
+        unit_consumers(&all, unit, unit, durable).into_iter().map(|c| c.name).collect()
     };
-    let seq = unit_consumers(&all, "detect:seq", "detect_seq");
+    let seq = unit_consumers(&all, "detect:seq", "detect:seq", "detect_seq");
     assert_eq!(
         seq.iter().map(|c| (c.name.as_str(), c.holding.as_deref(), c.floor)).collect::<Vec<_>>(),
         [("detect-seq-1-bb", Some("1-bb"), 585), ("detect-seq-400-aa", Some("400-aa"), 282), ("detect_seq", None, 12)],
@@ -52,7 +75,7 @@ fn a_unit_owns_the_consumers_its_metadata_names_and_its_durable() {
         json!({"name": name, "ack_floor": {"consumer_seq": 4, "stream_seq": 40},
                "config": {"metadata": {"vejas_unit": "detect:seq"}}})
     };
-    let held: Vec<(String, bool)> = unit_consumers(&[acked(&of_subject), acked("detect-seq-1-bb")], "detect:seq", "detect_seq")
+    let held: Vec<(String, bool)> = unit_consumers(&[acked(&of_subject), acked("detect-seq-1-bb")], "detect:seq", "detect:seq", "detect_seq")
         .into_iter()
         .map(|c| (c.name, c.held))
         .collect();

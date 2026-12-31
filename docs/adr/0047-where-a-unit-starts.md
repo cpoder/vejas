@@ -23,17 +23,18 @@ renamed or moved into a package.
    digest of its unit's text, without comment lines and blank lines, and the
    unit's name. A unit that no file gives any more is known by its consumers
    that carry the new unit's text: when they read the new unit's subjects, it
-   starts where they stand. All that the former unit has is deleted when nobody
-   reads it; while another instance may, it stays, the log says so, and its
-   consumers say which unit went on from them (`vejas_now`): a deploy taken
-   back goes on where the furthest of its names stopped, not where they were
-   left. What a unit is to a name is asked of all its consumers, also those of
-   a subject that it does not read any more. Files that give both names end the
-   tie: they are two units from then on, also when one of them goes or is
-   renamed. The new unit's consumers say its former names, and
-   until when it had each (`vejas_was`): it takes the replays and the dead
-   letters that those names left in its time, and a new unit under one of them
-   those of its own.
+   starts where they stand. They say which unit goes on from them (`vejas_now`)
+   before that unit's own are made: a runtime killed between the two leaves
+   none that a file given that name back would take for its place. All that the
+   former unit has is deleted when nobody reads it; while another instance may,
+   it stays, and the log says so. A deploy taken back goes on where the
+   furthest of its names stopped, not where they were left. What a unit is to a
+   name is asked of all its consumers, also those of a subject that it does not
+   read any more. Files that give both names end the tie: they are two units
+   from then on, also when one of them goes or is renamed. The new unit's
+   consumers say its former names, and until when it had each (`vejas_was`): it
+   takes the replays and the dead letters that those names left in its time,
+   and a new unit under one of them those of its own.
 3. **The past is asked for.** `POST /units/start` gives a flow, a sink or a
    rule without state what its subjects hold from the first message, a
    sequence or a time on.
@@ -67,6 +68,24 @@ file through its names too.
 
 So does a rule with state: its snapshots, its lease, and the ids of its
 alerts and dead letters.
+
+The consumers of a rule with state go with its place: each says it
+(`vejas_place`), and a rule finds its own by it, or by the unit it names where
+it says no place. The names go with the place: a rule with state says on its
+consumers those it had (`vejas_was`) and since when it has its own
+(`vejas_since`), as the other units do. A rule without state has a place too,
+for the ids of its alerts and dead letters and for where it starts. It keeps
+nothing under it, takes no hold on it, and reads the record without making it
+or its bucket: where there is none, or the bus refuses the read, its place is
+its name. So a new file under a former name of a rule is a new rule, and takes
+nothing of what the renamed one read or raised.
+
+What a rule without state read is on its consumers, as for a flow and a sink,
+and these go by name (point 2). A name keeps its consumer when its unit is
+removed: a file that takes this name later reads on from there. It also does
+where the unit of that name is renamed in the same load: what waited there is
+then read by the new file, and the renamed one starts as a new unit. A rename
+in a load of its own, the new file in the next, gives each its own.
 
 A source, or a rule with state, has a **place**: the name of the file it was
 made for. A place never changes, and what is kept is under it. One record says

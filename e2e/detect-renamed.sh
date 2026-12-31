@@ -13,6 +13,14 @@
 #   R8 edited   edited and renamed at once: a new rule
 #   R9 alike    two sources whose names read alike to a lease: the log says once
 #               that one waits; renamed, one starts at a place of its own
+#   R10 again   renamed, and a new rule under the former name at once: the new
+#               one raises nothing of before its load, each alert of both is
+#               stored, and each has one consumer
+#   R11 without the same, the new rule without state
+#   R12 letter  a dead letter of a rule, replayed after a rename and a restart
+#               with a new rule under the former name: the renamed one runs it
+#   R13 without a rule edited to hold no state, then renamed: it raises nothing
+#               again
 #
 # Throwaway nats(-js)+runtime on ports the system picks; teardown by PID.
 #   e2e/detect-renamed.sh                   (needs nats-server and the nats CLI)
@@ -88,6 +96,22 @@ stream Out = A as a
     -> B where k == a.k as b
     .within(1h)
     .emit(rule: "$2", k: a.k)
+    .to(Bus, topic: "vxr.out.$2")
+VPL
+}
+# plain FILE TAG: a rule without state on the B of TAG
+plain() {
+  cat > "$D/$1.vpl" <<VPL
+connector Bus = nats (
+    url: "x"
+)
+
+event B:
+    k: int
+
+stream Out = B
+    .from(Bus, topic: "vxr.in.$2.b")
+    .emit(rule: "$2", k: k)
     .to(Bus, topic: "vxr.out.$2")
 VPL
 }
@@ -193,6 +217,93 @@ for _ in $(seq 100); do [ "$(of_source c place)" = connector:c ] && both && brea
 [ "$(of_source c place)" = connector:c ] && ok "the renamed one has a place of its own" || ko "place: $(of_source c place)"
 both && ok "both run" || ko "$(of_source a-b status) $(of_source c status)"
 [ "$(grep -cF -- "its name reads like" "$LOG")" = 1 ] && ok "nothing more to say" || ko "said again"
+
+# stored TAG COUNT: the alerts the stream holds of TAG, once they stopped coming
+stored() {
+  sleep 1.5
+  local got
+  got=$(N stream subjects TREN "vxr.out.$1" --json 2>/dev/null | python3 -c 'import json, sys; print(sum((json.load(sys.stdin) or {}).values()))')
+  [ "$got" = "$2" ] && ok "$2 alert(s) of $1 stored" || ko "$got alert(s) of $1 stored, not $2"
+}
+# readers TAG COUNT: the consumers on the bus that read a subject of TAG
+readers() {
+  local got
+  got=$(N req '$JS.API.CONSUMER.LIST.TREN' '{}' --raw 2>/dev/null | python3 -c '
+import json, sys
+all = json.load(sys.stdin)["consumers"]
+reads = lambda c: c.get("filter_subjects") or [c.get("filter_subject", "")]
+print(sum(any(f.startswith("vxr.in." + sys.argv[1] + ".") for f in reads(c["config"])) for c in all))' "$1")
+  [ "$got" = "$2" ] && ok "$2 consumers read $1" || ko "$got consumers read $1, not $2"
+}
+
+echo "R10: a new rule under the former name"
+rule g z; reload g
+a z 21; b z 21; a z 20; stored z 1
+mv "$D/g.vpl" "$D/h.vpl"; rule g z; sed -i 's/within(1h)/within(2h)/' "$D/g.vpl"; reload g h
+stored z 1
+b z 20; stored z 2
+a z 22; b z 22; stored z 4
+[ "$(field g place) $(field h place)" = "detect:g-2 detect:g" ] && ok "each has its place" || ko "places: $(field g place) $(field h place)"
+readers z 2
+
+echo "R11: a new rule without state under the former name"
+rule i w; reload i
+a w 31; b w 31; stored w 1
+mv "$D/i.vpl" "$D/j.vpl"; reload j
+# the renamed one reads this and keeps no snapshot of it yet
+b w 30
+plain i w; reload i j; stored w 1
+a w 32; b w 32; stored w 3
+[ "$(field i place)" = detect:i-2 ] && ok "a place of its own" || ko "place: $(field i place)"
+readers w 2
+
+# letters: the units of the dead letters, each as "seq unit"
+letters() {
+  curl -sf --max-time 5 "$API/dlq" | python3 -c '
+import json, sys
+for letter in json.load(sys.stdin)["dead_letters"]:
+    print(letter["seq"], letter["unit"])'
+}
+# held UNIT: waits for one dead letter, of UNIT; says its seq
+held() {
+  for _ in $(seq 100); do
+    letters | matches . && break
+    sleep 0.1
+  done
+  sleep 1
+  letters | awk -v unit="$1" 'NR == 1 && $2 == unit { seq = $1 } END { if (NR == 1) print seq }'
+}
+
+echo "R12: a letter of the former name, with a new rule under it"
+rule k v; reload k
+# an array is no event: a dead letter of the rule
+N pub vxr.in.v.a '[1, 2]' > /dev/null 2>&1 || ko "publish"
+[ -n "$(held detect:k)" ] && ok "a letter of detect:k" || ko "letters: $(letters)"
+mv "$D/k.vpl" "$D/l.vpl"; reload l
+rule k v; sed -i 's/within(1h)/within(2h)/' "$D/k.vpl"; reload k l
+stop; start; running k l
+seq=$(held detect:k)
+curl -sf --max-time 30 -X POST "$API/dlq/replay" -d "{\"seq\": ${seq:-0}}" > /dev/null || ko "replay of seq $seq"
+# the replay is no event either: who ran it says so in a letter of its own
+for _ in $(seq 100); do
+  letters | matches "detect:l" && break
+  sleep 0.1
+done
+sleep 1
+[ "$(letters | awk '{ print $2 }')" = detect:l ] && ok "detect:l runs it, detect:k does not" || ko "letters: $(letters)"
+
+echo "R13: edited to hold no state, then renamed"
+rule m u; reload m
+a u 41; b u 41; stored u 1
+plain m u; reload m
+b u 42; b u 43; stored u 3
+# an alert raised twice is stored twice, whatever its id
+N stream edit TREN --dupe-window 500ms -f > /dev/null 2>&1 || ko "the duplicate window"
+sleep 1
+mv "$D/m.vpl" "$D/n.vpl"; reload n
+stored u 3
+b u 44; stored u 4
+said "[vejas] detect:n goes on where detect:m stopped"
 
 stop
 [ "$FAILED" = 0 ] && echo "PASS" || { echo "--- runtime log:"; tail -40 "$LOG"; exit 1; }

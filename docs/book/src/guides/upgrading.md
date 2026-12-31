@@ -227,17 +227,23 @@ the state where 0.8.0 left it.
 
 A source whose file is renamed goes on where it stopped: its offsets, its
 schedule, its lease and its MQTT session follow the file. So does a rule with
-state, with what it holds. A NATS allow-list for such a rule now lets it
-[read and write the record of places](../concepts/detects.md#several-runtimes).
+state, with what it holds. A NATS allow-list for such a rule has
+[a few subjects more](../concepts/detects.md#several-runtimes): those of the
+record of places, and two for the read of a snapshot.
+A deploy that starts the new runtime while the former one still runs takes
+[one setting on both](clustering.md).
 
 1. **Upgrade first, rename after.** A file renamed in the same deploy as the
    upgrade counts as new.
 2. **Going back to 0.10.0 after a rename**, a source starts under its file's
    name, as 0.10.0 starts a renamed file: `kafka-in` from its `START`, `mqtt-in`
    with a new session, which holds nothing of what came before. A rule with
-   state starts as 0.10.0 starts a renamed rule, without what it held.
+   state finds no snapshot under its new name, and reads its state again from
+   the stream, as far as the stream holds it, without raising those alerts
+   again.
 3. **Upgrading again after that**, delete the key `places` before the new
    release starts: `nats kv del <stream>_OFFSETS places`. Each source and rule
    then goes on from where 0.10.0 left it. With the key, a file renamed since goes on
-   from where the new release had stopped, and reads again what 0.10.0 read.
+   from where the new release had stopped, and reads again what 0.10.0 read; a
+   rule raises a second time the alerts of what it reads again.
 

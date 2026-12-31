@@ -149,6 +149,9 @@ struct Link {
     made: Mutex<HashMap<String, Made>>,
     /// The parts of objects that are on their way.
     parts: Window,
+    /// The consumers that a lone reader of this process has looked at, by
+    /// stream and name ([`Puller::alone`]).
+    beside: Mutex<HashMap<String, Beside>>,
     /// The task that hears the inbox. Its subscription holds the connection
     /// open: it ends with the link.
     hearing: tokio::task::JoinHandle<()>,
@@ -334,6 +337,7 @@ impl Link {
             waiting,
             made: Mutex::default(),
             parts: Window::default(),
+            beside: Mutex::default(),
             refusals,
             hearing,
         }))
@@ -1842,14 +1846,14 @@ fn parse_ack_subject(reply: &str) -> Option<Delivery> {
 /// How many deliveries never came before the one numbered `number`, of the
 /// stream's message `sequence`, for a reader that runs alone: `last` is the
 /// number it received last (0: none yet) and `high` the highest sequence it
-/// received. None when nothing can be named: no number is missing, no message
-/// lies between, or more are missing than a pull brings.
+/// received. None when nothing can be named: no number is missing, or no
+/// message lies between.
 fn never_came(last: u64, high: u64, number: u64, sequence: u64) -> Option<usize> {
     if last == 0 || sequence <= high.saturating_add(1) {
         return None;
     }
     let count = usize::try_from(number.checked_sub(last.saturating_add(1))?).ok()?;
-    (1..=PULL_BATCH).contains(&count).then_some(count)
+    (count > 0).then_some(count)
 }
 
 /// The reply subject of the delivery numbered `number` of the stream's message
@@ -1867,6 +1871,31 @@ fn reply_made(like: &str, sequence: u64, number: u64) -> Option<String> {
     Some(tokens.join("."))
 }
 
+/// For how long nothing is given back once a reader starts on a consumer that
+/// has messages under way or a request waiting: the time of a deploy that
+/// overlaps, or of what a former process left in hand.
+const UNDER_WAY_AT_START: Duration = Duration::from_secs(5 * 60);
+
+/// For how long nothing is given back once another reader showed.
+const ANOTHER_READER: Duration = Duration::from_secs(60 * 60);
+
+/// Since when, and for how long, a consumer may have another reader.
+#[derive(Clone, Copy, PartialEq)]
+struct Beside {
+    seen: Moment,
+    counts: Duration,
+}
+
+impl Beside {
+    fn new(counts: Duration) -> Beside {
+        Beside { seen: Moment::now(), counts }
+    }
+
+    fn may_be(&self) -> bool {
+        self.seen.elapsed() < self.counts
+    }
+}
+
 /// Where a reader that runs alone is in the deliveries of its consumer.
 #[derive(Clone, Copy)]
 struct Followed {
@@ -1876,6 +1905,36 @@ struct Followed {
     sequence: u64,
     /// How many connections had been made when a number was last missing.
     connections: u64,
+    /// The connection the last delivery came on, when that is known.
+    on: Option<u64>,
+    beside: Beside,
+}
+
+impl Followed {
+    /// Take the delivery numbered `number`, of the stream's message
+    /// `sequence`, read while `connections` had been made and come on the
+    /// connection `on`, when that is known: what never came before it, for a
+    /// reader that has its consumer to itself. A number that is missing
+    /// between two deliveries of one connection is another reader's.
+    fn take(&mut self, number: u64, sequence: u64, connections: u64, on: Option<u64>) -> Option<Missed> {
+        let at = *self;
+        let gap = at.number != 0 && number != at.number + 1;
+        if gap && number > at.number && on.is_some() && on == at.on {
+            self.beside = Beside::new(ANOTHER_READER);
+        }
+        self.number = number;
+        self.sequence = at.sequence.max(sequence);
+        self.on = on;
+        if gap {
+            self.connections = connections;
+        }
+        if !gap || connections == at.connections {
+            return None;
+        }
+        let count = never_came(at.number, at.sequence, number, sequence)?;
+        let left = count > PULL_BATCH || self.beside.may_be();
+        Some(Missed { count, number: at.number, after: at.sequence, before: sequence, left })
+    }
 }
 
 /// Deliveries that never came: how many, after which number and between which
@@ -1885,6 +1944,9 @@ struct Missed {
     number: u64,
     after: u64,
     before: u64,
+    /// Not given back: another reader may have them, or they are more than a
+    /// pull brings.
+    left: bool,
 }
 
 /// Messages asked for in one pull request.
@@ -1993,6 +2055,12 @@ pub struct Puller {
     filters: Vec<String>,
     /// Of a reader that runs alone ([`Puller::alone`]).
     followed: Option<Cell<Followed>>,
+    /// The connection on which the inbox was last found empty: what is read
+    /// while that one stands came on it.
+    emptied: Cell<u64>,
+    /// The consumer had messages under way or a request waiting as this
+    /// puller was bound to it.
+    under_way: bool,
 }
 
 /// A pull request, as its puller knows it.
@@ -2032,30 +2100,51 @@ impl Puller {
     /// The puller of the one reader of its consumer, which receives its
     /// deliveries one after the other: what the bus sent into a connection that
     /// closed comes back at once, first. Not in a cluster, where a missing
-    /// number is another instance's.
+    /// number is another instance's, nor while another reader may share the
+    /// consumer ([`Beside`]).
     pub fn alone(mut self) -> Puller {
-        let none = Followed { number: 0, sequence: 0, connections: self.link.epoch() };
-        self.followed = (!crate::lease::clustered()).then(|| Cell::new(none));
+        if crate::lease::clustered() {
+            return self;
+        }
+        // what this process first found holds for its later pullers
+        let counts = if self.under_way { UNDER_WAY_AT_START } else { Duration::ZERO };
+        let beside = *self.beside().entry(self.named()).or_insert_with(|| Beside::new(counts));
+        let none = Followed { number: 0, sequence: 0, connections: self.link.epoch(), on: None, beside };
+        self.followed = Some(Cell::new(none));
         self
     }
 
-    /// Note a delivery, and say what never came before it on a connection made
-    /// since a number was last missing.
+    fn beside(&self) -> std::sync::MutexGuard<'_, HashMap<String, Beside>> {
+        self.link.beside.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The stream and the consumer, in one word.
+    fn named(&self) -> String {
+        format!("{}.{}", self.stream, self.consumer)
+    }
+
+    /// Note a delivery, and give what never came before it on a connection made
+    /// since a number was last missing. What is left to the ack wait is said.
     fn follow(&self, message: &async_nats::Message) -> Option<Missed> {
         let followed = self.followed.as_ref()?;
         let delivery = parse_ack_subject(message.reply.as_deref()?)?;
-        let (at, on) = (followed.get(), self.link.epoch());
-        let gap = at.number != 0 && delivery.number != at.number + 1;
-        followed.set(Followed {
-            number: delivery.number,
-            sequence: at.sequence.max(delivery.stream_seq),
-            connections: if gap { on } else { at.connections },
-        });
-        if !gap || on == at.connections {
+        let (mut at, connections) = (followed.get(), self.link.epoch());
+        let on = (self.emptied.get() == connections).then_some(connections);
+        let before = at.beside;
+        let missed = at.take(delivery.number, delivery.stream_seq, connections, on);
+        if at.beside != before {
+            self.beside().insert(self.named(), at.beside);
+        }
+        followed.set(at);
+        let missed = missed?;
+        if missed.left {
+            eprintln!(
+                "[vejas] {}: {} messages sent into the connection that closed, or to another runtime, are left to the ack wait",
+                self.consumer, missed.count
+            );
             return None;
         }
-        let count = never_came(at.number, at.sequence, delivery.number, delivery.stream_seq)?;
-        Some(Missed { count, number: at.number, after: at.sequence, before: delivery.stream_seq })
+        Some(missed)
     }
 
     /// The sequences of the messages that `missed` were of, in order: those of
@@ -2267,9 +2356,13 @@ impl Puller {
 
     fn receive(&self, deadline: Instant) -> Option<async_nats::Message> {
         let mut sub = self.sub.borrow_mut();
+        let on = self.link.epoch();
         match sub.next().now_or_never() {
             Some(next) => next,
-            None => wait_for(deadline - Instant::now(), sub.next()).flatten(),
+            None => {
+                self.emptied.set(on);
+                wait_for(deadline - Instant::now(), sub.next()).flatten()
+            }
         }
     }
 }
@@ -2288,7 +2381,10 @@ impl Drop for Puller {
         }
         if let Some((stream, consumer)) = self.owned.take() {
             if self.link.up() {
-                let _ = self.js.delete_consumer(&stream, &consumer);
+                // no wait for an answer: a user that may not ask gets none,
+                // and the server ends the consumer once it is left
+                let ask = format!("$JS.API.CONSUMER.DELETE.{stream}.{consumer}");
+                let _ = wait(sent(self.link.client.publish(ask, Bytes::new())));
             }
         }
     }
@@ -3623,9 +3719,10 @@ impl JetStream {
         }
     }
 
-    /// Give a consumer the `config` it has with what was changed in it.
+    /// Give a consumer the `config` it has with what was changed in it. One
+    /// that went meanwhile is not made again.
     pub(crate) fn update_consumer(&self, stream: &str, consumer: &str, config: &Value) -> Result<(), String> {
-        let body = json!({ "stream_name": stream, "config": config }).to_string();
+        let body = json!({ "stream_name": stream, "action": "update", "config": config }).to_string();
         self.api(format!("CONSUMER.DURABLE.CREATE.{stream}.{consumer}"), body.into())
             .map(|_| ())
     }
@@ -3727,6 +3824,8 @@ impl JetStream {
         }
         let mut puller = self.puller(stream, durable, None)?;
         puller.filters = filters;
+        let count = |field: &str| info[field].as_u64().unwrap_or(0);
+        puller.under_way = count("num_waiting") > 0 || count("num_ack_pending") > 0;
         Ok(puller)
     }
 
@@ -3798,6 +3897,8 @@ impl JetStream {
             left: None,
             filters: Vec::new(),
             followed: None,
+            emptied: Cell::new(shared.link.epoch()),
+            under_way: false,
             js: self.clone(),
         })
     }
@@ -4573,6 +4674,10 @@ pub(crate) fn in_flight(now: usize, took: Duration, quickest: Duration) -> usize
     }
 }
 
+/// From this many reads in a row that could not be made part by part, a
+/// bucket is read all at once: one lost answer says nothing of a permission.
+const UNREAD_BY_PARTS: u32 = 2;
+
 /// How long a read of a bucket waits for the next part of its answer.
 const NO_PROGRESS: Duration = Duration::from_secs(10);
 
@@ -4836,10 +4941,12 @@ impl Objects {
         if held < chunks {
             return Err(for_good(Unread::Gone { held, chunks }));
         }
+        // how many reads in a row of this bucket could not be made part by part
         let plain = &self.js.shared().link.parts.plain;
         let plain = || plain.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !plain().contains(&self.bucket) {
+        if plain().get(&self.bucket).is_none_or(|&unread| unread < UNREAD_BY_PARTS) {
             if let Some(bytes) = self.read_parts(&info).map_err(failed)? {
+                plain().remove(&self.bucket);
                 let digest = format!("SHA-256={}", base64_url(digest::digest(&digest::SHA256, &bytes).as_ref()));
                 if bytes.len() != info.size || info.digest.as_ref() != Some(&digest) {
                     return Err(for_good(Unread::Damaged("they are not the bytes that were described".into())));
@@ -4847,18 +4954,19 @@ impl Objects {
                 return Ok(Some(bytes));
             }
         }
-        let first = plain().insert(self.bucket.clone());
         let read = self.get_by_the_client(name, &for_good);
-        match &read {
-            Err(_) if first => {
-                plain().remove(&self.bucket);
-            }
-            Ok(_) if first => eprintln!(
+        let unread = read.is_ok().then(|| {
+            let mut plain = plain();
+            let unread = plain.entry(self.bucket.clone()).or_default();
+            *unread = unread.saturating_add(1);
+            *unread
+        });
+        if unread == Some(UNREAD_BY_PARTS) {
+            eprintln!(
                 "[bus] {bucket}: its objects are read all at once, which holds a thin link; to read them a few parts \
                  at a time, allow $JS.API.CONSUMER.CREATE.OBJ_{bucket} and $JS.API.CONSUMER.MSG.NEXT.OBJ_{bucket}.*",
                 bucket = self.bucket
-            ),
-            _ => {}
+            );
         }
         read
     }
@@ -5061,13 +5169,101 @@ mod tests {
             let (last, high, lost) = (1 + draw(1000), draw(1000), draw(2 * PULL_BATCH as u64));
             let sequence = (0..=lost).fold(high, |at, _| at + 1 + draw(3));
             let said = never_came(last, high, last + 1 + lost, sequence);
-            let named = lost >= 1 && lost <= PULL_BATCH as u64;
-            assert_eq!(said, named.then_some(lost as usize), "{last} {high} {lost} {sequence}");
+            assert_eq!(said, (lost >= 1).then_some(lost as usize), "{last} {high} {lost} {sequence}");
             // none received yet, nothing between, and a number that goes back
             assert_eq!(never_came(0, high, last + 1 + lost, sequence), None);
             assert_eq!(never_came(last, high, last + 1 + lost, draw(high + 2)), None);
             assert_eq!(never_came(last, high, draw(last + 2), sequence), None);
         }
+    }
+
+    /// A reader of its consumer since its connection 1, with nothing that
+    /// speaks of another, that received delivery 1 of message 1.
+    fn a_lone_reader() -> Followed {
+        let mut reader = Followed { number: 0, sequence: 0, connections: 1, on: None, beside: Beside::new(Duration::ZERO) };
+        assert!(reader.take(1, 1, 1, Some(1)).is_none());
+        reader
+    }
+
+    fn given_back(reader: &mut Followed, number: u64, connection: u64) -> Option<usize> {
+        reader.take(number, number, connection, Some(connection)).filter(|missed| !missed.left).map(|missed| missed.count)
+    }
+
+    fn seen_ago(reader: &mut Followed, ago: Duration) {
+        reader.beside.seen = Moment::ago(ago);
+    }
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn a_reader_alone_gives_back_what_a_closed_connection_took() {
+        let mut reader = a_lone_reader();
+        assert_eq!(given_back(&mut reader, 2, 1), None);
+        assert_eq!(given_back(&mut reader, 10, 2), Some(7));
+        assert_eq!(given_back(&mut reader, 11, 2), None);
+        // nothing is known of where it came: what a client had at hand
+        assert!(reader.take(12, 12, 3, None).is_none());
+        assert_eq!(reader.take(20, 20, 3, None).map(|missed| missed.count), Some(7));
+        // a pull brings no more
+        assert_eq!(given_back(&mut reader, 85, 4), Some(64));
+        assert_eq!(given_back(&mut reader, 151, 5), None);
+    }
+
+    #[test]
+    fn what_is_left_to_the_ack_wait_is_counted_once_a_connection() {
+        let left = |reader: &mut Followed, number: u64, connection: u64| {
+            reader.take(number, number, connection, Some(connection)).map(|missed| (missed.left, missed.count))
+        };
+        let mut reader = a_lone_reader();
+        assert_eq!(left(&mut reader, 100, 2), Some((true, 98)));
+        let mut reader = a_lone_reader();
+        reader.beside = Beside::new(ANOTHER_READER);
+        assert_eq!(left(&mut reader, 10, 2), Some((true, 8)));
+        assert_eq!(left(&mut reader, 20, 2), None);
+        assert_eq!(left(&mut reader, 21, 3), None);
+        assert_eq!(left(&mut reader, 23, 3), Some((true, 1)));
+    }
+
+    #[test]
+    fn nothing_is_given_back_for_five_minutes_on_a_consumer_found_under_way() {
+        for (ago, back) in [(Duration::ZERO, None), (UNDER_WAY_AT_START - SECOND, None), (UNDER_WAY_AT_START + SECOND, Some(8))] {
+            let mut reader = a_lone_reader();
+            reader.beside = Beside::new(UNDER_WAY_AT_START);
+            seen_ago(&mut reader, ago);
+            assert_eq!(given_back(&mut reader, 10, 2), back, "{ago:?}");
+        }
+    }
+
+    #[test]
+    fn a_number_missing_on_one_connection_stops_the_give_back_for_an_hour() {
+        for (ago, back) in [(Duration::ZERO, None), (ANOTHER_READER - SECOND, None), (ANOTHER_READER + SECOND, Some(6))] {
+            let mut reader = a_lone_reader();
+            assert_eq!(given_back(&mut reader, 3, 1), None);
+            seen_ago(&mut reader, ago);
+            assert_eq!(given_back(&mut reader, 10, 2), back, "{ago:?}");
+        }
+        // each such number starts the hour again
+        let mut reader = a_lone_reader();
+        assert_eq!(given_back(&mut reader, 3, 1), None);
+        seen_ago(&mut reader, ANOTHER_READER - SECOND);
+        assert_eq!(given_back(&mut reader, 5, 1), None);
+        assert!(reader.beside.seen.elapsed() < SECOND);
+        // on the connection made after a cut as on any
+        assert_eq!(given_back(&mut reader, 6, 2), None);
+        seen_ago(&mut reader, ANOTHER_READER + SECOND);
+        assert_eq!(given_back(&mut reader, 8, 2), None);
+        assert_eq!(given_back(&mut reader, 20, 3), None);
+    }
+
+    #[test]
+    fn a_consumer_made_again_says_nothing_of_another_reader() {
+        let mut reader = a_lone_reader();
+        assert_eq!(given_back(&mut reader, 2, 1), None);
+        assert_eq!(given_back(&mut reader, 1, 1), None);
+        assert_eq!(given_back(&mut reader, 10, 2), Some(8));
+        // the numbers of the one made again go back: missing all the same
+        assert!(reader.take(1, 11, 3, None).is_none());
+        assert!(reader.take(5, 20, 3, None).is_none());
     }
 
     #[test]
@@ -5703,9 +5899,8 @@ pub(crate) mod live {
         let js = bus.jetstream();
         js.add_stream(&StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
         for subject in ["t.a", "t.b", "t.c", "t.a", "t.c", "t.b"] {
-            bus.publish(subject, "x").unwrap();
+            js.publish(subject, "x").unwrap();
         }
-        bus.read_by_the_server().unwrap();
         let from = |filters: &[&str], start| {
             let filters: Vec<String> = filters.iter().map(|one| one.to_string()).collect();
             js.pending_from("T", &filters, start).unwrap()
@@ -7008,9 +7203,70 @@ pub(crate) mod live {
         let bytes = vec![7; 3 * PART];
         store.put("big", &bytes).unwrap();
         assert_eq!(store.get("big").unwrap().as_deref(), Some(bytes.as_slice()));
+        let unread = || js.shared().link.parts.plain.lock().unwrap().get("S").copied();
+        assert_eq!(unread(), Some(1), "one read that went without says nothing yet");
+        assert_eq!(store.get("big").unwrap().as_deref(), Some(bytes.as_slice()));
+        assert_eq!(unread(), Some(UNREAD_BY_PARTS));
         let asked = Instant::now();
         assert_eq!(store.get("big").unwrap().as_deref(), Some(bytes.as_slice()));
         assert!(asked.elapsed() < NO_PROGRESS / 2, "waited again: {:?}", asked.elapsed());
+    }
+
+    /// A consumer with a message under way is shared for all a reader knows,
+    /// and what a process first finds of a consumer holds for its later
+    /// readers: a reload is not a start.
+    #[test]
+    #[ignore]
+    fn a_reader_looks_at_its_consumer_as_it_first_starts_to_read_it() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        for name in ["busy", "quiet"] {
+            js.create_pull_consumer("T", name, &["t.in".to_string()], Duration::from_secs(30), None).unwrap();
+        }
+        js.publish("t.in", "one").unwrap();
+        let shared_with_another = |name: &str| {
+            let puller = js.pull_durable("T", name, None).unwrap().alone();
+            puller.followed.as_ref().unwrap().get().beside.may_be()
+        };
+        assert!(!shared_with_another("quiet"));
+        let former = js.pull_durable("T", "busy", None).unwrap();
+        let message = former.round_of(1).unwrap().next().unwrap();
+        assert!(shared_with_another("busy"));
+        // given back, it is counted as under way still
+        message.nak().unwrap();
+        let info = js.api("CONSUMER.INFO.T.busy".into(), Bytes::new()).unwrap();
+        assert_eq!(info["num_ack_pending"], 1);
+        // what is under way at a later look changes nothing
+        drop(former);
+        let _held = js.pull_durable("T", "quiet", None).unwrap().round_of(1).unwrap().next().unwrap();
+        assert!(!shared_with_another("quiet"));
+    }
+
+    /// The consumer that read an object's parts is asked away, and nobody
+    /// waits for the answer: a user that may not ask reads as soon.
+    #[test]
+    #[ignore]
+    fn an_object_read_by_its_parts_waits_for_no_answer_to_the_deletion() {
+        let conf = std::env::temp_dir().join(format!("vejas-bus-nodelete-{}.conf", std::process::id()));
+        let users = "authorization {\n  users = [\n    { user: \"rt\", password: \"rt\", permissions: { publish: { deny: [\"$JS.API.CONSUMER.DELETE.OBJ_S.*\"] } } }\n    { user: \"all\", password: \"all\" }\n  ]\n}\n";
+        std::fs::write(&conf, users).unwrap();
+        let server = Server::start_with(&["-c", conf.to_str().unwrap()]);
+        let _ = std::fs::remove_file(&conf);
+        let bytes = vec![7; 3 * PART];
+        for (user, left) in [("all", 0), ("rt", 1)] {
+            let js = connect(&format!("nats://{user}:{user}@127.0.0.1:{}", server.port())).unwrap().jetstream();
+            let store = js.object_store("S").unwrap();
+            store.put("big", &bytes).unwrap();
+            let asked = Instant::now();
+            assert_eq!(store.get("big").unwrap().as_deref(), Some(bytes.as_slice()));
+            assert!(asked.elapsed() < NO_PROGRESS / 2, "{user} waited: {:?}", asked.elapsed());
+            let start = Instant::now();
+            while js.consumers("OBJ_S").unwrap().len() != left {
+                assert!(start.elapsed() < Duration::from_secs(5), "{user}: {left} consumers are left");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
 
     /// `parts` parts of 1000 bytes and one of 10 on `$O.<bucket>.C.<nuid>`,

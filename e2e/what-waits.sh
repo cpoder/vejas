@@ -94,13 +94,22 @@ begin limit 6
 send sk.pay 1 1
 sleep 1
 send sk.pay 2 10
-# the flow's file is removed: its consumer stays, and messages come for it
+# the flow's file is removed: its consumer stays, and messages come for it.
+# Another flow reads another subject from now on: the same for its former one
 rm "$S/limit/flows/orders.vjs"
+printf 'source "vx.moved.a"\nemit "vx.done", {id: id}\n' > "$S/limit/flows/moved.vjs"
 curl -s -m 5 -o /dev/null -X POST "$H/reload"
-sleep 1
+until_true 5 log "consuming vx.moved.a"
+sed -i 's/moved.a/moved.b/' "$S/limit/flows/moved.vjs"
+curl -s -m 5 -o /dev/null -X POST "$H/reload"
+until_true 5 log "consuming vx.moved.b"
 send orders 1 3
+send moved.a 1 3
 until_true 8 log "connector:pay: its oldest message waits since" && ok "the sink: said before the stream lets go" || ko "the sink: nothing said before"
 until_true 8 log "flow_orders: its oldest message waits since" && ok "the removed flow: said too, by the name of its consumer" || ko "the removed flow: nothing said before"
+until_true 8 log "flow_moved: its oldest message waits since" && ok "what the edited flow reads no more: said too, by the name of its consumer" || ko "the edited flow: nothing said before"
+log "flow:moved: its oldest message waits since" && ko "said as a wait of the edited flow" || ok "not as a wait of the edited flow"
+[ "$(field flow:moved waits_since) $(field flow:moved waiting_messages)" = "null 0" ] && ok "nothing waits for it in /topology" || ko "/topology: $(field flow:moved waits_since) $(field flow:moved waiting_messages)"
 case "$(metric vejas_unit_oldest_waiting_seconds connector:pay)" in [1-9]*) ok "the age of the oldest is in /metrics" ;; *) ko "no age in /metrics" ;; esac
 field connector:pay waits_since | matches -E '^"20' && ok "and since when in /topology" || ko "no waits_since in /topology"
 sleep 8
