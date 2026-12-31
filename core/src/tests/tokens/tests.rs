@@ -40,9 +40,16 @@ fn keys(kids: &[&str]) -> (Keys, Vec<String>) {
 
 /// A token signed under the name `kid`, ending `left` seconds from now.
 fn token_ending(kid: &str, left: i64) -> String {
+    token_with(kid, left, json!({}))
+}
+
+fn token_with(kid: &str, left: i64, mut claims: Value) -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
     let header = json!({"alg": "ES256", "kid": kid}).to_string();
-    let payload = json!({"iss": ISSUER, "aud": "vejas", "exp": now + left}).to_string();
+    claims["iss"] = json!(ISSUER);
+    claims["aud"] = json!("vejas");
+    claims["exp"] = json!(now + left);
+    let payload = claims.to_string();
     let message = format!("{}.{}", URL_SAFE_NO_PAD.encode(header), URL_SAFE_NO_PAD.encode(payload));
     let signature = pair().sign(&SystemRandom::new(), message.as_bytes()).unwrap();
     format!("{message}.{}", URL_SAFE_NO_PAD.encode(signature.as_ref()))
@@ -248,6 +255,68 @@ fn the_keys_are_the_same_provider_s_with_the_three_settings() {
 #[test]
 fn half_of_the_request_slots_may_wait_one_at_least() {
     assert_eq!([0, 1, 2, 3, 512].map(most_waiting), [1, 1, 1, 1, 256]);
+}
+
+/// A file of clients that names one client by `azp`, with the keys of `source`.
+fn clients(provider: &Provider, audience: &str) -> crate::access::Clients {
+    let text = json!({
+        "@tokens": {"issuer": ISSUER, "audience": audience, "keys": format!("http://127.0.0.1:{}/keys", provider.port)},
+        "crm": {"token": {"azp": "crm-backend"}, "routes": ["GET /orders"]},
+        "shop": {"token": {"azp": "shop", "role": "buyer"}, "routes": ["GET /stock"]},
+    });
+    crate::access::Clients::parse(text.to_string().as_bytes(), &[]).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The one test that holds a file of clients for the whole process.
+#[test]
+fn a_file_held_reads_its_keys_and_keeps_them_for_the_same_provider() {
+    let provider = Provider::of(&["k1"]);
+    provider.hold(true);
+    // the start does not wait for the reading
+    crate::access::hold_api_clients(clients(&provider, "vejas"));
+    let tokens = || crate::access::api_clients().unwrap().tokens().unwrap().clone();
+    let first = tokens();
+    assert!(crate::access::api_token_keys_read().is_none());
+    assert!(!crate::metrics::render(&[]).contains("vejas_api_token_keys_read_timestamp_seconds"));
+    provider.hold(false);
+    ended(&first, 1);
+    let read = crate::access::api_token_keys_read().unwrap();
+    assert!(crate::metrics::render(&[]).contains(&format!("\nvejas_api_token_keys_read_timestamp_seconds {read}\n")));
+    // the same three settings: the same keys, and a reading at each reload
+    provider.hold(true);
+    crate::access::hold_api_clients(clients(&provider, "vejas"));
+    assert!(Arc::ptr_eq(&first, &tokens()));
+    assert!(taken(tokens().judge(&token("k1"))));
+    provider.hold(false);
+    ended(&first, 2);
+    // others: no key until its own first reading ends
+    provider.hold(true);
+    crate::access::hold_api_clients(clients(&provider, "another"));
+    assert!(!Arc::ptr_eq(&first, &tokens()));
+    assert!(no_keys(tokens().judge(&token("k1"))));
+    provider.hold(false);
+    ended(&tokens(), 1);
+    assert!(matches!(tokens().judge(&token("k1")), Judged::Refused(Why::Audience)));
+    // the loop of `main` looks at what is due
+    crate::access::api_token_keys_look_if_due();
+    assert!(!tokens().state().reading);
+}
+
+#[test]
+fn a_client_is_named_by_the_claims_of_a_token() {
+    let provider = Provider::of(&["k1"]);
+    let clients = clients(&provider, "vejas");
+    let tokens = clients.tokens().unwrap();
+    tokens.read_now();
+    ended(tokens, 1);
+    let named = |claims: Value| {
+        let Judged::Claims(claims) = tokens.judge(&token_with("k1", 600, claims)) else { panic!("refused") };
+        clients.client_of_claims(&claims).map(|c| c.allows("GET /orders"))
+    };
+    assert_eq!(named(json!({"azp": "crm-backend", "role": "buyer"})), Some(true));
+    assert_eq!(named(json!({"azp": "shop", "role": ["viewer", "buyer"]})), Some(false));
+    assert_eq!(named(json!({"azp": "shop"})), None);
+    assert_eq!(named(json!({})), None);
 }
 
 #[test]
