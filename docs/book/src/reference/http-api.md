@@ -13,11 +13,14 @@ and `HEAD` but `/healthz`, `/` and `/panel` asks for `Authorization: Bearer` wit
 answer is `401`, with `WWW-Authenticate: Bearer realm="vejas-reads"`.
 
 With `VEJAS_API_CLIENTS_FILE` set (ADR-0049), `/api/…` asks every request for a
-credential: a [client's key](../guides/expose-an-api.md#who-may-call) on its own
-routes, `VEJAS_TOKEN`, or, for a `GET` flow that writes nothing, the read token or
+credential: a [client's key](../guides/expose-an-api.md#who-may-call), or a
+[token of the identity provider](../guides/expose-an-api.md#with-an-identity-provider)
+that names a client (ADR-0051), on the client's own routes, `VEJAS_TOKEN`, or, for a `GET` flow that writes nothing, the read token or
 the approval token. Without one the answer is `401`, with
 `WWW-Authenticate: Bearer realm="vejas-api"`; a client on another's route gets
-`403`. A client's key opens nothing else.
+`403`. A client's key or token opens nothing else. A refused token carries
+`error="invalid_token"` in that header; while the provider's keys are not at hand,
+a token is answered `503` with `Retry-After`.
 
 A route that reads a JSON body answers 400, with the reason, to one that is
 not JSON, is cut, too long or too slow. An empty body is no body. Time travel
@@ -52,6 +55,7 @@ is given as its start.
 | `Authorization: Bearer <token>` | every mutating route, and `/mcp` | Write protection, when `VEJAS_TOKEN` is set. `/mcp` takes `VEJAS_TOKEN` or `VEJAS_AGENT_TOKEN`, and in governed mode `VEJAS_AGENT_TOKEN` alone. |
 | `Authorization: Bearer <token>` | every `GET` and `HEAD` but `/healthz`, `/` and `/panel`, when `VEJAS_READ_TOKEN` is set | Read protection: `VEJAS_READ_TOKEN` or `VEJAS_TOKEN`. `X-Approval-Token` with the approval token reads too. |
 | `Authorization: Bearer <key>` | `/api/…`, when `VEJAS_API_CLIENTS_FILE` is set | A client of the API flows (ADR-0049). |
+| `Authorization: Bearer <token>` | `/api/…`, when that file has `@tokens` | A token of the identity provider that names a client (ADR-0051). |
 | `X-Approval-Token: <token>` | `/proposals/{id}/approve\|reject`; in governed mode `/dlq/replay\|purge`, `/units/start`, `/hold/release\|probe`, `/connectors/test` | The human approval credential, distinct from `VEJAS_TOKEN` (ADR-0024). |
 | `X-Vejas-Actor: <id>` | any mutating route | *Optional.* Records **who** made the change in the audit trail, on a request that also carries `Authorization: Bearer <VEJAS_TOKEN>`, the credential the enterprise auth proxy holds; it sets the header after authenticating a user (ADR-0030, ADR-0045 point 6). Without that credential, or without the header, the actor is `panel`. Trimmed, capped at 128 chars. |
 

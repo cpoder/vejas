@@ -42,6 +42,7 @@ mod mqtt;
 mod owed;
 mod proposals;
 mod public;
+mod refusals;
 mod pages;
 mod dlq_gauge;
 mod record;
@@ -75,6 +76,9 @@ mod canary;
 mod files;
 mod decide;
 mod access;
+mod jwt;
+mod members;
+mod tokens;
 mod panel;
 mod flows;
 mod health;
@@ -459,6 +463,7 @@ fn main() {
         }
         thread::sleep(Duration::from_millis(300));
         tls::look_if_due();
+        api_token_keys_look_if_due();
         // what large messages left with the allocator, once they have passed
         if vejas_connector::large::due() {
             give_back_freed_memory();

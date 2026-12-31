@@ -60,8 +60,8 @@ reloads. And the trace of a run does not say who asked.
   roles, no quota for each client, and `http-in` keeps its own check of who
   sends (`SIGNATURE`).
 - A change of the file takes a reload on each instance.
-- A client named by the subject of a signed token would have the same list of
-  routes.
+- A client known by a token of an identity provider has the same list of routes
+  (ADR-0051).
 
 ## Alternatives considered
 

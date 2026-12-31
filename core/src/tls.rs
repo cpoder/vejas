@@ -20,6 +20,8 @@ use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use varpulis_engine::{DateTime, Utc};
 
+use crate::refusals::Refusals;
+
 const CERT: &str = "VEJAS_TLS_CERT_FILE";
 const KEY: &str = "VEJAS_TLS_KEY_FILE";
 const CLIENT_CA: &str = "VEJAS_TLS_CLIENT_CA_FILE";
@@ -237,33 +239,25 @@ fn say_end(look: &mut Look) {
     }
 }
 
-/// The clients refused for their certificate that no line has said yet.
-struct Refusals {
-    said: Option<Instant>,
-    count: u64,
-    /// The address and the reason of the last one.
-    last: (Option<SocketAddr>, String),
-}
+type Refused = (Option<SocketAddr>, String);
 
-static REFUSALS: Mutex<Refusals> = Mutex::new(Refusals { said: None, count: 0, last: (None, String::new()) });
+/// The clients refused for their certificate that no line has said yet, with
+/// the address and the reason of the last one.
+static REFUSALS: Mutex<Refusals<Refused>> = Mutex::new(Refusals { said: None, count: 0, last: (None, String::new()) });
 
-impl Refusals {
+impl Refusals<Refused> {
     /// The line that is due: one a minute at most.
     fn line(&mut self, now: Instant) -> Option<String> {
-        if self.count == 0 || self.said.is_some_and(|at| now.duration_since(at) < Duration::from_secs(60)) {
-            return None;
-        }
+        let count = self.due(now)?;
         let from = self.last.0.map_or("an address no longer known".into(), |a| a.to_string());
-        let line = format!(
-            "TLS: clients refused for their certificate since the last such line: {}, the last from {from}: {}",
-            self.count, self.last.1
-        );
-        (self.said, self.count) = (Some(now), 0);
-        Some(line)
+        Some(format!(
+            "TLS: clients refused for their certificate since the last such line: {count}, the last from {from}: {}",
+            self.last.1
+        ))
     }
 }
 
-fn say_refusals(refusals: &mut Refusals) {
+fn say_refusals(refusals: &mut Refusals<Refused>) {
     if let Some(line) = refusals.line(Instant::now()) {
         eprintln!("[vejas] {line}");
     }
