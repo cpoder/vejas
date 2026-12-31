@@ -5228,6 +5228,9 @@ mod tests {
         assert_eq!(given_back(&mut reader, 2, 1), None);
         assert_eq!(given_back(&mut reader, 1, 1), None);
         assert_eq!(given_back(&mut reader, 10, 2), Some(8));
+        // the numbers of the one made again go back: missing all the same
+        assert!(reader.take(1, 11, 3, None).is_none());
+        assert!(reader.take(5, 20, 3, None).is_none());
     }
 
     #[test]
