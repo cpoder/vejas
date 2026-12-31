@@ -96,7 +96,7 @@ two tools let you judge it against reality before it goes live:
 |---|---|---|
 | Against | A **window of past** persisted traffic | **Live** traffic, as it arrives |
 | What it does | Replays that window through the candidate version, diffs vs. current | Shadow-follows the flow, diffs each live event |
-| Read | `vejas_time_travel` / `POST /surface/timetravel` | `vejas_canary_status`, `GET /surface/canary` |
+| Read | `vejas_time_travel` / `POST /surface/timetravel` | `vejas_canary_status`, `GET /surface/canary?file=<path>` |
 | Start/stop | one-shot | `vejas_canary_start` / `_stop` |
 
 Both obey the **shadow invariant**: the candidate runs in a shadow engine

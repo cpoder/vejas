@@ -82,7 +82,7 @@ message depends on what its system said of it:
 driver "http-out"
 SUBJECT = "crm.contacts"
 URL = "https://crm.example/api/contacts"
-HEADERS = {"Authorization": secret("env://CRM_AUTH")}
+HEADERS = {"Authorization": secret("crm/auth")}
 TIMEOUT_MS = 30000
 ATTEMPTS = 3
 DELAY_MS = 1000
