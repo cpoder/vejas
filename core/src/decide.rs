@@ -73,7 +73,8 @@ pub(crate) fn proposal_refusal(root: &Path, kind: &str, payload: &Value, cluster
 /// Expire a pending proposal read as `read` (ADR-0024). The audit names the
 /// write before it is sent (`proposal-expiring`, with why: `why`'s fields),
 /// so that a write that lands after its answer was lost, or never came, is
-/// named; when the audit refuses that record, nothing is written. Then a
+/// named; when the audit refuses that record, nothing is written. An
+/// action's is stored once, for the first instance that expires it. Then a
 /// compare-and-set on the revision read, and once the record is known to
 /// have moved, the expiry audited (`proposal-expired`) and announced. The
 /// record keeps `reason`, cut. A record decided since is not written, and
@@ -96,7 +97,7 @@ pub(crate) fn expire_with(
     if let (Some(record), Value::Object(why)) = (record.as_object_mut(), why) {
         record.extend(why);
     }
-    if let Err(e) = connectors::to_audit(js, "proposals", &record) {
+    if let Err(e) = to_audit_of(js, read.kind(), &record) {
         eprintln!("[vejas] proposal {}: the audit refused the record of its expiry ({e}): it was not expired", read.id());
         return Err(proposals::Unmoved::Refused(format!(
             "proposal {} was not expired: the audit refused the record of its expiry ({e})",
@@ -109,7 +110,7 @@ pub(crate) fn expire_with(
         }
     })?;
     record["kind"] = json!("proposal-expired");
-    audit_proposal(js, &record);
+    audit_proposal(js, read.kind(), &record);
     emit_proposal_event("expired", &expired.record);
     Ok(expired.record)
 }
@@ -129,7 +130,7 @@ pub(crate) fn refused_expired(
         Ok(_) => return answer,
         Err(not) => not,
     };
-    if let proposals::Unmoved::Refused(_) = not {
+    if !matches!(not, proposals::Unmoved::Unknown(_)) {
         if let Ok(Some(now)) = proposals::read(store, read.id()) {
             if now.status() != read.status() {
                 let by = now.record["decided_by"].as_str().map(|by| format!(" by {by}")).unwrap_or_default();
@@ -146,13 +147,22 @@ pub(crate) fn refused_expired(
 
 /// Write a decision on a proposal to the audit stream, the proof that
 /// outlives the queue (ADR-0018, ADR-0024), and say so when it is refused.
-pub(crate) fn audit_proposal(js: &bus::JetStream, record: &Value) {
-    if let Err(e) = connectors::to_audit(js, "proposals", record) {
+pub(crate) fn audit_proposal(js: &bus::JetStream, kind: &str, record: &Value) {
+    if let Err(e) = to_audit_of(js, kind, record) {
         eprintln!(
             "[vejas] proposal {}: the audit refused its record {}: {e}",
             record["proposal"].as_str().unwrap_or("?"),
             record["kind"].as_str().unwrap_or("?")
         );
+    }
+}
+
+/// The record of a decision on a proposal of `kind`, to the audit: an action's
+/// is stored once, whatever sends it again.
+fn to_audit_of(js: &bus::JetStream, kind: &str, record: &Value) -> Result<(), String> {
+    match kind {
+        "action" => action::queue::to_audit(js, record),
+        _ => connectors::to_audit(js, "proposals", record),
     }
 }
 
@@ -604,11 +614,11 @@ pub(crate) fn resolve_claim(store: &bus::Kv, js: &bus::JetStream, root: &Path, b
     match proposals::transition_as(store, &read, status, fields, &write) {
         Ok(moved) => {
             record["kind"] = json!("proposal-resolved");
-            audit_proposal(js, &record);
+            audit_proposal(js, read.kind(), &record);
             emit_proposal_event(status, &moved.record);
         }
         // another sweep, or the approval, moved it first
-        Err(proposals::Unmoved::Refused(_)) => {}
+        Err(proposals::Unmoved::Moved(..) | proposals::Unmoved::Refused(_)) => {}
         Err(proposals::Unmoved::Unknown(e)) => eprintln!(
             "[vejas] {e}: the audit names the resolution's write ({write}), and the next sweep reads the claim again"
         ),
@@ -1024,7 +1034,7 @@ fn decide_held(
     let claiming = Instant::now();
     let claimed = match proposals::transition_as(&store, &read, "approving", claim, &write) {
         Ok(claimed) => claimed,
-        Err(proposals::Unmoved::Refused(e)) => return Err(e.into()),
+        Err(proposals::Unmoved::Moved(e, _) | proposals::Unmoved::Refused(e)) => return Err(e.into()),
         // nothing is written under a claim not known to be made: if it lands,
         // the sweep finds the change not applied
         Err(proposals::Unmoved::Unknown(e)) => {
@@ -1131,7 +1141,7 @@ pub(crate) fn reject(
     let id = read.id();
     let write = proposals::write_id();
     let mut record = json!({"ts": now, "actor": decided_by, "kind": "proposal-rejecting", "proposal": id, "write": write});
-    if let Err(e) = connectors::to_audit(js, "proposals", &record) {
+    if let Err(e) = to_audit_of(js, read.kind(), &record) {
         return Err(Refused(503, format!(
             "nothing was rejected: the audit refused the record of the rejection ({e}). The proposal stays pending"
         )));
@@ -1143,11 +1153,11 @@ pub(crate) fn reject(
     match proposals::transition_as(store, read, "rejected", fields, &write) {
         Ok(rejected) => {
             record["kind"] = json!("proposal-rejected");
-            audit_proposal(js, &record);
+            audit_proposal(js, read.kind(), &record);
             emit_proposal_event("rejected", &rejected.record);
             Ok(rejected.record)
         }
-        Err(proposals::Unmoved::Refused(e)) => Err(e.into()),
+        Err(proposals::Unmoved::Moved(e, _) | proposals::Unmoved::Refused(e)) => Err(e.into()),
         Err(proposals::Unmoved::Unknown(e)) => {
             eprintln!("[vejas] {e}: the audit names the rejection's write ({write})");
             Err(Refused(503, format!(

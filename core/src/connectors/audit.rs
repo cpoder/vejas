@@ -2,6 +2,7 @@
 
 use serde_json::{json, Value};
 use vejas_connector::dlq::dlq_unit_token;
+use vejas_connector::envelope::Envelope;
 use vejas_connector::names::{self, Record};
 use vejas_connector::pull::hydrate_recent;
 
@@ -101,6 +102,17 @@ pub fn to_audit(
     let body = serde_json::to_vec(&masked(record)).map_err(|e| e.to_string())?;
     let subject = format!("{}.{}", names::here().audit_root, dlq_unit_token(unit));
     js.publish(&subject, body).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// `to_audit`, the record known by `id`: sent again, by who had no answer or
+/// by another instance, it is stored once. The stream knows an id for two
+/// minutes, its server's own window.
+pub fn to_audit_as(js: &bus::JetStream, unit: &str, record: &Value, id: &str) -> Result<(), String> {
+    ensure_audit_stream(js);
+    let body = serde_json::to_vec(&masked(record)).map_err(|e| e.to_string())?;
+    let subject = format!("{}.{}", names::here().audit_root, dlq_unit_token(unit));
+    let known = Envelope { id: Some(id.to_string()), ..Default::default() };
+    js.publish_carrying(&subject, body, &known).map(|_| ()).map_err(|refused| refused.error)
 }
 
 /// Recent audit records for a unit, oldest last (read-only, ephemeral consumer).

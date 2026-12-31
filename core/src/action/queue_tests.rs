@@ -13,6 +13,8 @@ enum Fault {
     Unanswered,
     /// It lands, and its answer is lost.
     Lost,
+    /// The bus answers that it does not take it.
+    Refused,
     /// Another decision moved the record first.
     Beaten,
     /// The instance dies before it, or once it landed.
@@ -42,6 +44,7 @@ impl Records {
                 write(value)?;
                 Err(unanswered())
             }
+            Some(Fault::Refused) => Err(bus::KvUnwritten { error: "no space left".into(), answered: true }),
             Some(Fault::Beaten) => {
                 let mut other: Value = serde_json::from_slice(value).unwrap();
                 other["status"] = json!("rejected");
@@ -90,6 +93,11 @@ struct Bench {
     /// instance dies, once written.
     refuses: Cell<&'static str>,
     dies_at: Cell<&'static str>,
+    /// The kind whose record is stored this many times before an answer comes.
+    unheard: Cell<(&'static str, u32)>,
+    /// The kind before whose record another instance sweeps, once, the claim
+    /// being past its life.
+    swept_before: Cell<&'static str>,
     secret_unread: Cell<bool>,
 }
 
@@ -112,11 +120,21 @@ impl Desk for Bench {
         if record["kind"] == self.refuses.get() {
             return Err("the audit is full".into());
         }
-        connectors::to_audit(&self.server.js, "proposals", record)?;
+        if record["kind"] == self.swept_before.get() {
+            self.swept_before.set("");
+            self.sweep_after_the_claim(record["proposal"].as_str().unwrap());
+        }
+        to_audit(&self.server.js, record)?;
         if record["kind"] == self.dies_at.get() {
             panic!("the instance dies");
         }
-        Ok(())
+        match self.unheard.get() {
+            (kind, more @ 1..) if record["kind"] == kind => {
+                self.unheard.set((kind, more - 1));
+                Err("no answer".into())
+            }
+            _ => Ok(()),
+        }
     }
     fn announce(&self, transition: &str, record: &Value) {
         crate::announce_on(&self.server.nc, transition, record)
@@ -140,6 +158,8 @@ impl Bench {
             bounds: Bounds::default(),
             refuses: Cell::new(""),
             dies_at: Cell::new(""),
+            unheard: Cell::new(("", 0)),
+            swept_before: Cell::new(""),
             secret_unread: Cell::new(false),
         }
     }
@@ -341,6 +361,10 @@ fn each_step_of_an_approval_can_refuse_and_then_nothing_is_made() {
     assert!(code == 503 && why.contains("the audit is full"), "{code} {why}");
     pending(&why);
     bench.refuses.set("");
+    bench.unheard.set(("proposal-running", 1));
+    let (code, why) = bench.approve(&id).unwrap_err();
+    assert!(code == 503 && why.contains("no answer"), "{code} {why}");
+    pending(&why);
     // the claim
     bench.records.faults.borrow_mut().push(("running", Fault::Unanswered));
     let (code, why) = bench.approve(&id).unwrap_err();
@@ -350,11 +374,14 @@ fn each_step_of_an_approval_can_refuse_and_then_nothing_is_made() {
     let (_, why) = bench.approve(&id).unwrap_err();
     assert!(why.contains("decided elsewhere"), "{why}");
     assert_eq!((bench.status(&id).as_str(), bench.made()), ("rejected", 0));
-    // each approval that claimed nothing is audited as such
+    // each approval that claimed nothing is audited as such, the one whose
+    // own record was refused too
     let two = ["proposal-running", "proposal-not-run"];
-    assert_eq!(bench.audit_kinds(), [two, two].concat());
-    let [intent, not_run] = two.map(|kind| bench.audited(kind));
-    assert!(intent["write"] == not_run["write"] && not_run["error"].as_str().unwrap().contains("no answer"), "{not_run}");
+    assert_eq!(bench.audit_kinds(), [&two[1..], &two, &two, &two].concat());
+    let records = bench.audit_records();
+    for (pair, why) in records[1..].chunks(2).zip(["no answer", "no answer", "decided elsewhere"]) {
+        assert!(pair[0]["write"] == pair[1]["write"] && pair[1]["error"].as_str().unwrap().contains(why), "{pair:?}");
+    }
     // the status
     let (_, why) = bench.approve(&id).unwrap_err();
     assert_eq!((why.as_str(), bench.made()), ("proposal already \"rejected\"", 0));
@@ -436,8 +463,10 @@ fn an_outcome_the_audit_or_the_bus_did_not_take_is_still_said() {
     // the audit is not a gate
     let id = bench.asked();
     bench.refuses.set("proposal-done");
-    let answer = bench.approve(&id).unwrap();
+    let shown = |record: Value| crate::proposal_shown(record, &crate::record::shown());
+    let answer = shown(bench.approve(&id).unwrap());
     assert_eq!((&answer["ok"], &answer["proposal"]["audit"]), (&json!(true), &json!("refused: the audit is full")));
+    assert_eq!(shown(bench.record(&id))["audit"], "refused: the audit is full");
     assert_eq!(bench.waited(), [1, 2, 4, 8, 15]);
     bench.ended(&id, "done");
     bench.refuses.set("");
@@ -451,6 +480,11 @@ fn an_outcome_the_audit_or_the_bus_did_not_take_is_still_said() {
     assert!(answer.get("recorded").is_none(), "{answer}");
     assert_eq!(bench.waited(), [1, 2]);
     bench.ended(&id, "done");
+    // not taken, and taken later
+    let (answer, id) = run(&[Fault::Refused, Fault::Unanswered, Fault::Refused]);
+    assert!(answer.get("recorded").is_none(), "{answer}");
+    assert_eq!(bench.waited(), [1, 2, 4]);
+    bench.ended(&id, "done");
     // its own write, known
     let (answer, id) = run(&[Fault::Lost]);
     assert!(answer.get("recorded").is_none() && bench.waited().is_empty(), "{answer}");
@@ -460,12 +494,17 @@ fn an_outcome_the_audit_or_the_bus_did_not_take_is_still_said() {
     assert!(answer["recorded"].as_str().unwrap().contains("did not answer"), "{answer}");
     assert_eq!((&answer["ok"], &answer["proposal"]["outcome"]["status"]), (&json!(true), &json!("done")));
     assert_eq!(bench.status(&id), "running");
+    // never taken
+    let (answer, id) = run(&[Fault::Refused; 6]);
+    assert!(answer["recorded"].as_str().unwrap().contains("did not take the write (no space left)"), "{answer}");
+    assert_eq!((&answer["ok"], &answer["proposal"]["outcome"]["status"]), (&json!(true), &json!("done")));
+    assert_eq!(bench.status(&id), "running");
     // another moved it first
     let (answer, id) = run(&[Fault::Beaten]);
     assert!(answer["recorded"].as_str().unwrap().contains("decided elsewhere"), "{answer}");
     assert_eq!(answer["proposal"]["outcome"]["made"], "close");
     assert_eq!(bench.status(&id), "rejected");
-    assert_eq!(bench.made(), 5);
+    assert_eq!(bench.made(), 7);
 }
 
 #[test]
@@ -479,7 +518,8 @@ fn an_instance_that_dies_between_two_steps_makes_nothing_twice() {
         assert_eq!(bench.approve(id).unwrap_err().1, "proposal already \"running\"");
         bench.sweep_after_the_claim(id);
         bench.ended(id, "unknown");
-        assert!(bench.record(id)["reason"].as_str().unwrap().contains("nothing runs it again"));
+        let reason = bench.record(id)["reason"].as_str().unwrap().to_string();
+        assert!(reason.contains("nothing runs it again. A run that lasts still writes its outcome over this."), "{reason}");
         assert_eq!(bench.approve(id).unwrap_err().1, "proposal already \"unknown\"");
         assert_eq!(bench.made(), made);
     };
@@ -497,7 +537,9 @@ fn an_instance_that_dies_between_two_steps_makes_nothing_twice() {
     dies(&id);
     given_up(&id, 0);
     let unknown = bench.audited("proposal-unknown");
-    assert_eq!((&unknown["actor"], &unknown["write"]), (&json!("sweep"), &bench.record(&id)["write_id"]));
+    assert_eq!((&unknown["actor"], &unknown["claim"]), (&json!("sweep"), &bench.record(&id)["claim"]));
+    let approval = |r: &Value| r["kind"] == "proposal-running" && r["write"] == unknown["claim"];
+    assert!(bench.audit_records().iter().any(approval), "{unknown}");
     // run, its outcome audited and the instance gone
     let id = bench.asked();
     bench.dies_at.set("proposal-done");
@@ -508,6 +550,73 @@ fn an_instance_that_dies_between_two_steps_makes_nothing_twice() {
     bench.records.faults.borrow_mut().push(("done", Fault::DiesBefore));
     dies(&id);
     given_up(&id, 2);
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn the_outcome_of_a_run_that_outlives_its_claim_replaces_what_the_sweep_said() {
+    let bench = Bench::new("queue-outlives");
+    let mut events = bench.server.nc.subscribe("vx.proposals.events").unwrap();
+    let id = bench.asked();
+    bench.swept_before.set("proposal-done");
+    let answer = bench.approve(&id).unwrap();
+    assert!(answer["ok"] == true && answer.get("recorded").is_none(), "{answer}");
+    assert_eq!(answer["proposal"]["outcome"]["sent"], json!(["vx.closed"]));
+    bench.ended(&id, "done");
+    let record = bench.record(&id);
+    assert_eq!(record["claim"], bench.audited("proposal-running")["write"]);
+    // what the sweep said is no longer so
+    assert!(record["reason"].is_null() && record["write_id"] == bench.audited("proposal-done")["write"], "{record}");
+    assert_eq!(bench.audit_kinds(), ["proposal-running", "proposal-unknown", "proposal-done"]);
+    assert_eq!(said(&mut events), ["submitted", "unknown", "done"]);
+    assert_eq!(bench.made(), 1);
+    // `unknown` over another claim is not this run's to replace
+    let id = bench.asked();
+    let claimed = bench.stored(&id);
+    let mut other = claimed.record.clone();
+    (other["status"], other["claim"]) = (json!("unknown"), json!("other"));
+    bench.records.kv.update_answered(&id, &serde_json::to_vec(&other).unwrap(), claimed.revision).unwrap();
+    let mut mine = claimed;
+    mine.record["claim"] = json!("mine");
+    let answer = recorded(&bench, &mine, "ana", &Outcome::unrun(&mine.record["shown"], "not run"));
+    assert!(answer["recorded"].as_str().unwrap().contains("is unknown already"), "{answer}");
+    assert_eq!(bench.record(&id), other);
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn the_audit_holds_a_record_once_however_often_it_is_sent() {
+    let bench = Bench::new("queue-audit-once");
+    let count = |kind: &str| bench.audit_kinds().iter().filter(|held| *held == kind).count();
+    // an answer that does not come
+    let id = bench.asked();
+    bench.unheard.set(("proposal-done", 3));
+    let answer = bench.approve(&id).unwrap();
+    assert!(answer["proposal"].get("audit").is_none() && bench.waited() == [1, 2, 4], "{answer}");
+    assert_eq!(count("proposal-done"), 1);
+    // two instances that give it up at once
+    let mut events = bench.server.nc.subscribe("vx.proposals.events").unwrap();
+    let id = bench.asked();
+    bench.records.faults.borrow_mut().push(("running", Fault::DiesAfter));
+    assert!(catch_unwind(AssertUnwindSafe(|| bench.approve(&id))).is_err());
+    bench.swept_before.set("proposal-unknown");
+    bench.sweep_after_the_claim(&id);
+    bench.ended(&id, "unknown");
+    assert_eq!(count("proposal-unknown"), 1);
+    // and that expire it at once
+    let id = bench.asked();
+    let read = bench.stored(&id);
+    let expire = || expire_with(&bench.records.kv, &bench.server.js, &read, "late", json!({}));
+    assert!(expire().is_ok() && matches!(expire(), Err(Unmoved::Moved(..))));
+    assert_eq!((count("proposal-expiring"), count("proposal-expired")), (1, 1));
+    assert_eq!(said(&mut events), ["submitted", "unknown", "submitted"]);
+    // the stream knows a record for longer than the tries last, each of which
+    // waits for two answers
+    let stream = vejas_connector::names::stream_of(&bench.server.js, vejas_connector::names::Record::Audit).unwrap();
+    let info = bench.server.nc.request(&format!("$JS.API.STREAM.INFO.{stream}"), "", Duration::from_secs(5)).unwrap();
+    let info: Value = serde_json::from_slice(&info.data).unwrap();
+    let window = Duration::from_nanos(info["config"]["duplicate_window"].as_u64().unwrap());
+    assert!(window > SEND_FOR + 6 * 2 * Duration::from_secs(5), "{window:?}");
 }
 
 #[test]

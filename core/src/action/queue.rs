@@ -40,7 +40,7 @@ pub(super) trait Desk {
     /// Where an approved action runs.
     fn world(&self) -> &Self::World;
     fn audit(&self, record: &Value) -> Result<(), String> {
-        connectors::to_audit(self.js(), "proposals", record)
+        to_audit(self.js(), record)
     }
     /// Say on the bus what the action became.
     fn announce(&self, transition: &str, record: &Value) {
@@ -49,6 +49,23 @@ pub(super) trait Desk {
     fn may_run(&self) -> Result<(), String> {
         tool_run::may_run()
     }
+}
+
+/// The record of a decision on an action, to the audit, which holds it once.
+pub(crate) fn to_audit(js: &bus::JetStream, record: &Value) -> Result<(), String> {
+    connectors::to_audit_as(js, "proposals", record, &audited_as(record))
+}
+
+/// The id a record of an action is audited under: of the write it names, so
+/// that one sent again is the same. An action expires, or is given up, once:
+/// of the instances that say so at the same time, the first is kept.
+fn audited_as(record: &Value) -> String {
+    let kind = record["kind"].as_str().unwrap_or_default();
+    let of = match kind {
+        "proposal-expiring" | "proposal-expired" | "proposal-unknown" => "proposal",
+        _ => "write",
+    };
+    format!("{}:{kind}", record[of].as_str().unwrap_or_default())
 }
 
 struct Live<'a> {
@@ -190,24 +207,32 @@ fn swept_at(desk: &impl Desk, bounds: &Bounds, stored: &Stored) {
 }
 
 /// An action whose run recorded no outcome within its claim's life: audited,
-/// then moved. Nothing runs it again.
-fn unknown(desk: &impl Desk, bounds: &Bounds, stored: &Stored) {
+/// then moved. Nothing runs it again, and a run that lasts still replaces this
+/// by its outcome (`recorded`).
+fn unknown(desk: &impl Desk, bounds: &Bounds, listed: &Stored) {
+    // its run may have recorded its outcome since it was listed
+    let stored = match proposals::read(desk.records(), listed.id()) {
+        Ok(Some(stored)) if stored.claim_stale(bounds, now_secs()) => stored,
+        _ => return,
+    };
     let (id, write) = (stored.id(), proposals::write_id());
+    // named by its claim: another instance can move it by a write of its own
     let record = json!({
-        "ts": now_secs(), "actor": "sweep", "kind": "proposal-unknown", "proposal": id, "write": write,
-        "tool": stored.record["tool"],
+        "ts": now_secs(), "actor": "sweep", "kind": "proposal-unknown", "proposal": id,
+        "claim": stored.record["claim"], "tool": stored.record["tool"],
     });
     if let Err(e) = desk.audit(&record) {
         eprintln!("[vejas] proposal {id}: the audit refused the record of its unknown outcome ({e}): it stays running");
         return;
     }
     let reason = format!(
-        "no outcome was recorded within {} s: whether it was made is not known, and nothing runs it again. \
-         Look at the system it acts on; the audit holds what was approved",
+        "no outcome was recorded within {} s: whether it was made is not known, and nothing runs it again. A \
+         run that lasts still writes its outcome over this. Look at the system it acts on; the audit holds \
+         what was approved",
         bounds.claim_secs()
     );
     let fields = [("reason".to_string(), proposals::note(&reason))].into_iter().collect();
-    match proposals::transition_as(desk.records(), stored, "unknown", fields, &write) {
+    match proposals::transition_as(desk.records(), &stored, "unknown", fields, &write) {
         Ok(ended) => desk.announce("unknown", &ended.record),
         Err(e) => eprintln!("[vejas] {e}"),
     }
@@ -287,14 +312,7 @@ fn approved(
         "diff_sha256": digest, "calls": effects("calls"), "sends": effects("sends"),
         "remembers": effects("remembers"), "trace_id": asked.trace_id, "claimed_on": lease::instance_id(),
     });
-    if let Err(e) = desk.audit(&intent) {
-        eprintln!("[vejas] proposal {}: the audit refused the record of its approval ({e}): nothing was made", asked.id);
-        return Err(Refused(503, format!(
-            "nothing was made: the audit refused the record of the approval ({e}). The proposal stays pending"
-        )));
-    }
-    // an approval that claimed nothing, another having come first, is not to
-    // be read in the audit as a second run
+    // an approval that claimed nothing is not to be read in the audit as a run
     let not_run = |why: &str| {
         let record = json!({
             "ts": now_secs(), "actor": decided_by, "kind": "proposal-not-run", "proposal": asked.id,
@@ -304,12 +322,21 @@ fn approved(
             eprintln!("[vejas] proposal {}: the audit refused the record that its approval {write} ran nothing ({e})", asked.id);
         }
     };
+    if let Err(e) = desk.audit(&intent) {
+        eprintln!("[vejas] proposal {}: the audit refused the record of its approval ({e}): nothing was made", asked.id);
+        // the audit may hold it all the same, its answer lost
+        not_run(&format!("the audit refused the record of the approval ({e})"));
+        return Err(Refused(503, format!(
+            "nothing was made: the audit refused the record of the approval ({e}). The proposal stays pending"
+        )));
+    }
     let mut claim = proposals::decided(Some(decided_by), now_secs());
+    claim.insert("claim".into(), json!(write));
     claim.insert("claimed_on".into(), json!(lease::instance_id()));
     let claiming = Instant::now();
     let claimed = match proposals::transition_as(desk.records(), read, "running", claim, &write) {
         Ok(claimed) => claimed,
-        Err(Unmoved::Refused(e)) => {
+        Err(Unmoved::Moved(e, _) | Unmoved::Refused(e)) => {
             not_run(&e);
             return Err(e.into());
         }
@@ -361,16 +388,17 @@ fn asked_of(record: &Value, tool: &Checked) -> Result<Asked, String> {
     Asked::read(&doc)
 }
 
-/// `step`, again after 1, 2, 4… s while `unanswered`, 30 s in all.
+/// `step`, again after 1, 2, 4… s while `may_pass` says that its error may
+/// not last, 30 s in all.
 fn retried<T, E>(
     world: &impl World,
-    unanswered: impl Fn(&E) -> bool,
+    may_pass: impl Fn(&E) -> bool,
     mut step: impl FnMut() -> Result<T, E>,
 ) -> Result<T, E> {
     let (mut waited, mut next) = (Duration::ZERO, Duration::from_secs(1));
     loop {
         match step() {
-            Err(e) if unanswered(&e) && waited < SEND_FOR => {
+            Err(e) if may_pass(&e) && waited < SEND_FOR => {
                 let pause = next.min(SEND_FOR - waited);
                 world.wait(pause);
                 waited += pause;
@@ -381,11 +409,20 @@ fn retried<T, E>(
     }
 }
 
+/// Whether the sweep gave up the run that made `claimed`, which lasts longer
+/// than its claim lives.
+fn given_up(claimed: &Stored, now: &Stored) -> bool {
+    now.status() == "unknown" && now.record["claim"].is_string() && now.record["claim"] == claimed.record["claim"]
+}
+
 /// Audit the outcome of the run, write it on the record, and answer with it.
-/// The action is made by now, so nothing here refuses the decision.
+/// The action is made by now, so nothing here refuses the decision. The
+/// outcome moves the record from the claim, or from the `unknown` that the
+/// sweep wrote over this very claim, and from nothing else.
 fn recorded(desk: &impl Desk, claimed: &Stored, decided_by: &str, outcome: &Outcome) -> Value {
-    let (id, write, done) = (claimed.id(), proposals::write_id(), outcome.done);
-    let status = if done { "done" } else { "failed" };
+    let (id, write) = (claimed.id(), proposals::write_id());
+    let status = if outcome.done { "done" } else { "failed" };
+    let ok = status == "done";
     let made = outcome.json();
     let record = json!({
         "ts": now_secs(), "actor": decided_by, "kind": format!("proposal-{status}"), "proposal": id, "write": write,
@@ -397,20 +434,29 @@ fn recorded(desk: &impl Desk, claimed: &Stored, decided_by: &str, outcome: &Outc
         eprintln!("[vejas] proposal {id}: the audit refused the record of its outcome ({e}): {made}");
         fields.insert("audit".into(), proposals::note(&format!("refused: {e}")));
     }
-    let moved = retried(desk.world(), |not| matches!(not, Unmoved::Unknown(_)), || {
-        proposals::transition_as(desk.records(), claimed, status, fields.clone(), &write)
+    let mut read = claimed.clone();
+    let moved = retried(desk.world(), |not| !matches!(not, Unmoved::Moved(..)), || loop {
+        match proposals::transition_as(desk.records(), &read, status, fields.clone(), &write) {
+            Err(Unmoved::Moved(_, Some(now))) if given_up(claimed, &now) => {
+                fields.insert("reason".into(), Value::Null);
+                read = now;
+            }
+            done => return done,
+        }
     });
     match moved {
         Ok(ended) => {
             desk.announce(status, &ended.record);
-            json!({"ok": done, "proposal": ended.record})
+            json!({"ok": ok, "proposal": ended.record})
         }
         Err(not) => {
             eprintln!("[vejas] proposal {id}: {not}. Its outcome: {made}");
             let now = proposals::read(desk.records(), id).ok().flatten();
             let mut record = now.map_or_else(|| claimed.record.clone(), |now| now.record);
-            record["outcome"] = made;
-            json!({"ok": done, "proposal": record, "recorded": not.to_string()})
+            for (field, value) in fields {
+                record[field] = value;
+            }
+            json!({"ok": ok, "proposal": record, "recorded": not.to_string()})
         }
     }
 }
@@ -421,7 +467,7 @@ pub(crate) fn shown(record: Value, bounds: &Bounds) -> Value {
     let tool = record["tool"].as_str().unwrap_or_default();
     let change = card(&record["shown"]).json("action", tool);
     let mut out = proposals::common(record.clone());
-    for field in ["tool", "about", "version", "trace_id", "outcome"] {
+    for field in ["tool", "about", "version", "trace_id", "outcome", "audit"] {
         if let Some(value) = record.get(field) {
             out[field] = value.clone();
         }
@@ -435,6 +481,9 @@ pub(crate) fn shown(record: Value, bounds: &Bounds) -> Value {
     out
 }
 
+#[cfg(test)]
+#[path = "queue_histories.rs"]
+mod queue_histories;
 #[cfg(test)]
 #[path = "queue_tests.rs"]
 mod queue_tests;
