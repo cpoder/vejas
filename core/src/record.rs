@@ -551,7 +551,10 @@ fn run(url: &str, config: &Config, kept: &str, rx: Receiver<(Span, Extras)>) {
         if pending.is_empty() && flush <= FLUSH_DONE.load(Ordering::SeqCst) {
             match rx.recv_timeout(IDLE_WAIT) {
                 Ok(r) => pending.push(r),
-                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Timeout) if ready => continue,
+                // Ask for the stream all the same: a tool that asks for its record to be
+                // kept runs nothing meanwhile, and so nothing else may come.
+                Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
