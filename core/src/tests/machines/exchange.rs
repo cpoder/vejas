@@ -147,6 +147,19 @@ fn a_new_machine_gets_its_place_and_the_files() {
     }
 }
 
+#[test]
+fn files_of_another_length_than_was_said_are_refused() {
+    let (invitation, place) = (invitation("10.0.0.1:4222"), place());
+    for apart in [-1, 1] {
+        let to = RefCell::new(inviter(&invitation, &place, &sent));
+        let mut wire = Wire::new(&to, || Fault::None);
+        let mut joiner = Joiner::new(&mut wire, &invitation, [1; 16]);
+        let mut given = joiner.place("10.0.0.3".parse().unwrap()).unwrap();
+        given.bytes = given.bytes.checked_add_signed(apart).unwrap();
+        assert_eq!(joiner.files(&given).unwrap_err(), format!("what 10.0.0.1 sent is not what it said: {TWO_VERSIONS}"));
+    }
+}
+
 /// Whatever one message meets, the machine gets the same, and what was sealed
 /// once is not sealed in another form.
 #[test]

@@ -63,6 +63,8 @@ fn a_way_that_is_no_bus_does_not_show_the_password() {
         assert!(why.contains(line), "{why}");
         assert!(!why.contains(PASSWORD) && !why.contains(&given.word()), "{why}");
     }
+    let quoted = no_bus("10.0.0.1:4222".parse().unwrap(), &format!("no way to nats://join:{PASSWORD}@10.0.0.1:4222"), PASSWORD);
+    assert_eq!(quoted, "10.0.0.1:4222 does not answer as a bus: no way to nats://join:***@10.0.0.1:4222");
 }
 
 #[test]
@@ -102,10 +104,8 @@ fn what_is_said_once_the_folder_is_there() {
     let me = |address: &str| Machine { name: "m2".into(), address: address.parse().unwrap() };
     let join = join("vj1secret", ".".into());
     let whole = "m2 is in this folder, with 9 files, 1.2 MiB.\n\nNext, in that folder:\n\n  docker compose up -d\n";
-    assert_eq!(join.said(&me("10.0.0.2"), "9 files, 1.2 MiB", true), whole);
-    let trial = join.said(&me("127.0.0.3"), "9 files, 1.2 MiB", true);
+    assert_eq!(join.said(&me("10.0.0.2"), "9 files, 1.2 MiB"), whole);
+    let trial = join.said(&me("127.0.0.3"), "9 files, 1.2 MiB");
     assert!(trial.contains("\n127.0.0.3 is reached from this machine alone: this is a trial.\n"), "{trial}");
-    let unheard = join.said(&me("10.0.0.2"), "9 files, 1.2 MiB", false);
-    assert!(unheard.contains("has not heard it") && unheard.contains("This folder is whole.\n\nNext"), "{unheard}");
     assert!(!format!("{join:?}").contains("secret"), "{join:?}");
 }

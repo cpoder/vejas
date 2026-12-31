@@ -24,6 +24,9 @@ const REACHED_WITHIN: Duration = Duration::from_secs(5);
 const APART: u64 = 2000;
 /// What a person can do of a port that is taken, besides stopping the program.
 const SAME_PORTS: &str = ". Each port is the same on every machine";
+/// The folder is there, and the other machine has not answered since.
+const UNHEARD: &str = "The machine that invites has not heard that the files are here: `cluster invite` may have been stopped there. \
+                       This folder is whole.";
 
 /// What `cluster join` is given. No error and no `Debug` shows the invitation.
 #[derive(PartialEq)]
@@ -86,23 +89,21 @@ impl Join {
         };
         write().map_err(|why| format!("{why}. {AGAIN}"))?;
         new.in_place().map_err(|why| format!("{why}. {AGAIN}"))?;
-        let heard = joiner.written(&first);
-        print!("{}", self.said(&me, &files.counted(), heard));
+        print!("{}", self.said(&me, &files.counted()));
+        if !joiner.written(&first) {
+            println!("\n{UNHEARD}");
+        }
         Ok(0)
     }
 
-    /// What is said once the folder is there. `heard`: the other machine knows.
-    fn said(&self, me: &Machine, files: &str, heard: bool) -> String {
+    /// What is said once the folder is there.
+    fn said(&self, me: &Machine, files: &str) -> String {
         let trial = match me.address.is_loopback() {
             true => format!("{} is reached from this machine alone: this is a trial.\n", me.address),
             false => String::new(),
         };
-        let unheard = match heard {
-            true => "",
-            false => "The machine that invites has not heard it: `cluster invite` there may have been stopped. This folder is whole.\n",
-        };
         format!(
-            "{} is in {}, with {files}.\n{trial}{unheard}\nNext, in that folder:\n\n  docker compose up -d\n",
+            "{} is in {}, with {files}.\n{trial}\nNext, in that folder:\n\n  docker compose up -d\n",
             me.name,
             shown(&self.dir)
         )
@@ -146,10 +147,15 @@ fn reached(at: SocketAddr) -> Result<IpAddr, String> {
 
 fn connect(invitation: &Invitation) -> Result<Bus, String> {
     let (at, password) = (invitation.at, invitation.password());
-    bus::connect_own(&format!("nats://join:{password}@{at}")).map_err(|why| match why.to_ascii_lowercase().contains("authorization") {
+    bus::connect_own(&format!("nats://join:{password}@{at}")).map_err(|why| no_bus(at, &why, &password))
+}
+
+/// Why there is no connection to the bus `at`. The line never has the password.
+fn no_bus(at: SocketAddr, why: &str, password: &str) -> String {
+    match why.to_ascii_lowercase().contains("authorization") {
         true => format!("{at} does not take this invitation: it is of another cluster, or this one was made again since. {AGAIN}"),
-        false => format!("{at} does not answer as a bus: {}", why.replace(&password, "***")),
-    })
+        false => format!("{at} does not answer as a bus: {}", why.replace(password, "***")),
+    }
 }
 
 /// This machine reaches each of the others, whose servers and its own speak to

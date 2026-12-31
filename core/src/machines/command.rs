@@ -4,7 +4,6 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::io::Write;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -269,17 +268,19 @@ pub(crate) fn usage() -> String {
     format!(
         "usage: vejas-runtime cluster <command>\n\n\
          Three machines that hold the same streams go on when one of them is lost. Each\n\
-         has a folder, which starts it.\n\n{lines}"
+         has a folder, which starts it: `init` writes the first, then `invite` and `join`\n\
+         one more at a time. Start each machine before you invite the next.\n\n{lines}"
     )
 }
 
-/// `Ctrl+C` ends the command, which says so. By itself it would not end one that
-/// is the first process of a container, or that a script started aside.
+/// `Ctrl+C` ends the command, which says so, unless it had done what it was run
+/// for. By itself it would not end one that is the first process of a container,
+/// or that a script started aside.
 fn ends_when_asked(says: &'static str) {
     let _ = ctrlc::set_handler(move || {
-        here::stopped();
-        // the terminal may be what is gone, and `eprintln!` would panic
-        let _ = writeln!(std::io::stderr(), "{says}");
+        if !here::stopped() {
+            eprintln!("{says}");
+        }
         std::process::exit(130)
     });
 }

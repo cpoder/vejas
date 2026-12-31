@@ -248,7 +248,8 @@ fn a_machine_that_was_replaced_and_is_back_is_said_first() {
     }
     let at = seen.machines[1].address.unwrap();
     let sentence = format!(
-        "2 machines are named m2, {at} and 10.0.0.9, and the bus counts them as one. On the one that was replaced: `docker compose down`."
+        "2 machines are named m2, {at} and 10.0.0.9, and the bus counts them as one. \
+         On the one that was replaced, or is not needed: `docker compose down`."
     );
     let said = seen.said();
     assert_eq!(said.lines().next(), Some(sentence.as_str()));

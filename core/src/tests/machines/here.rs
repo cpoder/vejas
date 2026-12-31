@@ -181,10 +181,10 @@ fn a_command_that_is_cut_as_it_moves_the_files_is_ended_by_the_next() {
     for cut in 0..=order.len() {
         let scratch = Scratch::new("moves");
         let new = whole(&scratch.0);
-        fs::rename(&new.new, scratch.0.join(WHOLE)).unwrap();
+        let on_its_way = new.whole().unwrap();
         std::mem::forget(new);
         for name in &order[..cut] {
-            fs::rename(scratch.0.join(WHOLE).join(name), scratch.0.join(name)).unwrap();
+            fs::rename(on_its_way.join(name), scratch.0.join(name)).unwrap();
         }
         let said = New::begin(&scratch.0, &TOP).err().unwrap();
         let ready = format!("a command that was cut had the files of a machine ready in {}: they are in place now. ", scratch.0.display());

@@ -6,6 +6,7 @@ use std::io::{ErrorKind, Write as _};
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ring::rand::{SecureRandom as _, SystemRandom};
@@ -87,14 +88,19 @@ fn unfinished() -> MutexGuard<'static, Vec<(PathBuf, Option<PathBuf>)>> {
     UNFINISHED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A folder is in place: the command has done what it was run for.
+static DONE: AtomicBool = AtomicBool::new(false);
+
 /// The command is asked to stop: what it was moving is in place, what it was
 /// writing is removed, and it writes nothing more. The program ends after this.
-pub(crate) fn stopped() {
+/// Gives whether the folder is in place.
+pub(crate) fn stopped() -> bool {
     let unfinished = unfinished();
     for (new, made) in unfinished.iter() {
         removed(new, made.as_deref());
     }
     std::mem::forget(unfinished);
+    DONE.load(Ordering::SeqCst)
 }
 
 /// Remove the folder `new`, and the one that was `made` for it if it is empty.
@@ -186,11 +192,19 @@ impl New {
         synced(&self.new).map_err(|e| self.not_written("", e))?;
         // a command that is asked to stop waits for the moves
         let _mine = unfinished();
+        let whole = self.whole()?;
+        let kept = moved(&whole, &self.dir).inspect_err(|_| {
+            let _ = fs::rename(&whole, &self.new);
+        });
+        DONE.store(kept.is_ok(), Ordering::SeqCst);
+        kept
+    }
+
+    /// Give the folder the name that says it has everything.
+    fn whole(&self) -> Result<PathBuf, String> {
         let whole = self.dir.join(WHOLE);
         fs::rename(&self.new, &whole).map_err(|e| self.not_written("", e))?;
-        moved(&whole, &self.dir).inspect_err(|_| {
-            let _ = fs::rename(&whole, &self.new);
-        })
+        Ok(whole)
     }
 }
 

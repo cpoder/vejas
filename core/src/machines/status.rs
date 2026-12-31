@@ -277,7 +277,8 @@ impl Seen {
     fn sentence(&self) -> String {
         if let Some((name, at)) = self.twins() {
             return format!(
-                "{} machines are named {name}, {}, and the bus counts them as one. On the one that was replaced: `docker compose down`.",
+                "{} machines are named {name}, {}, and the bus counts them as one. \
+                 On the one that was replaced, or is not needed: `docker compose down`.",
                 at.len(),
                 named(&at)
             );
@@ -349,8 +350,9 @@ impl Seen {
     }
 
     /// The name that several machines have, and where each is: one that was
-    /// replaced is back. The others let it in, and take what it says for what
-    /// its successor says.
+    /// replaced is back, or one that was invited came after its name was given
+    /// again. The others let both in, and take what one says for what the other
+    /// says.
     fn twins(&self) -> Option<(&str, Vec<String>)> {
         let of = |name: &str| self.machines.iter().filter(|m| m.name == name).collect::<Vec<_>>();
         let twins = self.machines.iter().map(|m| of(&m.name)).find(|same| same.len() > 1)?;
