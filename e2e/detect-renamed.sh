@@ -262,7 +262,7 @@ for letter in json.load(sys.stdin)["dead_letters"]:
 # held UNIT: waits for one dead letter, of UNIT; says its seq
 held() {
   for _ in $(seq 100); do
-    letters | grep -q . && break
+    letters | matches . && break
     sleep 0.1
   done
   sleep 1
@@ -281,7 +281,7 @@ seq=$(held detect:k)
 curl -sf --max-time 30 -X POST "$API/dlq/replay" -d "{\"seq\": ${seq:-0}}" > /dev/null || ko "replay of seq $seq"
 # the replay is no event either: who ran it says so in a letter of its own
 for _ in $(seq 100); do
-  letters | grep -q "detect:l" && break
+  letters | matches "detect:l" && break
   sleep 0.1
 done
 sleep 1
