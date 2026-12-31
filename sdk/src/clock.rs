@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 /// A moment, to tell how long ago it was. By the longer of the two clocks: the
 /// monotonic one stands still while a machine sleeps, and the wall clock can
 /// be set back.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Moment {
     steady: Instant,
     wall: SystemTime,
