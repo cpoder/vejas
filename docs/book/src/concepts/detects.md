@@ -885,16 +885,25 @@ deployment's buckets):
 - `$JS.API.STREAM.INFO.OBJ_<stream>_DETECT_STATE`: it opens the store of its
   snapshots, and `$JS.API.STREAM.CREATE.OBJ_<stream>_DETECT_STATE` makes it
   when the account has none.
-- `$JS.API.CONSUMER.CREATE.OBJ_<stream>_DETECT_STATE` and
-  `$JS.API.CONSUMER.MSG.NEXT.OBJ_<stream>_DETECT_STATE.*`: the unit reads its
+- `$JS.API.STREAM.MSG.GET.OBJ_<stream>_DETECT_STATE` and
+  `$JS.API.CONSUMER.CREATE.OBJ_<stream>_DETECT_STATE`: it finds its snapshots
+  there and reads them.
+- `$O.<stream>_DETECT_STATE.>`: it writes them.
+- `$JS.API.STREAM.PURGE.OBJ_<stream>_DETECT_STATE`: it takes away the parts of
+  a snapshot that a new one replaces.
+
+Without one of them, a unit with state does not start, or each of its snapshots
+waits ten seconds for an answer that does not come. The log names every subject
+that the bus refuses.
+
+Two more serve the read of a snapshot, and the unit starts without them:
+
+- `$JS.API.CONSUMER.MSG.NEXT.OBJ_<stream>_DETECT_STATE.*`: it reads the
   snapshot a few parts at a time, so that its lease is renewed meanwhile.
-  Without them it reads the snapshot all at once, and the log says so once.
+  Without it the unit reads the snapshot all at once, and the log says so once.
 - `$JS.API.CONSUMER.DELETE.OBJ_<stream>_DETECT_STATE.*`: it deletes the
   consumer of such a read. Without it that consumer goes by itself after 30 s,
   and the log says each refusal.
-
-Without one of them, a unit with state does not start, and `last_error` on
-`/topology` names the subject it waits for.
 
 It also reads and writes the record of places, the key `places` of
 `<stream>_OFFSETS`: `$JS.API.STREAM.INFO.KV_<stream>_OFFSETS`,
@@ -902,16 +911,15 @@ It also reads and writes the record of places, the key `places` of
 `$JS.API.DIRECT.GET.KV_<stream>_OFFSETS.$KV.<stream>_OFFSETS.places`,
 `$KV.<stream>_OFFSETS.places`, and
 `$JS.API.STREAM.CREATE.KV_<stream>_OFFSETS` when the account has no such
-bucket. Where the bus refuses one of them, the rule runs under its file's
-name, and the log says that a renamed one can start anew.
+bucket. Where the bus refuses one of them, the rule runs under its file's name
+once its questions have had no answer, up to half a minute after each start,
+and the log says that a renamed one can start anew.
 
 A runtime that stops as it writes or deletes a snapshot can leave parts of it
 in the store. A runtime with a unit with state looks at its start, then once a
 day, for the parts that no snapshot names and whose last was stored more than a
-day ago, purges them, and says how many MB it took away. That takes
-`$JS.API.STREAM.MSG.GET.OBJ_<stream>_DETECT_STATE` and
-`$JS.API.STREAM.PURGE.OBJ_<stream>_DETECT_STATE`: without them the parts stay,
-the log says so once, and nothing else changes.
+day ago, purges them, and says how many MB it took away. That takes no other
+permission than those above.
 
 A start that [reads the state again](#when-a-snapshot-cannot-be-put-back), or
 that finds the bus stream cut back, needs `$JS.API.CONSUMER.CREATE.<stream>`

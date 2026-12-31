@@ -82,18 +82,14 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   as it writes or deletes a snapshot can leave parts of it in
   `<stream>_DETECT_STATE`. A runtime with a unit with state purges those that
   are more than a day old, at its start and then once a day, and the log says
-  how many MB. A NATS user with a publish allow-list adds
-  `$JS.API.STREAM.MSG.GET.OBJ_<stream>_DETECT_STATE` and
-  `$JS.API.STREAM.PURGE.OBJ_<stream>_DETECT_STATE`.
+  how many MB.
 - **A lease is renewed while a rule restores on a thin link.** A snapshot is
   read as it is written, a few parts at a time, and all the snapshots of a
-  runtime share those places. A NATS user with a publish allow-list gives a
-  unit with state `$JS.API.CONSUMER.CREATE.OBJ_<stream>_DETECT_STATE` and
-  `$JS.API.CONSUMER.MSG.NEXT.OBJ_<stream>_DETECT_STATE.*`: without them a
-  snapshot is read all at once, and the log says so. With
-  them goes `$JS.API.CONSUMER.DELETE.OBJ_<stream>_DETECT_STATE.*`: without it
-  the consumer of a read goes by itself after 30 s, and the log says each
-  refusal.
+  runtime share those places. A NATS user with a publish allow-list adds, for a
+  unit with state, `$JS.API.CONSUMER.MSG.NEXT.OBJ_<stream>_DETECT_STATE.*` and
+  `$JS.API.CONSUMER.DELETE.OBJ_<stream>_DETECT_STATE.*`. Without the first a
+  snapshot is read all at once; without the second the consumer of a read goes
+  by itself after 30 s. The log says either.
 
 ## [0.10.0] — 2026-12-27
 
