@@ -1,21 +1,26 @@
 //! The listener's own TLS (ADR-0050): with `VEJAS_TLS_CERT_FILE` and
 //! `VEJAS_TLS_KEY_FILE`, the port of the panel, the API and `/mcp` speaks TLS
 //! 1.2 and 1.3 and nothing else. A certificate that is renewed is taken with no
-//! restart: the files are looked at once a minute and at each reload.
+//! restart: the files are looked at once a minute and at each reload. With
+//! `VEJAS_TLS_CLIENT_CA_FILE` every client presents a certificate of one of its
+//! authorities.
 
 use std::ffi::OsString;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use rustls::crypto::ring;
+use rustls::server::WebPkiClientVerifier;
 use rustls::sign::{CertifiedKey, SingleCertAndKey};
-use rustls::ServerConfig;
+use rustls::{RootCertStore, ServerConfig};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
 const CERT: &str = "VEJAS_TLS_CERT_FILE";
 const KEY: &str = "VEJAS_TLS_KEY_FILE";
+const CLIENT_CA: &str = "VEJAS_TLS_CLIENT_CA_FILE";
 
 const LOOK_EVERY: Duration = Duration::from_secs(60);
 
@@ -23,6 +28,7 @@ const LOOK_EVERY: Duration = Duration::from_secs(60);
 struct Files {
     cert: PathBuf,
     key: PathBuf,
+    client_ca: Option<PathBuf>,
 }
 
 /// What the files held when they were read.
@@ -30,6 +36,7 @@ struct Files {
 struct Contents {
     cert: Vec<u8>,
     key: Vec<u8>,
+    client_ca: Option<Vec<u8>>,
 }
 
 /// The configuration new connections take.
@@ -53,6 +60,10 @@ struct Look {
 }
 
 impl Listener {
+    fn ssl(&self) -> tiny_http::SslConfig {
+        tiny_http::SslConfig { config: self.current.clone(), refused }
+    }
+
     /// Read the files again. Connections accepted from now on take what they
     /// hold when it is a pair; an open one keeps its own. A renewal writes one
     /// file after the other, so a pair that does not match is said only when
@@ -67,13 +78,17 @@ impl Listener {
             Ok(None) => look.kept = None,
             Ok(Some((held, config))) => {
                 *self.current.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(config);
+                let pair = (held.cert != look.held.cert || held.key != look.held.key)
+                    .then_some("TLS: a new certificate is served");
+                let authorities = (held.client_ca != look.held.client_ca)
+                    .then_some("TLS: clients are now held to the new authorities of VEJAS_TLS_CLIENT_CA_FILE");
                 (look.held, look.kept) = (held, None);
-                return Some("TLS: a new certificate is served".into());
+                return Some(pair.into_iter().chain(authorities).collect::<Vec<_>>().join(". "));
             }
             Err(why) => match &mut look.kept {
                 Some((was, said)) if *was == why => {
                     let first = !std::mem::replace(said, true);
-                    return first.then(|| format!("{why}. The former certificate is still served"));
+                    return first.then(|| format!("{why}. What was read before stays in use"));
                 }
                 _ => look.kept = Some((why, false)),
             },
@@ -94,6 +109,49 @@ impl Listener {
 
 static LISTENER: OnceLock<Listener> = OnceLock::new();
 
+/// The clients refused for their certificate that no line has said yet.
+struct Refusals {
+    said: Option<Instant>,
+    count: u64,
+    /// The address and the reason of the last one.
+    last: (Option<SocketAddr>, String),
+}
+
+static REFUSALS: Mutex<Refusals> = Mutex::new(Refusals { said: None, count: 0, last: (None, String::new()) });
+
+impl Refusals {
+    /// The line that is due: one a minute at most.
+    fn line(&mut self, now: Instant) -> Option<String> {
+        if self.count == 0 || self.said.is_some_and(|at| now.duration_since(at) < Duration::from_secs(60)) {
+            return None;
+        }
+        let from = self.last.0.map_or("an address no longer known".into(), |a| a.to_string());
+        let line = format!(
+            "TLS: clients refused for their certificate since the last such line: {}, the last from {from}: {}",
+            self.count, self.last.1
+        );
+        (self.said, self.count) = (Some(now), 0);
+        Some(line)
+    }
+}
+
+fn say_refusals(refusals: &mut Refusals) {
+    if let Some(line) = refusals.line(Instant::now()) {
+        eprintln!("[vejas] {line}");
+    }
+}
+
+/// What the HTTP server tells of a connection that TLS ended. Only a refused
+/// certificate is said: not a client that closes, is silent or refuses ours.
+fn refused(from: Option<SocketAddr>, why: &rustls::Error) {
+    if matches!(why, rustls::Error::NoCertificatesPresented | rustls::Error::InvalidCertificate(_)) {
+        let mut refusals = REFUSALS.lock().unwrap_or_else(PoisonError::into_inner);
+        refusals.count += 1;
+        refusals.last = (from, why.to_string());
+        say_refusals(&mut refusals);
+    }
+}
+
 /// The files of the settings, or none when the listener is to speak in clear.
 fn settings(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Files>, String> {
     let file = |name: &str| match env(name) {
@@ -104,8 +162,11 @@ fn settings(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Files>, Str
         Some(v) => Ok(Some(PathBuf::from(v))),
     };
     match (file(CERT)?, file(KEY)?) {
-        (Some(cert), Some(key)) => Ok(Some(Files { cert, key })),
-        (None, None) => Ok(None),
+        (Some(cert), Some(key)) => Ok(Some(Files { cert, key, client_ca: file(CLIENT_CA)? })),
+        (None, None) => match env(CLIENT_CA) {
+            None => Ok(None),
+            Some(_) => Err(format!("{CLIENT_CA} is set and {CERT} and {KEY} are not: it goes with the two")),
+        },
         (Some(_), None) => Err(format!("{CERT} is set and {KEY} is not: the two go together")),
         (None, Some(_)) => Err(format!("{KEY} is set and {CERT} is not: the two go together")),
     }
@@ -118,6 +179,7 @@ fn read(files: &Files) -> Result<Contents, String> {
     Ok(Contents {
         cert: read(CERT, &files.cert)?,
         key: read(KEY, &files.key)?,
+        client_ca: files.client_ca.as_ref().map(|path| read(CLIENT_CA, path)).transpose()?,
     })
 }
 
@@ -157,13 +219,28 @@ fn certified(files: &Files, held: &Contents) -> Result<CertifiedKey, String> {
     })
 }
 
+/// What asks a client for a certificate that one of these authorities signed.
+fn verifier(path: &Path, pem: &[u8]) -> Result<Arc<dyn rustls::server::danger::ClientCertVerifier>, String> {
+    let unreadable = || format!("{CLIENT_CA}: {} holds a certificate that cannot be read", path.display());
+    let mut authorities = RootCertStore::empty();
+    for authority in certificates(CLIENT_CA, path, pem)? {
+        authorities.add(authority).map_err(|_| unreadable())?;
+    }
+    WebPkiClientVerifier::builder_with_provider(Arc::new(authorities), Arc::new(ring::default_provider()))
+        .build()
+        .map_err(|_| unreadable())
+}
+
 fn config(files: &Files, held: &Contents) -> Result<ServerConfig, String> {
     let certified = certified(files, held)?;
-    Ok(ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let builder = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
         .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS: {e}"))?
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified))))
+        .map_err(|e| format!("TLS: {e}"))?;
+    let builder = match (&files.client_ca, &held.client_ca) {
+        (Some(path), Some(pem)) => builder.with_client_cert_verifier(verifier(path, pem)?),
+        _ => builder.with_no_client_auth(),
+    };
+    Ok(builder.with_cert_resolver(Arc::new(SingleCertAndKey::from(certified))))
 }
 
 fn listener_of(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Listener>, String> {
@@ -197,16 +274,18 @@ pub(crate) fn look() {
     }
 }
 
-/// The look of each minute, asked for by a loop that turns more often.
+/// The look of each minute, asked for by a loop that turns more often, and the
+/// refused clients that a minute's line still owes.
 pub(crate) fn look_if_due() {
     if let Some(listener) = LISTENER.get() {
         listener.look_after(LOOK_EVERY);
+        say_refusals(&mut REFUSALS.lock().unwrap_or_else(PoisonError::into_inner));
     }
 }
 
 /// What the HTTP server is given.
 pub(crate) fn listener() -> Option<tiny_http::SslConfig> {
-    LISTENER.get().map(|l| tiny_http::SslConfig { config: l.current.clone() })
+    LISTENER.get().map(Listener::ssl)
 }
 
 pub(crate) fn scheme() -> &'static str {
@@ -219,6 +298,7 @@ pub(crate) fn scheme() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
 
     fn test_file(name: &str) -> String {
         format!("{}/src/tests/tls/{name}", env!("CARGO_MANIFEST_DIR"))
@@ -254,13 +334,25 @@ mod tests {
     }
 
     fn client() -> rustls::ClientConnection {
+        client_of(None)
+    }
+
+    /// A client that trusts the test authority and presents the pair of that
+    /// name, if one is given.
+    fn client_of(pair: Option<&str>) -> rustls::ClientConnection {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(chain("ca.pem").remove(0)).unwrap();
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
             .with_safe_default_protocol_versions()
             .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+            .with_root_certificates(roots);
+        let config = match pair {
+            Some(pair) => {
+                let key = PrivateKeyDer::from_pem_slice(pem(&format!("{pair}-key.pem")).as_bytes()).unwrap();
+                config.with_client_auth_cert(chain(&format!("{pair}.pem")), key).unwrap()
+            }
+            None => config.with_no_client_auth(),
+        };
         rustls::ClientConnection::new(Arc::new(config), "localhost".try_into().unwrap()).unwrap()
     }
 
@@ -328,7 +420,7 @@ mod tests {
             look(&listener),
             Some(format!(
                 "{KEY}: {key} is not the key of the first certificate of {CERT}: {cert}. \
-                 The former certificate is still served"
+                 What was read before stays in use"
             ))
         );
         assert_eq!(look(&listener), None);
@@ -361,6 +453,124 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Whether a request of that client is answered.
+    fn answered(addr: SocketAddr, pair: Option<&str>) -> bool {
+        let socket = std::net::TcpStream::connect(addr).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut tls = rustls::StreamOwned::new(client_of(pair), socket);
+        let mut answer = String::new();
+        let sent = tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        sent.and_then(|()| tls.read_to_string(&mut answer)).ok();
+        answer.starts_with("HTTP/1.1 200")
+    }
+
+    /// The reason of the refusal that no line has said yet, once there are
+    /// that many.
+    fn unsaid(count: u64) -> (Option<SocketAddr>, String) {
+        let by = Instant::now() + Duration::from_secs(10);
+        loop {
+            let refusals = REFUSALS.lock().unwrap();
+            if refusals.count >= count || Instant::now() > by {
+                assert_eq!(refusals.count, count);
+                return refusals.last.clone();
+            }
+            drop(refusals);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_client_is_asked_for_a_certificate_of_the_authorities_and_a_refused_one_is_counted() {
+        let (dir, written) = scratch("clients");
+        let authorities = written("authorities.pem", &pem("client-ca.pem"));
+        let (cert, key) = (test_file("server.pem"), test_file("server-key.pem"));
+        let listener = listener_of(|name| match name {
+            CERT => Some(cert.clone().into()),
+            KEY => Some(key.clone().into()),
+            CLIENT_CA => Some(authorities.clone().into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        let server = Arc::new(
+            tiny_http::Server::new(tiny_http::ServerConfig {
+                addr: tiny_http::ConfigListenAddr::from_socket_addrs("127.0.0.1:0").unwrap(),
+                ssl: Some(listener.ssl()),
+                limits: Default::default(),
+            })
+            .unwrap(),
+        );
+        let addr = server.server_addr().to_ip().unwrap();
+        let answering = server.clone();
+        let thread = std::thread::spawn(move || {
+            for request in answering.incoming_requests() {
+                request.respond(tiny_http::Response::from_string("ok")).ok();
+            }
+        });
+
+        assert!(answered(addr, Some("client")));
+        // none of a client that says nothing and closes, one that stops in the
+        // handshake and one that sends what is no handshake is refused for a
+        // certificate
+        drop(std::net::TcpStream::connect(addr).unwrap());
+        std::net::TcpStream::connect(addr).unwrap().write_all(&[0x16, 3, 1]).unwrap();
+        std::net::TcpStream::connect(addr).unwrap().write_all(&[0x16, 3, 1, 0, 4, 9, 9, 9, 9]).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(REFUSALS.lock().unwrap().said.is_none());
+
+        // the first refusal has its line at once, the next ones wait a minute
+        assert!(!answered(addr, None));
+        let by = Instant::now() + Duration::from_secs(10);
+        while REFUSALS.lock().unwrap().said.is_none() && Instant::now() < by {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(REFUSALS.lock().unwrap().said.is_some());
+        assert!(!answered(addr, None));
+        let (from, why) = unsaid(1);
+        assert_eq!((from.map(|a| a.ip()), why.as_str()), (Some(addr.ip()), "peer sent no certificates"));
+        assert!(!answered(addr, Some("stranger")));
+        assert!(unsaid(2).1.starts_with("invalid peer certificate: "));
+
+        // other authorities are taken like a certificate
+        written("authorities.pem", &pem("ca.pem"));
+        assert_eq!(
+            look(&listener).as_deref(),
+            Some("TLS: clients are now held to the new authorities of VEJAS_TLS_CLIENT_CA_FILE")
+        );
+        assert!(!answered(addr, Some("client")));
+        unsaid(3);
+        written("authorities.pem", "");
+        assert_eq!(look(&listener), None);
+        assert_eq!(
+            look(&listener),
+            Some(format!("{CLIENT_CA}: {authorities} holds no certificate. What was read before stays in use"))
+        );
+        written("authorities.pem", &(pem("client-ca.pem") + &pem("ca.pem")));
+        assert!(look(&listener).is_some());
+        assert!(answered(addr, Some("client")));
+        assert!(!answered(addr, None));
+        unsaid(4);
+
+        server.unblock();
+        thread.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refused_clients_are_said_once_a_minute_with_how_many() {
+        let start = Instant::now();
+        let after = |secs| start + Duration::from_secs(secs);
+        let mut refusals = Refusals { said: None, count: 0, last: (None, String::new()) };
+        assert_eq!(refusals.line(start), None);
+        (refusals.count, refusals.last) = (1, (Some("192.0.2.7:4000".parse().unwrap()), "why".into()));
+        let line = "TLS: clients refused for their certificate since the last such line: ";
+        assert_eq!(refusals.line(start), Some(format!("{line}1, the last from 192.0.2.7:4000: why")));
+        (refusals.count, refusals.last) = (5, (None, "other".into()));
+        assert_eq!(refusals.line(after(59)), None);
+        assert_eq!(refusals.line(after(60)), Some(format!("{line}5, the last from an address no longer known: other")));
+        assert_eq!(refusals.line(after(600)), None);
+    }
+
     #[test]
     fn a_pair_in_each_form_of_key_is_taken() {
         for pair in ["server", "other", "rsa"] {
@@ -379,6 +589,30 @@ mod tests {
         let broken = written("broken.pem", "-----BEGIN PRIVATE KEY-----\nsecret!\n-----END PRIVATE KEY-----\n");
         let none = dir.join("none.pem").to_str().unwrap().to_string();
         let (other_key, client_ca) = (test_file("other-key.pem"), test_file("client-ca.pem"));
+        // the authorities of the clients, beside a pair that is good
+        let with_ca = |ca: &str, pair: bool| {
+            listener_of(|name| match name {
+                CERT => pair.then(|| cert.clone().into()),
+                KEY => pair.then(|| key.clone().into()),
+                CLIENT_CA => Some(ca.into()),
+                _ => None,
+            })
+            .map(|l| l.is_some())
+        };
+        let garbled = written("garbled.pem", "-----BEGIN CERTIFICATE-----\nc2VjcmV0IQ==\n-----END CERTIFICATE-----\n");
+        for (ca, pair, sentence) in [
+            (client_ca.as_str(), false, format!("{CLIENT_CA} is set and {CERT} and {KEY} are not: it goes with the two")),
+            ("", true, format!("{CLIENT_CA} is set and holds nothing")),
+            (&none, true, format!("{CLIENT_CA}: {none} cannot be read: ")),
+            (&empty, true, format!("{CLIENT_CA}: {empty} holds no certificate")),
+            (&key, true, format!("{CLIENT_CA}: {key} holds no certificate")),
+            (&garbled, true, format!("{CLIENT_CA}: {garbled} holds a certificate that cannot be read")),
+        ] {
+            let why = with_ca(ca, pair).unwrap_err();
+            assert!(why.starts_with(&sentence), "{why}\nexpected: {sentence}");
+            assert!(!why.contains("secret!") && !why.contains("c2Vj") && !why.contains("MII"), "{why}");
+        }
+        assert_eq!(with_ca(&client_ca, true), Ok(true));
         let cases: [(Option<&str>, Option<&str>, String); 11] = [
             (Some(&cert), None, format!("{CERT} is set and {KEY} is not: the two go together")),
             (None, Some(&key), format!("{KEY} is set and {CERT} is not: the two go together")),

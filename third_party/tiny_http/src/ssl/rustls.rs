@@ -32,7 +32,12 @@ pub(crate) struct Socket {
     writing: bool,
     /// Nothing was looked at yet of what the client sends.
     unseen: bool,
+    /// Told why TLS ended the connection, once.
+    refused: Option<Refused>,
 }
+
+/// Told the client's address, when it is still known, and rustls's error.
+pub(crate) type Refused = fn(Option<SocketAddr>, &rustls::Error);
 
 impl Socket {
     /// The first byte of the connection, on the connection's own thread.
@@ -143,6 +148,14 @@ impl Read for RustlsStream {
             // closed with no close_notify: the end, as in clear, where a
             // request's framing says whether it came whole
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(0),
+            Err(e) => {
+                if let Some(why) = e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()) {
+                    if let Some(tell) = tls.sock.refused.take() {
+                        tell(tls.sock.conn.peer_addr().ok().flatten(), why);
+                    }
+                }
+                Err(e)
+            }
             read => read,
         }
     }
@@ -168,11 +181,14 @@ impl Write for RustlsStream {
     }
 }
 
-pub(crate) struct RustlsContext(Arc<std::sync::RwLock<Arc<rustls::ServerConfig>>>);
+pub(crate) struct RustlsContext {
+    config: Arc<std::sync::RwLock<Arc<rustls::ServerConfig>>>,
+    refused: Refused,
+}
 
 impl RustlsContext {
-    pub(crate) fn new(config: Arc<std::sync::RwLock<Arc<rustls::ServerConfig>>>) -> Self {
-        RustlsContext(config)
+    pub(crate) fn new(config: Arc<std::sync::RwLock<Arc<rustls::ServerConfig>>>, refused: Refused) -> Self {
+        RustlsContext { config, refused }
     }
 
     /// Nothing is read or written here: the handshake is made by the first
@@ -182,13 +198,14 @@ impl RustlsContext {
         conn: Connection,
         clock: Arc<Clock>,
     ) -> Result<RustlsStream, Box<dyn Error + Send + Sync + 'static>> {
-        let config = self.0.read().unwrap_or_else(PoisonError::into_inner).clone();
+        let config = self.config.read().unwrap_or_else(PoisonError::into_inner).clone();
         let connection = rustls::ServerConnection::new(config)?;
         let socket = Socket {
             conn,
             clock,
             writing: false,
             unseen: true,
+            refused: Some(self.refused),
         };
         Ok(RustlsStream(Arc::new(Mutex::new(rustls::StreamOwned::new(
             connection, socket,

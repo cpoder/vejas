@@ -168,7 +168,9 @@ at most the timeout for the one before it, then fails with `TimedOut`.
 The `ssl-rustls` feature takes rustls 0.23, after upstream 0.12.2's
 `src/ssl/rustls.rs`, the release that module comes from. `SslConfig` holds a
 `rustls::ServerConfig` that the caller makes, behind a lock: a connection takes
-the one that is there when it is accepted. `ssl-openssl` is as published.
+the one that is there when it is accepted. Its `refused` is told why a rustls
+error ended a connection, with the client's address. `ssl-openssl` is as
+published.
 
 - The clock above holds the socket under the TLS stream: every read and write,
   the handshake's included, and `TIOCOUTQ` counts the bytes that cross it.

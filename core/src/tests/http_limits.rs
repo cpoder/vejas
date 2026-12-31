@@ -121,7 +121,7 @@ impl Served {
 fn serve(tls: bool, limits: tiny_http::Limits, handler: fn(tiny_http::Request)) -> Served {
     let config = tiny_http::ServerConfig {
         addr: tiny_http::ConfigListenAddr::from_socket_addrs("127.0.0.1:0").unwrap(),
-        ssl: tls.then(|| tiny_http::SslConfig { config: server_config() }),
+        ssl: tls.then(|| tiny_http::SslConfig { config: server_config(), refused: |_, _| () }),
         limits,
     };
     let server = tiny_http::Server::new(config).unwrap();

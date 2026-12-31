@@ -283,6 +283,11 @@ pub struct SslConfig {
     /// another in its place when its certificate is renewed.
     #[cfg(feature = "ssl-rustls")]
     pub config: Arc<std::sync::RwLock<Arc<rustls::ServerConfig>>>,
+    /// Vejas patch: told of a connection that a rustls error ended (a client's
+    /// certificate that is refused, say), so that the caller can log it: the
+    /// server has nothing else to tell it with.
+    #[cfg(feature = "ssl-rustls")]
+    pub refused: fn(Option<std::net::SocketAddr>, &rustls::Error),
 }
 
 impl Server {
@@ -375,7 +380,7 @@ impl Server {
         let ssl: Option<SslContext> = {
             match ssl_config {
                 #[cfg(feature = "ssl-rustls")]
-                Some(config) => Some(SslContext::new(config.config)),
+                Some(config) => Some(SslContext::new(config.config, config.refused)),
                 #[cfg(feature = "ssl-openssl")]
                 Some(config) => Some(SslContext::from_pem(
                     config.certificate,
