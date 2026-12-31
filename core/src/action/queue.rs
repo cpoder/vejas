@@ -70,7 +70,6 @@ impl Desk for Live<'_> {
 }
 
 /// Queue what `author` asked, for a person to approve.
-#[allow(dead_code)]
 pub(crate) fn submit(asked: &Asked, author: &str) -> Result<Value, String> {
     let url = vejas_connector::bus_url!();
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();

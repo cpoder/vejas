@@ -32,7 +32,7 @@ pub(crate) enum Tool {
     Reads(Checked),
     /// Why it does more than read: it is run for real only as an action that
     /// a person approved (`action`).
-    Acts(#[cfg_attr(not(test), allow(dead_code))] String, #[cfg_attr(not(test), allow(dead_code))] Checked),
+    Acts(#[cfg_attr(not(test), allow(dead_code))] String, Checked),
 }
 
 /// A tool as it was judged, with what its run takes: what runs is what was
@@ -64,32 +64,6 @@ pub(crate) fn check_tool(root: &Path, file: &str) -> Result<Tool, String> {
     })
 }
 
-/// The tool of `file` when a call runs it for real; None when the call is
-/// shown: a tool that acts, and every tool of a public runtime.
-pub(crate) fn to_run(root: &Path, file: &str, public: bool) -> Result<Option<Checked>, String> {
-    if public {
-        return Ok(None);
-    }
-    Ok(match check_tool(root, file)? {
-        Tool::Reads(tool) => Some(tool),
-        Tool::Acts(..) => None,
-    })
-}
-
-/// The result of a call of the tool `name`, which reads. Nothing is called
-/// while a secret is unread or the runs are not recorded, and the answer
-/// leaves once the record has taken the run.
-pub(crate) fn call(
-    root: &Path,
-    name: &str,
-    tool: Checked,
-    args: &Value,
-    incoming: Option<&trace::Context>,
-) -> Result<Value, String> {
-    may_run()?;
-    recorded(name, tool.run(root, args, incoming), record::keep)
-}
-
 /// Why a run would not be in the record, if it would not: the record is off,
 /// or the bus refuses its stream.
 fn unrecorded(on: bool, not_kept: Option<String>) -> Option<String> {
@@ -97,7 +71,9 @@ fn unrecorded(on: bool, not_kept: Option<String>) -> Option<String> {
     Some(format!("this tool reads systems, and each of its runs is recorded: {why}"))
 }
 
-fn recorded(
+/// The result of a call of the tool `name`, which read: it leaves once the
+/// record has taken the run.
+pub(crate) fn recorded(
     name: &str,
     mut answer: ToolAnswer,
     keep: impl FnOnce(metrics::Span, record::Extras) -> Result<(), &'static str>,
@@ -136,6 +112,11 @@ pub(crate) struct Ran<T> {
 }
 
 impl Checked {
+    /// What the tool says of itself.
+    pub(crate) fn about(&self) -> String {
+        self.prog.tool.clone().unwrap_or_default()
+    }
+
     /// The variables a run of this tool is given beside its arguments.
     pub(crate) fn given(&self) -> Map<String, Value> {
         envelope_given(&self.prog, None, true)

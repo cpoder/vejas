@@ -19,6 +19,7 @@ use crate::tool_run::{told, Checked, ToolAnswer, Told};
 use crate::vjs::tape::{self, run_acting, Acting, Call, Taken};
 use crate::{memory, metrics, proposals, record, vjs};
 
+pub(crate) mod door;
 pub(crate) mod queue;
 
 /// The lines of one fact a card shows, and the characters of one of them.
@@ -73,7 +74,6 @@ impl World for Live {
 }
 
 /// What the preview of a call gives.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum Previewed {
     /// Nothing to send, to remember or to call: the run answers as that of a
     /// tool that reads. Also a run that failed, and one that cannot be asked.
@@ -85,19 +85,6 @@ pub(crate) enum Previewed {
 /// Run the tool `name` on `args` up to the call that acts, and say what a
 /// person would approve. Nothing is sent, remembered or acted. `tool_run::may_run`
 /// is the caller's to ask.
-// the door that asks is not built yet
-#[allow(dead_code)]
-pub(crate) fn preview(
-    root: &Path,
-    name: &str,
-    about: &str,
-    tool: Checked,
-    args: &Value,
-    incoming: Option<&trace::Context>,
-) -> Previewed {
-    preview_in(&Live, root, name, about, tool, args, incoming)
-}
-
 fn preview_in(
     world: &impl World,
     root: &Path,

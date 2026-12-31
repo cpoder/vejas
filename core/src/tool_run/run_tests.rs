@@ -158,7 +158,6 @@ fn a_tool_that_acts_is_not_run() {
     let stand = Stand::ok("{}");
     let root = project("acting", &stand, "", "o = invoke get(id: 1)\nemit \"vx.a\", o");
     assert!(matches!(check_tool(&root, &file(&root)), Ok(Tool::Acts(why, _)) if why.contains("emit")));
-    assert!(matches!(to_run(&root, &file(&root), false), Ok(None)));
     assert_eq!(stand.calls(), 0);
     let _ = fs::remove_dir_all(root);
 }
@@ -222,20 +221,6 @@ fn the_hop_is_a_trace_of_its_own_that_names_its_callers() {
     let _ = fs::remove_dir_all(root);
 }
 
-/// A public runtime shows every tool, and reads no source to say so.
-#[test]
-fn a_public_runtime_runs_no_tool() {
-    let stand = Stand::ok("{}");
-    let root = project("public", &stand, "", ASKS);
-    assert!(matches!(to_run(&root, &file(&root), false), Ok(Some(_))));
-    assert!(matches!(to_run(&root, &file(&root), true), Ok(None)));
-    fs::write(root.join("flows/t.vjs"), "tool \"t\"\n(\n").unwrap();
-    assert!(matches!(to_run(&root, &file(&root), true), Ok(None)));
-    assert!(matches!(to_run(&root, &file(&root), false), Err(why) if why.starts_with("this tool does not start: ")));
-    assert_eq!(stand.calls(), 0);
-    let _ = fs::remove_dir_all(root);
-}
-
 #[test]
 fn a_run_that_would_not_be_recorded_says_why() {
     let begins = "this tool reads systems, and each of its runs is recorded: ";
@@ -251,7 +236,8 @@ fn a_run_that_would_not_be_recorded_says_why() {
 fn with_the_record_off_nothing_is_called() {
     let stand = Stand::ok("{}");
     let root = project("unrecorded", &stand, "", ASKS);
-    let refused = call(&root, "t", reading(&root), &json!({"id": 1}), None).unwrap_err();
+    let called = crate::action::door::call(&root, "t", &file(&root), &json!({"id": 1}), None);
+    let refused = called.err().unwrap();
     assert_eq!(Some(refused), unrecorded(false, None));
     assert_eq!(stand.calls(), 0);
     let _ = fs::remove_dir_all(root);
