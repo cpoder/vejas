@@ -2109,8 +2109,19 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
     let not_loaded = unloaded(&all, &not_running);
     // the files of a package that is switched off still give their units
     let given = scan_packages(root, &HashMap::new());
-    let digest = |spec: &Spec| Some(places::digest(&fs::read_to_string(&spec.path).ok()?));
-    let texts = given.iter().filter(|spec| matches!(spec.kind, Kind::Connector | Kind::Detect)).filter_map(|spec| Some((spec.name.clone(), digest(spec)?))).collect();
+    // of each connector and rule, the digest of its text; and the connectors
+    // that hold under a name shorter than their place: a lease, an MQTT session
+    let (mut texts, mut alone) = (BTreeMap::new(), std::collections::BTreeSet::new());
+    for spec in given.iter().filter(|spec| matches!(spec.kind, Kind::Connector | Kind::Detect)) {
+        let Ok(src) = fs::read_to_string(&spec.path) else { continue };
+        if spec.kind == Kind::Connector {
+            let driver = vjs::parse(&src).ok().and_then(|prog| connectors::driver_for(prog.driver.as_deref()?));
+            if driver.is_some_and(|driver| cluster::is_singleton(driver.kind()) || driver.kind() == "sink:mqtt") {
+                alone.insert(spec.name.clone());
+            }
+        }
+        texts.insert(spec.name.clone(), places::digest(&src));
+    }
     vejas_connector::durable::units_given(given.into_iter().map(|spec| spec.name).collect());
     for why in not_running.values().filter_map(|state| state.as_ref().err()) {
         eprintln!("[vejas] {why}");
@@ -2203,7 +2214,7 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
     }
     // once the runs that it replaces are told to stop: none of them takes a
     // place of this load
-    places::FILES.given(texts);
+    places::FILES.given(texts, alone);
     for spec in starts {
         start_proc(registry, spec, root);
         started += 1;

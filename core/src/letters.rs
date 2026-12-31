@@ -629,7 +629,7 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
         match published {
             Ok(stored) if stored.duplicate => {
                 // it was sent: the letter goes, if the other replay left it
-                let _ = take_away(&js, letters, s);
+                let _ = take_away(&js, letters, s, bus::Erase::AsItIs);
                 errs.push(format!("seq {s}: another replay has just sent it"));
             }
             Ok(_) => {
@@ -637,7 +637,7 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
                 if !version.is_empty() {
                     *died_under.entry(version).or_default() += 1;
                 }
-                if let Err(e) = take_away(&js, letters, s) {
+                if let Err(e) = take_away(&js, letters, s, bus::Erase::AsItIs) {
                     // gone already is as good as removed
                     if !matches!(letter_at(&js, letters, &filters, s), Ok(None)) {
                         errs.push(format!("seq {s}: sent again, but the letter is still there ({e}): discard it, a second replay would run it twice"));
@@ -663,8 +663,10 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
 }
 
 /// Delete a letter that was replayed or discarded: the queue did not drop it.
-fn take_away(js: &bus::JetStream, stream: &str, seq: u64) -> Result<(), String> {
-    js.delete_message(stream, seq)?;
+/// What a replayed one holds is on its stream again; a discarded one may go for
+/// what it holds, and is written over.
+fn take_away(js: &bus::JetStream, stream: &str, seq: u64, disk: bus::Erase) -> Result<(), String> {
+    js.delete_message(stream, seq, disk)?;
     dlq_gauge::took(1);
     Ok(())
 }
@@ -705,7 +707,7 @@ pub(crate) fn dlq_purge(root: &Path, asked: &Asked, actor: &str) -> Result<Value
         }
     } else if let Asked::One(seq) = asked {
         letter_at(&js, stream, &filters, *seq)?.ok_or_else(|| format!("no letter at seq {seq}"))?;
-        take_away(&js, stream, *seq)?;
+        take_away(&js, stream, *seq, bus::Erase::WrittenOver)?;
         n = 1;
     } else {
         let last = asked.until(js.stream_state(stream)?.last_seq);
@@ -717,7 +719,7 @@ pub(crate) fn dlq_purge(root: &Path, asked: &Asked, actor: &str) -> Result<Value
         })?;
         one_by_one = true;
         dlq_audit(&js, "dlq-purge", actor, asked, json!({"state": "begun", "letters": chosen.len()}));
-        n = chosen.into_iter().filter(|&seq| take_away(&js, stream, seq).is_ok()).count() as u64;
+        n = chosen.into_iter().filter(|&seq| take_away(&js, stream, seq, bus::Erase::WrittenOver).is_ok()).count() as u64;
     }
     let mut said = json!({"count": n});
     if one_by_one {

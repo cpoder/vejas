@@ -679,7 +679,7 @@ memory of large messages once they have passed.
   | `failing` | its last event or turn failed, it has a trouble, or it is a connector whose last run ended with an error and no run has worked since |
   | `held` | holds its message while a system is down |
   | `waiting` | waits for the bus, or for what stands before its next message. While the bus is away, every unit that runs, starts, restarts or stands by says so; an `api` flow does not, its callers are told by the answer they get |
-  | `standby` | another instance holds its lease |
+  | `standby` | another instance holds its lease, or, of two sources that run on one instance, one whose name reads alike does |
   | `stopped` | was refused, is restarting or has ended |
 
   Beside it: `failures` in a row, `failing_since`, `last_error_at`,

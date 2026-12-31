@@ -82,6 +82,15 @@ which text ran under which name at which place: the key `places` of
    `:`, `.`, `-` and `_` alike, so no new place differs from another by these
    alone.
 5. One place has one source or rule.
+6. Two sources that run on one instance do not come to share a turn by a
+   rename: the sources that take a lease, and the MQTT sources and sinks, whose
+   names there fold these. One does not go on under another name from a place
+   that reads like one that the load gives already to another of them, or like
+   one that another of them keeps under its own name (the place it would take
+   first). None takes a place under its own name that reads like one given under
+   another name. Those that keep their names keep their places, so two that ran
+   before the first record go on sharing a turn: the log says so. A rule with
+   state and `kafka-in` keep what they keep under the whole name.
 
 A file of comments alone keeps the place of its name, and no other file is
 taken for it.
