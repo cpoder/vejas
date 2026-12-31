@@ -50,8 +50,9 @@ vejas_agent_calls_total{outcome="rate"} 0
 
 ### Every family
 
-All that `/metrics` writes. A family by unit has no series before a unit of its
-kind has something to count.
+All that `/metrics` writes. Some families by unit have series at 0 from the
+start, also for units that never count them; the others have none before a unit
+has something to count.
 
 The runtime:
 

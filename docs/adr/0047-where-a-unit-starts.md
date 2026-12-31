@@ -68,6 +68,15 @@ file through its names too.
 So does a rule with state: its snapshots, its lease, and the ids of its
 alerts and dead letters.
 
+The consumers of a rule with state go with its place: each says it
+(`vejas_place`), and a rule finds its own by it, or by the unit it names where
+it says no place. A rule without state has a place too, for the ids of its
+alerts and dead letters and for where it starts. It keeps nothing under it,
+takes no hold on it, and reads the record without making it or its bucket:
+where there is none, or the bus refuses the read, its place is its name. So a
+new file under a former name of a rule is a new rule, and takes nothing of
+what the renamed one read or raised.
+
 A source, or a rule with state, has a **place**: the name of the file it was
 made for. A place never changes, and what is kept is under it. One record says
 which text ran under which name at which place: the key `places` of

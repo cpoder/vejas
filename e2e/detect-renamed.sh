@@ -13,6 +13,10 @@
 #   R8 edited   edited and renamed at once: a new rule
 #   R9 alike    two sources whose names read alike to a lease: the log says once
 #               that one waits; renamed, one starts at a place of its own
+#   R10 again   renamed, and a new rule under the former name at once: the new
+#               one raises nothing of before its load, each alert of both is
+#               stored, and each has one consumer
+#   R11 without the same, the new rule without state
 #
 # Throwaway nats(-js)+runtime on ports the system picks; teardown by PID.
 #   e2e/detect-renamed.sh                   (needs nats-server and the nats CLI)
@@ -193,6 +197,58 @@ for _ in $(seq 100); do [ "$(of_source c place)" = connector:c ] && both && brea
 [ "$(of_source c place)" = connector:c ] && ok "the renamed one has a place of its own" || ko "place: $(of_source c place)"
 both && ok "both run" || ko "$(of_source a-b status) $(of_source c status)"
 [ "$(grep -cF -- "its name reads like" "$LOG")" = 1 ] && ok "nothing more to say" || ko "said again"
+
+# stored TAG COUNT: the alerts the stream holds of TAG, once they stopped coming
+stored() {
+  sleep 1.5
+  local got
+  got=$(N stream subjects TREN "vxr.out.$1" --json 2>/dev/null | python3 -c 'import json, sys; print(sum((json.load(sys.stdin) or {}).values()))')
+  [ "$got" = "$2" ] && ok "$2 alert(s) of $1 stored" || ko "$got alert(s) of $1 stored, not $2"
+}
+# readers TAG COUNT: the consumers on the bus that read a subject of TAG
+readers() {
+  local got
+  got=$(N req '$JS.API.CONSUMER.LIST.TREN' '{}' --raw 2>/dev/null | python3 -c '
+import json, sys
+all = json.load(sys.stdin)["consumers"]
+reads = lambda c: c.get("filter_subjects") or [c.get("filter_subject", "")]
+print(sum(any(f.startswith("vxr.in." + sys.argv[1] + ".") for f in reads(c["config"])) for c in all))' "$1")
+  [ "$got" = "$2" ] && ok "$2 consumers read $1" || ko "$got consumers read $1, not $2"
+}
+
+echo "R10: a new rule under the former name"
+rule g z; reload g
+a z 21; b z 21; a z 20; stored z 1
+mv "$D/g.vpl" "$D/h.vpl"; rule g z; sed -i 's/within(1h)/within(2h)/' "$D/g.vpl"; reload g h
+stored z 1
+b z 20; stored z 2
+a z 22; b z 22; stored z 4
+[ "$(field g place) $(field h place)" = "detect:g-2 detect:g" ] && ok "each has its place" || ko "places: $(field g place) $(field h place)"
+readers z 2
+
+echo "R11: a new rule without state under the former name"
+rule i w; reload i
+a w 31; b w 31; stored w 1
+mv "$D/i.vpl" "$D/j.vpl"; reload j
+# the renamed one reads this and keeps no snapshot of it yet
+b w 30
+cat > "$D/i.vpl" <<VPL
+connector Bus = nats (
+    url: "x"
+)
+
+event B:
+    k: int
+
+stream Out = B
+    .from(Bus, topic: "vxr.in.w.b")
+    .emit(rule: "w", k: k)
+    .to(Bus, topic: "vxr.out.w")
+VPL
+reload i j; stored w 1
+a w 32; b w 32; stored w 3
+[ "$(field i place)" = detect:i-2 ] && ok "a place of its own" || ko "place: $(field i place)"
+readers w 2
 
 stop
 [ "$FAILED" = 0 ] && echo "PASS" || { echo "--- runtime log:"; tail -40 "$LOG"; exit 1; }

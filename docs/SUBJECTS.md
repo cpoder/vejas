@@ -122,9 +122,13 @@ subject of the day.)
   with what it held. It has a place, the name of the file it was
   made for, which never changes: its Kafka offsets and shares, its schedule,
   its lease and its MQTT client id are under it, and so are a rule's
-  snapshots and the ids of its alerts. The key `places` of
-  `<stream>_OFFSETS` records which text ran under which name at which place
-  (ADR-0047).
+  snapshots, the ids of its alerts and its consumers, which say it
+  (`vejas_place`). The key `places` of `<stream>_OFFSETS` records which text
+  ran under which name at which place (ADR-0047). A new rule under a former
+  name of another is new. A rule without state has a place too, for the ids
+  of its alerts and dead letters and for where it starts: it reads that key
+  and makes neither it nor its bucket, and its place is its name where there
+  is none or the bus refuses the read.
 - **A renamed file goes on** where the old one stopped. A durable of a flow, a
   sink or a detect unit without state says in its metadata (`vejas_text`) a
   digest of the file without its comment lines and blank lines, then the

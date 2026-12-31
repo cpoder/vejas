@@ -235,9 +235,12 @@ state, with what it holds. A NATS allow-list for such a rule now lets it
 2. **Going back to 0.10.0 after a rename**, a source starts under its file's
    name, as 0.10.0 starts a renamed file: `kafka-in` from its `START`, `mqtt-in`
    with a new session, which holds nothing of what came before. A rule with
-   state starts as 0.10.0 starts a renamed rule, without what it held.
+   state finds no snapshot under its new name, and reads its state again from
+   the stream, as far as the stream holds it, without raising those alerts
+   again.
 3. **Upgrading again after that**, delete the key `places` before the new
    release starts: `nats kv del <stream>_OFFSETS places`. Each source and rule
    then goes on from where 0.10.0 left it. With the key, a file renamed since goes on
-   from where the new release had stopped, and reads again what 0.10.0 read.
+   from where the new release had stopped, and reads again what 0.10.0 read; a
+   rule raises a second time the alerts of what it reads again.
 
