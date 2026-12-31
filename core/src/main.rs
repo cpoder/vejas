@@ -33,6 +33,7 @@ macro_rules! eprintln {
 
 mod budget;
 mod cluster;
+mod machines;
 mod command_line;
 mod connectors;
 mod control;

@@ -1,0 +1,276 @@
+//! The files of a machine's folder, as texts. Those of the cluster are the same
+//! on every machine; `.env` and what is in `machine/` are the machine's own.
+//! Nothing here reads or writes the disk.
+//!
+//! A machine knows the addresses of those that were there before it, and dials
+//! them: nothing is written on the others when one comes.
+
+use std::net::{IpAddr, SocketAddr};
+
+use serde_json::{json, Value};
+
+/// The file that holds what the cluster shares, its passwords among it.
+pub(crate) const CLUSTER_FILE: &str = "cluster.json";
+/// The folder of what is the machine's own.
+pub(crate) const MACHINE_FOLDER: &str = "machine";
+pub(crate) const MACHINE_FILE: &str = "machine/machine.env";
+pub(crate) const SETTINGS_FILE: &str = "vejas.env";
+
+/// The bus's image, on the version that `scripts/nats-server.sh` installs.
+const NATS_IMAGE: &str = "nats:2.14.11-alpine";
+/// The runtime's image, of this program's own version.
+const VEJAS_IMAGE: &str = concat!("ghcr.io/cpoder/vejas-runtime:v", env!("CARGO_PKG_VERSION"));
+
+/// The three ports that every machine of the cluster listens on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Ports {
+    /// The bus, for its clients.
+    pub(crate) bus: u16,
+    /// The bus's servers, for each other.
+    pub(crate) routes: u16,
+    /// The runtime: the panel, the API and `/readyz`.
+    pub(crate) http: u16,
+}
+
+/// The passwords of the bus's users. No `Debug`: none of them is printed.
+#[derive(Clone, PartialEq)]
+pub(crate) struct Passwords {
+    /// The runtimes.
+    pub(crate) vejas: String,
+    /// Who asks the servers how they are.
+    pub(crate) sys: String,
+    /// The servers, between themselves.
+    pub(crate) route: String,
+    /// A machine that joins: it reaches the subjects `vejas.join.>`, and
+    /// nothing else of the bus.
+    pub(crate) join: String,
+}
+
+/// What the machines of a cluster share: [`CLUSTER_FILE`].
+#[derive(Clone, PartialEq)]
+pub(crate) struct Cluster {
+    pub(crate) name: String,
+    pub(crate) ports: Ports,
+    pub(crate) passwords: Passwords,
+}
+
+/// A machine: the name of its server and of its instance, and the address that
+/// the others reach it by.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Machine {
+    pub(crate) name: String,
+    pub(crate) address: IpAddr,
+}
+
+/// A file of the folder: its path from there, its mode, its text.
+pub(crate) struct File {
+    pub(crate) path: &'static str,
+    pub(crate) mode: u32,
+    pub(crate) text: String,
+}
+
+/// The containers. The file names no machine: what differs is in `.env` and in
+/// `machine/`.
+const COMPOSE: &str = include_str!("compose.yml");
+
+/// Who may read a file that holds a password or a token.
+const SECRET: u32 = 0o600;
+const PLAIN: u32 = 0o644;
+
+impl Cluster {
+    /// What [`CLUSTER_FILE`] says, or what is wrong with it: a value is never
+    /// quoted, since it may be a password.
+    pub(crate) fn read(text: &str) -> Result<Cluster, String> {
+        let all: Value =
+            serde_json::from_str(text).map_err(|e| format!("it is not JSON, line {} column {}", e.line(), e.column()))?;
+        let text_of = |value: &Value, name: &str| match value.as_str() {
+            Some(text) if !text.is_empty() => Ok(text.to_string()),
+            _ => Err(format!("it has no `{name}`")),
+        };
+        let port = |name: &str| {
+            let port = all["ports"][name].as_u64().and_then(|port| u16::try_from(port).ok()).filter(|port| *port > 0);
+            port.ok_or_else(|| format!("its `ports.{name}` is not a port"))
+        };
+        let password = |name: &str| text_of(&all["passwords"][name], &format!("passwords.{name}"));
+        Ok(Cluster {
+            name: text_of(&all["name"], "name")?,
+            ports: Ports { bus: port("bus")?, routes: port("routes")?, http: port("http")? },
+            passwords: Passwords {
+                vejas: password("vejas")?,
+                sys: password("sys")?,
+                route: password("route")?,
+                join: password("join")?,
+            },
+        })
+    }
+
+    /// The files that are the same on every machine: `write` and `read` are the
+    /// two tokens of the runtime.
+    pub(crate) fn files(&self, write: &str, read: &str) -> Vec<File> {
+        vec![
+            File { path: "compose.yml", mode: PLAIN, text: COMPOSE.into() },
+            File { path: CLUSTER_FILE, mode: SECRET, text: self.json() },
+            File { path: SETTINGS_FILE, mode: SECRET, text: settings(write, read) },
+        ]
+    }
+
+    fn json(&self) -> String {
+        let Cluster { name, ports, passwords } = self;
+        let all = json!({
+            "//": [
+                "What the machines of this cluster share. Whoever has its passwords is in: keep the file to yourself.",
+                "Written by `vejas-runtime cluster`. The same file on every machine."
+            ],
+            "name": name,
+            "passwords": {
+                "join": passwords.join,
+                "route": passwords.route,
+                "sys": passwords.sys,
+                "vejas": passwords.vejas
+            },
+            "ports": {"bus": ports.bus, "http": ports.http, "routes": ports.routes}
+        });
+        format!("{all:#}\n")
+    }
+
+    /// The files of `machine` alone, which come beside [`Cluster::files`].
+    /// `before` are the machines that are there already: it dials each of them.
+    /// The first machine has none, and dials itself.
+    pub(crate) fn files_of(&self, machine: &Machine, before: &[Machine], owner: (u32, u32)) -> Vec<File> {
+        vec![
+            File { path: ".env", mode: PLAIN, text: containers(owner) },
+            File { path: "machine/nats.conf", mode: SECRET, text: self.server(machine, before) },
+            File { path: MACHINE_FILE, mode: SECRET, text: self.runtime(machine) },
+        ]
+    }
+
+    /// The configuration of the machine's NATS server. Every text is quoted: a
+    /// password that begins as a number would be read as one.
+    fn server(&self, machine: &Machine, before: &[Machine]) -> String {
+        let Passwords { vejas, sys, route, join } = &self.passwords;
+        let bus = SocketAddr::new(machine.address, self.ports.bus);
+        let routes = SocketAddr::new(machine.address, self.ports.routes);
+        let dialled = |to: &Machine| {
+            format!("\"nats://route:{route}@{}\"  # {}", SocketAddr::new(to.address, self.ports.routes), to.name)
+        };
+        let (why, dials) = match before {
+            [] => ("a server that keeps streams asks for a route: the first machine's is to itself", vec![dialled(machine)]),
+            _ => ("the machines that were there before this one, which it dials", before.iter().map(dialled).collect()),
+        };
+        format!(
+            r#"# The bus of {me}, one server of the cluster "{cluster}". It is started in this folder: nats-server -c nats.conf
+# Written by `vejas-runtime cluster`.
+server_name: "{me}"
+listen: "{bus}"
+client_advertise: "{bus}"
+
+# what it keeps: the streams, their messages, the state of the units
+jetstream {{
+  store_dir: "data"
+}}
+
+cluster {{
+  name: "{cluster}"
+  listen: "{routes}"
+  advertise: "{routes}"
+  authorization {{
+    user: "route"
+    password: "{route}"
+  }}
+  # {why}
+  routes: [
+    {dials}
+  ]
+}}
+
+# SYS asks the servers how they are. VEJAS has the streams. JOIN is a machine
+# that joins: it reaches one door of VEJAS, and hears nothing of the rest.
+accounts {{
+  SYS {{
+    users: [{{user: "sys", password: "{sys}"}}]
+  }}
+  VEJAS {{
+    jetstream: enabled
+    users: [{{user: "vejas", password: "{vejas}"}}]
+    exports: [{{service: "vejas.join.>", accounts: [JOIN]}}]
+  }}
+  JOIN {{
+    users: [{{user: "join", password: "{join}"}}]
+    imports: [{{service: {{account: VEJAS, subject: "vejas.join.>"}}}}]
+  }}
+}}
+system_account: SYS
+"#,
+            me = machine.name,
+            cluster = self.name,
+            dials = dials.join("\n    "),
+        )
+    }
+
+    /// What the runtime of this machine alone is told.
+    fn runtime(&self, machine: &Machine) -> String {
+        let bus = SocketAddr::new(machine.address, self.ports.bus);
+        let http = SocketAddr::new(machine.address, self.ports.http);
+        format!(
+            r#"# What the runtime of {me} alone is told. {settings} has the rest.
+# Written by `vejas-runtime cluster`.
+# the server of this machine: the runtime learns the others from it, and goes over to them when it stops
+NATS_URL=nats://vejas:{password}@{bus}
+VEJAS_INSTANCE={me}
+VEJAS_HTTP_ADDR={http}
+"#,
+            me = machine.name,
+            settings = SETTINGS_FILE,
+            password = self.passwords.vejas,
+        )
+    }
+}
+
+/// The settings of the runtimes. A shell reads the file too, for a machine
+/// without containers: no value has a character that means something there.
+fn settings(write: &str, read: &str) -> String {
+    format!(
+        r#"# The settings of the runtime, the same on every machine. Add yours: docs/book/src/reference/env-vars.md lists them.
+# Written by `vejas-runtime cluster`. A change goes to each machine, then: docker compose up -d
+VEJAS_CLUSTER=1
+VEJAS_REPLICAS=3
+VEJAS_ROOT=workspace
+
+# the panel and the API: the first token opens everything, the second the reads
+VEJAS_TOKEN={write}
+VEJAS_READ_TOKEN={read}
+
+# a stop is seen by a balancer (/readyz) this long before it begins
+VEJAS_DRAIN_SECS=3
+# 0, no limit: behind a balancer every connection comes from its address
+VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS=0
+
+# the public name, once a balancer stands in front
+#VEJAS_HOSTS=vejas.example
+# agents propose and a person approves: the three go together
+#VEJAS_REQUIRE_APPROVAL=1
+#VEJAS_AGENT_TOKEN=
+#VEJAS_APPROVAL_TOKEN=
+# the secrets of the flows, from one store for the three machines
+#VAULT_ADDR=
+#VAULT_TOKEN=
+"#
+    )
+}
+
+/// What `docker compose` reads beside `compose.yml`.
+fn containers((user, group): (u32, u32)) -> String {
+    format!(
+        r#"# What the containers of this machine run, and as whom: compose.yml reads it.
+# Written by `vejas-runtime cluster`.
+VEJAS_IMAGE={VEJAS_IMAGE}
+NATS_IMAGE={NATS_IMAGE}
+# the user and the group whose folder this is
+OWNER={user}:{group}
+"#
+    )
+}
+
+#[cfg(test)]
+#[path = "../tests/machines/folder.rs"]
+mod tests;
