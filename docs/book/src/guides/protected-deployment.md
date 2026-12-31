@@ -9,6 +9,9 @@ It needs Docker with Compose, a name that points at the machine, and ports 80
 and 443 open to it. It runs Vejas 0.10.0 or later. 0.10.0 is the first version
 that knows `VEJAS_READ_TOKEN`: an older one ignores it, and the reads are open.
 
+On one machine of a plant or an office, where no proxy stands, the runtime can
+serve TLS itself: see [Without a proxy](#without-a-proxy).
+
 ## What it protects from, and what it does not
 
 | It does | It does not |
@@ -295,3 +298,161 @@ its certificate and name the file in `SSL_CERT_FILE`.
 - Backups of `.env`, of the volume `bus` and of your folders.
 - The machine: its updates, its firewall, who logs in.
 - Updates: the versions of the three images are in `docker-compose.yml`.
+
+## Without a proxy
+
+The runtime serves TLS itself from two files:
+
+| Setting | The file |
+|---|---|
+| `VEJAS_TLS_CERT_FILE` | a certificate chain in PEM, the server's own certificate first |
+| `VEJAS_TLS_KEY_FILE` | its private key in PEM, not encrypted |
+
+With them, the port of the panel, the API and `/mcp` speaks TLS 1.2 and 1.3 and
+nothing else. A request in clear is answered `400`. For a public address, keep
+the folder above: Caddy gets the certificate and renews it by itself.
+
+### A certificate of your own authority
+
+Take the two files from the authority of your organisation when there is one.
+Otherwise make an authority and a certificate with OpenSSL 3, in a folder where
+the runtime will start. Put the machine's name in the place of
+`vejas.internal`.
+
+```bash
+mkdir tls
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 3650 \
+  -subj "/CN=Vejas authority" -keyout tls/ca-key.pem -out tls/ca.pem \
+  -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign
+openssl req -x509 -CA tls/ca.pem -CAkey tls/ca-key.pem -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
+  -days 397 -subj "/CN=vejas.internal" -keyout tls/key.pem -out tls/cert.pem \
+  -addext basicConstraints=critical,CA:FALSE -addext extendedKeyUsage=serverAuth \
+  -addext subjectAltName=DNS:vejas.internal,DNS:localhost,IP:127.0.0.1
+```
+
+Who holds `tls/ca-key.pem` can make certificates that your clients trust: keep
+it away from the machine. The runtime does not read it.
+
+### Start it
+
+With a bus running, as in [install](../getting-started/install.md#from-source):
+
+```bash
+export VEJAS_TLS_CERT_FILE=$PWD/tls/cert.pem VEJAS_TLS_KEY_FILE=$PWD/tls/key.pem
+export VEJAS_TOKEN=$(openssl rand -hex 32) VEJAS_READ_TOKEN=$(openssl rand -hex 32)
+export VEJAS_HTTP_ADDR=0.0.0.0:8686
+vejas-runtime &
+VEJAS=$!
+```
+
+The log says `panel + monitoring on https://0.0.0.0:8686`. A start with one of
+the two files alone, a file that cannot be read or a pair that does not match
+stops with a sentence that names the setting and the file.
+
+### What a client needs
+
+A client trusts your authority: it is given `ca.pem`. In the same shell, so
+that the two tokens are there (from another machine, put the machine's name in
+the place of `localhost`):
+
+```bash
+curl --cacert tls/ca.pem https://localhost:8686/healthz
+curl --cacert tls/ca.pem -H "Authorization: Bearer $VEJAS_READ_TOKEN" https://localhost:8686/topology
+```
+
+For the panel, add `ca.pem` to the authorities that the browser or the system
+trusts. A client built on Node.js, as many MCP clients are, reads it from
+`NODE_EXTRA_CA_CERTS`. The address of `/mcp` is `https://<name>:8686/mcp`.
+
+### Ask each client for a certificate
+
+With `VEJAS_TLS_CLIENT_CA_FILE`, one or more authorities in PEM, every client
+presents a certificate that one of them signed, or the handshake ends. That
+includes a health probe. It says who may connect, not who they are: the tokens
+stay as they are.
+
+An authority for the clients, and one client:
+
+```bash
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 3650 \
+  -subj "/CN=Vejas clients" -keyout tls/client-ca-key.pem -out tls/client-ca.pem \
+  -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign
+openssl req -x509 -CA tls/client-ca.pem -CAkey tls/client-ca-key.pem -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
+  -days 397 -subj "/CN=a client" -keyout tls/client-key.pem -out tls/client.pem \
+  -addext basicConstraints=critical,CA:FALSE -addext extendedKeyUsage=clientAuth
+```
+
+Start the runtime again with the authority:
+
+```bash
+kill $VEJAS; wait $VEJAS
+export VEJAS_TLS_CLIENT_CA_FILE=$PWD/tls/client-ca.pem
+vejas-runtime &
+VEJAS=$!
+```
+
+```bash
+curl --cacert tls/ca.pem --cert tls/client.pem --key tls/client-key.pem https://localhost:8686/healthz
+```
+
+Without `--cert`, `curl` fails and the runtime's log says that it refused a
+client for its certificate, one line a minute at most.
+
+### Renew a certificate
+
+Write the new certificate and its key over the two files. Here, for the server:
+
+```bash
+openssl req -x509 -CA tls/ca.pem -CAkey tls/ca-key.pem -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
+  -days 397 -subj "/CN=vejas.internal" -keyout tls/key.pem -out tls/cert.pem \
+  -addext basicConstraints=critical,CA:FALSE -addext extendedKeyUsage=serverAuth \
+  -addext subjectAltName=DNS:vejas.internal,DNS:localhost,IP:127.0.0.1
+```
+
+The runtime reads them again once a minute and at `POST /reload`, with no
+restart. New connections get the new certificate and open ones keep theirs.
+While the two files are not a pair, the former one stays.
+
+The file of the clients' authorities is read the same way. When it changes,
+connections that are already open are held to it too: one that is answering
+gives its answer whole and closes, and the next request on one that waits is
+answered `421 Misdirected Request` and it closes. The client opens a new
+connection, which is checked against the new authorities.
+
+```bash
+curl --cacert tls/ca.pem --cert tls/client.pem --key tls/client-key.pem \
+  -H "Authorization: Bearer $VEJAS_TOKEN" -X POST https://localhost:8686/reload
+```
+
+The log then says `TLS: a new certificate is served`.
+
+The log also says when the certificate served ends within 14 days and within
+the last fifth of its life, when it has ended and when it has not begun: at the
+start, when a new pair is taken and once a day. `/metrics` gives its end as
+`vejas_tls_certificate_end_timestamp_seconds`
+([an alert on it](observability.md#health-and-failures)). This is the server's
+own certificate: the dates of your authorities and of your clients'
+certificates are yours to follow. To read the date in a file:
+
+```bash
+openssl x509 -noout -enddate -in tls/cert.pem
+```
+
+### The ports of `http-in` stay in clear
+
+A [`http-in`](../concepts/connectors.md#http-in) source listens on its own
+`PORT` (8787 unless set), on every IPv4 address of the machine, and speaks
+HTTP in clear. What a sender posts there, its headers included, can be read on the way.
+A `SIGNATURE` says who sent a message and does not hide it. Let the machine's
+firewall open that port to the networks you trust only, or keep it closed from
+outside and put a proxy with TLS in front of it.
+
+### What it does not do
+
+- No ACME: a certificate comes from your authority, from a tool such as
+  `certbot` or from a proxy.
+- No second port in clear and no redirect.
+- No HTTP/2.
+- No revocation lists: for a certificate that must no longer be taken, change
+  the authority. A client's certificate is looked at when a connection opens, so
+  one that ends meanwhile is served until its connection closes.
