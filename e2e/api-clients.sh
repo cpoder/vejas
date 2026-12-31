@@ -328,6 +328,9 @@ told "the token has expired"
 logged "[vejas] api tokens: 1 refused: the token has expired" "$S/tokens.log" && ok "the log says the reason" || ko "no line: $(cat "$S/tokens.log")"
 [ "$(grep -c -F "refused: the token has expired" "$S/tokens.log")" = 1 ] && ok "once in the minute" || ko "said again"
 
+is 401 "the read token beside an expired token, openapi.json asked with POST" -X POST -H "$(bearer "$READ")" -H "$(bearer "$expired")" "$H/api/openapi.json"
+told "the token has expired"
+
 echo "── the provider's key replaced"
 fresh=$(token ES256 "$NKID" "$S/ec2.pem" "$BI")
 printf '{"keys":[%s]}' "$(jwk_ec "$S/ec2.pem" "$NKID")" > "$S/jwks.json"
