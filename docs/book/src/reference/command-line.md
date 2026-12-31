@@ -105,7 +105,7 @@ configuration of its NATS server, and what that server keeps.
 | `--http-port <port>` | The port of the runtime, 8686 by default. |
 | `--clear-on-a-public-network` | Takes an address that is not of a private network. The machines speak to each other in clear, their passwords too. |
 | `invite` | Invites a new machine: prints the line to run on it, gives it the files, and ends once it is in the cluster and its runtime is ready. |
-| `--in-place-of <name>` | The new machine takes the place of this one, which is lost. |
+| `--in-place-of <name>` | The new machine takes the place of this one, which is lost and is then forgotten. |
 | `--for <time>` | How long the invitation serves, `15m` by default, from `1m` to `24h`. |
 | `--dir <dir>` | The folder of the machine that invites, the current one by default. |
 | `join <invitation>` | Writes the folder of a new machine, on that machine. |
@@ -113,6 +113,9 @@ configuration of its NATS server, and what that server keeps.
 | `--dir <dir>` | The folder, the current one by default. |
 | `status` | Says how the cluster is, from the folder of one of its machines. |
 | `--dir <dir>` | The folder, the current one by default. |
+| `forget <name>` | Has the servers forget a machine that will not come back: they make its copies again on the others. |
+| `--with-its-only-copies` | Forgets it even when a stream or a consumer has its only copy there: that one begins again with nothing. |
+| `--dir <dir>` | The folder of another machine, the current one by default. |
 
 `cluster init` changes nothing that is there: it refuses a folder that has one
 of its files, and keeps a `workspace/` as it is. It looks first whether the

@@ -16,6 +16,10 @@ use super::folder::{copies_asked, dialled, Cluster, Machine, CLUSTER_FILE, MACHI
 use super::here;
 use super::status::{led, Answers, Quiet, Runtime, Seen};
 
+/// What the servers answer when the one that they are to forget is none of
+/// theirs.
+const NOT_A_MEMBER: u64 = 10044;
+
 /// How long a server is given to take a connection.
 const CONNECTS_WITHIN: Duration = Duration::from_secs(5);
 /// How long the servers are given to answer a question.
@@ -131,25 +135,59 @@ fn ask(folder: &Folder) -> Result<Answers, Quiet> {
     }
     let asked = json!({"accounts": true, "streams": true, "consumer": true, "config": true});
     let kept = each(&sys, "$SYS.REQ.SERVER.PING.JSZ", asked, |all| all.len() >= servers.len());
-    let streams = match connect(folder, &folder.servers, "vejas", &passwords.vejas) {
+    let all = match connect(folder, &folder.servers, "vejas", &passwords.vejas) {
         // without a leader nobody gives them
-        Ok(bus) if led(&kept) => names(&bus),
+        Ok(bus) if led(&kept) => every(&bus),
         Ok(_) => None,
         Err(Quiet::Refused) => return Err(Quiet::Refused),
         Err(_) => None,
     };
-    Ok(Answers { servers, kept, streams })
+    let (streams, consumers) = all.unzip();
+    Ok(Answers { servers, kept, streams, consumers: consumers.unwrap_or_default() })
 }
 
-/// The names of every stream; None when the bus does not give them.
-fn names(bus: &Bus) -> Option<Vec<String>> {
+/// The names of every stream, and those of every consumer after its stream.
+/// None when the bus does not give them all.
+fn every(bus: &Bus) -> Option<(Vec<String>, Vec<(String, String)>)> {
+    let streams = names(bus, "$JS.API.STREAM.NAMES", "streams")?;
+    let mut consumers = Vec::new();
+    for stream in &streams {
+        let of = names(bus, &format!("$JS.API.CONSUMER.NAMES.{stream}"), "consumers")?;
+        consumers.extend(of.into_iter().map(|name| (stream.clone(), name)));
+    }
+    Some((streams, consumers))
+}
+
+/// Ask the leader of the servers to forget the machine `name`, which the bus
+/// knows as `id`. That it says yes does not make it done: the next look says
+/// whether it is. The error says what to wait for.
+pub(crate) fn remove(folder: &Folder, name: &str, id: &str) -> Result<(), String> {
+    let sys = connect(folder, &folder.servers, "sys", &folder.cluster.passwords.sys).map_err(|_| "no server answers".to_string())?;
+    let asked = json!({"peer": name, "peer_id": id}).to_string();
+    let answer = sys.request("$JS.API.SERVER.REMOVE", asked, ANSWERS_WITHIN).map_err(|_| "the servers have not answered".to_string())?;
+    removed(&serde_json::from_slice(&answer.data).unwrap_or_default())
+}
+
+/// What the leader of the servers answered. One that is not a member is
+/// forgotten already.
+fn removed(answer: &Value) -> Result<(), String> {
+    if answer["success"] == true || answer["error"]["err_code"] == NOT_A_MEMBER {
+        return Ok(());
+    }
+    let why = answer["error"]["description"].as_str().unwrap_or("nothing that is understood");
+    Err(format!("the servers answer: {}", why.chars().filter(|c| !c.is_control()).take(200).collect::<String>()))
+}
+
+/// The names that the bus gives at `subject`, a page after the other, in the
+/// list `of`; None when it does not.
+fn names(bus: &Bus, subject: &str, of: &str) -> Option<Vec<String>> {
     let mut names = Vec::new();
     loop {
         let asked = json!({"offset": names.len()}).to_string();
-        let answer = bus.request("$JS.API.STREAM.NAMES", asked, ANSWERS_WITHIN).ok()?;
+        let answer = bus.request(subject, asked, ANSWERS_WITHIN).ok()?;
         let answer: Value = serde_json::from_slice(&answer.data).ok()?;
         let total = answer["total"].as_u64()? as usize;
-        let page = answer["streams"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let page = answer[of].as_array().map(Vec::as_slice).unwrap_or_default();
         names.extend(page.iter().filter_map(|name| name.as_str().map(String::from)));
         if page.is_empty() || names.len() >= total {
             return Some(names);

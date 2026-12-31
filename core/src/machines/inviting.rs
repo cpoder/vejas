@@ -15,6 +15,7 @@ use super::asking::{self, Folder};
 use super::exchange::{Happened, Inviter, Place};
 use super::files::{self, counted};
 use super::folder::{image, CONTAINERS_FILE};
+use super::forgetting::{self, Step};
 use super::here;
 use super::invitation::Invitation;
 use super::status::Runtime;
@@ -52,7 +53,8 @@ impl Invite {
         let heard = bus.subscribe(&invitation.subject())?;
         let sys = asking::connect(&folder, &own, "sys", &passwords.sys).map_err(quiet)?;
 
-        print!("{}", said(&place, self.instead.is_some(), seen.hidden.as_deref().unwrap_or_default(), &invitation, image(&images), self.within));
+        let (instead, only) = (self.instead.as_deref(), seen.hidden.unwrap_or_default());
+        print!("{}", said(&place, instead, &only, &invitation, image(&images), self.within));
         let size = counted(sent.files, sent.bytes);
         drop(sent);
         let read = || files::read(&self.dir);
@@ -61,6 +63,9 @@ impl Invite {
         let address = serving.guest()?;
         serving.gives(address)?;
         serving.comes(&sys, address, &folder)?;
+        if let Some(lost) = instead {
+            serving.replaces(lost, &only, &folder)?;
+        }
         serving.starts(address, &folder)?;
         println!();
         asking::status(&self.dir)?;
@@ -157,9 +162,32 @@ impl Serving<'_> {
                 let answers = asking::each(sys, "$SYS.REQ.SERVER.PING.VARZ", json!({}), |all| all.iter().any(is_it));
                 answers.iter().any(is_it).then_some(()).ok_or(String::new())
             },
+            &format!("{name} is not there"),
             |_| format!("{name}: its server is not there yet. {} and {} of each machine must be open to the others", ports.bus, ports.routes),
         )?;
         println!("{name}: its server is in the cluster");
+        Ok(())
+    }
+
+    /// Have the servers forget the machine that the new one replaces, once they
+    /// count the new one: its copies go there. `only` is what a person was told
+    /// that it alone had. One that is back by then stays.
+    fn replaces(&mut self, lost: &str, only: &[String], folder: &Folder) -> Result<(), String> {
+        let (name, mut back) = (self.name, false);
+        let accepted = |kept: &str| only.iter().any(|said| said == kept);
+        self.until(
+            || match forgetting::step(folder, lost, Some(name), &accepted) {
+                Step::Forgotten => Ok(()),
+                Step::Up => {
+                    back = true;
+                    Ok(())
+                }
+                Step::Waits(why) => Err(why),
+            },
+            &format!("{lost} is not forgotten"),
+            |why| format!("{lost} is not forgotten yet: {why}"),
+        )?;
+        println!("{}", if back { stays(lost) } else { format!("{lost} is forgotten: its copies go to {name}") });
         Ok(())
     }
 
@@ -177,6 +205,7 @@ impl Serving<'_> {
                 Runtime::NotReady(why) => Err(format!("is not ready: {why}")),
                 _ => Err("does not answer".into()),
             },
+            &format!("{name} is not ready"),
             |why| format!("{name}: its runtime {why}. There: `docker compose logs vejas`"),
         )?;
         println!("{name}: its runtime is ready");
@@ -184,14 +213,15 @@ impl Serving<'_> {
     }
 
     /// Answer the new machine until `done`, whose error says what is missing: a
-    /// person is told of it `late`, once.
-    fn until(&mut self, mut done: impl FnMut() -> Result<(), String>, late: impl Fn(&str) -> String) -> Result<(), String> {
+    /// person is told of it `late`, once. `not` is what is said when the time is
+    /// over.
+    fn until(&mut self, mut done: impl FnMut() -> Result<(), String>, not: &str, late: impl Fn(&str) -> String) -> Result<(), String> {
         let (since, mut told) = (Instant::now(), false);
         loop {
             self.answer(Duration::from_secs(1))?;
             let Err(why) = done() else { return Ok(()) };
             if since.elapsed() >= self.within {
-                return Err(format!("{} is not there after {}. `vejas-runtime cluster status` says when it is", self.name, lasting(self.within)));
+                return Err(format!("{not} after {}. `vejas-runtime cluster status` says how the cluster is, and what to do", lasting(self.within)));
             }
             if since.elapsed() >= LATE && !told {
                 println!("{}", late(&why));
@@ -205,20 +235,30 @@ impl Serving<'_> {
 const ANOTHER: &str = "another `join` came with this invitation, and got nothing: it serves the first alone. \
                        To run `join` again, make another invitation. If one of the two was not you, someone else has this one: Ctrl+C";
 
+/// What is said of a lost machine that is up again before it is forgotten.
+fn stays(lost: &str) -> String {
+    format!(
+        "{lost} is back, so it is not forgotten, and is one machine more. \
+         To take it away: `docker compose down` there, then `vejas-runtime cluster forget {lost}` here"
+    )
+}
+
 /// What is printed once the invitation waits: the line that a person copies, in
-/// its two forms, and what it is worth. `lost` are the streams whose only copy
-/// was on the machine that is replaced.
-fn said(place: &Place, instead: bool, lost: &[String], invitation: &Invitation, image: &str, within: Duration) -> String {
+/// its two forms, and what it is worth. `only` is what had its only copy on the
+/// machine that is replaced, the streams and the consumers.
+fn said(place: &Place, instead: Option<&str>, only: &[String], invitation: &Invitation, image: &str, within: Duration) -> String {
     let (name, word) = (&place.name, invitation.word());
     let mut lines = String::new();
-    for stream in lost {
+    let lost = instead.unwrap_or_default();
+    for kept in only.iter().filter(|_| instead.is_some()) {
         lines += &format!(
-            "{stream} had its only copy on {name}: its successor begins it empty. If the disk of {name} can be read, start {name} again instead.\n"
+            "{kept} had its only copy on {lost}: once {lost} is forgotten, it begins again with nothing. \
+             If the disk of {lost} can be read, start {lost} again instead.\n"
         );
     }
     let who = match instead {
-        true => format!("The new machine takes the place of {name}, which must not be started again."),
-        false => format!("The new machine will be {name}."),
+        Some(lost) => format!("The new machine will be {name}, in the place of {lost}: {lost} is forgotten once {name} is there."),
+        None => format!("The new machine will be {name}."),
     };
     lines
         + &format!(

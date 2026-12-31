@@ -9,6 +9,7 @@ pub(crate) mod command;
 mod exchange;
 mod files;
 mod folder;
+mod forgetting;
 mod here;
 mod invitation;
 mod inviting;

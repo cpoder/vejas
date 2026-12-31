@@ -12,6 +12,10 @@ fn seen(answers: &str, streams: Option<&[&str]>) -> Seen {
         servers: all["servers"].as_array().unwrap().clone(),
         kept: all["kept"].as_array().unwrap().clone(),
         streams: streams.map(|names| names.iter().map(|name| name.to_string()).collect()),
+        // a durable that a machine that is up has, one that none has, a reader of the moment
+        consumers: [("ORDERS", "flow_ship"), ("ORDERS", all["alone"].as_str().unwrap_or("flow_ship")), ("ORDERS", "WsXly2qd")]
+            .map(|(stream, name)| (stream.to_string(), name.to_string()))
+            .into(),
     };
     let me = Machine { name: "m1".into(), address: "10.0.0.2".parse().unwrap() };
     let mut seen = Seen::of(&answers, &me, 3);
@@ -174,21 +178,28 @@ fn place(answers: &str, streams: Option<&[&str]>, instead: Option<&str>) -> Resu
 }
 
 #[test]
-fn a_new_machine_has_the_first_name_that_none_has() {
+fn a_new_machine_has_a_name_that_none_had() {
     // while the cluster is built the bus has no leader, or keeps nothing
     assert_eq!(place(state!("one"), None, None), Ok("m2 beside m1".into()));
     assert_eq!(place(state!("two-two-runtimes"), None, None), Ok("m3 beside m1 m2".into()));
     assert_eq!(place(state!("three"), Some(FOUR), None), Ok("m4 beside m1 m2 m3".into()));
     // a copy that is late stops none that comes besides
     assert_eq!(place(state!("catch-a"), Some(FOUR), None), Ok("m4 beside m1 m2 m3".into()));
+    // the highest number counts, and a name of another kind has none
+    for (names, new) in [(["m1", "m7", "north"], "m8"), (["m1", "m12", "m3"], "m13"), (["m1", "m-9", "m"], "m2"), (["m1", "m99999999999", "M8"], "m2")] {
+        let mut seen = seen(state!("three"), Some(FOUR));
+        seen.machines.iter_mut().zip(names).for_each(|(machine, name)| machine.name = name.into());
+        assert_eq!(seen.place(None).unwrap().name, new, "{names:?}");
+    }
 }
 
 #[test]
-fn a_new_machine_takes_the_place_of_one_that_is_lost() {
-    assert_eq!(place(state!("gone-10s"), Some(FOUR), Some("m3")), Ok("m3 beside m1 m2".into()));
+fn a_new_machine_takes_the_place_of_one_that_is_lost_under_a_name_of_its_own() {
+    assert_eq!(place(state!("gone-10s"), Some(FOUR), Some("m3")), Ok("m4 beside m1 m2".into()));
+    assert_eq!(place(&with_a_fourth(Some(true)).to_string(), Some(FOUR), Some("m3")), Ok("m5 beside m1 m2 m4".into()));
     // the stream whose only copy it had is said, and does not stop it
     let names = ["INVOICES", "KV_PRICES", "KV_STOCK", "LABELS", "ORDERS"];
-    assert_eq!(place(state!("hidden"), Some(&names), Some("m3")), Ok("m3 beside m1 m2".into()));
+    assert_eq!(place(state!("hidden"), Some(&names), Some("m3")), Ok("m4 beside m1 m2".into()));
     assert_eq!(seen(state!("hidden"), Some(&names)).hidden, Some(vec!["LABELS".to_string()]));
 }
 
@@ -201,7 +212,7 @@ fn a_machine_that_is_down_is_started_or_replaced_first() {
     );
     assert_eq!(
         place(state!("gone-10s"), Some(FOUR), Some("m2")).unwrap_err(),
-        "m2 is up, so its place is taken. If it is to be replaced, there first: `docker compose down`"
+        "m2 is up. If it is to be replaced, there first: `docker compose down`"
     );
     assert_eq!(
         place(state!("three"), Some(FOUR), Some("m7")).unwrap_err(),
@@ -215,6 +226,145 @@ fn a_machine_that_is_down_is_started_or_replaced_first() {
     // this machine's own server, from another's answers
     let here = place(&without(state!("three"), "m1"), Some(FOUR), None).unwrap_err();
     assert_eq!(here, "the server of this machine does not answer. Here: `docker compose up -d`, then invite");
+}
+
+/// What the servers of "gone-10s" say once a fourth machine is there: m3 is
+/// gone, m2 leads them. `counts`: it counts m4, which has all it decided or not.
+fn with_a_fourth(counts: Option<bool>) -> Value {
+    let mut all: Value = serde_json::from_str(state!("gone-10s")).unwrap();
+    all["servers"].as_array_mut().unwrap().push(serde_json::json!({"data": {"server_name": "m4", "host": "10.0.0.5"}}));
+    for kept in all["kept"].as_array_mut().unwrap() {
+        let meta = &mut kept["data"]["meta_cluster"];
+        meta["cluster_size"] = 4.into();
+        if let (Some(current), Some(others)) = (counts, meta["replicas"].as_array_mut()) {
+            others.push(serde_json::json!({"name": "m4", "current": current, "active": 500_000_000, "peer": peer_id("m4")}));
+        }
+    }
+    let m4 = serde_json::json!({"server": {"name": "m4"}, "data": {"meta_cluster": {"leader": "m2", "cluster_size": 4}}});
+    all["kept"].as_array_mut().unwrap().push(m4);
+    all
+}
+
+/// Change each group of `all`, the servers' own (`None`) or that of a stream,
+/// as each machine tells it.
+fn change(all: &mut Value, mut each: impl FnMut(&str, Option<&str>, &mut Value)) {
+    for kept in all["kept"].as_array_mut().unwrap() {
+        let teller = kept["server"]["name"].as_str().unwrap().to_string();
+        each(&teller, None, &mut kept["data"]["meta_cluster"]);
+        for account in kept["data"]["account_details"].as_array_mut().into_iter().flatten() {
+            for stream in account["stream_detail"].as_array_mut().unwrap() {
+                let name = stream["name"].as_str().unwrap().to_string();
+                each(&teller, Some(&name), stream);
+            }
+        }
+    }
+}
+
+fn leaving(all: &Value, name: &str, successor: Option<&str>) -> Leaving {
+    seen(&all.to_string(), Some(FOUR)).leaving(name, successor, &|_| false)
+}
+
+#[test]
+fn a_machine_that_is_lost_can_be_forgotten_once_three_others_are_up() {
+    let all = with_a_fourth(Some(true));
+    let can = Leaving::Can("LuIoXmBr".into());
+    assert_eq!(leaving(&all, "m3", None), can);
+    assert_eq!(leaving(&all, "m3", Some("m4")), can);
+    assert_eq!((leaving(&all, "m2", None), leaving(&all, "m7", None)), (Leaving::Up, Leaving::Unknown));
+    let seen_now = seen(&all.to_string(), Some(FOUR));
+    assert!(seen_now.said().ends_with("\nForget m3, if it is lost: `vejas-runtime cluster forget m3`.\n"), "{}", seen_now.said());
+    assert!(!seen_now.said().contains("--in-place-of"));
+    assert_eq!(seen_now.names(), "m1, m2, m3 and m4");
+    // the leader was started after m3 was gone: it knows it by its id alone
+    let mut unheard = all.clone();
+    change(&mut unheard, |_, _, group| {
+        for peer in group["replicas"].as_array_mut().into_iter().flatten().filter(|peer| peer["name"] == "m3") {
+            peer["name"] = "Server name unknown at this time (peerID: LuIoXmBr)".into();
+            peer["active"] = 0.into();
+        }
+    });
+    assert_eq!(leaving(&unheard, "m3", None), can);
+}
+
+/// Each copy that only the lost machine could complete keeps it, and so does
+/// each sign that it is there.
+#[test]
+fn a_machine_is_not_forgotten_while_it_can_be_needed() {
+    let of = |streams: bool, alter: &dyn Fn(&str, &mut Value)| {
+        let mut all = with_a_fourth(Some(true));
+        change(&mut all, |teller, stream, group| {
+            if stream.is_some() == streams && stream.is_none_or(|stream| stream == "ORDERS") {
+                alter(teller, group);
+            }
+        });
+        leaving(&all, "m3", None)
+    };
+    let not = |why: &str| Leaving::Not(why.into());
+    let first = "a new machine first, `vejas-runtime cluster invite --in-place-of m3`";
+    let three: Value = serde_json::from_str(state!("gone-10s")).unwrap();
+    assert_eq!(leaving(&three, "m3", None), not(&format!("three are to be up without m3, one for each copy of a stream, and 2 are: {first}")));
+    assert_eq!(
+        of(true, &|_, stream| stream["config"]["num_replicas"] = 5.into()),
+        not(&format!("five are to be up without m3, one for each copy of a stream, and 3 are: {first}"))
+    );
+    assert_eq!(
+        of(true, &|_, stream| stream["cluster"]["leader"] = Value::Null),
+        not("no copy leads ORDERS, and m3 may have it: ask again in a few seconds")
+    );
+    let late = |_: &str, stream: &mut Value| {
+        for peer in stream["cluster"]["replicas"].as_array_mut().unwrap() {
+            peer["current"] = false.into();
+        }
+    };
+    let Leaving::Not(why) = of(true, &late) else { panic!("a copy is late") };
+    assert!(why.ends_with(" still takes what the others have, and m3 may have it: ask again in a few seconds"), "{why}");
+    assert_eq!(of(false, &|_, meta| meta["leader"] = Value::Null), not("They are choosing a leader: ask again in a few seconds."));
+    let heard = |nanos: u64| {
+        of(false, &|_, meta| {
+            for peer in meta["replicas"].as_array_mut().into_iter().flatten().filter(|peer| peer["name"] == "m3") {
+                peer["active"] = nanos.into();
+            }
+        })
+    };
+    let just = "m3 was heard 2 s ago: ask again in a few seconds. If it is to go, there first: `docker compose down`";
+    assert_eq!(heard(2_000_000_000), not(just));
+    assert_eq!(heard(5_000_000_000), Leaving::Can("LuIoXmBr".into()));
+    let no_more = |_: &str, meta: &mut Value| {
+        if let Some(others) = meta["replicas"].as_array_mut() {
+            others.retain(|peer| peer["name"] != "m3");
+        }
+    };
+    assert_eq!(of(false, &no_more), not("the servers do not count m3 any more, and still name it for a copy: ask again in a few seconds"));
+    // its successor is among them first, with all that they decided
+    for counts in [None, Some(false)] {
+        assert_eq!(leaving(&with_a_fourth(counts), "m3", Some("m4")), not("the servers do not count m4 yet"));
+    }
+    assert_eq!(seen(&with_a_fourth(Some(true)).to_string(), None).leaving("m3", None, &|_| true), {
+        not("the bus did not give the list of its streams, and m3 may have it: ask again in a few seconds")
+    });
+}
+
+/// What the lost machine alone has a copy of goes with it only when a person
+/// has read its name.
+#[test]
+fn what_has_its_only_copy_on_a_lost_machine_is_named_first() {
+    let mut all = with_a_fourth(Some(true));
+    all["alone"] = "one5".into();
+    let names = ["INVOICES", "KV_PRICES", "KV_STOCK", "LABELS", "ORDERS"];
+    let seen = seen(&all.to_string(), Some(&names));
+    let only = ["LABELS".to_string(), "the consumer one5 of ORDERS".to_string()];
+    assert_eq!(seen.hidden, Some(only.to_vec()), "a reader of the moment is not among them");
+    let why = "LABELS and the consumer one5 of ORDERS have no copy on a machine that is up, and m3 may have the only one: \
+               if its disk can be read, start m3 again. If not, they begin again with nothing: \
+               `vejas-runtime cluster forget m3 --with-its-only-copies`";
+    assert_eq!(seen.leaving("m3", None, &|_| false), Leaving::Not(why.into()));
+    let one = "LABELS has no copy on a machine that is up, and m3 may have the only one: if its disk can be read, start m3 again. \
+               If not, it begins again with nothing: `vejas-runtime cluster forget m3 --with-its-only-copies`";
+    assert_eq!(seen.leaving("m3", None, &|kept| kept == only[1]), Leaving::Not(one.into()));
+    assert_eq!(seen.leaving("m3", None, &|kept| only.iter().any(|said| said == kept)), Leaving::Can("LuIoXmBr".into()));
+    assert!(seen.said().contains("\nthe consumer one5 of ORDERS has no copy on a machine that is up: it waits.\n"), "{}", seen.said());
+    let moment = ["WsXly2qd", "6xjK3Z6w", "invoices", "Invoices", "one5", "flow_copy", "wsXly2qdZ"].map(of_the_moment);
+    assert_eq!(moment, [true, true, false, false, false, false, false]);
 }
 
 /// An empty machine has a vote: it comes once the others have everything.

@@ -164,6 +164,9 @@ fn init_writes_the_folder_of_a_machine() {
     assert!(text("machine/nats.conf").contains(&format!("password: \"{join}\"")));
     let owner = std::os::unix::fs::MetadataExt::uid(&fs::metadata(&first.dir).unwrap());
     assert!(text(".env").contains(&format!("\nOWNER={owner}:")));
+    // a machine is forgotten by the others
+    let why = Forget { name: "m1".into(), dir: first.dir.clone(), only_copies: true }.run().unwrap_err();
+    assert_eq!(why, "m1 is the machine of this folder. `docker compose down` here, then `vejas-runtime cluster forget m1` on another one");
     // a second time, the folder is a machine's
     let again = first.run().unwrap_err();
     assert_eq!(again, format!("{} is a machine's already, it has `cluster.json`: give another one with --dir", first.dir.display()));
@@ -188,6 +191,15 @@ fn status_takes_the_folder() {
     assert_eq!(status(&["status", "--dir", "/srv/m1"]), Ok(Asked::Status("/srv/m1".into())));
     assert!(status(&["status", "m2"]).unwrap_err().contains("one argument too many"));
     assert!(status(&["stat"]).unwrap_err().contains("status"));
+}
+
+#[test]
+fn forget_takes_a_name_the_folder_and_a_switch() {
+    let forget = |name: &str, dir: &str, only_copies: bool| Ok(Asked::Forget(Forget { name: name.into(), dir: dir.into(), only_copies }));
+    assert_eq!(asks(&["forget", "m2"]), forget("m2", ".", false));
+    assert_eq!(asks(&["forget", "--dir", "/srv/m1", "m2", "--with-its-only-copies"]), forget("m2", "/srv/m1", true));
+    assert_eq!(asks(&["forget"]), Err("an argument is missing: the command is `vejas-runtime cluster forget <name>`".into()));
+    assert_eq!(asks(&["forget", "m2", "--with-its-only-copie"]), Err("`--with-its-only-copie` is no option of `cluster forget`; did you mean `--with-its-only-copies`?".into()));
 }
 
 #[test]

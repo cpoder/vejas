@@ -13,6 +13,7 @@ use base64::Engine as _;
 
 use super::asking;
 use super::folder::{is_a_name, Cluster, Machine, Passwords, Ports, EMPTY, SETTINGS_FILE, TOP};
+use super::forgetting::Forget;
 use super::here::{self, New};
 use super::invitation::HEAD;
 use super::inviting::Invite;
@@ -29,6 +30,8 @@ pub(crate) enum Asked {
     Join(Join),
     /// How the cluster of a machine's folder is.
     Status(PathBuf),
+    /// A machine that will not come back.
+    Forget(Forget),
     Help,
 }
 
@@ -63,6 +66,7 @@ struct Choice {
 }
 
 const PUBLIC: &str = "--clear-on-a-public-network";
+const ONLY_COPIES: &str = "--with-its-only-copies";
 /// The argument of `join`: what is given to it is never quoted.
 const INVITATION: &str = "<invitation>";
 
@@ -126,6 +130,18 @@ const TABLE: &[Row] = &[Row {
     does: "says how the cluster is, from the folder of one of its machines",
     options: &[Choice { name: "--dir", value: Some(("<dir>", ".")), does: "the folder" }],
     of: |given| Ok(Asked::Status(given.dir())),
+}, Row {
+    name: "forget",
+    argument: Some("<name>"),
+    does: "has the servers forget a machine that will not come back",
+    options: &[
+        Choice { name: ONLY_COPIES, value: None, does: "what it alone has a copy of begins again with nothing" },
+        Choice { name: "--dir", value: Some(("<dir>", ".")), does: "the folder of another machine" },
+    ],
+    of: |given| {
+        let name = given.argument.to_string_lossy().into_owned();
+        Ok(Asked::Forget(Forget { name, dir: given.dir(), only_copies: given.options.contains_key(ONLY_COPIES) }))
+    },
 }];
 
 /// What a command was given: its argument, and the value of each option, the
@@ -299,6 +315,7 @@ impl Asked {
                 join.run()
             }
             Asked::Status(dir) => asking::status(&dir),
+            Asked::Forget(forget) => forget.run(),
             Asked::Help => {
                 print!("{}", usage());
                 Ok(0)
