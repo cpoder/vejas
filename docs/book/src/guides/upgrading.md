@@ -247,6 +247,7 @@ A deploy that starts the new runtime while the former one still runs takes
    from where the new release had stopped, and reads again what 0.10.0 read; a
    rule raises a second time the alerts of what it reads again.
 
+### Tools that only read
 
 A call over `/mcp` of a [flow's tool that only
 reads](../concepts/agents-mcp.md#a-call-of-a-tool-that-reads) runs it and
