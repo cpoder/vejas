@@ -710,3 +710,52 @@ fn one_route_has_one_flow() {
     assert!(responses["200"].is_null() && !responses["202"].is_null(), "{responses}");
     let _ = fs::remove_dir_all(&root);
 }
+
+/// The description of the API lists what each flow answers: the statuses its
+/// `respond`s write, wherever they are, and `default` for one it computes.
+#[test]
+fn openapi_lists_the_statuses_a_flow_answers() {
+    let root = std::env::temp_dir().join(format!("vejas-statuses-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("flows")).unwrap();
+    let write = |name: &str, code: &str| fs::write(root.join(format!("flows/{name}.vjs")), code).unwrap();
+    write(
+        "written",
+        "api \"POST /written\"\nAPI_RESPONSE = {id: \"string\"}\nif event.a:\n    respond 404, {}\nelse:\n    for x in event.xs:\n        respond 500, {}\n    end\n    try:\n        respond 201, {}\n    catch e:\n        respond 400, {}\n    end\nend\nif event.b:\n    respond 299, {}\nend\n",
+    );
+    write("computed", "api \"GET /computed\"\nif event.a:\n    respond event.status, {}\nelse:\n    respond 409, {}\nend\n");
+    write("both", "api \"GET /both\"\nif event.a:\n    respond event.status, {}\nelse:\n    respond 200, {}\nend\n");
+    let doc = openapi_json(&root, None).unwrap();
+    let said = |path: &str, method: &str| {
+        let responses = doc["paths"][path][method]["responses"].as_object().unwrap();
+        responses
+            .iter()
+            .map(|(status, r)| (status.clone(), r["description"].as_str().unwrap().to_string(), !r["content"].is_null()))
+            .collect::<Vec<_>>()
+    };
+    let row = |status: &str, description: &str, typed: bool| (status.to_string(), description.to_string(), typed);
+    assert_eq!(
+        said("/written", "post"),
+        [
+            row("201", "Created", true),
+            row("299", "Unknown", false),
+            row("400", "Bad Request, or the body is not JSON", false),
+            row("404", "Not Found", false),
+            row("500", "Internal Server Error, or flow error", false),
+        ]
+    );
+    assert_eq!(
+        said("/computed", "get"),
+        [
+            row("400", "The body is not JSON", false),
+            row("409", "Conflict", false),
+            row("500", "Flow error", false),
+            row("default", "The status that the flow computes", true),
+        ]
+    );
+    assert_eq!(said("/both", "get")[0], row("200", "OK", true));
+    assert_eq!(said("/both", "get")[3], row("default", "The status that the flow computes", false));
+    let typed = &doc["paths"]["/written"]["post"]["responses"]["201"]["content"]["application/json"]["schema"];
+    assert_eq!(typed["properties"]["id"]["type"], "string", "{typed}");
+    let _ = fs::remove_dir_all(&root);
+}

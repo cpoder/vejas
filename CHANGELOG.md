@@ -46,6 +46,13 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   A change of those authorities reaches the connections that are open, and the
   log and `/metrics` say when the served certificate ends.
 
+### Changed
+
+- **The API's description lists the statuses that a flow answers**: those its
+  `respond`s write, with their usual reasons, and `default` where one is
+  computed. `API_RESPONSE` types the lowest of the 2xx, else what is computed.
+  A client generated from the description sees these statuses.
+
 ### Fixed
 
 - **A source whose file is renamed goes on where it stopped**: the offsets and
@@ -73,12 +80,22 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - A replayed letter is deleted without the server writing over it first, and a
   replay of many letters is far quicker. A letter discarded one by one is
   still written over.
+- **A replay waits for a unit that was just loaded** to say which subjects it
+  reads, five seconds at most for the whole request. Past that the letter
+  stays, and the answer says to replay it again in a moment.
 - `kafka-in` says where it starts at a first start on a topic, and `mqtt-in`
   says when the broker has no session for it.
 - A run of a rule whose alerts the bus did not confirm counts in
   `vejas_events_processed_total{result="error"}`, and `GET /drivers` and the
   tool `vejas_drivers` list `http-rpc`.
 - A reload takes a file whose text changed, whatever its time.
+- **The start refuses a `VEJAS_SUBJECT_ROOT` that cannot begin a subject**
+  (white space, `*`, `>`, an empty token, a `$` at its beginning) and says why.
+  A root of several tokens, such as `acme.prod`, is taken.
+- **The MQ and RabbitMQ bridges refuse their own numbers at the start**:
+  `VEJAS_AMQP_WAIT_SECS`, `VEJAS_MQ_WAIT_SECS` and, for RabbitMQ,
+  `VEJAS_STOP_SECS` take what the page of the variables says, and any other
+  value stops the bridge with the variable's name.
 - **A unit that is behind is said, with or without a limit on the stream.**
   `/topology` has `waits_since` and `waiting_messages` for each unit that reads
   the bus, `/metrics` has `vejas_unit_oldest_waiting_seconds` and

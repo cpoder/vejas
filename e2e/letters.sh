@@ -92,6 +92,19 @@ OUT=""; for _ in $(seq 1 50); do OUT=$(last VEJAS vx.once.out.north-east); [ -n 
 echo "$OUT" | matches -F '"was":"ext-1"' && ok "under the id the message came with" || ko "got: $OUT"
 [ -z "$(letters once)" ] && ok "and no letter is left" || ko "letters: $(letters once)"
 
+echo "── a replay as soon as a unit's source has changed"
+pick moved zone; reload
+for _ in $(seq 1 100); do nats -s $URL consumer info VEJAS flow_moved > /dev/null 2>&1 && break; sleep 0.1; done
+nats -s $URL pub vx.moved.in '{"n":1,"zone":"north east"}' > /dev/null 2>&1
+waits_for moved 1 || ko "no letter for moved"
+SEQ=$(seq_of moved)
+sed -i 's/"vx.moved.in"/"vx.moved.new"/' "$R/flows/moved.vjs"
+# no pause: the reload has answered, the unit may not have started yet
+post /reload '{}' > /dev/null
+REPLY=$(post /dlq/replay "{\"seq\":$SEQ}")
+echo "$REPLY" | matches -E 'no longer reads vx.moved.in|has just been loaded' && ok "the letter is not sent where nothing reads" || ko "answer: $REPLY"
+[ -n "$(letters moved)" ] && ok "and it is still there" || ko "the letter is gone"
+
 echo "── two replays of one letter at once"
 nats -s $URL pub vx.two.in '{"n":1,"zone":"north east"}' > /dev/null 2>&1
 waits_for two 1 || ko "no letter for two"

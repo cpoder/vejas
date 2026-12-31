@@ -632,6 +632,9 @@ fn source(cfg: &Config, mqi: Mqi, js: &bus::JetStream) -> Result<(), String> {
     }
 }
 
+/// The numbers of the table that this bridge reads itself.
+const OWN_NUMBERS: [&str; 1] = ["VEJAS_MQ_WAIT_SECS"];
+
 fn main() {
     // before the first line: no password is written
     let nats_url = vejas_connector::bus_url!();
@@ -649,8 +652,8 @@ fn main() {
         eprintln!("[vejas-mq] {why}");
         std::process::exit(2);
     }
-    // the numbers that the kit reads, within their bounds
-    if let Err(why) = vejas_connector::environment::check() {
+    // the numbers that are read, within their bounds
+    if let Err(why) = vejas_connector::environment::check_with(&OWN_NUMBERS) {
         eprintln!("[vejas-mq] {why}");
         std::process::exit(2);
     }
@@ -695,6 +698,15 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::rc::Rc;
+
+    #[test]
+    fn every_number_read_here_is_refused_at_the_start() {
+        let code = include_str!("main.rs").split("mod tests {").next().unwrap();
+        let read = code.split("environment::number(\"").skip(1).filter_map(|after| after.split('"').next());
+        for name in read {
+            assert!(OWN_NUMBERS.contains(&name), "{name}");
+        }
+    }
 
     /// A buffer the tests' gets take every message in.
     const ROOM: usize = 1 << 20;
