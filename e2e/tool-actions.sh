@@ -35,6 +35,8 @@ service person person $'READS = true\n'
 service unsaid unsaid ''
 service count count $'READS = true\n'
 service slow slow $'READS = true\n'
+printf 'driver "http-rpc"\nMETHOD = "GET"\nREADS = true\nURL = "http://127.0.0.1:%s/plain/{id}"\n' \
+  "$API_PORT" > "$R/services/plain.vjs"
 printf 'out = event.v\n' > "$R/services/shape.vjs"
 tool look 'o = invoke person(id: 1)
 respond 200, {name: o.body.name, echo: o.body.echo, mine: secret("sys/key")}'
@@ -48,6 +50,8 @@ respond 200, {}'
 tool held 'a = invoke slow(id: 1)
 o = invoke shape(v: a.body.name)
 respond 200, {v: o.out}'
+tool keyless 'o = invoke plain(id: 1)
+respond 200, {name: o.body.name}'
 tool acts 'emit "vx.tools.acted", {id: 1}'
 
 # The stand-in system: one line per call, its path and its Authorization. It
@@ -167,6 +171,14 @@ got=$(mcp flow_look -H "Authorization: Bearer $AGENT" | said)
 echo "$got" | matches -F 'the trace record is off (VEJAS_TRACES)' && echo "$got" | matches -x error \
   && ok "the call is refused, and says why" || ko "$got"
 [ "$(asked person)" = "$before" ] && ok "and the system is not asked" || ko "the system was asked"
+stop
+
+echo "── while a secret of the workspace is not read, nothing is called"
+start VAULT_ADDR=http://127.0.0.1:9 VAULT_TOKEN=none
+got=$(mcp flow_keyless | said)
+echo "$got" | matches -F 'the secret store has not answered yet' && echo "$got" | matches -x error \
+  && ok "the call is refused, and says why" || ko "$got"
+[ "$(asked plain)" = 0 ] && ok "and the system is not asked" || ko "the system was asked"
 stop
 
 [ $fail -eq 0 ] && echo "TOOL ACTIONS HOLD" || echo "TOOL ACTIONS REGRESSION — do not ship"
