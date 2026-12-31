@@ -552,6 +552,7 @@ its URL names are its own.
 | `METHOD` | a text | `GET` | the method of the request |
 | `URL` | a text | needed | the URL, each {name} an argument of the call or a setting |
 | `HEADERS` | a map of texts, numbers and booleans |  | the headers of the request: credentials go here, with secret() |
+| `READS` | true or false | `false` | true: the call changes nothing at its system; METHOD is then GET or HEAD |
 | `TIMEOUT_MS` | a whole number, 1 to 86400000 | `10000` | how long a call waits for its answer |
 | `ANSWERS` | a list of statuses, 100 to 599 |  | the statuses that are an answer; 200 to 299 when unset |
 | `RETRY_ON` | a list of statuses, 100 to 599 |  | the statuses a later delivery may pass, in place of 401, 407, 429 and 500 and over |

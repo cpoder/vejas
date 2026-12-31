@@ -29,6 +29,13 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   a wrong file as refused. See
   [who may call](https://vejas.dev/docs/guides/expose-an-api.html#who-may-call)
   and ADR-0049.
+- **The runtime says whether a tool only reads** (ADR-0045).
+  `vejas-runtime check` prints a line for each flow's tool, `tools/list` gives
+  `annotations.readOnlyHint`, and a service of `http-rpc` that says
+  `READS = true` (with `METHOD` `"GET"` or `"HEAD"`) has `reads: true` in
+  `/topology` and a mark on its page in the panel. A tool runs as before. A
+  declaration that already sets a name `READS` of its own now sets this
+  setting.
 
 ### Fixed
 

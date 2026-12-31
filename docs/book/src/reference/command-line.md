@@ -45,6 +45,9 @@ flows/orders.vjs:4: unexpected RParen in expression
 12 files read, 2 refused
 ```
 
+After the problems, each [tool](../concepts/agents-mcp.md#tools-that-only-read)
+has a line: `tool flow_order: reads`, or `tool flow_close: acts:` and why.
+
 Each problem is a line, `<file>:<line>: <reason>`, with no line number when
 the reason has none. The last line counts the files read and those refused.
 Warnings go to stderr. It ends with 0 when nothing is refused, 1 when a file

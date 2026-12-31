@@ -52,6 +52,10 @@ is no tool. A name is unique, even to a client that ignores case: when two
 files give the same name, or two that differ only in case, neither is
 served. The runtime says why at start, and so does a call of the name.
 
+`tools/list` marks each of them with `annotations.readOnlyHint`: true when its
+code and every service it can call only read
+([tools that only read](../concepts/agents-mcp.md#tools-that-only-read)).
+
 `vejas_new_flow` and `vejas_new_connector` are listed only where an agent CLI
 is installed (`VEJAS_AGENT_CMD`). The program has 5 minutes to answer: past
 them it is stopped with all it started, and the tool's error says so.

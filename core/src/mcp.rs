@@ -140,14 +140,20 @@ pub(crate) fn mcp_tools(root: &Path, governed: bool) -> Result<Value, String> {
         .filter(|t| !governed || t["name"].as_str().and_then(agent_door) == Some(AgentDoor::Serves))
         .collect();
     // flow-as-tool: dynamic tools declared by `tool "..."` in a flow/service
-    for (name, _file, desc) in tool_flows(root)? {
+    for (name, file, desc) in tool_flows(root)? {
         tools.push(json!({
             "name": name,
             "description": desc,
             "inputSchema": {"type": "object", "description": "the input event for this flow"},
+            "annotations": {"readOnlyHint": only_reads(root, Path::new(&file))},
         }));
     }
     Ok(Value::Array(tools))
+}
+
+/// Whether the tool at `path`, as it runs now, changes nothing (ADR-0045).
+fn only_reads(root: &Path, path: &Path) -> bool {
+    versions::running(root, path).is_ok_and(|tool| tool_reach::reach(root, path, &tool.src).1 == tool_reach::Reach::Reads)
 }
 
 /// The tools the runtime itself serves over MCP. `with_agent` adds those that
