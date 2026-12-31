@@ -232,17 +232,19 @@ the answers within the barrier's wait. Which subjects a stream stores, the bus
 knows from the account's list of streams (`$JS.API.STREAM.LIST`): read when a
 unit starts, before its first message, read again every 30 s in the background
 so that no batch waits for it, and told at once of a stream the runtime makes.
-A stream that stores without answering (`no_ack`) is left out: its subjects keep
-the barrier. Without the permission to list them, the subjects under the root
+The subjects of a stream that stores without answering (`no_ack`) keep the
+barrier. Without the permission to list them, the subjects under the root
 are taken for the ones `VEJAS` stores, as the first version of this amendment
-did for every subject. An answer that is an error, or no stream for the subject,
+did for every subject, and so are those that no stream stores as long as `VEJAS`
+is not among those listed: an `api` flow can publish before it is made, or where
+it cannot be made. An answer that is an error, or no stream for the subject,
 refuses that emit: its run fails as a run that errs does, and the other runs of
 the batch stand (`Batch::confirm_each`). A message over the server's or the
 stream's size limit, headers over the stream's, or a sealed stream, is a refusal
 no later try changes (`Refused::lasting`, by the server's error code): the run's
 message is a dead letter at its first delivery, and an `api` flow answers 500,
 not 503. A full stream, account or disk may clear, and is no such refusal. No
-answer in time fails the batch as the barrier did. Emits no stream stores keep the barrier. A
+answer in time fails the batch as the barrier did. The other emits keep the barrier. A
 service that answers on a stream's subject before the stream does counts as
 read, as before; nothing in the repo does that.
 

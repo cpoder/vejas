@@ -145,6 +145,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `vejas_events_processed_total{result="error"}`, and `GET /drivers` and the
   tool `vejas_drivers` list `http-rpc`.
 - A reload takes a file whose text changed, whatever its time.
+- **An `api` flow's first requests find the stream made.** In a project with
+  no unit that makes it, the first request does, and those that come meanwhile
+  wait for it. As long as the stream cannot be made, a request whose flow
+  emits is answered 503, to be sent again.
 - **The start refuses a `VEJAS_SUBJECT_ROOT` that cannot begin a subject**
   (white space, `*`, `>`, an empty token, a `$` at its beginning) and says why.
   A root of several tokens, such as `acme.prod`, is taken.
