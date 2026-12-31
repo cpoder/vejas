@@ -6,6 +6,8 @@
 
 mod asking;
 pub(crate) mod command;
+mod exchange;
+mod files;
 mod folder;
 mod here;
 mod invitation;

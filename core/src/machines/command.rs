@@ -9,10 +9,9 @@ use std::path::PathBuf;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use ring::rand::{SecureRandom as _, SystemRandom};
 
 use super::asking;
-use super::folder::{Cluster, Machine, Passwords, Ports, EMPTY, SETTINGS_FILE};
+use super::folder::{is_a_name, Cluster, Machine, Passwords, Ports, EMPTY, SETTINGS_FILE, TOP};
 use super::here::{self, New};
 use crate::command_line::meant;
 
@@ -229,15 +228,24 @@ impl Asked {
 impl Init {
     fn run(&self) -> Result<i32, String> {
         self.may_be()?;
-        let new = New::begin(&self.dir)?;
-        here::can_listen(self.address, self.ports)?;
+        let new = New::begin(&self.dir, &TOP)?;
+        let Ports { bus, routes, http } = self.ports;
+        here::can_listen(
+            self.address,
+            &[
+                (bus, ", or give another port with --bus-port"),
+                (routes, ", or give another port with --route-port"),
+                (http, ", or give another port with --http-port"),
+            ],
+        )?;
         let cluster = Cluster {
             name: self.name.clone(),
             ports: self.ports,
-            passwords: Passwords { vejas: random::<32>()?, sys: random::<32>()?, route: random::<32>()?, join: random::<16>()? },
+            passwords: Passwords { vejas: secret::<32>()?, sys: secret::<32>()?, route: secret::<32>()?, join: secret::<16>()? },
+            public: self.public,
         };
         let first = Machine { name: "m1".into(), address: self.address };
-        let (write, read) = (random::<32>()?, random::<32>()?);
+        let (write, read) = (secret::<32>()?, secret::<32>()?);
         for file in cluster.files(&write, &read).iter().chain(&cluster.files_of(&first, &[], new.owner()?)) {
             new.write(file.path, file.mode, file.text.as_bytes())?;
         }
@@ -252,16 +260,13 @@ impl Init {
     /// Whether the machine may be a cluster's: its address, the name, the ports.
     fn may_be(&self) -> Result<(), String> {
         let Init { address, name, ports, .. } = self;
-        let of_a_name = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
-        if name.is_empty() || name.len() > 64 || !name.chars().all(of_a_name) {
+        if !is_a_name(name) {
             return Err(format!("`{name}` cannot name a cluster: a name has letters, digits, `-`, `_` and `.`, 64 at most"));
         }
         if ports.bus == ports.routes || ports.bus == ports.http || ports.routes == ports.http {
             return Err(format!("the bus, its servers and the runtime each have a port of their own, not {}, {} and {}", ports.bus, ports.routes, ports.http));
         }
-        if address.is_unspecified() || address.is_multicast() {
-            return Err(format!("{address} is not the address of one machine: give the one that the others reach this one at"));
-        }
+        here::of_one_machine(*address)?;
         if !self.public && !here::private(*address) {
             return Err(format!(
                 "{address} is not an address of a private network, and the machines of a cluster speak to each other in clear. \
@@ -301,10 +306,8 @@ impl Init {
 
 /// `N` random bytes, as a text that a URL, a shell and the server's
 /// configuration all take as it is.
-fn random<const N: usize>() -> Result<String, String> {
-    let mut bytes = [0; N];
-    SystemRandom::new().fill(&mut bytes).map_err(|_| "this machine gives no random bytes")?;
-    Ok(URL_SAFE_NO_PAD.encode(bytes))
+fn secret<const N: usize>() -> Result<String, String> {
+    Ok(URL_SAFE_NO_PAD.encode(here::random::<N>()?))
 }
 
 #[cfg(test)]

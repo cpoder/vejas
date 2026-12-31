@@ -1,13 +1,31 @@
 //! What a command of the cluster does to the machine that it runs on: it looks
 //! whether its address and its ports can serve, and puts a folder in place.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{ErrorKind, Write as _};
 use std::net::{IpAddr, SocketAddr, TcpListener};
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use super::folder::{Ports, CLUSTER_FILE, MACHINE_FOLDER, TOP, WORKSPACE_FOLDER};
+use ring::rand::{SecureRandom as _, SystemRandom};
+
+use super::folder::{CLUSTER_FILE, MACHINE_FOLDER, TOP, WORKSPACE_FOLDER};
+
+/// `N` bytes that nobody can guess.
+pub(crate) fn random<const N: usize>() -> Result<[u8; N], String> {
+    let mut bytes = [0; N];
+    SystemRandom::new().fill(&mut bytes).map_err(|_| "this machine gives no random bytes")?;
+    Ok(bytes)
+}
+
+/// Whether `address` can be that of a machine: the wildcard and the groups are
+/// refused.
+pub(crate) fn of_one_machine(address: IpAddr) -> Result<(), String> {
+    match address.is_unspecified() || address.is_multicast() {
+        true => Err(format!("{address} is not the address of one machine: give the one that the others reach this one at")),
+        false => Ok(()),
+    }
+}
 
 /// Whether `address` is one that the internet does not reach: the private
 /// networks, those of a provider or of a VPN (100.64/10), the machine itself.
@@ -25,18 +43,17 @@ pub(crate) fn private(address: IpAddr) -> bool {
 }
 
 /// Listen on each port of `address` for a moment: the error says which one
-/// cannot be, and with which option another is given.
-pub(crate) fn can_listen(address: IpAddr, ports: Ports) -> Result<(), String> {
+/// cannot be. Beside each port, what a person can do besides stopping the
+/// program that has it.
+pub(crate) fn can_listen(address: IpAddr, ports: &[(u16, &str)]) -> Result<(), String> {
     let mut held = Vec::new();
-    for (port, option) in [(ports.bus, "--bus-port"), (ports.routes, "--route-port"), (ports.http, "--http-port")] {
+    for &(port, otherwise) in ports {
         let at = SocketAddr::new(address, port);
         held.push(TcpListener::bind(at).map_err(|e| match e.kind() {
             ErrorKind::AddrNotAvailable => format!(
                 "{address} is not an address of this machine: `ip address` lists them. A container needs `--network host`"
             ),
-            ErrorKind::AddrInUse => {
-                format!("a program listens on {at} already: stop it, or give another port with {option}")
-            }
+            ErrorKind::AddrInUse => format!("a program listens on {at} already: stop it{otherwise}"),
             _ => format!("{at} cannot be listened on: {e}"),
         })?);
     }
@@ -57,18 +74,29 @@ pub(crate) struct New {
 /// Its name in the folder. What a command that was cut has left there is
 /// written again from nothing.
 const NEW: &str = ".cluster.new";
+/// Its name once it has everything. From there on, what a command that is cut
+/// has not moved yet is moved by the next one ([`New::begin`]).
+const WHOLE: &str = ".cluster.whole";
 
 impl New {
     /// Begin a folder in `dir`, which is made when it is not there. It is
-    /// refused when it has a file that a machine's folder has: nothing that is
-    /// there is written over.
-    pub(crate) fn begin(dir: &Path) -> Result<New, String> {
+    /// refused when it has one of the names that it is to be `given`: nothing
+    /// that is there is written over.
+    pub(crate) fn begin(dir: &Path, given: &[&str]) -> Result<New, String> {
         let shown = shown(dir);
+        if there(&dir.join(WHOLE)) {
+            moved(&dir.join(WHOLE), dir)?;
+            return Err(format!(
+                "a command that was cut had the files of a machine ready in {shown}: they are in place now. \
+                 Next, in that folder: docker compose up -d"
+            ));
+        }
         if let Some(name) = [CLUSTER_FILE, MACHINE_FOLDER].iter().find(|name| there(&dir.join(name))) {
             return Err(format!("{shown} is a machine's already, it has `{name}`: give another one with --dir"));
         }
-        if let Some(name) = TOP.iter().find(|name| there(&dir.join(name))) {
-            return Err(format!("{shown} has a file `{name}`, which stays as it is: give another one with --dir"));
+        if let Some(name) = given.iter().find(|name| there(&dir.join(name))) {
+            let kind = if *name == WORKSPACE_FOLDER { "folder" } else { "file" };
+            return Err(format!("{shown} has a {kind} `{name}`, which stays as it is: give another one with --dir"));
         }
         let made = !there(dir);
         let failed = |e: std::io::Error| format!("{shown} cannot be written in: {e}");
@@ -94,47 +122,87 @@ impl New {
         folder(&self.new.join(path), mode).map_err(|e| self.not_written(path, e))
     }
 
-    /// Write a file, which has its `mode` from the moment it is made.
+    /// Write a file, which has its `mode` from the moment it is made, less what
+    /// the umask takes.
     pub(crate) fn write(&self, path: &str, mode: u32, bytes: &[u8]) -> Result<(), String> {
         if let Some((folder, _)) = path.rsplit_once('/') {
             self.make(folder)?;
         }
         let write = || {
             let mut file = OpenOptions::new().write(true).create_new(true).mode(mode).open(self.new.join(path))?;
-            file.write_all(bytes)?;
-            file.sync_all()
+            file.write_all(bytes)
         };
         write().map_err(|e| self.not_written(path, e))
     }
 
+    /// Give the file or the folder at `path` this `mode`, whatever the umask.
+    pub(crate) fn allow(&self, path: &str, mode: u32) -> Result<(), String> {
+        fs::set_permissions(self.new.join(path), Permissions::from_mode(mode)).map_err(|e| self.not_written(path, e))
+    }
+
     fn not_written(&self, path: &str, e: std::io::Error) -> String {
-        format!("{} cannot be written, so nothing is: {e}", self.dir.join(path).display())
+        not_written(&self.dir.join(path), &e)
     }
 
     /// Move everything to where it goes. A `workspace/` that is there stays as
-    /// it is: gives whether one was. The file that says a machine is here comes
-    /// last.
+    /// it is: gives whether one was. Cut at any moment, it leaves nothing in
+    /// place, or what the next command in this folder ends.
     pub(crate) fn in_place(self) -> Result<bool, String> {
-        let mut moved: Vec<PathBuf> = Vec::new();
-        let mut kept = false;
-        for name in TOP.into_iter().chain([WORKSPACE_FOLDER, MACHINE_FOLDER, CLUSTER_FILE]) {
-            let (from, to) = (self.new.join(name), self.dir.join(name));
-            if name == WORKSPACE_FOLDER && there(&to) {
+        synced(&self.new).map_err(|e| self.not_written("", e))?;
+        let whole = self.dir.join(WHOLE);
+        fs::rename(&self.new, &whole).map_err(|e| self.not_written("", e))?;
+        moved(&whole, &self.dir).inspect_err(|_| {
+            let _ = fs::rename(&whole, &self.new);
+        })
+    }
+}
+
+/// Move what the folder `whole` has to its place in `dir`; gives whether a
+/// `workspace/` was there, which stays as it is. The file that says a machine is
+/// here comes last. What cannot be moved undoes the rest.
+fn moved(whole: &Path, dir: &Path) -> Result<bool, String> {
+    let (mut done, mut kept) = (Vec::new(), false);
+    for name in TOP.into_iter().chain([WORKSPACE_FOLDER, MACHINE_FOLDER, CLUSTER_FILE]) {
+        let (from, to) = (whole.join(name), dir.join(name));
+        match (there(&from), there(&to)) {
+            // a command that was cut had moved it
+            (false, _) => continue,
+            (true, true) if name == WORKSPACE_FOLDER => {
                 kept = true;
                 continue;
             }
-            if let Err(e) = fs::rename(&from, &to) {
-                for path in moved {
-                    let _ = if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
-                }
-                return Err(self.not_written(name, e));
-            }
-            moved.push(to);
+            _ => {}
         }
-        // the names are on the disk too before the command says so
-        File::open(&self.dir).and_then(|dir| dir.sync_all()).map_err(|e| format!("{}: {e}", shown(&self.dir)))?;
-        Ok(kept)
+        let moved = if there(&to) { Err(ErrorKind::AlreadyExists.into()) } else { fs::rename(&from, &to) };
+        if let Err(e) = moved {
+            for name in done.into_iter().rev() {
+                let _ = fs::rename(dir.join(name), whole.join(name));
+            }
+            return Err(not_written(&to, &e));
+        }
+        done.push(name);
     }
+    // the names are on the disk too before the command says so
+    File::open(dir).and_then(|dir| dir.sync_all()).map_err(|e| format!("{}: {e}", shown(dir)))?;
+    let _ = fs::remove_dir_all(whole);
+    Ok(kept)
+}
+
+/// All that the folder `path` has is on the disk. The files are synced once
+/// they are all written: one at a time, a workspace of thousands takes minutes.
+fn synced(path: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        match entry.file_type()?.is_dir() {
+            true => synced(&entry.path())?,
+            false => File::open(entry.path())?.sync_all()?,
+        }
+    }
+    File::open(path)?.sync_all()
+}
+
+fn not_written(path: &Path, e: &std::io::Error) -> String {
+    format!("{} cannot be written, so nothing is: {e}", path.display())
 }
 
 impl Drop for New {
