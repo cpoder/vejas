@@ -46,6 +46,13 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   A change of those authorities reaches the connections that are open, and the
   log and `/metrics` say when the served certificate ends.
 
+### Changed
+
+- **The API's description lists the statuses that a flow answers**: those its
+  `respond`s write, with their usual reasons, and `default` where one is
+  computed. `API_RESPONSE` types the lowest of the 2xx, else what is computed.
+  A client generated from the description sees these statuses.
+
 ### Fixed
 
 - **A source whose file is renamed goes on where it stopped**: the offsets and

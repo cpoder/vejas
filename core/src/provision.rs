@@ -42,7 +42,7 @@ Exposing a flow (instead of, or besides, `source`):
   api "POST /orders"                 <- expose the flow as a SYNCHRONOUS HTTP endpoint under /api (POST /api/orders)
   api "GET /orders/{id}"             <- a REST resource = several flows, ONE per verb; {path params} become variables (here `id`)
   API_REQUEST = {customer: "string", total: "number"}   <- optional: typed request schema for the generated OpenAPI
-  API_RESPONSE = {id: "string", status: "string"}       <- optional: typed 200 response schema
+  API_RESPONSE = {id: "string", status: "string"}       <- optional: typed 2xx response schema
   respond 201, {id: id, status: "created"}   <- the SYNCHRONOUS HTTP response (status code + JSON body); `emit` still fires bus side-effects. It does not end the run: write a guard with `else`
 
 Rules:
