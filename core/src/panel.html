@@ -389,11 +389,12 @@
   .fx-n, .fx-b > div, .went-l, .fx-h.one { white-space: pre-wrap; overflow-wrap: anywhere; direction: ltr;
                                           unicode-bidi: bidi-override; }
   .fx-after { margin: 8px 0 0; color: var(--ink2); }
-  .went .went { margin: 6px 0 0 12px; }
+  /* a part's title and its lines start on the effects' second column, the
+     fold's marker hanging left of it */
+  .went > .went, .went > .went-plain, .act-full { margin: 6px 0 0 124px; }
+  .went > .went > summary { list-style-position: outside; }
   .went-l, .went-t { font: 12.5px/1.6 var(--mono); }
   .went-t { margin: 4px 0 0; color: var(--ink2); font-weight: 600; }
-  .went > .went-t, .went > .went-plain { margin-left: 12px; }
-  .act-full { margin: 8px 0 0 12px; }
   .act-full pre { margin: 4px 0 0; }
   .act-end { margin-top: 14px; min-height: 34px; }
   .act-end .acts { margin-top: 0; flex-wrap: wrap; align-items: center; }
@@ -402,10 +403,16 @@
   .act-warn { color: var(--edit-ink); }
   .act-end > .muted { margin: 2px 0 0; font-size: 13.5px; }
   .act.over > .act-top, .act.over > .act-body { opacity: .45; }
+  /* how an action ended, said by its ink too, on its card and in the history */
+  .act[data-state="done"] > .gone-as, .act-word.done { background: var(--ok-wash); color: var(--ok); }
+  .act[data-state="failed"] > .gone-as, .act-word.failed { background: var(--err-wash); color: var(--err); }
+  .act[data-state="unknown"] > .gone-as, .act-word.unknown { background: var(--warn); color: var(--warn-ink); }
+  .act-word { background: var(--sunk); color: var(--ink); border-radius: 4px; padding: 1px 8px; font-size: 12.5px; }
   @media (max-width: 600px) {
     .fx { padding-left: 0; }
     .fx-h { grid-template-columns: minmax(0, 1fr); }
-    .fx-b { margin-left: 12px; }
+    .fx-b { margin-left: 16px; }
+    .went > .went, .went > .went-plain, .act-full { margin-left: 16px; }
   }
   .unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .cf { max-height: 45vh; overflow-y: auto; margin: 6px 0; }
@@ -1057,15 +1064,29 @@ function outcomeSays(p) {
       : p.status === 'done' ? 'Done.' : `It ${p.status === 'failed' ? 'failed' : p.status}.`);
   }
   const {call} = o, list = name => o[name] || [];
+  // the call's error without what the sentence has said: the service's name
+  // and the status, at its head
+  const bare = text => {
+    let t = String(text || '');
+    if (t.startsWith(call.service + ': ')) t = t.slice(call.service.length + 2);
+    return call.status ? t.replace(new RegExp(`^HTTP ${Number(call.status)}(?!\\d)(: )?`), '') : t;
+  };
   const through = list('sent').length + list('unconfirmed').length + list('remembered').length;
   const main = [];
   let why = null;
   if (call) {
     const s = call.service;
     if (call.went === 'accepted') main.push(`${s} answered ${call.status}.`);
-    else if (call.went === 'refused') main.push(sentence(`${s} answered ${call.status}${call.error ? `: ${call.error}` : ''}`));
+    else if (call.went === 'refused') {
+      const error = bare(call.error);
+      main.push(sentence(`${s} answered ${call.status}${error ? `: ${error}` : ''}`));
+    }
     else if (call.went === 'no answer') main.push(`${s} gave no answer: whether it was done is not known. Look there before you ask again.`);
-    else if (call.went === 'not sent') { why = call.error || o.error; main.push(sentence(`${s} was not called${why ? `: ${why}` : ''}`)); }
+    else if (call.went === 'not sent') {
+      why = call.error || o.error;
+      const error = bare(why);
+      main.push(sentence(`${s} was not called${error ? `: ${error}` : ''}`));
+    }
     else main.push(`${s}: ${call.went}.`);
     if (call.went === 'refused' && !list('sent').length && !list('unconfirmed').length) main.push('Nothing was sent.');
   }
@@ -1077,8 +1098,8 @@ function outcomeSays(p) {
   const quiet = call && (call.went === 'refused' || call.went === 'not sent') && !through;
   if (!quiet) {
     if (list('not_sent').length) warn.push(`Not sent: ${list('not_sent').join(', ')}.`);
-    if (list('unconfirmed').length) warn.push(`Sent, and not confirmed by the bus: ${list('unconfirmed').join(', ')}.`);
-    if (list('not_remembered').length) warn.push(`Not known to be remembered: ${list('not_remembered').map(k => JSON.stringify(k)).join(', ')}.`);
+    if (list('unconfirmed').length) warn.push(`Not confirmed: ${list('unconfirmed').join(', ')}.`);
+    if (list('not_remembered').length) warn.push(`Not confirmed as kept: ${list('not_remembered').map(k => JSON.stringify(k)).join(', ')}.`);
   }
   if (o.error && o.error !== why && !(call && call.error && o.error.includes(call.error))) warn.push(sentence(o.error));
   if (o.answered && o.answered.status >= 400 && (!call || call.went === 'accepted')) warn.push(`The tool answered ${o.answered.status}.`);
@@ -1103,6 +1124,10 @@ function actionEnd(p, state, sha, intact) {
   return `<p class="act-said">${rawHtml(main)}</p>${warn.map(w => `<p class="act-warn">${rawHtml(w)}</p>`).join('')}<p class="muted">${by}</p>`;
 }
 const isOver = state => state !== 'pending' && state !== 'running';
+// What heads the card's lines: what approving does, what was approved, or what
+// was asked for and never approved.
+const actionLead = state => state === 'pending' ? 'If you approve, it'
+  : ['running', 'done', 'failed', 'unknown'].includes(state) ? 'What was approved' : 'What it asked for';
 function actionCard(p, now) {
   const lines = p.change && Array.isArray(p.change.lines) ? p.change.lines : null;
   const sha = lines ? sha256Hex(reviewText(p)) : '';
@@ -1112,11 +1137,11 @@ function actionCard(p, now) {
   const {effects, facts} = cardParts(lines || []);
   const body = !lines ? `<p class="noev">${icon('alert')}This action holds no card to show. It cannot be approved: reject it.</p>`
     : !intact ? `<p class="noev">${icon('alert')}The card shown here does not match the one the runtime holds. Reload the page before deciding.</p>`
-    : `<div class="act-lead">If you approve, it</div>${effects.map(e => effectHtml(e)).join('')}${wentHtml(p, facts, new Date(now).toISOString().slice(0, 10))}`;
+    : `<div class="act-lead">${actionLead(state)}</div>${effects.map(e => effectHtml(e)).join('')}${wentHtml(p, facts, new Date(now).toISOString().slice(0, 10))}`;
   return `<div class="it prop act${isOver(state) ? ' over' : ''}" data-key="p-${esc(p.id)}" data-id="${esc(p.id)}" data-state="${esc(state)}" data-sha="${esc(sha)}" data-intact="${intact ? 1 : ''}">
       <span class="gone-as">${state === 'pending' || state === 'running' ? '' : esc(state)}</span>
       <div class="act-top"><code class="act-tool">${changedHtml(p.tool || '?')}</code><span class="act-left num${left && left.soon ? ' soon' : ''}">${left ? left.text : ''}</span></div>
-      <div class="act-body">${p.about ? `<p class="act-about" title="${esc(p.about)}">${rawHtml(p.about)}</p>` : ''}${p.status === 'pending' && p.reason ? `<p class="noev">${icon('alert')}${esc(p.reason)}</p>` : ''}${body}</div>
+      <div class="act-body">${p.about ? `<p class="act-about" title="${esc(p.about)}"><span class="unseen">The tool's description, in its own words: </span>${rawHtml(p.about)}</p>` : ''}${p.status === 'pending' && p.reason ? `<p class="noev">${icon('alert')}${esc(p.reason)}</p>` : ''}${body}</div>
       <div class="act-end">${actionEnd(p, state, sha, intact)}</div></div>`;
 }
 // A decision takes a deliberate click (ADR-0024): never the second click of a
@@ -1482,7 +1507,7 @@ function renderReviewCount() {
   // nothing waits, and an action that nobody has seen here ended badly
   if (!n && S.proposals.some(p => badAction(p) && !READ_ACTS.has(p.id))) {
     el.textContent = '!'; el.hidden = false;
-    el.title = 'An action failed, or its result is not known: see To review';
+    el.title = 'An action failed, or its end is not known';
     el.setAttribute('aria-label', el.title);
   }
 }
@@ -2988,7 +3013,7 @@ function decidedRow(p) {
   const bad = p.status === 'failed' || p.status === 'unknown';
   const o = p.outcome || {};
   const why = p.status === 'done' || p.status === 'rejected' ? '' : (o.call && o.call.error) || o.error || p.reason || '';
-  return `<li><code>${rawHtml(p.tool || '?')}</code>: <b class="${bad ? 'bad' : p.status === 'done' ? '' : 'muted'}">${esc(p.status)}</b>${by}${at}${why ? ` <span class="${bad ? 'bad' : 'muted'}">${rawHtml(why)}</span>` : ''}</li>`;
+  return `<li><code>${rawHtml(p.tool || '?')}</code>: <b class="act-word ${esc(p.status)}">${esc(p.status)}</b>${by}${at}${why ? ` <span class="${bad ? 'bad' : 'muted'}">${rawHtml(why)}</span>` : ''}</li>`;
 }
 // The review page: drawn whole when forced (the page opens, the person asks
 // to see what is new), else what changed since marked where it stands.
@@ -3197,6 +3222,8 @@ function paintActions(body) {
     if (was === state && state === 'pending') continue;
     card.dataset.state = state;
     card.classList.toggle('over', isOver(state));
+    const lead = $('.act-lead', card);
+    if (lead) lead.textContent = actionLead(state);
     $('.gone-as', card).textContent = isOver(state) ? state : '';
     $('.act-end', card).innerHTML = actionEnd(p, state, card.dataset.sha, !!card.dataset.intact);
     if (was !== state) {
