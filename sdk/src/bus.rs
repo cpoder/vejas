@@ -1846,14 +1846,14 @@ fn parse_ack_subject(reply: &str) -> Option<Delivery> {
 /// How many deliveries never came before the one numbered `number`, of the
 /// stream's message `sequence`, for a reader that runs alone: `last` is the
 /// number it received last (0: none yet) and `high` the highest sequence it
-/// received. None when nothing can be named: no number is missing, no message
-/// lies between, or more are missing than a pull brings.
+/// received. None when nothing can be named: no number is missing, or no
+/// message lies between.
 fn never_came(last: u64, high: u64, number: u64, sequence: u64) -> Option<usize> {
     if last == 0 || sequence <= high.saturating_add(1) {
         return None;
     }
     let count = usize::try_from(number.checked_sub(last.saturating_add(1))?).ok()?;
-    (1..=PULL_BATCH).contains(&count).then_some(count)
+    (count > 0).then_some(count)
 }
 
 /// The reply subject of the delivery numbered `number` of the stream's message
@@ -1928,11 +1928,12 @@ impl Followed {
         if gap {
             self.connections = connections;
         }
-        if !gap || connections == at.connections || self.beside.may_be() {
+        if !gap || connections == at.connections {
             return None;
         }
         let count = never_came(at.number, at.sequence, number, sequence)?;
-        Some(Missed { count, number: at.number, after: at.sequence, before: sequence })
+        let left = count > PULL_BATCH || self.beside.may_be();
+        Some(Missed { count, number: at.number, after: at.sequence, before: sequence, left })
     }
 }
 
@@ -1943,6 +1944,9 @@ struct Missed {
     number: u64,
     after: u64,
     before: u64,
+    /// Not given back: another reader may have them, or they are more than a
+    /// pull brings.
+    left: bool,
 }
 
 /// Messages asked for in one pull request.
@@ -2119,8 +2123,8 @@ impl Puller {
         format!("{}.{}", self.stream, self.consumer)
     }
 
-    /// Note a delivery, and say what never came before it on a connection made
-    /// since a number was last missing.
+    /// Note a delivery, and give what never came before it on a connection made
+    /// since a number was last missing. What is left to the ack wait is said.
     fn follow(&self, message: &async_nats::Message) -> Option<Missed> {
         let followed = self.followed.as_ref()?;
         let delivery = parse_ack_subject(message.reply.as_deref()?)?;
@@ -2132,7 +2136,15 @@ impl Puller {
             self.beside().insert(self.named(), at.beside);
         }
         followed.set(at);
-        missed
+        let missed = missed?;
+        if missed.left {
+            eprintln!(
+                "[vejas] {}: {} messages sent into the connection that closed, or to another runtime, are left to the ack wait",
+                self.consumer, missed.count
+            );
+            return None;
+        }
+        Some(missed)
     }
 
     /// The sequences of the messages that `missed` were of, in order: those of
@@ -5156,8 +5168,7 @@ mod tests {
             let (last, high, lost) = (1 + draw(1000), draw(1000), draw(2 * PULL_BATCH as u64));
             let sequence = (0..=lost).fold(high, |at, _| at + 1 + draw(3));
             let said = never_came(last, high, last + 1 + lost, sequence);
-            let named = lost >= 1 && lost <= PULL_BATCH as u64;
-            assert_eq!(said, named.then_some(lost as usize), "{last} {high} {lost} {sequence}");
+            assert_eq!(said, (lost >= 1).then_some(lost as usize), "{last} {high} {lost} {sequence}");
             // none received yet, nothing between, and a number that goes back
             assert_eq!(never_came(0, high, last + 1 + lost, sequence), None);
             assert_eq!(never_came(last, high, last + 1 + lost, draw(high + 2)), None);
@@ -5174,7 +5185,7 @@ mod tests {
     }
 
     fn given_back(reader: &mut Followed, number: u64, connection: u64) -> Option<usize> {
-        reader.take(number, number, connection, Some(connection)).map(|missed| missed.count)
+        reader.take(number, number, connection, Some(connection)).filter(|missed| !missed.left).map(|missed| missed.count)
     }
 
     fn seen_ago(reader: &mut Followed, ago: Duration) {
@@ -5192,6 +5203,24 @@ mod tests {
         // nothing is known of where it came: what a client had at hand
         assert!(reader.take(12, 12, 3, None).is_none());
         assert_eq!(reader.take(20, 20, 3, None).map(|missed| missed.count), Some(7));
+        // a pull brings no more
+        assert_eq!(given_back(&mut reader, 85, 4), Some(64));
+        assert_eq!(given_back(&mut reader, 151, 5), None);
+    }
+
+    #[test]
+    fn what_is_left_to_the_ack_wait_is_counted_once_a_connection() {
+        let left = |reader: &mut Followed, number: u64, connection: u64| {
+            reader.take(number, number, connection, Some(connection)).map(|missed| (missed.left, missed.count))
+        };
+        let mut reader = a_lone_reader();
+        assert_eq!(left(&mut reader, 100, 2), Some((true, 98)));
+        let mut reader = a_lone_reader();
+        reader.beside = Beside::new(ANOTHER_READER);
+        assert_eq!(left(&mut reader, 10, 2), Some((true, 8)));
+        assert_eq!(left(&mut reader, 20, 2), None);
+        assert_eq!(left(&mut reader, 21, 3), None);
+        assert_eq!(left(&mut reader, 23, 3), Some((true, 1)));
     }
 
     #[test]

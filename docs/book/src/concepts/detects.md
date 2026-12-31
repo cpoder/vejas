@@ -900,7 +900,8 @@ Two more serve the read of a snapshot, and the unit starts without them:
 
 - `$JS.API.CONSUMER.MSG.NEXT.OBJ_<stream>_DETECT_STATE.*`: it reads the
   snapshot a few parts at a time, so that its lease is renewed meanwhile.
-  Without it the unit reads the snapshot all at once, and the log says so once.
+  Without it the first two reads of a process wait ten seconds each; then the
+  unit reads its snapshots all at once, and the log says so.
 - `$JS.API.CONSUMER.DELETE.OBJ_<stream>_DETECT_STATE.*`: it deletes the
   consumer of such a read. Without it that consumer goes by itself after 30 s,
   and the log says each refusal.

@@ -189,8 +189,12 @@ HEALTH_URL = "https://crm.example/health"
   ack wait. It does too where another runtime reads beside this one without it:
   nothing is given back for five minutes after a start that finds messages
   under way or a request waiting, nor for an hour after the other reader
-  showed. So does what is missing beyond 64 messages, and what is missing when
-  the first message that comes after the cut is one given again. A message that was
+  showed. So does all of it when more than 64 messages are missing; the log
+  says in both cases how many are `left to the ack wait`. What is missing when
+  the first message that comes after the cut is one given again waits as well.
+  Two runtimes without `VEJAS_CLUSTER` that start together with messages
+  waiting know of each other from their second round of messages on: a cut
+  before that can send some of them twice. A message that was
   under way, or among the last ones sent, before a cut, a stop or a kill of the
   bus's server may be sent twice, up to some tens of them after a stop.
 - **A stop waits for no system.** What the sink has in hand goes back to the
