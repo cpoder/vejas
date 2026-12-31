@@ -14,6 +14,9 @@ use serde_json::{json, Value};
 pub(crate) const CLUSTER_FILE: &str = "cluster.json";
 /// The folder of what is the machine's own.
 pub(crate) const MACHINE_FOLDER: &str = "machine";
+/// Its server's configuration.
+pub(crate) const SERVER_FILE: &str = "machine/nats.conf";
+/// What its runtime alone is told.
 pub(crate) const MACHINE_FILE: &str = "machine/machine.env";
 /// The containers: the file, and what `docker compose` reads beside it.
 const COMPOSE_FILE: &str = "compose.yml";
@@ -156,7 +159,7 @@ impl Cluster {
     pub(crate) fn files_of(&self, machine: &Machine, before: &[Machine], owner: (u32, u32)) -> Vec<File> {
         vec![
             File { path: CONTAINERS_FILE, mode: PLAIN, text: containers(owner) },
-            File { path: "machine/nats.conf", mode: SECRET, text: self.server(machine, before) },
+            File { path: SERVER_FILE, mode: SECRET, text: self.server(machine, before) },
             File { path: MACHINE_FILE, mode: SECRET, text: self.runtime(machine) },
         ]
     }
@@ -241,6 +244,39 @@ VEJAS_HTTP_ADDR={http}
             password = self.passwords.vejas,
         )
     }
+}
+
+impl Machine {
+    /// The machine that [`MACHINE_FILE`] is about. The error quotes nothing of
+    /// it: a password is there.
+    pub(crate) fn read(text: &str) -> Result<Machine, String> {
+        let name = setting(text, "VEJAS_INSTANCE").ok_or("it has no `VEJAS_INSTANCE`")?;
+        let address = setting(text, "NATS_URL").and_then(|servers| address_in(servers.split(',').next()?));
+        Ok(Machine { name: name.into(), address: address.ok_or("its `NATS_URL` has no address of a server")? })
+    }
+}
+
+/// How many copies of a stream [`SETTINGS_FILE`] asks for: one, as the runtime
+/// does, when it does not say.
+pub(crate) fn copies_asked(text: &str) -> u64 {
+    setting(text, "VEJAS_REPLICAS").and_then(|copies| copies.parse().ok()).unwrap_or(1)
+}
+
+/// The addresses that a server dials, from [`SERVER_FILE`].
+pub(crate) fn dialled(text: &str) -> Vec<IpAddr> {
+    let url = |line: &str| address_in(line.trim().strip_prefix("\"nats://")?.split('"').next()?);
+    text.lines().filter_map(url).collect()
+}
+
+/// What `name` is set to: the last line that sets it, as a shell reads them.
+fn setting<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let set = |line: &'a str| line.trim().strip_prefix(name)?.strip_prefix('=');
+    text.lines().filter_map(set).last().map(|value| value.trim_matches(['"', '\''])).filter(|value| !value.is_empty())
+}
+
+/// The address in a URL of the bus that has a user and a port.
+fn address_in(url: &str) -> Option<IpAddr> {
+    url.rsplit_once('@')?.1.parse::<SocketAddr>().ok().map(|at| at.ip())
 }
 
 /// The settings of the runtimes. A shell reads the file too, for a machine

@@ -11,6 +11,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use ring::rand::{SecureRandom as _, SystemRandom};
 
+use super::asking;
 use super::folder::{Cluster, Machine, Passwords, Ports, EMPTY, SETTINGS_FILE};
 use super::here::{self, New};
 use crate::command_line::meant;
@@ -19,6 +20,8 @@ use crate::command_line::meant;
 #[derive(Debug, PartialEq)]
 pub(crate) enum Asked {
     Init(Init),
+    /// How the cluster of a machine's folder is.
+    Status(PathBuf),
     Help,
 }
 
@@ -79,6 +82,12 @@ const TABLE: &[Row] = &[Row {
             public: given.options.contains_key(PUBLIC),
         }))
     },
+}, Row {
+    name: "status",
+    argument: None,
+    does: "says how the cluster is, from the folder of one of its machines",
+    options: &[Choice { name: "--dir", value: Some(("<dir>", ".")), does: "the folder" }],
+    of: |given| Ok(Asked::Status(given.dir())),
 }];
 
 /// What a command was given: its argument, and the value of each option, the
@@ -204,6 +213,7 @@ impl Asked {
     pub(crate) fn run(self) -> i32 {
         let ran = match self {
             Asked::Init(init) => init.run(),
+            Asked::Status(dir) => asking::status(&dir),
             Asked::Help => {
                 print!("{}", usage());
                 Ok(0)
