@@ -331,10 +331,12 @@ until_ok grep -qF '"was"' "$S/out" || ko "the message did not leave"
 [ "$(record "$ID" status)" = done ] && [ "$(record "$ID" outcome status)" = done ] \
   && ok "the queue says done, with its outcome" || ko "$(record "$ID")"
 until_ok grep -qF '"proposal-done"' "$S/audit" || ko "no outcome in the audit"
-# an approval writes its record before it claims: the one that lost may have too
-intents=$(audited "$ID" proposal-running)
-[ "$intents" -ge 1 ] && [ "$intents" -le 2 ] && [ "$(audited "$ID" proposal-done)" = 1 ] \
-  && ok "the audit holds the approval, and one outcome" || ko "$intents approvals, $(audited "$ID" proposal-done) outcomes"
+# an approval writes its record before it claims: the one that lost may have
+# too, and then a record says that it ran nothing
+intents=$(audited "$ID" proposal-running); unrun=$(audited "$ID" proposal-not-run)
+[ "$intents" -ge 1 ] && [ "$unrun" = $((intents - 1)) ] && [ "$(audited "$ID" proposal-done)" = 1 ] \
+  && ok "the audit holds one approval that ran, and its outcome" \
+  || ko "$intents approvals, $unrun ran nothing, $(audited "$ID" proposal-done) outcomes"
 [ "$(revisions "$ID")" = 1 ] && ! kept "$ID" | matches -F "$MARK" \
   && ok "the bucket keeps one revision, without what was read" || ko "$(revisions "$ID") revisions"
 
@@ -395,7 +397,8 @@ until_ok grep -qx 'POST /close/hold-7' "$S/calls" || ko "the act was not made"
 kept "$ID7" | matches -F '"status":"running"' && ok "it is running as the act is out" || ko "$(kept "$ID7" | cut -c1-200)"
 kill -9 $RT; wait $RT $A7 2>/dev/null; RT=""; touch "$S/go"
 start "${governed[@]}" VEJAS_PROPOSALS_MAX_AGE_SECS=20
-for _ in $(seq 1 300); do status_is "$ID7" unknown && break; sleep 0.1; done
+# read on the bus: an agent's calls are counted (VEJAS_AGENT_RATE)
+for _ in $(seq 1 300); do kept "$ID7" | matches -F '"status":"unknown"' && break; sleep 0.1; done
 status_is "$ID7" unknown && ok "it ends as unknown" || ko "$(record "$ID7" status)"
 [ "$(posted hold-7)" = 1 ] && ok "the system was asked once" || ko "asked $(posted hold-7) times"
 [ "$(audited "$ID7" proposal-running)" = 1 ] && [ "$(audited "$ID7" proposal-unknown)" = 1 ] \

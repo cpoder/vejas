@@ -278,8 +278,9 @@ tool changed since the call: the agent asks again.
 
 **What is recorded.** The audit takes the approval, with the call, the messages
 and the marks, before anything runs (`proposal-running`), then the outcome
-(`proposal-done` or `proposal-failed`). `vx.proposals.events` announces each
-step. While the action waits or runs, the queue keeps its arguments and what it
+(`proposal-done` or `proposal-failed`). Of two approvals at once, one runs the
+action, and `proposal-not-run` follows the other's record. `vx.proposals.events`
+announces each step. While the action waits or runs, the queue keeps its arguments and what it
 read as they are; once it ends, the record is left without them, and the bucket
 keeps no earlier revision of it.
 

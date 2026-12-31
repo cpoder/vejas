@@ -347,6 +347,11 @@ fn each_step_of_an_approval_can_refuse_and_then_nothing_is_made() {
     let (_, why) = bench.approve(&id).unwrap_err();
     assert!(why.contains("decided elsewhere"), "{why}");
     assert_eq!((bench.status(&id).as_str(), bench.made()), ("rejected", 0));
+    // each approval that claimed nothing is audited as such
+    let two = ["proposal-running", "proposal-not-run"];
+    assert_eq!(bench.audit_kinds(), [two, two].concat());
+    let [intent, not_run] = two.map(|kind| bench.audited(kind));
+    assert!(intent["write"] == not_run["write"] && not_run["error"].as_str().unwrap().contains("no answer"), "{not_run}");
     // the status
     let (_, why) = bench.approve(&id).unwrap_err();
     assert_eq!((why.as_str(), bench.made()), ("proposal already \"rejected\"", 0));

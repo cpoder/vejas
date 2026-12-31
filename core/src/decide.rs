@@ -355,12 +355,26 @@ pub(crate) fn submit_proposal(
 /// of its kind, so that the queue never shows as approvable what approving
 /// would refuse (`reconcile`).
 pub(crate) fn reconcile_and_list(root: &Path) -> Result<Vec<Value>, String> {
-    let url = vejas_connector::bus_url!();
-    let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
-    let store = proposals::open_store(&js).ok_or("proposal store unavailable")?;
+    let (store, js) = open_queue()?;
     let bounds = proposals::bounds();
     let listed = proposals::list(&store).map_err(|e| format!("the proposal queue could not be listed: {e}"))?;
     Ok(listed.into_iter().map(|stored| reconcile(&store, &js, root, &bounds, stored)).collect())
+}
+
+/// One entry of the queue, checked as a listing does (`reconcile`). None when
+/// the queue holds none of this id.
+pub(crate) fn reconcile_one(root: &Path, id: &str) -> Result<Option<Value>, String> {
+    let (store, js) = open_queue()?;
+    let read = proposals::read(&store, id).map_err(|e| format!("the proposal queue could not be read: {e}"))?;
+    Ok(read.map(|stored| reconcile(&store, &js, root, &proposals::bounds(), stored)))
+}
+
+/// The queue of this runtime, and the bus it is on.
+pub(crate) fn open_queue() -> Result<(bus::Kv, bus::JetStream), String> {
+    let url = vejas_connector::bus_url!();
+    let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
+    let store = proposals::open_store(&js).ok_or("proposal store unavailable")?;
+    Ok((store, js))
 }
 
 /// A record as the queue is listed with it. A pending one expires, audited
@@ -879,9 +893,7 @@ fn decide_held(
     decided_by: &str,
     shown: Option<&str>,
 ) -> Result<Value, Refused> {
-    let url = vejas_connector::bus_url!();
-    let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
-    let store = proposals::open_store(&js).ok_or("proposal store unavailable")?;
+    let (store, js) = open_queue()?;
     let first = proposals::read(&store, id)?.ok_or("proposal not found")?;
     // a kind of a later release: this one has none of its checks, so it
     // expires, as when it is listed (ADR-0045 point 8)

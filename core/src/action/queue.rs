@@ -13,7 +13,7 @@ use vejas_connector::{bus, lease};
 use super::{card, perform_in, Asked, Live as LiveWorld, Outcome, World, SEND_FOR};
 use crate::proposals::{self, Bounds, Queue, Stored, Unmoved};
 use crate::tool_run::{self, check_tool, Checked, Tool};
-use crate::{cluster, connectors, emit_proposal_event, expire_with, now_secs, refused_expired, reject, Refused};
+use crate::{cluster, connectors, emit_proposal_event, expire_with, now_secs, open_queue, refused_expired, reject, Refused};
 
 /// Why a pending action expires when its tool is not the one it was asked on.
 const CHANGED: &str = "the code of the tool changed since: it has to be asked again";
@@ -71,9 +71,7 @@ impl Desk for Live<'_> {
 
 /// Queue what `author` asked, for a person to approve.
 pub(crate) fn submit(asked: &Asked, author: &str) -> Result<Value, String> {
-    let url = vejas_connector::bus_url!();
-    let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
-    let store = proposals::open_store(&js).ok_or("proposal store unavailable")?;
+    let (store, js) = open_queue()?;
     submit_at(&Live { store: &store, js: &js }, &proposals::bounds(), asked, author)
 }
 
@@ -291,14 +289,29 @@ fn approved(
             "nothing was made: the audit refused the record of the approval ({e}). The proposal stays pending"
         )));
     }
+    // an approval that claimed nothing, another having come first, is not to
+    // be read in the audit as a second run
+    let not_run = |why: &str| {
+        let record = json!({
+            "ts": now_secs(), "actor": decided_by, "kind": "proposal-not-run", "proposal": asked.id,
+            "write": write, "error": why,
+        });
+        if let Err(e) = desk.audit(&record) {
+            eprintln!("[vejas] proposal {}: the audit refused the record that its approval {write} ran nothing ({e})", asked.id);
+        }
+    };
     let mut claim = proposals::decided(Some(decided_by), now_secs());
     claim.insert("claimed_on".into(), json!(lease::instance_id()));
     let claiming = Instant::now();
     let claimed = match proposals::transition_as(desk.records(), read, "running", claim, &write) {
         Ok(claimed) => claimed,
-        Err(Unmoved::Refused(e)) => return Err(e.into()),
+        Err(Unmoved::Refused(e)) => {
+            not_run(&e);
+            return Err(e.into());
+        }
         Err(Unmoved::Unknown(e)) => {
             eprintln!("[vejas] {e}: nothing is run under the claim");
+            not_run(&e);
             return Err(Refused(503, format!(
                 "{e}. Nothing was made: if the claim lands, the action ends as unknown once the claim is older \
                  than {} s. The audit names the claim's write ({write})",

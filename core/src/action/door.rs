@@ -5,12 +5,12 @@
 use std::path::Path;
 
 use serde_json::{json, Value};
-use vejas_connector::{bus, trace};
+use vejas_connector::trace;
 
 use super::{card, preview_in, queue, Asked, Live as LiveWorld, Previewed, World};
 use crate::proposals::{self, Stored};
 use crate::tool_run::{self, check_tool, Tool};
-use crate::{access, metrics, public, record};
+use crate::{access, metrics, open_queue, public, reconcile, record};
 
 /// What a tool that acts says of itself in the tools' list.
 const WAITS: &str =
@@ -49,12 +49,10 @@ impl Door for Live {
         tool_run::may_run()
     }
     fn waiting(&self, root: &Path, name: &str, args: &Value) -> Result<Option<Value>, String> {
-        let url = vejas_connector::bus_url!();
-        let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
-        let store = proposals::open_store(&js).ok_or("proposal store unavailable")?;
+        let (store, js) = open_queue()?;
         let listed = proposals::list(&store).map_err(|e| format!("the proposal queue could not be listed: {e}"))?;
         let bounds = proposals::bounds();
-        Ok(waiting_among(listed, name, args, |stored| crate::decide::reconcile(&store, &js, root, &bounds, stored)))
+        Ok(waiting_among(listed, name, args, |stored| reconcile(&store, &js, root, &bounds, stored)))
     }
     fn submit(&self, asked: &Asked) -> Result<Value, String> {
         queue::submit(asked, "mcp")

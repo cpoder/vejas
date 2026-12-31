@@ -562,7 +562,8 @@ what its card lists, once, and nothing else.**
 - **One mask.** What the trace record hides is hidden in every part of the card.
 - **Two records in the audit**: the approval, with the call and the messages,
   before anything runs, then the outcome. One without the other is an outcome
-  unknown.
+  unknown. An approval that ran nothing, another having come first, is followed
+  by a record that says so (`proposal-not-run`).
 - **A `running` action whose runtime stopped** becomes `unknown` after the
   claim's life, audited and announced. Nothing runs it again.
 - **Who can ask.** Without `VEJAS_APPROVAL_TOKEN`, and on a public runtime, a

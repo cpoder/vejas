@@ -336,10 +336,13 @@ pub(crate) fn mcp_call(
             text(warned(answer, root, &file, &candidate).to_string())
         }
         "vejas_proposals" => {
-            let mut listed = reconcile_and_list(root)?;
-            if let Some(id) = args.get("id").filter(|id| !id.is_null()) {
-                listed.retain(|p| p["id"] == *id);
-            }
+            let listed = match args.get("id").filter(|id| !id.is_null()) {
+                Some(id) => {
+                    let id = id.as_str().ok_or("id is the text of an entry's id")?;
+                    reconcile_one(root, id)?.into_iter().collect()
+                }
+                None => reconcile_and_list(root)?,
+            };
             text(json!({"proposals": proposals_shown(listed)}).to_string())
         }
         "vejas_preview" => {
