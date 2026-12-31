@@ -3,11 +3,15 @@
 # panel, the API and /mcp answer a client that trusts the authority, a request
 # in clear is answered 400, a renewed pair is served with no restart, and with
 # the clients' authorities a client presents a certificate, one that is taken
-# out of them is refused, and a certificate that has ended is said.
+# out of them is refused, and a certificate that has ended is said. Then a
+# second runtime calls the first, whose authority is its own: with CA in the
+# service, with SSL_CERT_FILE, with neither, and with the client pair that the
+# first asks for (ADR-0052).
 #   e2e/tls.sh            (VEJAS_BIN=path/to/vejas-runtime to test another build)
-# NP_PORT and PORT are asked of the system unless they are set. The test
-# certificates are those of core/src/tests/tls. The last check waits for the
-# look of each minute.
+# NP_PORT, PORT and CALLER_PORT are asked of the system unless they are set. The
+# test certificates are those of core/src/tests/tls, and openssl makes those of
+# the calls between the two runtimes. The renewal waits for the look of each
+# minute.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 . e2e/lib.sh
@@ -15,8 +19,8 @@ BIN="${VEJAS_BIN:-$PWD/core/target/release/vejas-runtime}"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 C="$PWD/core/src/tests/tls"
 S=$(mktemp -d); R=$(mktemp -d)
-RT=""; NP=""
-cleanup(){ kill $RT $NP 2>/dev/null; wait $RT $NP 2>/dev/null; rm -rf "$S" "$R"; }
+RT=""; NP=""; CALLER=""
+cleanup(){ kill $RT $NP $CALLER 2>/dev/null; wait $RT $NP $CALLER 2>/dev/null; rm -rf "$S" "$R"; }
 trap cleanup EXIT
 fail=0
 ok(){ echo "  ✓ $1"; }
@@ -24,7 +28,8 @@ ko(){ echo "  ✗ $1"; fail=1; }
 
 free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 NP_PORT=${NP_PORT:-$(free_port)}; PORT=${PORT:-$(free_port)}; H="https://127.0.0.1:$PORT"
-ports_free "$NP_PORT" "$PORT" || exit 1
+CALLER_PORT=${CALLER_PORT:-$(free_port)}
+ports_free "$NP_PORT" "$PORT" "$CALLER_PORT" || exit 1
 
 mkdir -p "$R/flows"
 printf '# flow: echo\napi "POST /echo"\nrespond 200, {n: n, text: text}\n' > "$R/flows/echo.vjs"
@@ -133,5 +138,77 @@ AS=("${OTHER[@]}")
 [ "$(status --cert "$C/client.pem" --key "$C/client-key.pem" "$H/healthz")" = 000 ] \
   && ok "the removed client is refused" || ko "the removed client is served"
 [ "$(status "${OTHER[@]}" "$H/healthz")" = 200 ] && ok "the kept one is served" || ko "the kept client is refused"
+
+echo "── a runtime calls a system whose authority is its own"
+kill $RT; wait $RT 2>/dev/null
+# an authority, a certificate for the server and one for the client
+key(){ openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$S/$1-key.pem" 2>/dev/null; }
+issue(){ # <name> <extensions>: signed by the authority
+  key "$1"
+  printf 'basicConstraints=CA:FALSE\n%s\n' "$2" > "$S/ext"
+  openssl req -new -key "$S/$1-key.pem" -subj "/CN=$1" -out "$S/csr" \
+    && openssl x509 -req -in "$S/csr" -CA "$S/own-ca.pem" -CAkey "$S/own-ca-key.pem" -set_serial "$RANDOM" \
+      -days 2 -extfile "$S/ext" -out "$S/$1.pem" 2>/dev/null
+}
+key own-ca
+openssl req -x509 -new -key "$S/own-ca-key.pem" -days 2 -subj '/CN=an authority of e2e' \
+  -addext keyUsage=critical,keyCertSign -out "$S/own-ca.pem"
+issue its-server $'extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1'
+issue its-client 'extendedKeyUsage=clientAuth'
+cp "$S/its-server.pem" "$S/cert.pem"; cp "$S/its-server-key.pem" "$S/key.pem"
+AS=(--cacert "$S/own-ca.pem")
+start_runtime
+
+mkdir -p "$S/caller/flows" "$S/caller/services"
+cat > "$S/caller/flows/call.vjs" <<'V'
+# flow: call
+api "POST /call"
+try:
+    a = invoke echo(body: {n: 7, text: "x"})
+    respond 200, {got: a.body}
+catch e:
+    respond 502, {why: e.error}
+end
+V
+declare_echo(){ # lines of the declaration beside its own
+  printf '%s\n' 'driver "http-rpc"' "URL = \"$H/api/echo\"" 'METHOD = "POST"' \
+    'HEADERS = {"Authorization": "Bearer tls-e2e-token"}' "$@" > "$S/caller/services/echo.vjs"
+}
+start_caller(){ # extra env assignments
+  [ -n "$CALLER" ] && { kill $CALLER; wait $CALLER 2>/dev/null; }
+  env -u SSL_CERT_FILE -u SSL_CERT_DIR NATS_URL="nats://127.0.0.1:$NP_PORT" VEJAS_ROOT="$S/caller" \
+    VEJAS_HTTP_ADDR="127.0.0.1:$CALLER_PORT" VEJAS_STREAM=CALLER VEJAS_SUBJECT_ROOT=caller \
+    VEJAS_SECRET_ECHO_KEY="$(cat "$S/its-client-key.pem")" "$@" "$BIN" > "$S/caller.log" 2>&1 &
+  CALLER=$!
+  for _ in $(seq 1 100); do curl -sf -m 2 "http://127.0.0.1:$CALLER_PORT/healthz" >/dev/null && break; sleep 0.1; done
+  kill -0 $CALLER 2>/dev/null && grep -q "panel + monitoring on http://127.0.0.1:$CALLER_PORT" "$S/caller.log" \
+    || { echo "the second runtime did not bind $CALLER_PORT"; cat "$S/caller.log"; exit 1; }
+}
+called(){ curl -sS -m 20 -w ' %{http_code}' -H 'Content-Type: application/json' -d '{}' \
+  "http://127.0.0.1:$CALLER_PORT/api/call" 2>&1; }
+answered(){ OUT=$(called); [[ "$OUT" == *'"n":7'*' 200' ]] && ok "$1" || ko "$1: $OUT"; }
+refused(){ OUT=$(called); [[ "$OUT" == *"$2"*' 502' ]] && ok "$1" || ko "$1: $OUT"; }
+UNKNOWN='its certificate is signed by no authority this runtime knows: name it with CA in the connector, or for every connection with SSL_CERT_FILE'
+
+declare_echo "CA = \"$S/own-ca.pem\""
+start_caller
+answered "with CA in the service"
+declare_echo
+start_caller SSL_CERT_FILE="$S/own-ca.pem"
+answered "with SSL_CERT_FILE alone"
+start_caller
+refused "with neither, the flow's catch is told what to do" "$UNKNOWN"
+
+echo "── the system asks for a client certificate"
+kill $RT; wait $RT 2>/dev/null
+AS=(--cacert "$S/own-ca.pem" --cert "$S/its-client.pem" --key "$S/its-client-key.pem")
+start_runtime VEJAS_TLS_CLIENT_CA_FILE="$S/own-ca.pem"
+declare_echo "CA = \"$S/own-ca.pem\""
+start_caller
+refused "a service with none gets no answer" 'echo: '
+declare_echo "CA = \"$S/own-ca.pem\"" "CLIENT_CERT = \"$S/its-client.pem\"" 'CLIENT_KEY = secret("echo/key")'
+start_caller
+answered "with CLIENT_CERT, and CLIENT_KEY from the secret store"
+grep -qF -e 'PRIVATE KEY' "$S/caller.log" && ko "the log holds a key" || ok "no key in the log"
 
 exit $fail
