@@ -69,8 +69,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   rule's last snapshot took.
 - **What the bus sent into a connection that closed comes back at once.**
   Sinks, flows and rules without state give it back before the messages that
-  follow, for up to 64 messages, outside a cluster (`VEJAS_CLUSTER`), and the
-  log says `gives back N messages`.
+  follow, and the log says `gives back N messages`. Not when more than 64 are
+  missing, not in a cluster (`VEJAS_CLUSTER`), nor where another runtime reads
+  beside this one: nothing is given back for five minutes after a start that
+  finds messages under way or a request waiting, nor for an hour after another
+  reader showed. What is not given back comes after its ack wait; the log says
+  how many are `left to the ack wait`, but in a cluster.
 - **A snapshot is written faster to a bus that is far.** Up to 16 of its parts
   of 128 KB are on their way at once, fewer on a thin link, where each waited
   for the bus's answer.
@@ -79,15 +83,14 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   as it writes or deletes a snapshot can leave parts of it in
   `<stream>_DETECT_STATE`. A runtime with a unit with state purges those that
   are more than a day old, at its start and then once a day, and the log says
-  how many MB. A NATS user with a publish allow-list adds
-  `$JS.API.STREAM.MSG.GET.OBJ_<stream>_DETECT_STATE` and
-  `$JS.API.STREAM.PURGE.OBJ_<stream>_DETECT_STATE`.
+  how many MB.
 - **A lease is renewed while a rule restores on a thin link.** A snapshot is
   read as it is written, a few parts at a time, and all the snapshots of a
-  runtime share those places. A NATS user with a publish allow-list gives a
-  unit with state `$JS.API.CONSUMER.CREATE.OBJ_<stream>_DETECT_STATE` and
-  `$JS.API.CONSUMER.MSG.NEXT.OBJ_<stream>_DETECT_STATE.*`: without them a
-  snapshot is read all at once, and the log says so.
+  runtime share those places. A NATS user with a publish allow-list adds, for a
+  unit with state, `$JS.API.CONSUMER.MSG.NEXT.OBJ_<stream>_DETECT_STATE.*` and
+  `$JS.API.CONSUMER.DELETE.OBJ_<stream>_DETECT_STATE.*`. Without the first a
+  snapshot is read all at once; without the second the consumer of a read goes
+  by itself after 30 s. The log says either.
 
 ## [0.10.0] — 2026-12-27
 

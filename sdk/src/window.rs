@@ -2,7 +2,7 @@
 //! written: one window for all of them, however many rules snapshot or restore
 //! together ([`crate::bus::Objects`]).
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ pub(crate) struct Window {
     state: Mutex<State>,
     /// The buckets whose objects the NATS client reads: the bus did not give
     /// their parts one request at a time.
-    pub(crate) plain: Mutex<HashSet<String>>,
+    pub(crate) plain: Mutex<HashMap<String, u32>>,
 }
 
 struct State {

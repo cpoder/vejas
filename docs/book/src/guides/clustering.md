@@ -8,6 +8,9 @@ coordination** (ADR-0020). Turn it on with one variable:
 VEJAS_CLUSTER=1
 ```
 
+To start a new runtime while the former one still runs, as in a deploy that
+overlaps, set `VEJAS_CLUSTER=1` on both.
+
 The instances of one deployment share its stream and its subject root; two
 deployments on one bus each have their own of both
 ([SUBJECTS.md](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#two-deployments-on-one-bus)).
