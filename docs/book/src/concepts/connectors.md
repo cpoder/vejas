@@ -125,7 +125,8 @@ HEALTH_URL = "https://crm.example/health"
 - Then the sink is **held**. It probes after `DELAY_MS`, then twice as long
   each time, up to `PROBE_MAX_MS` (60 s). A probe is the message itself;
   with `HEALTH_URL`, it is first a GET with the sink's headers, and the
-  message is sent once that answers 2xx.
+  message is sent once that answers 2xx ([which certificates](#certificates)
+  it goes by).
 - **Whose fault an error is.** After a 500, the last try of the message is
   followed at once by the first try of the message behind it. If that one
   passes, the system is well: the first is a dead letter, whose error ends
@@ -297,6 +298,97 @@ the body alone, knowingly. What the check at load cannot see, a
 subject computed at run time or a sink added later, the sink names on its
 hop: `vejas.not_sent` in the trace record, `not sent: key` in `/events`, and
 once on the log.
+
+## Certificates
+
+### Whom the runtime trusts
+
+Every TLS connection that the runtime opens to call a system trusts the public
+certificate authorities that the binary carries and, beside them, those of the
+machine's store: the HTTP drivers and services, MQTT and Kafka over TLS, the
+OTLP export and the Vault secret store. So a system whose certificate is signed
+by your company's authority is called with no setting on a machine that trusts
+it.
+
+[`SSL_CERT_FILE` and `SSL_CERT_DIR`](../reference/env-vars.md) take the place of
+the machine's store, not of the public authorities. In a container, mount your
+authority's file and name it with `SSL_CERT_FILE`. The store is read once, at
+its first use: after a change to it, restart the runtime.
+
+The bus connection goes by the machine's store or by these two variables alone,
+and the [standalone bridges](../connectors/brokers.md) have settings of their
+own.
+
+### A connector's own authority and certificate
+
+`http-poll`, `oauth-poll`, `http-rpc`, `http-out`, `mqtt-in`, `mqtt-out`,
+`kafka-in` and `kafka-out` take three settings:
+
+| Setting | What it is |
+|---|---|
+| `CA` | A PEM file of the authority that signed the system's certificate. It alone then says who signs: neither the public authorities nor the machine's. |
+| `CLIENT_CERT` | The certificate the runtime presents to a system that asks for one: a PEM file, or its text. |
+| `CLIENT_KEY` | Its key: the PEM text, given with `secret()`. A path is refused. |
+
+```
+# connector: crm_out
+driver "http-out"
+URL = "https://crm.internal/events"
+SUBJECT = "vx.crm.out"
+CA = "/etc/vejas/company-ca.pem"
+CLIENT_CERT = "/etc/vejas/crm-client.pem"
+CLIENT_KEY = secret("crm/client-key")
+```
+
+A file that `CA` or `CLIENT_CERT` names is a file of the machine or the
+container that runs the runtime. The three go with `https://`, with
+`TLS = true` for MQTT, and with `SECURITY = SSL` or `SASL_SSL` for Kafka:
+where nothing would read them, the unit does not start. `oauth-poll` uses them
+for `TOKEN_URL` and `BASE_URL` alike. With Kafka they are the brokers': the
+`TOKEN_URL` of `OAUTHBEARER` goes by the first rule above. So does the
+`HEALTH_URL` of `mqtt-out` and `kafka-out`, while `http-out` and `http-rpc` ask
+theirs with these settings, as they call.
+
+### Renewed files
+
+The HTTP drivers and services read the files again within the hour, with no
+restart. MQTT reads them at each connection. Kafka reads them when the unit
+starts: restart the runtime, or change the manifest (a comment counts).
+
+A connector reads the secrets of its settings when it starts. So a new
+`CLIENT_KEY` is taken at the unit's next start: when you renew a certificate
+together with its key, change the manifest or restart the runtime. A
+certificate renewed for the same key is taken as any other file.
+
+### What an error says
+
+An error of HTTP or MQTT begins with the host and port called. The OTLP export
+says the sentence alone on the log. Kafka's errors keep the words of its client.
+
+| The error | What to do |
+|---|---|
+| `its certificate is signed by no authority this runtime knows: name it with CA in the connector, or for every connection with SSL_CERT_FILE` | Give the authority's certificate with `CA`, or `SSL_CERT_FILE` for every connection. |
+| `its certificate is for another name than the one called` | Call the system by a name its certificate has, or have it issued for this one. |
+| `its certificate has ended` | Renew it at the system. |
+| `its certificate is not valid yet` | Look at the clocks of the two machines, and at the certificate's first day. |
+| `its certificate is an authority's own (CA:TRUE), which is refused as a server's: give the system one with CA:FALSE` | Give the system a certificate with `CA:FALSE`, as below. |
+| `CA "…" cannot be read`, `holds no certificate` or `holds no PEM certificate` | Check the path and the file, on the machine that runs the runtime. |
+| `received fatal alert: CertificateRequired`, or another alert about the certificate | The system asks for a client certificate, or does not take yours: check `CLIENT_CERT` and `CLIENT_KEY`. |
+
+### A self-signed certificate
+
+A system with no authority can sign its own certificate. Name that certificate
+with `CA`, or with `SSL_CERT_FILE`. It has to say `CA:FALSE`, which
+`openssl req -x509` does not say by itself:
+
+```
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 825 \
+  -subj /CN=crm.internal -addext subjectAltName=DNS:crm.internal \
+  -addext basicConstraints=critical,CA:FALSE -keyout key.pem -out cert.pem
+```
+
+`subjectAltName` lists the names the system is called by (`DNS:`, or `IP:` for
+an address).
 
 ## The settings of each driver
 

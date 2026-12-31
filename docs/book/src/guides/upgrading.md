@@ -247,3 +247,8 @@ A deploy that starts the new runtime while the former one still runs takes
    from where the new release had stopped, and reads again what 0.10.0 read; a
    rule raises a second time the alerts of what it reads again.
 
+### The machine's certificate authorities
+
+What the runtime calls over TLS trusts the authorities of the machine's store,
+or of `SSL_CERT_FILE`, beside the public ones; a connector with a `CA` trusts
+that one alone ([Certificates](../concepts/connectors.md#certificates)).

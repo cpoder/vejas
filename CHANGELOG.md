@@ -45,6 +45,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   of its authorities signed. The ports of `http-in` sources stay in clear.
   A change of those authorities reaches the connections that are open, and the
   log and `/metrics` say when the served certificate ends.
+- **A connector's own authority and client certificate** (ADR-0052). `CA`,
+  `CLIENT_CERT` and `CLIENT_KEY`, the settings of `kafka-in` and `kafka-out`,
+  are now read by `http-poll`, `oauth-poll`, `http-rpc`, `http-out`, `mqtt-in`
+  and `mqtt-out` too. The HTTP drivers take renewed files within the hour. An
+  error of a system's certificate says what to do. See
+  [certificates](https://vejas.dev/docs/concepts/connectors.html#certificates).
 
 ### Changed
 
@@ -52,6 +58,11 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `respond`s write, with their usual reasons, and `default` where one is
   computed. `API_RESPONSE` types the lowest of the 2xx, else what is computed.
   A client generated from the description sees these statuses.
+- **What the runtime calls over TLS trusts the machine's certificate
+  authorities** beside the public ones (ADR-0052): the HTTP drivers and
+  services, MQTT and Kafka over TLS where no `CA` is given, the OTLP export and
+  the Vault secret store. `SSL_CERT_FILE` and `SSL_CERT_DIR` take the place of
+  the machine's store.
 
 ### Fixed
 
