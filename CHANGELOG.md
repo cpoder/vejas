@@ -31,13 +31,17 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   that share one.
 - **A rule with state keeps what it holds as its file is renamed**, and as a
   comment or a blank line is added to it: a half-made sequence, a window, a
-  join. It takes a `place` as a source does, and its snapshots, its lease and
-  the ids of its alerts are under it, and its consumers go with it, as do its
-  dead letters and their replays: a new rule
-  under the former name starts with what comes after its load, in the ids of
-  its alerts too. A rule whose text and name change at once is new. A NATS
-  allow-list for a rule with state now lets it read and write the key `places`
-  of `<stream>_OFFSETS`, and one for a rule without state lets it read it.
+  join. It takes a `place` as a source does: its snapshots, its lease, its
+  consumers and the ids of its alerts are under it, and the dead letters of its
+  former names are its own. A new rule under a former name starts with what
+  comes after its load, its alerts under ids of their own. A rule whose text and
+  name change at once is new. A NATS allow-list for a rule with state now lets
+  it read and write the key `places` of `<stream>_OFFSETS`, and one for a rule
+  without state lets it read it.
+- **A rename that a kill of the runtime cuts short is finished at the next
+  start**, for flows, sinks and rules without state. The consumer of the former
+  name says which unit goes on from it before the new one is made, so a file
+  given its first name back goes on where the other name stopped.
 - A replayed letter is deleted without the server writing over it first, and a
   replay of many letters is far quicker. A letter discarded one by one is
   still written over.

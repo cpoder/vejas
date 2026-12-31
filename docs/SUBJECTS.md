@@ -131,25 +131,25 @@ subject of the day.)
   is none or the bus refuses the read.
 - **A renamed file goes on** where the old one stopped. A durable of a flow, a
   sink or a detect unit without state says in its metadata (`vejas_text`) a
-  digest of the file without its comment lines and blank lines, then the
-  unit's name. A former unit, one that no file gives, is known by those of its
+  digest of the file without its comment lines and blank lines, then the unit's
+  name. A former unit, one that no file gives, is known by those of its
   consumers that carry the new unit's text: when they read the new unit's
-  subjects, it looks at them for 3 s at most, starts where they stand, and
-  deletes all that the former unit has when nobody read it meanwhile. When
-  another instance may still do, its consumers stay and say it (`vejas_now`:
-  how many deliveries they had made, and the unit that went on): both read
-  what comes until that instance runs the new files. Once nobody asks for
-  messages under that name, the next instance that loads the unit deletes
-  those of the unit's text, and one of an older text says again how many
-  deliveries it had made; the log gives the `nats consumer rm` that does it at
-  once. A unit that finds a consumer of its own left in this way, on whatever
-  subject, goes on where the furthest of the two names stopped, whatever the
-  text and the subjects were then. A part of its subjects that neither name
-  read is read from its load on. The new unit starts after the last message
-  with none in hand before it, so what the former unit had acked after a
-  message still in hand comes again. A file that takes back a name it had goes
-  on the same way. A detect unit with state goes on by its place and its snapshots, as said
-  above.
+  subjects, it looks at them for 3 s at most, has them say that it goes on from
+  them (`vejas_now`: how many deliveries they had made, and the unit that goes
+  on), makes its own where they stand, and deletes all that the former unit has
+  when nobody read it meanwhile. When another instance may still do, its
+  consumers stay: both read what comes until that instance runs the new files.
+  Once nobody asks for messages under that name, the next instance that loads
+  the unit deletes those of the unit's text, and one of an older text says
+  again how many deliveries it had made; the log gives the `nats consumer rm`
+  that does it at once. A unit that finds a consumer of its own left in this
+  way, on whatever subject, goes on where the furthest of the two names
+  stopped, whatever the text and the subjects were then. A part of its subjects
+  that neither name read is read from its load on. The new unit starts after
+  the last message with none in hand before it, so what the former unit had
+  acked after a message still in hand comes again. A file that takes back a
+  name it had goes on the same way. A detect unit with state goes on by its
+  place and its snapshots, as said above.
 - **Two files that give both names are two units**, also when one of them goes
   or is renamed later: each goes on at its own consumer, and the word that ties
   the two (`vejas_now`) is taken from all their consumers as either is loaded.

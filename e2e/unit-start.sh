@@ -21,6 +21,9 @@
 #   U9 waits    an http-out that cannot start yet, a secret that is missing or
 #               a setting that is refused: what comes meanwhile is sent once it
 #               runs, also after a restart of the process
+#   U10 cut     the runtime is killed in the middle of a rename, before the
+#               consumer under the new name is made or before the former one
+#               goes: started again then renamed back, each message once
 #
 # Throwaway nats(-js)+runtime on ports the system picks; teardown by PID.
 #   e2e/unit-start.sh                       (needs nats-server and the nats CLI)
@@ -36,9 +39,9 @@ NATS="$(command -v nats || echo "$HOME/.local/bin/nats")"
 [ -x "$NATSD" ] && [ -x "$NATS" ] || { echo "need nats-server and nats on PATH or in ~/.local/bin" >&2; exit 1; }
 
 S=$(mktemp -d)
-NP=""; RT=""; RT2=""; SUB=""; SUB2=""; HS=""
+NP=""; RT=""; RT2=""; SUB=""; SUB2=""; HS=""; PX=""
 cleanup() {
-  for pid in $RT2 $RT $SUB $SUB2 $HS $NP; do kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; done
+  for pid in $RT2 $RT $SUB $SUB2 $HS $PX $NP; do kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; done
   rm -rf "$S"
 }
 trap cleanup EXIT
@@ -296,6 +299,42 @@ sent bad "a setting corrected, then reloaded"
 kill "$RT"; wait "$RT" 2>/dev/null
 VEJAS_SECRET_LATE_KEY=k start_runtime "$R" "$PORT" "$S/rt.log"; RT=$STARTED
 sent late "a secret set, then a restart"
+
+echo "U10 the runtime killed in the middle of a rename"
+rm "$R/connectors/late.vjs" "$R/connectors/bad.vjs"; mkdir "$S/cut"; echo '[]' > "$S/cut/rules.json"
+python3 e2e/nats-proxy.py "$S/cut" "$NPORT" 2> "$S/cut/log" & PX=$!
+for _ in $(seq 100); do [ -s "$S/cut/port" ] && break; sleep 0.1; done
+# numbers WHAT FIRST LAST: five messages up to LAST, and what the flow and the
+# sink made of all since FIRST
+numbers() {
+  publish $(($3 - 4)) "$3"
+  wait_lines "$S/flow" $(($3 - $2 + 1)) && wait_lines "$S/sink" $(($3 - $2 + 1)) && sleep 3
+  each "$S/flow" "$2" "$3" && ok "$1: the flow, each once" || ko "$1: the flow ran $(grep -o '"n": *[0-9]*' "$S/flow" | grep -o '[0-9]*$' | tr '\n' ' ')"
+  each "$S/sink" "$2" "$3" && ok "$1: the sink, each once" || ko "$1: the sink sent $(grep -o '"n": *[0-9]*' "$S/sink" | grep -o '[0-9]*$' | tr '\n' ' ')"
+}
+# cut WHAT SUBJECT FIRST: a rename, to names not had before, whose request on
+# SUBJECT never leaves
+cut() {
+  kill "$RT"; wait "$RT" 2>/dev/null
+  URL="nats://127.0.0.1:$(cat "$S/cut/port")" start_runtime "$R" "$PORT" "$S/rt.log"; RT=$STARTED
+  : > "$S/flow"; : > "$S/sink"
+  numbers "$1, before" "$3" $(($3 + 4))
+  printf '[{"name": "%s", "subject": "%s", "action": "hold"}]' "$3" "$2" > "$S/cut/rules.json"
+  mv "$R/flows/a.vjs" "$R/flows/a$3.vjs"; mv "$R/connectors/rows.vjs" "$R/connectors/rows$3.vjs"
+  reload
+  for _ in $(seq 200); do matches "^$3 " < "$S/cut/fired" && break; sleep 0.1; done
+  matches "^$3 " < "$S/cut/fired" || ko "$1: never asked"
+  kill -9 "$RT"; wait "$RT" 2>/dev/null
+  start_runtime "$R" "$PORT" "$S/rt.log"; RT=$STARTED
+  numbers "$1, started again" "$3" $(($3 + 9))
+  mv "$R/flows/a$3.vjs" "$R/flows/a.vjs"; mv "$R/connectors/rows$3.vjs" "$R/connectors/rows.vjs"
+  reload; sleep 4
+  numbers "$1, renamed back" "$3" $(($3 + 14))
+}
+: > "$S/cut/fired"
+cut "before the flow's is made" '$JS.API.CONSUMER.*CREATE.TSTART.flow_a200*' 200
+cut "before the flow's former one goes" '$JS.API.CONSUMER.DELETE.TSTART.flow_a' 300
+cut "before the sink's former one goes" '$JS.API.CONSUMER.DELETE.TSTART.connector_rows' 400
 
 [ "$FAILED" = 0 ] && echo "unit-start: all hold" || { echo "unit-start: FAILED"; grep -F '[vejas]' "$S/rt.log" | tail -40; }
 exit "$FAILED"

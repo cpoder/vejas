@@ -910,7 +910,9 @@ fn other_names(
 }
 
 /// Say that `unit` goes on, and delete the consumers it goes on from but those
-/// that stay for another instance: a file renamed back finds no old place.
+/// that stay for another instance: a file renamed back finds no old place. What
+/// stays says it again: an instance that loaded the former files since may have
+/// found no unit yet that went on from it.
 fn took_over(js: &JetStream, stream: &str, unit: &str, GoesOn { from, of, consumers, why, stays, .. }: GoesOn) {
     let mut kept = Vec::new();
     for (name, there) in consumers {
@@ -1198,6 +1200,12 @@ pub fn shared(
         match &renamed {
             Some(on) => add_former(&mut names_before, unit, on.was.clone()),
             None => drop_left(js, stream, unit, durable, &mut names_before, load),
+        }
+        // the former ones say it before the new ones are there: a stop between
+        // the two leaves none that a file which takes that name back would read
+        // on from. What the bus refuses here is said below, where they stay.
+        for (name, there) in renamed.iter().flat_map(|on| &on.consumers) {
+            let _ = is_behind(js, stream, unit, name, there);
         }
         let before = listed(&names_before);
         let mut taken = false;
@@ -2488,6 +2496,41 @@ mod tests {
         let waits = of_each.map(|name| js.consumer_info("T", &name).unwrap()["num_pending"].as_u64());
         assert_eq!(waits, [Some(1), Some(2)]);
         assert!(js.consumer_info_if_any("T", "flow_is").unwrap().is_none());
+    }
+
+    #[test]
+    #[ignore]
+    fn consumer_of_a_renamed_unit_says_who_goes_on_before_the_new_one_is_there() {
+        let _one = ONE_INSTANCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // a bus with no room for the new one stops the rename where a kill would
+        let conf = std::env::temp_dir().join(format!("vejas-durable-one-{}.conf", std::process::id()));
+        let account = "accounts { A { jetstream { max_streams: 1, max_consumers: 1 }, users: [{ user: rt, password: rt }] } }\n";
+        std::fs::write(&conf, account).unwrap();
+        let server = bus::live::Server::start_with(&["-c", conf.to_str().unwrap()]);
+        let _ = std::fs::remove_file(&conf);
+        let js = bus::connect(&format!("nats://rt:rt@127.0.0.1:{}", server.port())).unwrap().jetstream();
+        js.add_stream(&bus::StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        let reads = |unit: &str| {
+            units_given(BTreeSet::from([unit.to_string()]));
+            let load = Load::of(Instant::now(), "source t.a");
+            shared(&js, "T", unit, &unit.replace(':', "_"), &texts(&["t.a"]), Duration::ZERO, None, &|| Ok(None), &load)
+        };
+        let says = || js.consumer_info("T", "flow_was").unwrap()["config"]["metadata"]["vejas_now"].clone();
+        assert_eq!(reads("flow:was").unwrap(), ["flow_was"]);
+        assert_eq!(says(), Value::Null);
+        for _ in 0..2 {
+            let no_room = reads("flow:is").unwrap_err();
+            assert!(no_room.contains("maximum consumers"), "{no_room}");
+            assert_eq!(says(), "0 flow:is");
+        }
+        // the file has its first name again: nobody went on from it
+        assert_eq!(reads("flow:was").unwrap(), ["flow_was"]);
+        assert_eq!(says(), Value::Null);
+        // what goes between the question and the word is not made again
+        let config = js.consumer_info("T", "flow_was").unwrap()["config"].take();
+        js.delete_consumer("T", "flow_was").unwrap();
+        js.update_consumer("T", "flow_was", &config).unwrap_err();
+        assert!(js.consumer_info_if_any("T", "flow_was").unwrap().is_none());
     }
 
     #[test]
