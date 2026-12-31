@@ -465,7 +465,11 @@ fn recorded(desk: &impl Desk, claimed: &Stored, decided_by: &str, outcome: &Outc
 /// run takes, its parts and a field to come are never in it.
 pub(crate) fn shown(record: Value, bounds: &Bounds) -> Value {
     let tool = record["tool"].as_str().unwrap_or_default();
-    let change = card(&record["shown"]).json("action", tool);
+    // one that ended keeps its card
+    let change = match record.get("card") {
+        Some(card) => card.clone(),
+        None => card(&record["shown"]).json("action", tool),
+    };
     let mut out = proposals::common(record.clone());
     for field in ["tool", "about", "version", "trace_id", "outcome", "audit"] {
         if let Some(value) = record.get(field) {

@@ -550,9 +550,10 @@ pub fn transition<Q: Queue + ?Sized>(q: &Q, read: &Stored, to: &str, fields: Map
 /// audited before it names it. A record moved since is not written, and the
 /// error says what it became (`Unmoved::Moved`); one that did not move says
 /// that the bus refused the write, and why, or that no answer came, and then
-/// the move may land still, later (`Unmoved::Unknown`). An action that ends keeps nothing
-/// of what its run takes, unmasked: its record loses `raw`, and no earlier
-/// revision of it stays.
+/// the move may land still, later (`Unmoved::Unknown`). An action that ends
+/// keeps the card that a person read, as `card`, and nothing of what its
+/// preview read nor of what its run takes: its record loses `shown` and
+/// `raw`, and no earlier revision of it stays.
 pub fn transition_as<Q: Queue + ?Sized>(
     q: &Q,
     read: &Stored,
@@ -570,6 +571,11 @@ pub fn transition_as<Q: Queue + ?Sized>(
     let ends = read.kind() == "action" && ENDED.contains(&to);
     if let Some(record) = record.as_object_mut().filter(|_| ends) {
         record.remove("raw");
+        if let Some(shown) = record.remove("shown") {
+            let tool = record.get("tool").and_then(Value::as_str).unwrap_or_default();
+            let card = crate::action::card(&shown).json("action", tool);
+            record.insert("card".into(), card);
+        }
     }
     let bytes = serde_json::to_vec(&record).map_err(|e| Unmoved::Refused(e.to_string()))?;
     let written = match ends {
@@ -1274,7 +1280,8 @@ pub(crate) mod tests {
     }
 
     fn action(marker: &str) -> Map<String, Value> {
-        let record = json!({"kind": "action", "payload": {"file": "flows/t.vjs"}, "shown": {}, "raw": {"input": marker}});
+        let record = json!({"kind": "action", "tool": "t", "payload": {"file": "flows/t.vjs"},
+            "shown": {"input": {"ticket": 7}}, "raw": {"input": marker}});
         record.as_object().unwrap().clone()
     }
 
@@ -1290,6 +1297,8 @@ pub(crate) mod tests {
             let ended = transition(&q, &running, end, Map::new()).unwrap();
             let kept = read(&q, "p-1-a").unwrap().unwrap().record;
             assert!(ended.record.get("raw").is_none() && !kept.to_string().contains("Wk3marker"), "{end}: {kept}");
+            let card = crate::action::card(&running.record["shown"]).json("action", "t");
+            assert!(ended.record["card"] == card && ended.record.get("shown").is_none(), "{end}: {kept}");
             assert_eq!(*q.only.borrow(), ["p-1-a"], "{end}");
         }
         // a change keeps what it holds, and its revisions

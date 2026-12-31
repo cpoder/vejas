@@ -184,8 +184,9 @@ impl Bench {
         self.stored(id).status().to_string()
     }
 
+    /// The digest of the action's card, as a page is shown it.
     fn sha(&self, id: &str) -> String {
-        card(&self.record(id)["shown"]).sha256("action", "t")
+        shown(self.record(id), &self.bounds)["change"]["sha256"].as_str().unwrap().to_string()
     }
 
     fn approve(&self, id: &str) -> Result<Value, (u16, String)> {
@@ -219,11 +220,15 @@ impl Bench {
         std::mem::take(&mut self.system.world.waited.lock().unwrap())
     }
 
-    /// The record is the only revision its key holds, and nothing raw is in it.
+    /// The record is the only revision its key holds, with its card, and
+    /// nothing that the preview read.
     fn ended(&self, id: &str, status: &str) {
         let stored = self.stored(id);
         assert_eq!(stored.status(), status, "{}", stored.record);
-        assert!(stored.record.get("raw").is_none(), "{}", stored.record);
+        for part in ["raw", "shown"] {
+            assert!(stored.record.get(part).is_none(), "{part}: {}", stored.record);
+        }
+        assert!(stored.record["card"]["lines"].is_array(), "{}", stored.record);
         let first = self.records.kv.header_after(id, 0, "None").unwrap().unwrap().0;
         assert_eq!(first, stored.revision, "{}", stored.record);
     }
@@ -280,8 +285,10 @@ fn an_action_is_shown_from_nothing() {
     let mut ended = record;
     ended["status"] = json!("done");
     ended["outcome"] = json!({"status": "done"});
-    let view = shown(ended, &Bounds::default());
-    assert!(view.get("expires_at").is_none() && view["outcome"]["status"] == "done", "{view}");
+    ended["card"] = ended.as_object_mut().unwrap().remove("shown").map(|shown| card(&shown).json("action", "t")).unwrap();
+    let after = shown(ended, &Bounds::default());
+    assert!(after.get("expires_at").is_none() && after["outcome"]["status"] == "done", "{after}");
+    assert!(after["change"] == view["change"] && after.get("card").is_none(), "{after}");
 }
 
 #[test]
@@ -454,6 +461,41 @@ fn a_rejected_action_makes_nothing_and_keeps_nothing_raw() {
     assert_eq!(bench.decide(&bench.bounds, &id, false, None).unwrap()["status"], "rejected");
     bench.ended(&id, "rejected");
     assert_eq!(bench.made(), 0);
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn an_action_that_ends_keeps_the_card_that_was_read_and_not_what_was_read() {
+    let bench = Bench::new("queue-card");
+    let view = |id: &str| shown(bench.record(id), &bench.bounds);
+    let ends: [(&str, &dyn Fn(&str)); 4] = [
+        ("done", &|id| drop(bench.approve(id).unwrap())),
+        ("rejected", &|id| drop(bench.decide(&bench.bounds, id, false, None).unwrap())),
+        ("expired", &|id| drop(bench.decide(&bench.bounds, id, true, Some(&"0".repeat(64))).unwrap_err())),
+        ("unknown", &|id| {
+            bench.records.faults.borrow_mut().push(("running", Fault::DiesAfter));
+            assert!(catch_unwind(AssertUnwindSafe(|| bench.approve(id))).is_err());
+            bench.sweep_after_the_claim(id);
+        }),
+    ];
+    for (end, make) in ends {
+        bench.system.world.keys.0.lock().unwrap().clear();
+        let mut asked = bench.system.waits(json!({"ticket": "T1"}));
+        asked.shown["took"][0]["answer"]["body"] = json!({"rows": vec!["what the tool read"; 10 * 1024]});
+        submit_at(&bench, &bench.bounds, &asked, "mcp").unwrap();
+        let waiting = view(&asked.id);
+        let lines = waiting["change"]["lines"].as_array().unwrap().len();
+        assert!(bench.record(&asked.id).to_string().len() > 200 * 1024 && lines > 50, "{lines}");
+        make(&asked.id);
+        bench.ended(&asked.id, end);
+        // the same lines, and the same digest
+        assert_eq!(view(&asked.id)["change"], waiting["change"], "{end}");
+        let kept = bench.record(&asked.id).to_string().len();
+        assert!(kept < 70 * 1024, "{end}: {kept} bytes");
+        if end == "done" {
+            assert_eq!(bench.audited("proposal-running")["diff_sha256"], waiting["change"]["sha256"]);
+        }
+    }
 }
 
 #[test]

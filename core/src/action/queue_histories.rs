@@ -21,6 +21,8 @@ struct History<'a> {
     /// How many steps in a hundred meet a fault.
     faults: Cell<u64>,
     system: &'a System,
+    /// The card of the action, as a page is shown it.
+    card: &'a Value,
     bounds: Bounds,
     queue: Memory,
     /// The writes whose answer never came and that did not land: they may.
@@ -177,8 +179,8 @@ impl History<'_> {
     }
 
     fn approve(&self, by: &str) {
-        let sha = card(&self.read().record["shown"]).sha256("action", "t");
-        let Ok(answer) = decide_at(self, &self.system.root, &self.bounds, ID, true, by, Some(&sha)) else { return };
+        let sha = self.card["sha256"].as_str();
+        let Ok(answer) = decide_at(self, &self.system.root, &self.bounds, ID, true, by, sha) else { return };
         let outcome = &answer["proposal"]["outcome"];
         let written = self.landed.borrow().iter().any(|record| record["outcome"] == *outcome);
         match answer["recorded"].as_str() {
@@ -259,6 +261,10 @@ impl History<'_> {
             assert_eq!(last["outcome"], answer["proposal"]["outcome"], "{told}");
         }
         assert!(last.get("outcome").is_none() || last["reason"].is_null(), "{told}");
+        // with the card that was read, and nothing that the preview read
+        for ended in landed.iter().filter(|record| record["status"] != "running") {
+            assert!(ended.get("raw").is_none() && ended.get("shown").is_none() && ended["card"] == *self.card, "{told}");
+        }
         // each move is said once, by the one that knows its write
         let said = self.said.borrow();
         for (n, (transition, record)) in said.iter().enumerate() {
@@ -299,12 +305,14 @@ fn whatever_comes_in_between_an_action_is_made_once_and_said_as_it_was() {
     let mut kept = asked.json();
     kept["id"] = json!(ID);
     let asked = Asked::read(&kept).unwrap();
+    let card = card(&asked.shown).json("action", "t");
     for seed in 1..=histories {
         let history = History {
             seed,
             rng: Cell::new(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1),
             faults: Cell::new([0, 15, 50, 90][seed as usize % 4]),
             system: &system,
+            card: &card,
             bounds: Bounds { max_age_secs: 1200, action_ttl_secs: u64::MAX / 2, ..Bounds::default() },
             queue: Memory::default(),
             late: Default::default(),
