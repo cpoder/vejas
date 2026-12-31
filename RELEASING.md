@@ -46,6 +46,18 @@ Pushing the tag runs `.github/workflows/release.yml`, which:
 Master goes first because a tag publishes at once: a red `ci` on a released commit
 can only be fixed forward.
 
+## A release of corrections, while master goes on
+
+When master already holds what the next minor version brings, cut the release
+from the last commit that has the corrections alone:
+
+1. `git switch -c release/vX.Y.Z <that commit>`, then steps 1 to 3 above on it.
+2. `git push origin release/vX.Y.Z`: `ci` and `audit` run on that branch as they
+   do on master. Wait for both.
+3. Tag that commit, and push the tag.
+4. Bring the release's section of the changelog to master in a pull request: the
+   entries leave `[Unreleased]` there, and the versions follow.
+
 ## Version discipline (ADR-0030)
 
 The public HTTP API, `docs/CONTROL.md` and `docs/SUBJECTS.md` are a
