@@ -40,7 +40,7 @@ mod snapshots;
 pub use vejas_connector::{Config, Ctx, Driver};
 
 // What the rest of the runtime uses.
-pub use audit::{audit_recent, to_audit};
+pub use audit::{audit_recent, to_audit, to_audit_as};
 pub(crate) use audit::masked;
 pub use drivers::{catalog, driver_for, kafka_check_instance};
 pub(crate) use drivers::HttpOutHeaders;

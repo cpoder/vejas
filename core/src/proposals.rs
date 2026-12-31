@@ -396,6 +396,12 @@ pub fn new_id(now: u64) -> String {
     format!("p-{now}-{}", random_hex())
 }
 
+/// Whether `id` can be the id of a record: a key of the bucket, of letters,
+/// digits, `-` and `_`.
+pub fn an_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 /// The id a transition's write carries (`transition_as`): an intent audited
 /// before the write names it, and the record it writes carries it.
 pub fn write_id() -> String {
@@ -509,8 +515,11 @@ fn too_big(record: &Value, size: usize) -> String {
 /// A move of a record that did not come back written (`transition`).
 #[derive(Debug)]
 pub enum Unmoved {
-    /// It did not land, and it will not: the bus refused it, or the record
-    /// moved since, or is gone.
+    /// It did not land, and it will not: the record moved since, and is this
+    /// one now, or is gone.
+    Moved(String, Option<Stored>),
+    /// The bus did not take the write, and nothing says that the record moved:
+    /// the same move can be made again.
     Refused(String),
     /// No answer came, and the record is as it was read, or could not be
     /// read: the move may land still, later.
@@ -520,7 +529,7 @@ pub enum Unmoved {
 impl std::fmt::Display for Unmoved {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Unmoved::Refused(why) | Unmoved::Unknown(why) => f.write_str(why),
+            Unmoved::Moved(why, _) | Unmoved::Refused(why) | Unmoved::Unknown(why) => f.write_str(why),
         }
     }
 }
@@ -545,11 +554,12 @@ pub fn transition<Q: Queue + ?Sized>(q: &Q, read: &Stored, to: &str, fields: Map
 /// write carries `write` (`write_id`), so that a write whose answer was lost
 /// is known as this one when the record is read again, and an intent
 /// audited before it names it. A record moved since is not written, and the
-/// error says what it became; one that did not move says that the bus
-/// refused the write, and why, or that no answer came, and then the move may
-/// land still, later (`Unmoved::Unknown`). An action that ends keeps nothing
-/// of what its run takes, unmasked: its record loses `raw`, and no earlier
-/// revision of it stays.
+/// error says what it became (`Unmoved::Moved`); one that did not move says
+/// that the bus refused the write, and why, or that no answer came, and then
+/// the move may land still, later (`Unmoved::Unknown`). An action that ends
+/// keeps the card that a person read, as `card`, and nothing of what its
+/// preview read nor of what its run takes: its record loses `shown` and
+/// `raw`, and no earlier revision of it stays.
 pub fn transition_as<Q: Queue + ?Sized>(
     q: &Q,
     read: &Stored,
@@ -567,6 +577,11 @@ pub fn transition_as<Q: Queue + ?Sized>(
     let ends = read.kind() == "action" && ENDED.contains(&to);
     if let Some(record) = record.as_object_mut().filter(|_| ends) {
         record.remove("raw");
+        if let Some(shown) = record.remove("shown") {
+            let tool = record.get("tool").and_then(Value::as_str).unwrap_or_default();
+            let card = crate::action::card(&shown).json("action", tool);
+            record.insert("card".into(), card);
+        }
     }
     let bytes = serde_json::to_vec(&record).map_err(|e| Unmoved::Refused(e.to_string()))?;
     let written = match ends {
@@ -591,17 +606,19 @@ pub fn transition_as<Q: Queue + ?Sized>(
             "proposal {id} was not moved to {to}, and is as it was read: the bus did not take the \
              write ({refused})"
         ))),
-        Ok(Some(now)) if now.status() == read.status() => Err(Unmoved::Refused(format!(
-            "proposal {id} changed since it was read, and was not moved to {to}: read it again"
-        ))),
+        Ok(Some(now)) if now.status() == read.status() => {
+            let why = format!("proposal {id} changed since it was read, and was not moved to {to}: read it again");
+            Err(Unmoved::Moved(why, Some(now)))
+        }
         Ok(Some(now)) => {
             let by = now.record["decided_by"].as_str().map(|by| format!(" by {by}")).unwrap_or_default();
-            Err(Unmoved::Refused(format!(
+            let why = format!(
                 "proposal {id} is {} already{by}, decided elsewhere: it was not moved to {to}",
                 now.status()
-            )))
+            );
+            Err(Unmoved::Moved(why, Some(now)))
         }
-        Ok(None) => Err(Unmoved::Refused(format!("proposal {id} is gone"))),
+        Ok(None) => Err(Unmoved::Moved(format!("proposal {id} is gone"), None)),
         Err(e) if unwritten.answered => Err(Unmoved::Refused(format!(
             "proposal {id} was not moved to {to}: the bus did not take the write ({refused}), and the \
              record could not be read again ({e})"
@@ -682,7 +699,7 @@ fn now_secs() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
@@ -691,12 +708,12 @@ mod tests {
     /// the whole bucket, every write adds its bytes, and a full bucket
     /// refuses every write.
     #[derive(Default)]
-    struct Memory {
-        keys: RefCell<BTreeMap<String, Entry>>,
+    pub(crate) struct Memory {
+        pub(crate) keys: RefCell<BTreeMap<String, Entry>>,
         seq: Cell<u64>,
         bytes: Cell<u64>,
         max: Option<u64>,
-        clock: Cell<u64>,
+        pub(crate) clock: Cell<u64>,
         /// The next update lands, and its answer is lost.
         lose_answer: Cell<bool>,
         /// The next update gets no answer, and has not landed yet.
@@ -815,6 +832,14 @@ mod tests {
     }
 
     #[test]
+    fn an_id_names_one_key_and_no_other_does() {
+        assert!(an_id(&new_id(1)) && an_id("p-later-1") && an_id("p_1"));
+        for not in ["", "*", ">", "p-1.>", "p-1/approve", "p 1", "p-1%2e", "é"] {
+            assert!(!an_id(not), "{not:?}");
+        }
+    }
+
+    #[test]
     fn a_submission_never_replaces_a_record() {
         let q = Memory::default();
         let b = Bounds::default();
@@ -863,15 +888,21 @@ mod tests {
         let claimed = transition(&q, &first, "approving", decided(Some("alice"), 10)).unwrap();
         assert_eq!(claimed.status(), "approving");
         // the second changes nothing, and says what the record became
-        let why = transition(&q, &second, "expired", decided(None, 11)).unwrap_err().to_string();
-        assert!(why.contains("is approving already by alice"), "{why}");
+        let why = transition(&q, &second, "expired", decided(None, 11)).unwrap_err();
+        assert!(matches!(&why, Unmoved::Moved(_, Some(now)) if now.revision == claimed.revision), "{why:?}");
+        assert!(why.to_string().contains("is approving already by alice"), "{why}");
         let now = read(&q, "p-1-a").unwrap().unwrap();
         assert_eq!((now.status(), now.revision), ("approving", claimed.revision));
         // a decision on what was read before a rewrite
         let stale = now.clone();
         q.write("p-1-a", &serde_json::to_vec(&now.record).unwrap()).unwrap();
-        let why = transition(&q, &stale, "approved", Map::new()).unwrap_err().to_string();
-        assert!(why.contains("changed since it was read"), "{why}");
+        let why = transition(&q, &stale, "approved", Map::new()).unwrap_err();
+        assert!(matches!(&why, Unmoved::Moved(_, Some(now)) if now.status() == "approving"), "{why:?}");
+        assert!(why.to_string().contains("changed since it was read"), "{why}");
+        // or on one that the bucket dropped
+        q.keys.borrow_mut().clear();
+        let why = transition(&q, &stale, "approved", Map::new()).unwrap_err();
+        assert!(matches!(&why, Unmoved::Moved(_, None)) && why.to_string().contains("is gone"), "{why:?}");
     }
 
     #[test]
@@ -905,7 +936,7 @@ mod tests {
         // and no move made on the read before it can land any more
         q.unanswered.set(true);
         let after = transition(&q, &pending, "expired", decided(None, 11)).unwrap_err();
-        assert!(matches!(after, Unmoved::Refused(_)) && after.to_string().contains("rejected already by alice"), "{after}");
+        assert!(matches!(after, Unmoved::Moved(..)) && after.to_string().contains("rejected already by alice"), "{after}");
     }
 
     #[test]
@@ -1263,7 +1294,8 @@ mod tests {
     }
 
     fn action(marker: &str) -> Map<String, Value> {
-        let record = json!({"kind": "action", "payload": {"file": "flows/t.vjs"}, "shown": {}, "raw": {"input": marker}});
+        let record = json!({"kind": "action", "tool": "t", "payload": {"file": "flows/t.vjs"},
+            "shown": {"input": {"ticket": 7}}, "raw": {"input": marker}});
         record.as_object().unwrap().clone()
     }
 
@@ -1279,6 +1311,8 @@ mod tests {
             let ended = transition(&q, &running, end, Map::new()).unwrap();
             let kept = read(&q, "p-1-a").unwrap().unwrap().record;
             assert!(ended.record.get("raw").is_none() && !kept.to_string().contains("Wk3marker"), "{end}: {kept}");
+            let card = crate::action::card(&running.record["shown"]).json("action", "t");
+            assert!(ended.record["card"] == card && ended.record.get("shown").is_none(), "{end}: {kept}");
             assert_eq!(*q.only.borrow(), ["p-1-a"], "{end}");
         }
         // a change keeps what it holds, and its revisions

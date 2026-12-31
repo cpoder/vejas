@@ -254,6 +254,62 @@ sys.exit(not (len(later) == 2 and all(sys.argv[2] not in json.dumps(p) and "inpu
   && ok "the queue shows them by the fields every kind has: none of their input" \
   || ko "the queue shows of them: $(head -c 300 "$S/body")"
 
+echo "── one entry by its id, behind the same door"
+# an action under its claim, which read more than its card shows
+python3 - "$MARK" <<'PY' | N kv put VEJAS_PROPOSALS p-act-1 > /dev/null
+import json, sys
+shown = {"calls": {"service": "bank:send", "args": {"to": "X1"}}, "sends": [], "remembers": [], "input": {"order": 7},
+         "took": [{"service": "crm:get", "args": {"id": 7}, "at": 100, "answer": {"status": 200, "body": [f"row {n}" for n in range(500)]}}],
+         "files": [{"path": f"services/{n}.vjs", "sha256": "0" * 64} for n in range(60)]}
+print(json.dumps({"id": "p-act-1", "kind": "action", "status": "running", "author": "mcp", "created_at": 1, "tool": "pay", "about": "pays",
+                  "payload": {"file": "flows/pay.vjs"}, "shown": shown, "raw": {"input": sys.argv[1]}}))
+PY
+CA=$(code "$A/proposals/p-act-1"); CB=$(code "$B/proposals/p-act-1")
+[ "$CA" = 401 ] && [ "$CB" = 401 ] && matches -F 'X-Approval-Token' < "$S/body" \
+  && ok "without a credential: 401 on both instances" || ko "GET /proposals/{id} without a credential: $CA and $CB"
+C=$(code -H "Authorization: Bearer $AGENT" "$A/proposals/p-act-1")
+[ "$C" = 403 ] && ok "with the agent's token: 403" || ko "with the agent's token: $C"
+q "$A" "$B" <<'PY' > "$S/one.out"
+import json, sys
+from q import AGENT, HUMAN, MARK, OPER, call, get
+import urllib.request
+def one(base, pid, **headers):
+    code, text = call(urllib.request.Request(f"{base}/proposals/{pid}", headers=headers))
+    return code, text
+def agent(base, pid):
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "vejas_proposals", "arguments": {"id": pid}}}
+    text = call(urllib.request.Request(base + "/mcp", data=json.dumps(body).encode(), method="POST",
+                                       headers={"Content-Type": "application/json", "Authorization": "Bearer " + AGENT}))[1]
+    return json.loads(json.loads(text)["result"]["content"][0]["text"])["proposals"]
+wrong = []
+for base in sys.argv[1:3]:
+    code, text = one(base, "p-act-1", **{"X-Approval-Token": HUMAN})
+    entry, listed = json.loads(text) if code == 200 else {}, get(base, "p-act-1")
+    if {k: v for k, v in entry.items() if k not in ("input", "reads", "files")} != listed:
+        wrong.append(f"{code}: not the entry of the list: {text[:200]}")
+    reads = entry.get("reads", [{}])
+    if len(reads) != 1 or reads[0].get("answer", {}).get("body", [])[-1:] != ["row 499"] or reads[0].get("service") != "crm:get":
+        wrong.append(f"the read is not whole: {json.dumps(reads)[:200]}")
+    if len(entry.get("files", [])) != 60 or entry.get("input") != {"order": 7}:
+        wrong.append("the files or the input are not whole")
+    if "row 499" in json.dumps(listed) or MARK in text or "raw" in entry:
+        wrong.append("the list gives the read, or an answer gives what the run takes")
+    code, text = one(base, "p-later-1", Authorization="Bearer " + OPER)
+    if code != 200 or json.loads(text) != get(base, "p-later-1"):
+        wrong.append(f"p-later-1: {code} {text[:200]}")
+    for not_one in ("p-none-1", "*", "p-act-1/approve", ""):
+        code, text = one(base, not_one, **{"X-Approval-Token": HUMAN})
+        if code != 404:
+            wrong.append(f"{not_one!r}: {code} {text[:100]}")
+if agent(sys.argv[1], "p-act-1") != [get(sys.argv[1], "p-act-1")]:
+    wrong.append(f"the agent is told more than the list: {json.dumps(agent(sys.argv[1], 'p-act-1'))[:300]}")
+print(not wrong, wrong[:4])
+PY
+matches '^True' < "$S/one.out" \
+  && ok "the entry of the list, and the action's reads, its files and what the agent gave, whole; 404 for what is no entry; none of it to the agent" \
+  || ko "one entry: $(head -c 700 "$S/one.out")"
+N kv purge VEJAS_PROPOSALS p-act-1 -f > /dev/null 2>&1
+
 echo "── a proposal past its bound is refused, with the bound, and nothing is stored"
 KEYS=$(N kv ls VEJAS_PROPOSALS 2>/dev/null | wc -l)
 q "$A" <<'PY' > "$S/big.out"
@@ -382,7 +438,7 @@ echo "── every write of a record is a compare-and-set"
 python3 "$S/stream.py" "$NATS" KV_VEJAS_PROPOSALS > "$S/queue"
 python3 - "$S/queue" "$OLD" <<'PY' > "$S/cas.out"
 import collections, json, sys
-seeded = {sys.argv[2], "p-later-1", "p-later-2"}
+seeded = {sys.argv[2], "p-later-1", "p-later-2", "p-act-1"}
 writes = collections.defaultdict(list)
 for line in open(sys.argv[1]):
     m = json.loads(line)
@@ -527,6 +583,12 @@ for _ in $(seq 100); do [ "$(status "$WAITED")" = gone ] && [ "$(status p-later-
   || ko "the audit holds $(audits proposal-expired "$WAITED") and $(audits proposal-expired p-later-3) records of them"
 
 echo "── vx.proposals.events carries no payload"
+# an announcement is heard some time after the move it says
+announced(){
+  local what
+  for what in submitted approved rejected expired; do grep -qF "\"transition\":\"$what\"" "$S/events" || return 1; done
+}
+for _ in $(seq 100); do announced && break; sleep 0.1; done
 kill $SUB 2>/dev/null; wait $SUB 2>/dev/null; SUB=""
 python3 - "$S/events" "$MARK" <<'PY' > "$S/events.out"
 import json, sys

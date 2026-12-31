@@ -87,7 +87,7 @@ shadowed "vejas_run_flow" "$(mcp vejas_run_flow '{"file":"flows/sdemo.vjs","inpu
 # This tool sends a message, so its call would wait for a person, who cannot approve what the card hides.
 OUT=$(mcp flow_sdemo '{"id":1}')
 if echo "$OUT" | matches "$SECRET"; then ko "flow-as-tool returned the secret VALUE"
-elif echo "$OUT" | matches -F 'cannot be asked: sends[0].payload.auth is a value that the card hides'; then
+elif echo "$OUT" | matches -F 'cannot be asked: sends[0].payload.auth is not shown as it is'; then
   ok "flow-as-tool is not asked: its card would hide a value"
 else ko "flow-as-tool: $(echo "$OUT" | cut -c1-200)"; fi
 shadowed "vejas_replay_literal" "$(mcp vejas_replay_literal '{"file":"flows/sdemo.vjs","name":"CUTOFF","key":"-","value":2,"n":5}')"
