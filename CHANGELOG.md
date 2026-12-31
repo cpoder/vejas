@@ -44,6 +44,13 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `VEJAS_TOOL_CALLS_MAX` times at most (20). A tool that acts is shown. A
   declaration that already sets a name `READS` of its own now sets this
   setting.
+- **Three copies of every stream, bucket and store: `VEJAS_REPLICAS`**
+  (ADR-0046). 1 by default, 3 or 5 on a cluster of that many NATS servers at
+  least; set it on every instance and on the standalone bridges. What is made
+  then has that many copies, and a deployment goes on when one server of three
+  is lost. What exists keeps the copies it has: the runtime names at its start
+  those of the deployment that have fewer, and the guide "A bus of three
+  servers" says how to raise them.
 - **The runtime serves TLS from a certificate and its key**
   (`VEJAS_TLS_CERT_FILE`, `VEJAS_TLS_KEY_FILE`): the panel, the API and `/mcp`
   speak TLS 1.2 and 1.3, under the same limits as in clear. The handshake

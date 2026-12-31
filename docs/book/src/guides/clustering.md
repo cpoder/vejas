@@ -8,6 +8,9 @@ coordination** (ADR-0020). Turn it on with one variable:
 VEJAS_CLUSTER=1
 ```
 
+The bus is then what must not be lost: on a cluster of three NATS servers, set
+[`VEJAS_REPLICAS=3`](#a-bus-of-three-servers) as well.
+
 To start a new runtime while the former one still runs, as in a deploy that
 overlaps, set `VEJAS_CLUSTER=1` on both.
 
@@ -233,15 +236,26 @@ says at start when its own is 2 s or more from the bus's.
 ## A bus of three servers
 
 A NATS cluster of three servers with JetStream goes on when one of them is
-lost. In order:
+lost, its disk included, when what it holds has three copies. In order:
 
 1. Give every runtime the three of them:
    `NATS_URL=nats://a:4222,nats://b:4222,nats://c:4222`. With one name, a
    runtime starts only if that server is up.
-2. Give the streams three replicas. Vejas makes each stream, bucket and store
-   with one, and keeps the count that it finds. Before the first messages come,
-   start Vejas once on the empty bus, stop it, and raise what it made. On a bus
-   that is Vejas's alone:
+2. Set `VEJAS_REPLICAS=3` on every instance and on the standalone bridges, and
+   have the three servers up at the first start. Every stream, bucket and store
+   is then made with three copies, those made at their first use too. Each
+   copy takes its disk: three times that of one.
+
+   The values are 1, 3 and 5. An even number is refused: two copies stop as
+   soon as one does, and four as soon as three do.
+
+   What cannot be made with that many is not made with fewer. The log says why,
+   and the runtime asks again. A NATS server before 2.12 makes one only while
+   its three servers are up.
+3. On a bus that Vejas already uses, nothing is raised by itself: a stream,
+   bucket or store that is there keeps the copies it has, and the start names
+   those of the deployment that have fewer. Raise them. On a bus that is
+   Vejas's alone:
 
    ```sh
    for s in $(nats -s "$NATS_URL" stream ls --all --names); do
@@ -251,21 +265,8 @@ lost. In order:
 
    Run it in a terminal: the `nats` command asks before it edits the stream of
    a bucket, and the answer is `y`. Wait until `nats stream info` shows the
-   three replicas of each one current, then two minutes more, and start the
-   runtimes.
-3. Four kinds of stream are made only when they are first used, with one
-   replica: `<stream>_DLQ` (the first dead letter), `<stream>_AUDIT` (the first
-   audited action), `KV_<stream>_RUNS`, and one `KV_<stream>_SEEN_<flow>_<hash>`
-   for each flow that uses `seen`. So is a store that no unit used at that
-   first start, such as `KV_<stream>_OFFSETS` or `OBJ_<stream>_DETECT_STATE`.
-   Raise each one when it is there, as any stream in use:
-
-   ```sh
-   nats -s "$NATS_URL" stream edit <stream>_DLQ --replicas 3
-   ```
-
-   Wait until `nats stream info` shows the three current, then some minutes
-   more, before you stop a server.
+   three replicas of each one current, then two minutes more, before you stop
+   a server.
 4. What a lost server costs. Units go on after about 10 s when one server is
    lost. It takes about half a minute when that server is the one a runtime was
    connected to and its machine vanished without closing the connection. With
