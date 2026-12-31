@@ -489,6 +489,8 @@ struct Listed {
 struct Stream {
     name: String,
     subjects: Vec<String>,
+    /// Whether it answers a publish: one with `no_ack` stores it without a word.
+    answers: bool,
     /// How many copies it has, `num_replicas`.
     replicas: u64,
 }
@@ -749,10 +751,11 @@ impl Bus {
 
     /// The same, for the emits of units: a publish to a subject a stream
     /// stores waits for that stream's answer, and its batch is confirmed once
-    /// the stream has said it stored it. The others keep the barrier. Until
-    /// the bus has read the account's streams, which takes a permission to list
-    /// them, the subjects under `root` are taken for the stored ones: the
-    /// runtime's stream holds them.
+    /// the stream has said it stored it. The others keep the barrier. Those
+    /// under `root` that no stream stores are taken for stored ones as long as
+    /// the bus has not seen the runtime's stream, which holds them: until it has
+    /// read the account's streams, which takes a permission to list them, and
+    /// where that stream could not be made.
     pub fn batch_stored(&self, root: &str) -> Batch {
         Batch {
             bus: self.clone(),
@@ -851,7 +854,7 @@ impl Bus {
                         streams.push(stream.clone());
                     } else if name == here.stream {
                         let subjects = vec![format!("{}.>", here.root)];
-                        streams.push(Stream { name, subjects, replicas: self.replicas() });
+                        streams.push(Stream { name, subjects, answers: true, replicas: self.replicas() });
                     } else if !seen.left_out.contains(&name) {
                         eprintln!(
                             "[vejas] the bus has a stream without a leader, {name}: its subjects are not known until it has one, \
@@ -879,12 +882,13 @@ impl Bus {
     /// it. One already known changes nothing.
     fn stream_made(&self, name: &str, subjects: &[String]) {
         let mut seen = self.streams_lock();
-        let stream = Stream { name: name.to_string(), subjects: subjects.to_vec(), replicas: self.replicas() };
-        if seen.reading && !seen.made_while_reading.iter().any(|s| s.name == name) {
+        let (name, subjects) = (name.to_string(), subjects.to_vec());
+        let stream = Stream { name, subjects, answers: true, replicas: self.replicas() };
+        if seen.reading && !seen.made_while_reading.iter().any(|s| s.name == stream.name) {
             seen.made_while_reading.push(stream.clone());
         }
         if let Some(streams) = &seen.streams {
-            if !streams.iter().any(|s| s.name == name) {
+            if !streams.iter().any(|s| s.name == stream.name) {
                 let mut more = streams.to_vec();
                 more.push(stream);
                 seen.streams = Some(more.into());
@@ -892,9 +896,7 @@ impl Bus {
         }
     }
 
-    /// The account's streams that answer a publish, every page of the server's
-    /// list. A stream that stores without answering, `no_ack`, is left out:
-    /// its subjects keep the barrier, since no answer would come.
+    /// The account's streams, every page of the server's list.
     async fn list_streams(&self) -> Result<Listed, String> {
         let client = &self.0.link.client;
         let mut streams = Vec::new();
@@ -915,13 +917,12 @@ impl Bus {
             missing.extend(silent.iter().filter_map(Value::as_str).map(String::from));
             offset += listed.len() + silent.len();
             for stream in listed {
-                if stream["config"]["no_ack"].as_bool() == Some(true) {
-                    continue;
-                }
+                let config = &stream["config"];
                 streams.push(Stream {
-                    name: stream["config"]["name"].as_str().unwrap_or_default().to_string(),
-                    subjects: subjects_of(&stream["config"]),
-                    replicas: stream["config"]["num_replicas"].as_u64().unwrap_or(1),
+                    name: config["name"].as_str().unwrap_or_default().to_string(),
+                    subjects: subjects_of(config),
+                    answers: config["no_ack"].as_bool() != Some(true),
+                    replicas: config["num_replicas"].as_u64().unwrap_or(1),
                 });
             }
             if (listed.is_empty() && silent.is_empty()) || offset as u64 >= page["total"].as_u64().unwrap_or(0) {
@@ -1290,16 +1291,18 @@ pub struct Answered {
     pub duplicates: Vec<usize>,
 }
 
-/// The stream that takes `subject`, as the bus last read the streams. Before it
-/// could, the runtime's own, for a subject of the root (`root` is its filter).
+/// The stream that takes `subject` and answers for it, as the bus last read the
+/// streams. A subject of the root (`root` is its filter) that none takes is the
+/// runtime's own stream's as long as the bus has not seen that one, or no stream
+/// yet: nothing else would keep it.
 fn taker<'a>(streams: Option<&'a [Stream]>, root: &str, subject: &str) -> Option<&'a str> {
     use crate::pull::subject_matches;
-    match streams {
-        Some(streams) => streams
-            .iter()
-            .find(|s| s.subjects.iter().any(|f| subject_matches(f, subject)))
-            .map(|s| s.name.as_str()),
-        None => subject_matches(root, subject).then(|| crate::names::here().stream.as_str()),
+    let own = crate::names::here().stream.as_str();
+    let streams = streams.unwrap_or_default();
+    match streams.iter().find(|s| s.subjects.iter().any(|f| subject_matches(f, subject))) {
+        Some(stream) => stream.answers.then_some(stream.name.as_str()),
+        None if streams.iter().any(|s| s.name == own) => None,
+        None => subject_matches(root, subject).then_some(own),
     }
 }
 
@@ -8158,6 +8161,66 @@ pub(crate) mod live {
         assert_eq!(confirmed(bus.batch_of_a_source(), &["u.one"]).unwrap(), ["u.one no stream stores this subject false"]);
         assert!(confirmed(bus.batch_stored("s"), &["u.one"]).unwrap().is_empty());
         assert!(cluster.asked().is_empty());
+    }
+
+    #[test]
+    fn the_runtimes_own_stream_takes_the_root_until_it_is_seen() {
+        let own = crate::names::here().stream.as_str();
+        let stream = |name: &str, subjects: &[&str]| Stream {
+            name: name.into(),
+            subjects: subjects.iter().map(|s| s.to_string()).collect(),
+            answers: true,
+            replicas: 1,
+        };
+        let mute = |name: &str, subjects: &[&str]| Some(vec![Stream { answers: false, ..stream(name, subjects) }]);
+        let other = || Some(vec![stream("OTHER", &["vx.other.>", "u.>"])]);
+        for (streams, subject, taken) in [
+            (None, "vx.a", Some(own)),
+            (None, "u.a", None),
+            // read, and it is not there
+            (Some(Vec::new()), "vx.a", Some(own)),
+            (other(), "vx.a", Some(own)),
+            (other(), "vx.other.a", Some("OTHER")),
+            (other(), "u.a", Some("OTHER")),
+            (other(), "w.a", None),
+            // it is there, and takes a part of the root
+            (Some(vec![stream(own, &["vx.orders.>"])]), "vx.orders.a", Some(own)),
+            (Some(vec![stream(own, &["vx.orders.>"])]), "vx.a", None),
+            // one that stores without a word: no answer is waited for
+            (mute(own, &["vx.>"]), "vx.a", None),
+            (mute("LOGS", &["vx.logs.>"]), "vx.logs.a", None),
+            (mute("LOGS", &["vx.logs.>"]), "vx.a", Some(own)),
+        ] {
+            assert_eq!(taker(streams.as_deref(), "vx.>", subject), taken, "{subject}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn no_leader_nor_stream_an_emit_of_the_root_is_refused_until_the_stream_is_there() {
+        let server = Server::start();
+        let bus = connect_own(&server.url()).unwrap();
+        bus.read_streams();
+        let own = &crate::names::here().stream;
+        assert!(!bus.has_stream(own));
+        let emits = ["vx.a", "u.a"];
+        assert_eq!(confirmed(bus.batch_stored("vx"), &emits).unwrap(), ["vx.a no stream stores this subject false"]);
+        bus.jetstream().add_stream(&StreamConfig::bus(own, "vx")).unwrap();
+        assert!(confirmed(bus.batch_stored("vx"), &emits).unwrap().is_empty());
+        assert_eq!(bus.jetstream().stream_state(own).unwrap().messages, 1);
+
+        // one that stores without a word keeps the barrier, the runtime's own or another
+        bus.jetstream().delete_stream(own).unwrap();
+        for name in [own.as_str(), "LOGS"] {
+            let mute = json!({"name": name, "subjects": ["vx.>"], "no_ack": true, "storage": "memory"});
+            bus.jetstream().api(format!("STREAM.CREATE.{name}"), mute.to_string().into()).unwrap();
+            let fresh = connect_own(&server.url()).unwrap();
+            fresh.read_streams();
+            assert_eq!(fresh.has_stream(own), name == own);
+            assert!(confirmed(fresh.batch_stored("vx"), &emits).unwrap().is_empty(), "{name}");
+            assert_eq!(fresh.jetstream().stream_state(name).unwrap().messages, 1, "{name}");
+            bus.jetstream().delete_stream(name).unwrap();
+        }
     }
 
     #[test]
