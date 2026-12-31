@@ -865,9 +865,9 @@ function sha256Hex(text) {
   }
   return H.map(x => (x >>> 0).toString(16).padStart(8, '0')).join('');
 }
-// The text an approval names (review::Change::text): the kind and the file,
-// then each line, its op first, a masked part read as `hidden`.
-const reviewText = p => [`${p.kind} ${(p.payload || {}).file}`,
+// The text an approval names (review::Change::text): the kind and the file, or
+// an action's tool, then each line, its op first, a masked part read as `hidden`.
+const reviewText = p => [`${p.kind} ${p.kind === 'action' ? p.tool : (p.payload || {}).file}`,
   ...p.change.lines.map(([op, parts]) => op + parts.map(x => x === null ? 'hidden' : x).join(''))].join('\n');
 // A change as the person approving it reads it: every line, raw, the escapes
 // visible, a masked value as `hidden`, and on a changed line what each
@@ -904,16 +904,18 @@ function proposalCard(p) {
   const sha = lines ? sha256Hex(reviewText(p)) : '';
   const intact = !!lines && sha === p.change.sha256;
   const count = op => lines ? lines.filter(l => l[0] === op).length : 0;
-  const what = p.kind === 'version' ? `A new version of <code>${rawHtml(pl.file || '?')}</code>`
+  const act = p.kind === 'action';
+  const what = act ? `A call of the tool <code>${rawHtml(p.tool || '?')}</code>`
+    : p.kind === 'version' ? `A new version of <code>${rawHtml(pl.file || '?')}</code>`
     : `<code>${rawHtml(pl.name || '?')}${pl.key && pl.key !== '-' ? '.' + rawHtml(pl.key) : ''}</code> in <code>${rawHtml(pl.file || '?')}</code>`;
   const change = !lines ? `<p class="noev">${icon('alert')}This proposal holds no change to show, as it was made before proposals carried one. It cannot be approved: reject it, and propose it again.</p>`
     : !intact ? `<p class="noev">${icon('alert')}The change shown here does not match the change the runtime holds. Reload the page before deciding.</p>`
     : changeHtml(lines);
   return `<div class="it prop" data-key="p-${esc(p.id)}"><span class="gone-as"></span>
       <div>${what}</div>
-      <div class="muted">Proposal <code>${esc(p.id)}</code> by <code>${esc(p.author || '?')}</code>, ${ago(p.created_at)} ago${lines ? ` · ${plural(count('+'), 'line')} added, ${count('-')} removed` : ''}</div>
-      ${p.reason ? `<p class="noev">${icon('alert')}${esc(p.reason)}</p>` : ''}${change}${evidenceBlock(p)}
-      <div class="acts"><button class="btn small primary" type="button" data-act="approve-ask" data-id="${esc(p.id)}" data-sha="${esc(sha)}" data-file="${esc(pl.file || '')}" data-kind="${esc(p.kind)}" data-added="${count('+')}" data-removed="${count('-')}"${intact ? '' : ' disabled'}>Approve…</button><button class="btn small quiet" type="button" data-act="decide" data-id="${esc(p.id)}" data-do="reject">Reject</button></div></div>`;
+      <div class="muted">Proposal <code>${esc(p.id)}</code> by <code>${esc(p.author || '?')}</code>, ${ago(p.created_at)} ago${lines && !act ? ` · ${plural(count('+'), 'line')} added, ${count('-')} removed` : ''}</div>
+      ${p.reason ? `<p class="noev">${icon('alert')}${esc(p.reason)}</p>` : ''}${change}${act ? '' : evidenceBlock(p)}
+      <div class="acts"><button class="btn small primary" type="button" data-act="approve-ask" data-id="${esc(p.id)}" data-sha="${esc(sha)}" data-file="${esc((act ? p.tool : pl.file) || '')}" data-kind="${esc(p.kind)}" data-added="${count('+')}" data-removed="${count('-')}"${intact ? '' : ' disabled'}>Approve…</button><button class="btn small quiet" type="button" data-act="decide" data-id="${esc(p.id)}" data-do="reject">Reject</button></div></div>`;
 }
 // A decision takes a deliberate click (ADR-0024): never the second click of a
 // double click, nor one within a second of `since`: a decision made here, the
@@ -2972,8 +2974,10 @@ function askApprove(b, ev) {
   if (!el) return;
   const d = b.dataset;
   CONFIRM = {id: d.id, sha: d.sha, file: d.file, kind: d.kind, added: Number(d.added), removed: Number(d.removed), at: Date.now()};
-  el.innerHTML = `<p id="confirm-title"><b>Approve this change?</b></p>
-    <p><code>${rawHtml(CONFIRM.file)}</code>, ${esc(CONFIRM.kind)}, proposal <code>${esc(CONFIRM.id)}</code>: ${plural(CONFIRM.added, 'line')} added, ${CONFIRM.removed} removed.</p>
+  const act = CONFIRM.kind === 'action';
+  const made = act ? '' : `: ${plural(CONFIRM.added, 'line')} added, ${CONFIRM.removed} removed`;
+  el.innerHTML = `<p id="confirm-title"><b>Approve this ${act ? 'action' : 'change'}?</b></p>
+    <p><code>${rawHtml(CONFIRM.file)}</code>, ${esc(CONFIRM.kind)}, proposal <code>${esc(CONFIRM.id)}</code>${made}.</p>
     <div class="acts"><button class="btn small primary" type="button" data-act="approve-confirm" disabled>Approve it</button><button class="btn small quiet" type="button" data-act="approve-cancel">Cancel</button></div>`;
   el.hidden = false;
   // it takes a click in its second second, not the one that opened it
@@ -3023,9 +3027,19 @@ async function decideProposal(id, action, sha) {
 
 // (end of the review page)
 
+// What became of the call of an action, from its outcome.
+function callSays({went, status}) {
+  if (went === 'not sent') return 'was not called';
+  return went === 'no answer' ? 'was called and gave no answer: whether it was made is not known' : `was called and answered ${status}`;
+}
+
 // The words of an approval that was taken: what the runtime says when it did
 // not apply it, else whether the unit of the file it changed runs.
 async function approvedSays({outcome, proposal}) {
+  if (proposal?.kind === 'action') {
+    const {status, call, error} = proposal.outcome || {};
+    return `Approved. ${proposal.tool}: ${status}${call ? `, ${call.service} ${callSays(call)}` : ''}.${error ? ` ${error}` : ''}`;
+  }
   if (outcome && !/^applied\b/.test(outcome)) return outcome;
   const rel = String(proposal?.payload?.file || ''), [, kind] = /(?:^|\/)(flow|connector)s\//.exec(rel) || [];
   const runs = !kind || await runsNow(rel);

@@ -33,6 +33,9 @@ impl Stand {
                     head.push(byte[0]);
                 }
                 let head = String::from_utf8_lossy(&head).into_owned();
+                // a body left unread would reset the connection
+                let length = head.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok());
+                let _ = std::io::copy(&mut (&mut stream).take(length.unwrap_or(0)), &mut std::io::sink());
                 kept.lock().unwrap_or_else(PoisonError::into_inner).push(head.clone());
                 match answer(&head) {
                     Some((status, body)) => {

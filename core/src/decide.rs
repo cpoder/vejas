@@ -73,7 +73,8 @@ pub(crate) fn proposal_refusal(root: &Path, kind: &str, payload: &Value, cluster
 /// Expire a pending proposal read as `read` (ADR-0024). The audit names the
 /// write before it is sent (`proposal-expiring`, with why: `why`'s fields),
 /// so that a write that lands after its answer was lost, or never came, is
-/// named; when the audit refuses that record, nothing is written. Then a
+/// named; when the audit refuses that record, nothing is written. An
+/// action's is stored once, for the first instance that expires it. Then a
 /// compare-and-set on the revision read, and once the record is known to
 /// have moved, the expiry audited (`proposal-expired`) and announced. The
 /// record keeps `reason`, cut. A record decided since is not written, and
@@ -96,7 +97,7 @@ pub(crate) fn expire_with(
     if let (Some(record), Value::Object(why)) = (record.as_object_mut(), why) {
         record.extend(why);
     }
-    if let Err(e) = connectors::to_audit(js, "proposals", &record) {
+    if let Err(e) = to_audit_of(js, read.kind(), &record) {
         eprintln!("[vejas] proposal {}: the audit refused the record of its expiry ({e}): it was not expired", read.id());
         return Err(proposals::Unmoved::Refused(format!(
             "proposal {} was not expired: the audit refused the record of its expiry ({e})",
@@ -109,8 +110,8 @@ pub(crate) fn expire_with(
         }
     })?;
     record["kind"] = json!("proposal-expired");
-    audit_proposal(js, &record);
-    emit_proposal_event(js, "expired", &expired.record);
+    audit_proposal(js, read.kind(), &record);
+    emit_proposal_event("expired", &expired.record);
     Ok(expired.record)
 }
 
@@ -129,7 +130,7 @@ pub(crate) fn refused_expired(
         Ok(_) => return answer,
         Err(not) => not,
     };
-    if let proposals::Unmoved::Refused(_) = not {
+    if !matches!(not, proposals::Unmoved::Unknown(_)) {
         if let Ok(Some(now)) = proposals::read(store, read.id()) {
             if now.status() != read.status() {
                 let by = now.record["decided_by"].as_str().map(|by| format!(" by {by}")).unwrap_or_default();
@@ -146,13 +147,22 @@ pub(crate) fn refused_expired(
 
 /// Write a decision on a proposal to the audit stream, the proof that
 /// outlives the queue (ADR-0018, ADR-0024), and say so when it is refused.
-pub(crate) fn audit_proposal(js: &bus::JetStream, record: &Value) {
-    if let Err(e) = connectors::to_audit(js, "proposals", record) {
+pub(crate) fn audit_proposal(js: &bus::JetStream, kind: &str, record: &Value) {
+    if let Err(e) = to_audit_of(js, kind, record) {
         eprintln!(
             "[vejas] proposal {}: the audit refused its record {}: {e}",
             record["proposal"].as_str().unwrap_or("?"),
             record["kind"].as_str().unwrap_or("?")
         );
+    }
+}
+
+/// The record of a decision on a proposal of `kind`, to the audit: an action's
+/// is stored once, whatever sends it again.
+fn to_audit_of(js: &bus::JetStream, kind: &str, record: &Value) -> Result<(), String> {
+    match kind {
+        "action" => action::queue::to_audit(js, record),
+        _ => connectors::to_audit(js, "proposals", record),
     }
 }
 
@@ -299,11 +309,20 @@ fn left_open(store: &bus::Kv, read: &proposals::Stored, why: &str) -> Refused {
 /// Announce a proposal's transition on the bus, so that a notification flow
 /// routes it (ADR-0024): the id, the kind, the file, the status and the
 /// times, never the payload, the evidence or the change (ADR-0045 point 8).
-pub(crate) fn emit_proposal_event(js: &bus::JetStream, transition: &str, proposal: &Value) {
-    let subj_root = vejas_connector::names::here().root.clone();
-    let subject = format!("{subj_root}.proposals.events");
+/// It waits for no answer: the queue and the audit say the same to who did
+/// not hear it.
+pub(crate) fn emit_proposal_event(transition: &str, proposal: &Value) {
+    if let Ok(nc) = bus::connect(&vejas_connector::bus_url!()) {
+        announce_on(&nc, transition, proposal);
+    }
+}
+
+/// `emit_proposal_event` on the connection `nc`. A stream that takes the
+/// subject stores it.
+pub(crate) fn announce_on(nc: &bus::Bus, transition: &str, proposal: &Value) {
+    let subject = format!("{}.proposals.events", vejas_connector::names::here().root);
     let ev = proposals::event(transition, now_secs(), proposal);
-    let _ = js.publish(&subject, serde_json::to_vec(&ev).unwrap_or_default());
+    let _ = nc.publish(&subject, serde_json::to_vec(&ev).unwrap_or_default());
 }
 
 /// Submit a proposal (ADR-0024): an agent proposes a mutation, pinned to the
@@ -315,7 +334,7 @@ pub(crate) fn submit_proposal(
     author: &str,
     evidence: Value,
 ) -> Result<Value, String> {
-    if !proposals::known(kind) {
+    if !proposals::a_change(kind) {
         return Err("kind must be set_literal or version".into());
     }
     let mut payload = payload;
@@ -347,7 +366,7 @@ pub(crate) fn submit_proposal(
     });
     let fields = fields.as_object().cloned().unwrap_or_default();
     let rec = proposals::submit(&store, &proposals::bounds(), fields, now_secs())?;
-    emit_proposal_event(&js, "submitted", &rec);
+    emit_proposal_event("submitted", &rec);
     Ok(rec)
 }
 
@@ -355,12 +374,42 @@ pub(crate) fn submit_proposal(
 /// of its kind, so that the queue never shows as approvable what approving
 /// would refuse (`reconcile`).
 pub(crate) fn reconcile_and_list(root: &Path) -> Result<Vec<Value>, String> {
-    let url = vejas_connector::bus_url!();
-    let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
-    let store = proposals::open_store(&js).ok_or("proposal store unavailable")?;
+    let (store, js) = open_queue()?;
     let bounds = proposals::bounds();
     let listed = proposals::list(&store).map_err(|e| format!("the proposal queue could not be listed: {e}"))?;
     Ok(listed.into_iter().map(|stored| reconcile(&store, &js, root, &bounds, stored)).collect())
+}
+
+/// One entry of the queue, checked as a listing does (`reconcile`). None when
+/// the queue holds none of this id.
+pub(crate) fn reconcile_one(root: &Path, id: &str) -> Result<Option<Value>, String> {
+    let (store, js) = open_queue()?;
+    let read = proposals::read(&store, id).map_err(|e| format!("the proposal queue could not be read: {e}"))?;
+    Ok(read.map(|stored| reconcile(&store, &js, root, &proposals::bounds(), stored)))
+}
+
+/// One entry of the queue, as a page is shown it in the list, and beside it
+/// what the preview of an action that waits or runs went by, whole. None when
+/// the queue holds none of this id.
+pub(crate) fn proposal_whole(root: &Path, id: &str) -> Result<Option<Value>, String> {
+    if !proposals::an_id(id) {
+        return Ok(None);
+    }
+    let Some(record) = reconcile_one(root, id)? else { return Ok(None) };
+    let went_by = if record["kind"] == "action" { action::queue::went_by(&record) } else { None };
+    let mut entry = proposal_shown(record, &record::shown());
+    if let Some(entry) = entry.as_object_mut() {
+        entry.extend(went_by.unwrap_or_default());
+    }
+    Ok(Some(entry))
+}
+
+/// The queue of this runtime, and the bus it is on.
+pub(crate) fn open_queue() -> Result<(bus::Kv, bus::JetStream), String> {
+    let url = vejas_connector::bus_url!();
+    let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
+    let store = proposals::open_store(&js).ok_or("proposal store unavailable")?;
+    Ok((store, js))
 }
 
 /// A record as the queue is listed with it. A pending one expires, audited
@@ -387,6 +436,10 @@ pub(crate) fn reconcile(
 ) -> Value {
     if stored.status() != "pending" {
         return stored.record;
+    }
+    // an action's transitions are ordered by their compare-and-set alone
+    if stored.kind() == "action" {
+        return action::queue::listed(store, js, root, bounds, stored);
     }
     let expire = |read: &proposals::Stored, reason: &str, why: Value| {
         expire_with(store, js, read, reason, why)
@@ -481,6 +534,7 @@ pub(crate) fn proposal_queue(root: &Path) {
         let until = Instant::now() + every;
         while RUNNING.load(Ordering::SeqCst) && Instant::now() < until {
             thread::sleep(Duration::from_millis(200).min(every));
+            action::queue::expire_due();
         }
     }
 }
@@ -576,11 +630,12 @@ pub(crate) fn resolve_claim(store: &bus::Kv, js: &bus::JetStream, root: &Path, b
     match proposals::transition_as(store, &read, status, fields, &write) {
         Ok(moved) => {
             record["kind"] = json!("proposal-resolved");
-            audit_proposal(js, &record);
-            emit_proposal_event(js, status, &moved.record);
+            audit_proposal(js, read.kind(), &record);
+            emit_proposal_event(status, &moved.record);
         }
-        // another sweep, or the approval, moved it first
-        Err(proposals::Unmoved::Refused(_)) => {}
+        // another sweep, or the approval, moved it first, or the bus did not
+        // take it, and the next sweep reads the claim again
+        Err(proposals::Unmoved::Moved(..) | proposals::Unmoved::Refused(_)) => {}
         Err(proposals::Unmoved::Unknown(e)) => eprintln!(
             "[vejas] {e}: the audit names the resolution's write ({write}), and the next sweep reads the claim again"
         ),
@@ -625,12 +680,13 @@ pub(crate) fn say_queue_bounds(bounds: &proposals::Bounds, size: bus::KvSize) {
     let max = size.max_bytes.unwrap_or(bounds.max_bytes);
     eprintln!(
         "[vejas] proposal queue {}: {} of {max} bytes held, {} kept for decisions; a record kept {} s, \
-         a pending one expires after {} s, a claim is resolved after {} s; at most {} wait at once",
+         a pending one expires after {} s, an action after {} s, a claim is resolved after {} s; at most {} wait at once",
         proposals::bucket(),
         size.bytes,
         bounds.reserve(),
         bounds.max_age_secs,
         bounds.ttl_secs(),
+        bounds.action_ttl_secs,
         bounds.claim_secs(),
         bounds.pending_max,
     );
@@ -693,13 +749,17 @@ pub(crate) fn clock_off(sent: SystemTime, got: SystemTime, bus: SystemTime, boun
 /// The queue's sweep (ADR-0045 point 8): the pending records that waited past
 /// their wait expire, and the claims older than their life are resolved
 /// (`resolve_claim`), each under its file's lock and read again under it.
-/// Every kind waits as long: a record of a kind this release does not know
-/// expires at once when it is listed or decided, and one no one lists expires
+/// An action waits its own time and locks no file. A record of a kind this
+/// release does not know waits as a change does: it expires at once when it is listed or decided, and one no one lists expires
 /// here, audited, before the bucket drops it.
 pub(crate) fn sweep_queue(store: &bus::Kv, js: &bus::JetStream, root: &Path, bounds: &proposals::Bounds) {
     let Ok(listed) = proposals::list(store) else { return };
     for stored in listed {
         let now = now_secs();
+        if stored.kind() == "action" {
+            action::queue::swept(store, js, bounds, &stored);
+            continue;
+        }
         if stored.claim_stale(bounds, now) && proposals::known(stored.kind()) {
             resolve_claim(store, js, root, bounds, &stored);
             continue;
@@ -869,9 +929,7 @@ fn decide_held(
     decided_by: &str,
     shown: Option<&str>,
 ) -> Result<Value, Refused> {
-    let url = vejas_connector::bus_url!();
-    let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
-    let store = proposals::open_store(&js).ok_or("proposal store unavailable")?;
+    let (store, js) = open_queue()?;
     let first = proposals::read(&store, id)?.ok_or("proposal not found")?;
     // a kind of a later release: this one has none of its checks, so it
     // expires, as when it is listed (ADR-0045 point 8)
@@ -881,6 +939,10 @@ fn decide_held(
         }
         let why = unknown_kind(first.kind());
         return Err(refused_expired(&store, &js, &first, &why, json!({"refused": why}), why.clone()).into());
+    }
+    // an action locks no file: its claim and its run are its own
+    if first.kind() == "action" {
+        return action::queue::decide(&store, &js, root, id, approve, decided_by, shown);
     }
     // the checks, the change, the claim, the write and the outcome under the
     // file's lock, and the proposal read under it: a decision made while this
@@ -989,7 +1051,7 @@ fn decide_held(
     let claiming = Instant::now();
     let claimed = match proposals::transition_as(&store, &read, "approving", claim, &write) {
         Ok(claimed) => claimed,
-        Err(proposals::Unmoved::Refused(e)) => return Err(e.into()),
+        Err(proposals::Unmoved::Moved(e, _) | proposals::Unmoved::Refused(e)) => return Err(e.into()),
         // nothing is written under a claim not known to be made: if it lands,
         // the sweep finds the change not applied
         Err(proposals::Unmoved::Unknown(e)) => {
@@ -1061,7 +1123,7 @@ fn decide_held(
             let applied = [("applied".to_string(), proposals::bounded(result.clone()))].into_iter().collect();
             match proposals::transition_as(&store, &claimed, "approved", applied, &write) {
                 Ok(approved) => {
-                    emit_proposal_event(&js, "approved", &approved.record);
+                    emit_proposal_event("approved", &approved.record);
                     Ok(json!({"ok": true, "proposal": approved.record, "applied": result}))
                 }
                 Err(e) => {
@@ -1096,7 +1158,7 @@ pub(crate) fn reject(
     let id = read.id();
     let write = proposals::write_id();
     let mut record = json!({"ts": now, "actor": decided_by, "kind": "proposal-rejecting", "proposal": id, "write": write});
-    if let Err(e) = connectors::to_audit(js, "proposals", &record) {
+    if let Err(e) = to_audit_of(js, read.kind(), &record) {
         return Err(Refused(503, format!(
             "nothing was rejected: the audit refused the record of the rejection ({e}). The proposal stays pending"
         )));
@@ -1108,11 +1170,11 @@ pub(crate) fn reject(
     match proposals::transition_as(store, read, "rejected", fields, &write) {
         Ok(rejected) => {
             record["kind"] = json!("proposal-rejected");
-            audit_proposal(js, &record);
-            emit_proposal_event(js, "rejected", &rejected.record);
+            audit_proposal(js, read.kind(), &record);
+            emit_proposal_event("rejected", &rejected.record);
             Ok(rejected.record)
         }
-        Err(proposals::Unmoved::Refused(e)) => Err(e.into()),
+        Err(proposals::Unmoved::Moved(e, _) | proposals::Unmoved::Refused(e)) => Err(e.into()),
         Err(proposals::Unmoved::Unknown(e)) => {
             eprintln!("[vejas] {e}: the audit names the rejection's write ({write})");
             Err(Refused(503, format!(
@@ -1152,7 +1214,7 @@ pub(crate) fn fail_claim(
     let reason = [("reason".to_string(), proposals::note(why))].into_iter().collect();
     match proposals::transition_as(store, claimed, "failed", reason, &write) {
         Ok(failed) => {
-            emit_proposal_event(js, "failed", &failed.record);
+            emit_proposal_event("failed", &failed.record);
             Ok(())
         }
         Err(e) => {

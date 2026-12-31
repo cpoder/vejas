@@ -104,12 +104,16 @@ is 401 "POST /reload with the read token" -X POST -H "$(bearer "$READ")" "$H/rel
 is 401 "/mcp with the read token" -X POST -H "$(bearer "$READ")" -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' "$H/mcp"
 is 200 "outside governed mode the read token reads the queue" -H "$(bearer "$READ")" "$H/proposals"
+is 401 "one entry of the queue, without a credential" "$H/proposals/p-1-a"
+is 404 "one that it does not hold, with the read token" -H "$(bearer "$READ")" "$H/proposals/p-1-a"
 stop
 
 echo "── a governed queue stays stricter"
 start "127.0.0.1:$PORT" VEJAS_TOKEN="$OPER" VEJAS_READ_TOKEN="$READ" VEJAS_APPROVAL_TOKEN="$HUMAN" VEJAS_REQUIRE_APPROVAL=1
 is 401 "/proposals with the read token" -H "$(bearer "$READ")" "$H/proposals"
 is 200 "/proposals with the approval token" -H "X-Approval-Token: $HUMAN" "$H/proposals"
+is 401 "one entry of it with the read token" -H "$(bearer "$READ")" "$H/proposals/p-1-a"
+is 404 "one that it does not hold, with the approval token" -H "X-Approval-Token: $HUMAN" "$H/proposals/p-1-a"
 is 200 "another read with the approval token" -H "X-Approval-Token: $HUMAN" "$H/topology"
 is 401 "another read with a wrong approval token" -H "X-Approval-Token: not-$HUMAN" "$H/topology"
 stop

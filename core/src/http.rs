@@ -643,13 +643,22 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
     match (method, path_only.as_str()) {
         // in governed mode the queue is read with a credential, an operator's
         // or a person's (ADR-0045 point 8)
-        (tiny_http::Method::Get, "/proposals") if require_approval() && !queue_reader(&request) => {
+        (tiny_http::Method::Get, path)
+            if (path == "/proposals" || path.starts_with("/proposals/")) && require_approval() && !queue_reader(&request) =>
+        {
             respond(request, 401, QUEUE_CLOSED.into(), "text/plain")
         }
         (tiny_http::Method::Get, "/proposals") => match reconcile_and_list(&root) {
             Ok(list) => respond(request, 200, json!({"proposals": proposals_shown(list)}).to_string(), "application/json"),
             Err(e) => respond(request, 500, e, "text/plain"),
         },
+        (tiny_http::Method::Get, path) if path.starts_with("/proposals/") => {
+            match proposal_whole(&root, path.strip_prefix("/proposals/").unwrap_or_default()) {
+                Ok(Some(entry)) => respond(request, 200, entry.to_string(), "application/json"),
+                Ok(None) => respond(request, 404, "the queue holds no proposal of this id".into(), "text/plain"),
+                Err(e) => respond(request, 500, e, "text/plain"),
+            }
+        }
         (tiny_http::Method::Get, "/") | (tiny_http::Method::Get, "/panel") => respond(
             request,
             200,

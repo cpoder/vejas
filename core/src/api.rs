@@ -303,27 +303,8 @@ pub(crate) fn parse_query(url: &str) -> Value {
 /// the request as done: it is answered 503 and sends it again (ADR-0002).
 pub(crate) fn publish_emits(ctx: &vjs::Ctx, carried: &trace::Context) -> Result<(), Unsent> {
     let emits = &ctx.emits;
-    if emits.is_empty() {
-        return Ok(());
-    }
-    let url = vejas_connector::bus_url!();
-    let nc = bus::connect(&url).map_err(|e| Unsent::Unconfirmed(format!("NATS unreachable: {e}")))?;
-    nc.read_streams();
-    let root = vejas_connector::names::here().root.clone();
-    crate::connectors::ensure_stream(&nc, &root);
-    let mut batch = nc.batch_stored(&root);
-    // An api flow's emits have no message, so no id (ADR-0043): their
-    // options alone, when they set some.
-    let mut options = ctx.options.iter().peekable();
-    for (n, (subj, payload)) in emits.iter().enumerate() {
-        let bytes = serde_json::to_vec(payload).unwrap_or_default();
-        let held = match options.next_if(|(i, _)| *i == n) {
-            Some((_, own)) => batch.publish_with(subj, bytes, carried, own),
-            None => batch.publish_traced(subj, bytes, carried),
-        };
-        held.map_err(|e| Unsent::Refused(format!("publish {subj}: {e}, so none of this request's events left")))?;
-    }
-    let refused = batch.confirm_each().map_err(Unsent::Unconfirmed)?;
+    let all: Vec<usize> = (0..emits.len()).collect();
+    let refused = publish_each(ctx, carried, None, &all)?;
     let Some(first) = refused.first() else {
         return Ok(());
     };
@@ -342,6 +323,60 @@ pub(crate) fn publish_emits(ctx: &vjs::Ctx, carried: &trace::Context) -> Result<
     }
 }
 
+/// Publish the emits of `ctx` at `places`, and say which of them were refused,
+/// each with its place as `index`. With an `id`, the emit at `n` carries
+/// `<id>:<n>`, so that what is published twice the stream keeps once, and one
+/// that can never leave is refused by itself. Without, it stops them all.
+pub(crate) fn publish_each(
+    ctx: &vjs::Ctx,
+    carried: &trace::Context,
+    id: Option<&str>,
+    places: &[usize],
+) -> Result<Vec<bus::Refused>, Unsent> {
+    if places.is_empty() {
+        return Ok(Vec::new());
+    }
+    let url = vejas_connector::bus_url!();
+    let nc = bus::connect(&url).map_err(|e| Unsent::Unconfirmed(format!("NATS unreachable: {e}")))?;
+    nc.read_streams();
+    let root = vejas_connector::names::here().root.clone();
+    crate::connectors::ensure_stream(&nc, &root);
+    let mut batch = nc.batch_stored(&root);
+    // An api flow's emits have no message, so no id (ADR-0043): their
+    // options alone, when they set some. An approved action's have the id
+    // of the action.
+    let (mut held, mut never) = (Vec::new(), Vec::new());
+    for &n in places {
+        let (subj, payload) = &ctx.emits[n];
+        let bytes = serde_json::to_vec(payload).unwrap_or_default();
+        let own = ctx.options.binary_search_by_key(&n, |(i, _)| *i).ok().map(|at| &ctx.options[at].1);
+        let taken = match (own, id) {
+            (None, None) => batch.publish_traced(subj, bytes, carried),
+            (Some(own), None) => batch.publish_with(subj, bytes, carried, own),
+            (own, Some(id)) => {
+                let mut envelope = own.cloned().unwrap_or_default();
+                envelope.id = Some(format!("{id}:{n}"));
+                batch.publish_with(subj, bytes, carried, &envelope)
+            }
+        };
+        match taken {
+            Ok(_) => held.push(n),
+            Err(e) if id.is_some() => never.push(bus::Refused {
+                index: n,
+                subject: subj.clone(),
+                error: e.to_string(),
+                lasting: true,
+                payload: Default::default(),
+            }),
+            Err(e) => return Err(Unsent::Refused(format!("publish {subj}: {e}, so none of this request's events left"))),
+        }
+    }
+    let mut refused = batch.confirm_each().map_err(Unsent::Unconfirmed)?;
+    refused.iter_mut().for_each(|r| r.index = held[r.index]);
+    refused.extend(never);
+    Ok(refused)
+}
+
 /// Why an api flow's emits did not all leave.
 pub(crate) enum Unsent {
     /// The batch refused one, a payload over the server's limit, or the stream
@@ -354,7 +389,7 @@ pub(crate) enum Unsent {
 }
 
 impl Unsent {
-    fn error(&self) -> &str {
+    pub(crate) fn error(&self) -> &str {
         match self {
             Unsent::Refused(e) | Unsent::Unconfirmed(e) => e,
         }
@@ -399,20 +434,39 @@ pub(crate) fn api_event(body: &[u8], takes_unreadable: bool) -> Result<Value, St
     }
 }
 
+/// Where the marks of a run are written: its flow's memory.
+pub(crate) trait Marks {
+    fn hold(&self, marks: &[(String, Duration)]);
+    fn write(&self, marks: &[(String, Duration)]) -> Result<(), String>;
+    fn release(&self, marks: &[(String, Duration)]);
+}
+
+impl Marks for memory::Bucket {
+    fn hold(&self, marks: &[(String, Duration)]) {
+        memory::Bucket::hold(self, marks)
+    }
+    fn write(&self, marks: &[(String, Duration)]) -> Result<(), String> {
+        memory::Bucket::write(self, marks)
+    }
+    fn release(&self, marks: &[(String, Duration)]) {
+        memory::Bucket::release(self, marks)
+    }
+}
+
 /// The marks of an `api` flow's run, held while its emits wait for the
 /// stream's answer (ADR-0039, point 4), and released when this drops. Once
 /// the emits are stored (`emitted`), the marks are the run's to keep: a run
 /// that stops before it wrote them, whatever stops it, has them written as
 /// this drops, or held for their window when they cannot be, so that the
 /// request sent again reads as seen and emits nothing twice.
-pub(crate) struct HeldMarks<'a> {
-    memory: &'a memory::Bucket,
+pub(crate) struct HeldMarks<'a, M: Marks = memory::Bucket> {
+    memory: &'a M,
     marks: &'a [(String, Duration)],
     emitted: bool,
 }
 
-impl<'a> HeldMarks<'a> {
-    fn hold(memory: &'a memory::Bucket, marks: &'a [(String, Duration)]) -> Self {
+impl<'a, M: Marks> HeldMarks<'a, M> {
+    fn hold(memory: &'a M, marks: &'a [(String, Duration)]) -> Self {
         memory.hold(marks);
         HeldMarks { memory, marks, emitted: false }
     }
@@ -429,7 +483,7 @@ impl<'a> HeldMarks<'a> {
     }
 }
 
-impl Drop for HeldMarks<'_> {
+impl<M: Marks> Drop for HeldMarks<'_, M> {
     fn drop(&mut self) {
         if self.emitted {
             let (memory, marks) = (self.memory, self.marks);
@@ -440,6 +494,56 @@ impl Drop for HeldMarks<'_> {
         }
         self.memory.release(self.marks);
     }
+}
+
+/// Send what a run holds with `publish`, then remember its `marks`
+/// (ADR-0039, point 4): what did not leave, and why a mark was not written.
+/// A run that failed holds nothing: it has no marks, and `publish` sends
+/// nothing. `body` is what the test faults are asked about.
+pub(crate) fn send_then_remember<M, P>(
+    marks: &[(String, Duration)],
+    open: impl FnOnce() -> Result<P, String>,
+    body: &[u8],
+    publish: impl FnOnce() -> Option<Unsent>,
+) -> (Option<Unsent>, Option<String>)
+where
+    M: Marks,
+    P: std::ops::Deref<Target = M>,
+{
+    #[cfg(not(feature = "test-faults"))]
+    let _ = body;
+    // What the run remembers is held while its emits leave, then marked once
+    // they are stored. A run that remembers nothing opens no memory.
+    let memory = (!marks.is_empty()).then(open);
+    // held until the guard drops, at the end of this function or as whatever
+    // stops this run unwinds it: a mark held for good would read as seen by
+    // every run after it, for its whole window
+    let mut held = match &memory {
+        Some(Ok(memory)) => Some(HeldMarks::hold(&**memory, marks)),
+        _ => None,
+    };
+    #[cfg(feature = "test-faults")]
+    faults::api_flow(body);
+    let unsent = publish();
+    if unsent.is_none() {
+        if let Some(held) = held.as_mut() {
+            held.emitted();
+        }
+    }
+    #[cfg(feature = "test-faults")]
+    faults::api_flow_emitted(body);
+    // A mark that is not written leaves the run answered as it says: its
+    // emits are stored, and a request sent again would emit twice.
+    let remembered = match (&memory, held) {
+        (Some(Ok(memory)), Some(held)) => {
+            let written = if unsent.is_none() { memory.write(marks).err() } else { None };
+            held.release();
+            written
+        }
+        (Some(Err(e)), _) if unsent.is_none() => Some(e.clone()),
+        _ => None,
+    };
+    (unsent, remembered)
 }
 
 /// The longest a request's run has, whatever `VEJAS_RUN_SECS` gives a flow: a
@@ -520,39 +624,10 @@ pub(crate) fn run_api_flow(
         run
     })();
     // The emits leave before the answer: a caller told 2xx can count on them.
-    // What the run remembers is held while they do, then marked once they
-    // are stored (ADR-0039, point 4). A run that remembers nothing opens no
-    // memory.
     let marks: &[(String, Duration)] = result.as_ref().map(|ctx| ctx.marks.as_slice()).unwrap_or_default();
-    let memory = (!marks.is_empty()).then(|| memory::of_api(&unit));
-    // held until the guard drops, at the end of the answer below or as
-    // whatever stops this request unwinds it: a mark held for good would read
-    // as seen by every request after it, for its whole window
-    let mut held = match &memory {
-        Some(Ok(memory)) => Some(HeldMarks::hold(memory, marks)),
-        _ => None,
-    };
-    #[cfg(feature = "test-faults")]
-    faults::api_flow(&call.body);
-    let unsent = result.as_ref().ok().and_then(|ctx| publish_emits(ctx, &hop.context()).err());
-    if result.is_ok() && unsent.is_none() {
-        if let Some(held) = held.as_mut() {
-            held.emitted();
-        }
-    }
-    #[cfg(feature = "test-faults")]
-    faults::api_flow_emitted(&call.body);
-    // A mark that is not written leaves the request answered as the run
-    // says: its emits are stored, and a request sent again would emit twice.
-    let remembered = match (&memory, held) {
-        (Some(Ok(memory)), Some(held)) => {
-            let written = if unsent.is_none() { memory.write(marks).err() } else { None };
-            held.release();
-            written
-        }
-        (Some(Err(e)), _) if unsent.is_none() => Some(e.clone()),
-        _ => None,
-    };
+    let (unsent, remembered) = send_then_remember(marks, || memory::of_api(&unit), &call.body, || {
+        result.as_ref().ok().and_then(|ctx| publish_emits(ctx, &hop.context()).err())
+    });
     if let Some(e) = &remembered {
         eprintln!("[vejas] {unit}: remember: {e}");
     }

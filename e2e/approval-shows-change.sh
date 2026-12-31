@@ -327,6 +327,11 @@ const changed = panel.changeHtml([
   ['+', [`DASH = "a${stroke}b"`]],
   [' ', [`SEEN = "${cyrA}"`]],
 ]);
+// an action's text names its tool, and its card shows no evidence
+const action = {id: 'p-1', kind: 'action', tool: 'close_ticket', payload: {file: 'flows/a.vjs'},
+  change: {lines: [['@', ['calls crm, with']], [' ', ['é']]]}};
+action.change.sha256 = require('crypto').createHash('sha256').update('action close_ticket\n@calls crm, with\n é').digest('hex');
+const actionCard = panel.proposalCard(action);
 const now = Date.now();
 const drawn = {proposals: new Map([['a', 'pending'], ['b', 'pending']]), dlq: new Set([1]), upTo: 1};
 const delta = panel.reviewDelta(drawn, {proposals: [{id: 'c', status: 'pending'}, {id: 'b', status: 'pending'}, {id: 'a', status: 'approved'}], dlq: [{seq: 2}]});
@@ -362,6 +367,8 @@ process.stdout.write(JSON.stringify({
   click_later: panel.clickActs(1, now, [now - 1500, now - 1200]),
   click_key: panel.clickActs(0, now, [0, 0]),
   delta,
+  action_read: approveSha(actionCard) === action.change.sha256 && !approveOff(actionCard)
+    && actionCard.includes('A call of the tool <code>close_ticket</code>') && !actionCard.includes('blind change'),
 }));
 JS
 if node "$S/run.js" "$S/review.js" "$S/p.json" "$S/masked.json" > "$S/node.json" 2> "$S/node.err"; then
@@ -400,6 +407,7 @@ checks = [
      f"double {r['click_double']}, within a second {r['click_soon']}, after {r['click_later']}, a key {r['click_key']}"),
     (d["fresh"] == 2 and d["gone"] == [["a", "approved"]] and d["goneDl"] == [1],
      "what changed since the page was drawn: two new, one decided, one dead letter handled", f"the delta is {d}"),
+    (r["action_read"], "an action's card names its tool, and its Approve the SHA-256 of that text", "an action's card does not"),
 ]
 for good, yes, no in checks:
     print(("ok " + yes) if good else ("ko " + no))

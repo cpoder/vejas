@@ -39,6 +39,9 @@ use vejas_connector::subject;
 
 mod numbers;
 #[cfg(test)]
+mod acting_tests;
+pub(crate) mod tape;
+#[cfg(test)]
 pub(crate) mod tool_tests;
 use numbers::num;
 
@@ -3372,6 +3375,12 @@ pub struct Engine {
     /// Which invokes of a service that answers reach its system (ADR-0032,
     /// ADR-0045), and whether the run may act.
     calls: Calls,
+    /// The tape and the digest of a preview or of an action; None for every
+    /// other run.
+    acting: Option<Box<tape::Acting>>,
+    /// The effect, `emit` or `remember`, whose values are being written: the
+    /// call that acts is refused among them (`tape`).
+    writing: Option<&'static str>,
     /// Why a call of the last run got no answer: what its message does next.
     failure: Option<crate::connectors::answer::Failure>,
     /// The trace a call carries when the run's invokes have no span.
@@ -3556,6 +3565,12 @@ enum Calls {
     /// The run of a tool that only reads (ADR-0045): it calls the services
     /// that hold `READS = true`, `left` times more, and nothing in it acts.
     Reads { left: u32 },
+    /// The preview of a tool that acts (`tape`): it reads as `Reads`, holds
+    /// what it would send and remember, and stops at the call that acts.
+    Previews { left: u32 },
+    /// The action a person approved (`tape`): it goes as its preview went,
+    /// makes the call that acts once, then only reads and answers.
+    Acts { left: u32, acted: bool },
 }
 
 /// The most calls of a system the run of a tool that only reads makes.
@@ -3861,12 +3876,17 @@ impl Engine {
     /// checked on: its calls are made, `secret()` yields a placeholder as in a
     /// shown run, and the settings of a declaration resolve with the store.
     pub(crate) fn of_tool(project_root: PathBuf, caller_pkg: String, snapshot: Arc<Snapshot>) -> Self {
+        let mut engine = Self::checked(project_root, caller_pkg, snapshot);
+        engine.calls = Calls::Reads { left: tool_calls_max() };
+        engine
+    }
+    /// What the engines of a tool share.
+    fn checked(project_root: PathBuf, caller_pkg: String, snapshot: Arc<Snapshot>) -> Self {
         let store = crate::secrets::default_store();
         let shown = crate::secrets::RedactedStore::new(store.clone());
         let mut engine = Self::with_secrets(project_root, caller_pkg, Arc::new(shown));
         engine.declared = store;
         engine.files = Files::Checked(snapshot);
-        engine.calls = Calls::Reads { left: tool_calls_max() };
         engine
     }
     pub fn with_secrets(
@@ -3887,6 +3907,8 @@ impl Engine {
             steps: None,
             in_service: None,
             calls: Calls::Made,
+            acting: None,
+            writing: None,
             failure: None,
             carried: None,
             loaded_at: std::time::Instant::now(),
@@ -3924,14 +3946,34 @@ impl Engine {
     pub fn spent(&self) -> u64 {
         self.meter.spent()
     }
-    /// Under a tool that only reads, `what` ends the run, and no `catch` takes
-    /// it: `tool_reach` judged that the tool does not reach it, and the engine
+    /// Asked before each effect: under a tool that only reads, and after the
+    /// call that acts, `what` ends the run, and no `catch` takes it. Under a
+    /// tool, `tool_reach` judged that it does not get there, and the engine
     /// holds that by itself.
-    fn only_reads(&mut self, what: impl std::fmt::Display) -> Result<(), String> {
+    fn may(&mut self, what: &str) -> Result<(), String> {
         match self.calls {
             Calls::Reads { .. } => Err(self.meter.refuse(format!("this tool only reads: {what} is refused"))),
-            Calls::Made | Calls::Shown => Ok(()),
+            Calls::Acts { acted: true, .. } => Err(self.meter.end(format!(
+                "after the call that acts, a run sends and remembers nothing: write this {what} before it"
+            ))),
+            Calls::Made | Calls::Shown | Calls::Previews { .. } | Calls::Acts { .. } => Ok(()),
         }
+    }
+    /// The values of an effect `what`, which `write` evaluates: a call that
+    /// acts among them would be made before the card lists the effect.
+    fn while_writing<T>(&mut self, what: &'static str, write: impl FnOnce(&mut Engine) -> Result<T, String>) -> Result<T, String> {
+        let outer = self.writing.replace(what);
+        let written = write(self);
+        self.writing = outer;
+        written
+    }
+    /// The calls a tool's run has left after this one of `name`.
+    fn one_call_less(&mut self, left: u32, name: &str) -> Result<u32, String> {
+        left.checked_sub(1).ok_or_else(|| {
+            let max = tool_calls_max();
+            let why = format!("a tool's run makes {max} calls of a system at most (VEJAS_TOOL_CALLS_MAX): {name} is not called");
+            self.meter.refuse(why)
+        })
     }
     /// Call a service that answers (ADR-0032), carrying the trace of `hop`, the
     /// invoke's span, or else of the run. A run that is shown calls nothing: it
@@ -3940,6 +3982,7 @@ impl Engine {
     fn answer(
         &mut self,
         name: &str,
+        resolved: &str,
         declared: &Declared,
         args: &Map<String, Value>,
         hop: Option<&crate::trace::Hop>,
@@ -3969,21 +4012,39 @@ impl Engine {
             self.failure = Some(failure);
             return Err(error);
         }
+        if self.acting.is_some() {
+            return self.acting_answer(name, resolved, declared, args, hop);
+        }
         if let Calls::Reads { left } = self.calls {
             if !declared.reads {
-                self.only_reads(format_args!("the call of {name}, which does not hold READS = true,"))?;
+                self.may(&format!("the call of {name}, which does not hold READS = true,"))?;
             }
-            let Some(left) = left.checked_sub(1) else {
-                let max = tool_calls_max();
-                let why = format!("a tool's run makes {max} calls of a system at most (VEJAS_TOOL_CALLS_MAX): {name} is not called");
-                return Err(self.meter.refuse(why));
-            };
-            self.calls = Calls::Reads { left };
+            self.calls = Calls::Reads { left: self.one_call_less(left, name)? };
         }
+        let answer = self.reach(name, declared, args, hop, false);
+        self.taken(answer)
+    }
+    /// The call, made: the one that acts by `answer::act`.
+    fn reach(
+        &mut self,
+        name: &str,
+        declared: &Declared,
+        args: &Map<String, Value>,
+        hop: Option<&crate::trace::Hop>,
+        acts: bool,
+    ) -> Result<Map<String, Value>, crate::connectors::answer::Failure> {
+        use crate::connectors::answer::{act, call};
         self.called = true;
         let trace = hop.map(|hop| hop.context()).or_else(|| self.carried.clone());
-        let config = &declared.config;
-        crate::connectors::answer::call(name, &declared.driver, config, args, trace.as_ref()).map_err(|failure| {
+        let made = if acts { act } else { call };
+        made(name, &declared.driver, &declared.config, args, trace.as_ref())
+    }
+    /// What a call gave, its failure kept for what takes the run's error.
+    fn taken(
+        &mut self,
+        answer: Result<Map<String, Value>, crate::connectors::answer::Failure>,
+    ) -> Result<Map<String, Value>, String> {
+        answer.map_err(|failure| {
             let error = failure.error.clone();
             self.failure = Some(failure);
             error
@@ -4023,6 +4084,12 @@ impl Engine {
         if matches!(self.calls, Calls::Shown | Calls::Reads { .. }) {
             return Ok(false);
         }
+        if self.acting.is_some() {
+            return self.acting_seen(key);
+        }
+        self.remembered(key)
+    }
+    fn remembered(&mut self, key: &str) -> Result<bool, String> {
         let memory = self.memory.as_ref().ok_or("seen() reads what a flow on the bus or an api flow remembered: this run has no memory")?;
         memory.seen(key).map_err(|e| {
             // a bucket that did not answer may answer the next delivery
@@ -4055,6 +4122,10 @@ impl Engine {
             }
         }
         let failure = self.failure.take();
+        // a failure that one of the two runs alone takes makes their ways differ
+        if let Some(acting) = self.acting.as_mut() {
+            acting.went.part("caught", &[tape::piece(error)]);
+        }
         if let Some(steps) = self.steps.as_mut() {
             steps.caught();
         }
@@ -4268,6 +4339,10 @@ impl Engine {
     /// statement inside it failed first and said so, the steps end on it: an
     /// `invoke` in the statement may have added steps of its own after it.
     fn failed_on(&mut self, k: Option<u64>, line: u32) {
+        // a preview that stops at its call that acts has not failed there
+        if self.stopped() {
+            return;
+        }
         let Some(steps) = self.steps.as_mut() else { return };
         if std::mem::replace(&mut steps.failed, true) {
             return;
@@ -4411,7 +4486,7 @@ impl Engine {
     /// either, whatever it holds: no emit, no memory, no call.
     fn run_settings(&mut self, pkg: &str, prog: &Program) -> (Result<Ctx, String>, bool) {
         let mut resolving = Engine::with_secrets(self.project_root.clone(), pkg.to_string(), self.declared.clone());
-        if matches!(self.calls, Calls::Reads { .. }) {
+        if matches!(self.calls, Calls::Reads { .. } | Calls::Previews { .. } | Calls::Acts { .. }) {
             resolving.calls = Calls::Reads { left: 0 };
         }
         // on the meter of the run that invokes
@@ -4437,7 +4512,7 @@ impl Engine {
                 // is shown calls nothing, so it resolves nothing either.
                 let config = match self.calls {
                     Calls::Shown => Map::new(),
-                    Calls::Made | Calls::Reads { .. } => {
+                    Calls::Made | Calls::Reads { .. } | Calls::Previews { .. } | Calls::Acts { .. } => {
                         let (settings, later) = self.run_settings(pkg, &prog);
                         match settings {
                             Ok(ctx) => {
@@ -4842,19 +4917,31 @@ pub fn run(prog: &Program, event: &Value, engine: &mut Engine) -> Result<Ctx, St
 /// [`run`], with variables of the run's own over the event's fields: an `api`
 /// flow's path parameters and its `request` (ADR-0039).
 pub fn run_with(prog: &Program, event: &Value, given: Map<String, Value>, engine: &mut Engine) -> Result<Ctx, String> {
-    engine.failure = None;
-    // each run has its budget, from its first copy of the event on
-    engine.meter = crate::budget::Meter::start(crate::budget::STEPS);
-    engine.started = engine.time.map(|_| std::time::Instant::now());
-    crate::budget::not_crowded();
+    start(engine);
     let ran = run_on(prog, event, given, engine);
     engine.meter.release();
     ran
 }
 
+fn start(engine: &mut Engine) {
+    engine.failure = None;
+    // each run has its budget, from its first copy of the event on
+    engine.meter = crate::budget::Meter::start(crate::budget::STEPS);
+    engine.started = engine.time.map(|_| std::time::Instant::now());
+    crate::budget::not_crowded();
+}
+
 /// A run on the engine's meter as it stands.
 #[inline]
 fn run_on(prog: &Program, event: &Value, given: Map<String, Value>, engine: &mut Engine) -> Result<Ctx, String> {
+    let mut ctx = ctx_of(prog, event, given);
+    exec_block(&prog.stmts, &mut ctx, engine)?;
+    Ok(ctx)
+}
+
+/// What a run of `prog` starts from.
+#[inline]
+fn ctx_of(prog: &Program, event: &Value, given: Map<String, Value>) -> Ctx {
     let mut vars = Map::new();
     if let Value::Object(obj) = event {
         for (k, v) in obj {
@@ -4866,8 +4953,7 @@ fn run_on(prog: &Program, event: &Value, given: Map<String, Value>, engine: &mut
     let mut ctx = Ctx::new(vars);
     ctx.constants = prog.constants.clone();
     ctx.merged = prog.keeps_merged.then(Default::default);
-    exec_block(&prog.stmts, &mut ctx, engine)?;
-    Ok(ctx)
+    ctx
 }
 
 fn invoke(name: &str, args: &[(String, Expr)], ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, String> {
@@ -4924,7 +5010,7 @@ fn run_service(name: &str, args: Map<String, Value>, engine: &mut Engine, caller
             let hop = span.as_ref().map(|(hop, _)| hop);
             // What the flow passed comes back with the answer, as it does from
             // a service of code: a merge gives the flow its arguments too.
-            engine.answer(name, declared, &args, hop).map(|answer| {
+            engine.answer(name, &service.name, declared, &args, hop).map(|answer| {
                 ctx.vars = args;
                 ctx.vars.extend(answer);
             })
@@ -4944,6 +5030,8 @@ fn run_service(name: &str, args: Map<String, Value>, engine: &mut Engine, caller
     engine.depth -= 1;
     if let (Some((hop, start_nanos)), Some((service, file))) = (span, names) {
         let file = file.strip_prefix(&engine.project_root).unwrap_or(&file).display().to_string();
+        // the stop of a preview goes up as an error, and is none
+        let stopped = engine.stopped();
         let t = engine.trace.as_mut().expect("a span was opened, so the engine traces");
         t.stack.pop();
         t.done.push(InvokeSpan {
@@ -4952,14 +5040,14 @@ fn run_service(name: &str, args: Map<String, Value>, engine: &mut Engine, caller
             file,
             start_nanos,
             end_nanos: crate::metrics::now_nanos(),
-            error: result.as_ref().err().cloned(),
+            error: result.as_ref().err().filter(|_| !stopped).cloned(),
         });
     }
+    if result.is_err() && engine.stopped() {
+        hand_over(&mut ctx, caller);
+    }
     result?;
-    let at = caller.emits.len();
-    caller.options.extend(ctx.options.drain(..).map(|(i, o)| (at + i, o)));
-    caller.emits.append(&mut ctx.emits);
-    caller.marks.append(&mut ctx.marks);
+    hand_over(&mut ctx, caller);
     ctx.vars.remove("event");
     let out = Value::Object(ctx.vars);
     // what a service gives back is a doc of its variables, a level deeper
@@ -4967,6 +5055,14 @@ fn run_service(name: &str, args: Map<String, Value>, engine: &mut Engine, caller
     // nest without end
     engine.meter.nests(0, &out)?;
     Ok(out)
+}
+
+/// What a service sends and remembers is its caller's.
+fn hand_over(ctx: &mut Ctx, caller: &mut Ctx) {
+    let at = caller.emits.len();
+    caller.options.extend(ctx.options.drain(..).map(|(i, o)| (at + i, o)));
+    caller.emits.append(&mut ctx.emits);
+    caller.marks.append(&mut ctx.marks);
 }
 
 fn exec_block(block: &Block, ctx: &mut Ctx, engine: &mut Engine) -> Result<(), String> {
@@ -5057,24 +5153,31 @@ fn exec_stmt(stmt: &Stmt, line: u32, step: Option<u64>, ctx: &mut Ctx, engine: &
             other => return Err(not_a_list("for", &format!("one {var} alone"), list, iter, &other)),
         },
         Stmt::Emit(subj, payload, options, named) => {
-            engine.only_reads("emit")?;
-            let s = match eval(subj, ctx, engine)? {
-                Value::String(s) => s,
-                other => return Err(format!("emit subject must be a string, got {}", told(Some(subj), &other))),
-            };
-            subject::own(subject::root(), &s).map_err(|e| format!("emit {e}"))?;
-            let p = eval(payload, ctx, engine)?;
-            if let Some(at) = named.as_ref().filter(|_| p.is_null()) {
-                let subject = crate::record::shown().text(&s, false);
-                return Err(at.say(format_args!("emit \"{subject}\": {} is null", at.code())));
-            }
-            // what the run emits is held, and sent as JSON, once it ends
-            engine.meter.emit(&p)?;
-            let options = match options {
-                Some(o) => emit_options(Some(o), eval(o, ctx, engine)?)?,
-                None => None,
-            };
+            engine.may("emit")?;
+            let (s, p, options) = engine.while_writing("emit", |engine| {
+                let s = match eval(subj, ctx, engine)? {
+                    Value::String(s) => s,
+                    other => return Err(format!("emit subject must be a string, got {}", told(Some(subj), &other))),
+                };
+                subject::own(subject::root(), &s).map_err(|e| format!("emit {e}"))?;
+                let p = eval(payload, ctx, engine)?;
+                if let Some(at) = named.as_ref().filter(|_| p.is_null()) {
+                    let subject = crate::record::shown().text(&s, false);
+                    return Err(at.say(format_args!("emit \"{subject}\": {} is null", at.code())));
+                }
+                // what the run emits is held, and sent as JSON, once it ends
+                engine.meter.emit(&p)?;
+                let options = match options {
+                    Some(o) => emit_options(Some(o), eval(o, ctx, engine)?)?,
+                    None => None,
+                };
+                Ok((s, p, options))
+            })?;
             engine.mark(step, |line| What::Emit(line, s.clone()));
+            if let Some(acting) = engine.acting.as_mut() {
+                let options = options.as_ref().map(|o| (&o.key, &o.headers, &o.time));
+                acting.went.part("emit", &[tape::piece(&s), tape::piece(&p), tape::piece(&options)]);
+            }
             if let Some(options) = options {
                 ctx.options.push((ctx.emits.len(), options));
             }
@@ -5101,15 +5204,21 @@ fn exec_stmt(stmt: &Stmt, line: u32, step: Option<u64>, ctx: &mut Ctx, engine: &
             }
         }
         Stmt::Remember(key, window) => {
-            engine.only_reads("remember")?;
+            engine.may("remember")?;
             engine.in_time("remember")?;
-            let key = eval(key, ctx, engine)?;
-            let key = key_of(key, "remember", &mut engine.meter)?;
-            let written = window;
-            let window = match eval(window, ctx, engine)? {
-                Value::String(text) => window_of(&text)?,
-                other => return Err(format!("the window of remember is a duration, as \"7d\": got {}", told(Some(written), &other))),
-            };
+            let (key, window) = engine.while_writing("remember", |engine| {
+                let key = eval(key, ctx, engine)?;
+                let key = key_of(key, "remember", &mut engine.meter)?;
+                let written = window;
+                let window = match eval(window, ctx, engine)? {
+                    Value::String(text) => window_of(&text)?,
+                    other => return Err(format!("the window of remember is a duration, as \"7d\": got {}", told(Some(written), &other))),
+                };
+                Ok((key, window))
+            })?;
+            if let Some(acting) = engine.acting.as_mut() {
+                acting.went.part("remember", &[tape::piece(&key), tape::piece(&window.as_secs())]);
+            }
             ctx.marks.push((key, window));
         }
         Stmt::Respond(status, body) => {

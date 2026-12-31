@@ -86,8 +86,8 @@ grep -q "public mode (VEJAS_PUBLIC)" "$S/rt.log" && ok "the runtime says at star
 echo "── every route of the runtime outside the allowlist is refused, with and without the token"
 grep -rohE --include='*.rs' --exclude-dir=connectors --exclude-dir=tests --exclude=public.rs 'tiny_http::Method::[A-Za-z]+, "/[^"]*"' core/src \
   | sed -E 's/tiny_http::Method::([A-Za-z]+), "(.*)"/\1 \2/' | sort -u > "$S/routes"
-# the prefix routes: an api flow, its OpenAPI document, a decision on a proposal
-printf 'Get /api/hello\nGet /api/openapi.json\nPost /proposals/p1/approve\nPost /proposals/p1/reject\nPost /mcp\nGet /metrics\nGet /nothing-here\nDelete /api/hello\n' >> "$S/routes"
+# the prefix routes: an api flow, its OpenAPI document, a proposal, a decision on one
+printf 'Get /api/hello\nGet /api/openapi.json\nGet /proposals/p1\nPost /proposals/p1/approve\nPost /proposals/p1/reject\nPost /mcp\nGet /metrics\nGet /nothing-here\nDelete /api/hello\n' >> "$S/routes"
 n_routes=$(sort -u "$S/routes" | wc -l)
 refused_n=0; served_n=0; wrong=0
 while read -r m p; do

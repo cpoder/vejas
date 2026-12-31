@@ -108,8 +108,8 @@ nothing else:
   `sap_describe`, which read the remote system's catalog. A tool a flow
   declares (`tool "…"`) that only reads
   [runs, and is recorded](../concepts/agents-mcp.md#a-call-of-a-tool-that-reads):
-  with the trace record off it is refused. One that acts runs in shadow, a dry
-  run. A tool lives in a file the runtime runs: a file of a disabled package,
+  with the trace record off it is refused. One that acts
+  [waits for a person](#actions-a-tool-that-acts). A tool lives in a file the runtime runs: a file of a disabled package,
   or whose name starts with `_`, gives no tool. When two files give one name,
   neither is served, and a call names both
   ([MCP tools](../reference/mcp-tools.md)).
@@ -247,6 +247,63 @@ proxy in front that lets the agent's network reach `/mcp` alone.
    `http-rpc` one. A driver decides what a unit reaches and with which
    credentials, and a version cannot add one to a file. In a cluster only a
    flow reads its version, so a change to a service goes through git too.
+
+## Actions: a tool that acts
+
+A call of a [flow's tool that acts](../concepts/agents-mcp.md#a-call-of-a-tool-that-acts)
+is queued beside the proposals, as an action. It takes `VEJAS_APPROVAL_TOKEN`,
+in governed mode or not. **An approved action does what its card lists, once,
+and nothing else.**
+
+**Who approves.** A person with the approval token, in the panel's **To
+review** page or with `POST /proposals/{id}/approve|reject`, naming the card
+they read: `{"diff_sha256": "<hex>"}`, the SHA-256 the queue gives in
+`change.sha256`. An agent's credential cannot approve.
+
+**What the card shows.** First what approving does, whole: the call that acts
+with its arguments, each message with its subject, payload and options, and each
+`remember` mark. Then what the preview went by: the files of the tool, the
+arguments, and each read with its time and its answer. Values that the
+[masks](../concepts/secrets.md) hide are hidden there.
+
+**What is cut.** The card holds 500 lines and 64 KiB at most. What the action
+does is never cut: an action too big to show is refused. What it read gives way:
+a line is cut at 200 characters, a value at 40 lines, and what has no room is
+counted in one line. While the action waits or runs, `GET /proposals/{id}` gives
+the rest: what the agent gave, each read and each file, whole, behind the same
+masks and the same credentials as the queue.
+
+**How long it waits.** `VEJAS_ACTION_TTL_SECS`, 15 minutes by default. Past it
+the action expires, audited and announced. It expires too when the files of its
+tool changed since the call: the agent asks again.
+
+**What is recorded.** The audit takes the approval, with the call, the messages
+and the marks, before anything runs (`proposal-running`), then the outcome
+(`proposal-done` or `proposal-failed`). Of two approvals at once, one runs the
+action, and `proposal-not-run` follows the record of one that ran nothing. An
+outcome that the audit or the queue does not take is sent again for 30 s; when
+the audit refused it, the entry says so in `audit`. While the action waits or runs, the queue keeps
+its arguments and what it read as they are; once it ends, the record keeps the
+card that was read, and nothing of these, and the bucket keeps no earlier
+revision of it.
+
+**What is announced.** `vx.proposals.events` says `submitted`, then how the
+action ended. It does not say `running`, and a runtime killed in between may not
+say the end: the queue and the audit do.
+
+**When the outcome is not known.** An action is `unknown` when whether it was
+made cannot be told, and nothing runs it again: look at the system it acts on.
+It has three causes:
+
+- The runtime stopped during the action, which stays `running` until the claim's
+  life is past: ten minutes, or half `VEJAS_PROPOSALS_MAX_AGE_SECS` when that is
+  shorter. The audit then says `proposal-unknown`.
+- The run lasts longer than that. When it ends, its outcome replaces `unknown`,
+  in the queue, in the audit and on `vx.proposals.events`.
+- The system gave no answer to the call.
+
+**Outside governed mode** an approval guards against a mistake, and not against
+the agent: there its `/mcp` also writes files, those of a tool among them.
 
 ## Three safeguards
 

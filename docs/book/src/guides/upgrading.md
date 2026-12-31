@@ -286,3 +286,13 @@ nats object rm VEJAS_DETECT_STATE detect:pair/2-babf60375d91f638 -f
 
 A name is the unit's, `detect:<file>` (the `place` that `/topology` gives a
 renamed rule), then `/` and the holding of its lease.
+
+### A tool that acts waits for a person
+
+With `VEJAS_APPROVAL_TOKEN` set, a call over `/mcp` of a [tool that
+acts](../concepts/agents-mcp.md#a-call-of-a-tool-that-acts) no longer answers
+`emits`: it answers an action that waits for an approval, and the approved
+action makes the call and sends the messages. A client that wants to see what a
+run would emit calls `vejas_run_flow`. In a cluster, upgrade every instance
+before an agent asks: an instance of an earlier release expires an action that
+it lists.
