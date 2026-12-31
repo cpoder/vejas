@@ -323,11 +323,12 @@ fn iso(nanos: i64) -> String {
 /// The unit of each consumer in `all`: None for the consumer of a holding that
 /// nobody reads, as another one replaced it or the rule has no state any more,
 /// and for one that a renamed unit left behind: it reads what comes itself.
-fn units_of(all: &[Value], declared: &[(String, String)]) -> HashMap<String, Option<String>> {
+/// `declared` gives of each unit its name, its place and its durable.
+fn units_of(all: &[Value], declared: &[(String, String, String)]) -> HashMap<String, Option<String>> {
     let left_behind = all.iter().filter(|c| c["config"]["metadata"]["vejas_now"].is_string());
     let mut of: HashMap<String, Option<String>> = left_behind.filter_map(|c| Some((c["name"].as_str()?.to_string(), None))).collect();
-    for (unit, durable) in declared {
-        let mine = unit_consumers(all, unit, durable);
+    for (unit, place, durable) in declared {
+        let mine = unit_consumers(all, unit, place, durable);
         let newest = mine.iter().find(|c| c.holding.is_some()).map(|c| c.name.clone());
         // only a version without state says its text on a consumer
         let says_text = |name: &str| {
@@ -404,13 +405,15 @@ fn read(
     limited: bool,
 ) -> Result<(Vec<Consumer>, Asked), String> {
     let all = js.consumers(stream)?;
-    let declared: Vec<(String, String)> = registry
+    let units: Vec<(String, String)> = registry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .values()
         .filter(|handle| !handle.removed.load(Ordering::SeqCst))
         .map(|handle| (handle.spec.name.clone(), reads(&handle.spec)))
         .collect();
+    // after the registry is let go of
+    let declared: Vec<_> = units.into_iter().map(|(name, durable)| (name.clone(), connectors::places::FILES.known(&name), durable)).collect();
     let of = units_of(&all, &declared);
     let mut read = Vec::new();
     let mut asks = Asked::new();
@@ -1163,17 +1166,25 @@ mod tests {
     fn a_holding_is_read_only_while_no_consumer_of_the_rule_says_a_text() {
         let holding = serde_json::json!({"name": "detect-r-1-x", "config": {"metadata": {"vejas_unit": "detect:r", "vejas_term": "1"}}});
         let text = serde_json::json!({"name": "detect_r", "config": {"metadata": {"vejas_text": "0 detect:r"}}});
-        let declared = [("detect:r".to_string(), "detect_r".to_string())];
+        let declared = [("detect:r".to_string(), "detect:r".to_string(), "detect_r".to_string())];
         let read = |all: &[Value]| units_of(all, &declared)["detect-r-1-x"].clone();
         assert_eq!(read(std::slice::from_ref(&holding)).as_deref(), Some("detect:r"));
         assert_eq!(read(&[holding, text]), None);
     }
 
     #[test]
+    fn what_a_renamed_rule_read_is_its_own_and_not_the_new_one_of_its_former_name() {
+        let held = serde_json::json!({"name": "detect-a-1-x", "config": {"metadata": {"vejas_unit": "detect:a", "vejas_place": "detect:a", "vejas_term": "1"}}});
+        let unit = |name: &str, place: &str| (format!("detect:{name}"), format!("detect:{place}"), format!("detect_{name}"));
+        let of = units_of(std::slice::from_ref(&held), &[unit("a", "a-2"), unit("b", "a")]);
+        assert_eq!(of["detect-a-1-x"].as_deref(), Some("detect:b"));
+    }
+
+    #[test]
     fn a_consumer_that_a_renamed_unit_left_behind_waits_only_where_a_unit_has_its_name() {
         let behind = serde_json::json!({"name": "flow_old", "config": {"metadata": {"vejas_text": "0 flow:old", "vejas_now": "12 flow:new"}}});
         let read = |unit: &str, durable: &str| {
-            units_of(std::slice::from_ref(&behind), &[(unit.to_string(), durable.to_string())])["flow_old"].clone()
+            units_of(std::slice::from_ref(&behind), &[(unit.to_string(), unit.to_string(), durable.to_string())])["flow_old"].clone()
         };
         assert_eq!(read("flow:new", "flow_new"), None);
         assert_eq!(read("flow:old", "flow_old").as_deref(), Some("flow:old"));

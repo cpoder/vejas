@@ -156,22 +156,25 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
     // A timer's schedule is state too: a restart resumes it where it
     // was rather than from the restart.
     let stateful = timed || program_is_stateful(&program);
-    // A unit with state takes a place (ADR-0047): what it keeps on the bus is
-    // under that name, which its file leaves as it is renamed. The hold on it
-    // is dropped last, once the last snapshot is stored and the lease given
-    // back.
+    // A rule has a place (ADR-0047), a name that its file leaves as it is
+    // renamed. A unit with state takes it: what it keeps on the bus is under
+    // it. The hold on it is dropped last, once the last snapshot is stored and
+    // the lease given back. A unit without state keeps nothing and waits for
+    // nothing: it only asks which it is.
     let (place, _hold) = if stateful {
+        let Some((place, hold)) = take_place(handle, &js, told)? else { return Ok(Ended::Stopped) };
         set_state(&handle, |st| {
             st.status = "standby".into();
             st.consumer = None;
             st.last_error.say(None);
         });
-        match take_place(handle, &js, told)? {
-            Some((place, hold)) => (place, Some(hold)),
-            None => return Ok(Ended::Stopped),
-        }
+        (place, Some(hold))
     } else {
-        (handle.spec.name.clone(), None)
+        let name = &handle.spec.name;
+        let goes_on = || RUNNING.load(Ordering::SeqCst) && !handle.stop.load(Ordering::SeqCst);
+        let Some(place) = connectors::places::FILES.place_to_read(&js, name, goes_on)? else { return Ok(Ended::Stopped) };
+        set_state(&handle, |st| st.place = (place != *name).then(|| place.clone()));
+        (place, None)
     };
     // A clean stop waits for the last snapshot of this attempt, then
     // for the release of its lease: `lease`, made after this, is
@@ -199,7 +202,7 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
         None
     };
     // a bus that came back without what it held has lost the record of places
-    if place != handle.spec.name {
+    if stateful && place != handle.spec.name {
         connectors::places::FILES.again(&js);
     }
     // Once the lease is lost, the unit feeds nothing more: another

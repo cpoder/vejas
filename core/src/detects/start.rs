@@ -614,13 +614,14 @@ pub(super) fn begin(
     if from.now.is_some() && guard.looks {
         pass_unreadable(unit, &consumer, &mut place.stand, guard)?;
     }
-    // A unit with state names itself in its consumer's metadata, and
-    // its holding under a lease: the next holder finds by them the
-    // consumers it reads the floors of and deletes, and a replay of a
-    // dead letter the consumer that reads now.
+    // A unit with state names itself and its place in its consumer's
+    // metadata, and its holding under a lease: the next holder of the place
+    // finds by them the consumers it reads the floors of and deletes, and a
+    // replay of a dead letter the consumer that reads now.
     let mut metadata: Vec<(&str, &str)> = Vec::new();
     if stateful {
         metadata.push(("vejas_unit", &handle.spec.name));
+        metadata.push(("vejas_place", unit.place));
     }
     if let Some(holding) = &holding {
         metadata.push(("vejas_term", holding));
@@ -726,8 +727,8 @@ pub(super) fn begin(
     Ok(Some(Begun { consumer, read, checked_on: Arc::new(AtomicU64::new(place.connection)), place, owes, tried }))
 }
 
-/// Every consumer the unit read, with where each acked: those its
-/// metadata names, of any holding and version, and its durable.
+/// Every consumer read at the unit's place, with where each acked: those
+/// their metadata give to it, of any holding and version, and its durable.
 /// Read before any of them goes. For a unit with state, a listing
 /// that fails fails the attempt, which starts again: the unit never
 /// starts where it cannot tell what its readers acked. A stateless
@@ -736,9 +737,9 @@ pub(super) fn begin(
 /// with state left, and where it has no durable yet, it starts
 /// after the furthest snapshot alone.
 pub(super) fn readers(unit: &Attempt) -> Result<Vec<UnitConsumer>, String> {
-    let Attempt { handle, js, stream, durable, stateful, .. } = *unit;
+    let Attempt { handle, js, stream, place, durable, stateful, .. } = *unit;
     let theirs = match js.consumers(&stream) {
-        Ok(all) => unit_consumers(&all, &handle.spec.name, &durable),
+        Ok(all) => unit_consumers(&all, &handle.spec.name, place, &durable),
         Err(e) if stateful => {
             let subject = format!("$JS.API.CONSUMER.LIST.{stream}");
             return Err(unanswered(&format!("the consumers of {stream} cannot be listed"), &e, &subject));
@@ -751,7 +752,7 @@ pub(super) fn readers(unit: &Attempt) -> Result<Vec<UnitConsumer>, String> {
                 handle.spec.name
             );
             let info: Vec<Value> = js.consumer_info(&stream, &durable).ok().into_iter().collect();
-            unit_consumers(&info, &handle.spec.name, &durable)
+            unit_consumers(&info, &handle.spec.name, place, &durable)
         }
     };
     Ok(theirs)
@@ -778,7 +779,7 @@ fn kept_from(unit: &Attempt, theirs: &[UnitConsumer]) -> Result<Option<u64>, Str
     });
     // one that a release before left is taken as the store opens
     let heads = match kept || vejas_connector::carry::ran_before(&js)? {
-        true => connectors::snapshot_heads(&connectors::open_state_store(&js)?, &handle.spec.name)?,
+        true => connectors::snapshot_heads(&connectors::open_state_store(&js)?, unit.place)?,
         false => Vec::new(),
     };
     // what the durables without a holding have read is for the choice of

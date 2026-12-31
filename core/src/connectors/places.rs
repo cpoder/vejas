@@ -65,6 +65,8 @@ struct Load {
     alone: BTreeSet<String>,
     /// Whether `record` holds the places of `given`.
     is_known: bool,
+    /// The bus held no record, or refused it, when a rule without state asked.
+    none_held: bool,
     /// The record as this process last knew it.
     record: Vec<Ran>,
     /// [`Place::after`] of each unit that was not told yet.
@@ -76,7 +78,7 @@ pub(crate) static FILES: Files = Files::new();
 
 impl Files {
     const fn new() -> Files {
-        let load = Load { given: BTreeMap::new(), alone: BTreeSet::new(), is_known: false, record: Vec::new(), after: BTreeMap::new() };
+        let load = Load { given: BTreeMap::new(), alone: BTreeSet::new(), is_known: false, none_held: false, record: Vec::new(), after: BTreeMap::new() };
         Files { load: Mutex::new(load), asks: Mutex::new(()) }
     }
 
@@ -89,7 +91,7 @@ impl Files {
     pub(crate) fn given(&self, given: BTreeMap<String, String>, alone: BTreeSet<String>) {
         let mut load = self.load();
         if load.given != given || load.alone != alone {
-            (load.given, load.alone, load.is_known) = (given, alone, false);
+            (load.given, load.alone, load.is_known, load.none_held) = (given, alone, false, false);
         }
     }
 
@@ -97,32 +99,64 @@ impl Files {
     /// record, None once `goes_on` says that the unit is to stop. A unit that
     /// no load gave has the place of its name.
     pub(crate) fn place(&self, js: &JetStream, name: &str, goes_on: impl Fn() -> bool) -> Result<Option<Place>, String> {
-        let _one = loop {
-            if !goes_on() {
-                return Ok(None);
-            }
-            match self.asks.try_lock() {
-                Ok(one) => break one,
-                Err(TryLockError::Poisoned(one)) => break one.into_inner(),
-                Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(20)),
-            }
-        };
+        let Some(_one) = self.turn(&goes_on) else { return Ok(None) };
         let mut load = self.load();
         if !load.is_known && load.given.contains_key(name) {
-            let (given, alone, last) = (load.given.clone(), load.alone.clone(), load.record.clone());
             drop(load);
-            let (before, record) = recorded(js, &given, &alone, &last)?;
-            load = self.load();
-            load.is_known = load.given == given && load.alone == alone;
-            if load.is_known {
-                alike(&record, &alone).iter().for_each(|line| eprintln!("{line}"));
-            }
-            load.after = renamed(&before, &record);
-            load.record = record;
+            load = self.ask(js)?;
         }
         let place = Place { name: load.place_of(name), after: load.after.remove(name) };
         // a load told those that it replaces to stop before it gave its files
         Ok(goes_on().then_some(place))
+    }
+
+    /// The place of the rule without state `name`, which keeps nothing under
+    /// it: it names its alerts and letters, and says what a version with state
+    /// left it to read. The record is not made for it, nor its bucket: where the
+    /// bus holds none, or refuses the read, it is its name, asked once a load.
+    pub(crate) fn place_to_read(&self, js: &JetStream, name: &str, goes_on: impl Fn() -> bool) -> Result<Option<String>, String> {
+        let Some(_one) = self.turn(&goes_on) else { return Ok(None) };
+        let load = self.load();
+        if !load.is_known && !load.none_held && load.given.contains_key(name) {
+            drop(load);
+            if holds_record(js)? {
+                drop(self.ask(js)?);
+            } else {
+                self.load().none_held = true;
+            }
+        } else {
+            drop(load);
+        }
+        Ok(goes_on().then(|| self.known(name)))
+    }
+
+    /// One unit at a time asks the bus, for all of them; None once `goes_on`
+    /// says that this one is to stop.
+    fn turn(&self, goes_on: &impl Fn() -> bool) -> Option<MutexGuard<'_, ()>> {
+        while goes_on() {
+            match self.asks.try_lock() {
+                Ok(one) => return Some(one),
+                Err(TryLockError::Poisoned(one)) => return Some(one.into_inner()),
+                Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        None
+    }
+
+    /// The record of this load, asked of the bus and written where it changes.
+    fn ask(&self, js: &JetStream) -> Result<MutexGuard<'_, Load>, String> {
+        let load = self.load();
+        let (given, alone, last) = (load.given.clone(), load.alone.clone(), load.record.clone());
+        drop(load);
+        let (before, record) = recorded(js, &given, &alone, &last)?;
+        let mut load = self.load();
+        load.is_known = load.given == given && load.alone == alone;
+        if load.is_known {
+            alike(&record, &alone).iter().for_each(|line| eprintln!("{line}"));
+        }
+        load.after = renamed(&before, &record);
+        load.record = record;
+        Ok(load)
     }
 
     /// The place of the unit `name` as this process knows it.
@@ -214,6 +248,21 @@ fn recorded(js: &JetStream, given: &BTreeMap<String, String>, alone: &BTreeSet<S
             Err(e) if e.answered || may_not().is_some() => refused = Some((revision.unwrap_or(0), e.error)),
             Err(e) => return Err(format!("the places of the connectors and rules cannot be written to {bucket}: {}", e.error)),
         }
+    }
+}
+
+/// Whether the bus holds a record: not when it has no bucket, or refuses the
+/// read. Nothing is made.
+fn holds_record(js: &JetStream) -> Result<bool, String> {
+    let bucket = &names::here().offsets;
+    let began = Instant::now();
+    match js.open_key_value(bucket).and_then(|store| store.entry(KEY)) {
+        Ok(entry) => Ok(entry.is_some()),
+        Err(_) if js.refuses(bucket, KEY, began).is_some() => Ok(false),
+        Err(why) => match js.stream_state_if_any(&format!("KV_{bucket}")) {
+            Ok(None) => Ok(false),
+            _ => Err(format!("the places of the connectors and rules cannot be read from {bucket}: {why}")),
+        },
     }
 }
 
@@ -404,6 +453,33 @@ pub(crate) mod tests {
         assert_eq!(firsts.len(), 2, "each was first at times");
     }
 
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_rule_without_state_reads_the_record_and_makes_none() {
+        let server = Server::start();
+        let js = &server.js;
+        let is_there = || js.stream_state_if_any("KV_VEJAS_OFFSETS").unwrap().is_some();
+        let asks = |instance: &Files, name: &str| instance.place_to_read(js, name, || true).unwrap().unwrap();
+        let given = |instance: &Files, of: &[(&str, &str)]| instance.given(files(of), names(of));
+        let one = Files::new();
+        given(&one, &[("a", "1"), ("b", "2")]);
+        // no bucket, and then no record in it: the name, and nothing is made
+        assert_eq!(asks(&one, "a"), "a");
+        assert!(!is_there());
+        open_offset_store(js).unwrap();
+        given(&one, &[("a", "1"), ("b", "3")]);
+        assert_eq!(asks(&one, "a"), "a");
+        assert_eq!(record(js).0, 0);
+        // a rule with state that asks later writes it
+        assert_eq!(one.place(js, "b", || true).unwrap().unwrap().name, "b");
+        assert_eq!(record(js).0, 1);
+        // `a` renamed `c`, and a new `a`: its former name's place is taken
+        let two = Files::new();
+        given(&two, &[("c", "1"), ("a", "9")]);
+        assert_eq!((asks(&two, "a"), asks(&two, "c")), ("a-2".into(), "a".into()));
+        assert_eq!(two.place_to_read(js, "a", || false), Ok(None));
+    }
+
     /// A bus that refuses the bucket gives each file its name, one that refuses
     /// the write the places all the same, and one that is away none.
     #[test]
@@ -425,6 +501,10 @@ pub(crate) mod tests {
         loads(&Files::new(), &server.js, &[("b", "1")]);
         let kept = record(&server.js);
         assert_eq!(loads(&Files::new(), &user("none"), &[("b", "1")]), ["b b"]);
+        // a rule without state that may not read it has its name, not `a`
+        let refused = Files::new();
+        refused.given(files(&[("c", "1")]), names(&[("c", "1")]));
+        assert_eq!(refused.place_to_read(&user("none"), "c", || true), Ok(Some("c".into())));
         assert_eq!(loads(&Files::new(), &user("reads"), &[("c", "1")]), ["c a after b"]);
         assert_eq!(record(&server.js), kept);
         let full = user("full");
@@ -433,6 +513,7 @@ pub(crate) mod tests {
         let (away, one) = (user("all"), Files::new());
         drop(server);
         one.given(files(&[("b", "1")]), names(&[("b", "1")]));
+        assert!(one.place_to_read(&away, "b", || true).is_err());
         assert!(one.place(&away, "b", || true).is_err());
     }
 

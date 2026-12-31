@@ -402,7 +402,7 @@ fn subjects_read(js: &bus::JetStream, stream: &str, unit: &str, read_with: &str)
     let kind = if unit.starts_with("connector:") { Kind::Connector } else { Kind::Flow };
     let durable = durable_of(&kind, unit);
     let all = js.consumers(stream)?;
-    let mut names: Vec<String> = unit_consumers(&all, unit, &durable)
+    let mut names: Vec<String> = unit_consumers(&all, unit, &connectors::places::FILES.known(unit), &durable)
         .into_iter()
         .map(|consumer| consumer.name)
         .chain(all.iter().filter_map(|c| c["name"].as_str()).filter(|name| vejas_connector::durable::is_of_subject(&durable, name)).map(str::to_string))

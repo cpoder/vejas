@@ -1025,17 +1025,21 @@ pub(crate) struct UnitConsumer {
     created: Option<std::time::SystemTime>,
 }
 
-/// Of the consumers `all` describes (`JetStream::consumers`), `unit`'s: those
-/// whose metadata name it, of any holding, and `durable` unless its metadata
-/// names another unit. The one made last first.
-pub(crate) fn unit_consumers(all: &[Value], unit: &str, durable: &str) -> Vec<UnitConsumer> {
+/// Of the consumers `all` describes (`JetStream::consumers`), those of the
+/// unit `unit` at `place`, of any holding: the ones that say this place; those
+/// that name it and say no place, as 0.10.0 made them; and `durable` where its
+/// metadata say neither. The one made last first.
+pub(crate) fn unit_consumers(all: &[Value], unit: &str, place: &str, durable: &str) -> Vec<UnitConsumer> {
     let mut owned: Vec<UnitConsumer> = all
         .iter()
         .filter_map(|c| {
             let name = c["name"].as_str()?;
             let metadata = &c["config"]["metadata"];
             let of = metadata["vejas_unit"].as_str();
-            let ours = of.map_or(name == durable, |of| of == unit);
+            let ours = match metadata["vejas_place"].as_str() {
+                Some(at) => at == place,
+                None => of.map_or(name == durable, |of| of == unit),
+            };
             let of_subject = vejas_connector::durable::is_of_subject(durable, name);
             let acked = c["ack_floor"]["consumer_seq"].as_u64().is_some_and(|acked| acked > 0);
             let floor = bus::consumer_floor(c);
@@ -1185,7 +1189,7 @@ mod mark_tests {
             json!({"name": name, "config": {"filter_subject": "vx.a", "metadata": metadata},
                    "ack_floor": {"consumer_seq": acked, "stream_seq": 3}})
         };
-        let one = |name, metadata, acked| unit_consumers(&[consumer(name, metadata, acked)], "detect:r", "detect_r");
+        let one = |name, metadata, acked| unit_consumers(&[consumer(name, metadata, acked)], "detect:r", "detect:r", "detect_r");
         let read = |metadata| one("detect_r", metadata, 3);
         let mark = json!({"vejas_text": "9f2c41d07a3e0000 detect:r"});
         let (marked, unmarked) = (read(mark.clone()), read(json!({})));
