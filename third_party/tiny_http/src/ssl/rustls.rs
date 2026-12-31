@@ -200,6 +200,9 @@ impl RustlsContext {
     ) -> Result<RustlsStream, Box<dyn Error + Send + Sync + 'static>> {
         let config = self.config.read().unwrap_or_else(PoisonError::into_inner).clone();
         let connection = rustls::ServerConnection::new(config)?;
+        // TLS 1.3's session tickets leave before the first answer, and a
+        // client acknowledges them some 40 ms later.
+        conn.set_nodelay();
         let socket = Socket {
             conn,
             clock,

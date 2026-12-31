@@ -177,6 +177,8 @@ published.
 - A new connection's handshake and first head are due within the head timeout
   (the idle timeout if it is shorter), from the accept. Nothing of a handshake
   happens in the accept thread.
+- The socket has `TCP_NODELAY`: the first answer would otherwise wait for the
+  client's delayed acknowledgement of the session tickets.
 - A connection whose first byte is a letter is answered `400`, `this port
   speaks TLS`, in clear, and closes.
 - A connection closed by the server says so (`close_notify`), without waiting

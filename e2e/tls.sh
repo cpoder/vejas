@@ -62,6 +62,14 @@ read -r CODE SIZE <<< "$OUT"
 [ "$CODE" = 200 ] && [ "$SIZE" -gt 5000000 ] && ok "a body of 5 MB and an answer of $SIZE bytes" || ko "5 MB: $OUT"
 OUT=$(c -o /dev/null -w '%{http_code} %{num_connects}\n' "$H/healthz" -o /dev/null "$H/healthz")
 [ "$OUT" = $'200 1\n200 0' ] && ok "two requests on one connection" || ko "two requests: $OUT"
+# what a new connection waits for its first answer once its handshake is made:
+# 35 ms is a client's delayed acknowledgement, which nothing is to wait for
+for _ in $(seq 1 40); do
+  c -o /dev/null -w '%{time_appconnect} %{time_starttransfer}\n' "$H/healthz"
+done > "$S/first"
+LATE=$(awk '$2 - $1 > 0.035 {n++} END {print n + 0}' "$S/first")
+[ "$(wc -l < "$S/first")" = 40 ] && [ "$LATE" -le 5 ] && ok "the first answer of a connection comes at once ($LATE of 40 late)" \
+  || ko "$LATE first answers of 40 came more than 35 ms after the handshake"
 W=$(status -X POST -H "Origin: $H" -H "$AUTH" "$H/reload")
 [ "$W" = 200 ] && ok "a write of the panel's own page" || ko "a write with Origin $H: $W"
 
