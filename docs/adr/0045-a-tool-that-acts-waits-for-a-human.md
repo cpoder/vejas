@@ -575,4 +575,26 @@ what its card lists, once, and nothing else.**
   is queued, can give two actions.
 - **The card gives way.** The effects are whole, within 500 lines and 64 KiB,
   or the action is refused. What was read is cut: a line at 200 characters, a
-  value at 40 lines, and the rest is counted in one line.
+  value at 40 lines, and the rest is counted in one line. `GET /proposals/{id}`
+  gives it whole while the action waits or runs. An ended action keeps its card
+  and nothing of what it read.
+- **The outcome** has a `status` (`done`, `failed` or `unknown`) and the `call`,
+  with `went`: `accepted`, `refused`, `no answer` or `not sent`. It is noted
+  where the call is made, so a `catch` does not hide it. `done` is all that the
+  card lists made and an answer under 400. It lists the messages and the marks
+  that got there and those that did not.
+- **Three causes of `unknown`**: the runtime stopped during the action; the
+  system gave no answer to the call; the run lasts longer than the claim, and
+  its outcome then replaces `unknown`.
+- **The messages leave when the run ends well**, which a tool that catches the
+  failure of its call does.
+- **The id of the action** is made before the preview, and both runs read it in
+  `envelope.id`: a tool can send it in the URL or the body as an idempotency
+  key. `HEADERS` are settings and take no argument.
+- **An action cannot be asked** when the masks would change what it does or that
+  is nested too deep to be shown, when its card is past its bound, when what is
+  to be kept is past 512 KiB (what was read is kept twice), or when an answer
+  read is nested too deep to keep.
+- **`VEJAS_TOOL_CALLS_MAX` counts each run**, the preview's and the action's
+  apart. A setting from the secret store is read by each run and is not on the
+  card.

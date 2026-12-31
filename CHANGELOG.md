@@ -48,8 +48,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `VEJAS_APPROVAL_TOKEN` set, a call over `/mcp` runs the tool up to the call
   that acts and answers an action, with the card a person reads: the call, the
   messages and the marks, and what was read. Approved once, it makes the call,
-  sends and remembers, and the queue and the audit say what was done. An action
-  expires after `VEJAS_ACTION_TTL_SECS` (900). `vejas_proposals` takes an `id`.
+  sends and remembers, and the queue and the audit say what was done. The
+  outcome is `done`, `failed` or `unknown`, and says what became of the call
+  (`accepted`, `refused`, `no answer`, `not sent`) and which messages and marks
+  got there. `GET /proposals/{id}` gives whole what a card may cut while the
+  action waits or runs; an ended action keeps its card, and nothing it read.
+  An action expires after `VEJAS_ACTION_TTL_SECS` (900). `vejas_proposals` takes an `id`.
   Without the token the run is shown, with a `note`. In a cluster, upgrade
   every instance before an agent asks.
 - **Tokens of an identity provider on the API's routes.** In the file of

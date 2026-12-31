@@ -101,19 +101,38 @@ else.**
    marks. Nothing runs it a second time. Both runs read the action's id in
    `envelope.id`, and in `envelope.time` when it was asked: sent in the URL or
    the body, as in `invoke close(id: event.ticket, body: {request: envelope.id})`,
-   the id lets the system know a request that it already took.
+   the id is an idempotency key, by which the system knows a request that it
+   already took. It cannot go in a header: a service's `HEADERS` are settings of
+   its declaration, which take no argument of the call.
 5. The agent reads what became of it with `vejas_proposals` and the action's
    `id`: its `status` is `pending`, `running`, `done`, `failed`, `rejected`,
-   `expired` or `unknown`, and `outcome` says what was made, what the system
-   answered and which messages left.
+   `expired` or `unknown`, and `outcome` says
+   [what was made](#what-the-outcome-says).
 
 The card lists everything, so a tool that acts is written for it. It makes one
-call that acts, and after that call it reads and answers. A second call that
+call that acts, on a line of its own and not in the values of an `emit` or a
+`remember`, and after that call it reads and answers. A second call that
 acts, an `emit` or a `remember` there fails the approved run: the first call was
 made, no message is sent and the action is `failed`. A message written before the
-call is on the card, and is sent once the call was made and the run ended well.
-An action is refused, and nothing is kept, when the masks would change something
-it does or when its card is past 500 lines or 64 KiB.
+call is on the card, and is sent when the approved run ends well. A tool that
+[catches](composition.md) the failure of its call ends well: its messages
+leave, though the action is `failed` or `unknown`. What a `try` sent and
+remembered before its `catch` ran is dropped, and the action is not `done`.
+
+An action is refused, and nothing is kept:
+
+- when the masks would change something it does, or when that is nested too deep
+  to be shown;
+- when its card is past 500 lines or 64 KiB;
+- when what is to be kept until a person decides is past 512 KiB: what was read
+  is kept twice, as it came and masked, so a tool may read some 250 KiB;
+- when an answer that it read is nested too deep to keep.
+
+`VEJAS_TOOL_CALLS_MAX` bounds each run by itself. The preview makes that many
+reads at most. The approved run takes those from what was read, then makes its
+call that acts, which is not counted, and as many calls after it. A setting that
+a declaration takes from the secret store with `secret()` is read by each run
+and is not on the card: the action uses the one in force when it runs.
 
 As for a tool that reads, the runs are recorded: while the record cannot take
 them, the call is refused and nothing is called.
@@ -123,3 +142,27 @@ answer lists what it would emit (`emits`) and a `note` that says why, nothing is
 sent and no system is called, so a run that needs a system's answer is an error.
 `vejas_run_flow` shows a tool's run in every case. A public runtime has no
 `/mcp`.
+
+#### What the outcome says
+
+`outcome.status` is the action's `status`: `done`, `failed` or `unknown`.
+`outcome.call` gives the `service` of the card's call, the `status` that the
+system answered, the `error`, and `went`:
+
+| `went` | What happened | The action is |
+|---|---|---|
+| `accepted` | The system answered a status that the service takes: one of its `ANSWERS`, or else a 2xx. | `done` when every message and mark of the card got there and the tool answered under 400, else `failed` |
+| `refused` | The system answered another status. | `failed`, also when a `catch` took the failure |
+| `no answer` | The request left and no answer came: a timeout, a connection cut, an answer that is not HTTP or is over 8 MiB. Whether the call was made is not known: look at the system. | `unknown` |
+| `not sent` | No request left: the run did not get to the call, or no request could be made of it (a name not resolved, a refused connection, TLS, a proxy, the certificates). The call was not made. | `failed` |
+
+`call` is `null` when the card lists no call: the action is then `done` when its
+messages and marks got there and the tool answered under 400, else `failed`.
+
+Beside it, `sent`, `not_sent` and `unconfirmed` list the subjects of the card's
+messages (stored by the bus, not sent, published with no confirmation),
+`remembered` and `not_remembered` the keys of its marks (written, not known to
+be), `answered` the tool's own `status` and `body` when its run ended well, and
+`error` why the run failed, or else why a message or a mark did not get there
+(the call's own failure is in `call.error`). A message or a mark that the bus
+does not take is tried again, for 30 s in all.
