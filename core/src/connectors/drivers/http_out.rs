@@ -6,7 +6,8 @@ use std::sync::LazyLock;
 use vejas_connector::hold::HOLD;
 use vejas_connector::settings::{joined, needed, setting, text, Kind, Setting};
 use crate::connectors::http_client::OUTLET;
-use crate::connectors::http_client::{host_of, http_request, refused, Echoes, Outlet};
+use crate::connectors::http_client::{host_of, http_request_within, poll_agent, refused, Echoes, Outlet, ANSWER_MAX};
+use crate::connectors::trust;
 use crate::connectors::{Ctx, Driver, humanize};
 
 pub(super) struct HttpOut;
@@ -19,7 +20,7 @@ static HTTP_OUT: LazyLock<Vec<Setting>> = LazyLock::new(|| {
         text("OPTIONS", "\"body\" sends the body alone, without the headers a flow set"),
         setting("TEST_BODY", Kind::Any, "a harmless payload, which makes the test probe possible"),
     ];
-    joined(&[&own, OUTLET, HOLD])
+    joined(&[&own, trust::SETTINGS, OUTLET, HOLD])
 });
 
 impl Driver for HttpOut {
@@ -42,7 +43,9 @@ impl Driver for HttpOut {
             headers.push(("Content-Type".into(), "application/json".into()));
         }
         let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
-        match http_request("POST", &url, &headers, Some(&bytes)) {
+        trust::refused_of(&ctx.config, &[&url])?;
+        let agent = poll_agent(&ctx.config)?;
+        match http_request_within(&agent, "POST", &url, &headers, Some(&bytes), ANSWER_MAX) {
             // the URL's values masked in the whole answer, then its start: one
             // that the summary's cut would split is found all the same
             Ok((code, resp)) if (200..300).contains(&code) => Ok(crate::record::shown().error(&format!(

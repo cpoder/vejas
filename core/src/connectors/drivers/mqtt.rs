@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 use vejas_connector::hold::HOLD;
 use vejas_connector::settings::{joined, needed, setting, text, whole, Kind as Takes, Setting};
 use crate::connectors::http_client::PROBE;
-use crate::connectors::{trust, Ctx, Driver};
+use crate::connectors::{trust, Config, Ctx, Driver};
 use crate::health;
 use crate::metrics::Kind;
 
@@ -63,7 +63,7 @@ fn mqtt_connect(
     pass: Option<&str>,
     keepalive: u16,
     read_timeout: Duration,
-    tls: bool,
+    tls: Option<&Config>,
 ) -> Result<(crate::mqtt::Client<MqttTransport>, bool), String> {
     let mut tcp = Err("the broker's name has no address".to_string());
     for address in broker.to_socket_addrs().map_err(|e| e.to_string())? {
@@ -76,11 +76,12 @@ fn mqtt_connect(
     tcp.set_read_timeout(Some(read_timeout)).ok();
     tcp.set_write_timeout(Some(crate::mqtt::ANSWERS_WITHIN)).ok();
     tcp.set_nodelay(true).ok();
-    let transport = if tls {
+    let transport = if let Some(config) = tls {
         let host = broker.rsplit_once(':').map(|(h, _)| h).unwrap_or(broker);
         let name = rustls::pki_types::ServerName::try_from(host.to_string())
             .map_err(|e| format!("bad TLS host {host:?}: {e}"))?;
-        let mut conn = rustls::ClientConnection::new(trust::default_tls(), name).map_err(|e| e.to_string())?;
+        // its files as they are at each connection
+        let mut conn = rustls::ClientConnection::new(trust::tls(config)?, name).map_err(|e| e.to_string())?;
         // the handshake now, so that its error can say what to do
         let mut tcp = tcp;
         tcp.set_read_timeout(Some(crate::mqtt::ANSWERS_WITHIN)).ok();
@@ -104,6 +105,19 @@ fn mqtt_client_id(ctx: &Ctx) -> String {
     ctx.config
         .str("CLIENT_ID")
         .unwrap_or_else(|| format!("vejas-{}", ctx.place.replace([':', '.'], "-")))
+}
+
+/// The settings that a connection over TLS reads, or None with `TLS = false`.
+/// An error when what they say is wrong, or their files cannot be read as the
+/// unit starts.
+fn mqtt_tls(config: &Config) -> Result<Option<&Config>, String> {
+    let tls = config.switch("TLS");
+    trust::refused(config, tls, "TLS = true: without it")?;
+    if !tls {
+        return Ok(None);
+    }
+    trust::tls(config)?;
+    Ok(Some(config))
 }
 
 /// The read timeout of mqtt-out: how long its broker has for a PUBACK.
@@ -192,6 +206,9 @@ const BROKER_SETTINGS: &[Setting] = &[
     text("PASSWORD", "its password, given with secret()"),
     whole("KEEPALIVE_SECS", 1, 65_535, 30, "the keepalive of the session"),
     setting("TLS", Takes::Switch { default: false }, "speak TLS"),
+    trust::CA,
+    trust::CLIENT_CERT,
+    trust::CLIENT_KEY,
 ];
 
 static MQTT_IN: &[Setting] = BROKER_SETTINGS;
@@ -216,7 +233,7 @@ impl Driver for MqttIn {
         let subject = ctx.subject(&ctx.config.need("SUBJECT")?)?;
         let qos = ctx.config.whole("QOS")? as u8;
         let keepalive = ctx.config.whole("KEEPALIVE_SECS")? as u16;
-        let tls = ctx.config.switch("TLS");
+        let tls = mqtt_tls(&ctx.config)?;
         let client_id = mqtt_client_id(ctx);
         let user = ctx.config.str("USERNAME");
         let pass = ctx.config.str("PASSWORD");
@@ -330,7 +347,7 @@ impl Driver for MqttOut {
         let subject = ctx.filter(&ctx.config.need("SUBJECT")?)?;
         let qos = ctx.config.whole("QOS")? as u8;
         let keepalive = ctx.config.whole("KEEPALIVE_SECS")? as u16;
-        let tls = ctx.config.switch("TLS");
+        let tls = mqtt_tls(&ctx.config)?.cloned();
         let mut client_id = mqtt_client_id(ctx);
         // a second connection under an id closes the first: each instance of a
         // cluster has its own. The session is clean, nothing is kept under it.
@@ -354,7 +371,7 @@ impl Driver for MqttOut {
                     // no session: the broker is down
                     *guard = Some(mqtt_connect(
                         &broker, &client_id, true, user.as_deref(), pass.as_deref(),
-                        keepalive, PUBACK_WITHIN, tls,
+                        keepalive, PUBACK_WITHIN, tls.as_ref(),
                     )?.0);
                 }
                 let client = guard.as_mut().unwrap();
@@ -390,13 +407,25 @@ impl Driver for MqttOut {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connectors::trust::testing::{serve, CONNACK, SERVER};
+    use crate::connectors::trust::testing::{file, serve, CLIENT, CLIENT_CA, CONNACK, SERVER};
 
     #[test]
     fn a_broker_of_an_unknown_authority_is_named_with_what_to_do() {
         let broker = format!("localhost:{}", serve("127.0.0.1", SERVER, None, CONNACK));
-        let why = mqtt_connect(&broker, "vejas-test", true, None, None, 30, Duration::from_millis(500), true).err().unwrap();
+        let why = mqtt_connect(&broker, "vejas-test", true, None, None, 30, Duration::from_millis(500), Some(&Default::default())).err().unwrap();
         assert!(why.starts_with(&format!("{broker}: its certificate is signed by no authority")), "{why}");
+    }
+
+    #[test]
+    fn a_broker_is_reached_with_the_connector_s_ca_and_pair() {
+        let broker = format!("localhost:{}", serve("127.0.0.1", SERVER, Some(CLIENT_CA), CONNACK));
+        let connect = |settings: serde_json::Value| {
+            let config = Config(settings.as_object().cloned().unwrap());
+            mqtt_connect(&broker, "vejas-test", true, None, None, 30, Duration::from_secs(2), Some(&config)).map(|_| ())
+        };
+        let pair = serde_json::json!({"CA": file("ca.pem"), "CLIENT_CERT": file("client.pem"), "CLIENT_KEY": CLIENT.1});
+        assert_eq!(connect(pair), Ok(()));
+        assert!(connect(serde_json::json!({"CA": file("ca.pem")})).is_err());
     }
 
     fn ctx(name: &str, place: &str, client_id: Option<&str>) -> Ctx {

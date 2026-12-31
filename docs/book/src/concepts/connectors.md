@@ -355,6 +355,9 @@ its URL names are its own.
 
 | Setting | Value | Unless set | What it does |
 |---|---|---|---|
+| `CA` | a text |  | a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset |
+| `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
+| `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
 | `URL` | a text | needed | what it GETs |
 | `SUBJECT` | a text | needed | where it publishes the body |
 | `INTERVAL_SECS` | a whole number, 1 to 31536000 | `60` | the seconds between two turns |
@@ -365,6 +368,9 @@ its URL names are its own.
 
 | Setting | Value | Unless set | What it does |
 |---|---|---|---|
+| `CA` | a text |  | a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset |
+| `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
+| `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
 | `TOKEN_URL` | a text | needed | where the token is asked |
 | `CLIENT_ID` | a text | needed | who asks for it |
 | `CLIENT_SECRET` | a text | needed | its secret, given with secret() |
@@ -402,6 +408,9 @@ its URL names are its own.
 | `FORWARD_HEADERS` | a text |  | the credential headers a message may set, comma-separated ("Authorization"); none when unset |
 | `OPTIONS` | a text |  | "body" sends the body alone, without the headers a flow set |
 | `TEST_BODY` | any value |  | a harmless payload, which makes the test probe possible |
+| `CA` | a text |  | a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset |
+| `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
+| `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
 | `TIMEOUT_MS` | a whole number, 1 to 86400000 | `30000` | how long a request waits for its answer |
 | `RETRY_ON` | a list of statuses, 100 to 599 |  | statuses that say the system is down, beside 408, 425, 429 and 503 |
 | `WHEN_DOWN` | hold or dead-letter | `hold` | what becomes of a message while the system is down |
@@ -473,6 +482,9 @@ its URL names are its own.
 | `PASSWORD` | a text |  | its password, given with secret() |
 | `KEEPALIVE_SECS` | a whole number, 1 to 65535 | `30` | the keepalive of the session |
 | `TLS` | true or false | `false` | speak TLS |
+| `CA` | a text |  | a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset |
+| `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
+| `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
 
 ### `mqtt-out`
 
@@ -487,6 +499,9 @@ its URL names are its own.
 | `PASSWORD` | a text |  | its password, given with secret() |
 | `KEEPALIVE_SECS` | a whole number, 1 to 65535 | `30` | the keepalive of the session |
 | `TLS` | true or false | `false` | speak TLS |
+| `CA` | a text |  | a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset |
+| `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
+| `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
 | `HEADERS` | a map of texts, numbers and booleans |  | the headers of the request to HEALTH_URL |
 | `TIMEOUT_MS` | a whole number, 1 to 86400000 |  | how long the request to HEALTH_URL waits (30000 when unset) |
 | `WHEN_DOWN` | hold or dead-letter | `hold` | what becomes of a message while the system is down |
@@ -513,7 +528,7 @@ its URL names are its own.
 | `CLIENT_ID` | a text |  | who asks for it |
 | `CLIENT_SECRET` | a text |  | its secret, given with secret() |
 | `SCOPE` | a text |  | the scope asked for |
-| `CA` | a text |  | a PEM file of the authority that signed the brokers'; the public roots when unset |
+| `CA` | a text |  | a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset |
 | `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
 | `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
 
@@ -534,7 +549,7 @@ its URL names are its own.
 | `CLIENT_ID` | a text |  | who asks for it |
 | `CLIENT_SECRET` | a text |  | its secret, given with secret() |
 | `SCOPE` | a text |  | the scope asked for |
-| `CA` | a text |  | a PEM file of the authority that signed the brokers'; the public roots when unset |
+| `CA` | a text |  | a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset |
 | `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
 | `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
 | `HEADERS` | a map of texts, numbers and booleans |  | the headers of the request to HEALTH_URL |
@@ -556,6 +571,9 @@ its URL names are its own.
 | `TIMEOUT_MS` | a whole number, 1 to 86400000 | `10000` | how long a call waits for its answer |
 | `ANSWERS` | a list of statuses, 100 to 599 |  | the statuses that are an answer; 200 to 299 when unset |
 | `RETRY_ON` | a list of statuses, 100 to 599 |  | the statuses a later delivery may pass, in place of 401, 407, 429 and 500 and over |
+| `CA` | a text |  | a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset |
+| `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
+| `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
 | `WHEN_DOWN` | hold or dead-letter | `hold` | what becomes of a message while the system is down |
 | `ATTEMPTS` | a whole number, 1 to 1000000 | `3` | the tries in hand, the first one included, before the unit says that it holds |
 | `DELAY_MS` | a whole number, 1 to 86400000 | `1000` | the wait between two tries in hand, and before the first probe |

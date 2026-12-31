@@ -11,7 +11,8 @@ use serde_json::{Map, Value};
 use vejas_connector::hold::{Down, Health, Pace, HOLD};
 use vejas_connector::settings::{joined, needed, setting, whole, Kind, Setting, DAY_MS};
 
-use super::http_client::{excerpt, http_call, requestable, urlencode, NoAnswer};
+use super::http_client::{call_agent_of, excerpt, http_call, requestable, urlencode, NoAnswer};
+use super::trust;
 use super::Config;
 use crate::trace;
 
@@ -33,7 +34,7 @@ pub(crate) static HTTP_RPC: LazyLock<Vec<Setting>> = LazyLock::new(|| {
         setting("ANSWERS", Kind::Statuses, "the statuses that are an answer; 200 to 299 when unset"),
         setting("RETRY_ON", Kind::Statuses, "the statuses a later delivery may pass, in place of 401, 407, 429 and 500 and over"),
     ];
-    joined(&[&own, HOLD])
+    joined(&[&own, trust::SETTINGS, HOLD])
 });
 
 /// The table of a driver that a service declares.
@@ -82,12 +83,16 @@ fn probe(config: &Config, timeout_ms: u64, up: fn(u16) -> bool) -> Result<Option
     let url = filled(&template, &Map::new(), config).map_err(|e| format!("HEALTH_URL: {e}"))?;
     requestable(&url).map_err(|_| "HEALTH_URL is not an http or https URL".to_string())?;
     let (headers, timeout) = (config.fields("HEADERS"), Duration::from_millis(config.whole("TIMEOUT_MS").unwrap_or(timeout_ms)));
-    Ok(Some(Arc::new(move || match http_call("GET", &url, &headers, None, timeout, None) {
-        Ok(answer) if up(answer.status) => Ok(()),
-        Ok(answer) => Err(format!("HEALTH_URL answered {}", answer.status)),
-        Err(NoAnswer::TimedOut) => Err(format!("HEALTH_URL: timeout after {} ms", timeout.as_millis())),
-        Err(NoAnswer::Network(e)) => Err(shown(format!("HEALTH_URL: network: {e}"))),
-        Err(NoAnswer::Broken(e)) => Err(shown(format!("HEALTH_URL: {e}"))),
+    let config = config.clone();
+    Ok(Some(Arc::new(move || {
+        let agent = call_agent_of(&config).map_err(|e| shown(format!("HEALTH_URL: {e}")))?;
+        match http_call(&agent, "GET", &url, &headers, None, timeout, None) {
+            Ok(answer) if up(answer.status) => Ok(()),
+            Ok(answer) => Err(format!("HEALTH_URL answered {}", answer.status)),
+            Err(NoAnswer::TimedOut) => Err(format!("HEALTH_URL: timeout after {} ms", timeout.as_millis())),
+            Err(NoAnswer::Network(e)) => Err(shown(format!("HEALTH_URL: network: {e}"))),
+            Err(NoAnswer::Broken(e)) => Err(shown(format!("HEALTH_URL: {e}"))),
+        }
     })))
 }
 
@@ -232,7 +237,10 @@ fn http_rpc(
         headers.push(("Content-Type".into(), "application/json".into()));
     }
     let timeout = config.whole("TIMEOUT_MS").unwrap_or(TIMEOUT_MS);
-    let answer = http_call(&method, &url, &headers, body.as_deref(), Duration::from_millis(timeout), trace)
+    trust::refused_of(config, &[&url]).map_err(Why::fixed)?;
+    // files that cannot be read: a later delivery may find them written
+    let agent = call_agent_of(config).map_err(|error| Why { error, retry: true, timed_out: false, status: None })?;
+    let answer = http_call(&agent, &method, &url, &headers, body.as_deref(), Duration::from_millis(timeout), trace)
         .map_err(|no| match no {
             NoAnswer::TimedOut => Why { error: format!("timeout after {timeout} ms"), retry: true, timed_out: true, status: None },
             NoAnswer::Network(e) => Why { error: format!("network: {e}"), retry: true, timed_out: false, status: None },

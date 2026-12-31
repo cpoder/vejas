@@ -13,6 +13,7 @@ const TOKEN_ANSWER_MAX: u64 = 64 << 10;
 /// A token from `token_url`, and how long to use it. `holder` is the
 /// connector: the token is masked as its own (`secrets::hold`).
 pub(super) fn token(
+    agent: &ureq::Agent,
     holder: &str,
     token_url: &str,
     client_id: &str,
@@ -33,7 +34,7 @@ pub(super) fn token(
         "Content-Type".to_string(),
         "application/x-www-form-urlencoded".to_string(),
     )];
-    let (code, body) = http_request_within("POST", token_url, &headers, Some(form.as_bytes()), TOKEN_ANSWER_MAX)?;
+    let (code, body) = http_request_within(agent, "POST", token_url, &headers, Some(form.as_bytes()), TOKEN_ANSWER_MAX)?;
     if !(200..300).contains(&code) {
         // an endpoint may echo the form, the client secret in it
         return Err(format!("token endpoint {}", refused(code, token_url, &body, 300, &[client_secret])));

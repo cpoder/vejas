@@ -1,13 +1,179 @@
-//! Whom the runtime trusts when it calls over TLS, and what an error of a
-//! certificate says to do.
+//! Whom the runtime trusts when it calls over TLS, how a connector says who
+//! it is, and what an error of a certificate says to do.
 
 use std::error::Error;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::CertificateDer;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{CertificateError, ClientConfig, RootCertStore};
+use vejas_connector::settings::{text, Setting};
+
+use super::Config;
+
+/// The settings by which a connector has an authority and a certificate of
+/// its own.
+pub(crate) const CA: Setting = text(
+    "CA",
+    "a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset",
+);
+pub(crate) const CLIENT_CERT: Setting = text("CLIENT_CERT", "the client certificate of mutual TLS, a PEM file or its text");
+pub(crate) const CLIENT_KEY: Setting = text("CLIENT_KEY", "its key, the PEM text given with secret()");
+pub(crate) const SETTINGS: &[Setting] = &[CA, CLIENT_CERT, CLIENT_KEY];
+/// Their names: what only a connection over TLS reads.
+pub(crate) const TLS_ONLY: [&str; 3] = [CA.name, CLIENT_CERT.name, CLIENT_KEY.name];
+
+/// The first of them that a manifest gives.
+fn given(config: &Config) -> Option<&'static str> {
+    TLS_ONLY.into_iter().find(|name| config.value(name).is_some())
+}
+
+/// What is wrong with them that no file read later changes. `tls`: the
+/// connector calls over TLS; else `over` says what would read them.
+pub(crate) fn refused(config: &Config, tls: bool, over: &str) -> Result<(), String> {
+    let Some(name) = given(config) else { return Ok(()) };
+    if !tls {
+        return Err(format!("{name} goes with {over} nothing would read it"));
+    }
+    match (config.str(CLIENT_CERT.name), config.str(CLIENT_KEY.name)) {
+        (Some(_), None) => Err("CLIENT_CERT needs CLIENT_KEY, its key, given with secret()".into()),
+        (None, Some(_)) => Err("CLIENT_KEY needs CLIENT_CERT, its certificate".into()),
+        // nothing of the key's text goes into a message
+        (Some(_), Some(key)) if !key.contains("-----BEGIN") => {
+            Err("CLIENT_KEY is the key's PEM text, given with secret(): it is no path, and never written in a manifest".into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// [`refused`] of the settings of a connector that calls `urls`: they are
+/// refused when none of them would read them.
+pub(crate) fn refused_of(config: &Config, urls: &[&str]) -> Result<(), String> {
+    let plain = |url: &&str| url::Url::parse(url).is_ok_and(|url| url.scheme() == "http");
+    refused(config, !urls.iter().all(plain), "https://: over http://")
+}
+
+/// The client config of a connector: of its `CA` or else the authorities of
+/// [`authorities`], and with its client certificate (`CLIENT_CERT`, a PEM
+/// file or its text) and key (`CLIENT_KEY`, the PEM text). The files are read
+/// at each call.
+pub(crate) fn tls(config: &Config) -> Result<Arc<ClientConfig>, String> {
+    if given(config).is_none() {
+        return Ok(default_tls());
+    }
+    refused(config, true, "")?;
+    let builder = builder()?.with_root_certificates(roots(config)?);
+    let (Some(cert), Some(key)) = (config.str(CLIENT_CERT.name), config.str(CLIENT_KEY.name)) else {
+        return Ok(Arc::new(builder.with_no_client_auth()));
+    };
+    let certs: Vec<CertificateDer<'static>> = if cert.contains("-----BEGIN") {
+        CertificateDer::pem_slice_iter(cert.as_bytes()).collect::<Result<_, _>>()
+    } else {
+        CertificateDer::pem_file_iter(&cert)
+            .map_err(|e| format!("CLIENT_CERT {cert:?} cannot be read: {e}"))?
+            .collect::<Result<_, _>>()
+    }
+    // the error of a PEM reader may quote a line of what it read
+    .map_err(|_| "CLIENT_CERT holds no PEM certificate".to_string())?;
+    if certs.is_empty() {
+        return Err("CLIENT_CERT holds no certificate".into());
+    }
+    let key = PrivateKeyDer::from_pem_slice(key.as_bytes())
+        .map_err(|_| "CLIENT_KEY holds no private key in PEM (PKCS#8, PKCS#1 or SEC1)".to_string())?;
+    builder
+        .with_client_auth_cert(certs, key)
+        .map(Arc::new)
+        .map_err(|e| format!("CLIENT_CERT and CLIENT_KEY do not make a client identity: {e}"))
+}
+
+/// Who signs the certificate of a connector's system: its `CA` alone, or
+/// else [`authorities`].
+fn roots(config: &Config) -> Result<RootCertStore, String> {
+    let Some(path) = config.str(CA.name) else { return Ok(Arc::unwrap_or_clone(authorities())) };
+    let mut roots = RootCertStore::empty();
+    for cert in CertificateDer::pem_file_iter(&path).map_err(|e| format!("CA {path:?} cannot be read: {e}"))? {
+        let cert = cert.map_err(|e| format!("CA {path:?} holds no PEM certificate: {e}"))?;
+        roots.add(cert).map_err(|e| format!("CA {path:?}: {e}"))?;
+    }
+    if roots.is_empty() {
+        return Err(format!("CA {path:?} holds no certificate"));
+    }
+    Ok(roots)
+}
+
+fn builder() -> Result<rustls::ConfigBuilder<ClientConfig, rustls::WantsVerifier>, String> {
+    ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())
+}
+
+/// What the HTTP requests of a connector are for, and how their agent is set.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Calls {
+    /// http-poll, oauth-poll and the probes.
+    Poll,
+    /// The calls a flow makes (ADR-0032).
+    Call,
+    /// A sink's, which waits this long for a connection.
+    Sink(Duration),
+}
+
+impl Calls {
+    /// An agent of this use, over `tls`. None follows a redirect: ureq would
+    /// take every header but `Authorization` to wherever the answer points.
+    pub(crate) fn agent(self, tls: Arc<ClientConfig>) -> ureq::Agent {
+        let agent = ureq::AgentBuilder::new().tls_config(tls).redirects(0).user_agent("vejas");
+        match self {
+            Calls::Poll => agent.timeout(Duration::from_secs(30)),
+            Calls::Call => agent,
+            Calls::Sink(connect) => agent.timeout_connect(connect),
+        }
+        .build()
+    }
+}
+
+/// How long an agent made from a connector's files serves.
+const SERVES: Duration = Duration::from_secs(3600);
+/// The most agents kept; past it, the oldest leaves.
+const MOST_KEPT: usize = 32;
+
+/// What an agent is made from: its use and the texts of the three settings.
+/// Two connectors share one only when they are the same in all of these.
+type Made = (Calls, [Option<String>; 3]);
+
+static KEPT: Mutex<Vec<(Made, Instant, ureq::Agent)>> = Mutex::new(Vec::new());
+
+/// The agent of a connector's requests: `plain`, when it gives none of the
+/// three; else one made from them, which serves an hour and is then made
+/// again from the files as they are.
+pub(crate) fn agent(config: &Config, calls: Calls, plain: &ureq::Agent) -> Result<ureq::Agent, String> {
+    agent_for(SERVES, config, calls, plain)
+}
+
+fn agent_for(serves: Duration, config: &Config, calls: Calls, plain: &ureq::Agent) -> Result<ureq::Agent, String> {
+    if given(config).is_none() {
+        return Ok(plain.clone());
+    }
+    let made = (calls, TLS_ONLY.map(|name| config.str(name)));
+    let kept = || KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    {
+        let kept = kept();
+        if let Some((.., agent)) = kept.iter().find(|(of, at, _)| *of == made && at.elapsed() < serves) {
+            return Ok(agent.clone());
+        }
+    }
+    // the files are read with nothing held
+    let agent = calls.agent(tls(config)?);
+    let mut kept = kept();
+    kept.retain(|(of, ..)| *of != made);
+    if kept.len() >= MOST_KEPT {
+        kept.remove(0);
+    }
+    kept.push((made, Instant::now(), agent.clone()));
+    Ok(agent)
+}
 
 /// The public authorities that the binary carries, and beside them those of
 /// the machine's store, or of the file or folders that `SSL_CERT_FILE` and
@@ -47,9 +213,7 @@ fn unusable(file: &Path) -> Option<String> {
 pub(crate) fn default_tls() -> Arc<ClientConfig> {
     static MADE: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     MADE.get_or_init(|| {
-        let builder = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .expect("ring has the default protocol versions");
+        let builder = builder().expect("ring has the default protocol versions");
         Arc::new(builder.with_root_certificates(authorities()).with_no_client_auth())
     })
     .clone()
@@ -90,11 +254,19 @@ pub(crate) mod testing {
     use rustls::server::WebPkiClientVerifier;
     use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 
-    pub(crate) const CA: &str = include_str!("../tests/tls/ca.pem");
+    pub(crate) const ROOT: &str = include_str!("../tests/tls/ca.pem");
     pub(crate) const SERVER: (&str, &str) = (include_str!("../tests/tls/server.pem"), include_str!("../tests/tls/server-key.pem"));
     pub(crate) const CLIENT_CA: &str = include_str!("../tests/tls/client-ca.pem");
 
-    pub(crate) const HTTP_OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    pub(crate) const CLIENT: (&str, &str) = (include_str!("../tests/tls/client.pem"), include_str!("../tests/tls/client-key.pem"));
+    pub(crate) const STRANGER: (&str, &str) = (include_str!("../tests/tls/stranger.pem"), include_str!("../tests/tls/stranger-key.pem"));
+
+    /// The path of a file of `tests/tls`.
+    pub(crate) fn file(name: &str) -> String {
+        format!("{}/src/tests/tls/{name}", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    pub(crate) const HTTP_OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
     /// An MQTT broker's CONNACK: taken, no session.
     pub(crate) const CONNACK: &[u8] = &[0x20, 0x02, 0x00, 0x00];
 
@@ -128,10 +300,9 @@ pub(crate) mod testing {
                     socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
                     let mut stream = StreamOwned::new(ServerConnection::new(config).unwrap(), socket);
                     let mut first = [0u8; 4096];
-                    if stream.read(&mut first).is_ok_and(|n| n > 0) && stream.write_all(answer).is_ok() {
-                        stream.conn.send_close_notify();
+                    // a connection serves as many requests as it is sent
+                    while stream.read(&mut first).is_ok_and(|n| n > 0) && stream.write_all(answer).is_ok() {
                         let _ = stream.flush();
-                        let _ = stream.read_to_end(&mut Vec::new());
                     }
                 });
             }
@@ -149,7 +320,7 @@ mod tests {
     fn what_is_found_is_trusted_beside_the_public_authorities() {
         let public = beside_public(Vec::new()).len();
         assert!(public > 50);
-        assert_eq!(beside_public(certificates(CA)).len(), public + 1);
+        assert_eq!(beside_public(certificates(ROOT)).len(), public + 1);
         // one that does not parse is passed over
         assert_eq!(beside_public(vec![CertificateDer::from(vec![1, 2, 3])]).len(), public);
     }
@@ -162,7 +333,7 @@ mod tests {
             std::fs::write(dir.join(name), text).unwrap();
             dir.join(name)
         };
-        assert_eq!(unusable(&file("ca.pem", CA)), None);
+        assert_eq!(unusable(&file("ca.pem", ROOT)), None);
         let empty = unusable(&file("empty.pem", "nothing")).unwrap();
         assert!(empty.contains("empty.pem") && empty.contains("holds no certificate"), "{empty}");
         let cut = unusable(&file("cut.pem", "-----BEGIN CERTIFICATE-----\nMIIB\n")).unwrap();
@@ -179,6 +350,214 @@ mod tests {
         let why = crate::connectors::http_request("GET", &url, &[], None).unwrap_err();
         assert!(why.contains(&format!("localhost:{port}: its certificate is signed by no authority")), "{why}");
         assert!(!why.contains("sealed") && !why.contains("BEGIN"), "{why}");
+    }
+
+    fn config(settings: serde_json::Value) -> Config {
+        vejas_connector::Config(settings.as_object().cloned().unwrap())
+    }
+
+    /// GET `url` as http-poll does with `settings`, the agent kept `serves`.
+    fn get_within(serves: Duration, settings: &Config, url: &str) -> Result<u16, String> {
+        let agent = agent_for(serves, settings, Calls::Poll, &Calls::Poll.agent(default_tls()))?;
+        match agent.get(url).call() {
+            Ok(response) => Ok(response.status()),
+            Err(ureq::Error::Status(code, _)) => Ok(code),
+            Err(ureq::Error::Transport(t)) => Err(said(&t).map_or_else(|| t.to_string(), str::to_string)),
+        }
+    }
+
+    fn get(settings: serde_json::Value, url: &str) -> Result<u16, String> {
+        get_within(SERVES, &config(settings), url)
+    }
+
+    #[test]
+    fn a_connector_s_ca_alone_says_who_signs_and_serves_no_other() {
+        let port = serve("127.0.0.1", SERVER, None, HTTP_OK);
+        let url = format!("https://localhost:{port}/");
+        assert_eq!(get(serde_json::json!({"CA": file("ca.pem")}), &url), Ok(200));
+        // the same host and port, the one CA's connection still open
+        for settings in [serde_json::json!({}), serde_json::json!({"CA": file("client-ca.pem")})] {
+            let why = get(settings, &url).unwrap_err();
+            assert!(why.contains("no authority"), "{why}");
+        }
+        // neither the public authorities nor the machine's
+        assert_eq!(roots(&config(serde_json::json!({"CA": file("ca.pem")}))).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_name_the_certificate_has_not_says_so() {
+        let port = serve("127.0.0.2", SERVER, None, HTTP_OK);
+        let why = get(serde_json::json!({"CA": file("ca.pem")}), &format!("https://127.0.0.2:{port}/")).unwrap_err();
+        assert!(why.contains("another name"), "{why}");
+    }
+
+    #[test]
+    fn a_client_pair_is_presented_and_only_its_own_is_taken() {
+        let port = serve("127.0.0.1", SERVER, Some(CLIENT_CA), HTTP_OK);
+        let url = format!("https://localhost:{port}/");
+        let pair = |cert: &str, key: &str| serde_json::json!({"CA": file("ca.pem"), "CLIENT_CERT": cert, "CLIENT_KEY": key});
+        assert_eq!(get(pair(&file("client.pem"), CLIENT.1), &url), Ok(200));
+        assert_eq!(get(pair(CLIENT.0, CLIENT.1), &url), Ok(200));
+        assert!(get(serde_json::json!({"CA": file("ca.pem")}), &url).is_err());
+        assert!(get(pair(STRANGER.0, STRANGER.1), &url).is_err());
+    }
+
+    #[test]
+    fn files_renewed_are_read_again_when_the_agent_has_served() {
+        let dir = std::env::temp_dir().join(format!("vejas-renewal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = dir.join("ca.pem");
+        let write = |name: &str| std::fs::copy(file(name), &ca).unwrap();
+        let port = serve("127.0.0.1", SERVER, None, HTTP_OK);
+        let url = format!("https://localhost:{port}/");
+        let settings = config(serde_json::json!({"CA": ca.to_str().unwrap()}));
+        let serves = Duration::from_millis(300);
+        write("client-ca.pem");
+        assert!(get_within(serves, &settings, &url).is_err());
+        write("ca.pem");
+        // the agent that serves is not made again yet
+        assert!(get_within(Duration::from_secs(3600), &settings, &url).is_err());
+        std::thread::sleep(serves);
+        assert_eq!(get_within(serves, &settings, &url), Ok(200));
+        std::fs::remove_file(&ca).unwrap();
+        std::thread::sleep(serves);
+        let why = get_within(serves, &settings, &url).unwrap_err();
+        assert!(why.starts_with("CA ") && why.contains("cannot be read"), "{why}");
+        write("ca.pem");
+        assert_eq!(get_within(serves, &settings, &url), Ok(200));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn past_32_the_oldest_agent_leaves() {
+        let text = std::fs::read_to_string(file("ca.pem")).unwrap();
+        let dir = std::env::temp_dir().join(format!("vejas-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = Calls::Sink(Duration::from_secs(9)).agent(default_tls());
+        let paths: Vec<String> = (0..=MOST_KEPT)
+            .map(|n| {
+                let path = dir.join(format!("ca-{n}.pem"));
+                std::fs::write(&path, &text).unwrap();
+                path.to_str().unwrap().to_string()
+            })
+            .collect();
+        for path in &paths {
+            agent(&config(serde_json::json!({"CA": path})), Calls::Sink(Duration::from_secs(9)), &plain).unwrap();
+        }
+        let kept = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let holds = |path: &String| kept.iter().any(|((_, [ca, ..]), ..)| ca.as_ref() == Some(path));
+        assert!(kept.len() <= MOST_KEPT);
+        assert!(!holds(&paths[0]) && holds(&paths[MOST_KEPT]));
+        drop(kept);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What `driver` says as it starts with `settings` beside its own.
+    fn started(driver: &str, settings: serde_json::Value) -> String {
+        let (mut given, over) = match driver {
+            "mqtt-in" | "mqtt-out" => (serde_json::json!({"BROKER": "localhost:1", "TOPIC": "t", "SUBJECT": "s", "TLS": true}), ""),
+            "http-poll" => (serde_json::json!({"URL": "https://localhost:1/", "SUBJECT": "s"}), "URL"),
+            "http-out" => (serde_json::json!({"URL": "https://localhost:1/", "SUBJECT": "s"}), "URL"),
+            _ => (
+                serde_json::json!({"TOKEN_URL": "https://localhost:1/t", "BASE_URL": "https://localhost:1", "CLIENT_ID": "c",
+                    "CLIENT_SECRET": "s", "SUBJECT": "s", "ENDPOINTS": ["/a"]}),
+                "BASE_URL",
+            ),
+        };
+        let given = given.as_object_mut().unwrap();
+        // "beside http://": every address it calls
+        if settings.get("plain").is_some() {
+            match over {
+                "" => drop(given.insert("TLS".into(), false.into())),
+                _ => given.values_mut().for_each(|v| {
+                    if let Some(rest) = v.as_str().and_then(|v| v.strip_prefix("https://")) {
+                        *v = format!("http://{rest}").into();
+                    }
+                }),
+            }
+        }
+        given.extend(settings.as_object().unwrap().clone().into_iter().filter(|(name, _)| name != "plain"));
+        let connector = crate::connectors::driver_for(driver).unwrap();
+        let config = vejas_connector::settings::read(driver, connector.settings(), given.clone(), &Default::default()).unwrap();
+        let ctx = crate::connectors::Ctx {
+            name: "u".into(),
+            place: "u".into(),
+            nats_url: "nats://127.0.0.1:1".into(),
+            stream: "VEJAS".into(),
+            subj_root: "vx".into(),
+            config,
+            running: Default::default(),
+            host: crate::connectors::host(),
+            acts: Default::default(),
+            health: None,
+            durable_as: None,
+            load: vejas_connector::durable::Load::now(),
+        };
+        connector.run(&ctx).unwrap_err()
+    }
+
+    /// The refusals of rules 2 and 3, each asked of every driver.
+    fn cases() -> Vec<(serde_json::Value, &'static str)> {
+        vec![
+            (serde_json::json!({"plain": true, "CA": "/x.pem"}), "CA goes with "),
+            (serde_json::json!({"plain": true, "CLIENT_KEY": "k"}), "CLIENT_KEY goes with "),
+            (serde_json::json!({"CLIENT_CERT": "/x.pem"}), "CLIENT_CERT needs CLIENT_KEY"),
+            (serde_json::json!({"CLIENT_KEY": "k"}), "CLIENT_KEY needs CLIENT_CERT"),
+            (serde_json::json!({"CLIENT_CERT": "/x.pem", "CLIENT_KEY": "/secret/key.pem"}), "CLIENT_KEY is the key's PEM text"),
+            (serde_json::json!({"CA": "/nowhere/ca.pem"}), "CA \"/nowhere/ca.pem\" cannot be read"),
+        ]
+    }
+
+    #[test]
+    fn every_driver_refuses_what_it_cannot_use_as_it_starts() {
+        for driver in ["http-poll", "oauth-poll", "http-out", "mqtt-in", "mqtt-out"] {
+            for (settings, starts) in cases() {
+                let why = started(driver, settings.clone());
+                assert!(why.starts_with(starts), "{driver} {settings}: {why}");
+                assert!(!why.contains("/secret/key.pem"), "{why}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_service_refuses_what_it_cannot_use_at_its_call() {
+        for (mut settings, starts) in cases() {
+            let plain = settings.as_object_mut().unwrap().remove("plain").is_some();
+            settings["URL"] = if plain { "http://localhost:1/".into() } else { "https://localhost:1/".into() };
+            let failure = crate::connectors::answer::call("get", "http-rpc", &config(settings), &Default::default(), None).unwrap_err();
+            assert!(failure.error.starts_with(&format!("get: {starts}")), "{}", failure.error);
+            // files may be written by a later delivery, the rest may not
+            assert_eq!(failure.retry, starts.starts_with("CA \""), "{}", failure.error);
+        }
+    }
+
+    #[test]
+    fn a_service_calls_and_asks_its_health_with_its_own_ca() {
+        let port = serve("127.0.0.1", SERVER, None, HTTP_OK);
+        let url = format!("https://localhost:{port}/");
+        let settings = config(serde_json::json!({"URL": url, "HEALTH_URL": url, "CA": file("ca.pem")}));
+        let answer = crate::connectors::answer::call("get", "http-rpc", &settings, &Default::default(), None).unwrap();
+        assert_eq!(answer["status"], 200);
+        let health = crate::connectors::answer::health(&settings, 5000).unwrap().unwrap();
+        assert_eq!(health(), Ok(()));
+    }
+
+    #[test]
+    fn no_error_of_a_client_pair_tells_its_key() {
+        let of = |cert: &str, key: &str| tls(&config(serde_json::json!({"CLIENT_CERT": cert, "CLIENT_KEY": key}))).unwrap_err();
+        let cut = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMG-not-a-key\n-----END PRIVATE KEY-----\n";
+        for why in [
+            of(CLIENT.0, cut),
+            // another certificate's key
+            of(CLIENT.0, STRANGER.1),
+            // the two swapped
+            of(CLIENT.1, CLIENT.0),
+            of("/nowhere/cert.pem", CLIENT.1),
+        ] {
+            for line in [cut, CLIENT.1, STRANGER.1].iter().flat_map(|k| k.lines()).filter(|l| !l.starts_with("---")) {
+                assert!(!why.contains(line), "{why}");
+            }
+        }
     }
 
     #[test]
