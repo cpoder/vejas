@@ -302,41 +302,9 @@ pub(crate) fn parse_query(url: &str) -> Value {
 /// error means the bus did not confirm them all, so the caller must not take
 /// the request as done: it is answered 503 and sends it again (ADR-0002).
 pub(crate) fn publish_emits(ctx: &vjs::Ctx, carried: &trace::Context) -> Result<(), Unsent> {
-    publish_emits_as(ctx, carried, None)
-}
-
-/// `publish_emits`, with the id `<id>:<n>` on the emit at `n` when there is
-/// an `id`: what is published twice with it, the stream keeps once.
-pub(crate) fn publish_emits_as(ctx: &vjs::Ctx, carried: &trace::Context, id: Option<&str>) -> Result<(), Unsent> {
     let emits = &ctx.emits;
-    if emits.is_empty() {
-        return Ok(());
-    }
-    let url = vejas_connector::bus_url!();
-    let nc = bus::connect(&url).map_err(|e| Unsent::Unconfirmed(format!("NATS unreachable: {e}")))?;
-    nc.read_streams();
-    let root = vejas_connector::names::here().root.clone();
-    crate::connectors::ensure_stream(&nc, &root);
-    let mut batch = nc.batch_stored(&root);
-    // An api flow's emits have no message, so no id (ADR-0043): their
-    // options alone, when they set some. An approved action's have the id
-    // of the action.
-    let mut options = ctx.options.iter().peekable();
-    for (n, (subj, payload)) in emits.iter().enumerate() {
-        let bytes = serde_json::to_vec(payload).unwrap_or_default();
-        let own = options.next_if(|(i, _)| *i == n).map(|(_, own)| own);
-        let held = match (own, id) {
-            (None, None) => batch.publish_traced(subj, bytes, carried),
-            (Some(own), None) => batch.publish_with(subj, bytes, carried, own),
-            (own, Some(id)) => {
-                let mut envelope = own.cloned().unwrap_or_default();
-                envelope.id = Some(format!("{id}:{n}"));
-                batch.publish_with(subj, bytes, carried, &envelope)
-            }
-        };
-        held.map_err(|e| Unsent::Refused(format!("publish {subj}: {e}, so none of this request's events left")))?;
-    }
-    let refused = batch.confirm_each().map_err(Unsent::Unconfirmed)?;
+    let all: Vec<usize> = (0..emits.len()).collect();
+    let refused = publish_each(ctx, carried, None, &all)?;
     let Some(first) = refused.first() else {
         return Ok(());
     };
@@ -353,6 +321,60 @@ pub(crate) fn publish_emits_as(ctx: &vjs::Ctx, carried: &trace::Context, id: Opt
             emits.len()
         ))),
     }
+}
+
+/// Publish the emits of `ctx` at `places`, and say which of them were refused,
+/// each with its place as `index`. With an `id`, the emit at `n` carries
+/// `<id>:<n>`, so that what is published twice the stream keeps once, and one
+/// that can never leave is refused by itself. Without, it stops them all.
+pub(crate) fn publish_each(
+    ctx: &vjs::Ctx,
+    carried: &trace::Context,
+    id: Option<&str>,
+    places: &[usize],
+) -> Result<Vec<bus::Refused>, Unsent> {
+    if places.is_empty() {
+        return Ok(Vec::new());
+    }
+    let url = vejas_connector::bus_url!();
+    let nc = bus::connect(&url).map_err(|e| Unsent::Unconfirmed(format!("NATS unreachable: {e}")))?;
+    nc.read_streams();
+    let root = vejas_connector::names::here().root.clone();
+    crate::connectors::ensure_stream(&nc, &root);
+    let mut batch = nc.batch_stored(&root);
+    // An api flow's emits have no message, so no id (ADR-0043): their
+    // options alone, when they set some. An approved action's have the id
+    // of the action.
+    let (mut held, mut never) = (Vec::new(), Vec::new());
+    for &n in places {
+        let (subj, payload) = &ctx.emits[n];
+        let bytes = serde_json::to_vec(payload).unwrap_or_default();
+        let own = ctx.options.binary_search_by_key(&n, |(i, _)| *i).ok().map(|at| &ctx.options[at].1);
+        let taken = match (own, id) {
+            (None, None) => batch.publish_traced(subj, bytes, carried),
+            (Some(own), None) => batch.publish_with(subj, bytes, carried, own),
+            (own, Some(id)) => {
+                let mut envelope = own.cloned().unwrap_or_default();
+                envelope.id = Some(format!("{id}:{n}"));
+                batch.publish_with(subj, bytes, carried, &envelope)
+            }
+        };
+        match taken {
+            Ok(_) => held.push(n),
+            Err(e) if id.is_some() => never.push(bus::Refused {
+                index: n,
+                subject: subj.clone(),
+                error: e.to_string(),
+                lasting: true,
+                payload: Default::default(),
+            }),
+            Err(e) => return Err(Unsent::Refused(format!("publish {subj}: {e}, so none of this request's events left"))),
+        }
+    }
+    let mut refused = batch.confirm_each().map_err(Unsent::Unconfirmed)?;
+    refused.iter_mut().for_each(|r| r.index = held[r.index]);
+    refused.extend(never);
+    Ok(refused)
 }
 
 /// Why an api flow's emits did not all leave.

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,6 +22,9 @@ impl vjs::Memory for Keys {
 impl Marks for Keys {
     fn hold(&self, _: &[(String, Duration)]) {}
     fn write(&self, marks: &[(String, Duration)]) -> Result<(), String> {
+        if marks.iter().any(|(key, _)| key == "unwritable") {
+            return Err("the bucket is away".into());
+        }
         self.0.lock().unwrap().extend(marks.iter().map(|(key, _)| key.clone()));
         Ok(())
     }
@@ -29,11 +32,13 @@ impl Marks for Keys {
 }
 
 /// The bus and the flow's memory. The first `refusing` publications are not
-/// confirmed; each is kept with its id.
+/// confirmed; then each takes the next of `refused`, the subjects it refuses
+/// and whether for good. Each is kept with its id.
 #[derive(Default)]
 struct Fake {
     keys: Arc<Keys>,
     refusing: AtomicUsize,
+    refused: Mutex<VecDeque<Vec<(&'static str, bool)>>>,
     published: Mutex<Vec<(String, Vec<String>)>>,
     waited: Mutex<Vec<u64>>,
     /// The record of each action's run, as it would be written.
@@ -48,14 +53,20 @@ impl World for Fake {
     fn marks(&self, _: &str) -> Result<Arc<Keys>, String> {
         Ok(self.keys.clone())
     }
-    fn publish(&self, ctx: &vjs::Ctx, _: &trace::Context, id: &str) -> Result<(), Unsent> {
-        let subjects = ctx.emits.iter().map(|(subject, _)| subject.clone()).collect();
+    fn publish(&self, ctx: &vjs::Ctx, _: &trace::Context, id: &str, places: &[usize]) -> Result<Vec<Refused>, Unsent> {
+        let subjects = places.iter().map(|&n| ctx.emits[n].0.clone()).collect();
         self.published.lock().unwrap().push((id.to_string(), subjects));
         let refuse = self.refusing.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
-        match refuse {
-            Ok(_) => Err(Unsent::Unconfirmed("NATS unreachable".into())),
-            Err(_) => Ok(()),
+        if refuse.is_ok() {
+            return Err(Unsent::Unconfirmed("NATS unreachable".into()));
         }
+        let next = self.refused.lock().unwrap().pop_front().unwrap_or_default();
+        let refused = places.iter().filter_map(|&n| {
+            let (subject, lasting) = next.iter().find(|(subject, _)| ctx.emits[n].0 == *subject)?;
+            let (subject, error) = (subject.to_string(), "refused".to_string());
+            Some(Refused { index: n, subject, error, lasting: *lasting, payload: Default::default() })
+        });
+        Ok(refused.collect())
     }
     fn wait(&self, time: Duration) {
         self.waited.lock().unwrap().push(time.as_secs());
@@ -82,6 +93,8 @@ impl System {
             let n = asked.fetch_add(1, Ordering::SeqCst);
             let body = match () {
                 _ if head.contains("fail") => return Some((500, "{}".into())),
+                _ if head.contains("deny") => return Some((500, "password=Rk83hush".into())),
+                _ if head.contains("cred") => json!({"password": "Tn19hush"}),
                 _ if head.contains("long") => json!({"list": vec![0; 2000]}),
                 _ if head.contains("wide") => json!({"text": "x".repeat(600 * 1024)}),
                 _ => json!({ "n": n }),
@@ -213,18 +226,91 @@ fn an_effect_that_the_card_would_hide_is_not_asked_and_its_value_is_not_said() {
     }
 }
 
+/// The effects are whole or the call is not asked; the facts give way.
 #[test]
-fn a_card_of_500_lines_is_asked_and_one_of_501_is_not() {
+fn effects_of_499_lines_are_asked_and_of_500_are_not() {
     let system = System::new("action-lines", "emit \"vx.a\", event.list\ninvoke close(id: 1)");
     let list = |n: usize| json!({"list": vec![0; n]});
-    let lines = |asked: &Asked| card(&asked.shown).lines.len();
-    // the list is on the card twice, sent whole and given cut at 40 lines
-    let around = lines(&system.waits(list(100))) - 100;
-    assert_eq!(lines(&system.waits(list(500 - around))), 500);
-    let (why, is_error) = system.answered(list(501 - around));
+    let effects = |asked: &Asked| system.card(asked).lines().skip(1).take_while(|line| *line != "@ files").count();
+    let around = effects(&system.waits(list(100))) - 100;
+    let asked = system.waits(list(499 - around));
+    let card = system.card(&asked);
+    assert_eq!(card.lines().count(), 501, "{card}");
+    assert!(card.ends_with("\n@ and 2 more parts of what it read, in the trace of this run"), "{card}");
+    let (why, is_error) = system.answered(list(500 - around));
     assert_eq!((why.as_str(), is_error), ("t is too big to read before approving it (501 lines): 500 lines and 64 KiB at most", true));
     let (why, _) = system.answered(json!({"list": ["x".repeat(MAX_BYTES)]}));
     assert!(why.starts_with("t is too big to read before approving it ("), "{why}");
+}
+
+/// A card of `effect` bytes sent, after the reads `took`.
+fn card_of(effect: usize, took: Vec<Value>) -> String {
+    let shown = json!({
+        "calls": null, "sends": [{"subject": "vx.a", "payload": "x".repeat(effect)}], "remembers": [],
+        "input": {}, "took": took, "files": [],
+    });
+    card(&shown).text("action", &"t".repeat(64))
+}
+
+#[test]
+fn facts_are_put_in_order_while_the_card_has_room() {
+    let read = |n: usize| json!({"service": "get", "args": {}, "at": 0, "answer": {"list": vec![0; n]}});
+    // each read cut at 40 lines takes 44: eleven fit, with the last line
+    let card = card_of(1, vec![read(100); 30]);
+    assert_eq!(card.matches("@ it read get").count(), 11, "{card}");
+    assert!(card.ends_with("\n@ and 19 more parts of what it read, in the trace of this run"), "{card}");
+    assert!(card.lines().count() <= MAX_LINES + 1);
+    // one that does not fit ends the facts, also before one that would
+    let card = card_of(1, [vec![read(100); 11], vec![json!({"seen": "k", "held": true})]].concat());
+    assert!(card.ends_with("\n@ it asked seen \"k\": yes"), "{card}");
+    let card = card_of(1, [vec![read(100); 12], vec![json!({"seen": "k", "held": true})]].concat());
+    assert!(card.ends_with("\n@ and 2 more parts of what it read, in the trace of this run"), "{card}");
+}
+
+/// Whatever the effects take, the facts and their last line fit, also when the
+/// last fact would fill the card by itself.
+#[test]
+fn the_facts_stay_within_the_lines() {
+    let took = |lines: usize| json!({"service": "get", "args": {}, "at": 0, "answer": vec![0; lines]});
+    for n in 440..=496 {
+        let shown = json!({
+            "calls": null, "sends": [{"subject": "vx.a", "payload": vec![0; n]}], "remembers": [],
+            "input": {}, "took": [took(1), took(1)], "files": [],
+        });
+        let lines = card(&shown).lines.len();
+        assert!(lines <= MAX_LINES, "{n}: {lines}");
+    }
+    let files: Vec<Value> = (0..FACT_LINES + 1).map(|n| json!({"path": format!("f{n}"), "sha256": "a"})).collect();
+    let shown = json!({"calls": null, "sends": [], "remembers": [], "input": {}, "took": [], "files": files});
+    let card = card(&shown).text("action", "t");
+    assert!(card.contains(" f39 a\n … 1 more lines, in the trace of this run\n@ the agent gave"), "{card}");
+}
+
+#[test]
+fn what_the_masks_change_is_hidden_in_the_facts() {
+    let src = "try:\n    o = invoke get(id: \"deny\")\ncatch e:\n    x = e\nend\no = invoke get(id: \"cred\")\ninvoke close(id: 1)";
+    let system = System::new("action-masked", src);
+    let asked = system.waits(json!({"password": "Gv52hush"}));
+    let card = system.card(&asked);
+    assert!(card.contains("@ it failed") && card.contains("@ it was answered"), "{card}");
+    for hidden in ["Gv52hush", "Rk83hush", "Tn19hush"] {
+        assert!(!card.contains(hidden), "{hidden}: {card}");
+    }
+}
+
+#[test]
+fn a_line_of_a_fact_is_cut_and_the_facts_stay_within_the_bytes() {
+    let read = |n: usize| json!({"service": "get", "args": {}, "at": 0, "answer": "é".repeat(n)});
+    let card = card_of(1, vec![read(1012)]);
+    let line = card.lines().find(|line| line.starts_with(" \"é")).unwrap();
+    assert_eq!(line, format!(" \"{} … 814 more characters", "é".repeat(199)));
+    // whole up to the last byte that leaves room for the first line
+    for effect in 60_000..60_600 {
+        let card = card_of(effect, vec![read(1000); 20]);
+        assert!(card.len() <= MAX_BYTES, "{effect}: {}", card.len());
+    }
+    let (card, facts) = (card_of(MAX_BYTES - 120, vec![]), "@ files");
+    assert!(!card.contains(facts) && card.ends_with("@ and 2 more parts of what it read, in the trace of this run"), "{card}");
 }
 
 #[test]
@@ -232,7 +318,7 @@ fn a_long_read_is_cut_on_the_card_which_says_so() {
     let system = System::new("action-long", "o = invoke get(id: \"long\")\ninvoke close(id: 1)");
     let card = system.card(&*system.waits(json!({})));
     // 2,000 items, and the lines around them
-    assert!(card.contains("more lines, in the trace of this run\n@ files"), "{card}");
+    assert!(card.ends_with("more lines, in the trace of this run"), "{card}");
     assert!(card.lines().count() < 100, "{card}");
     assert!(card.contains("@ calls close, with\n+{\n+  \"id\": 1\n+}"), "{card}");
 }
@@ -283,6 +369,8 @@ fn a_card_reads_so() {
 +null
 @ then remembers "close:7" for 7d
 @ after crm:close it reads and answers: it sends and remembers nothing more
+@ files
+ packs/crm/flows/close.vjs 3f2a
 @ the agent gave
  {{
    "ticket": 7
@@ -297,9 +385,7 @@ fn a_card_reads_so() {
  {{}}
 @ it failed
  "crm:list: HTTP 503"
-@ it asked seen "close:7": no
-@ files
- packs/crm/flows/close.vjs 3f2a"##
+@ it asked seen "close:7": no"##
     );
     assert_eq!(card(&shown).text("action", "close"), expected);
 }
@@ -307,7 +393,7 @@ fn a_card_reads_so() {
 #[test]
 fn a_card_with_no_call_says_what_is_sent_and_nothing_of_after() {
     let shown = json!({"calls": null, "sends": [{"subject": "vx.a", "payload": 1}], "remembers": [], "input": {}, "took": [], "files": []});
-    assert_eq!(card(&shown).text("action", "t"), "action t\n@ sends vx.a\n+1\n@ the agent gave\n {}\n@ files");
+    assert_eq!(card(&shown).text("action", "t"), "action t\n@ sends vx.a\n+1\n@ files\n@ the agent gave\n {}");
 }
 
 #[test]
@@ -321,7 +407,7 @@ fn an_action_asks_the_act_once_and_no_read_then_sends_and_remembers() {
     assert_eq!(
         outcome.json(),
         json!({"status": "done", "made": "close", "answered": {"status": 200, "body": "{}"}, "error": null,
-               "sent": ["vx.closed"], "not_sent": [], "remembered": ["close"], "trace_id": trace_id})
+               "sent": ["vx.closed"], "not_sent": [], "unconfirmed": [], "remembered": ["close"], "trace_id": trace_id})
     );
     assert_eq!(*system.world.published.lock().unwrap(), vec![(asked.id.clone(), vec!["vx.closed".to_string()])]);
     assert!(system.world.keys.0.lock().unwrap().contains("close"));
@@ -403,7 +489,7 @@ fn with_the_bus_away_the_act_is_made_and_the_outcome_says_what_did_not_leave() {
     let outcome = system.perform(&asked);
     assert_eq!((outcome.done, outcome.made.as_deref()), (false, Some("close")));
     assert_eq!(outcome.error.as_deref(), Some("NATS unreachable"));
-    assert_eq!((outcome.sent.len(), outcome.not_sent), (0, vec!["vx.a".to_string()]));
+    assert_eq!((outcome.sent.len(), outcome.not_sent.len(), outcome.unconfirmed), (0, 0, vec!["vx.a".to_string()]));
     assert!(outcome.remembered.is_empty() && system.world.keys.0.lock().unwrap().is_empty());
     // 30 s of waits in all, and the act once
     assert_eq!(*system.world.waited.lock().unwrap(), vec![1, 2, 4, 8, 15]);
@@ -432,4 +518,78 @@ fn a_run_that_does_not_go_as_its_preview_makes_nothing() {
     assert_eq!((outcome.done, outcome.made), (false, None));
     assert_eq!(outcome.error.as_deref(), Some("the run does not go as its preview went: nothing was made"));
     assert_eq!((system.asked("POST"), system.world.published.lock().unwrap().len()), (0, 0));
+}
+
+const THREE: &str = "emit \"vx.a\", {a: 1}\nemit \"vx.b\", {a: 2}\nemit \"vx.c\", {a: 3}\nremember \"k\" for \"1d\"";
+
+#[test]
+fn a_message_refused_for_now_is_sent_again_alone_and_one_refused_for_good_is_not() {
+    let system = System::new("action-refused", THREE);
+    let asked = system.waits(json!({}));
+    system.world.refused.lock().unwrap().extend([vec![("vx.b", false), ("vx.c", true)], vec![("vx.b", false)]]);
+    let outcome = system.perform(&asked);
+    assert_eq!(outcome.sent, ["vx.a", "vx.b"]);
+    assert_eq!((outcome.not_sent, outcome.unconfirmed.len()), (vec!["vx.c".to_string()], 0));
+    assert_eq!(outcome.error.as_deref(), Some("publish vx.c: refused, which no later try changes"));
+    assert!(!outcome.done && outcome.remembered.is_empty());
+    let tried: Vec<Vec<String>> = system.world.published.lock().unwrap().iter().map(|(_, s)| s.clone()).collect();
+    assert_eq!(tried, [vec!["vx.a", "vx.b", "vx.c"], vec!["vx.b"], vec!["vx.b"]]);
+    assert_eq!(*system.world.waited.lock().unwrap(), [1, 2]);
+}
+
+#[test]
+fn a_message_the_bus_did_not_speak_of_stays_unconfirmed_until_it_is_stored() {
+    let system = System::new("action-unsaid", THREE);
+    let asked = system.waits(json!({}));
+    system.world.refusing.store(1, Ordering::SeqCst);
+    system.world.refused.lock().unwrap().extend(vec![vec![("vx.b", false)]; 9]);
+    let outcome = system.perform(&asked);
+    assert_eq!(outcome.sent, ["vx.a", "vx.c"]);
+    assert_eq!((outcome.not_sent.len(), outcome.unconfirmed), (0, vec!["vx.b".to_string()]));
+    assert_eq!(outcome.error.as_deref(), Some("publish vx.b: refused"));
+}
+
+#[test]
+fn a_message_refused_from_the_first_try_is_not_sent() {
+    let system = System::new("action-never", THREE);
+    let asked = system.waits(json!({}));
+    system.world.refused.lock().unwrap().extend(vec![vec![("vx.a", false)]; 9]);
+    let outcome = system.perform(&asked);
+    assert_eq!((outcome.sent, outcome.not_sent), (vec!["vx.b".to_string(), "vx.c".to_string()], vec!["vx.a".to_string()]));
+    assert!(outcome.unconfirmed.is_empty() && !outcome.done);
+}
+
+/// The record of the last action's run, as text.
+fn record(system: &System) -> String {
+    system.world.kept.lock().unwrap().last().unwrap().to_string()
+}
+
+#[test]
+fn a_run_that_failed_marks_nothing() {
+    let system = System::new("action-unmarked", "remember \"k\" for \"1d\"\ninvoke close(id: \"fail\")");
+    let outcome = system.perform(&*system.waits(json!({})));
+    assert!(!outcome.done && outcome.remembered.is_empty());
+    assert!(system.world.keys.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_mark_not_written_and_a_message_not_sent_are_on_the_record_of_the_run() {
+    let system = System::new("action-mark-away", "remember \"unwritable\" for \"1d\"\ninvoke close(id: 1)");
+    let outcome = system.perform(&*system.waits(json!({})));
+    assert_eq!(outcome.error.as_deref(), Some("remember: the bucket is away"));
+    assert!(outcome.done && outcome.remembered.is_empty());
+    assert!(record(&system).contains("vejas.remember.error"), "{}", record(&system));
+    let system = System::new("action-unsent", "emit \"vx.a\", {a: 1}");
+    let asked = system.waits(json!({}));
+    system.world.refused.lock().unwrap().push_back(vec![("vx.a", true)]);
+    system.perform(&asked);
+    assert!(record(&system).contains("which no later try changes"), "{}", record(&system));
+}
+
+#[test]
+fn the_hop_of_a_preview_names_its_action() {
+    let system = System::new("action-hop", CLOSE);
+    let Previewed::Waits(asked, span, extras) = system.preview(json!({"ticket": 7})) else { panic!("answered") };
+    let line = record::rendered_line(&span, &extras);
+    assert!(line.contains(&asked.id), "{line}");
 }
