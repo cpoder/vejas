@@ -6,6 +6,7 @@ use std::io::{ErrorKind, Write as _};
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ring::rand::{SecureRandom as _, SystemRandom};
 
@@ -78,6 +79,32 @@ const NEW: &str = ".cluster.new";
 /// has not moved yet is moved by the next one ([`New::begin`]).
 const WHOLE: &str = ".cluster.whole";
 
+/// Each [`New`] that is not in place yet, and the folder that was made for it.
+/// Whoever changes one of them holds this.
+static UNFINISHED: Mutex<Vec<(PathBuf, Option<PathBuf>)>> = Mutex::new(Vec::new());
+
+fn unfinished() -> MutexGuard<'static, Vec<(PathBuf, Option<PathBuf>)>> {
+    UNFINISHED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The command is asked to stop: what it was moving is in place, what it was
+/// writing is removed, and it writes nothing more. The program ends after this.
+pub(crate) fn stopped() {
+    let unfinished = unfinished();
+    for (new, made) in unfinished.iter() {
+        removed(new, made.as_deref());
+    }
+    std::mem::forget(unfinished);
+}
+
+/// Remove the folder `new`, and the one that was `made` for it if it is empty.
+fn removed(new: &Path, made: Option<&Path>) {
+    let _ = fs::remove_dir_all(new);
+    if let Some(dir) = made {
+        let _ = fs::remove_dir(dir);
+    }
+}
+
 impl New {
     /// Begin a folder in `dir`, which is made when it is not there. It is
     /// refused when it has one of the names that it is to be `given`: nothing
@@ -98,14 +125,16 @@ impl New {
             let kind = if *name == WORKSPACE_FOLDER { "folder" } else { "file" };
             return Err(format!("{shown} has a {kind} `{name}`, which stays as it is: give another one with --dir"));
         }
-        let made = !there(dir);
-        let failed = |e: std::io::Error| format!("{shown} cannot be written in: {e}");
-        fs::create_dir_all(dir).map_err(failed)?;
-        let new = New { dir: dir.to_path_buf(), made, new: dir.join(NEW) };
-        if there(&new.new) {
-            fs::remove_dir_all(&new.new).map_err(failed)?;
-        }
-        folder(&new.new, 0o700).map_err(failed)?;
+        let (new, made) = (dir.join(NEW), !there(dir));
+        let mut unfinished = unfinished();
+        unfinished.push((new.clone(), made.then(|| dir.to_path_buf())));
+        let begun = fs::create_dir_all(dir)
+            .and_then(|()| if there(&new) { fs::remove_dir_all(&new) } else { Ok(()) })
+            .and_then(|()| folder(&new, 0o700));
+        // the one that is dropped takes it
+        drop(unfinished);
+        let new = New { dir: dir.to_path_buf(), made, new };
+        begun.map_err(|e| format!("{shown} cannot be written in: {e}"))?;
         Ok(new)
     }
 
@@ -118,6 +147,11 @@ impl New {
     /// An empty folder at `path`. What is the machine's own is its owner's
     /// alone to enter.
     pub(crate) fn make(&self, path: &str) -> Result<(), String> {
+        let _mine = unfinished();
+        self.folder(path)
+    }
+
+    fn folder(&self, path: &str) -> Result<(), String> {
         let mode = if Path::new(path).starts_with(MACHINE_FOLDER) { 0o700 } else { 0o755 };
         folder(&self.new.join(path), mode).map_err(|e| self.not_written(path, e))
     }
@@ -125,8 +159,9 @@ impl New {
     /// Write a file, which has its `mode` from the moment it is made, less what
     /// the umask takes.
     pub(crate) fn write(&self, path: &str, mode: u32, bytes: &[u8]) -> Result<(), String> {
+        let _mine = unfinished();
         if let Some((folder, _)) = path.rsplit_once('/') {
-            self.make(folder)?;
+            self.folder(folder)?;
         }
         let write = || {
             let mut file = OpenOptions::new().write(true).create_new(true).mode(mode).open(self.new.join(path))?;
@@ -149,6 +184,8 @@ impl New {
     /// place, or what the next command in this folder ends.
     pub(crate) fn in_place(self) -> Result<bool, String> {
         synced(&self.new).map_err(|e| self.not_written("", e))?;
+        // a command that is asked to stop waits for the moves
+        let _mine = unfinished();
         let whole = self.dir.join(WHOLE);
         fs::rename(&self.new, &whole).map_err(|e| self.not_written("", e))?;
         moved(&whole, &self.dir).inspect_err(|_| {
@@ -207,11 +244,9 @@ fn not_written(path: &Path, e: &std::io::Error) -> String {
 
 impl Drop for New {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.new);
-        if self.made {
-            // it goes only if it is empty
-            let _ = fs::remove_dir(&self.dir);
-        }
+        let mut unfinished = unfinished();
+        unfinished.retain(|(new, _)| *new != self.new);
+        removed(&self.new, self.made.then_some(&self.dir));
     }
 }
 

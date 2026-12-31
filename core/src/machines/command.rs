@@ -277,6 +277,7 @@ pub(crate) fn usage() -> String {
 /// is the first process of a container, or that a script started aside.
 fn ends_when_asked(says: &'static str) {
     let _ = ctrlc::set_handler(move || {
+        here::stopped();
         // the terminal may be what is gone, and `eprintln!` would panic
         let _ = writeln!(std::io::stderr(), "{says}");
         std::process::exit(130)

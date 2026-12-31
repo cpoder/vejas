@@ -156,6 +156,15 @@ invites m1; kill -INT "$INVITE"
 ends "$INVITE" 130 && [ "$(cat "$OUT.err")" = "stopped: the invitation serves nobody now" ] && ok "Ctrl+C: $(cat "$OUT.err")" || ko "Ctrl+C: $(cat "$OUT.err")"
 refused "$NOBODY" "one that was withdrawn" "$WORD" --address 127.0.0.5
 
+echo "── join is stopped as it writes"
+mkdir "$W/many"; (cd "$W/many" && seq 4000 | split -l 1 -a 4 -); chmod -R go-rwx "$W/many"
+invites m1; mkdir "$S/cut"
+(cd "$S/cut" && trap '' INT && exec "$BIN" cluster join "$WORD" --address 127.0.0.5) > "$S/cut.join" 2>&1 < /dev/null & CUT=$!; P[cut]=$CUT
+writes(){ [ -e "$S/cut/.cluster.new/workspace/many" ] || gone "$CUT"; }
+until_ok 60 writes; kill -INT "$CUT" 2>/dev/null
+ends "$CUT" 130 && [ -z "$(ls -A "$S/cut")" ] && ok "$(tail -1 "$S/cut.join"); the folder is empty" || ko "$(cat "$S/cut.join"), files: $(ls -A "$S/cut")"
+kill -INT "$INVITE"; ends "$INVITE" 130; rm -r "$W/many"
+
 echo "── a machine is lost, its folder too"
 mv "$S/m2" "$S/former"
 lose m2
