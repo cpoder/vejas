@@ -4,7 +4,7 @@ name: audit
 # well as on push: advisories are published without any commit here.
 on:
   push:
-    branches: [master]
+    branches: [master, 'release/**']
   pull_request:
   schedule:
     - cron: '23 5 * * *'
