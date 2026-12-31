@@ -5,13 +5,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use crate::access::api_clients_of_the_file;
 use crate::api::{routes_of, ApiRoute};
 use crate::connectors::driver_for;
 use crate::files::{checked, relative_to};
+use crate::mcp::tools_in;
 use crate::provision::unknown_driver;
+use crate::tool_reach::{reach, Reach};
 use crate::topology::vjs_files;
 use crate::units::{is_aside, packages_not_running, scan_all, scan_packages, serving_files, unloaded};
 use crate::{versions, vjs};
@@ -26,6 +27,8 @@ struct Report {
     warnings: Vec<String>,
     /// The `api` routes, `VERB /path`.
     declared: Vec<String>,
+    /// `tool <name>: reads`, or `acts:` and why (ADR-0045).
+    tools: Vec<String>,
 }
 
 /// Run the command: the problems and the count on stdout, the warnings on
@@ -52,8 +55,8 @@ pub(crate) fn check(root: &Path) -> i32 {
         }
         None => {}
     }
-    for problem in &report.problems {
-        println!("{}", vejas_connector::said::masked(problem));
+    for line in report.problems.iter().chain(&report.tools) {
+        println!("{}", vejas_connector::said::masked(line));
     }
     println!("{} files read, {} refused", report.read, report.refused);
     i32::from(report.refused > 0)
@@ -103,11 +106,7 @@ fn read(root: &Path) -> Result<Report, String> {
     for (name, why) in unloaded(&units, &not_running) {
         units.iter().filter(|unit| unit.name == name).for_each(|unit| refuse(&unit.path, why.clone()));
     }
-    let (served, routes) = routes_of(&serving_files(root), |path| {
-        let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
-        let prog = vjs::parse(&src).map(Arc::new);
-        Ok(Arc::new(versions::Running { src, prog, version: None, waits: None }))
-    });
+    let (served, routes) = routes_of(&serving_files(root), versions::on_file);
     routes.into_iter().for_each(|(file, why)| refuse(&file, why));
 
     let disabled: Vec<&PathBuf> =
@@ -118,7 +117,21 @@ fn read(root: &Path) -> Result<Report, String> {
         whys.iter().map(move |why| format!("{}{mark}", line_of(root, file, why)))
     });
     let declared = served.iter().map(ApiRoute::declared).collect();
-    Ok(Report { declared, read: files.len(), problems: problems.collect(), refused: refused.len(), warnings })
+    let tools = tool_lines(root);
+    Ok(Report { declared, read: files.len(), problems: problems.collect(), refused: refused.len(), warnings, tools })
+}
+
+/// One line for each tool: whether it only reads (ADR-0045).
+pub(crate) fn tool_lines(root: &Path) -> Vec<String> {
+    let lines = tools_in(root, versions::on_file).0.into_iter().filter_map(|(name, file, _)| {
+        let path = Path::new(&file);
+        let tool = versions::on_file(path).ok()?;
+        Some(match reach(root, path, &tool.src).1 {
+            Reach::Reads => format!("tool {name}: reads"),
+            Reach::Acts(why) => format!("tool {name}: acts: {why}"),
+        })
+    });
+    lines.collect()
 }
 
 /// `<file>:<line>: <reason>`, the file from the root; with no line in the

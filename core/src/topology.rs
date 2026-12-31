@@ -97,13 +97,31 @@ fn service_files(root: &Path) -> Vec<Value> {
         .map(|path| {
             let said = versions::answers().and_then(|()| versions::said_of(root, &path));
             let version = said.ok().and_then(|(version, _)| version);
-            json!({
+            let mut entry = json!({
                 "file": path.display().to_string(),
                 "at": mtime_of(&path).to_string(),
                 "version": versions::Version::shown(version.as_ref(), public),
-            })
+            });
+            if declares_reads(&path) {
+                entry["reads"] = json!(true);
+            }
+            entry
         })
         .collect()
+}
+
+/// Whether the service at `path` is a declaration that only reads its system.
+fn declares_reads(path: &Path) -> bool {
+    // a file that does not name READS is not parsed
+    let Ok(src) = fs::read_to_string(path) else { return false };
+    src.contains("READS")
+        && vjs::parse(&src).is_ok_and(|prog| {
+            prog.driver.is_some()
+                && tool_reach::reads_claim(&prog) == Some(Ok(()))
+                // one that the runtime refuses answers no call
+                && vjs::answers_calls(&prog, "").is_ok()
+                && connectors::manifest::check(&prog).is_ok()
+        })
 }
 
 /// The unit's health beside its status (`health`).

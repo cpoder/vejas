@@ -2296,7 +2296,8 @@ async function pageService(view, r, hooks) {
   const ctx = makeCtx(s.file, 'service');
   hooks.ctx = ctx;
   const callers = callersOf(s);
-  let html = `<div class="head"><h1>${esc(shortName(s.name))}</h1><span class="tag">service</span>${s.pkg && s.pkg !== 'default' ? `<span class="tag">package ${esc(s.pkg)}</span>` : ''}
+  const readsOnly = (S.topo.services || []).some(x => x.file === s.file && x.reads);
+  let html = `<div class="head"><h1>${esc(shortName(s.name))}</h1><span class="tag">service</span>${readsOnly ? '<span class="tag" title="Its call changes nothing at its system (READS = true)">reads only</span>' : ''}${s.pkg && s.pkg !== 'default' ? `<span class="tag">package ${esc(s.pkg)}</span>` : ''}
     <div class="actions"><button class="btn" type="button" data-act="open-code">${icon('code')}Open the code</button></div></div>
     <p class="lede">${callers.length ? `Called by ${orList(callers.map(f => `<a href="${hrefFlow(f.name)}">${esc(shortName(f.name))}</a>`), 'and')}.` : 'No flow calls it.'} It runs inside the flow that calls it, on that flow's event.</p>`;
   if (!shape.error) {
