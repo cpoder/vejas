@@ -34,6 +34,13 @@ impl Snapshot {
         hash.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    /// Each file checked with the SHA-256 of its text, in the order of the
+    /// paths.
+    pub(crate) fn hashes(&self) -> Vec<(String, String)> {
+        let hash = |(path, text): (&PathBuf, &Arc<str>)| (path.display().to_string(), crate::review::sha256_hex(text));
+        self.files.iter().map(hash).collect()
+    }
+
     fn get(&self, path: &Path) -> std::io::Result<Arc<str>> {
         match self.files.get(path) {
             Some(text) => Ok(text.clone()),
