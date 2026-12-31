@@ -799,6 +799,9 @@ fn durable_of(named: Option<String>) -> Result<String, String> {
     })
 }
 
+/// The numbers of the table that this bridge reads itself.
+const OWN_NUMBERS: [&str; 2] = ["VEJAS_AMQP_WAIT_SECS", "VEJAS_STOP_SECS"];
+
 fn main() {
     // before the first line: no password is written
     let url = env_or("VEJAS_AMQP_URL", "amqp://guest:guest@127.0.0.1:5672");
@@ -817,7 +820,7 @@ fn main() {
         refuse(&why);
     }
     // the numbers that are read, within their bounds
-    if let Err(why) = environment::check() {
+    if let Err(why) = environment::check_with(&OWN_NUMBERS) {
         refuse(&why);
     }
     install_signals();
@@ -1079,6 +1082,15 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
+
+    #[test]
+    fn every_number_read_here_is_refused_at_the_start() {
+        let code = include_str!("main.rs").split("mod tests {").next().unwrap();
+        let read = code.split("environment::number(\"").skip(1).filter_map(|after| after.split('"').next());
+        for name in read {
+            assert!(OWN_NUMBERS.contains(&name), "{name}");
+        }
+    }
 
     /// Models an AMQP queue's manual-ack semantics: a delivered message is the
     /// consumer's until it acks or rejects it. Lets the source loop's no-loss

@@ -186,7 +186,8 @@ respond 200, {id: id, status: "shipped"}
   answers 502 or 504 with its error, masked.
 - The whole API self-describes at `GET /api/openapi.json`
   (`API_REQUEST`/`API_RESPONSE` literals type it; `VEJAS_API_TITLE` and
-  friends fill the metadata).
+  friends fill the metadata). An operation lists the statuses that the flow's
+  `respond`s write, and `default` where one is computed.
 
 ## Who may call
 

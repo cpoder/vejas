@@ -396,6 +396,39 @@ fn not_replayable(letter: &Parked, seq: u64, units: &HashSet<String>) -> Option<
     None
 }
 
+/// A unit that is on its way and has not named what it reads.
+#[derive(Debug, PartialEq)]
+struct YetToSay;
+
+/// Whether a unit with this status, and these subjects, has yet to say what it
+/// reads: it was just loaded, or is starting again.
+fn yet_to_say(status: &str, reads: &[String]) -> bool {
+    reads.is_empty() && ["starting", "waiting", "running"].iter().any(|start| status.starts_with(start))
+}
+
+/// The subjects a unit reads, from `look`: its status and subjects, None when
+/// this runtime runs no unit of that name. While it has yet to say them, it is
+/// looked at again every 50 ms, for what is left of `patience` and while
+/// `goes_on`. None: it names none, and will not for now.
+fn said_reads(
+    mut look: impl FnMut() -> Option<(String, Vec<String>)>,
+    patience: &mut Duration,
+    goes_on: impl Fn() -> bool,
+) -> Result<Option<Vec<String>>, YetToSay> {
+    loop {
+        let Some((status, reads)) = look() else { return Ok(None) };
+        if !yet_to_say(&status, &reads) {
+            return Ok(Some(reads).filter(|reads| !reads.is_empty()));
+        }
+        if patience.is_zero() || !goes_on() {
+            return Err(YetToSay);
+        }
+        let pause = Duration::from_millis(50).min(*patience);
+        thread::sleep(pause);
+        *patience -= pause;
+    }
+}
+
 /// The subjects that the consumers of `unit` read, `read_with` being the one a
 /// dead letter names, asked when it has none of them.
 fn subjects_read(js: &bus::JetStream, stream: &str, unit: &str, read_with: &str) -> Result<Vec<String>, String> {
@@ -536,6 +569,8 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
     // the process waits for the replay to say where it ended
     let _owing = Owing::new("dlq:replay");
     let mut left = 0;
+    // how long the whole call waits for units to say what they read
+    let mut patience = Duration::from_secs(5);
     for (at, &s) in order.iter().enumerate() {
         if !RUNNING.load(Ordering::SeqCst) {
             left = order.len() - at;
@@ -581,10 +616,22 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
         // it reads now are those of the unit this runtime runs, else those of
         // all the unit's consumers.
         if let Some(consumer) = consumer.filter(|_| !emit) {
-            let running = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&of_unit).map(|unit| unit.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reads.clone());
-            let filters = match running.filter(|reads| !reads.is_empty()) {
-                Some(reads) => Ok(reads),
-                None => theirs.entry(of_unit.clone()).or_insert_with(|| subjects_read(&js, stream, &of_unit, &consumer)).clone(),
+            let look = || {
+                let units = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let state = units.get(&of_unit)?.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                Some((state.status.clone(), state.reads.clone()))
+            };
+            let filters = match said_reads(look, &mut patience, || RUNNING.load(Ordering::SeqCst)) {
+                Ok(Some(reads)) => Ok(reads),
+                Ok(None) => theirs.entry(of_unit.clone()).or_insert_with(|| subjects_read(&js, stream, &of_unit, &consumer)).clone(),
+                Err(YetToSay) if !RUNNING.load(Ordering::SeqCst) => {
+                    left = order.len() - at;
+                    break;
+                }
+                Err(YetToSay) => {
+                    errs.push(format!("seq {s}: {of_unit} has just been loaded and has not said yet what it reads. Replay it again in a moment."));
+                    continue;
+                }
             };
             match filters {
                 Ok(f) if f.iter().any(|p| connectors::subject_matches(p, &subj)) => {}
@@ -807,6 +854,37 @@ fn new_case(dir: &Path, stem: &str, from: u64, body: &str) -> Result<String, Str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_unit_that_was_just_loaded_is_waited_for_until_it_says_what_it_reads() {
+        for status in ["starting", "waiting", "running", "running (exec-sink, leader)"] {
+            assert!(yet_to_say(status, &[]), "{status}");
+            assert!(!yet_to_say(status, &["vx.a".into()]), "{status}");
+        }
+        for status in ["stopped", "failed", "restarting", "standby", "standby (nats)", "serving (api)", "held", "rebuilding"] {
+            assert!(!yet_to_say(status, &[]), "{status}");
+        }
+        let unit = |status: &str, reads: &[&str]| Some((status.to_string(), reads.iter().map(|r| r.to_string()).collect::<Vec<_>>()));
+        // it says it at the third look
+        let mut looks = 0;
+        let late = || {
+            looks += 1;
+            if looks < 3 { unit("starting", &[]) } else { unit("running", &["vx.b"]) }
+        };
+        let mut patience = Duration::from_secs(5);
+        assert_eq!(said_reads(late, &mut patience, || true), Ok(Some(vec!["vx.b".into()])));
+        assert_eq!(patience, Duration::from_millis(4900));
+        // one that never says it takes what is left, and no more
+        let mut patience = Duration::from_millis(60);
+        assert_eq!(said_reads(|| unit("waiting", &[]), &mut patience, || true), Err(YetToSay));
+        assert_eq!(patience, Duration::ZERO);
+        // a stop ends the wait
+        let mut patience = Duration::from_secs(5);
+        assert_eq!(said_reads(|| unit("starting", &[]), &mut patience, || false), Err(YetToSay));
+        assert_eq!(patience, Duration::from_secs(5));
+        assert_eq!(said_reads(|| unit("failed", &[]), &mut patience, || true), Ok(None));
+        assert_eq!(said_reads(|| None, &mut patience, || true), Ok(None));
+    }
+
     #[test]
     fn a_rule_that_keeps_no_state_starts_again_the_consumers_that_say_its_text() {
         let holding = serde_json::json!({"name": "detect-r-1-x", "config": {"metadata": {"vejas_unit": "detect:r"}}});

@@ -18,7 +18,7 @@ directory is a complete system.
 | `VEJAS_TOKEN` | *(unset)* | When set, the whole mutating surface (including `/mcp`) requires `Authorization: Bearer`. In governed mode `/mcp` refuses it and takes `VEJAS_AGENT_TOKEN` alone. |
 | `VEJAS_READ_TOKEN` | *(unset)* | A credential for the reads alone (ADR-0048). When set, every `GET` and `HEAD` but `/healthz`, `/` and `/panel` asks for one: `Authorization: Bearer` with this value or with `VEJAS_TOKEN`, or the approval token in `X-Approval-Token`. It opens no write and not `/mcp`. It needs `VEJAS_TOKEN`, and differs from it, from `VEJAS_APPROVAL_TOKEN` and from `VEJAS_AGENT_TOKEN`; the runtime refuses to start otherwise, with it in the public mode, or with one that is set and empty. Unset: the reads are open. |
 | `VEJAS_API_CLIENTS_FILE` | *(unset)* | A JSON file of the clients of the API flows, each with the SHA-256 of its keys and its routes ([who may call](../guides/expose-an-api.md#who-may-call), ADR-0049). When set, every request to `/api/…` asks for a credential. It needs `VEJAS_TOKEN` and does not go with the public mode. Read at the start and at every reload (`POST /reload`, `vejas_reload`, the control subject, and the one that follows a write through the runtime); a wrong file refuses the start, and at a reload the former list holds. Unset: `/api/…` follows `VEJAS_TOKEN` and `VEJAS_READ_TOKEN`. |
-| `VEJAS_SUBJECT_ROOT` | `vx` | Bus subject prefix. With the stream, it names the deployment: its dead letters, audit and traces are on `<root>dlq.>`, `<root>audit.>` and `<root>trace.>`. |
+| `VEJAS_SUBJECT_ROOT` | `vx` | Bus subject prefix. With the stream, it names the deployment: its dead letters, audit and traces are on `<root>dlq.>`, `<root>audit.>` and `<root>trace.>`. One token or several (`acme.prod`), none empty, `*` or `>`, no white space, not beginning with `$`: the start refuses any other. |
 | `VEJAS_STREAM` | `VEJAS` | JetStream stream name the runtime creates/uses. It starts the name of every bucket and stream the deployment keeps (`<stream>_LEASES`, `<stream>_DLQ`, …): letters, digits, `-` and `_` only. |
 | `VEJAS_ACK_WAIT_SECS` | `30` | Redelivery window per consumer: how long the bus waits for word of a message before it delivers it again. A flow that calls a system, a sink and a held unit say that theirs is in progress, so it bounds no call of theirs; a flow that only computes settles a round of 64 within it. Floor is 1s — JetStream silently rejects less. Cluster guidance: 3–5s. |
 | `VEJAS_STOP_SECS` | `5` | How long a stop of the runtime (`SIGTERM`, `SIGINT`) waits for the runs of flows, the last snapshots of detect units and the answers to `kafka-out`'s requests: a whole number from 1 to 600, anything else stops the start. A unit still running then is named in the log, and a flow's message is run again at the next start. A reload of `kafka-out` waits as long for its answers. Give the orchestrator's own delay (`docker stop -t`, `terminationGracePeriodSeconds`) at least 5 s more than this. |
@@ -55,7 +55,8 @@ empty one, is the value unless set. Any other one ends the runtime at its
 start, before anything runs, with the variable's name and what it takes; the
 MQ and AMQP bridges do the same for those they read (`VEJAS_ACK_WAIT_SECS`,
 `VEJAS_DLQ_EVENT_SECS`, `VEJAS_LEASE_TTL_SECS`, `VEJAS_STREAM_MAX_AGE_SECS`,
-`OTEL_TRACES_SAMPLER_ARG`). `VEJAS_AGENT_INFLIGHT` is also at most
+`OTEL_TRACES_SAMPLER_ARG`, and each its own `VEJAS_AMQP_WAIT_SECS` and
+`VEJAS_STOP_SECS`, or `VEJAS_MQ_WAIT_SECS`). `VEJAS_AGENT_INFLIGHT` is also at most
 `VEJAS_HTTP_MAX_INFLIGHT`, and `VEJAS_KAFKA_DECODE_BYTES` a power of two. A
 `VEJAS_ACK_WAIT_SECS` under 1 is taken as 1, and a `VEJAS_STATUS_SECS` under 5
 as 5.
