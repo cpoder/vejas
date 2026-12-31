@@ -206,7 +206,9 @@ fn after_the_act_nothing_is_sent_remembered_or_done_again() {
             let src = format!("invoke close(id: 1)\n{after}");
             let card = system.preview(&src).unwrap();
             let before = system.asked("POST");
+            crate::budget::noted();
             let acted = system.act(&card, &src);
+            assert!(!crate::budget::noted(), "no bound stopped it: {src}");
             assert_eq!(acted.ran, Err(why.clone()), "{src}");
             assert_eq!((system.asked("POST") - before, acted.sent.len(), acted.remembered.len()), (1, 0, 0), "{src}");
         }
@@ -244,7 +246,9 @@ fn the_act_in_the_values_of_an_effect_is_refused() {
     for (statement, what) in rows {
         let caught = format!("try:\n    {statement}\ncatch e:\n    x = e\nend\n");
         for src in [format!("{statement}\n"), caught] {
+            crate::budget::noted();
             assert_eq!(system.preview(&src).map(|card| card.act), Err(says(what)), "{src}");
+            assert!(!crate::budget::noted(), "no bound stopped it: {src}");
             let acted = system.act(&card, &src);
             assert_eq!((acted.ran, acted.act), (Err(says(what)), None), "{src}");
         }
@@ -376,7 +380,9 @@ fn a_tape_with_something_left_or_too_short_makes_nothing() {
     let less = card.taken()[..1].to_vec();
     let swapped = card.taken().into_iter().rev().collect();
     for tape in [more, less, Vec::new(), swapped] {
+        crate::budget::noted();
         let acted = system.act_as(&card, src, tape);
+        assert!(!crate::budget::noted(), "no bound stopped it");
         assert_eq!((acted.ran, acted.act), (Err(DIFFERS.into()), None));
     }
     assert_eq!((system.asked("GET"), system.asked("POST")), (1, 0));

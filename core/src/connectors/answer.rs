@@ -548,6 +548,14 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_with_a_status_says_that_its_request_left() {
+        let stand = crate::vjs::tool_tests::Stand::new(|_| Some((500, "{}".into())));
+        let declared = config(json!({"METHOD": "GET", "URL": stand.url.clone()}));
+        let failure = call("s", "http-rpc", &declared, &Map::new(), None).unwrap_err();
+        assert_eq!((failure.status, failure.left), (Some(500), true), "{}", failure.error);
+    }
+
+    #[test]
     fn a_refused_credential_is_tried_again_and_a_refused_resource_is_not() {
         for status in [401, 407, 429, 500, 503] {
             assert!(retried(status), "{status}");

@@ -583,16 +583,19 @@ fn an_outcome_the_audit_or_the_bus_did_not_take_is_still_said() {
     assert!(answer["recorded"].as_str().unwrap().contains("did not answer"), "{answer}");
     assert_eq!((&answer["ok"], &answer["proposal"]["outcome"]["status"]), (&json!(true), &json!("done")));
     assert_eq!(bench.status(&id), "running");
+    assert_eq!(bench.waited(), [1, 2, 4, 8, 15]);
     // never taken
     let (answer, id) = run(&[Fault::Refused; 6]);
     assert!(answer["recorded"].as_str().unwrap().contains("did not take the write (no space left)"), "{answer}");
     assert_eq!((&answer["ok"], &answer["proposal"]["outcome"]["status"]), (&json!(true), &json!("done")));
     assert_eq!(bench.status(&id), "running");
-    // another moved it first
+    assert_eq!(bench.waited(), [1, 2, 4, 8, 15]);
+    // another moved it first: the outcome is not tried again
     let (answer, id) = run(&[Fault::Beaten]);
     assert!(answer["recorded"].as_str().unwrap().contains("decided elsewhere"), "{answer}");
     assert_eq!(answer["proposal"]["outcome"]["call"]["went"], "accepted");
     assert_eq!(bench.status(&id), "rejected");
+    assert!(bench.waited().is_empty(), "{answer}");
     assert_eq!(bench.made(), 7);
 }
 
@@ -706,6 +709,16 @@ fn the_audit_holds_a_record_once_however_often_it_is_sent() {
     let info: Value = serde_json::from_slice(&info.data).unwrap();
     let window = Duration::from_nanos(info["config"]["duplicate_window"].as_u64().unwrap());
     assert!(window > SEND_FOR + 6 * 2 * Duration::from_secs(5), "{window:?}");
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn a_record_sent_under_an_id_goes_through_the_masks() {
+    let bench = Bench::new("queue-audit-masked");
+    let record = json!({"ts": 1, "kind": "proposal-failed", "error": "password=Rk83hush"});
+    connectors::to_audit_as(&bench.server.js, "proposals", &record, "w:proposal-failed").unwrap();
+    let kept = bench.audited("proposal-failed").to_string();
+    assert!(kept.contains("password=") && !kept.contains("Rk83hush"), "{kept}");
 }
 
 #[test]
