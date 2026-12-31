@@ -233,6 +233,80 @@ of a rule that moves to a host that is behind is silent for that difference.
 The queue of proposals reads a record's age by the host's clock too: a runtime
 says at start when its own is 2 s or more from the bus's.
 
+## Behind a load balancer
+
+With two instances behind a load balancer, the balancer asks each of them
+`GET /readyz` and sends requests to those that answer `200`. Ask it on the port
+that requests are sent to: an `http-in`'s own port for events, the runtime's
+(`VEJAS_HTTP_ADDR`) for the `/api/…` routes, the panel and `/mcp`. `/healthz`
+says that the process is alive, which is what an orchestrator restarts on;
+it does not say that the instance can take a request.
+
+| `/readyz` answers | when |
+|---|---|
+| `200 ready` | the instance takes requests |
+| `503 not ready: starting` | its units are not loaded yet |
+| `503 not ready: stopping` | a stop was asked |
+| `503 not ready: the bus is not reached` | its connection to the bus is down |
+| `503 not ready: the bus does not answer` | the server it is connected to gives nothing back within a second: a server that is frozen, a machine that is gone |
+
+An `http-in` gives the same answers in JSON: `{"ok":true}`, or
+`{"error":"not ready: stopping"}`. The bus is asked once a second at most,
+whatever asks `/readyz`. A read token does not close it.
+
+`/readyz` speaks of this instance alone. What all the instances share is not in
+it: a stream that elects its leader, a full disk, a store that refuses. A
+balancer whose instances all answered `503` would refuse at once what a wait of
+two seconds serves. For the deployment, look at `/metrics`
+(`vejas_bus_connected` among them) and `/topology`.
+
+On [a bus of three servers](#a-bus-of-three-servers), an instance whose server
+is killed goes over to another at once, and is not ready for that moment alone.
+One whose server is frozen, or whose machine is gone without closing the
+connection, answers `503` within 2 s and until it has gone over, about half a
+minute later. The other instances stay ready, and streams that elect new
+leaders change no answer.
+
+Two instances on one machine, their `http-in` ports 8787 and 8788, behind
+Caddy on 8080. This is the `Caddyfile`:
+
+```
+:8080 {
+	reverse_proxy 127.0.0.1:8787 127.0.0.1:8788 {
+		health_uri /readyz
+		health_interval 1s
+		lb_try_duration 5s
+	}
+}
+```
+
+```sh
+caddy run --config Caddyfile
+```
+
+On two machines, give their two addresses in place of these.
+`health_interval` is how often Caddy asks, and `lb_try_duration` how long a
+request waits for an instance when none is ready.
+
+So that a deploy refuses no request, a stop has to be seen before it begins.
+Set `VEJAS_DRAIN_SECS` on each instance to a little more than the balancer
+takes to notice, which is its interval times the failures it waits for: 1 s
+here.
+
+```sh
+export VEJAS_DRAIN_SECS=3
+```
+
+At `SIGTERM`, `/readyz` answers `503` at once, the instance serves and runs as
+before for that time, and then it stops. A second `SIGTERM` ends the wait. Give
+the orchestrator longer than the drain and `VEJAS_STOP_SECS` (5) together, with
+5 s to spare: `docker stop -t 15`, `stop_grace_period: 15s` in a Compose file,
+`terminationGracePeriodSeconds: 15` in Kubernetes. Stop one instance, start it,
+wait for its `200`, then do the next.
+
+A connection that is open is not drained: a client that goes to an instance
+directly, past the balancer, is cut at the stop.
+
 ## A bus of three servers
 
 A NATS cluster of three servers with JetStream goes on when one of them is

@@ -8,7 +8,7 @@ credential, `VEJAS_AGENT_TOKEN`, opens `/mcp` and nothing else: every other
 route answers it `403` (ADR-0045).
 
 The reads are open unless `VEJAS_READ_TOKEN` is set (ADR-0048). Then every `GET`
-and `HEAD` but `/healthz`, `/` and `/panel` asks for `Authorization: Bearer` with
+and `HEAD` but `/healthz`, `/readyz`, `/` and `/panel` asks for `Authorization: Bearer` with
 `VEJAS_READ_TOKEN` or `VEJAS_TOKEN`, or for the approval token. Without one the
 answer is `401`, with `WWW-Authenticate: Bearer realm="vejas-reads"`.
 
@@ -53,7 +53,7 @@ is given as its start.
 | Header | On | Purpose |
 |---|---|---|
 | `Authorization: Bearer <token>` | every mutating route, and `/mcp` | Write protection, when `VEJAS_TOKEN` is set. `/mcp` takes `VEJAS_TOKEN` or `VEJAS_AGENT_TOKEN`, and in governed mode `VEJAS_AGENT_TOKEN` alone. |
-| `Authorization: Bearer <token>` | every `GET` and `HEAD` but `/healthz`, `/` and `/panel`, when `VEJAS_READ_TOKEN` is set | Read protection: `VEJAS_READ_TOKEN` or `VEJAS_TOKEN`. `X-Approval-Token` with the approval token reads too. |
+| `Authorization: Bearer <token>` | every `GET` and `HEAD` but `/healthz`, `/readyz`, `/` and `/panel`, when `VEJAS_READ_TOKEN` is set | Read protection: `VEJAS_READ_TOKEN` or `VEJAS_TOKEN`. `X-Approval-Token` with the approval token reads too. |
 | `Authorization: Bearer <key>` | `/api/…`, when `VEJAS_API_CLIENTS_FILE` is set | A client of the API flows (ADR-0049). |
 | `Authorization: Bearer <token>` | `/api/…`, when that file has `@tokens` | A token of the identity provider that names a client (ADR-0051). |
 | `X-Approval-Token: <token>` | `/proposals/{id}/approve\|reject`; in governed mode `/dlq/replay\|purge`, `/units/start`, `/hold/release\|probe`, `/connectors/test` | The human approval credential, distinct from `VEJAS_TOKEN` (ADR-0024). |
@@ -108,6 +108,7 @@ Behind a proxy, pass `Host` on (nginx: `proxy_set_header Host $host;`) and add t
 | Route | Purpose |
 |---|---|
 | `GET /healthz` | Liveness. |
+| `GET /readyz` · `HEAD /readyz` | Whether this instance takes a request: `200 ready`, or `503 not ready: <why>`, never cached. See ["Behind a load balancer"](../guides/clustering.md#behind-a-load-balancer). |
 | `GET /metrics` | Prometheus text format — hand-rolled, always on. |
 | `GET /` · `GET /panel` | The panel (single embedded HTML). |
 | `GET /topology` | Units and their wiring. Each unit has its `status`, its `health` (`ok`, `failing`, `held`, `waiting`, `standby` or `stopped`), `failures` in a row, `failing_since`, `last_error_at`, `last_ok_at` and `last_error`, null once it works again ([health and failures](../guides/observability.md#health-and-failures)). A detect unit whose `status` is `rebuilding` says how far it is under `rebuilding`: the messages `read`, the sequence it is `at` and the one it goes `to`. A detect unit that took a snapshot says under `snapshot_seconds` how long the last one took ([snapshot and resume](../concepts/detects.md#snapshot-and-resume)). `bus` says whether the connection to the bus is up (`connected`), `since` when it is not, and the version of its nats-server (`server`). `not_reloaded` lists the units that a reload would start, start again or stop, such as one whose file changed on the disk; it is empty when the files are what runs. Each flow says the `version` it runs and the one that `waits`, null when there is none. In a cluster whose instance has not read the versions yet, a flow says why in `version_error` instead. Each unit that reads the bus says `waits_since` and `waiting_messages` ([a unit that is behind](../guides/observability.md#a-unit-that-is-behind)). While the stream has a limit, each unit says them, and `let_go`, with how many `messages` at least went ([what waits near the stream's limits](../guides/observability.md#what-waits-near-the-streams-limits)). Each unit says when its file was last written as it was `loaded`, and `services` gives each service's file with its time and `version`: they move when a page drawn from them is out of date. A declaration that [only reads](../concepts/composition.md#a-service-that-only-reads) has `reads: true` there. A connector, and a detect unit with state, has a `place`, the name of the file it was made for, under which it keeps what it has on the bus; a connector's is null when it keeps nothing, and a detect unit without state has none |
