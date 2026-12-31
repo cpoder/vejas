@@ -3,9 +3,10 @@
 # `cluster init` on the first, then `cluster invite` there and `cluster join` on
 # each other one, from the folders that they write. A message that comes in goes
 # out once. A machine is lost, its folder too, and another takes its place with
-# `--in-place-of`: its copies are current again, and nothing is lost. The former
-# one is started again: the others let it in, `status` says that two machines
-# have one name, and each message still comes out once. An invitation serves
+# `--in-place-of`, under a name of its own: the lost one is forgotten, the copies
+# are current again, and nothing is lost. The former one is started again: it
+# comes as one more machine, and `forget` takes it away once it is stopped. Each
+# message comes out once all along. An invitation serves
 # once: used, withdrawn, past its time, cut or of another cluster, it writes
 # nothing. No password is in what a command, a server or a runtime says.
 #
@@ -77,12 +78,14 @@ joins(){
   [ "$(cd "$S/$1" && stat -c %a cluster.json vejas.env machine/nats.conf machine/machine.env machine | xargs)" = "600 600 600 600 700" ] \
     && ok "what holds a password is its owner's alone" || ko "modes: $(stat -c '%a %n' "$S/$1"/* "$S/$1"/machine/*)"
 }
-# in_the_cluster ADDRESS NAME FOLDER: the last `invite` saw this machine come
+# in_the_cluster ADDRESS NAME FOLDER [LINE]: the last `invite` saw this machine
+# come. LINE is what it says between the server and the runtime
 in_the_cluster(){
   ends "$INVITE" 0 || { cat "$OUT.out" "$OUT.err"; return 1; }
   local steps="$1 asks to join: it is $2
 sent: $(sed -n 's/^m.* is in this folder, with \(.*\)\.$/\1/p' "$S/$3.join")
-$2: its server is in the cluster
+$2: its server is in the cluster${4:+
+$4}
 $2: its runtime is ready"
   [ "$(sed -n '/asks to join/,/runtime is ready/p' "$OUT.out")" = "$steps" ] && ok "invite says each step, and ends: $(sed -n '/runtime is ready/,$p' "$OUT.out" | sed -n 3p)" \
     || ko "invite said: $(tail -n +10 "$OUT.out")"
@@ -175,27 +178,34 @@ cluster m1 invite > "$S/plain" 2>&1 && ko "a new machine is invited while one is
   said "$S/plain" "vejas-runtime cluster invite --in-place-of m2" && ok "invite: $(cat "$S/plain" | cut -c1-90)..." || ko "invite: $(cat "$S/plain")"; }
 cluster m1 status > "$S/status" 2>&1
 said "$S/status" 'Replace m2, if it is lost: `vejas-runtime cluster invite --in-place-of m2`.' && ok "status gives the command too" || ko "status: $(cat "$S/status")"
-cluster m1 invite --in-place-of m3 > "$S/plain" 2>&1; said "$S/plain" "m3 is up, so its place is taken" && ok "a machine that is up keeps its place" || ko "$(cat "$S/plain")"
+cluster m1 invite --in-place-of m3 > "$S/plain" 2>&1; said "$S/plain" "m3 is up. If it is to be replaced" && ok "a machine that is up keeps its place" || ko "$(cat "$S/plain")"
+# forget_says TEXT NAME: `forget` is refused, and says why
+forget_says(){ ! cluster m1 forget "$2" > "$S/forget" 2>&1 && said "$S/forget" "$1" && ok "forget: $(cut -c1-90 "$S/forget")" || ko "forget $2: $(cat "$S/forget")"; }
+forget_says "m3 is up. If it is to go, there first" m3
+forget_says "the bus knows no machine m7, only m1, m2 and m3" m7
 sends 22 40
+# with two machines up, the copies of m2 have nowhere to go
+until_ok 30 eval '! cluster m1 forget m2 > "$S/forget" 2>&1 && said "$S/forget" "a new machine first"' \
+  && ok "forget: $(cut -c1-90 "$S/forget")..." || ko "forget m2: $(cat "$S/forget")"
 # it is refused for as long as a copy of the others is late, and says so
 later(){ asks_one m1 --in-place-of m2 || { said "$OUT.err" "ask again in a few seconds" || { ko "invite: $(cat "$OUT.err")"; exit 1; }; return 1; }; }
 until_ok 60 later || { ko "no invitation for a successor: $(cat "$OUT.err")"; exit 1; }
-said "$OUT.out" "The new machine takes the place of m2, which must not be started again." && ok "a successor of m2 is invited" || ko "$(cat "$OUT.out")"
-joins m2 127.0.0.5 022 && starts m2 && in_the_cluster 127.0.0.5 m2 m2 || exit 1
+said "$OUT.out" "The new machine will be m4, in the place of m2: m2 is forgotten once m4 is there." && ok "its successor will be m4" || ko "$(cat "$OUT.out")"
+joins m4 127.0.0.5 022 && starts m4 && in_the_cluster 127.0.0.5 m4 m4 "m2 is forgotten: its copies go to m4" || exit 1
 all_well m3 "status on m3"
-said "$S/status" "m2  127.0.0.5  up" && ok "m2 is at its new address" || ko "$(cat "$S/status")"
+said "$S/status" "m4  127.0.0.5  up" && ! said "$S/status" "m2" && ok "m4 is there, and m2 is not" || ko "$(cat "$S/status")"
 sends 41 60; came_out 60 "after the loss"
 
 echo "── the former m2 is started again"
 starts former
-TWINS="2 machines are named m2, 127.0.0."
-twins(){ ! cluster m1 status > "$S/status" 2>&1 && said "$S/status" "$TWINS"; }
-until_ok 30 twins && ok "status: $(head -1 "$S/status")" || ko "status: $(cat "$S/status")"
-asks_one m1; said "$OUT.err" "$TWINS" && ok "no machine is invited beside them" || ko "invite: $(cat "$OUT.out" "$OUT.err")"
+four(){ cluster m1 status > "$S/status" 2>&1 && said "$S/status" "4 machines, all up."; }
+until_ok 60 four && ok "it is one more machine: $(head -1 "$S/status")" || ko "status: $(cat "$S/status")"
 sends 61 70
 lose former
-all_well m1 "once it is stopped"
-said "$S/status" "m2  127.0.0.5  up" && ok "m2 is the new one" || ko "$(cat "$S/status")"
+forgotten(){ cluster m1 forget m2 > "$S/forget" 2>&1; }
+until_ok 60 forgotten && said "$S/forget" "m2 is forgotten." && said "$S/forget" "3 machines, all up." \
+  && ok "once it is stopped, forget takes it away" || ko "forget: $(cat "$S/forget")"
+all_well m1 "then"
 came_out 70 "after all this"
 
 echo "── an invitation past its time"
@@ -204,10 +214,10 @@ refused "nobody waits for this invitation at 127.0.0.4" "one whose time is over"
 
 echo "── no secret is said"
 # everything that a command, a server or a runtime wrote
-shown=("$S"/init "$S"/plain "$S"/status "$S"/*.join "$S"/refused* "$S"/*.out "$S"/*.err "$S"/*.log)
+shown=("$S"/init "$S"/plain "$S"/status "$S"/forget "$S"/*.join "$S"/refused* "$S"/*.out "$S"/*.err "$S"/*.log)
 # lines TEXT: how many lines of all this have it
 lines(){ cat "${shown[@]}" | grep -cF -e "$1"; }
-[ "$(lines "asks to join: it is m2")" = 2 ] && ok "a text that is there is found" || ko "the search finds $(lines "asks to join: it is m2") of 2 lines"
+[ "$(lines "asks to join: it is m4")" = 2 ] && ok "a text that is there is found" || ko "the search finds $(lines "asks to join: it is m4") of 2 lines"
 found=0
 nowhere(){ [ ${#1} -ge 16 ] && [ "$(lines "$1")" = 0 ] || { ko "$2: ${#1} letters, on $(lines "$1") lines"; found=1; }; }
 for name in vejas sys route join; do nowhere "$(value $name)" "the password of $name"; done
@@ -217,7 +227,7 @@ for word in "${WORDS[@]}"; do
   [ "$(lines "${word: -40}")" = 2 ] || { ko "an invitation is on $(lines "${word: -40}") lines, not on the two that are copied"; found=1; }
 done
 [ $found = 0 ] && ok "no password and no token in $(cat "${shown[@]}" | wc -l) lines, and each of ${#WORDS[@]} invitations on its two lines alone"
-[ -z "$(find "$S"/m[123] -name '.cluster*')" ] && ok "nothing is left of the moves" || ko "left: $(find "$S"/m[123] -name '.cluster*')"
+[ -z "$(find "$S"/m[134] -name '.cluster*')" ] && ok "nothing is left of the moves" || ko "left: $(find "$S"/m[134] -name '.cluster*')"
 
 echo
 [ $fail = 0 ] && echo "a cluster of three machines is made, and made again: all good" || { echo "FAILED"; exit 1; }
