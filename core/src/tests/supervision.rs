@@ -657,7 +657,7 @@ fn one_route_has_one_flow() {
     write("services/h.vjs", "api \"POST /quiet\"\nx = 1\n");
     let served = |method: &str, rel: &str| {
         let found = match_api_route(&root, method, rel).unwrap();
-        found.map(|(file, params, _, _)| (Path::new(&file).file_stem().unwrap().to_string_lossy().into_owned(), params.len()))
+        found.map(|(file, params, _, _, _)| (Path::new(&file).file_stem().unwrap().to_string_lossy().into_owned(), params.len()))
     };
     assert_eq!(served("GET", "users/search"), Some(("b_search".into(), 0)));
     assert_eq!(served("GET", "users/7"), Some(("a_user".into(), 1)));
@@ -678,7 +678,7 @@ fn one_route_has_one_flow() {
         ]
     );
     assert_eq!(flow_tools(&root).unwrap().0.len(), 5);
-    let doc = openapi_json(&root).unwrap();
+    let doc = openapi_json(&root, None).unwrap();
     assert_eq!(doc["paths"]["/users/{id}"]["get"]["operationId"], "a_user");
     assert!(doc["paths"]["/users/{uid}"]["get"].is_null());
     assert_eq!(doc["paths"]["/users/search"]["get"]["operationId"], "b_search");

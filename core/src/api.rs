@@ -76,11 +76,12 @@ impl ApiRoute {
     }
 
     fn path(&self) -> String {
-        let segs = self.segs.iter().map(|s| match s {
-            Seg::Lit(l) => l.clone(),
-            Seg::Param(p) => format!("{{{p}}}"),
-        });
-        format!("/{}", segs.collect::<Vec<_>>().join("/"))
+        path_of(&self.segs)
+    }
+
+    /// `VERB /path`, as the flow declares it.
+    pub(crate) fn declared(&self) -> String {
+        format!("{} {}", self.method, self.path())
     }
 
     /// The flow or service of the route, named as a unit is.
@@ -93,6 +94,15 @@ impl ApiRoute {
             pkg => format!("{kind}:{pkg}:{}", self.op_id),
         }
     }
+}
+
+/// A route's path, its parameters between braces.
+pub(crate) fn path_of(segs: &[Seg]) -> String {
+    let segs = segs.iter().map(|s| match s {
+        Seg::Lit(l) => l.clone(),
+        Seg::Param(p) => format!("{{{p}}}"),
+    });
+    format!("/{}", segs.collect::<Vec<_>>().join("/"))
 }
 
 /// Parse an `api` spec ("POST /orders", "GET /orders/{id}") into (method, segs).
@@ -204,8 +214,8 @@ pub(crate) fn json_schema_from_literal(v: &Value) -> Value {
 }
 
 /// A request's route: its flow's file, its path parameters, its path as the
-/// record keeps it, and the source that runs it.
-pub(crate) type ApiMatch = (String, Vec<(String, String)>, String, Arc<versions::Running>);
+/// record keeps it, the source that runs it, and its `VERB /path` as declared.
+pub(crate) type ApiMatch = (String, Vec<(String, String)>, String, Arc<versions::Running>, String);
 
 /// Match a request (method, path under /api/) to a route; capture path params.
 /// A segment is percent-decoded once the path is split, so an encoded `/`
@@ -237,7 +247,8 @@ pub(crate) fn match_api_route(root: &Path, method: &str, rel: &str) -> Result<Op
         }
         if ok {
             let recorded = recorded_path(&r.segs, rel, &params);
-            return Ok(Some((r.file, params, recorded, r.flow)));
+            let declared = r.declared();
+            return Ok(Some((r.file, params, recorded, r.flow, declared)));
         }
     }
     Ok(None)
@@ -464,6 +475,7 @@ pub(crate) fn run_api_flow(
     let mut failure = None;
     // what the flow was given, for the record
     let mut input = json!({"request": call.request.clone()});
+    let caller = call.request.get("caller").and_then(Value::as_str).map(str::to_string);
     input["request"]["path"] = Value::String(call.recorded_path.clone());
     let mut not_json = false;
     let mut refused = false;
@@ -631,6 +643,9 @@ pub(crate) fn run_api_flow(
         if !route.is_empty() {
             span = span.attr("http.route", route);
         }
+        if let Some(caller) = caller {
+            span = span.attr("vejas.caller", caller);
+        }
         if !version.is_empty() {
             span = span.attr("vejas.flow.version", metrics::Attr::Computed(version.into()));
         }
@@ -653,10 +668,20 @@ pub(crate) fn run_api_flow(
     (code, body)
 }
 
-/// The OpenAPI 3.0 document for every `api` flow. Info configurable via env.
-pub(crate) fn openapi_json(root: &Path) -> Result<Value, String> {
+/// The routes of the API's clients that no flow declares, on the log: flows
+/// come and go, so they are never refused.
+pub(crate) fn say_undeclared(root: &Path) {
+    let Some(clients) = api_clients() else { return };
+    let Ok(routes) = api_routes(root) else { return };
+    let declared: Vec<String> = routes.iter().map(ApiRoute::declared).collect();
+    clients.undeclared(&declared).iter().for_each(|line| eprintln!("{line}"));
+}
+
+/// The OpenAPI 3.0 document for every `api` flow, or for the routes of the
+/// client `only` (ADR-0049). Info configurable via env.
+pub(crate) fn openapi_json(root: &Path, only: Option<&Client>) -> Result<Value, String> {
     let mut paths = serde_json::Map::new();
-    for r in api_routes(root)? {
+    for r in api_routes(root)?.into_iter().filter(|r| only.is_none_or(|c| c.allows(&r.declared()))) {
         let path_str = r.path();
         let mut params: Vec<Value> = r
             .segs

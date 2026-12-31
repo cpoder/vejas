@@ -7,7 +7,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::api::routes_of;
+use crate::access::api_clients_of_the_file;
+use crate::api::{routes_of, ApiRoute};
 use crate::connectors::driver_for;
 use crate::files::{checked, relative_to};
 use crate::provision::unknown_driver;
@@ -23,6 +24,8 @@ struct Report {
     /// `<file>:<line>: <reason>`, by file.
     problems: Vec<String>,
     warnings: Vec<String>,
+    /// The `api` routes, `VERB /path`.
+    declared: Vec<String>,
 }
 
 /// Run the command: the problems and the count on stdout, the warnings on
@@ -38,6 +41,12 @@ pub(crate) fn check(root: &Path) -> i32 {
     };
     for warning in &report.warnings {
         eprintln!("{warning}");
+    }
+    // the routes of the API's clients that no flow declares (ADR-0049)
+    match api_clients_of_the_file() {
+        Some(Ok(clients)) => clients.undeclared(&report.declared).iter().for_each(|line| eprintln!("{line}")),
+        Some(Err(why)) => eprintln!("[vejas] {why}"),
+        None => {}
     }
     for problem in &report.problems {
         println!("{}", vejas_connector::said::masked(problem));
@@ -90,7 +99,7 @@ fn read(root: &Path) -> Result<Report, String> {
     for (name, why) in unloaded(&units, &not_running) {
         units.iter().filter(|unit| unit.name == name).for_each(|unit| refuse(&unit.path, why.clone()));
     }
-    let (_, routes) = routes_of(&serving_files(root), |path| {
+    let (served, routes) = routes_of(&serving_files(root), |path| {
         let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
         let prog = vjs::parse(&src).map(Arc::new);
         Ok(Arc::new(versions::Running { src, prog, version: None, waits: None }))
@@ -104,7 +113,8 @@ fn read(root: &Path) -> Result<Report, String> {
         let mark = if off { " (its package is disabled)" } else { "" };
         whys.iter().map(move |why| format!("{}{mark}", line_of(root, file, why)))
     });
-    Ok(Report { read: files.len(), problems: problems.collect(), refused: refused.len(), warnings })
+    let declared = served.iter().map(ApiRoute::declared).collect();
+    Ok(Report { declared, read: files.len(), problems: problems.collect(), refused: refused.len(), warnings })
 }
 
 /// `<file>:<line>: <reason>`, the file from the root; with no line in the
