@@ -64,6 +64,7 @@ The runtime:
 - `vejas_http_requests_failed_total`: requests of the panel and API server that stopped on an error of the runtime.
 - `vejas_agent_calls_total{outcome}`: calls on the agent's credential, by what became of them.
 - `vejas_tls_certificate_end_timestamp_seconds`: when the certificate the runtime serves ends, in seconds since 1970; absent when it speaks in clear.
+- `vejas_api_token_keys_read_timestamp_seconds`: when the keys of the identity provider whose tokens open the API were last read, in seconds since 1970; absent without `@tokens` in the file of clients, or before they are read once.
 
 Units:
 
