@@ -336,7 +336,7 @@ pub(super) fn refused(code: u16, url: &str, body: &[u8], most: usize, also: &[&s
 /// wherever the answer points. A service that takes a 3xx lists it in ANSWERS
 /// and reads `location` itself.
 static CALL_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-fn call_agent() -> &'static ureq::Agent {
+pub(super) fn call_agent() -> &'static ureq::Agent {
     CALL_AGENT.get_or_init(|| Calls::Call.agent(trust::default_tls()))
 }
 

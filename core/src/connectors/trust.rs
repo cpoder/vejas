@@ -236,6 +236,10 @@ pub(crate) fn said(mut error: &(dyn Error + 'static)) -> Option<&'static str> {
     use CertificateError as C;
     Some(match why {
         C::UnknownIssuer => "its certificate is signed by no authority this runtime knows: name it with CA in the connector, or for every connection with SSL_CERT_FILE",
+        // webpki's word for a server's certificate that says `CA:TRUE`
+        C::Other(other) if format!("{other:?}").contains("CaUsedAsEndEntity") => {
+            "its certificate is an authority's own (CA:TRUE), which is refused as a server's: give the system one with CA:FALSE"
+        }
         C::NotValidForName | C::NotValidForNameContext { .. } => "its certificate is for another name than the one called",
         C::Expired | C::ExpiredContext { .. } => "its certificate has ended",
         C::NotValidYet | C::NotValidYetContext { .. } => "its certificate is not valid yet",
@@ -265,6 +269,11 @@ pub(crate) mod testing {
     pub(crate) fn file(name: &str) -> String {
         format!("{}/src/tests/tls/{name}", env!("CARGO_MANIFEST_DIR"))
     }
+
+    /// Signed by themselves: `CA:TRUE`, as `openssl req -x509` makes one, and
+    /// `CA:FALSE`.
+    pub(crate) const SELF_CA: (&str, &str) = (include_str!("../tests/tls/self-ca.pem"), include_str!("../tests/tls/self-ca-key.pem"));
+    pub(crate) const SELF: (&str, &str) = (include_str!("../tests/tls/self.pem"), include_str!("../tests/tls/self-key.pem"));
 
     pub(crate) const HTTP_OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
     /// An MQTT broker's CONNACK: taken, no session.
@@ -382,6 +391,30 @@ mod tests {
         }
         // neither the public authorities nor the machine's
         assert_eq!(roots(&config(serde_json::json!({"CA": file("ca.pem")}))).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_self_signed_certificate_is_taken_unless_it_is_an_authority_s_own() {
+        let url = |pair| format!("https://localhost:{}/", serve("127.0.0.1", pair, None, HTTP_OK));
+        assert_eq!(get(serde_json::json!({"CA": file("self.pem")}), &url(SELF)), Ok(200));
+        let own = url(SELF_CA);
+        for settings in [serde_json::json!({"CA": file("self-ca.pem")}), serde_json::json!({})] {
+            let why = get(settings, &own).unwrap_err();
+            assert!(why.contains("authority's own (CA:TRUE)") && why.contains("CA:FALSE"), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_sink_of_another_protocol_asks_its_health_without_its_broker_s_ca() {
+        let port = serve("127.0.0.1", SERVER, None, HTTP_OK);
+        let url = format!("https://localhost:{port}/");
+        let settings = config(serde_json::json!({"HEALTH_URL": url, "CA": file("ca.pem")}));
+        let asked = |driver| crate::connectors::answer::sink_health(driver, &settings).unwrap().unwrap()();
+        assert_eq!(asked("http-out"), Ok(()));
+        for driver in ["mqtt-out", "kafka-out"] {
+            let why = asked(driver).unwrap_err();
+            assert!(why.contains("no authority"), "{driver}: {why}");
+        }
     }
 
     #[test]
@@ -538,7 +571,7 @@ mod tests {
         let settings = config(serde_json::json!({"URL": url, "HEALTH_URL": url, "CA": file("ca.pem")}));
         let answer = crate::connectors::answer::call("get", "http-rpc", &settings, &Default::default(), None).unwrap();
         assert_eq!(answer["status"], 200);
-        let health = crate::connectors::answer::health(&settings, 5000).unwrap().unwrap();
+        let health = crate::connectors::answer::health(&settings, 5000, true).unwrap().unwrap();
         assert_eq!(health(), Ok(()));
     }
 

@@ -11,6 +11,8 @@ and are for the tests of this repository alone: `core/src/tests/http_limits.rs`,
 | `other.pem`, `other-key.pem` | a second pair, for a renewal (key in SEC1) |
 | `rsa.pem`, `rsa-key.pem` | an RSA pair (key in PKCS#1) |
 | `ended.pem`, `ended-key.pem` | a pair signed by itself whose certificate ended in 2020 |
+| `self-ca.pem`, `self-ca-key.pem` | a pair signed by itself, an authority's own (`CA:TRUE`) |
+| `self.pem`, `self-key.pem` | a pair signed by itself with `CA:FALSE` |
 | `client-ca.pem` | the authority of the clients |
 | `client.pem`, `client-key.pem` | a client's pair |
 | `stranger-ca.pem` | another authority of clients |

@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use vejas_connector::hold::{Down, Health, Pace, HOLD};
 use vejas_connector::settings::{joined, needed, setting, whole, Kind, Setting, DAY_MS};
 
-use super::http_client::{call_agent_of, excerpt, http_call, requestable, urlencode, NoAnswer};
+use super::http_client::{call_agent, call_agent_of, excerpt, http_call, requestable, urlencode, NoAnswer};
 use super::trust;
 use super::Config;
 use crate::trace;
@@ -72,20 +72,29 @@ pub struct Failure {
 /// (ADR-0040): a GET with the declaration's headers, up when it answers 2xx.
 /// The URL is filled from the settings: an error when it names one the
 /// declaration does not have, or when no request can be made to it.
-/// `timeout_ms`: its `TIMEOUT_MS`, when it has none.
-pub fn health(config: &Config, timeout_ms: u64) -> Result<Option<Health>, String> {
-    probe(config, timeout_ms, |status| (200..300).contains(&status))
+/// `timeout_ms`: its `TIMEOUT_MS`, when it has none. `own_tls`: it is asked
+/// with the declaration's `CA` and client pair, as the system is called; else
+/// they are another protocol's, and it goes as a call that has none.
+pub fn health(config: &Config, timeout_ms: u64, own_tls: bool) -> Result<Option<Health>, String> {
+    probe(config, timeout_ms, own_tls, |status| (200..300).contains(&status))
+}
+
+/// [`health`] of the connector of a sink of `driver`.
+pub fn sink_health(driver: &str, config: &Config) -> Result<Option<Health>, String> {
+    // the `CA` and pair of mqtt-out and kafka-out are their broker's
+    health(config, crate::connectors::SINK_TIMEOUT_MS, driver == "http-out")
 }
 
 /// [`health`], `up` saying which statuses let the try be made.
-fn probe(config: &Config, timeout_ms: u64, up: fn(u16) -> bool) -> Result<Option<Health>, String> {
+fn probe(config: &Config, timeout_ms: u64, own_tls: bool, up: fn(u16) -> bool) -> Result<Option<Health>, String> {
     let Some(template) = config.str("HEALTH_URL") else { return Ok(None) };
     let url = filled(&template, &Map::new(), config).map_err(|e| format!("HEALTH_URL: {e}"))?;
     requestable(&url).map_err(|_| "HEALTH_URL is not an http or https URL".to_string())?;
     let (headers, timeout) = (config.fields("HEADERS"), Duration::from_millis(config.whole("TIMEOUT_MS").unwrap_or(timeout_ms)));
     let config = config.clone();
     Ok(Some(Arc::new(move || {
-        let agent = call_agent_of(&config).map_err(|e| shown(format!("HEALTH_URL: {e}")))?;
+        let agent = if own_tls { call_agent_of(&config) } else { Ok(call_agent().clone()) };
+        let agent = agent.map_err(|e| shown(format!("HEALTH_URL: {e}")))?;
         match http_call(&agent, "GET", &url, &headers, None, timeout, None) {
             Ok(answer) if up(answer.status) => Ok(()),
             Ok(answer) => Err(format!("HEALTH_URL answered {}", answer.status)),
@@ -107,7 +116,7 @@ fn probe(config: &Config, timeout_ms: u64, up: fn(u16) -> bool) -> Result<Option
 fn held(config: &Config) -> Option<Pace> {
     let up = |status| matches!(status, 200..300 | 401 | 407);
     (config.str("WHEN_DOWN").as_deref() != Some("dead-letter"))
-        .then(|| Pace::of(config, probe(config, TIMEOUT_MS, up).unwrap_or_default()))
+        .then(|| Pace::of(config, probe(config, TIMEOUT_MS, true, up).unwrap_or_default()))
 }
 
 impl Failure {
@@ -421,11 +430,11 @@ mod tests {
         );
         // a HEALTH_URL that names no setting is no probe: the run is
         assert_eq!(held(json!({"HEALTH_URL": "{NOPE}/health"})), Some((3, 1000, 60, false)));
-        assert!(health(&config(json!({"HEALTH_URL": "{NOPE}/health"})), 1000).err().is_some_and(|e| e.contains("{NOPE}")));
+        assert!(health(&config(json!({"HEALTH_URL": "{NOPE}/health"})), 1000, true).err().is_some_and(|e| e.contains("{NOPE}")));
         // no request can be made to it
         for url in ["h:1/health", "ftp://h/health", "http://", "{BASE_URL}/health"] {
             let settings = json!({"BASE_URL": "orders.example", "HEALTH_URL": url});
-            assert_eq!(health(&config(settings.clone()), 1000).err().as_deref(), Some("HEALTH_URL is not an http or https URL"), "{url}");
+            assert_eq!(health(&config(settings.clone()), 1000, true).err().as_deref(), Some("HEALTH_URL is not an http or https URL"), "{url}");
             // a flow's service holds all the same, with the run itself as its probe
             assert_eq!(held(json!({"HEALTH_URL": url, "BASE_URL": "orders.example"})), Some((3, 1000, 60, false)));
         }
