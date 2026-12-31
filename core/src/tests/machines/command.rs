@@ -122,7 +122,7 @@ m1, the first machine of the cluster vejas, is in this folder:
   workspace/     your flows, connectors, services, packages and detects
 
 The panel: http://10.0.0.1:8686/, with the token VEJAS_TOKEN of vejas.env
-Nothing runs before the second machine is there.
+Nothing runs before the three machines are there: each stream has a copy on each.
 
 Next, in that folder:
 

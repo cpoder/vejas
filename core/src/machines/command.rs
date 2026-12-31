@@ -279,7 +279,7 @@ impl Init {
                workspace/     {workspace}\n\
              {trial}\n\
              The panel: http://{panel}/, with the token VEJAS_TOKEN of {SETTINGS_FILE}\n\
-             Nothing runs before the second machine is there.\n\n\
+             Nothing runs before the three machines are there: each stream has a copy on each.\n\n\
              Next, in that folder:\n\n  \
                docker compose up -d\n",
             name = self.name,
