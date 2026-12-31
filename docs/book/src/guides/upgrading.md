@@ -252,3 +252,11 @@ A deploy that starts the new runtime while the former one still runs takes
 What the runtime calls over TLS trusts the authorities of the machine's store,
 or of `SSL_CERT_FILE`, beside the public ones; a connector with a `CA` trusts
 that one alone ([Certificates](../concepts/connectors.md#certificates)).
+
+### Tools that only read
+
+A call over `/mcp` of a [flow's tool that only
+reads](../concepts/agents-mcp.md#a-call-of-a-tool-that-reads) runs it and
+answers the body of its `respond`. A client that reads the list `emits` from
+such a tool reads the body instead. With `VEJAS_TRACES=off` those calls are
+refused: keep the trace record on to make them.

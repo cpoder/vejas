@@ -144,9 +144,11 @@ What keeps the rule real, rather than aspirational:
 - Secret **paths** are listed (`GET /secrets`), each `ok`, `missing` or
   `unreadable`; values are never returned.
 - **Shadow runs hold no value.** Whatever shows a run instead of performing
-  it (preview, `vejas_run_flow`, flow-as-tool, shadow-replay, time-travel,
+  it (preview, `vejas_run_flow`, shadow-replay, time-travel,
   canary, golden capture) resolves `secret()` to the placeholder
   `<secret:path/key>`. It stays fail-closed: a missing secret still aborts.
+  A call of a flow's tool resolves it the same way, shown or run; a run that
+  calls a system sends the settings of its declaration with their true values.
   The real events a shadow replay, time travel, the canary or a golden
   capture reads are masked first: a credential-named field or a pair reads
   `<masked>`, a value a store handed out `<secret>`. Flags and nulls stay

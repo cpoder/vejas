@@ -193,7 +193,7 @@ pub(crate) fn builtin_tools(with_agent: bool) -> Vec<Value> {
         json!({"name": "sap_describe", "description": "Describe a SAP function module's interface: every parameter's name, direction (import/export/changing/tables), type and length. Read this before sap_call.", "inputSchema": obj(json!({"func": {"type": "string"}}), vec!["func"])}),
         json!({"name": "sap_call", "description": "Call a SAP function module (BAPI/RFC) on the live system and return its outputs. `import` values may be scalars, structures (a JSON object) or tables (an array of row objects); every EXPORT/CHANGING scalar & structure and every TABLES parameter comes back auto-marshalled from metadata. `max_rows` caps table output. E.g. func=\"RFC_READ_TABLE\", import={\"QUERY_TABLE\":\"T000\"}. A BAPI that changes something needs `commit: true`: without it SAP saves nothing. With it, a RETURN of type E or A is rolled back and answered `ok:false`, else the change is committed. Refused in governed mode: a function can change the system, and no human approved the call.", "inputSchema": obj(json!({"func": {"type": "string"}, "import": {"type": "object"}, "max_rows": {"type": "integer"}, "commit": {"type": "boolean"}}), vec!["func"])}),
         json!({"name": "sap_send_idoc", "description": "Send an IDoc INTO SAP via transactional RFC, once for one `tid`. `control` is the EDI_DC40 control record (e.g. {TABNAM:\"EDI_DC40\", IDOCTYP:\"MATMAS05\", MESTYP:\"MATMAS\", SNDPRN, SNDPRT:\"LS\", RCVPRN, RCVPRT:\"LS\", DIRECT:\"2\"}); `data` is the array of EDI_DD40 segments ({SEGNAM, SDATA}). SAP takes one IDoc for one `tid`: pass the same one, derived from an idempotency key, each time the same IDoc is sent; a `tid` that is not 24 characters is sent as 24 digits of its SHA-256. Omit it for a new one. Returns the transaction id. Refused in governed mode: no human approved the send.", "inputSchema": obj(json!({"control": {"type": "object"}, "data": {"type": "array"}, "tid": {"type": "string"}}), vec!["control", "data"])}),
-        json!({"name": "vejas_trace", "description": "What happened to one business event, end to end, from the trace record (ADR-0034). With `trace_id` (32 hex digits, as /events, vejas_events and every dead letter give it): the hops the event went through, in the order they started (200 and 1 MB at most: those that failed, then the first and the last; `hops_in_record`, `not_shown` and `failed` count them all, and `read` says where the reading of a longer trace stopped), each with unit, subject, delivery attempt, flow version, the subjects it emitted, the payload it received (credential-named keys masked, vault values taken out), the statements each flow ran with their line of code, a sink's downstream answer, the error and whether it was dead-lettered. With `search` instead (an order number, a customer id, any text): the latest traces whose payloads, subjects, units or errors mention it, newest first; read one of them by its trace_id. `ok`, `error` and `failed` (the unit) of each are those of its whole event, `found` says how many events mention the text, whatever `limit` is, and `cut` how many of the hops read carried a long message, of which the record keeps the first 2 KB: what comes after is not searched. `unread` counts the hops of the traces listed that were not read: an event that failed there still shows `ok`. Answer from the record, not from a guess.", "inputSchema": obj(json!({"trace_id": {"type": "string"}, "search": {"type": "string"}, "limit": {"type": "integer"}}), vec![])}),
+        json!({"name": "vejas_trace", "description": "What happened to one business event, end to end, from the trace record (ADR-0034). With `trace_id` (32 hex digits, as /events, vejas_events and every dead letter give it): the hops the event went through, in the order they started (200 and 1 MB at most: those that failed, then the first and the last; `hops_in_record`, `not_shown` and `failed` count them all, and `read` says where the reading of a longer trace stopped), each with unit, subject, delivery attempt, flow version, the subjects it emitted, the payload it received (credential-named keys masked, vault values taken out), the statements each flow ran with their line of code, a sink's downstream answer, the error and whether it was dead-lettered. With `search` instead (an order number, a customer id, any text): the latest traces whose payloads, subjects, units or errors mention it (a tool's run also by the tool's name and by its caller's trace id), newest first; read one of them by its trace_id. `ok`, `error` and `failed` (the unit) of each are those of its whole event, `found` says how many events mention the text, whatever `limit` is, and `cut` how many of the hops read carried a long message, of which the record keeps the first 2 KB: what comes after is not searched. `unread` counts the hops of the traces listed that were not read: an event that failed there still shows `ok`. Answer from the record, not from a guess.", "inputSchema": obj(json!({"trace_id": {"type": "string"}, "search": {"type": "string"}, "limit": {"type": "integer"}}), vec![])}),
         json!({"name": "vejas_dlq", "description": "List dead letters — poison messages parked in the DLQ (ADR-0015) instead of dropped: unit, original subject, attempts, last error, payload, each with a `seq` for replay/purge, and a `trace_id` for `vejas_trace`. Newest first, 100 unless `limit` says, at most 200; `letters` is how many the queue holds. A payload past 16 KB is cut there, and one that is not text shows its length in `bytes`.", "inputSchema": obj(json!({"limit": {"type": "integer"}}), vec![])}),
         json!({"name": "vejas_dlq_replay", "description": "Replay dead letters — re-inject each to its ORIGINAL subject, for the unit it died in alone (no other consumer of the subject runs it), so the (now corrected) flow reprocesses it, then remove it from the DLQ. The letter of an alert a stream refused (`emit`) goes to its subject for every reader. A letter that no unit would take (its unit removed, or reading another subject now) stays, and `errors` says why, as does one whose payload was cut to fit (`cut`). Name them with exactly one of `seq` (one letter), `unit` (a unit's) or `all: true`; several go back in the order their events came on the bus. `unit` and `all` take `up_to`, the last sequence to touch: a letter after it stays. Do this AFTER fixing the cause (vejas_set_literal, previewed with vejas_replay_literal). Refused in governed mode: a human replays them in the panel, after approving the fix.", "inputSchema": obj(json!({"seq": {"type": "integer", "minimum": 1}, "unit": {"type": "string"}, "all": {"type": "boolean", "enum": [true]}, "up_to": {"type": "integer", "minimum": 1}}), vec![])}),
         json!({"name": "vejas_dlq_purge", "description": "Discard dead letters without replaying. Name them with exactly one of `seq` (one letter), `unit` (a unit's) or `all: true`. `unit` and `all` take `up_to`, the last sequence to touch: a letter after it stays. Refused in governed mode: a human discards them in the panel.", "inputSchema": obj(json!({"seq": {"type": "integer", "minimum": 1}, "unit": {"type": "string"}, "all": {"type": "boolean", "enum": [true]}, "up_to": {"type": "integer", "minimum": 1}}), vec![])}),
@@ -237,7 +237,14 @@ const TOOLS_THAT_SHOW_MESSAGES: [&str; 8] = [
 
 /// Call the tool `name`, past its door (`mcp_tool_door`): `flow_file` is the
 /// flow whose tool it is, None for a built-in tool.
-pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Value, flow_file: Option<String>) -> Result<Value, String> {
+pub(crate) fn mcp_call(
+    root: &Path,
+    registry: &Registry,
+    name: &str,
+    args: &Value,
+    flow_file: Option<String>,
+    incoming: Option<&trace::Context>,
+) -> Result<Value, String> {
     let text = |v: String| Ok(json!({"content": [{"type": "text", "text": v}]}));
     // as the HTTP routes: no message is shown before every secret had an answer
     if TOOLS_THAT_SHOW_MESSAGES.contains(&name) {
@@ -451,8 +458,12 @@ pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Valu
             text(dlq_purge(root, &Asked::read(args)?, "mcp")?.to_string())
         }
         other => {
-            // flow-as-tool: run the declaring flow on the arguments
+            // flow-as-tool: a tool that only reads runs (ADR-0045), any other
+            // is shown what the declaring flow would emit on the arguments
             if let Some(file) = flow_file {
+                if let Some(tool) = tool_run::to_run(root, &file, public::on())? {
+                    return tool_run::call(root, other, tool, args, incoming);
+                }
                 let emits = run_flow_on_input(root, &file, args, None)?;
                 text(json!({"emits": emits}).to_string())
             } else {
@@ -464,7 +475,13 @@ pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Valu
 
 /// Answer one JSON-RPC call, and say what became of it for the agent's
 /// trace: served, refused by the door, or served and stopped by a bound.
-pub(crate) fn mcp_dispatch(root: &Path, registry: &Registry, req: &Value) -> (Option<Value>, AgentOutcome) {
+/// `incoming` is the trace of the request the call came in.
+pub(crate) fn mcp_dispatch(
+    root: &Path,
+    registry: &Registry,
+    req: &Value,
+    incoming: Option<&trace::Context>,
+) -> (Option<Value>, AgentOutcome) {
     let id = req.get("id").cloned();
     let method = req["method"].as_str().unwrap_or("");
     let ok = |result: Value| {
@@ -497,7 +514,7 @@ pub(crate) fn mcp_dispatch(root: &Path, registry: &Registry, req: &Value) -> (Op
             // what an earlier call left noted is not this one's
             budget::noted();
             noted_no_place();
-            let reply = match mcp_call(root, registry, name, &args, flow_file) {
+            let reply = match mcp_call(root, registry, name, &args, flow_file, incoming) {
                 Ok(result) => ok(result),
                 Err(e) => failed(e),
             };
@@ -561,6 +578,8 @@ pub(crate) fn serve_mcp(mut request: tiny_http::Request, registry: &Registry, ro
         Ok(caller) => caller,
         Err((code, why)) => return respond(request, code, why, "text/plain"),
     };
+    // for a tool that reads, whose run names its caller's trace
+    let incoming = request_trace(&request);
     let body = match read_body(&mut request) {
         Ok(body) => body,
         Err(why) => return respond(request, 400, why, "text/plain"),
@@ -605,7 +624,7 @@ pub(crate) fn serve_mcp(mut request: tiny_http::Request, registry: &Registry, ro
                     return Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": why}}));
                 }
             }
-            let (reply, outcome) = mcp_dispatch(root, registry, call);
+            let (reply, outcome) = mcp_dispatch(root, registry, call, incoming.as_ref());
             if agent {
                 agent_trace(&mcp_named(call), outcome);
             }
