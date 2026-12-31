@@ -275,10 +275,8 @@ impl History<'_> {
         // the audit holds each record once, whatever was sent
         let audited = self.audited.borrow();
         for (n, (_, record)) in audited.iter().enumerate() {
-            let same = |other: &Value| {
-                let once = record["kind"] == "proposal-unknown" || record["write"] == other["write"];
-                other["kind"] == record["kind"] && once
-            };
+            // the sweep's, which names no write, is one for the action
+            let same = |other: &Value| other["kind"] == record["kind"] && other["write"] == record["write"];
             assert!(audited[..n].iter().all(|(_, other)| !same(other)), "{told}: {} twice", record["kind"]);
         }
         let held = |kind: &str, write: &Value| audited.iter().any(|(_, r)| r["kind"] == kind && r["write"] == *write);

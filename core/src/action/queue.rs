@@ -57,15 +57,17 @@ pub(crate) fn to_audit(js: &bus::JetStream, record: &Value) -> Result<(), String
 }
 
 /// The id a record of an action is audited under: of the write it names, so
-/// that one sent again is the same. An action expires, or is given up, once:
-/// of the instances that say so at the same time, the first is kept.
+/// that one sent again is the same. An action expires once, and is given up
+/// once by the sweep, whose record names no write: of the instances that say
+/// so at the same time, the first is kept.
 fn audited_as(record: &Value) -> String {
-    let kind = record["kind"].as_str().unwrap_or_default();
+    let text = |field: &str| record[field].as_str();
+    let kind = text("kind").unwrap_or_default();
     let of = match kind {
-        "proposal-expiring" | "proposal-expired" | "proposal-unknown" => "proposal",
-        _ => "write",
+        "proposal-expiring" | "proposal-expired" => text("proposal"),
+        _ => text("write").or(text("proposal")),
     };
-    format!("{}:{kind}", record[of].as_str().unwrap_or_default())
+    format!("{}:{kind}", of.unwrap_or_default())
 }
 
 struct Live<'a> {
@@ -483,6 +485,23 @@ pub(crate) fn shown(record: Value, bounds: &Bounds) -> Value {
         out["expires_at"] = json!(until);
     }
     out
+}
+
+/// What the preview of an action that waits or runs went by, each part whole,
+/// masked as the record keeps it: the card gives as much of it as it has room
+/// for. None once the action ended, which keeps its card.
+pub(crate) fn went_by(record: &Value) -> Option<serde_json::Map<String, Value>> {
+    let shown = record.get("shown").filter(|_| matches!(record["status"].as_str(), Some("pending" | "running")))?;
+    // from nothing, as `shown` is: a field to come is not in it
+    let parts = |list: &str, fields: &[&str]| -> Value {
+        let part = |held: &Value| -> Value {
+            fields.iter().filter_map(|&field| Some((field.to_string(), held.get(field)?.clone()))).collect()
+        };
+        shown[list].as_array().into_iter().flatten().map(part).collect()
+    };
+    let reads = parts("took", &["service", "args", "at", "answer", "failed", "seen", "held"]);
+    let files = parts("files", &["path", "sha256"]);
+    Some([("input", shown["input"].clone()), ("reads", reads), ("files", files)].map(|(k, v)| (k.to_string(), v)).into_iter().collect())
 }
 
 #[cfg(test)]

@@ -388,6 +388,22 @@ pub(crate) fn reconcile_one(root: &Path, id: &str) -> Result<Option<Value>, Stri
     Ok(read.map(|stored| reconcile(&store, &js, root, &proposals::bounds(), stored)))
 }
 
+/// One entry of the queue, as a page is shown it in the list, and beside it
+/// what the preview of an action that waits or runs went by, whole. None when
+/// the queue holds none of this id.
+pub(crate) fn proposal_whole(root: &Path, id: &str) -> Result<Option<Value>, String> {
+    if !proposals::an_id(id) {
+        return Ok(None);
+    }
+    let Some(record) = reconcile_one(root, id)? else { return Ok(None) };
+    let went_by = if record["kind"] == "action" { action::queue::went_by(&record) } else { None };
+    let mut entry = proposal_shown(record, &record::shown());
+    if let Some(entry) = entry.as_object_mut() {
+        entry.extend(went_by.unwrap_or_default());
+    }
+    Ok(Some(entry))
+}
+
 /// The queue of this runtime, and the bus it is on.
 pub(crate) fn open_queue() -> Result<(bus::Kv, bus::JetStream), String> {
     let url = vejas_connector::bus_url!();

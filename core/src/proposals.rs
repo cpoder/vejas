@@ -396,6 +396,12 @@ pub fn new_id(now: u64) -> String {
     format!("p-{now}-{}", random_hex())
 }
 
+/// Whether `id` can be the id of a record: a key of the bucket, of letters,
+/// digits, `-` and `_`.
+pub fn an_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 /// The id a transition's write carries (`transition_as`): an intent audited
 /// before the write names it, and the record it writes carries it.
 pub fn write_id() -> String {
@@ -823,6 +829,14 @@ pub(crate) mod tests {
         let ids: Vec<u64> = (0..64).map(|_| bits(&new_id(7))).collect();
         let close = ids.windows(2).filter(|pair| (pair[0] ^ pair[1]).count_ones() < 8).count();
         assert_eq!(close, 0, "{close} of 63 ids differ from the one before in fewer than 8 bits: counted, not random");
+    }
+
+    #[test]
+    fn an_id_names_one_key_and_no_other_does() {
+        assert!(an_id(&new_id(1)) && an_id("p-later-1") && an_id("p_1"));
+        for not in ["", "*", ">", "p-1.>", "p-1/approve", "p 1", "p-1%2e", "é"] {
+            assert!(!an_id(not), "{not:?}");
+        }
     }
 
     #[test]

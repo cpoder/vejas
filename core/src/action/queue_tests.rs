@@ -292,6 +292,53 @@ fn an_action_is_shown_from_nothing() {
 }
 
 #[test]
+fn what_an_action_went_by_is_given_whole_while_it_waits_or_runs() {
+    let rows: Vec<String> = (0..500).map(|n| format!("row {n}")).collect();
+    let took = json!([
+        {"service": "get", "args": {"id": 7}, "at": 100, "answer": {"status": 200, "body": rows}, "to_come": "Wk3marker"},
+        {"service": "get", "args": {"id": 8}, "at": 101, "failed": "no answer"},
+        {"seen": "k", "held": true},
+    ]);
+    let files: Vec<Value> = (0..60).map(|n| json!({"path": format!("services/{n}.vjs"), "sha256": "0".repeat(64)})).collect();
+    let mut record = json!({"id": "p-1-a", "kind": "action", "status": "pending", "tool": "t",
+        "shown": {"calls": null, "sends": [], "remembers": [], "input": {"ids": rows}, "took": took, "files": files},
+        "raw": {"input": "Wk3marker"}});
+    // the card cuts each of them
+    let card = card(&record["shown"]).text("action", "t");
+    assert!(!card.contains("row 499") && !card.contains("services/59.vjs"), "{card}");
+    for status in ["pending", "running"] {
+        record["status"] = json!(status);
+        let whole = went_by(&record).unwrap();
+        assert_eq!((&whole["input"], &whole["files"]), (&json!({"ids": rows}), &json!(files)));
+        assert_eq!(whole["reads"][0], json!({"service": "get", "args": {"id": 7}, "at": 100, "answer": {"status": 200, "body": rows}}));
+        assert_eq!((&whole["reads"][1], &whole["reads"][2]), (&took[1], &took[2]));
+        assert_eq!((whole["reads"].as_array().unwrap().len(), whole.len()), (3, 3));
+    }
+    for status in ["done", "failed", "rejected", "expired", "unknown", "of-a-later-release"] {
+        record["status"] = json!(status);
+        assert_eq!(went_by(&record), None, "{status}");
+    }
+    // the list, and so the agent's tool, gives none of it
+    record["status"] = json!("pending");
+    let listed = shown(record, &Bounds::default());
+    assert!(["input", "reads", "files"].iter().all(|part| listed.get(part).is_none()), "{listed}");
+}
+
+#[test]
+fn a_record_is_audited_under_the_id_of_what_it_says() {
+    let of = |kind: &str, write: Value| audited_as(&json!({"kind": kind, "proposal": "p-1-a", "write": write}));
+    for kind in ["proposal-running", "proposal-not-run", "proposal-done", "proposal-failed", "proposal-rejecting"] {
+        assert_eq!(of(kind, json!("w1")), format!("w1:{kind}"));
+    }
+    for kind in ["proposal-expiring", "proposal-expired"] {
+        assert_eq!((of(kind, json!("w1")), of(kind, json!("w2"))), (format!("p-1-a:{kind}"), format!("p-1-a:{kind}")));
+    }
+    // what a sweep says of an action, and what its run says after it
+    assert_eq!(of("proposal-unknown", Value::Null), "p-1-a:proposal-unknown");
+    assert_eq!(of("proposal-unknown", json!("w1")), "w1:proposal-unknown");
+}
+
+#[test]
 fn an_action_is_looked_at_when_its_time_has_come() {
     due().push(("p-due-past".into(), 1));
     due().push(("p-due-later".into(), u64::MAX));
