@@ -766,11 +766,7 @@ impl<'a> Hand<'a> {
         let preview = trace_preview(&msg.data);
         // what the message came with, which its dead letter keeps
         let kept = msg.envelope();
-        let (mut envelope, parts_not_sent) = match self.sends {
-            Sends::Body => (Envelope::default(), Vec::new()),
-            // what a flow set that this sink has no place for
-            Sends::Parts(parts) => (kept.sent_by(parts), kept.not_carried(parts)),
-        };
+        let (mut envelope, parts_not_sent) = self.sends.of(&kept);
         if !parts_not_sent.is_empty() && !said.not_sent {
             said.not_sent = true;
             eprintln!("[{name}] {}", not_sent_line(&parts_not_sent, subject));
@@ -1328,7 +1324,7 @@ fn not_sent_line(parts: &[&str], subject: &str) -> String {
     };
     let (verb, them) = if parts.len() == 1 { ("is", "it") } else { ("are", "them") };
     format!(
-        "{named} of the messages on {subject} {verb} not sent: this sink does not send {them} as its manifest stands (its OPTIONS names what it sends; OPTIONS = \"body\" sends the body alone, knowingly)"
+        "{named} of the messages on {subject} {verb} not sent: this sink does not send {them} as its manifest stands (its manifest names what it sends; OPTIONS = \"body\" there leaves {them} out knowingly)"
     )
 }
 
@@ -2978,7 +2974,7 @@ mod tests {
     fn one_part_is_not_sent_and_two_are() {
         assert_eq!(
             not_sent_line(&["key"], "vx.a"),
-            "the key of the messages on vx.a is not sent: this sink does not send it as its manifest stands (its OPTIONS names what it sends; OPTIONS = \"body\" sends the body alone, knowingly)"
+            "the key of the messages on vx.a is not sent: this sink does not send it as its manifest stands (its manifest names what it sends; OPTIONS = \"body\" there leaves it out knowingly)"
         );
         assert!(not_sent_line(&["key", "time"], "vx.a").starts_with("the key and the time of the messages on vx.a are not sent"));
         assert!(not_sent_line(&["key", "headers", "time"], "vx.a").starts_with("the key, the headers and the time of"));

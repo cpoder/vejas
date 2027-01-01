@@ -528,11 +528,13 @@ fn a_statement_takes_what_came_with_the_message_and_the_message_itself() {
 #[test]
 fn the_sink_sends_the_parts_that_its_statements_name() {
     let stand = Stand::new();
-    let sends = |sql: Value| Sink::of(&stand.ctx("sends", sql, json!({}))).unwrap().sends;
-    assert_eq!(sends(json!("insert into e values ({@body}, {@subject})")), Carries::NOTHING);
+    let sends = |sql: Value, more: Value| Sink::of(&stand.ctx("sends", sql, more)).unwrap().sends;
+    assert_eq!(sends(json!("insert into e values ({@body}, {@subject})"), json!({})), Sends::Parts(Carries::NOTHING));
     let both = json!(["insert into e values ({@key?})", "insert into f values ({@time})"]);
-    assert_eq!(sends(both), Carries { key: true, time: true, ..Carries::NOTHING });
-    assert_eq!(sends(json!("insert into e values ({@id})")), Carries { id: true, ..Carries::NOTHING });
+    let parts = Carries { key: true, time: true, ..Carries::NOTHING };
+    assert_eq!(sends(both.clone(), json!({})), Sends::Parts(parts));
+    assert_eq!(sends(both, json!({"OPTIONS": "body"})), Sends::Only(parts), "what it does not name is left out knowingly");
+    assert_eq!(sends(json!("insert into e values ({@id})"), json!({})), Sends::Parts(Carries { id: true, ..Carries::NOTHING }));
 }
 
 /// Nothing is run, and no message is used up by what is missing.
@@ -749,6 +751,7 @@ fn a_manifest_alone_is_checked() {
     };
     assert_eq!(check("SQL = \"insert into t values ({id}, {@key?}, {@body})\""), Ok(()));
     assert_eq!(check("SQL = \"select 1\"\nONCE = \"vejas_done\""), Ok(()));
+    assert_eq!(check("SQL = \"insert into t values ({@key})\"\nOPTIONS = \"body\""), Ok(()));
     assert_eq!(check("SQL = \"select 1\"\nONCE = \"Shop_1.vejas_done\""), Ok(()));
     for (lines, why) in [
         ("TIMEOUT_MS = 5", "SQL is needed"),
@@ -756,6 +759,7 @@ fn a_manifest_alone_is_checked() {
         ("SQL = \"commit\"", "SQL: commit: the sink opens the transaction of its messages, and ends it"),
         ("SQL = \"select 1\"\nHEALTH_URL = \"http://db/\"", "HEALTH_URL is no setting of sql-out"),
         ("SQL = \"select 1\"\nROWS_MAX = 5", "ROWS_MAX is no setting of sql-out"),
+        ("SQL = \"select 1\"\nOPTIONS = \"key\"", "OPTIONS"),
         ("SQL = \"select 1\"\nONCE = \"\"", "ONCE is the name of a table"),
         ("SQL = \"select 1\"\nONCE = \"a.b.c\"", "ONCE is the name of a table"),
         ("SQL = \"select 1\"\nONCE = \"a; drop\"", "ONCE is the name of a table"),

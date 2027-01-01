@@ -738,6 +738,7 @@ Neither asks for a signature.
 | `TLS` | true or false | `true` | false: everything goes in clear, for a server on this machine or a private network |
 | `SQL` | any value | needed | a statement, or a list of statements that are all done or none; {name} is a value of the message, and {@body} the message itself |
 | `ONCE` | a text |  | a table that keeps the name of each message that is written, in the same transaction: one that comes again is not written again |
+| `OPTIONS` | body |  | body: what a flow sets on a message and the SQL does not name is left out, knowingly |
 | `TIMEOUT_MS` | a whole number, 1 to 86400000 | `10000` | how long a transaction takes at most |
 | `CA` | a text |  | a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset |
 | `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |

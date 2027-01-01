@@ -7,6 +7,7 @@ mod http_in;
 mod http_out;
 /// What an http-out sink sends of the headers a flow set (ADR-0043, point 3).
 pub(crate) use http_out::Taken as HttpOutHeaders;
+pub(crate) use sql::out::parts_of as parts_of_sql;
 mod http_poll;
 mod lines;
 mod client_credentials;

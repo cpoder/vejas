@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 use vejas_connector::hold::HOLD;
-use vejas_connector::settings::{joined, needed, text, whole, Kind, Setting, DAY_MS};
+use vejas_connector::settings::{joined, needed, setting, text, whole, Kind, Setting, DAY_MS};
 use vejas_connector::{Carries, Envelope, Failed, Passed, Sends};
 
 use super::client::{self, Done, Place};
@@ -42,6 +42,11 @@ static SQL_OUT: LazyLock<Vec<Setting>> = LazyLock::new(|| {
             about: "a statement, or a list of statements that are all done or none; {name} is a value of the message, and {@body} the message itself",
         },
         text("ONCE", "a table that keeps the name of each message that is written, in the same transaction: one that comes again is not written again"),
+        setting(
+            "OPTIONS",
+            Kind::OneOf { among: &["body"], default: None },
+            "body: what a flow sets on a message and the SQL does not name is left out, knowingly",
+        ),
         whole("TIMEOUT_MS", 1, DAY_MS, TIMEOUT_MS, "how long a transaction takes at most"),
     ];
     // a database has no URL that says whether it is up
@@ -75,7 +80,7 @@ impl Driver for SqlOut {
         // what is missing there is found before a message is taken
         let reached = sink.start()?;
         eprintln!("[{}] sql-out {subject} -> {reached}", ctx.name);
-        ctx.consume_several(&subject, Sends::Parts(sink.sends), (sink.most(), MOST_BYTES), |each| {
+        ctx.consume_several(&subject, sink.sends, (sink.most(), MOST_BYTES), |each| {
             sink.write(each.iter().map(|one| sink.read(one.data, one.envelope, one.subject, || one.name())))
         })
     }
@@ -105,6 +110,19 @@ pub(crate) fn written(name: &str, value: &Value) -> Result<(), String> {
         ("ONCE", Value::String(table)) => Once::of(table).map(drop),
         _ => Ok(()),
     }
+}
+
+/// What a message came with that the statements name: what the sink sends of it
+/// beside its body.
+fn parts(statements: &[Statement]) -> Carries {
+    let names = |name: &str| statements.iter().any(|one| one.takes(name));
+    Carries { key: names("@key"), headers: false, time: names("@time"), id: names("@id") }
+}
+
+/// The same for the `SQL` that a manifest writes. None when it cannot be read:
+/// its sink does not start.
+pub(crate) fn parts_of(sql: &Value) -> Option<Carries> {
+    statements(sql).ok().map(|(statements, _)| parts(&statements))
 }
 
 /// The table of `ONCE`.
@@ -191,7 +209,7 @@ struct Sink<'a> {
     once: Option<Once>,
     /// The first field of a message that they name.
     field: Option<String>,
-    sends: Carries,
+    sends: Sends,
     key: Key,
     /// The most messages of the next transaction: fewer after one that its
     /// time ended.
@@ -205,8 +223,8 @@ impl Sink<'_> {
         let (statements, list) = statements(&config.value("SQL").ok_or("SQL is needed")?)?;
         trust::refused(config, config.switch("TLS"), "TLS: with TLS = false")?;
         let field = statements.iter().flat_map(Statement::arguments).next().map(|(name, _)| name.to_string());
-        let names = |name: &str| statements.iter().any(|one| one.takes(name));
-        let sends = Carries { key: names("@key"), headers: false, time: names("@time"), id: names("@id") };
+        let parts = parts(&statements);
+        let sends = if ctx.body_alone() { Sends::Only(parts) } else { Sends::Parts(parts) };
         let key = transaction::key(config, &ctx.name);
         let once = config.str("ONCE").as_deref().map(Once::of).transpose()?;
         let isolating = statements.iter().take_while(|one| one.isolates()).count();
