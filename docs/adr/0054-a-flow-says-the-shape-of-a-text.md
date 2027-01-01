@@ -50,7 +50,15 @@ cannot send what it was given as said refuses it, and nothing leaves.
    `Content-Security-Policy: sandbox` that lets scripts run and keeps them from
    reading what the runtime serves.
 
-### Decided, not built
+4. **CSV.** `read_csv(text, model, options)` gives a row of the text as a
+   document, and `write_csv(rows, model, options)` gives the text; `read_csv`
+   without a model gives every column as a text. The reader is our own and
+   strict: it has to say the line of what it refuses, a quote left open and a
+   carriage return alone among them, which a lenient library would take and
+   turn into wrong rows. It also refuses a line with another number of fields
+   than the first, a column that the file lacks or names twice, a cell that is
+   not of its kind, a file whose separator is no comma when the flow says none,
+   and, as it writes, a key that the model does not have.
 
 **One model, written in the flow, reads and writes.** A model is a document
 literal that says what a text holds: the names, their order, what is a list,
@@ -59,17 +67,21 @@ and the kind of each value (`string`, `number`, `integer`, `boolean`), as
 part is null, a list without items is empty. What is written has the model's
 order, since a receiver checks it.
 
-CSV comes first (`read_csv`, `write_csv`), XML next (`read_xml`, `write_xml`).
-A document type (`<!DOCTYPE`) is not read. There is no XSD, no XSLT and no
-XPath.
+It is built for CSV, whose model holds columns only, and where a column of the
+model that the file lacks is refused.
+
+### Decided, not built
+
+XML comes next (`read_xml`, `write_xml`), by the same model. A document type
+(`<!DOCTYPE`) is not read. There is no XSD, no XSLT and no XPath.
 
 ## Consequences
 
 - A wrong encoding or a file that changed its columns is a failed run with its
   reason, and a dead letter, where a guess would have sent wrong values on.
-- The author writes more: the `Content-Type`, the encoding, later the model.
-- A CSV or an XML is still text to a flow until the model is built: `split`,
-  `slice` and `replace` work on it, and `split` does not read quotes.
+- The author writes more: the `Content-Type`, the encoding, the model.
+- An XML is still text to a flow until it is read by a model: `split`, `slice`
+  and `replace` work on it.
 - An encoding outside the list needs a new release.
 - A body is a value of the run, so it fits a message: a file larger than that
   is not covered here.

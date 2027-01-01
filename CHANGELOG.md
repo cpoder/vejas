@@ -50,6 +50,14 @@ is `0`, minor versions may carry breaking changes — they are called out here.
     a byte or a character that an encoding does not have, and a third part of
     `respond` outside an `api` flow.
   See [Texts that are not JSON](https://vejas.dev/docs/guides/files-and-documents.html).
+- **A flow reads and writes a CSV** (ADR-0054). `read_csv(text)` gives a list of
+  documents, one a row, with every value a text. `read_csv(text, model)` gives
+  the columns of the model, each a `string`, a `number`, an `integer` or a
+  `boolean`, and `write_csv(rows, model)` writes the text, in the model's order.
+  Both take `{separator: ";", header: false}` after the model. What does not
+  hold is refused with its line or its row: lines of unequal width, a quote left
+  open, a carriage return alone, a column that the file lacks, a cell that is
+  not of its kind, and a key of a row that the model does not have.
 - **`received()`: when the message, the request or the call arrived** (ADR-0053),
   an instant such as `2027-01-01T00:39:12.123Z`. A flow writes "received at" or
   "due in 15 minutes" and gives the same at each run: a bus message has the time
