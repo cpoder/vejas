@@ -170,6 +170,20 @@ pub(crate) fn remove(folder: &Folder, name: &str, id: &str) -> Result<(), String
     removed(answers.first().ok_or_else(|| "the servers have not answered".to_string())?)
 }
 
+/// Ask each of `streams` to take the machine `name` from its copies: the
+/// servers make that copy again on another one. Every stream is asked, and the
+/// error is the first that was refused. Without headers, as [`remove`].
+pub(crate) fn take_from(folder: &Folder, name: &str, streams: &[String]) -> Result<(), String> {
+    let bus = connect(folder, &folder.servers, "vejas", &folder.cluster.passwords.vejas).map_err(|_| "no server answers".to_string())?;
+    let mut refused = Ok(());
+    for stream in streams {
+        let answers = each(&bus, &format!("$JS.API.STREAM.PEER.REMOVE.{stream}"), json!({"peer": name}), |all| !all.is_empty());
+        let answered = answers.first().ok_or_else(|| "the bus has not answered".to_string()).and_then(removed);
+        refused = refused.and(answered.map_err(|why| format!("{stream}: {why}")));
+    }
+    refused
+}
+
 /// What the leader of the servers answered. One that is not a member is
 /// forgotten already.
 fn removed(answer: &Value) -> Result<(), String> {

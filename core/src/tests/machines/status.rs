@@ -293,6 +293,40 @@ fn a_machine_that_is_lost_can_be_forgotten_once_three_others_are_up() {
     assert_eq!(leaving(&unheard, "m3", None), can);
 }
 
+/// A leader that dies while it removes a machine leaves the streams naming it.
+#[test]
+fn a_stream_that_names_a_machine_no_longer_counted_is_asked_once_it_is_led_and_current() {
+    // the servers count m3 no more; `alter` changes a stream as its servers tell it
+    let of = |alter: &dyn Fn(&str, &mut Value)| {
+        let mut all = with_a_fourth(Some(true));
+        change(&mut all, |_, stream, group| match stream {
+            Some(stream) => alter(stream, group),
+            None => {
+                if let Some(others) = group["replicas"].as_array_mut() {
+                    others.retain(|peer| peer["name"] != "m3");
+                }
+            }
+        });
+        leaving(&all, "m3", None)
+    };
+    let asked = |names: &[&str]| Leaving::Named(names.iter().map(|name| name.to_string()).collect());
+    assert_eq!(of(&|_, _| {}), asked(FOUR));
+    let without_a_leader = |stream: &str, group: &mut Value| {
+        if stream == "ORDERS" {
+            group["cluster"]["leader"] = Value::Null;
+        }
+    };
+    assert_eq!(of(&without_a_leader), asked(&FOUR[..3]));
+    let waits = "INVOICES still names m3, and no copy leads it or one of its copies is late: ask again in a few seconds";
+    assert_eq!(of(&|_, group| group["cluster"]["leader"] = Value::Null), Leaving::Not(waits.into()));
+    let late = |_: &str, group: &mut Value| {
+        for peer in group["cluster"]["replicas"].as_array_mut().unwrap() {
+            peer["current"] = false.into();
+        }
+    };
+    assert_eq!(of(&late), Leaving::Not(waits.into()));
+}
+
 /// Each copy that only the lost machine could complete keeps it, and so does
 /// each sign that it is there.
 #[test]
@@ -336,12 +370,6 @@ fn a_machine_is_not_forgotten_while_it_can_be_needed() {
     let just = "m3 was heard 2 s ago: ask again in a few seconds. If it is to go, there first: `docker compose down`";
     assert_eq!(heard(2_000_000_000), not(just));
     assert_eq!(heard(5_000_000_000), Leaving::Can("LuIoXmBr".into()));
-    let no_more = |_: &str, meta: &mut Value| {
-        if let Some(others) = meta["replicas"].as_array_mut() {
-            others.retain(|peer| peer["name"] != "m3");
-        }
-    };
-    assert_eq!(of(false, &no_more), not("the servers do not count m3 any more, and still name it for a copy: ask again in a few seconds"));
     // its successor is among them first, with all that they decided
     for counts in [None, Some(false)] {
         assert_eq!(leaving(&with_a_fourth(counts), "m3", Some("m4")), not("the servers do not count m4 yet"));

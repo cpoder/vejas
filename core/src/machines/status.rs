@@ -2,6 +2,7 @@
 //! [`Seen::said`] what a person reads of it: one sentence, a line a machine,
 //! what to do. Nothing here asks: that is `asking.rs`.
 
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -43,6 +44,9 @@ pub(crate) struct Seen {
     /// The streams and the consumers that no machine that is up has a copy of;
     /// None when the bus did not give the list.
     pub(crate) hidden: Option<Vec<String>>,
+    /// A stream, and a machine that its copies or those of one of its
+    /// consumers name.
+    named: BTreeSet<(String, String)>,
     /// Every server that is up has said what it keeps.
     complete: bool,
     /// How many copies `VEJAS_REPLICAS` asks for.
@@ -87,6 +91,9 @@ struct Member {
 pub(crate) enum Leaving {
     /// The servers can be asked to forget the one that they know by this id.
     Can(String),
+    /// The servers do not count it, and these streams still name it: each can
+    /// be asked to take it from its copies.
+    Named(Vec<String>),
     /// It cannot be now: why, and what to do.
     Not(String),
     /// It answers.
@@ -200,6 +207,7 @@ impl Seen {
             led: led(&answers.kept),
             kept,
             hidden,
+            named: named_of(&answers.kept),
             complete: all_said,
             asked,
         }
@@ -320,10 +328,8 @@ impl Seen {
         if self.twins().is_some() || self.counted == 0 || !self.led {
             return not(self.sentence());
         }
-        let Some(member) = self.members.iter().find(|member| member.name == name) else {
-            return not(format!("the servers do not count {name} any more, and still name it for a copy: ask again in a few seconds"));
-        };
-        if let Some(ago) = member.heard.filter(|ago| *ago < GONE_AFTER) {
+        let member = self.members.iter().find(|member| member.name == name);
+        if let Some(ago) = member.and_then(|member| member.heard).filter(|ago| *ago < GONE_AFTER) {
             return not(format!(
                 "{name} was heard {} ago: ask again in a few seconds. If it is to go, there first: `docker compose down`",
                 long(ago)
@@ -342,7 +348,8 @@ impl Seen {
                 if up == 1 { "is" } else { "are" }
             ));
         }
-        if let Some(first) = self.unsettled() {
+        // the streams that are to be asked one by one are looked at one by one
+        if let Some(first) = self.unsettled().filter(|_| member.is_some()) {
             return not(format!("{first}, and {name} may have it: ask again in a few seconds"));
         }
         let only: Vec<String> = self.hidden.iter().flatten().filter(|kept| !accepted(kept)).cloned().collect();
@@ -354,7 +361,30 @@ impl Seen {
                 named(&only)
             ));
         }
-        Leaving::Can(member.id.clone())
+        match member {
+            Some(member) => Leaving::Can(member.id.clone()),
+            None => self.still_named(name),
+        }
+    }
+
+    /// The servers forget a machine, then take it from every stream and
+    /// consumer. One that leads them and dies in between leaves them naming it,
+    /// and no other does the rest: each stream is asked. One that is late or
+    /// has no leader is waited for, and a stream whose only copy was on the
+    /// machine has none.
+    fn still_named(&self, name: &str) -> Leaving {
+        let settled = |stream: &str| {
+            self.streams().any(|kept| kept.stream == stream && !kept.on.is_empty() && kept.on.iter().all(|(_, current)| *current))
+        };
+        let named = self.named.iter().filter(|(_, machine)| machine == name).map(|(stream, _)| stream);
+        let ready: Vec<String> = named.clone().filter(|stream| settled(stream)).cloned().collect();
+        match named.into_iter().next() {
+            Some(_) if !ready.is_empty() => Leaving::Named(ready),
+            Some(first) => Leaving::Not(format!(
+                "{first} still names {name}, and no copy leads it or one of its copies is late: ask again in a few seconds"
+            )),
+            None => Leaving::Not(format!("the servers do not count {name} any more, and still name it: ask again in a few seconds")),
+        }
     }
 
     /// The names of all its machines, as a person reads them.
@@ -789,6 +819,21 @@ fn of_the_moment(consumer: &str) -> bool {
     consumer.len() == 8
         && consumer.chars().all(|c| c.is_ascii_alphanumeric())
         && consumer.chars().skip(1).any(|c| !c.is_ascii_lowercase())
+}
+
+/// Each stream with each machine that its copies, or those of one of its
+/// consumers, name.
+fn named_of(answers: &[Value]) -> BTreeSet<(String, String)> {
+    let accounts = answers.iter().flat_map(|answer| list(&answer["data"]["account_details"]));
+    let streams = accounts.filter(|account| account["name"] == ACCOUNT).flat_map(|account| list(&account["stream_detail"]));
+    let mut named = BTreeSet::new();
+    for stream in streams {
+        let groups = [stream].into_iter().chain(list(&stream["consumer_detail"]));
+        for peer in groups.flat_map(|kept| list(&kept["cluster"]["replicas"])) {
+            named.insert((stream["name"].as_str().unwrap_or_default().to_string(), name_of(peer)));
+        }
+    }
+    named
 }
 
 /// The other servers that one names: those of its own group, and those that

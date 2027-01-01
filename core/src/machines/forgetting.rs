@@ -46,8 +46,14 @@ pub(crate) fn step(folder: &Folder, name: &str, successor: Option<&str>, accepte
         Leaving::Unknown => Step::Forgotten,
         Leaving::Up => Step::Up,
         Leaving::Not(why) => Step::Waits(why),
-        Leaving::Can(id) => Step::Waits(asking::remove(folder, name, &id).err().unwrap_or_else(|| "the servers have not done it yet".into())),
+        Leaving::Can(id) => asked(asking::remove(folder, name, &id)),
+        Leaving::Named(streams) => asked(asking::take_from(folder, name, &streams)),
     }
+}
+
+/// What has been asked is not done before a look says so.
+fn asked(answer: Result<(), String>) -> Step {
+    Step::Waits(answer.err().unwrap_or_else(|| "the servers have not done it yet".into()))
 }
 
 impl Forget {
@@ -59,7 +65,7 @@ impl Forget {
         }
         let seen = asking::look(&folder).map_err(|quiet| quiet.said().trim_end().to_string())?;
         match seen.leaving(name, None, &accepted) {
-            Leaving::Can(_) => {}
+            Leaving::Can(_) | Leaving::Named(_) => {}
             Leaving::Not(why) => return Err(why),
             Leaving::Up => return Err(up(name)),
             Leaving::Unknown => return Err(format!("the bus knows no machine {name}, only {}", seen.names())),
