@@ -86,7 +86,7 @@ impl Join {
         let new = New::begin(&self.dir, &given)?;
         let write = || {
             files.write(&new)?;
-            for file in cluster.files_of(&me, &first.place.others, new.owner()?) {
+            for file in cluster.files_of(&me, &first.place.others, first.place.servers, new.owner()?) {
                 // that one came, with the images of the others
                 if file.path != CONTAINERS_FILE {
                     new.write(file.path, file.mode, file.text.as_bytes())?;
