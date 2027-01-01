@@ -189,6 +189,25 @@ respond 200, {id: id, status: "shipped"}
   friends fill the metadata). An operation lists the statuses that the flow's
   `respond`s write, and `default` where one is computed.
 
+## An answer that is not JSON
+
+`respond` takes a third part, the type of what it sends:
+
+```
+# flow: orders_export
+api "GET /orders.csv"
+
+respond 200, "id;total\r\nA-1;12\r\n", {type: "text/csv"}
+```
+
+The caller gets the text, in UTF-8, with `Content-Type: text/csv;
+charset=utf-8`. `{type: "application/pdf", base64: true}` sends the bytes of a
+base64, and under a JSON type (`application/problem+json`) the value is sent as
+JSON. `openapi.json` gives each route the types that its `respond`s write, where
+the type is a text of the file: a computed one is not described. A flow that
+takes a request that is not JSON reads `unreadable`
+([texts that are not JSON](files-and-documents.md)).
+
 ## Who may call
 
 `VEJAS_API_CLIENTS_FILE` names a JSON file of clients, each with keys and

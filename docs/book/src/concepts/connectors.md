@@ -505,6 +505,15 @@ Neither asks for a signature.
 
 ### `http-out`
 
+It posts each message as it is on the bus: the JSON of an emit, or the bytes
+that a source published. With `BODY = "text"` the message is a JSON string and
+the request holds its characters, in UTF-8; with `BODY = "base64"` it holds the
+bytes of that string's base64. `HEADERS` then says the `Content-Type`, and the
+unit does not start without it; with `BODY = "text"` a `charset` there that is
+not UTF-8 is refused. A message that says no such body never leaves: it is a
+dead letter at once, and those behind it go on
+([texts that are not JSON](../guides/files-and-documents.md)).
+
 | Setting | Value | Unless set | What it does |
 |---|---|---|---|
 | `SUBJECT` | a text | needed | what it consumes |
