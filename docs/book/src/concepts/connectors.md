@@ -269,6 +269,7 @@ its protocol has a place, and says where it has none:
 | `http-out` | no | request headers (the manifest's `HEADERS` win; a user and a password in the URL are sent as `Authorization`, each read without its percent escapes: `p%40ss` is `p@ss`; `Host`, `Content-Length`, `Expect` and the hop-by-hop headers never come from a message, nor one whose name reads as a credential unless `FORWARD_HEADERS` names it, and a header it leaves out is refused at load when a flow names it, else named on the hop and once on the log; a value that is not ASCII is a dead letter at once) | no | no |
 | `exec-sink` | `VEJAS_KEY` | `VEJAS_HEADERS`, a JSON doc | `VEJAS_TIME`, ms | `VEJAS_EMIT_ID` |
 | `mqtt-out`, `slack-out` | no | no | no | no |
+| `sql-out` | `{@key}` in its SQL | no | `{@time}` in its SQL | `{@id}` in its SQL |
 | AMQP (standalone) | the routing key, with `VEJAS_AMQP_KEY_ROUTES=1` on the exchange `VEJAS_AMQP_EXCHANGE` names, published as mandatory | application headers | `timestamp`, seconds, from 1970 | `message_id`, its SHA-256 past 255 bytes |
 | IBM MQ (standalone) | no | not yet: properties are not built | no | no |
 
@@ -730,6 +731,9 @@ Neither asks for a signature.
 | `HEALTH_URL` | a text |  | a URL asked before a try while the system is down: 2xx says that it is up |
 
 ### `sql-out`
+
+[Messages into a database](../guides/messages-to-a-database.md) shows how it is
+used.
 
 | Setting | Value | Unless set | What it does |
 |---|---|---|---|
