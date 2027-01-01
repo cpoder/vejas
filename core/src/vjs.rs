@@ -38,6 +38,8 @@ use vejas_connector::pull::subject_matches;
 use vejas_connector::subject;
 
 mod numbers;
+mod times;
+mod written;
 #[cfg(test)]
 mod acting_tests;
 pub(crate) mod tape;

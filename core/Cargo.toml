@@ -85,6 +85,10 @@ nix = { version = "0.31", default-features = false, features = ["signal", "resou
 # What the HTTP server (the vendored tiny_http) reports goes to the runtime's
 # log through it. In the tree already.
 log = "0.4"
+# The calendar and the time zones of a flow's functions on dates (ADR-0053),
+# with the zone database built into the program: the machine's is never read,
+# so that two instances give the same.
+jiff = { version = "1.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 
 [features]
 # Faults a test puts in a detect unit, where the environment says (`faults` in
