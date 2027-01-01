@@ -428,4 +428,4 @@ pub(crate) fn probe(service: &str, config: &Config) -> Result<String, String> {
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod live;
+mod live_tests;

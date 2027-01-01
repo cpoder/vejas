@@ -695,3 +695,25 @@ Neither asks for a signature.
 | `DELAY_MS` | a whole number, 1 to 86400000 | `1000` | the wait between two tries in hand, and before the first probe |
 | `PROBE_MAX_MS` | a whole number, 1 to 86400000 | `60000` | the longest wait between two probes (an hour at most is waited) |
 | `HEALTH_URL` | a text |  | a URL asked before a try while the system is down: 2xx says that it is up |
+
+### `sql-rpc`
+
+| Setting | Value | Unless set | What it does |
+|---|---|---|---|
+| `URL` | a text | needed | the database: postgres://host:port/database |
+| `USERNAME` | a text | needed | the role that logs in |
+| `PASSWORD` | a text |  | its password, given with secret() |
+| `TLS` | true or false | `true` | false: everything goes in clear, for a server on this machine or a private network |
+| `SQL` | any value | needed | a statement, or a list of statements run in one transaction; {name} is a value of the call |
+| `READS` | true or false | `false` | true: the transaction is read only, and a tool that only reads may call the service |
+| `ROWS_MAX` | a whole number, 1 to 100000 | `1000` | the most rows that a statement may give |
+| `TIMEOUT_MS` | a whole number, 1 to 86400000 | `10000` | how long a call takes at most |
+| `CONNECTIONS_MAX` | a whole number, 1 to 100 | `4` | the most connections open at once on an instance |
+| `CA` | a text |  | a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset |
+| `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
+| `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
+| `WHEN_DOWN` | hold or dead-letter | `hold` | what becomes of a message while the system is down |
+| `ATTEMPTS` | a whole number, 1 to 1000000 | `3` | the tries in hand, the first one included, before the unit says that it holds |
+| `DELAY_MS` | a whole number, 1 to 86400000 | `1000` | the wait between two tries in hand, and before the first probe |
+| `PROBE_MAX_MS` | a whole number, 1 to 86400000 | `60000` | the longest wait between two probes (an hour at most is waited) |
+| `HEALTH_URL` | a text |  | a URL asked before a try while the system is down: 2xx says that it is up |
