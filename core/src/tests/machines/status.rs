@@ -100,6 +100,7 @@ fn a_machine_that_is_left_alone_waits_for_a_second() {
         assert_eq!(sentence(&seen), "1 machine of 3 is up. Everything waits until two are.", "{said}");
         assert!(!said.contains("current"), "{said}");
         assert!(!said.contains("--in-place-of"), "a new machine needs every other: {said}");
+        assert!(!said.contains("cluster forget"), "without a leader nothing is forgotten: {said}");
         assert!(!seen.well());
     }
 }
@@ -229,6 +230,7 @@ fn a_machine_that_is_down_is_started_or_replaced_first() {
     for (answers, instead) in [(state!("alone-15s"), None), (state!("alone-restarted"), None), (state!("alone-15s"), Some("m2"))] {
         let why = place(answers, None, instead).unwrap_err();
         assert!(["m2 is gone", "m3 is gone too", "the bus knows no machine m2", "1 machine of 3 is up."].iter().any(|line| why.starts_with(line)), "{why}");
+        assert!(!why.contains("cluster forget"), "without a leader nothing is forgotten: {why}");
     }
     // this machine's own server, from another's answers
     let here = place(&without(state!("three"), "m1"), Some(FOUR), None).unwrap_err();
@@ -399,7 +401,7 @@ fn what_has_its_only_copy_on_a_lost_machine_is_named_first() {
     let mut all = with_a_fourth(Some(true));
     all["alone"] = "one5".into();
     let names = ["INVOICES", "KV_PRICES", "KV_STOCK", "LABELS", "ORDERS"];
-    let seen = seen(&all.to_string(), Some(&names));
+    let mut seen = seen(&all.to_string(), Some(&names));
     let only = ["LABELS".to_string(), "the consumer one5 of ORDERS".to_string()];
     assert_eq!(seen.hidden, Some(only.to_vec()), "a reader of the moment is not among them");
     let why = "LABELS and the consumer one5 of ORDERS have no copy on a machine that is up, and m3 may have the only one: \
@@ -410,9 +412,15 @@ fn what_has_its_only_copy_on_a_lost_machine_is_named_first() {
                If not, it begins again with nothing: `vejas-runtime cluster forget m3 --with-its-only-copies`";
     assert_eq!(seen.leaving("m3", None, &|kept| kept == only[1]), Leaving::Not(one.into()));
     assert_eq!(seen.leaving("m3", None, &|kept| only.iter().any(|said| said == kept)), Leaving::Can("LuIoXmBr".into()));
-    assert!(seen.said().contains("\nthe consumer one5 of ORDERS has no copy on a machine that is up: it waits.\n"), "{}", seen.said());
-    let moment = ["WsXly2qd", "6xjK3Z6w", "invoices", "Invoices", "one5", "flow_copy", "wsXly2qdZ"].map(of_the_moment);
-    assert_eq!(moment, [true, true, false, false, false, false, false]);
+    assert!(seen.said().contains("\nThe consumer one5 of ORDERS has no copy on a machine that is up: it waits.\n"), "{}", seen.said());
+    seen.hidden = Some(vec![only[1].clone()]);
+    assert!(seen.said().starts_with("3 machines of 4 are up. The consumer one5 of ORDERS waits for one that is not. "), "{}", seen.said());
+    for name in ["WsXly2qd", "6xjK3Z6w", "7ZglBsze_1", "YQVVaKqU_12"] {
+        assert!(of_the_moment(name), "{name}");
+    }
+    for name in ["invoices", "Invoices", "one5", "flow_copy", "wsXly2qdZ", "invoices_1", "7ZglBsze_", "7ZglBsze_x1", "one5_1"] {
+        assert!(!of_the_moment(name), "{name}");
+    }
 }
 
 /// An empty machine has a vote: it comes once the others have everything.
@@ -527,17 +535,26 @@ fn what_another_loss_costs_is_said_while_a_machine_is_gone() {
             });
         }
     });
-    assert_eq!(sentence(&five(&all.to_string())), "4 machines of 5 are up. Another one can stop.");
+    let mut seen = five(&all.to_string());
+    assert_eq!(sentence(&seen), "4 machines of 5 are up. Another one can stop.");
+    // a stream of one copy has a line of its own
+    (seen.kept[0].copies, seen.kept[0].have) = (1, BTreeSet::from(["m1".to_string()]));
+    assert_eq!(sentence(&seen), "4 machines of 5 are up. Another one can stop.");
+    // the third copy is on a machine that is no longer counted: m2 has nothing of it
+    let mut seen = five(state!("five-one-gone"));
+    for kept in seen.kept.iter_mut().filter(|kept| kept.have.contains("m2")) {
+        kept.have.remove("m2");
+        kept.have.insert("m9".into());
+    }
+    assert_eq!(sentence(&seen), "4 machines of 5 are up. Some streams wait if another one stops.");
 }
 
 #[test]
 fn what_waits_for_two_machines_that_are_gone_is_told_apart_from_an_election() {
-    let seen = five(state!("five-two-gone"));
+    let mut seen = five(state!("five-two-gone"));
     let said = seen.said();
-    assert_eq!(
-        sentence(&seen),
-        format!("3 machines of 5 are up. {FOUR_OF_FIVE} wait for one that is not. If another one stops, everything waits.")
-    );
+    let waits = format!("3 machines of 5 are up. {FOUR_OF_FIVE} wait for one that is not. If another one stops, everything waits.");
+    assert_eq!(sentence(&seen), waits);
     assert!(said.contains(&format!("\n{FOUR_OF_FIVE}: two of their three copies are on m2 and m3, which are gone.\n")), "{said}");
     assert!(!said.contains("No copy leads") && !said.contains("current"), "{said}");
     for name in ["m2", "m3"] {
@@ -550,6 +567,9 @@ fn what_waits_for_two_machines_that_are_gone_is_told_apart_from_an_election() {
         assert_eq!(refusal(&seen, name), why);
     }
     // the consumer goes with its stream, which is not named twice
+    let none = seen.hidden.replace(vec![consumer_named("one5", "VEJAS")]);
+    assert_eq!(sentence(&seen), waits);
+    seen.hidden = none;
     let told = seen.waits_for("m2");
     assert_eq!(told, ["KV_VEJAS_PROPOSALS", "KV_VEJAS_VERSIONS", "VEJAS", "VEJAS_TRACES"]);
     let accepted = |kept: &str| told.iter().any(|said| said == kept);
@@ -585,6 +605,12 @@ fn a_group_that_is_choosing_its_leader_is_waited_for() {
     assert!(seen.said().contains("\nNo copy leads VEJAS: ask again in a few seconds.\n"), "{}", seen.said());
     assert!(!seen.said().contains("copies are on"), "{}", seen.said());
     assert!(seen.waits_for("m2").is_empty());
+    // what a copy leads waits for nobody, however few of them are known to be there
+    let mut led = five(state!("five-one-gone"));
+    for kept in &mut led.kept {
+        (kept.copies, kept.have) = (5, BTreeSet::from(["m1".to_string(), "m2".to_string()]));
+    }
+    assert!(led.waiting().is_empty());
 }
 
 /// Five copies of each stream on five machines: with two gone the streams are
@@ -622,6 +648,15 @@ fn fewer_machines_than_copies_forget_one_of_two_that_are_gone() {
     let seen = five_copies(state!("five-one-gone"));
     assert!(refusal(&seen, "m2").starts_with(five_first));
     assert!(seen.said().contains("--in-place-of m2") && !seen.said().contains("cluster forget"), "{}", seen.said());
+    // one is enough here, and two are to come where a second one was lost
+    assert_eq!(seen.short_of("m2", "m6"), None);
+    let mut two = five_copies(state!("five-one-forgotten"));
+    assert_eq!(
+        two.short_of("m3", "m6").unwrap(),
+        "m3 is forgotten once five machines are up, one for each copy of a stream, and with m6 there are four: invite the next one in the same way."
+    );
+    two.kept.iter_mut().for_each(|kept| kept.copies = 3);
+    assert_eq!(two.short_of("m3", "m6"), None);
     // so does one of a cluster that is to make five copies of what comes next
     let mut seen = five(state!("five-one-gone"));
     seen.asked = 5;

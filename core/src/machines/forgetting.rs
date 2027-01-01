@@ -87,8 +87,14 @@ impl Forget {
             }
             thread::sleep(Duration::from_secs(1));
         }
-        Err(format!("{name} is not forgotten after {} s: {last}. `vejas-runtime cluster status` says how the others are", WITHIN.as_secs()))
+        Err(late(name, &last))
     }
+}
+
+/// What is said when the time is over, with the last reason.
+fn late(name: &str, last: &str) -> String {
+    let last = last.trim_end_matches('.');
+    format!("{name} is not forgotten after {} s: {last}. `vejas-runtime cluster status` says how the others are", WITHIN.as_secs())
 }
 
 fn up(name: &str) -> String {

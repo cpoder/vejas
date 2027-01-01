@@ -19,7 +19,7 @@ use super::folder::{image, CONTAINERS_FILE};
 use super::forgetting::{self, Step};
 use super::here;
 use super::invitation::Invitation;
-use super::status::Runtime;
+use super::status::{begun, Runtime};
 
 /// How long a new machine can be silent before it has every file: as long as it
 /// asks again for one answer.
@@ -70,10 +70,13 @@ impl Invite {
         let heard = bus.subscribe(&invitation.subject())?;
         let sys = asking::connect(&folder, &own, "sys", &passwords.sys).map_err(quiet)?;
 
-        let instead = self.instead.as_deref();
-        let waits = instead.map(|lost| seen.waits_for(lost)).unwrap_or_default();
-        let only = seen.hidden.unwrap_or_default();
-        print!("{}", said(&place, instead, &only, &waits, &invitation, image(&images), self.within));
+        let lost = self.instead.as_deref().map(|name| Lost {
+            name,
+            waits: seen.waits_for(name),
+            only: seen.hidden.clone().unwrap_or_default(),
+            short: seen.short_of(name, &place.name),
+        });
+        print!("{}", said(&place, lost.as_ref(), &invitation, image(&images), self.within));
         let size = counted(sent.files, sent.bytes);
         drop(sent);
         let read = || files::read(&self.dir);
@@ -82,14 +85,26 @@ impl Invite {
         let address = serving.guest()?;
         serving.gives(address)?;
         serving.comes(&sys, address, &folder)?;
-        if let Some(lost) = instead {
-            serving.replaces(lost, &[only, waits].concat(), &folder)?;
+        // with too few machines up, no wait ends it: another invitation does
+        if let Some(Lost { name, only, waits, short: None }) = lost {
+            serving.replaces(name, &[only, waits].concat(), &folder)?;
         }
         serving.starts(address, &folder)?;
         println!();
         asking::status(&self.dir)?;
         Ok(0)
     }
+}
+
+/// The machine that the new one replaces. Of the streams and the consumers:
+struct Lost<'a> {
+    name: &'a str,
+    /// what had its only copy there,
+    only: Vec<String>,
+    /// and what waits for it.
+    waits: Vec<String>,
+    /// Why it is not forgotten yet once the new machine is there.
+    short: Option<String>,
 }
 
 /// An invitation that waits on the bus for its machine.
@@ -265,29 +280,29 @@ fn stays(lost: &str) -> String {
 }
 
 /// What is printed once the invitation waits: the line that a person copies, in
-/// its two forms, and what it is worth. Of the streams and the consumers, `only`
-/// is what had its only copy on the machine that is replaced, and `waits` what
-/// waits for it.
-fn said(place: &Place, instead: Option<&str>, only: &[String], waits: &[String], invitation: &Invitation, image: &str, within: Duration) -> String {
+/// its two forms, and what it is worth.
+fn said(place: &Place, lost: Option<&Lost>, invitation: &Invitation, image: &str, within: Duration) -> String {
     let (name, word) = (&place.name, invitation.word());
     let mut lines = String::new();
-    let lost = instead.unwrap_or_default();
-    for kept in only.iter().filter(|_| instead.is_some()) {
-        lines += &format!(
-            "{kept} had its only copy on {lost}: once {lost} is forgotten, it begins again with nothing. \
-             If the disk of {lost} can be read, start {lost} again instead.\n"
-        );
+    let mut who = format!("The new machine will be {name}.");
+    if let Some(Lost { name: lost, only, waits, short }) = lost {
+        for kept in only {
+            lines += &begun(format!(
+                "{kept} had its only copy on {lost}: once {lost} is forgotten, it begins again with nothing. \
+                 If the disk of {lost} can be read, start {lost} again instead.\n"
+            ));
+        }
+        for kept in waits {
+            lines += &begun(format!(
+                "{kept} waits for {lost}: once {lost} is forgotten it goes on from the copies that are left, which may lack its last \
+                 messages. If the disk of {lost} can be read, start {lost} again instead.\n"
+            ));
+        }
+        who = match short {
+            None => format!("The new machine will be {name}, in the place of {lost}: {lost} is forgotten once {name} is there."),
+            Some(short) => format!("{who} {short}"),
+        };
     }
-    for kept in waits.iter().filter(|_| instead.is_some()) {
-        lines += &format!(
-            "{kept} waits for {lost}: once {lost} is forgotten it goes on from the copies that are left, which may lack its last \
-             messages. If the disk of {lost} can be read, start {lost} again instead.\n"
-        );
-    }
-    let who = match instead {
-        Some(lost) => format!("The new machine will be {name}, in the place of {lost}: {lost} is forgotten once {name} is there."),
-        None => format!("The new machine will be {name}."),
-    };
     lines
         + &format!(
             "{who} On the new machine, in the folder that will be its own:\n\n  \

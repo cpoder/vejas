@@ -395,11 +395,11 @@ impl Seen {
         let mut at_stake = Vec::new();
         if !only.is_empty() {
             let (has, it) = if only.len() == 1 { ("has", "it begins") } else { ("have", "they begin") };
-            at_stake.push(format!(
+            at_stake.push(begun(format!(
                 "{} {has} no copy on a machine that is up, and {name} may have the only one: if its disk can be read, start {name} again. \
                  If not, {it} again with nothing: `vejas-runtime cluster forget {name} --with-its-only-copies`",
                 named(&only)
-            ));
+            )));
         }
         for waiting in self.waiting().iter().filter(|waiting| waiting.lost.iter().any(|lost| lost == name)) {
             let names: Vec<String> = waiting.names.iter().filter(|kept| !accepted(kept)).cloned().collect();
@@ -414,14 +414,14 @@ impl Seen {
                 1 => ("has", "it again".to_string(), "it is"),
                 gone => ("have", format!("{} of them again", word(waiting.back as usize)), if gone == 2 { "both are" } else { "all are" }),
             };
-            at_stake.push(format!(
+            at_stake.push(begun(format!(
                 "{} {wait} for {}, which {have} {} of {its} {} copies: start {again}. If {lost} lost, {it} on from the copies \
                  that are left, and what those lack is lost: `vejas-runtime cluster forget {name} --with-its-only-copies`",
                 counted(&names),
                 listed(&waiting.lost, "or"),
                 word(waiting.lost.len()),
                 word(waiting.copies as usize)
-            ));
+            )));
         }
         if !at_stake.is_empty() {
             return not(at_stake.join("\n"));
@@ -457,6 +457,20 @@ impl Seen {
     /// The names of all its machines, as a person reads them.
     pub(crate) fn names(&self) -> String {
         named(&self.machines.iter().map(|machine| machine.name.clone()).collect::<Vec<_>>())
+    }
+
+    /// Why the machine `lost` is not forgotten yet once `new` is there: with it,
+    /// fewer machines are up than a stream has copies.
+    pub(crate) fn short_of(&self, lost: &str, new: &str) -> Option<String> {
+        let (up, enough) = (self.up().len() + 1, self.enough());
+        (up < enough).then(|| {
+            format!(
+                "{lost} is forgotten once {} machines are up, one for each copy of a stream, and with {new} there are {}: \
+                 invite the next one in the same way.",
+                word(enough),
+                word(up)
+            )
+        })
     }
 
     /// How many machines are to be up when one is forgotten: as many as there
@@ -614,7 +628,7 @@ impl Seen {
         if up < total {
             let spare = if up == needed { "If another one stops, everything waits.".into() } else { self.spare() };
             let runtimes = self.runtimes().map(|(who, state)| format!(" The {who} {state}.")).unwrap_or_default();
-            return format!("{count} {waits}{spare}{runtimes}");
+            return format!("{count} {}{spare}{runtimes}", begun(waits));
         }
         if !hidden.is_empty() {
             return format!("{total} machines are up, but {}.", waits.trim_end_matches([' ', '.']));
@@ -793,18 +807,18 @@ impl Seen {
         for Waiting { names, lost, copies, .. } in self.waiting() {
             let its = if names.len() == 1 { "its" } else { "their" };
             let are = if lost.len() == 1 { "is" } else { "are" };
-            lines.push(format!(
+            lines.push(begun(format!(
                 "{}: {} of {its} {} copies {are} on {}, which {are} gone.",
                 counted(&names),
                 word(lost.len()),
                 word(copies as usize),
                 named(&lost)
-            ));
+            )));
         }
         match &self.hidden {
             Some(hidden) => {
                 for name in hidden {
-                    lines.push(format!("{name} has no copy on a machine that is up: it waits."));
+                    lines.push(begun(format!("{name} has no copy on a machine that is up: it waits.")));
                 }
             }
             None => lines.push("The bus did not give the list of its streams: ask again.".into()),
@@ -999,14 +1013,24 @@ fn consumer_named(consumer: &str, stream: &str) -> String {
     format!("the consumer {consumer} of {stream}")
 }
 
+/// A sentence that begins with a consumer has its capital. One that begins with
+/// a stream has the name as it is.
+pub(crate) fn begun(sentence: String) -> String {
+    match sentence.strip_prefix("the consumer ") {
+        Some(rest) => format!("The consumer {rest}"),
+        None => sentence,
+    }
+}
+
 /// Whether a consumer has a name of the server's making, eight letters and
-/// digits: a reader of the moment, which is made again elsewhere. The bus gives
-/// the names of the consumers of a machine that is gone, and nothing else of
-/// them.
+/// digits: a reader of the moment, which is made again elsewhere. Its client
+/// makes it again under the same name with a number, `_1`, then `_2`. The bus
+/// gives the names of the consumers of a machine that is gone, and nothing else
+/// of them.
 fn of_the_moment(consumer: &str) -> bool {
-    consumer.len() == 8
-        && consumer.chars().all(|c| c.is_ascii_alphanumeric())
-        && consumer.chars().skip(1).any(|c| !c.is_ascii_lowercase())
+    let numbered = consumer.split_once('_').filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let made = numbered.map_or(consumer, |(made, _)| made);
+    made.len() == 8 && made.chars().all(|c| c.is_ascii_alphanumeric()) && made.chars().skip(1).any(|c| !c.is_ascii_lowercase())
 }
 
 /// Each stream with each machine that its copies, or those of one of its

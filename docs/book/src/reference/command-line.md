@@ -205,6 +205,10 @@ stored, and nobody can tell from the machines that are left what that was. The
 second needs no option once `status` no longer names a stream that waits for `m3`.
 Then invite two new machines.
 
+Streams of five copies go on: the three that are left are a majority. Forget one of
+the two machines, then invite two new ones, one after the other, each of them
+`--in-place-of` the other lost machine: it is forgotten once five machines are up.
+
 **Never lower the number of copies of a stream that no copy leads**
 (`num_replicas`): the servers delete the copy that is left, with its messages.
 
