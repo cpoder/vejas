@@ -109,7 +109,7 @@ pub fn bound_as(oid: u32, value: &Value, name: &str) -> Result<Option<String>, S
         (_, value) if oid == BYTEA => {
             let bytes = value.as_str().and_then(|text| STANDARD.decode(text).ok());
             let bytes = bytes.ok_or_else(|| format!("{{{name}}} is no base64: a bytea takes the base64 of its bytes"))?;
-            bytes.iter().fold(String::from("\\x"), |hex, byte| hex + &format!("{byte:02x}"))
+            hex(&bytes)
         }
         (_, Value::String(text)) if oid == TIMESTAMP && zoned(text) => {
             return Err(format!(
@@ -122,6 +122,18 @@ pub fn bound_as(oid: u32, value: &Value, name: &str) -> Result<Option<String>, S
         (_, other) => other.to_string(),
     };
     Ok(Some(text))
+}
+
+/// `bytes` as a bytea is written: `\x` and two digits for each byte.
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(2 + 2 * bytes.len());
+    out.push_str("\\x");
+    for &byte in bytes {
+        out.push(DIGITS[usize::from(byte >> 4)] as char);
+        out.push(DIGITS[usize::from(byte & 15)] as char);
+    }
+    out
 }
 
 fn structured(oid: u32, what: &str, name: &str) -> String {

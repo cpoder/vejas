@@ -218,7 +218,7 @@ fn it_logs_in_with_scram_and_says_who_it_is() {
     assert!(connection.at_rest());
     drop(connection);
     let (startup, goodbye) = heard.recv().unwrap();
-    let expected = b"\x00\x03\x00\x00user\0play\0database\0play\0client_encoding\0UTF8\0DateStyle\0ISO\0TimeZone\0UTC\0application_name\0vejas:orders\0\0";
+    let expected = b"\x00\x03\x00\x00user\0play\0database\0play\0client_encoding\0UTF8\0DateStyle\0ISO\0TimeZone\0UTC\0standard_conforming_strings\0on\0application_name\0vejas:orders\0\0";
     assert_eq!(startup, expected);
     assert_eq!(goodbye, b'X');
 }
@@ -312,7 +312,7 @@ fn a_write_takes_one_round_trip() {
     let (kinds, texts) = heard.recv().unwrap();
     assert_eq!(kinds, "PBEPBEPBDEPBES");
     assert_eq!(texts[0], "begin");
-    assert_eq!(texts[1], "select set_config('statement_timeout', $1, true)");
+    assert_eq!(texts[1], "select set_config('statement_timeout', $1, true), set_config('extra_float_digits', '1', true)");
     assert_eq!(texts[3], "commit");
 }
 
@@ -418,6 +418,45 @@ fn a_read_gives_the_rows_it_may_and_says_that_there_are_more() {
     drop(connection);
     let (kinds, texts) = heard.recv().unwrap();
     assert_eq!((kinds.as_str(), texts[0].as_str()), ("PBEPBEPBDEPBES", "begin read only"));
+}
+
+#[test]
+fn an_answer_of_more_bytes_than_allowed_is_refused_and_nothing_is_written() {
+    // three rows of 7 bytes each
+    let read = |bytes_max| {
+        let (port, _heard) = serve(|mut peer| {
+            peer.trusts();
+            peer.batch();
+            peer.say(READ);
+            peer.until_gone();
+        });
+        let mut connection = Connection::open(&place(port), soon()).unwrap();
+        connection.bytes_max = bytes_max;
+        let work = [work("select g from generate_series(1, 5) g", true, 2)];
+        let done = connection.transaction(true, 5000, &work, soon());
+        (done, connection.at_rest())
+    };
+    let (done, rest) = read(21);
+    assert!(done.is_ok() && rest);
+    let (done, rest) = read(20);
+    let error = done.unwrap_err();
+    assert_eq!((error.kind, error.left, rest), (Kind::Fixed, false, true));
+    assert_eq!(error.why, "the answer is more than 20 bytes: select fewer rows or columns; nothing is written");
+
+    // a write that gives rows is rolled back
+    let (port, heard) = serve(|mut peer| {
+        peer.trusts();
+        peer.batch();
+        peer.say(RETURNED);
+        let second = peer.batch().1;
+        peer.say(ROLLED_BACK);
+        second
+    });
+    let mut connection = Connection::open(&place(port), soon()).unwrap();
+    connection.bytes_max = 3;
+    let error = connection.transaction(false, 5000, &returning(10), soon()).unwrap_err();
+    assert_eq!((error.kind, error.left), (Kind::Fixed, false));
+    assert_eq!(heard.recv().unwrap(), ["rollback"]);
 }
 
 #[test]
@@ -848,7 +887,7 @@ fn ended() -> TcpStream {
 /// A connection on which `answer` is what the server says.
 fn hearing(answer: &[u8]) -> Connection {
     let wire = Wire::given(ended(), answer.to_vec(), soon());
-    Connection { wire, at: "test:5432".into(), server: String::new(), broken: false }
+    Connection { wire, at: "test:5432".into(), server: String::new(), broken: false, bytes_max: 1 << 20 }
 }
 
 #[test]

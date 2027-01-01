@@ -23,19 +23,19 @@ fn each_name_is_a_parameter_and_a_path_written_twice_is_one() {
         ("select 1;", "select 1;"),
         ("select 1; -- done\n /* ; /* ; */ */ ", "select 1; -- done\n /* ; /* ; */ */ "),
         // what is quoted or commented is only text
-        ("select '{a}b', 'it''s {a}', '{1}', '{}', '{a,b}', 'x {a}'", ""),
-        ("select \"{a}\" from \"x\"\"{a}\"", ""),
+        ("select '{1}', '{}', '{a,b}', 'it''s {}'", ""),
+        ("select \"{1}\" from \"x\"\"{}\"", ""),
         ("select $$ {a} '{a}' ; $1 $$, $f_1$ $$ {a} $f_1$", ""),
-        ("select E'\\'{a} ;', e'\\\\', E''", ""),
+        ("select E'\\'{} ;', e'\\\\', E''", ""),
         // a text that goes on is read as its first part is
-        ("select E'a' -- x\n  '\\'{a}' , 1", ""),
+        ("select E'a' -- x\n  '\\'{}' , 1", ""),
         ("select 1 -- {a} ; '\n, 2 /* {a} /* ' */ ; */", ""),
         // a line ends at a carriage return too
         ("select 1 -- x\r, {a}", "select 1 -- x\r, $1"),
         // a `$` in an identifier opens nothing
         ("select a$$, é$$ from t -- $$", ""),
         ("select '\\', {a}", "select '\\', $1"),
-        ("select 'x' '{a} ', {a}", "select 'x' '{a} ', $1"),
+        ("select 'x' '{} ', {a}", "select 'x' '{} ', $1"),
         ("select xe'\\', {a}", "select xe'\\', $1"),
         ("select U&'\\', {a}", "select U&'\\', $1"),
         ("select 1 - -2, 4 / *x, {a}", "select 1 - -2, 4 / *x, $1"),
@@ -108,6 +108,62 @@ fn what_is_refused_says_why() {
     }
     assert_eq!(Statement::read("select {@other}", true).map(|s| s.text), Err(none("{@other}")));
     assert_eq!(Statement::read("select {@id.x}", true).map(|s| s.text), Err(none("{@id.x}")));
+}
+
+#[test]
+fn a_command_that_a_call_cannot_hold_is_refused_by_its_first_word() {
+    let refused = |sql: &str| Statement::read(sql, false).map(|s| s.text).unwrap_err();
+    let one = "one call is one transaction, which the service opens and ends";
+    for sql in [
+        "begin", "start transaction", "COMMIT", "end", "rollback to a", "abort", "savepoint a", "release a",
+        "prepare p as select 1", "prepare transaction 'a'", "execute p", "deallocate all", "declare c cursor for select 1",
+        "fetch c", "move c", "close c", "-- a\n /* b /* c */ */ commit;",
+    ] {
+        let first = sql.rsplit('/').next().unwrap().split_whitespace().next().unwrap();
+        let first = first.trim_end_matches(';').to_ascii_lowercase();
+        assert_eq!(refused(sql), format!("{first}: {one}"), "{sql}");
+    }
+    assert_eq!(
+        refused("copy t from stdin"),
+        "copy is not carried: use insert … select from jsonb_to_recordset({lines}::jsonb)"
+    );
+    for sql in ["listen a", "unlisten *", "discard all", "reset all", "set search_path = a", "SET session x = 1", "set"] {
+        let first = sql.split_whitespace().next().unwrap().to_ascii_lowercase();
+        let why = "it would last for the calls that come after on the same connection: write set local";
+        assert_eq!(refused(sql), format!("{first}: {why}"), "{sql}");
+    }
+    for sql in [
+        "set local x = 1", "set /* a */ LOCAL x = 1", "set transaction isolation level serializable",
+        "set constraints all deferred", "update t set a = 1", "(select 1)", "with a as (select 1) select * from a",
+        "lock table t", "select 'commit'", "insert into copy values (1)",
+    ] {
+        assert_eq!(read(sql).text, sql);
+    }
+}
+
+#[test]
+fn a_value_inside_quotes_is_refused_with_how_to_write_it() {
+    let refused = |sql: &str| Statement::read(sql, false).map(|s| s.text).unwrap_err();
+    for (sql, value, name, write) in [
+        ("select * from t where a like '%{q}%'", "{q}", "q", "'%' || {q} || '%'"),
+        ("select 'a ''b'' {o.id?}'", "{o.id?}", "o.id", "'a ''b'' ' || {o.id?}"),
+        ("select '{a}{b}'", "{a}", "a", "{a} || {b}"),
+        ("select E'x\\'{a}'", "{a}", "a", "E'x\\'' || {a}"),
+        ("select 'x'\n '-{a}'", "{a}", "a", "'-' || {a}"),
+    ] {
+        let why = format!("between quotes {value} is a text, and not the value of {name}: write {write}");
+        assert_eq!(refused(sql), why, "{sql}");
+    }
+    for sql in ["select * from \"{table}\"", "select \"a_{table}\" from t"] {
+        assert_eq!(refused(sql), "{table} is a value, and no name of a table or a column", "{sql}");
+    }
+    for sql in [
+        "select '{1,2}', '{\"a\": 1}', '{}', '\\d{3}', '{a b}', '{'",
+        "select $$ '%{q}%' \"{t}\" $$",
+        "select \"{1}\" from t",
+    ] {
+        assert_eq!(read(sql).text, sql);
+    }
 }
 
 #[test]
@@ -236,7 +292,7 @@ fn drawn_statements_are_read_as_they_were_built() {
             let before = format!("{}{}", if column > 0 { "," } else { "" }, gap(&mut draws));
             sql.push_str(&before);
             text.push_str(&before);
-            let quoted = ["{", "}", "{a}", " ", "''", "\\", "--", "/*", "*/", "$$", "$1", ";", "\"", "x", "é"];
+            let quoted = ["{", "}", "{ a}", " ", "''", "\\", "--", "/*", "*/", "$$", "$1", ";", "\"", "x y", "é"];
             let part = match draws.below(6) {
                 0 => {
                     let name = names[draws.below(names.len())];
@@ -252,7 +308,7 @@ fn drawn_statements_are_read_as_they_were_built() {
                 // `.` before the end: never a name alone
                 1 => format!("'{}.'", draws.pieces(&quoted)),
                 2 => {
-                    let escaped = ["{", "}", "{a}", "''", "\\'", "\\\\", "--", "/*", "$$", ";", "\"", "x"];
+                    let escaped = ["{", "}", "{ a}", "''", "\\'", "\\\\", "--", "/*", "$$", ";", "\"", "x y"];
                     let mut part = format!("{}'{}.'", draws.pick(&["e", "E"]), draws.pieces(&escaped));
                     if draws.below(3) == 0 {
                         let next = draws.pick(&["\n", " --'\n ", "\r\n"]);
@@ -271,7 +327,7 @@ fn drawn_statements_are_read_as_they_were_built() {
                     format!("{tag}{held}{tag}")
                 }
                 4 => {
-                    let inside = ["{a}", "'", "\"\"", "\\", "--", "/*", "$$", ";", "x"];
+                    let inside = ["{ a}", "'", "\"\"", "\\", "--", "/*", "$$", ";", "x y"];
                     format!("1 as \"{}.\"", draws.pieces(&inside))
                 }
                 _ => format!("1 as {}", draws.pick(&["a$", "x$$", "é$$", "e$x$", "E1"])),

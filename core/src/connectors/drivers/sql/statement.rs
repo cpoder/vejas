@@ -182,6 +182,75 @@ fn placeholder(text: &str, envelope: bool) -> Option<&str> {
     path(inner, envelope).map(|_| inner)
 }
 
+/// Where each `{name}` well written stands in the text between two quotes.
+fn braced(inside: &str, envelope: bool) -> Vec<(usize, usize)> {
+    let mut found: Vec<(usize, usize)> = Vec::new();
+    for (from, _) in inside.match_indices('{') {
+        let Some(to) = inside[from..].find('}').map(|at| from + at + 1) else { break };
+        if placeholder(&inside[from..to], envelope).is_some() {
+            found.push((from, to));
+        }
+    }
+    found
+}
+
+/// The quoted text `inside`, written with its values outside the quotes:
+/// `'%' || {q} || '%'`.
+fn concatenated(inside: &str, values: &[(usize, usize)], prefix: &str) -> String {
+    let (mut parts, mut at) = (Vec::new(), 0);
+    for &(from, to) in values {
+        if from > at {
+            parts.push(format!("{prefix}'{}'", &inside[at..from]));
+        }
+        parts.push(inside[from..to].to_string());
+        at = to;
+    }
+    if at < inside.len() {
+        parts.push(format!("{prefix}'{}'", &inside[at..]));
+    }
+    parts.join(" || ")
+}
+
+/// The words of a statement from its start, in lower case: blanks and comments
+/// are passed over, and what is no word ends them.
+fn words(sql: &str) -> impl Iterator<Item = String> + '_ {
+    let b = sql.as_bytes();
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        loop {
+            match b.get(i) {
+                Some(&c) if blank(c) => i += 1,
+                Some(b'-') if b.get(i + 1) == Some(&b'-') => i = line_end(b, i),
+                Some(b'/') if b.get(i + 1) == Some(&b'*') => i = comment_end(b, i),
+                Some(&c) if starts_word(c) => break,
+                _ => return None,
+            }
+        }
+        let from = i;
+        i = run(b, i, in_word);
+        Some(sql[from..i].to_ascii_lowercase())
+    })
+}
+
+/// Refused by its first word: what would end or begin the transaction that a
+/// call is, what the client does not carry, and what would last on the
+/// connection after the call.
+fn refused_command(sql: &str) -> Result<(), String> {
+    let mut words = words(sql);
+    let Some(first) = words.next() else { return Ok(()) };
+    let lasts = || Err(format!("{first}: it would last for the calls that come after on the same connection: write set local"));
+    match first.as_str() {
+        "begin" | "start" | "commit" | "end" | "rollback" | "abort" | "savepoint" | "release" | "prepare" | "execute"
+        | "deallocate" | "declare" | "fetch" | "move" | "close" => {
+            Err(format!("{first}: one call is one transaction, which the service opens and ends"))
+        }
+        "copy" => Err("copy is not carried: use insert … select from jsonb_to_recordset({lines}::jsonb)".into()),
+        "listen" | "unlisten" | "discard" | "reset" => lasts(),
+        "set" if !matches!(words.next().as_deref(), Some("local" | "transaction" | "constraints")) => lasts(),
+        _ => Ok(()),
+    }
+}
+
 impl Statement {
     /// Read the SQL of a manifest. With `envelope`, `{@id}`, `{@key}`,
     /// `{@time}` and `{@subject}` are names.
@@ -225,7 +294,16 @@ impl Statement {
                     continue;
                 }
                 b'\'' => out.quoted(sql, i, false, envelope)?,
-                b'"' => closed(b, i, false).unwrap_or(b.len()),
+                b'"' => {
+                    // not closed: the server says so
+                    let end = closed(b, i, false);
+                    let inside = end.map_or("", |end| &sql[i + 1..end - 1]);
+                    if let Some(&(from, to)) = braced(inside, envelope).first() {
+                        let value = &inside[from..to];
+                        return Err(format!("{value} is a value, and no name of a table or a column"));
+                    }
+                    end.unwrap_or(b.len())
+                }
                 b'$' if next.is_some_and(|c| c.is_ascii_digit()) => {
                     let end = run(b, i + 1, |c| c.is_ascii_digit());
                     let written = &sql[i..end];
@@ -259,12 +337,13 @@ impl Statement {
         if !said {
             return Err("the statement is empty".into());
         }
+        refused_command(sql)?;
         Ok(out)
     }
 
     /// Where the quoted text that starts at `i` ends, with what goes on it.
-    /// One that is a `{name}` and nothing else is refused: the server would
-    /// take it for the text, and the value would not be read.
+    /// One that holds a `{name}` is refused: the server would take it for the
+    /// text, and the value would not be read.
     fn quoted(&self, sql: &str, mut i: usize, backslash: bool, envelope: bool) -> Result<usize, String> {
         let b = sql.as_bytes();
         loop {
@@ -273,6 +352,16 @@ impl Statement {
             if let Some(name) = placeholder(inside, envelope) {
                 return Err(format!(
                     "between quotes this is a text, and not the value of {name}: write {inside} without the quotes"
+                ));
+            }
+            let within = braced(inside, envelope);
+            if let Some((from, to)) = within.first() {
+                let value = &inside[*from..*to];
+                let prefix = if backslash { "E" } else { "" };
+                return Err(format!(
+                    "between quotes {value} is a text, and not the value of {}: write {}",
+                    &value[1..value.len() - 1].trim_end_matches('?'),
+                    concatenated(inside, &within, prefix)
                 ));
             }
             match goes_on(b, end) {

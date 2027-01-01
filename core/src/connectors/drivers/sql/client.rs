@@ -13,6 +13,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::connectors::http_client::ANSWER_MAX;
 use crate::connectors::trust;
 use scram::Scram;
 use wire::Wire;
@@ -37,6 +38,8 @@ pub(crate) struct Connection {
     server: String,
     /// It does not answer as it should: it is not used again.
     broken: bool,
+    /// The most bytes of rows that a transaction may be answered with.
+    pub(crate) bytes_max: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -356,6 +359,8 @@ struct Got {
     tag: Option<String>,
     /// A value or a name is not UTF-8.
     garbled: bool,
+    /// Its rows are more bytes than an answer may hold.
+    large: bool,
 }
 
 /// How the answers to a pipeline ended.
@@ -395,7 +400,7 @@ impl Connection {
                 other => return Err(failed(wrong_kind(other))),
             }
         }
-        let mut connection = Connection { wire, at: at.clone(), server: String::new(), broken: true };
+        let mut connection = Connection { wire, at: at.clone(), server: String::new(), broken: true, bytes_max: ANSWER_MAX };
         connection.log_in(place)?;
         connection.broken = false;
         Ok(connection)
@@ -415,6 +420,9 @@ impl Connection {
             ("client_encoding", "UTF8"),
             ("DateStyle", "ISO"),
             ("TimeZone", "UTC"),
+            // how a quoted text of a statement is read. A pooler such as
+            // PgBouncer keeps track of it
+            ("standard_conforming_strings", "on"),
             ("application_name", place.name.as_str()),
         ];
         for (name, value) in settings {
@@ -621,9 +629,12 @@ impl Connection {
     }
 
     fn answers(&mut self, steps: &[Step], done: &mut Vec<Got>) -> io::Result<End> {
+        // the bytes of the rows read, and the rows past what is kept of them
+        let mut bytes = 0u64;
         for &step in steps {
             let mut got = Got::default();
             let (mut parsed, mut bound, mut described) = (false, false, !step.described);
+            let mut rows = 0;
             loop {
                 let (kind, body) = self.wire.message()?;
                 match kind {
@@ -634,7 +645,18 @@ impl Connection {
                         (got.columns, got.garbled, described) = (columns, !text, true);
                     }
                     b'n' if bound && !described => described = true,
-                    b'D' if bound && described && got.rows.len() < step.most as usize => {
+                    b'D' if bound && described && rows < step.most => {
+                        rows += 1;
+                        // not the row that the time limit is set by
+                        if step.described {
+                            bytes = bytes.saturating_add(body.len() as u64);
+                        }
+                        // past the bound, what comes is read and dropped
+                        if bytes > self.bytes_max {
+                            got.large = true;
+                            got.rows = Vec::new();
+                            continue;
+                        }
                         let (row, text) = row_of(&body)?;
                         if step.described && row.len() != got.columns.len() {
                             return Err(unexpected("a row that does not have the described columns"));
@@ -744,7 +766,10 @@ impl Connection {
         let (mut out, mut steps) = (Vec::new(), Vec::new());
         statement(&mut out, if reads { "begin read only" } else { "begin" }, &[], &[], OWN);
         let stop = stop_ms.to_string();
-        statement(&mut out, "select set_config('statement_timeout', $1, true)", &[25], &[Some(stop.as_str())], OWN);
+        // the time limit, and floats written with all their digits whatever
+        // the role says
+        let limits = "select set_config('statement_timeout', $1, true), set_config('extra_float_digits', '1', true)";
+        statement(&mut out, limits, &[25], &[Some(stop.as_str())], OWN);
         steps.extend([OWN, OWN]);
         for work in work {
             // one more than allowed, which says that there are more
@@ -784,20 +809,25 @@ impl Connection {
 
         let works: Vec<Got> = got.drain(..).skip(2).take(work.len()).collect();
         let garbled = works.iter().any(|got| got.garbled);
+        let large = works.iter().any(|got| got.large);
         let done: Vec<Done> = works.into_iter().zip(work).map(|(got, work)| done(got, work.rows_max)).collect();
         let more = done.iter().any(|done| done.more);
         if held {
-            if garbled || more {
+            if garbled || more || large {
                 self.rollback();
             } else {
                 self.commit()?;
             }
         }
         // the commit went with statements that were said to give no rows
-        if leaves && (more || garbled) {
+        if leaves && (more || garbled || large) {
             let mut error = local(Kind::Fixed, "a statement gave rows that its description did not have: it is committed, and its answer cannot be given");
             error.left = true;
             return Err(error);
+        }
+        if large {
+            let why = format!("the answer is more than {} bytes: select fewer rows or columns; nothing is written", self.bytes_max);
+            return Err(local(Kind::Fixed, &why));
         }
         if garbled {
             return Err(local(Kind::Fixed, "a value is not UTF-8: the database's encoding does not hold it as a text"));

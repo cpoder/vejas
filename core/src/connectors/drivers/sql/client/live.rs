@@ -613,6 +613,8 @@ fn a_thousand_uses_of_two_connections_at_once() {
 /// other to read.
 fn a_long_request_and_a_long_answer(db: &mut Db, mut c: Connection) {
     let s = db.s.clone();
+    // more than a service may be answered with
+    c.bytes_max = u64::MAX;
     let long = "x".repeat(30 << 20);
     let first = r("select repeat('y', 1048576) from generate_series(1, 30)", 100);
     let back = with(r("select $1::text", 1), &[TEXT], &[Some(&long)]);
