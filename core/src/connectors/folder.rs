@@ -3,6 +3,7 @@
 //! behind [`Folder`], so that another kind of folder can come beside the one
 //! of this machine.
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -11,7 +12,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value};
+use serde_json::value::{to_raw_value, RawValue};
+use serde_json::Value;
 use vejas_connector::clock::iso8601_utc;
 use vejas_connector::settings::{setting, Kind, Setting};
 
@@ -81,15 +83,24 @@ pub(super) enum Entry {
 }
 
 /// What a folder says of one of its names, without following a link.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Seen {
     pub entry: Entry,
     pub size: u64,
     /// When it was last written, in nanoseconds since 1970.
     pub modified: i64,
+    /// When anything of it last changed, its name and its rights included; 0
+    /// where the folder does not say. A file moved away and back has another.
+    pub changed: i64,
 }
 
 impl Seen {
+    /// Whether it is the same file with the same content, as its size and the
+    /// time it was last written say. Other rights make no other file.
+    pub(super) fn same(&self, other: &Seen) -> bool {
+        (self.entry, self.size, self.modified) == (other.entry, other.size, other.modified)
+    }
+
     fn of(metadata: &fs::Metadata) -> Seen {
         let entry = if metadata.is_file() {
             Entry::File
@@ -98,8 +109,13 @@ impl Seen {
         } else {
             Entry::Other
         };
-        let modified = metadata.mtime().saturating_mul(1_000_000_000).saturating_add(metadata.mtime_nsec());
-        Seen { entry, size: metadata.len(), modified }
+        let nanos = |secs: i64, nanos: i64| secs.saturating_mul(1_000_000_000).saturating_add(nanos);
+        Seen {
+            entry,
+            size: metadata.len(),
+            modified: nanos(metadata.mtime(), metadata.mtime_nsec()),
+            changed: nanos(metadata.ctime(), metadata.ctime_nsec()),
+        }
     }
 }
 
@@ -107,8 +123,9 @@ impl Seen {
 /// it that a name goes through is a folder and no link: nothing it does
 /// reaches past it.
 pub(super) trait Folder: Send + Sync {
-    /// The names in it, in no order.
-    fn list(&self) -> io::Result<Vec<OsString>>;
+    /// The names in it that `takes` wants, with what each is, in no order. An
+    /// error when one of them cannot be looked at.
+    fn list(&self, takes: &dyn Fn(&OsStr) -> bool) -> io::Result<Vec<(OsString, Seen)>>;
     /// None when there is nothing of that name.
     fn look(&self, at: At) -> io::Result<Option<Seen>>;
     /// A regular file of it, to read, and what it is as it is opened. A link
@@ -119,11 +136,15 @@ pub(super) trait Folder: Send + Sync {
     fn write_new(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()>;
     /// Give a file another name. What had that name is replaced.
     fn rename(&self, from: At, to: At) -> io::Result<()>;
+    /// Give a file another name, and fail with `AlreadyExists` when that name
+    /// is taken. Done again after a stop, it ends what was begun.
+    fn rename_new(&self, from: At, to: At) -> io::Result<()>;
     fn remove(&self, at: At) -> io::Result<()>;
     /// Make a folder in it, unless it is there.
     fn make_folder(&self, name: &OsStr) -> io::Result<()>;
     /// Whether a folder in it is on another file system, where no file can be
-    /// moved to. False when there is none.
+    /// moved to. False when nothing has that name, and an error when what has
+    /// it is no folder.
     fn apart(&self, name: &OsStr) -> io::Result<bool>;
     /// Have the disk keep the names of the folder as they are.
     fn sync(&self) -> io::Result<()>;
@@ -142,12 +163,7 @@ impl Local {
             }
             path.push(folder);
             match fs::symlink_metadata(&path) {
-                Ok(metadata) if !metadata.is_dir() => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotADirectory,
-                        format!("{folder:?} is no folder: a link is not followed"),
-                    ))
-                }
+                Ok(metadata) if !metadata.is_dir() => return Err(no_folder(folder)),
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
@@ -161,6 +177,16 @@ impl Local {
     }
 }
 
+fn no_folder(name: &OsStr) -> io::Error {
+    io::Error::new(io::ErrorKind::NotADirectory, format!("{name:?} is no folder: a link is not followed"))
+}
+
+/// Whether two names are of one file.
+fn one_file(one: &Path, other: &Path) -> bool {
+    let file = |path| fs::symlink_metadata(path).map(|metadata| (metadata.dev(), metadata.ino()));
+    matches!((file(one), file(other)), (Ok(one), Ok(other)) if one == other)
+}
+
 fn nothing_there<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     match result {
         Ok(found) => Ok(Some(found)),
@@ -170,8 +196,19 @@ fn nothing_there<T>(result: io::Result<T>) -> io::Result<Option<T>> {
 }
 
 impl Folder for Local {
-    fn list(&self) -> io::Result<Vec<OsString>> {
-        fs::read_dir(&self.0)?.map(|entry| entry.map(|entry| entry.file_name())).collect()
+    fn list(&self, takes: &dyn Fn(&OsStr) -> bool) -> io::Result<Vec<(OsString, Seen)>> {
+        let mut listed = Vec::new();
+        for entry in fs::read_dir(&self.0)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if !takes(&name) {
+                continue;
+            }
+            // one that went away meanwhile is no name of it any more
+            let metadata = nothing_there(entry.metadata()).map_err(|e| io::Error::new(e.kind(), format!("{name:?}: {e}")))?;
+            listed.extend(metadata.map(|metadata| (name, Seen::of(&metadata))));
+        }
+        Ok(listed)
     }
 
     fn look(&self, at: At) -> io::Result<Option<Seen>> {
@@ -206,6 +243,22 @@ impl Folder for Local {
         fs::rename(self.path(from)?, self.path(to)?)
     }
 
+    fn rename_new(&self, from: At, to: At) -> io::Result<()> {
+        let (from, to) = (self.path(from)?, self.path(to)?);
+        match fs::hard_link(&from, &to) {
+            Ok(()) => fs::remove_file(&from),
+            // a stop came between the two: both are names of one file
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && one_file(&from, &to) => fs::remove_file(&from),
+            Err(e) if matches!(e.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound) => Err(e),
+            // no link can be made: the file system has none, or the file is
+            // another user's
+            Err(_) => match nothing_there(fs::symlink_metadata(&to))? {
+                Some(_) => Err(io::ErrorKind::AlreadyExists.into()),
+                None => fs::rename(from, to),
+            },
+        }
+    }
+
     fn remove(&self, at: At) -> io::Result<()> {
         fs::remove_file(self.path(at)?)
     }
@@ -222,7 +275,8 @@ impl Folder for Local {
         let path = self.path(At::top(name))?;
         match nothing_there(fs::symlink_metadata(path))? {
             Some(inner) if inner.is_dir() => other_file_system(&self.0, &inner),
-            _ => Ok(false),
+            Some(_) => Err(no_folder(name)),
+            None => Ok(false),
         }
     }
 
@@ -235,6 +289,10 @@ fn other_file_system(folder: &Path, inner: &fs::Metadata) -> io::Result<bool> {
     Ok(fs::metadata(folder)?.dev() != inner.dev())
 }
 
+/// What the names begin with of the files that the two drivers make for
+/// themselves. None is ever taken.
+pub(super) const OWN: &str = ".vejas-";
+
 /// The first 32 hex digits of the sha256 of `bytes`.
 pub(super) fn digest(bytes: &[u8]) -> String {
     let hash = ring::digest::digest(&ring::digest::SHA256, bytes);
@@ -244,7 +302,7 @@ pub(super) fn digest(bytes: &[u8]) -> String {
 /// Whether a file can be made in the folder, by making one and removing it.
 pub(super) fn writable(folder: &dyn Folder) -> Result<(), String> {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let name = OsString::from(format!(".vejas-{}-{nanos}", std::process::id()));
+    let name = OsString::from(format!("{OWN}{}-{nanos}", std::process::id()));
     folder
         .write_new(&name, b"")
         .and_then(|()| folder.remove(At::top(&name)))
@@ -286,30 +344,32 @@ impl Way {
         })
     }
 
-    /// `body`, of the bytes of a file.
-    pub(super) fn body_of(self, bytes: &[u8]) -> Result<Value, String> {
-        match self {
-            Way::Text(charset) => decode(bytes, charset, &mut |_| Ok(()))?
-                .map(Value::String)
-                .map_err(|why| why.told(charset, false)),
+    /// `body`, of the bytes of a file. A JSON document stays as it is written:
+    /// its numbers, and the order of its keys.
+    pub(super) fn body_of(self, bytes: &[u8]) -> Result<Box<RawValue>, String> {
+        let text = match self {
             Way::Json => {
                 let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-                serde_json::from_slice(bytes).map_err(|why| format!("BODY is \"json\", and the file is no JSON: {why}"))
+                return serde_json::from_slice(bytes).map_err(|why| format!("BODY is \"json\", and the file is no JSON: {why}"));
             }
-            Way::Base64 => Ok(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes).into()),
-        }
+            Way::Text(charset) => decode(bytes, charset, &mut |_| Ok(()))?.map_err(|why| why.told(charset, false))?,
+            Way::Base64 => base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes),
+        };
+        to_raw_value(&text).map_err(|why| why.to_string())
     }
 
-    /// The bytes of the file that `body` says.
-    pub(super) fn bytes_of(self, body: &Value) -> Result<Vec<u8>, String> {
+    /// The bytes of the file that `body` says; a JSON document as it stands in
+    /// the message.
+    pub(super) fn bytes_of(self, body: &RawValue) -> Result<Vec<u8>, String> {
+        let value = || serde_json::from_str::<Value>(body.get()).map_err(|why| format!("body cannot be read: {why}"));
         match self {
-            Way::Json => serde_json::to_vec(body).map_err(|why| why.to_string()),
-            Way::Base64 => body::bytes("base64", "body", body),
+            Way::Json => Ok(body.get().as_bytes().to_vec()),
+            Way::Base64 => body::bytes("base64", "body", &value()?),
             Way::Text(charset) => {
-                let Value::String(text) = body else {
+                let Value::String(text) = value()? else {
                     return Err("BODY is \"text\", and body is no text".into());
                 };
-                encode(text, charset, &mut |_| Ok(()))?
+                encode(&text, charset, &mut |_| Ok(()))?
                     .map_err(|(c, at)| format!("CHARSET has no character U+{:04X}, here character {at} of body", u32::from(c)))
             }
         }
@@ -324,25 +384,26 @@ fn time_shown(nanos: i64) -> String {
 }
 
 /// The event of one file, as `file-poll` publishes it.
-pub(super) fn event(name: &str, seen: Seen, body: Value) -> Vec<u8> {
-    json!({"name": name, "size": seen.size, "modified": time_shown(seen.modified), "body": body}).to_string().into_bytes()
+pub(super) fn event(name: &str, seen: Seen, body: &RawValue) -> Vec<u8> {
+    let (name, modified) = (Value::from(name), Value::from(time_shown(seen.modified)));
+    format!(r#"{{"name":{name},"size":{},"modified":{modified},"body":{body}}}"#, seen.size).into_bytes()
 }
 
 /// The name and the body of an event, as `file-out` reads it; the rest of it
 /// is not looked at.
-pub(super) fn read_event(data: &[u8]) -> Result<(String, Value), String> {
-    let mut event: Value = serde_json::from_slice(data).map_err(|_| "the message is no JSON".to_string())?;
-    let name = match event.get("name") {
-        Some(Value::String(name)) => name.clone(),
-        Some(_) => return Err("the message's name is no text".into()),
-        None => return Err("the message has no name".into()),
-    };
-    let body = event.as_object_mut().and_then(|event| event.remove("body")).ok_or("the message has no body")?;
+pub(super) fn read_event(data: &[u8]) -> Result<(String, Box<RawValue>), String> {
+    let mut event: BTreeMap<String, Box<RawValue>> =
+        serde_json::from_slice(data).map_err(|_| "the message is no JSON object".to_string())?;
+    let name = event.get("name").ok_or("the message has no name")?;
+    let name = serde_json::from_str(name.get()).map_err(|_| "the message's name is no text".to_string())?;
+    let body = event.remove("body").ok_or("the message has no body")?;
     Ok((name, body))
 }
 
 #[cfg(test)]
 pub(super) mod tests {
+    use serde_json::json;
+
     use super::*;
 
     /// A folder of a test's own, removed with it.
@@ -376,10 +437,75 @@ pub(super) mod tests {
 
         /// Every name in it, sorted.
         pub(crate) fn names(&self) -> Vec<String> {
-            let mut names: Vec<String> =
-                Local(self.0.clone()).list().unwrap().into_iter().map(|name| name.to_string_lossy().into_owned()).collect();
+            let listed = Local(self.0.clone()).list(&|_| true).unwrap();
+            let mut names: Vec<String> = listed.into_iter().map(|(name, _)| name.to_string_lossy().into_owned()).collect();
             names.sort();
             names
+        }
+
+        /// Every file in it and in the folders of it, sorted, as `done/a=` and
+        /// its content.
+        pub(crate) fn all(&self) -> Vec<String> {
+            let mut all = Vec::new();
+            for name in self.names() {
+                match fs::read_dir(self.0.join(&name)) {
+                    Ok(inner) => all.extend(inner.map(|entry| format!("{name}/{}", entry.unwrap().file_name().to_string_lossy()))),
+                    Err(_) => all.push(name),
+                }
+            }
+            all.sort();
+            all.into_iter().map(|name| format!("{name}={}", String::from_utf8_lossy(&self.read(&name).unwrap()))).collect()
+        }
+
+        /// Write a file whole under another name, then give it its own.
+        pub(crate) fn put(&self, name: &str, bytes: impl AsRef<[u8]>) {
+            self.write(".of a partner", bytes);
+            fs::rename(self.0.join(".of a partner"), self.0.join(name)).unwrap();
+        }
+    }
+
+    /// A folder to which something happens just before each operation on it,
+    /// named with the name it is on; the operation is not done when that is an
+    /// error.
+    pub(crate) struct Meddled<F>(pub PathBuf, pub F);
+
+    impl<F: Fn(&str, &OsStr) -> io::Result<()> + Send + Sync> Meddled<F> {
+        fn after(&self, operation: &str, name: &OsStr) -> io::Result<Local> {
+            (self.1)(operation, name)?;
+            Ok(Local(self.0.clone()))
+        }
+    }
+
+    impl<F: Fn(&str, &OsStr) -> io::Result<()> + Send + Sync> Folder for Meddled<F> {
+        fn list(&self, takes: &dyn Fn(&OsStr) -> bool) -> io::Result<Vec<(OsString, Seen)>> {
+            self.after("list", OsStr::new(""))?.list(takes)
+        }
+        fn look(&self, at: At) -> io::Result<Option<Seen>> {
+            self.after("look", at.1)?.look(at)
+        }
+        fn open(&self, name: &OsStr) -> io::Result<(Box<dyn Read>, Seen)> {
+            self.after("open", name)?.open(name)
+        }
+        fn write_new(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+            self.after("write_new", name)?.write_new(name, bytes)
+        }
+        fn rename(&self, from: At, to: At) -> io::Result<()> {
+            self.after("rename", from.1)?.rename(from, to)
+        }
+        fn rename_new(&self, from: At, to: At) -> io::Result<()> {
+            self.after("rename_new", from.1)?.rename_new(from, to)
+        }
+        fn remove(&self, at: At) -> io::Result<()> {
+            self.after("remove", at.1)?.remove(at)
+        }
+        fn make_folder(&self, name: &OsStr) -> io::Result<()> {
+            self.after("make_folder", name)?.make_folder(name)
+        }
+        fn apart(&self, name: &OsStr) -> io::Result<bool> {
+            self.after("apart", name)?.apart(name)
+        }
+        fn sync(&self) -> io::Result<()> {
+            self.after("sync", OsStr::new(""))?.sync()
         }
     }
 
@@ -427,6 +553,7 @@ pub(super) mod tests {
             assert!(folder.make_folder(name).is_err(), "{name:?}");
             assert!(folder.rename(At::top("a"), At::top(name)).is_err(), "{name:?}");
             assert!(folder.rename(At(Some(name), OsStr::new("a")), At::top("b")).is_err(), "{name:?}");
+            assert!(folder.rename_new(At::top("a"), At::top(name)).is_err(), "{name:?}");
         }
         // a link is neither read, nor written through, nor gone into
         std::os::unix::fs::symlink(outside.0.join("kept"), temp.0.join("in/link")).unwrap();
@@ -447,6 +574,8 @@ pub(super) mod tests {
         fs::create_dir(temp.0.join("done")).unwrap();
         assert!(!Local(temp.0.clone()).apart(OsStr::new("done")).unwrap());
         assert!(!Local(temp.0.clone()).apart(OsStr::new("missing")).unwrap());
+        temp.write("a file", "");
+        assert!(Local(temp.0.clone()).apart(OsStr::new("a file")).unwrap_err().to_string().contains("is no folder"));
         let shm = Path::new("/dev/shm");
         let device = |path: &Path| fs::metadata(path).map(|m| m.dev()).ok();
         if device(shm).is_none() || device(shm) == device(&temp.0) {
@@ -462,22 +591,95 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_listing_says_what_each_wanted_name_is_or_fails() {
+        let temp = Temp::new();
+        temp.write("a", "12");
+        temp.write("b", "1");
+        fs::create_dir(temp.0.join("c")).unwrap();
+        let folder = Local(temp.0.clone());
+        let mut listed = folder.list(&|name| name != "b").unwrap();
+        listed.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let said: Vec<_> = listed.iter().map(|(name, seen)| (name.to_str().unwrap(), seen.entry, seen.size)).collect();
+        assert_eq!((said.len(), said[0], said[1].1), (2, ("a", Entry::File, 2), Entry::Folder), "{said:?}");
+        let looked = folder.look(At::top("a")).unwrap().unwrap();
+        assert!(looked.same(&listed[0].1) && looked.changed == listed[0].1.changed && looked.changed > 0);
+        // a folder that may be listed and not entered: nothing says what a name is
+        let rights = |mode| fs::set_permissions(&temp.0, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        rights(0o400);
+        let (all, none) = (folder.list(&|name| name == "a").map(|listed| listed.len()), folder.list(&|_| false).map(|listed| listed.len()));
+        let entered = fs::metadata(temp.0.join("a")).is_ok();
+        rights(0o700);
+        assert_eq!(none.unwrap(), 0);
+        if entered {
+            eprintln!("skipped: this user enters every folder");
+            return;
+        }
+        let why = all.unwrap_err();
+        assert!(why.kind() == io::ErrorKind::PermissionDenied && why.to_string().starts_with("\"a\": "), "{why}");
+    }
+
+    #[test]
+    fn a_new_name_is_given_only_when_it_is_free() {
+        let temp = Temp::new();
+        let folder = Local(temp.0.clone());
+        let give = |from: &str, to: &str| folder.rename_new(At::top(from), At::top(to)).map_err(|e| e.kind());
+        temp.write("a", "1");
+        temp.write("b", "2");
+        assert_eq!(give("a", "b"), Err(io::ErrorKind::AlreadyExists));
+        assert_eq!(temp.all(), ["a=1", "b=2"]);
+        assert_eq!(give("a", "c"), Ok(()));
+        assert_eq!(give("a", "c"), Err(io::ErrorKind::NotFound));
+        assert_eq!(temp.all(), ["b=2", "c=1"]);
+        // a stop between the two steps left both names: the same again ends it
+        fs::hard_link(temp.0.join("c"), temp.0.join("d")).unwrap();
+        assert_eq!(give("c", "d"), Ok(()));
+        assert_eq!(temp.all(), ["b=2", "d=1"]);
+        // what can have no link, as a folder, has the same answer
+        for name in ["e", "f"] {
+            fs::create_dir(temp.0.join(name)).unwrap();
+        }
+        assert_eq!(give("e", "f"), Err(io::ErrorKind::AlreadyExists));
+        assert_eq!(give("e", "g"), Ok(()));
+        assert_eq!(temp.names(), ["b", "d", "f", "g"]);
+    }
+
+    /// `body` as a message says it.
+    fn raw(body: &str) -> Box<RawValue> {
+        RawValue::from_string(body.into()).unwrap()
+    }
+
+    #[test]
+    fn a_json_document_keeps_its_numbers_and_the_order_of_its_keys() {
+        let written = "{\"z\": 1.10, \"a\": [9223372036854775809, 1e400, -0],\r\n \"a\": \"\\u00e9\"}";
+        let body = Way::Json.body_of(format!("\u{feff}\n{written}\n").as_bytes()).unwrap();
+        assert_eq!(body.get(), written);
+        let seen = Seen { entry: Entry::File, size: 1, modified: 0, changed: 0 };
+        let message = event("a.json", seen, &body);
+        let (name, body) = read_event(&message).unwrap();
+        assert_eq!((name.as_str(), String::from_utf8(Way::Json.bytes_of(&body).unwrap()).unwrap()), ("a.json", written.to_string()));
+    }
+
+    #[test]
     fn body_says_the_file_as_the_setting_says() {
+        let body_of = |way: Way, bytes: &[u8]| way.body_of(bytes).map(|body| serde_json::from_str::<Value>(body.get()).unwrap());
+        let bytes_of = |way: Way, body: Value| way.bytes_of(&raw(&body.to_string()));
         let text = Way::Text(Charset::Utf8);
-        assert_eq!(text.body_of("\u{feff}é;1\r\n".as_bytes()).unwrap(), json!("é;1\r\n"));
-        assert_eq!(text.bytes_of(&json!("é;1\r\n")).unwrap(), "é;1\r\n".as_bytes());
-        assert!(text.body_of(b"\xff").unwrap_err().contains("utf-8"));
-        assert!(text.bytes_of(&json!(1)).is_err());
+        assert_eq!(body_of(text, "\u{feff}é;1\r\n".as_bytes()).unwrap(), json!("é;1\r\n"));
+        assert_eq!(bytes_of(text, json!("é;1\r\n")).unwrap(), "é;1\r\n".as_bytes());
+        assert!(body_of(text, b"\xff").unwrap_err().contains("utf-8"));
+        assert!(bytes_of(text, json!(1)).is_err());
         let latin = Way::Text(Charset::Latin1);
-        assert_eq!(latin.body_of(b"caf\xe9").unwrap(), json!("café"));
-        assert_eq!(latin.bytes_of(&json!("café")).unwrap(), b"caf\xe9");
-        assert!(latin.bytes_of(&json!("1 €")).unwrap_err().contains("U+20AC"));
-        assert_eq!(Way::Json.body_of(b"\xef\xbb\xbf{\"a\": 1}\n").unwrap(), json!({"a": 1}));
-        assert!(Way::Json.body_of(b"a;b").unwrap_err().contains("no JSON"));
-        assert_eq!(Way::Json.bytes_of(&json!({"a": 1})).unwrap(), br#"{"a":1}"#);
-        assert_eq!(Way::Base64.body_of(&[0, 255, 254]).unwrap(), json!("AP/+"));
-        assert_eq!(Way::Base64.bytes_of(&json!("AP/+")).unwrap(), [0, 255, 254]);
-        assert!(Way::Base64.bytes_of(&json!("**")).is_err());
+        assert_eq!(body_of(latin, b"caf\xe9").unwrap(), json!("café"));
+        assert_eq!(bytes_of(latin, json!("café")).unwrap(), b"caf\xe9");
+        assert!(bytes_of(latin, json!("1 €")).unwrap_err().contains("U+20AC"));
+        assert_eq!(body_of(Way::Json, b"\xef\xbb\xbf{\"a\": 1}\n").unwrap(), json!({"a": 1}));
+        assert!(body_of(Way::Json, b"a;b").unwrap_err().contains("no JSON"));
+        assert!(body_of(Way::Json, b"{} {}").unwrap_err().contains("no JSON"));
+        assert!(body_of(Way::Json, b"\"\xff\"").unwrap_err().contains("no JSON"));
+        assert_eq!(bytes_of(Way::Json, json!({"a": 1})).unwrap(), br#"{"a":1}"#);
+        assert_eq!(body_of(Way::Base64, &[0, 255, 254]).unwrap(), json!("AP/+"));
+        assert_eq!(bytes_of(Way::Base64, json!("AP/+")).unwrap(), [0, 255, 254]);
+        assert!(bytes_of(Way::Base64, json!("**")).is_err());
         let way = |settings: Value| Way::of(&Config(settings.as_object().unwrap().clone()));
         assert_eq!(way(json!({"BODY": "text"})), Ok(Way::Text(Charset::Utf8)));
         assert_eq!(way(json!({"BODY": "text", "CHARSET": "Windows-1252"})), Ok(Way::Text(Charset::Windows1252)));
@@ -488,15 +690,16 @@ pub(super) mod tests {
 
     #[test]
     fn the_event_of_a_file_is_read_back() {
-        let seen = Seen { entry: Entry::File, size: 3, modified: 1_798_798_500_123_456_789 };
-        let bytes = event("a \"b\".csv", seen, json!("x;y"));
+        let seen = Seen { entry: Entry::File, size: 3, modified: 1_798_798_500_123_456_789, changed: 1 };
+        let bytes = event("a \"b\".csv", seen, &raw("\"x;y\""));
         let value: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value, json!({"name": "a \"b\".csv", "size": 3, "modified": "2027-01-01T10:15:00.123Z", "body": "x;y"}));
-        assert_eq!(read_event(&bytes).unwrap(), ("a \"b\".csv".to_string(), json!("x;y")));
-        assert_eq!(read_event(br#"{"name": "n", "body": null}"#).unwrap().1, Value::Null);
+        let (name, body) = read_event(&bytes).unwrap();
+        assert_eq!((name.as_str(), body.get()), ("a \"b\".csv", "\"x;y\""));
+        assert_eq!(read_event(br#"{"name": "n", "body": null}"#).unwrap().1.get(), "null");
         for (message, says) in [
-            ("a;b", "no JSON"),
-            ("[1]", "no name"),
+            ("a;b", "no JSON object"),
+            ("[1]", "no JSON object"),
             (r#"{"body": 1}"#, "no name"),
             (r#"{"name": 1, "body": 1}"#, "no text"),
             (r#"{"name": "n"}"#, "no body"),

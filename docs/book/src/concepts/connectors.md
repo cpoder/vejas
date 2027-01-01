@@ -750,10 +750,8 @@ Neither asks for a signature.
 | `BODY` | text, json or base64 | needed | what `body` holds of the file: its text, its JSON document, or the base64 of its bytes |
 | `CHARSET` | a text |  | the encoding of the file with BODY = "text", as decode() and encode() name it; utf-8 when unset |
 | `EXISTS` | replace or refuse | `replace` | what becomes of a file of the same name; "refuse": one with another content is a dead letter, with the same one the message is done |
-| `HEADERS` | a map of texts, numbers and booleans |  | the headers of the request to HEALTH_URL |
 | `WHEN_DOWN` | hold or dead-letter | `hold` | what becomes of a message while the system is down |
 | `ATTEMPTS` | a whole number, 1 to 1000000 | `3` | the tries in hand, the first one included, before the unit says that it holds |
 | `DELAY_MS` | a whole number, 1 to 86400000 | `1000` | the wait between two tries in hand, and before the first probe |
 | `PROBE_MAX_MS` | a whole number, 1 to 86400000 | `60000` | the longest wait between two probes (an hour at most is waited) |
-| `HEALTH_URL` | a text |  | a URL asked before a try while the system is down: 2xx says that it is up |
 

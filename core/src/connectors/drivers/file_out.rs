@@ -5,10 +5,10 @@ use std::io::{self, Read};
 use std::sync::LazyLock;
 
 use vejas_connector::hold::HOLD;
-use vejas_connector::settings::{joined, needed, setting, Kind, Setting};
+use vejas_connector::settings::{needed, setting, Kind, Setting};
 use vejas_connector::Failed;
 
-use crate::connectors::folder::{self, digest, path_of, read_event, writable, At, Entry, Folder, Local, Way};
+use crate::connectors::folder::{self, digest, path_of, read_event, writable, At, Entry, Folder, Local, Way, OWN};
 use crate::connectors::{Config, Ctx, Driver};
 
 pub(super) struct FileOut;
@@ -23,9 +23,9 @@ static FILE_OUT: LazyLock<Vec<Setting>> = LazyLock::new(|| {
             Kind::OneOf { among: &["replace", "refuse"], default: Some("replace") },
             "what becomes of a file of the same name; \"refuse\": one with another content is a dead letter, with the same one the message is done",
         ),
-        setting("HEADERS", Kind::Fields, "the headers of the request to HEALTH_URL"),
     ];
-    joined(&[&own, HOLD])
+    // a folder has no URL to ask
+    own.into_iter().chain(HOLD.iter().filter(|setting| setting.name != "HEALTH_URL").copied()).collect()
 });
 
 /// The most bytes of a name.
@@ -54,7 +54,7 @@ fn refused_name(name: &str) -> Option<&'static str> {
 /// of the unit's place and the message, so that two messages that write one
 /// name write apart, and one that comes again replaces what it left.
 fn part_of(place: &str, sequence: u64) -> String {
-    format!(".vejas-{}.part", &digest(format!("{place}\0{sequence}").as_bytes())[..16])
+    format!("{OWN}{}.part", &digest(format!("{place}\0{sequence}").as_bytes())[..16])
 }
 
 /// What an error of the folder says of the message: the folder takes none, as
@@ -122,23 +122,28 @@ impl Out {
 
     /// Write the file under another name, on the disk, then give it its own.
     fn write(&self, name: &str, bytes: &[u8], part: &str) -> Result<String, Failed> {
+        let cannot = |e: io::Error| failed(name, &e);
+        let (at, part) = (At::top(name), At::top(part));
+        let there = || format!("{name:?} is there already");
+        // what a stop left of this message, whatever becomes of it now
+        match self.folder.remove(part) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(cannot(e)),
+            _ => {}
+        }
         if self.done_before(name, bytes)? {
-            return Ok(format!("{name:?} is there already"));
+            return Ok(there());
         }
-        let part = OsStr::new(part);
-        let written = match self.folder.write_new(part, bytes) {
-            // what a stop left
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                self.folder.remove(At::top(part)).and_then(|()| self.folder.write_new(part, bytes))
+        self.folder.write_new(part.1, bytes).map_err(cannot)?;
+        let named = if self.keeps { self.folder.rename_new(part, at) } else { self.folder.rename(part, at) };
+        if let Err(e) = named {
+            let _ = self.folder.remove(part);
+            // the name was taken since the look
+            if e.kind() == io::ErrorKind::AlreadyExists && self.done_before(name, bytes)? {
+                return Ok(there());
             }
-            written => written,
-        };
-        written.map_err(|e| failed(name, &e))?;
-        if let Err(e) = self.folder.rename(At::top(part), At::top(name)) {
-            let _ = self.folder.remove(At::top(part));
-            return Err(failed(name, &e));
+            return Err(cannot(e));
         }
-        self.folder.sync().map_err(|e| failed(name, &e))?;
+        self.folder.sync().map_err(cannot)?;
         Ok(format!("{name:?}: {} bytes written", bytes.len()))
     }
 }
@@ -178,7 +183,7 @@ mod tests {
 
     use super::*;
     use crate::connectors::drivers::file_poll::tests::{comes, config, ctx, Hops, Server};
-    use crate::connectors::folder::tests::Temp;
+    use crate::connectors::folder::tests::{Meddled, Temp};
 
     fn out(folder: &Temp, more: Value) -> Out {
         Out::of(&config("file-out", folder, more)).unwrap()
@@ -252,6 +257,53 @@ mod tests {
         assert!(lasting(out_.write("d", b"x", "t")).contains("a folder has that name"));
         assert!(lasting(out(&folder, json!({})).write("d", b"x", "t")).contains("a folder has that name"));
         assert_eq!(folder.names(), ["a", "b", "d"]);
+        // what a stop left goes, also when there is nothing to write
+        folder.write("t", "half");
+        assert_eq!(out_.write("a", b"first", "t").unwrap(), "\"a\" is there already");
+        folder.write("t", "half");
+        lasting(out_.write("a", b"other", "t"));
+        assert_eq!(folder.names(), ["a", "b", "d"]);
+    }
+
+    /// Another writer gives the name to its own file just before this one does.
+    #[test]
+    fn exists_refuse_keeps_what_came_since_the_look() {
+        for (theirs, done) in [("mine", true), ("other", false)] {
+            let folder = Temp::new();
+            let mut out_ = out(&folder, json!({"EXISTS": "refuse"}));
+            let inside = folder.0.clone();
+            out_.folder = Box::new(Meddled(folder.0.clone(), move |operation: &str, _: &OsStr| {
+                if operation.starts_with("rename") {
+                    std::fs::write(inside.join("a"), theirs)?;
+                }
+                Ok(())
+            }));
+            let written = out_.write("a", b"mine", "t");
+            if done {
+                assert_eq!(written.unwrap(), "\"a\" is there already");
+            } else {
+                assert!(lasting(written).contains("another content"));
+            }
+            assert_eq!(folder.all(), [format!("a={theirs}")]);
+        }
+    }
+
+    #[test]
+    fn a_json_document_is_written_as_the_message_has_it() {
+        let folder = Temp::new();
+        let out = out(&folder, json!({"BODY": "json"}));
+        let (name, bytes) = out.file_of(br#"{"body": {"z": 1.10, "a": 9223372036854775809}, "name": "a"}"#).unwrap();
+        assert_eq!((name.as_str(), bytes), ("a", br#"{"z": 1.10, "a": 9223372036854775809}"#.to_vec()));
+    }
+
+    #[test]
+    fn a_folder_has_no_url_to_ask() {
+        for name in ["HEALTH_URL", "HEADERS"] {
+            assert!(!FILE_OUT.iter().any(|setting| setting.name == name));
+        }
+        for setting in HOLD.iter().filter(|setting| setting.name != "HEALTH_URL") {
+            assert!(FILE_OUT.iter().any(|own| own.name == setting.name), "{}", setting.name);
+        }
     }
 
     #[test]
