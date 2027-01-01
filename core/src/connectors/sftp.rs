@@ -8,6 +8,9 @@
 
 #[cfg(test)]
 mod folder_tests;
+mod login;
+#[cfg(test)]
+mod login_tests;
 #[cfg(test)]
 pub(super) mod server_tests;
 mod session;
@@ -17,7 +20,6 @@ mod wire;
 #[cfg(test)]
 mod wire_tests;
 
-use std::any::Any;
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -25,7 +27,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::sync::{Mutex, PoisonError, TryLockError};
 
 use super::folder::{because, is_away, no_folder, nothing_there, one_name, At, Entry, Folder, Seen};
-use session::Session;
+pub(super) use login::{folder, refused, SCHEME, SETTINGS};
+pub(crate) use login::{answer_ssh, OURS};
+use session::{Login, Session};
 pub(super) use session::{Pace, Program};
 use wire::{Ask, Attributes};
 
@@ -37,9 +41,8 @@ const LISTED_BYTES: usize = 64 << 20;
 const LISTED: usize = 10_000_000;
 
 /// How a session is opened: what speaks the protocol, started, and what it
-/// needs until the server's first answer, which is dropped then, or when
-/// there is none.
-pub(super) type Opens = dyn Fn() -> io::Result<(Program, Box<dyn Any + Send>)> + Send + Sync;
+/// needs until the server's first answer.
+pub(super) type Opens = dyn Fn() -> io::Result<(Program, Box<dyn Login>)> + Send + Sync;
 
 /// A folder on a server. The session is opened by the first operation that
 /// needs one; when it is lost, that operation fails and the next one opens

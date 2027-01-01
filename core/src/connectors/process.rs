@@ -240,10 +240,16 @@ impl Group {
 /// name, written whole before the command starts and read from its beginning.
 /// However the runtime ends, the command has all of it.
 pub(super) fn input(data: &[u8]) -> io::Result<Stdio> {
+    in_memory(data).map(Stdio::from)
+}
+
+/// `data` in a file that has no name, read from its beginning. It goes with the
+/// last process that has it open.
+pub(super) fn in_memory(data: &[u8]) -> io::Result<File> {
     let mut file = unnamed()?;
     file.write_all(data)?;
     file.rewind()?;
-    Ok(file.into())
+    Ok(file)
 }
 
 /// A file in memory. A system may refuse one that could be executed

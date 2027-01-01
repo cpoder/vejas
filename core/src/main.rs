@@ -200,7 +200,13 @@ fn versions_read(most: Duration) {
 }
 
 fn main() {
+    // `ssh` starts this program to ask it for a password: a line, and nothing
+    // else of the runtime
+    if let Some(status) = connectors::answer_ssh(&mut std::io::stdout()) {
+        std::process::exit(status);
+    }
     std::sync::LazyLock::force(&STARTED);
+    std::sync::LazyLock::force(&connectors::OURS);
     // before the first line: the log is masked as the trace record is
     vejas_connector::said::mask_with(log_line);
     // and a dead letter keeps where its payload held a secret

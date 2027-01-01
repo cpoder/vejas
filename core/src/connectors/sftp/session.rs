@@ -6,7 +6,6 @@
 //! thread is left behind by a server that is silent, and neither side ever
 //! waits for the other to read.
 
-use std::any::Any;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::File;
@@ -57,18 +56,30 @@ pub(in crate::connectors) struct Program {
 }
 
 impl Program {
+    /// An error keeps its kind: `NotFound` when the machine lacks the program.
     pub(in crate::connectors) fn start(command: &mut Command) -> io::Result<Program> {
         command.process_group(0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let name = command.get_program().to_os_string();
-        let cannot = |why: String| io::Error::new(io::ErrorKind::NotConnected, format!("{name:?} cannot be started: {why}"));
-        let mut group = Group::spawn(command).map_err(|e| cannot(e.to_string()))?;
+        let cannot = |e: io::Error| io::Error::new(e.kind(), format!("{name:?} cannot be started: {e}"));
+        let mut group = Group::spawn(command).map_err(cannot)?;
         let child = group.child();
         let (Some(input), Some(output), errors) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
-            return Err(cannot("it has no pipes".into()));
+            return Err(cannot(io::Error::other("it has no pipes")));
         };
         Ok(Program { input: input.into(), output: output.into(), errors: errors.map(Into::into), child: Some(group) })
     }
 }
+
+/// What a program needs until the server's first answer. It is dropped then, or
+/// when there is none.
+pub(in crate::connectors) trait Login: Send {
+    /// Why there is none, from what the program said on its errors.
+    fn why(&self, said: &[u8]) -> String {
+        wire::shown_end(said)
+    }
+}
+
+impl Login for () {}
 
 /// What becomes of the answer to a request.
 enum Wait {
@@ -84,6 +95,8 @@ pub(super) struct Session {
     output: File,
     errors: Option<File>,
     child: Option<Group>,
+    /// Until the server's first answer.
+    login: Option<Box<dyn Login>>,
     pace: Pace,
     /// When the unit's stop was first seen.
     stops: Option<Instant>,
@@ -113,16 +126,16 @@ fn lost(why: impl Into<String>) -> (io::ErrorKind, String) {
 }
 
 impl Session {
-    /// A session with `program`, ready to be asked. `login` is what the
-    /// program needs until the server's first answer, and is dropped then.
-    /// `home`: ask for the folder of the login too.
-    pub(super) fn start(program: Program, login: Box<dyn Any + Send>, pace: Pace, home: bool) -> io::Result<Session> {
+    /// A session with `program`, ready to be asked. `home`: ask for the folder
+    /// of the login too.
+    pub(super) fn start(program: Program, login: Box<dyn Login>, pace: Pace, home: bool) -> io::Result<Session> {
         let ours = |pipe: OwnedFd| fcntl(&pipe, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map(|_| File::from(pipe));
         let mut session = Session {
             input: ours(program.input)?,
             output: ours(program.output)?,
             errors: program.errors.map(ours).transpose()?,
             child: program.child,
+            login: Some(login),
             pace,
             stops: None,
             got: Vec::new(),
@@ -139,7 +152,7 @@ impl Session {
         };
         session.send(&wire::init())?;
         let first = session.first()?;
-        drop(login);
+        session.login = None;
         let Some((version, extensions)) = wire::greeting(&first) else {
             return Err(session.end(lost("the server's first answer says no version of SFTP")));
         };
@@ -179,6 +192,7 @@ impl Session {
     fn end(&mut self, (kind, why): (io::ErrorKind, String)) -> io::Error {
         self.over = true;
         self.child = None;
+        self.login = None;
         self.waits.clear();
         self.got = Vec::new();
         // what could not be opened took nothing of what was asked
@@ -445,7 +459,11 @@ impl Session {
             }
             let _ = poll(&mut [PollFd::new(errors.as_fd(), PollFlags::POLLIN)], 10u16);
         }
-        let why = match (self.foreign(), wire::shown_end(&self.said)) {
+        let said = match &self.login {
+            Some(login) if !self.said.is_empty() => login.why(&self.said),
+            _ => wire::shown_end(&self.said),
+        };
+        let why = match (self.foreign(), said) {
             (Some(text), _) => text,
             (None, said) if !said.is_empty() => said,
             _ if self.got.is_empty() => "the server ended the session".into(),

@@ -20,14 +20,14 @@ use serde_json::Value;
 use vejas_connector::clock::iso8601_utc;
 use vejas_connector::settings::{setting, Kind, Setting};
 
-use super::{body, Config};
+use super::{body, sftp, Config};
 use crate::vjs::charsets::{decode, encode, Charset};
 
 pub(super) const URL: Setting = Setting {
     name: "URL",
     kind: Kind::Text { default: None },
     needed: true,
-    about: "the folder: file:///data/in",
+    about: "the folder: file:///data/in, or sftp://host/in on a server",
 };
 pub(super) const BODY: Setting = Setting {
     name: "BODY",
@@ -45,33 +45,43 @@ pub(super) const CHARSET: Setting = setting(
 /// is written.
 pub(super) fn path_of(url: &str) -> Result<PathBuf, String> {
     let Some(rest) = url.strip_prefix("file://") else {
-        return Err("URL is a folder of this machine: file:///data/in".into());
+        return Err("URL is a folder of this machine, as file:///data/in, or one of a server, as sftp://host/in".into());
     };
     let path = rest.strip_prefix("localhost").filter(|path| path.starts_with('/')).unwrap_or(rest);
     if !path.starts_with('/') {
         return Err("URL has no host, and its path is absolute: three slashes, as in file:///data/in".into());
     }
+    as_written(path)?;
+    Ok(PathBuf::from(path))
+}
+
+/// Why the path of a URL cannot be read as it is written.
+pub(super) fn as_written(path: &str) -> Result<(), String> {
     if path.contains(['?', '#']) {
-        return Err("URL takes no query and no fragment: it is file:// and the path".into());
+        return Err("URL takes no query and no fragment: it ends with the path".into());
     }
     let escaped = path.as_bytes().windows(3).any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit());
     if escaped {
         return Err("URL is read as it is written, with no percent escapes: write the character itself".into());
     }
-    Ok(PathBuf::from(path))
+    Ok(())
 }
 
-/// The folder that the settings name, and its name as it is said and kept.
-/// `running` is whether the unit is to go on: what waits for a server ends
-/// with it.
+/// The folder that the settings name, and its name as it is said and kept: the
+/// one of a server has its user there. `running` is whether the unit is to go
+/// on: what waits for a server ends with it.
 pub(super) fn of(config: &Config, running: &Arc<AtomicBool>) -> Result<(Box<dyn Folder>, String), String> {
     let url = config.need("URL")?;
     #[cfg(test)]
-    if let Some(folder) = super::sftp::server_tests::folder(&url, running) {
+    if let Some(folder) = sftp::server_tests::folder(&url, running) {
         return Ok((Box::new(folder), url));
     }
-    let _ = running;
+    if url.starts_with(sftp::SCHEME) {
+        let (folder, name) = sftp::folder(config, running)?;
+        return Ok((Box::new(folder), name));
+    }
     let path = path_of(&url)?;
+    sftp::refused(config)?;
     let name = path.display().to_string();
     Ok((Box::new(Local(path)), name))
 }
@@ -753,7 +763,7 @@ pub(super) mod tests {
             ("file://user:secret@host/in", "three slashes"),
             ("file://", "three slashes"),
             ("/data/in", "file:///data/in"),
-            ("sftp://u@h/in", "file:///data/in"),
+            ("ftp://h/in", "sftp://host/in"),
             ("file:///in?x=1", "no query"),
             ("file:///in#a", "no fragment"),
             ("file:///my%20in", "write the character itself"),

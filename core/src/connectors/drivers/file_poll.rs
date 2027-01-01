@@ -6,13 +6,13 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use vejas_connector::envelope::Envelope;
 use vejas_connector::offsets::open_offset_store;
-use vejas_connector::settings::{needed, setting, text, whole, Kind, Setting, YEAR_SECS};
+use vejas_connector::settings::{joined, needed, setting, text, whole, Kind, Setting, YEAR_SECS};
 
 use crate::bus;
 use crate::connectors::drivers::key_token;
@@ -20,7 +20,7 @@ use crate::connectors::folder::{
     self, because, digest, is_away, on_another_file_system, one_name, writable, At, Entry, Folder, Seen, Way, OWN,
 };
 use crate::connectors::schedule::{publish_waiting, First, Schedule, Through};
-use crate::connectors::{Config, Ctx, Driver};
+use crate::connectors::{sftp, Config, Ctx, Driver};
 
 /// The folder that `AFTER = "delete"` does not move to.
 const DELETE: &str = "delete";
@@ -31,18 +31,21 @@ const WAITS: Duration = Duration::from_secs(600);
 const WAITS_TURNS: u32 = 3;
 
 pub(super) struct FilePoll;
-static FILE_POLL: &[Setting] = &[
-    folder::URL,
-    needed("SUBJECT", "where it publishes each file"),
-    folder::BODY,
-    folder::CHARSET,
-    setting("PATTERN", Kind::Text { default: Some("*") }, "the names it takes, with `*` and `?`; a name that begins with a dot only by a pattern that does"),
-    whole("INTERVAL_SECS", 1, YEAR_SECS, 60, "the seconds between two turns"),
-    setting("SETTLE_SECS", Kind::Whole { least: 0, most: YEAR_SECS, default: None }, "a file is taken once its size and its time have not changed for that long (10 when unset); 0: files come whole; not with READY"),
-    text("READY", "the name of the file that says one is whole, as \"{name}.done\": no wait then, and it is removed with its file"),
-    needed("AFTER", "what becomes of a file once published: \"done\", or the name of another folder inside this one, it is moved there; \"delete\""),
-    setting("FAILED", Kind::Text { default: Some("failed") }, "the folder inside this one for a file that cannot be published"),
-];
+static FILE_POLL: LazyLock<Vec<Setting>> = LazyLock::new(|| {
+    let own = [
+        folder::URL,
+        needed("SUBJECT", "where it publishes each file"),
+        folder::BODY,
+        folder::CHARSET,
+        setting("PATTERN", Kind::Text { default: Some("*") }, "the names it takes, with `*` and `?`; a name that begins with a dot only by a pattern that does"),
+        whole("INTERVAL_SECS", 1, YEAR_SECS, 60, "the seconds between two turns"),
+        setting("SETTLE_SECS", Kind::Whole { least: 0, most: YEAR_SECS, default: None }, "a file is taken once its size and its time have not changed for that long (10 when unset); 0: files come whole; not with READY"),
+        text("READY", "the name of the file that says one is whole, as \"{name}.done\": no wait then, and it is removed with its file"),
+        needed("AFTER", "what becomes of a file once published: \"done\", or the name of another folder inside this one, it is moved there; \"delete\""),
+        setting("FAILED", Kind::Text { default: Some("failed") }, "the folder inside this one for a file that cannot be published"),
+    ];
+    joined(&[&own, sftp::SETTINGS])
+});
 
 /// A name that `PATTERN` takes: `*` for any characters, `?` for one. A name
 /// that begins with a dot is taken only by a pattern that begins with one.
@@ -749,7 +752,7 @@ impl Driver for FilePoll {
         "Takes the files of a folder every INTERVAL_SECS, publishes each once as {name, size, modified, body}, and moves or removes it. A file is taken once it is whole; one that cannot be published goes to the FAILED folder; a link is not followed."
     }
     fn settings(&self) -> &'static [Setting] {
-        FILE_POLL
+        &FILE_POLL
     }
     fn probe(&self, ctx: &Ctx) -> Result<String, String> {
         let settings = Settings::of(&ctx.config, &ctx.running)?;

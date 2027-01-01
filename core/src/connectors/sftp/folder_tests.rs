@@ -1,7 +1,6 @@
 //! What a folder makes of a server that is not as it should be, each answer
 //! written by hand, and of one of whose answers some bytes are changed.
 
-use std::any::Any;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, ErrorKind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -10,7 +9,7 @@ use std::time::Duration;
 
 use super::server_tests::{greeted, served_while, version, Fields, Says};
 use super::wire_tests::{Drawn, Said};
-use super::{Pace, Program, Sftp};
+use super::{Login, Pace, Program, Sftp};
 use crate::budget::held_while;
 use crate::connectors::folder::{At, Entry, Folder, Seen};
 
@@ -23,7 +22,7 @@ const SEEN: Seen = Seen { entry: Entry::File, size: 3, modified: 7_000_000_000, 
 fn folder(path: &str, limit: u64, opens: impl Fn(usize) -> Program + Send + Sync + 'static) -> (Sftp, Arc<AtomicUsize>) {
     let sessions = Arc::new(AtomicUsize::new(0));
     let count = sessions.clone();
-    let opens = move || Ok((opens(count.fetch_add(1, Ordering::SeqCst)), Box::new(()) as Box<dyn Any + Send>));
+    let opens = move || Ok((opens(count.fetch_add(1, Ordering::SeqCst)), Box::new(()) as Box<dyn Login>));
     let pace = Pace { limit: Duration::from_millis(limit), running: Arc::new(AtomicBool::new(true)) };
     (Sftp::new(Box::new(opens), "sftp://host".into(), path.into(), pace), sessions)
 }

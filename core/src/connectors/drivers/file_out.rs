@@ -12,7 +12,7 @@ use vejas_connector::settings::{needed, setting, Kind, Setting};
 use vejas_connector::Failed;
 
 use crate::connectors::folder::{self, digest, is_away, read_event, writable, At, Entry, Folder, Way, OWN};
-use crate::connectors::{Config, Ctx, Driver};
+use crate::connectors::{sftp, Config, Ctx, Driver};
 
 pub(super) struct FileOut;
 static FILE_OUT: LazyLock<Vec<Setting>> = LazyLock::new(|| {
@@ -28,7 +28,8 @@ static FILE_OUT: LazyLock<Vec<Setting>> = LazyLock::new(|| {
         ),
     ];
     // a folder has no URL to ask
-    own.into_iter().chain(HOLD.iter().filter(|setting| setting.name != "HEALTH_URL").copied()).collect()
+    let hold = HOLD.iter().filter(|setting| setting.name != "HEALTH_URL");
+    own.iter().chain(sftp::SETTINGS).chain(hold).copied().collect()
 });
 
 /// The most bytes of a name.

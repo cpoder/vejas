@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::server_tests::{greeted, served, version};
-use super::session::{Pace, Program, Session};
+use super::session::{Login, Pace, Program, Session};
 use super::wire::{Ask, LONGEST};
 use super::wire_tests::Said;
 use crate::budget::held_while;
@@ -194,8 +194,9 @@ fn a_server_is_asked_for_what_it_says_it_takes() {
 /// it never does.
 #[test]
 fn the_login_is_let_go_at_the_first_answer() {
-    struct Login(Arc<AtomicBool>);
-    impl Drop for Login {
+    struct Needed(Arc<AtomicBool>);
+    impl Login for Needed {}
+    impl Drop for Needed {
         fn drop(&mut self) {
             self.0.store(true, Ordering::SeqCst);
         }
@@ -208,7 +209,7 @@ fn the_login_is_let_go_at_the_first_answer() {
             before.store(!theirs.load(Ordering::SeqCst), Ordering::SeqCst);
             Ok(if answers { version(&[]) } else { vec![] })
         });
-        let session = Session::start(program, Box::new(Login(gone.clone())), pace(300), false);
+        let session = Session::start(program, Box::new(Needed(gone.clone())), pace(300), false);
         assert_eq!(session.is_ok(), answers);
         assert!(seen.load(Ordering::SeqCst) && gone.load(Ordering::SeqCst), "{answers}");
     }
@@ -240,7 +241,7 @@ fn a_program_says_why_there_is_no_session() {
         assert!(peak < 1 << 20, "{script}: {peak}");
     }
     let (kind, text) = why(Program::start(&mut Command::new("/no/such/program")).map(drop));
-    assert!(kind == ErrorKind::NotConnected && text.contains("cannot be started: No such file"), "{text}");
+    assert!(kind == ErrorKind::NotFound && text.contains("cannot be started: No such file"), "{text}");
 }
 
 /// Each request that is made has its place until its answer comes.
