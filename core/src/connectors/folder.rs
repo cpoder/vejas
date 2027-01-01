@@ -92,13 +92,25 @@ pub(super) struct Seen {
     /// When anything of it last changed, its name and its rights included; 0
     /// where the folder does not say. A file moved away and back has another.
     pub changed: i64,
+    /// Its number on its disk; 0 where nothing says it.
+    pub ino: u64,
 }
 
 impl Seen {
-    /// Whether it is the same file with the same content, as its size and the
-    /// time it was last written say. Other rights make no other file.
-    pub(super) fn same(&self, other: &Seen) -> bool {
+    /// Whether it is of the same kind and size, and was written at the same
+    /// time. A copy can be given the time of another file.
+    pub(super) fn alike(&self, other: &Seen) -> bool {
         (self.entry, self.size, self.modified) == (other.entry, other.size, other.modified)
+    }
+
+    /// Whether it is alike, and the same file where both have a number.
+    pub(super) fn same(&self, other: &Seen) -> bool {
+        self.alike(other) && (self.ino == other.ino || self.ino == 0 || other.ino == 0)
+    }
+
+    /// Whether nothing of it changed since, its rights and its name included.
+    pub(super) fn untouched(&self, other: &Seen) -> bool {
+        self.same(other) && self.changed == other.changed
     }
 
     fn of(metadata: &fs::Metadata) -> Seen {
@@ -115,6 +127,7 @@ impl Seen {
             size: metadata.len(),
             modified: nanos(metadata.mtime(), metadata.mtime_nsec()),
             changed: nanos(metadata.ctime(), metadata.ctime_nsec()),
+            ino: metadata.ino(),
         }
     }
 }
@@ -462,6 +475,16 @@ pub(super) mod tests {
             self.write(".of a partner", bytes);
             fs::rename(self.0.join(".of a partner"), self.0.join(name)).unwrap();
         }
+
+        /// Write a name again with the time that it had: over the file that is
+        /// there, as `cp -p` does, or under another name first, as `rsync -t`.
+        pub(crate) fn again(&self, name: &str, bytes: impl AsRef<[u8]>, over: bool) {
+            let time = fs::metadata(self.0.join(name)).unwrap().modified().unwrap();
+            let under = self.0.join(if over { name } else { ".of a partner" });
+            fs::write(&under, bytes).unwrap();
+            fs::File::options().write(true).open(&under).unwrap().set_modified(time).unwrap();
+            fs::rename(under, self.0.join(name)).unwrap();
+        }
     }
 
     /// A folder to which something happens just before each operation on it,
@@ -602,7 +625,8 @@ pub(super) mod tests {
         let said: Vec<_> = listed.iter().map(|(name, seen)| (name.to_str().unwrap(), seen.entry, seen.size)).collect();
         assert_eq!((said.len(), said[0], said[1].1), (2, ("a", Entry::File, 2), Entry::Folder), "{said:?}");
         let looked = folder.look(At::top("a")).unwrap().unwrap();
-        assert!(looked.same(&listed[0].1) && looked.changed == listed[0].1.changed && looked.changed > 0);
+        assert!(looked.untouched(&listed[0].1) && looked.changed > 0);
+        assert_eq!(looked.ino, fs::metadata(temp.0.join("a")).unwrap().ino());
         // a folder that may be listed and not entered: nothing says what a name is
         let rights = |mode| fs::set_permissions(&temp.0, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
         rights(0o400);
@@ -616,6 +640,24 @@ pub(super) mod tests {
         }
         let why = all.unwrap_err();
         assert!(why.kind() == io::ErrorKind::PermissionDenied && why.to_string().starts_with("\"a\": "), "{why}");
+    }
+
+    #[test]
+    fn a_file_is_the_same_by_its_number_where_both_have_one() {
+        let one = Seen { entry: Entry::File, size: 1, modified: 2, changed: 3, ino: 4 };
+        for (other, alike, same, untouched) in [
+            (one, true, true, true),
+            (Seen { ino: 0, ..one }, true, true, true),
+            (Seen { changed: 9, ..one }, true, true, false),
+            (Seen { ino: 9, ..one }, true, false, false),
+            (Seen { modified: 9, ..one }, false, false, false),
+            (Seen { size: 9, ..one }, false, false, false),
+            (Seen { entry: Entry::Other, ..one }, false, false, false),
+        ] {
+            for (one, other) in [(one, other), (other, one)] {
+                assert_eq!((one.alike(&other), one.same(&other), one.untouched(&other)), (alike, same, untouched), "{other:?}");
+            }
+        }
     }
 
     #[test]
@@ -653,7 +695,7 @@ pub(super) mod tests {
         let written = "{\"z\": 1.10, \"a\": [9223372036854775809, 1e400, -0],\r\n \"a\": \"\\u00e9\"}";
         let body = Way::Json.body_of(format!("\u{feff}\n{written}\n").as_bytes()).unwrap();
         assert_eq!(body.get(), written);
-        let seen = Seen { entry: Entry::File, size: 1, modified: 0, changed: 0 };
+        let seen = Seen { entry: Entry::File, size: 1, modified: 0, changed: 0, ino: 0 };
         let message = event("a.json", seen, &body);
         let (name, body) = read_event(&message).unwrap();
         assert_eq!((name.as_str(), String::from_utf8(Way::Json.bytes_of(&body).unwrap()).unwrap()), ("a.json", written.to_string()));
@@ -690,7 +732,7 @@ pub(super) mod tests {
 
     #[test]
     fn the_event_of_a_file_is_read_back() {
-        let seen = Seen { entry: Entry::File, size: 3, modified: 1_798_798_500_123_456_789, changed: 1 };
+        let seen = Seen { entry: Entry::File, size: 3, modified: 1_798_798_500_123_456_789, changed: 1, ino: 1 };
         let bytes = event("a \"b\".csv", seen, &raw("\"x;y\""));
         let value: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value, json!({"name": "a \"b\".csv", "size": 3, "modified": "2027-01-01T10:15:00.123Z", "body": "x;y"}));

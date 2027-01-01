@@ -131,7 +131,7 @@ back.
 A file that somebody puts back into the folder, from `done` or from `failed`,
 is published as a new message. A file that the partner writes again under the
 same name while the first one is being taken is left in the folder, and the next
-turn takes it.
+turn takes it, also when it has the size and the time of the first.
 
 ## Once, and when twice
 

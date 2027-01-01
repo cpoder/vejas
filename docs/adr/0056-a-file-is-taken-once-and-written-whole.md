@@ -65,6 +65,16 @@ name of its own, `.vejas-….gone`, and looks at what it got. A newer file has i
 name back and waits for its turn. The published one goes on to `done`,
 `failed` or is removed.
 
+**A file is known by more than its size and its time.** A copy can be given the
+time of the file that it replaces. So the number of the file on its disk and
+the time of its last change count too, and any difference while the file is read
+leaves it for a later turn. After the read, a `chmod` gives the same content
+another last change: the file is read again then, and it is put away when it
+holds what was published. A mounted share can give a file another number once it
+is renamed: where the number alone differs then, the content decides too. What
+was read is kept in memory: after a stop, a file with another last change is a
+new one.
+
 **A name is given by an operation that fails when it is taken**: a hard link,
 then the other name is removed. No file of `done` or `failed` is written over;
 a name already there gets the time added. Where no link can be made, on a file
@@ -87,8 +97,9 @@ same content means that the message is done.
   that matters remembers what it has done.
 - A `chmod` or `chown` on a file while the runtime is stopped, between the
   record and the move, makes it a new file, and it is published again.
-- A file that is replaced during its take by another of the same size that
-  keeps the same time counts as the one that was published.
+- Some file systems keep no time of last change, as those that show a remote
+  store as a folder. There a file that is written again during its take, with
+  the same size and the same time, counts as the one that was published.
 - **One file at a time** for a unit, and one instance of it at a time: the
   record has room for one take. The order is that of the time of last write.
 - After a stop between the rename and the acknowledgement, `file-out` writes

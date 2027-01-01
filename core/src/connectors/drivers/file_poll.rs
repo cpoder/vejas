@@ -212,6 +212,24 @@ impl Settings {
         Ok(files)
     }
 
+    /// What a file holds, when it stands as it was listed from its open to its
+    /// last byte. None: something of it changed, and it is for a later turn.
+    fn read(&self, file: &Listed) -> io::Result<Option<Vec<u8>>> {
+        let (reader, seen) = match self.folder.open(&file.name) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            opened => opened?,
+        };
+        if !seen.untouched(&file.seen) {
+            return Ok(None);
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(seen.size).unwrap_or(0));
+        // one byte more than it had says that it grew
+        reader.take(seen.size + 1).read_to_end(&mut bytes)?;
+        let after = self.folder.look(At::top(&file.name))?;
+        let whole = bytes.len() as u64 == seen.size && after.is_some_and(|after| after.untouched(&seen));
+        Ok(whole.then_some(bytes))
+    }
+
     /// Where a file goes: the folder of those that cannot be published when
     /// `why` says so, else where `AFTER` says. None: it is removed.
     fn goes_to(&self, why: Option<&str>) -> Option<&str> {
@@ -222,11 +240,11 @@ impl Settings {
     /// two names and is not what was listed is for a later turn: it came
     /// since. Done again after a stop, it ends what was begun (`again`).
     fn put_away(&self, take: &Take, again: bool, say: &dyn Fn(String)) -> Result<(), String> {
-        let Take { found: Found { file, ready }, why } = take;
+        let Take { found: Found { file, ready }, why, read } = take;
         let aside = |what: &str| OsString::from(format!("{OWN}{}.{what}", &file.digest()[..16]));
         if let Some(ready) = ready {
             let own = aside("ready");
-            let removed = match self.set_aside(ready, &own, again) {
+            let removed = match self.set_aside(ready, &own, |_| Ok(!again)) {
                 Ok(false) => Ok(()),
                 Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
                 // the one that was listed, or one that a newer one followed
@@ -235,7 +253,12 @@ impl Settings {
             removed.map_err(|e| format!("its ready file cannot be removed: {e}"))?;
         }
         let own = aside("gone");
-        let into = match self.set_aside(file, &own, again) {
+        // whether a file holds what was read of this one
+        let holds = |now: Listed| match read {
+            Some(read) => Ok(self.read(&now)?.is_some_and(|bytes| digest(&bytes) == *read)),
+            None => Ok(false),
+        };
+        let into = match self.set_aside(file, &own, holds) {
             Ok(true) => self.goes_to(why.as_deref()),
             Ok(false) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -257,24 +280,34 @@ impl Settings {
     /// Take the name from a file that was listed: it stands under `aside`
     /// then. False: it is in the folder no more. What took its place before
     /// the rename has its name back, and when that is taken again the error is
-    /// `AlreadyExists`.
-    fn set_aside(&self, file: &Listed, aside: &OsStr, again: bool) -> io::Result<bool> {
-        let (name, aside) = (At::top(&file.name), At::top(aside));
+    /// `AlreadyExists`. `is_it` is asked of a file where what the folder says
+    /// of it leaves a doubt.
+    fn set_aside(&self, file: &Listed, aside: &OsStr, is_it: impl Fn(Listed) -> io::Result<bool>) -> io::Result<bool> {
+        type Compared = fn(&Seen, &Seen) -> bool;
+        let ours = |name: &OsStr, sure: Compared, may_be: Compared| -> io::Result<bool> {
+            Ok(match self.folder.look(At::top(name))? {
+                Some(seen) if sure(&seen, &file.seen) => true,
+                Some(seen) if may_be(&seen, &file.seen) => is_it(Listed { name: name.into(), seen })?,
+                _ => false,
+            })
+        };
+        let (name, own) = (At::top(&file.name), At::top(aside));
         // a stop may have left one there
-        if self.folder.look(aside)?.is_none() {
-            let now = self.folder.look(name)?.filter(|now| now.same(&file.seen));
-            // after a stop, the same file with another `changed` was put back
-            // by someone: it is a new one
-            if now.is_none_or(|now| again && now.changed != file.seen.changed) {
+        if self.folder.look(own)?.is_none() {
+            // with another last change it has other rights, or it was written
+            // again in place and given its time back
+            if !ours(&file.name, Seen::untouched, Seen::same)? {
                 // a folder that is away has no file, and says nothing of it
                 return self.folder.list(&|_| false).map(|_| false);
             }
-            self.folder.rename(name, aside)?;
+            self.folder.rename(name, own)?;
         }
-        if self.folder.look(aside)?.is_some_and(|now| now.same(&file.seen)) {
+        // the rename is a change, and where a file is numbered by its name it
+        // gives another number
+        if ours(aside, Seen::same, Seen::alike)? {
             return Ok(true);
         }
-        self.folder.rename_new(aside, name).map(|()| false)
+        self.folder.rename_new(own, name).map(|()| false)
     }
 
     /// Move `own` into a folder of this one, under `name`, or, when that is
@@ -352,7 +385,7 @@ impl Listed {
             bytes => OsString::from_vec(serde_json::from_value(bytes.clone()).ok()?),
         };
         let (modified, size, changed) = (kept["modified"].as_i64()?, kept["size"].as_u64()?, kept["changed"].as_i64()?);
-        Some(Listed { name, seen: Seen { entry: Entry::File, size, modified, changed } })
+        Some(Listed { name, seen: Seen { entry: Entry::File, size, modified, changed, ino: 0 } })
     }
 }
 
@@ -367,6 +400,9 @@ struct Found {
 struct Take {
     found: Found,
     why: Option<String>,
+    /// The digest of what was read of it. None: it was not read, or a stop
+    /// came since.
+    read: Option<String>,
 }
 
 /// What reading a file and publishing it came to.
@@ -420,8 +456,9 @@ impl<'a> Poll<'a> {
         Ok(self.kept.as_ref().expect("opened above"))
     }
 
-    /// Read a file and publish it.
-    fn publish(&self, file: &Listed) -> Result<Taken, String> {
+    /// Read a file and publish it. `read` is the digest of what was read, if
+    /// it was.
+    fn publish(&self, file: &Listed, read: &mut Option<String>) -> Result<Taken, String> {
         let Some(name) = file.name.to_str() else {
             return Ok(Taken::Cannot("its name is not UTF-8".into()));
         };
@@ -431,26 +468,15 @@ impl<'a> Poll<'a> {
         if file.seen.size > room as u64 {
             return Ok(too_large(file.seen.size));
         }
-        let cannot_read = |e: io::Error| format!("it cannot be read: {e}");
-        let (reader, seen) = match self.settings.folder.open(&file.name) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Taken::Changed),
-            opened => opened.map_err(cannot_read)?,
+        let Some(bytes) = self.settings.read(file).map_err(|e| format!("it cannot be read: {e}"))? else {
+            return Ok(Taken::Changed);
         };
-        if !seen.same(&file.seen) {
-            return Ok(Taken::Changed);
-        }
-        let mut bytes = Vec::with_capacity(usize::try_from(seen.size).unwrap_or(0));
-        // one byte more than it had says that it grew
-        reader.take(seen.size + 1).read_to_end(&mut bytes).map_err(cannot_read)?;
-        let after = self.settings.folder.look(At::top(&file.name)).map_err(cannot_read)?;
-        if bytes.len() as u64 != seen.size || !after.is_some_and(|after| after.same(&seen)) {
-            return Ok(Taken::Changed);
-        }
+        *read = Some(digest(&bytes));
         let body = match self.settings.way.body_of(&bytes) {
             Ok(body) => body,
             Err(why) => return Ok(Taken::Cannot(why)),
         };
-        let message = folder::event(name, seen, &body);
+        let message = folder::event(name, file.seen, &body);
         if !self.js.fits(message.len(), &envelope) {
             return Ok(too_large(message.len() as u64));
         }
@@ -517,14 +543,15 @@ impl<'a> Poll<'a> {
             return Ok(());
         }
         let found = Found { file, ready: Listed::of(&record["ready"]) };
-        self.put_away(&Take { found, why: record["why"].as_str().map(String::from) }, true)
+        self.put_away(&Take { found, why: record["why"].as_str().map(String::from), read: None }, true)
     }
 
     /// Take one file. An error ends the turn; Ok(false) when the unit is to
     /// stop.
     fn take(&mut self, found: Found) -> Result<bool, String> {
         let name = &found.file.name;
-        let why = match self.publish(&found.file) {
+        let mut read = None;
+        let why = match self.publish(&found.file, &mut read) {
             Ok(Taken::Stored) => None,
             Ok(Taken::Cannot(why)) => {
                 self.failed(format!("{name:?} goes to {:?}: {why}", self.settings.failed));
@@ -538,7 +565,7 @@ impl<'a> Poll<'a> {
                 return Ok(true);
             }
         };
-        let take = Take { found, why };
+        let take = Take { found, why, read };
         if !self.mark(&take) {
             return Ok(false);
         }
@@ -726,6 +753,9 @@ pub(super) mod tests {
         // the time alone says that it was written to
         let files = settle.whole_files(|_| { written_at(&folder, "done-writing", 7); true }).unwrap();
         assert!(!names(&files).contains(&"done-writing"), "{:?}", names(&files));
+        // another file of the same size and the same time has its own wait
+        let files = settle.whole_files(|_| { folder.again("late", "2", false); true }).unwrap();
+        assert_eq!(names(&files), ["done-writing", "still-writing"]);
         assert!(settle.whole_files(|_| false).unwrap().is_empty());
         let at_once = settings(&folder, json!({"SETTLE_SECS": 0}));
         assert_eq!(at_once.whole_files(|_| panic!("no wait")).unwrap().len(), 3);
@@ -751,7 +781,7 @@ pub(super) mod tests {
     /// Put away the file `a` as it is listed now, and all that is said.
     fn put_away(settings: &Settings, why: Option<&str>) -> (Result<(), String>, Vec<String>) {
         let found = settings.files().unwrap().into_iter().find(|found| found.file.name == "a").unwrap();
-        end(settings, &Take { found, why: why.map(String::from) }, false)
+        end(settings, &Take { found, why: why.map(String::from), read: None }, false)
     }
 
     fn end(settings: &Settings, take: &Take, again: bool) -> (Result<(), String>, Vec<String>) {
@@ -804,6 +834,13 @@ pub(super) mod tests {
         settings(&folder, json!({})).cannot_move().unwrap();
     }
 
+    /// A take as the next turn reads it among the offsets.
+    fn recorded(take: &Take) -> Take {
+        let read = |listed: &Listed| Listed::of(&listed.kept()).unwrap();
+        let Found { file, ready } = &take.found;
+        Take { found: Found { file: read(file), ready: ready.as_ref().map(read) }, why: take.why.clone(), read: None }
+    }
+
     /// What a partner does between two steps of a put-away, each once: before
     /// the operation on that name.
     type Partner = (&'static str, &'static str, fn(&Temp));
@@ -829,11 +866,11 @@ pub(super) mod tests {
             }
             Ok(())
         }));
-        let take = Take { found, why: None };
+        let take = Take { found, why: None, read: Some(digest(b"1")) };
         let (ended, mut said) = end(&at_work, &take, false);
         let stopped = operations.load(Ordering::SeqCst) > stop;
         assert_eq!(ended.is_err(), stopped, "{ended:?}");
-        let (ended, again) = end(&settings(folder, more.clone()), &take, true);
+        let (ended, again) = end(&settings(folder, more.clone()), &recorded(&take), true);
         ended.unwrap();
         said.extend(again);
         (stopped, acts.iter().map(|(_, came)| came.load(Ordering::SeqCst)).collect(), said)
@@ -904,8 +941,20 @@ pub(super) mod tests {
         let found = at_work.files().unwrap().remove(0);
         folder.put("a", "2");
         folder.put("a.ok", "2");
-        assert_eq!(end(&at_work, &Take { found, why: None }, false), (Ok(()), vec![]));
+        assert_eq!(end(&at_work, &Take { found, why: None, read: None }, false), (Ok(()), vec![]));
         assert_eq!(folder.all(), ["a=2", "a.ok=2"]);
+        // one that was given other rights goes with its file; after a stop it
+        // may have been put back, and is that of the next
+        for (again, left) in [(false, vec!["done/a=1"]), (true, vec!["a.ok=1", "done/a=1"])] {
+            let folder = Temp::new();
+            folder.write("a", "1");
+            folder.write("a.ok", "1");
+            let at_work = settings(&folder, more.clone());
+            let found = at_work.files().unwrap().remove(0);
+            changed(&folder, "a.ok", RIGHTS);
+            assert_eq!(end(&at_work, &Take { found, why: None, read: None }, again), (Ok(()), vec![]));
+            assert_eq!(folder.all(), left);
+        }
         // or as the first ones are put away, once, then once more
         let next: Partner = ("rename", "a.ok", |folder| { folder.put("a", "2"); folder.put("a.ok", "2") });
         stopped_everywhere(more.clone(), &[next], |folder, came, said| {
@@ -925,20 +974,101 @@ pub(super) mod tests {
 
     #[test]
     fn a_file_that_is_another_one_is_not_touched() {
-        let folder = Arc::new(Temp::new());
-        folder.write("a", "1");
-        let mut at_work = settings(&folder, json!({}));
-        let found = at_work.files().unwrap().remove(0);
-        folder.put("a", "2");
-        let operations = Arc::new(Mutex::new(Vec::new()));
-        let done = operations.clone();
-        at_work.folder = Box::new(Meddled(folder.0.clone(), move |operation: &str, _: &OsStr| {
-            done.lock().unwrap().push(operation.to_string());
-            Ok(())
-        }));
-        assert_eq!(end(&at_work, &Take { found, why: None }, false), (Ok(()), vec![]));
-        assert!(operations.lock().unwrap().iter().all(|operation| operation == "look" || operation == "list"), "{operations:?}");
-        assert_eq!(folder.all(), ["a=2"]);
+        // written at another time, or with the time of the first
+        let others: [fn(&Temp); 2] = [|folder| folder.put("a", "2"), |folder| folder.again("a", "2", false)];
+        for other in others {
+            let folder = Arc::new(Temp::new());
+            folder.write("a", "1");
+            let mut at_work = settings(&folder, json!({}));
+            let found = at_work.files().unwrap().remove(0);
+            other(&folder);
+            let operations = Arc::new(Mutex::new(Vec::new()));
+            let done = operations.clone();
+            at_work.folder = Box::new(Meddled(folder.0.clone(), move |operation: &str, _: &OsStr| {
+                done.lock().unwrap().push(operation.to_string());
+                Ok(())
+            }));
+            assert_eq!(end(&at_work, &Take { found, why: None, read: None }, false), (Ok(()), vec![]));
+            assert!(operations.lock().unwrap().iter().all(|operation| operation == "look" || operation == "list"), "{operations:?}");
+            assert_eq!(folder.all(), ["a=2"]);
+        }
+    }
+
+    /// Do `act` on a file until its last change is at another time: two
+    /// changes within one tick of the file system's clock have the same.
+    fn changed(folder: &Temp, name: &str, act: fn(&Temp, &str)) {
+        let last = || Local(folder.0.clone()).look(At::top(name)).unwrap().unwrap().changed;
+        let before = last();
+        while last() == before {
+            act(folder, name);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    const RIGHTS: fn(&Temp, &str) = |folder, name| {
+        let rights = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+        std::fs::set_permissions(folder.0.join(name), rights).unwrap();
+    };
+    /// Written again over the file that is there, with the time it had.
+    const SAME_OVER: fn(&Temp, &str) = |folder, name| folder.again(name, "1", true);
+    const OTHER_OVER: fn(&Temp, &str) = |folder, name| folder.again(name, "2", true);
+
+    /// The content says whether a file that was read, and that has another
+    /// last change, is the one that was read.
+    #[test]
+    fn a_file_with_another_last_change_is_known_by_its_content() {
+        let one = || Some(digest(b"1"));
+        for (act, read, again, left) in [
+            (RIGHTS, one(), false, "done/a=1"),
+            (SAME_OVER, one(), false, "done/a=1"),
+            (OTHER_OVER, one(), false, "a=2"),
+            // nothing was read of it, or a stop came since
+            (RIGHTS, None, false, "a=1"),
+            (RIGHTS, None, true, "a=1"),
+        ] {
+            let folder = Temp::new();
+            folder.write("a", "1");
+            let at_work = settings(&folder, json!({}));
+            let found = at_work.files().unwrap().remove(0);
+            changed(&folder, "a", act);
+            assert_eq!(end(&at_work, &Take { found, why: None, read }, again), (Ok(()), vec![]));
+            assert_eq!(folder.all(), [left]);
+        }
+    }
+
+    /// Between the last look at a file and its rename, another one of the same
+    /// size and time has its name. So has the same one, in effect, where a file
+    /// is numbered by its name.
+    #[test]
+    fn a_file_set_aside_with_another_number_is_known_by_its_content() {
+        let same: Partner = ("rename", "a", |folder| folder.again("a", "1", false));
+        let other: Partner = ("rename", "a", |folder| folder.again("a", "2", false));
+        for (partner, left) in [(same, "done/a=1"), (other, "a=2")] {
+            let folder = Arc::new(Temp::new());
+            folder.write("a", "1");
+            let (stopped, came, said) = played(&folder, &json!({}), &[partner], usize::MAX);
+            assert_eq!((stopped, came, said), (false, vec![true], vec![]));
+            assert_eq!(folder.all(), [left]);
+        }
+    }
+
+    #[test]
+    fn a_file_that_changes_while_it_is_read_is_for_a_later_turn() {
+        for (before, act) in [("open", RIGHTS), ("open", OTHER_OVER), ("look", RIGHTS), ("look", OTHER_OVER), ("nothing", RIGHTS)] {
+            let folder = Arc::new(Temp::new());
+            folder.write("a", "1");
+            let mut at_work = settings(&folder, json!({}));
+            let file = at_work.files().unwrap().remove(0).file;
+            let theirs = folder.clone();
+            at_work.folder = Box::new(Meddled(folder.0.clone(), move |operation: &str, _: &OsStr| {
+                if operation == before {
+                    changed(&theirs, "a", act);
+                }
+                Ok(())
+            }));
+            let read = (before == "nothing").then(|| b"1".to_vec());
+            assert_eq!(at_work.read(&file).unwrap(), read, "{before}");
+        }
     }
 
     #[test]
@@ -949,7 +1079,7 @@ pub(super) mod tests {
         folder.write("a", "1");
         let at_work = settings(&folder, more);
         let found = at_work.files().unwrap().remove(0);
-        let take = Take { found, why: None };
+        let take = Take { found, why: None, read: None };
         std::fs::rename(&folder.0, base.0.join("away")).unwrap();
         let (ended, _) = end(&at_work, &take, false);
         assert!(ended.as_ref().is_err_and(|why| why.contains("it cannot be put away")), "{ended:?}");
@@ -962,7 +1092,7 @@ pub(super) mod tests {
 
     #[test]
     fn the_id_says_the_name_the_time_the_size_and_the_last_change() {
-        let file = |name: &str, modified, size, changed| Listed { name: name.into(), seen: Seen { entry: Entry::File, size, modified, changed } };
+        let file = |name: &str, modified, size, changed| Listed { name: name.into(), seen: Seen { entry: Entry::File, size, modified, changed, ino: 5 } };
         let id = |file: Listed| file.id("connector:in");
         let one = id(file("a\nb é", 1, 2, 3));
         assert!(one.starts_with("file:connector:in:") && one.len() == "file:connector:in:".len() + 32 && one.is_ascii(), "{one}");
@@ -1227,7 +1357,7 @@ pub(super) mod tests {
         let (ctx, hops) = source(&server, &folder, json!({}));
         let poll = Poll::open(&ctx).unwrap();
         let found = poll.settings.files().unwrap().remove(0);
-        assert_eq!(poll.publish(&found.file).unwrap(), Taken::Stored);
+        assert_eq!(poll.publish(&found.file, &mut None).unwrap(), Taken::Stored);
         drop(poll);
         assert!(Poll::open(&ctx).unwrap().turn());
         // the bus knows the second by the id of the first
@@ -1238,7 +1368,11 @@ pub(super) mod tests {
     #[test]
     #[ignore = "starts a nats-server"]
     fn a_file_written_again_while_the_bus_is_away_is_taken_next() {
-        for more in [json!({}), json!({"AFTER": "delete"}), json!({"READY": "{name}.ok"})] {
+        // at another time, or with the time of the first: under another name, then over it
+        let again: [fn(&Temp); 3] =
+            [|folder| folder.put("a", "2"), |folder| folder.again("a", "2", false), |folder| folder.again("a", "2", true)];
+        let settings = [json!({}), json!({"AFTER": "delete"}), json!({"READY": "{name}.ok"})];
+        for (more, again) in settings.iter().flat_map(|more| again.map(|again| (more, again))) {
             let (mut server, folder) = (Server::start(), Temp::new());
             folder.write("a", "1");
             folder.write("a.ok", "");
@@ -1253,7 +1387,7 @@ pub(super) mod tests {
                     poll.take(found).unwrap()
                 });
                 std::thread::sleep(Duration::from_millis(300));
-                folder.put("a", "2");
+                again(&folder);
                 folder.put("a.ok", "2");
                 server.again();
                 assert!(turn.join().unwrap());
@@ -1324,7 +1458,7 @@ pub(super) mod tests {
         assert!(!hops.errors().is_empty());
         std::thread::scope(|scope| {
             // a publish that waits for the bus ends as the unit stops
-            let published = scope.spawn(|| poll.publish(&file));
+            let published = scope.spawn(|| poll.publish(&file, &mut None));
             std::thread::sleep(Duration::from_secs(2));
             ctx.running.store(false, Ordering::SeqCst);
             assert_eq!(published.join().unwrap().unwrap(), Taken::Stopped);
