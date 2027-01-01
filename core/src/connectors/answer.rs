@@ -475,8 +475,11 @@ fn read(body: &[u8], content_type: Option<&str>) -> (Value, Option<Value>) {
     match std::str::from_utf8(body) {
         Ok(text) => (Value::String(text.to_string()), None),
         Err(_) => {
+            let text = String::from_utf8_lossy(body).into_owned();
             let bytes = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, body);
-            (Value::String(String::from_utf8_lossy(body).into_owned()), Some(Value::String(bytes)))
+            // a credential that the system gives back is masked in both
+            crate::secrets::derived(&text, &bytes);
+            (Value::String(text), Some(Value::String(bytes)))
         }
     }
 }
@@ -594,6 +597,17 @@ mod tests {
         assert_eq!(as_read("é".as_bytes(), Some("text/plain; charset=iso-8859-1")).0, json!("Ã©"));
         // a byte that the charset lacks
         assert_eq!(as_read(b"\x81", Some("text/plain; charset=windows-1252")).1, json!("gQ=="));
+    }
+
+    /// What a system gives back of a credential is masked in the base64 of its
+    /// answer too.
+    #[test]
+    fn the_base64_of_an_answer_hides_a_credential_as_its_text_does() {
+        crate::secrets::hand_out("k7-echoed-secret-value-1");
+        let (text, base64) = read(b"caf\xe9: k7-echoed-secret-value-1", None);
+        assert_eq!(text, json!("caf\u{fffd}: k7-echoed-secret-value-1"));
+        let base64 = base64.unwrap();
+        assert!(crate::secrets::handed_out().iter().any(|held| base64 == held.as_str()), "{base64}");
     }
 
     #[test]
