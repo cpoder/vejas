@@ -42,8 +42,10 @@ mod dated;
 mod csv;
 mod model;
 pub(crate) mod numbers;
+mod texts;
 mod times;
 mod written;
+mod xml;
 #[cfg(test)]
 mod acting_tests;
 #[cfg(test)]
@@ -466,9 +468,10 @@ pub enum Expr {
     Projection(Box<Expr>),
     Filter(Box<Expr>, Box<Expr>, Box<Scope>),
     Call(String, Vec<Expr>, At),
-    /// The model of a call of `read_csv` or `write_csv`, as written, with what
-    /// was read of it and of the options as the flow loaded.
-    Shaped(csv::Shape, Box<Expr>),
+    /// The model of a call of `read_csv`, `write_csv`, `read_xml` or
+    /// `write_xml`, as written, with what was read of it (and of the options)
+    /// as the flow loaded.
+    Shaped(texts::Shape, Box<Expr>),
     Invoke(String, Vec<(String, Expr)>),
     Unary(UnOp, Box<Expr>, At),
     Bin(BinOp, Box<Expr>, Box<Expr>, At),
@@ -1993,7 +1996,7 @@ impl<'a> Parser<'a> {
         charsets::check(&stmts, &set_once)?;
         // a model is read from the literal its constant was written with,
         // which keeps the order of its keys
-        csv::check(&stmts, &mut |name| {
+        texts::check(&stmts, &mut |name| {
             set_once.get(name).filter(|value| value.is_object())?;
             let end = self.i;
             self.i = *written.get(name)?;
@@ -2586,7 +2589,7 @@ impl<'a> Parser<'a> {
                     if let Some(why) = arity_refusal(&name, args.len()) {
                         return Err(self.err_on(at, &why));
                     }
-                    if csv::NAMES.contains(&name.as_str()) && args.len() > 1 {
+                    if texts::shaped(&name) && args.len() > 1 {
                         let model = args.remove(1);
                         args.insert(1, Expr::Shaped(Default::default(), Box::new(model)));
                     }
@@ -5717,6 +5720,8 @@ fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, Stri
                 charsets::call(name, args, &vals, at, &mut engine.meter)?
             } else if csv::NAMES.contains(&name.as_str()) {
                 csv::call(name, args, &vals, at, &mut engine.meter)?
+            } else if xml::NAMES.contains(&name.as_str()) {
+                xml::call(name, args, &vals, at, &mut engine.meter)?
             } else {
                 if let Some(why) = unfit(name, args, &vals) {
                     return Err(at.say(why));
@@ -6441,8 +6446,9 @@ fn text_ref<'v>(v: &'v Value, meter: &mut crate::budget::Meter) -> Result<std::b
 
 /// The arguments each function takes: its name, the fewest, the most. `seen`,
 /// `secret` and `received` are read in `eval`, those of `dated::NAMES`, of
-/// `charsets::NAMES` and of `csv::NAMES` there, the others in `builtin`.
-const ARITY: [(&str, usize, usize); 26] = [
+/// `charsets::NAMES`, of `csv::NAMES` and of `xml::NAMES` there, the others in
+/// `builtin`.
+const ARITY: [(&str, usize, usize); 28] = [
     ("upper", 1, 1),
     ("lower", 1, 1),
     ("trim", 1, 1),
@@ -6469,6 +6475,8 @@ const ARITY: [(&str, usize, usize); 26] = [
     ("received", 0, 0),
     ("read_csv", 1, 3),
     ("write_csv", 2, 3),
+    ("read_xml", 2, 2),
+    ("write_xml", 2, 2),
 ];
 
 /// Why a call of `name` with `given` arguments does not load.
@@ -6868,7 +6876,7 @@ mod tests {
                 let loads = call(name, n).err().is_none_or(|why| why.contains("a model is written in the flow"));
                 assert_eq!(loads, (least..=most).contains(&n), "{name} with {n}");
             }
-            if !["seen", "secret", "received"].contains(&name) && !dated::NAMES.contains(&name) && !charsets::NAMES.contains(&name) && !csv::NAMES.contains(&name) {
+            if !["seen", "secret", "received"].contains(&name) && !dated::NAMES.contains(&name) && !charsets::NAMES.contains(&name) && !texts::shaped(name) {
                 let mut meter = crate::budget::Meter::start(u64::MAX);
                 assert!(builtin(name, &vec![&NULL; most], &mut meter).is_ok(), "{name}");
             }

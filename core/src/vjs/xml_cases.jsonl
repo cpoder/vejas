@@ -1,0 +1,178 @@
+{"load": "x = read_xml(event.t, event.m)", "error": "line 1: read_xml: a model is written in the flow"}
+{"load": "x = write_xml(event.t, event.m)", "error": "line 1: write_xml: a model is written in the flow"}
+{"load": "x = read_xml(event.t, [{a: \"string\"}])", "error": "line 1: read_xml: a model is written in the flow"}
+{"load": "M = [\"string\"]\nx = read_xml(event.t, M)", "error": "a model is written in the flow"}
+{"load": "x = read_xml(event.t, {a: \"int\"})", "error": "line 1: read_xml: the model: a: `int` is no kind: write `integer`"}
+{"load": "x = read_xml(event.t, {a: {b: \"text\"}})", "error": "line 1: read_xml: the model: a.b: `text` is no kind: write `string`"}
+{"load": "x = read_xml(event.t, {a: {b: 0}})", "error": "line 1: read_xml: the model: a.b: write the kind, `string`, `number` or `boolean`"}
+{"load": "x = read_xml(event.t, {a: {b: []}})", "error": "line 1: read_xml: the model: a.b: a list holds one item"}
+{"load": "x = read_xml(event.t, {a: {}})", "error": "line 1: read_xml: the model: a: an empty document names nothing"}
+{"load": "x = read_xml(event.t, {a: {b: \"string\", b: \"string\"}})", "error": "the key \"b\" is written twice"}
+{"load": "x = read_xml(event.t, {a: [\"string\"]})", "error": "line 1: read_xml: the model: a: the root of a document is a document or a kind, never a list"}
+{"load": "x = read_xml(event.t, {a: {b: [[\"string\"]]}})", "error": "line 1: read_xml: the model: a.b: a list holds the model of an element, a document or a kind, never a list"}
+{"load": "x = read_xml(event.t, {\"a b\": \"string\"})", "error": "line 1: read_xml: the model: a b: `a b` is no name that XML has"}
+{"load": "x = read_xml(event.t, {a: {\"1b\": \"string\"}})", "error": "line 1: read_xml: the model: a.1b: `1b` is no name that XML has"}
+{"load": "x = read_xml(event.t, {a: {\"@\": \"string\"}})", "error": "line 1: read_xml: the model: a.@: `` is no name that XML has"}
+{"load": "x = read_xml(event.t, {a: {\"#comment\": \"string\"}})", "error": "line 1: read_xml: the model: a.#comment: `#comment` is no name that XML has"}
+{"load": "x = read_xml(event.t, {a: {\"b:c:d\": \"string\"}})", "error": "line 1: read_xml: the model: a.b:c:d: `b:c:d` is no name that XML has"}
+{"load": "x = read_xml(event.t, {\"s:a\": \"string\"})", "error": "line 1: read_xml: the model: s:a: no key declares the prefix `s`: write \"@xmlns:s\": \"\u2026\""}
+{"load": "x = read_xml(event.t, {a: {\"@s:b\": \"string\"}})", "error": "line 1: read_xml: the model: a.@s:b: no key declares the prefix `s`"}
+{"load": "x = read_xml(event.t, {a: {b: {\"@xmlns:s\": \"u\"}, \"s:c\": \"string\"}})", "error": "line 1: read_xml: the model: a.s:c: no key declares the prefix `s`"}
+{"load": "x = read_xml(event.t, {a: {\"@xmlns:a\": \"u\", \"@xmlns:b\": \"u\", \"a:x\": \"string\", \"b:x\": \"string\"}})", "error": "line 1: read_xml: the model: a.b:x: `a:x` and `b:x` are one name"}
+{"load": "x = read_xml(event.t, {a: {\"@xmlns:a\": \"u\", \"@xmlns:b\": \"u\", \"@a:x\": \"string\", \"@b:x\": \"string\"}})", "error": "line 1: read_xml: the model: a.@b:x: `@a:x` and `@b:x` are one name"}
+{"load": "x = read_xml(event.t, {a: {\"@b\": {c: \"string\"}}})", "error": "line 1: read_xml: the model: a.@b: an attribute holds one value, and its model is a kind"}
+{"load": "x = read_xml(event.t, {a: {\"@b\": [\"string\"]}})", "error": "line 1: read_xml: the model: a.@b: an attribute holds one value"}
+{"load": "x = read_xml(event.t, {a: {\"#text\": {c: \"string\"}}})", "error": "line 1: read_xml: the model: a.#text: `#text` is the element's own text, and its model is a kind"}
+{"load": "x = read_xml(event.t, {\"@id\": \"string\"})", "error": "line 1: read_xml: the model: @id: the top of the model holds the roots alone"}
+{"load": "x = read_xml(event.t, {\"#text\": \"string\", a: \"string\"})", "error": "line 1: read_xml: the model: #text: the top of the model holds the roots alone"}
+{"load": "x = read_xml(event.t, {\"@xmlns:s\": \"u\", \"s:a\": \"string\"})", "error": "line 1: read_xml: the model: @xmlns:s: the top of the model holds the roots alone"}
+{"load": "x = read_xml(event.t, {a: {\"@xmlns\": 1}})", "error": "line 1: read_xml: the model: a.@xmlns: it holds the address of a namespace, a text written here"}
+{"load": "x = read_xml(event.t, {a: {\"@xmlns:s\": {b: \"string\"}}})", "error": "line 1: read_xml: the model: a.@xmlns:s: it holds the address of a namespace"}
+{"load": "U = \"u\"\nx = read_xml(event.t, {a: {\"@xmlns:s\": U}})", "error": "line 2: read_xml: the model: a.@xmlns:s: it holds the address of a namespace"}
+{"load": "x = read_xml(event.t, {a: {\"@xmlns:s\": \"\"}})", "error": "line 1: read_xml: the model: a.@xmlns:s: a prefix stands for an address, and this one is empty"}
+{"load": "x = read_xml(event.t, {a: {\"@xmlns:xml\": \"u\"}})", "error": "line 1: read_xml: the model: a.@xmlns:xml: `xml` and `xmlns` need no declaration"}
+{"load": "x = read_xml(event.t, {a: {\"@xmlns:s\": \"http://www.w3.org/XML/1998/namespace\"}})", "error": "line 1: read_xml: the model: a.@xmlns:s: this address is none"}
+{"load": "x = read_xml(event.t, {a: {\"xmlns:b\": \"string\"}})", "error": "line 1: read_xml: the model: a.xmlns:b: `xmlns` names the declarations"}
+{"load": "x = read_xml(event.t, {a: {\"@xmlns:b:c\": \"u\"}})", "error": "line 1: read_xml: the model: a.@xmlns:b:c: this is no prefix that XML has"}
+{"load": "x = read_xml(event.t, {a: {\"@xmlns\": \"u\", \"@xmlns:m\": \"u\", n: \"string\", \"m:n\": \"string\"}})", "error": "line 1: read_xml: the model: a.n: `n` is written in the namespace of `@xmlns`, which is that of `m:n`: they are one name"}
+{"load": "x = read_xml(event.t, {a: {\"@xmlns\": \"u\", b: {\"@xmlns:m\": \"u\", n: {c: \"string\"}, \"m:n\": \"string\"}}})", "error": "line 1: read_xml: the model: a.b.n: `n` is written in the namespace of `@xmlns`"}
+{"model": "{a: {\"@xmlns\": \"u\", \"@xmlns:m\": \"u\", n: {\"@xmlns\": \"v\", c: \"string\"}, \"m:n\": \"string\"}}", "text": "<a xmlns:p=\"u\"><p:n>1</p:n><n><c>2</c></n></a>", "value": {"a": {"n": {"c": "2"}, "m:n": "1"}}}
+{"load": "x = read_xml(event.t, {a: {\"@xmlns:i\": \"http://www.w3.org/2001/XMLSchema-instance\", \"@i:nil\": \"boolean\"}})", "error": "line 1: read_xml: the model: a.@i:nil: this is no part: an element that is nil is read as null"}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "text": "<order id=\"7\"><customer>Ada</customer><lines><line><sku>A</sku><qty>2</qty></line></lines></order>", "value": {"order": {"@id": "7", "customer": "Ada", "lines": {"line": [{"sku": "A", "qty": 2}]}}}}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "text": "<?xml version=\"1.0\" encoding=\"ISO-8859-1\" standalone=\"yes\"?>\n<!-- c -->\n<?pi x?>\n<order id=\"7\">\n  <lines>\n  </lines>\n</order >\n<!-- d -->\n", "value": {"order": {"@id": "7", "customer": null, "lines": {"line": []}}}}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "text": "<order/>", "value": {"order": {"@id": null, "customer": null, "lines": null}}}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "text": "\ufeff<?xml version='1.0'?><order></order>", "value": {"order": {"@id": null, "customer": null, "lines": null}}}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "text": "<order><lines/><extra a=\"1\"><lines>x</lines></extra></order>", "value": {"order": {"@id": null, "customer": null, "lines": {"line": []}}}}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "text": "<order><lines><line/><line><sku/><qty/></line></lines></order>", "value": {"order": {"@id": null, "customer": null, "lines": {"line": [{"sku": null, "qty": null}, {"sku": "", "qty": null}]}}}}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "text": "<order><customer> a\r\nb\rc &amp;&lt;&gt;&quot;&apos;&#65;&#x42;&#13;<![CDATA[<&]]]]>d<!-- -->e<?p ?></customer></order>", "value": {"order": {"@id": null, "customer": " a\nb\nc &<>\"'AB\r<&]]de", "lines": null}}}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "text": "<order id=\"a\r\nb\tc\nd&#10;&#9;&#13;e '\"/>", "value": {"order": {"@id": "a b c d\n\t\re '", "customer": null, "lines": null}}}
+{"model": "{a: {n: \"number\", i: \"integer\", b: \"boolean\", c: \"boolean\", d: \"boolean\", e: \"boolean\", s: \"string\"}}", "text": "<a><n> 12.5 </n><i>\n-3\n</i><b>TRUE</b><c> 1 </c><d>0</d><e>False</e><s>  </s></a>", "value": {"a": {"n": 12.5, "i": -3, "b": true, "c": true, "d": false, "e": false, "s": "  "}}}
+{"model": "{a: {n: \"number\", s: \"string\"}}", "text": "<a><n>   </n><s></s></a>", "value": {"a": {"n": null, "s": ""}}}
+{"model": "{a: \"number\"}", "text": "<a>4</a>", "value": {"a": 4}}
+{"model": "{a: \"string\", error: {code: \"integer\"}}", "text": "<error><code>5</code></error>", "value": {"a": null, "error": {"code": 5}}}
+{"model": "{price: {\"@currency\": \"string\", \"#text\": \"number\"}}", "text": "<price currency=\"EUR\">12</price>", "value": {"price": {"@currency": "EUR", "#text": 12}}}
+{"model": "{price: {\"@currency\": \"string\", \"#text\": \"number\"}}", "text": "<price/>", "value": {"price": {"@currency": null, "#text": null}}}
+{"model": "{a: {\"#text\": \"string\", b: \"string\"}}", "text": "<a>x<b>y</b>z<c/>t</a>", "value": {"a": {"#text": "xzt", "b": "y"}}}
+{"model": "{a: {b: [\"integer\"], c: \"string\"}}", "text": "<a><b>1</b><c>k</c><b>2</b></a>", "value": {"a": {"b": [1, 2], "c": "k"}}}
+{"model": "{\"s:Envelope\": {\"@xmlns:s\": \"urn:soap\", \"s:Body\": {id: \"string\"}}}", "text": "<e:Envelope xmlns:e=\"urn:soap\"><e:Body><id>1</id></e:Body></e:Envelope>", "value": {"s:Envelope": {"s:Body": {"id": "1"}}}}
+{"model": "{\"s:Envelope\": {\"@xmlns:s\": \"urn:soap\", \"s:Body\": {id: \"string\"}}}", "text": "<Envelope xmlns=\"urn:soap\"><Body><x:id xmlns:x=\"urn:x\">1</x:id></Body></Envelope>", "value": {"s:Envelope": {"s:Body": {"id": "1"}}}}
+{"model": "{\"s:Envelope\": {\"@xmlns:s\": \"urn:soap\", \"s:Body\": {id: \"string\"}}}", "text": "<s:Envelope xmlns:s=\"urn:other\"/>", "error": "line 1: the root is `s:Envelope`, and the model holds `s:Envelope`"}
+{"model": "{a: {name: \"string\", \"s:name\": \"string\", \"@xmlns:s\": \"urn:s\"}}", "text": "<a xmlns:p=\"urn:s\"><name>plain</name><p:name>said</p:name></a>", "value": {"a": {"name": "plain", "s:name": "said"}}}
+{"model": "{a: {name: \"string\"}}", "text": "<a xmlns:p=\"urn:s\"><p:name>1</p:name></a>", "value": {"a": {"name": "1"}}}
+{"model": "{a: {b: {\"s:c\": \"string\", \"@xmlns:s\": \"urn:1\"}, \"@xmlns:s\": \"urn:2\", \"s:c\": \"string\"}}", "text": "<a xmlns:p=\"urn:1\" xmlns:q=\"urn:2\"><b><q:c>no</q:c><p:c>yes</p:c></b><q:c>top</q:c></a>", "value": {"a": {"b": {"s:c": "yes"}, "s:c": "top"}}}
+{"model": "{a: {\"s:c\": \"string\", \"@xmlns:s\": \"urn:1\"}}", "text": "<a xmlns:p=\"urn:0\"><x xmlns:p=\"urn:1\"/><p:c>no</p:c><p:c xmlns:p=\"urn:1\">yes</p:c></a>", "value": {"a": {"s:c": "yes"}}}
+{"model": "{a: {\"@id\": \"string\"}}", "text": "<a xmlns:p=\"u\" p:id=\"1\"/>", "value": {"a": {"@id": "1"}}}
+{"model": "{a: {\"@id\": \"string\"}}", "text": "<a xmlns:p=\"u\" xmlns:q=\"v\" p:id=\"1\" id=\"2\" q:id=\"3\"/>", "value": {"a": {"@id": "2"}}}
+{"model": "{a: {\"@id\": \"string\"}}", "text": "<a xmlns:p=\"u\" xmlns:q=\"v\" p:id=\"1\" q:id=\"3\"/>", "error": "line 1, `a.@id`: it comes under two prefixes: say the prefix, \"@p:id\", with its \"@xmlns:p\""}
+{"model": "{a: {\"@id\": \"string\", \"@s:id\": \"string\", \"@xmlns:s\": \"u\"}}", "text": "<a xmlns:p=\"u\" xmlns:q=\"v\" p:id=\"1\" q:id=\"3\"/>", "value": {"a": {"@id": "3", "@s:id": "1"}}}
+{"model": "{a: {\"@xml:lang\": \"string\"}}", "text": "<a xml:lang=\"fr\" lang=\"en\"/>", "value": {"a": {"@xml:lang": "fr"}}}
+{"model": "{a: {\"@lang\": \"string\"}}", "text": "<a xml:lang=\"fr\"/>", "value": {"a": {"@lang": "fr"}}}
+{"model": "{a: {\"@xmlns\": \"urn:d\", b: \"string\"}}", "text": "<a xmlns=\"urn:zzz\"><b>1</b></a>", "value": {"a": {"b": "1"}}}
+{"model": "{a: {\"@p\": \"string\"}}", "text": "<a xmlns:p=\"u\"/>", "value": {"a": {"@p": null}}}
+{"model": "{a: {b: \"number\", c: {\"@i\": \"string\", d: \"string\"}, l: [\"string\"]}}", "text": "<a xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><b xsi:nil=\"true\"/><c i=\"1\" xsi:nil=\"1\">  </c><l xsi:nil=\"true\"></l><l/><l xsi:nil=\"false\">v</l></a>", "value": {"a": {"b": null, "c": null, "l": [null, "", "v"]}}}
+{"model": "{a: {b: \"number\", c: {\"@i\": \"string\", d: \"string\"}, l: [\"string\"]}}", "text": "<a xmlns:n=\"http://www.w3.org/2001/XMLSchema-instance\"><b n:nil=\"true\"></b></a>", "value": {"a": {"b": null, "c": null, "l": []}}}
+{"model": "{a: {b: \"number\", c: {\"@i\": \"string\", d: \"string\"}, l: [\"string\"]}}", "text": "<a xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><b xsi:nil=\"true\">3</b></a>", "error": "line 1, `a.b`: `xsi:nil` is true, and the element holds something"}
+{"model": "{a: {b: \"number\", c: {\"@i\": \"string\", d: \"string\"}, l: [\"string\"]}}", "text": "<a xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><c xsi:nil=\"true\"><d/></c></a>", "error": "line 1, `a.c`: `xsi:nil` is true, and the element holds something"}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "text": "<invoice/>", "error": "line 1: the root is `invoice`, and the model holds `order`"}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "text": "<order>\n<lines>\n<line/>\n</lines>\n<lines/>\n</order>", "error": "line 5, `order.lines`: it comes twice, and the model holds it once: write lines: [ \u2026 ]"}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "text": "<order><customer><first>A</first></customer></order>", "error": "line 1, `order.customer`: it holds an element, `first`, and the model says a text"}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "text": "<order><lines>\n\n  two </lines></order>", "error": "line 3, `order.lines`: it holds a text, and the model says a document without \"#text\""}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "text": "<order><lines><![CDATA[x]]></lines></order>", "error": "line 1, `order.lines`: it holds a text, and the model says a document without \"#text\""}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "text": "<order><lines><line>\n<qty>12,5</qty></line></lines></order>", "error": "line 2, `order.lines.line.qty`: \"12,5\" is not a number"}
+{"model": "{price: {\"@currency\": \"string\", \"#text\": \"number\"}}", "text": "<price>a</price>", "error": "line 1, `price.#text`: a text of 1 character is not a number"}
+{"model": "{a: {\"@n\": \"integer\"}}", "text": "<a\nn=\"1.5\"/>", "error": "line 1, `a.@n`: \"1.5\" is not a whole number"}
+{"model": "{a: {b: \"boolean\"}}", "text": "<a><b>yes</b></a>", "error": "line 1, `a.b`: a text of 3 characters is not true or false"}
+{"model": "{a: \"string\"}", "text": "", "error": "line 1: there is no element"}
+{"model": "{a: \"string\"}", "text": "  \n <!-- a -->\n", "error": "line 3: there is no element"}
+{"model": "{a: \"string\"}", "text": "plain", "error": "line 1: a text, or what is no markup, stands outside the root"}
+{"model": "{a: \"string\"}", "text": "<a/>\nx", "error": "line 2: a text, or what is no markup, stands outside the root"}
+{"model": "{a: \"string\"}", "text": "&#32;<a/>", "error": "line 1: a text, or what is no markup, stands outside the root"}
+{"model": "{a: \"string\"}", "text": "<a/><![CDATA[ ]]>", "error": "line 1: a text, or what is no markup, stands outside the root"}
+{"model": "{a: \"string\"}", "text": "<a/><b/>", "error": "line 1: an element follows the root: a document has one"}
+{"model": "{a: \"string\"}", "text": "<a></b>", "error": "line 1: </`b`> closes `a`"}
+{"model": "{a: \"string\"}", "text": "<a></a x>", "error": "line 1: an end tag is written </name>"}
+{"model": "{a: \"string\"}", "text": "</a>", "error": "line 1: a text, or what is no markup, stands outside the root"}
+{"model": "{a: \"string\"}", "text": "<a", "error": "line 1: a tag is never closed"}
+{"model": "{a: \"string\"}", "text": "<a ", "error": "line 1: a tag is never closed"}
+{"model": "{a: \"string\"}", "text": "<a b>", "error": "line 1: an attribute is written name=\"value\""}
+{"model": "{a: \"string\"}", "text": "<a b=1/>", "error": "line 1: the value of an attribute stands between quotes"}
+{"model": "{a: \"string\"}", "text": "<a b=\"1/>", "error": "line 1: the value of an attribute is never closed"}
+{"model": "{a: \"string\"}", "text": "<a b=\"<\"/>", "error": "line 1: `<` stands in the value of an attribute: write `&lt;`"}
+{"model": "{a: \"string\"}", "text": "<a b=\"1\"c=\"2\"/>", "error": "line 1: a space, `>` or `/>` is expected in a tag"}
+{"model": "{a: \"string\"}", "text": "<a b=\"1\" b=\"2\"/>", "error": "line 1: the attribute `b` is written twice"}
+{"model": "{a: \"string\"}", "text": "<a xmlns:p=\"u\" xmlns:q=\"u\" p:b=\"1\" q:b=\"2\"/>", "error": "line 1: the attribute `b` is written twice, under two prefixes of one address"}
+{"model": "{a: \"string\"}", "text": "<a xmlns=\"u\" xmlns=\"u\"/>", "error": "line 1: the attribute `xmlns` is written twice"}
+{"model": "{a: \"string\"}", "text": "<p:a/>", "error": "line 1: the prefix `p` is declared nowhere"}
+{"model": "{a: \"string\"}", "text": "<a p:b=\"1\"/>", "error": "line 1: the prefix `p` is declared nowhere"}
+{"model": "{a: \"string\"}", "text": "<a xmlns:p=\"\"/>", "error": "line 1: a namespace is declared as XML does not allow"}
+{"model": "{a: \"string\"}", "text": "<a xmlns:xml=\"u\"/>", "error": "line 1: a namespace is declared as XML does not allow"}
+{"model": "{a: \"string\"}", "text": "<a:/>", "error": "line 1: `a:` is no name that an element may have"}
+{"model": "{a: \"string\"}", "text": "<a:b:c/>", "error": "line 1: `a:b:c` is no name that an element may have"}
+{"model": "{a: \"string\"}", "text": "<1/>", "error": "line 1: a text, or what is no markup, stands outside the root"}
+{"model": "{a: \"string\"}", "text": "<a><1/></a>", "error": "line 1: a name is expected, and this is none"}
+{"model": "{a: \"string\"}", "text": "<a>&</a>", "error": "line 1: `&` alone: in a text it is written `&amp;`"}
+{"model": "{a: \"string\"}", "text": "<a>& b;</a>", "error": "line 1: `&` alone: in a text it is written `&amp;`"}
+{"model": "{a: \"string\"}", "text": "<a>&nbsp;</a>", "error": "line 1: `&nbsp;` is none of the five that XML has: &amp; &lt; &gt; &quot; &apos;"}
+{"model": "{a: \"string\"}", "text": "<a>&#X41;</a>", "error": "line 1: a character reference is written &#\u2026; or &#x\u2026;"}
+{"model": "{a: \"string\"}", "text": "<a>&#0;</a>", "error": "line 1: a character reference names no character that XML has"}
+{"model": "{a: \"string\"}", "text": "<a>&#xD800;</a>", "error": "line 1: a character reference names no character that XML has"}
+{"model": "{a: \"string\"}", "text": "<a>&#99999999999;</a>", "error": "line 1: a character reference names no character that XML has"}
+{"model": "{a: \"string\"}", "text": "<a>&#;</a>", "error": "line 1: a character reference is written &#\u2026; or &#x\u2026;"}
+{"model": "{a: \"string\"}", "text": "<a>\n\u0001</a>", "error": "line 2: XML has no character U+0001"}
+{"model": "{a: \"string\"}", "text": "<a>\uffff</a>", "error": "line 1: XML has no character U+FFFF"}
+{"model": "{a: \"string\"}", "text": "<a>]]></a>", "error": "line 1: `]]>` stands in a text: write `]]&gt;`"}
+{"model": "{a: \"string\"}", "text": "<a><!-- -- --></a>", "error": "line 1: `--` stands in a comment"}
+{"model": "{a: \"string\"}", "text": "<a><!-- x ---></a>", "error": "line 1: `--` stands in a comment"}
+{"model": "{a: \"string\"}", "text": "<a><!--", "error": "line 1: a comment is never closed"}
+{"model": "{a: \"string\"}", "text": "<a><![CDATA[", "error": "line 1: a CDATA section is never closed"}
+{"model": "{a: \"string\"}", "text": "<a><?p", "error": "line 1: a space or `?>` follows the name of a processing instruction"}
+{"model": "{a: \"string\"}", "text": "<a><?p x", "error": "line 1: a processing instruction is never closed"}
+{"model": "{a: \"string\"}", "text": "<a><?xml version=\"1.0\"?></a>", "error": "line 1: <?xml \u2026 ?> stands at the start of the text, and nowhere else"}
+{"model": "{a: \"string\"}", "text": " <?xml version=\"1.0\"?><a/>", "error": "line 1: <?xml \u2026 ?> stands at the start of the text, and nowhere else"}
+{"model": "{a: \"string\"}", "text": "<?XML x?><a/>", "error": "line 1: <?xml \u2026 ?> stands at the start of the text, and nowhere else"}
+{"model": "{a: \"string\"}", "text": "<?xml?><a/>", "error": "line 1: the declaration <?xml \u2026 ?> is not written as XML writes it"}
+{"model": "{a: \"string\"}", "text": "<?xml encoding=\"u\"?><a/>", "error": "line 1: the declaration <?xml \u2026 ?> is not written as XML writes it"}
+{"model": "{a: \"string\"}", "text": "<?xml version=\"2.0\"?><a/>", "error": "line 1: the declaration <?xml \u2026 ?> is not written as XML writes it"}
+{"model": "{a: \"string\"}", "text": "<!DOCTYPE a><a/>", "error": "line 1: a document type is not read"}
+{"model": "{a: \"string\"}", "text": "<?xml version=\"1.0\"?>\n<!DOCTYPE a [<!ENTITY x \"y\">]><a>&x;</a>", "error": "line 2: a document type is not read"}
+{"model": "{a: \"string\"}", "text": "<a><!DOCTYPE a></a>", "error": "line 1: `<!` begins a comment or a CDATA section, and this is neither"}
+{"model": "{a: {z: \"string\"}}", "text": "<a>\n<b>", "error": "line 2: the element `b` is never closed"}
+{"model": "{a: {z: \"string\"}}", "text": "<a><b xmlns:p=\"u\"/><p:c/></a>", "error": "line 1: the prefix `p` is declared nowhere"}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "text": "<order><x><y z=\"&no;\"/></x></order>", "error": "line 1: `&no;` is none of the five that XML has: &amp; &lt; &gt; &quot; &apos;"}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "text": "<order><x><y></x></y></order>", "error": "line 1: </`x`> closes `y`"}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "write": {"order": {"@id": "7", "customer": "Ada", "lines": {"line": [{"sku": "A", "qty": 2}, null, {"sku": "", "qty": null}]}}}, "text": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><order id=\"7\"><customer>Ada</customer><lines><line><sku>A</sku><qty>2</qty></line><line><sku/></line></lines></order>"}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "write": {"order": {"@id": null, "customer": null, "lines": null}}, "text": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><order/>"}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "write": {"order": {"@id": null, "customer": null, "lines": {"line": []}}}, "text": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><order><lines/></order>"}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "write": {"order": {}}, "text": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><order/>"}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "write": {"order": {"@id": 7, "customer": true, "lines": {"line": [{"qty": "2"}]}}}, "text": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><order id=\"7\"><customer>true</customer><lines><line><qty>2</qty></line></lines></order>"}
+{"model": "{a: {\"@t\": \"string\", \"#text\": \"string\"}}", "write": {"a": {"@t": "&<>\"'\t\n\r \u00e9", "#text": "&<>\"'\t\n\r ]]>"}}, "text": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><a t=\"&amp;&lt;&gt;&quot;'&#9;&#10;&#13; \u00e9\">&amp;&lt;&gt;\"'\t\n&#13; ]]&gt;</a>"}
+{"model": "{price: {\"@currency\": \"string\", \"#text\": \"number\"}}", "write": {"price": {"@currency": "EUR", "#text": 12.5}}, "text": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><price currency=\"EUR\">12.5</price>"}
+{"model": "{price: {\"@currency\": \"string\", \"#text\": \"number\"}}", "write": {"price": {"@currency": "", "#text": ""}}, "text": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><price currency=\"\"/>"}
+{"model": "{a: {b: \"boolean\", c: [\"boolean\"], n: \"integer\"}}", "write": {"a": {"b": false, "c": ["1", "0", "TRUE"], "n": 2.0}}, "text": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><a><b>false</b><c>1</c><c>0</c><c>TRUE</c><n>2.0</n></a>"}
+{"model": "{a: {b: \"string\", \"#text\": \"string\", c: \"string\"}}", "write": {"a": {"c": "3", "#text": "2", "b": "1"}}, "text": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><a><b>1</b>2<c>3</c></a>"}
+{"model": "{a: \"string\", error: {code: \"integer\"}}", "write": {"a": null, "error": {"code": 5}}, "text": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><error><code>5</code></error>"}
+{"model": "{\"s:Envelope\": {\"@xmlns:s\": \"urn:soap\", \"s:Body\": {id: \"string\"}}}", "write": {"s:Envelope": {"s:Body": {"id": "1"}}}, "text": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><s:Envelope xmlns:s=\"urn:soap\"><s:Body><id>1</id></s:Body></s:Envelope>"}
+{"model": "{a: {\"@xmlns\": \"urn:d&\", \"@id\": \"string\", \"@xmlns:s\": \"urn:s\", \"@s:k\": \"string\", \"@xml:lang\": \"string\", b: \"string\"}}", "write": {"a": {"@id": "1", "@s:k": "2", "@xml:lang": "fr", "b": "x", "@xmlns": "urn:d&", "@xmlns:s": null}}, "text": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><a xmlns=\"urn:d&amp;\" xmlns:s=\"urn:s\" id=\"1\" s:k=\"2\" xml:lang=\"fr\"><b>x</b></a>"}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "write": null, "error": "there is no root to write: the model holds `order`"}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "write": {}, "error": "there is no root to write: the model holds `order`"}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "write": {"order": null}, "error": "there is no root to write: the model holds `order`"}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "write": 3, "error": "it takes a document, and this is 3"}
+{"model": "{a: \"string\", b: \"string\"}", "write": {"a": "1", "b": "2"}, "error": "it has two roots, `a` and `b`: a document has one"}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "write": {"order": {}, "ordre": {}}, "error": "the value has `ordre`, and the model does not"}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "write": {"order": {"@id": null, "customer": null, "lines": {"line": [{}, {"skuu": 1}]}}}, "error": "`order.lines.line`, item 2, has `skuu`, and the model does not"}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "write": {"order": {"id": 1}}, "error": "`order` has `id`, and the model does not"}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "write": {"order": {"@id": null, "customer": null, "lines": {"line": {}}}}, "error": "`order.lines.line` is a list in the model, and this is a document of 0 fields"}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "write": {"order": {"@id": null, "customer": ["a"], "lines": null}}, "error": "`order.customer` is no list in the model, and this is one: write customer: [ \u2026 ]"}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "write": {"order": {"@id": null, "customer": {"a": 1}, "lines": null}}, "error": "`order.customer`: a document of 1 field is not a text"}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "write": {"order": {"@id": null, "customer": null, "lines": 4}}, "error": "`order.lines` is a document in the model, and this is 4"}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "write": {"order": {"@id": null, "customer": null, "lines": {"line": [{"qty": 1}, {"qty": "two"}]}}}, "error": "`order.lines.line.qty`, item 2: a text of 3 characters is not a number"}
+{"model": "{order: {\"@id\": \"string\", customer: \"string\", lines: {line: [{sku: \"string\", qty: \"number\"}]}}}", "write": {"order": {"@id": [1], "customer": null, "lines": null}}, "error": "`order.@id`: a list of 1 is not a text"}
+{"model": "{price: {\"@currency\": \"string\", \"#text\": \"number\"}}", "write": {"price": {"#text": "1,5"}}, "error": "`price.#text`: \"1,5\" is not a number"}
+{"model": "{a: {b: \"boolean\"}}", "write": {"a": {"b": 1}}, "error": "`a.b`: 1 is not true or false"}
+{"model": "{a: {b: \"integer\"}}", "write": {"a": {"b": 1.5}}, "error": "`a.b`: 1.5 is not a whole number"}
+{"model": "{a: {b: \"string\"}}", "write": {"a": {"b": "x\u0000"}}, "error": "`a.b`: it holds the character U+0000, which XML does not have"}
+{"model": "{a: {\"@b\": \"string\"}}", "write": {"a": {"@b": "\uffff"}}, "error": "`a.@b`: it holds the character U+FFFF, which XML does not have"}
+{"model": "{a: {l: [{m: [\"string\"]}]}}", "write": {"a": {"l": [{}, {"m": ["x", {}]}]}}, "error": "`a.l.m`, item 2 (in item 2 of `a.l`): a document of 0 fields is not a text"}
+{"model": "{a: {\"@xmlns:s\": \"u\"}}", "write": {"a": {"@xmlns:s": "v"}}, "error": "`a` gives `@xmlns:s` another value than the model, which says what is written"}
+{"load": "x = write_xml(event.v, {a: [\"string\"]})", "error": "line 1: write_xml: the model: a: the root of a document is a document or a kind"}
+{"load": "x = write_xml(event.v, \"string\")", "error": "line 1: write_xml: a model is written in the flow"}

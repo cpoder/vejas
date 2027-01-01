@@ -1,0 +1,128 @@
+//! What `read_csv` and `write_csv`, and `read_xml` and `write_xml`, share
+//! (ADR-0054): the model is read from the flow's text as it loads, and the
+//! kinds are read and written one way.
+
+use std::borrow::Cow;
+use std::sync::{Arc, OnceLock};
+
+use serde_json::Value;
+
+use super::model::Kind;
+use super::{csv, walk, xml, Expr, Node, Stmt};
+use crate::budget::Meter;
+
+/// What a call's model says, read once as the flow loads. The parser makes
+/// the place, `check` fills it.
+pub(crate) type Shape = Arc<OnceLock<Shaped>>;
+
+#[derive(Debug)]
+pub enum Shaped {
+    Csv(csv::Csv),
+    Xml(xml::Xml),
+}
+
+/// The characters of a name that an error quotes, and the names it lists.
+const NAME_QUOTED: usize = 60;
+pub(super) const NAMES_LISTED: usize = 20;
+
+pub(super) const WRITTEN: &str =
+    "a model is written in the flow: a document in the call, or an UPPERCASE constant that is one, set once";
+
+/// What the flow's text says an argument is, else why not, with `what` the
+/// sentence of the refusal.
+pub(super) type Literal<'a> = dyn FnMut(&Expr, &str) -> Result<Expr, String> + 'a;
+
+/// Whether a call of `name` takes a model, as its second argument.
+pub(super) fn shaped(name: &str) -> bool {
+    csv::NAMES.contains(&name) || xml::NAMES.contains(&name)
+}
+
+/// Reads the model and the options of each call, from the literal in the call
+/// or from the one its constant was written with (`written`, None for a name
+/// that is no constant set once), and refuses what is wrong in them.
+pub(super) fn check(stmts: &[Stmt], written: &mut dyn FnMut(&str) -> Option<Expr>) -> Result<(), String> {
+    let mut literal = |expr: &Expr, what: &str| match expr {
+        Expr::Doc(_) => Ok(expr.clone()),
+        Expr::Var(constant) => written(constant).ok_or_else(|| what.to_string()),
+        _ => Err(what.to_string()),
+    };
+    let mut refused = None;
+    walk(stmts, &mut |node| {
+        let Node::Expr(Expr::Call(name, args, at)) = node else { return };
+        if refused.is_some() || !shaped(name) {
+            return;
+        }
+        let Some(Expr::Shaped(shape, model)) = args.get(1) else { return };
+        let read = match xml::NAMES.contains(&name.as_str()) {
+            true => xml::look(model, &mut literal).map(Shaped::Xml),
+            false => csv::look(model, args.get(2), &mut literal).map(Shaped::Csv),
+        };
+        match read {
+            Ok(read) => {
+                let _ = shape.set(read);
+            }
+            Err(why) => refused = Some(at.say(format!("{name}: {why}"))),
+        }
+    });
+    refused.map_or(Ok(()), Err)
+}
+
+/// A name as an error quotes it: its first characters.
+pub(super) fn quoted(name: &str) -> String {
+    let mut head: String = name.chars().take(NAME_QUOTED).collect();
+    if head.len() < name.len() {
+        head.push('…');
+    }
+    format!("`{}`", head.escape_debug())
+}
+
+/// What a text that is not empty is as a number, a whole one or a boolean.
+pub(super) fn of_kind(text: &str, kind: Kind) -> Option<Value> {
+    match kind {
+        Kind::Text => Some(Value::String(text.to_string())),
+        Kind::Boolean => {
+            let is = |word: &str| text.eq_ignore_ascii_case(word);
+            (is("true") || is("false")).then(|| Value::Bool(is("true")))
+        }
+        Kind::Number | Kind::Integer => {
+            // what `num()` reads of a text
+            let number = super::numbers::of_text(text.trim());
+            let fits = match kind {
+                Kind::Integer => number.is_i64() || number.is_u64(),
+                _ => number.is_number(),
+            };
+            fits.then_some(number)
+        }
+    }
+}
+
+pub(super) fn kind_named(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Text => "a text",
+        Kind::Number => "a number",
+        Kind::Integer => "a whole number",
+        Kind::Boolean => "true or false",
+    }
+}
+
+/// The text of a value of that kind: what `str()` writes of it, when the model
+/// would read it back. None for a value that is not of it.
+pub(super) fn field_of<'v>(value: &'v Value, kind: Kind, meter: &mut Meter) -> Result<Option<Cow<'v, str>>, String> {
+    Ok(match value {
+        Value::Null => Some(Cow::Borrowed("")),
+        // a text that reads as the kind is written as it is
+        Value::String(text) => {
+            meter.walk(text.len())?;
+            (kind == Kind::Text || text.is_empty() || of_kind(text, kind).is_some()).then_some(Cow::Borrowed(text.as_str()))
+        }
+        Value::Bool(_) if matches!(kind, Kind::Text | Kind::Boolean) => Some(Cow::Owned(meter.json_text(value)?)),
+        Value::Number(number) if kind != Kind::Boolean => {
+            let whole = kind != Kind::Integer || super::numbers::whole(number).is_some();
+            match whole {
+                true => Some(Cow::Owned(meter.json_text(value)?)),
+                false => None,
+            }
+        }
+        _ => None,
+    })
+}

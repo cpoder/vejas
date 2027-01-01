@@ -4,20 +4,16 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
 
 use serde_json::{Map, Value};
 
 use super::model::{self, Kind, Model};
-use super::{hides, told, walk, At, Expr, Node, Stmt};
+use super::texts::{field_of, kind_named, of_kind, quoted, Literal, Shaped, NAMES_LISTED, WRITTEN};
+use super::{hides, told, At, Expr};
 use crate::budget::Meter;
 
 /// Their names. `ARITY` says what each takes.
 pub(super) const NAMES: [&str; 2] = ["read_csv", "write_csv"];
-
-/// What a call's model and options say, read once as the flow loads. The
-/// parser makes the place, `check` fills it.
-pub(crate) type Shape = Arc<OnceLock<Csv>>;
 
 #[derive(Debug)]
 pub struct Csv {
@@ -30,44 +26,13 @@ pub struct Csv {
     header: bool,
 }
 
-/// The characters of a name that an error quotes, and the names it lists.
-const NAME_QUOTED: usize = 60;
-const NAMES_LISTED: usize = 20;
 /// A file that begins with it holds the same without it.
 const MARK: char = '\u{feff}';
 
-const WRITTEN: &str = "a model is written in the flow: a document in the call, or an UPPERCASE constant that is one, set once";
 
-/// Reads the model and the options of each call, from the literal in the call
-/// or from the one its constant was written with (`written`, None for a name
-/// that is no constant set once), and refuses what is wrong in them.
-pub(super) fn check(stmts: &[Stmt], written: &mut dyn FnMut(&str) -> Option<Expr>) -> Result<(), String> {
-    let mut refused = None;
-    walk(stmts, &mut |node| {
-        let Node::Expr(Expr::Call(name, args, at)) = node else { return };
-        if refused.is_some() || !NAMES.contains(&name.as_str()) {
-            return;
-        }
-        let Some(Expr::Shaped(shape, model)) = args.get(1) else { return };
-        match look(model, args.get(2), written) {
-            Ok(read) => {
-                let _ = shape.set(read);
-            }
-            Err(why) => refused = Some(at.say(format!("{name}: {why}"))),
-        }
-    });
-    refused.map_or(Ok(()), Err)
-}
-
-fn look(model: &Expr, options: Option<&Expr>, written: &mut dyn FnMut(&str) -> Option<Expr>) -> Result<Csv, String> {
-    // what the flow's text says the argument is
-    let mut literal = |expr: &Expr, what: &str| match expr {
-        Expr::Doc(_) => Ok(expr.clone()),
-        Expr::Var(constant) => written(constant).ok_or_else(|| what.to_string()),
-        _ => Err(what.to_string()),
-    };
+pub(super) fn look(model: &Expr, options: Option<&Expr>, literal: &mut Literal) -> Result<Csv, String> {
     let model = literal(model, WRITTEN)?;
-    let Model::Doc(parts) = model::read(&model).map_err(|why| format!("the model: {why}"))? else {
+    let Model::Doc(parts) = model::read(&model, false).map_err(|why| format!("the model: {why}"))? else {
         return Err("a model of a CSV is a document: the names of its columns, each with its kind".into());
     };
     let mut columns = Vec::with_capacity(parts.len());
@@ -106,15 +71,6 @@ fn look(model: &Expr, options: Option<&Expr>, written: &mut dyn FnMut(&str) -> O
         }
     }
     Ok(csv)
-}
-
-/// A name as an error quotes it: its first characters.
-fn quoted(name: &str) -> String {
-    let mut head: String = name.chars().take(NAME_QUOTED).collect();
-    if head.len() < name.len() {
-        head.push('…');
-    }
-    format!("`{}`", head.escape_debug())
 }
 
 fn counted(n: usize) -> String {
@@ -247,35 +203,6 @@ fn of_field(field: Field, kind: Kind) -> Option<Value> {
         return Some(Value::Null);
     }
     of_kind(&text, kind)
-}
-
-/// What a text that is not empty is as a number, a whole one or a boolean.
-fn of_kind(text: &str, kind: Kind) -> Option<Value> {
-    match kind {
-        Kind::Text => Some(Value::String(text.to_string())),
-        Kind::Boolean => {
-            let is = |word: &str| text.eq_ignore_ascii_case(word);
-            (is("true") || is("false")).then(|| Value::Bool(is("true")))
-        }
-        Kind::Number | Kind::Integer => {
-            // what `num()` reads of a text
-            let number = super::numbers::of_text(text.trim());
-            let fits = match kind {
-                Kind::Integer => number.is_i64() || number.is_u64(),
-                _ => number.is_number(),
-            };
-            fits.then_some(number)
-        }
-    }
-}
-
-fn kind_named(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Text => "a text",
-        Kind::Number => "a number",
-        Kind::Integer => "a whole number",
-        Kind::Boolean => "true or false",
-    }
 }
 
 /// The rows of `text`: with a model its columns and their kinds, without one
@@ -450,28 +377,6 @@ impl Written {
     }
 }
 
-/// The text of a value in a column of that kind: what `str()` writes of it,
-/// when the model would read it back. None for a value that is not of it.
-fn field_of<'v>(value: &'v Value, kind: Kind, meter: &mut Meter) -> Result<Option<Cow<'v, str>>, String> {
-    Ok(match value {
-        Value::Null => Some(Cow::Borrowed("")),
-        // a text that reads as the kind is written as it is
-        Value::String(text) => {
-            meter.walk(text.len())?;
-            (kind == Kind::Text || text.is_empty() || of_kind(text, kind).is_some()).then_some(Cow::Borrowed(text.as_str()))
-        }
-        Value::Bool(_) if matches!(kind, Kind::Text | Kind::Boolean) => Some(Cow::Owned(meter.json_text(value)?)),
-        Value::Number(number) if kind != Kind::Boolean => {
-            let whole = kind != Kind::Integer || super::numbers::whole(number).is_some();
-            match whole {
-                true => Some(Cow::Owned(meter.json_text(value)?)),
-                false => None,
-            }
-        }
-        _ => None,
-    })
-}
-
 /// The line of names, then a line a row, in the model's order.
 fn write(rows: &Value, shape: &Csv, from: Option<&Expr>, meter: &mut Meter) -> Result<String, String> {
     let rows = match rows {
@@ -524,7 +429,10 @@ pub(super) fn call(name: &str, args: &[Expr], values: &[&Value], at: &At, meter:
     let value = values.first().copied().unwrap_or(&super::NULL);
     let says = |why: String| at.say(format!("{name}: {why}"));
     let shape = match args.get(1) {
-        Some(Expr::Shaped(shape, _)) => Some(shape.get().ok_or_else(|| says(WRITTEN.into()))?),
+        Some(Expr::Shaped(shape, _)) => match shape.get() {
+            Some(Shaped::Csv(csv)) => Some(csv),
+            _ => return Err(says(WRITTEN.into())),
+        },
         _ => None,
     };
     if name == "write_csv" {
