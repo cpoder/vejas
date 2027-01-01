@@ -253,6 +253,9 @@ jobs:
       - name: The Salesforce connector against a stand-in of the Bulk API 2.0 (e2e/salesforce.sh)
         run: e2e/salesforce.sh
 
+      - name: Files are taken and written as the guide says (e2e/files.sh)
+        run: e2e/files.sh
+
       # Every script in the repo — bundled flows/services/connectors AND every
       # example (.vjs and .vjs.example, nested dirs included) — must parse.
       # Examples are contract, not dead documentation.

@@ -30,7 +30,9 @@ pub(crate) fn of_run(prog: &Program, driver: &str, table: &[Setting], vars: Map<
     let given: Map<String, Value> = vars.into_iter().filter(|(name, _)| is_upper_name(name)).collect();
     let own = own_names(prog, driver, |name| given.get(name));
     let config = settings::read(driver, table, given, &own)?;
-    body::says_its_type(&config)?;
+    if of_a_request(table) {
+        body::says_its_type(&config)?;
+    }
     Ok(config)
 }
 
@@ -97,7 +99,7 @@ fn check_of(prog: &Program, only: Option<&str>) -> Result<(), String> {
     };
     // a BODY that the file writes goes with what its HEADERS say
     let way = literals.iter().find(|(name, _)| *name == "BODY").and_then(|(_, value)| value.as_str());
-    let way = way.filter(|_| only.is_none_or(|one| one == "BODY") && table.iter().any(|s| s.name == "BODY"));
+    let way = way.filter(|_| only.is_none_or(|one| one == "BODY") && of_a_request(table));
     let literals: Vec<(&str, &Value)> =
         literals.into_iter().filter(|(name, _)| only.is_none_or(|one| one == *name)).collect();
     for (name, value) in &literals {
@@ -108,6 +110,12 @@ fn check_of(prog: &Program, only: Option<&str>) -> Result<(), String> {
         Some((way, headers)) => body::refused(&way.to_ascii_lowercase(), &headers),
         None => Ok(()),
     }
+}
+
+/// Whether the `BODY` of this table is a request's, whose `HEADERS` say its
+/// type: that of a file has none.
+fn of_a_request(table: &[Setting]) -> bool {
+    ["BODY", "HEADERS"].iter().all(|name| table.iter().any(|setting| setting.name == *name))
 }
 
 /// [`check`], of `after`, which an edit of the literal `name` made of `before`.
@@ -134,10 +142,10 @@ mod tests {
 
     use super::*;
 
-    const DRIVERS: [&str; 16] = [
+    const DRIVERS: [&str; 18] = [
         "http-in", "timer", "http-poll", "oauth-poll", "slack-out", "http-out", "exec-source", "exec-sink",
         "exec-stream-source", "exec-rpc", "mqtt-in", "mqtt-out", "kafka-in", "kafka-out", "http-rpc",
-        "sql-rpc",
+        "sql-rpc", "file-poll", "file-out",
     ];
 
     fn table(driver: &str) -> &'static [Setting] {
@@ -171,6 +179,9 @@ mod tests {
             (include_str!("drivers/kafka/connection.rs"), &["kafka-in", "kafka-out"]),
             (include_str!("answer.rs"), &["http-rpc"]),
             (include_str!("drivers/sql/rpc.rs"), &["sql-rpc"]),
+            (include_str!("drivers/file_poll.rs"), &["file-poll"]),
+            (include_str!("drivers/file_out.rs"), &["file-out"]),
+            (include_str!("folder.rs"), &["file-poll", "file-out"]),
         ];
         let getters = ["need", "str", "whole", "switch", "texts", "fields", "value", "lists"];
         for (source, drivers) in sources {
@@ -213,6 +224,24 @@ mod tests {
         let mistyped = |every: &str| file("5", "{}") + &format!("INTERVAL_SEC = {every}\n");
         let why = check_edit(&mistyped("7"), &mistyped("8"), "INTERVAL_SEC").unwrap_err();
         assert_eq!(why, "INTERVAL_SEC is no setting of http-poll; did you mean INTERVAL_SECS?");
+    }
+
+    /// What a request needs beside its `BODY` is not asked of a file's.
+    #[test]
+    fn the_body_of_a_file_goes_with_no_headers() {
+        for (driver, more) in [("file-poll", "AFTER = \"done\"\n"), ("file-out", "")] {
+            for way in ["text", "json", "base64"] {
+                let src = format!("driver \"{driver}\"\nURL = \"file:///in\"\nSUBJECT = \"vx.a\"\nBODY = \"{way}\"\n{more}");
+                assert_eq!(check_source(&src), Ok(()), "{src}");
+                let edited = src.replace(way, "base64");
+                assert_eq!(check_edit(&src, &edited, "BODY"), Ok(()), "{src}");
+                let prog = vjs::parse(&src).unwrap();
+                let mut engine = Engine::shadow(repository(), String::new());
+                assert_eq!(read(&prog, driver, table(driver), &mut engine).unwrap().map(drop), Ok(()), "{src}");
+            }
+        }
+        let request = "driver \"http-out\"\nURL = \"http://a\"\nSUBJECT = \"vx.a\"\nBODY = \"text\"\n";
+        assert!(check_source(request).unwrap_err().contains("say its Content-Type"));
     }
 
     #[test]

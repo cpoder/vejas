@@ -37,6 +37,7 @@
 - [Dates and amounts](guides/dates-and-amounts.md)
 - [Texts that are not JSON](guides/files-and-documents.md)
 - [A database from a flow](guides/databases.md)
+- [Files in a folder](guides/files.md)
 
 # Connectors
 

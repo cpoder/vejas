@@ -112,7 +112,8 @@ drawing the route.
 - **Connectors** — a typed Rust **driver SDK** (`Driver` trait, Source/Sink).
   Bundled drivers: `http-in`, `timer`, `http-poll`, `oauth-poll` (a generic
   OAuth2 REST poller that stands in for much of a SaaS catalog), `mqtt-in`,
-  `mqtt-out`, `slack-out`, `http-out`, plus the exec bridges
+  `mqtt-out`, `slack-out`, `http-out`, `file-poll` and `file-out` (the
+  [files of a folder](docs/book/src/guides/files.md)), plus the exec bridges
   (`exec-source`/`exec-sink`/`exec-stream-source`/`exec-rpc`), which wrap a
   program in **any language** over stdio, isolated by process. That is how the
   **SAP connector** ships:

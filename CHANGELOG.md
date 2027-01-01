@@ -20,6 +20,11 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Added
 
+- **Files in a folder** (ADR-0056). `driver "file-poll"` publishes each file
+  that comes into a folder once, as `{name, size, modified, body}`, then moves
+  or removes it; `driver "file-out"` writes a file from a message, which a
+  reader of the folder never sees half written. See the guide "Files in a
+  folder".
 - **A PostgreSQL database from a flow** (ADR-0055). A service that declares
   `driver "sql-rpc"` runs the statements written in it, in one transaction, and
   a flow calls it with `invoke`: each `{name}` is bound as a value, and
