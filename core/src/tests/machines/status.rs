@@ -376,7 +376,7 @@ fn a_machine_is_not_forgotten_while_it_can_be_needed() {
     assert!(why.ends_with(" still takes what the others have, and m3 may have it: ask again in a few seconds"), "{why}");
     assert_eq!(
         of(false, &|_, meta| meta["leader"] = Value::Null),
-        not("3 machines of 4 are up, without a leader: they choose one in a few seconds, or wait for m3 if one of the three began empty.")
+        not("3 machines of 4 are up. They are choosing a leader: ask again in a few seconds.")
     );
     let heard = |nanos: u64| {
         of(false, &|_, meta| {
@@ -768,7 +768,7 @@ fn the_second_machine_that_comes_again_waits_for_the_third() {
         let seen = lost(answers);
         let said = seen.said();
         assert_eq!((seen.led, seen.awaited(), seen.holders()), (led, vec!["m3".to_string()], vec!["m1".to_string()]), "{said}");
-        let waits = "2 machines of 3 are up, without a leader: they choose one in a few seconds, or wait for m3 if one of the two began empty.";
+        let waits = "2 machines of 3 are up, but m2 began empty: what has no leader waits for m3.";
         assert_eq!(sentence(&seen), waits);
         assert!(said.ends_with(&format!("\nOn m3: `docker compose up -d`, then `docker compose logs nats`.\n{THIRD}\n")), "{said}");
         assert!(!said.contains("cluster forget") && !said.contains("Replace") && !said.contains("No copy leads"), "{said}");
@@ -800,10 +800,10 @@ fn only_a_machine_that_is_known_to_be_empty_makes_the_others_wait() {
         let seen = lost(&all.to_string());
         (seen.empty.clone(), seen.place(Some("m3"), true).map(|place| place.name))
     };
-    let (m2, sentence) = (BTreeSet::from(["m2".to_string()]), "2 machines of 3 are up, without a leader: they choose one in a few seconds, or wait for m3 if one of the two began empty.");
+    let (m2, choosing) = (BTreeSet::from(["m2".to_string()]), "2 machines of 3 are up. They are choosing a leader: ask again in a few seconds.");
     assert_eq!(empty(&|_| {}), (m2, Ok("m3".into())));
     // its second answer did not come
-    assert_eq!(empty(&|groups| drop(groups.pop())), (BTreeSet::new(), Err(sentence.into())));
+    assert_eq!(empty(&|groups| drop(groups.pop())), (BTreeSet::new(), Err(choosing.into())));
     // it has something of each group that m1 has
     let has_all = |groups: &mut Vec<Value>| {
         for account in ["SYS", "VEJAS"] {
@@ -813,7 +813,7 @@ fn only_a_machine_that_is_known_to_be_empty_makes_the_others_wait() {
             groups[m2]["data"] = data;
         }
     };
-    assert_eq!(empty(&has_all), (BTreeSet::new(), Err(sentence.into())));
+    assert_eq!(empty(&has_all), (BTreeSet::new(), Err(choosing.into())));
 }
 
 /// The name is given again only while the servers cannot forget the one that had

@@ -702,16 +702,20 @@ impl Seen {
             return format!("{count} Everything waits until {} are.", word(needed));
         }
         let away = self.away();
-        if !away.is_empty() && (!self.led || !self.empty.is_empty()) {
+        if !away.is_empty() && !self.empty.is_empty() {
+            let empty: Vec<String> = self.empty.iter().cloned().collect();
             return format!(
-                "{}, without a leader: they choose one in a few seconds, or wait for {} if one of the {} began empty.",
+                "{}, but {} began empty: what has no leader waits for {}.",
                 count.trim_end_matches('.'),
-                named(&away),
-                word(up)
+                named(&empty),
+                named(&away)
             );
         }
         if !self.led {
-            return "They are choosing a leader: ask again in a few seconds.".into();
+            // the words that a person, or a script, looks for when there is only
+            // to wait
+            let choosing = "They are choosing a leader: ask again in a few seconds.";
+            return if away.is_empty() { choosing.into() } else { format!("{count} {choosing}") };
         }
         let hidden = self.hidden.as_deref().unwrap_or_default();
         let mut stopped: Vec<String> = self.waiting().into_iter().flat_map(|one| one.names).collect();
