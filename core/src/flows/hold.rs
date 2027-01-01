@@ -417,6 +417,45 @@ pub(crate) mod tests {
         pub(crate) js: bus::JetStream,
     }
 
+    /// A `nats-server` that keeps its streams in `store`, on a port that it
+    /// chooses, once it is ready. Never a port that an earlier test's server
+    /// had: `bus::connect` keeps one connection for each address as long as
+    /// the process lives, and that one is down.
+    pub(crate) fn nats_server(store: &std::path::Path, more: &[&str]) -> (Child, u16) {
+        static HAD: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+        loop {
+            let (mut child, port) = nats_server_at(store, "-1", more);
+            let mut had = HAD.lock().unwrap_or_else(|e| e.into_inner());
+            if !had.contains(&port) {
+                had.push(port);
+                return (child, port);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// The same on this port, where it was before it stopped.
+    pub(crate) fn nats_server_at(store: &std::path::Path, port: &str, more: &[&str]) -> (Child, u16) {
+        let mut child = Command::new("nats-server")
+            .args(["-js", "-a", "127.0.0.1", "-p", port, "-sd"])
+            .arg(store)
+            .args(more)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("nats-server on PATH");
+        let mut log = BufReader::new(child.stderr.take().unwrap()).lines().map_while(Result::ok);
+        let port = log
+            .by_ref()
+            .find_map(|l| l.split("Listening for client connections on ").nth(1)?.rsplit(':').next()?.trim().parse().ok())
+            .expect("the port nats-server listens on");
+        log.by_ref().find(|l| l.contains("Server is ready")).expect("nats-server ready");
+        // read to the end, so that the server never waits on a full pipe
+        std::thread::spawn(move || log.count());
+        (child, port)
+    }
+
     impl Server {
         pub(crate) fn start() -> Server {
             Server::start_with(&[], "")
@@ -428,22 +467,7 @@ pub(crate) mod tests {
             static STARTED: AtomicUsize = AtomicUsize::new(0);
             let nth = STARTED.fetch_add(1, Ordering::Relaxed);
             let store = std::env::temp_dir().join(format!("vejas-flows-{}-{nth}", std::process::id()));
-            let mut child = Command::new("nats-server")
-                .args(["-js", "-a", "127.0.0.1", "-p", "-1", "-sd"])
-                .arg(&store)
-                .args(more)
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("nats-server on PATH");
-            let mut log = BufReader::new(child.stderr.take().unwrap()).lines().map_while(Result::ok);
-            let port: u16 = log
-                .by_ref()
-                .find_map(|l| l.split("Listening for client connections on ").nth(1)?.rsplit(':').next()?.trim().parse().ok())
-                .expect("the port nats-server listens on");
-            log.by_ref().find(|l| l.contains("Server is ready")).expect("nats-server ready");
-            // read to the end, so that the server never waits on a full pipe
-            std::thread::spawn(move || log.count());
+            let (child, port) = nats_server(&store, more);
             let at = format!("127.0.0.1:{port}");
             let nc = bus::connect(&format!("nats://{login}{at}")).unwrap();
             let js = nc.jetstream();

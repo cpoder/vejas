@@ -625,7 +625,12 @@ pub(crate) mod tests {
         let due = |id: &str| id.strip_prefix("timer:connector:t:").unwrap().parse().unwrap();
         let dues: Vec<u64> = ticks.round_of(500).unwrap().map(|tick| due(tick.header("Nats-Msg-Id").unwrap())).collect();
         assert!(dues.len() > 5 && dues.windows(2).all(|two| (two[1] - two[0]) % 1000 == 0 && two[1] > two[0]), "{dues:?}");
-        crate::RUNNING.store(false, Ordering::SeqCst);
+        // its sources end by themselves: the other tests of this process go on
+        for file in std::fs::read_dir(root.join("connectors")).unwrap() {
+            std::fs::remove_file(file.unwrap().path()).unwrap();
+        }
+        reload_now(&registry, &root);
+        runs(&[]);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
