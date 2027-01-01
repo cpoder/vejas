@@ -39,6 +39,8 @@ use vejas_connector::subject;
 
 pub(crate) mod charsets;
 mod dated;
+mod csv;
+mod model;
 mod numbers;
 mod times;
 mod written;
@@ -464,6 +466,9 @@ pub enum Expr {
     Projection(Box<Expr>),
     Filter(Box<Expr>, Box<Expr>, Box<Scope>),
     Call(String, Vec<Expr>, At),
+    /// The model of a call of `read_csv` or `write_csv`, as written, with what
+    /// was read of it and of the options as the flow loaded.
+    Shaped(csv::Shape, Box<Expr>),
     Invoke(String, Vec<(String, Expr)>),
     Unary(UnOp, Box<Expr>, At),
     Bin(BinOp, Box<Expr>, Box<Expr>, At),
@@ -873,7 +878,7 @@ fn collect_surface_refs(e: &Expr, surface: &HashMap<&str, &Value>, out: &mut Nam
                 collect_surface_refs(i, surface, out);
             }
         }
-        Expr::Field(b, _, _) | Expr::Projection(b) | Expr::Unary(_, b, _) => {
+        Expr::Field(b, _, _) | Expr::Projection(b) | Expr::Unary(_, b, _) | Expr::Shaped(_, b) => {
             collect_surface_refs(b, surface, out)
         }
         Expr::Index(a, b, _) | Expr::Filter(a, b, _) | Expr::Bin(_, a, b, _) => {
@@ -1136,6 +1141,7 @@ fn reads_of(e: &Expr, own: &HashSet<String>, item_keys: bool, out: &mut Names) {
             }
         }
         Expr::Var(_) | Expr::Lit(_) => {}
+        Expr::Shaped(_, model) => reads_of(model, own, item_keys, out),
         Expr::FString(parts) => {
             for p in parts {
                 if let FStringPart::Expr(e) = p {
@@ -1319,7 +1325,7 @@ fn reads_whole_event(e: &Expr) -> bool {
         Expr::Array(es) | Expr::Call(_, es, _) => es.iter().any(reads_whole_event),
         Expr::Field(base, _, _) => !matches!(**base, Expr::Var(_)) && reads_whole_event(base),
         Expr::Index(a, b, _) | Expr::Filter(a, b, _) | Expr::Bin(_, a, b, _) => reads_whole_event(a) || reads_whole_event(b),
-        Expr::Projection(b) | Expr::Unary(_, b, _) => reads_whole_event(b),
+        Expr::Projection(b) | Expr::Unary(_, b, _) | Expr::Shaped(_, b) => reads_whole_event(b),
     }
 }
 
@@ -1854,6 +1860,8 @@ impl<'a> Parser<'a> {
         let mut stmts = Block::default();
         let mut surface: Vec<SurfaceEntry> = Vec::new();
         let mut starts = Vec::new();
+        // where each constant's literal begins, in the tokens
+        let mut written = HashMap::new();
         let [mut source_at, mut tool_at, mut driver_at, mut api_at] = [None; 4];
         loop {
             self.skip_newlines();
@@ -1914,6 +1922,7 @@ impl<'a> Parser<'a> {
                         if let Some(first) = self.assigned.insert(name.clone(), line) {
                             return Err(format!("line {line}: the constant {name} is written twice, first on line {first}"));
                         }
+                        written.insert(name.clone(), save + 2);
                         constants.push(0, Stmt::Assign(vec![name.clone()], Expr::Lit(value.clone())));
                         surface.push(SurfaceEntry {
                             name,
@@ -1982,6 +1991,16 @@ impl<'a> Parser<'a> {
             .collect();
         dated::check(&stmts, &set_once)?;
         charsets::check(&stmts, &set_once)?;
+        // a model is read from the literal its constant was written with,
+        // which keeps the order of its keys
+        csv::check(&stmts, &mut |name| {
+            set_once.get(name).filter(|value| value.is_object())?;
+            let end = self.i;
+            self.i = *written.get(name)?;
+            let read = self.expr_deep(0).ok();
+            self.i = end;
+            read.map(|(expr, _)| expr)
+        })?;
         let constants: HashMap<&str, &str> = surface
             .iter()
             .filter(|e| counts.get(e.name.as_str()) == Some(&1))
@@ -2051,7 +2070,7 @@ impl<'a> Parser<'a> {
                         walk_expr(i, ctx, out);
                     }
                 }
-                Expr::Field(b, _, _) | Expr::Projection(b) | Expr::Unary(_, b, _) => {
+                Expr::Field(b, _, _) | Expr::Projection(b) | Expr::Unary(_, b, _) | Expr::Shaped(_, b) => {
                     walk_expr(b, ctx, out)
                 }
                 Expr::Index(a, b, _) | Expr::Filter(a, b, _) | Expr::Bin(_, a, b, _) => {
@@ -2567,6 +2586,10 @@ impl<'a> Parser<'a> {
                     if let Some(why) = arity_refusal(&name, args.len()) {
                         return Err(self.err_on(at, &why));
                     }
+                    if csv::NAMES.contains(&name.as_str()) && args.len() > 1 {
+                        let model = args.remove(1);
+                        args.insert(1, Expr::Shaped(Default::default(), Box::new(model)));
+                    }
                     (Expr::Call(name, args, self.at(start)), deepest + 1)
                 } else {
                     if let "True" | "False" | "None" = name.as_str() {
@@ -2704,7 +2727,7 @@ fn names_in<'a>(e: &'a Expr, names: &mut Vec<Named<'a>>, nested: &mut Vec<(&'a E
             names_in(base, names, nested)?;
             nested.push((cond, scope));
         }
-        Expr::Unary(_, base, _) => names_in(base, names, nested)?,
+        Expr::Unary(_, base, _) | Expr::Shaped(_, base) => names_in(base, names, nested)?,
         Expr::Bin(op, a, b, at) => {
             let from = names.len();
             if let (Expr::Var(x), Expr::Var(y)) = (&**a, &**b) {
@@ -2977,7 +3000,9 @@ fn walk_expr<'a>(e: &'a Expr, see: &mut impl FnMut(Node<'a>)) {
         }),
         Expr::Doc(pairs) | Expr::Invoke(_, pairs) => pairs.iter().for_each(|(_, v)| walk_expr(v, see)),
         Expr::Array(es) | Expr::Call(_, es, _) => es.iter().for_each(|e| walk_expr(e, see)),
-        Expr::Field(base, _, _) | Expr::Projection(base) | Expr::Unary(_, base, _) => walk_expr(base, see),
+        Expr::Field(base, _, _) | Expr::Projection(base) | Expr::Unary(_, base, _) | Expr::Shaped(_, base) => {
+            walk_expr(base, see)
+        }
         Expr::Index(a, b, _) | Expr::Filter(a, b, _) | Expr::Bin(_, a, b, _) => {
             walk_expr(a, see);
             walk_expr(b, see);
@@ -3203,6 +3228,7 @@ impl Program {
                     | Expr::Projection(_)
                     | Expr::Filter(..)
                     | Expr::Call(..)
+                    | Expr::Shaped(..)
                     | Expr::Unary(..)
                     | Expr::Bin(..) => false,
                 },
@@ -5596,6 +5622,8 @@ fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, Stri
             }
             Value::String(s)
         }
+        // read as the flow loaded: a call takes it from its arguments
+        Expr::Shaped(..) => Value::Null,
         Expr::Doc(fields) => {
             let mut m = Map::new();
             for (k, v) in fields {
@@ -5658,6 +5686,8 @@ fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, Stri
                 dated::call(name, args, &vals).map_err(|why| at.say(why))?
             } else if charsets::NAMES.contains(&name.as_str()) {
                 charsets::call(name, args, &vals, at, &mut engine.meter)?
+            } else if csv::NAMES.contains(&name.as_str()) {
+                csv::call(name, args, &vals, at, &mut engine.meter)?
             } else {
                 if let Some(why) = unfit(name, args, &vals) {
                     return Err(at.say(why));
@@ -6381,9 +6411,9 @@ fn text_ref<'v>(v: &'v Value, meter: &mut crate::budget::Meter) -> Result<std::b
 }
 
 /// The arguments each function takes: its name, the fewest, the most. `seen`,
-/// `secret` and `received` are read in `eval`, those of `dated::NAMES` and of
-/// `charsets::NAMES` there, the others in `builtin`.
-const ARITY: [(&str, usize, usize); 24] = [
+/// `secret` and `received` are read in `eval`, those of `dated::NAMES`, of
+/// `charsets::NAMES` and of `csv::NAMES` there, the others in `builtin`.
+const ARITY: [(&str, usize, usize); 25] = [
     ("upper", 1, 1),
     ("lower", 1, 1),
     ("trim", 1, 1),
@@ -6408,6 +6438,7 @@ const ARITY: [(&str, usize, usize); 24] = [
     ("between", 3, 3),
     ("slice", 2, 3),
     ("received", 0, 0),
+    ("read_csv", 1, 3),
 ];
 
 /// Why a call of `name` with `given` arguments does not load.
@@ -6479,11 +6510,7 @@ fn builtin(name: &str, args: &[&Value], meter: &mut crate::budget::Meter) -> Res
         "num" => match arg(0) {
             Value::Number(n) => Value::Number(n.clone()),
             Value::String(s) => {
-                let text = trimmed(s, meter)?;
-                match numbers::integer(text) {
-                    Some(n) => Value::Number(n),
-                    None => text.parse::<f64>().map(num).unwrap_or(Value::Null),
-                }
+                numbers::of_text(trimmed(s, meter)?)
             }
             Value::Bool(b) => num(if *b { 1.0 } else { 0.0 }),
             _ => Value::Null,
@@ -6807,9 +6834,11 @@ mod tests {
         let call = |name: &str, n: usize| parse(&format!("x = 1\ny = {name}({})", vec!["x"; n].join(", ")));
         for (name, least, most) in ARITY {
             for n in 0..=most + 1 {
-                assert_eq!(call(name, n).is_ok(), (least..=most).contains(&n), "{name} with {n}");
+                // `x` is no model, and a call that takes one is refused for that
+                let loads = call(name, n).err().is_none_or(|why| why.contains("a model is written in the flow"));
+                assert_eq!(loads, (least..=most).contains(&n), "{name} with {n}");
             }
-            if !["seen", "secret", "received"].contains(&name) && !dated::NAMES.contains(&name) && !charsets::NAMES.contains(&name) {
+            if !["seen", "secret", "received"].contains(&name) && !dated::NAMES.contains(&name) && !charsets::NAMES.contains(&name) && !csv::NAMES.contains(&name) {
                 let mut meter = crate::budget::Meter::start(u64::MAX);
                 assert!(builtin(name, &vec![&NULL; most], &mut meter).is_ok(), "{name}");
             }

@@ -1,0 +1,81 @@
+{"text":"","value":[]}
+{"text":"\n\r\n\n","value":[]}
+{"text":"a,b","value":[]}
+{"text":"a,b\n1,2","value":[{"a":"1","b":"2"}]}
+{"text":"a,b\r\n1,2\r\n","value":[{"a":"1","b":"2"}]}
+{"text":"a,b\n\n1,2\r\n\r\n\n3,4\n\n","value":[{"a":"1","b":"2"},{"a":"3","b":"4"}]}
+{"text":"\ufeffa,b\n1,2\n","value":[{"a":"1","b":"2"}]}
+{"text":"\ufeff\"a\",b\n1,2\n","value":[{"a":"1","b":"2"}]}
+{"text":"a,b\n \"x\" , y \n","value":[{"a":" \"x\" ","b":" y "}]}
+{"text":"a,b\nx\"y\",z\"\n","value":[{"a":"x\"y\"","b":"z\""}]}
+{"text":"a,b\n\"x,y\",\"say \"\"no\"\"\"\n","value":[{"a":"x,y","b":"say \"no\""}]}
+{"text":"a,b\n\"one\r\ntwo\nthree\",\"\"\n","value":[{"a":"one\r\ntwo\nthree","b":""}]}
+{"text":"a,b\n,\n","value":[{"a":"","b":""}]}
+{"text":"a,b\n1,","value":[{"a":"1","b":""}]}
+{"text":"a\n\"\"\n","value":[{"a":""}]}
+{"text":"a,b\nx\ry,z\r","value":[{"a":"x\ry","b":"z\r"}]}
+{"text":"a,\n1,2\n","value":[{"a":"1","":"2"}]}
+{"text":"a,b\n1\n","error":"line 2 has 1 field, and line 1 has 2"}
+{"text":"a,b,c,d,e\n1,2,3,4\n","error":"line 2 has 4 fields, and line 1 has 5"}
+{"text":"a,b\n\n\"x\ny\",1\n\"p\nq\",2,3\n","error":"line 5 has 3 fields, and line 1 has 2"}
+{"text":"a,b\n1,\"2\n3,4\n","error":"line 2: a quote is opened and never closed"}
+{"text":"a,b\n\"1\n1\",\"2\n3,4\n","error":"line 3: a quote is opened and never closed"}
+{"text":"a,b\n\"1\" ,2\n","error":"line 2: a text follows a closing quote (a quote in a field is written twice)"}
+{"text":"a,b\n\"1\n1\"x,2\n","error":"line 2: a text follows a closing quote (a quote in a field is written twice)"}
+{"text":"a,b\n1,\"2\"\r","error":"line 2: a text follows a closing quote (a quote in a field is written twice)"}
+{"text":"a,a\n1,2\n","error":"line 1: the column `a` comes twice"}
+{"text":"id;name\n1;x\n","error":"the first line is one column, `id;name`: read_csv(text, {…}, {separator: \";\"})"}
+{"text":"id\tname\n","error":"the first line is one column, `id\\tname`: read_csv(text, {…}, {separator: \"\\t\"})"}
+{"text":"id|name\n","model":"{id: \"string\"}","error":"the first line is one column, `id|name`: read_csv(text, MODEL, {separator: \"|\"})"}
+{"text":"id|name\n1|x\n","model":"{\"id|name\": \"string\"}","options":"{separator: \",\"}","value":[{"id|name":"1|x"}]}
+{"text":"id;name\n1;x\n","model":"{id: \"integer\", name: \"string\"}","options":"{separator: \";\"}","value":[{"id":1,"name":"x"}]}
+{"text":"id\tname\n1\tx y\n","model":"{name: \"string\"}","options":"{separator: \"\\t\"}","value":[{"name":"x y"}]}
+{"text":"a§b\n1§2\n","options":"{separator: \"§\"}","model":"{b: \"number\", a: \"string\"}","value":[{"a":"1","b":2}]}
+{"text":"b,zz,a,zz\n2,x,1,y\n","model":"{a: \"number\", b: \"number\"}","value":[{"a":1,"b":2}]}
+{"text":"a,b,a\n1,2,3\n","model":"{a: \"string\"}","error":"line 1: the column `a` comes twice"}
+{"text":"id,name\n1,x\n","model":"{id: \"string\", qty: \"number\"}","error":"line 1: there is no column `qty`: the first line has `id`, `name`"}
+{"text":"x,paid\n,\n","model":"{x: \"number\", paid: \"boolean\"}","value":[{"x":null,"paid":null}]}
+{"text":"n,i,b,s\n 12.50 ,3.0,TRUE,\n-1e3,-7,False, 1 \n","model":"{n: \"number\", i: \"integer\", b: \"boolean\", s: \"string\"}","value":[{"n":12.5,"i":3,"b":true,"s":""},{"n":-1000,"i":-7,"b":false,"s":" 1 "}]}
+{"text":"i\n18446744073709551615\n","model":"{i: \"integer\"}","value":[{"i":18446744073709551615}]}
+{"text":"q\n1\n\"12,50\"\n","model":"{q: \"number\"}","error":"line 3, column `q`: \"12,50\" is not a number"}
+{"text":"q\nabc\n","model":"{q: \"number\"}","error":"line 2, column `q`: a text of 3 characters is not a number"}
+{"text":"q\n\" \"\n","model":"{q: \"number\"}","error":"line 2, column `q`: \" \" is not a number"}
+{"text":"q\nNaN\n","model":"{q: \"number\"}","error":"line 2, column `q`: a text of 3 characters is not a number"}
+{"text":"q\n1.5\n","model":"{q: \"integer\"}","error":"line 2, column `q`: \"1.5\" is not a whole number"}
+{"text":"q\n1e300\n","model":"{q: \"integer\"}","error":"line 2, column `q`: a text of 5 characters is not a whole number"}
+{"text":"q\nyes\n","model":"{q: \"boolean\"}","error":"line 2, column `q`: a text of 3 characters is not true or false"}
+{"text":"1,x\n2,y\n","model":"{n: \"number\", s: \"string\"}","options":"{header: false}","value":[{"n":1,"s":"x"},{"n":2,"s":"y"}]}
+{"text":"a;b\n","model":"{s: \"string\"}","options":"{header: false}","value":[{"s":"a;b"}]}
+{"text":"\n1,x\n2\n","model":"{n: \"number\", s: \"string\"}","options":"{header: false}","error":"line 3 has 1 field, and the model has 2 columns"}
+{"text":"","model":"{n: \"number\"}","value":[]}
+{"text":"n\n","model":"{n: \"number\"}","value":[]}
+{"load":"x = read_csv(event.text, {a: \"int\"})","error":"read_csv: the model: a: `int` is no kind: write `integer`"}
+{"load":"x = read_csv(event.text, {a: \"text\"})","error":"read_csv: the model: a: `text` is no kind: write `string`"}
+{"load":"x = read_csv(event.text, {a: \"\"})","error":"read_csv: the model: a: write the kind, `string`, `number` or `boolean`"}
+{"load":"x = read_csv(event.text, {a: 0})","error":"read_csv: the model: a: write the kind, `string`, `number` or `boolean`"}
+{"load":"x = read_csv(event.text, {a: true})","error":"read_csv: the model: a: write the kind, `string`, `number` or `boolean`"}
+{"load":"x = read_csv(event.text, {a: event.kind})","error":"read_csv: the model: a: write the kind, `string`, `number` or `boolean`"}
+{"load":"x = read_csv(event.text, {a: []})","error":"read_csv: the model: a: a list holds one item, the model of each of its items, and this one holds 0"}
+{"load":"x = read_csv(event.text, {a: [\"string\", \"number\"]})","error":"read_csv: the model: a: a list holds one item, the model of each of its items, and this one holds 2"}
+{"load":"x = read_csv(event.text, {})","error":"read_csv: the model: an empty document names nothing: name a part"}
+{"load":"x = read_csv(event.text, {a: {}})","error":"read_csv: the model: a: an empty document names nothing: name a part"}
+{"load":"x = read_csv(event.text, {a: \"string\", a: \"number\"})","error":"the key \"a\" is written twice in this document"}
+{"load":"M = {a: \"string\", a: \"number\"}\nx = read_csv(event.text, M)","error":"the key \"a\" is written twice in this document"}
+{"load":"x = read_csv(event.text, \"string\")","error":"read_csv: a model is written in the flow: a document in the call, or an UPPERCASE constant that is one, set once"}
+{"load":"x = read_csv(event.text, event.model)","error":"read_csv: a model is written in the flow:"}
+{"load":"m = {a: \"string\"}\nx = read_csv(event.text, m)","error":"read_csv: a model is written in the flow:"}
+{"load":"M = {a: \"string\"}\nif event.other:\n  M = {b: \"string\"}\nend\nx = read_csv(event.text, M)","error":"read_csv: a model is written in the flow:"}
+{"load":"x = read_csv(event.text, null)","error":"read_csv: a model is written in the flow:"}
+{"load":"x = read_csv(event.text, [{a: \"string\"}])","error":"read_csv: a model is written in the flow:"}
+{"load":"M = {a: \"int\"}\nx = read_csv(event.text, M)","error":"read_csv: the model: a: `int` is no kind: write `integer`"}
+{"load":"x = read_csv(event.text, {a: {b: \"string\"}})","error":"read_csv: a model of a CSV holds no document nor list, and `a` is one: a column holds one value"}
+{"load":"x = read_csv(event.text, {a: [\"string\"]})","error":"read_csv: a model of a CSV holds no document nor list, and `a` is one: a column holds one value"}
+{"load":"x = read_csv(event.text, {a: \"string\"}, {separator: \";;\"})","error":"read_csv: the separator is one character, no quote and no line break: \";\" or \"\\t\""}
+{"load":"x = read_csv(event.text, {a: \"string\"}, {separator: \"\"})","error":"read_csv: the separator is one character"}
+{"load":"x = read_csv(event.text, {a: \"string\"}, {separator: \"\\\"\"})","error":"read_csv: the separator is one character"}
+{"load":"x = read_csv(event.text, {a: \"string\"}, {separator: \"\\n\"})","error":"read_csv: the separator is one character"}
+{"load":"x = read_csv(event.text, {a: \"string\"}, {separator: event.sep})","error":"read_csv: the separator is one character"}
+{"load":"x = read_csv(event.text, {a: \"string\"}, {header: \"no\"})","error":"read_csv: header is true or false"}
+{"load":"x = read_csv(event.text, {a: \"string\"}, {delimiter: \";\"})","error":"read_csv: the options take separator and header, not `delimiter`"}
+{"load":"x = read_csv(event.text, {a: \"string\"}, event.options)","error":"read_csv: the options are written in the flow:"}
+{"load":"x = read_csv(event.text, {a: \"string\"}, \";\")","error":"read_csv: the options are written in the flow:"}
