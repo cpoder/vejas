@@ -13,9 +13,10 @@ cd "$(dirname "$0")/.."
 
 BIN="$PWD/core/target/release/vejas-runtime"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
-ports_free 4270 8740 8742 8787 8789 || exit 1
+ports_free 4270 8740 8742 8787 8789 8790 || exit 1
 S=$(mktemp -d); R=$(mktemp -d)
-trap 'kill $RT $NP 2>/dev/null; wait $RT $NP 2>/dev/null; rm -rf "$S" "$R"' EXIT
+SYS=""
+trap 'kill $RT $NP $SYS 2>/dev/null; wait $RT $NP $SYS 2>/dev/null; rm -rf "$S" "$R"' EXIT
 fail=0
 say() { echo "── $1"; }
 ko() { echo "  ✗ $1 (docs page: $2)"; fail=1; }
@@ -67,6 +68,35 @@ code = "P1"
 invoke format_alert(sev: code, subj: subject, email: requester.email)
 emit "vx.compose.out", {text: alert_text}
 VJS
+
+# the examples of guides/files-and-documents.md that reach a system, as the
+# page writes them but for the system's address: this one takes what the sink
+# posts, and answers the service in ISO-8859-1
+mkdir -p "$R/services"
+python3 - docs/book/src/guides/files-and-documents.md "$R" <<'PY'
+import re, sys
+book = open(sys.argv[1], encoding="utf-8").read()
+for block in re.findall(r"^```(?:vjs)?\n(# (?:flow|connector|service): .*?)^```", book, re.M | re.S):
+    kind, name = re.match(r"# (\w+): (\w+)", block).groups()
+    block = block.replace("https://erp.example", "http://127.0.0.1:8790")
+    open(f"{sys.argv[2]}/{kind}s/{name}.vjs", "w", encoding="utf-8").write(block)
+PY
+cat > "$S/erp.py" <<'PY'
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        open(sys.argv[1], "wb").write(self.headers["Content-Type"].encode() + b"|" + body)
+        self.answer(b"", "text/plain")
+    def do_GET(self):
+        self.answer("<invoice><customer>Éléonore</customer></invoice>".encode("latin-1"), "text/xml; charset=ISO-8859-1")
+    def answer(self, body, kind):
+        self.send_response(200); self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("127.0.0.1", 8790), H).serve_forever()
+PY
+python3 "$S/erp.py" "$S/posted" & SYS=$!
 
 nats-server -js -sd "$S" -a 127.0.0.1 -p 4270 > /dev/null 2>&1 &
 NP=$!
@@ -278,6 +308,37 @@ for event, flow, shown in recipes:
         wrong = 1
 sys.exit(wrong)
 PY
+
+say "guides/files-and-documents — each example does what the page shows"
+NATS_URL=nats://127.0.0.1:4270 timeout 60 python3 - docs/book/src/guides/files-and-documents.md "$BIN" "$S" <<'PY' \
+  && ok "the flows on the page print what it shows" \
+  || ko "an example differs from what it prints" "guides/files-and-documents.md"
+import re, subprocess, sys
+page, binary, at = sys.argv[1], sys.argv[2], sys.argv[3]
+book = open(page, encoding="utf-8").read()
+shown = re.findall(r"^```json\n(.*?)^```\n\n```vjs\n(.*?)^```\n\n```text\n(.*?)^```", book, re.M | re.S)
+wrong = 0 if len(shown) == 2 == book.count("```vjs\n") else 1
+for event, flow, printed in shown:
+    for name, text in (("shown.vjs", flow), ("shown.json", event)):
+        open(f"{at}/{name}", "w", encoding="utf-8").write(text)
+    run = subprocess.run([binary, "vjs-run", f"{at}/shown.vjs", f"{at}/shown.json"], capture_output=True, encoding="utf-8", timeout=20)
+    if run.stdout != printed:
+        print(flow.splitlines()[0], "printed", run.stdout or run.stderr)
+        wrong = 1
+sys.exit(wrong)
+PY
+curl -sf -o /dev/null -X POST http://127.0.0.1:8742/reload -H 'Authorization: Bearer operatoronly' 2>/dev/null || true
+for _ in $(seq 40); do
+  nats -s nats://127.0.0.1:4270 pub vx.shop.orders '{"orders":[{"id":"A-1","customer":"Éléonore","total":12}]}' > /dev/null 2>&1
+  sleep 0.5; [ -s "$S/posted" ] && break
+done
+printf 'text/csv; charset=windows-1252|id;customer;total\r\nA-1;\xc9l\xe9onore;12.00 \x80\r\n' | cmp -s - "$S/posted" \
+  && ok "the sink posts the bytes in windows-1252 under its type" \
+  || ko "the file that the sink posted: $(od -c "$S/posted" 2>/dev/null)" "guides/files-and-documents.md"
+curl -s -D "$S/head" -o "$S/csv" -H 'Authorization: Bearer operatoronly' http://127.0.0.1:8742/api/invoices/7/csv
+{ matches -i '^content-type: text/csv; charset=utf-8' < "$S/head" && printf 'id;customer\r\n7;Éléonore\r\n' | cmp -s - "$S/csv"; } \
+  && ok "the api flow answers the CSV made from the Latin-1 XML" \
+  || ko "the CSV answered: $(cat "$S/head" "$S/csv")" "guides/files-and-documents.md"
 
 [ $fail -eq 0 ] && echo "ALL DOCUMENTED CONTRACTS HOLD" || echo "DOC/CODE DIVERGENCE — fix the docs or the code WITH the change"
 exit $fail

@@ -22,6 +22,7 @@ ports_free "$NP_PORT" "$PORT" || exit 1
 
 mkdir -p "$R/flows"
 printf '# flow: import\napi "POST /import"\ntext = unreadable.text ?? ""\nemit "vx.import.seen", {bytes: len(text)}\nrespond 201, {bytes: len(text)}\n' > "$R/flows/import.vjs"
+printf '# flow: file\napi "GET /file/{kind}"\nif kind == "csv":\n  respond 200, "id;nom\\n1;é\\n", {type: "text/csv"}\nelif kind == "bytes":\n  respond 200, "AAH/gIE=", {type: "application/pdf", base64: true}\nelif kind == "page":\n  respond 200, "<p>é</p>", {type: "text/html"}\nelif kind == "undone":\n  try:\n    respond 200, "a;b", {type: "text/csv"}\n    x = decode("***", "utf-8")\n  catch e:\n    respond 500, {undone: true}\n  end\nelse:\n  respond 200, {nom: "é"}\nend\n' > "$R/flows/file.vjs"
 printf '# flow: came\napi "POST /came"\nrespond 200, {came: received()}\n' > "$R/flows/came.vjs"
 printf '# flow: agent\napi "GET /agent"\nrespond 200, {agent: request.headers["user-agent"]}\n' > "$R/flows/agent.vjs"
 printf '# flow: café au lait\nsource "vx.coffee"\nLIMIT = 3\nemit "vx.none", {l: LIMIT}\n' > "$R/flows/café au lait.vjs"
@@ -249,6 +250,32 @@ units = lambda: {u["name"] for u in get(b"/topology")["flows"]}
 check("neither runs", not units() & {"flow:written", "flow:copied"}, units())
 send(request("POST", b"/reload"))
 check("a reload runs both", {"flow:written", "flow:copied"} <= units() and get(b"/topology")["not_reloaded"] == [], units())
+
+# an answer under a type that the flow gives: a text, bytes, and JSON as before
+def typed(kind):
+    answer = send(request("GET", b"/api/file/" + kind))
+    head, _, sent = answer.partition(b"\r\n\r\n")
+    kinds = [l.split(b": ", 1)[1] for l in head.split(b"\r\n") if l.lower().startswith(b"content-type:")]
+    return status(answer), kinds, sent
+
+def header(answer, name):
+    return [l.split(b": ", 1)[1] for l in answer.partition(b"\r\n\r\n")[0].split(b"\r\n") if l.lower().startswith(name + b":")]
+
+page, csv = (send(request("GET", b"/api/file/" + kind)) for kind in (b"page", b"csv"))
+check("a browser reads an answer as its type, and a page apart from the runtime's own",
+      header(page, b"x-content-type-options") == header(csv, b"x-content-type-options") == [b"nosniff"]
+      and header(page, b"content-security-policy")[0].startswith(b"sandbox ") and header(csv, b"content-security-policy") == [], page)
+for kind, want in ((b"csv", (200, [b"text/csv; charset=utf-8"], "id;nom\n1;é\n".encode())),
+                   (b"bytes", (200, [b"application/pdf"], bytes([0, 1, 255, 128, 129]))),
+                   (b"json", (200, [b"application/json"], '{"nom":"é"}'.encode())),
+                   (b"undone", (500, [b"application/json"], b'{"undone":true}'))):
+    got = typed(kind)
+    check("%s is answered under its type, byte for byte" % kind.decode(), got == want, got)
+paths = get(b"/api/openapi.json")["paths"]
+sent = next(v for k, v in paths.items() if k.endswith("/file/{kind}"))["get"]["responses"]["200"]["content"]
+check("the description gives the types of the route",
+      sent["text/csv"]["schema"] == {"type": "string"} and sent["application/pdf"]["schema"] == {"type": "string", "format": "binary"}
+      and "application/json" in sent, sent)
 
 sys.exit(1 if failed else 0)
 PY

@@ -7,7 +7,7 @@ use vejas_connector::hold::HOLD;
 use vejas_connector::settings::{joined, needed, setting, text, Kind, Setting};
 use crate::connectors::http_client::OUTLET;
 use crate::connectors::http_client::{host_of, http_request_within, probe_agent, refused, Echoes, Outlet, ANSWER_MAX};
-use crate::connectors::trust;
+use crate::connectors::{body, trust};
 use crate::connectors::{Ctx, Driver, humanize};
 
 pub(super) struct HttpOut;
@@ -19,6 +19,7 @@ static HTTP_OUT: LazyLock<Vec<Setting>> = LazyLock::new(|| {
         text("FORWARD_HEADERS", "the credential headers a message may set, comma-separated (\"Authorization\"); none when unset"),
         text("OPTIONS", "\"body\" sends the body alone, without the headers a flow set"),
         setting("TEST_BODY", Kind::Any, "a harmless payload, which makes the test probe possible"),
+        body::BODY,
     ];
     joined(&[&own, trust::SETTINGS, OUTLET, HOLD])
 });
@@ -42,7 +43,11 @@ impl Driver for HttpOut {
         if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
             headers.push(("Content-Type".into(), "application/json".into()));
         }
-        let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+        // through BODY as a message goes
+        let bytes = match ctx.config.str("BODY") {
+            Some(way) => body::bytes(&way, "TEST_BODY", &body)?,
+            None => serde_json::to_vec(&body).map_err(|e| e.to_string())?,
+        };
         trust::refused_of(&ctx.config, &[&url])?;
         let agent = probe_agent(&ctx.config)?;
         match http_request_within(&agent, "POST", &url, &headers, Some(&bytes), ANSWER_MAX) {
@@ -83,7 +88,12 @@ impl Driver for HttpOut {
         // a header a flow set that the sink does not send is named on the hop
         // and once on the log (ADR-0043, point 3)
         let leaves = taken.clone();
+        let way = ctx.config.str("BODY");
         ctx.consume_carrying_but(&subject, sends, move |name| leaves.leaves_out(name), move |data, envelope, trace| {
+            // with BODY, what leaves is what the message's text says; one that
+            // says no bytes is sent by no later delivery either
+            let said = way.as_deref().map(|way| body::of_message(way, data)).transpose().map_err(Failed::Lasting)?;
+            let data = said.as_deref().unwrap_or(data);
             let sent = if envelope.headers.is_empty() {
                 outlet.post(&headers, data, trace)
             } else {

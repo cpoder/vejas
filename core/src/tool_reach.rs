@@ -156,9 +156,12 @@ impl Walk {
                         self.expr(file, line, e);
                     }
                 }
-                Stmt::Respond(status, body) => {
+                Stmt::Respond(status, body, sent_as) => {
                     self.expr(file, line, status);
                     self.expr(file, line, body);
+                    if let Some(sent_as) = sent_as {
+                        self.expr(file, line, sent_as.part());
+                    }
                 }
                 // a mark that later runs read
                 Stmt::Remember(key, window) => {

@@ -253,6 +253,21 @@ What the runtime calls over TLS trusts the authorities of the machine's store,
 or of `SSL_CERT_FILE`, beside the public ones; a connector with a `CA` trusts
 that one alone ([Certificates](../concepts/connectors.md#certificates)).
 
+### The answer of a service, and its charset
+
+The answer of an `http-rpc` service whose `Content-Type` names a charset, such
+as `text/xml; charset=ISO-8859-1`, is read by it. 0.10.0 reads every answer as
+UTF-8, and puts `�` for the bytes that are not. JSON in UTF-8 is read as before,
+whatever the type says. Where a system names one charset and sends another, the
+flow can read the bytes again:
+`decode(encode(o.body, "iso-8859-1"), "utf-8")`.
+
+An answer whose bytes are not UTF-8, and whose type names no such charset, has
+one more field, `base64`, with the bytes. A flow that emits or answers the whole
+answer (`emit "vx.out", o`) sends it too, which can take a large message past
+what the bus accepts: name the fields that the next one reads,
+`{status: o.status, body: o.body}`.
+
 ### Tools that only read
 
 A call over `/mcp` of a [flow's tool that only

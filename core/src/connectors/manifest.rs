@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use serde_json::{Map, Value};
 use vejas_connector::settings::{self, Setting};
 
-use super::{answer, driver_for, Config};
+use super::{answer, body, driver_for, Config};
 use crate::vjs::{self, is_upper_name, Engine, Program};
 
 /// Run the manifest with `engine` and read what it sets. The outer error is
@@ -29,7 +29,9 @@ pub(crate) fn read(
 pub(crate) fn of_run(prog: &Program, driver: &str, table: &[Setting], vars: Map<String, Value>) -> Result<Config, String> {
     let given: Map<String, Value> = vars.into_iter().filter(|(name, _)| is_upper_name(name)).collect();
     let own = own_names(prog, driver, |name| given.get(name));
-    settings::read(driver, table, given, &own)
+    let config = settings::read(driver, table, given, &own)?;
+    body::says_its_type(&config)?;
+    Ok(config)
 }
 
 /// The names that the file reads itself, or names in a URL which is filled.
@@ -92,8 +94,15 @@ fn check_of(prog: &Program, only: Option<&str>) -> Result<(), String> {
         // what is needed and absent is said of the file, not of the one name
         Some(one) => table.iter().filter(|s| s.needed).map(|s| s.name).chain([one]).map(String::from).collect(),
     };
+    // a BODY that the file writes goes with what its HEADERS say
+    let way = literals.iter().find(|(name, _)| *name == "BODY").and_then(|(_, value)| value.as_str());
+    let way = way.filter(|_| only.is_none_or(|one| one == "BODY") && table.iter().any(|s| s.name == "BODY"));
     let literals = literals.into_iter().filter(|(name, _)| only.is_none_or(|one| one == *name));
-    settings::check_written(driver, table, &set, literals, &own)
+    settings::check_written(driver, table, &set, literals, &own)?;
+    match way.zip(prog.fields_of("HEADERS")) {
+        Some((way, headers)) => body::refused(&way.to_ascii_lowercase(), &headers),
+        None => Ok(()),
+    }
 }
 
 /// [`check`], of `after`, which an edit of the literal `name` made of `before`.

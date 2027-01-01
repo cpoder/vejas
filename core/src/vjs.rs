@@ -37,6 +37,7 @@ use serde_json::{json, Map, Number, Value};
 use vejas_connector::pull::subject_matches;
 use vejas_connector::subject;
 
+pub(crate) mod charsets;
 mod dated;
 mod numbers;
 mod times;
@@ -644,7 +645,7 @@ pub enum Stmt {
     /// `respond <status>, <body>` — set the synchronous HTTP response of an
     /// `api` flow (status code + JSON body). Side-effect `emit`s still go to the
     /// bus; `respond` is what the caller gets back.
-    Respond(Expr, Expr),
+    Respond(Expr, Expr, Option<Box<RespondAs>>),
     InvokeMerge(String, Vec<(String, Expr)>),
     /// `try:` … `catch e:` … `end` (ADR-0039, point 3): the statements, the
     /// name the catch gives the failure, and the catch's statements.
@@ -748,7 +749,7 @@ impl Program {
     pub fn statuses(&self) -> (std::collections::BTreeSet<u16>, bool) {
         let (mut written, mut computed) = (std::collections::BTreeSet::new(), false);
         walk(&self.stmts, &mut |node| {
-            if let Node::Stmt(Stmt::Respond(status, _)) = node {
+            if let Node::Stmt(Stmt::Respond(status, ..)) = node {
                 match status {
                     Expr::Lit(status) => written.extend(http_status(status)),
                     _ => computed = true,
@@ -756,6 +757,55 @@ impl Program {
             }
         });
         (written, computed)
+    }
+
+    /// The fields of the document that the file writes for `name`, each with
+    /// its text, or None for one that is no text there: no field when it never
+    /// sets it. None when only a run can tell.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn fields_of<'a>(&'a self, name: &str) -> Option<Vec<(&'a str, Option<&'a str>)>> {
+        match self.sets(name) {
+            0 => Some(Vec::new()),
+            1 => self.stmts.iter().find_map(|stmt| match stmt {
+                Stmt::Assign(path, Expr::Doc(fields)) if path.len() == 1 && path[0] == name => {
+                    let text = |value: &'a Expr| if let Expr::Lit(Value::String(text)) = value { Some(text.as_str()) } else { None };
+                    Some(fields.iter().map(|(key, value)| (key.as_str(), text(value))).collect())
+                }
+                Stmt::Assign(path, Expr::Lit(Value::Object(fields))) if path.len() == 1 && path[0] == name => {
+                    Some(fields.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect())
+                }
+                _ => None,
+            }),
+            _ => None,
+        }
+    }
+
+    /// For each literal status of a `respond` (None: a computed one), what is
+    /// sent there: None for the value as JSON, else the type where the file
+    /// writes it, and whether it is `base64: true`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn replies(&self) -> Vec<(Option<u16>, Option<(Option<&str>, bool)>)> {
+        let constants: HashMap<&str, &Value> =
+            self.surface.iter().filter(|e| self.sets(&e.name) == 1).map(|e| (e.name.as_str(), &e.value)).collect();
+        let mut out = Vec::new();
+        walk(&self.stmts, &mut |node| {
+            let Node::Stmt(Stmt::Respond(status, _, sent_as)) = node else { return };
+            let status = match status {
+                Expr::Lit(status) => http_status(status),
+                _ => None,
+            };
+            let sent = sent_as.as_ref().map(|sent_as| {
+                let Expr::Doc(fields) = &sent_as.part else { return (None, false) };
+                let written = |key: &str| match &fields.iter().find(|(name, _)| name == key)?.1 {
+                    Expr::Lit(value) => Some(value),
+                    Expr::Var(constant) => constants.get(constant.as_str()).copied(),
+                    _ => None,
+                };
+                (written("type").and_then(Value::as_str), written("base64") == Some(&Value::Bool(true)))
+            });
+            out.push((status, sent));
+        });
+        out
     }
 
     /// How many statements set the variable `name`.
@@ -895,7 +945,7 @@ fn render_action(body: &[Stmt], surface: &HashMap<&str, &Value>) -> Option<Vec<S
                 let subject = resolve_subject(subject, surface)?;
                 acts.push(format!("→ {subject}{}", options.as_ref().map(options_shown).unwrap_or_default()));
             }
-            Stmt::Respond(status, _) => acts.push(match status {
+            Stmt::Respond(status, ..) => acts.push(match status {
                 Expr::Lit(v) => format!("respond {v}"),
                 _ => "respond".to_string(),
             }),
@@ -1250,7 +1300,10 @@ fn stmts_read_whole_event(stmts: &[Stmt]) -> bool {
                 || otherwise.as_ref().is_some_and(|body| stmts_read_whole_event(body))
         }
         Stmt::Emit(a, b, o, _) => reads_whole_event(a) || reads_whole_event(b) || o.as_ref().is_some_and(reads_whole_event),
-        Stmt::Respond(a, b) | Stmt::Remember(a, b) => reads_whole_event(a) || reads_whole_event(b),
+        Stmt::Respond(a, b, c) => {
+            reads_whole_event(a) || reads_whole_event(b) || c.as_ref().is_some_and(|c| reads_whole_event(&c.part))
+        }
+        Stmt::Remember(a, b) => reads_whole_event(a) || reads_whole_event(b),
         Stmt::InvokeMerge(_, args) => args.iter().any(|(_, v)| reads_whole_event(v)),
         Stmt::Try(body, _, handler) => stmts_read_whole_event(body) || stmts_read_whole_event(handler),
     })
@@ -1333,7 +1386,14 @@ fn reads_in_order(stmts: &[Stmt], set: &mut Set, makes: &HashMap<&str, Vec<&str>
                     collect_reads(o, &set.has, out);
                 }
             }
-            Stmt::Respond(a, b) | Stmt::Remember(a, b) => {
+            Stmt::Respond(a, b, c) => {
+                collect_reads(a, &set.has, out);
+                collect_reads(b, &set.has, out);
+                if let Some(c) = c {
+                    collect_reads(&c.part, &set.has, out);
+                }
+            }
+            Stmt::Remember(a, b) => {
                 collect_reads(a, &set.has, out);
                 collect_reads(b, &set.has, out);
             }
@@ -1382,7 +1442,14 @@ fn reads_of_stmts(stmts: &[Stmt], own: &mut HashSet<String>, out: &mut Names) {
                     collect_reads(o, own, out);
                 }
             }
-            Stmt::Respond(a, b) | Stmt::Remember(a, b) => {
+            Stmt::Respond(a, b, c) => {
+                collect_reads(a, own, out);
+                collect_reads(b, own, out);
+                if let Some(c) = c {
+                    collect_reads(&c.part, own, out);
+                }
+            }
+            Stmt::Remember(a, b) => {
                 collect_reads(a, own, out);
                 collect_reads(b, own, out);
             }
@@ -1566,11 +1633,12 @@ pub fn flow_shape(prog: &Program, src: &str, services: &[(String, Vec<String>)])
                 literals.extend(more_literals);
                 steps.push(json!({"kind": "remember", "line": line, "code": text, "uses": used.list, "literals": literals.list}));
             }
-            Stmt::Emit(a, b, _, _) | Stmt::Respond(a, b) => {
+            Stmt::Emit(a, b, _, _) | Stmt::Respond(a, b, _) => {
                 let kind = if matches!(s, Stmt::Emit(..)) { "emit" } else { "respond" };
                 let (mut used, mut literals) = uses(a);
                 let options = match s {
                     Stmt::Emit(_, _, Some(o), _) => Some(o),
+                    Stmt::Respond(_, _, Some(c)) => Some(&c.part),
                     _ => None,
                 };
                 for e in std::iter::once(b).chain(options) {
@@ -1883,6 +1951,18 @@ impl<'a> Parser<'a> {
         }
         // A window a constant holds is the constant's literal, whatever the
         // flow reads at run time.
+        // only an `api` flow has a caller to give a content type to
+        if api.is_none() {
+            let mut first = None;
+            walk(&stmts, &mut |node| {
+                if let Node::Stmt(Stmt::Respond(_, _, Some(sent_as))) = node {
+                    first.get_or_insert(sent_as.at);
+                }
+            });
+            if let Some(at) = first {
+                return Err(self.err_on(at, "only an `api` flow answers a request: leave out the third part of this respond"));
+            }
+        }
         let windows: HashMap<&str, &Value> = self
             .windows
             .iter()
@@ -1901,6 +1981,7 @@ impl<'a> Parser<'a> {
             .map(|e| (e.name.as_str(), &e.value))
             .collect();
         dated::check(&stmts, &set_once)?;
+        charsets::check(&stmts, &set_once)?;
         let constants: HashMap<&str, &str> = surface
             .iter()
             .filter(|e| counts.get(e.name.as_str()) == Some(&1))
@@ -1996,9 +2077,12 @@ impl<'a> Parser<'a> {
                             walk_expr(o, "emit", out);
                         }
                     }
-                    Stmt::Respond(a, b) => {
+                    Stmt::Respond(a, b, c) => {
                         walk_expr(a, "respond", out);
                         walk_expr(b, "respond", out);
+                        if let Some(c) = c {
+                            walk_expr(&c.part, "respond", out);
+                        }
                     }
                     Stmt::InvokeMerge(_, args) => {
                         for (_, v) in args {
@@ -2210,7 +2294,16 @@ impl<'a> Parser<'a> {
                 let status = self.expr(0)?;
                 self.eat(Tok::Comma, ",")?;
                 let body = self.expr(0)?;
-                Ok(Stmt::Respond(status, body))
+                let sent_as = if *self.peek() == Tok::Comma {
+                    self.next();
+                    let at = self.pos();
+                    let part = self.expr(0)?;
+                    check_respond_as(&part).map_err(|why| self.err_on(at, &why))?;
+                    Some(Box::new(RespondAs { part, at }))
+                } else {
+                    None
+                };
+                Ok(Stmt::Respond(status, body, sent_as))
             }
             Tok::Invoke => {
                 self.next();
@@ -2845,7 +2938,14 @@ fn walk<'a>(stmts: &'a [Stmt], see: &mut impl FnMut(Node<'a>)) {
                     walk_expr(options, see);
                 }
             }
-            Stmt::Respond(a, b) | Stmt::Remember(a, b) => {
+            Stmt::Respond(a, b, c) => {
+                walk_expr(a, see);
+                walk_expr(b, see);
+                if let Some(c) = c {
+                    walk_expr(&c.part, see);
+                }
+            }
+            Stmt::Remember(a, b) => {
                 walk_expr(a, see);
                 walk_expr(b, see);
             }
@@ -3245,7 +3345,7 @@ fn check_responds(block: &Block, mut answered: Option<u32>, warnings: &mut Vec<S
     let mut just: Option<u32> = None;
     for (stmt, &line) in block.stmts.iter().zip(&block.lines) {
         match stmt {
-            Stmt::Respond(status, _) => {
+            Stmt::Respond(status, ..) => {
                 if let Expr::Lit(status) = status {
                     if http_status(status).is_none() {
                         // a literal of the file, quoted as its author wrote it
@@ -4758,6 +4858,102 @@ impl Program {
     }
 }
 
+/// `respond`'s third part: how its value is sent (ADR-0054).
+#[derive(Clone, Debug)]
+pub struct RespondAs {
+    /// The document written in the call: `type`, and `base64`.
+    part: Expr,
+    /// Where it is written, for a load's refusal.
+    at: usize,
+}
+
+impl RespondAs {
+    pub(crate) fn part(&self) -> &Expr {
+        &self.part
+    }
+}
+
+/// A content type that HTTP carries: visible ASCII and spaces, with a `/`.
+fn is_content_type(text: &str) -> bool {
+    text.contains('/') && text.len() <= 200 && text.bytes().all(|b| (0x20..0x7F).contains(&b))
+}
+
+fn not_a_type(told: &str) -> String {
+    format!("the type is a text that holds a /, such as \"text/csv\", and {told} is none")
+}
+
+/// What a load can tell of `respond`'s third part.
+fn check_respond_as(part: &Expr) -> Result<(), String> {
+    const FORM: &str = "the third part of respond is a document written in the call: {type: \"text/csv\"}";
+    let Expr::Doc(fields) = part else { return Err(FORM.into()) };
+    for (name, value) in fields {
+        match (name.as_str(), value) {
+            ("type", Expr::Lit(Value::String(text))) if is_content_type(text) => {}
+            ("type", Expr::Lit(value)) => return Err(format!("respond: {}", not_a_type(&value.to_string()))),
+            ("base64", Expr::Lit(value)) if !value.is_boolean() => {
+                return Err(format!("respond: base64 is {value}: it is true or false"))
+            }
+            ("type" | "base64", _) => {}
+            _ => return Err(format!("respond's third part takes type and base64, not {name:?}")),
+        }
+    }
+    match fields.iter().any(|(name, _)| name == "type") {
+        true => Ok(()),
+        false => Err(FORM.into()),
+    }
+}
+
+/// An `api` flow's answer under a type of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reply {
+    pub content_type: String,
+    /// What is sent in place of the value's JSON.
+    pub bytes: Option<Vec<u8>>,
+}
+
+/// How `body` is sent under `part`, the value of `respond`'s third part: as
+/// JSON under a JSON type, else the text, or the bytes that a base64 holds.
+/// A value that is none of what the type takes fails the run.
+fn reply_of(part: &Value, body: &Value, meter: &mut crate::budget::Meter) -> Result<Reply, String> {
+    let kind = part.get("type").unwrap_or(&NULL);
+    let Some(kind) = kind.as_str().filter(|text| is_content_type(text)) else {
+        return Err(not_a_type(&told(None, kind)));
+    };
+    let base64 = match part.get("base64") {
+        None => false,
+        Some(Value::Bool(base64)) => *base64,
+        Some(other) => return Err(format!("base64 is {}: it is true or false", told(None, other))),
+    };
+    let mut content_type = kind.to_string();
+    let bytes = if base64 {
+        let Value::String(text) = body else {
+            return Err(format!("with base64: true the value is the base64 of the bytes, a text: {} is none", told(None, body)));
+        };
+        meter.walk(text.len())?;
+        let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, text);
+        let none = |why| format!("with base64: true the value is base64, and this is none: {}", charsets::no_base64(why));
+        Some(decoded.map_err(none)?)
+    } else if crate::connectors::answer::is_json(kind) {
+        None
+    } else {
+        let Value::String(text) = body else {
+            return Err(format!("a {kind} answer is a text, and the value is {}", told(None, body)));
+        };
+        if let Some(other) = crate::connectors::answer::other_than_utf8(kind) {
+            return Err(format!(
+                "a text is sent in UTF-8, and the type says charset={other}: say utf-8, or send the bytes with base64: true"
+            ));
+        }
+        meter.walk(text.len())?;
+        let named = kind.split(';').skip(1).any(|p| p.trim_start().get(..8).is_some_and(|p| p.eq_ignore_ascii_case("charset=")));
+        if kind.get(..5).is_some_and(|start| start.eq_ignore_ascii_case("text/")) && !named {
+            content_type.push_str("; charset=utf-8");
+        }
+        Some(text.clone().into_bytes())
+    };
+    Ok(Reply { content_type, bytes })
+}
+
 /// The fields an emit's options doc may have (ADR-0042, point 1).
 const OPTION_FIELDS: [&str; 3] = ["key", "headers", "time"];
 
@@ -4903,6 +5099,8 @@ pub struct Ctx {
     /// Set by `respond <status>, <body>` in an `api` flow: the HTTP response,
     /// and the line that gave it. A run answers once.
     pub response: Option<(u16, Value, u32)>,
+    /// The type and the bytes of `response`, where the flow gives a type.
+    pub reply: Option<Reply>,
     /// What the run remembers, each key with its window: the runtime marks
     /// them once the run's emits are stored (ADR-0039, point 4).
     pub marks: Vec<(String, std::time::Duration)>,
@@ -4926,6 +5124,7 @@ impl Ctx {
             emits: Vec::new(),
             options: Vec::new(),
             response: None,
+            reply: None,
             marks: Vec::new(),
             grown: std::collections::BTreeMap::new(),
             constants: Arc::default(),
@@ -5270,14 +5469,19 @@ fn exec_stmt(stmt: &Stmt, line: u32, step: Option<u64>, ctx: &mut Ctx, engine: &
         Stmt::Try(body, name, handler) => {
             // what the statements of the try sent, remembered and answered
             // is dropped with their failure: a run's effects stay all or none
-            let (emits, marks, response) = (ctx.emits.len(), ctx.marks.len(), ctx.response.clone());
+            let (emits, marks) = (ctx.emits.len(), ctx.marks.len());
+            // a run answers once: an answer given before the try stays
+            let answered = ctx.response.is_some();
             let first = engine.steps.as_ref().map(|steps| steps.count);
             if let Err(error) = exec_block(body, ctx, engine) {
                 let failure = engine.caught(&error).ok_or(error)?;
                 ctx.emits.truncate(emits);
                 ctx.options.retain(|(i, _)| *i < emits);
                 ctx.marks.truncate(marks);
-                ctx.response = response;
+                if !answered {
+                    ctx.response = None;
+                    ctx.reply = None;
+                }
                 if let (Some(first), Some(steps)) = (first, engine.steps.as_mut()) {
                     steps.dropped_since(first);
                 }
@@ -5305,7 +5509,7 @@ fn exec_stmt(stmt: &Stmt, line: u32, step: Option<u64>, ctx: &mut Ctx, engine: &
             }
             ctx.marks.push((key, window));
         }
-        Stmt::Respond(status, body) => {
+        Stmt::Respond(status, body, sent_as) => {
             // a service's `respond` answers no one: run_service drops it
             let answers = engine.depth == 0;
             if let Some((_, _, first)) = ctx.response.as_ref().filter(|_| answers) {
@@ -5314,12 +5518,21 @@ fn exec_stmt(stmt: &Stmt, line: u32, step: Option<u64>, ctx: &mut Ctx, engine: &
             let st = eval(status, ctx, engine)?;
             let code = http_status(&st).ok_or_else(|| format!("line {line}: {}", no_status(&told(Some(status), &st))))?;
             let b = eval(body, ctx, engine)?;
+            let reply = match sent_as {
+                Some(sent_as) => {
+                    let part = eval(&sent_as.part, ctx, engine)?;
+                    let reply = reply_of(&part, &b, &mut engine.meter);
+                    Some(reply.map_err(|why| format!("line {line}: respond: {why}"))?)
+                }
+                None => None,
+            };
             // sent as JSON once the run ends
             engine.meter.json(&b)?;
             if answers {
                 engine.mark(step, |line| What::Respond(line, code));
             }
             ctx.response = Some((code, b, line));
+            ctx.reply = reply;
         }
     }
     Ok(())
@@ -5443,6 +5656,8 @@ fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, Stri
             } else if dated::NAMES.contains(&name.as_str()) {
                 dated::charge(name, &vals, &mut engine.meter)?;
                 dated::call(name, args, &vals).map_err(|why| at.say(why))?
+            } else if charsets::NAMES.contains(&name.as_str()) {
+                charsets::call(name, args, &vals, at, &mut engine.meter)?
             } else {
                 if let Some(why) = unfit(name, args, &vals) {
                     return Err(at.say(why));
@@ -6166,9 +6381,9 @@ fn text_ref<'v>(v: &'v Value, meter: &mut crate::budget::Meter) -> Result<std::b
 }
 
 /// The arguments each function takes: its name, the fewest, the most. `seen`,
-/// `secret` and `received` are read in `eval`, those of `dated::NAMES` there, the others
-/// in `builtin`.
-const ARITY: [(&str, usize, usize); 22] = [
+/// `secret` and `received` are read in `eval`, those of `dated::NAMES` and of
+/// `charsets::NAMES` there, the others in `builtin`.
+const ARITY: [(&str, usize, usize); 24] = [
     ("upper", 1, 1),
     ("lower", 1, 1),
     ("trim", 1, 1),
@@ -6181,6 +6396,8 @@ const ARITY: [(&str, usize, usize); 22] = [
     ("round", 1, 2),
     ("abs", 1, 1),
     ("base64", 1, 1),
+    ("decode", 2, 2),
+    ("encode", 2, 2),
     ("seen", 1, 1),
     ("secret", 1, 1),
     ("time", 1, 3),
@@ -6592,7 +6809,7 @@ mod tests {
             for n in 0..=most + 1 {
                 assert_eq!(call(name, n).is_ok(), (least..=most).contains(&n), "{name} with {n}");
             }
-            if !["seen", "secret", "received"].contains(&name) && !dated::NAMES.contains(&name) {
+            if !["seen", "secret", "received"].contains(&name) && !dated::NAMES.contains(&name) && !charsets::NAMES.contains(&name) {
                 let mut meter = crate::budget::Meter::start(u64::MAX);
                 assert!(builtin(name, &vec![&NULL; most], &mut meter).is_ok(), "{name}");
             }

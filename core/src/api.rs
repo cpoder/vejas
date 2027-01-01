@@ -584,7 +584,7 @@ pub(crate) fn run_api_flow(
     call: ApiCall,
     method: &str,
     incoming: Option<trace::Context>,
-) -> (u16, String) {
+) -> (u16, String, Option<vjs::Reply>) {
     // Instrument the synchronous /api path like the bus hot path (ADR-0016
     // follow-up): a run-time error is `ok:false`; a `respond 4xx/5xx` is a valid
     // business outcome, so the flow still counts as processed.
@@ -689,6 +689,11 @@ pub(crate) fn run_api_flow(
         record_trace(&unit, &subject, !failed, error.map(str::to_string), subjects, String::new(), None, Some(&hop), None);
     }
     let told = |e: &str| json!({"error": record::shown().error(e)}).to_string();
+    // the type and the bytes of the flow's own answer, when it gave a type
+    let reply = match (&result, &unsent) {
+        (Ok(ctx), None) => ctx.reply.clone(),
+        _ => None,
+    };
     let (code, body) = match (&result, &unsent) {
         (Ok(_), Some(Unsent::Refused(e))) => (500, told(e)),
         (Ok(_), Some(Unsent::Unconfirmed(e))) => (
@@ -769,7 +774,7 @@ pub(crate) fn run_api_flow(
             record::Extras::new().emits(subjects).input_value(&input).answer(Some(&body)).steps(steps).options(options),
         );
     }
-    (code, body)
+    (code, body, reply)
 }
 
 /// The routes of the API's clients that no flow declares, on the log: flows
@@ -786,25 +791,47 @@ pub(crate) fn say_undeclared(root: &Path) {
 /// itself. `API_RESPONSE` types the lowest of the 2xx, else what is computed.
 fn responses(route: &ApiRoute) -> Value {
     let (written, computed) = route.flow.prog.as_ref().map(|prog| prog.statuses()).unwrap_or_default();
-    let content = || {
-        let schema = route.resp_schema.as_ref().map(json_schema_from_literal).unwrap_or_else(|| json!({"type": "object"}));
-        json!({"application/json": {"schema": schema}})
+    let replies = route.flow.prog.as_ref().map(|prog| prog.replies()).unwrap_or_default();
+    let schema = || route.resp_schema.as_ref().map(json_schema_from_literal).unwrap_or_else(|| json!({"type": "object"}));
+    // the types that the responds of `status` write, beside the JSON of
+    // `API_RESPONSE` where one of them sends its value as JSON, or none is
+    let content = |status: Option<u16>, typed: bool| {
+        let mut content = json!({});
+        let of: Vec<_> = replies.iter().filter(|(at, _)| *at == status).map(|(_, sent)| sent).collect();
+        if typed && (of.is_empty() || of.iter().any(|sent| sent.is_none())) {
+            content["application/json"] = json!({"schema": schema()});
+        }
+        for (kind, base64) in of.into_iter().flatten() {
+            let Some(kind) = kind else { continue };
+            let schema = match (base64, crate::connectors::answer::is_json(kind)) {
+                (true, _) => json!({"type": "string", "format": "binary"}),
+                (false, false) => json!({"type": "string"}),
+                (false, true) if typed => schema(),
+                (false, true) => json!({"type": "object"}),
+            };
+            content[*kind] = json!({"schema": schema});
+        }
+        content
+    };
+    let put = |response: &mut Value, content: Value| {
+        if content.as_object().is_some_and(|types| !types.is_empty()) {
+            response["content"] = content;
+        }
     };
     let mut all = json!({});
     for &status in &written {
         all[status.to_string()] = json!({"description": tiny_http::StatusCode(status).default_reason_phrase()});
     }
     let success = written.iter().find(|status| (200..300).contains(*status));
-    if let Some(status) = success {
-        all[status.to_string()]["content"] = content();
+    for &status in &written {
+        put(&mut all[status.to_string()], content(Some(status), Some(&status) == success));
     }
     if computed {
         all["default"] = json!({"description": "The status that the flow computes"});
-        if success.is_none() {
-            all["default"]["content"] = content();
-        }
+        put(&mut all["default"], content(None, success.is_none()));
     } else if written.is_empty() {
-        all["202"] = json!({"description": "Accepted", "content": content()});
+        all["202"] = json!({"description": "Accepted"});
+        put(&mut all["202"], content(None, true));
     }
     // a body that is not JSON, whatever the method, unless the flow reads
     // `unreadable`
@@ -889,3 +916,6 @@ pub(crate) fn openapi_json(root: &Path, only: Option<&Client>) -> Result<Value, 
         "paths": paths,
     }))
 }
+
+#[cfg(test)]
+mod reply_tests;
