@@ -29,6 +29,11 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   asked before. No certificate is made and no file is copied by hand. See
   [a cluster of three machines](https://vejas.dev/docs/reference/command-line.html#a-cluster-of-three-machines)
   and ADR-0046.
+- **The runtime's log as JSON.** With `VEJAS_LOG_FORMAT=json`, each line of the
+  log is one object with its time, its unit and its message, masked as in the
+  text log, for a log collector. In both formats a panic is now one line of the
+  log, masked like the others. See
+  [the log](https://vejas.dev/docs/guides/observability.html#the-log).
 - **Named clients of the API flows.** `VEJAS_API_CLIENTS_FILE`, optional, names
   each client with the SHA-256 of its keys and the routes it may call. With it,
   `/api/…` asks every request for a credential, and a client's key opens its own

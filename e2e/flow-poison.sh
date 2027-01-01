@@ -278,6 +278,9 @@ field flow:relay last_error | matches -F 'panicked on it 2 times' && ok "its las
 once=$(said flow:relay "panic on the message at stream seq $POISON_SEQ: "); twice=$(said flow:relay "panic on the message at stream seq $POISON_SEQ, again: ")
 [ "$once" = 1 ] && [ "$twice" = 1 ] && ok "the log says it runs once more, alone, then that it is a dead letter" \
   || bad "the log: $once first panics, $twice second ones"
+own=$(grep -c "^\[vejas\] thread 'flow:relay' panicked at src/faults.rs:[0-9:]*: test fault: " "$WORK/rt.log")
+[ "$own" = 2 ] && ok "each of its panics is one line of the log" \
+  || bad "$own lines for its two panics: $(grep -A1 panicked "$WORK/rt.log" | head -4)"
 pub vxg.orders '{"id":6}'
 o6() { [ "$(sent "$WORK/orders.txt" 6)" = 1 ]; }
 eventually 10 o6 && ok "order 6, published after, is out once" || bad "order 6 is out $(sent "$WORK/orders.txt" 6) times"
