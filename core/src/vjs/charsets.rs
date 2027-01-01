@@ -241,6 +241,18 @@ pub(crate) fn encode(
     }))
 }
 
+/// Why a text is no base64: a place in it, from 1, and never what is there,
+/// which may be a credential's.
+pub(crate) fn no_base64(why: base64::DecodeError) -> String {
+    use base64::DecodeError;
+    match why {
+        DecodeError::InvalidByte(at, _) => format!("its character {} has no place there", at + 1),
+        DecodeError::InvalidLastSymbol(at, _) => format!("its character {} is cut short", at + 1),
+        DecodeError::InvalidLength(_) => "its length is that of no base64".into(),
+        DecodeError::InvalidPadding => "its padding is not the one of its length".into(),
+    }
+}
+
 fn none_known(told: &str) -> String {
     let names: Vec<&str> = KNOWN.iter().map(|(name, _)| *name).collect();
     format!("{told} is no encoding that it knows: {}", names.join(", "))
@@ -308,7 +320,7 @@ pub(super) fn call(name: &str, args: &[Expr], values: &[&Value], at: &At, meter:
     meter.walk(base64.len())?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(base64)
-        .map_err(|e| says(format!("that is no base64: {e}")))?;
+        .map_err(|why| says(format!("that is no base64: {}", no_base64(why))))?;
     let text = decode(&bytes, charset, &mut |size| meter.room(size))?.map_err(|why| says(why.told(charset, hidden)))?;
     // what the base64 of a credential holds is masked as it is
     meter.walk(crate::secrets::derived(base64, &text))?;
@@ -368,7 +380,10 @@ mod tests {
             ("decode(\"YQBi\", \"utf-16le\")", "decode: utf-16le takes an even number of bytes, and there are 3"),
             ("decode(\"YQAA2A==\", \"utf-16le\")", "decode: byte 3 of these utf-16le is half of a pair, alone"),
             ("decode(\"YQA=\", \"utf-16\")", "decode: utf-16 is read by its mark, FF FE or FE FF, and these bytes begin with none: say utf-16le or utf-16be"),
-            ("decode(\"YQ\", \"utf-8\")", "decode: that is no base64: "),
+            ("decode(\"YQ\", \"utf-8\")", "decode: that is no base64: its padding is not the one of its length"),
+            ("decode(\"YWJjZ\", \"utf-8\")", "decode: that is no base64: its length is that of no base64"),
+            ("decode(\"YQ==\\n\", \"utf-8\")", "decode: that is no base64: its character 5 has no place there"),
+            ("decode(\"YR==\", \"utf-8\")", "decode: that is no base64: its character 2 is cut short"),
             ("decode(12, \"utf-8\")", "decode: it takes the base64 of bytes, a text: 12 is none"),
             ("encode(\"a€\", \"iso-8859-1\")", "encode: iso-8859-1 cannot write \"€\" (U+20AC), character 2 of the text"),
             ("encode(\"¤\", \"iso-8859-15\")", "encode: iso-8859-15 cannot write \"¤\" (U+00A4), character 1 of the text"),

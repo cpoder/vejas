@@ -4936,7 +4936,8 @@ fn reply_of(part: &Value, body: &Value, meter: &mut crate::budget::Meter) -> Res
         };
         meter.walk(text.len())?;
         let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, text);
-        Some(decoded.map_err(|e| format!("with base64: true the value is base64, and this is none: {e}"))?)
+        let none = |why| format!("with base64: true the value is base64, and this is none: {}", charsets::no_base64(why));
+        Some(decoded.map_err(none)?)
     } else if crate::connectors::answer::is_json(kind) {
         None
     } else {
@@ -5473,16 +5474,19 @@ fn exec_stmt(stmt: &Stmt, line: u32, step: Option<u64>, ctx: &mut Ctx, engine: &
         Stmt::Try(body, name, handler) => {
             // what the statements of the try sent, remembered and answered
             // is dropped with their failure: a run's effects stay all or none
-            let (emits, marks, response) = (ctx.emits.len(), ctx.marks.len(), ctx.response.clone());
-            let reply = ctx.reply.clone();
+            let (emits, marks) = (ctx.emits.len(), ctx.marks.len());
+            // a run answers once: an answer given before the try stays
+            let answered = ctx.response.is_some();
             let first = engine.steps.as_ref().map(|steps| steps.count);
             if let Err(error) = exec_block(body, ctx, engine) {
                 let failure = engine.caught(&error).ok_or(error)?;
                 ctx.emits.truncate(emits);
                 ctx.options.retain(|(i, _)| *i < emits);
                 ctx.marks.truncate(marks);
-                ctx.response = response;
-                ctx.reply = reply;
+                if !answered {
+                    ctx.response = None;
+                    ctx.reply = None;
+                }
                 if let (Some(first), Some(steps)) = (first, engine.steps.as_mut()) {
                     steps.dropped_since(first);
                 }

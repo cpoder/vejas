@@ -65,6 +65,31 @@ fn the_type_of_a_respond_goes_with_its_try() {
     assert!(ctx.response.is_none() && ctx.reply.is_none());
 }
 
+/// An answer is given once: what a `try` does after it changes nothing of it.
+#[test]
+fn an_answer_given_before_a_try_stays() {
+    let src = "api \"GET /a\"\nrespond 200, \"a;b\", {type: \"text/csv\"}\ntry:\n  respond 500, {}\ncatch:\nend\n";
+    let prog = vjs::parse(src).unwrap();
+    let mut engine = vjs::Engine::live(std::env::temp_dir(), "default".into());
+    let ctx = vjs::run(&prog, &json!({}), &mut engine).unwrap();
+    assert_eq!(ctx.response.map(|(status, value, _)| (status, value)), Some((200, json!("a;b"))));
+    assert_eq!(ctx.reply.map(|reply| reply.content_type).as_deref(), Some("text/csv; charset=utf-8"));
+}
+
+#[test]
+fn a_browser_reads_an_answer_as_its_type_and_apart_from_the_runtime() {
+    let of = |ctype| crate::http::headers_of(ctype).into_iter().collect::<std::collections::BTreeMap<_, _>>();
+    for plain in ["text/csv; charset=utf-8", "application/pdf", "application/problem+json", "text/plain; a=html"] {
+        assert_eq!(of(plain), [("Content-Type", plain), ("X-Content-Type-Options", "nosniff")].into(), "{plain}");
+    }
+    for page in ["text/html; charset=utf-8", "Application/XHTML+XML", "image/svg+xml", "text/xml", "application/xml ;v=1"] {
+        let sent = of(page);
+        assert_eq!((sent["Content-Type"], sent["X-Content-Type-Options"]), (page, "nosniff"));
+        let apart = sent["Content-Security-Policy"];
+        assert!(apart.starts_with("sandbox ") && apart.contains("allow-scripts") && !apart.contains("same-origin"), "{apart}");
+    }
+}
+
 #[test]
 fn a_third_part_that_is_none_does_not_load() {
     let api = |part: &str| vjs::parse(&format!("api \"GET /a\"\nrespond 200, \"a\", {part}\n")).err().unwrap_or_default();

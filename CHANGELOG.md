@@ -32,7 +32,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
     Where the bytes are not UTF-8 and no such charset reads them, the answer
     also holds `base64`, the bytes.
   - In an `api` flow, the third part of `respond` gives the answer its type:
-    `respond 200, text, {type: "text/csv"}`, with `base64: true` for bytes.
+    `respond 200, text, {type: "text/csv"}`, with `base64: true` for bytes. A
+    browser shows HTML and XML as a page of another site.
   - Refused, with a sentence that says it: `BODY` with no `Content-Type`, a
     text under a `charset` that is not UTF-8, a value that `BODY` cannot send,
     a byte or a character that an encoding does not have, and a third part of
@@ -154,6 +155,11 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Changed
 
+- **A service's answer is read by the charset that its `Content-Type` names**,
+  where that is one of the encodings of `decode`, and no longer as UTF-8
+  whatever it says. A flow that calls a system whose type names one charset and
+  that sends another has to read the bytes again
+  ([upgrading](https://vejas.dev/docs/guides/upgrading.html)).
 - **The API's description lists the statuses that a flow answers**: those its
   `respond`s write, with their usual reasons, and `default` where one is
   computed. `API_RESPONSE` types the lowest of the 2xx, else what is computed.

@@ -104,6 +104,28 @@ fn answer(request: tiny_http::Request, code: u16, body: Vec<u8>, ctype: &str) {
     );
 }
 
+/// An answer under the type that the flow gives (ADR-0054).
+fn answer_as(request: tiny_http::Request, code: u16, body: Vec<u8>, ctype: &str) {
+    let mut response = tiny_http::Response::from_data(body).with_status_code(code);
+    for (name, value) in headers_of(ctype) {
+        response = response.with_header(tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap());
+    }
+    let _ = request.respond(response);
+}
+
+/// What goes with an answer of that type: a browser reads it as that type and
+/// no other. What can hold a script, HTML and XML, it shows as a page of
+/// another site: its scripts run, and read nothing of what this server gives.
+pub(crate) fn headers_of(ctype: &str) -> Vec<(&'static str, &str)> {
+    let mut headers = vec![("Content-Type", ctype), ("X-Content-Type-Options", "nosniff")];
+    let essence = ctype.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    if essence.ends_with("html") || essence.ends_with("xml") {
+        let apart = "sandbox allow-downloads allow-forms allow-modals allow-popups allow-scripts";
+        headers.push(("Content-Security-Policy", apart));
+    }
+    headers
+}
+
 /// A request's body as it came, for an `api` flow. The server bounds it
 /// (`http_limits`): a body past the bound, one too slow to arrive or one cut
 /// short is an answer, never a body handed to the flow truncated.
@@ -518,7 +540,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 match reply {
                     Some(reply) => {
                         let bytes = reply.bytes.unwrap_or_else(|| out.into_bytes());
-                        answer(request, code, bytes, &reply.content_type)
+                        answer_as(request, code, bytes, &reply.content_type)
                     }
                     None => answer(request, code, out.into_bytes(), "application/json"),
                 }

@@ -22,9 +22,8 @@ pub(super) fn bytes(way: &str, what: &str, value: &Value) -> Result<Vec<u8>, Str
     if way == "text" {
         return Ok(text.clone().into_bytes());
     }
-    // the error says where, and quotes nothing of the value
     base64::Engine::decode(&base64::engine::general_purpose::STANDARD, text)
-        .map_err(|e| format!("BODY is \"base64\", and {what} is no base64: {e}"))
+        .map_err(|why| format!("BODY is \"base64\", and {what} is no base64: {}", crate::vjs::charsets::no_base64(why)))
 }
 
 /// [`bytes`], of a message as the bus has it.

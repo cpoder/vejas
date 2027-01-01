@@ -45,7 +45,10 @@ cannot send what it was given as said refuses it, and nothing leaves.
 3. **An answer with a type.** In an `api` flow,
    `respond status, value, {type: "text/csv"}` sends a text under that type,
    and `base64: true` sends the bytes that the value holds. With a JSON type
-   the value is sent as JSON.
+   the value is sent as JSON. What a flow writes in a page can come from a
+   message, and the panel is on the same address: HTML and XML are sent with a
+   `Content-Security-Policy: sandbox` that lets scripts run and keeps them from
+   reading what the runtime serves.
 
 ### Decided, not built
 

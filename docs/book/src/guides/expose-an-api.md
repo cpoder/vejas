@@ -203,9 +203,13 @@ respond 200, "id;total\r\nA-1;12\r\n", {type: "text/csv"}
 The caller gets the text, in UTF-8, with `Content-Type: text/csv;
 charset=utf-8`. `{type: "application/pdf", base64: true}` sends the bytes of a
 base64, and under a JSON type (`application/problem+json`) the value is sent as
-JSON. `openapi.json` gives each route the types that its `respond`s write, where
-the type is a text of the file: a computed one is not described. A flow that
-takes a request that is not JSON reads `unreadable`
+JSON. A browser shows HTML and XML as a page of another site
+(`Content-Security-Policy: sandbox`): its scripts and its forms work, and they
+read nothing of what the runtime serves.
+
+`openapi.json` gives each route the types that its `respond`s write, where the
+type is a text of the file: a computed one is not described. A flow that takes
+a request that is not JSON reads `unreadable`
 ([texts that are not JSON](files-and-documents.md)).
 
 ## Who may call
