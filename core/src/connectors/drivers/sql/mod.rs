@@ -1,8 +1,9 @@
-//! SQL from a flow (Postgres): the statements that a manifest declares, how
-//! their values are bound, how a row becomes a document, and the client that
-//! carries them.
+//! SQL from a flow or for each message (Postgres): the statements that a
+//! manifest declares, how their values are bound, how a row becomes a
+//! document, and the client that carries them.
 
 mod client;
+pub(crate) mod out;
 mod pool;
 pub(crate) mod rpc;
 mod statement;

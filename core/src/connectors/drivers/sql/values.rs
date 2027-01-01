@@ -138,6 +138,21 @@ pub fn bound_as(oid: u32, value: &Value, name: &str) -> Result<Option<String>, S
     Ok(Some(text))
 }
 
+/// [`bound_as`], for the message itself, `{@body}`: as it came, whatever it
+/// holds.
+pub fn bound_body(oid: u32, body: &[u8]) -> Result<String, String> {
+    match oid {
+        BYTEA => Ok(hex(body)),
+        JSON | JSONB | TEXT | VARCHAR => String::from_utf8(body.to_vec())
+            .map_err(|_| format!("the message is not UTF-8: a {} cannot hold it, and a bytea can", type_name(oid))),
+        _ => Err(format!(
+            "{{@body}} is the message as it came, for a json, a text or a bytea: the statement takes {} there: write \
+             {{@body}}::text, and cast it",
+            type_name(oid)
+        )),
+    }
+}
+
 /// `bytes` as a bytea is written: `\x` and two digits for each byte.
 fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";

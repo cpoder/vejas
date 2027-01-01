@@ -331,8 +331,8 @@ own.
 
 ### A connector's own authority and certificate
 
-`http-poll`, `oauth-poll`, `http-rpc`, `sql-rpc`, `http-out`, `mqtt-in`,
-`mqtt-out`, `kafka-in` and `kafka-out` take three settings:
+`http-poll`, `oauth-poll`, `http-rpc`, `sql-rpc`, `sql-out`, `http-out`,
+`mqtt-in`, `mqtt-out`, `kafka-in` and `kafka-out` take three settings:
 
 | Setting | What it is |
 |---|---|
@@ -352,9 +352,10 @@ CLIENT_KEY = secret("crm/client-key")
 
 A file that `CA` or `CLIENT_CERT` names is a file of the machine or the
 container that runs the runtime. The three go with `https://`, with
-`TLS = true` for MQTT, with `sql-rpc` unless it says `TLS = false`, and with
-`SECURITY = SSL` or `SASL_SSL` for Kafka: where nothing would read them, the
-unit does not start, and a call of the service fails. `oauth-poll` uses them
+`TLS = true` for MQTT, with `sql-rpc` and `sql-out` unless they say
+`TLS = false`, and with `SECURITY = SSL` or `SASL_SSL` for Kafka: where nothing
+would read them, the unit does not start, and a call of the service fails.
+`oauth-poll` uses them
 for `TOKEN_URL` and `BASE_URL` alike. With Kafka they are the brokers': the
 `TOKEN_URL` of `OAUTHBEARER` goes by the first rule above. So does the
 `HEALTH_URL` of `mqtt-out`, `kafka-out` and `sql-rpc`, whose settings are the
@@ -365,9 +366,9 @@ these settings, as they call.
 
 The HTTP drivers and services read the files again within the hour, with no
 restart, and within a minute once a certificate was refused, the system's or
-theirs. MQTT reads them at each connection, and `sql-rpc` each time it opens
-one. Kafka reads them when the unit
-starts: restart the runtime, or change the manifest (a comment counts).
+theirs. MQTT reads them at each connection, and `sql-rpc` and `sql-out` each
+time they open one. Kafka reads them when the unit starts: restart the runtime,
+or change the manifest (a comment counts).
 
 **A certificate with a new key**: write the file first, then the secret. Until
 the secret changes, a connector that runs over HTTP goes on with the pair it has,
@@ -725,3 +726,22 @@ Neither asks for a signature.
 | `DELAY_MS` | a whole number, 1 to 86400000 | `1000` | the wait between two tries in hand, and before the first probe |
 | `PROBE_MAX_MS` | a whole number, 1 to 86400000 | `60000` | the longest wait between two probes (an hour at most is waited) |
 | `HEALTH_URL` | a text |  | a URL asked before a try while the system is down: 2xx says that it is up |
+
+### `sql-out`
+
+| Setting | Value | Unless set | What it does |
+|---|---|---|---|
+| `SUBJECT` | a text | needed | what it consumes |
+| `URL` | a text | needed | the database: postgres://host:port/database |
+| `USERNAME` | a text | needed | the role that logs in |
+| `PASSWORD` | a text |  | its password, given with secret() |
+| `TLS` | true or false | `true` | false: everything goes in clear, for a server on this machine or a private network |
+| `SQL` | any value | needed | a statement, or a list of statements that are all done or none; {name} is a value of the message, and {@body} the message itself |
+| `TIMEOUT_MS` | a whole number, 1 to 86400000 | `10000` | how long a transaction takes at most |
+| `CA` | a text |  | a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset |
+| `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
+| `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
+| `WHEN_DOWN` | hold or dead-letter | `hold` | what becomes of a message while the system is down |
+| `ATTEMPTS` | a whole number, 1 to 1000000 | `3` | the tries in hand, the first one included, before the unit says that it holds |
+| `DELAY_MS` | a whole number, 1 to 86400000 | `1000` | the wait between two tries in hand, and before the first probe |
+| `PROBE_MAX_MS` | a whole number, 1 to 86400000 | `60000` | the longest wait between two probes (an hour at most is waited) |

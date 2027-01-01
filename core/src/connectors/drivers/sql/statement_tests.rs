@@ -106,8 +106,12 @@ fn what_is_refused_says_why() {
     ] {
         assert_eq!(Statement::read(sql, false).map(|s| s.text), Err(why), "{sql}");
     }
-    assert_eq!(Statement::read("select {@other}", true).map(|s| s.text), Err(none("{@other}")));
-    assert_eq!(Statement::read("select {@id.x}", true).map(|s| s.text), Err(none("{@id.x}")));
+    for name in ["{@other}", "{@id.x}", "{@}"] {
+        let why = format!("{name} names no value: beside its fields, a message has {{@body}}, {{@id}}, {{@key}}, {{@time}}, {{@subject}}");
+        assert_eq!(Statement::read(&format!("select {name}"), true).map(|s| s.text), Err(why));
+        assert_eq!(Statement::read(&format!("select {name}"), false).map(|s| s.text), Err(none(name)));
+    }
+    assert_eq!(Statement::read("select {a-b}", true).map(|s| s.text), Err(none("{a-b}")));
 }
 
 #[test]
@@ -139,6 +143,13 @@ fn a_command_that_a_call_cannot_hold_is_refused_by_its_first_word() {
     ] {
         assert_eq!(read(sql).text, sql);
     }
+    // the words of a sink
+    let refused = |sql: &str| Statement::read(sql, true).map(|s| s.text).unwrap_err();
+    assert_eq!(refused("commit"), "commit: the sink opens the transaction of its messages, and ends it");
+    assert_eq!(
+        refused("set x = 1"),
+        "set: it would last for the messages that come after on the same connection: write set local"
+    );
 }
 
 #[test]
@@ -237,13 +248,13 @@ fn a_sink_has_the_names_of_the_envelope() {
 fn the_values_are_bound_to_the_types_and_a_refusal_names_the_path() {
     let s = read("select {o.n}, {o.lines}");
     let values = [json!(2.0), json!([{"a": 1}])];
-    assert_eq!(s.bind(&[23, 3802], &values), Ok(vec![Some("2".into()), Some("[{\"a\":1}]".into())]));
+    assert_eq!(s.bind(&[23, 3802], &values, b""), Ok(vec![Some("2".into()), Some("[{\"a\":1}]".into())]));
     assert_eq!(
-        s.bind(&[23, 25], &values),
+        s.bind(&[23, 25], &values, b""),
         Err("{o.lines} is a list: the statement takes text there: write {o.lines}::jsonb".into())
     );
     let count = "the server reads 1 parameters in the statement, and 2 are written";
-    assert_eq!(s.bind(&[23], &values), Err(count.into()));
+    assert_eq!(s.bind(&[23], &values, b""), Err(count.into()));
 }
 
 /// A generator that gives the same draws at each run.
@@ -342,7 +353,7 @@ fn drawn_statements_are_read_as_they_were_built() {
         }
         let read = read(&sql);
         assert_eq!(read.text, text, "{sql}");
-        assert_eq!(read.bind(&vec![25; seen.len()], &vec![Value::Null; seen.len()]).map(|v| v.len()), Ok(seen.len()));
+        assert_eq!(read.bind(&vec![25; seen.len()], &vec![Value::Null; seen.len()], b"").map(|v| v.len()), Ok(seen.len()));
     }
 }
 

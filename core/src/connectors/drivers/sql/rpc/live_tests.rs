@@ -16,21 +16,21 @@ use super::super::client::{Connection, Described, Place, Work};
 use super::*;
 use crate::vjs::{parse, run, Engine};
 
-fn server() -> url::Url {
+pub(in super::super) fn server() -> url::Url {
     let given = std::env::var("VEJAS_TEST_POSTGRES").expect("VEJAS_TEST_POSTGRES");
     url::Url::parse(&given).expect("an address postgres://user:password@host:port/database")
 }
 
 /// A schema of one test, and a project whose services are on it.
-struct Db {
-    schema: String,
+pub(in super::super) struct Db {
+    pub(in super::super) schema: String,
     admin: Connection,
     root: PathBuf,
 }
 
 impl Db {
     /// With a table `t (id int primary key, v text)`.
-    fn new(name: &str) -> Db {
+    pub(in super::super) fn new(name: &str) -> Db {
         let at = server();
         let place = Place {
             host: at.host_str().unwrap().to_string(),
@@ -53,11 +53,11 @@ impl Db {
     }
 
     /// Runs one statement, `$s` being the schema.
-    fn sql(&mut self, text: &str) -> Vec<Vec<Option<String>>> {
+    pub(in super::super) fn sql(&mut self, text: &str) -> Vec<Vec<Option<String>>> {
         let text = text.replace("$s", &self.schema);
         let until = Instant::now() + Duration::from_secs(30);
         let described = self.admin.describe(&text, until).unwrap_or_else(|e| panic!("{text}: {e}"));
-        let work = [Work { text, isolates: false, described, values: vec![], rows_max: 1000 }];
+        let work = [Work { text, isolates: false, described, values: vec![], rows_max: Some(1000) }];
         let done = self.admin.transaction(false, 0, &work, until).unwrap_or_else(|e| panic!("{e}"));
         done.expect("what was described").remove(0).rows
     }
@@ -113,7 +113,7 @@ impl Drop for Db {
         let drop = format!("drop schema if exists {} cascade", self.schema);
         let until = Instant::now() + Duration::from_secs(30);
         let described = Described { parameters: vec![], columns: vec![] };
-        let work = [Work { text: drop, isolates: false, described, values: vec![], rows_max: 1 }];
+        let work = [Work { text: drop, isolates: false, described, values: vec![], rows_max: Some(1) }];
         let _ = self.admin.transaction(false, 10_000, &work, until);
         let _ = std::fs::remove_dir_all(&self.root);
     }

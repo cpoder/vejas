@@ -6,12 +6,25 @@
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use vejas_connector::settings::{needed, setting, text, Setting};
 
 use super::client::{self, Connection, Done, Place, Work};
-use super::pool::{self, Key, Session};
+use super::pool::{self, Key, Session, Slot};
 use super::statement::Statement;
 use super::{types, values};
 use crate::connectors::{trust, Config};
+
+/// Where the database is, and who asks.
+pub(super) const DATABASE: &[Setting] = &[
+    needed("URL", "the database: postgres://host:port/database"),
+    needed("USERNAME", "the role that logs in"),
+    text("PASSWORD", "its password, given with secret()"),
+    setting(
+        "TLS",
+        vejas_connector::settings::Kind::Switch { default: true },
+        "false: everything goes in clear, for a server on this machine or a private network",
+    ),
+];
 
 /// `TIMEOUT_MS`, when a manifest has none.
 pub(super) const TIMEOUT_MS: u64 = 10_000;
@@ -105,18 +118,19 @@ fn decoded(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The statements of `SQL`, and whether it is a list of them.
-pub(super) fn statements(sql: &Value) -> Result<(Vec<Statement>, bool), String> {
+/// The statements of `SQL`, and whether it is a list of them. With `sink`, they
+/// name a message's own values too ([`Statement::read`]).
+pub(super) fn statements(sql: &Value, sink: bool) -> Result<(Vec<Statement>, bool), String> {
     let shape = "SQL is a text, or a list of texts";
     match sql {
         Value::String(one) => {
-            let one = Statement::read(one, false).map_err(|why| format!("SQL: {why}"))?;
+            let one = Statement::read(one, sink).map_err(|why| format!("SQL: {why}"))?;
             Ok((vec![one], false))
         }
         Value::Array(list) if !list.is_empty() => {
             let each = list.iter().enumerate().map(|(at, one)| {
                 let one = one.as_str().ok_or(shape)?;
-                Statement::read(one, false).map_err(|why| format!("SQL, statement {}: {why}", at + 1))
+                Statement::read(one, sink).map_err(|why| format!("SQL, statement {}: {why}", at + 1))
             });
             Ok((each.collect::<Result<_, String>>()?, true))
         }
@@ -154,34 +168,99 @@ pub(super) fn key(config: &Config, service: &str) -> Key {
     }
 }
 
-fn of_the_statement(why: String) -> client::Error {
-    client::Error { kind: client::Kind::Fixed, code: None, why, left: false }
+/// An error of this side, and not of the server.
+pub(super) fn own(kind: client::Kind, why: impl Into<String>) -> client::Error {
+    client::Error { kind, code: None, why: why.into(), left: false, at: None }
 }
 
-fn for_later(why: &str) -> client::Error {
-    client::Error { kind: client::Kind::Again, code: None, why: why.into(), left: false }
-}
-
-/// Describes a statement, refuses what no document can hold, and learns the
-/// types that it names.
-pub(super) fn describe(session: &mut Session, text: &str, until: Instant) -> Result<client::Described, client::Error> {
-    let described = session.connection.describe(text, until)?;
-    let names: Vec<&str> = described.columns.iter().map(|column| column.name.as_str()).collect();
-    values::columns(&names).map_err(of_the_statement)?;
-    let columns = described.columns.iter().map(|column| column.oid);
-    let named = described.parameters.iter().copied().chain(columns);
-    types::learn(&mut session.connection, &mut session.types, named, until)?;
+/// Describes a statement and learns the types that it names. With `rows`, what
+/// it gives is read, and two columns that no document can hold are refused.
+pub(super) fn describe(
+    session: &mut Session,
+    statement: &Statement,
+    rows: bool,
+    until: Instant,
+) -> Result<client::Described, client::Error> {
+    let described = session.connection.describe(&statement.text, until)?;
+    let mut named = described.parameters.clone();
+    if rows {
+        let names: Vec<&str> = described.columns.iter().map(|column| column.name.as_str()).collect();
+        values::columns(&names).map_err(|why| own(client::Kind::Fixed, why))?;
+        named.extend(described.columns.iter().map(|column| column.oid));
+    }
+    types::learn(&mut session.connection, &mut session.types, named.into_iter(), until)?;
+    // the fault of the statement and its table, and of no message
+    statement.refuses_the_body(&read_as(session, &described)).map_err(|why| own(client::Kind::Down, why))?;
     Ok(described)
+}
+
+/// Describes each of a manifest's statements, or says which one cannot be run
+/// and why.
+pub(super) fn describe_each(
+    session: &mut Session,
+    (statements, list): (&[Statement], bool),
+    rows: bool,
+    until: Instant,
+) -> Result<Vec<client::Described>, String> {
+    let each = statements.iter().enumerate().map(|(at, one)| {
+        let of = of_list(list.then_some(at));
+        describe(session, one, rows, until).map_err(|e| format!("{of}{}", e.why))
+    });
+    each.collect()
+}
+
+/// Which statement of a list is spoken of: `statement 2: `.
+pub(super) fn of_list(at: Option<usize>) -> String {
+    at.map(|at| format!("statement {}: ", at + 1)).unwrap_or_default()
+}
+
+/// What the test of a manifest says that it reached.
+pub(super) fn reached(session: &Session, place: &Place) -> String {
+    let server = session.connection.server().split(' ').next().unwrap_or_default();
+    let tls = if place.tls.is_some() { "with TLS" } else { "without TLS" };
+    format!("PostgreSQL {server}, as {} on {}, {tls}", place.user, place.database)
+}
+
+/// A value or a column, with its type: `id (int4)`.
+pub(super) fn typed(session: &Session, name: &str, oid: u32) -> String {
+    format!("{name} ({})", types::said(&session.types, oid))
+}
+
+/// Every value that the statements take, once, with its type.
+pub(super) fn takes(session: &Session, statements: &[Statement], described: &[client::Described]) -> String {
+    let mut takes: Vec<String> = Vec::new();
+    for (statement, described) in statements.iter().zip(described) {
+        for (name, &oid) in statement.names().zip(&described.parameters) {
+            let one = typed(session, name, oid);
+            if !takes.contains(&one) {
+                takes.push(one);
+            }
+        }
+    }
+    if takes.is_empty() { "nothing".into() } else { takes.join(", ") }
+}
+
+/// What the parameters of a statement are written as.
+fn read_as(session: &Session, described: &client::Described) -> Vec<u32> {
+    described.parameters.iter().map(|&oid| types::base(&session.types, oid)).collect()
+}
+
+/// One statement of a transaction, and what it is given.
+pub(super) struct Given<'a> {
+    pub(super) statement: &'a Statement,
+    /// The value of each of its parameters.
+    pub(super) values: &'a [Value],
+    /// The message as it came, for a sink.
+    pub(super) body: &'a [u8],
 }
 
 /// A transaction, as the one who makes it asks for it.
 pub(super) struct Asked<'a> {
-    /// Each statement, with the value of each of its parameters.
-    pub(super) work: Vec<(&'a Statement, &'a [Value])>,
+    pub(super) work: Vec<Given<'a>>,
     /// It is read only.
     pub(super) reads: bool,
-    /// The most rows that a statement may give.
-    pub(super) rows_max: u32,
+    /// The most rows that a statement may give. None: nobody reads its rows.
+    pub(super) rows_max: Option<u32>,
 }
 
 /// What came of a transaction that met no error.
@@ -190,32 +269,31 @@ enum Tried {
     /// A statement takes or gives something else than what was described.
     /// Nothing is written.
     Changed,
-    /// A value cannot be written as the type that was described. Nothing was
-    /// sent.
-    Unwritten(String),
+    /// A value cannot be written as the type that was described: the error of
+    /// its statement. Nothing was sent.
+    Unwritten(client::Error),
 }
 
 /// The transaction, once, with each statement described on this connection.
 fn attempt(session: &mut Session, asked: &Asked, time: Time) -> Result<Tried, client::Error> {
     let mut work = Vec::new();
-    for &(statement, values) in &asked.work {
+    for (at, &Given { statement, values, body }) in asked.work.iter().enumerate() {
         let described = match session.described.get(&statement.text) {
             Some(described) => described.clone(),
             None => {
-                let described = describe(session, &statement.text, time.end)?;
+                let described = describe(session, statement, asked.rows_max.is_some(), time.end)?;
                 session.described.insert(statement.text.clone(), described.clone());
                 described
             }
         };
-        let types: Vec<u32> = described.parameters.iter().map(|&oid| types::base(&session.types, oid)).collect();
-        let values = match statement.bind(&types, values) {
+        let values = match statement.bind(&read_as(session, &described), values, body) {
             Ok(values) => values,
-            Err(why) => return Ok(Tried::Unwritten(why)),
+            Err(why) => return Ok(Tried::Unwritten(client::Error { at: Some(at), ..own(client::Kind::Fixed, why) })),
         };
         work.push(Work { text: statement.text.clone(), isolates: statement.isolates(), described, values, rows_max: asked.rows_max });
     }
     let Some(left) = time.left() else {
-        return Err(for_later("no time left: nothing was run"));
+        return Err(own(client::Kind::Again, "no time left: nothing was run"));
     };
     let Some(mut done) = session.connection.transaction(asked.reads, left, &work, time.end)? else {
         return Ok(Tried::Changed);
@@ -229,19 +307,19 @@ fn attempt(session: &mut Session, asked: &Asked, time: Time) -> Result<Tried, cl
 /// The transaction, made once more where what was described is out of date: a
 /// table was changed since.
 fn run(session: &mut Session, asked: &Asked, time: Time) -> Result<Vec<Done>, client::Error> {
-    let before = asked.work.iter().any(|(one, _)| session.described.contains_key(&one.text));
+    let before = asked.work.iter().any(|one| session.described.contains_key(&one.statement.text));
     match attempt(session, asked, time)? {
         Tried::Done(done) => return Ok(done),
-        Tried::Unwritten(why) if !before => return Err(of_the_statement(why)),
+        Tried::Unwritten(error) if !before => return Err(error),
         Tried::Unwritten(_) | Tried::Changed => {}
     }
-    for (one, _) in &asked.work {
-        session.described.remove(&one.text);
+    for one in &asked.work {
+        session.described.remove(&one.statement.text);
     }
     match attempt(session, asked, time)? {
         Tried::Done(done) => Ok(done),
-        Tried::Unwritten(why) => Err(of_the_statement(why)),
-        Tried::Changed => Err(for_later("its tables change while it is called: nothing is written")),
+        Tried::Unwritten(error) => Err(error),
+        Tried::Changed => Err(own(client::Kind::Again, "its tables change while it is called: nothing is written")),
     }
 }
 
@@ -312,4 +390,16 @@ pub(super) fn made<E>(
         done = run(&mut session, asked, time);
     }
     Ok((session, done))
+}
+
+/// What becomes of a session that made a transaction: it is kept for the next
+/// one, if `again` says so. After a failure of the system it is closed, with
+/// the idle ones: after a failover they lead to the former server.
+pub(super) fn put_back(slot: Slot, mut session: Session, key: &Key, done: &Result<Vec<Done>, client::Error>, again: bool) {
+    if matches!(done, Err(error) if error.kind == client::Kind::Down) {
+        drop(session);
+        pool::drain(key);
+    } else if again && session.connection.at_rest() {
+        pool::give(slot, session);
+    }
 }

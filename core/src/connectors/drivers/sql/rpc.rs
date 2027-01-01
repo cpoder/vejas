@@ -7,13 +7,13 @@ use std::time::Instant;
 
 use serde_json::{json, Map, Value};
 use vejas_connector::hold::HOLD;
-use vejas_connector::settings::{joined, needed, setting, text, whole, Kind, Setting, DAY_MS};
+use vejas_connector::settings::{joined, setting, whole, Kind, Setting, DAY_MS};
 
 use super::client::{self, Done};
 use super::pool::{self, Session};
 use super::statement::Statement;
-use super::transaction::{self, database, describe, key, open, place, statements, Asked, Database, Time, TIMEOUT_MS};
-use super::{types, values};
+use super::transaction::{self, database, describe_each, key, open, place, typed, Asked, Database, Given, Time, DATABASE, TIMEOUT_MS};
+use super::values;
 pub(crate) use super::transaction::refuses_the_login;
 use crate::connectors::{trust, Config};
 
@@ -23,17 +23,13 @@ const CONNECTIONS_MAX: u64 = 4;
 /// What a service of `sql-rpc` declares.
 pub(crate) static SQL_RPC: LazyLock<Vec<Setting>> = LazyLock::new(|| {
     let own = [
-        needed("URL", "the database: postgres://host:port/database"),
-        needed("USERNAME", "the role that logs in"),
-        text("PASSWORD", "its password, given with secret()"),
-        setting("TLS", Kind::Switch { default: true }, "false: everything goes in clear, for a server on this machine or a private network"),
         Setting { name: "SQL", kind: Kind::Any, needed: true, about: "a statement, or a list of statements run in one transaction; {name} is a value of the call" },
         setting("READS", Kind::Switch { default: false }, "true: the transaction is read only, and a tool that only reads may call the service"),
         whole("ROWS_MAX", 1, 100_000, ROWS_MAX, "the most rows that a statement may give"),
         whole("TIMEOUT_MS", 1, DAY_MS, TIMEOUT_MS, "how long a call takes at most"),
         whole("CONNECTIONS_MAX", 1, 100, CONNECTIONS_MAX, "the most connections open at once on an instance"),
     ];
-    joined(&[&own, trust::SETTINGS, HOLD])
+    joined(&[DATABASE, &own, trust::SETTINGS, HOLD])
 });
 
 /// Why a call gave its run no answer.
@@ -53,6 +49,10 @@ impl Unmade {
     fn fixed(error: String) -> Self {
         Unmade { error, retry: false, timed_out: false, left: false, code: None }
     }
+}
+
+fn statements(sql: &Value) -> Result<(Vec<Statement>, bool), String> {
+    transaction::statements(sql, false)
 }
 
 /// What is wrong with the literal that a file writes for `name`.
@@ -154,20 +154,14 @@ pub(crate) fn call(service: &str, config: &Config, args: &Map<String, Value>, ac
         let place = place(config, &planned.database, service).map_err(|why| Unmade { retry: true, ..Unmade::fixed(why) })?;
         transaction::session(&place, &key, time.end).map_err(unmade)
     };
+    let given = planned.statements.iter().zip(&planned.values);
     let asked = Asked {
-        work: planned.statements.iter().zip(planned.values.iter().map(Vec::as_slice)).collect(),
+        work: given.map(|(statement, values)| Given { statement, values, body: &[] }).collect(),
         reads: config.switch("READS"),
-        rows_max: config.whole("ROWS_MAX").unwrap_or(ROWS_MAX) as u32,
+        rows_max: Some(config.whole("ROWS_MAX").unwrap_or(ROWS_MAX) as u32),
     };
-    let (mut session, done) = transaction::made(idle, fresh, &asked, time)?;
-    // after a failover the idle ones lead to the former server
-    let down = matches!(&done, Err(error) if error.kind == client::Kind::Down);
-    if down {
-        drop(session);
-        pool::drain(&key);
-    } else if !acts && session.connection.at_rest() {
-        pool::give(slot, session);
-    }
+    let (session, done) = transaction::made(idle, fresh, &asked, time)?;
+    transaction::put_back(slot, session, &key, &done, !acts);
     let done = done.map_err(unmade)?;
     if done.iter().any(|done| done.more) {
         let rows_max = config.whole("ROWS_MAX").unwrap_or(ROWS_MAX);
@@ -190,33 +184,19 @@ pub(crate) fn probe(service: &str, config: &Config) -> Result<String, String> {
     let (database, statements, list) = declared(config)?;
     let place = place(config, &database, service)?;
     let mut session = Session::new(open(&place, until).map_err(|e| e.why)?);
-    let (mut takes, mut gives): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
-    for (at, statement) in statements.iter().enumerate() {
+    let described = describe_each(&mut session, (&statements, list), true, until)?;
+    let gives = described.iter().enumerate().map(|(at, described)| {
         let of = if list { format!("statement {} ", at + 1) } else { String::new() };
-        let described = describe(&mut session, &statement.text, until).map_err(|e| format!("{of}{}", e.why))?;
-        let typed = |name: &str, oid: u32| format!("{name} ({})", types::said(&session.types, oid));
-        for (name, &oid) in statement.names().zip(&described.parameters) {
-            let one = typed(name, oid);
-            if !takes.contains(&one) {
-                takes.push(one);
-            }
-        }
-        let columns: Vec<String> = described.columns.iter().map(|c| typed(&c.name, c.oid)).collect();
+        let columns: Vec<String> = described.columns.iter().map(|c| typed(&session, &c.name, c.oid)).collect();
         let columns = if columns.is_empty() { "no rows".into() } else { columns.join(", ") };
-        gives.push(format!("{of}gives {columns}"));
-    }
-    let server = session.connection.server().split(' ').next().unwrap_or_default();
-    let takes = if takes.is_empty() { "nothing".into() } else { takes.join(", ") };
-    let tls = if place.tls.is_some() { "with TLS" } else { "without TLS" };
-    Ok(format!(
-        "PostgreSQL {server}, as {} on {}, {tls}; takes {takes}; {}",
-        place.user,
-        place.database,
-        gives.join("; ")
-    ))
+        format!("{of}gives {columns}")
+    });
+    let gives: Vec<String> = gives.collect();
+    let takes = transaction::takes(&session, &statements, &described);
+    Ok(format!("{}; takes {takes}; {}", transaction::reached(&session, &place), gives.join("; ")))
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 #[cfg(test)]
-mod live_tests;
+pub(super) mod live_tests;

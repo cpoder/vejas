@@ -172,7 +172,7 @@ fn refused_to_open(place: &Place) -> Error {
 /// A statement with no parameter, described as what it gives.
 fn work(text: &str, gives: &[(&str, u32)], rows_max: u32) -> Work {
     let columns = gives.iter().map(|(name, oid)| Column { name: name.to_string(), oid: *oid }).collect();
-    Work { text: text.into(), isolates: false, described: Described { parameters: vec![], columns }, values: vec![], rows_max }
+    Work { text: text.into(), isolates: false, described: Described { parameters: vec![], columns }, values: vec![], rows_max: Some(rows_max) }
 }
 
 fn insert() -> [Work; 1] {
@@ -848,7 +848,7 @@ fn answers_while_written_to(mut peer: Peer) {
 
 fn big() -> [Work; 1] {
     let described = Described { parameters: vec![25], columns: vec![] };
-    [Work { text: "insert into t values ($1)".into(), isolates: false, described, values: vec![Some("v".repeat(24 << 20))], rows_max: 1 }]
+    [Work { text: "insert into t values ($1)".into(), isolates: false, described, values: vec![Some("v".repeat(24 << 20))], rows_max: Some(1) }]
 }
 
 #[test]
@@ -1039,6 +1039,28 @@ fn more_rows_than_asked_for_end_the_connection() {
     let error = run(&mut connection, true, &numbers(2), soon()).unwrap_err();
     assert!(error.why.contains("allows none"), "{error}");
     assert!(connection.broken);
+}
+
+/// Rows that nobody reads are passed over, whatever they hold.
+#[test]
+fn rows_that_are_not_asked_for_are_not_kept() {
+    let mut answer = messages(READ);
+    let row = answer.iter().position(|m| m[0] == b'D').unwrap();
+    // longer than a message that is read may be, and no text
+    answer.insert(row, msg(b'D', &vec![0xff; LONGEST]));
+    let last = answer.iter().position(|m| m[0] == b's').unwrap();
+    answer[last] = msg(b'C', b"SELECT 4\0");
+    let [one] = numbers(0);
+    let unread = [Work { rows_max: None, ..one }];
+    let mut connection = hearing(&answer.concat());
+    let done = run(&mut connection, true, &unread, soon()).unwrap();
+    assert_eq!((done[0].rows.len(), done[0].count, done[0].more), (0, 4, false));
+    assert!(!connection.broken && connection.wire.held() <= 1 << 16, "{}", connection.wire.held());
+    // one that says less than its own length is no message
+    answer[row] = [&b"D"[..], &3u32.to_be_bytes()].concat();
+    let mut connection = hearing(&answer.concat());
+    let error = run(&mut connection, true, &unread, soon()).unwrap_err();
+    assert!(error.why.contains("none of the protocol's") && connection.broken, "{error}");
 }
 
 #[test]

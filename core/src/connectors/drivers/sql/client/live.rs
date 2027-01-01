@@ -69,12 +69,12 @@ fn refused(place: &Place) -> Error {
 /// A statement, which `run` describes.
 fn w(text: &str) -> Work {
     let described = Described { parameters: vec![], columns: vec![] };
-    Work { text: text.into(), isolates: false, described, values: vec![], rows_max: 1000 }
+    Work { text: text.into(), isolates: false, described, values: vec![], rows_max: Some(1000) }
 }
 
 /// A statement that gives so many rows at most.
 fn r(text: &str, rows_max: u32) -> Work {
-    Work { rows_max, ..w(text) }
+    Work { rows_max: Some(rows_max), ..w(text) }
 }
 
 fn with(work: Work, values: &[Option<&str>]) -> Work {
@@ -460,7 +460,7 @@ fn a_statement_that_is_not_what_was_described() {
             let described = db.c.describe(text, soon()).unwrap();
             let values = described.parameters.iter().map(|_| Some("a".to_string())).collect();
             db.run(&format!("alter table $s.u {change}"));
-            let work = [Work { text: text.clone(), isolates: false, described, values, rows_max: 1 }];
+            let work = [Work { text: text.clone(), isolates: false, described, values, rows_max: Some(1) }];
             let done = db.c.transaction(false, 0, &work, soon());
             let seen = done.map(|done| done.is_none()).map_err(|error| error.code.clone().unwrap_or_else(|| error.to_string()));
             assert_eq!(seen, differs.map_err(str::to_string), "{change}: {text}");

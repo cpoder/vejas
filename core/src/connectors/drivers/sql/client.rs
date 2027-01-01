@@ -73,7 +73,9 @@ pub(crate) struct Work {
     /// What [`Connection::describe`] gave, for which `values` are written.
     pub(crate) described: Described,
     pub(crate) values: Vec<Option<String>>,
-    pub(crate) rows_max: u32,
+    /// The most rows that it may give. None: all that it gives are asked for,
+    /// and none is kept.
+    pub(crate) rows_max: Option<u32>,
 }
 
 /// What a statement did.
@@ -106,6 +108,9 @@ pub(crate) struct Error {
     /// What would commit had left when it failed: nobody knows whether it was
     /// done.
     pub(crate) left: bool,
+    /// The statement of the transaction that failed, counted from 0, when that
+    /// is known.
+    pub(crate) at: Option<usize>,
 }
 
 impl std::fmt::Display for Error {
@@ -143,7 +148,7 @@ fn clean(text: &str) -> String {
 }
 
 fn local(kind: Kind, why: &str) -> Error {
-    Error { kind, code: None, why: clean(why), left: false }
+    Error { kind, code: None, why: clean(why), left: false, at: None }
 }
 
 /// An error that the server gave: its code and its message, never the detail,
@@ -182,6 +187,7 @@ impl Said {
             code: Some(self.code.clone()),
             why: clean(&format!("Postgres {}: {}", self.code, self.message)),
             left,
+            at: None,
         }
     }
 }
@@ -194,7 +200,7 @@ fn lost(at: &str, error: &io::Error, left: bool) -> Error {
         (None, io::ErrorKind::UnexpectedEof) => "the server closed the connection".to_string(),
         (None, _) => error.to_string(),
     };
-    Error { kind: Kind::Down, code: None, why: clean(&format!("Postgres at {at}: {why}")), left }
+    Error { kind: Kind::Down, code: None, why: clean(&format!("Postgres at {at}: {why}")), left, at: None }
 }
 
 fn unexpected(what: &str) -> io::Error {
@@ -353,7 +359,7 @@ fn bind(out: &mut Vec<u8>, values: &[Option<&str>]) {
 struct Step {
     /// It is described: what it takes and gives.
     described: bool,
-    /// The most rows that it was asked for.
+    /// The most rows that it was asked for. 0: all of them, and none is kept.
     most: u32,
 }
 
@@ -663,8 +669,12 @@ impl Connection {
             let mut got = Got::default();
             let (mut parsed, mut parameters, mut bound) = (false, None, false);
             loop {
-                // a row past the bound is not waited for
                 let (kind, length) = self.wire.head()?;
+                if kind == b'D' && bound && step.described && step.most == 0 {
+                    self.wire.skip()?;
+                    continue;
+                }
+                // a row past the bound is not waited for
                 if kind == b'D' && step.described {
                     bytes = bytes.saturating_add(length.saturating_sub(4) as u64);
                     if bytes > self.bytes_max {
@@ -785,7 +795,8 @@ impl Connection {
                 steps.push(OWN);
             }
             // one more than allowed, which says that there are more
-            let step = Step { described: true, most: work.rows_max.min(i32::MAX as u32 - 1) + 1 };
+            let most = work.rows_max.map_or(0, |most| most.min(i32::MAX as u32 - 1) + 1);
+            let step = Step { described: true, most };
             let values: Vec<Option<&str>> = work.values.iter().map(Option::as_deref).collect();
             statement(&mut out, &work.text, &values, step);
             steps.push(step);
@@ -797,6 +808,8 @@ impl Connection {
         sync(&mut out);
 
         let (got, end) = self.pipeline(&out, &steps);
+        // one that is refused is the last that is read
+        let last = got.len().checked_sub(1).filter(|&last| steps[last].described);
         let works: Vec<Got> = got.into_iter().zip(&steps).filter(|(_, step)| step.described).map(|(got, _)| got).collect();
         let stands = |(got, work): (&Got, &Work)| got.described.as_ref().is_none_or(|now| *now == work.described);
         let stands = works.iter().zip(work).all(stands);
@@ -816,7 +829,12 @@ impl Connection {
                     _ => {}
                 }
                 // what a value was written for may be why it is refused
-                return if stands || said.fatal { Err(said.error(false)) } else { Ok(None) };
+                if !stands && !said.fatal {
+                    return Ok(None);
+                }
+                // the end of the session is no statement's
+                let at = last.filter(|_| !said.fatal).map(|_| works.len() - 1);
+                return Err(Error { at, ..said.error(false) });
             }
             End::Large => {
                 let why = format!("the answer is more than {} bytes: select fewer rows or columns; nothing is written", self.bytes_max);
@@ -884,9 +902,9 @@ impl Connection {
     }
 }
 
-fn done(mut got: Got, rows_max: u32) -> Done {
-    let more = got.rows.len() > rows_max as usize;
-    got.rows.truncate(rows_max as usize);
+fn done(mut got: Got, rows_max: Option<u32>) -> Done {
+    let more = rows_max.is_some_and(|most| got.rows.len() > most as usize);
+    got.rows.truncate(rows_max.unwrap_or(0) as usize);
     // the tag ends with the number of rows, but for `call`, `show`, `explain`
     let counted = got.tag.as_deref().and_then(|tag| tag.rsplit(' ').next()?.parse().ok());
     let count = counted.unwrap_or(got.rows.len() as u64);

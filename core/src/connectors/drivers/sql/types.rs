@@ -56,7 +56,7 @@ pub(super) fn learn(
         isolates: false,
         described: under(),
         values: vec![Some(format!("{{{}}}", asked.join(",")))],
-        rows_max: unknown.len() as u32,
+        rows_max: Some(unknown.len() as u32),
     };
     let left = until.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
     let done = connection.transaction(true, left.as_millis() as u64, &[work], until)?;
