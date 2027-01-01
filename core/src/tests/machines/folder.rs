@@ -18,9 +18,11 @@ fn machine(name: &str, address: &str) -> Machine {
     Machine { name: name.into(), address: address.parse().unwrap() }
 }
 
-/// The files that a machine has of its own, given those before it.
+/// The files that a machine has of its own, given those before it: the first is
+/// made by `init`, the others join.
 fn own(me: &Machine, before: &[Machine]) -> Vec<File> {
-    cluster().files_of(me, before, (1000, 1001))
+    let servers = if before.is_empty() { 1 } else { (before.len() + 1).max(MACHINES) };
+    cluster().files_of(me, before, servers, (1000, 1001))
 }
 
 fn text<'a>(files: &'a [File], path: &str) -> &'a str {
@@ -48,7 +50,10 @@ cluster {
     user: "route"
     password: "pass-route"
   }
-  # a server that keeps streams asks for a route: the first machine's is to itself
+  # The servers that this one dials, itself among them. A server that starts
+  # with nothing counts these lines for the size of the cluster, and waits for
+  # as many before it chooses a leader: remove none. An address with a path, /3,
+  # is this machine's again, in the place of one that is not known yet.
   routes: [
     "nats://route:pass-route@10.0.0.1:6222"  # m1
   ]
@@ -73,13 +78,21 @@ accounts {
 system_account: SYS
 "#;
 
-/// [`FIRST`] for another machine: its name, its address, and its routes.
-fn other(name: &str, address: &str, routes: &str) -> String {
-    let own = "  # a server that keeps streams asks for a route: the first machine's is to itself\n  routes: [\n    \
-               \"nats://route:pass-route@10.0.0.1:6222\"  # m1\n  ]";
-    let (head, tail) = FIRST.split_once(own).unwrap();
-    let head = head.replace("m1", name).replace("10.0.0.1", address);
-    format!("{head}  # the machines that were there before this one, which it dials\n  routes: [\n{routes}  ]{tail}")
+/// A line of the routes, to the machine of this number.
+fn to(number: u8, path: &str) -> String {
+    format!("    \"nats://route:pass-route@10.0.0.{number}:6222{path}\"  # m{number}\n")
+}
+
+/// [`FIRST`] for the machine of this number, with these routes.
+fn with_routes(number: u8, routes: &[String]) -> String {
+    let (head, tail) = FIRST.split_once(&to(1, "")).unwrap();
+    let head = head.replace("m1", &format!("m{number}")).replace("10.0.0.1", &format!("10.0.0.{number}"));
+    [&head, &routes.concat(), tail].concat()
+}
+
+/// The machines of the numbers 1 to `last`.
+fn machines(last: u8) -> Vec<Machine> {
+    (1..=last).map(|number| machine(&format!("m{number}"), &format!("10.0.0.{number}"))).collect()
 }
 
 #[test]
@@ -88,15 +101,50 @@ fn the_server_of_the_first_machine_dials_itself() {
     assert_eq!(text(&files, "machine/nats.conf"), FIRST);
 }
 
+/// A server that starts with nothing counts these lines: three at least for a
+/// machine that joins, and one for each machine that is there.
 #[test]
-fn the_server_of_a_machine_dials_each_one_that_was_there_before_it() {
-    let (m1, m2, m3) = (machine("m1", "10.0.0.1"), machine("m2", "10.0.0.2"), machine("m3", "10.0.0.3"));
-    let to_m1 = "    \"nats://route:pass-route@10.0.0.1:6222\"  # m1\n";
-    let to_m2 = "    \"nats://route:pass-route@10.0.0.2:6222\"  # m2\n";
-    let second = own(&m2, &[m1.clone()]);
-    assert_eq!(text(&second, "machine/nats.conf"), other("m2", "10.0.0.2", to_m1));
-    let third = own(&m3, &[m1, m2]);
-    assert_eq!(text(&third, "machine/nats.conf"), other("m3", "10.0.0.3", &format!("{to_m1}{to_m2}")));
+fn the_server_of_a_machine_dials_those_before_it_then_itself_three_times_in_all_at_least() {
+    for (number, routes) in [
+        (2, vec![to(1, ""), to(2, ""), to(2, "/3")]),
+        (3, vec![to(1, ""), to(2, ""), to(3, "")]),
+        (4, vec![to(1, ""), to(2, ""), to(3, ""), to(4, "")]),
+        (5, vec![to(1, ""), to(2, ""), to(3, ""), to(4, ""), to(5, "")]),
+    ] {
+        let mut before = machines(number);
+        let me = before.pop().unwrap();
+        let files = own(&me, &before);
+        assert_eq!(text(&files, "machine/nats.conf"), with_routes(number, &routes));
+        // each is asked once how the cluster is
+        let addresses: Vec<IpAddr> = machines(number).iter().map(|machine| machine.address).collect();
+        assert_eq!(dialled(text(&files, "machine/nats.conf")), addresses);
+    }
+    // two machines of five are there, and this one counts the five
+    let [m1, m2, m3] = &machines(3)[..] else { panic!() };
+    let files = cluster().files_of(m3, &[m1.clone(), m2.clone()], 5, (1000, 1001));
+    let five = [to(1, ""), to(2, ""), to(3, ""), to(3, "/4"), to(3, "/5")];
+    assert_eq!(text(&files, "machine/nats.conf"), with_routes(3, &five));
+}
+
+/// What `invite` makes of the first machine's file: its list alone, when it is
+/// the one that `init` wrote.
+#[test]
+fn the_list_of_the_first_machine_is_completed_once() {
+    let (cluster, m1) = (cluster(), machine("m1", "10.0.0.1"));
+    let three = with_routes(1, &[to(1, ""), to(1, "/2"), to(1, "/3")]);
+    assert_eq!(cluster.completed(&m1, FIRST).as_deref(), Some(three.as_str()));
+    assert_eq!(dialled(&three), [m1.address]);
+    assert_eq!(cluster.completed(&m1, &three), None, "it has them");
+    // what a person wrote elsewhere stays
+    let more = |text: &str| text.replace("  store_dir: \"data\"\n", "  store_dir: \"/disk/nats\"\n  max_file: 20G\n");
+    assert_eq!(cluster.completed(&m1, &more(FIRST)), Some(more(&three)));
+    // and so does a list that is not as it was written, and that of another machine
+    for (from, by) in [("    \"nats", "  \"nats"), ("  # m1", ""), ("  ]", "  \"nats://b:6222\"]"), ("10.0.0.1:6222\"  #", "a.lan:6222\"  #")] {
+        let other = FIRST.replacen(from, by, 1);
+        assert!(other != FIRST && cluster.completed(&m1, &other).is_none(), "{from}");
+    }
+    let (m2, second) = (machine("m2", "10.0.0.2"), own(&machine("m2", "10.0.0.2"), &[m1]));
+    assert_eq!(cluster.completed(&m2, text(&second, "machine/nats.conf")), None);
 }
 
 #[test]
@@ -141,9 +189,11 @@ fn an_ipv6_address_is_in_brackets_wherever_a_port_follows_it() {
         "\n  listen: \"[fd00::2]:6222\"\n",
         "\n  advertise: \"[fd00::2]:6222\"\n",
         "\n    \"nats://route:pass-route@[fd00::1]:6222\"  # m1\n",
+        "\n    \"nats://route:pass-route@[fd00::2]:6222/3\"  # m2\n",
     ] {
         assert!(server.contains(line), "no {line:?} in:\n{server}");
     }
+    assert_eq!(dialled(server), ["fd00::1", "fd00::2"].map(|address| address.parse::<IpAddr>().unwrap()));
     let runtime = text(&files, "machine/machine.env");
     for line in ["\nNATS_URL=nats://vejas:pass-vejas@[fd00::2]:4222\n", "\nVEJAS_HTTP_ADDR=[fd00::2]:8686\n"] {
         assert!(runtime.contains(line), "no {line:?} in:\n{runtime}");

@@ -170,22 +170,22 @@ fn without(answers: &str, name: &str) -> String {
     all.to_string()
 }
 
-/// The place that a new machine gets, as "m3 beside m1 m2".
+/// The place that a new machine gets, as "m3 beside m1 m2, of 3".
 fn place(answers: &str, streams: Option<&[&str]>, instead: Option<&str>) -> Result<String, String> {
     let place = seen(answers, streams).place(instead)?;
     assert!(place.others.iter().all(|other| other.address.is_ipv4()));
     let others: Vec<String> = place.others.into_iter().map(|other| other.name).collect();
-    Ok(format!("{} beside {}", place.name, others.join(" ")))
+    Ok(format!("{} beside {}, of {}", place.name, others.join(" "), place.servers))
 }
 
 #[test]
 fn a_new_machine_has_a_name_that_none_had() {
     // while the cluster is built the bus has no leader, or keeps nothing
-    assert_eq!(place(state!("one"), None, None), Ok("m2 beside m1".into()));
-    assert_eq!(place(state!("two-two-runtimes"), None, None), Ok("m3 beside m1 m2".into()));
-    assert_eq!(place(state!("three"), Some(FOUR), None), Ok("m4 beside m1 m2 m3".into()));
+    assert_eq!(place(state!("one"), None, None), Ok("m2 beside m1, of 3".into()));
+    assert_eq!(place(state!("two-two-runtimes"), None, None), Ok("m3 beside m1 m2, of 3".into()));
+    assert_eq!(place(state!("three"), Some(FOUR), None), Ok("m4 beside m1 m2 m3, of 4".into()));
     // a copy that is late stops none that comes besides
-    assert_eq!(place(state!("catch-a"), Some(FOUR), None), Ok("m4 beside m1 m2 m3".into()));
+    assert_eq!(place(state!("catch-a"), Some(FOUR), None), Ok("m4 beside m1 m2 m3, of 4".into()));
     // the highest number counts, and a name of another kind has none
     for (names, new) in [(["m1", "m7", "north"], "m8"), (["m1", "m12", "m3"], "m13"), (["m1", "m-9", "m"], "m2"), (["m1", "m99999999999", "M8"], "m2")] {
         let mut seen = seen(state!("three"), Some(FOUR));
@@ -203,11 +203,11 @@ fn the_name_of_the_highest_number_is_given_again_once_forgotten() {
 
 #[test]
 fn a_new_machine_takes_the_place_of_one_that_is_lost_under_a_name_of_its_own() {
-    assert_eq!(place(state!("gone-10s"), Some(FOUR), Some("m3")), Ok("m4 beside m1 m2".into()));
-    assert_eq!(place(&with_a_fourth(Some(true)).to_string(), Some(FOUR), Some("m3")), Ok("m5 beside m1 m2 m4".into()));
+    assert_eq!(place(state!("gone-10s"), Some(FOUR), Some("m3")), Ok("m4 beside m1 m2, of 3".into()));
+    assert_eq!(place(&with_a_fourth(Some(true)).to_string(), Some(FOUR), Some("m3")), Ok("m5 beside m1 m2 m4, of 4".into()));
     // the stream whose only copy it had is said, and does not stop it
     let names = ["INVOICES", "KV_PRICES", "KV_STOCK", "LABELS", "ORDERS"];
-    assert_eq!(place(state!("hidden"), Some(&names), Some("m3")), Ok("m4 beside m1 m2".into()));
+    assert_eq!(place(state!("hidden"), Some(&names), Some("m3")), Ok("m4 beside m1 m2, of 3".into()));
     assert_eq!(seen(state!("hidden"), Some(&names)).hidden, Some(vec!["LABELS".to_string()]));
 }
 

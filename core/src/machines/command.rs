@@ -349,7 +349,7 @@ impl Init {
         };
         let first = Machine { name: "m1".into(), address: self.address };
         let (write, read) = (secret::<32>()?, secret::<32>()?);
-        for file in cluster.files(&write, &read).iter().chain(&cluster.files_of(&first, &[], new.owner()?)) {
+        for file in cluster.files(&write, &read).iter().chain(&cluster.files_of(&first, &[], 1, new.owner()?)) {
             new.write(file.path, file.mode, file.text.as_bytes())?;
         }
         for folder in EMPTY {

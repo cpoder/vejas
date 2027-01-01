@@ -1,9 +1,12 @@
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
 use super::*;
-use crate::machines::folder::Machine;
+use crate::machines::folder::{Cluster, Machine, Passwords, Ports};
+use crate::machines::here::tests::{mode, Scratch};
 use crate::machines::invitation::tests::{invitation, PASSWORD};
 
 fn place(name: &str) -> Place {
-    Place { name: name.into(), others: vec![Machine { name: "m1".into(), address: "10.0.0.1".parse().unwrap() }] }
+    Place { name: name.into(), others: vec![Machine { name: "m1".into(), address: "10.0.0.1".parse().unwrap() }], servers: 3 }
 }
 
 #[test]
@@ -71,6 +74,36 @@ fn a_time_is_written_as_a_person_says_it() {
     for (minutes, written) in [(1, "1 minute"), (15, "15 minutes"), (60, "1 hour"), (90, "90 minutes"), (120, "2 hours"), (1440, "24 hours")] {
         assert_eq!(lasting(Duration::from_secs(minutes * 60)), written);
     }
+}
+
+/// The file of the first machine's server has the list of one that joins before
+/// an invitation is made. One that is complete is not written again.
+#[test]
+fn the_first_machine_has_its_whole_list_before_it_invites() {
+    let scratch = Scratch::new("completes");
+    let passwords = Passwords { vejas: "v".into(), sys: "s".into(), route: "r".into(), join: "j".into() };
+    let cluster = Cluster { name: "vejas".into(), ports: Ports { bus: 4222, routes: 6222, http: 8686 }, passwords, public: false };
+    let first = Machine { name: "m1".into(), address: "10.0.0.1".parse().unwrap() };
+    fs::create_dir(scratch.0.join("machine")).unwrap();
+    for file in cluster.files("write", "read").iter().chain(&cluster.files_of(&first, &[], 1, (1000, 1000))) {
+        fs::write(scratch.0.join(file.path), &file.text).unwrap();
+    }
+    let server = scratch.0.join(SERVER_FILE);
+    fs::set_permissions(&server, fs::Permissions::from_mode(0o600)).unwrap();
+    let invite = Invite { dir: scratch.0.clone(), instead: None, within: Duration::from_secs(60) };
+    let folder = asking::read(&scratch.0).unwrap_or_else(|why| panic!("{why}"));
+    // it cannot be written: nothing has its name in the end
+    fs::create_dir(scratch.0.join("machine/nats.conf.new")).unwrap();
+    let why = invite.completes(&folder).unwrap_err();
+    assert!(why.starts_with("the list `routes` of `machine/nats.conf` cannot be completed, which comes before another machine: "), "{why}");
+    fs::remove_dir(scratch.0.join("machine/nats.conf.new")).unwrap();
+    assert_eq!(fs::read_to_string(&server).unwrap().matches("nats://route:").count(), 1);
+    invite.completes(&folder).unwrap();
+    let whole = fs::read_to_string(&server).unwrap();
+    assert_eq!((whole.matches("nats://route:").count(), mode(server.clone())), (3, 0o600));
+    let written = fs::metadata(&server).unwrap().ino();
+    invite.completes(&folder).unwrap();
+    assert_eq!(fs::metadata(&server).unwrap().ino(), written);
 }
 
 /// What stops the command before there is an invitation.

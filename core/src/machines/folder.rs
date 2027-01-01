@@ -3,7 +3,8 @@
 //! Nothing here reads or writes the disk.
 //!
 //! A machine knows the addresses of those that were there before it, and dials
-//! them: nothing is written on the others when one comes.
+//! them: nothing is written on the others when one comes. The first one's list
+//! alone is completed, once it invites ([`Cluster::completed`]).
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -38,6 +39,9 @@ pub(crate) const EMPTY: [&str; 6] = [
     "workspace/detects",
     "machine/data",
 ];
+
+/// How many machines a cluster has at least.
+pub(crate) const MACHINES: usize = 3;
 
 /// The bus's image, on the version that `scripts/nats-server.sh` installs.
 const NATS_IMAGE: &str = "nats:2.14.11-alpine";
@@ -170,29 +174,49 @@ impl Cluster {
     }
 
     /// The files of `machine` alone, which come beside [`Cluster::files`].
-    /// `before` are the machines that are there already: it dials each of them.
-    /// The first machine has none, and dials itself.
-    pub(crate) fn files_of(&self, machine: &Machine, before: &[Machine], owner: (u32, u32)) -> Vec<File> {
+    /// `before` are the machines that are there already, and `servers` how many
+    /// its server counts ([`Cluster::routes`]).
+    pub(crate) fn files_of(&self, machine: &Machine, before: &[Machine], servers: usize, owner: (u32, u32)) -> Vec<File> {
         vec![
             File { path: CONTAINERS_FILE, mode: PLAIN, text: containers(owner) },
-            File { path: SERVER_FILE, mode: SECRET, text: self.server(machine, before) },
+            File { path: SERVER_FILE, mode: SECRET, text: self.server(machine, before, servers) },
             File { path: MACHINE_FILE, mode: SECRET, text: self.runtime(machine) },
         ]
     }
 
+    /// The list of what the server of `machine` dials: those that were there
+    /// `before` it, then itself. A server that starts with nothing takes the
+    /// number of these lines for the size of the cluster, so there are `servers`
+    /// of them: what lacks is the machine's own address again. A path makes it
+    /// another text, since the server drops a line that it has already; it
+    /// closes at once a route to itself.
+    fn routes(&self, machine: &Machine, before: &[Machine], servers: usize) -> String {
+        let line = |to: &Machine, path: &str| {
+            let at = SocketAddr::new(to.address, self.ports.routes);
+            format!("    \"nats://route:{}@{at}{path}\"  # {}\n", self.passwords.route, to.name)
+        };
+        let dialled = before.iter().chain([machine]).map(|to| line(to, ""));
+        let again = (before.len() + 2..=servers).map(|number| line(machine, &format!("/{number}")));
+        let lines: String = dialled.chain(again).collect();
+        format!("  routes: [\n{lines}  ]\n")
+    }
+
+    /// The text of the [`SERVER_FILE`] of the first machine with [`MACHINES`]
+    /// lines in its list, or None when that list is not the one that `cluster
+    /// init` writes. It writes a single one, so that two machines have a leader
+    /// and can invite the third.
+    pub(crate) fn completed(&self, first: &Machine, text: &str) -> Option<String> {
+        let list = |servers| self.routes(first, &[], servers);
+        let (head, tail) = text.split_once(&list(1))?;
+        Some([head, &list(MACHINES), tail].concat())
+    }
+
     /// The configuration of the machine's NATS server. Every text is quoted: a
     /// password that begins as a number would be read as one.
-    fn server(&self, machine: &Machine, before: &[Machine]) -> String {
+    fn server(&self, machine: &Machine, before: &[Machine], servers: usize) -> String {
         let Passwords { vejas, sys, route, join } = &self.passwords;
         let bus = SocketAddr::new(machine.address, self.ports.bus);
         let routes = SocketAddr::new(machine.address, self.ports.routes);
-        let dialled = |to: &Machine| {
-            format!("\"nats://route:{route}@{}\"  # {}", SocketAddr::new(to.address, self.ports.routes), to.name)
-        };
-        let (why, dials) = match before {
-            [] => ("a server that keeps streams asks for a route: the first machine's is to itself", vec![dialled(machine)]),
-            _ => ("the machines that were there before this one, which it dials", before.iter().map(dialled).collect()),
-        };
         format!(
             r#"# The bus of {me}, one server of the cluster "{cluster}". It is started in this folder: nats-server -c nats.conf
 # Written by `vejas-runtime cluster`.
@@ -213,11 +237,11 @@ cluster {{
     user: "route"
     password: "{route}"
   }}
-  # {why}
-  routes: [
-    {dials}
-  ]
-}}
+  # The servers that this one dials, itself among them. A server that starts
+  # with nothing counts these lines for the size of the cluster, and waits for
+  # as many before it chooses a leader: remove none. An address with a path, /3,
+  # is this machine's again, in the place of one that is not known yet.
+{dials}}}
 
 # SYS asks the servers how they are. VEJAS has the streams. JOIN is a machine
 # that joins: it reaches one door of VEJAS, and hears nothing of the rest.
@@ -239,7 +263,7 @@ system_account: SYS
 "#,
             me = machine.name,
             cluster = self.name,
-            dials = dials.join("\n    "),
+            dials = self.routes(machine, before, servers),
         )
     }
 
@@ -291,10 +315,16 @@ pub(crate) fn image(text: &str) -> &str {
     setting(text, "VEJAS_IMAGE").unwrap_or(VEJAS_IMAGE)
 }
 
-/// The addresses that a server dials, from [`SERVER_FILE`].
+/// The addresses that a server dials, from [`SERVER_FILE`], each once.
 pub(crate) fn dialled(text: &str) -> Vec<IpAddr> {
     let url = |line: &str| address_in(line.trim().strip_prefix("\"nats://")?.split('"').next()?);
-    text.lines().filter_map(url).collect()
+    let mut addresses = Vec::new();
+    for address in text.lines().filter_map(url) {
+        if !addresses.contains(&address) {
+            addresses.push(address);
+        }
+    }
+    addresses
 }
 
 /// What `name` is set to: the last line that sets it, as a shell reads them.
@@ -303,9 +333,10 @@ fn setting<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     text.lines().filter_map(set).next_back().map(|value| value.trim_matches(['"', '\''])).filter(|value| !value.is_empty())
 }
 
-/// The address in a URL of the bus that has a user and a port.
+/// The address in a URL of the bus that has a user and a port, and a path or
+/// none.
 fn address_in(url: &str) -> Option<IpAddr> {
-    url.rsplit_once('@')?.1.parse::<SocketAddr>().ok().map(|at| at.ip())
+    url.rsplit_once('@')?.1.split('/').next()?.parse::<SocketAddr>().ok().map(|at| at.ip())
 }
 
 /// The settings of the runtimes. A shell reads the file too, for a machine

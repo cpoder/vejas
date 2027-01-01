@@ -4,7 +4,7 @@
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{ErrorKind, Write as _};
 use std::net::{IpAddr, SocketAddr, TcpListener};
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{fchown, DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -269,6 +269,33 @@ impl Drop for New {
         unfinished.retain(|(new, _)| *new != self.new);
         removed(&self.new, self.made.then_some(&self.dir));
     }
+}
+
+/// Give the file at `path` this `text`, with the mode and the owner that it has.
+/// It is written beside and takes the name once it is whole: cut at any moment,
+/// the command leaves one of the two texts.
+pub(crate) fn rewritten(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut beside = path.as_os_str().to_owned();
+    beside.push(".new");
+    // a command that is asked to stop waits for it
+    let _mine = unfinished();
+    let write = || {
+        let is = fs::metadata(path)?;
+        let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(is.mode() & 0o777).open(&beside)?;
+        file.write_all(text.as_bytes())?;
+        let made = file.metadata()?;
+        // root writes in the folder of another
+        if (made.uid(), made.gid()) != (is.uid(), is.gid()) {
+            fchown(&file, Some(is.uid()), Some(is.gid()))?;
+        }
+        file.set_permissions(is.permissions())?;
+        file.sync_all()?;
+        fs::rename(&beside, path)
+    };
+    write().inspect_err(|_| {
+        let _ = fs::remove_file(&beside);
+    })?;
+    path.parent().map_or(Ok(()), |folder| File::open(folder)?.sync_all())
 }
 
 /// A folder as a sentence names it.

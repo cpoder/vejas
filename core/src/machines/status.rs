@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::exchange::Place;
-use super::folder::Machine;
+use super::folder::{Machine, MACHINES};
 
 /// What the servers answered, one document each.
 #[derive(Default)]
@@ -246,8 +246,6 @@ pub(crate) fn led(kept: &[Value]) -> bool {
     kept.iter().any(|kept| kept["server"]["name"].is_string() && kept["server"]["name"] == kept["data"]["meta_cluster"]["leader"])
 }
 
-/// What a cluster is made of.
-const MACHINES: usize = 3;
 /// How long the leader of the servers has not heard a machine that is gone: it
 /// hears each one every second, and one that is slow to answer is not gone.
 const GONE_AFTER: Duration = Duration::from_secs(5);
@@ -312,7 +310,8 @@ impl Seen {
             })?;
             others.push(Machine { name: machine.name.clone(), address });
         }
-        Ok(Place { name: self.next(), others })
+        let servers = (others.len() + 1).max(MACHINES);
+        Ok(Place { name: self.next(), others, servers })
     }
 
     /// Whether no known machine has a number as high as `name`: once it is

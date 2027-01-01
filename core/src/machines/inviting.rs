@@ -15,7 +15,7 @@ use vejas_connector::bus::{Bus, Subscription};
 use super::asking::{self, Folder};
 use super::exchange::{Happened, Inviter, Place};
 use super::files::{self, counted};
-use super::folder::{image, CONTAINERS_FILE};
+use super::folder::{image, CONTAINERS_FILE, SERVER_FILE};
 use super::forgetting::{self, Step};
 use super::here;
 use super::invitation::Invitation;
@@ -62,6 +62,7 @@ impl Invite {
         // what cannot be sent is said before there is an invitation
         let sent = files::read(&self.dir)?;
         let images = fs::read_to_string(self.dir.join(CONTAINERS_FILE)).unwrap_or_default();
+        self.completes(&folder)?;
         let (passwords, ports) = (&folder.cluster.passwords, folder.cluster.ports);
         let invitation = Invitation::new(SocketAddr::new(folder.me.address, ports.bus), &passwords.join, here::random()?)?;
         // the new machine asks the server of this one, so it is heard there
@@ -93,6 +94,21 @@ impl Invite {
         println!();
         asking::status(&self.dir)?;
         Ok(0)
+    }
+}
+
+impl Invite {
+    /// Complete the list of the first machine's server, which reads it at its
+    /// next start. One that is complete, or that a person wrote, stays as it is.
+    fn completes(&self, folder: &Folder) -> Result<(), String> {
+        let path = self.dir.join(SERVER_FILE);
+        let not = |e: std::io::Error| {
+            format!("the list `routes` of `{SERVER_FILE}` cannot be completed, which comes before another machine: {e}")
+        };
+        match folder.cluster.completed(&folder.me, &fs::read_to_string(&path).map_err(not)?) {
+            Some(text) => here::rewritten(&path, &text).map_err(not),
+            None => Ok(()),
+        }
     }
 }
 
