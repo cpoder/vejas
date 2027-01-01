@@ -46,7 +46,8 @@ INTERVAL_SECS = 1
 The manifest leaves `TLS` out: it is on. For a database on your machine that has
 no TLS, write its address and add the line `TLS = false`.
 
-The application writes an order and its message:
+The application writes an order and its message in one transaction, so the
+message exists if and only if the order does:
 
 ```sql
 begin;
@@ -64,8 +65,6 @@ nats stream get VEJAS --last-for vx.shop.orders --json | jq -r '.data | @base64d
 ```text
 {"body":{"id":"A-1","total":40},"id":1,"kind":"order.placed"}
 ```
-
-The one transaction matters: the message exists if and only if the order does.
 
 ## Without touching the application
 
@@ -212,11 +211,12 @@ The `limit` of the statement is how many rows leave in one transaction. A turn
 takes one after the other until nothing is left, and `INTERVAL_SECS` counts only
 between two turns.
 
-## One unit for a table
+On an 8-core machine, 20,000 rows of 200 bytes left at some 6,000 a second with
+`limit 100`, and some 11,000 with `limit 1000`.
 
-Two units that share a table take different rows, but a row whose take was
-undone by one may be taken by the other, under another id. To go faster, put a
-larger `limit`.
+Use one unit for a table. Two that share it take different rows, but a row whose
+take was undone by one may be taken by the other, under another id. To go
+faster, put a larger `limit`.
 
 ## A database that may only be read
 
@@ -282,10 +282,9 @@ Give the connector a role of its own: `select, update, delete` on a table of
 messages, `select, update` on a table with a mark. `for update` asks for
 `update`. The connection, TLS and the secrets are as for [a
 service](databases.md#the-account-and-the-connections), and the
-[settings](../concepts/connectors.md#sql-poll) are listed with those of the
-other drivers. `TIMEOUT_MS`, 10 seconds unless set, is the time of one take,
-publishing included. The test of the connector describes the statement and does
-not run it, as running it takes the rows.
+[settings](../concepts/connectors.md#sql-poll) are with those of the other
+drivers. `TIMEOUT_MS` (10 seconds) is the time of one take, publishing included.
+The connector test describes the statement and does not run it.
 
 ## What to know
 
@@ -293,9 +292,8 @@ not run it, as running it takes the rows.
   value at each try, such as `clock_timestamp()`, gives a row another id each
   time that it comes again.
 - Two equal rows are two messages.
-- A statement that leaves its rows where they are, an `update` with no `where`
-  that leaves out what it marked, gives them once an interval, and the log says
-  so.
+- An `update` with no `where` that leaves out what it marked gives its rows once
+  an interval, and the log says so.
 - PostgreSQL 13 or later.
 - A `delete` on a foreign table is refused as a statement that writes nothing.
 - With `synchronous_commit = off`, a server that crashes may give rows again.

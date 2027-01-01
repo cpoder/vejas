@@ -54,6 +54,8 @@ limits of ADR-0055. There is no cursor.**
   until it is changed.
 - A column whose value changes at each try gives its row another id each time.
 - PostgreSQL 13 or later.
+- GitHub's release binary goes from 29,723,024 bytes to 29,806,808 (83,784
+  more).
 
 ## Not in it
 
