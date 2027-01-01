@@ -202,6 +202,8 @@ cluster m1 invite --in-place-of m3 > "$S/plain" 2>&1; said "$S/plain" "m3 is up.
 forget_says(){ ! cluster m1 forget "$2" > "$S/forget" 2>&1 && said "$S/forget" "$1" && ok "forget: $(cut -c1-90 "$S/forget")" || ko "forget $2: $(cat "$S/forget")"; }
 forget_says "m1 is the machine of this folder" m1
 forget_says "m3 is up. If it is to go, there first" m3
+# right after a loss the servers may be choosing a leader, and say to ask again
+until_ok 30 eval '! cluster m1 forget m7 > "$S/forget" 2>&1 && ! said "$S/forget" "ask again in a few seconds"'
 forget_says "the bus knows no machine m7, only m1, m2 and m3" m7
 sends 22 40
 # with two machines up, the copies of m2 have nowhere to go
@@ -232,12 +234,31 @@ echo "── an invitation past its time"
 ends "$LATE" 1 && said "$LATE_OUT.err" "nobody used the invitation in 1 minute: it is withdrawn" && ok "invite ends by itself: $(cat "$LATE_OUT.err")" || ko "$(cat "$LATE_OUT.out" "$LATE_OUT.err")"
 refused "nobody waits for this invitation at 127.0.0.4" "one whose time is over" "$LATE_WORD" --address 127.0.0.6
 
+echo "── two machines of three are lost for good"
+# how many of the messages that came in the stream holds
+held(){ bus stream subjects VEJAS vx.in.a --json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["vx.in.a"])'; }
+holds(){ [ "$(held 2>/dev/null)" = "$1" ]; }
+holds 70 || ko "the stream holds $(held) messages, not 70"
+lose m3; lose m4; rm -rf "$S/m3" "$S/m4"
+WAY='If m3 and m4 are lost for good: `vejas-runtime cluster invite --in-place-of m3 --with-its-name`, then the same for m4.'
+way(){ cluster m1 status > "$S/status" 2>&1; said "$S/status" "$WAY"; }
+until_ok 30 way && ok "status: $(head -1 "$S/status")" || ko "status: $(cat "$S/status")"
+forget_says "$WAY" m3
+# again NAME ADDRESS: a new machine takes the name of a lost one
+again(){ invites m1 --in-place-of "$1" --with-its-name && joins "$1" "$2" 022 && starts "$1" && in_the_cluster "$2" "$1" "$1"; }
+again m3 127.0.0.4 || exit 1
+said "$OUT.out" "Nothing goes on before m4 has come too" && ok "invite: nothing goes on before m4 has come" || ko "invite said: $(tail -n 5 "$OUT.out")"
+again m4 127.0.0.5 || exit 1
+all_well m1 "both are there again"
+holds 70 && ok "the stream holds the 70 messages" || ko "the stream holds $(held) messages, not 70"
+sends 71 80; came_out 80 "after the way back"
+
 echo "── no secret is said"
 # everything that a command, a server or a runtime wrote
 shown=("$S"/init "$S"/plain "$S"/status "$S"/forget "$S"/*.join "$S"/refused* "$S"/*.out "$S"/*.err "$S"/*.log)
 # lines TEXT: how many lines of all this have it
 lines(){ cat "${shown[@]}" | grep -cF -e "$1"; }
-[ "$(lines "asks to join: it is m4")" = 3 ] && ok "a text that is there is found" || ko "the search finds $(lines "asks to join: it is m4") of 3 lines"
+[ "$(lines "asks to join: it is m4")" = 4 ] && ok "a text that is there is found" || ko "the search finds $(lines "asks to join: it is m4") of 4 lines"
 found=0
 nowhere(){ [ ${#1} -ge 16 ] && [ "$(lines "$1")" = 0 ] || { ko "$2: ${#1} letters, on $(lines "$1") lines"; found=1; }; }
 for name in vejas sys route join; do nowhere "$(value $name)" "the password of $name"; done

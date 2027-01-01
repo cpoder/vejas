@@ -210,6 +210,36 @@ Streams of five copies go on: the three that are left are a majority. Forget one
 the two machines, then invite two new ones, one after the other, each of them
 `--in-place-of` the other lost machine: it is forgotten once five machines are up.
 
+**When two machines of three are lost** at once, everything waits: no message is
+taken, and the servers can forget nobody, since that takes a majority of the
+machines. `status`, on the machine that is left, says so. If the disk of one of
+the two can be read, start that machine: everything goes on with all its
+messages.
+
+If both are lost for good, they come again, empty, each with the name that it
+had, one after the other. Say `m2` and `m3` are lost. On `m1`:
+
+```
+vejas-runtime cluster invite --in-place-of m2 --with-its-name
+```
+
+Run the line that it prints on a new machine, and `docker compose up -d` there.
+Once the command has ended, do the same for `m3`:
+
+```
+vejas-runtime cluster invite --in-place-of m3 --with-its-name
+```
+
+Nothing goes on before `m3` has come too. The streams then go on from what `m1`
+had, and have their copies again.
+
+- What `m1` did not have yet when the others stopped is lost, even if its sender
+  was told that it was stored, and nobody can tell from `m1` what that was.
+- The former `m2` and `m3` must never start again: two machines would have one
+  name. If they still run somewhere out of reach, they go on without this one.
+
+With five machines of which three are lost, the three come again in the same way.
+
 **Never lower the number of copies of a stream that no copy leads**
 (`num_replicas`): the servers delete the copy that is left, with its messages.
 
