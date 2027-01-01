@@ -67,8 +67,22 @@ post(){ curl -s -m 5 -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: ap
 # http-in answers 202 to an event it has published
 posted(){ [ "$(post "$1" "$2")" = 202 ]; }
 
-echo "one instance on a bus"
+echo "an instance of a cluster reads the published versions first"
 bus
+# one server cannot keep the three copies that it asks for
+runtime 2 VEJAS_CLUSTER=1 VEJAS_REPLICAS=3
+within 30 "$API2" "503 not ready: the published versions are not read yet" "a bus of too few servers"
+within 1 "$IN2" '503 {"error":"not ready: the published versions are not read yet"}' "the same on http-in"
+is=$(post "http://127.0.0.1:$API2/api/ping" '{}')
+[ "$is" = 503 ] && ok "its routes take no request" || ko "a route answers $is"
+kill -9 "${RT[2]}"; wait "${RT[2]}" 2>/dev/null
+runtime 2 VEJAS_CLUSTER=1
+within 30 "$API2" "200 ready" "once it has read them"
+is=$(post "http://127.0.0.1:$API2/api/ping" '{}')
+[ "$is" = 200 ] && ok "its routes answer at once" || ko "a route answers $is"
+kill -9 "${RT[2]}"; wait "${RT[2]}" 2>/dev/null; RT[2]=""
+
+echo "one instance on a bus"
 runtime 1 VEJAS_DRAIN_SECS=3
 until_ok 30 says "$API1" "200 ready" && until_ok 10 says "$IN1" '200 {"ok":true}' \
   && ok "both ports say ready" || { ko "never ready: $(ready "$API1")"; tail -20 "$S/r1.log"; exit 1; }

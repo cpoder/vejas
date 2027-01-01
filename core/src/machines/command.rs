@@ -67,6 +67,7 @@ struct Choice {
 
 const PUBLIC: &str = "--clear-on-a-public-network";
 const ONLY_COPIES: &str = "--with-its-only-copies";
+const ITS_NAME: &str = "--with-its-name";
 /// The argument of `join`: what is given to it is never quoted.
 const INVITATION: &str = "<invitation>";
 
@@ -101,12 +102,22 @@ const TABLE: &[Row] = &[Row {
     does: "invites a new machine, and waits until it is in the cluster",
     options: &[
         Choice { name: "--in-place-of", value: Some(("<name>", "")), does: "the lost machine whose place it takes" },
+        Choice { name: ITS_NAME, value: None, does: "its name too, when too few machines are left to forget it" },
+        Choice { name: ONLY_COPIES, value: None, does: "then, what it alone may have is lost" },
         Choice { name: "--for", value: Some(("<time>", "15m")), does: "how long the invitation serves, 1m to 24h" },
         Choice { name: "--dir", value: Some(("<dir>", ".")), does: "the folder of this machine" },
     ],
     of: |given| {
-        let (instead, within) = (given.text("--in-place-of"), given.time("--for")?);
-        Ok(Asked::Invite(Invite { dir: given.dir(), instead: Some(instead).filter(|name| !name.is_empty()), within }))
+        let instead = Some(given.text("--in-place-of")).filter(|name| !name.is_empty());
+        let again = given.options.contains_key(ITS_NAME);
+        if again && instead.is_none() {
+            return Err(format!("`{ITS_NAME}` is the name of a lost machine: say which one with `--in-place-of <name>`"));
+        }
+        let only_copies = given.options.contains_key(ONLY_COPIES);
+        if only_copies && !again {
+            return Err(format!("`{ONLY_COPIES}` goes with `{ITS_NAME}`: without it, the invitation says what would be lost"));
+        }
+        Ok(Asked::Invite(Invite { dir: given.dir(), instead, again, only_copies, within: given.time("--for")? }))
     },
 }, Row {
     name: "join",
@@ -349,7 +360,7 @@ impl Init {
         };
         let first = Machine { name: "m1".into(), address: self.address };
         let (write, read) = (secret::<32>()?, secret::<32>()?);
-        for file in cluster.files(&write, &read).iter().chain(&cluster.files_of(&first, &[], new.owner()?)) {
+        for file in cluster.files(&write, &read).iter().chain(&cluster.files_of(&first, &[], 1, new.owner()?)) {
             new.write(file.path, file.mode, file.text.as_bytes())?;
         }
         for folder in EMPTY {

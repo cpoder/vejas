@@ -106,8 +106,10 @@ configuration of its NATS server, and what that server keeps.
 | `--route-port <port>` | The port that the bus's servers speak to each other on, 6222 by default. |
 | `--http-port <port>` | The port of the runtime, 8686 by default. |
 | `--clear-on-a-public-network` | Takes an address that is not of a private network. The machines speak to each other in clear, their passwords too. |
-| `invite` | Invites a new machine: prints the line to run on it, gives it the files, and ends once it is in the cluster and its runtime is ready. |
+| `invite` | Invites a new machine: prints the line to run on it, gives it the files, and ends once it is in the cluster and its runtime is ready, or has only to wait for another machine. |
 | `--in-place-of <name>` | The new machine takes the place of this one, which is lost and is then forgotten. |
+| `--with-its-name` | The new machine takes its name too, and begins empty: for when fewer than a majority of the machines are left, which can forget nobody. |
+| `--with-its-only-copies` | With `--with-its-name`: does so even when no other machine has what that one held, which is then lost. |
 | `--for <time>` | How long the invitation serves, `15m` by default, from `1m` to `24h`. |
 | `--dir <dir>` | The folder of the machine that invites, the current one by default. |
 | `join <invitation>` | Writes the folder of a new machine, on that machine. |
@@ -146,7 +148,7 @@ dials every other:
 10.0.0.2 asks to join: it is m2
 sent: 214 files, 1.2 MiB
 m2: its server is in the cluster
-m2: its runtime is ready
+m2: its runtime runs, and waits for another machine
 ```
 
 - **An invitation is a secret**: whoever has it gets the passwords of the
@@ -211,6 +213,42 @@ Streams of five copies go on: the three that are left are a majority. Forget one
 the two machines, then invite two new ones, one after the other, each of them
 `--in-place-of` the other lost machine: it is forgotten once five machines are up.
 
+**When two machines of three are lost** at once, everything waits: no message is
+taken, and the servers can forget nobody, since that takes a majority of the
+machines. `status`, on the machine that is left, says so. If the disk of one of
+the two can be read, start that machine: everything goes on with all its
+messages.
+
+If both are lost for good, they come again, empty, each with the name that it
+had, one after the other. Say `m2` and `m3` are lost. On `m1`:
+
+```
+vejas-runtime cluster invite --in-place-of m2 --with-its-name
+```
+
+Run the line that it prints on a new machine, and `docker compose up -d` there.
+Once the command has ended, do the same for `m3`:
+
+```
+vejas-runtime cluster invite --in-place-of m3 --with-its-name
+```
+
+Nothing goes on before `m3` has come too. The streams then go on from what `m1`
+had, and have their copies again.
+
+Until then `m1` alone has what is left. If it stops meanwhile, start it again:
+nothing is lost. If its disk is lost too, `status` on another machine says what
+only `m1` held, and `invite` refuses to give its name again before you add
+`--with-its-only-copies`. What `m1` held is then lost, and the cluster goes on
+without it.
+
+- What `m1` did not have yet when the others stopped is lost, even if its sender
+  was told that it was stored, and nobody can tell from `m1` what that was.
+- The former `m2` and `m3` must never start again: two machines would have one
+  name. If they still run somewhere out of reach, they go on without this one.
+
+With five machines of which three are lost, the three come again in the same way.
+
 **Never lower the number of copies of a stream that no copy leads**
 (`num_replicas`): the servers delete the copy that is left, with its messages.
 
@@ -219,6 +257,10 @@ servers remove what it kept. Its containers start with the machine.
 
 - To take it away, run `docker compose down` on it, then `cluster forget` on
   another one.
+- Some streams and consumers may count it among their copies, though it has none:
+  they then wait when one of the others stops. `status` names them, and `cluster
+  forget` has them count their own copies alone. If the machine is to stay, start
+  it again once it is forgotten.
 - Its `workspace/` is what it was when it stopped, so its runtime would run former
   flows beside the others: bring it up to date first, or do not start it. The same
   holds for any machine that was away while flows changed.
