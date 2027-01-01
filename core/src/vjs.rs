@@ -38,6 +38,7 @@ use vejas_connector::pull::subject_matches;
 use vejas_connector::subject;
 
 pub(crate) mod charsets;
+pub(crate) mod sample;
 mod dated;
 mod csv;
 mod model;

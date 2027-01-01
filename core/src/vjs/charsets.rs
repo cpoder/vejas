@@ -64,7 +64,7 @@ impl Charset {
         KNOWN.iter().find(|(known, _)| known.eq_ignore_ascii_case(name)).map(|(_, charset)| *charset)
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         KNOWN.iter().find(|(_, charset)| *charset == self).map_or("", |(name, _)| name)
     }
 

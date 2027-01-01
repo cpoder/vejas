@@ -11,6 +11,7 @@ and ends. No command starts a runtime.
 | `vpl-check <file>...` | Checks each detect as its unit loads it: `ok`, or the refusal. The engine's warnings come before the `ok`, on stderr. |
 | `vjs-run <file> <input.json> [<instant>]` | Runs a flow once on an input and prints its emits, which are not sent, then what it answers, if it does: `respond 201 {"id":7}`, followed by `{"type":…}` where the flow gives a type. `received()` gives the instant, or the moment when none is given, which a line on the standard error then says. The systems it invokes are called for real, with their credentials. |
 | `vjs-test [<dir>]` | Runs the golden cases of a folder, `tests/vjs` when none is given. |
+| `model [--charset <name>] <file>` | Prints the model of a sample, an XML or a CSV, for `read_xml` or `read_csv`, and on stderr what to look at in it. The sample stays on the machine. The encoding is the one named, or else the one an XML says, or else UTF-8. |
 | `cluster <command>...` | Prepares and looks at [a cluster of three machines](#a-cluster-of-three-machines). |
 | `secret-pattern` | Prints the pattern of the names whose values are masked. |
 | `--version`, `-V`, `version` | Prints the version. |

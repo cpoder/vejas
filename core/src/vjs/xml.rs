@@ -14,6 +14,8 @@ use crate::budget::Meter;
 mod read;
 mod write;
 
+pub(super) use read::learn;
+
 /// Their names. `ARITY` says what each takes.
 pub(super) const NAMES: [&str; 2] = ["read_xml", "write_xml"];
 
