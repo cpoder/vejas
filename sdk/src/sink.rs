@@ -1251,12 +1251,13 @@ impl InTurn<'_, '_, '_> {
 
     /// What its hop says of the hold it went through, tried more than once.
     fn note(&self, at: usize, probes: u64) -> Option<HoldNote> {
-        let tries = self.hand.queue[at].tries;
-        (tries > 1).then(|| HoldNote {
+        let pending = &self.hand.queue[at];
+        (pending.tries > 1).then(|| HoldNote {
             service: self.hand.ctx.service().to_string(),
             millis: self.latency(at).as_millis() as u64,
-            tries,
+            tries: pending.tries,
             probes,
+            last_error: pending.failed.clone(),
         })
     }
 }
@@ -1364,6 +1365,7 @@ mod live {
     use crate::envelope::{Carries, Sends};
     use crate::hold::{Held, Hold, InHand, On};
     use crate::hop::{HopEvent, Host};
+    use crate::span::Attr;
     use crate::{Config, Ctx};
 
     /// What the hops said: each message's payload and its error, if any.
@@ -1617,6 +1619,50 @@ mod live {
         fn hop(&self, hop: HopEvent<'_>) {
             self.0.lock().unwrap().push((hop.subject.to_string(), hop.error));
         }
+    }
+
+    /// The text attributes of each hop's span.
+    #[derive(Default)]
+    struct Texts(Mutex<Vec<Vec<(&'static str, String)>>>);
+
+    impl Host for Texts {
+        fn observing(&self) -> bool {
+            true
+        }
+        fn hop(&self, hop: HopEvent<'_>) {
+            let attrs = hop.span.unwrap().attrs.into_iter();
+            let texts = attrs.filter_map(|(name, value)| if let Attr::Str(text) = value { Some((name, text)) } else { None });
+            self.0.lock().unwrap().push(texts.collect());
+        }
+    }
+
+    // A message that passed at its third try: what it came across is told. One
+    // that passed at its first says nothing of a hold.
+    #[test]
+    #[ignore]
+    fn a_message_that_passes_at_last_says_why_the_try_before_did_not() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let server = Server::start();
+        let (seen, running) = (Arc::new(Texts::default()), Arc::new(AtomicBool::new(true)));
+        let ctx = Ctx { host: seen.clone(), ..sink(&server, "again_t", json!({"DELAY_MS": 1}), &running, &Arc::default()) };
+        let js = ctx.jetstream().unwrap();
+        for message in ["1", "2"] {
+            js.publish("vx.again", message).unwrap();
+        }
+        let fails = Mutex::new(vec!["no answer to the commit", "refused"]);
+        std::thread::scope(|scope| {
+            let consumer = scope.spawn(|| {
+                ctx.consume("vx.again", |_, _| match fails.lock().unwrap().pop() {
+                    Some(why) => Err(Failed::down(why)),
+                    None => Ok(None),
+                })
+            });
+            assert!(comes(|| seen.0.lock().unwrap().len() == 2));
+            running.store(false, Ordering::SeqCst);
+            consumer.join().unwrap().unwrap();
+        });
+        let said = |hop: usize| seen.0.lock().unwrap()[hop].iter().find(|(name, _)| *name == "vejas.hold.last_error").map(|(_, why)| why.clone());
+        assert_eq!((said(0).as_deref(), said(1)), (Some("no answer to the commit"), None));
     }
 
     // A sink's subject may be a filter: the letter and the hop of a message

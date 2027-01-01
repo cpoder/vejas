@@ -1,0 +1,97 @@
+{{- include "vejas.check" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "vejas.name" . }}
+  labels:
+    {{- include "vejas.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicas }}
+  selector:
+    matchLabels:
+      {{- include "vejas.selector" . | nindent 6 }}
+  strategy:
+    # the new pod is ready before an old one stops
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  template:
+    metadata:
+      labels:
+        {{- include "vejas.labels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      # a Service named vejas or nats would add VEJAS_PORT, NATS_PORT and the like
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 15
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "vejas.selector" . | nindent 14 }}
+          matchLabelKeys: [pod-template-hash]
+      containers:
+        - name: vejas
+          image: {{ include "vejas.image" . | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          env:
+            {{- include "vejas.env" . | nindent 12 }}
+          {{- with .Values.envFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - {name: http, containerPort: 8686}
+            {{- range .Values.ingestPorts }}
+            - {name: ingest-{{ . }}, containerPort: {{ . }}}
+            {{- end }}
+          startupProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 1
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 1
+            timeoutSeconds: 3
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            {{- range $folder := list "flows" "connectors" "services" "detects" }}
+            {{- if get $.Values.workspace $folder }}
+            - {name: {{ $folder }}, mountPath: /workspace/{{ $folder }}, readOnly: true}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.bus.caSecret }}
+            - {name: bus-ca, mountPath: /etc/vejas/bus-ca, readOnly: true}
+            {{- end }}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+        {{- range $folder := list "flows" "connectors" "services" "detects" }}
+        {{- with get $.Values.workspace $folder }}
+        - name: {{ $folder }}
+          configMap: {name: {{ . }}}
+        {{- end }}
+        {{- end }}
+        {{- with .Values.bus.caSecret }}
+        - name: bus-ca
+          secret: {secretName: {{ . }}}
+        {{- end }}

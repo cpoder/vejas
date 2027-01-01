@@ -1,0 +1,16 @@
+Vejas runs as {{ include "vejas.name" . }}. Next:
+
+1. See it ready:
+     kubectl --namespace {{ .Release.Namespace }} rollout status deployment/{{ include "vejas.name" . }}
+2. Reach it from here, then open http://localhost:8686 (the panel asks for VEJAS_TOKEN):
+     kubectl --namespace {{ .Release.Namespace }} port-forward service/{{ include "vejas.name" . }} 8686{{ range .Values.ingestPorts }} {{ . }}{{ end }}
+     kubectl --namespace {{ .Release.Namespace }} get secret {{ .Values.tokens.secret }} -o jsonpath='{.data.VEJAS_TOKEN}' | base64 -d
+3. Read what it says, what does not start included:
+     kubectl --namespace {{ .Release.Namespace }} logs deployment/{{ include "vejas.name" . }}
+{{- if not .Values.workspace.fromImage }}
+
+The runtime does not watch its files. To change one, make a ConfigMap under a new
+name (flows-2) and run helm upgrade: the pods are replaced one by one.
+A value approved in the panel stays on the bus: write it into your files too, or
+the next change of that file drops it.
+{{- end }}

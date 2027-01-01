@@ -1,0 +1,1823 @@
+//! file-poll: takes the files of a folder, publishes each once, and puts it
+//! away.
+
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::io::{self, Read};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+use vejas_connector::envelope::Envelope;
+use vejas_connector::offsets::open_offset_store;
+use vejas_connector::settings::{needed, setting, text, whole, Kind, Setting, YEAR_SECS};
+
+use crate::bus;
+use crate::connectors::drivers::key_token;
+use crate::connectors::folder::{
+    self, digest, on_another_file_system, one_name, path_of, writable, At, Entry, Folder, Local, Seen, Way, OWN,
+};
+use crate::connectors::schedule::{publish_waiting, First, Schedule, Through};
+use crate::connectors::{Config, Ctx, Driver};
+
+/// The folder that `AFTER = "delete"` does not move to.
+const DELETE: &str = "delete";
+/// `SETTLE_SECS` when it is not written, which its row says too.
+const SETTLE_SECS: u64 = 10;
+/// A file is said to wait once it has for this long and for this many turns.
+const WAITS: Duration = Duration::from_secs(600);
+const WAITS_TURNS: u32 = 3;
+
+pub(super) struct FilePoll;
+static FILE_POLL: &[Setting] = &[
+    folder::URL,
+    needed("SUBJECT", "where it publishes each file"),
+    folder::BODY,
+    folder::CHARSET,
+    setting("PATTERN", Kind::Text { default: Some("*") }, "the names it takes, with `*` and `?`; a name that begins with a dot only by a pattern that does"),
+    whole("INTERVAL_SECS", 1, YEAR_SECS, 60, "the seconds between two turns"),
+    setting("SETTLE_SECS", Kind::Whole { least: 0, most: YEAR_SECS, default: None }, "a file is taken once its size and its time have not changed for that long (10 when unset); 0: files come whole; not with READY"),
+    text("READY", "the name of the file that says one is whole, as \"{name}.done\": no wait then, and it is removed with its file"),
+    needed("AFTER", "what becomes of a file once published: \"done\", or the name of another folder inside this one, it is moved there; \"delete\""),
+    setting("FAILED", Kind::Text { default: Some("failed") }, "the folder inside this one for a file that cannot be published"),
+];
+
+/// A name that `PATTERN` takes: `*` for any characters, `?` for one. A name
+/// that begins with a dot is taken only by a pattern that begins with one.
+fn matches(pattern: &str, name: &str) -> bool {
+    if name.starts_with('.') && !pattern.starts_with('.') {
+        return false;
+    }
+    let (pattern, name): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
+    let (mut p, mut n) = (0, 0);
+    // the last `*`, and how far into the name it reaches
+    let mut star = None;
+    while n < name.len() {
+        if pattern.get(p) == Some(&'*') {
+            star = Some((p, n));
+            p += 1;
+        } else if pattern.get(p).is_some_and(|c| *c == '?' || *c == name[n]) {
+            p += 1;
+            n += 1;
+        } else if let Some((at, reached)) = star {
+            star = Some((at, reached + 1));
+            p = at + 1;
+            n = reached + 1;
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|c| *c == '*')
+}
+
+/// `READY`: what stands before and after the file's name in that of its ready
+/// file.
+#[derive(Debug)]
+struct Ready(String, String);
+
+impl Ready {
+    fn of(written: &str) -> Result<Ready, String> {
+        match written.split_once("{name}") {
+            Some((before, after))
+                if !(before.is_empty() && after.is_empty()) && !after.contains("{name}") && !written.contains('/') =>
+            {
+                Ok(Ready(before.into(), after.into()))
+            }
+            _ => Err("READY is a file name that holds {name} once and something beside it, as \"{name}.done\"".into()),
+        }
+    }
+
+    /// Whether `name` is that of a ready file.
+    fn is_one(&self, name: &str) -> bool {
+        name.len() > self.0.len() + self.1.len() && name.starts_with(&self.0) && name.ends_with(&self.1)
+    }
+
+    /// The name of the ready file of `name`.
+    fn of_file(&self, name: &OsStr) -> OsString {
+        let mut ready = OsString::from(&self.0);
+        ready.push(name);
+        ready.push(&self.1);
+        ready
+    }
+}
+
+/// A folder of this one that files are moved to.
+fn inner(setting: &str, name: &str) -> Result<String, String> {
+    if one_name(OsStr::new(name)) {
+        Ok(name.into())
+    } else {
+        Err(format!("{setting} is the name of a folder inside the one that is read, not {name:?}"))
+    }
+}
+
+/// The folders that `AFTER` and `FAILED` name; None: a published file is
+/// removed.
+fn folders(after: &str, failed: &str) -> Result<(Option<String>, String), String> {
+    if after == "keep" {
+        return Err("AFTER moves a published file or removes it, and \"keep\" is no folder's name: say \"done\", or \"delete\"".into());
+    }
+    if failed == DELETE {
+        return Err("FAILED is the name of a folder: a file that cannot be published is not removed".into());
+    }
+    if after == failed {
+        return Err(format!("AFTER and FAILED are two folders, and both are {failed:?}"));
+    }
+    let after = if after == DELETE { None } else { Some(inner("AFTER", after)?) };
+    Ok((after, inner("FAILED", failed)?))
+}
+
+/// Why a turn leaves a file that the pattern takes where it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Why {
+    NoReady,
+    Changes,
+}
+
+/// Since when a file waits, and for how many turns.
+struct Wait {
+    since: Instant,
+    turns: u32,
+    said: bool,
+}
+
+struct Settings {
+    folder: Box<dyn Folder>,
+    /// The folder's path, as it is said and kept.
+    path: String,
+    way: Way,
+    pattern: String,
+    ready: Option<Ready>,
+    settle: Duration,
+    /// The folder a published file is moved to; None: it is removed.
+    after: Option<String>,
+    failed: String,
+}
+
+impl Settings {
+    fn of(config: &Config) -> Result<Settings, String> {
+        let path = path_of(&config.need("URL")?)?;
+        let (after, failed) = folders(&config.need("AFTER")?, &config.need("FAILED")?)?;
+        let ready = config.str("READY").filter(|ready| !ready.is_empty()).map(|ready| Ready::of(&ready)).transpose()?;
+        let settle = config.whole("SETTLE_SECS").ok();
+        if ready.is_some() && settle.is_some() {
+            return Err("READY says when a file is whole, and SETTLE_SECS has no effect then: write one of the two".into());
+        }
+        let pattern = config.need("PATTERN")?;
+        if pattern.is_empty() || pattern.contains('/') {
+            return Err(format!("PATTERN is what the names of the files look like, as \"*.csv\", with no folder in it: {pattern:?} takes none"));
+        }
+        Ok(Settings {
+            path: path.display().to_string(),
+            folder: Box::new(Local(path)),
+            way: Way::of(config)?,
+            pattern,
+            ready,
+            settle: Duration::from_secs(settle.unwrap_or(SETTLE_SECS)),
+            after,
+            failed,
+        })
+    }
+
+    /// Why no file can be moved to a folder that is there.
+    fn cannot_move(&self) -> Result<(), String> {
+        for name in self.after.iter().chain([&self.failed]) {
+            match self.folder.apart(OsStr::new(name)) {
+                Ok(false) => {}
+                Ok(true) => return Err(on_another_file_system(name)),
+                Err(e) => return Err(format!("no file can be moved to {name:?}: {e}")),
+            }
+        }
+        Ok(())
+    }
+
+    fn is_ready(&self, name: &str) -> bool {
+        self.ready.as_ref().is_some_and(|ready| ready.is_one(name))
+    }
+
+    /// The names of the pattern's files, ready files left aside.
+    fn takes(&self, name: &str) -> bool {
+        matches(&self.pattern, name) && !self.is_ready(name) && !name.starts_with(OWN)
+    }
+
+    /// The regular files the pattern takes, each with its ready file, the
+    /// oldest written first, then by name.
+    fn files(&self) -> Result<Vec<Found>, String> {
+        let wanted = |name: &OsStr| {
+            let name = name.to_string_lossy();
+            self.takes(&name) || self.is_ready(&name)
+        };
+        let listed = self.folder.list(&wanted).map_err(|e| format!("the folder {} cannot be read: {e}", self.path))?;
+        let listed: HashMap<OsString, Seen> = listed.into_iter().filter(|(_, seen)| seen.entry == Entry::File).collect();
+        let file = |name: OsString| listed.get(&name).map(|seen| Listed { name, seen: *seen });
+        let mut files: Vec<Found> = listed
+            .keys()
+            .filter(|name| self.takes(&name.to_string_lossy()))
+            .filter_map(|name| {
+                let ready = self.ready.as_ref().and_then(|ready| file(ready.of_file(name)));
+                Some(Found { file: file(name.clone())?, ready })
+            })
+            .collect();
+        files.sort_by(|a, b| (a.file.seen.modified, &a.file.name).cmp(&(b.file.seen.modified, &b.file.name)));
+        Ok(files)
+    }
+
+    /// The files that are whole: those with a ready file, or those that did
+    /// not change for `SETTLE_SECS`, which `wait` lets pass (false: the unit
+    /// is to stop). Beside them, the files that wait, and why.
+    fn whole_files(&self, wait: impl FnOnce(Duration) -> bool) -> Result<(Vec<Found>, Vec<(OsString, Why)>), String> {
+        let mut files = self.files()?;
+        let mut waiting = Vec::new();
+        let mut keep = |files: &mut Vec<Found>, why: Why, whole: &dyn Fn(&Found) -> bool| {
+            files.retain(|found| {
+                let whole = whole(found);
+                if !whole {
+                    waiting.push((found.file.name.clone(), why));
+                }
+                whole
+            });
+        };
+        if self.ready.is_some() {
+            keep(&mut files, Why::NoReady, &|found| found.ready.is_some());
+        } else if !self.settle.is_zero() && !files.is_empty() {
+            if !wait(self.settle) {
+                return Ok(Default::default());
+            }
+            let before: HashMap<OsString, Seen> = files.into_iter().map(|Found { file, .. }| (file.name, file.seen)).collect();
+            files = self.files()?;
+            keep(&mut files, Why::Changes, &|Found { file, .. }| before.get(&file.name).is_some_and(|seen| seen.same(&file.seen)));
+        }
+        Ok((files, waiting))
+    }
+
+    /// Count a turn for the files that wait, `waits` being what was counted
+    /// before: a file that does not wait in this turn is forgotten. The lines
+    /// to say of those that have now waited long enough, one for each reason.
+    fn overdue(&self, waits: &mut HashMap<OsString, Wait>, waiting: &[(OsString, Why)], now: Instant) -> Vec<String> {
+        let mut former = std::mem::take(waits);
+        let mut due = Vec::new();
+        for (name, why) in waiting {
+            let mut wait = former.remove(name).unwrap_or(Wait { since: now, turns: 0, said: false });
+            wait.turns = wait.turns.saturating_add(1);
+            let waited = now.duration_since(wait.since);
+            if !wait.said && wait.turns >= WAITS_TURNS && waited >= WAITS {
+                wait.said = true;
+                due.push((name, *why, waited));
+            }
+            waits.insert(name.clone(), wait);
+        }
+        let line = |why: Why| {
+            let files: Vec<_> = due.iter().filter(|(_, its, _)| *its == why).collect();
+            let first = files.first()?.0;
+            let why = match &self.ready {
+                Some(ready) if why == Why::NoReady => format!("its ready file {:?} is not there", ready.of_file(first)),
+                _ => "it changes each time it is looked at".into(),
+            };
+            // what each of them has waited at least
+            let minutes = files.iter().map(|(_, _, waited)| waited.as_secs() / 60).min()?;
+            Some(match files[..] {
+                [_] => format!("{first:?} has waited for {minutes} minutes: {why}"),
+                _ => {
+                    let names: Vec<String> = files.iter().take(2).map(|(name, ..)| format!("{name:?}")).collect();
+                    format!("{} files have waited for {minutes} minutes, as {}: {why}", files.len(), names.join(", "))
+                }
+            })
+        };
+        [Why::NoReady, Why::Changes].into_iter().filter_map(line).collect()
+    }
+
+    /// Whether the file and its ready file can be put away, for what the folder
+    /// says of it beforehand: one published and not moved holds back the next.
+    fn movable(&self, found: &Found) -> Result<(), String> {
+        for (what, file) in [("it", Some(&found.file)), ("its ready file", found.ready.as_ref())] {
+            let Some(file) = file else { continue };
+            if self.folder.owner_moves(&file.name).map_err(|e| format!("{what} cannot be looked at: {e}"))? {
+                return Err(format!(
+                    "{what} belongs to another user, and the folder's sticky bit lets only its owner move it: it is not taken"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// What a file holds, when it stands as it was listed from its open to its
+    /// last byte. None: something of it changed, and it is for a later turn.
+    fn read(&self, file: &Listed) -> io::Result<Option<Vec<u8>>> {
+        let (reader, seen) = match self.folder.open(&file.name) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            opened => opened?,
+        };
+        if !seen.untouched(&file.seen) {
+            return Ok(None);
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(seen.size).unwrap_or(0));
+        // one byte more than it had says that it grew
+        reader.take(seen.size + 1).read_to_end(&mut bytes)?;
+        let after = self.folder.look(At::top(&file.name))?;
+        let whole = bytes.len() as u64 == seen.size && after.is_some_and(|after| after.untouched(&seen));
+        Ok(whole.then_some(bytes))
+    }
+
+    /// Where a file goes: the folder of those that cannot be published when
+    /// `why` says so, else where `AFTER` says. None: it is removed.
+    fn goes_to(&self, why: Option<&str>) -> Option<&str> {
+        if why.is_some() { Some(&self.failed) } else { self.after.as_deref() }
+    }
+
+    /// Put away the file of a take, its ready file first. What has one of the
+    /// two names and is not what was listed is for a later turn: it came
+    /// since. Done again after a stop, it ends what was begun (`again`).
+    fn put_away(&self, take: &Take, again: bool, say: &dyn Fn(String)) -> Result<(), String> {
+        let Take { found: Found { file, ready }, why, read } = take;
+        if let Some(ready) = ready {
+            let own = file.aside("ready");
+            let removed = match self.set_aside(ready, &own, |_| Ok(!again)) {
+                Ok(false) => Ok(()),
+                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
+                // the one that was listed, or one that a newer one followed
+                _ => self.folder.remove(At::top(&own)),
+            };
+            removed.map_err(|e| format!("its ready file cannot be removed: {e}"))?;
+        }
+        let own = file.aside("gone");
+        // whether a file holds what was read of this one
+        let holds = |now: Listed| match read {
+            Some(read) => Ok(self.read(&now)?.is_some_and(|bytes| digest(&bytes) == *read)),
+            None => Ok(false),
+        };
+        let into = match self.set_aside(file, &own, holds) {
+            Ok(true) => self.goes_to(why.as_deref()),
+            Ok(false) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                say(format!(
+                    "{:?} was written again while it was put away, and then once more: the first of these two goes to {:?}",
+                    file.name, self.failed
+                ));
+                Some(self.failed.as_str())
+            }
+            Err(e) => return Err(format!("it cannot be put away: {e}")),
+        };
+        let put = match into {
+            Some(into) => self.move_into(&own, &file.name, into),
+            None => self.folder.remove(At::top(&own)).map_err(|e| format!("it cannot be removed: {e}")),
+        };
+        put.map_err(|why| format!("{why}; it is {own:?} until then"))
+    }
+
+    /// Take the name from a file that was listed: it stands under `aside`
+    /// then. False: it is in the folder no more. What took its place before
+    /// the rename has its name back, and when that is taken again the error is
+    /// `AlreadyExists`. `is_it` is asked of a file where what the folder says
+    /// of it leaves a doubt.
+    fn set_aside(&self, file: &Listed, aside: &OsStr, is_it: impl Fn(Listed) -> io::Result<bool>) -> io::Result<bool> {
+        type Compared = fn(&Seen, &Seen) -> bool;
+        let ours = |name: &OsStr, sure: Compared, may_be: Compared| -> io::Result<bool> {
+            Ok(match self.folder.look(At::top(name))? {
+                Some(seen) if sure(&seen, &file.seen) => true,
+                Some(seen) if may_be(&seen, &file.seen) => is_it(Listed { name: name.into(), seen })?,
+                _ => false,
+            })
+        };
+        let (name, own) = (At::top(&file.name), At::top(aside));
+        // a stop may have left one there
+        if self.folder.look(own)?.is_none() {
+            // with another last change it has other rights, or it was written
+            // again in place and given its time back
+            if !ours(&file.name, Seen::untouched, Seen::same)? {
+                // a folder that is away has no file, and says nothing of it
+                return self.folder.list(&|_| false).map(|_| false);
+            }
+            self.folder.rename(name, own)?;
+        }
+        // the rename is a change, and where a file is numbered by its name it
+        // gives another number
+        if ours(aside, Seen::same, Seen::alike)? {
+            return Ok(true);
+        }
+        self.folder.rename_new(own, name).map(|()| false)
+    }
+
+    /// Move `own` into a folder of this one, under `name`, or, when that is
+    /// taken, under the name and the time in milliseconds.
+    fn move_into(&self, own: &OsStr, name: &OsStr, into: &str) -> Result<(), String> {
+        let cannot = |e: io::Error| {
+            if e.raw_os_error() == Some(libc::EXDEV) {
+                on_another_file_system(into)
+            } else {
+                format!("it cannot be moved to {into:?}: {e}")
+            }
+        };
+        let into_name = OsStr::new(into);
+        self.folder.make_folder(into_name).map_err(cannot)?;
+        let mut target = name.to_os_string();
+        let mut time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        loop {
+            match self.folder.rename_new(At::top(own), At(Some(into_name), &target)) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    target = stamped(name, time);
+                    time += 1;
+                }
+                moved => return moved.map_err(cannot),
+            }
+        }
+    }
+}
+
+/// `<name>.<time>`, the name cut when the two pass what a name may be.
+fn stamped(name: &OsStr, time: u128) -> OsString {
+    let time = format!(".{time}");
+    let mut bytes = name.as_bytes().to_vec();
+    let mut kept = bytes.len().min(255 - time.len());
+    // not inside a character
+    while kept > 0 && kept < bytes.len() && bytes[kept] & 0xC0 == 0x80 {
+        kept -= 1;
+    }
+    bytes.truncate(kept);
+    bytes.extend(time.into_bytes());
+    OsString::from_vec(bytes)
+}
+
+/// A regular file, as a listing of its folder said it.
+#[derive(Clone)]
+struct Listed {
+    name: OsString,
+    seen: Seen,
+}
+
+impl Listed {
+    /// Of its name, its time, its size and its last change: another one for a
+    /// file put back by someone, the same for one read again after a stop.
+    fn digest(&self) -> String {
+        let Seen { modified, size, changed, .. } = self.seen;
+        let mut said = self.name.as_bytes().to_vec();
+        said.extend(format!("\0{modified}\0{size}\0{changed}").into_bytes());
+        digest(&said)
+    }
+
+    /// The name it has, or its ready file, once it is set aside.
+    fn aside(&self, what: &str) -> OsString {
+        format!("{OWN}{}.{what}", &self.digest()[..16]).into()
+    }
+
+    /// The id of its message.
+    fn id(&self, place: &str) -> String {
+        format!("file:{place}:{}", self.digest())
+    }
+
+    /// As it is kept among the offsets. A name that is not UTF-8 is the list
+    /// of its bytes.
+    fn kept(&self) -> Value {
+        let name = self.name.to_str().map_or_else(|| json!(self.name.as_bytes()), Value::from);
+        json!({"name": name, "modified": self.seen.modified, "size": self.seen.size, "changed": self.seen.changed})
+    }
+
+    fn of(kept: &Value) -> Option<Listed> {
+        let name = match &kept["name"] {
+            Value::String(name) => name.into(),
+            bytes => OsString::from_vec(serde_json::from_value(bytes.clone()).ok()?),
+        };
+        let (modified, size, changed) = (kept["modified"].as_i64()?, kept["size"].as_u64()?, kept["changed"].as_i64()?);
+        Some(Listed { name, seen: Seen { entry: Entry::File, size, modified, changed, ino: 0 } })
+    }
+}
+
+/// A file that the pattern takes, and its ready file when it is there.
+#[derive(Clone)]
+struct Found {
+    file: Listed,
+    ready: Option<Listed>,
+}
+
+/// A file to put away: the bus has it, or it cannot be published, and why.
+struct Take {
+    found: Found,
+    why: Option<String>,
+    /// The digest of what was read of it. None: it was not read, or a stop
+    /// came since.
+    read: Option<String>,
+}
+
+/// What reading a file and publishing it came to.
+#[derive(Debug, PartialEq)]
+enum Taken {
+    /// The bus has it.
+    Stored,
+    /// It cannot be published, and why.
+    Cannot(String),
+    /// It is not the file that was seen: it is for a later turn.
+    Changed,
+    /// The unit is to stop, and the bus has not taken it.
+    Stopped,
+}
+
+/// The unit at work.
+struct Poll<'a> {
+    ctx: &'a Ctx,
+    js: bus::JetStream,
+    settings: Settings,
+    subject: String,
+    /// The offsets, whose `key` holds the take under way, or nothing.
+    kept: Option<bus::Kv>,
+    key: String,
+    /// The take that the key holds is over.
+    over: bool,
+    /// The files that wait in the turn under way.
+    waiting: Vec<(OsString, Why)>,
+    /// What was counted of them, which a restart begins anew.
+    waits: HashMap<OsString, Wait>,
+}
+
+impl<'a> Poll<'a> {
+    fn open(ctx: &'a Ctx) -> Result<Poll<'a>, String> {
+        Ok(Poll {
+            ctx,
+            js: ctx.jetstream()?,
+            settings: Settings::of(&ctx.config)?,
+            subject: ctx.subject(&ctx.config.need("SUBJECT")?)?,
+            kept: None,
+            key: format!("file.{}", key_token(&ctx.place)),
+            over: false,
+            waiting: Vec::new(),
+            waits: HashMap::new(),
+        })
+    }
+
+    fn failed(&self, why: String) {
+        eprintln!("[{}] {why}", self.ctx.name);
+        self.ctx.failed(&self.subject, why);
+    }
+
+    fn store(&mut self) -> Result<&bus::Kv, String> {
+        if self.kept.is_none() {
+            self.kept = Some(open_offset_store(&self.js)?);
+        }
+        Ok(self.kept.as_ref().expect("opened above"))
+    }
+
+    /// Read a file and publish it. `read` is the digest of what was read, if
+    /// it was.
+    fn publish(&self, file: &Listed, read: &mut Option<String>) -> Result<Taken, String> {
+        let Some(name) = file.name.to_str() else {
+            return Ok(Taken::Cannot("its name is not UTF-8".into()));
+        };
+        let envelope = Envelope { id: Some(file.id(&self.ctx.place)), ..Envelope::default() };
+        let room = self.js.room(&envelope);
+        let too_large = |bytes: u64| Taken::Cannot(format!("more than a message of the bus takes: {bytes} bytes, {room} at most"));
+        if file.seen.size > room as u64 {
+            return Ok(too_large(file.seen.size));
+        }
+        let Some(bytes) = self.settings.read(file).map_err(|e| format!("it cannot be read: {e}"))? else {
+            return Ok(Taken::Changed);
+        };
+        *read = Some(digest(&bytes));
+        let body = match self.settings.way.body_of(&bytes) {
+            Ok(body) => body,
+            Err(why) => return Ok(Taken::Cannot(why)),
+        };
+        let message = folder::event(name, file.seen, &body);
+        if !self.js.fits(message.len(), &envelope) {
+            return Ok(too_large(message.len() as u64));
+        }
+        let pause = Duration::from_millis(500);
+        Ok(match publish_waiting(self.ctx, &self.js, &self.subject, &message, &envelope, pause, false) {
+            Through::Stored => Taken::Stored,
+            Through::Refused(why) => Taken::Cannot(format!("publish to {}: {why}", self.subject)),
+            Through::Stopped(_) => Taken::Stopped,
+        })
+    }
+
+    /// Write a take among the offsets, however long the bus is away: from
+    /// here on the file is only put away, by this turn or by the next. False:
+    /// the unit is to stop.
+    fn mark(&mut self, take: &Take) -> bool {
+        let mut record = take.found.file.kept();
+        record["folder"] = self.settings.path.as_str().into();
+        record["ready"] = take.found.ready.as_ref().map(Listed::kept).into();
+        record["why"] = take.why.as_deref().into();
+        let (key, record) = (self.key.clone(), record.to_string());
+        self.over = false;
+        let (mut pause, mut waits) = (Duration::from_millis(500), false);
+        while let Err(why) = self.store().and_then(|kept| kept.put(&key, &record)) {
+            if !std::mem::replace(&mut waits, true) {
+                let why = format!("that {:?} is taken cannot be written: {why}; it is tried again until the bus takes it", take.found.file.name);
+                eprintln!("[{}] {why}", self.ctx.name);
+                self.ctx.host.trouble(&self.ctx.name, "take", Some(&why));
+            }
+            if !self.ctx.pause(pause) {
+                return false;
+            }
+            pause = (pause * 2).min(Duration::from_secs(30));
+        }
+        if waits {
+            self.ctx.host.trouble(&self.ctx.name, "take", None);
+        }
+        true
+    }
+
+    /// Put away the file of a take. An error: it is not, and no other file is
+    /// taken before it is, as the key has room for one take.
+    fn put_away(&mut self, take: &Take, again: bool) -> Result<(), String> {
+        self.settings.put_away(take, again, &|why| self.failed(why)).map_err(|stays| match &take.why {
+            None => format!("{:?} is published, and {stays}. The other files wait until it can", take.found.file.name),
+            Some(why) => format!("{:?} cannot be published ({why}), and {stays}. The other files wait until it can", take.found.file.name),
+        })?;
+        self.over = true;
+        Ok(())
+    }
+
+    /// End the take that the key holds, which a stop or a failure left.
+    fn finish(&mut self) -> Result<(), String> {
+        let key = self.key.clone();
+        let cannot = |why: String| format!("which file was taken last cannot be read: {why}");
+        let kept = self.store().map_err(cannot)?.get(&key).map_err(cannot)?;
+        let Some(record) = kept.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else { return Ok(()) };
+        let Some(file) = Listed::of(&record) else { return Ok(()) };
+        let former = record["folder"].as_str().unwrap_or_default();
+        if !self.settings.folder.is_at(former) {
+            self.failed(format!(
+                "{name:?} of the folder {former:?} was taken, and whether it was put away is not known: the unit reads {} now. \
+                 If it was not, it is {:?} in the former folder, or still {name:?}",
+                self.settings.path,
+                file.aside("gone"),
+                name = file.name
+            ));
+            self.over = true;
+            return Ok(());
+        }
+        let found = Found { file, ready: Listed::of(&record["ready"]) };
+        self.put_away(&Take { found, why: record["why"].as_str().map(String::from), read: None }, true)
+    }
+
+    /// Take one file. An error ends the turn; Ok(false) when the unit is to
+    /// stop.
+    fn take(&mut self, found: Found) -> Result<bool, String> {
+        let name = &found.file.name;
+        let mut read = None;
+        let why = match self.settings.movable(&found).and_then(|()| self.publish(&found.file, &mut read)) {
+            Ok(Taken::Stored) => None,
+            Ok(Taken::Cannot(why)) => {
+                self.failed(format!("{name:?} goes to {:?}: {why}", self.settings.failed));
+                Some(why)
+            }
+            Ok(Taken::Changed) => {
+                self.waiting.push((found.file.name, Why::Changes));
+                return Ok(true);
+            }
+            Ok(Taken::Stopped) => return Ok(false),
+            Err(why) => {
+                // this one alone: the others may be taken
+                self.failed(format!("{name:?}: {why}"));
+                return Ok(true);
+            }
+        };
+        let take = Take { found, why, read };
+        if !self.mark(&take) {
+            return Ok(false);
+        }
+        self.put_away(&take, false)?;
+        Ok(true)
+    }
+
+    /// One turn. False when the unit is to stop.
+    fn turn(&mut self) -> bool {
+        let goes_on = self.take_all().unwrap_or_else(|why| {
+            self.failed(why);
+            true
+        });
+        // a file put back from here on is a new one
+        if self.over {
+            let key = self.key.clone();
+            match self.store().and_then(|kept| kept.delete(&key)) {
+                Ok(()) => self.over = false,
+                Err(why) => self.failed(format!("that every file taken is put away cannot be written: {why}")),
+            }
+        }
+        goes_on
+    }
+
+    fn take_all(&mut self) -> Result<bool, String> {
+        self.settings.cannot_move()?;
+        self.finish()?;
+        let ctx = self.ctx;
+        let (whole, waiting) = self.settings.whole_files(|settle| ctx.pause(settle))?;
+        self.waiting = waiting;
+        for found in whole {
+            if !self.ctx.alive() || !self.take(found)? {
+                return Ok(false);
+            }
+        }
+        // a turn that the unit's stop cut says nothing and counts nothing
+        if !self.ctx.alive() {
+            return Ok(false);
+        }
+        for line in self.settings.overdue(&mut self.waits, &self.waiting, Instant::now()) {
+            self.failed(line);
+        }
+        Ok(true)
+    }
+}
+
+impl Driver for FilePoll {
+    fn kind(&self) -> &'static str {
+        "source:poll"
+    }
+    fn about(&self) -> &'static str {
+        "Takes the files of a folder every INTERVAL_SECS, publishes each once as {name, size, modified, body}, and moves or removes it. A file is taken once it is whole; one that cannot be published goes to the FAILED folder; a link is not followed."
+    }
+    fn settings(&self) -> &'static [Setting] {
+        FILE_POLL
+    }
+    fn probe(&self, ctx: &Ctx) -> Result<String, String> {
+        let settings = Settings::of(&ctx.config)?;
+        let files = settings.files()?;
+        let first: Vec<String> = files.iter().take(3).map(|found| format!("{:?}", found.file.name)).collect();
+        let mut said = format!("{} files of the folder match {:?}", files.len(), settings.pattern);
+        if !first.is_empty() {
+            said = format!("{said}: {}", first.join(", "));
+        }
+        writable(settings.folder.as_ref())?;
+        settings.cannot_move()?;
+        Ok(format!("{said} · the folder can be written"))
+    }
+    fn run(&self, ctx: &Ctx) -> Result<(), String> {
+        let interval = ctx.config.whole("INTERVAL_SECS")?;
+        let mut poll = Poll::open(ctx)?;
+        poll.settings.cannot_move()?;
+        let Settings { path, pattern, .. } = &poll.settings;
+        eprintln!("[{}] taking {pattern:?} of {path} every {interval}s -> {}", ctx.name, poll.subject);
+        let js = poll.js.clone();
+        let mut schedule = Schedule::open(ctx, &js, interval, First::AtOnce);
+        while let Some(due) = schedule.wait() {
+            if !poll.turn() {
+                break;
+            }
+            schedule.done(due);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::process::Child;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use vejas_connector::{Host, HopEvent};
+
+    use super::*;
+    use crate::connectors::folder::tests::{Meddled, Temp};
+    use crate::flows::hold::tests::{nats_server, nats_server_at};
+
+    fn settings(folder: &Temp, more: Value) -> Settings {
+        Settings::of(&config("file-poll", folder, more)).unwrap()
+    }
+
+    /// A manifest's settings, read against the driver's table.
+    pub(crate) fn config(driver: &str, folder: &Temp, more: Value) -> Config {
+        let mut given = json!({"URL": folder.url(), "SUBJECT": "in", "BODY": "text"});
+        if driver == "file-poll" {
+            given["AFTER"] = "done".into();
+        }
+        let given = given.as_object_mut().unwrap();
+        given.extend(more.as_object().unwrap().clone());
+        let table = crate::connectors::driver_for(driver).unwrap().settings();
+        vejas_connector::settings::read(driver, table, given.clone(), &Default::default()).unwrap()
+    }
+
+    fn names(files: &[Found]) -> Vec<&str> {
+        files.iter().map(|found| found.file.name.to_str().unwrap()).collect()
+    }
+
+    /// Say when a file was last written.
+    fn written_at(folder: &Temp, name: &str, secs: u64) {
+        let file = std::fs::OpenOptions::new().write(true).open(folder.0.join(name)).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+    }
+
+    #[test]
+    fn a_pattern_takes_names_with_stars_and_question_marks() {
+        for (pattern, name) in [
+            ("*", "a"), ("*.csv", "a.csv"), ("*.csv", "a.b.csv"), ("a?c", "abc"), ("a?c", "aéc"), ("*a*b", "xxaxxab"),
+            ("orders-*", "orders-"), (".*", ".hidden"), (".a?", ".ab"), ("a b*", "a b\n'\"c"),
+        ] {
+            assert!(matches(pattern, name), "{pattern} {name:?}");
+        }
+        for (pattern, name) in [
+            ("*.csv", "a.csvx"), ("*.csv", "a.CSV"), ("a?c", "ac"), ("*", ".hidden"), ("?hidden", ".hidden"), ("*a*b", "aba"), ("", "a"),
+        ] {
+            assert!(!matches(pattern, name), "{pattern} {name:?}");
+        }
+    }
+
+    #[test]
+    fn the_regular_files_are_taken_the_oldest_first() {
+        let (folder, outside) = (Temp::new(), Temp::new());
+        for (name, at) in [("b", 100), ("a", 200), ("c", 100), (".x.part", 1), ("d.txt", 300)] {
+            folder.write(name, name);
+            written_at(&folder, name, at);
+        }
+        std::fs::create_dir(folder.0.join("sub")).unwrap();
+        outside.write("secret", "secret");
+        std::os::unix::fs::symlink(outside.0.join("secret"), folder.0.join("link")).unwrap();
+        assert_eq!(names(&settings(&folder, json!({})).files().unwrap()), ["b", "c", "a", "d.txt"]);
+        assert_eq!(names(&settings(&folder, json!({"PATTERN": "*.txt"})).files().unwrap()), ["d.txt"]);
+        let gone = Settings::of(&config("file-poll", &folder, json!({"URL": "file:///vejas-no-such-folder"}))).unwrap();
+        assert!(gone.files().map(drop).unwrap_err().contains("/vejas-no-such-folder cannot be read"));
+        // the files the two drivers make for themselves are nobody's
+        folder.write(".vejas-0123456789abcdef.part", "half");
+        assert_eq!(names(&settings(&folder, json!({"PATTERN": ".*"})).files().unwrap()), [".x.part"]);
+    }
+
+    #[test]
+    fn a_setting_that_takes_nothing_or_does_nothing_is_refused() {
+        let folder = Temp::new();
+        let refused = |more: Value| Settings::of(&config("file-poll", &folder, more)).err().unwrap_or_default();
+        for pattern in ["", "sub/*.csv", "/"] {
+            let says = format!("PATTERN is what the names of the files look like, as \"*.csv\", with no folder in it: {pattern:?} takes none");
+            assert_eq!(refused(json!({"PATTERN": pattern})), says);
+        }
+        // the default written out is written
+        for secs in [0, 10, 30] {
+            let says = "READY says when a file is whole, and SETTLE_SECS has no effect then: write one of the two";
+            assert_eq!(refused(json!({"READY": "{name}.ok", "SETTLE_SECS": secs})), says);
+        }
+        let settle = |more: Value| settings(&folder, more).settle.as_secs();
+        assert_eq!((settle(json!({})), settle(json!({"SETTLE_SECS": 3, "READY": ""}))), (10, 3));
+        assert!(settings(&folder, json!({"READY": "{name}.ok"})).ready.is_some());
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_looked_at_fails_the_listing() {
+        let folder = Temp::new();
+        folder.write("a", "a");
+        folder.rights(0o400);
+        let listed = settings(&folder, json!({})).files().map(|files| files.len());
+        let entered = std::fs::metadata(folder.0.join("a")).is_ok();
+        folder.rights(0o700);
+        if entered {
+            eprintln!("skipped: this user enters every folder");
+            return;
+        }
+        let why = listed.unwrap_err();
+        assert!(why.contains("cannot be read: \"a\": Permission denied"), "{why}");
+    }
+
+    #[test]
+    fn a_file_is_taken_once_it_is_whole() {
+        let folder = Temp::new();
+        folder.write("done-writing", "1");
+        folder.write("still-writing", "1");
+        let settle = settings(&folder, json!({"SETTLE_SECS": 5}));
+        let (files, mut waiting) = settle
+            .whole_files(|waited| {
+                assert_eq!(waited, Duration::from_secs(5));
+                let mut file = std::fs::OpenOptions::new().append(true).open(folder.0.join("still-writing")).unwrap();
+                file.write_all(b"2").unwrap();
+                folder.write("late", "1");
+                true
+            })
+            .unwrap();
+        assert_eq!(names(&files), ["done-writing"]);
+        // the one written to and the one that came since wait
+        waiting.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(waiting, [("late".into(), Why::Changes), ("still-writing".into(), Why::Changes)]);
+        // the time alone says that it was written to
+        let (files, _) = settle.whole_files(|_| { written_at(&folder, "done-writing", 7); true }).unwrap();
+        assert!(!names(&files).contains(&"done-writing"), "{:?}", names(&files));
+        // another file of the same size and the same time has its own wait
+        let (files, _) = settle.whole_files(|_| { folder.again("late", "2", false); true }).unwrap();
+        assert_eq!(names(&files), ["done-writing", "still-writing"]);
+        let (files, waiting) = settle.whole_files(|_| false).unwrap();
+        assert!(files.is_empty() && waiting.is_empty());
+        let at_once = settings(&folder, json!({"SETTLE_SECS": 0}));
+        assert_eq!(at_once.whole_files(|_| panic!("no wait")).unwrap().0.len(), 3);
+    }
+
+    #[test]
+    fn a_ready_file_says_that_its_file_is_whole() {
+        let folder = Temp::new();
+        for name in ["a", "b", "a.done", "c.done", "c.done.done", ".done"] {
+            folder.write(name, "x");
+        }
+        let ready = settings(&folder, json!({"READY": "{name}.done", "PATTERN": "*"}));
+        // a name of that form is never a file, whatever else is there
+        let (files, waiting) = ready.whole_files(|_| panic!("no wait")).unwrap();
+        assert_eq!(names(&files), ["a"]);
+        assert_eq!(waiting, [("b".into(), Why::NoReady)]);
+        assert_eq!(files[0].ready.as_ref().unwrap().name, "a.done");
+        assert!(Ready::of("ok-{name}").is_ok());
+        for written in ["{name}", "done", "{name}.{name}", "x/{name}"] {
+            assert!(Ready::of(written).unwrap_err().contains("{name}"), "{written}");
+        }
+    }
+
+    fn waiting(why: Why, names: &[&str]) -> Vec<(OsString, Why)> {
+        names.iter().map(|name| (name.into(), why)).collect()
+    }
+
+    #[test]
+    fn a_file_that_has_waited_long_is_said_once() {
+        let folder = Temp::new();
+        let settings = settings(&folder, json!({"READY": "{name}.ok"}));
+        let (start, minutes) = (Instant::now(), |n: u64| Duration::from_secs(60 * n));
+        let (mut waits, a) = (HashMap::new(), waiting(Why::NoReady, &["a"]));
+        let mut turn = |files: &[(OsString, Why)], at: Duration| settings.overdue(&mut waits, files, start + at);
+        let line = |minutes: u64| vec![format!("\"a\" has waited for {minutes} minutes: its ready file \"a.ok\" is not there")];
+        let nothing = Vec::<String>::new();
+        // ten minutes, and two turns
+        assert_eq!(turn(&a, minutes(0)), nothing);
+        assert_eq!(turn(&a, minutes(10)), nothing);
+        assert_eq!(turn(&a, minutes(10)), line(10));
+        assert_eq!(turn(&a, minutes(30)), nothing);
+        // it left or was taken, and one of its name is there again
+        assert_eq!(turn(&[], minutes(31)), nothing);
+        assert_eq!(turn(&a, minutes(32)), nothing);
+        assert_eq!(turn(&a, minutes(33)), nothing);
+        // three turns, and not yet ten minutes
+        assert_eq!(turn(&a, minutes(42) - Duration::from_secs(1)), nothing);
+        // the time said is what it has waited
+        assert_eq!(turn(&a, minutes(57)), line(25));
+    }
+
+    #[test]
+    fn many_files_that_wait_make_one_line_for_each_reason() {
+        let folder = Temp::new();
+        let settings = settings(&folder, json!({"READY": "ok-{name}"}));
+        let (start, later) = (Instant::now(), Duration::from_secs(660));
+        let mut waits = HashMap::new();
+        let mut files = waiting(Why::NoReady, &["b"]);
+        assert!(settings.overdue(&mut waits, &files, start).is_empty());
+        files.extend(waiting(Why::NoReady, &["a", "c"]));
+        files.extend(waiting(Why::Changes, &["d"]));
+        assert!(settings.overdue(&mut waits, &files, start + Duration::from_secs(60)).is_empty());
+        assert!(settings.overdue(&mut waits, &files[1..], start + later).is_empty());
+        // `b` was away for a turn, and the others have their three
+        assert_eq!(
+            settings.overdue(&mut waits, &files, start + later),
+            [
+                "2 files have waited for 10 minutes, as \"a\", \"c\": its ready file \"ok-a\" is not there",
+                "\"d\" has waited for 10 minutes: it changes each time it is looked at",
+            ]
+        );
+        let mut waits = HashMap::new();
+        let files = waiting(Why::Changes, &["a", "b", "c"]);
+        // `a` has waited longer than the others: the time said is true of all
+        let after = |secs: u64| start + Duration::from_secs(secs);
+        assert!(settings.overdue(&mut waits, &files[..1], start).is_empty());
+        assert!(settings.overdue(&mut waits, &files, after(60)).is_empty());
+        assert!(settings.overdue(&mut waits, &files, after(120)).is_empty());
+        assert_eq!(
+            settings.overdue(&mut waits, &files, after(960)),
+            ["3 files have waited for 15 minutes, as \"a\", \"b\": it changes each time it is looked at"]
+        );
+    }
+
+    /// Put away the file `a` as it is listed now, and all that is said.
+    fn put_away(settings: &Settings, why: Option<&str>) -> (Result<(), String>, Vec<String>) {
+        let found = settings.files().unwrap().into_iter().find(|found| found.file.name == "a").unwrap();
+        end(settings, &Take { found, why: why.map(String::from), read: None }, false)
+    }
+
+    fn end(settings: &Settings, take: &Take, again: bool) -> (Result<(), String>, Vec<String>) {
+        let said = std::cell::RefCell::new(Vec::new());
+        let ended = settings.put_away(take, again, &|why| said.borrow_mut().push(why));
+        (ended, said.into_inner())
+    }
+
+    #[test]
+    fn a_file_is_moved_or_removed_and_takes_no_name_that_is_there() {
+        let folder = Temp::new();
+        let done = settings(&folder, json!({}));
+        for content in ["1", "2", "3"] {
+            folder.write("a", content);
+            assert_eq!(put_away(&done, None), (Ok(()), vec![]));
+        }
+        assert_eq!(folder.names(), ["done"]);
+        let moved = folder.all();
+        assert!(moved.len() == 3 && moved[0] == "done/a=1", "{moved:?}");
+        for (at, name) in moved.iter().enumerate().skip(1) {
+            let (time, content) = name.strip_prefix("done/a.").and_then(|name| name.split_once('=')).unwrap();
+            assert!(time.parse::<u64>().is_ok() && content == ["1", "2", "3"][at], "{moved:?}");
+        }
+        folder.write("a", "4");
+        assert_eq!(put_away(&done, Some("no utf-8")), (Ok(()), vec![]));
+        assert_eq!(folder.names(), ["done", "failed"]);
+        folder.write("a", "5");
+        assert_eq!(put_away(&settings(&folder, json!({"AFTER": "delete"})), None), (Ok(()), vec![]));
+        let all = folder.all();
+        assert_eq!((all.len(), all[3].as_str()), (4, "failed/a=4"));
+        let long = "é".repeat(127);
+        let cut = stamped(OsStr::new(&long), 1_798_798_500_123);
+        assert!(cut.len() <= 255 && cut.to_str().unwrap().ends_with(".1798798500123"), "{cut:?}");
+        for (setting, value) in [
+            ("AFTER", "a/b"), ("AFTER", ".."), ("FAILED", "/tmp"), ("FAILED", ""),
+            ("AFTER", "keep"), ("FAILED", "delete"), ("AFTER", "failed"),
+        ] {
+            let why = Settings::of(&config("file-poll", &folder, json!({ setting: value }))).map(drop).unwrap_err();
+            assert!(why.starts_with(setting), "{why}");
+        }
+    }
+
+    #[test]
+    fn what_is_no_folder_takes_no_file() {
+        let folder = Temp::new();
+        folder.write("failed", "a file");
+        let why = settings(&folder, json!({})).cannot_move().unwrap_err();
+        assert!(why.starts_with("no file can be moved to \"failed\": \"failed\" is no folder"), "{why}");
+        std::fs::remove_file(folder.0.join("failed")).unwrap();
+        settings(&folder, json!({})).cannot_move().unwrap();
+    }
+
+    /// A take as the next turn reads it among the offsets.
+    fn recorded(take: &Take) -> Take {
+        let read = |listed: &Listed| Listed::of(&listed.kept()).unwrap();
+        let Found { file, ready } = &take.found;
+        Take { found: Found { file: read(file), ready: ready.as_ref().map(read) }, why: take.why.clone(), read: None }
+    }
+
+    /// What a partner does between two steps of a put-away, each once: before
+    /// the operation on that name.
+    type Partner = (&'static str, &'static str, fn(&Temp));
+
+    /// Play one put-away of `a` with what `partner` does, stopped before its
+    /// operation number `stop`, then ended by the next turn: whether the stop
+    /// came, the partner's acts that did, and all that was said.
+    fn played(folder: &Arc<Temp>, more: &Value, partner: &[Partner], stop: usize) -> (bool, Vec<bool>, Vec<String>) {
+        let acts: Arc<Vec<(Partner, AtomicBool)>> = Arc::new(partner.iter().map(|act| (*act, AtomicBool::new(false))).collect());
+        let operations = Arc::new(AtomicUsize::new(0));
+        let mut at_work = settings(folder, more.clone());
+        let found = at_work.files().unwrap().remove(0);
+        let (meddled, done, theirs) = (folder.clone(), operations.clone(), acts.clone());
+        at_work.folder = Box::new(Meddled(folder.0.clone(), move |operation: &str, name: &OsStr| {
+            if done.fetch_add(1, Ordering::SeqCst) >= stop {
+                return Err(io::Error::other("the unit is killed here"));
+            }
+            let is_own = name.to_str().unwrap().strip_prefix(OWN).and_then(|own| own.split_once('.')).map(|(_, what)| what);
+            for ((before, on, act), came) in theirs.iter() {
+                if *before == operation && Some(*on) == is_own.or(name.to_str()) && !came.swap(true, Ordering::SeqCst) {
+                    act(&meddled);
+                }
+            }
+            Ok(())
+        }));
+        let take = Take { found, why: None, read: Some(digest(b"1")) };
+        let (ended, mut said) = end(&at_work, &take, false);
+        let stopped = operations.load(Ordering::SeqCst) > stop;
+        assert_eq!(ended.is_err(), stopped, "{ended:?}");
+        let (ended, again) = end(&settings(folder, more.clone()), &recorded(&take), true);
+        ended.unwrap();
+        said.extend(again);
+        (stopped, acts.iter().map(|(_, came)| came.load(Ordering::SeqCst)).collect(), said)
+    }
+
+    /// [`played`], with a stop before each operation in turn, then with none.
+    fn stopped_everywhere(more: Value, partner: &[Partner], check: impl Fn(&Temp, &[bool], &[String])) {
+        for stop in 0.. {
+            let folder = Arc::new(Temp::new());
+            folder.write("a", "1");
+            folder.write("a.ok", "1");
+            let (stopped, came, said) = played(&folder, &more, partner, stop);
+            check(&folder, &came, &said);
+            if !stopped {
+                assert!(stop > 3 && came.iter().all(|came| *came), "{stop} {came:?}");
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn a_put_away_that_is_stopped_is_ended_by_the_next_turn() {
+        for (after, left) in [("done", vec!["done/a=1"]), ("delete", vec![])] {
+            let more = json!({"AFTER": after, "READY": "{name}.ok"});
+            stopped_everywhere(more, &[], |folder, _, said| {
+                assert_eq!((folder.all(), said.len()), (left.iter().map(|name| name.to_string()).collect(), 0));
+            });
+        }
+    }
+
+    #[test]
+    fn a_file_that_takes_the_name_while_the_former_is_put_away_stays() {
+        for after in ["done", "delete"] {
+            let more = json!({"AFTER": after, "PATTERN": "a"});
+            let first = if after == "done" { vec!["a.ok=1", "done/a=1"] } else { vec!["a.ok=1"] };
+            let again: Partner = ("rename", "a", |folder| folder.put("a", "2"));
+            stopped_everywhere(more.clone(), &[again], |folder, came, said| {
+                let left = if came[0] { vec!["a=2", "a.ok=1"] } else { first.clone() };
+                assert_eq!((folder.all(), said.len()), (left.iter().map(|name| name.to_string()).collect(), 0));
+            });
+            // and once more: what came between is told, and where it is
+            let once_more: Partner = ("rename_new", "gone", |folder| {
+                if folder.read("a").is_none() && folder.read("done/a").is_none() {
+                    folder.put("a", "3");
+                }
+            });
+            stopped_everywhere(more, &[again, once_more], |folder, came, said| {
+                let left = match came {
+                    [true, true] => vec!["a=3", "a.ok=1", "failed/a=2"],
+                    [true, false] => vec!["a=2", "a.ok=1"],
+                    _ => first.clone(),
+                };
+                assert_eq!(folder.all(), left);
+                assert_eq!(said.is_empty(), came != [true, true], "{said:?}");
+                assert!(said.iter().all(|why| why.contains("\"a\" was written again") && why.contains("\"failed\"")), "{said:?}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_ready_file_that_came_since_is_that_of_the_next_file() {
+        // the partner writes the next file and its ready file while the first is published
+        let folder = Arc::new(Temp::new());
+        let more = json!({"READY": "{name}.ok"});
+        let at_work = settings(&folder, more.clone());
+        folder.write("a", "1");
+        folder.write("a.ok", "1");
+        let found = at_work.files().unwrap().remove(0);
+        folder.put("a", "2");
+        folder.put("a.ok", "2");
+        assert_eq!(end(&at_work, &Take { found, why: None, read: None }, false), (Ok(()), vec![]));
+        assert_eq!(folder.all(), ["a=2", "a.ok=2"]);
+        // one that was given other rights goes with its file; after a stop it
+        // may have been put back, and is that of the next
+        for (again, left) in [(false, vec!["done/a=1"]), (true, vec!["a.ok=1", "done/a=1"])] {
+            let folder = Temp::new();
+            folder.write("a", "1");
+            folder.write("a.ok", "1");
+            let at_work = settings(&folder, more.clone());
+            let found = at_work.files().unwrap().remove(0);
+            changed(&folder, "a.ok", RIGHTS);
+            assert_eq!(end(&at_work, &Take { found, why: None, read: None }, again), (Ok(()), vec![]));
+            assert_eq!(folder.all(), left);
+        }
+        // or as the first ones are put away, once, then once more
+        let next: Partner = ("rename", "a.ok", |folder| { folder.put("a", "2"); folder.put("a.ok", "2") });
+        stopped_everywhere(more.clone(), &[next], |folder, came, said| {
+            let left = if came[0] { vec!["a=2", "a.ok=2"] } else { vec!["done/a=1"] };
+            assert_eq!((folder.all(), said.len()), (left.iter().map(|name| name.to_string()).collect(), 0));
+        });
+        let then: Partner = ("rename_new", "ready", |folder| { folder.put("a", "3"); folder.put("a.ok", "3") });
+        stopped_everywhere(more, &[next, then], |folder, came, said| {
+            let left = match came {
+                [true, true] => vec!["a=3", "a.ok=3"],
+                [true, false] => vec!["a=2", "a.ok=2"],
+                _ => vec!["done/a=1"],
+            };
+            assert_eq!((folder.all(), said.len()), (left.iter().map(|name| name.to_string()).collect(), 0));
+        });
+    }
+
+    #[test]
+    fn a_file_that_is_another_one_is_not_touched() {
+        // written at another time, or with the time of the first
+        let others: [fn(&Temp); 2] = [|folder| folder.put("a", "2"), |folder| folder.again("a", "2", false)];
+        for other in others {
+            let folder = Arc::new(Temp::new());
+            folder.write("a", "1");
+            let mut at_work = settings(&folder, json!({}));
+            let found = at_work.files().unwrap().remove(0);
+            other(&folder);
+            let operations = Arc::new(Mutex::new(Vec::new()));
+            let done = operations.clone();
+            at_work.folder = Box::new(Meddled(folder.0.clone(), move |operation: &str, _: &OsStr| {
+                done.lock().unwrap().push(operation.to_string());
+                Ok(())
+            }));
+            assert_eq!(end(&at_work, &Take { found, why: None, read: None }, false), (Ok(()), vec![]));
+            assert!(operations.lock().unwrap().iter().all(|operation| operation == "look" || operation == "list"), "{operations:?}");
+            assert_eq!(folder.all(), ["a=2"]);
+        }
+    }
+
+    /// Do `act` on a file until its last change is at another time: two
+    /// changes within one tick of the file system's clock have the same.
+    fn changed(folder: &Temp, name: &str, act: fn(&Temp, &str)) {
+        let last = || Local(folder.0.clone()).look(At::top(name)).unwrap().unwrap().changed;
+        let before = last();
+        while last() == before {
+            act(folder, name);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    const RIGHTS: fn(&Temp, &str) = |folder, name| {
+        let rights = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+        std::fs::set_permissions(folder.0.join(name), rights).unwrap();
+    };
+    /// Written again over the file that is there, with the time it had.
+    const SAME_OVER: fn(&Temp, &str) = |folder, name| folder.again(name, "1", true);
+    const OTHER_OVER: fn(&Temp, &str) = |folder, name| folder.again(name, "2", true);
+
+    /// The content says whether a file that was read, and that has another
+    /// last change, is the one that was read.
+    #[test]
+    fn a_file_with_another_last_change_is_known_by_its_content() {
+        let one = || Some(digest(b"1"));
+        for (act, read, again, left) in [
+            (RIGHTS, one(), false, "done/a=1"),
+            (SAME_OVER, one(), false, "done/a=1"),
+            (OTHER_OVER, one(), false, "a=2"),
+            // nothing was read of it, or a stop came since
+            (RIGHTS, None, false, "a=1"),
+            (RIGHTS, None, true, "a=1"),
+        ] {
+            let folder = Temp::new();
+            folder.write("a", "1");
+            let at_work = settings(&folder, json!({}));
+            let found = at_work.files().unwrap().remove(0);
+            changed(&folder, "a", act);
+            assert_eq!(end(&at_work, &Take { found, why: None, read }, again), (Ok(()), vec![]));
+            assert_eq!(folder.all(), [left]);
+        }
+    }
+
+    /// Between the last look at a file and its rename, another one of the same
+    /// size and time has its name. So has the same one, in effect, where a file
+    /// is numbered by its name.
+    #[test]
+    fn a_file_set_aside_with_another_number_is_known_by_its_content() {
+        let same: Partner = ("rename", "a", |folder| folder.again("a", "1", false));
+        let other: Partner = ("rename", "a", |folder| folder.again("a", "2", false));
+        for (partner, left) in [(same, "done/a=1"), (other, "a=2")] {
+            let folder = Arc::new(Temp::new());
+            folder.write("a", "1");
+            let (stopped, came, said) = played(&folder, &json!({}), &[partner], usize::MAX);
+            assert_eq!((stopped, came, said), (false, vec![true], vec![]));
+            assert_eq!(folder.all(), [left]);
+        }
+    }
+
+    #[test]
+    fn a_file_that_changes_while_it_is_read_is_for_a_later_turn() {
+        for (before, act) in [("open", RIGHTS), ("open", OTHER_OVER), ("look", RIGHTS), ("look", OTHER_OVER), ("nothing", RIGHTS)] {
+            let folder = Arc::new(Temp::new());
+            folder.write("a", "1");
+            let mut at_work = settings(&folder, json!({}));
+            let file = at_work.files().unwrap().remove(0).file;
+            let theirs = folder.clone();
+            at_work.folder = Box::new(Meddled(folder.0.clone(), move |operation: &str, _: &OsStr| {
+                if operation == before {
+                    changed(&theirs, "a", act);
+                }
+                Ok(())
+            }));
+            let read = (before == "nothing").then(|| b"1".to_vec());
+            assert_eq!(at_work.read(&file).unwrap(), read, "{before}");
+        }
+    }
+
+    #[test]
+    fn a_folder_that_is_away_says_nothing_of_its_files() {
+        let (base, more) = (Temp::new(), json!({"AFTER": "delete"}));
+        let folder = Temp(base.0.join("in"));
+        std::fs::create_dir(&folder.0).unwrap();
+        folder.write("a", "1");
+        let at_work = settings(&folder, more);
+        let found = at_work.files().unwrap().remove(0);
+        let take = Take { found, why: None, read: None };
+        std::fs::rename(&folder.0, base.0.join("away")).unwrap();
+        let (ended, _) = end(&at_work, &take, false);
+        assert!(ended.as_ref().is_err_and(|why| why.contains("it cannot be put away")), "{ended:?}");
+        std::fs::rename(base.0.join("away"), &folder.0).unwrap();
+        assert_eq!(end(&at_work, &take, true), (Ok(()), vec![]));
+        assert_eq!(folder.names(), Vec::<String>::new());
+        // and one whose file someone removed is done with
+        assert_eq!(end(&at_work, &take, true), (Ok(()), vec![]));
+    }
+
+    #[test]
+    fn the_id_says_the_name_the_time_the_size_and_the_last_change() {
+        let file = |name: &str, modified, size, changed| Listed { name: name.into(), seen: Seen { entry: Entry::File, size, modified, changed, ino: 5 } };
+        let id = |file: Listed| file.id("connector:in");
+        let one = id(file("a\nb é", 1, 2, 3));
+        assert!(one.starts_with("file:connector:in:") && one.len() == "file:connector:in:".len() + 32 && one.is_ascii(), "{one}");
+        assert_eq!(one, id(file("a\nb é", 1, 2, 3)));
+        for other in [file("a", 1, 2, 3), file("a\nb é", 3, 2, 3), file("a\nb é", 1, 3, 3), file("a\nb é", 1, 2, 4)] {
+            assert_ne!(one, id(other));
+        }
+        // and a name is kept as it is, one that is not UTF-8 too
+        for name in [OsStr::new("a\nb é"), OsStr::from_bytes(b"caf\xe9")] {
+            let kept = Listed { name: name.into(), seen: file("", -1, 2, 3).seen }.kept();
+            let read = Listed::of(&serde_json::from_str(&kept.to_string()).unwrap()).unwrap();
+            assert!(read.name == name && (read.seen.modified, read.seen.size, read.seen.changed) == (-1, 2, 3), "{kept}");
+        }
+        assert!(Listed::of(&Value::Null).is_none());
+    }
+
+    #[test]
+    fn the_test_says_what_the_pattern_takes_and_that_the_folder_can_be_written() {
+        let folder = Temp::new();
+        for (at, name) in ["a.csv", "b.csv", "c.csv", "d.csv", "e.txt"].into_iter().enumerate() {
+            folder.write(name, "x");
+            written_at(&folder, name, at as u64);
+        }
+        let ctx = ctx("nats://127.0.0.1:1", config("file-poll", &folder, json!({"PATTERN": "*.csv"})), Arc::new(Hops::default()));
+        let said = FilePoll.probe(&ctx).unwrap();
+        assert_eq!(said, "4 files of the folder match \"*.csv\": \"a.csv\", \"b.csv\", \"c.csv\" · the folder can be written");
+        assert_eq!(folder.names().len(), 5, "its own file is removed");
+    }
+
+    /// What a unit told its host: the subject of each hop, and its error.
+    #[derive(Default)]
+    pub(crate) struct Hops(pub Mutex<Vec<(String, Option<String>)>>);
+
+    impl Hops {
+        /// The messages published, or delivered, with no error.
+        pub(crate) fn passed(&self) -> usize {
+            self.0.lock().unwrap().iter().filter(|(_, error)| error.is_none()).count()
+        }
+
+        pub(crate) fn errors(&self) -> Vec<String> {
+            self.0.lock().unwrap().iter().filter_map(|(_, error)| error.clone()).collect()
+        }
+    }
+
+    impl Host for Hops {
+        fn observing(&self) -> bool {
+            true
+        }
+        fn hop(&self, event: HopEvent<'_>) {
+            self.0.lock().unwrap().push((event.subject.to_string(), event.error));
+        }
+    }
+
+    pub(crate) fn ctx(url: &str, config: Config, hops: Arc<Hops>) -> Ctx {
+        Ctx {
+            name: "connector:files".into(),
+            place: "connector:files".into(),
+            nats_url: url.into(),
+            stream: "VEJAS".into(),
+            subj_root: "vx".into(),
+            config,
+            running: Arc::new(AtomicBool::new(true)),
+            host: hops,
+            acts: Default::default(),
+            health: None,
+            durable_as: None,
+            load: vejas_connector::durable::Load::now(),
+        }
+    }
+
+    /// A `nats-server` of the test's own, with the runtime's stream, which
+    /// takes messages of 64 KB at most.
+    pub(crate) struct Server {
+        child: Child,
+        store: PathBuf,
+        port: u16,
+        pub url: String,
+        pub js: bus::JetStream,
+    }
+
+    impl Server {
+        /// Its configuration file, whose folder is made for it.
+        fn conf(store: &std::path::Path) -> String {
+            std::fs::create_dir_all(store).unwrap();
+            let conf = store.join("server.conf");
+            std::fs::write(&conf, "max_payload: 64KB\n").unwrap();
+            conf.to_str().unwrap().into()
+        }
+
+        pub(crate) fn start() -> Server {
+            static STARTED: AtomicUsize = AtomicUsize::new(0);
+            let nth = STARTED.fetch_add(1, Ordering::Relaxed);
+            let store = std::env::temp_dir().join(format!("vejas-files-bus-{}-{nth}", std::process::id()));
+            let (child, port) = nats_server(&store, &["-c", &Server::conf(&store)]);
+            let url = format!("nats://127.0.0.1:{port}");
+            let js = bus::connect(&url).unwrap().jetstream();
+            js.add_stream(&bus::StreamConfig::bus("VEJAS", "vx")).unwrap();
+            Server { child, store, port, url, js }
+        }
+
+        fn stop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+
+        fn again(&mut self) {
+            self.child = nats_server_at(&self.store, &self.port.to_string(), &["-c", &Server::conf(&self.store)]).0;
+        }
+
+        /// The messages of the runtime's stream, read as JSON.
+        pub(crate) fn published(&self) -> Vec<Value> {
+            let held = self.js.stream_state("VEJAS").unwrap().messages;
+            (1..=held).map(|n| serde_json::from_slice(&self.js.get_message("VEJAS", n).unwrap().data).unwrap()).collect()
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.stop();
+            let _ = std::fs::remove_dir_all(&self.store);
+        }
+    }
+
+    pub(crate) fn comes(mut what: impl FnMut() -> bool) -> bool {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !what() {
+            if Instant::now() > until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
+    /// A source at work on `folder`, and what it told its host.
+    fn source(server: &Server, folder: &Temp, more: Value) -> (Ctx, Arc<Hops>) {
+        let hops = Arc::new(Hops::default());
+        let mut settings = if more["READY"].is_null() { json!({"SETTLE_SECS": 0}) } else { json!({}) };
+        settings.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        (ctx(&server.url, config("file-poll", folder, settings), hops.clone()), hops)
+    }
+
+    /// The folder where none can be made in it: a take stops once its file is
+    /// set aside.
+    fn no_folder_made(folder: &Temp) -> Box<dyn Folder> {
+        Box::new(Meddled(folder.0.clone(), |operation: &str, _: &OsStr| match operation {
+            "make_folder" => Err(io::Error::from_raw_os_error(libc::EACCES)),
+            _ => Ok(()),
+        }))
+    }
+
+    fn done(folder: &Temp) -> Vec<String> {
+        Temp::names(&std::mem::ManuallyDrop::new(Temp(folder.0.join("done"))))
+    }
+
+    /// What the offsets keep of the take under way.
+    fn record(poll: &mut Poll) -> Option<Value> {
+        let key = poll.key.clone();
+        poll.store().unwrap().get(&key).unwrap().map(|bytes| serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn bodies(server: &Server) -> Vec<Value> {
+        server.published().into_iter().map(|mut event| event["body"].take()).collect()
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_file_is_published_once_and_again_when_someone_puts_it_back() {
+        let (server, folder) = (Server::start(), Temp::new());
+        let name = "a b'\"é\n.csv";
+        folder.write(name, "x;1\n");
+        written_at(&folder, name, 1_798_798_500);
+        let (ctx, hops) = source(&server, &folder, json!({}));
+        let mut poll = Poll::open(&ctx).unwrap();
+        assert!(poll.turn());
+        assert!(poll.turn());
+        let event = json!({"name": name, "size": 4, "modified": "2027-01-01T10:15:00.000Z", "body": "x;1\n"});
+        assert_eq!(server.published(), [event.clone()]);
+        assert_eq!(done(&folder), [name]);
+        assert_eq!(record(&mut poll), None);
+        // its name, its time and its size are those it had
+        std::fs::rename(folder.0.join("done").join(name), folder.0.join(name)).unwrap();
+        assert!(poll.turn());
+        assert_eq!(server.published(), [event.clone(), event]);
+        assert_eq!(done(&folder), [name]);
+        // another content under that name is another file
+        folder.write(name, "x;22\n");
+        assert!(poll.turn());
+        assert_eq!((hops.passed(), server.published().len(), done(&folder).len()), (3, 3, 2));
+        assert_eq!(hops.errors(), Vec::<String>::new());
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_file_put_back_after_a_stop_is_a_new_one() {
+        let (server, folder) = (Server::start(), Temp::new());
+        folder.write("a", "a");
+        let (ctx, hops) = source(&server, &folder, json!({}));
+        let mut poll = Poll::open(&ctx).unwrap();
+        // a stop once the file is put away, its take still among the offsets
+        assert!(poll.take_all().unwrap());
+        assert_eq!(record(&mut poll).unwrap()["name"], "a");
+        std::fs::rename(folder.0.join("done/a"), folder.0.join("a")).unwrap();
+        let mut poll = Poll::open(&ctx).unwrap();
+        assert!(poll.turn());
+        assert_eq!((hops.passed(), server.published().len(), record(&mut poll)), (2, 2, None), "{:?}", hops.errors());
+        assert_eq!(folder.all(), ["done/a=a"]);
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_stop_at_any_step_of_a_take_loses_nothing() {
+        let server = Server::start();
+        // a file that is published, then one that cannot be
+        for (content, passed, kept) in [(&b"x"[..], 1, "done/a=x"), (b"\xff", 0, "failed/a=\u{fffd}")] {
+            for stop in 0.. {
+                let folder = Temp::new();
+                folder.write("a", content);
+                folder.write("a.ok", "");
+                let before = server.published().len();
+                let (mut ctx, hops) = source(&server, &folder, json!({"READY": "{name}.ok"}));
+                ctx.place = format!("connector:files-{passed}-{stop}");
+                let mut poll = Poll::open(&ctx).unwrap();
+                let operations = Arc::new(AtomicUsize::new(0));
+                let (count, told) = (operations.clone(), hops.clone());
+                poll.settings.folder = Box::new(Meddled(folder.0.clone(), move |operation: &str, name: &OsStr| {
+                    if count.fetch_add(1, Ordering::SeqCst) >= stop {
+                        return Err(io::Error::other("the unit is killed here"));
+                    }
+                    // why a file cannot be published is said before anything is done of it
+                    let said = told.errors().iter().any(|why| why.starts_with("\"a\" goes to \"failed\": "));
+                    assert!(operation != "rename" || said == (passed == 0), "{operation} {name:?}");
+                    Ok(())
+                }));
+                poll.turn();
+                drop(poll);
+                let mut poll = Poll::open(&ctx).unwrap();
+                assert!(poll.turn());
+                assert_eq!(server.published().len() - before, passed, "{stop}");
+                assert_eq!(folder.all(), [kept], "{stop}");
+                assert_eq!(record(&mut poll), None, "{stop}");
+                assert!(passed == 1 || hops.errors().iter().any(|why| why.starts_with("\"a\" goes to \"failed\": ")));
+                if operations.load(Ordering::SeqCst) < stop {
+                    assert_eq!(hops.errors().len(), 1 - passed, "{:?}", hops.errors());
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_stop_before_a_take_is_written_sends_the_file_again_under_one_id() {
+        let (server, folder) = (Server::start(), Temp::new());
+        folder.write("a", "a");
+        let (ctx, hops) = source(&server, &folder, json!({}));
+        let poll = Poll::open(&ctx).unwrap();
+        let found = poll.settings.files().unwrap().remove(0);
+        assert_eq!(poll.publish(&found.file, &mut None).unwrap(), Taken::Stored);
+        drop(poll);
+        assert!(Poll::open(&ctx).unwrap().turn());
+        // the bus knows the second by the id of the first
+        assert_eq!((hops.passed(), server.published().len()), (2, 1), "{:?}", hops.errors());
+        assert_eq!(folder.all(), ["done/a=a"]);
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_file_written_again_while_the_bus_is_away_is_taken_next() {
+        // at another time, or with the time of the first: under another name, then over it
+        let again: [fn(&Temp); 3] =
+            [|folder| folder.put("a", "2"), |folder| folder.again("a", "2", false), |folder| folder.again("a", "2", true)];
+        let settings = [json!({}), json!({"AFTER": "delete"}), json!({"READY": "{name}.ok"})];
+        for (more, again) in settings.iter().flat_map(|more| again.map(|again| (more, again))) {
+            let (mut server, folder) = (Server::start(), Temp::new());
+            folder.write("a", "1");
+            folder.write("a.ok", "");
+            let (ctx, hops) = source(&server, &folder, more.clone());
+            let mut poll = Poll::open(&ctx).unwrap();
+            poll.settings.pattern = "a".into();
+            poll.finish().unwrap();
+            server.stop();
+            std::thread::scope(|scope| {
+                let turn = scope.spawn(|| {
+                    let found = poll.settings.whole_files(|_| true).unwrap().0.remove(0);
+                    poll.take(found).unwrap()
+                });
+                std::thread::sleep(Duration::from_millis(300));
+                again(&folder);
+                folder.put("a.ok", "2");
+                server.again();
+                assert!(turn.join().unwrap());
+            });
+            assert!(comes(|| {
+                poll.turn();
+                folder.read("a").is_none()
+            }));
+            assert_eq!(bodies(&server), ["1", "2"], "{more}: {:?}", hops.errors());
+        }
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_file_that_cannot_be_put_away_is_not_sent_again_and_holds_back_the_next() {
+        let (server, folder) = (Server::start(), Temp::new());
+        folder.write("a", "a");
+        written_at(&folder, "a", 1);
+        folder.write("b", "b");
+        let (ctx, hops) = source(&server, &folder, json!({"PATTERN": "?"}));
+        let mut poll = Poll::open(&ctx).unwrap();
+        poll.settings.folder = no_folder_made(&folder);
+        assert!(poll.turn());
+        assert!(poll.turn());
+        assert_eq!(bodies(&server), ["a"]);
+        let errors = hops.errors();
+        assert!(errors.len() == 2 && errors[0] == errors[1], "{errors:?}");
+        let (why, own) = errors[0].split_once("; it is ").unwrap();
+        assert!(why.starts_with("\"a\" is published, and it cannot be moved to \"done\": Permission denied"), "{why}");
+        // it stands where that says
+        let own = own.strip_suffix(" until then. The other files wait until it can").and_then(|own| serde_json::from_str::<String>(own).ok()).unwrap();
+        assert_eq!(folder.read(&own).unwrap(), b"a");
+        poll.settings.folder = Box::new(Local(folder.0.clone()));
+        assert!(poll.turn());
+        assert_eq!((bodies(&server), folder.all()), (vec!["a".into(), "b".into()], vec!["done/a=a".to_string(), "done/b=b".into()]));
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_file_that_only_its_owner_moves_is_not_taken_and_the_others_are() {
+        let (server, folder) = (Server::start(), Temp::new());
+        for name in ["theirs", "a", "a.ok", "b", "b.ok", "theirs.ok"] {
+            folder.write(name, name);
+        }
+        let (ctx, hops) = source(&server, &folder, json!({"READY": "{name}.ok"}));
+        let mut poll = Poll::open(&ctx).unwrap();
+        // the file of one, and the ready file of the other
+        poll.settings.folder = Box::new(Meddled(folder.0.clone(), |operation: &str, name: &OsStr| match operation {
+            "owner_moves" if name == "theirs" || name == "a.ok" => Err(io::Error::from_raw_os_error(libc::EPERM)),
+            _ => Ok(()),
+        }));
+        assert!(poll.turn());
+        assert_eq!((bodies(&server), done(&folder), record(&mut poll)), (vec!["b".into()], vec!["b".to_string()], None));
+        assert_eq!(folder.names(), ["a", "a.ok", "done", "theirs", "theirs.ok"]);
+        let mut errors = hops.errors();
+        errors.sort();
+        let why = "belongs to another user, and the folder's sticky bit lets only its owner move it: it is not taken";
+        assert_eq!(errors, [format!("\"a\": its ready file {why}"), format!("\"theirs\": it {why}")]);
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_take_of_another_folder_is_told_once() {
+        let (server, former, folder) = (Server::start(), Temp::new(), Temp::new());
+        former.write("a", "a");
+        folder.write("a", "other");
+        let (ctx, _) = source(&server, &former, json!({}));
+        let mut poll = Poll::open(&ctx).unwrap();
+        poll.settings.folder = no_folder_made(&former);
+        assert!(poll.turn());
+        let [gone] = &former.names()[..] else { panic!("{:?}", former.names()) };
+        let (ctx, hops) = source(&server, &folder, json!({}));
+        let mut poll = Poll::open(&ctx).unwrap();
+        assert!(poll.turn());
+        assert!(poll.turn());
+        let (was, is) = (former.0.display(), folder.0.display());
+        let told = format!(
+            "\"a\" of the folder \"{was}\" was taken, and whether it was put away is not known: the unit reads {is} now. \
+             If it was not, it is {gone:?} in the former folder, or still \"a\""
+        );
+        assert_eq!(hops.errors(), [told]);
+        assert_eq!((bodies(&server), folder.all()), (vec!["a".into(), "other".into()], vec!["done/a=other".to_string()]));
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_take_is_ended_in_its_folder_however_the_url_writes_it() {
+        let (server, beside) = (Server::start(), Temp::new());
+        let ways: [fn(&Temp, &Temp) -> String; 3] = [
+            |folder, _| format!("{}/", folder.url()),
+            |folder, _| format!("{}/../{}", folder.url(), folder.0.file_name().unwrap().to_str().unwrap()),
+            |folder, beside| {
+                std::os::unix::fs::symlink(&folder.0, beside.0.join("link")).unwrap();
+                format!("{}/link", beside.url())
+            },
+        ];
+        for way in ways {
+            let folder = Temp::new();
+            folder.write("a", "a");
+            let (ctx, _) = source(&server, &folder, json!({}));
+            let mut poll = Poll::open(&ctx).unwrap();
+            poll.settings.folder = no_folder_made(&folder);
+            assert!(poll.turn());
+            let url = way(&folder, &beside);
+            let (ctx, hops) = source(&server, &folder, json!({"URL": &url}));
+            assert!(Poll::open(&ctx).unwrap().turn());
+            assert_eq!((folder.all(), hops.errors()), (vec!["done/a=a".to_string()], vec![]), "{url}");
+        }
+        assert_eq!(server.published().len(), 3);
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_file_waits_in_the_folder_while_the_bus_is_away() {
+        let (mut server, folder) = (Server::start(), Temp::new());
+        folder.write("a", "a");
+        let (ctx, hops) = source(&server, &folder, json!({}));
+        let mut poll = Poll::open(&ctx).unwrap();
+        let file = poll.settings.files().unwrap().remove(0).file;
+        server.stop();
+        assert!(poll.turn());
+        assert!(!hops.errors().is_empty());
+        std::thread::scope(|scope| {
+            // a publish that waits for the bus ends as the unit stops
+            let published = scope.spawn(|| poll.publish(&file, &mut None));
+            std::thread::sleep(Duration::from_secs(2));
+            ctx.running.store(false, Ordering::SeqCst);
+            assert_eq!(published.join().unwrap().unwrap(), Taken::Stopped);
+        });
+        assert_eq!(folder.names(), ["a"]);
+        ctx.running.store(true, Ordering::SeqCst);
+        server.again();
+        assert!(comes(|| {
+            poll.turn();
+            folder.names() == ["done"]
+        }));
+        assert_eq!(server.published().len(), 1);
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_file_that_waits_is_said_among_the_errors_of_its_unit() {
+        let (server, base) = (Server::start(), Temp::new());
+        let folder = Arc::new(Temp(base.0.join("in")));
+        std::fs::create_dir(&folder.0).unwrap();
+        for name in ["alone", "busy", "busy.done", "theirs", "theirs.done", "taken"] {
+            folder.write(name, "x");
+        }
+        // the oldest: its turn comes before that of `busy`
+        written_at(&folder, "theirs", 1);
+        let (ctx, hops) = source(&server, &folder, json!({"READY": "{name}.done"}));
+        let mut poll = Poll::open(&ctx).unwrap();
+        // one changes at each read, and the take of another fails
+        let (theirs, running) = (folder.clone(), ctx.running.clone());
+        let stops = Arc::new(AtomicBool::new(false));
+        let stop = stops.clone();
+        poll.settings.folder = Box::new(Meddled(folder.0.clone(), move |operation: &str, name: &OsStr| match operation {
+            "open" if name == "busy" => {
+                changed(&theirs, "busy", OTHER_OVER);
+                if stop.load(Ordering::SeqCst) {
+                    running.store(false, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+            "owner_moves" if name == "theirs" => Err(io::Error::from_raw_os_error(libc::EPERM)),
+            _ => Ok(()),
+        }));
+        let said = |hops: &Hops| {
+            let mut errors = hops.errors();
+            errors.retain(|error| error.contains("waited"));
+            errors
+        };
+        let counted = |poll: &Poll| {
+            let mut counted: Vec<_> = poll.waits.iter().map(|(name, wait)| (name.clone(), wait.turns)).collect();
+            counted.sort();
+            counted
+        };
+        assert!(poll.turn());
+        folder.write("taken.done", "");
+        assert!(poll.turn());
+        let two = [("alone".into(), 2), ("busy".into(), 2)];
+        assert_eq!((counted(&poll), said(&hops)), (two.to_vec(), vec![]), "{:?}", hops.errors());
+        for wait in poll.waits.values_mut() {
+            wait.since -= WAITS;
+        }
+        // a turn that cannot list, and one that the stop cuts
+        std::fs::rename(&folder.0, base.0.join("away")).unwrap();
+        assert!(poll.turn());
+        std::fs::rename(base.0.join("away"), &folder.0).unwrap();
+        // the stop comes as the last file is read
+        stops.store(true, Ordering::SeqCst);
+        assert!(!poll.turn());
+        stops.store(false, Ordering::SeqCst);
+        ctx.running.store(true, Ordering::SeqCst);
+        assert_eq!((counted(&poll), said(&hops)), (two.to_vec(), vec![]), "{:?}", hops.errors());
+        assert!(poll.turn());
+        assert_eq!(
+            said(&hops),
+            [
+                "\"alone\" has waited for 10 minutes: its ready file \"alone.done\" is not there",
+                "\"busy\" has waited for 10 minutes: it changes each time it is looked at",
+            ]
+        );
+        assert_eq!(done(&folder), ["taken"]);
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_file_that_cannot_be_published_goes_to_failed() {
+        let (server, folder) = (Server::start(), Temp::new());
+        // over the bus's size before it is read, over it once in the event,
+        // not in its charset, and one that passes
+        folder.write("large", "x".repeat(70_000));
+        folder.write("escaped", "\"".repeat(40_000));
+        folder.write("latin", b"caf\xe9");
+        folder.write("fine", "fine");
+        for (at, name) in ["large", "escaped", "latin", "fine"].into_iter().enumerate() {
+            written_at(&folder, name, at as u64);
+        }
+        folder.write("latin.ok", "");
+        let (ctx, hops) = source(&server, &folder, json!({"AFTER": "delete"}));
+        assert!(Poll::open(&ctx).unwrap().turn());
+        assert_eq!(server.published().len(), 2, "{:?}", hops.errors());
+        assert_eq!(folder.names(), ["failed"]);
+        let failed = Temp(folder.0.join("failed"));
+        assert_eq!(failed.names(), ["escaped", "large", "latin"]);
+        let errors = hops.errors();
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        for (error, starts) in errors.iter().zip([
+            "\"large\" goes to \"failed\": more than a message of the bus takes: 70000 bytes",
+            "\"escaped\" goes to \"failed\": more than a message of the bus takes",
+            "\"latin\" goes to \"failed\": these bytes are no utf-8",
+        ]) {
+            assert!(error.starts_with(starts), "{error}");
+        }
+        let json_folder = Temp::new();
+        json_folder.write("a.json", "a;b");
+        let (ctx, hops) = source(&server, &json_folder, json!({"BODY": "json"}));
+        assert!(Poll::open(&ctx).unwrap().turn());
+        assert!(hops.errors()[0].starts_with("\"a.json\" goes to \"failed\": BODY is \"json\""), "{:?}", hops.errors());
+        assert_eq!(server.published().len(), 2);
+    }
+}

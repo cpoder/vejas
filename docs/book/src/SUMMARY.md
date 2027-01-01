@@ -28,14 +28,18 @@
 - [Governed mode: proposals & approvals](guides/governed-mode.md)
 - [Cluster & zero-downtime](guides/clustering.md)
 - [Three machines](guides/three-machines.md)
+- [Kubernetes](guides/kubernetes.md)
 - [Upgrade from 0.8](guides/upgrading.md)
 - [The rules view](guides/rules-view.md)
 - [Observability](guides/observability.md)
 - [A public demo, read only](guides/public-demo.md)
 - [Golden-traffic curation](guides/golden-traffic.md)
+- [Wait for several messages](guides/wait-for-several.md)
 - [Dates and amounts](guides/dates-and-amounts.md)
 - [Texts that are not JSON](guides/files-and-documents.md)
 - [A database from a flow](guides/databases.md)
+- [Messages into a database](guides/messages-to-a-database.md)
+- [Files in a folder](guides/files.md)
 
 # Connectors
 

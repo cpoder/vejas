@@ -14,6 +14,8 @@ Versions follow SemVer; the git tag `vX.Y.Z` is the release trigger.
 2. Bump `version` in `core/Cargo.toml` (and any connector crate that
    changed) to `X.Y.Z`; commit `Cargo.lock`. Give the runtime's image in
    `examples/protected/docker-compose.yml` the tag `vX.Y.Z`.
+   Give `version` and `appVersion` of `deploy/helm/vejas/Chart.yaml` `X.Y.Z`
+   (`e2e/helm-render.sh` holds them to `core/Cargo.toml`).
 3. Commit: `release: vX.Y.Z`.
 4. Tag and push:
    ```bash

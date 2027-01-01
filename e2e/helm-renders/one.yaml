@@ -1,0 +1,140 @@
+---
+# Source: vejas/templates/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: vejas
+  labels:
+    app.kubernetes.io/name: vejas
+    app.kubernetes.io/instance: vejas
+    app.kubernetes.io/managed-by: Helm
+spec:
+  selector:
+    app.kubernetes.io/name: vejas
+    app.kubernetes.io/instance: vejas
+  ports:
+    - {name: http, port: 8686, targetPort: http}
+    - {name: ingest-8787, port: 8787, targetPort: ingest-8787}
+---
+# Source: vejas/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vejas
+  labels:
+    app.kubernetes.io/name: vejas
+    app.kubernetes.io/instance: vejas
+    app.kubernetes.io/managed-by: Helm
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vejas
+      app.kubernetes.io/instance: vejas
+  strategy:
+    # the new pod is ready before an old one stops
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: vejas
+        app.kubernetes.io/instance: vejas
+        app.kubernetes.io/managed-by: Helm
+    spec:
+      automountServiceAccountToken: false
+      # a Service named vejas or nats would add VEJAS_PORT, NATS_PORT and the like
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: vejas
+              app.kubernetes.io/instance: vejas
+          matchLabelKeys: [pod-template-hash]
+      containers:
+        - name: vejas
+          image: "ghcr.io/cpoder/vejas-runtime:v0.11.0"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          env:
+            - name: BUS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  key: password
+                  name: vejas-bus
+            - name: BUS_USER
+              valueFrom:
+                secretKeyRef:
+                  key: user
+                  name: vejas-bus
+            - name: NATS_URL
+              value: nats://$(BUS_USER):$(BUS_PASSWORD)@nats:4222
+            - name: VEJAS_ROOT
+              value: /workspace
+            - name: VEJAS_HTTP_ADDR
+              value: 0.0.0.0:8686
+            - name: VEJAS_CLUSTER
+              value: "1"
+            - name: VEJAS_REPLICAS
+              value: "1"
+            - name: VEJAS_DRAIN_SECS
+              value: "3"
+            - name: VEJAS_STOP_SECS
+              value: "5"
+            - name: VEJAS_LOG_FORMAT
+              value: json
+            - name: VEJAS_RUNS_MAX_BYTES
+              value: "536870912"
+            - name: VEJAS_INSTANCE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: VEJAS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  key: VEJAS_TOKEN
+                  name: vejas-tokens
+            - name: VEJAS_READ_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  key: VEJAS_READ_TOKEN
+                  name: vejas-tokens
+                  optional: true
+          ports:
+            - {name: http, containerPort: 8686}
+            - {name: ingest-8787, containerPort: 8787}
+          startupProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 1
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 1
+            timeoutSeconds: 3
+          resources:
+            limits:
+              memory: 1Gi
+            requests:
+              cpu: 100m
+              memory: 128Mi
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: flows, mountPath: /workspace/flows, readOnly: true}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+        - name: flows
+          configMap: {name: flows-1}

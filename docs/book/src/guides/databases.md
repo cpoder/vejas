@@ -1,5 +1,8 @@
 # A database from a flow
 
+When each message of a subject is to become rows, no flow is needed: see
+[messages into a database](messages-to-a-database.md).
+
 A flow reads and writes a PostgreSQL database through a
 [service](../concepts/composition.md) that declares `driver "sql-rpc"`. The
 statement is written in the declaration, and the flow gives it its values:

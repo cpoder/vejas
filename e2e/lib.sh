@@ -48,3 +48,48 @@ matches() {
   cat >/dev/null
   return "$rc"
 }
+
+# wait_for SECONDS CMD...: until CMD succeeds, or SECONDS have passed
+wait_for(){
+  local until=$(($(now_ms) + $1 * 1000)); shift
+  while ! "$@" > /dev/null 2>&1; do
+    [ "$(now_ms)" -lt "$until" ] || return 1
+    sleep 0.1
+  done
+}
+
+# What follows is for a script with a PostgreSQL in a container of its own:
+# PG_CONTAINER is its name and PGUSER a superuser.
+
+# sql DATABASE STATEMENTS: psql in the server's container, as the superuser
+sql(){ docker exec -i "$PG_CONTAINER" psql -X -U "$PGUSER" -d "$1" -v ON_ERROR_STOP=1 -qAt -c "$2" < /dev/null; }
+
+# a signal to every process of the container but its first. One of the health
+# check that is being started can refuse it: the others have it, the command
+# fails, and it is sent again
+signal_all(){
+  for _ in $(seq 9); do docker exec "$PG_CONTAINER" sh -c "kill -$1 -1" 2> /dev/null && return; sleep 0.1; done
+  docker exec "$PG_CONTAINER" sh -c "kill -$1 -1"
+}
+# freeze stops the server and thaw lets it go on; FROZEN is not empty between
+# the two. One signal from outside reaches the first process alone, whose
+# children would go on serving
+freeze(){
+  FROZEN=1
+  docker kill -s STOP "$PG_CONTAINER" > /dev/null
+  signal_all STOP
+}
+thaw(){
+  signal_all CONT
+  docker kill -s CONT "$PG_CONTAINER" > /dev/null
+  FROZEN=""
+}
+
+# own KIND NAME CATALOG COLUMN: NAME is not there, or has the comment MADE,
+# which says that this script made it; else the script stops
+own(){
+  local by
+  by=$(sql postgres "select coalesce(shobj_description(oid, '$3'), 'somebody else') from $3 where $4 = '$2'")
+  [ -z "$by" ] || [ "$by" = "$MADE" ] \
+    || { echo "the server has a $1 $2 that this script did not make: give it a server of its own" >&2; exit 1; }
+}

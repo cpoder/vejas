@@ -1,0 +1,11 @@
+# an image of one's own, a bus that asks no password, variables of one's own
+image: {repository: registry.example.com/shop, tag: "1.0.0", pullSecrets: [registry]}
+workspace: {fromImage: /workspace}
+bus:
+  servers: [nats://nats:4222]
+  secret: ""
+resources: {limits: {memory: 500M}}
+env:
+  - {name: VEJAS_DRAIN_SECS, value: "10"}
+  - {name: VAULT_ADDR, value: "https://vault.example:8200"}
+envFrom: [{secretRef: {name: shop-secrets}}]

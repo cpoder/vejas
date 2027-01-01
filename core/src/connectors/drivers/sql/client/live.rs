@@ -1205,20 +1205,37 @@ mod stopped {
     use super::lost::Shape;
     use super::*;
 
-    fn docker(arguments: &[&str]) {
+    fn tried(arguments: &[&str]) -> Result<(), String> {
         let done = Command::new("docker").args(arguments).output().expect("docker");
-        assert!(done.status.success(), "docker {arguments:?}: {}", String::from_utf8_lossy(&done.stderr));
+        let said = || format!("docker {arguments:?}: {}", String::from_utf8_lossy(&done.stderr));
+        done.status.success().then_some(()).ok_or_else(said)
+    }
+
+    fn docker(arguments: &[&str]) {
+        tried(arguments).unwrap();
+    }
+
+    /// Sends a signal to every process of the container but its first. One of
+    /// the health check that is being started can refuse it: the others have
+    /// it, the command fails, and it is sent again.
+    fn signal_all(container: &str, signal: &str) {
+        let (kill, mut tries) = (format!("kill -{signal} -1"), 0);
+        while let Err(why) = tried(&["exec", container, "sh", "-c", &kill]) {
+            tries += 1;
+            assert!(tries < 10, "{why}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     /// Stops every process of the container. A signal from outside reaches its
     /// first process alone, whose children would go on serving.
     fn freeze_all(container: &str) {
         docker(&["kill", "-s", "STOP", container]);
-        docker(&["exec", container, "sh", "-c", "kill -STOP -1"]);
+        signal_all(container, "STOP");
     }
 
     fn thaw(container: &str) {
-        docker(&["exec", container, "sh", "-c", "kill -CONT -1"]);
+        signal_all(container, "CONT");
         docker(&["kill", "-s", "CONT", container]);
     }
 

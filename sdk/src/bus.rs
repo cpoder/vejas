@@ -628,15 +628,20 @@ pub fn connect(url: &str) -> Result<Bus, String> {
 }
 
 /// `nats://user:pass@host` and `nats://token@host`: `async-nats` parses these and
-/// then connects without them, so they are handed over here. One set for the
-/// connection: the first server that names any.
+/// then connects without them, so they are handed over here, their escapes read
+/// (`%40` is an `@`; the parser writes some of them itself, an `=` as `%3D`). One
+/// set for the connection: the first server that names any.
 fn with_url_credentials(options: ConnectOptions, servers: &[ServerAddr]) -> ConnectOptions {
+    let read = |written: &str| match percent_encoding::percent_decode_str(written).decode_utf8() {
+        Ok(text) => text.into_owned(),
+        Err(_) => written.to_string(),
+    };
     let named = servers
         .iter()
         .find_map(|server| Some((server.username()?, server.password())));
     match named {
-        Some((user, Some(pass))) => options.user_and_password(user.to_string(), pass.to_string()),
-        Some((token, None)) => options.token(token.to_string()),
+        Some((user, Some(pass))) => options.user_and_password(read(user), read(pass)),
+        Some((token, None)) => options.token(read(token)),
         None => options,
     }
 }
@@ -8578,6 +8583,19 @@ pub(crate) mod live {
         connect(&format!("nats://alice:s3cret@{at}")).unwrap();
         let server = Server::start_with(&["--auth", "t0ken"]);
         connect(&format!("nats://t0ken@127.0.0.1:{}", server.port)).unwrap();
+    }
+
+    /// `openssl rand -base64` ends with an `=`; a comma would end the server.
+    #[test]
+    #[ignore]
+    fn credentials_in_the_url_are_read_as_a_url_writes_them() {
+        let server = Server::start_with(&["--user", "al@ice", "--pass", "p@s=s:,%é"]);
+        let at = format!("127.0.0.1:{}", server.port);
+        connect(&format!("nats://al%40ice:p%40s%3Ds%3A%2C%25%C3%A9@{at}")).unwrap();
+        connect(&format!("nats://al@ice:p@s=s:%2C%é@{at}")).unwrap();
+        assert!(connect(&format!("nats://al%40ice:p%2540s=s:%2C%é@{at}")).is_err());
+        let server = Server::start_with(&["--auth", "t0k/en="]);
+        connect(&format!("nats://t0k%2Fen=@127.0.0.1:{}", server.port)).unwrap();
     }
 
     #[test]

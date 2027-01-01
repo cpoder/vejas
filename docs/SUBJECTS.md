@@ -46,6 +46,9 @@ is to run one. Drivers today:
   under `as`, and a page says once how many are.
   One generic OAuth+REST driver stands in for most of a connector catalog.
 - **slack-out** (sink) — consumes vx.slack.out → Slack webhook / DRY-RUN.
+- **sql-out** (sink) — consumes SUBJECT → writes each message in a PostgreSQL
+  database by the statements of SQL, in one transaction (ADR-0058). `ONCE`
+  names a table that keeps the name of each message that is written.
 - **http-out** (sink) — consumes SUBJECT → POST to URL. Optional HEADERS doc for
   authenticated pushes, values via `secret()`:
   `HEADERS = {"Authorization": f"Bearer {secret("acme/api_token")}"}`.

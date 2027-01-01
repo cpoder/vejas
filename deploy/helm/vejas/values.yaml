@@ -1,0 +1,31 @@
+# The two that have no default: bus.servers and workspace.
+replicas: 1 # 2 or more goes on when a pod or a node is lost
+image:
+  repository: ghcr.io/cpoder/vejas-runtime # or your own image, built on it
+  tag: "" # "" is the chart's appVersion
+  pullSecrets: [] # names of Secrets, for a private registry
+workspace: # the ConfigMaps that hold your files, one per folder
+  flows: ""
+  connectors: ""
+  services: ""
+  detects: ""
+  fromImage: "" # or, in place of the four, a folder of your own image
+bus:
+  servers: [] # [nats://host:4222, ...]
+  secret: vejas-bus # keys user and password; "" for a bus that asks neither
+  copies: 1 # 3 on three NATS servers
+  caSecret: "" # a private authority (key ca.crt), for tls:// servers
+tokens:
+  secret: vejas-tokens # VEJAS_TOKEN, and VEJAS_READ_TOKEN to close the reads
+governed: false # changes wait for a person: the Secret holds VEJAS_APPROVAL_TOKEN too
+ingestPorts: [8787] # the PORT of each http-in connector
+hosts: [] # the names the panel and the API are asked by (VEJAS_HOSTS)
+ingress: # /ingest/ (the first of ingestPorts) and /api/, never the panel or /mcp
+  host: "" # "" makes no Ingress
+  className: ""
+  tlsSecret: ""
+resources:
+  requests: {cpu: 100m, memory: 128Mi}
+  limits: {memory: 1Gi}
+env: [] # more environment variables, as Kubernetes writes them; one of the chart's is replaced
+envFrom: [] # e.g. [{secretRef: {name: my-secrets}}] with VEJAS_SECRET_<PATH> entries
