@@ -189,6 +189,13 @@ respond 200, {id: id, status: "shipped"}
   friends fill the metadata). An operation lists the statuses that the flow's
   `respond`s write, and `default` where one is computed.
 
+To try a route before it is live, run it on an input: `vjs-run
+flows/order_status.vjs in.json`, with `{"id": "A-1"}` in `in.json`, prints
+`respond 200 {"id":"A-1","status":"shipped"}`. A
+[golden case](../reference/command-line.md#golden-cases) holds that answer under
+`expect_respond`. There is no request in such a run: a path parameter is given
+as a field of the input.
+
 ## An answer that is not JSON
 
 `respond` takes a third part, the type of what it sends:

@@ -15,7 +15,7 @@ the canary) reads neither. That purity is load-bearing:
   [time-travel and canary](../guides/change-safely.md) structural rather
   than bolted on;
 - a fixture plus `vejas_run_flow` is a complete test of a flow that reads
-  only its event. That run makes no call: an `invoke` of a service that
+  only its event: it gives what the flow sends and what it answers. That run makes no call: an `invoke` of a service that
   answers from a system fails there and says why
   ([composing services](composition.md)), and `seen` is false for every
   key.

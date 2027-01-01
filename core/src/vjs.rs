@@ -4757,6 +4757,22 @@ impl Ctx {
             .collect()
     }
 
+    /// What the run answers, as a shown run says it: `{status, body}`, the
+    /// body as the flow gave it, with the `type` it is sent under where the
+    /// flow gives one, and `base64: true` where the body is the base64 of
+    /// bytes. None for a run that answers nothing.
+    pub fn shown_answer(&self) -> Option<Value> {
+        let (status, body, _) = self.response.as_ref()?;
+        let mut answer = json!({"status": status, "body": body});
+        if let Some(reply) = &self.reply {
+            answer["type"] = Value::String(reply.content_type.clone());
+            if reply.base64 {
+                answer["base64"] = Value::Bool(true);
+            }
+        }
+        Some(answer)
+    }
+
     /// The emits as `shown_emits` lists them, moved out of the run: its
     /// payloads are not copied, and what else the run held goes with it.
     pub fn into_shown_emits(self) -> Vec<Value> {
@@ -4909,6 +4925,8 @@ pub struct Reply {
     pub content_type: String,
     /// What is sent in place of the value's JSON.
     pub bytes: Option<Vec<u8>>,
+    /// Whether the flow gave the bytes as their base64.
+    pub base64: bool,
 }
 
 /// How `body` is sent under `part`, the value of `respond`'s third part: as
@@ -4951,7 +4969,7 @@ fn reply_of(part: &Value, body: &Value, meter: &mut crate::budget::Meter) -> Res
         }
         Some(text.clone().into_bytes())
     };
-    Ok(Reply { content_type, bytes })
+    Ok(Reply { content_type, bytes, base64 })
 }
 
 /// The fields an emit's options doc may have (ADR-0042, point 1).
@@ -8770,6 +8788,34 @@ HEADERS = {Authorization: f"Bearer {secret("orders/token")}"}
                 "{src}"
             );
         }
+    }
+
+    #[test]
+    fn a_shown_run_says_what_the_flow_answers() {
+        let shown = |src: &str| {
+            let mut engine = Engine::shadow(std::env::temp_dir(), "default".into());
+            let src = format!("api \"GET /x\"\n{src}");
+            run(&parse(&src).unwrap(), &json!({}), &mut engine).unwrap().shown_answer()
+        };
+        assert_eq!(shown("respond 200, {id: 1}\n"), Some(json!({"status": 200, "body": {"id": 1}})));
+        assert_eq!(shown("respond 204, null\n"), Some(json!({"status": 204, "body": null})));
+        // a type of its own is said as it is sent, the charset added
+        assert_eq!(
+            shown("respond 200, \"a;b\", {type: \"text/csv\"}\n"),
+            Some(json!({"status": 200, "body": "a;b", "type": "text/csv; charset=utf-8"}))
+        );
+        // bytes are said as the flow gave them, in base64
+        assert_eq!(
+            shown("respond 200, \"AAH/\", {type: \"application/pdf\", base64: true}\n"),
+            Some(json!({"status": 200, "body": "AAH/", "type": "application/pdf", "base64": true}))
+        );
+        assert_eq!(
+            shown("respond 200, [1], {type: \"application/json\", base64: false}\n"),
+            Some(json!({"status": 200, "body": [1], "type": "application/json"}))
+        );
+        assert_eq!(shown("emit \"vx.a\", {}\n"), None);
+        // a `try` that fails answers nothing
+        assert_eq!(shown("try:\n  respond 200, {}\n  x = 1 / 0\ncatch:\nend\n"), None);
     }
 
     #[test]
