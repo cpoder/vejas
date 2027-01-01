@@ -38,7 +38,7 @@ use vejas_connector::pull::subject_matches;
 use vejas_connector::subject;
 
 mod dated;
-mod numbers;
+pub(crate) mod numbers;
 mod times;
 mod written;
 #[cfg(test)]
