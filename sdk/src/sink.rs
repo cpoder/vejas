@@ -1139,7 +1139,14 @@ impl<M: Messages> Again for Tries<'_, M> {
                         break;
                     }
                 }
-                Err(Failed::Down { why, status, after }) => return Err(self.down(why, status, after)),
+                Err(Failed::Down { why, status, after }) => {
+                    // the first one may be what the system falls on
+                    let why = match &first {
+                        Some((first, _)) => format!("{first}; the message after it found the system down: {why}"),
+                        None => why,
+                    };
+                    return Err(self.down(why, status, after));
+                }
                 Err(Failed::Answered { why, status }) => {
                     match first {
                         None => first = Some((why, status)),
@@ -2619,6 +2626,23 @@ mod tests {
         assert_eq!(seen.became(), became(&[(1, SENT), (2, SENT), (3, SENT)]));
         assert_eq!(seen.holds(), (1, true));
         assert_eq!(seen.shown.lock().unwrap()[0].last_error, "HTTP 500; the message after it failed too: HTTP 500");
+    }
+
+    // The system fell after it answered the first message: that one may be what
+    // it falls on, and the hold says both.
+    #[test]
+    fn a_hold_says_what_came_before_the_system_was_down() {
+        let seen = Seen::default();
+        let refused = || Failed::down("connection refused");
+        seen.deliver(&pace(), &[1, 2], &[], &|m, n| match (m, n) {
+            (1, ..=3) => Err(Failed::answered("the connection was closed")),
+            (_, ..=6) => Err(refused()),
+            _ => Ok(None),
+        });
+        assert_eq!(seen.became(), became(&[(1, SENT), (2, SENT)]));
+        let said: Vec<String> = seen.shown.lock().unwrap().iter().map(|held| held.last_error.clone()).collect();
+        assert_eq!(said[0], "the connection was closed; the message after it found the system down: connection refused");
+        assert_eq!(said[1], "connection refused", "{said:?}");
     }
 
     #[test]
