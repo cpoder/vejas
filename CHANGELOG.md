@@ -20,6 +20,11 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Added
 
+- **A shown run says what the flow answers.** `vjs-run` prints a `respond` line
+  after the emits, a golden case holds the answer under `expect_respond`,
+  `vejas_run_flow`, `GET /preview` and `vejas_preview` give `respond`, a case
+  captured from an event keeps it, and the page of an `api` flow shows what it
+  answers its sample.
 - **Bodies that are not JSON** (ADR-0054). A flow sends and reads CSV, XML,
   text in another encoding than UTF-8 and files, and says what each one is.
   - `BODY`, a setting of `http-out` and of a service on `http-rpc`, sends the
