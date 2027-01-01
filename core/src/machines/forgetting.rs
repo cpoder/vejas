@@ -2,7 +2,9 @@
 //! it, and make its copies again on the others. `cluster forget` asks for it,
 //! and `cluster invite --in-place-of` once the new machine is there. A machine
 //! that is started again after that comes as one more, with a vote of its own,
-//! and the servers remove what it kept.
+//! and the servers remove what it kept. Those before 2.15 can count it again
+//! for the streams and the consumers that it had: it is forgotten once no one
+//! counts it.
 
 use std::path::PathBuf;
 use std::thread;
@@ -48,6 +50,7 @@ pub(crate) fn step(folder: &Folder, name: &str, successor: Option<&str>, accepte
         Leaving::Not(why) => Step::Waits(why),
         Leaving::Can(id) => asked(asking::remove(folder, name, &id)),
         Leaving::Named(streams) => asked(asking::take_from(folder, name, &streams)),
+        Leaving::Counted(counted) => asked(asking::count_again(folder, &counted)),
     }
 }
 
@@ -65,7 +68,7 @@ impl Forget {
         }
         let seen = asking::look(&folder).map_err(|quiet| quiet.said().trim_end().to_string())?;
         match seen.leaving(name, None, &accepted) {
-            Leaving::Can(_) | Leaving::Named(_) => {}
+            Leaving::Can(_) | Leaving::Named(_) | Leaving::Counted(_) => {}
             Leaving::Not(why) => return Err(why),
             Leaving::Up => return Err(up(name)),
             Leaving::Unknown => return Err(format!("the bus knows no machine {name}, only {}", seen.names())),

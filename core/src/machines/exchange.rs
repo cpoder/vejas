@@ -27,6 +27,8 @@ const PART: usize = 512 * 1024;
 /// The most parts that a machine takes: 64 MiB of files are 171, and a great
 /// many small ones make more.
 const PARTS: u32 = 512;
+/// The most machines that one is told of.
+const SERVERS: usize = 1000;
 /// How long the text of the files can be.
 pub(crate) const LONGEST: usize = PARTS as usize * PART;
 /// How many times a request is sent. A [`Door`] waits 5 s: a minute in all.
@@ -45,6 +47,8 @@ pub(crate) struct Place {
     pub(crate) name: String,
     /// The machines that are up. It dials each of them.
     pub(crate) others: Vec<Machine>,
+    /// How many machines its server counts, when it starts with nothing.
+    pub(crate) servers: usize,
 }
 
 /// What a request brought, when it is something that a person is told.
@@ -168,7 +172,8 @@ impl<'a> Inviter<'a> {
         let others: Vec<Value> = self.place.others.iter().map(machine).collect();
         let parts = sent.text.len().div_ceil(self.part);
         let bytes = sent.text.len();
-        json!({"name": self.place.name, "machines": others, "parts": parts, "bytes": bytes, "now": now}).to_string().into()
+        let (name, servers) = (&self.place.name, self.place.servers);
+        json!({"name": name, "machines": others, "servers": servers, "parts": parts, "bytes": bytes, "now": now}).to_string().into()
     }
 }
 
@@ -320,9 +325,13 @@ impl Given {
         };
         let name = answer["name"].as_str().filter(|name| is_a_name(name))?;
         let others: Option<Vec<Machine>> = answer["machines"].as_array()?.iter().map(machine).collect();
+        let others = others.filter(|others| !others.is_empty())?;
+        // the others and itself, at least
+        let servers = answer["servers"].as_u64().and_then(|servers| usize::try_from(servers).ok());
+        let servers = servers.filter(|servers| (others.len() + 1..=SERVERS).contains(servers))?;
         let parts = answer["parts"].as_u64().and_then(|parts| u32::try_from(parts).ok()).filter(|parts| (1..=PARTS).contains(parts))?;
         Some(Given {
-            place: Place { name: name.into(), others: others.filter(|others| !others.is_empty())? },
+            place: Place { name: name.into(), others, servers },
             parts,
             bytes: usize::try_from(answer["bytes"].as_u64()?).ok()?,
             now: answer["now"].as_u64()?,

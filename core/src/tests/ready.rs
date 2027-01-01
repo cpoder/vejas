@@ -5,12 +5,13 @@ use std::sync::{Arc, Barrier};
 #[test]
 fn each_answer() {
     let not_asked = || -> bool { panic!("the bus is not asked") };
-    assert_eq!(why(true, true, true, not_asked), Some("stopping"));
-    assert_eq!(why(true, false, false, not_asked), Some("stopping"));
-    assert_eq!(why(false, false, true, not_asked), Some("starting"));
-    assert_eq!(why(false, true, false, not_asked), Some("the bus is not reached"));
-    assert_eq!(why(false, true, true, || false), Some("the bus does not answer"));
-    assert_eq!(why(false, true, true, || true), None);
+    assert_eq!(why(true, true, true, not_asked, true), Some("stopping"));
+    assert_eq!(why(true, false, false, not_asked, false), Some("stopping"));
+    assert_eq!(why(false, false, true, not_asked, false), Some("starting"));
+    assert_eq!(why(false, true, false, not_asked, false), Some("the bus is not reached"));
+    assert_eq!(why(false, true, true, || false, false), Some("the bus does not answer"));
+    assert_eq!(why(false, true, true, || true, false), Some("the published versions are not read yet"));
+    assert_eq!(why(false, true, true, || true, true), None);
 }
 
 #[test]
