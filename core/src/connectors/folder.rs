@@ -10,6 +10,8 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nix::unistd::geteuid;
@@ -57,6 +59,21 @@ pub(super) fn path_of(url: &str) -> Result<PathBuf, String> {
         return Err("URL is read as it is written, with no percent escapes: write the character itself".into());
     }
     Ok(PathBuf::from(path))
+}
+
+/// The folder that the settings name, and its name as it is said and kept.
+/// `running` is whether the unit is to go on: what waits for a server ends
+/// with it.
+pub(super) fn of(config: &Config, running: &Arc<AtomicBool>) -> Result<(Box<dyn Folder>, String), String> {
+    let url = config.need("URL")?;
+    #[cfg(test)]
+    if let Some(folder) = super::sftp::server_tests::folder(&url, running) {
+        return Ok((Box::new(folder), url));
+    }
+    let _ = running;
+    let path = path_of(&url)?;
+    let name = path.display().to_string();
+    Ok((Box::new(Local(path)), name))
 }
 
 /// Whether `name` is one name in a folder: it leads nowhere else.
@@ -171,6 +188,24 @@ pub(super) trait Folder: Send + Sync {
     /// folder cannot be asked for it, the system writes them in its own time,
     /// and that is no error: the files themselves are on the disk.
     fn sync(&self) -> io::Result<()>;
+    /// Let go of what it keeps open from one operation to the next, as a
+    /// session with a server: the next one opens it again. False when it
+    /// never keeps anything.
+    fn rest(&self) -> bool {
+        false
+    }
+}
+
+/// An error of the same kind, which says first what could not be done.
+pub(super) fn because(what: impl std::fmt::Display, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{what}: {e}"))
+}
+
+/// Whether this error says that the folder itself is away, and nothing of the
+/// file it was met on: its server cannot be reached, is silent, or went away.
+pub(super) fn is_away(e: &io::Error) -> bool {
+    use io::ErrorKind::{ConnectionAborted, NotConnected, StaleNetworkFileHandle, TimedOut};
+    matches!(e.kind(), ConnectionAborted | NotConnected | StaleNetworkFileHandle | TimedOut)
 }
 
 /// A folder of this machine.
@@ -200,7 +235,7 @@ impl Local {
     }
 }
 
-fn no_folder(name: &OsStr) -> io::Error {
+pub(super) fn no_folder(name: &OsStr) -> io::Error {
     io::Error::new(io::ErrorKind::NotADirectory, format!("{name:?} is no folder: a link is not followed"))
 }
 
@@ -239,7 +274,7 @@ impl Folder for Local {
                 continue;
             }
             // one that went away meanwhile is no name of it any more
-            let metadata = nothing_there(entry.metadata()).map_err(|e| io::Error::new(e.kind(), format!("{name:?}: {e}")))?;
+            let metadata = nothing_there(entry.metadata()).map_err(|e| because(format!("{name:?}"), e))?;
             listed.extend(metadata.map(|metadata| (name, Seen::of(&metadata))));
         }
         Ok(listed)
@@ -456,12 +491,90 @@ pub(super) mod tests {
 
     use super::*;
 
-    /// A folder of a test's own, removed with it.
-    pub(crate) struct Temp(pub PathBuf);
+    /// How a test reaches its folder.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(crate) enum Kind {
+        /// On this machine.
+        Here,
+        /// Through OpenSSH's server.
+        OpenSsh,
+        /// Through a server that does the least that the protocol asks.
+        Other,
+    }
+
+    impl Kind {
+        pub(crate) fn url(self, path: &str) -> String {
+            let scheme = match self {
+                Kind::Here => "file",
+                Kind::OpenSsh => "sftp-server",
+                Kind::Other => "other-server",
+            };
+            format!("{scheme}://{path}")
+        }
+    }
+
+    /// Plays each test of a list on each kind of folder. Those on OpenSSH's
+    /// server start that program, and with `live` all start a `nats-server`.
+    macro_rules! on_each_kind {
+        ($list:ident: $($name:ident),* $(,)?) => {
+            mod $list {
+                mod here { $(#[test] fn $name() { super::super::$name(crate::connectors::folder::tests::Kind::Here) })* }
+                mod other { $(#[test] fn $name() { super::super::$name(crate::connectors::folder::tests::Kind::Other) })* }
+                mod openssh { $(
+                    #[test]
+                    #[ignore = "starts an sftp-server"]
+                    fn $name() { super::super::$name(crate::connectors::folder::tests::Kind::OpenSsh) }
+                )* }
+            }
+        };
+        (live $list:ident: $($name:ident),* $(,)?) => {
+            mod $list {
+                crate::connectors::folder::tests::on_each_kind!(@live here Here $($name)*);
+                crate::connectors::folder::tests::on_each_kind!(@live other Other $($name)*);
+                crate::connectors::folder::tests::on_each_kind!(@live openssh OpenSsh $($name)*);
+            }
+        };
+        (@live $kind:ident $of:ident $($name:ident)*) => {
+            mod $kind { $(
+                #[test]
+                #[ignore = "starts a nats-server"]
+                fn $name() { super::super::$name(crate::connectors::folder::tests::Kind::$of) }
+            )* }
+        };
+    }
+    pub(crate) use on_each_kind;
+
+    pub(crate) fn runs() -> Arc<AtomicBool> {
+        Arc::new(AtomicBool::new(true))
+    }
+
+    /// A folder of a test's own, on this machine, removed with it, and how
+    /// the test reaches it.
+    pub(crate) struct Temp(pub PathBuf, pub Kind);
 
     impl Temp {
         pub(crate) fn new() -> Temp {
-            Temp::under(&std::env::temp_dir())
+            Temp::on(Kind::Here)
+        }
+
+        pub(crate) fn on(kind: Kind) -> Temp {
+            Temp(Temp::under(&std::env::temp_dir()).kept(), kind)
+        }
+
+        /// Its path, and it is not removed.
+        pub(crate) fn kept(self) -> PathBuf {
+            std::mem::ManuallyDrop::new(self).0.clone()
+        }
+
+        /// A folder in it, reached in the same way.
+        pub(crate) fn inner(&self, name: &str) -> Temp {
+            Temp(self.0.join(name), self.1)
+        }
+
+        /// It, as a driver has it.
+        pub(crate) fn made(&self) -> Box<dyn Folder> {
+            let config = json!({"URL": self.url()});
+            of(&Config(config.as_object().unwrap().clone()), &runs()).unwrap().0
         }
 
         pub(crate) fn under(base: &Path) -> Temp {
@@ -470,11 +583,11 @@ pub(super) mod tests {
             let path = base.join(format!("vejas-files-{}-{nth}", std::process::id()));
             let _ = fs::remove_dir_all(&path);
             fs::create_dir_all(&path).unwrap();
-            Temp(path)
+            Temp(path, Kind::Here)
         }
 
         pub(crate) fn url(&self) -> String {
-            format!("file://{}", self.0.display())
+            self.1.url(&self.0.display().to_string())
         }
 
         pub(crate) fn write(&self, name: &str, bytes: impl AsRef<[u8]>) {
@@ -511,17 +624,16 @@ pub(super) mod tests {
             fs::set_permissions(&self.0, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
         }
 
-        /// Write a file whole under another name, then give it its own. It is
-        /// written at another time than the one it replaces, whatever the tick
-        /// of the file system's clock.
+        /// Write a file whole under another name, then give it its own. Each
+        /// one is written a second later than the one before it: where a time
+        /// is said in whole seconds, it is another one too.
         pub(crate) fn put(&self, name: &str, bytes: impl AsRef<[u8]>) {
-            let written = |name| fs::metadata(self.0.join(name)).and_then(|metadata| metadata.modified()).ok();
-            self.write(".of a partner", &bytes);
-            while written(".of a partner") == written(name) {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                self.write(".of a partner", &bytes);
-            }
-            fs::rename(self.0.join(".of a partner"), self.0.join(name)).unwrap();
+            static PUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let later = std::time::Duration::from_secs(PUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+            let under = self.0.join(".of a partner");
+            fs::write(&under, &bytes).unwrap();
+            fs::File::options().write(true).open(&under).unwrap().set_modified(SystemTime::now() + later).unwrap();
+            fs::rename(under, self.0.join(name)).unwrap();
         }
 
         /// Write a name again with the time that it had: over the file that is
@@ -538,55 +650,62 @@ pub(super) mod tests {
     /// A folder to which something happens just before each operation on it,
     /// named with the name it is on; the operation is not done when that is an
     /// error.
-    pub(crate) struct Meddled<F>(pub PathBuf, pub F);
-
-    impl<F: Fn(&str, &OsStr) -> io::Result<()> + Send + Sync> Meddled<F> {
-        fn after(&self, operation: &str, name: &OsStr) -> io::Result<Local> {
-            (self.1)(operation, name)?;
-            Ok(Local(self.0.clone()))
-        }
-    }
+    pub(crate) struct Meddled<F>(pub Box<dyn Folder>, pub F);
 
     impl<F: Fn(&str, &OsStr) -> io::Result<()> + Send + Sync> Folder for Meddled<F> {
         fn is_at(&self, path: &str) -> bool {
-            Local(self.0.clone()).is_at(path)
+            self.0.is_at(path)
         }
         fn list(&self, takes: &dyn Fn(&OsStr) -> bool) -> io::Result<Vec<(OsString, Seen)>> {
-            self.after("list", OsStr::new(""))?.list(takes)
+            (self.1)("list", OsStr::new(""))?;
+            self.0.list(takes)
         }
         fn look(&self, at: At) -> io::Result<Option<Seen>> {
-            self.after("look", at.1)?.look(at)
+            (self.1)("look", at.1)?;
+            self.0.look(at)
         }
         fn open(&self, name: &OsStr) -> io::Result<(Box<dyn Read>, Seen)> {
-            self.after("open", name)?.open(name)
+            (self.1)("open", name)?;
+            self.0.open(name)
         }
         /// What is refused with EPERM is another user's.
         fn owner_moves(&self, name: &OsStr) -> io::Result<bool> {
-            match self.after("owner_moves", name) {
+            match (self.1)("owner_moves", name) {
                 Err(e) if e.raw_os_error() == Some(libc::EPERM) => Ok(true),
-                folder => folder?.owner_moves(name),
+                before => before.and_then(|()| self.0.owner_moves(name)),
             }
         }
         fn write_new(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
-            self.after("write_new", name)?.write_new(name, bytes)
+            (self.1)("write_new", name)?;
+            self.0.write_new(name, bytes)
         }
         fn rename(&self, from: At, to: At) -> io::Result<()> {
-            self.after("rename", from.1)?.rename(from, to)
+            (self.1)("rename", from.1)?;
+            self.0.rename(from, to)
         }
         fn rename_new(&self, from: At, to: At) -> io::Result<()> {
-            self.after("rename_new", from.1)?.rename_new(from, to)
+            (self.1)("rename_new", from.1)?;
+            self.0.rename_new(from, to)
         }
         fn remove(&self, at: At) -> io::Result<()> {
-            self.after("remove", at.1)?.remove(at)
+            (self.1)("remove", at.1)?;
+            self.0.remove(at)
         }
         fn make_folder(&self, name: &OsStr) -> io::Result<()> {
-            self.after("make_folder", name)?.make_folder(name)
+            (self.1)("make_folder", name)?;
+            self.0.make_folder(name)
         }
         fn apart(&self, name: &OsStr) -> io::Result<bool> {
-            self.after("apart", name)?.apart(name)
+            (self.1)("apart", name)?;
+            self.0.apart(name)
         }
         fn sync(&self) -> io::Result<()> {
-            self.after("sync", OsStr::new(""))?.sync()
+            (self.1)("sync", OsStr::new(""))?;
+            self.0.sync()
+        }
+        fn rest(&self) -> bool {
+            let _ = (self.1)("rest", OsStr::new(""));
+            self.0.rest()
         }
     }
 

@@ -2,13 +2,16 @@
 
 use std::ffi::OsStr;
 use std::io::{self, Read};
-use std::sync::LazyLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use vejas_connector::hold::HOLD;
 use vejas_connector::settings::{needed, setting, Kind, Setting};
 use vejas_connector::Failed;
 
-use crate::connectors::folder::{self, digest, path_of, read_event, writable, At, Entry, Folder, Local, Way, OWN};
+use crate::connectors::folder::{self, digest, is_away, read_event, writable, At, Entry, Folder, Way, OWN};
 use crate::connectors::{Config, Ctx, Driver};
 
 pub(super) struct FileOut;
@@ -58,15 +61,39 @@ fn part_of(place: &str, sequence: u64) -> String {
 }
 
 /// What an error of the folder says of the message: the folder takes none, as
-/// it is missing, full or refused, or nothing says whose fault it is.
+/// it is missing, full, refused or cannot be reached, or nothing says whose
+/// fault it is, as when a session was open and broke.
 fn failed(name: &str, e: &io::Error) -> Failed {
+    use io::ErrorKind::{
+        NotADirectory, NotConnected, NotFound, PermissionDenied, QuotaExceeded, ReadOnlyFilesystem, StaleNetworkFileHandle, StorageFull,
+    };
     let why = format!("{name:?} cannot be written: {e}");
-    match e.raw_os_error() {
-        Some(
-            libc::ENOENT | libc::ENOTDIR | libc::ENOSPC | libc::EDQUOT | libc::EROFS | libc::EACCES | libc::EPERM
-            | libc::EIO | libc::ESTALE | libc::ENOTCONN,
-        ) => Failed::down(why),
+    match e.kind() {
+        NotFound | NotADirectory | StorageFull | QuotaExceeded | ReadOnlyFilesystem | PermissionDenied | StaleNetworkFileHandle
+        | NotConnected => Failed::down(why),
+        // a disk that fails has no kind
+        _ if e.raw_os_error() == Some(libc::EIO) => Failed::down(why),
         _ => Failed::answered(why),
+    }
+}
+
+/// How long a folder is kept open without a message.
+const IDLE: Duration = Duration::from_secs(60);
+
+/// Lets go of the folder each time no message came for `idle`, until nobody
+/// can send any.
+fn let_go(folder: &dyn Folder, idle: Duration, messages: Receiver<()>) {
+    while messages.recv().is_ok() {
+        loop {
+            match messages.recv_timeout(idle) {
+                Ok(()) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    folder.rest();
+                    break;
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
     }
 }
 
@@ -78,9 +105,9 @@ struct Out {
 }
 
 impl Out {
-    fn of(config: &Config) -> Result<Out, String> {
+    fn of(config: &Config, running: &Arc<AtomicBool>) -> Result<Out, String> {
         Ok(Out {
-            folder: Box::new(Local(path_of(&config.need("URL")?)?)),
+            folder: folder::of(config, running)?.0,
             way: Way::of(config)?,
             keeps: config.need("EXISTS")? == "refuse",
         })
@@ -144,7 +171,10 @@ impl Out {
         self.folder.write_new(part.1, bytes).map_err(cannot)?;
         let named = if self.keeps { self.folder.rename_new(part, at) } else { self.folder.rename(part, at) };
         if let Err(e) = named {
-            let _ = self.folder.remove(part);
+            // one that is away has it until the next try
+            if !is_away(&e) {
+                let _ = self.folder.remove(part);
+            }
             return match e.kind() {
                 // the name was taken since the look
                 io::ErrorKind::AlreadyExists if self.done_before(name, bytes)? => Ok(there()),
@@ -173,7 +203,7 @@ impl Driver for FileOut {
         &FILE_OUT
     }
     fn probe(&self, ctx: &Ctx) -> Result<String, String> {
-        let folder = Out::of(&ctx.config)?.folder;
+        let folder = Out::of(&ctx.config, &ctx.running)?.folder;
         writable(folder.as_ref())?;
         let hidden = folder.list(&|_| false).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
         Ok(if hidden {
@@ -185,29 +215,53 @@ impl Driver for FileOut {
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let subject = ctx.filter(&ctx.config.need("SUBJECT")?)?;
-        let out = Out::of(&ctx.config)?;
+        let out = Out::of(&ctx.config, &ctx.running)?;
         let sends = ctx.sends(self.carries(), self.carries())?;
-        let place = ctx.place.clone();
-        ctx.consume_numbered(&subject, sends, move |data, _, _, sequence| {
-            let (name, bytes) = out.file_of(data).map_err(Failed::Lasting)?;
-            out.write(&name, &bytes, &part_of(&place, sequence.unwrap_or(0))).map(Some)
+        let (comes, messages) = mpsc::channel();
+        std::thread::scope(|scope| {
+            // the loop below says nothing while it waits for a message: a
+            // folder that keeps something open is watched from a thread of its
+            // own, which ends with the sink
+            if out.folder.rest() {
+                scope.spawn(|| let_go(out.folder.as_ref(), IDLE, messages));
+            }
+            let out = &out;
+            ctx.consume_numbered(&subject, sends, move |data, _, _, sequence| {
+                let (name, bytes) = out.file_of(data).map_err(Failed::Lasting)?;
+                let written = out.write(&name, &bytes, &part_of(&ctx.place, sequence.unwrap_or(0)));
+                let _ = comes.send(());
+                written.map(Some)
+            })
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
     use serde_json::{json, Value};
 
     use super::*;
-    use crate::connectors::drivers::file_poll::tests::{comes, config, ctx, Hops, Server};
-    use crate::connectors::folder::tests::{Meddled, Temp};
+    use crate::connectors::drivers::file_poll::tests::{comes, comes as comes_to, config, ctx, Hops, Server};
+    use crate::connectors::folder::tests::{on_each_kind, runs, Kind, Meddled, Temp};
+
+    on_each_kind!(on_kinds:
+        a_file_is_written_under_another_name_then_given_its_own,
+        exists_refuse_keeps_what_is_there,
+        exists_refuse_keeps_what_came_since_the_look,
+        a_folder_that_takes_no_file_holds_the_sink,
+        a_folder_that_may_be_written_and_not_listed_takes_files,
+        a_name_that_the_folder_refuses_is_a_failure_of_its_message,
+        exists_refuse_says_that_a_file_cannot_be_compared,
+    );
+    on_each_kind!(live on_kinds_with_a_bus:
+        a_name_with_a_slash_is_a_dead_letter_and_the_next_is_written,
+        a_sink_holds_while_its_folder_is_away_and_then_writes,
+    );
 
     fn out(folder: &Temp, more: Value) -> Out {
-        Out::of(&config("file-out", folder, more)).unwrap()
+        Out::of(&config("file-out", folder, more), &runs()).unwrap()
     }
 
     fn lasting(result: Result<String, Failed>) -> String {
@@ -234,9 +288,8 @@ mod tests {
         assert!(out.file_of(br#"{"name": "a", "body": 1}"#).unwrap_err().starts_with("\"a\": BODY is \"text\""));
     }
 
-    #[test]
-    fn a_file_is_written_under_another_name_then_given_its_own() {
-        let folder = Temp::new();
+    fn a_file_is_written_under_another_name_then_given_its_own(on: Kind) {
+        let folder = Temp::on(on);
         let out = out(&folder, json!({}));
         // what a stop left of the same message is replaced
         let (one, other) = (part_of("connector:out", 1), part_of("connector:out", 2));
@@ -250,7 +303,7 @@ mod tests {
         out.write("a", b"again", &one).unwrap();
         assert_eq!((folder.names(), folder.read("a").unwrap()), (vec![other.clone(), "a".to_string()], b"again".to_vec()));
         // a link is replaced, and what it names is not written
-        let outside = Temp::new();
+        let outside = Temp::on(on);
         outside.write("kept", "kept");
         std::os::unix::fs::symlink(outside.0.join("kept"), folder.0.join("l")).unwrap();
         std::os::unix::fs::symlink(outside.0.join("kept"), folder.0.join(".vejas-t.part")).unwrap();
@@ -264,9 +317,8 @@ mod tests {
         assert_eq!(folder.read(&long).unwrap(), b"x");
     }
 
-    #[test]
-    fn exists_refuse_keeps_what_is_there() {
-        let folder = Temp::new();
+    fn exists_refuse_keeps_what_is_there(on: Kind) {
+        let folder = Temp::on(on);
         folder.write("a", "first");
         let out_ = out(&folder, json!({"EXISTS": "refuse"}));
         assert!(lasting(out_.write("a", b"other", "t")).contains("another content"));
@@ -287,13 +339,12 @@ mod tests {
     }
 
     /// Another writer gives the name to its own file just before this one does.
-    #[test]
-    fn exists_refuse_keeps_what_came_since_the_look() {
+    fn exists_refuse_keeps_what_came_since_the_look(on: Kind) {
         for (theirs, done) in [("mine", true), ("other", false)] {
-            let folder = Temp::new();
+            let folder = Temp::on(on);
             let mut out_ = out(&folder, json!({"EXISTS": "refuse"}));
             let inside = folder.0.clone();
-            out_.folder = Box::new(Meddled(folder.0.clone(), move |operation: &str, _: &OsStr| {
+            out_.folder = Box::new(Meddled(folder.made(), move |operation: &str, _: &OsStr| {
                 if operation.starts_with("rename") {
                     std::fs::write(inside.join("a"), theirs)?;
                 }
@@ -307,6 +358,37 @@ mod tests {
             }
             assert_eq!(folder.all(), [format!("a={theirs}")]);
         }
+    }
+
+    #[test]
+    fn a_folder_is_let_go_once_no_message_came_for_a_while() {
+        let (folder, rests) = (Temp::new(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let count = rests.clone();
+        let meddled = Meddled(folder.made(), move |_: &str, _: &OsStr| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        let (comes, messages) = mpsc::channel();
+        let (idle, rested) = (Duration::from_millis(300), || rests.load(Ordering::SeqCst));
+        std::thread::scope(|scope| {
+            let watch = scope.spawn(|| let_go(&meddled, idle, messages));
+            // nothing was opened yet, then a message comes now and then
+            std::thread::sleep(2 * idle);
+            for _ in 0..10 {
+                comes.send(()).unwrap();
+                std::thread::sleep(idle / 10);
+            }
+            assert_eq!(rested(), 0);
+            assert!(comes_to(|| rested() == 1));
+            std::thread::sleep(2 * idle);
+            assert_eq!(rested(), 1, "once for each time it was used");
+            comes.send(()).unwrap();
+            assert!(comes_to(|| rested() == 2));
+            comes.send(()).unwrap();
+            drop(comes);
+            watch.join().unwrap();
+        });
+        assert_eq!(rested(), 2);
     }
 
     #[test]
@@ -327,24 +409,30 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_folder_that_takes_no_file_holds_the_sink() {
-        let folder = Temp::new();
-        let gone = out(&folder, json!({"URL": "file:///vejas-no-such-folder"}));
+    fn a_folder_that_takes_no_file_holds_the_sink(on: Kind) {
+        let folder = Temp::on(on);
+        let gone = out(&folder, json!({"URL": on.url("/vejas-no-such-folder")}));
         assert!(matches!(gone.write("a", b"x", "t"), Err(Failed::Down { .. })));
-        for code in [libc::ENOSPC, libc::EDQUOT, libc::EROFS, libc::EACCES] {
+        for code in [
+            libc::ENOENT, libc::ENOTDIR, libc::ENOSPC, libc::EDQUOT, libc::EROFS, libc::EACCES, libc::EPERM, libc::EIO, libc::ESTALE,
+            libc::ENOTCONN,
+        ] {
             assert!(matches!(failed("a", &io::Error::from_raw_os_error(code)), Failed::Down { .. }), "{code}");
         }
-        assert!(matches!(failed("a", &io::Error::from_raw_os_error(libc::EINVAL)), Failed::Answered { .. }));
+        for code in [libc::EINVAL, libc::ETIMEDOUT, libc::ECONNABORTED] {
+            assert!(matches!(failed("a", &io::Error::from_raw_os_error(code)), Failed::Answered { .. }), "{code}");
+        }
+        // what a server answers has a kind and no number
+        assert!(matches!(failed("a", &io::ErrorKind::NotConnected.into()), Failed::Down { .. }));
+        assert!(matches!(failed("a", &io::Error::other("Failure")), Failed::Answered { .. }));
         folder.write("file", "");
         let not_a_folder = out(&folder, json!({"URL": format!("{}/file", folder.url())}));
         assert!(matches!(not_a_folder.write("a", b"x", "t"), Err(Failed::Down { .. })));
     }
 
     /// A partner's drop box: others put files in it and do not list it.
-    #[test]
-    fn a_folder_that_may_be_written_and_not_listed_takes_files() {
-        let folder = Temp::new();
+    fn a_folder_that_may_be_written_and_not_listed_takes_files(on: Kind) {
+        let folder = Temp::on(on);
         folder.rights(0o300);
         let written = ["refuse", "replace"].map(|exists| out(&folder, json!({"EXISTS": exists})).write(exists, b"x", "t"));
         let said = FileOut.probe(&ctx("nats://127.0.0.1:1", config("file-out", &folder, json!({})), Arc::default()));
@@ -358,16 +446,15 @@ mod tests {
 
     /// A folder of `a=there` that answers `code` to one operation.
     fn refuses(folder: &Temp, operation: &'static str, code: i32) -> Box<dyn Folder> {
-        Box::new(Meddled(folder.0.clone(), move |on: &str, _: &OsStr| {
+        Box::new(Meddled(folder.made(), move |on: &str, _: &OsStr| {
             if on == operation { Err(io::Error::from_raw_os_error(code)) } else { Ok(()) }
         }))
     }
 
     /// The folder took the file under another name: what it refuses then is
     /// the name, which another user's file has, and the next message may pass.
-    #[test]
-    fn a_name_that_the_folder_refuses_is_a_failure_of_its_message() {
-        let folder = Temp::new();
+    fn a_name_that_the_folder_refuses_is_a_failure_of_its_message(on: Kind) {
+        let folder = Temp::on(on);
         folder.write("a", "there");
         let mut out_ = out(&folder, json!({}));
         for code in [libc::EPERM, libc::EACCES, libc::ENOENT] {
@@ -383,9 +470,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn exists_refuse_says_that_a_file_cannot_be_compared() {
-        let folder = Temp::new();
+    fn exists_refuse_says_that_a_file_cannot_be_compared(on: Kind) {
+        let folder = Temp::on(on);
         folder.write("a", "there");
         let mut out_ = out(&folder, json!({"EXISTS": "refuse"}));
         out_.folder = refuses(&folder, "open", libc::EACCES);
@@ -396,10 +482,8 @@ mod tests {
         assert!(matches!(out_.write("a", b"there", "t"), Err(Failed::Down { .. })));
     }
 
-    #[test]
-    #[ignore = "starts a nats-server"]
-    fn a_name_with_a_slash_is_a_dead_letter_and_the_next_is_written() {
-        let (server, folder) = (Server::start(), Temp::new());
+    fn a_name_with_a_slash_is_a_dead_letter_and_the_next_is_written(on: Kind) {
+        let (server, folder) = (Server::start(), Temp::on(on));
         let hops = Arc::new(Hops::default());
         let ctx = ctx(&server.url, config("file-out", &folder, json!({"SUBJECT": "out"})), hops.clone());
         server.js.publish("vx.out", r#"{"name": "a/b", "body": "x"}"#).unwrap();
@@ -415,11 +499,9 @@ mod tests {
         assert!(hops.errors()[0].contains("\"a/b\" is no name of a file"), "{:?}", hops.errors());
     }
 
-    #[test]
-    #[ignore = "starts a nats-server"]
-    fn a_sink_holds_while_its_folder_is_away_and_then_writes() {
-        let (server, base) = (Server::start(), Temp::new());
-        let folder = Temp(base.0.join("partner"));
+    fn a_sink_holds_while_its_folder_is_away_and_then_writes(on: Kind) {
+        let (server, base) = (Server::start(), Temp::on(on));
+        let folder = base.inner("partner");
         let hops = Arc::new(Hops::default());
         let settings = json!({"SUBJECT": "out", "DELAY_MS": 50, "PROBE_MAX_MS": 100, "ATTEMPTS": 2});
         let ctx = ctx(&server.url, config("file-out", &folder, settings), hops.clone());
