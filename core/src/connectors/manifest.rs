@@ -134,10 +134,10 @@ mod tests {
 
     use super::*;
 
-    const DRIVERS: [&str; 16] = [
+    const DRIVERS: [&str; 18] = [
         "http-in", "timer", "http-poll", "oauth-poll", "slack-out", "http-out", "exec-source", "exec-sink",
         "exec-stream-source", "exec-rpc", "mqtt-in", "mqtt-out", "kafka-in", "kafka-out", "http-rpc",
-        "sql-rpc",
+        "sql-rpc", "file-poll", "file-out",
     ];
 
     fn table(driver: &str) -> &'static [Setting] {
@@ -171,6 +171,9 @@ mod tests {
             (include_str!("drivers/kafka/connection.rs"), &["kafka-in", "kafka-out"]),
             (include_str!("answer.rs"), &["http-rpc"]),
             (include_str!("drivers/sql/rpc.rs"), &["sql-rpc"]),
+            (include_str!("drivers/file_poll.rs"), &["file-poll"]),
+            (include_str!("drivers/file_out.rs"), &["file-out"]),
+            (include_str!("folder.rs"), &["file-poll", "file-out"]),
         ];
         let getters = ["need", "str", "whole", "switch", "texts", "fields", "value", "lists"];
         for (source, drivers) in sources {

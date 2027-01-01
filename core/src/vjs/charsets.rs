@@ -111,7 +111,7 @@ pub(crate) enum NotText {
 
 impl NotText {
     /// In words. `hidden`: the bytes are a secret's, and none of them is told.
-    fn told(&self, charset: Charset, hidden: bool) -> String {
+    pub(crate) fn told(&self, charset: Charset, hidden: bool) -> String {
         let name = charset.name();
         match self {
             NotText::Byte(_, at) if hidden => format!("{name} does not have byte {at} of those that the base64 holds"),
