@@ -161,19 +161,29 @@ pub(super) trait Folder: Send + Sync {
     fn list(&self, takes: &dyn Fn(&OsStr) -> bool) -> io::Result<Vec<(OsString, Seen)>>;
     /// None when there is nothing of that name.
     fn look(&self, at: At) -> io::Result<Option<Seen>>;
-    /// A regular file of it, to read, and what it is as it is opened. A link
-    /// is not followed.
-    fn open(&self, name: &OsStr) -> io::Result<(Box<dyn Read>, Seen)>;
+    /// Look at two names, the first one first.
+    fn looks(&self, [one, other]: [At; 2]) -> io::Result<[Option<Seen>; 2]> {
+        Ok([self.look(one)?, self.look(other)?])
+    }
+    /// What a regular file of it holds, when it is the one that was `seen`.
+    /// None when it is another one by now, or when it was written before the
+    /// whole of it was read. A link is not followed.
+    fn read(&self, name: &OsStr, seen: &Seen) -> io::Result<Option<Vec<u8>>>;
     /// Whether a file of it is another user's, who alone may move it. False
     /// where the folder does not say.
     fn owner_moves(&self, _name: &OsStr) -> io::Result<bool> {
         Ok(false)
     }
-    /// A new file of it with `bytes`, on the disk when this returns. It fails
-    /// when the name is taken.
-    fn write_new(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()>;
+    /// A new file of it with `bytes`, on the disk when this returns. The name
+    /// is one of ours: what a stop left under it is removed.
+    fn write_own(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()>;
     /// Give a file another name. What had that name is replaced.
     fn rename(&self, from: At, to: At) -> io::Result<()>;
+    /// The same, then look at what has that name.
+    fn rename_and_look(&self, from: At, to: At) -> io::Result<Option<Seen>> {
+        self.rename(from, to)?;
+        self.look(to)
+    }
     /// Give a file another name, and fail with `AlreadyExists` when that name
     /// is taken. Done again after a stop, it ends what was begun.
     fn rename_new(&self, from: At, to: At) -> io::Result<()>;
@@ -233,6 +243,26 @@ impl Local {
         path.push(at.1);
         Ok(path)
     }
+
+    /// The file of this name, when it is the one that was `seen`.
+    fn open(&self, name: &OsStr, seen: &Seen) -> io::Result<Option<fs::File>> {
+        // O_NONBLOCK: a pipe that took the file's place does not hold the open
+        let how = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        let opened = fs::OpenOptions::new().read(true).custom_flags(how).open(self.path(At::top(name))?);
+        let Some(file) = nothing_there(opened)? else { return Ok(None) };
+        let opened = Seen::of(&file.metadata()?);
+        Ok((opened.entry == Entry::File && opened.untouched(seen)).then_some(file))
+    }
+
+    /// What the `file` of this name holds, unless it is written meanwhile.
+    fn whole(&self, file: fs::File, name: &OsStr, seen: &Seen) -> io::Result<Option<Vec<u8>>> {
+        let mut bytes = Vec::with_capacity(usize::try_from(seen.size).unwrap_or(0));
+        // one byte more than it had says that it grew
+        file.take(seen.size + 1).read_to_end(&mut bytes)?;
+        let after = self.look(At::top(name))?;
+        let whole = bytes.len() as u64 == seen.size && after.is_some_and(|after| after.untouched(seen));
+        Ok(whole.then_some(bytes))
+    }
 }
 
 pub(super) fn no_folder(name: &OsStr) -> io::Error {
@@ -251,7 +281,7 @@ fn sticky(mode: u32, file_owner: u32, folder_owner: u32, me: u32) -> bool {
     mode & 0o1000 != 0 && ![file_owner, folder_owner, ROOT].contains(&me)
 }
 
-fn nothing_there<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+pub(super) fn nothing_there<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     match result {
         Ok(found) => Ok(Some(found)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -284,17 +314,11 @@ impl Folder for Local {
         Ok(nothing_there(fs::symlink_metadata(self.path(at)?))?.map(|metadata| Seen::of(&metadata)))
     }
 
-    fn open(&self, name: &OsStr) -> io::Result<(Box<dyn Read>, Seen)> {
-        // O_NONBLOCK: a pipe that took the file's place does not hold the open
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(self.path(At::top(name))?)?;
-        let seen = Seen::of(&file.metadata()?);
-        if seen.entry != Entry::File {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "no regular file"));
+    fn read(&self, name: &OsStr, seen: &Seen) -> io::Result<Option<Vec<u8>>> {
+        match self.open(name, seen)? {
+            Some(file) => self.whole(file, name, seen),
+            None => Ok(None),
         }
-        Ok((Box::new(file), seen))
     }
 
     fn owner_moves(&self, name: &OsStr) -> io::Result<bool> {
@@ -302,8 +326,10 @@ impl Folder for Local {
         Ok(nothing_there(file)?.is_some_and(|file| sticky(folder.mode(), file.uid(), folder.uid(), geteuid().as_raw())))
     }
 
-    fn write_new(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+    fn write_own(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
         let path = self.path(At::top(name))?;
+        // when it is there and stays, the next line says so
+        let _ = fs::remove_file(&path);
         let mut file = fs::OpenOptions::new().write(true).create_new(true).custom_flags(libc::O_NOFOLLOW).open(&path)?;
         let written = file.write_all(bytes).and_then(|()| file.sync_all());
         if written.is_err() {
@@ -389,7 +415,7 @@ pub(super) fn writable(folder: &dyn Folder) -> Result<(), String> {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let name = OsString::from(format!("{OWN}{}-{nanos}", std::process::id()));
     folder
-        .write_new(&name, b"")
+        .write_own(&name, b"")
         .and_then(|()| folder.remove(At::top(&name)))
         .map_err(|e| format!("the folder cannot be written: {e}"))
 }
@@ -664,9 +690,9 @@ pub(super) mod tests {
             (self.1)("look", at.1)?;
             self.0.look(at)
         }
-        fn open(&self, name: &OsStr) -> io::Result<(Box<dyn Read>, Seen)> {
-            (self.1)("open", name)?;
-            self.0.open(name)
+        fn read(&self, name: &OsStr, seen: &Seen) -> io::Result<Option<Vec<u8>>> {
+            (self.1)("read", name)?;
+            self.0.read(name, seen)
         }
         /// What is refused with EPERM is another user's.
         fn owner_moves(&self, name: &OsStr) -> io::Result<bool> {
@@ -675,9 +701,9 @@ pub(super) mod tests {
                 before => before.and_then(|()| self.0.owner_moves(name)),
             }
         }
-        fn write_new(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
-            (self.1)("write_new", name)?;
-            self.0.write_new(name, bytes)
+        fn write_own(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+            (self.1)("write_own", name)?;
+            self.0.write_own(name, bytes)
         }
         fn rename(&self, from: At, to: At) -> io::Result<()> {
             (self.1)("rename", from.1)?;
@@ -736,36 +762,93 @@ pub(super) mod tests {
         }
     }
 
-    #[test]
-    fn no_name_leads_out_of_the_folder() {
-        let (temp, outside) = (Temp::new(), Temp::new());
+    /// Do `act` on a file until its last change is at another time: two
+    /// changes within one tick of the file system's clock have the same.
+    pub(crate) fn changed(folder: &Temp, name: &str, act: fn(&Temp, &str)) {
+        let last = || Local(folder.0.clone()).look(At::top(name)).unwrap().unwrap().changed;
+        let before = last();
+        while last() == before {
+            act(folder, name);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    pub(crate) const RIGHTS: fn(&Temp, &str) = |folder, name| {
+        let rights = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+        fs::set_permissions(folder.0.join(name), rights).unwrap();
+    };
+    /// Written again over the file that is there, with the time it had.
+    pub(crate) const SAME_OVER: fn(&Temp, &str) = |folder, name| folder.again(name, "1", true);
+    pub(crate) const OTHER_OVER: fn(&Temp, &str) = |folder, name| folder.again(name, "2", true);
+
+    on_each_kind!(on_kinds:
+        no_name_leads_out_of_the_folder,
+        a_folder_is_known_however_its_path_is_written,
+    );
+
+    fn no_name_leads_out_of_the_folder(on: Kind) {
+        let (temp, outside) = (Temp::on(on), Temp::new());
         outside.write("kept", "kept");
         fs::create_dir(temp.0.join("in")).unwrap();
-        let folder = Local(temp.0.join("in"));
+        let inner = temp.inner("in");
+        let folder = inner.made();
         temp.write("in/a", "a");
+        let a = folder.look(At::top("a")).unwrap().unwrap();
         for name in ["", ".", "..", "../x", "a/b", "/etc/passwd", "a\0b"] {
             let name = OsStr::new(name);
             assert!(!one_name(name), "{name:?}");
             assert!(folder.look(At::top(name)).is_err(), "{name:?}");
-            assert!(folder.open(name).is_err(), "{name:?}");
-            assert!(folder.write_new(name, b"x").is_err(), "{name:?}");
+            assert!(folder.looks([At::top("a"), At::top(name)]).is_err(), "{name:?}");
+            assert!(folder.read(name, &a).is_err(), "{name:?}");
+            assert!(folder.write_own(name, b"x").is_err(), "{name:?}");
             assert!(folder.remove(At::top(name)).is_err(), "{name:?}");
             assert!(folder.make_folder(name).is_err(), "{name:?}");
             assert!(folder.rename(At::top("a"), At::top(name)).is_err(), "{name:?}");
             assert!(folder.rename(At(Some(name), OsStr::new("a")), At::top("b")).is_err(), "{name:?}");
+            assert!(folder.rename_and_look(At::top("a"), At::top(name)).is_err(), "{name:?}");
             assert!(folder.rename_new(At::top("a"), At::top(name)).is_err(), "{name:?}");
         }
         // a link is neither read, nor written through, nor gone into
         std::os::unix::fs::symlink(outside.0.join("kept"), temp.0.join("in/link")).unwrap();
         std::os::unix::fs::symlink(&outside.0, temp.0.join("in/done")).unwrap();
-        assert_eq!(folder.look(At::top("link")).unwrap().unwrap().entry, Entry::Other);
-        assert!(folder.open(OsStr::new("link")).is_err());
-        assert!(folder.write_new(OsStr::new("link"), b"x").is_err());
+        let link = folder.look(At::top("link")).unwrap().unwrap();
+        assert_eq!(link.entry, Entry::Other);
+        for seen in [a, link, Local(outside.0.clone()).look(At::top("kept")).unwrap().unwrap()] {
+            let read = folder.read(OsStr::new("link"), &seen);
+            assert!(!matches!(read, Ok(Some(_))), "{read:?}");
+        }
+        folder.write_own(OsStr::new("link"), b"x").unwrap();
+        assert_eq!(folder.look(At::top("link")).unwrap().unwrap().entry, Entry::File);
+        let done = At(Some(OsStr::new("done")), OsStr::new("a"));
         assert!(folder.make_folder(OsStr::new("done")).is_err());
-        assert!(folder.rename(At::top("a"), At(Some(OsStr::new("done")), OsStr::new("a"))).is_err());
-        assert!(folder.look(At(Some(OsStr::new("done")), OsStr::new("kept"))).is_err());
-        assert_eq!(outside.names(), ["kept"]);
+        assert!(folder.rename(At::top("a"), done).is_err());
+        assert!(folder.rename_and_look(At::top("a"), done).is_err());
+        assert!(folder.rename_new(At::top("a"), done).is_err());
+        let kept = At(Some(OsStr::new("done")), OsStr::new("kept"));
+        assert!(folder.look(kept).is_err() && folder.looks([At::top("a"), kept]).is_err() && folder.remove(kept).is_err());
+        assert_eq!((outside.names(), temp.names()), (vec!["kept".to_string()], vec!["in".to_string()]));
         assert_eq!(outside.read("kept").unwrap(), b"kept");
+    }
+
+    /// Between the listing and the open, then between the open and the last
+    /// look.
+    #[test]
+    fn a_file_that_changes_while_it_is_read_is_not_given() {
+        for (while_open, act) in [(false, RIGHTS), (false, OTHER_OVER), (true, RIGHTS), (true, OTHER_OVER)] {
+            let temp = Temp::new();
+            temp.write("a", "1");
+            let (folder, name) = (Local(temp.0.clone()), OsStr::new("a"));
+            let seen = folder.look(At::top(name)).unwrap().unwrap();
+            assert_eq!(folder.read(name, &seen).unwrap().unwrap(), b"1");
+            let file = folder.open(name, &seen).unwrap().unwrap();
+            changed(&temp, "a", act);
+            if while_open {
+                assert!(folder.whole(file, name, &seen).unwrap().is_none());
+            } else {
+                assert!(folder.open(name, &seen).unwrap().is_none());
+            }
+            assert!(folder.read(name, &seen).unwrap().is_none());
+        }
     }
 
     #[test]
@@ -790,24 +873,29 @@ pub(super) mod tests {
         assert_eq!(why.raw_os_error(), Some(libc::EXDEV));
     }
 
-    #[test]
-    fn a_folder_is_known_however_its_path_is_written() {
-        let (temp, beside) = (Temp::new(), Temp::new());
+    fn a_folder_is_known_however_its_path_is_written(on: Kind) {
+        let (temp, beside) = (Temp::on(on), Temp::new());
         fs::create_dir(temp.0.join("sub")).unwrap();
         std::os::unix::fs::symlink(&temp.0, beside.0.join("link")).unwrap();
-        let (folder, path, beside) = (Local(temp.0.clone()), temp.0.display(), beside.0.display());
+        let (folder, path, beside) = (temp.made(), temp.0.display(), beside.0.display());
+        // as it is kept: a folder of this machine by its path
+        let name = |path: String| if on == Kind::Here { path } else { on.url(&path) };
         for path in [format!("{path}"), format!("{path}/"), format!("/{path}/."), format!("{path}/sub/.."), format!("{beside}/link")] {
-            assert!(folder.is_at(&path), "{path}");
+            assert!(folder.is_at(&name(path.clone())), "{path}");
         }
         for path in [format!("{path}/sub"), format!("{beside}"), format!("{path}/away"), String::new()] {
-            assert!(!folder.is_at(&path), "{path}");
+            assert!(!folder.is_at(&name(path.clone())), "{path}");
+        }
+        // the same path somewhere else is another folder
+        for other in [Kind::Here, Kind::OpenSsh, Kind::Other] {
+            assert_eq!(folder.is_at(&other.url(&path.to_string())), on != Kind::Here && other == on, "{other:?}");
         }
         // each file system counts for itself: both are number 1 of theirs
         assert!(!Local("/proc".into()).is_at("/sys"));
         // one that is away is known by its path alone
-        let away = Local(temp.0.join("away"));
-        assert!(away.is_at(&format!("{path}//away/")));
-        assert!(!away.is_at(&format!("{path}/away too")));
+        let away = temp.inner("away").made();
+        assert!(away.is_at(&name(format!("{path}//away/"))));
+        assert!(!away.is_at(&name(format!("{path}/away too"))));
     }
 
     #[test]

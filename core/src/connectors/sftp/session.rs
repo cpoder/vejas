@@ -14,7 +14,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -78,8 +78,6 @@ enum Wait {
 }
 
 pub(super) struct Session {
-    /// Which one it is: no other of this process has its number.
-    pub number: u64,
     input: File,
     output: File,
     errors: Option<File>,
@@ -117,9 +115,7 @@ impl Session {
     /// `home`: ask for the folder of the login too.
     pub(super) fn start(program: Program, login: Box<dyn Any + Send>, pace: Pace, home: bool) -> io::Result<Session> {
         let ours = |pipe: OwnedFd| fcntl(&pipe, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map(|_| File::from(pipe));
-        static OPENED: AtomicU64 = AtomicU64::new(0);
         let mut session = Session {
-            number: OPENED.fetch_add(1, Ordering::Relaxed),
             input: ours(program.input)?,
             output: ours(program.output)?,
             errors: program.errors.map(ours).transpose()?,
@@ -175,7 +171,7 @@ impl Session {
         Ok(())
     }
 
-    /// The end of the session, and why. Each error after it is the same.
+    /// The end of the session, and why.
     fn end(&mut self, (kind, why): (io::ErrorKind, String)) -> io::Error {
         self.over = true;
         self.child = None;
@@ -204,7 +200,14 @@ impl Session {
     /// Whether it can be asked more: a server may end a session of which
     /// nothing is asked.
     pub(super) fn lives(&mut self) -> bool {
-        !self.over && self.take_in().and_then(|()| self.sort()).is_ok()
+        while !self.over {
+            match self.take_in().and_then(|came| self.sort().map(|_| came)) {
+                Ok(true) => {}
+                Ok(false) => return true,
+                Err(_) => return false,
+            }
+        }
+        false
     }
 
     /// Ends it as the server expects: the program has a second to end.
@@ -227,22 +230,20 @@ impl Session {
     }
 
     /// Closes what was opened, without a wait for the answer, which changes
-    /// nothing of what was read.
+    /// nothing.
     pub(super) fn let_go(&mut self, handle: &[u8]) {
-        if self.over {
-            return;
-        }
-        if let Ok(id) = self.ask(Ask::Close(handle)) {
-            self.forget(id);
+        if !self.over {
+            let _ = self.ask(Ask::Close(handle));
         }
     }
 
-    /// Nobody wants the answer to this request.
-    pub(super) fn forget(&mut self, id: u32) {
-        if let Some(Wait::Coming(_)) = self.waits.insert(id, Wait::Unwanted) {
-            return;
-        }
-        self.waits.remove(&id);
+    /// Nobody wants the answers to what was asked so far.
+    pub(super) fn forget(&mut self) {
+        self.waits.retain(|_, wait| {
+            let comes = !matches!(wait, Wait::Came(_));
+            *wait = Wait::Unwanted;
+            comes
+        });
     }
 
     pub(super) fn done(&mut self, id: u32) -> io::Result<()> {
@@ -352,7 +353,7 @@ impl Session {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     self.hear(until, true)?;
-                    if self.open && self.sort()? {
+                    if self.sort()? {
                         until = Instant::now() + self.pace.limit;
                     }
                 }
@@ -388,19 +389,20 @@ impl Session {
         // what came is found by the reads, which do not wait
         let _ = poll(&mut pipes, wait);
         self.hear_errors();
-        self.take_in()
+        self.take_in().map(|_| ())
     }
 
-    /// Takes what the program has written, without a wait.
-    fn take_in(&mut self) -> io::Result<()> {
+    /// Takes what the program has written, without a wait. Whether there was
+    /// something.
+    fn take_in(&mut self) -> io::Result<bool> {
         let mut read = [0; PART as usize];
         match self.output.read(&mut read) {
             Ok(0) => Err(self.closed()),
             Ok(n) => {
                 self.got.extend_from_slice(&read[..n]);
-                Ok(())
+                Ok(true)
             }
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => Ok(()),
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => Ok(false),
             Err(e) => Err(self.end(lost(format!("the server's answers cannot be read: {e}")))),
         }
     }
@@ -421,15 +423,17 @@ impl Session {
     /// for what it says on one of its pipes.
     fn closed(&mut self) -> io::Error {
         let until = Instant::now() + TO_SAY;
-        while self.errors.is_some() && self.got.len() <= LONGEST && Instant::now() < until {
+        loop {
             let mut read = [0; SAID];
             if let Ok(n) = self.output.read(&mut read) {
                 self.got.extend_from_slice(&read[..n]);
             }
             self.hear_errors();
-            if let Some(errors) = &self.errors {
-                let _ = poll(&mut [PollFd::new(errors.as_fd(), PollFlags::POLLIN)], 10u16);
+            let Some(errors) = &self.errors else { break };
+            if self.got.len() > LONGEST || Instant::now() >= until {
+                break;
             }
+            let _ = poll(&mut [PollFd::new(errors.as_fd(), PollFlags::POLLIN)], 10u16);
         }
         let why = match (self.foreign(), wire::shown(&self.said)) {
             (Some(text), _) => text,

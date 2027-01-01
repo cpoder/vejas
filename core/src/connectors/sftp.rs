@@ -16,13 +16,13 @@ mod wire_tests;
 use std::any::Any;
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Cursor, Read};
+use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Mutex, PoisonError, TryLockError};
 
-use super::folder::{because, no_folder, one_name, At, Entry, Folder, Seen};
-pub(super) use session::{Pace, Program};
+use super::folder::{because, no_folder, nothing_there, one_name, At, Entry, Folder, Seen};
 use session::Session;
+pub(super) use session::{Pace, Program};
 use wire::{Ask, Attributes};
 
 /// The parts of a file, and the looks at names, that are on their way at once.
@@ -39,7 +39,8 @@ pub(super) type Opens = dyn Fn() -> io::Result<(Program, Box<dyn Any + Send>)> +
 
 /// A folder on a server. The session is opened by the first operation that
 /// needs one; when it is lost, that operation fails and the next one opens
-/// another.
+/// another. What need not wait for an answer is asked with what comes before
+/// it, as the server does one request after the other, in their order.
 pub(super) struct Sftp {
     opens: Box<Opens>,
     /// What stands before the path in the folder's name: `sftp://host:22`.
@@ -48,19 +49,8 @@ pub(super) struct Sftp {
     /// the login.
     path: String,
     pace: Pace,
-    line: Arc<Mutex<Line>>,
-}
-
-/// The session, while there is one.
-#[derive(Default)]
-struct Line {
-    session: Option<Session>,
-    /// The folder's path in this session.
-    root: Vec<u8>,
-}
-
-fn lock(line: &Mutex<Line>) -> MutexGuard<'_, Line> {
-    line.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    /// The session, while there is one, and the folder's path in it.
+    line: Mutex<Option<(Session, Vec<u8>)>>,
 }
 
 /// What stands after the `~` of a path in the folder of the login.
@@ -68,9 +58,13 @@ fn in_home(path: &str) -> Option<&str> {
     path.strip_prefix("/~").filter(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-fn joined(folder: &[u8], name: &OsStr) -> Vec<u8> {
+/// The path of a name in a folder.
+fn path_of(folder: &[u8], name: &OsStr) -> io::Result<Vec<u8>> {
+    if !one_name(name) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{name:?} is no name in a folder")));
+    }
     let between: &[u8] = if folder.ends_with(b"/") { b"" } else { b"/" };
-    [folder, between, name.as_bytes()].concat()
+    Ok([folder, between, name.as_bytes()].concat())
 }
 
 /// What a server says of a name. None: it leaves out its kind, its size or its
@@ -85,18 +79,36 @@ fn seen(said: Attributes) -> Option<Seen> {
     Some(Seen { entry, size: said.size?, modified: i64::from(said.modified?) * 1_000_000_000, changed: 0, ino: 0 })
 }
 
-fn not_said(name: &OsStr) -> io::Error {
-    io::Error::new(io::ErrorKind::Unsupported, format!("{name:?}: the server does not say its kind, its size and its time"))
+/// A place on the server, and the look at the folder that it goes through,
+/// which is asked and not waited for.
+struct Place<'a> {
+    path: Vec<u8>,
+    through: Option<(u32, &'a OsStr)>,
 }
 
 impl Session {
-    /// Asks what has the name `path`: None when nothing does.
-    fn look(&mut self, id: u32, name: &OsStr) -> io::Result<Option<Seen>> {
-        match self.attributes(id) {
-            Ok(said) => seen(said).map(Some).ok_or_else(|| not_said(name)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+    fn place<'a>(&mut self, root: &[u8], At(through, name): At<'a>) -> io::Result<Place<'a>> {
+        let Some(folder) = through else { return Ok(Place { path: path_of(root, name)?, through: None }) };
+        let inner = path_of(root, folder)?;
+        let path = path_of(&inner, name)?;
+        Ok(Place { path, through: Some((self.ask(Ask::Lstat(&inner))?, folder)) })
+    }
+
+    /// An error when the folder that a place goes through is a link, or
+    /// anything else that is there and is no folder.
+    fn reach(&mut self, place: &Place) -> io::Result<()> {
+        let Some((id, folder)) = place.through else { return Ok(()) };
+        match self.look(id, folder)? {
+            Some(seen) if seen.entry != Entry::Folder => Err(no_folder(folder)),
+            _ => Ok(()),
         }
+    }
+
+    /// What the answer to a look at `name` says: None when nothing has it.
+    fn look(&mut self, id: u32, name: &OsStr) -> io::Result<Option<Seen>> {
+        let Some(said) = nothing_there(self.attributes(id))? else { return Ok(None) };
+        let not_said = || format!("{name:?}: the server does not say its kind, its size and its time");
+        seen(said).map(Some).ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, not_said()))
     }
 
     /// The names of the folder `handle` that `takes` wants.
@@ -127,13 +139,11 @@ impl Session {
         if names == 0 {
             // a server leaves out the names that it cannot look at, the
             // folder's own among them
-            let id = self.ask(Ask::Lstat(&joined(folder, OsStr::new("."))))?;
-            if let Err(e) = self.look(id, OsStr::new(".")) {
-                return Err(because("no name of it can be looked at", e));
-            }
+            let id = self.ask(Ask::Lstat(&[folder, b"/."].concat()))?;
+            self.look(id, OsStr::new(".")).map_err(|e| because("no name of it can be looked at", e))?;
         }
         for some in unsaid.chunks(AT_ONCE) {
-            let asked: io::Result<Vec<u32>> = some.iter().map(|name| self.ask(Ask::Lstat(&joined(folder, name)))).collect();
+            let asked: io::Result<Vec<u32>> = some.iter().map(|name| self.ask(Ask::Lstat(&path_of(folder, name)?))).collect();
             for (name, id) in some.iter().zip(asked?) {
                 // one that went away meanwhile is no name of it any more
                 let seen = self.look(id, name).map_err(|e| because(format!("{name:?}"), e))?;
@@ -143,39 +153,85 @@ impl Session {
         Ok(listed)
     }
 
+    /// What the file `handle` holds, when it is the one that was `seen` at
+    /// `path`. Its parts are asked several at once, and taken in their order.
+    fn whole(&mut self, handle: &[u8], path: &[u8], seen: &Seen) -> io::Result<Option<Vec<u8>>> {
+        let name = OsStr::from_bytes(path);
+        let untouched = |now: Option<Seen>| now.is_some_and(|now| now.untouched(seen));
+        let (mut opened, mut after) = (Some(self.ask(Ask::Fstat(handle))?), None);
+        let (mut asked, mut next, mut bytes) = (VecDeque::new(), Some(0), Vec::new());
+        loop {
+            while let (true, Some(at)) = (asked.len() < AT_ONCE, next) {
+                let left = seen.size - at;
+                let most = left.clamp(1, u64::from(self.read_most)) as u32;
+                asked.push_back((self.ask(Ask::Read { handle, at, most })?, at, most));
+                // the last part begins where the file ends, and has nothing
+                next = (left > 0).then(|| at + u64::from(most));
+            }
+            if next.is_none() && after.is_none() {
+                after = Some(self.ask(Ask::Lstat(path))?);
+            }
+            if let Some(id) = opened.take() {
+                // the open followed a link if one took the name meanwhile
+                if !untouched(self.look(id, name)?) {
+                    return Ok(None);
+                }
+            }
+            let Some((id, at, most)) = asked.pop_front() else { break };
+            match self.data(id)? {
+                Some(part) if at < seen.size => {
+                    bytes.extend_from_slice(&part);
+                    let came = part.len() as u32;
+                    if came < most {
+                        // a server may give less than it was asked for: the
+                        // rest comes before what follows, and the last look
+                        // comes after it
+                        let (at, most) = (at + u64::from(came), most - came);
+                        asked.push_front((self.ask(Ask::Read { handle, at, most })?, at, most));
+                        after = None;
+                    }
+                }
+                None if at == seen.size => {}
+                // it is shorter or longer by now
+                _ => return Ok(None),
+            }
+        }
+        let Some(after) = after else { return Ok(None) };
+        Ok(untouched(self.look(after, name)?).then_some(bytes))
+    }
+
     /// Writes all of a file that is open, has the server put it on its disk
     /// where it can, and closes it: each answer counts, the last one too.
     fn write(&mut self, handle: &[u8], bytes: &[u8]) -> io::Result<()> {
-        let (mut asked, mut written) = (VecDeque::new(), Ok(()));
+        let mut asked = VecDeque::new();
         for (nth, part) in bytes.chunks(self.write_most).enumerate() {
             if asked.len() == AT_ONCE {
-                written = asked.pop_front().map_or(Ok(()), |id| self.done(id));
-            }
-            if written.is_err() {
-                break;
+                asked.pop_front().map_or(Ok(()), |id| self.done(id))?;
             }
             asked.push_back(self.ask(Ask::Write { handle, at: (nth * self.write_most) as u64, bytes: part })?);
         }
-        if written.is_ok() && self.fsync {
+        if self.fsync {
             asked.push_back(self.ask(Ask::Fsync(handle))?);
         }
         asked.push_back(self.ask(Ask::Close(handle))?);
-        for id in asked {
-            let done = self.done(id);
-            written = written.and(done);
+        asked.into_iter().try_for_each(|id| self.done(id))
+    }
+
+    /// Asks for another name, which replaces what has it. Where the server
+    /// has no operation for it, the name is without a file for a moment.
+    fn ask_rename(&mut self, from: &[u8], to: &[u8]) -> io::Result<u32> {
+        if self.posix_rename {
+            return self.ask(Ask::PosixRename(from, to));
         }
-        written
+        let id = self.ask(Ask::Remove(to))?;
+        nothing_there(self.done(id))?;
+        self.ask(Ask::Rename(from, to))
     }
 }
 
 impl Sftp {
     pub(super) fn new(opens: Box<Opens>, server: String, path: String, pace: Pace) -> Sftp {
-        Sftp { opens, server, path, pace, line: Arc::default() }
-    }
-
-    /// The folder's name, as it is said and kept.
-    pub(super) fn name(&self) -> String {
-        format!("{}{}", self.server, self.path)
+        Sftp { opens, server, path, pace, line: Mutex::default() }
     }
 
     fn open_session(&self) -> io::Result<(Session, Vec<u8>)> {
@@ -193,41 +249,21 @@ impl Sftp {
     /// Does `work` in the session, which is opened when there is none, given
     /// the folder's path.
     fn with<T>(&self, work: impl FnOnce(&mut Session, &[u8]) -> io::Result<T>) -> io::Result<T> {
-        let mut line = lock(&self.line);
+        let mut line = self.line.lock().unwrap_or_else(PoisonError::into_inner);
         // the server may have ended it while nothing was asked of it
-        if line.session.as_mut().is_some_and(|session| !session.lives()) {
-            line.session = None;
+        if !line.as_mut().is_some_and(|(session, _)| session.lives()) {
+            *line = None;
         }
-        if line.session.is_none() {
-            let (session, root) = self.open_session()?;
-            (line.session, line.root) = (Some(session), root);
-        }
-        let Line { session: Some(session), root, .. } = &mut *line else { return Err(io::ErrorKind::NotConnected.into()) };
+        let (session, root) = match &mut *line {
+            Some(line) => line,
+            none => none.insert(self.open_session()?),
+        };
         let done = work(session, root);
+        session.forget();
         if session.is_over() {
-            line.session = None;
+            *line = None;
         }
         done
-    }
-
-    /// The path of a name, once the folder it goes through is known to be
-    /// one: a link is not followed.
-    fn path(session: &mut Session, root: &[u8], At(folder, name): At) -> io::Result<Vec<u8>> {
-        if let Some(bad) = folder.into_iter().chain([name]).find(|name| !one_name(name)) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{bad:?} is no name in a folder")));
-        }
-        let Some(folder) = folder else { return Ok(joined(root, name)) };
-        let path = joined(root, folder);
-        let id = session.ask(Ask::Lstat(&path))?;
-        match session.look(id, folder)? {
-            Some(seen) if seen.entry != Entry::Folder => Err(no_folder(folder)),
-            _ => Ok(joined(&path, name)),
-        }
-    }
-
-    fn there(session: &mut Session, path: &[u8], name: &OsStr) -> io::Result<Option<Seen>> {
-        let id = session.ask(Ask::Lstat(path))?;
-        session.look(id, name)
     }
 }
 
@@ -235,21 +271,19 @@ impl Folder for Sftp {
     fn is_at(&self, path: &str) -> bool {
         let Some(path) = path.strip_prefix(&self.server).filter(|path| path.starts_with('/')) else { return false };
         let parts = |path: &str| path.split('/').filter(|part| !matches!(*part, "" | ".")).map(String::from).collect::<Vec<_>>();
-        parts(path) == parts(&self.path)
-            || self
-                .with(|session, root| {
-                    let other = match in_home(path) {
-                        Some(rest) => {
-                            let id = session.ask(Ask::Realpath(b"."))?;
-                            [session.path(id)?.as_bytes(), rest.as_bytes()].concat()
-                        }
-                        None => path.as_bytes().to_vec(),
-                    };
-                    let asked = [session.ask(Ask::Realpath(root))?, session.ask(Ask::Realpath(&other))?];
-                    let [one, other] = asked.map(|id| session.path(id));
-                    Ok(one? == other?)
-                })
-                .unwrap_or(false)
+        let one = self.with(|session, root| {
+            let other = match in_home(path) {
+                Some(rest) => {
+                    let id = session.ask(Ask::Realpath(b"."))?;
+                    [session.path(id)?.as_bytes(), rest.as_bytes()].concat()
+                }
+                None => path.as_bytes().to_vec(),
+            };
+            let asked = [session.ask(Ask::Realpath(root))?, session.ask(Ask::Realpath(&other))?];
+            let [one, other] = asked.map(|id| session.path(id));
+            Ok(one? == other?)
+        });
+        parts(path) == parts(&self.path) || one.unwrap_or(false)
     }
 
     fn list(&self, takes: &dyn Fn(&OsStr) -> bool) -> io::Result<Vec<(OsString, Seen)>> {
@@ -264,110 +298,126 @@ impl Folder for Sftp {
 
     fn look(&self, at: At) -> io::Result<Option<Seen>> {
         self.with(|session, root| {
-            let path = Sftp::path(session, root, at)?;
-            Sftp::there(session, &path, at.1)
+            let place = session.place(root, at)?;
+            let id = session.ask(Ask::Lstat(&place.path))?;
+            session.reach(&place)?;
+            session.look(id, at.1)
         })
     }
 
-    fn open(&self, name: &OsStr) -> io::Result<(Box<dyn Read>, Seen)> {
-        let (handle, seen, of, most) = self.with(|session, root| {
-            let path = Sftp::path(session, root, At::top(name))?;
-            let Some(named) = Sftp::there(session, &path, name)? else { return Err(io::ErrorKind::NotFound.into()) };
-            let no_file = || io::Error::new(io::ErrorKind::InvalidInput, "no regular file");
-            if named.entry != Entry::File {
-                return Err(no_file());
-            }
-            let id = session.ask(Ask::Open(&path, wire::READ))?;
-            let handle = session.handle(id)?;
-            let id = session.ask(Ask::Fstat(&handle))?;
-            let opened = session.attributes(id).and_then(|said| seen(said).ok_or_else(|| not_said(name)));
-            let why = match opened {
-                // an open follows a link, which may have taken the name since
-                Ok(opened) if opened.alike(&named) => return Ok((handle, opened, session.number, session.read_most)),
-                Ok(opened) if opened.entry != Entry::File => no_file(),
-                Ok(_) => io::Error::new(io::ErrorKind::NotFound, "another file took its name as it was opened"),
-                Err(e) => e,
-            };
-            session.let_go(&handle);
-            Err(why)
-        })?;
-        let line = self.line.clone();
-        let reading = Reading { line, of, handle, size: seen.size, most, asked: VecDeque::new(), next: 0, came: Cursor::default(), ended: false };
-        Ok((Box::new(reading), seen))
+    fn looks(&self, places: [At; 2]) -> io::Result<[Option<Seen>; 2]> {
+        self.with(|session, root| {
+            let [one, other] = places.map(|at| {
+                let place = session.place(root, at)?;
+                let id = session.ask(Ask::Lstat(&place.path))?;
+                Ok::<_, io::Error>((place, id, at.1))
+            });
+            let [one, other] = [one?, other?].map(|(place, id, name)| session.reach(&place).and_then(|()| session.look(id, name)));
+            Ok([one?, other?])
+        })
     }
 
-    fn write_new(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+    fn read(&self, name: &OsStr, seen: &Seen) -> io::Result<Option<Vec<u8>>> {
         self.with(|session, root| {
-            let path = Sftp::path(session, root, At::top(name))?;
+            let path = path_of(root, name)?;
+            // looked at before it is opened: an open follows a link, and one of
+            // a pipe has the server wait
+            let id = session.ask(Ask::Lstat(&path))?;
+            if !session.look(id, name)?.is_some_and(|now| now.entry == Entry::File && now.untouched(seen)) {
+                return Ok(None);
+            }
+            let id = session.ask(Ask::Open(&path, wire::READ))?;
+            let Some(handle) = nothing_there(session.handle(id))? else { return Ok(None) };
+            let whole = session.whole(&handle, &path, seen);
+            session.let_go(&handle);
+            whole
+        })
+    }
+
+    fn write_own(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+        self.with(|session, root| {
+            let path = path_of(root, name)?;
+            // when one is there and stays, the open says so
+            session.ask(Ask::Remove(&path))?;
             let id = session.ask(Ask::Open(&path, wire::WRITE_NEW))?;
             let handle = session.handle(id)?;
             let written = session.write(&handle, bytes);
-            if written.is_err() && !session.is_over() {
+            if written.is_err() {
                 // a part of the file is of no use, and takes room on a full disk
-                let removed = session.ask(Ask::Remove(&path)).and_then(|id| session.done(id));
-                let _ = removed;
+                session.let_go(&handle);
+                let _ = session.ask(Ask::Remove(&path)).and_then(|id| session.done(id));
             }
             written
         })
     }
 
-    /// Where the server has no operation that replaces a name, the name is
-    /// without a file for a moment.
     fn rename(&self, from: At, to: At) -> io::Result<()> {
         self.with(|session, root| {
-            let (from, to) = (Sftp::path(session, root, from)?, Sftp::path(session, root, to)?);
-            if session.posix_rename {
-                let id = session.ask(Ask::PosixRename(&from, &to))?;
-                return session.done(id);
-            }
-            let id = session.ask(Ask::Remove(&to))?;
-            match session.done(id) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                _ => {}
-            }
-            let id = session.ask(Ask::Rename(&from, &to))?;
+            let (from, to) = (session.place(root, from)?, session.place(root, to)?);
+            session.reach(&from)?;
+            session.reach(&to)?;
+            let id = session.ask_rename(&from.path, &to.path)?;
             session.done(id)
         })
     }
 
+    fn rename_and_look(&self, from: At, to: At) -> io::Result<Option<Seen>> {
+        self.with(|session, root| {
+            let (from, place) = (session.place(root, from)?, session.place(root, to)?);
+            session.reach(&from)?;
+            session.reach(&place)?;
+            let renamed = session.ask_rename(&from.path, &place.path)?;
+            let id = session.ask(Ask::Lstat(&place.path))?;
+            session.done(renamed)?;
+            session.look(id, to.1)
+        })
+    }
+
+    /// Whether the name is taken is asked first: the answer of a server that
+    /// refuses a name for it does not say so, and some replace what has it.
     fn rename_new(&self, from: At, to: At) -> io::Result<()> {
         self.with(|session, root| {
-            let (path, new) = (Sftp::path(session, root, from)?, Sftp::path(session, root, to)?);
-            if Sftp::there(session, &new, to.1)?.is_some() {
+            let (from, new) = (session.place(root, from)?, session.place(root, to)?);
+            let id = session.ask(Ask::Lstat(&new.path))?;
+            session.reach(&from)?;
+            session.reach(&new)?;
+            if session.look(id, to.1)?.is_some() {
                 return Err(io::ErrorKind::AlreadyExists.into());
             }
-            let id = session.ask(Ask::Rename(&path, &new))?;
-            match session.done(id) {
-                // the name may have been taken since, which has no answer of
-                // its own
-                Err(e) if !session.is_over() && e.kind() != io::ErrorKind::NotFound => {
-                    Err(Sftp::there(session, &new, to.1)?.map_or(e, |_| io::ErrorKind::AlreadyExists.into()))
-                }
-                done => done,
-            }
+            let id = session.ask(Ask::Rename(&from.path, &new.path))?;
+            let refused = match session.done(id) {
+                Err(e) if !session.is_over() && e.kind() != io::ErrorKind::NotFound => e,
+                done => return done,
+            };
+            // it may have been taken since
+            let id = session.ask(Ask::Lstat(&new.path))?;
+            Err(if session.look(id, to.1)?.is_some() { io::ErrorKind::AlreadyExists.into() } else { refused })
         })
     }
 
     fn remove(&self, at: At) -> io::Result<()> {
         self.with(|session, root| {
-            let path = Sftp::path(session, root, at)?;
-            let id = session.ask(Ask::Remove(&path))?;
+            let place = session.place(root, at)?;
+            session.reach(&place)?;
+            let id = session.ask(Ask::Remove(&place.path))?;
             session.done(id)
         })
     }
 
     fn make_folder(&self, name: &OsStr) -> io::Result<()> {
         self.with(|session, root| {
-            let path = Sftp::path(session, root, At::top(name))?;
-            let there = |seen: Seen| if seen.entry == Entry::Folder { Ok(()) } else { Err(no_folder(name)) };
-            if let Some(seen) = Sftp::there(session, &path, name)? {
-                return there(seen);
-            }
+            let path = path_of(root, name)?;
             let id = session.ask(Ask::Mkdir(&path))?;
-            match session.done(id) {
-                // another one may have made it since
-                Err(e) if !session.is_over() => Sftp::there(session, &path, name)?.map_or(Err(e), there),
-                made => made,
+            let refused = match session.done(id) {
+                Err(e) if !session.is_over() => e,
+                made => return made,
+            };
+            // as it is when it is there
+            let id = session.ask(Ask::Lstat(&path))?;
+            match session.look(id, name)? {
+                Some(seen) if seen.entry == Entry::Folder => Ok(()),
+                Some(_) => Err(no_folder(name)),
+                None => Err(refused),
             }
         })
     }
@@ -388,8 +438,13 @@ impl Folder for Sftp {
     }
 
     fn rest(&self) -> bool {
-        let session = lock(&self.line).session.take();
-        if let Some(session) = session {
+        let line = match self.line.try_lock() {
+            Ok(mut line) => line.take(),
+            Err(TryLockError::Poisoned(line)) => line.into_inner().take(),
+            // it is at work
+            Err(TryLockError::WouldBlock) => None,
+        };
+        if let Some((session, _)) = line {
             session.close();
         }
         true
@@ -399,101 +454,5 @@ impl Folder for Sftp {
 impl Drop for Sftp {
     fn drop(&mut self) {
         self.rest();
-    }
-}
-
-/// A file that is read: its parts are asked ahead, several at once, and given
-/// in their order.
-struct Reading {
-    line: Arc<Mutex<Line>>,
-    /// The number of the session that opened it.
-    of: u64,
-    handle: Vec<u8>,
-    /// What the server said of its size, which is how far it is asked ahead.
-    size: u64,
-    /// The most bytes of one part.
-    most: u32,
-    /// The parts on their way, in their order: the request, where it begins,
-    /// and its length.
-    asked: VecDeque<(u32, u64, u32)>,
-    /// Where the next part to ask for begins.
-    next: u64,
-    /// The part that is being given.
-    came: Cursor<Vec<u8>>,
-    ended: bool,
-}
-
-impl Reading {
-    /// The session that opened the file, unless it is over.
-    fn session(line: &mut Line, of: u64) -> Option<&mut Session> {
-        line.session.as_mut().filter(|session| session.number == of)
-    }
-
-    fn ask(&mut self, session: &mut Session) -> io::Result<()> {
-        while self.asked.len() < AT_ONCE {
-            // one part past the size says that the file ends there, and what it
-            // has beyond is asked for one part after the other
-            let most = match self.size.checked_sub(self.next) {
-                Some(left @ 1..) => left.min(u64::from(self.most)) as u32,
-                _ if self.asked.back().is_some_and(|(_, at, _)| *at >= self.size) => break,
-                _ => self.most,
-            };
-            let id = session.ask(Ask::Read { handle: &self.handle, at: self.next, most })?;
-            self.asked.push_back((id, self.next, most));
-            self.next += u64::from(most);
-        }
-        Ok(())
-    }
-
-    /// Takes the next part, once the ones after it are on their way.
-    fn part(&mut self, session: &mut Session) -> io::Result<()> {
-        self.ask(session)?;
-        let Some((id, at, most)) = self.asked.pop_front() else { return Ok(()) };
-        let Some(data) = session.data(id)? else {
-            self.ended = true;
-            return Ok(());
-        };
-        let length = data.len() as u32;
-        if at >= self.size {
-            self.next = at + u64::from(length);
-        } else if length < most {
-            // a server may give less than it was asked for: the rest comes
-            // before what follows
-            let (at, most) = (at + u64::from(length), most - length);
-            let id = session.ask(Ask::Read { handle: &self.handle, at, most })?;
-            self.asked.push_front((id, at, most));
-        }
-        self.came = Cursor::new(data);
-        Ok(())
-    }
-}
-
-impl Read for Reading {
-    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
-        loop {
-            let given = self.came.read(into)?;
-            if given > 0 || self.ended || into.is_empty() {
-                return Ok(given);
-            }
-            let line = self.line.clone();
-            let mut line = lock(&line);
-            let Some(session) = Reading::session(&mut line, self.of) else {
-                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "the session that opened the file is over"));
-            };
-            let came = self.part(session);
-            if session.is_over() {
-                line.session = None;
-            }
-            came?;
-        }
-    }
-}
-
-impl Drop for Reading {
-    fn drop(&mut self) {
-        if let Some(session) = Reading::session(&mut lock(&self.line), self.of) {
-            self.asked.iter().for_each(|(id, ..)| session.forget(*id));
-            session.let_go(&self.handle);
-        }
     }
 }

@@ -1,7 +1,7 @@
 //! file-out: writes one file for each message of a subject.
 
 use std::ffi::OsStr;
-use std::io::{self, Read};
+use std::io;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, LazyLock};
@@ -123,17 +123,6 @@ impl Out {
         Ok((name, bytes))
     }
 
-    /// Whether the file of `name` holds `bytes`.
-    fn holds(&self, name: &OsStr, bytes: &[u8]) -> io::Result<bool> {
-        let (reader, seen) = self.folder.open(name)?;
-        if seen.size != bytes.len() as u64 {
-            return Ok(false);
-        }
-        let mut there = Vec::with_capacity(bytes.len());
-        reader.take(seen.size).read_to_end(&mut there)?;
-        Ok(there == bytes)
-    }
-
     /// Whether the message is done with no write: `EXISTS = "refuse"`, and
     /// the file is there with this content.
     fn done_before(&self, name: &str, bytes: &[u8]) -> Result<bool, Failed> {
@@ -143,9 +132,11 @@ impl Out {
         match there.entry {
             Entry::Folder => Err(Failed::Lasting(format!("{name:?} cannot be written: a folder has that name"))),
             _ if !self.keeps => Ok(false),
-            Entry::File => match self.holds(OsStr::new(name), bytes) {
-                Ok(true) => Ok(true),
-                Ok(false) => Err(another()),
+            Entry::File if there.size != bytes.len() as u64 => Err(another()),
+            Entry::File => match self.folder.read(OsStr::new(name), &there) {
+                Ok(Some(holds)) if holds == bytes => Ok(true),
+                Ok(Some(_)) => Err(another()),
+                Ok(None) => Err(Failed::answered(format!("{name:?} is there and changes while it is compared"))),
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                     Err(Failed::Lasting(format!("{name:?} is there and cannot be read to be compared, and EXISTS is \"refuse\": {e}")))
                 }
@@ -160,15 +151,16 @@ impl Out {
         let cannot = |e: io::Error| failed(name, &e);
         let (at, part) = (At::top(name), At::top(part));
         let there = || format!("{name:?} is there already");
-        // what a stop left of this message, whatever becomes of it now
-        match self.folder.remove(part) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(cannot(e)),
-            _ => {}
+        match self.done_before(name, bytes) {
+            Ok(false) => {}
+            Err(tried_again @ (Failed::Down { .. } | Failed::Answered { .. })) => return Err(tried_again),
+            done => {
+                // nothing is written, and a stop may have left what was begun
+                let _ = self.folder.remove(part);
+                return done.map(|_| there());
+            }
         }
-        if self.done_before(name, bytes)? {
-            return Ok(there());
-        }
-        self.folder.write_new(part.1, bytes).map_err(cannot)?;
+        self.folder.write_own(part.1, bytes).map_err(cannot)?;
         let named = if self.keeps { self.folder.rename_new(part, at) } else { self.folder.rename(part, at) };
         if let Err(e) = named {
             // one that is away has it until the next try
@@ -464,7 +456,7 @@ mod tests {
             assert_eq!(folder.all(), ["a=there"]);
         }
         // the folder itself refuses, or its disk is full
-        for (operation, code) in [("write_new", libc::EACCES), ("rename", libc::ENOSPC), ("rename", libc::EROFS), ("sync", libc::EIO)] {
+        for (operation, code) in [("write_own", libc::EACCES), ("rename", libc::ENOSPC), ("rename", libc::EROFS), ("sync", libc::EIO)] {
             out_.folder = refuses(&folder, operation, code);
             assert!(matches!(out_.write("b", b"new", "t"), Err(Failed::Down { .. })), "{operation} {code}");
         }
@@ -474,11 +466,11 @@ mod tests {
         let folder = Temp::on(on);
         folder.write("a", "there");
         let mut out_ = out(&folder, json!({"EXISTS": "refuse"}));
-        out_.folder = refuses(&folder, "open", libc::EACCES);
+        out_.folder = refuses(&folder, "read", libc::EACCES);
         let why = lasting(out_.write("a", b"there", "t"));
         assert_eq!(why, "\"a\" is there and cannot be read to be compared, and EXISTS is \"refuse\": Permission denied (os error 13)");
         // the disk fails, and not the file
-        out_.folder = refuses(&folder, "open", libc::EIO);
+        out_.folder = refuses(&folder, "read", libc::EIO);
         assert!(matches!(out_.write("a", b"there", "t"), Err(Failed::Down { .. })));
     }
 

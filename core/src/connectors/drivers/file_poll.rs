@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -246,19 +246,7 @@ impl Settings {
     /// What a file holds, when it stands as it was listed from its open to its
     /// last byte. None: something of it changed, and it is for a later turn.
     fn read(&self, file: &Listed) -> io::Result<Option<Vec<u8>>> {
-        let (reader, seen) = match self.folder.open(&file.name) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            opened => opened?,
-        };
-        if !seen.untouched(&file.seen) {
-            return Ok(None);
-        }
-        let mut bytes = Vec::with_capacity(usize::try_from(seen.size).unwrap_or(0));
-        // one byte more than it had says that it grew
-        reader.take(seen.size + 1).read_to_end(&mut bytes)?;
-        let after = self.folder.look(At::top(&file.name))?;
-        let whole = bytes.len() as u64 == seen.size && after.is_some_and(|after| after.untouched(&seen));
-        Ok(whole.then_some(bytes))
+        self.folder.read(&file.name, &file.seen)
     }
 
     /// Where a file goes: the folder of those that cannot be published when
@@ -314,8 +302,8 @@ impl Settings {
     /// of it leaves a doubt.
     fn set_aside(&self, file: &Listed, aside: &OsStr, is_it: impl Fn(Listed) -> io::Result<bool>) -> io::Result<bool> {
         type Compared = fn(&Seen, &Seen) -> bool;
-        let ours = |name: &OsStr, sure: Compared, may_be: Compared| -> io::Result<bool> {
-            Ok(match self.folder.look(At::top(name))? {
+        let ours = |name: &OsStr, seen: Option<Seen>, sure: Compared, may_be: Compared| -> io::Result<bool> {
+            Ok(match seen {
                 Some(seen) if sure(&seen, &file.seen) => true,
                 Some(seen) if may_be(&seen, &file.seen) => is_it(Listed { name: name.into(), seen })?,
                 _ => false,
@@ -323,18 +311,19 @@ impl Settings {
         };
         let (name, own) = (At::top(&file.name), At::top(aside));
         // a stop may have left one there
-        if self.folder.look(own)?.is_none() {
+        let [mut set_aside, there] = self.folder.looks([own, name])?;
+        if set_aside.is_none() {
             // with another last change it has other rights, or it was written
             // again in place and given its time back
-            if !ours(&file.name, Seen::untouched, Seen::same)? {
+            if !ours(&file.name, there, Seen::untouched, Seen::same)? {
                 // a folder that is away has no file, and says nothing of it
                 return self.folder.list(&|_| false).map(|_| false);
             }
-            self.folder.rename(name, own)?;
+            set_aside = self.folder.rename_and_look(name, own)?;
         }
         // the rename is a change, and where a file is numbered by its name it
         // gives another number
-        if ours(aside, Seen::same, Seen::alike)? {
+        if ours(aside, set_aside, Seen::same, Seen::alike)? {
             return Ok(true);
         }
         self.folder.rename_new(own, name).map(|()| false)
@@ -351,14 +340,18 @@ impl Settings {
             }
         };
         let into_name = OsStr::new(into);
-        self.folder.make_folder(into_name).map_err(cannot)?;
-        let mut target = name.to_os_string();
+        let (mut target, mut made) = (name.to_os_string(), false);
         let mut time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
         loop {
             match self.folder.rename_new(At::top(own), At(Some(into_name), &target)) {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     target = stamped(name, time);
                     time += 1;
+                }
+                // the folder is made by the first file that goes there
+                Err(e) if e.kind() == io::ErrorKind::NotFound && !made => {
+                    self.folder.make_folder(into_name).map_err(cannot)?;
+                    made = true;
                 }
                 moved => return moved.map_err(cannot),
             }
@@ -634,8 +627,13 @@ impl<'a> Poll<'a> {
     /// One turn. False when the unit is to stop.
     fn turn(&mut self) -> bool {
         let goes_on = self.take_all().unwrap_or_else(|why| {
-            self.failed(why);
-            true
+            if self.ctx.alive() {
+                self.failed(why);
+            } else {
+                // what a stop cut short is no failure, and is done by the next start
+                eprintln!("[{}] {why}", self.ctx.name);
+            }
+            self.ctx.alive()
         });
         // a file put back from here on is a new one
         if self.over {
@@ -718,8 +716,7 @@ pub(super) mod tests {
     use vejas_connector::{Host, HopEvent};
 
     use super::*;
-    use crate::connectors::folder::tests::{on_each_kind, runs, Kind, Meddled, Temp};
-    use crate::connectors::folder::Local;
+    use crate::connectors::folder::tests::{changed, on_each_kind, runs, Kind, Meddled, Temp, OTHER_OVER, RIGHTS, SAME_OVER};
 
     on_each_kind!(on_kinds:
         the_regular_files_are_taken_the_oldest_first,
@@ -1097,25 +1094,6 @@ pub(super) mod tests {
         }
     }
 
-    /// Do `act` on a file until its last change is at another time: two
-    /// changes within one tick of the file system's clock have the same.
-    fn changed(folder: &Temp, name: &str, act: fn(&Temp, &str)) {
-        let last = || Local(folder.0.clone()).look(At::top(name)).unwrap().unwrap().changed;
-        let before = last();
-        while last() == before {
-            act(folder, name);
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-
-    const RIGHTS: fn(&Temp, &str) = |folder, name| {
-        let rights = std::os::unix::fs::PermissionsExt::from_mode(0o600);
-        std::fs::set_permissions(folder.0.join(name), rights).unwrap();
-    };
-    /// Written again over the file that is there, with the time it had.
-    const SAME_OVER: fn(&Temp, &str) = |folder, name| folder.again(name, "1", true);
-    const OTHER_OVER: fn(&Temp, &str) = |folder, name| folder.again(name, "2", true);
-
     /// The content says whether a file that was read, and that has another
     /// last change, is the one that was read.
     #[test]
@@ -1152,25 +1130,6 @@ pub(super) mod tests {
             let (stopped, came, said) = played(&folder, &json!({}), &[partner], usize::MAX);
             assert_eq!((stopped, came, said), (false, vec![true], vec![]));
             assert_eq!(folder.all(), [left]);
-        }
-    }
-
-    #[test]
-    fn a_file_that_changes_while_it_is_read_is_for_a_later_turn() {
-        for (before, act) in [("open", RIGHTS), ("open", OTHER_OVER), ("look", RIGHTS), ("look", OTHER_OVER), ("nothing", RIGHTS)] {
-            let folder = Arc::new(Temp::new());
-            folder.write("a", "1");
-            let mut at_work = settings(&folder, json!({}));
-            let file = at_work.files().unwrap().remove(0).file;
-            let theirs = folder.clone();
-            at_work.folder = Box::new(Meddled(folder.made(), move |operation: &str, _: &OsStr| {
-                if operation == before {
-                    changed(&theirs, "a", act);
-                }
-                Ok(())
-            }));
-            let read = (before == "nothing").then(|| b"1".to_vec());
-            assert_eq!(at_work.read(&file).unwrap(), read, "{before}");
         }
     }
 
@@ -1428,7 +1387,7 @@ pub(super) mod tests {
             let seen = asked.clone();
             poll.settings.folder = Box::new(Meddled(folder.made(), move |operation: &str, name: &OsStr| {
                 seen.lock().unwrap().push(format!("{operation} {}", name.to_string_lossy()));
-                if operation == "open" && name != "a" { Err(io::Error::new(kind, "the server went away")) } else { Ok(()) }
+                if operation == "read" && name != "a" { Err(io::Error::new(kind, "the server went away")) } else { Ok(()) }
             }));
             assert!(poll.turn());
             assert_eq!(hops.errors(), ["\"b\": it cannot be read: the server went away"]);
