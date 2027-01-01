@@ -36,6 +36,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `e.code` says in a `catch` what the server refused. `READS = true` makes the
   transaction read only. A flow on the bus keeps its message while the database
   is down or refuses the login. See the guide "A database from a flow".
+- **A connector writes each message in a PostgreSQL database** (ADR-0058).
+  `driver "sql-out"` runs the statements of its manifest for each message of a
+  subject, without a flow. The messages that wait are written together, in one
+  transaction. `ONCE` names a table that keeps a message from being written
+  twice. While the database is down the connector holds its messages. See the
+  guide "Messages into a database".
 - **A Helm chart** (ADR-0057), in `deploy/helm/vejas`. It runs instances of the
   runtime on a Kubernetes cluster, against a NATS server installed on its own:
   flows from ConfigMaps or from an image built on the published one, governed

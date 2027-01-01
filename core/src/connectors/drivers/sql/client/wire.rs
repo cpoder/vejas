@@ -43,6 +43,11 @@ fn tls_error(e: rustls::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e)
 }
 
+fn no_message(kind: u8, length: usize) -> io::Error {
+    let why = format!("a message {:?} of {length} bytes, which is none of the protocol's", kind as char);
+    io::Error::new(io::ErrorKind::InvalidData, why)
+}
+
 /// A socket whose every read and write ends at `until`: what the handshake of
 /// TLS calls as many times as it needs.
 struct Timed<'a> {
@@ -282,14 +287,38 @@ impl Wire {
     pub(super) fn message(&mut self) -> io::Result<(u8, Vec<u8>)> {
         let (kind, length) = self.head()?;
         if !(4..=LONGEST).contains(&length) {
-            let why = format!("a message {:?} of {length} bytes, which is none of the protocol's", kind as char);
-            return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+            return Err(no_message(kind, length));
         }
         while self.got.len() - self.at < 1 + length {
             self.fill()?;
         }
         let body = self.got[self.at + 5..self.at + 1 + length].to_vec();
-        self.at += 1 + length;
+        self.read(1 + length);
+        Ok((kind, body))
+    }
+
+    /// Passes over the next message, however long it is: none of it is kept.
+    pub(super) fn skip(&mut self) -> io::Result<()> {
+        let (kind, length) = self.head()?;
+        if length < 4 {
+            return Err(no_message(kind, length));
+        }
+        let mut rest = 1 + length;
+        loop {
+            let here = rest.min(self.got.len() - self.at);
+            self.read(here);
+            rest -= here;
+            if rest == 0 {
+                return Ok(());
+            }
+            self.fill()?;
+        }
+    }
+
+    /// The next `n` bytes, which have come, are read: what was read is let go
+    /// once it is half of what is held.
+    fn read(&mut self, n: usize) {
+        self.at += n;
         if self.at * 2 >= self.got.len() {
             self.got.drain(..self.at);
             self.at = 0;
@@ -297,7 +326,6 @@ impl Wire {
                 self.got.shrink_to(1 << 16);
             }
         }
-        Ok((kind, body))
     }
 
     /// Whether nothing waits to be read: no byte, and no end.

@@ -221,6 +221,7 @@ every probe, and `/metrics` has `vejas_flow_held{unit,service}` and
 |---|---|---|
 | No connection, or a 401, 407, 408, 425, 429 or 503. | The system takes nothing now: on a 401 or 407, it refuses the sink's credential. | See to the system, or to the credential. The sink goes on by itself, in order, and loses nothing. `POST /hold/probe` spares it the wait for its next probe. |
 | An error, and that the message after it failed too, or the 2 to 9 after it. | The system answers an error to each message it is sent: it is down, or all these messages are bad. | If the system is down, nothing on the sink. If it is well, release the first message, or see to them all at once (below). |
+| An error, and that the message after it found the system down. | The system fell after it answered the first message: it went down by itself, or that message makes it fall each time. | See to the system. If it falls again at each try, release the first message. |
 | An error alone. | Nothing says yet whose fault it is: there is no message behind it, or the error took ten seconds or more to come, and one probe in ten asks the next message. | Nothing: that message tells. Or release the first. |
 | The unit is `waiting`, not `held`. | The bus is away, does not answer, or takes no dead letter. | See to the bus. |
 
@@ -268,6 +269,7 @@ its protocol has a place, and says where it has none:
 | `http-out` | no | request headers (the manifest's `HEADERS` win; a user and a password in the URL are sent as `Authorization`, each read without its percent escapes: `p%40ss` is `p@ss`; `Host`, `Content-Length`, `Expect` and the hop-by-hop headers never come from a message, nor one whose name reads as a credential unless `FORWARD_HEADERS` names it, and a header it leaves out is refused at load when a flow names it, else named on the hop and once on the log; a value that is not ASCII is a dead letter at once) | no | no |
 | `exec-sink` | `VEJAS_KEY` | `VEJAS_HEADERS`, a JSON doc | `VEJAS_TIME`, ms | `VEJAS_EMIT_ID` |
 | `mqtt-out`, `slack-out` | no | no | no | no |
+| `sql-out` | `{@key}` in its SQL | no | `{@time}` in its SQL | `{@id}` in its SQL |
 | AMQP (standalone) | the routing key, with `VEJAS_AMQP_KEY_ROUTES=1` on the exchange `VEJAS_AMQP_EXCHANGE` names, published as mandatory | application headers | `timestamp`, seconds, from 1970 | `message_id`, its SHA-256 past 255 bytes |
 | IBM MQ (standalone) | no | not yet: properties are not built | no | no |
 
@@ -332,8 +334,8 @@ own.
 
 ### A connector's own authority and certificate
 
-`http-poll`, `oauth-poll`, `http-rpc`, `sql-rpc`, `http-out`, `mqtt-in`,
-`mqtt-out`, `kafka-in` and `kafka-out` take three settings:
+`http-poll`, `oauth-poll`, `http-rpc`, `sql-rpc`, `sql-out`, `http-out`,
+`mqtt-in`, `mqtt-out`, `kafka-in` and `kafka-out` take three settings:
 
 | Setting | What it is |
 |---|---|
@@ -353,9 +355,10 @@ CLIENT_KEY = secret("crm/client-key")
 
 A file that `CA` or `CLIENT_CERT` names is a file of the machine or the
 container that runs the runtime. The three go with `https://`, with
-`TLS = true` for MQTT, with `sql-rpc` unless it says `TLS = false`, and with
-`SECURITY = SSL` or `SASL_SSL` for Kafka: where nothing would read them, the
-unit does not start, and a call of the service fails. `oauth-poll` uses them
+`TLS = true` for MQTT, with `sql-rpc` and `sql-out` unless they say
+`TLS = false`, and with `SECURITY = SSL` or `SASL_SSL` for Kafka: where nothing
+would read them, the unit does not start, and a call of the service fails.
+`oauth-poll` uses them
 for `TOKEN_URL` and `BASE_URL` alike. With Kafka they are the brokers': the
 `TOKEN_URL` of `OAUTHBEARER` goes by the first rule above. So does the
 `HEALTH_URL` of `mqtt-out`, `kafka-out` and `sql-rpc`, whose settings are the
@@ -366,9 +369,9 @@ these settings, as they call.
 
 The HTTP drivers and services read the files again within the hour, with no
 restart, and within a minute once a certificate was refused, the system's or
-theirs. MQTT reads them at each connection, and `sql-rpc` each time it opens
-one. Kafka reads them when the unit
-starts: restart the runtime, or change the manifest (a comment counts).
+theirs. MQTT reads them at each connection, and `sql-rpc` and `sql-out` each
+time they open one. Kafka reads them when the unit starts: restart the runtime,
+or change the manifest (a comment counts).
 
 **A certificate with a new key**: write the file first, then the secret. Until
 the secret changes, a connector that runs over HTTP goes on with the pair it has,
@@ -443,7 +446,8 @@ its own.
 `http-rpc` and `sql-rpc` are the drivers that a service declares (`services/`).
 For `http-rpc`, the settings that its URL names are its own. `sql-rpc` is a
 [PostgreSQL database](../guides/databases.md): it takes the settings of its
-table and no other.
+table and no other. The sink that writes
+[messages into a database](../guides/messages-to-a-database.md) is `sql-out`.
 
 On its port, `http-in` answers `GET /healthz`, that it listens, and
 `GET /readyz`, whether the instance takes a request, for a load balancer in
@@ -726,6 +730,27 @@ Neither asks for a signature.
 | `DELAY_MS` | a whole number, 1 to 86400000 | `1000` | the wait between two tries in hand, and before the first probe |
 | `PROBE_MAX_MS` | a whole number, 1 to 86400000 | `60000` | the longest wait between two probes (an hour at most is waited) |
 | `HEALTH_URL` | a text |  | a URL asked before a try while the system is down: 2xx says that it is up |
+
+### `sql-out`
+
+| Setting | Value | Unless set | What it does |
+|---|---|---|---|
+| `SUBJECT` | a text | needed | what it consumes |
+| `URL` | a text | needed | the database: postgres://host:port/database |
+| `USERNAME` | a text | needed | the role that logs in |
+| `PASSWORD` | a text |  | its password, given with secret() |
+| `TLS` | true or false | `true` | false: everything goes in clear, for a server on this machine or a private network |
+| `SQL` | any value | needed | a statement, or a list of statements that are all done or none; {name} is a value of the message, and {@body} the message itself |
+| `ONCE` | a text |  | a table that keeps the name of each message that is written, in the same transaction: one that comes again is not written again |
+| `OPTIONS` | body |  | body: what a flow sets on a message and the SQL does not name is left out, knowingly |
+| `TIMEOUT_MS` | a whole number, 1 to 86400000 | `10000` | how long a transaction takes at most |
+| `CA` | a text |  | a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset |
+| `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
+| `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
+| `WHEN_DOWN` | hold or dead-letter | `hold` | what becomes of a message while the system is down |
+| `ATTEMPTS` | a whole number, 1 to 1000000 | `3` | the tries in hand, the first one included, before the unit says that it holds |
+| `DELAY_MS` | a whole number, 1 to 86400000 | `1000` | the wait between two tries in hand, and before the first probe |
+| `PROBE_MAX_MS` | a whole number, 1 to 86400000 | `60000` | the longest wait between two probes (an hour at most is waited) |
 
 ### `file-poll`
 

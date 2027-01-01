@@ -828,9 +828,9 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
 
 /// A sink of a project that sends less than an emit may set (ADR-0043, point
 /// 3): its name, its driver, the subject it reads (its manifest's, or its
-/// driver's default), what it sends (what its manifest's `OPTIONS` names,
-/// else its driver's default), what its driver has a place for, and for an
-/// http-out sink, which headers a flow sets that it leaves out.
+/// driver's default), what it sends (what its manifest's `OPTIONS` or its
+/// `SQL` names, else its driver's default), what its driver has a place for,
+/// and for an http-out sink, which headers a flow sets that it leaves out.
 pub(crate) struct SinkSends {
     name: String,
     driver: String,
@@ -888,7 +888,14 @@ pub(crate) fn sinks_read(root: &Path) -> Vec<SinkSends> {
         // driver's default stands for it here
         let sends = match Carries::declared(literal("OPTIONS").as_deref(), can) {
             Ok(Some(Sends::Body)) => continue,
-            Ok(Some(Sends::Parts(parts))) => parts,
+            // what its SQL names; one that is computed at run time may name
+            // any part, and the sink names on its hop what it leaves out
+            _ if prog.driver.as_deref() == Some("sql-out") => {
+                let sql = prog.surface.iter().find(|e| e.name == "SQL" && prog.sets("SQL") == 1);
+                let Some(parts) = sql.and_then(|e| connectors::parts_of_sql(&e.value)) else { continue };
+                parts
+            }
+            Ok(Some(Sends::Parts(parts) | Sends::Only(parts))) => parts,
             Ok(None) | Err(_) => driver.carries_by_default(),
         };
         let Some(subject) = literal("SUBJECT").or_else(|| driver.default_subject().map(str::to_string)) else { continue };
@@ -964,17 +971,24 @@ pub(crate) fn refuse_what_no_sink_carries(prog: &vjs::Program, root: &Path, pkg:
             let declarable = lost.iter().all(|(_, lost, can)| !lost || *can);
             let (sink_name, driver) = (&sink.name, &sink.driver);
             let them = if dropped.len() == 1 { "it" } else { "them" };
+            // where its manifest names what it sends, and what "body" says there
+            let (there, alone) = if driver == "sql-out" {
+                let names: Vec<String> = dropped.iter().map(|part| format!("{{@{part}}}")).collect();
+                (format!("its SQL, {}", names.join(" and ")), format!("leave {them} out"))
+            } else {
+                (format!("its OPTIONS if what it runs reads {them}"), "send the body alone".to_string())
+            };
             problems.push(if declarable {
                 format!(
                     "{place}line {}: this emit sets the {} of {subject}, which {sink_name} ({driver}) reads and does not send as its manifest stands: \
-                     name {them} in its OPTIONS if what it runs reads {them}, set {them} only on a subject that carries {them}, or write OPTIONS = \"body\" in {sink_name}'s manifest to send the body alone",
+                     name {them} in {there}, set {them} only on a subject that carries {them}, or write OPTIONS = \"body\" in {sink_name}'s manifest to {alone}",
                     emit.line,
                     dropped.join(" and "),
                 )
             } else {
                 format!(
                     "{place}line {}: this emit sets the {} of {subject}, which {sink_name} ({driver}) reads and has no place for: \
-                     set them only on a subject that carries them, or write OPTIONS = \"body\" in {sink_name}'s manifest to send the body alone",
+                     set them only on a subject that carries them, or write OPTIONS = \"body\" in {sink_name}'s manifest to {alone}",
                     emit.line,
                     dropped.join(" and ")
                 )

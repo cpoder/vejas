@@ -138,6 +138,45 @@ pub fn bound_as(oid: u32, value: &Value, name: &str) -> Result<Option<String>, S
     Ok(Some(text))
 }
 
+/// [`bound_as`], for a value of a message. `own` is the text that the message
+/// has for it: what a number that is no integer and a document are given as,
+/// since a double may round the one, and the other may differ when it is
+/// written again. The numbers of a list that goes to an array are the value's,
+/// as a flow reads them.
+pub fn bound_of(oid: u32, value: &Value, name: &str, own: impl FnOnce() -> Option<String>) -> Result<Option<String>, String> {
+    let bound = bound_as(oid, value, name)?;
+    let whole = match value {
+        Value::Null => return Ok(bound),
+        _ if matches!(oid, JSON | JSONB) => false,
+        Value::Number(n) if n.is_f64() => matches!(oid, INT2 | INT4 | INT8 | OID),
+        _ => return Ok(bound),
+    };
+    // An integer type reads no fraction and no exponent: it is given the whole
+    // number, unless a double may be another one. 15 digits are always exact.
+    let digits = |text: &String| text.bytes().filter(u8::is_ascii_digit).count();
+    // The zeros of a fraction that says nothing are left out.
+    let exact = |own: String| match own.split_once('.') {
+        Some((number, zeros)) if whole && zeros.bytes().all(|c| c == b'0') => number.to_string(),
+        _ => own,
+    };
+    Ok(own().filter(|own| !whole || digits(own) > 15).map(exact).or(bound))
+}
+
+/// [`bound_as`], for the message itself, `{@body}`: as it came, whatever it
+/// holds.
+pub fn bound_body(oid: u32, body: &[u8]) -> Result<String, String> {
+    match oid {
+        BYTEA => Ok(hex(body)),
+        JSON | JSONB | TEXT | VARCHAR => String::from_utf8(body.to_vec())
+            .map_err(|_| format!("the message is not UTF-8: a {} cannot hold it, and a bytea can", type_name(oid))),
+        _ => Err(format!(
+            "{{@body}} is the message as it came, for a json, a text or a bytea: the statement takes {} there: write \
+             {{@body}}::text, and cast it",
+            type_name(oid)
+        )),
+    }
+}
+
 /// `bytes` as a bytea is written: `\x` and two digits for each byte.
 fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";

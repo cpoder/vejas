@@ -19,9 +19,40 @@ use crate::trace;
 use crate::{Ctx, MAX_DELIVERIES};
 
 /// What a sink does with one message: see [`Ctx::consume`].
-type Handler<'a> = dyn Fn(&[u8], &Envelope, &trace::Context, Option<u64>) -> Result<Option<String>, Failed> + 'a;
+type One<'a> = dyn Fn(&[u8], &Envelope, &trace::Context, Option<u64>) -> Result<Option<String>, Failed> + 'a;
+/// What a sink does with several: see [`Ctx::consume_several`].
+type Several<'a> = dyn Fn(&[Each]) -> Result<Passed, Failed> + 'a;
 /// Why a sink does not send a header a flow set, or None when it does.
 type LeavesOut<'a> = dyn Fn(&str) -> Option<&'static str> + 'a;
+
+/// What a sink does with the messages in hand.
+#[derive(Clone, Copy)]
+enum Handler<'a> {
+    One(&'a One<'a>),
+    /// `most` messages at once, and `most_bytes` of their payloads.
+    Several { most: usize, most_bytes: usize, make: &'a Several<'a> },
+}
+
+/// What passed of the messages that a sink made at once
+/// ([`Ctx::consume_several`]): what the system answered for the first one, and
+/// for each of those behind it that passed with it, in their order.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Passed {
+    pub first: Option<String>,
+    pub behind: Vec<Option<String>>,
+    /// The system had them before, and took none of them now: that says nothing
+    /// of a message that it answered an error a moment ago.
+    pub already: bool,
+}
+
+impl Passed {
+    /// What it says of the `given` messages that the sink got: it says nothing
+    /// of another.
+    fn among(mut self, given: usize) -> Passed {
+        self.behind.truncate(given - 1);
+        self
+    }
+}
 
 /// Why a sink did not deliver one message, as its driver can tell: whether
 /// the fault is the message's, the system's, or not known. The loop does the
@@ -106,7 +137,7 @@ impl Ctx {
         handler: impl Fn(&[u8], &trace::Context) -> Result<Option<String>, E>,
     ) -> Result<(), String> {
         let sends = if self.body_alone() { Sends::Body } else { Sends::Parts(Carries::NOTHING) };
-        self.consume_with(subject, sends, None, &|data, _, trace, _| handler(data, trace).map_err(Into::into))
+        self.consume_with(subject, sends, None, Handler::One(&|data, _, trace, _| handler(data, trace).map_err(Into::into)))
     }
 
     /// The same loop for a sink that has a place for some of what a message
@@ -122,7 +153,7 @@ impl Ctx {
         sends: Sends,
         handler: impl Fn(&[u8], &Envelope, &trace::Context) -> Result<Option<String>, Failed>,
     ) -> Result<(), String> {
-        self.consume_with(subject, sends, None, &|data, envelope, trace, _| handler(data, envelope, trace))
+        self.consume_with(subject, sends, None, Handler::One(&|data, envelope, trace, _| handler(data, envelope, trace)))
     }
 
     /// [`Ctx::consume_carrying`] for a sink that tells its system which
@@ -134,7 +165,29 @@ impl Ctx {
         sends: Sends,
         handler: impl Fn(&[u8], &Envelope, &trace::Context, Option<u64>) -> Result<Option<String>, Failed>,
     ) -> Result<(), String> {
-        self.consume_with(subject, sends, None, &handler)
+        self.consume_with(subject, sends, None, Handler::One(&handler))
+    }
+
+    /// The same loop for a sink that makes several messages at once, as a
+    /// transaction does: `handler` gets the first message in hand and those
+    /// behind it, in the order of the stream, `most` at most and `most_bytes`
+    /// of their payloads together (the first one whatever its size). It makes
+    /// as many of them as it likes, from the first and with none left out
+    /// between two, and says which passed ([`Passed`]), or why the first one
+    /// did not: it never says so of another. Those that passed are settled at
+    /// once, whatever stops meanwhile. The others stay in hand: the next of
+    /// them is the first at the next call.
+    ///
+    /// A message that is asked after the first one failed, to tell whose
+    /// fault it is, comes alone.
+    pub fn consume_several(
+        &self,
+        subject: &str,
+        sends: Sends,
+        (most, most_bytes): (usize, usize),
+        handler: impl Fn(&[Each]) -> Result<Passed, Failed>,
+    ) -> Result<(), String> {
+        self.consume_with(subject, sends, None, Handler::Several { most, most_bytes, make: &handler })
     }
 
     /// The same loop for a sink that sends the headers a flow set, but some:
@@ -149,7 +202,8 @@ impl Ctx {
         leaves_out: impl Fn(&str) -> Option<&'static str>,
         handler: impl Fn(&[u8], &Envelope, &trace::Context) -> Result<Option<String>, Failed>,
     ) -> Result<(), String> {
-        self.consume_with(subject, sends, Some(&leaves_out), &|data, envelope, trace, _| handler(data, envelope, trace))
+        let handler = |data: &[u8], envelope: &Envelope, trace: &trace::Context, _| handler(data, envelope, trace);
+        self.consume_with(subject, sends, Some(&leaves_out), Handler::One(&handler))
     }
 
     /// Whether this sink's manifest asks for the body alone (`OPTIONS = "body"`).
@@ -190,15 +244,15 @@ impl Ctx {
         }
     }
 
-    /// The loop of a sink that delivers its messages one by one, compiled
-    /// once for every sink: a closure per driver would compile it again for
-    /// each (see the note in `bus`).
+    /// The loop of a sink that delivers its messages in turn, compiled once
+    /// for every sink: a closure per driver would compile it again for each
+    /// (see the note in `bus`).
     fn consume_with(
         &self,
         subject: &str,
         sends: Sends,
         leaves_out: Option<&LeavesOut>,
-        handler: &Handler,
+        handler: Handler,
     ) -> Result<(), String> {
         let holds = hold::holds(&self.config)?;
         let pace = Pace::of(&self.config, self.health.clone());
@@ -208,14 +262,14 @@ impl Ctx {
         let (says, alive) = (format!("[{}]", self.name), || its_own() && !gone.get());
         let holder = self.holder(&js, &durable, &says, &alive);
         let mut said: Option<Instant> = None;
-        // its messages go one by one: one round is enough of them in hand
+        // its messages go in turn: one round is enough of them in hand
         hand.rounds(bus::PULL_BATCH, usize::MAX, pulls(self, &sub), &|| false, |hand| {
-            let mut one_by_one = OneByOne { hand, handler, sub: &sub, gone: &gone };
+            let mut in_turn = InTurn { hand, handler, sub: &sub, gone: &gone };
             if holds {
-                in_order(&mut one_by_one, &holder, self.service(), &pace, &mut said);
+                in_order(&mut in_turn, &holder, self.service(), &pace, &mut said);
             } else {
-                while one_by_one.len() > 0 && holder.ready() {
-                    one_by_one.once(pace.delay);
+                while in_turn.len() > 0 && holder.ready() {
+                    in_turn.once(pace.delay);
                 }
             }
             Ok(())
@@ -418,6 +472,29 @@ pub struct Taken<'a> {
     /// and how long its answer took, set by the sink: its hop's time. A sink
     /// that leaves it takes the whole round's for it.
     pub request: Cell<Option<(u128, Duration)>>,
+}
+
+/// One message of those that a sink makes at once ([`Ctx::consume_several`]).
+pub struct Each<'a> {
+    /// Its payload.
+    pub data: &'a [u8],
+    /// The subject it came on.
+    pub subject: &'a str,
+    /// What the sink sends of what it carried beside its payload.
+    pub envelope: &'a Envelope,
+    /// The trace context to hand on to the system it goes to (ADR-0034).
+    pub trace: &'a trace::Context,
+    msg: &'a bus::Message,
+    /// What it came with.
+    kept: &'a Envelope,
+}
+
+impl Each<'_> {
+    /// What tells it from every other message, for a system that is to take it
+    /// once ([`bus::Message::name`]).
+    pub fn name(&self) -> Option<String> {
+        self.msg.name(self.kept.id.as_deref())
+    }
 }
 
 /// What became of one message of a batch ([`Ctx::consume_batches`]).
@@ -692,11 +769,7 @@ impl<'a> Hand<'a> {
         let preview = trace_preview(&msg.data);
         // what the message came with, which its dead letter keeps
         let kept = msg.envelope();
-        let (mut envelope, parts_not_sent) = match self.sends {
-            Sends::Body => (Envelope::default(), Vec::new()),
-            // what a flow set that this sink has no place for
-            Sends::Parts(parts) => (kept.sent_by(parts), kept.not_carried(parts)),
-        };
+        let (mut envelope, parts_not_sent) = self.sends.of(&kept);
         if !parts_not_sent.is_empty() && !said.not_sent {
             said.not_sent = true;
             eprintln!("[{name}] {}", not_sent_line(&parts_not_sent, subject));
@@ -925,13 +998,23 @@ fn in_order<M: Messages>(messages: &mut M, holder: &Holder, service: &str, pace:
 }
 
 /// The messages in hand as [`Tries`] sees them, first to last: a sink's
-/// ([`OneByOne`]), or a test's.
+/// ([`InTurn`]), or a test's.
 trait Messages {
     fn len(&self) -> usize;
-    /// Try the one at `at`: what its system answered, or why it did not pass.
-    fn deliver(&mut self, at: usize) -> Result<Option<String>, Failed>;
+    /// Try the one at `at`, and with the first one those behind it, when the
+    /// sink makes several at once: what passed from that one on, or why that
+    /// one did not.
+    fn deliver(&mut self, at: usize) -> Result<Passed, Failed>;
     /// The one at `at` passed.
     fn sent(&mut self, at: usize, answer: Option<String>, probes: u64);
+    /// The one at `at` passed, and those behind it that `passed` says. What is
+    /// done is settled here, all of it: neither a stop nor a bus that goes
+    /// comes between two.
+    fn passed(&mut self, at: usize, passed: Passed, probes: u64) {
+        for answer in std::iter::once(passed.first).chain(passed.behind) {
+            self.sent(at, answer, probes);
+        }
+    }
     /// The one at `at` is a dead letter, for the failure of its last try.
     /// False when the unit stopped before its letter was written, or the
     /// message is its own no more.
@@ -1030,8 +1113,14 @@ impl<M: Messages> Again for Tries<'_, M> {
                 break;
             }
             match self.messages.deliver(tried) {
-                Ok(answer) => {
-                    self.messages.sent(tried, answer, at.probes);
+                Ok(passed) => {
+                    let already = passed.already;
+                    self.messages.passed(tried, passed, at.probes);
+                    // behind another one, this says nothing of those before:
+                    // the one after it takes its place
+                    if already && tried > 0 {
+                        continue;
+                    }
                     for _ in 0..tried {
                         if !self.messages.letter(0, Because::TakesOthers, at.probes) {
                             break;
@@ -1050,7 +1139,14 @@ impl<M: Messages> Again for Tries<'_, M> {
                         break;
                     }
                 }
-                Err(Failed::Down { why, status, after }) => return Err(self.down(why, status, after)),
+                Err(Failed::Down { why, status, after }) => {
+                    // the first one may be what the system falls on
+                    let why = match &first {
+                        Some((first, _)) => format!("{first}; the message after it found the system down: {why}"),
+                        None => why,
+                    };
+                    return Err(self.down(why, status, after));
+                }
                 Err(Failed::Answered { why, status }) => {
                     match first {
                         None => first = Some((why, status)),
@@ -1103,22 +1199,34 @@ impl<M: Messages> Again for Tries<'_, M> {
     }
 }
 
-/// The messages in hand of a sink that delivers them one by one.
-struct OneByOne<'h, 'a, 'f> {
+/// How many messages of the sizes `sizes` a sink makes at once, from the first:
+/// `most`, and `most_bytes` together. The first one is made whatever its size.
+fn together(sizes: impl Iterator<Item = usize>, most: usize, most_bytes: usize) -> usize {
+    let mut bytes = 0;
+    let fit = |size| {
+        bytes += size;
+        bytes <= most_bytes
+    };
+    sizes.take(most).map(fit).take_while(|fits| *fits).count().max(1)
+}
+
+/// The messages in hand of a sink that delivers them in turn, one by one or
+/// several at once.
+struct InTurn<'h, 'a, 'f> {
     hand: &'h mut Hand<'a>,
-    handler: &'h Handler<'f>,
+    handler: Handler<'f>,
     sub: &'h bus::Puller,
     /// Set when it hears that its consumer is gone: it holds no longer, and
     /// the unit starts again.
     gone: &'h Cell<bool>,
 }
 
-impl OneByOne<'_, '_, '_> {
+impl InTurn<'_, '_, '_> {
     /// Try the first message once, for a sink that does not hold
     /// (`WHEN_DOWN = "dead-letter"`): it passes, or it comes back later.
     fn once(&mut self, delay: Duration) {
         match self.deliver(0) {
-            Ok(answer) => self.sent(0, answer, 0),
+            Ok(passed) => self.passed(0, passed, 0),
             Err(failed) => {
                 let latency = self.latency(0);
                 self.hand.failed(0, failed, delay, latency);
@@ -1154,19 +1262,40 @@ impl OneByOne<'_, '_, '_> {
     }
 }
 
-impl Messages for OneByOne<'_, '_, '_> {
+impl Messages for InTurn<'_, '_, '_> {
     fn len(&self) -> usize {
         self.hand.queue.len()
     }
 
-    fn deliver(&mut self, at: usize) -> Result<Option<String>, Failed> {
-        let pending = &mut self.hand.queue[at];
-        pending.tries += 1;
-        pending.began.get_or_insert_with(|| (Instant::now(), now_nanos()));
-        let seq = pending.stream_seq();
-        let outcome = (self.handler)(&pending.msg.data, &pending.envelope, &pending.carried, seq);
+    fn deliver(&mut self, at: usize) -> Result<Passed, Failed> {
+        let began = (Instant::now(), now_nanos());
+        let queue = &mut self.hand.queue;
+        let outcome = match self.handler {
+            Handler::One(make) => {
+                let one = &queue[at];
+                make(&one.msg.data, &one.envelope, &one.carried, one.stream_seq()).map(|first| Passed { first, ..Passed::default() })
+            }
+            Handler::Several { most, most_bytes, make } => {
+                // one that is asked behind a failure is asked alone
+                let given = if at == 0 { together(queue.iter().map(|one| one.msg.data.len()), most, most_bytes) } else { 1 };
+                let each = queue.range(at..at + given).map(|Pending { msg, envelope, carried, kept, .. }| Each {
+                    data: &msg.data,
+                    subject: &msg.subject,
+                    envelope,
+                    trace: carried,
+                    msg,
+                    kept,
+                });
+                make(&each.collect::<Vec<_>>()).map(|passed| passed.among(given))
+            }
+        };
+        let behind = outcome.as_ref().map_or(0, |passed| passed.behind.len());
+        for tried in queue.range_mut(at..=at + behind) {
+            tried.tries += 1;
+            tried.began.get_or_insert(began);
+        }
         if let Err(failed) = &outcome {
-            pending.note(failed);
+            queue[at].note(failed);
         }
         outcome
     }
@@ -1212,7 +1341,7 @@ fn not_sent_line(parts: &[&str], subject: &str) -> String {
     };
     let (verb, them) = if parts.len() == 1 { ("is", "it") } else { ("are", "them") };
     format!(
-        "{named} of the messages on {subject} {verb} not sent: this sink does not send {them} as its manifest stands (its OPTIONS names what it sends; OPTIONS = \"body\" sends the body alone, knowingly)"
+        "{named} of the messages on {subject} {verb} not sent: this sink does not send {them} as its manifest stands (its manifest names what it sends; OPTIONS = \"body\" there leaves {them} out knowingly)"
     )
 }
 
@@ -1227,7 +1356,7 @@ mod live {
 
     use serde_json::json;
 
-    use super::{Became, Failed, Hand, Settled};
+    use super::{Became, Failed, Hand, Passed, Settled};
     use crate::left;
     use crate::bus::live::Server;
     use crate::durable;
@@ -1690,6 +1819,49 @@ mod live {
         again.join().unwrap().unwrap();
         assert_eq!(*tried.lock().unwrap(), ["0", "1", "2", "3", "4", "5"]);
         assert_eq!(deliveries(), Some(11));
+    }
+
+    // A transaction writes several messages, and a stop comes while it is under
+    // way: what it wrote is acked, and the rest goes back to the bus at once,
+    // to come first at the next start.
+    #[test]
+    #[ignore]
+    fn messages_made_at_once_are_acked_together_and_the_others_come_again_first() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let server = Server::start();
+        let (hops, running) = (Arc::new(Hops::default()), Arc::new(AtomicBool::new(true)));
+        let ctx = sink(&server, "several_t", json!({}), &running, &hops);
+        let js = ctx.jetstream().unwrap();
+        for n in 0..25 {
+            js.publish("vx.s.in", format!("{n:02}")).unwrap();
+        }
+        let given: Mutex<Vec<Vec<String>>> = Mutex::default();
+        let run = |all: usize| {
+            running.store(true, Ordering::SeqCst);
+            ctx.consume_several("vx.s.in", Sends::Body, (10, 16), |each| {
+                given.lock().unwrap().push(each.iter().map(|one| text(one.data)).collect());
+                let done = hops.0.lock().unwrap().len() + each.len().min(6);
+                running.store(done < all, Ordering::SeqCst);
+                Ok(Passed { behind: vec![None; each.len().min(6) - 1], ..Passed::default() })
+            })
+            .unwrap();
+        };
+        let acked = |n: u64| {
+            let info = || js.consumer_info("VEJAS", "connector_several_t").unwrap();
+            comes(|| info()["ack_floor"]["stream_seq"].as_u64() == Some(n))
+        };
+        run(6);
+        // eight of two bytes are all that go together
+        let from = |first: usize| (first..25.min(first + 8)).map(|n| format!("{n:02}")).collect::<Vec<_>>();
+        assert_eq!(*given.lock().unwrap(), [from(0)]);
+        assert!(acked(6), "the six that were made");
+        let again = Instant::now();
+        run(25);
+        assert!(again.elapsed() < Duration::from_secs(10), "no ack wait is waited for");
+        assert_eq!(*given.lock().unwrap(), [0, 6, 12, 18, 24].map(from));
+        assert!(acked(25));
+        let became: Vec<(String, Option<String>)> = hops.0.lock().unwrap().clone();
+        assert_eq!(became, (0..25).map(|n| (format!("{n:02}"), None)).collect::<Vec<_>>());
     }
 
     // The bus stalls for longer than an ack wait, and the system comes back
@@ -2283,7 +2455,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use super::{back_in, in_order, not_sent_line, Because, Failed, Messages};
+    use super::{back_in, in_order, not_sent_line, together, Because, Failed, Messages, Passed};
     use crate::hold::{Acts, Held, Holder, On, Pace};
     use crate::hop::{HopEvent, Host};
 
@@ -2291,12 +2463,17 @@ mod tests {
     const SENT: &str = "sent";
 
     type Answer = Result<Option<String>, Failed>;
+    /// What a system that takes several messages at once says of them.
+    type Answers = Result<Passed, Failed>;
 
     /// What the system was sent, what became of each message, and what the
     /// host was shown.
     #[derive(Default)]
     struct Seen {
+        /// The first message of each call, and when.
         calls: Mutex<Vec<(u32, Instant)>>,
+        /// The messages of each call.
+        given: Mutex<Vec<Vec<u32>>>,
         became: Mutex<Vec<(u32, String)>>,
         shown: Mutex<Vec<Held>>,
         acts: Acts,
@@ -2333,10 +2510,23 @@ mod tests {
         /// does, and give what is still in hand at the end. `system` answers
         /// a message by the number of the call.
         fn deliver(&self, pace: &Pace, hand: &[u32], stream: &[u32], system: &dyn Fn(u32, usize) -> Answer) -> Vec<u32> {
+            let system = |given: &[u32], n: usize| system(given[0], n).map(|first| Passed { first, ..Passed::default() });
+            self.deliver_several(pace, hand, stream, 1, &system)
+        }
+
+        /// The same, to a system that is given `most` messages at once.
+        fn deliver_several(
+            &self,
+            pace: &Pace,
+            hand: &[u32],
+            stream: &[u32],
+            most: usize,
+            system: &dyn Fn(&[u32], usize) -> Answers,
+        ) -> Vec<u32> {
             let alive = || !self.stopped.load(Ordering::SeqCst);
             let holder = Holder { name: "connector:t", says: "[connector:t]", host: self, acts: &self.acts, alive: &alive, place: None };
             let (hand, stream) = (hand.to_vec(), stream.iter().copied().collect());
-            let mut hand = Hand { hand, stream, looked: 0, system, seen: self, began: Instant::now() };
+            let mut hand = Hand { hand, stream, looked: 0, most, system, seen: self, began: Instant::now() };
             in_order(&mut hand, &holder, "t", pace, &mut None);
             hand.hand
         }
@@ -2344,6 +2534,11 @@ mod tests {
         /// What was sent to the system, in order.
         fn calls(&self) -> Vec<u32> {
             self.calls.lock().unwrap().iter().map(|(message, _)| *message).collect()
+        }
+
+        /// What it was given at each call.
+        fn given(&self) -> Vec<Vec<u32>> {
+            self.given.lock().unwrap().clone()
         }
 
         fn became(&self) -> Vec<(u32, String)> {
@@ -2365,7 +2560,9 @@ mod tests {
         hand: Vec<u32>,
         stream: VecDeque<u32>,
         looked: usize,
-        system: &'t dyn Fn(u32, usize) -> Answer,
+        /// How many it gives the system at once.
+        most: usize,
+        system: &'t dyn Fn(&[u32], usize) -> Answers,
         seen: &'t Seen,
         began: Instant,
     }
@@ -2374,11 +2571,13 @@ mod tests {
         fn len(&self) -> usize {
             self.hand.len()
         }
-        fn deliver(&mut self, at: usize) -> Answer {
-            let message = self.hand[at];
+        fn deliver(&mut self, at: usize) -> Answers {
+            let given = if at == 0 { together(self.hand.iter().map(|_| 1), self.most, usize::MAX) } else { 1 };
+            let given = &self.hand[at..at + given];
             let mut calls = self.seen.calls.lock().unwrap();
-            calls.push((message, Instant::now()));
-            (self.system)(message, calls.len())
+            calls.push((given[0], Instant::now()));
+            self.seen.given.lock().unwrap().push(given.to_vec());
+            (self.system)(given, calls.len()).map(|passed| passed.among(given.len()))
         }
         fn sent(&mut self, at: usize, _: Option<String>, _: u64) {
             self.seen.became.lock().unwrap().push((self.hand.remove(at), SENT.into()));
@@ -2426,6 +2625,11 @@ mod tests {
         each.iter().map(|(message, what)| (*message, what.to_string())).collect()
     }
 
+    /// The first `n` messages of a call passed.
+    fn passed(n: usize) -> Answers {
+        Ok(Passed { behind: vec![None; n - 1], ..Passed::default() })
+    }
+
     #[test]
     fn a_blip_costs_a_delay_and_nothing_else() {
         let seen = Seen::default();
@@ -2468,6 +2672,23 @@ mod tests {
         assert_eq!(seen.became(), became(&[(1, SENT), (2, SENT), (3, SENT)]));
         assert_eq!(seen.holds(), (1, true));
         assert_eq!(seen.shown.lock().unwrap()[0].last_error, "HTTP 500; the message after it failed too: HTTP 500");
+    }
+
+    // The system fell after it answered the first message: that one may be what
+    // it falls on, and the hold says both.
+    #[test]
+    fn a_hold_says_what_came_before_the_system_was_down() {
+        let seen = Seen::default();
+        let refused = || Failed::down("connection refused");
+        seen.deliver(&pace(), &[1, 2], &[], &|m, n| match (m, n) {
+            (1, ..=3) => Err(Failed::answered("the connection was closed")),
+            (_, ..=6) => Err(refused()),
+            _ => Ok(None),
+        });
+        assert_eq!(seen.became(), became(&[(1, SENT), (2, SENT)]));
+        let said: Vec<String> = seen.shown.lock().unwrap().iter().map(|held| held.last_error.clone()).collect();
+        assert_eq!(said[0], "the connection was closed; the message after it found the system down: connection refused");
+        assert_eq!(said[1], "connection refused", "{said:?}");
     }
 
     #[test]
@@ -2734,6 +2955,114 @@ mod tests {
     }
 
     #[test]
+    fn what_passed_of_the_messages_made_at_once_is_settled_and_the_next_one_comes_first() {
+        let seen = Seen::default();
+        let left = seen.deliver_several(&pace(), &[1, 2, 3, 4, 5, 6], &[], 4, &|_, n| passed([3, 1, 2][n - 1]));
+        assert_eq!(seen.given(), [vec![1, 2, 3, 4], vec![4, 5, 6], vec![5, 6]]);
+        assert_eq!(seen.became(), became(&[1, 2, 3, 4, 5, 6].map(|m| (m, SENT))), "each once, in order");
+        assert_eq!(left, Vec::<u32>::new());
+        assert_eq!(seen.holds(), (0, true));
+    }
+
+    #[test]
+    fn no_message_is_settled_that_the_sink_was_not_given() {
+        let seen = Seen::default();
+        seen.deliver_several(&pace(), &[1, 2, 3], &[], 2, &|given, n| match given[0] {
+            1 => passed(9),
+            _ if n == 2 => Err(Failed::Lasting("HTTP 400".into())),
+            _ => passed(1),
+        });
+        assert_eq!(seen.became(), became(&[(1, SENT), (2, SENT), (3, "Lasting")]));
+    }
+
+    // Only the first one is said not to pass. Those behind it have their own
+    // call, in which the next of them is the first.
+    #[test]
+    fn a_first_message_that_does_not_pass_says_nothing_of_those_made_with_it() {
+        let seen = Seen::default();
+        let bad = |given: &[u32], _| match given[0] {
+            1 | 4 => Err(Failed::Lasting("23505".into())),
+            // up to the one that it finds to be refused
+            _ => passed(given.iter().take_while(|m| **m != 4).count()),
+        };
+        seen.deliver_several(&pace(), &[1, 2, 3, 4, 5], &[], 5, &bad);
+        assert_eq!(seen.given(), [vec![1, 2, 3, 4, 5], vec![2, 3, 4, 5], vec![4, 5], vec![5]]);
+        assert_eq!(seen.became(), became(&[(1, "Lasting"), (2, SENT), (3, SENT), (4, "Lasting"), (5, SENT)]));
+    }
+
+    #[test]
+    fn a_hold_among_messages_made_at_once_is_on_the_first_that_did_not_pass() {
+        let seen = Seen::default();
+        seen.deliver_several(&pace(), &[1, 2, 3, 4, 5], &[], 3, &|given, n| match n {
+            1 => passed(2),
+            2..=8 => Err(Failed::down("refused")),
+            _ => passed(given.len()),
+        });
+        let (first, held) = (vec![1, 2, 3], vec![3, 4, 5]);
+        assert_eq!(seen.given(), [vec![first], vec![held; 8]].concat(), "the same ones, until they pass");
+        assert_eq!(seen.became(), became(&[1, 2, 3, 4, 5].map(|m| (m, SENT))));
+        assert_eq!(seen.holds(), (1, true));
+        let shown = seen.shown.lock().unwrap();
+        assert!(shown.iter().all(|held| held.on.stream_seq == Some(3)), "{shown:?}");
+    }
+
+    // The system is locked for all, and the sink finds that it has the second
+    // and the third one already. They are settled, and the fourth one says.
+    #[test]
+    fn a_message_that_the_system_had_already_accuses_none_before_it() {
+        let hand = |failing: usize, hand: &[u32]| {
+            let seen = Seen::default();
+            seen.deliver_several(&pace(), hand, &[], 1, &|given, n| match given[0] {
+                2 | 3 => Ok(Passed { already: true, ..Passed::default() }),
+                _ if n <= failing => Err(Failed::answered("57014")),
+                _ => passed(given.len()),
+            });
+            seen.became()
+        };
+        assert_eq!(hand(8, &[1, 2, 3, 4]), became(&[(2, SENT), (3, SENT), (1, SENT), (4, SENT)]));
+        // it takes the fourth one, just after it refused the first
+        assert_eq!(hand(5, &[1, 2, 3, 4]), became(&[(2, SENT), (3, SENT), (4, SENT), (1, "TakesOthers")]));
+        // and one that comes first is settled as any other
+        assert_eq!(hand(0, &[2, 3, 4]), became(&[(2, SENT), (3, SENT), (4, SENT)]));
+    }
+
+    // What tells whose fault an error is must be the next one's own answer.
+    #[test]
+    fn a_message_asked_after_one_that_failed_is_made_alone() {
+        let seen = Seen::default();
+        seen.deliver_several(&pace(), &[1, 2, 3, 4], &[], 4, &|given, _| match given[0] {
+            1 => Err(Failed::answered("40001")),
+            _ => passed(given.len()),
+        });
+        let all = vec![1, 2, 3, 4];
+        assert_eq!(seen.given(), [all.clone(), all.clone(), all, vec![2], vec![3, 4]]);
+        assert_eq!(seen.became(), became(&[(2, SENT), (1, "TakesOthers"), (3, SENT), (4, SENT)]));
+    }
+
+    // They are written: given back, they would be written again.
+    #[test]
+    fn a_stop_settles_all_that_passed_at_once_and_leaves_the_others_in_hand() {
+        let seen = Seen::default();
+        let left = seen.deliver_several(&pace(), &[1, 2, 3, 4, 5], &[], 5, &|_, _| {
+            seen.stopped.store(true, Ordering::SeqCst);
+            passed(3)
+        });
+        assert_eq!(seen.became(), became(&[1, 2, 3].map(|m| (m, SENT))));
+        assert_eq!((left, seen.given().len()), (vec![4, 5], 1), "and none of these is sent");
+    }
+
+    #[test]
+    fn messages_made_at_once_are_bounded_in_number_and_in_bytes() {
+        let of = |sizes: &[usize]| together(sizes.iter().copied(), 4, 100);
+        assert_eq!(of(&[1]), 1);
+        assert_eq!(of(&[20, 20, 20, 20, 20]), 4);
+        assert_eq!(of(&[50, 50, 1]), 2);
+        assert_eq!(of(&[50, 51, 1]), 1);
+        assert_eq!(of(&[101, 1]), 1, "the first goes whatever its size");
+        assert_eq!(of(&[0, 101, 1]), 1);
+    }
+
+    #[test]
     fn a_sink_that_does_not_hold_spaces_the_deliveries_of_a_message() {
         let secs = |delay| [1, 2, 3, 4].map(|delivered| back_in(delivered, Duration::from_secs(delay)).as_secs());
         assert_eq!(secs(1), [1, 5, 15, 30]);
@@ -2744,7 +3073,7 @@ mod tests {
     fn one_part_is_not_sent_and_two_are() {
         assert_eq!(
             not_sent_line(&["key"], "vx.a"),
-            "the key of the messages on vx.a is not sent: this sink does not send it as its manifest stands (its OPTIONS names what it sends; OPTIONS = \"body\" sends the body alone, knowingly)"
+            "the key of the messages on vx.a is not sent: this sink does not send it as its manifest stands (its manifest names what it sends; OPTIONS = \"body\" there leaves it out knowingly)"
         );
         assert!(not_sent_line(&["key", "time"], "vx.a").starts_with("the key and the time of the messages on vx.a are not sent"));
         assert!(not_sent_line(&["key", "headers", "time"], "vx.a").starts_with("the key, the headers and the time of"));

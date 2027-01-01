@@ -31,6 +31,9 @@
 //! - [`Failed::Part`]: the system took a part of the message and can never
 //!   take the rest. It is a dead letter that holds the rest alone.
 //!
+//! A sink that makes several messages at once, in a transaction, says how many
+//! of them passed, or why the first one did not ([`Ctx::consume_several`]).
+//!
 //! A driver that cannot tell says `Down`: nothing is lost, and a person sees
 //! the hold. One that says `Lasting` of a system's trouble sends good
 //! messages to the dead-letter queue. A handler bounds every call it makes.
@@ -77,7 +80,7 @@ use serde_json::{Map, Value};
 pub use bridge::{secrets_of, store_fitted, Gave, Stores};
 pub use envelope::{Carries, Envelope, Sends};
 pub use hop::{answer_text, held as held_hop, publish, publish_answered, publish_with, summarize, trace_preview, HopEvent, Host};
-pub use sink::{take_place, Failed, Settled, Taken, UntilTold};
+pub use sink::{take_place, Each, Failed, Passed, Settled, Taken, UntilTold};
 
 /// Set while the process runs; cleared when it shuts down. The background
 /// threads of this crate (the dead-letter announcer) stop on it.
