@@ -181,7 +181,7 @@ pub(crate) fn builtin_tools(with_agent: bool) -> Vec<Value> {
         json!({"name": "vejas_proposals", "description": "List the proposal queue with status (pending/approving/approved/failed/rejected/expired) and evidence, or with `id` that one entry alone. The action of a tool that acts goes pending/running/done/failed/rejected/expired/unknown, and shows its card as `change` and, once made, its `outcome`; an expired or failed one says why in `reason`, and so does a pending one that an approval did not apply, or that was made on another file than the one here. Read-only. Approve/reject are human panel actions, not tools.", "inputSchema": obj(json!({"id": {"type": "string"}}), vec![])}),
         json!({"name": "vejas_replay_literal", "description": "Shadow-replay a proposed literal change against REAL persisted traffic: hydrate the flow's recent events from JetStream (read-only, the bus untouched — falls back to the in-memory trace ring when the stream is empty or the flow has no bus source), rerun them against the current AND the patched script, and return the before/after emit diff (with `source`: jetstream|trace-ring). `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded. A run that the shared bound refuses (VEJAS_RUNS_MAX_BYTES) ends the call with that error: nothing is compared. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live. Each run has the budget any run has (vejas_language), and the runs of one call share 10000000 steps and 30 s: once they took either, the call runs no more events, and `stopped` says how many of how many were compared. Events are read, run and let go one at a time. The results take 64 MiB of JSON at most, the events that changed nothing half of it: past it no more result is listed, the counts go on, and `differences_shown` and `differences` say how many of the changes are listed. Nothing is written — promote with vejas_set_literal.", "inputSchema": obj(json!({"file": {"type": "string"}, "name": {"type": "string"}, "key": {"type": ["string", "null"], "description": "entry key, or <row>/map/<field> for a rule of a mapping; left out for a whole constant"}, "value": {}, "n": {"type": "integer", "description": "how many recent events to replay (default 20)"}}), vec!["file", "name", "value"])}),
         json!({"name": "vejas_preview", "description": "Run a flow on its fixture and return the emitted messages plus the final pipeline.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
-        json!({"name": "vejas_run_flow", "description": "Run any flow on a supplied input event and return its emits with their options (does not touch the bus). A flow that reads `envelope` is given the optional envelope ({key, headers, time, id, subject}), else an empty one.", "inputSchema": obj(json!({"file": {"type": "string"}, "input": {"type": "object"}, "envelope": {"type": "object"}}), vec!["file", "input"])}),
+        json!({"name": "vejas_run_flow", "description": "Run any flow on a supplied input event and return its emits with their options (does not touch the bus). A flow that reads `envelope` is given the optional envelope ({key, headers, time, id, subject}), else an empty one. A flow that reads `received()` is given `received` (an instant, as `2027-01-01T00:39:12.123Z`), else the moment, and the answer says which.", "inputSchema": obj(json!({"file": {"type": "string"}, "input": {"type": "object"}, "envelope": {"type": "object"}, "received": {"type": "string"}}), vec!["file", "input"])}),
         json!({"name": "vejas_events", "description": "The most recent events processed by the flows — subject, ok/error, emitted subjects, payload preview — newest first: the newest 100 of all units, or 50 of one, since the runtime started. Optional filter: flow (e.g. \"flow:stripe_alerts\").", "inputSchema": obj(json!({"flow": {"type": "string"}}), vec![])}),
         json!({"name": "vejas_reload", "description": "Rescan flows and packages; start new, stop removed, restart changed. It waits on no run: a unit restarted starts once the run it replaces has ended, and says `waiting` until then. Refused in governed mode, where a human decides when code starts: a change an approval applies reloads on its own. A unit runs the text it was loaded with until a reload takes its file. With VEJAS_API_CLIENTS_FILE set, it reads that file again too and answers `api_clients`.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_drivers", "description": "List the available connector drivers (name, kind, description) for writing connector manifests.", "inputSchema": obj(json!({}), vec![])}),
@@ -351,8 +351,15 @@ pub(crate) fn mcp_call(
         }
         "vejas_run_flow" => {
             let file = args["file"].as_str().ok_or("file required")?;
-            let emits = run_flow_on_input(root, file, &args["input"], args.get("envelope"))?;
-            text(json!({"emits": emits}).to_string())
+            let received = match args.get("received").filter(|at| !at.is_null()) {
+                Some(at) => {
+                    let text = at.as_str().ok_or("received: it is no text")?;
+                    vjs::instant_of(text).map_err(|why| format!("received: {why}"))?
+                }
+                None => now_millis(),
+            };
+            let ran = run_flow_on_input(root, file, &args["input"], args.get("envelope"), received)?;
+            text(shown_run(ran)?.to_string())
         }
         "vejas_new_flow" => {
             approval_gate()?;
@@ -474,7 +481,7 @@ pub(crate) fn mcp_call(
                     action::door::Called::Answered(result) => return Ok(result),
                     action::door::Called::Shown(note) => note,
                 };
-                let mut shown = json!({"emits": run_flow_on_input(root, &file, args, None)?});
+                let mut shown = shown_run(run_flow_on_input(root, &file, args, None, now_millis())?)?;
                 if let Some(note) = note {
                     shown["note"] = note.into();
                 }
@@ -656,4 +663,14 @@ pub(crate) fn serve_mcp(mut request: tiny_http::Request, registry: &Registry, ro
         Some(reply) => respond(request, if limited { 429 } else { 200 }, reply.to_string(), "application/json"),
         None => respond(request, 202, String::new(), "application/json"),
     }
+}
+
+/// What a shown run answers: its emits, and what `received()` gave it, when
+/// the flow read it.
+fn shown_run((emits, received): (Vec<Value>, Option<i64>)) -> Result<Value, String> {
+    let mut answer = json!({"emits": emits});
+    if let Some(at) = received {
+        answer["received"] = vjs::instant_text(at)?.into();
+    }
+    Ok(answer)
 }

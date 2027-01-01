@@ -255,5 +255,29 @@ curl -sf -o /dev/null -X POST "http://127.0.0.1:8742/proposals/$PID/approve" -H 
   && ok "approve with X-Approval-Token and the change's SHA-256 applies the change" \
   || ko "approve+apply" "guides/governed-mode.md"
 
+say "guides/dates-and-amounts — each recipe prints what the page shows"
+# a recipe is an event, a flow and what vjs-run prints for the two
+NATS_URL=nats://127.0.0.1:4270 timeout 60 python3 - docs/book/src/guides/dates-and-amounts.md "$BIN" "$S" <<'PY' \
+  && ok "the recipes' flows print what the page shows" \
+  || ko "a recipe differs from what it prints" "guides/dates-and-amounts.md"
+import re, subprocess, sys
+page, binary, at = sys.argv[1], sys.argv[2], sys.argv[3]
+book = open(page, encoding="utf-8").read()
+recipes = re.findall(r"^```json\n(.*?)^```\n\n```vjs\n(.*?)^```\n\n```text\n(.*?)^```", book, re.M | re.S)
+wrong = 0 if recipes and len(recipes) == book.count("```vjs\n") else 1
+# the instant the page says its recipes that read received() were run with
+came = re.search(r"read `received\(\)` were run with\s+`([^`]+)`", book)
+for event, flow, shown in recipes:
+    for name, text in (("recipe.vjs", flow), ("recipe.json", event)):
+        open(f"{at}/{name}", "w", encoding="utf-8").write(text)
+    instant = [came.group(1)] if came and "received()" in flow else []
+    run = subprocess.run([binary, "vjs-run", f"{at}/recipe.vjs", f"{at}/recipe.json", *instant],
+                         capture_output=True, encoding="utf-8", timeout=20)
+    if run.stdout != shown:
+        print(flow.splitlines()[0], "printed", run.stdout or run.stderr)
+        wrong = 1
+sys.exit(wrong)
+PY
+
 [ $fail -eq 0 ] && echo "ALL DOCUMENTED CONTRACTS HOLD" || echo "DOC/CODE DIVERGENCE — fix the docs or the code WITH the change"
 exit $fail

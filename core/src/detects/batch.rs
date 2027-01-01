@@ -288,6 +288,7 @@ fn letter_of_a_panic(
         message: msg.delivery().map(|d| d.message()),
         consumer: &consumer,
         stored: msg.delivery().and_then(|d| d.stored),
+        received: msg.received(),
         carried: &msg.envelope(),
     }, &letter_id(unit.place, &version, &stream, mark)) {
         Ok(stored) => stored,
@@ -438,6 +439,7 @@ fn letter(
         message: msg.delivery().map(|d| d.message()),
         consumer: msg.consumer().unwrap_or(&begun.consumer),
         stored: msg.delivery().and_then(|d| d.stored),
+        received: msg.received(),
         carried: &msg.envelope(),
     }, &letter_id(unit.place, version, stream, mark));
     match written {

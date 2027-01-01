@@ -20,6 +20,26 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Added
 
+- **`received()`: when the message, the request or the call arrived** (ADR-0053),
+  an instant such as `2027-01-01T00:39:12.123Z`. A flow writes "received at" or
+  "due in 15 minutes" and gives the same at each run: a bus message has the time
+  the stream stored it, at every delivery, at the replay of its dead letter, on
+  a canary and in a time travel; a tool that acts sends what its card showed,
+  however late it is approved; an `api` flow has the time its request came. A
+  golden case says it (`"received"`, which a captured case holds), `vjs-run`
+  takes it as a third argument and `vejas_run_flow` as `received`. The trace
+  record of a run that asked for it has `vejas.received`, and a dead letter
+  keeps `received`. A connector's or a service's settings and an UPPERCASE
+  constant cannot call it.
+- **Dates, amounts and pieces of text in a flow** (ADR-0053). `time`, `day`,
+  `format`, `later`, `earlier` and `between` read a date by a pattern in a
+  zone, move it, count from one to another and write it; `format` also writes a
+  number (`#,##0.00`, `000000`), and `slice` takes characters out of a text. An
+  instant and a day are texts that compare as time does. No zone, unit or
+  format is guessed, a literal pattern that would give a wrong date
+  (`dd/mm/yyyy`) does not load, the zone database is the one built into the
+  program, and a flow still has no clock. See
+  [Dates and amounts](https://vejas.dev/docs/guides/dates-and-amounts.html).
 - **A cluster of three machines, made by commands.** `vejas-runtime cluster
   init` writes the folder of the first machine, `cluster invite` and `cluster
   join` bring each of the others with the passwords, the settings and the

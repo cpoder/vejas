@@ -67,6 +67,9 @@ Upstream 0.12.0 let one request take the runtime down or pin it:
   `UnexpectedEof` (`EqualReader`), never a shorter body; a small one, which is
   read before the request is handed over, is answered 400. Each such 400, and
   each 400 for a head, has its line on the log, one of a kind every 10 s.
+- `Request::received_at` gives when the request's first byte came. A small
+  body is read before the request is handed over, so the handler's own clock
+  is later; a flow's `received()` takes this one.
 - `Connection: Upgrade` changes nothing: nothing is upgraded, the length or the
   chunks frame the body, and the connection goes on. `Request::upgrade` is not
   used by the runtime.

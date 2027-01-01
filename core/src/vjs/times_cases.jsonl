@@ -1,0 +1,320 @@
+{"op":"read","text":"28/Apr/1968 2:3:0-1137","zone":null,"pattern":"dd/MMM/yyyy H:m:sXX","want":-52914000000}
+{"op":"write","ms":6792726660000,"zone":"Pacific/Chatham","pattern":"yy, MM, dd_HH:mm:ss XXX","want":null}
+{"op":"read","text":"20 07 1952_7:17:34.2 PM","zone":"America/Santiago","pattern":"dd MM yyyy_h:mm:ss.S a","want":-550629745800}
+{"op":"number","n":-50.314683,"pattern":"###000000.0","want":"-000050.3"}
+{"op":"between","ms":-2538370642160,"to_ms":-2537744694385,"unit":"weeks","want":1.0349665591931216}
+{"op":"read","text":"28/Jun/14_16:15","zone":"-03:30","pattern":"d/MMM/yy_HH:mm","want":1403984700000}
+{"op":"day_write","day":"2079-06-08","pattern":"EEE, d, MMM, yyyy","want":"Thu, 8, Jun, 2079"}
+{"op":"move","ms":247631799035,"by":"184h","back":false,"want":248294199035}
+{"op":"move","ms":552861282009,"by":"660 weeks","back":true,"want":153693282009}
+{"op":"move","ms":928085512350,"by":"24w","back":false,"want":942600712350}
+{"op":"write","ms":2164682601197,"zone":"UTC","pattern":"MM''dd''yyyy XX","want":"08'06'2038 Z"}
+{"op":"read","text":"04/04/2021 03:22 AM+04:18","zone":null,"pattern":"MM/dd/yyyy hh:mm aXXX","want":1617491040000}
+{"op":"write","ms":-2548007403721,"zone":"Africa/Cairo","pattern":"MM''dd''yyyy_HHmmss.SSS","want":"04'04'1889_061505.279"}
+{"op":"read","text":"06/22/0956 00:16:23","zone":"America/Chicago","pattern":"MM/dd/yyyy HH:mm:ss","want":-31983789181000}
+{"op":"move","day":"1937-12-20","by":"10 days","back":true,"want":"1937-12-10"}
+{"op":"move","day":"1957-09-30","by":"2139 months","back":true,"want":"1779-06-30"}
+{"op":"day_read","text":"2094 100","pattern":"yyyy DDD","want":"2094-04-10"}
+{"op":"write","ms":98944715046,"zone":"+00:00","pattern":"d.MMM.yy_H:m:s XX","want":"19.Feb.73_4:38:35 Z"}
+{"op":"number","n":-559.0754,"pattern":"0.00#","want":"-559.075"}
+{"op":"read","text":"2054, 354 at 22:22:33","zone":"Africa/Casablanca","pattern":"yyyy, DDD 'at' H:m:s","want":2681418153000}
+{"op":"read","text":"27/02/1486 at 14:34:08","zone":"Asia/Beirut","pattern":"dd/MM/yyyy 'at' HH:mm:ss","want":-15268564072000}
+{"op":"write","ms":-1433843292049,"zone":"+01:00","pattern":"yyyy/MM/dd'T'HH:mm XXX","want":"1924/07/25T15:11 +01:00"}
+{"op":"between","ms":2046489312588,"to_ms":1680409007540,"unit":"seconds","want":-366080305.048}
+{"op":"write","ms":-19284543932322,"zone":"Africa/Casablanca","pattern":"yyyy, DDD'T'HH:mm:ss","want":"1358, 328T05:44:07"}
+{"op":"write","ms":160208881093649,"zone":"Pacific/Kiritimati","pattern":"MM-dd-yyyy HH:mm:ss.SSSSSS","want":"10-27-7046 00:58:13.649000"}
+{"op":"read","text":"1983-08-31_17:55:3+03:19","zone":null,"pattern":"yyyy-MM-dd_H:m:sXXX","want":431188563000}
+{"op":"read","text":"04TAugT0909_0:39:29","zone":"Europe/Paris","pattern":"dd'T'MMM'T'yyyy_H:m:s","want":-33463322992000}
+{"op":"read","text":"36-12-26T21:01:51.467000","zone":"+01:00","pattern":"yy-MM-dd'T'HH:mm:ss.SSSSSS","want":2113934511467}
+{"op":"read","text":"10'19'2000T11:01 PM","zone":"Asia/Gaza","pattern":"MM''dd''yyyy'T'hh:mm a","want":971985660000}
+{"op":"write","ms":385078936410,"zone":"Antarctica/Troll","pattern":"d-M-yyyy 'at' h:mm:ss.S a XXX","want":"15-3-1982 at 10:22:16.4 PM Z"}
+{"op":"read","text":"2040 06 20_10:21 PM","zone":"Europe/Moscow","pattern":"yyyy MM dd_hh:mm a","want":2223832860000}
+{"op":"write","ms":-55341999425021,"zone":"America/Caracas","pattern":"yyyy, DDD 'at' HHmmss.SSS XX","want":null}
+{"op":"move","ms":359188103182,"by":"3s","back":true,"want":359188100182}
+{"op":"write","ms":1378448780449,"zone":"America/Chicago","pattern":"dd'T'MMM'T'yyyy HH:mm:ss","want":"06TSepT2013 01:26:20"}
+{"op":"write","ms":-1094401140000,"zone":"America/Chicago","pattern":"yy''MM''dd_HH:mm:ss XXX","want":null}
+{"op":"number","n":9263631090858120,"pattern":"###,000.0###","want":"9,263,631,090,858,120.0"}
+{"op":"day_write","day":"2000-09-16","pattern":"d-M-yyyy","want":"16-9-2000"}
+{"op":"between","day":"1988-01-28","to_day":"2060-05-10","unit":"weeks","want":3771.5714285714284}
+{"op":"write","ms":-18763601552880,"zone":"Australia/Lord_Howe","pattern":"dd/MMM/yyyy'T'HH:mm:ss.SSSSSS XX","want":null}
+{"op":"write","ms":1240522980000,"zone":"Africa/Cairo","pattern":"dd MM yyyy'T'HHmmss.SSS XXX","want":"23 04 2009T234300.000 +02:00"}
+{"op":"write","ms":1206835920000,"zone":"Europe/Moscow","pattern":"yyyy, DDD 'at' hh:mm a XXX","want":"2008, 090 at 04:12 AM +04:00"}
+{"op":"write","ms":-10867677125,"zone":"+05:45","pattern":"d/M/yyyy XX","want":"28/8/1969 +0545"}
+{"op":"number","n":-0.097228,"pattern":".0000#","want":"-.09723"}
+{"op":"read","text":"38/09/11_02:55:24.063000","zone":"Europe/Lisbon","pattern":"yy/MM/dd_HH:mm:ss.SSSSSS","want":2167782924063}
+{"op":"between","day":"2089-11-29","to_day":"1997-02-09","unit":"seconds","want":null}
+{"op":"day_write","day":"2057-11-20","pattern":"dd'T'MM'T'yyyy","want":"20T11T2057"}
+{"op":"write","ms":1095709440000,"zone":"Asia/Tehran","pattern":"yy.MM.dd 'at' HH:mm:ss.SSSSSS XXX","want":"04.09.20 at 23:14:00.000000 +03:30"}
+{"op":"number","n":-3.7665,"pattern":"#,###.00###","want":"-3.7665"}
+{"op":"number","n":833.1,"pattern":"##0000.#","want":"0833.1"}
+{"op":"number","n":-7970181761964519,"pattern":"###00000.00#","want":"-7970181761964519.00"}
+{"op":"read","text":"06/16/1933 05:29 AM","zone":"America/Sao_Paulo","pattern":"MM/dd/yyyy hh:mm a","want":-1153236660000}
+{"op":"read","text":"06 10 2041 2:05:00.0 AM","zone":"Australia/Sydney","pattern":"dd MM yyyy h:mm:ss.S a","want":2264601900000}
+{"op":"read","text":"17'Oct'1976T01:02:22","zone":"Asia/Tokyo","pattern":"dd''MMM''yyyy'T'HH:mm:ss","want":214329742000}
+{"op":"read","text":"18/03/2040 at 12:18:04.2 AM","zone":"Asia/Gaza","pattern":"dd/MM/yyyy 'at' h:mm:ss.S a","want":2215635484200}
+{"op":"write","ms":2213830565260,"zone":"Asia/Shanghai","pattern":"EEE.d.MMM.yyyy_HHmmss.SSS","want":"Sun.26.Feb.2040_085605.260"}
+{"op":"number","n":508812745,"pattern":"#0,000.000","want":"508,812,745.000"}
+{"op":"write","ms":-29972499540497,"zone":"+05:45","pattern":"EEE, d, MMM, yyyy 'at' HH:mm:ss.SSSSSS XXX","want":"Sat, 18, Mar, 1020 at 07:25:59.503000 +05:45"}
+{"op":"write","ms":352821497722,"zone":"America/Santiago","pattern":"d/M/yyyy 'at' h:mm:ss.S a XXX","want":"7/3/1981 at 10:58:17.7 AM -03:00"}
+{"op":"read","text":"05'28'2043 12:35:11","zone":"Asia/Beirut","pattern":"MM''dd''yyyy H:m:s","want":2316418511000}
+{"op":"write","ms":-1091850508941,"zone":"Australia/Sydney","pattern":"yyyy-MM-dd XX","want":"1935-05-28 +1000"}
+{"op":"number","n":-85372423.5423,"pattern":"#,000.0","want":"-85,372,423.5"}
+{"op":"read","text":"7/12/1962-06:04","zone":null,"pattern":"d/M/yyyyXXX","want":-223062960000}
+{"op":"read","text":"86'05'11 1:30:14.5 PM+0354","zone":null,"pattern":"yy''MM''dd h:mm:ss.S aXX","want":516188174500}
+{"op":"number","n":6097395,"pattern":"###0000","want":"6097395"}
+{"op":"write","ms":-857355240000,"zone":"Asia/Gaza","pattern":"d M yyyy h:mm:ss.S a XX","want":"1 11 1942 12:46:00.0 AM +0300"}
+{"op":"number","n":7380180780,"pattern":"#,#00.000#","want":"7,380,180,780.000"}
+{"op":"move","day":"2019-04-30","by":"4060 months","back":false,"want":"2357-08-30"}
+{"op":"write","ms":-1941646212473,"zone":"-03:30","pattern":"yyyy'T'MM'T'dd 'at' HH:mm:ss XXX","want":"1908T06T22 at 02:19:47 -03:30"}
+{"op":"number","n":-5,"pattern":"000.000##","want":"-005.000"}
+{"op":"number","n":-62897562.008398,"pattern":"###000.##","want":"-62897562.01"}
+{"op":"between","ms":316734559460,"to_ms":317635453273,"unit":"m","want":15014.896883333333}
+{"op":"write","ms":1260068301174,"zone":"America/Nuuk","pattern":"yyyy''MM''dd'T'HH:mm:ss.SSSSSS XX","want":"2009'12'05T23:58:21.174000 -0300"}
+{"op":"write","ms":-925166303076,"zone":"Africa/Cairo","pattern":"yyyy/DDD h:mm:ss.S a XXX","want":"1940/251 4:21:36.9 AM +03:00"}
+{"op":"write","ms":-40193412702701,"zone":"Europe/Lisbon","pattern":"yyyy.MM.dd_hh:mm a XXX","want":null}
+{"op":"write","ms":1891786818513,"zone":"America/Caracas","pattern":"dd MMM yyyy'T'HH:mm:ss.SSSSSS","want":"12 Dec 2029T12:20:18.513000"}
+{"op":"write","ms":202645010563160,"zone":"Asia/Tehran","pattern":"dd'T'MM'T'yyyy 'at' H:m:s","want":"26T07T8391 at 12:12:43"}
+{"op":"write","ms":-895595554911,"zone":"Europe/Lisbon","pattern":"yyyy/DDD_HH:mm","want":"1941/227_08:27"}
+{"op":"write","ms":2857200911113,"zone":"Pacific/Apia","pattern":"d''M''yyyy_HH:mm XX","want":"16'7'2060_23:55 +1300"}
+{"op":"read","text":"18 04 2044T184102.770","zone":"Asia/Kathmandu","pattern":"dd MM yyyy'T'HHmmss.SSS","want":2344596962770}
+{"op":"write","ms":-2713470885577,"zone":"America/New_York","pattern":"d, M, yyyy_HH:mm:ss.SSSSSS XX","want":"5, 1, 1884_21:05:14.423000 -0500"}
+{"op":"write","ms":2366117888812,"zone":"Europe/Dublin","pattern":"dd, MMM, yyyy XX","want":"23, Dec, 2044 Z"}
+{"op":"write","ms":2234819400000,"zone":"Africa/Cairo","pattern":"MM'T'dd'T'yyyy HHmmss.SSS XX","want":"10T26T2040 011000.000 +0200"}
+{"op":"read","text":"07 Jun 2053_062542.150","zone":"Europe/Lisbon","pattern":"dd MMM yyyy_HHmmss.SSS","want":2632886742150}
+{"op":"write","ms":92553713670,"zone":"Africa/Casablanca","pattern":"EEE''d''MMM''yyyy 'at' H:m:s","want":"Thu'7'Dec'1972 at 5:21:53"}
+{"op":"write","ms":632972013026,"zone":"UTC","pattern":"yyyy'T'DDD 'at' hh:mm a","want":"1990T022 at 01:33 AM"}
+{"op":"write","ms":2589383895761,"zone":"Europe/Dublin","pattern":"EEE''d''MMM''yyyy'T'HH:mm:ss XXX","want":"Sat'20'Jan'2052T17:18:15 Z"}
+{"op":"read","text":"Sun/28/Mar/2032 1:33:00.0 AM","zone":"Europe/Lisbon","pattern":"EEE/d/MMM/yyyy h:mm:ss.S a","want":1964050380000}
+{"op":"day_read","text":"1841-201","pattern":"yyyy-DDD","want":"1841-07-20"}
+{"op":"day_read","text":"2021 04 04","pattern":"yyyy MM dd","want":"2021-04-04"}
+{"op":"write","ms":1003951128141,"zone":"Africa/Casablanca","pattern":"d/M/yyyy","want":"24/10/2001"}
+{"op":"read","text":"2050.139 at 2:23:9","zone":"Australia/Lord_Howe","pattern":"yyyy.DDD 'at' H:m:s","want":2536501989000}
+{"op":"read","text":"25, Aug, 27 at 19:09:16","zone":"+05:45","pattern":"d, MMM, yy 'at' HH:mm:ss","want":1819200256000}
+{"op":"write","ms":363485876863,"zone":"Africa/Casablanca","pattern":"yyyy/MM/dd HH:mm:ss","want":"1981/07/09 00:17:56"}
+{"op":"read","text":"06-09-1978 at 08:36:29","zone":"+05:45","pattern":"dd-MM-yyyy 'at' HH:mm:ss","want":273898289000}
+{"op":"between","day":"1956-02-03","to_day":"1964-03-22","unit":"seconds","want":null}
+{"op":"day_write","day":"5242-02-28","pattern":"dd MMM yyyy","want":"28 Feb 5242"}
+{"op":"write","ms":1487681964065,"zone":"+05:45","pattern":"EEE d MMM yyyy_HH:mm:ss XXX","want":"Tue 21 Feb 2017_18:44:24 +05:45"}
+{"op":"day_read","text":"12.10.2015","pattern":"dd.MM.yyyy","want":"2015-10-12"}
+{"op":"day_write","day":"1995-05-16","pattern":"EEE'T'd'T'MMM'T'yyyy","want":"TueT16TMayT1995"}
+{"op":"read","text":"29.Mar.1992 02:42 AM","zone":"Europe/Moscow","pattern":"dd.MMM.yyyy hh:mm a","want":701826120000}
+{"op":"write","ms":-1085563778958,"zone":"Asia/Shanghai","pattern":"yyyy-MM-dd'T'HH:mm:ss.SSSSSS","want":"1935-08-08T22:30:21.042000"}
+{"op":"write","ms":1421374948135,"zone":"Europe/Dublin","pattern":"yy-MM-dd_h:mm:ss.S a","want":"15-01-16_2:22:28.1 AM"}
+{"op":"write","ms":61328431112,"zone":"+01:00","pattern":"MM, dd, yyyy 'at' HHmmss.SSS","want":"12, 11, 1971 at 204031.112"}
+{"op":"number","n":-6958644898440845,"pattern":"###0000.000####","want":"-6958644898440845.000"}
+{"op":"write","ms":2158910043487,"zone":"UTC","pattern":"yyyy'T'MM'T'dd'T'H:m:s XX","want":"2038T05T31T9:14:3 Z"}
+{"op":"between","ms":2554881037348,"to_ms":187797723637656,"unit":"seconds","want":185242842600.308}
+{"op":"read","text":"14/3/2053T045305.190","zone":"Pacific/Chatham","pattern":"d/M/yyyy'T'HHmmss.SSS","want":2625491285190}
+{"op":"write","ms":-1747314707406,"zone":"Asia/Kathmandu","pattern":"yy.MM.dd'T'HHmmss.SSS XXX","want":null}
+{"op":"write","ms":55296144413866,"zone":"Asia/Kolkata","pattern":"EEE-d-MMM-yyyy_h:mm:ss.S a","want":"Tue-7-Apr-3722_9:36:53.8 PM"}
+{"op":"read","text":"09 11 0480T13:26-10:11","zone":null,"pattern":"dd MM yyyy'T'HH:mmXXX","want":-46992702180000}
+{"op":"write","ms":571003254595,"zone":"America/Sao_Paulo","pattern":"dd''MM''yyyy XX","want":"04'02'1988 -0200"}
+{"op":"write","ms":-13260066607729,"zone":"Europe/Lisbon","pattern":"dd-MM-yyyy'T'H:m:s XXX","want":null}
+{"op":"number","n":1e+300,"pattern":"000,000.00###","want":"1,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000,000.00"}
+{"op":"move","ms":1157756347393,"by":"2614 hours","back":false,"want":1167166747393}
+{"op":"move","ms":393065517802,"by":"2356s","back":false,"want":393067873802}
+{"op":"move","ms":197911067827,"by":"2352d","back":false,"want":401123867827}
+{"op":"read","text":"07.31.2035T19:3:50","zone":"America/Santiago","pattern":"MM.dd.yyyy'T'H:m:s","want":2069535830000}
+{"op":"write","ms":2836785174110,"zone":"Europe/Moscow","pattern":"yyyy''DDD 'at' HH:mm","want":"2059'327 at 06:52"}
+{"op":"write","ms":1725117761071,"zone":"America/Nuuk","pattern":"yyyy''DDD 'at' H:m:s XXX","want":"2024'244 at 14:22:41 -01:00"}
+{"op":"read","text":"Sat.19.Aug.0924 at 18:06:07","zone":"Asia/Gaza","pattern":"EEE.d.MMM.yyyy 'at' HH:mm:ss","want":-32988586305000}
+{"op":"move","day":"1949-05-17","by":"7751375 weeks","back":false,"want":null}
+{"op":"move","ms":788558228259,"by":"4938s","back":false,"want":788563166259}
+{"op":"number","n":-836860680389,"pattern":"#000000.00##","want":"-836860680389.00"}
+{"op":"write","ms":-671045400000,"zone":"America/New_York","pattern":"MM.dd.yyyy h:mm:ss.S a","want":"09.26.1948 1:30:00.0 AM"}
+{"op":"number","n":147956.07,"pattern":"00000.0000#","want":"147956.0700"}
+{"op":"read","text":"2145 086 at 01:34:00.000000+0341","zone":null,"pattern":"yyyy DDD 'at' HH:mm:ss.SSSSSSXX","want":5529851580000}
+{"op":"day_write","day":"2103-03-20","pattern":"MM, dd, yyyy","want":"03, 20, 2103"}
+{"op":"between","ms":659997928399,"to_ms":1414738369098,"unit":"ms","want":754740440699.0}
+{"op":"read","text":"MonT4TDecT2051 at 03:50 PM","zone":"America/Nuuk","pattern":"EEE'T'd'T'MMM'T'yyyy 'at' hh:mm a","want":2585325000000}
+{"op":"read","text":"2005/06/18 at 02:41","zone":"America/Santiago","pattern":"yyyy/MM/dd 'at' HH:mm","want":1119076860000}
+{"op":"day_write","day":"2048-05-31","pattern":"dd''MMM''yyyy","want":"31'May'2048"}
+{"op":"number","n":1.005,"pattern":"0.0#","want":"1.01"}
+{"op":"between","ms":-1947396268619,"to_ms":208450083164677,"unit":"weeks","want":347879.43027992063}
+{"op":"read","text":"1940-316 at 213026.972","zone":"Asia/Shanghai","pattern":"yyyy-DDD 'at' HHmmss.SSS","want":-919506573028}
+{"op":"number","n":-368.62,"pattern":"###0.00##","want":"-368.62"}
+{"op":"day_write","day":"1992-03-19","pattern":"yyyy/DDD","want":"1992/079"}
+{"op":"read","text":"2014'08'19+08:23","zone":null,"pattern":"yyyy''MM''ddXXX","want":1408376220000}
+{"op":"write","ms":941716022313,"zone":"America/New_York","pattern":"MM-dd-yyyy'T'h:mm:ss.S a","want":"11-04-1999T6:47:02.3 AM"}
+{"op":"day_read","text":"10, Mar, 1039","pattern":"dd, MMM, yyyy","want":"1039-03-10"}
+{"op":"write","ms":-704033914547,"zone":"-03:30","pattern":"dd'T'MM'T'yyyy_HH:mm XXX","want":"10T09T1947_07:31 -03:30"}
+{"op":"read","text":"27, Mar, 2163+0158","zone":null,"pattern":"dd, MMM, yyyyXX","want":6097845720000}
+{"op":"day_write","day":"1975-08-27","pattern":"yyyy''DDD","want":"1975'239"}
+{"op":"day_read","text":"Fri'11'Jan'1907","pattern":"EEE''d''MMM''yyyy","want":"1907-01-11"}
+{"op":"read","text":"1988'052_09:29:13-0221","zone":null,"pattern":"yyyy''DDD_HH:mm:ssXX","want":572442613000}
+{"op":"read","text":"2.5.0583","zone":"+00:00","pattern":"d.M.yyyy","want":-43759008000000}
+{"op":"write","ms":2032503814039,"zone":"-03:30","pattern":"EEE-d-MMM-yyyy HH:mm:ss.SSSSSS XX","want":"Mon-29-May-2034 04:53:34.039000 -0330"}
+{"op":"move","day":"6264-03-06","by":"717 years","back":true,"want":"5547-03-06"}
+{"op":"read","text":"2034T245 01:38:45+0720","zone":null,"pattern":"yyyy'T'DDD HH:mm:ssXX","want":2040747525000}
+{"op":"move","day":"1994-03-13","by":"11 months","back":true,"want":"1993-04-13"}
+{"op":"between","ms":1759596816765,"to_ms":-29927918705158,"unit":"seconds","want":-31687515521.923}
+{"op":"write","ms":111735517022777,"zone":"America/Chicago","pattern":"d/MMM/yy","want":null}
+{"op":"read","text":"11'06'2022","zone":"America/St_Johns","pattern":"MM''dd''yyyy","want":1667701800000}
+{"op":"write","ms":-6622292877333,"zone":"America/Chicago","pattern":"MM dd yyyy XXX","want":null}
+{"op":"read","text":"03.04.2058 at 05:41:30.738000","zone":"America/Santiago","pattern":"dd.MM.yyyy 'at' HH:mm:ss.SSSSSS","want":2785048890738}
+{"op":"number","n":5.26608654648818e-12,"pattern":"#,###.####","want":"0"}
+{"op":"read","text":"04T13T7049 at 09:24:43.528000","zone":"America/Sao_Paulo","pattern":"MM'T'dd'T'yyyy 'at' HH:mm:ss.SSSSSS","want":160286646283528}
+{"op":"write","ms":2609859321522,"zone":"America/Chicago","pattern":"d MMM yy_HH:mm:ss.SSSSSS","want":"13 Sep 52_11:55:21.522000"}
+{"op":"read","text":"21 May 6985 at 19:27:11","zone":"Asia/Shanghai","pattern":"dd MMM yyyy 'at' H:m:s","want":158270326031000}
+{"op":"read","text":"26 Apr 1970 09:41:17","zone":"America/Caracas","pattern":"dd MMM yyyy HH:mm:ss","want":9985277000}
+{"op":"write","ms":2237699105010,"zone":"America/St_Johns","pattern":"EEE'T'd'T'MMM'T'yyyy 'at' HH:mm","want":"WedT28TNovT2040 at 03:35"}
+{"op":"write","ms":236720237942,"zone":"America/Caracas","pattern":"d.M.yyyy","want":"2.7.1977"}
+{"op":"read","text":"78.06.10 at 04:57 PM","zone":"Europe/Moscow","pattern":"yy.MM.dd 'at' hh:mm a","want":266335020000}
+{"op":"write","ms":750782400042,"zone":"America/Nuuk","pattern":"MM-dd-yyyy","want":"10-16-1993"}
+{"op":"read","text":"10TMarT2058+05:18","zone":null,"pattern":"dd'T'MMM'T'yyyyXXX","want":2782924920000}
+{"op":"read","text":"2147/084T10:35 PM","zone":"America/Nuuk","pattern":"yyyy/DDD'T'hh:mm a","want":5592846900000}
+{"op":"read","text":"29.10.2017T02:00 AM","zone":"Europe/Paris","pattern":"dd.MM.yyyy'T'hh:mm a","want":1509235200000}
+{"op":"number","n":-2137634.28,"pattern":"#,#00.0#","want":"-2,137,634.28"}
+{"op":"number","n":-62832228991699402,"pattern":"#,000,000.0000###","want":"-62,832,228,991,699,402.0000"}
+{"op":"read","text":"17, 8, 1918 at 03:49","zone":"UTC","pattern":"d, M, yyyy 'at' HH:mm","want":-1621282260000}
+{"op":"write","ms":-765399660000,"zone":"America/Chicago","pattern":"d/M/yyyy'T'hh:mm a","want":"29/9/1945T11:59 PM"}
+{"op":"number","n":1e-300,"pattern":"#,###.000##","want":".000"}
+{"op":"read","text":"11.16.1988 at 1:59:29.9 AM-04:45","zone":null,"pattern":"MM.dd.yyyy 'at' h:mm:ss.S aXXX","want":595665869900}
+{"op":"read","text":"15/Sep/91 02:26:00","zone":"Asia/Shanghai","pattern":"d/MMM/yy HH:mm:ss","want":684872760000}
+{"op":"move","ms":1482794402886,"by":"35m","back":false,"want":1482796502886}
+{"op":"write","ms":657168688661,"zone":"Asia/Shanghai","pattern":"dd-MMM-yyyy XX","want":"29-Oct-1990 +0800"}
+{"op":"read","text":"04-21-2022T06:29:35","zone":"Pacific/Kiritimati","pattern":"MM-dd-yyyy'T'HH:mm:ss","want":1650472175000}
+{"op":"write","ms":232788194163600,"zone":"Europe/Moscow","pattern":"dd-MMM-yyyy'T'H:m:s","want":"06-Oct-9346T22:16:3"}
+{"op":"move","ms":-1174144804943,"by":"37 seconds","back":false,"want":-1174144767943}
+{"op":"read","text":"Tue/23/Nov/1993_06:06:58","zone":"-03:30","pattern":"EEE/d/MMM/yyyy_HH:mm:ss","want":754047418000}
+{"op":"between","ms":2083064810652,"to_ms":2082590355848,"unit":"m","want":-7907.580066666666}
+{"op":"between","day":"6619-02-22","to_day":"1927-09-11","unit":"m","want":null}
+{"op":"write","ms":365295849001,"zone":"America/Los_Angeles","pattern":"yyyy/MM/dd'T'HH:mm XX","want":"1981/07/29T16:04 -0700"}
+{"op":"read","text":"16/Aug/2033 23:11","zone":"Pacific/Kiritimati","pattern":"dd/MMM/yyyy HH:mm","want":2007796260000}
+{"op":"write","ms":-52585451761411,"zone":"America/Caracas","pattern":"yyyy-DDD","want":"0303-232"}
+{"op":"read","text":"1884.047 at 07:00 PM+1025","zone":null,"pattern":"yyyy.DDD 'at' hh:mm aXX","want":-2709905100000}
+{"op":"read","text":"03'08'2499T11:46 PM","zone":"Asia/Gaza","pattern":"dd''MM''yyyy'T'hh:mm a","want":16712253960000}
+{"op":"day_write","day":"1927-09-30","pattern":"MM dd yyyy","want":"09 30 1927"}
+{"op":"day_write","day":"2007-07-23","pattern":"d''MMM''yy","want":"23'Jul'07"}
+{"op":"number","n":1e-300,"pattern":"0000.00####","want":"0000.00"}
+{"op":"day_write","day":"2033-01-07","pattern":"yyyy.MM.dd","want":"2033.01.07"}
+{"op":"read","text":"88-01-22 at 205447.444","zone":"America/Sao_Paulo","pattern":"yy-MM-dd 'at' HHmmss.SSS","want":569890487444}
+{"op":"write","ms":-1687662011253,"zone":"Europe/Moscow","pattern":"d''M''yyyy'T'h:mm:ss.S a","want":"9'7'1916T11:31:07.7 PM"}
+{"op":"read","text":"Sat-21-Feb-2009 at 5:59:9","zone":"Asia/Tehran","pattern":"EEE-d-MMM-yyyy 'at' H:m:s","want":1235183349000}
+{"op":"read","text":"2006, 04, 21+06:40","zone":null,"pattern":"yyyy, MM, ddXXX","want":1145553600000}
+{"op":"between","day":"2012-06-30","to_day":"1957-12-13","unit":"hours","want":null}
+{"op":"write","ms":-2296401252428,"zone":"Asia/Beirut","pattern":"dd, MMM, yyyy 'at' HH:mm XXX","want":"25, Mar, 1897 at 08:45 +02:00"}
+{"op":"read","text":"1941, 117 021600.000","zone":"America/New_York","pattern":"yyyy, DDD HHmmss.SSS","want":-905100240000}
+{"op":"read","text":"10/30/2112 at 04:15:00.000000","zone":"Antarctica/Troll","pattern":"MM/dd/yyyy 'at' HH:mm:ss.SSSSSS","want":4507244100000}
+{"op":"write","ms":115482303566956,"zone":"Asia/Tehran","pattern":"dd, MM, yyyy_hh:mm a","want":"27, 06, 5629_09:09 PM"}
+{"op":"day_write","day":"1983-04-15","pattern":"yyyy/MM/dd","want":"1983/04/15"}
+{"op":"read","text":"2036 285_16:42:53.161000+0127","zone":null,"pattern":"yyyy DDD_HH:mm:ss.SSSSSSXX","want":2107350953161}
+{"op":"number","n":0.505,"pattern":"#00.0000###","want":"00.5050"}
+{"op":"between","ms":2504184809994,"to_ms":-2483662418614,"unit":"hours","want":-1385513.1190577778}
+{"op":"read","text":"Thu, 20, Sep, 1984T5:05:10.5 AM","zone":"Europe/Lisbon","pattern":"EEE, d, MMM, yyyy'T'h:mm:ss.S a","want":464501110500}
+{"op":"between","ms":747579664257,"to_ms":2297890155193,"unit":"seconds","want":1550310490.936}
+{"op":"day_read","text":"06'Jan'2005","pattern":"dd''MMM''yyyy","want":"2005-01-06"}
+{"op":"write","ms":381208911719,"zone":"Asia/Tehran","pattern":"d-M-yyyy_HH:mm:ss.SSSSSS","want":"30-1-1982_06:51:51.719000"}
+{"op":"number","n":-712.565,"pattern":"0,000.#","want":"-0,712.6"}
+{"op":"write","ms":2110634570264,"zone":"Europe/Lisbon","pattern":"yyyy, DDD","want":"2036, 323"}
+{"op":"day_write","day":"1936-05-01","pattern":"dd/MM/yyyy","want":"01/05/1936"}
+{"op":"write","ms":909273720000,"zone":"Europe/Lisbon","pattern":"d-M-yyyy H:m:s XXX","want":"25-10-1998 1:2:0 +01:00"}
+{"op":"read","text":"23 08 1966 at 132056.126","zone":"Antarctica/Troll","pattern":"dd MM yyyy 'at' HHmmss.SSS","want":-105964743874}
+{"op":"read","text":"Tue/7/Aug/2007 at 12:39 PM","zone":"Asia/Kolkata","pattern":"EEE/d/MMM/yyyy 'at' hh:mm a","want":1186470540000}
+{"op":"day_write","day":"4850-04-08","pattern":"MM'T'dd'T'yyyy","want":"04T08T4850"}
+{"op":"write","ms":1744429496955,"zone":"Asia/Shanghai","pattern":"EEE, d, MMM, yyyy'T'HH:mm:ss","want":"Sat, 12, Apr, 2025T11:44:56"}
+{"op":"write","ms":520190104647,"zone":"Asia/Tokyo","pattern":"d-M-yyyy_hh:mm a XX","want":"27-6-1986_02:15 AM +0900"}
+{"op":"read","text":"10'27'2030 at 012200.000","zone":"America/Nuuk","pattern":"MM''dd''yyyy 'at' HHmmss.SSS","want":1919301720000}
+{"op":"read","text":"11'22'1891 5:37:02.2 AM","zone":"Asia/Kolkata","pattern":"MM''dd''yyyy h:mm:ss.S a","want":-2464904647800}
+{"op":"read","text":"14T02T2054_07:23 AM-1100","zone":null,"pattern":"dd'T'MM'T'yyyy_hh:mm aXX","want":2654706180000}
+{"op":"write","ms":106009642679007,"zone":"America/Los_Angeles","pattern":"d, MMM, yy_HH:mm:ss XX","want":null}
+{"op":"day_read","text":"31-Jul-89","pattern":"d-MMM-yy","want":"1989-07-31"}
+{"op":"read","text":"1954 04 25","zone":"America/New_York","pattern":"yyyy MM dd","want":-495054000000}
+{"op":"read","text":"1935-164_00:54:00.000000","zone":"Asia/Tehran","pattern":"yyyy-DDD_HH:mm:ss.SSSSSS","want":-1090463760000}
+{"op":"day_write","day":"1900-02-27","pattern":"yyyy''DDD","want":"1900'058"}
+{"op":"write","ms":-18113196054085,"zone":"Europe/Dublin","pattern":"d, M, yyyy hh:mm a XX","want":null}
+{"op":"number","n":-55839869.0,"pattern":"###00.000###","want":"-55839869.000"}
+{"op":"read","text":"35.03.25T00:29:00","zone":"America/Nuuk","pattern":"yy.MM.dd'T'HH:mm:ss","want":2058398940000}
+{"op":"day_write","day":"1963-01-31","pattern":"MM dd yyyy","want":"01 31 1963"}
+{"op":"day_read","text":"28-12-2075","pattern":"d-M-yyyy","want":"2075-12-28"}
+{"op":"write","ms":2610664350123,"zone":"Pacific/Kiritimati","pattern":"EEE''d''MMM''yyyy 'at' HH:mm","want":"Mon'23'Sep'2052 at 14:32"}
+{"op":"write","ms":1891295368470,"zone":"America/St_Johns","pattern":"d/M/yyyy HHmmss.SSS XXX","want":"6/12/2029 201928.470 -03:30"}
+{"op":"write","ms":453366586052,"zone":"Asia/Tokyo","pattern":"dd-MM-yyyy 'at' hh:mm a XX","want":"14-05-1984 at 04:09 PM +0900"}
+{"op":"write","ms":1351390980000,"zone":"Europe/Lisbon","pattern":"d, M, yyyy hh:mm a XXX","want":"28, 10, 2012 02:23 AM Z"}
+{"op":"day_write","day":"2087-12-01","pattern":"EEE-d-MMM-yyyy","want":"Mon-1-Dec-2087"}
+{"op":"move","ms":-93970873419,"by":"1188 hours","back":true,"want":-98247673419}
+{"op":"read","text":"4138/01/12 9:35:28.0 PM","zone":"Africa/Casablanca","pattern":"yyyy/MM/dd h:mm:ss.S a","want":68416522528000}
+{"op":"read","text":"1236-10-04T10:31:51-1057","zone":null,"pattern":"yyyy-MM-dd'T'H:m:sXX","want":-23138793069000}
+{"op":"number","n":-41.197193,"pattern":"###00","want":"-41"}
+{"op":"write","ms":-772980731859,"zone":"Europe/Lisbon","pattern":"dd MM yyyy","want":"04 07 1945"}
+{"op":"between","ms":1787859324524,"to_ms":1911001121079,"unit":"weeks","want":203.60746784887567}
+{"op":"read","text":"WedT12TOctT1977 at 113143.173","zone":"Antarctica/Troll","pattern":"EEE'T'd'T'MMM'T'yyyy 'at' HHmmss.SSS","want":245503903173}
+{"op":"read","text":"10'Mar'13T01:26","zone":"America/Los_Angeles","pattern":"d''MMM''yy'T'HH:mm","want":1362907560000}
+{"op":"read","text":"23T12T1999T22:40","zone":"Pacific/Apia","pattern":"d'T'M'T'yyyy'T'HH:mm","want":946028400000}
+{"op":"write","ms":2704929601799,"zone":"America/New_York","pattern":"yy MM dd H:m:s","want":"55 09 18 21:20:1"}
+{"op":"number","n":7.0307,"pattern":"0.0000####","want":"7.0307"}
+{"op":"day_write","day":"5916-11-30","pattern":"yyyy''DDD","want":"5916'335"}
+{"op":"write","ms":356332696266,"zone":"America/Havana","pattern":"yyyy MM dd H:m:s XXX","want":"1981 04 17 0:18:16 -05:00"}
+{"op":"move","ms":-56447274484121,"by":"2022286w","back":false,"want":null}
+{"op":"number","n":-66398.985137,"pattern":"#,#00,000.##","want":"-66,398.99"}
+{"op":"read","text":"08/28/1885_10:21 AM","zone":"+00:00","pattern":"MM/dd/yyyy_hh:mm a","want":-2661601140000}
+{"op":"write","ms":773247699096,"zone":"Asia/Kolkata","pattern":"d/MMM/yy_HH:mm XX","want":"3/Jul/94_20:31 +0530"}
+{"op":"between","ms":1038574468911,"to_ms":-61211751730046,"unit":"weeks","want":-102927.12665171461}
+{"op":"number","n":-0.0,"pattern":"###.0####","want":".0"}
+{"op":"between","day":"1958-11-09","to_day":"2035-04-21","unit":"seconds","want":null}
+{"op":"write","ms":1467614798252,"zone":"Europe/London","pattern":"d MMM yy_hh:mm a XX","want":"4 Jul 16_07:46 AM +0100"}
+{"op":"read","text":"4.4.1925_22:39","zone":"Europe/Paris","pattern":"d.M.yyyy_HH:mm","want":-1411953660000}
+{"op":"read","text":"10, 12, 2041 at 3:10:11","zone":"America/Los_Angeles","pattern":"dd, MM, yyyy 'at' H:m:s","want":2270286611000}
+{"op":"day_write","day":"1972-05-01","pattern":"MM''dd''yyyy","want":"05'01'1972"}
+{"op":"number","n":-274.694,"pattern":"##,000,000.0000###","want":"-000,274.6940"}
+{"op":"day_read","text":"09-05-8987","pattern":"MM-dd-yyyy","want":"8987-09-05"}
+{"op":"number","n":-68062,"pattern":"##000000.000###","want":"-068062.000"}
+{"op":"number","n":-7123.702,"pattern":"##00000.0000####","want":"-07123.7020"}
+{"op":"write","ms":322339992224,"zone":"America/Havana","pattern":"EEE d MMM yyyy 'at' hh:mm a","want":"Wed 19 Mar 1980 at 02:53 PM"}
+{"op":"number","n":-36.149,"pattern":"##00.0000","want":"-36.1490"}
+{"op":"write","ms":1615677963629,"zone":"Europe/Paris","pattern":"dd, MMM, yyyy'T'HH:mm XXX","want":"14, Mar, 2021T00:26 +01:00"}
+{"op":"number","n":-841383202.77,"pattern":"00,000.0","want":"-841,383,202.8"}
+{"op":"day_write","day":"2438-02-15","pattern":"yyyy''DDD","want":"2438'046"}
+{"op":"read","text":"03 Oct 1921 at 003600.000","zone":"Asia/Beirut","pattern":"dd MMM yyyy 'at' HHmmss.SSS","want":-1522545840000}
+{"op":"write","ms":1275429495453,"zone":"Asia/Gaza","pattern":"EEE-d-MMM-yyyy HH:mm XXX","want":"Wed-2-Jun-2010 00:58 +03:00"}
+{"op":"read","text":"14TSepT1951T04:15 AM","zone":"Europe/Moscow","pattern":"dd'T'MMM'T'yyyy'T'hh:mm a","want":-577493100000}
+{"op":"write","ms":203459091694314,"zone":"+01:00","pattern":"yy''MM''dd_HH:mm:ss.SSSSSS XX","want":null}
+{"op":"write","ms":407275758190,"zone":"UTC","pattern":"EEE-d-MMM-yyyy 'at' H:m:s","want":"Sat-27-Nov-1982 at 20:9:18"}
+{"op":"write","ms":-2349316918582,"zone":"Europe/Paris","pattern":"yy, MM, dd_HH:mm:ss","want":null}
+{"op":"read","text":"11T12T1754","zone":"America/St_Johns","pattern":"dd'T'MM'T'yyyy","want":-6786534548000}
+{"op":"move","ms":116632252270,"by":"1746s","back":true,"want":116630506270}
+{"op":"between","day":"1958-10-16","to_day":"4313-11-13","unit":"hours","want":null}
+{"op":"day_write","day":"1964-01-31","pattern":"d-M-yyyy","want":"31-1-1964"}
+{"op":"write","ms":-1634558756153,"zone":"Pacific/Chatham","pattern":"MM dd yyyy'T'HHmmss.SSS","want":"03 17 1918T000903.847"}
+{"op":"write","ms":987591191478,"zone":"Asia/Beirut","pattern":"d-MMM-yy","want":"18-Apr-01"}
+{"op":"write","ms":1780893462473,"zone":"Africa/Cairo","pattern":"dd''MMM''yyyy","want":"08'Jun'2026"}
+{"op":"write","ms":1216973161043,"zone":"UTC","pattern":"dd, MM, yyyy 'at' HH:mm:ss","want":"25, 07, 2008 at 08:06:01"}
+{"op":"write","ms":-141804769822,"zone":"Asia/Beirut","pattern":"yyyy'T'MM'T'dd'T'H:m:s","want":"1965T07T04T19:47:10"}
+{"op":"day_write","day":"2029-11-30","pattern":"yyyy''DDD","want":"2029'334"}
+{"op":"write","ms":472345358362,"zone":"Asia/Gaza","pattern":"MM'T'dd'T'yyyy h:mm:ss.S a XXX","want":"12T20T1984 1:02:38.3 AM +02:00"}
+{"op":"day_write","day":"1928-09-28","pattern":"d/M/yyyy","want":"28/9/1928"}
+{"op":"write","ms":-1759908768162,"zone":"America/Caracas","pattern":"yy/MM/dd_h:mm:ss.S a XX","want":null}
+{"op":"day_read","text":"2039, 145","pattern":"yyyy, DDD","want":"2039-05-25"}
+{"op":"write","ms":1686065657142,"zone":"Pacific/Chatham","pattern":"yyyy, DDD HH:mm:ss XX","want":"2023, 158 04:19:17 +1245"}
+{"op":"day_read","text":"1961, 04, 12","pattern":"yyyy, MM, dd","want":"1961-04-12"}
+{"op":"write","ms":2263479207331,"zone":"Europe/Dublin","pattern":"yy''MM''dd 'at' hh:mm a","want":"41'09'22 at 05:13 PM"}
+{"op":"write","ms":2372768194206,"zone":"+01:00","pattern":"yyyy.DDD 'at' HH:mm","want":"2045.069 at 15:16"}
+{"op":"write","ms":2184600667196,"zone":"Asia/Gaza","pattern":"dd.MMM.yyyy_HH:mm:ss.SSSSSS","want":"24.Mar.2039_19:31:07.196000"}
+{"op":"read","text":"5T8T2037_22:34:06-08:48","zone":null,"pattern":"d'T'M'T'yyyy_HH:mm:ssXXX","want":2133156126000}
+{"op":"between","ms":-6790954157280,"to_ms":1542088363557,"unit":"hours","want":2314734.0335658332}
+{"op":"between","ms":1011454443642,"to_ms":1011878234588,"unit":"hours","want":117.71970722222223}
+{"op":"between","ms":-1725400798574,"to_ms":-1025768559684,"unit":"d","want":8097.595357523148}
+{"op":"move","ms":2669038879145,"by":"99313 hours","back":true,"want":2311512079145}
+{"op":"between","ms":2304798462104,"to_ms":2208696949373,"unit":"m","want":-1601691.87885}
+{"op":"read","text":"1981, 060_173948.939","zone":"Asia/Kolkata","pattern":"yyyy, DDD_HHmmss.SSS","want":352296588939}
+{"op":"move","day":"4047-04-30","by":"2418 weeks","back":true,"want":"4000-12-26"}
+{"op":"number","n":-232613833559761644,"pattern":"#,##0.00","want":"-232,613,833,559,761,644.00"}
+{"op":"read","text":"2029 334T02:32:19.793000","zone":"+00:00","pattern":"yyyy DDD'T'HH:mm:ss.SSSSSS","want":1890700339793}
+{"op":"read","text":"22TOctT1975 at 01:43 PM","zone":"-03:30","pattern":"dd'T'MMM'T'yyyy 'at' hh:mm a","want":183229980000}
+{"op":"write","ms":150467037449246,"zone":"America/Caracas","pattern":"yyyy, MM, dd_H:m:s XXX","want":"6738, 02, 10_11:17:29 -04:00"}
+{"op":"read","text":"02.10.2022T02:32 PM","zone":"Pacific/Apia","pattern":"MM.dd.yyyy'T'hh:mm a","want":1644456720000}
+{"op":"write","ms":361384600771,"zone":"Asia/Tokyo","pattern":"yyyy''DDD XXX","want":"1981'166 +09:00"}
+{"op":"between","day":"1951-03-31","to_day":"1995-08-26","unit":"hours","want":null}
+{"op":"move","day":"1980-01-05","by":"7657634 years","back":true,"want":null}
+{"op":"number","n":-929.3714,"pattern":"###00.0#","want":"-929.37"}
+{"op":"read","text":"0256/053T03:27:42.049000+03:00","zone":null,"pattern":"yyyy/DDD'T'HH:mm:ss.SSSSSSXXX","want":-54084151937951}
+{"op":"write","ms":141035937051060,"zone":"Asia/Shanghai","pattern":"dd-MM-yyyy HH:mm XX","want":"02-04-6439 17:10 +0800"}
+{"op":"move","ms":1825792556984,"by":"950675 minutes","back":true,"want":1768752056984}
+{"op":"move","day":"2070-04-29","by":"5442400 days","back":false,"want":null}
+{"op":"read","text":"4 2 2039T12:12:13","zone":"America/St_Johns","pattern":"d M yyyy'T'HH:mm:ss","want":2180446933000}
+{"op":"day_read","text":"4'3'1990","pattern":"d''M''yyyy","want":"1990-03-04"}
+{"op":"read","text":"08, 08, 16T13:21+1212","zone":null,"pattern":"yy, MM, dd'T'HH:mmXX","want":1218848940000}
+{"op":"number","n":-5456.4,"pattern":"##0000.0000","want":"-5456.4000"}
+{"op":"write","ms":-2641423416383,"zone":"America/St_Johns","pattern":"d-MMM-yy_hh:mm a XX","want":null}
+{"op":"between","ms":2235243733610,"to_ms":2235088260008,"unit":"weeks","want":-0.2570661408730159}
+{"op":"read","text":"14, Apr, 1957 02:16 AM","zone":"Europe/London","pattern":"dd, MMM, yyyy hh:mm a","want":-401319840000}

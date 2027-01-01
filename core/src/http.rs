@@ -345,6 +345,10 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
     faults::request(request.url());
     // what this thread ran for the request before says nothing of this one
     budget::not_crowded();
+    // when the request came, for an `api` flow's `received()`: as the server
+    // noted it, before its body (a small one is read before the request is
+    // handed here)
+    let came = millis_of(request.received_at());
     let method = request.method().clone();
     let url = request.url().to_string();
     let path_only = url.split('?').next().unwrap_or("").to_string();
@@ -505,7 +509,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                     Ok(body) => body,
                     Err((code, e)) => return respond(request, code, e, "application/json"),
                 };
-                let call = ApiCall { body, params, headers, request: given, recorded_path };
+                let call = ApiCall { body, params, headers, request: given, recorded_path, received: came };
                 let incoming = request_trace(&request);
                 let (code, out) = run_api_flow(&root, &file, &flow, call, &m, incoming);
                 if code == 503 && budget::crowded() {

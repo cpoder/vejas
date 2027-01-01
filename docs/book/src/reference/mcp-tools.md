@@ -139,7 +139,7 @@ Run a flow on its fixture and return the emitted messages plus the final pipelin
 
 ## `vejas_run_flow`
 
-Run any flow on a supplied input event and return its emits with their options (does not touch the bus). A flow that reads `envelope` is given the optional envelope ({key, headers, time, id, subject}), else an empty one.
+Run any flow on a supplied input event and return its emits with their options (does not touch the bus). A flow that reads `envelope` is given the optional envelope ({key, headers, time, id, subject}), else an empty one. A flow that reads `received()` is given `received` (an instant, as `2027-01-01T00:39:12.123Z`), else the moment, and the answer says which.
 
 ## `vejas_events`
 

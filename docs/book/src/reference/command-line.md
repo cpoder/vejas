@@ -9,7 +9,7 @@ and ends. No command starts a runtime.
 | `check [<dir>]` | [Checks a whole workspace](#checking-a-workspace), `VEJAS_ROOT` or else the current folder when none is given. |
 | `vjs-check <file>...` | Checks each VejasScript file: its text, the arguments of the systems it invokes, and what its emits set that a sink of its project would not send. Says `ok`, or the error. |
 | `vpl-check <file>...` | Checks each detect as its unit loads it: `ok`, or the refusal. The engine's warnings come before the `ok`, on stderr. |
-| `vjs-run <file> <input.json>` | Runs a flow once on an input and prints its emits, which are not sent. The systems it invokes are called for real, with their credentials. |
+| `vjs-run <file> <input.json> [<instant>]` | Runs a flow once on an input and prints its emits, which are not sent. `received()` gives the instant, or the moment when none is given, which a line on the standard error then says. The systems it invokes are called for real, with their credentials. |
 | `vjs-test [<dir>]` | Runs the golden cases of a folder, `tests/vjs` when none is given. |
 | `cluster <command>...` | Prepares and looks at [a cluster of three machines](#a-cluster-of-three-machines). |
 | `secret-pattern` | Prints the pattern of the names whose values are masked. |
@@ -81,6 +81,8 @@ A case is a `.json` file:
 
 - `input_file` names a JSON file, in place of `input`.
 - `envelope` is what a flow that reads `envelope` is given.
+- `received` is the instant that `received()` gives, as
+  `"2027-01-01T00:39:12.123Z"`. A case whose flow reads it has to say it.
 - An emit that sets options lists them under `options`.
 - `expect_error`, in place of `expect_emits`, is a part of the error the run
   ends with.

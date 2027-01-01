@@ -65,6 +65,10 @@ pub struct Died<'a> {
     pub consumer: &'a str,
     /// When the stream stored it ([`bus::Delivery::stored`]), in nanoseconds.
     pub stored: Option<i64>,
+    /// When its event arrived ([`bus::Delivery::received`]), in milliseconds:
+    /// what its replay says, so that a replay that dies again keeps the first
+    /// message's. None: when the stream stored it.
+    pub received: Option<i64>,
     /// The key, headers, time and id the message came with, which its replay
     /// sends back (ADR-0042, point 5).
     pub carried: &'a Envelope,
@@ -123,6 +127,10 @@ fn letter_of(died: &Died, now: u64) -> Value {
     // bytes that are no text are kept whole beside it, and replayed
     if std::str::from_utf8(died.payload).is_err() {
         letter["payload_base64"] = bus::base64(died.payload).into();
+    }
+    let received = died.received.or_else(|| died.stored.map(|nanos| nanos.div_euclid(1_000_000)));
+    if let Some(millis) = received {
+        letter["received"] = crate::envelope::rfc3339_of_millis(millis).into();
     }
     if !died.carried.is_empty() {
         letter["carried"] = died.carried.to_kept();
@@ -656,6 +664,7 @@ mod tests {
             message: Some(7),
             consumer: "flow_a",
             stored: Some(900_000_000_123),
+            received: None,
             carried,
         }
     }
@@ -687,6 +696,11 @@ mod tests {
         let letter = message_letter(&died("Straße".as_bytes(), &none), 1000);
         assert_eq!(letter["payload"], "Straße");
         assert!(letter.get("payload_base64").is_none() && letter.get("carried").is_none());
+        // when its event arrived: when the stream stored it, or what the
+        // replay that died again had said
+        assert_eq!(letter["received"], "1970-01-01T00:15:00.000Z");
+        let again = Died { received: Some(1_000), ..died(b"x", &none) };
+        assert_eq!(message_letter(&again, 1000)["received"], "1970-01-01T00:00:01.000Z");
     }
 
     #[test]

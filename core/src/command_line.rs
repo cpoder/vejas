@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use vejas_connector::settings::letters_apart;
+use crate::api::now_millis;
 use crate::canary::envelope_given;
 use crate::detects::check_detect;
 use crate::files::checked_script;
@@ -22,7 +23,7 @@ use crate::{machines, secrets, vjs, workspace};
 pub(crate) enum Command {
     VjsCheck(Vec<PathBuf>),
     VplCheck(Vec<PathBuf>),
-    VjsRun { flow: PathBuf, input: PathBuf },
+    VjsRun { flow: PathBuf, input: PathBuf, received: Option<String> },
     VjsTest(PathBuf),
     Check(PathBuf),
     Cluster(machines::command::Asked),
@@ -76,9 +77,13 @@ const TABLE: &[Row] = &[
     },
     Row {
         names: &["vjs-run"],
-        arguments: &["<file>", "<input.json>"],
-        does: "runs a flow on an input and prints its emits; its invokes are real calls",
-        of: Files(|files| Command::VjsRun { flow: files[0].clone(), input: files[1].clone() }),
+        arguments: &["<file>", "<input.json>", "[<instant>]"],
+        does: "runs a flow on an input, received at the instant or now, and prints its emits; its invokes are real calls",
+        of: Files(|files| Command::VjsRun {
+            flow: files[0].clone(),
+            input: files[1].clone(),
+            received: files.get(2).map(|at| at.to_string_lossy().into_owned()),
+        }),
     },
     Row {
         names: &["vjs-test"],
@@ -187,7 +192,7 @@ impl Command {
             // The embedded engine's own verdict (ADR-0031, point 8): the
             // refusal a running detect unit would give, and its warnings.
             Command::VplCheck(files) => return check(&files, |_, src| check_detect(src)),
-            Command::VjsRun { flow, input } => return ended(vjs_run(&flow, &input)),
+            Command::VjsRun { flow, input, received } => return ended(vjs_run(&flow, &input, received.as_deref())),
             Command::VjsTest(dir) => return ended(vjs_test(&dir)),
             Command::Check(root) => return workspace::check(&root),
             Command::Cluster(asked) => return asked.run(),
@@ -252,10 +257,21 @@ fn json_of(file: &Path) -> Result<Value, String> {
 }
 
 /// Run a flow on an input, live but for its emits, which are printed.
-fn vjs_run(flow: &Path, input: &Path) -> Result<i32, String> {
+fn vjs_run(flow: &Path, input: &Path, received: Option<&str>) -> Result<i32, String> {
+    let came = match received {
+        Some(text) => vjs::instant_of(text).map_err(|why| format!("the instant {text:?}: {why}"))?,
+        None => now_millis(),
+    };
     let prog = vjs::parse(&text_of(flow)?).map_err(|e| format!("{}: {e}", flow.display()))?;
     let event = json_of(input)?;
-    let ctx = vjs::run(&prog, &event, &mut vjs::Engine::live(vejas_root(), pkg_of_path(&project_of(flow), flow)))?;
+    let mut engine = vjs::Engine::live(vejas_root(), pkg_of_path(&project_of(flow), flow));
+    engine.arrived(Some(came));
+    let ran = vjs::run(&prog, &event, &mut engine);
+    // said when the moment was taken, so that the run can be made again
+    if received.is_none() && engine.asked_received() {
+        eprintln!("received() is {}", vjs::instant_text(came)?);
+    }
+    let ctx = ran?;
     for (n, (s, p)) in ctx.emits.iter().enumerate() {
         match ctx.options_of(n) {
             Some(options) => println!("emit {s} {p} {}", options.to_kept()),
@@ -299,21 +315,37 @@ fn cases_of(dir: &Path) -> Result<Vec<PathBuf>, String> {
 
 /// Whether a golden case holds. It is {"flow": path, "input": {...} |
 /// "input_file": path, "envelope": {...} (optional: what a flow that reads
-/// `envelope` is given), "expect_emits": [{"subject": s, "payload": {...},
+/// `envelope` is given), "received": instant (what `received()` gives: a
+/// case whose flow reads it says it), "expect_emits": [{"subject": s, "payload": {...},
 /// "options": {...}}]} or {"expect_error": "substring"}. An emit that sets no
 /// option lists none.
-fn run_case(case: &Path) -> Result<(), String> {
+pub(crate) fn run_case(case: &Path) -> Result<(), String> {
     let case = json_of(case)?;
     let flow = case["flow"].as_str().ok_or("the case names no \"flow\"")?;
     let input = match case["input_file"].as_str() {
         Some(file) => json_of(Path::new(file)).map_err(|e| format!("its \"input_file\": {e}"))?,
         None => case["input"].clone(),
     };
+    let received = match case.get("received") {
+        Some(at) => {
+            let text = at.as_str().ok_or("its \"received\" is no text")?;
+            Some(vjs::instant_of(text).map_err(|why| format!("its \"received\": {why}"))?)
+        }
+        None => None,
+    };
+    // a run that asked for it, which the case did not say
+    let mut unsaid = false;
     let run = fs::read_to_string(flow).map_err(|e| e.to_string()).and_then(|src| vjs::parse(&src)).and_then(|prog| {
         let mut engine = vjs::Engine::shadow(vejas_root(), pkg_of_path(&project_of(Path::new(flow)), Path::new(flow)));
+        engine.arrived(received);
         let given = envelope_given(&prog, case.get("envelope"), true);
-        vjs::run_with(&prog, &input, given, &mut engine).map(|ctx| Value::Array(ctx.shown_emits()))
+        let ran = vjs::run_with(&prog, &input, given, &mut engine).map(|ctx| Value::Array(ctx.shown_emits()));
+        unsaid = received.is_none() && engine.asked_received();
+        ran
     });
+    if unsaid {
+        return Err("the flow reads `received()`: say when its message arrived, \"received\": \"2027-01-01T00:39:12.123Z\"".into());
+    }
     match (run, case["expect_error"].as_str()) {
         (Err(e), Some(want)) if e.contains(want) => Ok(()),
         (Err(e), Some(want)) => Err(format!("error mismatch: got {e:?}, want substring {want:?}")),
@@ -350,7 +382,8 @@ mod tests {
             (&["vjs-check", "b", "a", "b"], Command::VjsCheck(files(&["b", "a", "b"]))),
             (&["vpl-check", "a"], Command::VplCheck(files(&["a"]))),
             (&["vpl-check", "a", "b"], Command::VplCheck(files(&["a", "b"]))),
-            (&["vjs-run", "a", "b"], Command::VjsRun { flow: "a".into(), input: "b".into() }),
+            (&["vjs-run", "a", "b"], Command::VjsRun { flow: "a".into(), input: "b".into(), received: None }),
+            (&["vjs-run", "a", "b", "c"], Command::VjsRun { flow: "a".into(), input: "b".into(), received: Some("c".into()) }),
             (&["vjs-test", "a"], Command::VjsTest("a".into())),
             (&["vjs-test"], Command::VjsTest("tests/vjs".into())),
             (&["secret-pattern"], Command::SecretPattern),
@@ -370,9 +403,9 @@ mod tests {
         for (writing, line) in [
             (&["vjs-check"][..], "an argument is missing: the command is `vejas-runtime vjs-check <file>...`"),
             (&["vpl-check"], "an argument is missing: the command is `vejas-runtime vpl-check <file>...`"),
-            (&["vjs-run"], "an argument is missing: the command is `vejas-runtime vjs-run <file> <input.json>`"),
-            (&["vjs-run", "a"], "an argument is missing: the command is `vejas-runtime vjs-run <file> <input.json>`"),
-            (&["vjs-run", "a", "b", "c", "d"], "`c` is one argument too many: the command is `vejas-runtime vjs-run <file> <input.json>`"),
+            (&["vjs-run"], "an argument is missing: the command is `vejas-runtime vjs-run <file> <input.json> [<instant>]`"),
+            (&["vjs-run", "a"], "an argument is missing: the command is `vejas-runtime vjs-run <file> <input.json> [<instant>]`"),
+            (&["vjs-run", "a", "b", "c", "d"], "`d` is one argument too many: the command is `vejas-runtime vjs-run <file> <input.json> [<instant>]`"),
             (&["vjs-test", "a", "b"], "`b` is one argument too many: the command is `vejas-runtime vjs-test [<dir>]`"),
         ] {
             assert_eq!(asked(writing), Err(line.to_string()), "{writing:?}");
