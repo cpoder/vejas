@@ -475,8 +475,8 @@ fn the_test_of_a_declaration_says_what_it_takes_and_gives_and_runs_nothing() {
 
 /// Passes bytes between a client and the server, until it is stopped: then
 /// nothing listens, and every connection is closed.
-struct Proxy {
-    port: u16,
+pub(in super::super) struct Proxy {
+    pub(in super::super) port: u16,
     stopped: Arc<AtomicBool>,
     sockets: Arc<Mutex<Vec<TcpStream>>>,
 }
@@ -494,7 +494,7 @@ fn pass(mut from: TcpStream, mut to: TcpStream) {
 }
 
 impl Proxy {
-    fn new() -> Proxy {
+    pub(in super::super) fn new() -> Proxy {
         let at = server();
         let to = format!("{}:{}", at.host_str().unwrap(), at.port().unwrap_or(5432));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -522,10 +522,15 @@ impl Proxy {
 
     fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
-        for socket in self.sockets.lock().unwrap().iter() {
+        self.cut();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    /// Ends the connections that are open.
+    pub(in super::super) fn cut(&self) {
+        for socket in self.sockets.lock().unwrap().drain(..) {
             let _ = socket.shutdown(Shutdown::Both);
         }
-        std::thread::sleep(Duration::from_millis(50));
     }
 }
 

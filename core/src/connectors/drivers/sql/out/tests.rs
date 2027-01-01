@@ -177,8 +177,15 @@ fn serve(base: &Mutex<Base>, socket: &mut TcpStream) {
                             end(&mut ids, "undone");
                             state = b'I';
                         }
-                        "commit" if at_commit == "lost" => {
-                            base.lock().unwrap().keeps(&ids, &mut names);
+                        "commit" if at_commit.starts_with("lost") => {
+                            let mut base = base.lock().unwrap();
+                            if at_commit != "lost and not done" {
+                                base.keeps(&ids, &mut names);
+                            }
+                            if at_commit == "lost for good" {
+                                base.lets_in = "57P03";
+                            }
+                            drop(base);
                             return end(&mut ids, "lost");
                         }
                         "commit" if !at_commit.is_empty() => {
@@ -732,10 +739,20 @@ fn with_once_a_commit_with_no_answer_is_not_done_twice() {
     let stand = Stand::new();
     let ctx = once(&stand, "once_doubt");
     let sink = Sink::of(&ctx).unwrap();
-    // the first one alone, and more again as they pass
-    assert_eq!(given(&sink, 1, &["", "commit lost", ""]), already(1));
-    assert_eq!(given(&sink, 2, &["commit lost", ""]), already(2));
-    assert_eq!(stand.base().written, ["1", "2", "3"]);
+    assert_eq!(given(&sink, 1, &["", "commit lost", ""]), already(3));
+    assert_eq!(given(&sink, 4, &["commit lost"]), already(1));
+    assert_eq!(stand.base().written, ["1", "2", "3", "4"]);
+    // nor is it done: the first of several is alone, and may be its cause
+    assert_eq!(passed(given(&sink, 5, &["", "commit lost and not done"])), 1);
+    assert!(matches!(given(&sink, 6, &["commit lost and not done", ""]), Err(Failed::Answered { .. })));
+    // nobody can say: no message pays for it, and the next try finds out
+    let Err(Failed::Down { why, .. }) = given(&sink, 6, &["commit lost for good"]) else { panic!("not down") };
+    let (first, then) = why.split_once("; ").unwrap();
+    assert!(first.starts_with("Postgres at 127.0.0.1:"), "{why}");
+    assert_eq!(then, "whether the commit was done is not known: Postgres 57P03: refused by the test");
+    stand.base().lets_in = "";
+    assert_eq!(given(&sink, 6, &["commit lost for good"]), already(1));
+    assert_eq!(stand.base().written, ["1", "2", "3", "4", "5", "6"]);
 }
 
 /// The sink is given again what is behind those that it settled, as the loop

@@ -3,7 +3,7 @@
 
 use serde_json::json;
 
-use super::super::rpc::live_tests::{server, Db};
+use super::super::rpc::live_tests::{server, Db, Proxy};
 use super::tests::{ctx, named, passed, write};
 use super::*;
 
@@ -401,6 +401,36 @@ fn with_once_a_trigger_that_comes_while_the_sink_runs_holds_it() {
     db.sql("drop trigger none on $s.done");
     assert_eq!(passed(write(&sink, &bodies[2..])), 4);
     assert_eq!(db.sql("select count(*), count(distinct message) from $s.done"), [[Some("6".to_string()), Some("6".into())]]);
+}
+
+/// The connection is cut while the server commits, which it goes on to do: the
+/// message is found written, and not before that transaction has ended.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn with_once_a_commit_that_goes_on_without_its_client_is_waited_for() {
+    let mut db = Db::new("out_unheard");
+    db.sql("create function $s.slow() returns trigger language plpgsql as 'begin perform pg_sleep(1.5); return null; end'");
+    db.sql("create constraint trigger slow after insert on $s.t deferrable initially deferred for each row when (new.id > 1) execute function $s.slow()");
+    let proxy = Proxy::new();
+    let sql = json!("insert into $s.t values ({id}, 'a')");
+    db.sql("create table $s.done (unit text, message text, at timestamptz not null default now(), primary key (unit, message))");
+    let at = json!({"ONCE": format!("{}.done", db.schema), "URL": format!("postgres://127.0.0.1:{}{}", proxy.port, server().path()), "TIMEOUT_MS": 15_000});
+    let ctx = unit(&db, "unheard", sql, at);
+    let sink = Sink::of(&ctx).unwrap();
+    assert_eq!(passed(write(&sink, &[r#"{"id": 1}"#])), 1);
+    let commits = "select pid from pg_stat_activity where wait_event = 'PgSleep' and query = 'commit' and application_name like '%$s%'";
+    let said = Some(format!("already written ({}.done)", db.schema));
+    let (two, one) = ([r#"{"id": 2}"#, r#"{"id": 3}"#], [r#"{"id": 4}"#]);
+    for hand in [&two[..], &one[..]] {
+        let given = std::thread::scope(|scope| {
+            let given = scope.spawn(|| write(&Sink::of(&ctx).unwrap(), hand));
+            until(&mut db, commits);
+            proxy.cut();
+            given.join().unwrap()
+        });
+        assert_eq!(given, Ok(Passed { first: said.clone(), behind: vec![said.clone(); hand.len() - 1], already: true }));
+    }
+    assert_eq!(column(db.sql("select id from $s.t order by id")), ["1", "2", "3", "4"]);
 }
 
 /// Alone in its transaction, or behind others.

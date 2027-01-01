@@ -375,6 +375,18 @@ impl Sink<'_> {
             if late || error.at.is_none() {
                 self.width.set((all / 2).max(1));
             }
+            // Nobody heard whether the commit was done: the table of `ONCE` is
+            // asked before anything is said of a message.
+            if let (true, Some(once)) = (error.left, &self.once) {
+                match self.unheard(once, &messages, time) {
+                    Ok(0) => {}
+                    Ok(count) => return self.already(once, &messages[..count]),
+                    Err(asked) => {
+                        let commit = self.failed(error, None, late.then_some(time.whole));
+                        return Err(Failed::down(format!("{}; whether the commit was done is not known: {}", commit.why(), asked.why())));
+                    }
+                }
+            }
             let (message, part) = error.at.map(|at| self.part(at, all)).unzip();
             let first = match message {
                 // those before the one that failed are written without it
@@ -444,6 +456,17 @@ impl Sink<'_> {
     fn known(&self, done: &[Done], all: usize) -> Vec<bool> {
         let names = done.iter().skip(self.isolating * all).take(self.names(all));
         names.map(|name| name.count == Some(0)).collect()
+    }
+
+    /// How many of `messages`, from the first, a transaction wrote whose commit
+    /// was not answered. An insert of their names waits for its end: the server
+    /// may go on to commit what its client has left. Nothing of this stays.
+    fn unheard(&self, once: &Once, messages: &[Read], time: Time) -> Result<usize, Failed> {
+        // an insert of one row never writes two: the transaction is undone
+        let work = messages.iter().map(|message| Given { statement: &once.insert, values: &message.once, body: &[], least: 2 });
+        let done = self.made(&Asked { work: work.collect(), reads: false, rows_max: None }, time)?;
+        let done = done.map_err(|error| Failed::down(once.why(&error)))?;
+        Ok(done.iter().take_while(|one| one.count == Some(0)).count())
     }
 
     /// What is told of `messages`, whose names their inserts did not write:
