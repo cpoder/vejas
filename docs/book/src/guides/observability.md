@@ -462,6 +462,10 @@ no room for:
   with `"ok": false`, the error and `vejas.hold: true`, beside the one its run
   ends with. Its trace id is in the event ring and in the `hold` of
   `/topology`.
+- A message that was tried more than once has in its attributes
+  `vejas.hold.tries`, `vejas.hold.probes`, `vejas.hold.ms`, the time it was in
+  hand, and `vejas.hold.last_error`, why the last try that failed did: a write
+  made again after an outage shows it there, although its hop is `"ok": true`.
 - A hop of more than 256 KB is cut: the options of its emits first, then the
   list of its emits, and more if it must. `cut` names what was left out.
 - `input` is the payload the hop received; for a source, what it let in. A
