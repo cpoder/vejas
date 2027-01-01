@@ -446,7 +446,8 @@ its own.
 `http-rpc` and `sql-rpc` are the drivers that a service declares (`services/`).
 For `http-rpc`, the settings that its URL names are its own. `sql-rpc` is a
 [PostgreSQL database](../guides/databases.md): it takes the settings of its
-table and no other.
+table and no other. The sink that writes
+[messages into a database](../guides/messages-to-a-database.md) is `sql-out`.
 
 On its port, `http-in` answers `GET /healthz`, that it listens, and
 `GET /readyz`, whether the instance takes a request, for a load balancer in
@@ -731,9 +732,6 @@ Neither asks for a signature.
 | `HEALTH_URL` | a text |  | a URL asked before a try while the system is down: 2xx says that it is up |
 
 ### `sql-out`
-
-[Messages into a database](../guides/messages-to-a-database.md) shows how it is
-used.
 
 | Setting | Value | Unless set | What it does |
 |---|---|---|---|
