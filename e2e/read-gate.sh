@@ -32,16 +32,16 @@ printf 'api "GET /emits"\nemit "vx.read.gate", {at: "x"}\nrespond 200, {ok: true
 
 nats-server -js -sd "$S/n" -a 127.0.0.1 -p "$NPORT" > "$S/nats.out" 2>&1 & NP=$!
 
-# start ADDR [NAME=VALUE...]: a runtime on the workspace, up when it answers
+# start ADDR [NAME=VALUE...]: a runtime on the workspace, up when it is ready
 start() {
   local addr="$1"; shift
   env "$@" VEJAS_ROOT="$R" VEJAS_HTTP_ADDR="$addr" "$BIN" > "$S/rt.log" 2>&1 & RT=$!
   for _ in $(seq 200); do
-    curl -s -m 2 -o /dev/null "$H/healthz" && return 0
+    curl -sf -m 2 -o /dev/null "$H/readyz" && return 0
     kill -0 $RT 2>/dev/null || break
     sleep 0.1
   done
-  echo "the runtime never answered: $(tail -3 "$S/rt.log")" >&2
+  echo "the runtime was never ready: $(tail -3 "$S/rt.log")" >&2
   exit 1
 }
 stop() { kill $RT; wait $RT 2>/dev/null; RT=""; }
