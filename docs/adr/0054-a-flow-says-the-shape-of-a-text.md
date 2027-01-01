@@ -68,6 +68,14 @@ cannot send what it was given as said refuses it, and nothing leaves.
    (`<!DOCTYPE`), and a document that contradicts the model; there is no XSD,
    no XSLT and no XPath.
 
+6. **A model from a sample.** `vejas-runtime model <file>` prints the model of
+   an XML or a CSV, which a person pastes into the flow: the names, their
+   order, what came several times, the addresses of the namespaces. A sample
+   does not tell the kind of a value, nor that an element which came once can
+   come twice: each kind is `"string"` and those elements are named, for the
+   author to decide. The command reads the sample with its model before it
+   prints it, and refuses a sample that no model holds.
+
 **One model, written in the flow, reads and writes.** A model is a document
 literal that says what a text holds: the names, their order, what is a list,
 and the kind of each value (`string`, `number`, `integer`, `boolean`), as

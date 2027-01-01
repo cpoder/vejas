@@ -25,6 +25,7 @@ pub(crate) enum Command {
     VplCheck(Vec<PathBuf>),
     VjsRun { flow: PathBuf, input: PathBuf, received: Option<String> },
     VjsTest(PathBuf),
+    Model { file: PathBuf, charset: Option<String> },
     Check(PathBuf),
     Cluster(machines::command::Asked),
     SecretPattern,
@@ -92,6 +93,12 @@ const TABLE: &[Row] = &[
         of: Files(|mut dir| Command::VjsTest(dir.pop().unwrap_or_else(|| "tests/vjs".into()))),
     },
     Row {
+        names: &["model"],
+        arguments: &["[--charset <name>]", "<file>"],
+        does: "prints the model of a sample, an XML or a CSV, for read_xml or read_csv",
+        of: Its(model_asked),
+    },
+    Row {
         names: &["cluster"],
         arguments: &["<command>..."],
         does: "prepares a cluster of three machines: `cluster --help` says how",
@@ -106,6 +113,29 @@ const TABLE: &[Row] = &[
     Row { names: &["--version", "-V", "version"], arguments: &[], does: "prints the version", of: Files(|_| Command::Version) },
     Row { names: &["--help", "-h", "help"], arguments: &[], does: "prints this text", of: Files(|_| Command::Help) },
 ];
+
+/// The arguments of `model`: its file, and the encoding of its bytes when one
+/// is said.
+fn model_asked(given: &[OsString]) -> Result<Command, String> {
+    const COMMAND: &str = "vejas-runtime model [--charset <name>] <file>";
+    let missing = || format!("an argument is missing: the command is `{COMMAND}`");
+    let (mut file, mut charset) = (None, None);
+    let mut given = given.iter();
+    while let Some(argument) = given.next() {
+        let told = argument.to_string_lossy();
+        if argument == "--charset" {
+            let name = given.next().ok_or_else(missing)?.to_string_lossy().into_owned();
+            if charset.replace(name).is_some() {
+                return Err(format!("`--charset` comes twice: the command is `{COMMAND}`"));
+            }
+        } else if argument.as_encoded_bytes().starts_with(b"-") {
+            return Err(format!("`{told}` is no option of `model`: the command is `{COMMAND}`"));
+        } else if file.replace(PathBuf::from(argument)).is_some() {
+            return Err(format!("`{told}` is one argument too many: the command is `{COMMAND}`"));
+        }
+    }
+    Ok(Command::Model { file: file.ok_or_else(missing)?, charset })
+}
 
 /// A command under a name, with its arguments.
 fn written(name: &str, arguments: &[&str]) -> String {
@@ -194,6 +224,7 @@ impl Command {
             Command::VplCheck(files) => return check(&files, |_, src| check_detect(src)),
             Command::VjsRun { flow, input, received } => return ended(vjs_run(&flow, &input, received.as_deref())),
             Command::VjsTest(dir) => return ended(vjs_test(&dir)),
+            Command::Model { file, charset } => return ended(model(&file, charset.as_deref())),
             Command::Check(root) => return workspace::check(&root),
             Command::Cluster(asked) => return asked.run(),
             // The one pattern of credential names, which the panel masks with:
@@ -254,6 +285,16 @@ fn text_of(file: &Path) -> Result<String, String> {
 /// The JSON a file holds, or why it gives none, with its name.
 fn json_of(file: &Path) -> Result<Value, String> {
     serde_json::from_str(&text_of(file)?).map_err(|e| format!("{} is not JSON: {e}", file.display()))
+}
+
+/// Print the model of a sample on the standard output, and what the person has
+/// to look at on the standard error.
+fn model(file: &Path, charset: Option<&str>) -> Result<i32, String> {
+    let bytes = fs::read(file).map_err(|e| format!("{} cannot be read: {e}", file.display()))?;
+    let drawn = vjs::sample::model_of(&bytes, charset).map_err(|e| format!("{}: {e}", file.display()))?;
+    print!("{}", drawn.model);
+    eprint!("{}", drawn.notes);
+    Ok(0)
 }
 
 /// Run a flow on an input, live but for its emits and its answer, which are
@@ -476,6 +517,9 @@ mod tests {
             (&["vjs-run", "a", "b", "c"], Command::VjsRun { flow: "a".into(), input: "b".into(), received: Some("c".into()) }),
             (&["vjs-test", "a"], Command::VjsTest("a".into())),
             (&["vjs-test"], Command::VjsTest("tests/vjs".into())),
+            (&["model", "a"], Command::Model { file: "a".into(), charset: None }),
+            (&["model", "--charset", "c", "a"], Command::Model { file: "a".into(), charset: Some("c".into()) }),
+            (&["model", "a", "--charset", "c"], Command::Model { file: "a".into(), charset: Some("c".into()) }),
             (&["secret-pattern"], Command::SecretPattern),
             (&["--version"], Command::Version),
             (&["-V"], Command::Version),
@@ -513,6 +557,21 @@ mod tests {
         assert_eq!(asked(&["vjs-test", "--help"]), Err(line.into()));
         assert!(asked(&["vjs-check", "a", "-q"]).is_err());
         assert_eq!(asked(&["vjs-check", "./-q"]), Ok(Some(Command::VjsCheck(vec!["./-q".into()]))));
+    }
+
+    #[test]
+    fn model_takes_one_file_and_one_charset() {
+        let command = "the command is `vejas-runtime model [--charset <name>] <file>`";
+        for (writing, why) in [
+            (&["model"][..], "an argument is missing"),
+            (&["model", "--charset"], "an argument is missing"),
+            (&["model", "--charset", "utf-8"], "an argument is missing"),
+            (&["model", "a", "b"], "`b` is one argument too many"),
+            (&["model", "-q", "a"], "`-q` is no option of `model`"),
+            (&["model", "--charset", "a", "--charset", "b", "f"], "`--charset` comes twice"),
+        ] {
+            assert_eq!(asked(writing), Err(format!("{why}: {command}")), "{writing:?}");
+        }
     }
 
     #[test]

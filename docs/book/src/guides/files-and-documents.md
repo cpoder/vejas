@@ -214,7 +214,9 @@ end
 xml = write_xml({order: {"@id": id, customer: customer, note: note, line: lines}}, ORDER)
 
 emit "vx.erp.order_xml", xml
-emit "vx.bank.order_xml", encode(replace(xml, "UTF-8", "ISO-8859-1"), "iso-8859-1")
+
+latin = replace(xml, "<?xml version=\"1.0\" encoding=\"UTF-8\"", "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"")
+emit "vx.bank.order_xml", encode(latin, "iso-8859-1")
 ```
 
 ```text
@@ -229,11 +231,45 @@ on the element.
 
 The text says UTF-8. For another encoding, change what it says before `encode`,
 as the second emit does, and post it with `BODY = "base64"`, as
-[below](#writing-bytes-in-an-encoding).
+[below](#writing-bytes-in-an-encoding). `replace` changes every place where it
+finds a text: give it the one that begins with `<?xml`, which stands nowhere
+else, since a `<` in a value is written `&lt;`.
 
 `write_xml` refuses what would be lost or read back otherwise: a key that the
 model does not have, a value that its kind would not read back, a list where the
 model says one element, and one element where it says a list.
+
+## A model from a sample
+
+`vejas-runtime model <file>` reads a sample, an XML or a CSV, and prints its
+model, to paste into a flow. The sample stays on your machine. With `stock.csv`:
+
+```
+id;name;amount
+1;Ada;9,50
+2;Bo;3
+```
+
+```
+$ vejas-runtime model stock.csv
+MODEL = {
+  id: "string",
+  name: "string",
+  amount: "string"
+}
+Every kind is "string": change it to "number", "integer" or "boolean" where the value is one.
+Read it with: read_csv(text, MODEL, {separator: ";"})
+```
+
+The model is on the standard output, and what to look at in it on the standard
+error. A sample cannot tell every list: for an XML, the command names each
+element that came once, and you write `[ … ]` around what can come again. The
+encoding is the one that an XML says, else UTF-8, or the one that you name with
+`--charset`.
+
+Before it prints a model, the command reads the sample with it, as a flow does.
+It refuses a sample that no model can hold, and says why: an XML where one name
+stands for two namespaces, for example.
 
 ## Writing bytes in an encoding
 

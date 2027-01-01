@@ -8,8 +8,9 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Map, Value};
 
 use super::super::model::Kind;
+use super::super::sample::{Declaration, Id, Learnt};
 use super::super::texts::{kind_named, of_kind, quoted};
-use super::super::{hides, told, Expr, SLOT};
+use super::super::{hides, told, Expr, CODE_DEPTH, SLOT};
 use super::{in_name, is_char, split, starts_name, Content, Parts, What, Xml, XMLNS_NS, XML_NS, XSI_NS};
 use crate::budget::Meter;
 
@@ -42,6 +43,15 @@ enum Holds<'m> {
     Kind { part: usize, kind: Kind, text: String, nil: bool },
     /// The model says it a document.
     Doc(Box<Doc<'m>>),
+    /// There is no model: what the text teaches of it.
+    Learnt(Box<Seen>),
+}
+
+/// An open element of a sample.
+struct Seen {
+    id: Id,
+    element: Learnt,
+    nil: bool,
 }
 
 struct Doc<'m> {
@@ -87,17 +97,19 @@ struct Reader<'t, 'm, 'a> {
     attributes: Vec<Attribute<'t>>,
     /// The bytes of the value built.
     made: usize,
+    /// A sample is read for its model: the roots learnt.
+    learnt: Option<Learnt>,
     from: Option<&'a Expr>,
     hidden: bool,
 }
 
-/// The value that the model makes of `text`.
-pub(super) fn read(text: &str, xml: &Xml, from: Option<&Expr>, meter: &mut Meter) -> Result<Value, String> {
+/// The text as it is read: without its mark, and with its lines ended by \n.
+fn lines<'t>(text: &'t str, meter: &mut Meter) -> Result<Cow<'t, str>, String> {
     // the text is walked to look at its characters, and once to read it
     meter.walk(text.len().saturating_mul(2))?;
     let text = text.strip_prefix(MARK).unwrap_or(text);
     // as XML says, a line ends with \n, whatever the text ends it with
-    let text: Cow<str> = match text.contains('\r') {
+    Ok(match text.contains('\r') {
         true => {
             meter.room(text.len())?;
             let mut out = String::with_capacity(text.len());
@@ -112,7 +124,12 @@ pub(super) fn read(text: &str, xml: &Xml, from: Option<&Expr>, meter: &mut Meter
             Cow::Owned(out)
         }
         false => Cow::Borrowed(text),
-    };
+    })
+}
+
+/// The value that the model makes of `text`.
+pub(super) fn read(text: &str, xml: &Xml, from: Option<&Expr>, meter: &mut Meter) -> Result<Value, String> {
+    let text = lines(text, meter)?;
     let mut reader = Reader {
         text: &text,
         pos: 0,
@@ -122,6 +139,7 @@ pub(super) fn read(text: &str, xml: &Xml, from: Option<&Expr>, meter: &mut Meter
         declared: Vec::new(),
         attributes: Vec::new(),
         made: xml.top.frame,
+        learnt: None,
         from,
         hidden: from.is_some_and(hides),
     };
@@ -129,6 +147,30 @@ pub(super) fn read(text: &str, xml: &Xml, from: Option<&Expr>, meter: &mut Meter
     reader.document(meter)?;
     let slots = std::mem::take(&mut reader.top.slots);
     Ok(reader.close_doc(reader.top.parts, slots))
+}
+
+/// What the sample `text` teaches of its model: it is read as strictly, and
+/// no value is made of it.
+pub(in crate::vjs) fn learn(text: &str) -> Result<Learnt, String> {
+    // a file of the person's own machine, which no budget of a run bounds
+    let mut meter = Meter::start(u64::MAX);
+    let text = lines(text, &mut meter)?;
+    let none = Parts::default();
+    let mut reader = Reader {
+        text: &text,
+        pos: 0,
+        top: Doc::new(0, &none, false),
+        open: Vec::new(),
+        bound: HashMap::new(),
+        declared: Vec::new(),
+        attributes: Vec::new(),
+        made: 0,
+        learnt: Some(Learnt::default()),
+        from: None,
+        hidden: false,
+    };
+    reader.document(&mut meter)?;
+    Ok(reader.learnt.unwrap_or_default())
 }
 
 impl<'t, 'm> Reader<'t, 'm, '_> {
@@ -169,6 +211,10 @@ impl<'t, 'm> Reader<'t, 'm, '_> {
         for open in &self.open {
             let part = match &open.holds {
                 Holds::Nothing => break,
+                Holds::Learnt(_) => {
+                    path.push(open.name);
+                    continue;
+                }
                 Holds::Kind { part, .. } => *part,
                 Holds::Doc(doc) => doc.part,
             };
@@ -424,6 +470,16 @@ impl<'t, 'm> Reader<'t, 'm, '_> {
         let open = self.open.last_mut().expect("a text is read inside an element");
         let kept = match &mut open.holds {
             Holds::Nothing => return Ok(()),
+            Holds::Learnt(seen) => {
+                if chunk.chars().all(is_space) {
+                    return Ok(());
+                }
+                if seen.nil {
+                    return Err(self.against(at, "", NIL_HOLDS));
+                }
+                seen.element.text();
+                return Ok(());
+            }
             Holds::Kind { text, .. } => text,
             Holds::Doc(doc) if doc.parts.text.is_some() => &mut doc.text,
             Holds::Doc(_) => {
@@ -450,18 +506,24 @@ impl<'t, 'm> Reader<'t, 'm, '_> {
         let declared = self.declared.len();
         let nil = self.resolve(meter)?;
         let uri = self.element_name(name, at)?;
-        let holds = self.holds(name, &uri, nil, at)?;
+        let holds = match self.learnt {
+            Some(_) => self.learns(name, &uri, nil, declared, at)?,
+            None => self.holds(name, &uri, nil, at)?,
+        };
         let open = Open { name, at, declared, holds };
         // what is not kept takes no room
         let takes = match &open.holds {
-            Holds::Nothing => 0,
+            Holds::Nothing | Holds::Learnt(_) => 0,
             Holds::Kind { .. } => SLOT,
             Holds::Doc(doc) => doc.parts.frame,
         };
         self.made = self.made.saturating_add(takes);
         meter.room(self.made)?;
         self.open.push(open);
-        self.read_attributes(meter)?;
+        match self.learnt {
+            Some(_) => self.learn_attributes()?,
+            None => self.read_attributes(meter)?,
+        }
         if empty {
             self.close(meter)?;
         }
@@ -623,7 +685,7 @@ impl<'t, 'm> Reader<'t, 'm, '_> {
     fn holds(&self, name: &str, uri: &str, nil: bool, at: usize) -> Result<Holds<'m>, String> {
         let parent: &Doc<'m> = match self.open.last().map(|open| &open.holds) {
             None => &self.top,
-            Some(Holds::Nothing) => return Ok(Holds::Nothing),
+            Some(Holds::Nothing | Holds::Learnt(_)) => return Ok(Holds::Nothing),
             Some(Holds::Kind { nil: true, .. }) => return Err(self.against(at, "", NIL_HOLDS)),
             Some(Holds::Kind { kind, .. }) => {
                 let what = format_args!(
@@ -659,6 +721,78 @@ impl<'t, 'm> Reader<'t, 'm, '_> {
         })
     }
 
+    /// What is kept of the element `name` of a sample, whose declarations are
+    /// those after the first `before`.
+    fn learns(&self, name: &str, uri: &str, nil: bool, before: usize, at: usize) -> Result<Holds<'m>, String> {
+        if matches!(self.open.last(), Some(Open { holds: Holds::Learnt(seen), .. }) if seen.nil) {
+            return Err(self.against(at, "", NIL_HOLDS));
+        }
+        // no flow holds a deeper model, and what is learnt is walked by calls
+        if self.open.len() >= CODE_DEPTH {
+            let what = format_args!("the elements nest more than {CODE_DEPTH} deep, which the model of a flow cannot");
+            return Err(self.bad(at, what));
+        }
+        let (prefix, local) = split(name).unwrap_or(("", name));
+        let id = Id::element((!prefix.is_empty()).then_some(uri), local);
+        let declarations = self.declared[before..]
+            .iter()
+            .filter(|prefix| **prefix != "xml")
+            .map(|prefix| {
+                let stack = &self.bound[prefix];
+                let address = stack[stack.len() - 1].to_string();
+                let above = stack.len().checked_sub(2).map(|at| stack[at].as_ref());
+                // no default namespace is the empty one
+                let changes = above.or(prefix.is_empty().then_some("")) != Some(address.as_str());
+                Declaration { prefix: prefix.to_string(), address, changes }
+            })
+            .collect();
+        Ok(Holds::Learnt(Box::new(Seen { id, element: Learnt::named_in(uri, declarations), nil })))
+    }
+
+    /// Notes the attributes of the open element of a sample.
+    fn learn_attributes(&mut self) -> Result<(), String> {
+        let Some(Open { holds: Holds::Learnt(seen), at, .. }) = self.open.last() else { return Ok(()) };
+        // an element that is nil teaches its name alone
+        if seen.nil {
+            return Ok(());
+        }
+        let at = *at;
+        let mut found = Vec::new();
+        for attribute in &self.attributes {
+            let Some((prefix, local)) = split(attribute.name) else { continue };
+            if prefix == "xmlns" || attribute.name == "xmlns" {
+                continue;
+            }
+            let address = match prefix {
+                "" => None,
+                prefix => Some(self.address(prefix, attribute.at)?),
+            };
+            if !(address.as_deref() == Some(XSI_NS) && local == "nil") {
+                found.push((Id::attribute(address.as_deref(), local), attribute.name));
+            }
+        }
+        let Some(Open { holds: Holds::Learnt(seen), .. }) = self.open.last_mut() else { return Ok(()) };
+        for (id, name) in found {
+            if let Err(clash) = seen.element.attribute(id, name) {
+                return Err(self.against(at, &clash.path(), clash.why));
+            }
+        }
+        Ok(())
+    }
+
+    /// Closes the open element of a sample, and merges it into the one above.
+    fn close_learnt(&mut self) -> Result<(), String> {
+        let Some(Open { name, at, declared, holds: Holds::Learnt(seen) }) = self.open.pop() else { return Ok(()) };
+        self.forget(declared);
+        let Seen { id, mut element, .. } = *seen;
+        element.settle(split(name).map_or("", |(prefix, _)| prefix));
+        let above = match self.open.last_mut() {
+            Some(Open { holds: Holds::Learnt(seen), .. }) => &mut seen.element,
+            _ => self.learnt.get_or_insert_with(Learnt::default),
+        };
+        above.child(id, name, element).map_err(|clash| self.against(at, &clash.path(), clash.why))
+    }
+
     /// Puts in the open document what its attributes give.
     fn read_attributes(&mut self, meter: &mut Meter) -> Result<(), String> {
         let Some(Open { holds: Holds::Doc(doc), at, .. }) = self.open.last() else { return Ok(()) };
@@ -678,6 +812,10 @@ impl<'t, 'm> Reader<'t, 'm, '_> {
                 "" => Cow::Borrowed(""),
                 prefix => self.address(prefix, attribute.at)?,
             };
+            // `xsi:nil` says that the element is null, and is no value of it
+            if address == XSI_NS && local == "nil" {
+                continue;
+            }
             let Some(part) = parts.find(&parts.attributes, &address, local) else { continue };
             let plain = prefix.is_empty();
             match &mut taken[part] {
@@ -737,10 +875,13 @@ impl<'t, 'm> Reader<'t, 'm, '_> {
 
     /// Closes the open element, and puts its value in the one above.
     fn close(&mut self, meter: &mut Meter) -> Result<(), String> {
+        if self.learnt.is_some() {
+            return self.close_learnt();
+        }
         let open = self.open.last_mut().expect("an element is open");
         let (at, declared) = (open.at, open.declared);
         let (part, value) = match std::mem::replace(&mut open.holds, Holds::Nothing) {
-            Holds::Nothing => (None, Value::Null),
+            Holds::Nothing | Holds::Learnt(_) => (None, Value::Null),
             Holds::Kind { part, kind, text, nil } => {
                 // the path of an error ends with this part
                 open.holds = Holds::Kind { part, kind, text: String::new(), nil };
@@ -785,12 +926,7 @@ impl<'t, 'm> Reader<'t, 'm, '_> {
             }
         };
         self.open.pop();
-        while self.declared.len() > declared {
-            let prefix = self.declared.pop().unwrap_or_default();
-            if let Some(stack) = self.bound.get_mut(prefix) {
-                stack.pop();
-            }
-        }
+        self.forget(declared);
         let Some(part) = part else { return Ok(()) };
         let above = match self.open.last_mut() {
             None => &mut self.top,
@@ -804,6 +940,16 @@ impl<'t, 'm> Reader<'t, 'm, '_> {
             (slot, false) => *slot = Slot::One(value),
         }
         Ok(())
+    }
+
+    /// Forgets the declarations after the first `before`.
+    fn forget(&mut self, before: usize) {
+        while self.declared.len() > before {
+            let prefix = self.declared.pop().unwrap_or_default();
+            if let Some(stack) = self.bound.get_mut(prefix) {
+                stack.pop();
+            }
+        }
     }
 
     /// The document of the model's keys: what no part was read for is null, or
