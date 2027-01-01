@@ -63,7 +63,9 @@ bus drops the copy while it remembers the id.
 give the name to a new file at any moment. The runtime renames the file to a
 name of its own, `.vejas-….gone`, and looks at what it got. A newer file has its
 name back and waits for its turn. The published one goes on to `done`,
-`failed` or is removed.
+`failed` or is removed. A published file that cannot be moved holds back the
+next ones. Where the folder says it beforehand, as the sticky bit does of a file
+of another user, the file is not taken and the others are.
 
 **A file is known by more than its size and its time.** A copy can be given the
 time of the file that it replaces. So the number of the file on its disk and

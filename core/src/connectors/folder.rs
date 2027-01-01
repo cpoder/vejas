@@ -12,6 +12,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use nix::unistd::geteuid;
 use serde_json::value::{to_raw_value, RawValue};
 use serde_json::Value;
 use vejas_connector::clock::iso8601_utc;
@@ -146,6 +147,11 @@ pub(super) trait Folder: Send + Sync {
     /// A regular file of it, to read, and what it is as it is opened. A link
     /// is not followed.
     fn open(&self, name: &OsStr) -> io::Result<(Box<dyn Read>, Seen)>;
+    /// Whether a file of it is another user's, who alone may move it. False
+    /// where the folder does not say.
+    fn owner_moves(&self, _name: &OsStr) -> io::Result<bool> {
+        Ok(false)
+    }
     /// A new file of it with `bytes`, on the disk when this returns. It fails
     /// when the name is taken.
     fn write_new(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()>;
@@ -203,6 +209,13 @@ fn one(looks: [io::Result<fs::Metadata>; 2]) -> bool {
     matches!(looks, [Ok(one), Ok(other)] if (one.dev(), one.ino()) == (other.dev(), other.ino()))
 }
 
+/// Whether the sticky bit of a folder of this `mode` keeps the user `me` from
+/// moving a file.
+fn sticky(mode: u32, file_owner: u32, folder_owner: u32, me: u32) -> bool {
+    const ROOT: u32 = 0;
+    mode & 0o1000 != 0 && ![file_owner, folder_owner, ROOT].contains(&me)
+}
+
 fn nothing_there<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     match result {
         Ok(found) => Ok(Some(found)),
@@ -247,6 +260,11 @@ impl Folder for Local {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "no regular file"));
         }
         Ok((Box::new(file), seen))
+    }
+
+    fn owner_moves(&self, name: &OsStr) -> io::Result<bool> {
+        let (folder, file) = (fs::metadata(&self.0)?, fs::symlink_metadata(self.path(At::top(name))?));
+        Ok(nothing_there(file)?.is_some_and(|file| sticky(folder.mode(), file.uid(), folder.uid(), geteuid().as_raw())))
     }
 
     fn write_new(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
@@ -542,6 +560,13 @@ pub(super) mod tests {
         fn open(&self, name: &OsStr) -> io::Result<(Box<dyn Read>, Seen)> {
             self.after("open", name)?.open(name)
         }
+        /// What is refused with EPERM is another user's.
+        fn owner_moves(&self, name: &OsStr) -> io::Result<bool> {
+            match self.after("owner_moves", name) {
+                Err(e) if e.raw_os_error() == Some(libc::EPERM) => Ok(true),
+                folder => folder?.owner_moves(name),
+            }
+        }
         fn write_new(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
             self.after("write_new", name)?.write_new(name, bytes)
         }
@@ -664,6 +689,19 @@ pub(super) mod tests {
         let away = Local(temp.0.join("away"));
         assert!(away.is_at(&format!("{path}//away/")));
         assert!(!away.is_at(&format!("{path}/away too")));
+    }
+
+    #[test]
+    fn a_sticky_folder_lets_only_the_owner_move_a_file() {
+        // the folder is of user 1, and the file of user 2
+        for (mode, me, keeps) in [(0o1777, 3, true), (0o1777, 2, false), (0o1777, 1, false), (0o1777, 0, false), (0o777, 3, false)] {
+            assert_eq!(sticky(mode, 2, 1, me), keeps, "{mode:o} {me}");
+        }
+        // a file of one's own, and a name that nothing has
+        let temp = Temp::new();
+        temp.rights(0o1777);
+        temp.write("a", "");
+        assert!(["a", "none"].iter().all(|name| !Local(temp.0.clone()).owner_moves(OsStr::new(name)).unwrap()));
     }
 
     /// The file is on the disk already: no message is written twice for the

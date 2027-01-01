@@ -262,7 +262,7 @@ if [ "$(id -u)" = 0 ]; then
 else
   # written first, then the folder lets nothing move
   printf 'id,amount\n' > "$S/r"; put "$S/r" "$D/in" r.csv; chmod a-w "$D/in"
-  want='"r.csv" is published, and it cannot be put away: Permission denied (os error 13)'
+  want='"r.csv" is published, and it cannot be put away: Permission denied (os error 13). The other files wait until it can'
   matches -F -- '"r.csv" is published, and it cannot be put away:' < "$PAGE" || ko "the page does not say r.csv"
   wait_for 20 logged "$want" && ok "said: $want" || ko "not said: $want"
   chmod u+w "$D/in"

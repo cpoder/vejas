@@ -212,6 +212,20 @@ impl Settings {
         Ok(files)
     }
 
+    /// Whether the file and its ready file can be put away, for what the folder
+    /// says of it beforehand: one published and not moved holds back the next.
+    fn movable(&self, found: &Found) -> Result<(), String> {
+        for (what, file) in [("it", Some(&found.file)), ("its ready file", found.ready.as_ref())] {
+            let Some(file) = file else { continue };
+            if self.folder.owner_moves(&file.name).map_err(|e| format!("{what} cannot be looked at: {e}"))? {
+                return Err(format!(
+                    "{what} belongs to another user, and the folder's sticky bit lets only its owner move it: it is not taken"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// What a file holds, when it stands as it was listed from its open to its
     /// last byte. None: something of it changed, and it is for a later turn.
     fn read(&self, file: &Listed) -> io::Result<Option<Vec<u8>>> {
@@ -524,8 +538,8 @@ impl<'a> Poll<'a> {
     /// taken before it is, as the key has room for one take.
     fn put_away(&mut self, take: &Take, again: bool) -> Result<(), String> {
         self.settings.put_away(take, again, &|why| self.failed(why)).map_err(|stays| match &take.why {
-            None => format!("{:?} is published, and {stays}", take.found.file.name),
-            Some(why) => format!("{:?} cannot be published ({why}), and {stays}", take.found.file.name),
+            None => format!("{:?} is published, and {stays}. The other files wait until it can", take.found.file.name),
+            Some(why) => format!("{:?} cannot be published ({why}), and {stays}. The other files wait until it can", take.found.file.name),
         })?;
         self.over = true;
         Ok(())
@@ -559,7 +573,7 @@ impl<'a> Poll<'a> {
     fn take(&mut self, found: Found) -> Result<bool, String> {
         let name = &found.file.name;
         let mut read = None;
-        let why = match self.publish(&found.file, &mut read) {
+        let why = match self.settings.movable(&found).and_then(|()| self.publish(&found.file, &mut read)) {
             Ok(Taken::Stored) => None,
             Ok(Taken::Cannot(why)) => {
                 self.failed(format!("{name:?} goes to {:?}: {why}", self.settings.failed));
@@ -568,7 +582,7 @@ impl<'a> Poll<'a> {
             Ok(Taken::Changed) => return Ok(true),
             Ok(Taken::Stopped) => return Ok(false),
             Err(why) => {
-                // this one alone: the others may be read
+                // this one alone: the others may be taken
                 self.failed(format!("{name:?}: {why}"));
                 return Ok(true);
             }
@@ -1434,11 +1448,34 @@ pub(super) mod tests {
         let (why, own) = errors[0].split_once("; it is ").unwrap();
         assert!(why.starts_with("\"a\" is published, and it cannot be moved to \"done\": Permission denied"), "{why}");
         // it stands where that says
-        let own = own.strip_suffix(" until then").and_then(|own| serde_json::from_str::<String>(own).ok()).unwrap();
+        let own = own.strip_suffix(" until then. The other files wait until it can").and_then(|own| serde_json::from_str::<String>(own).ok()).unwrap();
         assert_eq!(folder.read(&own).unwrap(), b"a");
         poll.settings.folder = Box::new(Local(folder.0.clone()));
         assert!(poll.turn());
         assert_eq!((bodies(&server), folder.all()), (vec!["a".into(), "b".into()], vec!["done/a=a".to_string(), "done/b=b".into()]));
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_file_that_only_its_owner_moves_is_not_taken_and_the_others_are() {
+        let (server, folder) = (Server::start(), Temp::new());
+        for name in ["theirs", "a", "a.ok", "b", "b.ok", "theirs.ok"] {
+            folder.write(name, name);
+        }
+        let (ctx, hops) = source(&server, &folder, json!({"READY": "{name}.ok"}));
+        let mut poll = Poll::open(&ctx).unwrap();
+        // the file of one, and the ready file of the other
+        poll.settings.folder = Box::new(Meddled(folder.0.clone(), |operation: &str, name: &OsStr| match operation {
+            "owner_moves" if name == "theirs" || name == "a.ok" => Err(io::Error::from_raw_os_error(libc::EPERM)),
+            _ => Ok(()),
+        }));
+        assert!(poll.turn());
+        assert_eq!((bodies(&server), done(&folder), record(&mut poll)), (vec!["b".into()], vec!["b".to_string()], None));
+        assert_eq!(folder.names(), ["a", "a.ok", "done", "theirs", "theirs.ok"]);
+        let mut errors = hops.errors();
+        errors.sort();
+        let why = "belongs to another user, and the folder's sticky bit lets only its owner move it: it is not taken";
+        assert_eq!(errors, [format!("\"a\": its ready file {why}"), format!("\"theirs\": it {why}")]);
     }
 
     #[test]

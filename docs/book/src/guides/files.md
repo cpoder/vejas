@@ -252,7 +252,11 @@ can then get it twice.
 - The user that the runtime runs as reads, writes and renames in it. Where it
   cannot move a file, the file is published once and stays, and nothing else is
   taken until it can: `"r.csv" is published, and it cannot be put away:
-  Permission denied (os error 13)`.
+  Permission denied (os error 13). The other files wait until it can`.
+- In a folder with the sticky bit, as `/tmp`, a file of another user can be
+  moved by its owner alone. `file-poll` does not take it, says so at each turn,
+  and takes the others. Have the folder belong to the user of the runtime, or
+  take the bit off.
 - `file-out` has to write in its folder and to enter it, and does without
   listing it, as in a drop box with the rights `0733`. The connector test then
   says what that costs: `the folder can be written · it cannot be listed: after a
