@@ -79,6 +79,7 @@ pub(crate) fn settle(
             if run.observing && (run.hop.sampled || remembered.is_err() || !duplicates.is_empty()) {
                 let span = hop_span(&run.hop, name, unit.file, msg, unit.version, unit.overlay_of, run.start_nanos);
                 let span = own_time(span, run.secs, confirmed.is_ok()).attr("vejas.emits", emits);
+                let span = received_attr(span, run.received);
                 let span = if duplicates.is_empty() { span } else { span.attr("vejas.emit.duplicates", duplicates.len() as i64) };
                 let span = match &run.held {
                     Some(note) => note.on(span),
@@ -136,6 +137,7 @@ pub(crate) fn settle(
             let span = hop_span(&run.hop, name, unit.file, msg, unit.version, unit.overlay_of, run.start_nanos);
             let span = own_time(span, run.secs, confirmed.is_ok());
             let span = if dead_lettered { span.attr("vejas.dlq", true) } else { span };
+            let span = received_attr(span, run.received);
             record::end(span.failed(error.clone()), record::Extras::new().input(&msg.data).steps(run.steps));
         }
         record_trace(name, &msg.subject, false, Some(said), vec![], String::new(), Some((&msg.data, &run.event)), Some(&run.hop), msg.delivery());
@@ -274,6 +276,7 @@ pub(crate) fn write_letter(
             message: msg.delivery().map(|d| d.message()),
             consumer,
             stored: msg.delivery().and_then(|d| d.stored),
+            received: msg.received(),
             carried: &msg.envelope(),
         },
         &id,
@@ -354,6 +357,14 @@ pub(crate) fn own_time(mut span: metrics::Span, secs: f64, confirmed: bool) -> m
     }
     let waited = (settled - span.end_nanos) / 1_000_000;
     span.attr("vejas.confirmed_after_ms", waited as u64)
+}
+
+/// The run's `vejas.received`, when it called `received()`: what it got.
+pub(crate) fn received_attr(span: metrics::Span, received: Option<i64>) -> metrics::Span {
+    match received.and_then(|millis| vjs::instant_text(millis).ok()) {
+        Some(at) => span.attr("vejas.received", at),
+        None => span,
+    }
 }
 
 /// The span of one hop of a flow or detect unit on the bus (ADR-0034): kind

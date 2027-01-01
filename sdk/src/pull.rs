@@ -270,13 +270,14 @@ impl Past<'_> {
 /// The messages of `subject` at the sequences `seqs`, which are in the order
 /// of the stream, given to `read` one by one until it answers false or fails:
 /// a few at a time are held, however many there are. One the stream no longer
-/// holds is not given.
+/// holds is not given. With each go its envelope and when its event arrived
+/// ([`bus::Delivery::received`]).
 pub fn read_each(
     js: &bus::JetStream,
     stream: &str,
     subject: &str,
     seqs: &[u64],
-    mut read: impl FnMut(u64, String, &[u8], crate::envelope::Envelope) -> Result<bool, String>,
+    mut read: impl FnMut(u64, String, &[u8], crate::envelope::Envelope, Option<i64>) -> Result<bool, String>,
 ) -> Result<(), String> {
     let (Some(&first), Some(&last)) = (seqs.first(), seqs.last()) else { return Ok(()) };
     // each message may be run for a while before the next is asked for
@@ -285,7 +286,7 @@ pub fn read_each(
         if seq > last {
             return Ok(false);
         }
-        if seqs.binary_search(&seq).is_ok() && !read(seq, m.subject.clone(), &m.data, m.envelope())? {
+        if seqs.binary_search(&seq).is_ok() && !read(seq, m.subject.clone(), &m.data, m.envelope(), m.received())? {
             return Ok(false);
         }
         Ok(seq < last)
@@ -525,7 +526,7 @@ mod tests {
         assert_eq!(held.iter().map(|(seq, _, _)| *seq).collect::<Vec<_>>(), want);
         assert!(held.iter().all(|(seq, _, event)| event["n"] == seq - 1));
         let mut seen = Vec::new();
-        read_each(&js(), "PAST", "t.in", &want, |seq, _, data, _| {
+        read_each(&js(), "PAST", "t.in", &want, |seq, _, data, _, _| {
             seen.push((seq, data.len() > pad.len()));
             Ok(true)
         })

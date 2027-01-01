@@ -259,6 +259,7 @@ fn alert_letter(
         message: None,
         consumer: "",
         stored: None,
+        received: None,
         carried: &Default::default(),
     };
     let written = match id {

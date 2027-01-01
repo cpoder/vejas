@@ -69,7 +69,7 @@ pub(crate) fn replay_literal(
     let mut shadows = Shadows::new(&before, &after, root, &pkg);
     let replay_source = match hydrated {
         Some((js, subject, seqs)) => {
-            connectors::read_each(&js, &stream, subject, &seqs, |seq, subject, data, envelope| {
+            connectors::read_each(&js, &stream, subject, &seqs, |seq, subject, data, envelope, _| {
                 let message = Message::of(data);
                 let envelope = envelope.to_value(&subject);
                 shadows.compare(&message, Some(&envelope), seqs.len(), |_| {
@@ -295,7 +295,7 @@ pub(crate) fn time_travel(root: &Path, file: &str, candidate_src: &str, n: usize
     // a message that is not JSON, when either version runs it (ADR-0039)
     let seqs = recent(&js, &stream, &source_subj, n, |message| message.runs_in(&current) || message.runs_in(&candidate))?;
     let mut shadows = Shadows::new(&current, &candidate, root, &pkg);
-    connectors::read_each(&js, &stream, &source_subj, &seqs, |seq, subject, data, envelope| {
+    connectors::read_each(&js, &stream, &source_subj, &seqs, |seq, subject, data, envelope, _| {
         let message = Message::of(data);
         let envelope = envelope.to_value(&subject);
         shadows.compare(&message, Some(&envelope), seqs.len(), |event| {

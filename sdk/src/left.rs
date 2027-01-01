@@ -475,6 +475,7 @@ impl Left {
             message: Some(entry.replay_of.unwrap_or(mark.seq)),
             consumer: &entry.consumer,
             stored: mark.stored,
+            received: bus::replay_stored(copied.headers.as_ref()),
             carried: &bus::envelope_of(copied.headers.as_ref()),
         };
         let says = match self.kind {

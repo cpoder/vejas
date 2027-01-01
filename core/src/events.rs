@@ -849,7 +849,7 @@ mod tests {
     fn an_event_left_to_the_stream_is_read_there_while_it_is_there() {
         let server = crate::flows::hold::tests::Server::start();
         let at = server.js.message_stored("T", 1).unwrap();
-        let delivery = |stored| Some(bus::Delivery { delivered: 1, number: 1, stream_seq: 1, replay_of: None, stored, more: 0 });
+        let delivery = |stored| Some(bus::Delivery { delivered: 1, number: 1, stream_seq: 1, replay_of: None, stored, replay_stored: None, more: 0 });
         let mut hop = Arc::into_inner(entry(0, Event::OnStream, Vec::new())).unwrap();
         hop.delivery = delivery(at);
         assert_eq!(hop.read_on(&server.js, "T").unwrap(), b"{}");

@@ -599,6 +599,7 @@ fn letter(
                 message: None,
                 consumer: "",
                 stored: None,
+                received: None,
                 carried: &envelope,
             };
             emit_to_dlq(js, &died)

@@ -478,6 +478,8 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     engine.record_steps(record::on());
                     // A `catch` waits for the delivery that spends a call's attempts.
                     engine.delivered(Some(runs));
+                    // what `received()` gives: the same at each delivery and replay
+                    engine.arrived(msg.received());
                     // Holding an emit is local, so a refusal is final for this message:
                     // it can never leave, however often it redelivers. That makes it
                     // a failed run, capped by MAX_DELIVERIES and dead-lettered, and
@@ -584,6 +586,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                 subjects: ctx.emits.iter().map(|(s, _)| s.clone()).collect(),
                                 options: emitting.options(&mut ctx),
                                 envelope: emitting.envelope.clone(),
+                                received: engine.received_read(),
                                 marks: {
                                     // a copy of the message in this round reads them
                                     memory.hold(&ctx.marks);
@@ -685,6 +688,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                 // a failed run waits for no confirmation; its letter's write is not its time
                                 let span = own_time(span, secs, false);
                                 let span = if dead_lettered { span.attr("vejas.dlq", true) } else { span };
+                                let span = received_attr(span, engine.received_read());
                                 let span = match &held_note {
                                     Some(note) => note.on(span),
                                     None => span,
@@ -1080,6 +1084,8 @@ pub(crate) struct Ran {
     /// (ADR-0042).
     options: Option<record::EmitOptions>,
     envelope: Option<vejas_connector::Envelope>,
+    /// What `received()` gave it, if it asked.
+    received: Option<i64>,
     event: Value,
     hop: trace::Hop,
     steps: Option<vjs::Steps>,

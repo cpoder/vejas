@@ -323,6 +323,8 @@ struct Parked {
     died_in: Option<trace::Context>,
     // The message that died: the replay names it, the same event.
     original: Option<u64>,
+    // When its event arrived, in milliseconds: the replay says it.
+    received: Option<i64>,
     // The unit it died in: the replay is for it alone.
     unit: String,
     version: String,
@@ -348,6 +350,11 @@ fn parked(says: &Value) -> Result<Parked, String> {
         },
         died_in: says["traceparent"].as_str().and_then(|tp| trace::Context::parse(tp, says["tracestate"].as_str())),
         original: says["original_seq"].as_u64(),
+        // a letter that says none was written with the second it was stored
+        received: says["received"]
+            .as_str()
+            .and_then(vejas_connector::envelope::rfc3339_millis)
+            .or_else(|| says["first_seen"].as_i64().and_then(|seconds| seconds.checked_mul(1000))),
         unit: text("unit"),
         version: text("version"),
         consumer: says["consumer"].as_str().map(str::to_string),
@@ -610,7 +617,7 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
             errs.push(why);
             continue;
         }
-        let Parked { subject: subj, payload, died_in, original, unit: of_unit, version, consumer, emit, mut carried, .. } = letter;
+        let Parked { subject: subj, payload, died_in, original, unit: of_unit, version, consumer, emit, mut carried, received, .. } = letter;
         // A fix that moved the unit to another subject would leave the replay to
         // no one: the other consumers of this one ack it unread. The subjects
         // it reads now are those of the unit this runtime runs, else those of
@@ -658,7 +665,7 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
             }
             js.publish_answered(&subj, &payload, &hop.context(), &carried).map_err(|refusal| refusal.error)
         } else {
-            js.publish_replay_with(&subj, &payload, &hop.context(), &of_unit, original, &carried, &letter_id)
+            js.publish_replay_with(&subj, &payload, &hop.context(), &of_unit, (original, received), &carried, &letter_id)
         };
         if metrics::wants(hop.sampled, published.is_err()) {
             let span = metrics::Span::hop(&hop, metrics::Kind::Producer, "dlq:replay", start_nanos)
@@ -854,6 +861,17 @@ fn new_case(dir: &Path, stem: &str, from: u64, body: &str) -> Result<String, Str
 
 #[cfg(test)]
 mod tests {
+    /// A replay says when the event arrived: what the letter says, and for a
+    /// letter that has no such field, the second its message was stored.
+    #[test]
+    fn a_letter_says_when_its_event_arrived() {
+        let received = |letter: serde_json::Value| parked(&letter).unwrap().received;
+        let both = json!({"received": "2027-01-01T00:39:12.123Z", "first_seen": 1_798_763_999u64});
+        assert_eq!(received(both), Some(1_798_763_952_123));
+        assert_eq!(received(json!({"first_seen": 1_798_763_952u64})), Some(1_798_763_952_000));
+        assert_eq!(received(json!({})), None);
+    }
+
     #[test]
     fn a_unit_that_was_just_loaded_is_waited_for_until_it_says_what_it_reads() {
         for status in ["starting", "waiting", "running", "running (exec-sink, leader)"] {

@@ -446,6 +446,24 @@ pub fn rfc3339_millis(text: &str) -> Option<i64> {
     Some(secs * 1000 + i64::from(nanos / 1_000_000))
 }
 
+/// Milliseconds since 1970 as RFC 3339 writes them in UTC, for the years 0 to
+/// 9999: `2026-11-27T10:15:00.123Z`.
+pub fn rfc3339_of_millis(millis: i64) -> String {
+    let (days, of_day) = (millis.div_euclid(86_400_000), millis.rem_euclid(86_400_000));
+    // the year of the day, by the inverse of `days_from_civil`
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let (hour, minute, second) = (of_day / 3_600_000, of_day / 60_000 % 60, of_day / 1000 % 60);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{:03}Z", of_day % 1000)
+}
+
 /// The same in nanoseconds: a fraction past the nanosecond is cut, and a
 /// time an i64 cannot hold in nanoseconds, before 1677 or after 2262, is
 /// None.
@@ -548,6 +566,17 @@ mod tests {
         let shown = quoted(&wide, SHOWN_MAX);
         assert!(shown.starts_with(&format!("\"{}…", "é".repeat(32))), "{shown}");
         assert_eq!(quoted("", SHOWN_MAX), "\"\"");
+    }
+
+    #[test]
+    fn milliseconds_are_written_as_they_read() {
+        for text in ["1970-01-01T00:00:00.000Z", "1969-12-31T23:59:59.999Z", "2000-02-29T12:34:56.007Z", "2027-01-01T00:39:12.123Z"] {
+            assert_eq!(rfc3339_of_millis(rfc3339_millis(text).unwrap()), text);
+        }
+        for day in (-719_000..2_900_000).step_by(1009) {
+            let millis = day * 86_400_000 + 1;
+            assert_eq!(rfc3339_millis(&rfc3339_of_millis(millis)), Some(millis), "{day}");
+        }
     }
 
     #[test]

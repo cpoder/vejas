@@ -20,7 +20,7 @@ pub(super) const NAMES: [&str; 7] = ["time", "day", "format", "later", "earlier"
 /// What a function that is not in the language would be here.
 pub(super) fn instead_of(name: &str) -> Option<&'static str> {
     Some(match name {
-        "now" | "today" => "a flow has no clock: the time of its message is `envelope.time`, when it has one",
+        "now" | "today" => "a flow has no clock: `received()` is when its message arrived",
         "date" | "strptime" | "parse_date" | "to_date" => {
             "`time(text, pattern, zone)` reads an instant, `day(text, pattern)` a day"
         }
