@@ -230,6 +230,8 @@ and digits, with a letter first.
 - A bus that is there: `bus.servers`, and a Secret with `user` and `password` in
   `bus.secret`. For `tls://` servers of a private authority, a Secret with its
   `ca.crt` in `bus.caSecret`.
+  A password with other characters than letters and digits is written in the
+  Secret as a URL writes it (`%40` for `@`, `%2F` for `/`, `%25` for `%`).
 - `ingress.host` makes an Ingress for `/ingest/` and `/api/`. The panel and
   `/mcp` stay inside the cluster. End TLS there (`ingress.tlsSecret`).
 - `hosts` restricts the names that the panel and the API answer by
