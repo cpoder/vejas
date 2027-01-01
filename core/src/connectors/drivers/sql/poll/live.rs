@@ -552,10 +552,16 @@ fn a_stop_in_the_middle_of_a_take() {
     assert_eq!((bench.kinds() == kinds, bench.left()), (true, 0));
 }
 
-/// Sends a signal to the bus.
+/// Sends a signal to the bus. After one that stops it, comes back once none
+/// of its threads runs: on a busy machine they answer for a while.
 fn signals(bus: &Server, name: &'static str) -> impl Fn() + Send + 'static {
     let pid = bus.pid().to_string();
-    move || assert!(std::process::Command::new("kill").args([name, &pid]).status().unwrap().success())
+    move || {
+        assert!(std::process::Command::new("kill").args([name, &pid]).status().unwrap().success());
+        let stopped = |stat: String| stat.rsplit(") ").next().is_some_and(|state| state.starts_with('T'));
+        let threads = || std::fs::read_dir(format!("/proc/{pid}/task")).unwrap().map(|one| one.unwrap().path().join("stat"));
+        comes(|| name != "-STOP" || threads().all(|stat| std::fs::read_to_string(stat).is_ok_and(stopped)));
+    }
 }
 
 /// The bus stops in the middle of a take, and goes on.
