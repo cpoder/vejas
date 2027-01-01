@@ -360,7 +360,7 @@ impl Statement {
                 let prefix = if backslash { "E" } else { "" };
                 return Err(format!(
                     "between quotes {value} is a text, and not the value of {}: write {}",
-                    &value[1..value.len() - 1].trim_end_matches('?'),
+                    value[1..value.len() - 1].trim_end_matches('?'),
                     concatenated(inside, &within, prefix)
                 ));
             }
@@ -403,6 +403,12 @@ impl Statement {
         self.text.push('$');
         self.text.push_str(&number.to_string());
         Ok(close + 1)
+    }
+
+    /// The path of each parameter, as the statement first writes it, in the
+    /// order of `$1`, `$2`…
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.parameters.iter().map(|parameter| parameter.written.as_str())
     }
 
     /// The arguments the caller gives: the first name of each path, once, and

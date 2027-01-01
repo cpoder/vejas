@@ -18,7 +18,7 @@ pub(super) use kafka::token as key_token;
 mod mqtt;
 mod oauth_poll;
 mod slack_out;
-mod sql;
+pub(super) mod sql;
 mod timer;
 
 use crate::connectors::Driver;
@@ -77,5 +77,7 @@ pub fn catalog() -> Vec<(&'static str, &'static str, String)> {
     // no unit runs it: a service declares it, and `invoke` calls it
     let service = "Declares a service: a flow calls it by the manifest's name with invoke, each call one HTTP request, answered {status, body, headers}.";
     drivers.push(("http-rpc", "rpc:http", about(service, &super::answer::HTTP_RPC)));
+    let database = "Declares a service on a Postgres database: a flow calls it by the manifest's name with invoke, each call one transaction, answered {rows, count}, or {results: [{rows, count}, …]} for a list of statements.";
+    drivers.push(("sql-rpc", "rpc:sql", about(database, &sql::rpc::SQL_RPC)));
     drivers
 }

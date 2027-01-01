@@ -15,6 +15,7 @@ use std::time::Instant;
 
 use crate::connectors::http_client::ANSWER_MAX;
 use crate::connectors::trust;
+use super::values;
 use scram::Scram;
 use wire::Wire;
 
@@ -359,6 +360,8 @@ struct Got {
     tag: Option<String>,
     /// A value or a name is not UTF-8.
     garbled: bool,
+    /// Why its columns make no document: two have one name.
+    twice: Option<String>,
     /// Its rows are more bytes than an answer may hold.
     large: bool,
 }
@@ -642,6 +645,8 @@ impl Connection {
                     b'2' if parsed && !bound => bound = true,
                     b'T' if bound && !described => {
                         let (columns, text) = columns_of(&body)?;
+                        let names: Vec<&str> = columns.iter().map(|column| column.name.as_str()).collect();
+                        got.twice = values::columns(&names).err();
                         (got.columns, got.garbled, described) = (columns, !text, true);
                     }
                     b'n' if bound && !described => described = true,
@@ -810,20 +815,25 @@ impl Connection {
         let works: Vec<Got> = got.drain(..).skip(2).take(work.len()).collect();
         let garbled = works.iter().any(|got| got.garbled);
         let large = works.iter().any(|got| got.large);
+        // what the table was changed to give since the statement was described
+        let twice = works.iter().find_map(|got| got.twice.clone());
         let done: Vec<Done> = works.into_iter().zip(work).map(|(got, work)| done(got, work.rows_max)).collect();
         let more = done.iter().any(|done| done.more);
         if held {
-            if garbled || more || large {
+            if garbled || more || large || twice.is_some() {
                 self.rollback();
             } else {
                 self.commit()?;
             }
         }
         // the commit went with statements that were said to give no rows
-        if leaves && (more || garbled || large) {
+        if leaves && (more || garbled || large || twice.is_some()) {
             let mut error = local(Kind::Fixed, "a statement gave rows that its description did not have: it is committed, and its answer cannot be given");
             error.left = true;
             return Err(error);
+        }
+        if let Some(why) = twice {
+            return Err(local(Kind::Fixed, &why));
         }
         if large {
             let why = format!("the answer is more than {} bytes: select fewer rows or columns; nothing is written", self.bytes_max);

@@ -272,6 +272,10 @@ pub(crate) fn reads_claim(prog: &Program) -> Option<Result<(), String>> {
         if !matches!(once("READS"), Some(Expr::Lit(Value::Bool(true)))) {
             return refused("READS is not written once, at the top of the file, as true".into());
         }
+        // the server refuses a write in the transaction, whatever the SQL says
+        if prog.driver.as_deref() == Some("sql-rpc") {
+            return Ok(());
+        }
         match once("METHOD") {
             Some(Expr::Lit(Value::String(method))) if method == "GET" || method == "HEAD" => {}
             Some(Expr::Lit(Value::String(method))) => return refused(format!("METHOD is {method}")),

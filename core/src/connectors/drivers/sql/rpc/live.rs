@@ -1,0 +1,284 @@
+//! The service against a real Postgres, through a flow's runs. The tests are
+//! ignored: they need `VEJAS_TEST_POSTGRES`
+//! (`postgres://user:password@host:port/database`, a user that may create
+//! schemas), and are run with `--ignored`. Each works in a schema of its own.
+
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Map, Value};
+
+use super::super::client::{Connection, Place, Work};
+use super::*;
+use crate::vjs::{parse, run, Engine};
+
+fn server() -> url::Url {
+    let given = std::env::var("VEJAS_TEST_POSTGRES").expect("VEJAS_TEST_POSTGRES");
+    url::Url::parse(&given).expect("an address postgres://user:password@host:port/database")
+}
+
+/// A schema of one test, and a project whose services are on it.
+struct Db {
+    schema: String,
+    admin: Connection,
+    root: PathBuf,
+}
+
+impl Db {
+    /// With a table `t (id int primary key, v text)`.
+    fn new(name: &str) -> Db {
+        let at = server();
+        let place = Place {
+            host: at.host_str().unwrap().to_string(),
+            port: at.port().unwrap_or(5432),
+            database: at.path().trim_start_matches('/').to_string(),
+            user: at.username().to_string(),
+            password: at.password().unwrap_or_default().to_string(),
+            tls: None,
+            name: format!("sqlrpc_{name}_admin"),
+        };
+        let admin = Connection::open(&place, Instant::now() + Duration::from_secs(30)).unwrap_or_else(|e| panic!("{e}"));
+        let schema = format!("sqlrpc_{name}_{}", std::process::id());
+        let root = std::env::temp_dir().join(format!("vejas-{schema}"));
+        std::fs::create_dir_all(root.join("services")).unwrap();
+        let mut db = Db { schema, admin, root };
+        db.sql(&format!("drop schema if exists {} cascade", db.schema));
+        db.sql(&format!("create schema {}", db.schema));
+        db.sql("create table $s.t (id int primary key, v text)");
+        db
+    }
+
+    /// Runs one statement, `$s` being the schema.
+    fn sql(&mut self, text: &str) -> Vec<Vec<Option<String>>> {
+        let text = text.replace("$s", &self.schema);
+        let until = Instant::now() + Duration::from_secs(30);
+        let described = self.admin.describe(&text, until).unwrap_or_else(|e| panic!("{text}: {e}"));
+        let gives_rows = !described.columns.is_empty();
+        let work = [Work { text, parameters: described.parameters, values: vec![], gives_rows, rows_max: 1000 }];
+        self.admin.transaction(false, 0, &work, until).unwrap_or_else(|e| panic!("{e}")).remove(0).rows
+    }
+
+    fn count(&mut self) -> String {
+        self.sql("select count(*) from $s.t")[0][0].clone().unwrap()
+    }
+
+    /// Writes the file of the service `service`, at `address` or else on the
+    /// server. `lines`: its `SQL` and more, `$s` being the schema.
+    fn declare(&self, service: &str, address: Option<u16>, lines: &str) {
+        let at = server();
+        let host = match address {
+            Some(port) => format!("127.0.0.1:{port}"),
+            None => format!("{}:{}", at.host_str().unwrap(), at.port().unwrap_or(5432)),
+        };
+        let file = format!(
+            "driver \"sql-rpc\"\nURL = \"postgres://{host}{}\"\nUSERNAME = \"{}\"\nPASSWORD = \"{}\"\nTLS = false\n{}\n",
+            at.path(),
+            at.username(),
+            at.password().unwrap_or_default(),
+            lines.replace("$s", &self.schema)
+        );
+        std::fs::write(self.root.join("services").join(format!("{service}.vjs")), file).unwrap();
+    }
+
+    fn engine(&self) -> Engine {
+        Engine::live(self.root.clone(), "default".into())
+    }
+
+    /// The declaration of `service` as a call has it.
+    fn config(&self, service: &str) -> Config {
+        let src = std::fs::read_to_string(self.root.join("services").join(format!("{service}.vjs"))).unwrap();
+        let prog = parse(&src).unwrap();
+        let mut engine = self.engine();
+        crate::connectors::manifest::read(&prog, "sql-rpc", &SQL_RPC, &mut engine).unwrap().unwrap()
+    }
+}
+
+impl Drop for Db {
+    fn drop(&mut self) {
+        let drop = format!("drop schema if exists {} cascade", self.schema);
+        let until = Instant::now() + Duration::from_secs(30);
+        let work = [Work { text: drop, parameters: vec![], values: vec![], gives_rows: false, rows_max: 1 }];
+        let _ = self.admin.transaction(false, 10_000, &work, until);
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn emitted(engine: &mut Engine, flow: &str, event: Value) -> Vec<(String, Value)> {
+    run(&parse(flow).unwrap(), &event, engine).unwrap_or_else(|e| panic!("{e}")).emits
+}
+
+fn args(value: Value) -> Map<String, Value> {
+    value.as_object().cloned().unwrap()
+}
+
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_flow_reads_writes_a_list_and_catches_a_duplicate_by_its_code() {
+    let mut db = Db::new("flow");
+    db.declare(
+        "add",
+        None,
+        "SQL = [\"insert into $s.t values ({id}, {v?})\", \"insert into $s.t values ({id} + 100, {v?}) returning id\"]\nWHEN_DOWN = \"dead-letter\"",
+    );
+    db.declare("look", None, "SQL = \"select id, v from $s.t where id = {order.id}\"\nREADS = true");
+    let flow = r#"try:
+    w = invoke add(id: event.id, v: event.v)
+    r = invoke look(order: event)
+    emit "vx.ok", {made: w.results, rows: r.rows, count: r.count}
+catch e:
+    emit "vx.no", {code: e.code, status: e.status, why: e.error}
+end
+"#;
+    let mut engine = db.engine();
+    let emits = emitted(&mut engine, flow, json!({"id": 1, "v": "a"}));
+    let made = json!([{"rows": [], "count": 1}, {"rows": [{"id": 101}], "count": 1}]);
+    assert_eq!(emits, [("vx.ok".into(), json!({"made": made, "rows": [{"id": 1, "v": "a"}], "count": 1}))]);
+    let emits = emitted(&mut engine, flow, json!({"id": 1, "v": "b"}));
+    let why = "add: Postgres 23505: duplicate key value violates unique constraint \"t_pkey\"";
+    assert_eq!(emits, [("vx.no".into(), json!({"code": "23505", "status": null, "why": why}))]);
+    // one transaction: the first statement of a list is undone with the second
+    db.sql("insert into $s.t values (102, 'taken')");
+    let emits = emitted(&mut engine, flow, json!({"id": 2, "v": "c"}));
+    assert_eq!(emits[0].1["code"], "23505");
+    assert_eq!(db.count(), "3");
+}
+
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn the_server_refuses_what_a_reading_service_writes_and_too_many_rows_write_nothing() {
+    let mut db = Db::new("reads");
+    db.declare("wrong", None, "SQL = \"insert into $s.t values ({id}, 'x')\"\nREADS = true");
+    db.declare("many", None, "SQL = \"insert into $s.t select g, 'x' from generate_series(1, {n}::int) g returning id\"\nROWS_MAX = 3");
+    let refused = call("live_wrong", &db.config("wrong"), &args(json!({"id": 1})), false).unwrap_err();
+    assert_eq!((refused.code.as_deref(), refused.retry, refused.left), (Some("25006"), true, false));
+    let refused = call("live_many", &db.config("many"), &args(json!({"n": 4})), false).unwrap_err();
+    assert_eq!(refused.error, "more than 3 rows: add a limit to the statement, or raise ROWS_MAX");
+    assert_eq!(db.count(), "0");
+    let answer = call("live_many", &db.config("many"), &args(json!({"n": 3})), false).unwrap();
+    assert_eq!((answer["count"].clone(), db.count()), (json!(3), "3".into()));
+}
+
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_column_whose_type_changed_is_described_again() {
+    let mut db = Db::new("retyped");
+    db.declare("add", None, "SQL = \"insert into $s.t values ({id}, {v}) returning v\"");
+    let config = db.config("add");
+    let added = |id: u32, v: Value, acts: bool| call("live_retyped", &config, &args(json!({"id": id, "v": v})), acts);
+    assert_eq!(added(1, json!("a"), false).unwrap()["rows"], json!([{"v": "a"}]));
+    db.sql("alter table $s.t alter column v type jsonb using to_jsonb(v)");
+    assert_eq!(added(2, json!({"a": [1]}), false).unwrap()["rows"], json!([{"v": {"a": [1]}}]));
+    db.sql("alter table $s.t alter column v type int using 0");
+    assert_eq!(added(3, json!(7), false).unwrap()["rows"], json!([{"v": 7}]));
+    // an approved action describes on a connection of its own
+    db.sql("alter table $s.t alter column v type text");
+    assert_eq!(added(4, json!("b"), true).unwrap()["rows"], json!([{"v": "b"}]));
+    assert_eq!(db.count(), "4");
+}
+
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn the_server_stops_a_statement_at_the_calls_time() {
+    let mut db = Db::new("slow");
+    db.declare("slow", None, "SQL = \"insert into $s.t select 1, pg_sleep(20)::text\"\nTIMEOUT_MS = 500");
+    let began = Instant::now();
+    let stopped = call("live_slow", &db.config("slow"), &Map::new(), false).unwrap_err();
+    assert!(stopped.error.starts_with("timeout after 500 ms: Postgres 57014"), "{}", stopped.error);
+    assert_eq!((stopped.timed_out, stopped.retry, stopped.left), (true, true, false));
+    assert!(began.elapsed() < Duration::from_millis(1500), "{:?}", began.elapsed());
+    assert_eq!(db.count(), "0");
+}
+
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn the_test_of_a_declaration_says_what_it_takes_and_gives_and_runs_nothing() {
+    let mut db = Db::new("probe");
+    db.declare("add", None, "SQL = \"insert into $s.t values ({id}, {v}) returning id, now() as at\"");
+    let said = probe("add", &db.config("add")).unwrap();
+    assert!(said.starts_with("PostgreSQL 1"), "{said}");
+    assert!(said.ends_with(", without TLS; takes id (int4), v (text); gives id (int4), at (timestamptz)"), "{said}");
+    assert_eq!(db.count(), "0");
+    db.declare("gone", None, "SQL = \"select nope from $s.t\"");
+    assert!(probe("gone", &db.config("gone")).unwrap_err().starts_with("Postgres 42703"));
+}
+
+/// Passes bytes between a client and the server, until it is stopped: then
+/// nothing listens, and every connection is closed.
+struct Proxy {
+    port: u16,
+    stopped: Arc<AtomicBool>,
+    sockets: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+fn pass(mut from: TcpStream, mut to: TcpStream) {
+    std::thread::spawn(move || {
+        let mut bytes = [0; 4096];
+        while let Ok(n @ 1..) = from.read(&mut bytes) {
+            if to.write_all(&bytes[..n]).is_err() {
+                break;
+            }
+        }
+        let _ = to.shutdown(Shutdown::Both);
+    });
+}
+
+impl Proxy {
+    fn new() -> Proxy {
+        let at = server();
+        let to = format!("{}:{}", at.host_str().unwrap(), at.port().unwrap_or(5432));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let proxy = Proxy { port, stopped: Arc::default(), sockets: Arc::default() };
+        let (stopped, sockets) = (proxy.stopped.clone(), proxy.sockets.clone());
+        std::thread::spawn(move || {
+            while !stopped.load(Ordering::SeqCst) {
+                let Ok((client, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                client.set_nonblocking(false).unwrap();
+                let server = TcpStream::connect(&to).unwrap();
+                let mut all = sockets.lock().unwrap();
+                all.push(client.try_clone().unwrap());
+                all.push(server.try_clone().unwrap());
+                pass(client.try_clone().unwrap(), server.try_clone().unwrap());
+                pass(server, client);
+            }
+        });
+        proxy
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        for socket in self.sockets.lock().unwrap().iter() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_flow_holds_on_a_server_that_stopped() {
+    let mut db = Db::new("stopped");
+    let proxy = Proxy::new();
+    db.declare("add", Some(proxy.port), "SQL = \"insert into $s.t values ({id}, 'x')\"\nTIMEOUT_MS = 2000");
+    let flow = "try:\n    o = invoke add(id: event.id)\n    emit \"vx.ok\", {n: o.count}\ncatch e:\n    emit \"vx.no\", {why: e.error}\nend\n";
+    let mut engine = db.engine();
+    engine.delivered(Some(1));
+    assert_eq!(emitted(&mut engine, flow, json!({"id": 1})), [("vx.ok".into(), json!({"n": 1}))]);
+    proxy.stop();
+    // twice: on the connection that was kept, then with none to be had
+    for id in [2, 3] {
+        let why = run(&parse(flow).unwrap(), &json!({"id": id}), &mut engine).err().expect("the run fails");
+        assert!(why.starts_with("add: Postgres at 127.0.0.1:"), "{why}");
+        let failure = engine.take_failure().unwrap();
+        assert!(failure.holds() && failure.code.is_none(), "{why}");
+    }
+    assert_eq!(db.count(), "1");
+}

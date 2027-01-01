@@ -624,9 +624,17 @@ pub(crate) fn probe_connector(root: &Path, file: &str) -> Value {
         let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
         let prog = vjs::parse(&src)?;
         let driver_name = prog.driver.clone().ok_or("not a connector manifest (no `driver`)")?;
+        let mut engine = vjs::Engine::live(root.to_path_buf(), pkg_of_path(root, &path));
+        // a service of sql-rpc is tested as a connector is
+        if driver_name == "sql-rpc" {
+            let table = connectors::answer::settings_of(&driver_name).unwrap_or_default();
+            let config = connectors::manifest::read(&prog, &driver_name, table, &mut engine)
+                .map_err(|e| connectors::humanize(&e))??;
+            let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            return connectors::answer::probe_declared(&driver_name, &stem, &config);
+        }
         let driver = connectors::driver_for(&driver_name)
             .ok_or_else(|| unknown_driver(&driver_name))?;
-        let mut engine = vjs::Engine::live(root.to_path_buf(), pkg_of_path(root, &path));
         let config = connectors::manifest::read(&prog, &driver_name, driver.settings(), &mut engine)
             .map_err(|e| connectors::humanize(&e))??;
         let stem = path

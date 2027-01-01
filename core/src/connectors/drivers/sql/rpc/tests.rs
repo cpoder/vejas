@@ -1,0 +1,701 @@
+//! The service against a server of this file: it answers each statement as
+//! Postgres does, from what a test says the database holds.
+
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Map, Value};
+
+use super::super::pool;
+use super::*;
+
+/// What the server does at the next transaction, in place of answering it.
+enum Fault {
+    /// The first statement of the manifest is refused with this code.
+    Refused(&'static str),
+    /// It answers, and then closes the connection.
+    Leaves,
+    Mute,
+    /// A part of the answer, and then nothing.
+    Half,
+}
+
+/// What the database holds, and what was asked of it.
+#[derive(Default)]
+struct World {
+    /// The type of every parameter.
+    parameter: u32,
+    columns: Vec<(&'static str, u32)>,
+    /// What each statement gives, when it has columns.
+    rows: Vec<Vec<Option<&'static str>>>,
+    login_ms: u64,
+    describe_ms: u64,
+    run_ms: u64,
+    faults: VecDeque<Fault>,
+    /// The connection, and the statements of each round trip.
+    said: Vec<(usize, Vec<String>)>,
+    opened: usize,
+    closed: usize,
+}
+
+#[derive(Clone)]
+struct Stand {
+    world: Arc<Mutex<World>>,
+    port: u16,
+}
+
+fn message(out: &mut Vec<u8>, kind: u8, body: &[u8]) {
+    out.push(kind);
+    out.extend_from_slice(&(body.len() as u32 + 4).to_be_bytes());
+    out.extend_from_slice(body);
+}
+
+fn columns_message(out: &mut Vec<u8>, columns: &[(&str, u32)]) {
+    if columns.is_empty() {
+        return message(out, b'n', &[]);
+    }
+    let mut body = (columns.len() as u16).to_be_bytes().to_vec();
+    for (name, oid) in columns {
+        body.extend_from_slice(name.as_bytes());
+        body.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0]);
+        body.extend_from_slice(&oid.to_be_bytes());
+        body.extend_from_slice(&[0; 8]);
+    }
+    message(out, b'T', &body);
+}
+
+fn row_message(out: &mut Vec<u8>, row: &[Option<&str>]) {
+    let mut body = (row.len() as u16).to_be_bytes().to_vec();
+    for value in row {
+        match value {
+            None => body.extend_from_slice(&u32::MAX.to_be_bytes()),
+            Some(value) => {
+                body.extend_from_slice(&(value.len() as u32).to_be_bytes());
+                body.extend_from_slice(value.as_bytes());
+            }
+        }
+    }
+    message(out, b'D', &body);
+}
+
+fn exact(socket: &mut TcpStream, n: usize) -> Option<Vec<u8>> {
+    let mut bytes = vec![0; n];
+    socket.read_exact(&mut bytes).ok().map(|()| bytes)
+}
+
+/// The kinds of a round trip's messages, and its statements' texts.
+fn round_trip(socket: &mut TcpStream) -> Option<(String, Vec<String>)> {
+    let (mut kinds, mut texts) = (String::new(), Vec::new());
+    loop {
+        let head = exact(socket, 5)?;
+        let length = u32::from_be_bytes(head[1..].try_into().unwrap()) as usize;
+        let body = exact(socket, length - 4)?;
+        kinds.push(head[0] as char);
+        match head[0] {
+            b'P' => texts.push(String::from_utf8_lossy(body[1..].split(|&b| b == 0).next().unwrap()).into_owned()),
+            b'S' => return Some((kinds, texts)),
+            b'X' => return None,
+            _ => {}
+        }
+    }
+}
+
+/// Waits until the client has left.
+fn until_gone(socket: &mut TcpStream) {
+    while socket.read(&mut [0; 1024]).is_ok_and(|n| n > 0) {}
+}
+
+fn serve(world: &Mutex<World>, socket: &mut TcpStream, at: usize) {
+    let Some(head) = exact(socket, 4) else { return };
+    let _ = exact(socket, u32::from_be_bytes(head.try_into().unwrap()) as usize - 4);
+    let pause = Duration::from_millis(world.lock().unwrap().login_ms);
+    std::thread::sleep(pause);
+    let mut out = Vec::new();
+    message(&mut out, b'R', &[0; 4]);
+    message(&mut out, b'S', b"server_version\x0017.11 (a build)\0");
+    message(&mut out, b'Z', b"I");
+    let _ = socket.write_all(&out);
+    // in a transaction that waits for its commit
+    let mut held = false;
+    while let Some((kinds, texts)) = round_trip(socket) {
+        let mut out = Vec::new();
+        let (pause, fault) = {
+            let mut world = world.lock().unwrap();
+            world.said.push((at, texts.clone()));
+            if kinds == "PDS" {
+                let count = (1..20).take_while(|n| texts[0].contains(&format!("${n}"))).count() as u16;
+                let mut types = count.to_be_bytes().to_vec();
+                (0..count).for_each(|_| types.extend_from_slice(&world.parameter.to_be_bytes()));
+                message(&mut out, b'1', &[]);
+                message(&mut out, b't', &types);
+                let columns = if texts[0].starts_with("select") { &world.columns[..] } else { &[] };
+                columns_message(&mut out, columns);
+                message(&mut out, b'Z', b"I");
+                (world.describe_ms, None)
+            } else {
+                let ends = texts.iter().any(|t| t == "commit" || t == "rollback");
+                let begins = texts.iter().any(|t| t.starts_with("begin"));
+                let fault = if begins { world.faults.pop_front() } else { None };
+                for text in &texts {
+                    message(&mut out, b'1', &[]);
+                    message(&mut out, b'2', &[]);
+                    let own = ["begin", "begin read only", "commit", "rollback"].contains(&text.as_str());
+                    let limits = text.starts_with("select set_config");
+                    if let (false, false, Some(Fault::Refused(code))) = (own, limits, &fault) {
+                        let error = format!("SERROR\0VERROR\0C{code}\0Mrefused by the test\0DKey (id)=(a secret value).\0\0");
+                        message(&mut out, b'E', error.as_bytes());
+                        break;
+                    }
+                    if own {
+                        message(&mut out, b'C', format!("{}\0", text.split(' ').next().unwrap().to_uppercase()).as_bytes());
+                    } else if limits {
+                        row_message(&mut out, &[Some("1s"), Some("1")]);
+                        message(&mut out, b'C', b"SELECT 1\0");
+                    } else if text.starts_with("select") {
+                        columns_message(&mut out, &world.columns);
+                        world.rows.iter().for_each(|row| row_message(&mut out, row));
+                        message(&mut out, b'C', format!("SELECT {}\0", world.rows.len()).as_bytes());
+                    } else {
+                        message(&mut out, b'n', &[]);
+                        message(&mut out, b'C', b"INSERT 0 1\0");
+                    }
+                }
+                let failed = matches!(fault, Some(Fault::Refused(_)));
+                held = begins && !ends || held && !ends;
+                message(&mut out, b'Z', if failed { b"E" } else if held { b"T" } else { b"I" });
+                (world.run_ms, fault)
+            }
+        };
+        std::thread::sleep(Duration::from_millis(pause));
+        match fault {
+            Some(Fault::Leaves) => {
+                let _ = socket.write_all(&out);
+                return;
+            }
+            Some(Fault::Mute) => return until_gone(socket),
+            Some(Fault::Half) => {
+                let _ = socket.write_all(&out[..out.len() / 2]);
+                return until_gone(socket);
+            }
+            _ => {
+                if socket.write_all(&out).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl Stand {
+    fn new() -> Stand {
+        let world = Arc::new(Mutex::new(World {
+            parameter: 25,
+            columns: vec![("id", 23), ("name", 25)],
+            rows: vec![vec![Some("1"), Some("a")], vec![Some("2"), None]],
+            ..World::default()
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let kept = world.clone();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(mut socket) = socket else { return };
+                socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let world = kept.clone();
+                let at = {
+                    let mut world = world.lock().unwrap();
+                    world.opened += 1;
+                    world.opened - 1
+                };
+                std::thread::spawn(move || {
+                    serve(&world, &mut socket, at);
+                    world.lock().unwrap().closed += 1;
+                });
+            }
+        });
+        Stand { world, port }
+    }
+
+    fn world(&self) -> std::sync::MutexGuard<'_, World> {
+        self.world.lock().unwrap()
+    }
+
+    /// The declaration of a service on this server.
+    fn config(&self, sql: Value, more: Value) -> Config {
+        let mut given = json!({
+            "URL": format!("postgres://127.0.0.1:{}/play", self.port),
+            "USERNAME": "play", "PASSWORD": "play-only", "TLS": false, "SQL": sql,
+        });
+        given.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let given = given.as_object().unwrap().clone();
+        vejas_connector::settings::read("sql-rpc", &SQL_RPC, given, &Default::default()).unwrap()
+    }
+
+    /// The connections opened and closed.
+    fn counts(&self) -> (usize, usize) {
+        let world = self.world();
+        (world.opened, world.closed)
+    }
+
+    /// The connections closed, once there are `n`.
+    fn closed(&self, n: usize) -> usize {
+        let until = Instant::now() + Duration::from_secs(5);
+        while self.world().closed < n && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.world().closed
+    }
+
+    /// The round trips that ran a transaction.
+    fn runs(&self) -> usize {
+        self.world().said.iter().filter(|(_, texts)| texts.iter().any(|t| t.starts_with("begin"))).count()
+    }
+}
+
+const READ: &str = "select id, name from t where name = {name}";
+const WRITE: &str = "insert into t values ({name})";
+
+fn args(value: Value) -> Map<String, Value> {
+    value.as_object().cloned().unwrap()
+}
+
+fn named() -> Map<String, Value> {
+    args(json!({"name": "a"}))
+}
+
+fn answered(service: &str, config: &Config) -> Result<Value, Unmade> {
+    call(service, config, &named(), false).map(Value::Object)
+}
+
+fn refused(service: &str, config: &Config) -> Unmade {
+    answered(service, config).unwrap_err()
+}
+
+#[test]
+fn a_url_is_one_database_and_no_secret() {
+    let at = |host: &str, port, name: &str| Ok(Database { host: host.into(), port, name: name.into() });
+    assert_eq!(database("postgres://db.example:5433/shop"), at("db.example", 5433, "shop"));
+    assert_eq!(database("PostgreSQL://10.0.0.1/my%20shop%2f"), at("10.0.0.1", 5432, "my shop/"));
+    assert_eq!(database("postgresql://[::1]:6000/play"), at("[::1]", 6000, "play"));
+    for (url, says) in [
+        ("db.example/shop", "postgres://host:port/database"),
+        ("mysql://h/shop", "no other scheme"),
+        ("postgres://vejas:hunter2@h/shop", "write them as USERNAME and PASSWORD"),
+        ("postgres://vejas@h/shop", "write them as USERNAME and PASSWORD"),
+        ("postgres://a:5432,b:5432/shop", "several hosts"),
+        ("postgres://h/shop?sslmode=require", "is a setting"),
+        ("postgres://h/shop#x", "is a setting"),
+        ("postgres:///shop", "names no host"),
+        ("postgres://h:99999/shop", "does not parse"),
+        ("postgres://h", "names no database"),
+        ("postgres://h/", "names no database"),
+        ("postgres://h/a/b", "more than one"),
+        ("postgres://h/a%00", "names no database"),
+    ] {
+        let why = database(url).unwrap_err();
+        assert!(why.contains(says) && !why.contains("hunter2") && !why.contains("vejas"), "{url}: {why}");
+    }
+}
+
+#[test]
+fn the_arguments_are_the_names_of_the_statements() {
+    let sql = json!(["select {a}, {o.x}", "select {b?}"]);
+    let settings = ["URL", "SQL", "ROWS_MAX"];
+    for args in [&["a", "o"][..], &["o", "b", "a"]] {
+        assert_eq!(fits(&sql, args, &settings), Ok(()), "{args:?}");
+    }
+    for (args, why) in [
+        (&["a", "o", "c"][..], "the argument c appears nowhere in its SQL"),
+        (&["a", "o", "body"], "the argument body appears nowhere in its SQL"),
+        (&["a", "o", "ROWS_MAX"], "the argument ROWS_MAX has the name of a setting of the service"),
+        (&["a"], "its SQL names {o}, which is no argument of the call"),
+    ] {
+        assert_eq!(fits(&sql, args, &settings), Err(why.into()), "{args:?}");
+    }
+    // no setting fills a name
+    assert_eq!(fits(&json!("select {URL}"), &[], &settings), Err("its SQL names {URL}, which is no argument of the call".into()));
+    assert_eq!(fits(&json!(["select 1", "commit"]), &[], &[]).unwrap_err(), "SQL, statement 2: commit: one call is one transaction, which the service opens and ends");
+    for bad in [json!(5), json!([]), json!([1]), json!({})] {
+        assert!(fits(&bad, &[], &[]).unwrap_err().ends_with("SQL is a text, or a list of texts"), "{bad}");
+    }
+}
+
+#[test]
+fn a_call_that_cannot_be_made_opens_nothing() {
+    let stand = Stand::new();
+    let config = stand.config(json!(READ), json!({}));
+    for (given, why) in [
+        (json!({}), "its SQL names {name}, which is no argument of the call"),
+        (json!({"name": "a", "x": 1}), "the argument x appears nowhere in its SQL"),
+    ] {
+        let failure = call("unmade", &config, &args(given), false).unwrap_err();
+        assert_eq!((failure.error.as_str(), failure.retry, failure.left), (why, false, false));
+    }
+    let with_ca = stand.config(json!(READ), json!({"CA": "ca.pem"}));
+    assert!(refused("unmade", &with_ca).error.starts_with("CA goes with TLS: with TLS = false"));
+    assert_eq!(stand.world().opened, 0);
+}
+
+#[test]
+fn one_round_trip_after_the_first_and_the_answer_is_documents() {
+    let stand = Stand::new();
+    let config = stand.config(json!(READ), json!({"READS": true}));
+    let answer = json!({"rows": [{"id": 1, "name": "a"}, {"id": 2, "name": null}], "count": 2});
+    assert_eq!(answered("one_trip", &config).unwrap(), answer);
+    assert_eq!(answered("one_trip", &config).unwrap(), answer);
+    let world = stand.world();
+    assert_eq!(world.opened, 1);
+    // the description, then one round trip a call
+    assert_eq!(world.said.len(), 3, "{:?}", world.said);
+    assert_eq!(world.said[0].1, ["select id, name from t where name = $1"]);
+    assert_eq!(world.said[1].1[0], "begin read only");
+    assert_eq!(world.said[2].1[0], "begin read only");
+}
+
+#[test]
+fn a_list_of_statements_is_one_transaction() {
+    let stand = Stand::new();
+    let config = stand.config(json!([WRITE, "insert into u values (1)"]), json!({}));
+    let answer = answered("listed", &config).unwrap();
+    assert_eq!(answer, json!({"results": [{"rows": [], "count": 1}, {"rows": [], "count": 1}]}));
+    assert_eq!(stand.runs(), 1);
+    assert_eq!(stand.world().said.last().unwrap().1.len(), 5);
+}
+
+#[test]
+fn more_rows_than_rows_max_are_refused_and_nothing_is_written() {
+    let stand = Stand::new();
+    let config = stand.config(json!(READ), json!({"ROWS_MAX": 1}));
+    let why = "more than 1 rows: add a limit to the statement, or raise ROWS_MAX";
+    let failure = refused("too_many", &config);
+    assert_eq!((failure.error.as_str(), failure.retry, failure.left), (why, false, false));
+    // the write waited for the rows, and was undone
+    assert_eq!(stand.world().said.last().unwrap().1, ["rollback"]);
+}
+
+#[test]
+fn two_columns_of_one_name_are_refused_when_described_and_when_they_come() {
+    let why = "two columns are named \"id\": name one with `as`";
+    let stand = Stand::new();
+    stand.world().columns = vec![("id", 23), ("id", 23)];
+    let config = stand.config(json!(READ), json!({"READS": true}));
+    assert_eq!(refused("twice", &config).error, why);
+    assert_eq!(stand.runs(), 0);
+    // a table changed since its description
+    stand.world().columns = vec![("id", 23), ("name", 25)];
+    answered("twice", &config).unwrap();
+    stand.world().columns = vec![("id", 23), ("id", 23)];
+    assert_eq!(refused("twice", &config).error, why);
+    let write = stand.config(json!(READ), json!({}));
+    assert_eq!(refused("twice_written", &write).error, why);
+}
+
+#[test]
+fn an_errors_kind_says_what_the_message_does() {
+    let stand = Stand::new();
+    let config = stand.config(json!(WRITE), json!({}));
+    for (code, retry) in [("23505", false), ("40001", true), ("42501", true)] {
+        stand.world().faults.push_back(Fault::Refused(code));
+        let failure = refused("kinds", &config);
+        assert_eq!(failure.error, format!("Postgres {code}: refused by the test"));
+        assert_eq!((failure.code.as_deref(), failure.retry, failure.left, failure.timed_out), (Some(code), retry, false, false));
+    }
+}
+
+#[test]
+fn the_time_ends_each_wait() {
+    let short = json!({"TIMEOUT_MS": 300, "CONNECTIONS_MAX": 1});
+    let late = |failure: Unmade, left: bool, began: Instant| {
+        assert!(failure.error.starts_with("timeout after 300 ms"), "{}", failure.error);
+        assert_eq!((failure.timed_out, failure.retry, failure.left), (true, true, left), "{}", failure.error);
+        assert!(began.elapsed() < Duration::from_secs(3), "{:?}", began.elapsed());
+        failure
+    };
+    // for a connection
+    let stand = Stand::new();
+    let config = stand.config(json!(WRITE), short.clone());
+    let taken = pool::take(&key(&config, "waits"), 1, false, Instant::now() + Duration::from_secs(5)).unwrap();
+    let began = Instant::now();
+    let failure = late(refused("waits", &config), false, began);
+    assert_eq!(failure.error, "timeout after 300 ms: its 1 connections were taken (CONNECTIONS_MAX)");
+    assert!(began.elapsed() >= Duration::from_millis(300));
+    drop(taken);
+    // to open
+    stand.world().login_ms = 2000;
+    late(refused("opens", &config), false, Instant::now());
+    stand.world().login_ms = 0;
+    // to describe
+    stand.world().describe_ms = 2000;
+    late(refused("describes", &config), false, Instant::now());
+    stand.world().describe_ms = 0;
+    // for the statement, and for the end of its answer: a second more than the
+    // call's time, and nobody knows whether it was done
+    for (service, fault) in [("runs", Fault::Mute), ("answers", Fault::Half)] {
+        stand.world().faults.push_back(fault);
+        let began = Instant::now();
+        late(refused(service, &config), true, began);
+        assert!(began.elapsed() >= Duration::from_millis(1300), "{:?}", began.elapsed());
+    }
+    // a read has left nothing
+    let read = stand.config(json!(READ), json!({"TIMEOUT_MS": 300, "READS": true}));
+    stand.world().faults.push_back(Fault::Mute);
+    late(refused("reads", &read), false, Instant::now());
+}
+
+#[test]
+fn the_wait_for_a_connection_counts_in_the_calls_time() {
+    let stand = Stand::new();
+    let config = stand.config(json!(WRITE), json!({"TIMEOUT_MS": 600, "CONNECTIONS_MAX": 1}));
+    let taken = pool::take(&key(&config, "counted"), 1, false, Instant::now() + Duration::from_secs(5)).unwrap();
+    let freed = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        drop(taken);
+    });
+    stand.world().login_ms = 400;
+    let failure = refused("counted", &config);
+    assert!(failure.timed_out && !failure.left, "{}", failure.error);
+    freed.join().unwrap();
+}
+
+#[test]
+fn the_server_is_given_what_is_left_of_the_time() {
+    let stand = Stand::new();
+    let config = stand.config(json!(WRITE), json!({"TIMEOUT_MS": 500}));
+    stand.world().describe_ms = 700;
+    let failure = refused("spent", &config);
+    assert!(failure.timed_out && !failure.left, "{}", failure.error);
+    assert_eq!(stand.runs(), 0);
+}
+
+#[test]
+fn a_fifth_call_waits_for_one_of_four_connections() {
+    let stand = Stand::new();
+    stand.world().run_ms = 300;
+    let config = stand.config(json!(WRITE), json!({}));
+    let began = Instant::now();
+    std::thread::scope(|scope| {
+        let calls: Vec<_> = (0..5).map(|_| scope.spawn(|| answered("fifth", &config).unwrap())).collect();
+        calls.into_iter().for_each(|call| drop(call.join().unwrap()));
+    });
+    assert!(began.elapsed() >= Duration::from_millis(600), "{:?}", began.elapsed());
+    assert_eq!(stand.world().opened, 4);
+}
+
+#[test]
+fn a_connection_is_kept_and_closed_when_it_is_idle() {
+    let stand = Stand::new();
+    let config = stand.config(json!(WRITE), json!({}));
+    answered("idle", &config).unwrap();
+    assert_eq!(pool::aged("idle", pool::IDLE - Duration::from_secs(1)), 1);
+    answered("idle", &config).unwrap();
+    assert_eq!(stand.world().opened, 1);
+    assert_eq!(pool::aged("idle", pool::IDLE), 0);
+    assert_eq!(stand.closed(1), 1);
+    answered("idle", &config).unwrap();
+    assert_eq!(stand.world().opened, 2);
+    // a changed password, a changed user: new ones
+    for (name, value) in [("PASSWORD", "another"), ("USERNAME", "else"), ("URL", "postgresql://127.0.0.1:1/play")] {
+        let mut changed = config.clone();
+        changed.0.insert(name.into(), value.into());
+        assert_ne!(key(&changed, "idle"), key(&config, "idle"), "{name}");
+    }
+    let mut changed = config.clone();
+    changed.0.insert("PASSWORD".into(), "another".into());
+    answered("idle", &changed).unwrap();
+    assert_eq!(stand.world().opened, 3);
+}
+
+#[test]
+fn a_connection_that_the_server_ended_is_not_used() {
+    let stand = Stand::new();
+    let config = stand.config(json!(WRITE), json!({}));
+    stand.world().faults.push_back(Fault::Leaves);
+    answered("ended", &config).unwrap();
+    assert_eq!(stand.closed(1), 1);
+    // it is looked at before it is used, and another is opened
+    answered("ended", &config).unwrap();
+    assert_eq!(stand.world().opened, 2);
+}
+
+#[test]
+fn a_failure_of_the_system_closes_the_connections_of_the_service() {
+    let stand = Stand::new();
+    let config = stand.config(json!(WRITE), json!({}));
+    let until = Instant::now() + Duration::from_secs(5);
+    // two connections, both idle
+    let held = pool::take(&key(&config, "down"), 4, false, until).unwrap();
+    answered("down", &config).unwrap();
+    drop(held);
+    std::thread::scope(|scope| {
+        stand.world().run_ms = 100;
+        let one = scope.spawn(|| answered("down", &config).unwrap());
+        answered("down", &config).unwrap();
+        one.join().unwrap();
+    });
+    stand.world().run_ms = 0;
+    assert_eq!(stand.counts(), (2, 0));
+    // an error of this message keeps them
+    stand.world().faults.push_back(Fault::Refused("23505"));
+    refused("down", &config);
+    assert_eq!(stand.counts(), (2, 0));
+    stand.world().faults.push_back(Fault::Refused("57P01"));
+    refused("down", &config);
+    assert_eq!(stand.closed(2), 2);
+    answered("down", &config).unwrap();
+    assert_eq!(stand.world().opened, 3);
+}
+
+#[test]
+fn a_description_that_is_out_of_date_is_made_again_once() {
+    let stand = Stand::new();
+    let config = stand.config(json!(WRITE), json!({}));
+    answered("stale", &config).unwrap();
+    // the column's type has changed
+    stand.world().parameter = 23;
+    stand.world().faults.push_back(Fault::Refused("42804"));
+    let answer = call("stale", &config, &args(json!({"name": "7"})), false).unwrap();
+    assert_eq!(answer["count"], 1);
+    assert_eq!(stand.runs(), 3);
+    // once: a second failure is the answer
+    stand.world().parameter = 25;
+    stand.world().faults.extend([Fault::Refused("22P02"), Fault::Refused("22P02")]);
+    assert_eq!(refused("stale", &config).code.as_deref(), Some("22P02"));
+    assert_eq!(stand.runs(), 5);
+    // a description that still holds: the call is not made again
+    stand.world().faults.push_back(Fault::Refused("22001"));
+    refused("stale", &config);
+    assert_eq!(stand.runs(), 6);
+    // another class of error says nothing of the description
+    stand.world().parameter = 23;
+    stand.world().faults.push_back(Fault::Refused("23505"));
+    refused("stale", &config);
+    assert_eq!(stand.runs(), 7);
+}
+
+#[test]
+fn a_value_that_the_former_type_could_not_take_is_described_again() {
+    let stand = Stand::new();
+    let config = stand.config(json!(WRITE), json!({}));
+    answered("retyped", &config).unwrap();
+    // text, then jsonb: a document is refused for the first and not the second
+    stand.world().parameter = 3802;
+    call("retyped", &config, &args(json!({"name": {"a": 1}})), false).unwrap();
+    assert_eq!(stand.runs(), 2);
+}
+
+#[test]
+fn the_call_of_an_approved_action_is_described_and_sent_once() {
+    let stand = Stand::new();
+    let config = stand.config(json!(WRITE), json!({}));
+    answered("acted", &config).unwrap();
+    stand.world().parameter = 23;
+    stand.world().faults.push_back(Fault::Refused("22P02"));
+    let failure = call("acted", &config, &named(), true).unwrap_err();
+    assert_eq!(failure.code.as_deref(), Some("22P02"));
+    assert_eq!(stand.runs(), 2);
+    let world = stand.world();
+    assert_eq!(world.opened, 2);
+    assert_eq!(world.said.last().unwrap().0, 1, "on a connection of its own");
+    drop(world);
+    // and that connection is not kept
+    assert_eq!(stand.closed(1), 1);
+}
+
+#[test]
+fn an_act_takes_the_place_of_an_idle_connection() {
+    let stand = Stand::new();
+    let config = stand.config(json!(WRITE), json!({"CONNECTIONS_MAX": 1, "TIMEOUT_MS": 2000}));
+    answered("full", &config).unwrap();
+    call("full", &config, &named(), true).unwrap();
+    assert_eq!(stand.closed(2), 2);
+}
+
+#[test]
+fn the_test_describes_and_runs_nothing() {
+    let stand = Stand::new();
+    let config = stand.config(json!([READ, "insert into t values ({o.id})"]), json!({}));
+    let said = probe("probed", &config).unwrap();
+    assert_eq!(
+        said,
+        "PostgreSQL 17.11, as play on play, without TLS; takes name (text), o.id (text); \
+         statement 1 gives id (int4), name (text); statement 2 gives no rows"
+    );
+    assert_eq!(stand.runs(), 0);
+}
+
+// ── a flow, through the engine ──
+
+/// A project whose service `orders` is on `stand`.
+fn project(stand: &Stand, name: &str, lines: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!("vejas-sql-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("services")).unwrap();
+    let file = format!(
+        "driver \"sql-rpc\"\nURL = \"postgres://127.0.0.1:{}/play\"\nUSERNAME = \"play\"\nTLS = false\n{lines}",
+        stand.port
+    );
+    std::fs::write(root.join("services").join("orders.vjs"), file).unwrap();
+    root
+}
+
+#[test]
+fn a_flow_reads_rows_and_catches_by_the_code() {
+    use crate::vjs::{parse, run, Engine};
+    let stand = Stand::new();
+    let root = project(&stand, "flow", &format!("SQL = \"{WRITE}\"\nWHEN_DOWN = \"dead-letter\"\n"));
+    let mut engine = Engine::live(root, "default".into());
+    let prog = parse(
+        "try:\n    o = invoke orders(name: event.name)\n    emit \"vx.ok\", {n: o.count}\ncatch e:\n    emit \"vx.no\", {code: e.code, status: e.status}\nend\n",
+    )
+    .unwrap();
+    let ctx = run(&prog, &json!({"name": "a"}), &mut engine).unwrap();
+    assert_eq!(ctx.emits, [("vx.ok".to_string(), json!({"n": 1}))]);
+    stand.world().faults.push_back(Fault::Refused("23505"));
+    let ctx = run(&prog, &json!({"name": "a"}), &mut engine).unwrap();
+    assert_eq!(ctx.emits, [("vx.no".to_string(), json!({"code": "23505", "status": null}))]);
+}
+
+#[test]
+fn a_check_of_a_flow_says_what_the_service_does_not_take() {
+    use crate::vjs::{parse, Engine};
+    let stand = Stand::new();
+    let root = project(&stand, "check", &format!("SQL = \"{READ}\"\n"));
+    let mut engine = Engine::shadow(root.clone(), "default".into());
+    let problems = |engine: &mut Engine, args: &str| {
+        engine.check_invokes(&parse(&format!("o = invoke orders({args})\n")).unwrap())
+    };
+    assert_eq!(problems(&mut engine, "name: event.n"), Vec::<String>::new());
+    assert_eq!(problems(&mut engine, "nom: event.n"), ["invoke orders: the argument nom appears nowhere in its SQL"]);
+    assert_eq!(problems(&mut engine, ""), ["invoke orders: its SQL names {name}, which is no argument of the call"]);
+    assert_eq!(engine.service_makes("orders").unwrap(), ["rows", "count"]);
+    // a run that is shown says so too, and calls nothing
+    let prog = parse("o = invoke orders(nom: 1)\n").unwrap();
+    let why = crate::vjs::run(&prog, &json!({}), &mut engine).err().unwrap();
+    assert!(why.contains("the argument nom appears nowhere in its SQL"), "{why}");
+    assert_eq!(stand.world().opened, 0);
+    // what the file itself says wrong is said at the check
+    std::fs::write(root.join("services").join("orders.vjs"), "driver \"sql-rpc\"\nURL = \"postgres://u@h/db\"\nUSERNAME = \"u\"\nSQL = \"select 1\"\n").unwrap();
+    let said = problems(&mut Engine::shadow(root, "default".into()), "");
+    assert!(said[0].starts_with("invoke orders: URL holds a user or a password"), "{said:?}");
+}
+
+#[test]
+fn a_manifest_alone_is_checked_and_reads_is_written_once() {
+    use crate::connectors::manifest::check_source;
+    use crate::tool_reach::reads_claim;
+    let file = |lines: &str| format!("driver \"sql-rpc\"\nURL = \"postgres://h/db\"\nUSERNAME = \"u\"\n{lines}\n");
+    assert_eq!(check_source(&file("SQL = \"select {a}\"")), Ok(()));
+    assert_eq!(check_source(&file("SQL = [\"select 1\", \"select '{a}'\"]")).unwrap_err(), "SQL, statement 2: between quotes this is a text, and not the value of a: write {a} without the quotes");
+    assert!(check_source(&file("SQL = \"set x = 1\"")).unwrap_err().starts_with("SQL: set: it would last"));
+    assert!(check_source(&file("")).unwrap_err().starts_with("SQL is needed"));
+    assert!(check_source(&file("SQL = \"select 1\"\nROWS_MAX = 0")).is_err());
+    assert!(check_source(&file("SQL = \"select 1\"\nHEADERS = {a: \"b\"}")).unwrap_err().contains("no setting of sql-rpc"));
+    let claim = |lines: &str| reads_claim(&crate::vjs::parse(&file(lines)).unwrap());
+    assert_eq!(claim("SQL = \"delete from t\"\nREADS = true"), Some(Ok(())));
+    assert_eq!(claim("SQL = \"select 1\""), None);
+    for lines in ["READS = \"true\"", "READS = 1 == 1"] {
+        assert!(claim(lines).unwrap().is_err(), "{lines}");
+    }
+}

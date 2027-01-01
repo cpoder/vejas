@@ -89,6 +89,7 @@ pub fn columns<S: AsRef<str>>(names: &[S]) -> Result<(), String> {
 
 /// The text that a parameter of type `oid` is given for `value`, None for
 /// NULL. A refusal calls the value `{value}`, and never shows it.
+#[cfg(test)]
 pub fn bound(oid: u32, value: &Value) -> Result<Option<String>, String> {
     bound_as(oid, value, "value")
 }
