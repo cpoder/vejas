@@ -185,6 +185,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   within a minute once a certificate was refused. An error of a system's
   certificate says what to do. See
   [certificates](https://vejas.dev/docs/concepts/connectors.html#certificates).
+- **A trace says why a message was tried again.** The hop of a message that
+  passed after a try that failed, or after a hold, has the error of the last
+  try that failed in `vejas.hold.last_error`, beside `vejas.hold.tries`.
 
 ### Changed
 
