@@ -32,8 +32,8 @@ runtime that is asked to stop hands its work over, and `cluster forget` on
 another machine takes the name out of the servers' count. A machine that
 replaces a lost one gets a name of its own, and the servers forget the lost
 one, so that the two never have one name. When fewer than a majority are left,
-nothing can be counted nor forgotten. `cluster status` says who is there, what
-waits and what to do.
+nothing can be counted nor forgotten, and the lost ones come again, empty, under
+their own names. `cluster status` says who is there, what waits and what to do.
 
 ## Context
 
