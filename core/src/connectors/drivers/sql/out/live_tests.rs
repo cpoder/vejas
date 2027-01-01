@@ -373,6 +373,31 @@ fn with_once_a_message_of_any_name_is_written_once() {
     }
 }
 
+/// The table keeps no name any more, and the sink runs: no message is said to be
+/// written, nor lost.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn with_once_a_trigger_that_comes_while_the_sink_runs_holds_it() {
+    let mut db = Db::new("out_kept_out");
+    let ctx = once(&mut db, "kept_out", &json!("insert into $s.t values ({id}, 'a')"));
+    let sink = Sink::of(&ctx).unwrap();
+    sink.start().unwrap();
+    let bodies: Vec<String> = (1..=6).map(|id| json!({"id": id}).to_string()).collect();
+    let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
+    assert_eq!(passed(write(&sink, &bodies[..2])), 2);
+    db.sql("create function $s.none() returns trigger language plpgsql as 'begin return null; end'");
+    db.sql("create trigger none before insert on $s.done for each row execute function $s.none()");
+    let why = format!("ONCE: {}.done: a rule or a trigger keeps a name out of it", db.schema);
+    let answer = write(&sink, &bodies[2..]);
+    assert!(matches!(&answer, Err(Failed::Down { why: said, .. }) if said.starts_with(&why)), "{answer:?}");
+    // those whose rows are there are settled, and nothing is written
+    assert_eq!(passed(write(&sink, &bodies)), 2);
+    assert_eq!(db.sql("select count(*) from $s.t")[0][0].as_deref(), Some("2"));
+    db.sql("drop trigger none on $s.done");
+    assert_eq!(passed(write(&sink, &bodies[2..])), 4);
+    assert_eq!(db.sql("select count(*), count(distinct message) from $s.done"), [[Some("6".to_string()), Some("6".into())]]);
+}
+
 /// Before the first message, and in the test of the unit.
 #[test]
 #[ignore = "needs VEJAS_TEST_POSTGRES"]

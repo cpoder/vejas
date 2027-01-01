@@ -13,6 +13,7 @@
 //! whose messages came again because nobody heard that it was committed.
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -125,6 +126,10 @@ pub(crate) fn parts_of(sql: &Value) -> Option<Carries> {
     statements(sql).ok().map(|(statements, _)| parts(&statements))
 }
 
+/// What the table of `ONCE` does, where the insert of a name that it has not
+/// writes no row.
+const KEPT_OUT: &str = "a rule or a trigger keeps a name out of it, and each message would be taken for one that is written";
+
 /// The table of `ONCE`.
 struct Once {
     table: String,
@@ -132,6 +137,9 @@ struct Once {
     /// one that it has. It names the key, so that a row that another key
     /// refuses is an error.
     insert: Statement,
+    /// Of these names, those that the table has: an insert that writes no row
+    /// says so of a name that is there, and of one that is kept out.
+    held: Statement,
 }
 
 impl Once {
@@ -141,7 +149,12 @@ impl Once {
             return Err("ONCE is the name of a table, vejas_done or schema.vejas_done, of letters, digits and _".into());
         }
         let insert = "(unit, message) values ({unit}, {message}) on conflict (unit, message) do nothing";
-        Ok(Once { table: table.into(), insert: Statement::read(&format!("insert into {table} {insert}"), false)? })
+        let held = "where unit = {unit} and message = any({messages}::text[])";
+        Ok(Once {
+            table: table.into(),
+            insert: Statement::read(&format!("insert into {table} {insert}"), false)?,
+            held: Statement::read(&format!("select message from {table} {held}"), false)?,
+        })
     }
 
     /// The values of its insert, for the message `message` of `unit`.
@@ -258,16 +271,19 @@ impl Sink<'_> {
     }
 
     /// Whether the table of `ONCE` takes a name once: a first insert of one
-    /// that no message has writes its row, and a second one finds it.
+    /// that no message has writes its row, which is read, and a second one
+    /// finds it.
     fn tried(&self, once: &Once, session: &mut Session, time: Time) -> Result<(), String> {
-        let values = Once::values(self.ctx.service(), "");
+        let (values, names) = (Once::values(self.ctx.service(), ""), [json!(self.ctx.service()), json!([""])]);
         let insert = |least| Given { statement: &once.insert, values: &values, body: &[], least };
+        let held = Given { statement: &once.held, values: &names, body: &[], least: 0 };
         // an insert of one row never writes two: the transaction is undone
-        let asked = Asked { work: vec![insert(1), insert(2)], reads: false, rows_max: None };
+        let asked = Asked { work: vec![insert(1), held, insert(2)], reads: false, rows_max: None };
         let done = transaction::run(session, &asked, time).map_err(|error| once.why(&error))?;
         let why = match done.iter().map(|done| done.count).collect::<Vec<_>>()[..] {
-            [Some(1), Some(0)] => return Ok(()),
-            [Some(0), ..] => "a rule or a trigger keeps a name out of it, and each message would be taken for one that is written",
+            [Some(1), Some(1), Some(0)] => return Ok(()),
+            [Some(0), ..] => KEPT_OUT,
+            [_, Some(0), _] => "the name that was written there is not found in it, and a message that is written would hold the sink",
             _ => "it takes one name twice, and a message that comes again would be written again",
         };
         Err(format!("ONCE: {}: {why}", once.table))
@@ -326,18 +342,19 @@ impl Sink<'_> {
             let (time, all, began) = (self.time(), messages.len(), Instant::now());
             let error = match self.transaction(&messages, time)? {
                 Ok(done) => {
+                    if all == self.width.get() && began.elapsed() < time.whole / 4 {
+                        self.width.set(self.most().min(all * 2));
+                    }
                     let known = self.known(&done, all);
-                    match known.iter().position(|known| *known) {
-                        None => {
-                            if all == self.width.get() && began.elapsed() < time.whole / 4 {
-                                self.width.set(self.most().min(all * 2));
-                            }
-                            return Ok(self.passed(&done, all));
-                        }
+                    match (known.iter().position(|known| *known), &self.once) {
                         // all those that are written already are settled at once
-                        Some(0) => return Ok(self.already(known.iter().take_while(|known| **known).count())),
+                        (Some(0), Some(once)) => {
+                            let count = known.iter().take_while(|known| **known).count();
+                            return self.already(once, &messages[..count]);
+                        }
                         // the transaction was undone: those before are new
-                        Some(new) => messages.truncate(new),
+                        (Some(new @ 1..), _) => messages.truncate(new),
+                        _ => return Ok(self.passed(&done, all)),
                     }
                     continue;
                 }
@@ -361,15 +378,22 @@ impl Sink<'_> {
         }
     }
 
-    /// One transaction that writes `messages`: what its statements did, or why
-    /// nothing is written. The outer error is that of a connection that could
-    /// not be made.
-    fn transaction(&self, messages: &[Read], time: Time) -> Result<Result<Vec<Done>, client::Error>, Failed> {
+    /// The transaction `asked`, on the connection that is kept or on a new one:
+    /// what its statements did, or why nothing is written. The outer error is
+    /// that of a connection that could not be made.
+    fn made(&self, asked: &Asked, time: Time) -> Result<Result<Vec<Done>, client::Error>, Failed> {
         let (slot, kept) = pool::take(&self.key, 1, false, time.end).ok_or_else(|| Failed::down("its connection was not given back in time"))?;
         let fresh = || {
             let place = self.place().map_err(|why| own(client::Kind::Down, why));
             place.and_then(|place| transaction::session(&place, &self.key, time.end)).map_err(|error| self.failed(error, None, None))
         };
+        let (session, done) = transaction::made(kept, fresh, asked, time)?;
+        transaction::put_back(slot, session, &self.key, &done, true);
+        Ok(done)
+    }
+
+    /// One transaction that writes `messages` ([`Sink::made`]).
+    fn transaction(&self, messages: &[Read], time: Time) -> Result<Result<Vec<Done>, client::Error>, Failed> {
         let part = |part: Range<usize>| {
             messages.iter().flat_map(move |message| {
                 let each = self.statements[part.clone()].iter().zip(&message.values[part.clone()]);
@@ -384,10 +408,7 @@ impl Sink<'_> {
             messages.iter().map(|message| Given { statement: &once.insert, values: &message.once, body: &[], least: 1 })
         });
         let work = part(0..self.isolating).chain(names).chain(part(self.isolating..self.statements.len()));
-        let asked = Asked { work: work.collect(), reads: false, rows_max: None };
-        let (session, done) = transaction::made(kept, fresh, &asked, time)?;
-        transaction::put_back(slot, session, &self.key, &done, true);
-        Ok(done)
+        self.made(&Asked { work: work.collect(), reads: false, rows_max: None }, time)
     }
 
     /// The inserts of `ONCE` in a transaction of `all` messages.
@@ -415,10 +436,22 @@ impl Sink<'_> {
         names.map(|name| name.count == Some(0)).collect()
     }
 
-    /// What is told of `count` messages that were written before.
-    fn already(&self, count: usize) -> Passed {
-        let said = self.once.as_ref().map(|once| format!("already written ({})", once.table));
-        Passed { first: said.clone(), behind: vec![said; count - 1], already: true }
+    /// What is told of `messages`, whose names their inserts did not write:
+    /// they were written before, up to one whose name the table has not.
+    fn already(&self, once: &Once, messages: &[Read]) -> Result<Passed, Failed> {
+        let names: Vec<&Value> = messages.iter().map(|message| &message.once[1]).collect();
+        let values = [json!(self.ctx.service()), json!(names)];
+        let work = vec![Given { statement: &once.held, values: &values, body: &[], least: 0 }];
+        let asked = Asked { work, reads: true, rows_max: Some(names.len() as u32) };
+        let done = self.made(&asked, self.time())?.map_err(|error| Failed::down(once.why(&error)))?;
+        let held: HashSet<&str> = done.iter().flat_map(|done| &done.rows).flatten().filter_map(Option::as_deref).collect();
+        match names.iter().take_while(|name| name.as_str().is_some_and(|name| held.contains(name))).count() {
+            0 => Err(Failed::down(format!("ONCE: {}: {KEPT_OUT}", once.table))),
+            count => {
+                let said = Some(format!("already written ({})", once.table));
+                Ok(Passed { first: said.clone(), behind: vec![said; count - 1], already: true })
+            }
+        }
     }
 
     /// What is told of the `all` messages that were written: the rows that each

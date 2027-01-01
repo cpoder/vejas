@@ -90,11 +90,20 @@ impl Base {
 
     fn describes(&self, out: &mut Vec<u8>, text: &str) {
         let count = (1..20).take_while(|n| text.contains(&format!("${n}"))).count();
-        let takes = self.takes.iter().find(|(part, _)| text.contains(**part)).map_or(vec![25; count], |(_, types)| types.clone());
+        // the names that the table of `ONCE` is asked for are a list
+        let texts = if text.contains("any($2") { vec![25, 1009] } else { vec![25; count] };
+        let takes = self.takes.iter().find(|(part, _)| text.contains(**part)).map_or(texts, |(_, types)| types.clone());
         let mut types = (count as u16).to_be_bytes().to_vec();
         takes.iter().for_each(|oid| types.extend_from_slice(&oid.to_be_bytes()));
         message(out, b't', &types);
-        columns_message(out, if text.contains("returning") { &[("n", 23), ("n", 23)] } else { &[] });
+        columns_message(
+            out,
+            match text {
+                _ if text.contains("returning") => &[("n", 23), ("n", 23)],
+                _ if text.contains("select message") => &[("message", 25)],
+                _ => &[],
+            },
+        );
     }
 }
 
@@ -113,7 +122,7 @@ fn serve(base: &Mutex<Base>, socket: &mut TcpStream) {
     let mut names = HashSet::<String>::new();
     let (mut statement, mut bound, mut stop, mut run) = (String::new(), Vec::new(), u64::MAX, false);
     // after an error, what comes before the next Sync is passed over
-    let mut skips = false;
+    let (mut skips, mut read_only) = (false, false);
     let mut out = Vec::new();
     let end = |ids: &mut Vec<String>, how| base.lock().unwrap().tried.push((std::mem::take(ids), how));
     while let Some(Said(kind, body)) = said(socket) {
@@ -144,6 +153,9 @@ fn serve(base: &Mutex<Base>, socket: &mut TcpStream) {
                 if let Some(tag) = tag_of(&statement) {
                     match statement.as_str() {
                         "begin" => state = b'T',
+                        // it is in one pipeline with its commit
+                        "begin read only" => read_only = true,
+                        "commit" if std::mem::take(&mut read_only) => {}
                         "rollback" => {
                             (names, at_commit) = Default::default();
                             end(&mut ids, "undone");
@@ -176,7 +188,10 @@ fn serve(base: &Mutex<Base>, socket: &mut TcpStream) {
                     ids.push(format!("<{name}>"));
                     let new = match base.once_does {
                         "takes none" => false,
-                        "takes it twice" => true,
+                        "takes it twice" => {
+                            names.insert(name);
+                            true
+                        }
                         "" => !base.once.contains(&name) && names.insert(name),
                         "gone" => return,
                         code => {
@@ -186,6 +201,14 @@ fn serve(base: &Mutex<Base>, socket: &mut TcpStream) {
                         }
                     };
                     message(&mut out, b'C', if new { b"INSERT 0 1\0" } else { b"INSERT 0 0\0" });
+                    continue;
+                }
+                if statement.starts_with("select message from once") {
+                    let (names_here, names, base) = (names.clone(), shown(1), base.lock().unwrap());
+                    let asked: Vec<&str> = names.trim_matches(['{', '}']).split(',').map(|name| name.trim_matches('"')).collect();
+                    let held: Vec<&String> = base.once.iter().chain(&names_here).filter(|name| asked.contains(&name.as_str())).collect();
+                    held.iter().for_each(|name| row_message(&mut out, &[Some(name.as_str())]));
+                    message(&mut out, b'C', format!("SELECT {}\0", held.len()).as_bytes());
                     continue;
                 }
                 ids.push(shown(0));
@@ -699,6 +722,24 @@ fn with_once_its_table_is_tried_before_the_first_message_and_nothing_is_kept() {
         assert_eq!(SqlOut.probe(&ctx).unwrap_err(), why);
         assert_eq!(Sink::of(&once(&stand, "once_no_key")).unwrap().start().unwrap_err(), why);
     }
+}
+
+/// The insert of a name that is kept out of the table writes nothing, as that of
+/// one that is there. Only its row says that a message is written.
+#[test]
+fn with_once_a_name_that_is_kept_out_while_the_sink_runs_holds_its_message() {
+    let stand = Stand::new();
+    let ctx = once(&stand, "once_kept_out");
+    let sink = Sink::of(&ctx).unwrap();
+    sink.start().unwrap();
+    assert_eq!(passed(given(&sink, 1, &["", ""])), 2);
+    stand.base().once_does = "takes none";
+    let why = "ONCE: once: a rule or a trigger keeps a name out of it, and each message would be taken for one that is written";
+    assert_eq!(given(&sink, 3, &["", ""]), Err(Failed::down(why)));
+    assert_eq!(given(&sink, 1, &["", "", ""]), already(2), "up to the first that is not there");
+    stand.base().once_does = "";
+    assert_eq!(passed(given(&sink, 3, &["", ""])), 2);
+    assert_eq!(stand.base().written, ["1", "2", "3", "4"]);
 }
 
 #[test]
