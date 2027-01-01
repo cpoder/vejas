@@ -1,9 +1,9 @@
 # Three machines
 
-Three machines that each run a NATS server and a runtime go on when one of them
-is lost, its disk included. What was stored is still there, the two others take
-over the work, and a new machine takes the place of the lost one with one command
-on each side.
+Three machines that each run a NATS server, the bus, and a runtime go on when one
+of them is lost, its disk included. What the bus stored is still there, the two
+others take over the work, and a new machine takes the place of the lost one with
+one command on each side.
 
 `vejas-runtime cluster` writes the folder that starts each machine, and starts
 nothing by itself. This page goes in the order of the work. The
@@ -45,7 +45,7 @@ docker compose run --rm cluster status
 ```
 
 `status` says that one machine of three is there. Nothing is stored before the
-third one is: every stream is made with three copies.
+third one is: every stream, which is where the bus stores, has three copies.
 
 ## The second and the third
 
@@ -66,7 +66,8 @@ docker compose up -d
 ```
 
 `invite` ends once the new machine is in the cluster and its runtime is ready.
-Then invite the third one in the same way. `status` ends with 0 when all is well:
+Then invite the third one in the same way. `status` exits with code 0 when all
+is well:
 
 ```
 3 machines, all up. 3 streams with three copies, all current.
@@ -92,20 +93,21 @@ those that answer 200. With Caddy, for the runtime's port:
 ```
 
 The name that clients ask for goes in `VEJAS_HOSTS`, in the `vejas.env` of each
-machine. A proxy on a single machine is lost with it: take the load balancer of your
-provider, or two proxies that share an address.
+machine ([change a setting](#change-a-setting-or-the-version)). A proxy on a
+single machine is lost with it: take the load balancer of your provider, or two
+proxies that share an address.
 [Behind a load balancer](clustering.md#behind-a-load-balancer) has the details.
 
 ## Change a flow
 
 The files of `workspace/` are on each machine, and a runtime in a cluster does not
 write them. To change one, bring the same files to the three machines, with `git
-pull` or `rsync`, then tell each runtime:
+pull` or `rsync`, then tell each runtime, from the folder of one machine:
 
 ```sh
-. ./vejas.env
+token=$(sed -n 's/^VEJAS_TOKEN=//p' vejas.env | tail -n 1)
 for m in 10.0.0.1 10.0.0.2 10.0.0.3; do
-  curl -fsS -X POST -H "Authorization: Bearer $VEJAS_TOKEN" "http://$m:8686/reload"
+  curl -fsS -X POST -H "Authorization: Bearer $token" "http://$m:8686/reload"
 done
 ```
 
@@ -128,11 +130,12 @@ before you change the version.
 
 ## When a machine stops
 
-The two others go on: [what it costs](clustering.md#a-bus-of-three-servers) is
-about ten seconds, half a minute when the machine vanishes. `status` says which one
-is gone, and what to do there. Started again, it takes what it missed from the
-others. Until then, and until `status` says that every copy is current, a second
-machine that stops makes everything wait.
+The two others go on, after a pause of
+[about ten seconds](clustering.md#a-bus-of-three-servers), half a minute when the
+machine vanishes. `status` says which one is gone, and what to do there. Started
+again, it takes what it missed from the others. Until then, and until `status`
+says that every copy is current, a second machine that stops makes everything
+wait.
 
 ## When a machine is lost for good
 
@@ -209,14 +212,15 @@ the detects, what `seen` remembers, the dead letters, the versions and the audit
    ```
 
    Each stream of the cluster gives way to yours. The cluster made them when it
-   started, with an empty `workspace/`, and nothing has gone through them: that is
-   so now only. `nats stream rm` deletes what a stream holds, so never run this on a
-   cluster that has served.
-7. Copy `flows/`, `connectors/`, `services/`, `packages/` and `detects/` into the
-   `workspace/` of each of the three, as they are on the former machine: what the
-   panel changed is in them. A secrets file goes there too, with
-   `VEJAS_SECRETS_FILE=workspace/secrets.json` in `vejas.env`.
-8. Start the three, then give your callers the new address:
+   started, with an empty `workspace/`, and nothing has gone through them, which is
+   true at this point only. `nats stream rm` deletes what a stream holds, so never
+   run this on a cluster that has served.
+7. Copy `flows/`, `connectors/`, `services/`, `packages/`, `detects/` and what else
+   your flows read into the `workspace/` of each of the three, as they are on the
+   former machine: what the panel changed is in them. A secrets file goes there
+   too, with `VEJAS_SECRETS_FILE=workspace/secrets.json` in each `vejas.env`.
+8. Start each of the three, check with `status`, then give your callers the new
+   address:
 
    ```sh
    docker compose up -d
@@ -226,8 +230,8 @@ the detects, what `seen` remembers, the dead letters, the versions and the audit
    sources a second time. Remove `backup/` once the cluster does its work.
 
 The former machine can be the third one. Build the cluster with two others, and
-after step 4 run `docker compose down` on it, then invite it in an empty folder of
-its own. Then go on with step 5.
+after step 4 run `docker compose down` on it, then invite it, into an empty
+folder. Then go on with step 5.
 
 ## What it does not protect from
 
