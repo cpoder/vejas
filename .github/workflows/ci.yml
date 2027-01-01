@@ -248,6 +248,9 @@ jobs:
       - name: What an exec source says of its lines at a stop, against a real server
         run: "cargo test --manifest-path core/Cargo.toml connectors::drivers::exec::tests -- --ignored"
 
+      - name: A take and a write of a file, each test on a bus of its own (ADR-0056)
+        run: "cargo test --manifest-path core/Cargo.toml drivers::file_ -- --ignored"
+
       - name: The vendored tiny_http's own tests (third_party/tiny_http/README.md)
         run: cargo test --lib --manifest-path third_party/tiny_http/Cargo.toml
 
@@ -311,6 +314,9 @@ jobs:
 
       - name: The Salesforce connector against a stand-in of the Bulk API 2.0 (e2e/salesforce.sh)
         run: e2e/salesforce.sh
+
+      - name: Files are taken and written as the guide says (e2e/files.sh)
+        run: e2e/files.sh
 
       # Every script in the repo — bundled flows/services/connectors AND every
       # example (.vjs and .vjs.example, nested dirs included) — must parse.
