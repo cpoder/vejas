@@ -115,6 +115,75 @@ same content means that the message is done.
   read.
 - Subfolders, and links, which are not followed: whoever writes in the folder
   would have the runtime read with its own rights.
-- SFTP and other servers. The two connectors go to their folder through one
-  small set of operations, which a server can implement.
+- FTP and other servers than those of the amendment below. The two connectors
+  go to their folder through one small set of operations, which a server can
+  implement.
 - Appending to a file, and a file larger than a message of the bus.
+
+## Amendment (2027-01-01): a folder on an SFTP server
+
+**`URL = "sftp://host/in"` is a folder on a server. The runtime speaks the file
+protocol itself, SFTP version 3, over the pipes of the system's `ssh`, which
+does the connection, the login and all the cryptography.**
+
+The protocol is small, fifteen requests and six kinds of answer, and a client
+of it here knows what each failure means for a take or a write. The command
+`sftp` answers with sentences for people. A library that speaks SSH brings its
+own cryptography with it, which would have to be followed and released for each
+of its defects. `ssh` is kept up to date by the distribution of the machine or
+of the image, where it takes 3.1 MB.
+
+### What the protocol does not say
+
+Everything above holds on a server, but for what it cannot say:
+
+- **Times are whole seconds, and a file has neither a number nor a time of its
+  last change.** So the digest of the content goes into the id of the message:
+  two files of one name, one size and one second are two messages when they
+  differ. A file that is written again during its own take, with the same size
+  in the same second, counts as the one that was published.
+- **No operation gives a name only when it is free, on every server.** The name
+  is looked at, then given. Where the server has OpenSSH's own operation, a file
+  that `file-out` replaces is replaced in one step. Elsewhere the name is
+  without a file for a moment.
+- **The server does not say which disk a folder is on.** That `done` and
+  `failed` are on another one is known by the first move that is refused: that
+  file is published, is not put away, and holds back the next ones.
+
+A session that is lost is an error, never an empty folder. It ends the turn,
+and the next one begins with the record, as after a stop.
+
+### The login
+
+**The key of the server is given, and no other is ever taken.** `HOST_KEY` is
+needed. Without it, the connector test says which keys the server shows, with
+the SHA256 by which a person compares them with what the server's owner gives.
+Nothing is trusted because it came first.
+
+**No secret is in an argument, in a variable or in a file of a folder.** `ssh`
+takes a private key and the keys of servers from files, and a password from a
+program that it starts. Those files are in memory and have no name; the password
+is in a pipe, and is read from it once. A process that only waits holds the
+three, and `ssh` opens them by its entry in `/proc`. The runtime cannot hold
+them itself: its own entry is closed to the other programs of its user. The
+program that `ssh` asks for the password is the runtime's own, which then
+prints what the pipe has and ends. The process that waits is killed at the
+first answer of the server, and ends by itself when the runtime is killed
+before. This needs Linux, and OpenSSH 8.4.
+
+Nothing of the configuration of `ssh` on the machine is read, its keys and
+its agent neither: what a connector does is in its manifest.
+
+### Its price
+
+- One session does one thing after the other. A file takes seven exchanges with
+  the server to be taken and four to be written, so the distance counts more
+  than the line: with 50 ms an exchange, 159 files of 1 KB a minute are taken
+  and 267 written.
+- `file-poll` logs in at each of its turns, and `file-out` when a message comes
+  after a minute without any. An idle session would be one more thing that is
+  lost in silence.
+
+Left out: several sessions at once, a jump host, compression, a login with a
+second question, as a one-time code is, and the algorithms that OpenSSH no
+longer offers by itself.

@@ -26,6 +26,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   reader of the folder never sees half written. A file that has waited ten
   minutes to be taken is said, with the reason. See the guide "Files in a
   folder".
+- **Files on an SFTP server**: `URL = "sftp://files.example.com/in"` in
+  `file-poll` and `file-out`, with a password or a key, and always with the key
+  of the server, which the connector test shows. It goes through the system's
+  `ssh`, which the image now has. See the guide's section "On an SFTP server".
 - **A PostgreSQL database from a flow** (ADR-0055). A service that declares
   `driver "sql-rpc"` runs the statements written in it, in one transaction, and
   a flow calls it with `invoke`: each `{name}` is bound as a value, and
