@@ -248,6 +248,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   start**, for flows, sinks and rules without state. The consumer of the former
   name says which unit goes on from it before the new one is made, so a file
   given its first name back goes on where the other name stopped.
+- **A password of the bus may hold any character.** The user, the password and the
+  token of `NATS_URL` are read as a URL writes them: `p@ss` is given as
+  `p%40ss`, and the `=` that ends a base64 may stand as it is. A password that
+  holds a `%` before two hexadecimal digits is now written with `%25`.
 - A replayed letter is deleted without the server writing over it first, and a
   replay of many letters is far quicker. A letter discarded one by one is
   still written over.

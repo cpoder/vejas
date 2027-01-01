@@ -8,7 +8,7 @@ directory is a complete system.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `NATS_URL` | `nats://127.0.0.1:4222` | The bus. The only infrastructure dependency (ADR-0002). |
+| `NATS_URL` | `nats://127.0.0.1:4222` | The bus. The only infrastructure dependency (ADR-0002). A user and a password, or a token, stand in it as in any URL: `nats://user:password@host:4222`, `nats://token@host:4222`, where `@` is written `%40`, `/` is `%2F`, `,` is `%2C` and `%` is `%25`. |
 | `VEJAS_ROOT` | `.` | Root directory: `flows/`, `connectors/`, `services/`, `packages/`, `tests/vjs/`. |
 | `VEJAS_LOG_FORMAT` | `text` | `json` writes each line of the runtime's log as one JSON object, with its `time`, its `unit` and its `message` ([the log](../guides/observability.md#the-log)). Any other value than `text` or `json`, an empty one included, stops the start. The commands (`check`, `vjs-run`…) and the standalone bridges write text. |
 | `VEJAS_HTTP_ADDR` | `127.0.0.1:8686` (the image sets `0.0.0.0:8686`) | Panel + HTTP API + `/mcp` listen address. Past loopback with no `VEJAS_TOKEN`, the runtime warns at boot. An address that another process holds, or that is not there yet, is tried again every second; one that cannot be listened on at all stops the start. |
