@@ -287,6 +287,9 @@ jobs:
         run: docker run --rm --network none vejas:ci vejas-runtime check
       - name: The protected deployment of examples/protected holds, on this image
         run: VEJAS_IMAGE=vejas:ci e2e/protected.sh
+      - name: The commands of the guide "Three machines" hold, on this image (ADR-0046)
+        timeout-minutes: 10
+        run: VEJAS_IMAGE=vejas:ci e2e/three-machines.sh
 
   # A detect unit's engine, or a flow's run, panics where the test says, on
   # a build with the test-faults feature, which no release build and no

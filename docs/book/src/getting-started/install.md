@@ -55,6 +55,9 @@ What the bus keeps is in the volume `bus`: `docker compose down` leaves it, and
 The panel is at <http://localhost:8686>. The webhook entry listens on
 `:8787` — `POST /ingest/<subject>` publishes the JSON body on the bus.
 
+For three machines that go on when one of them is lost, see
+[Three machines](../guides/three-machines.md).
+
 ## From source
 
 ```bash
