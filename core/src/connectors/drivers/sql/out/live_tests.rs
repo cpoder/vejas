@@ -445,6 +445,13 @@ fn what_a_message_sets_is_not_seen_by_the_next_one() {
         assert_eq!(all(&Sink::of(&ctx).unwrap(), &[r#"{"id": 1}"#, r#"{"id": 2}"#, r#"{"id": 3}"#]), []);
         assert_eq!(column(db.sql("select tenant from $s.log where tenant <> ''")), Vec::<String>::new(), "{sets}");
     }
+    // nor the rows of a table that is of the transaction, which functions fill and read
+    db.sql("create function $s.fill(id int) returns void language plpgsql as 'begin insert into lines values (id); end'");
+    db.sql("create function $s.pour() returns void language plpgsql as 'begin insert into $s.log (id, tenant) select l.id, ''line'' from lines l; end'");
+    let lines = json!(["create temp table if not exists lines (id int) on commit drop", "select $s.fill({id})", "select $s.pour()"]);
+    let ctx = unit(&db, "temporary", lines, json!({}));
+    assert_eq!(all(&Sink::of(&ctx).unwrap(), &[r#"{"id": 1}"#, r#"{"id": 2}"#, r#"{"id": 3}"#]), []);
+    assert_eq!(column(db.sql("select id from $s.log where tenant = 'line' order by at")), ["1", "2", "3"]);
 }
 
 /// The schema of a function, or the database itself, is away for a while: the

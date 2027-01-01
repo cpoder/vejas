@@ -914,6 +914,7 @@ fn a_message_sees_nothing_of_what_another_one_sets() {
         (json!([WRITE, "select set_config('app.tenant', {does?}, true)"]), true),
         // it may set nothing for one of them
         (json!(["select SET_CONFIG('app.tenant', {does}, true) where {does?} is not null", WRITE]), true),
+        (json!(["create temp table if not exists x (id int) on commit drop", "insert into x values ({id})", WRITE]), true),
         (json!(["set local role writer", "set constraints all deferred", WRITE]), false),
         (json!([WRITE, "insert into u values ({id})"]), false),
     ]

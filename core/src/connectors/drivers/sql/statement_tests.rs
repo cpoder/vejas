@@ -137,6 +137,14 @@ fn a_command_that_a_call_cannot_hold_is_refused_by_its_first_word() {
         assert_eq!(refused(sql), format!("{first}: {why}"), "{sql}");
     }
     for sql in [
+        "create temp table x (id int)", "CREATE TEMPORARY TABLE IF NOT EXISTS x AS select 1", "create local temp table x (id int)",
+        "create temp view x as select 1", "create temp table x (id int) on commit delete rows",
+    ] {
+        let why = "it would last for the calls that come after on the same connection: end it with on commit drop";
+        assert_eq!(refused(sql), format!("a temporary table: {why}"), "{sql}");
+    }
+    for sql in [
+        "create temp table x (id int) on commit drop", "create temporary table x ON  COMMIT\n DROP as select 1", "create table x (id int)",
         "set local x = 1", "set /* a */ LOCAL x = 1", "set transaction isolation level serializable",
         "set constraints all deferred", "update t set a = 1", "(select 1)", "with a as (select 1) select * from a",
         "lock table t", "select 'commit'", "insert into copy values (1)",

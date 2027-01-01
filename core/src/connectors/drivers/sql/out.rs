@@ -243,11 +243,11 @@ impl Sink<'_> {
         let key = transaction::key(config, &ctx.name);
         let once = config.str("ONCE").as_deref().map(Once::of).transpose()?;
         let isolating = statements.iter().take_while(|one| one.isolates()).count();
-        // What a statement sets lasts to the end of its transaction, and no
-        // message is to see what another one set. The constants that each
-        // message sets first are set again before its other statements.
+        // What a statement sets or makes lasts to the end of its transaction,
+        // and no message is to see what another one left. The constants that
+        // each message sets first are set again before its other statements.
         let set_first = statements.iter().take_while(|one| one.sets()).count();
-        let alone = isolating > 0 || statements.iter().skip(set_first).any(Statement::sets) || statements.iter().any(Statement::may_set);
+        let alone = isolating > 0 || statements.iter().skip(set_first).any(Statement::sets) || statements.iter().any(Statement::leaves);
         let sink = Sink { ctx, database, statements, list, isolating, alone, once, field, sends, key, width: Cell::new(0) };
         sink.width.set(sink.most());
         Ok(sink)

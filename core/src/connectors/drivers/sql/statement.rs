@@ -247,13 +247,17 @@ fn refused_command(sql: &str, sink: bool) -> Result<(), String> {
         true => ("the sink opens the transaction of its messages, and ends it", "messages"),
         false => ("one call is one transaction, which the service opens and ends", "calls"),
     };
-    let lasts = || Err(format!("{first}: it would last for the {those} that come after on the same connection: write set local"));
+    let lasts = |what: &str, write: &str| Err(format!("{what}: it would last for the {those} that come after on the same connection: {write}"));
     match first.as_str() {
         "begin" | "start" | "commit" | "end" | "rollback" | "abort" | "savepoint" | "release" | "prepare" | "execute"
         | "deallocate" | "declare" | "fetch" | "move" | "close" => Err(format!("{first}: {one}")),
         "copy" => Err("copy is not carried: use insert … select from jsonb_to_recordset({lines}::jsonb)".into()),
-        "listen" | "unlisten" | "discard" | "reset" => lasts(),
-        "set" if !matches!(words.next().as_deref(), Some("local" | "transaction" | "constraints")) => lasts(),
+        "listen" | "unlisten" | "discard" | "reset" => lasts(&first, "write set local"),
+        "set" if !matches!(words.next().as_deref(), Some("local" | "transaction" | "constraints")) => lasts("set", "write set local"),
+        "create" if words.take(2).any(|word| word == "temp" || word == "temporary") => {
+            let text = sql.to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+            if text.contains("on commit drop") { Ok(()) } else { lasts("a temporary table", "end it with on commit drop") }
+        }
         _ => Ok(()),
     }
 }
@@ -288,10 +292,12 @@ impl Statement {
         words(&self.text).next().is_some_and(|first| first == "set")
     }
 
-    /// Whether it may set a value for its transaction, by the function that
-    /// does. What a function of the database sets cannot be seen here.
-    pub fn may_set(&self) -> bool {
-        self.text.to_ascii_lowercase().contains("set_config")
+    /// Whether it may leave something of its own for the rest of its
+    /// transaction: a table that it makes, or a value that it sets by the
+    /// function that does. What a function of the database does of that cannot
+    /// be seen here.
+    pub fn leaves(&self) -> bool {
+        words(&self.text).next().is_some_and(|first| first == "create") || self.text.to_ascii_lowercase().contains("set_config")
     }
 
     /// Read the SQL of a manifest. With `envelope`, a sink's, `{@body}`,
