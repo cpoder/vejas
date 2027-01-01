@@ -159,6 +159,25 @@ ends 0 '=emit vx.out {"o":{"@id":"A-1","line":[{"qty":2}]}}' "" vjs-run flows/xm
 ends 1 "" 'line 3: read_xml: line 2, `o.line.qty`: a text of 3 characters is not a whole number' vjs-run flows/xml_in.vjs two.json
 ends 0 '=emit vx.out "<?xml version=\"1.0\" encoding=\"UTF-8\"?><o id=\"a&amp;b\"><line><qty>2</qty></line></o>"' "" vjs-run flows/xml_out.vjs doc.json
 
+echo "── the model of a sample is printed for a flow, and what to look at in it is said beside"
+printf '%s' '<o:order xmlns:o="http://example.com/orders" id="7"><line/><customer>Ada</customer><line/></o:order>' > "$P/order.xml"
+printf 'id;name;amount\n1;Ada;9,50\n2;Bo;3\n' > "$P/stock.csv"
+printf '<a>\n  <b></a>\n' > "$P/open.xml"
+ends 0 '=MODEL = {
+  "o:order": {
+    "@xmlns:o": "http://example.com/orders",
+    "@id": "string",
+    line: ["string"],
+    customer: "string"
+  }
+}' '  o:order.customer' model order.xml
+ends 0 '=MODEL = {
+  id: "string",
+  name: "string",
+  amount: "string"
+}' 'Read it with: read_csv(text, MODEL, {separator: ";"})' model stock.csv
+ends 1 "" 'open.xml: line 2: </`a`> closes `b`' model open.xml
+
 echo "── a run's received() is its third argument, or the moment, which is then said"
 ends 0 '=emit vx.out {"at":"2027-01-01T09:30:00.000Z"}' "" vjs-run flows/at.vjs in.json 2027-01-01T10:30:00+01:00
 ends 1 "" 'the instant "yesterday": ' vjs-run flows/at.vjs in.json yesterday

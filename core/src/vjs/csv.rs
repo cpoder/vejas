@@ -321,6 +321,19 @@ fn read(text: &str, shape: Option<&Csv>, from: Option<&Expr>, meter: &mut Meter)
     Ok(Value::Array(out))
 }
 
+/// The names of the first line of a sample, and the line of the text where it
+/// is; None for a text that has no line.
+pub(super) fn names(text: &str, separator: char) -> Result<Option<Vec<String>>, String> {
+    let mut fields = Vec::new();
+    let Some(line) = Records::new(text, separator).next(&mut fields)? else { return Ok(None) };
+    let names: Vec<String> = fields.iter().map(|f| f.text().into_owned()).collect();
+    let mut seen = HashSet::with_capacity(names.len());
+    match names.iter().find(|name| !seen.insert(name.as_str())) {
+        Some(name) => Err(twice(name, line, false)),
+        None => Ok(Some(names)),
+    }
+}
+
 fn twice(name: &str, line: usize, hidden: bool) -> String {
     match hidden {
         true => format!("line {line}: a column's name comes twice"),

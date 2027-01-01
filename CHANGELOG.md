@@ -62,6 +62,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   and `"@xmlns:s"` the address that a prefix stands for. A text that is no XML,
   a document type and a document that contradicts the model are refused with
   their line and their place in the model. There is no XSD, XPath nor XSLT.
+- **`vejas-runtime model <file>` prints the model of a sample**, an XML or a CSV,
+  to paste into a flow (ADR-0054). Every kind is `"string"`, and for an XML the
+  command names the elements that came once: what a sample cannot tell is left
+  to you. The sample stays on your machine.
 - **A flow reads and writes a CSV** (ADR-0054). `read_csv(text)` gives a list of
   documents, one a row, with every value a text. `read_csv(text, model)` gives
   the columns of the model, each a `string`, a `number`, an `integer` or a
