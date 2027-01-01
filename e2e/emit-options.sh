@@ -242,6 +242,8 @@ PY
 }
 for _ in $(seq 1 100); do refused 2> /dev/null && break; sleep 0.1; done
 refused && ok "the runtime refuses it, and says why" || ko "topology: $(cut -c1-600 "$S/topo.json")"
+grep -qF '[vejas] flow:bad: does not start: line 3: this emit sets the key of vx.e2e.chat' "$S/rt.log" \
+  && ok "its log line says that the flow does not start" || ko "the log: $(grep flow:bad "$S/rt.log" | head -3)"
 printf '# connector: chat\ndriver "slack-out"\nSUBJECT = "vx.e2e.chat"\nOPTIONS = "body"\n' > "$R/connectors/chat.vjs"
 "$BIN" vjs-check "$R/flows/bad.vjs" > "$S/check" 2>&1 && ok "with OPTIONS = \"body\" the sink takes the body alone, knowingly" || ko "vjs-check: $(cat "$S/check")"
 

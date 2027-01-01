@@ -172,6 +172,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `respond`s write, with their usual reasons, and `default` where one is
   computed. `API_RESPONSE` types the lowest of the 2xx, else what is computed.
   A client generated from the description sees these statuses.
+- **The log says that a flow does not start** (`flow:x: does not start: line 3:
+  …`), apart from what it says of a run that failed.
 - **The proposal queue is listed in a few round trips to the bus**, however
   many records it has. A record that the bus does not give fails the listing,
   with the reason.
