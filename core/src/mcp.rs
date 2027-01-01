@@ -665,11 +665,14 @@ pub(crate) fn serve_mcp(mut request: tiny_http::Request, registry: &Registry, ro
     }
 }
 
-/// What a shown run answers: its emits, and what `received()` gave it, when
-/// the flow read it.
-fn shown_run((emits, received): (Vec<Value>, Option<i64>)) -> Result<Value, String> {
-    let mut answer = json!({"emits": emits});
-    if let Some(at) = received {
+/// What the call of a shown run returns: its emits, what the flow answers
+/// when it answers, and what `received()` gave it when the flow read it.
+fn shown_run(shown: Shown) -> Result<Value, String> {
+    let mut answer = json!({"emits": shown.emits});
+    if let Some(respond) = shown.respond {
+        answer["respond"] = respond;
+    }
+    if let Some(at) = shown.received {
         answer["received"] = vjs::instant_text(at)?.into();
     }
     Ok(answer)

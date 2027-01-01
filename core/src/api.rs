@@ -2,18 +2,28 @@
 
 use super::*;
 
-/// A flow run on an input, as a shown run lists its emits: subject, payload,
-/// and the options of those that set some (ADR-0042, point 5). A flow that
-/// reads `envelope` is given `envelope` (`{key, headers, time, id,
-/// subject}`), else an empty one, never the input's field of that name.
-/// `received` is when the input arrived, and comes back when the flow read it.
+/// What a shown run says of a flow.
+#[derive(Debug)]
+pub(crate) struct Shown {
+    /// Subject, payload, and the options of those that set some (ADR-0042,
+    /// point 5).
+    pub(crate) emits: Vec<Value>,
+    /// What it answers, as `Ctx::shown_answer` says it.
+    pub(crate) respond: Option<Value>,
+    /// When its input arrived, when the flow read it.
+    pub(crate) received: Option<i64>,
+}
+
+/// A flow run on an input, as a shown run. A flow that reads `envelope` is
+/// given `envelope` (`{key, headers, time, id, subject}`), else an empty one,
+/// never the input's field of that name. `received` is when the input arrived.
 pub(crate) fn run_flow_on_input(
     root: &Path,
     file: &str,
     input: &Value,
     envelope: Option<&Value>,
     received: i64,
-) -> Result<(Vec<Value>, Option<i64>), String> {
+) -> Result<Shown, String> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
     let flow = versions::running(root, &path)?;
     shown_emits(root, &path, &flow, input, envelope, received)
@@ -32,7 +42,8 @@ pub(crate) fn now_millis() -> i64 {
     i64::try_from(metrics::now_nanos() / 1_000_000).unwrap_or(i64::MAX)
 }
 
-/// A shown run of the source `flow` of the file at `path`: what it would emit.
+/// A shown run of the source `flow` of the file at `path`: what it would emit
+/// and answer.
 pub(crate) fn shown_emits(
     root: &Path,
     path: &Path,
@@ -40,12 +51,12 @@ pub(crate) fn shown_emits(
     input: &Value,
     envelope: Option<&Value>,
     received: i64,
-) -> Result<(Vec<Value>, Option<i64>), String> {
+) -> Result<Shown, String> {
     let prog = flow.prog.clone()?;
     let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(root, path));
     engine.arrived(Some(received));
     let ctx = vjs::run_with(&prog, input, envelope_given(&prog, envelope, true), &mut engine)?;
-    Ok((ctx.shown_emits(), engine.received_read()))
+    Ok(Shown { emits: ctx.shown_emits(), respond: ctx.shown_answer(), received: engine.received_read() })
 }
 
 // ───────────────────────── HTTP API (flow-as-endpoint) ─────────────────────────

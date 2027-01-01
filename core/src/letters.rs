@@ -828,16 +828,19 @@ pub(crate) fn golden_from_event(root: &Path, flow_unit: &str, seq: u64, ts: Opti
     let flow = versions::on_file(&file)?;
     let prog = flow.prog.clone()?;
     let (event, hidden) = shadow_input(&event, &record::shown(), &vjs::event_reads(&prog));
-    // re-run to capture the real emits (deterministic — the flow is pure),
+    // re-run to capture the real emits and answer (deterministic — the flow is pure),
     // with their options; the ring keeps no envelope, so the run is given an
     // empty one, as the case's run will be
     let came = came.unwrap_or_else(now_millis);
-    let (expect_emits, received) = shown_emits(root, &file, &flow, &event, None, came)?;
+    let Shown { emits: expect_emits, respond, received } = shown_emits(root, &file, &flow, &event, None, came)?;
     let stem = file
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
     let mut case = json!({ "flow": rel, "input": event, "expect_emits": expect_emits });
+    if let Some(respond) = respond {
+        case["expect_respond"] = respond;
+    }
     if let Some(at) = received {
         case["received"] = vjs::instant_text(at)?.into();
     }
