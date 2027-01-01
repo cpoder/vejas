@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::io::Write as _;
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type Mask = fn(&str) -> String;
 
@@ -163,27 +163,44 @@ fn headed(line: &str) -> (Option<&str>, &str) {
 }
 
 /// From now on a panic is one line of the log, masked: the thread's name, the
-/// place, the message, and the trace when `RUST_BACKTRACE` asks for one.
+/// place, the message, and the trace when `RUST_BACKTRACE` asks for one. What
+/// cannot be masked is withheld, and the line has the place.
 pub fn report_panics() {
     std::panic::set_hook(Box::new(|panic| {
-        let thread = std::thread::current();
         let place = panic.location().map_or_else(|| "an unknown place".to_string(), ToString::to_string);
-        let mut line = shown(format_args!(
+        let said = format!(
             "[vejas] thread '{}' panicked at {place}: {}",
-            thread.name().unwrap_or("<unnamed>"),
+            std::thread::current().name().unwrap_or("<unnamed>"),
             panic.payload_as_str().unwrap_or("a value that is no text"),
-        ));
+        );
         let trace = std::backtrace::Backtrace::capture();
-        // a panic inside the masks is withheld whole
-        if line != WITHHELD && trace.status() == std::backtrace::BacktraceStatus::Captured {
-            // a line of it at a time: the masks cut a long text
-            for frame in trace.to_string().lines() {
-                line.push('\n');
-                line.push_str(&shown(format_args!("{frame}")));
-            }
-        }
-        write(None, line);
+        let trace = (trace.status() == std::backtrace::BacktraceStatus::Captured).then(|| trace.to_string());
+        // a panic of the masks themselves: they are not asked about it
+        let masking = MASKING.try_with(Cell::get).unwrap_or(false);
+        let line = if masking { None } else { masked_apart(said, trace) };
+        write(None, line.unwrap_or_else(|| format!("[vejas] a thread panicked at {place}: what it said cannot be masked and is withheld")));
     }));
+}
+
+/// How long the masks are given to read what a panic said.
+const MASKED_WITHIN: Duration = Duration::from_secs(5);
+
+/// What a panic said, masked by a thread of its own; `None` when the masks
+/// cannot read it. On the thread that panicked, a panic of the masks would end
+/// the process, and a lock of theirs that it holds would be waited for for ever.
+fn masked_apart(said: String, trace: Option<String>) -> Option<String> {
+    let (tell, told) = std::sync::mpsc::channel();
+    let masks = move || {
+        let mut line = shown(format_args!("{said}"));
+        // a line of it at a time: the masks cut a long text
+        for frame in trace.iter().flat_map(|trace| trace.lines()) {
+            line.push('\n');
+            line.push_str(&shown(format_args!("{frame}")));
+        }
+        let _ = tell.send(line);
+    };
+    std::thread::Builder::new().name("masks".into()).spawn(masks).ok()?;
+    told.recv_timeout(MASKED_WITHIN).ok()
 }
 
 #[cfg(test)]
@@ -274,15 +291,13 @@ mod tests {
     /// [`the_lines_of_a_log_in_json`] reads.
     #[test]
     fn a_process_that_writes_json() {
+        static HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
         fn hides(text: &str) -> String {
-            static HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
             let _held = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             assert!(!text.contains("breaks the masks"), "the masks broke");
             text.replace("Kr\"41\nz", "<secret>")
         }
-        if std::env::var_os("VEJAS_TEST_SAID_JSON").is_none() {
-            return;
-        }
+        let Some(asked) = std::env::var_os("VEJAS_TEST_SAID_JSON") else { return };
         mask_with(hides);
         as_json();
         report_panics();
@@ -290,7 +305,18 @@ mod tests {
         line_of("connector:b", format_args!("key Kr\"41\nz"));
         let orders = std::thread::Builder::new().name("orders".into());
         assert!(orders.spawn(|| panic!("key Kr\"41\nz\nin two lines")).unwrap().join().is_err());
+        // the masks panic on a line, then on what a panic said
         assert!(std::thread::spawn(|| line(format_args!("breaks the masks"))).join().is_err());
+        assert!(std::thread::spawn(|| panic!("breaks the masks")).join().is_err());
+        line(format_args!("[flow:a] goes on"));
+        // a thread that holds their lock panics: what it says waits for them
+        if asked == "their lock" {
+            let holds = || {
+                let _held = HELD.lock();
+                panic!("with their lock")
+            };
+            assert!(std::thread::spawn(holds).join().is_err());
+        }
     }
 
     /// Its standard error is a socket of datagrams: each write is read alone.
@@ -298,11 +324,11 @@ mod tests {
     #[test]
     fn the_lines_of_a_log_in_json() {
         use std::os::{fd::OwnedFd, unix::net::UnixDatagram};
-        let run = |trace: &str| {
+        let run = |asked: &str, trace: &str| {
             let (writes, stderr) = UnixDatagram::pair().unwrap();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "said::tests::a_process_that_writes_json"])
-                .env("VEJAS_TEST_SAID_JSON", "1")
+                .env("VEJAS_TEST_SAID_JSON", asked)
                 .env("RUST_BACKTRACE", trace)
                 .env_remove("RUST_LIB_BACKTRACE")
                 .stdout(std::process::Stdio::null())
@@ -317,23 +343,31 @@ mod tests {
             assert!(status.success() && log.iter().all(|line| !line.contains("Kr")), "{log:?}");
             // one write a line, which is the whole object
             let object = |line: &String| serde_json::from_str(line.strip_suffix('\n')?).ok();
-            let lines: Vec<serde_json::Value> = log.iter().map(|line| object(line).unwrap_or_else(|| panic!("{log:?}"))).collect();
-            assert_eq!(lines.len(), 4, "{log:?}");
-            lines
+            log.iter().map(|line| object(line).unwrap_or_else(|| panic!("{log:?}"))).collect::<Vec<serde_json::Value>>()
         };
-        let lines = run("0");
+        let lines = run("their lock", "0");
+        assert_eq!(lines.len(), 8, "{lines:?}");
         let said = |at: usize| (lines[at]["unit"].as_str(), lines[at]["message"].as_str().unwrap());
         assert_eq!(said(0), (Some("flow:a"), "key <secret>"));
         assert_eq!(said(1), (Some("connector:b"), "key <secret>"));
         let (unit, panic) = said(2);
         assert!(unit.is_none() && panic.starts_with("thread 'orders' panicked at ") && panic.contains("said.rs:"), "{panic}");
         assert!(panic.ends_with(": key <secret>\nin two lines"), "{panic}");
-        assert_eq!(lines[3]["message"], WITHHELD.strip_prefix("[vejas] ").unwrap());
+        // the place is said: of each panic of the masks, of the one that they
+        // panic on, which ends nothing but its thread, and of the one with
+        // their lock
+        for at in [3, 4, 5, 7] {
+            let (unit, message) = said(at);
+            let place = message.strip_prefix("a thread panicked at ").unwrap_or_else(|| panic!("{message}"));
+            assert!(unit.is_none() && place.contains("said.rs:"), "{message}");
+            assert!(place.ends_with(": what it said cannot be masked and is withheld"), "{message}");
+        }
+        assert_eq!(said(6), (Some("flow:a"), "goes on"));
         // with a trace asked for, it is in the same line
-        let traced = run("1");
+        let traced = run("no lock", "1");
         let panic = traced[2]["message"].as_str().unwrap();
         assert!(panic.lines().count() > 4 && panic.contains("a_process_that_writes_json"), "{panic}");
-        assert_eq!(traced[3]["message"], lines[3]["message"]);
+        assert!(traced.len() == 7 && (3..7).all(|at| traced[at]["message"] == lines[at]["message"]), "{traced:?}");
     }
 
     #[test]

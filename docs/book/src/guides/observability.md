@@ -686,7 +686,8 @@ an MQ or AMQP bridge that runs alone. What a bridge writes when the runtime
 starts it with `exec-stream-source` is written by the runtime, in its format.
 
 A panic is one line of the log in both formats: the thread, the place, the
-message and, when `RUST_BACKTRACE` asks for it, the trace.
+message and, when `RUST_BACKTRACE` asks for it, the trace. Where the message
+cannot be masked, the line has the place alone.
 
 ## The event ring — what just happened
 
