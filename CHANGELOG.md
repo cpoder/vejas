@@ -20,6 +20,24 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Added
 
+- **Bodies that are not JSON** (ADR-0054). A flow sends and reads CSV, XML,
+  text in another encoding than UTF-8 and files, and says what each one is.
+  - `BODY`, a setting of `http-out` and of a service on `http-rpc`, sends the
+    characters of a JSON string (`"text"`) or the bytes that its base64 holds
+    (`"base64"`), under the `Content-Type` that `HEADERS` say.
+  - `decode(base64, encoding)` and `encode(text, encoding)` read and write
+    `utf-8`, `us-ascii`, `iso-8859-1`, `iso-8859-15`, `windows-1252`,
+    `utf-16le`, `utf-16be` and `utf-16`.
+  - A service's answer is read by the charset that its `Content-Type` names.
+    Where the bytes are not UTF-8 and no such charset reads them, the answer
+    also holds `base64`, the bytes.
+  - In an `api` flow, the third part of `respond` gives the answer its type:
+    `respond 200, text, {type: "text/csv"}`, with `base64: true` for bytes.
+  - Refused, with a sentence that says it: `BODY` with no `Content-Type`, a
+    text under a `charset` that is not UTF-8, a value that `BODY` cannot send,
+    a byte or a character that an encoding does not have, and a third part of
+    `respond` outside an `api` flow.
+  See [Texts that are not JSON](https://vejas.dev/docs/guides/files-and-documents.html).
 - **`received()`: when the message, the request or the call arrived** (ADR-0053),
   an instant such as `2027-01-01T00:39:12.123Z`. A flow writes "received at" or
   "due in 15 minutes" and gives the same at each run: a bus message has the time
