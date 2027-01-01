@@ -706,17 +706,18 @@ impl Driver for FilePoll {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::Write;
     use std::path::PathBuf;
-    use std::process::{Child, Command, Stdio};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Mutex;
+    use std::process::Child;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
     use vejas_connector::{Host, HopEvent};
 
     use super::*;
     use crate::connectors::folder::tests::{changed, on_each_kind, runs, Kind, Meddled, Temp, OTHER_OVER, RIGHTS, SAME_OVER};
+    use crate::flows::hold::tests::{nats_server, nats_server_at};
 
     on_each_kind!(on_kinds:
         the_regular_files_are_taken_the_oldest_first,
@@ -1239,34 +1240,19 @@ pub(super) mod tests {
     }
 
     impl Server {
-        fn run(store: &std::path::Path, port: &str) -> (Child, u16) {
+        /// Its configuration file, whose folder is made for it.
+        fn conf(store: &std::path::Path) -> String {
             std::fs::create_dir_all(store).unwrap();
             let conf = store.join("server.conf");
             std::fs::write(&conf, "max_payload: 64KB\n").unwrap();
-            let mut child = Command::new("nats-server")
-                .args(["-js", "-a", "127.0.0.1", "-p", port, "-c"])
-                .arg(&conf)
-                .arg("-sd")
-                .arg(store)
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("nats-server on PATH");
-            let mut log = BufReader::new(child.stderr.take().unwrap()).lines().map_while(Result::ok);
-            let port: u16 = log
-                .by_ref()
-                .find_map(|l| l.split("Listening for client connections on ").nth(1)?.rsplit(':').next()?.trim().parse().ok())
-                .expect("the port nats-server listens on");
-            log.by_ref().find(|l| l.contains("Server is ready")).expect("nats-server ready");
-            std::thread::spawn(move || log.count());
-            (child, port)
+            conf.to_str().unwrap().into()
         }
 
         pub(crate) fn start() -> Server {
             static STARTED: AtomicUsize = AtomicUsize::new(0);
             let nth = STARTED.fetch_add(1, Ordering::Relaxed);
             let store = std::env::temp_dir().join(format!("vejas-files-bus-{}-{nth}", std::process::id()));
-            let (child, port) = Server::run(&store, "-1");
+            let (child, port) = nats_server(&store, &["-c", &Server::conf(&store)]);
             let url = format!("nats://127.0.0.1:{port}");
             let js = bus::connect(&url).unwrap().jetstream();
             js.add_stream(&bus::StreamConfig::bus("VEJAS", "vx")).unwrap();
@@ -1279,7 +1265,7 @@ pub(super) mod tests {
         }
 
         fn again(&mut self) {
-            self.child = Server::run(&self.store, &self.port.to_string()).0;
+            self.child = nats_server_at(&self.store, &self.port.to_string(), &["-c", &Server::conf(&self.store)]).0;
         }
 
         /// The messages of the runtime's stream, read as JSON.

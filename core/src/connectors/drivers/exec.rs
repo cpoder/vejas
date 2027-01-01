@@ -1563,20 +1563,7 @@ mod tests {
     #[ignore = "starts a nats-server"]
     fn a_stop_counts_the_lines_before_the_letter_of_the_record_in_hand() {
         let store = std::env::temp_dir().join(format!("vejas-exec-{}", std::process::id()));
-        let mut server = Command::new("nats-server")
-            .args(["-js", "-a", "127.0.0.1", "-p", "-1", "-sd"])
-            .arg(&store)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("nats-server on PATH");
-        let mut log = BufReader::new(server.stderr.take().unwrap()).lines().map_while(Result::ok);
-        let port: u16 = log
-            .by_ref()
-            .find_map(|l| l.split("Listening for client connections on ").nth(1)?.rsplit(':').next()?.trim().parse().ok())
-            .expect("the port nats-server listens on");
-        log.by_ref().find(|l| l.contains("Server is ready")).expect("nats-server ready");
-        thread::spawn(move || log.count());
+        let (mut server, port) = crate::flows::hold::tests::nats_server(&store, &[]);
         let url = format!("nats://127.0.0.1:{port}");
         let js = bus::connect(&url).unwrap().jetstream();
         // one message and no more: the second record waits
