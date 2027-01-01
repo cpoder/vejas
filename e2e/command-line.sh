@@ -77,6 +77,8 @@ echo '{"input": {"who": "ada"}, "expect_emits": []}' > "$P/cases/3_no_flow.json"
 echo '{"flow": "flows/good.vjs", "input_file": "none.json", "expect_error": "none.json"}' > "$P/cases/4_no_input.json"
 echo '{"flow": "flows/good.vjs", "input_file": "in.json", "expect_emits": []}' > "$P/cases/5_other_emits.json"
 echo '{"flow": "flows/good.vjs", "input_file": "in.json", '"$EMITS}" > "$P/cases/6_holds.json"
+printf 'source "vx.in"\nemit "vx.out", {at: received()}\n' > "$P/flows/at.vjs"
+echo '{"flow": "flows/at.vjs", "input": {}, "expect_emits": []}' > "$P/cases/7_no_instant.json"
 echo "no case" > "$P/empty/readme.txt"
 
 echo "── the usage and the version, on stdout"
@@ -111,7 +113,6 @@ ends 1 "" "none.json cannot be read: " vjs-run flows/good.vjs none.json
 ends 1 "" "words.txt is not JSON: " vjs-run flows/good.vjs words.txt
 
 echo "── a run's received() is its third argument, or the moment, which is then said"
-printf 'source "vx.in"\nemit "vx.out", {at: received()}\n' > "$P/flows/at.vjs"
 ends 0 '=emit vx.out {"at":"2027-01-01T09:30:00.000Z"}' "" vjs-run flows/at.vjs in.json 2027-01-01T10:30:00+01:00
 ends 1 "" 'the instant "yesterday": ' vjs-run flows/at.vjs in.json yesterday
 before=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
@@ -124,9 +125,10 @@ said=$(sed -n 's/^received() is //p' "$S/err")
 echo "── the golden cases of a folder, tests/vjs when none is given"
 ends 0 $'=  ✓ ada\n1 passed, 0 failed' "" vjs-test
 ends 0 $'=  ✓ ada\n1 passed, 0 failed' "" vjs-test tests/vjs
-ends 1 "2 passed, 4 failed" "" vjs-test cases
+ends 1 "2 passed, 5 failed" "" vjs-test cases
 for line in "  ✓ 1_holds" "  ✗ 2_words: cases/2_words.json is not JSON: " '  ✗ 3_no_flow: the case names no "flow"' \
-  '  ✗ 4_no_input: its "input_file": none.json cannot be read: ' "  ✗ 5_other_emits: emits mismatch" "  ✓ 6_holds"; do
+  '  ✗ 4_no_input: its "input_file": none.json cannot be read: ' "  ✗ 5_other_emits: emits mismatch" "  ✓ 6_holds" \
+  '  ✗ 7_no_instant: the flow reads `received()`: say when its message arrived, "received": '; do
   grep -qF -- "$line" "$S/out" && ok "it says: $line" || ko "it does not say: $line"
 done
 ends 1 "" "no golden case in empty" vjs-test empty

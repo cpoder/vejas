@@ -431,4 +431,15 @@ mod tests {
         assert_eq!(lost.end_nanos, 1_020_000_000);
         assert!(lost.attrs.iter().all(|(key, _)| *key != "vejas.confirmed_after_ms"));
     }
+
+    #[test]
+    fn a_span_says_when_its_message_arrived_of_a_run_that_asked() {
+        let said = |received| {
+            let span = metrics::Span::hop(&trace::Hop::begin(None), metrics::Kind::Consumer, "flow:t", 1_000_000_000);
+            let span = received_attr(span, received);
+            span.attrs.into_iter().find(|(key, _)| *key == "vejas.received").map(|(_, value)| value)
+        };
+        assert!(said(None).is_none());
+        assert!(matches!(said(Some(1_798_763_952_123)), Some(metrics::Attr::Str(at)) if at == "2027-01-01T00:39:12.123Z"));
+    }
 }
