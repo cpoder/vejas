@@ -205,6 +205,7 @@ impl Walk {
             | Expr::Filter(..)
             // the builtins are pure, or read what a run reads
             | Expr::Call(..)
+            | Expr::Shaped(..)
             | Expr::Unary(..)
             | Expr::Bin(..) => {}
         });

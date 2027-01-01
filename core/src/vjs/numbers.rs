@@ -49,6 +49,15 @@ pub fn integer(text: &str) -> Option<Number> {
     text.parse::<u64>().map(Number::from).or_else(|_| text.parse::<i64>().map(Number::from)).ok()
 }
 
+/// The number that a text writes, spaces cut from its ends by the caller, or
+/// null: what `num()` gives of a text.
+pub fn of_text(text: &str) -> Value {
+    match integer(text) {
+        Some(n) => Value::Number(n),
+        None => text.parse::<f64>().map(num).unwrap_or(Value::Null),
+    }
+}
+
 /// Why an integer written in a flow does not load.
 pub fn too_long(digits: &str) -> String {
     format!("{digits} has more digits than a number keeps: write it as a text")
