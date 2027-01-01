@@ -149,6 +149,8 @@ fn object(unit: Option<&str>, line: &str, at: SystemTime) -> String {
 fn headed(line: &str) -> (Option<&str>, &str) {
     let named = |name: &str| !name.contains('\n') && UNIT_KINDS.iter().any(|kind| name.starts_with(kind));
     if let Some(rest) = line.strip_prefix("[vejas] ") {
+        // a refused connector is said as `connector connector:name: why`
+        let rest = rest.strip_prefix("connector ").filter(|name| name.starts_with("connector:")).unwrap_or(rest);
         return match rest.split_once(": ").filter(|(name, _)| named(name) && !name.contains(char::is_whitespace)) {
             Some((name, said)) => (Some(name), said),
             None => (None, rest),
@@ -229,6 +231,8 @@ mod tests {
             ("[connector:pkg:orders] said", Some("connector:pkg:orders"), "said"),
             ("[detect:my rule] said", Some("detect:my rule"), "said"),
             ("[vejas] flow:pkg:orders: line 2: no: field", Some("flow:pkg:orders"), "line 2: no: field"),
+            ("[vejas] connector connector:erp: unknown driver", Some("connector:erp"), "unknown driver"),
+            ("[vejas] connector list: empty", None, "connector list: empty"),
             ("[vejas] refused: flow:orders: x", None, "refused: flow:orders: x"),
             ("[vejas] POST /flow:a: x", None, "POST /flow:a: x"),
             ("[vejas-mq] source", None, "[vejas-mq] source"),
@@ -289,20 +293,32 @@ mod tests {
         assert!(std::thread::spawn(|| line(format_args!("breaks the masks"))).join().is_err());
     }
 
+    /// Its standard error is a socket of datagrams: each write is read alone.
+    #[cfg(unix)]
     #[test]
     fn the_lines_of_a_log_in_json() {
+        use std::os::{fd::OwnedFd, unix::net::UnixDatagram};
         let run = |trace: &str| {
-            let run = std::process::Command::new(std::env::current_exe().unwrap())
+            let (writes, stderr) = UnixDatagram::pair().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "said::tests::a_process_that_writes_json"])
                 .env("VEJAS_TEST_SAID_JSON", "1")
                 .env("RUST_BACKTRACE", trace)
                 .env_remove("RUST_LIB_BACKTRACE")
-                .output()
+                .stdout(std::process::Stdio::null())
+                .stderr(OwnedFd::from(stderr))
+                .status()
                 .unwrap();
-            let log = String::from_utf8(run.stderr).unwrap();
-            assert!(run.status.success() && !log.contains("Kr"), "{log}");
-            let lines: Vec<serde_json::Value> = log.lines().map(|line| serde_json::from_str(line).expect(&log)).collect();
-            assert_eq!(lines.len(), 4, "{log}");
+            writes.set_nonblocking(true).unwrap();
+            let (mut log, mut buffer) = (Vec::new(), vec![0; 1 << 20]);
+            while let Ok(read) = writes.recv(&mut buffer) {
+                log.push(String::from_utf8(buffer[..read].to_vec()).unwrap());
+            }
+            assert!(status.success() && log.iter().all(|line| !line.contains("Kr")), "{log:?}");
+            // one write a line, which is the whole object
+            let object = |line: &String| serde_json::from_str(line.strip_suffix('\n')?).ok();
+            let lines: Vec<serde_json::Value> = log.iter().map(|line| object(line).unwrap_or_else(|| panic!("{log:?}"))).collect();
+            assert_eq!(lines.len(), 4, "{log:?}");
             lines
         };
         let lines = run("0");
