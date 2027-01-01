@@ -20,9 +20,35 @@ const TIMEOUT_MS: u64 = 10_000;
 const ROWS_MAX: u64 = 1_000;
 const CONNECTIONS_MAX: u64 = 4;
 
-/// How long past the call's time the connection is kept for the server to say
-/// that it stopped the statement.
+/// How long before a call's end its server stops a statement by itself, at
+/// most: what its word takes to come back in time.
 const GRACE: Duration = Duration::from_secs(1);
+
+/// The time of one call.
+#[derive(Clone, Copy)]
+struct Time {
+    /// `TIMEOUT_MS`.
+    whole: Duration,
+    /// When the server stops a statement by itself: a fifth of the whole
+    /// before the end, and [`GRACE`] at most.
+    stop: Instant,
+    /// When the call ends, whatever the server does.
+    end: Instant,
+}
+
+impl Time {
+    fn of(config: &Config) -> Time {
+        let whole = Duration::from_millis(config.whole("TIMEOUT_MS").unwrap_or(TIMEOUT_MS));
+        let end = Instant::now() + whole;
+        Time { whole, stop: end - GRACE.min(whole / 5), end }
+    }
+
+    /// What the server is given, in milliseconds. None when none is left.
+    fn left(&self) -> Option<u64> {
+        let left = self.stop.saturating_duration_since(Instant::now());
+        (!left.is_zero()).then(|| (left.as_millis() as u64).max(1))
+    }
+}
 
 /// What a service of `sql-rpc` declares.
 pub(crate) static SQL_RPC: LazyLock<Vec<Setting>> = LazyLock::new(|| {
@@ -250,7 +276,7 @@ fn describe(connection: &mut Connection, text: &str, until: Instant) -> Result<c
 }
 
 /// The transaction, once, with each statement described on this connection.
-fn attempt(session: &mut Session, planned: &Planned, config: &Config, until: Instant) -> Result<Vec<Done>, Failed> {
+fn attempt(session: &mut Session, planned: &Planned, config: &Config, time: Time) -> Result<Vec<Done>, Failed> {
     let reads = config.switch("READS");
     let rows_max = config.whole("ROWS_MAX").unwrap_or(ROWS_MAX) as u32;
     let mut work = Vec::new();
@@ -258,7 +284,7 @@ fn attempt(session: &mut Session, planned: &Planned, config: &Config, until: Ins
         let described = match session.described.get(&statement.text) {
             Some(described) => described.clone(),
             None => {
-                let described = describe(&mut session.connection, &statement.text, until)?;
+                let described = describe(&mut session.connection, &statement.text, time.end)?;
                 session.described.insert(statement.text.clone(), described.clone());
                 described
             }
@@ -273,12 +299,10 @@ fn attempt(session: &mut Session, planned: &Planned, config: &Config, until: Ins
             rows_max,
         });
     }
-    // the server is given what is left, and says that it stopped
-    let left = until.saturating_duration_since(Instant::now()).as_millis() as u64;
-    if left == 0 {
+    let Some(left) = time.left() else {
         return Err(client::Error { kind: client::Kind::Again, code: None, why: "no time left: nothing was run".into(), left: false }.into());
-    }
-    Ok(session.connection.transaction(reads, left, &work, until + GRACE)?)
+    };
+    Ok(session.connection.transaction(reads, left, &work, time.end)?)
 }
 
 /// Describes again what was described before this call. Whether one differs.
@@ -300,20 +324,20 @@ fn changed(session: &mut Session, before: &HashMap<String, client::Described>, u
 
 /// The transaction, made once more when it failed as one whose description is
 /// out of date does, and the description is. The server had undone the first.
-fn run(session: &mut Session, planned: &Planned, config: &Config, until: Instant) -> Result<Vec<Done>, client::Error> {
+fn run(session: &mut Session, planned: &Planned, config: &Config, time: Time) -> Result<Vec<Done>, client::Error> {
     let before: HashMap<String, client::Described> = planned
         .statements
         .iter()
         .filter_map(|one| session.described.get(&one.text).map(|was| (one.text.clone(), was.clone())))
         .collect();
-    let failed = match attempt(session, planned, config, until) {
+    let failed = match attempt(session, planned, config, time) {
         Ok(done) => return Ok(done),
         Err(failed) => failed,
     };
     let code = failed.error.code.as_deref().unwrap_or_default();
     let stale = failed.unwritten || code.starts_with("22") || code.starts_with("42");
-    if stale && !failed.error.left && !before.is_empty() && changed(session, &before, until) {
-        return attempt(session, planned, config, until).map_err(|failed| failed.error);
+    if stale && !failed.error.left && !before.is_empty() && changed(session, &before, time.end) {
+        return attempt(session, planned, config, time).map_err(|failed| failed.error);
     }
     Err(failed.error)
 }
@@ -334,20 +358,20 @@ fn documents(done: Done) -> Value {
 /// call of an approved action: on a connection of its own, described there
 /// and sent once.
 pub(crate) fn call(service: &str, config: &Config, args: &Map<String, Value>, acts: bool) -> Result<Map<String, Value>, Unmade> {
-    let timeout = config.whole("TIMEOUT_MS").unwrap_or(TIMEOUT_MS);
-    let until = Instant::now() + Duration::from_millis(timeout);
+    let time = Time::of(config);
+    let timeout = time.whole.as_millis();
     let planned = planned(config, args).map_err(Unmade::fixed)?;
     let key = key(config, service);
     let max = config.whole("CONNECTIONS_MAX").unwrap_or(CONNECTIONS_MAX) as usize;
     let unmade = |error: client::Error| {
-        let timed_out = error.kind != client::Kind::Fixed && Instant::now() >= until;
+        let timed_out = error.kind != client::Kind::Fixed && Instant::now() >= time.stop;
         let why = match timed_out {
             true => format!("timeout after {timeout} ms: {}", error.why),
             false => error.why,
         };
         Unmade { error: why, retry: error.kind != client::Kind::Fixed, timed_out, left: error.left, code: error.code }
     };
-    let Some((slot, idle)) = pool::take(&key, max, acts, until) else {
+    let Some((slot, idle)) = pool::take(&key, max, acts, time.end) else {
         let why = format!("timeout after {timeout} ms: its {max} connections were taken (CONNECTIONS_MAX)");
         return Err(Unmade { retry: true, timed_out: true, ..Unmade::fixed(why) });
     };
@@ -356,7 +380,7 @@ pub(crate) fn call(service: &str, config: &Config, args: &Map<String, Value>, ac
         None => {
             // files that cannot be read: a later delivery may find them written
             let place = place(config, &planned.database, service).map_err(|why| Unmade { retry: true, ..Unmade::fixed(why) })?;
-            match Connection::open(&place, until) {
+            match Connection::open(&place, time.end) {
                 Ok(connection) => Session { connection, described: HashMap::new() },
                 Err(error) => {
                     if error.kind == client::Kind::Down {
@@ -367,7 +391,7 @@ pub(crate) fn call(service: &str, config: &Config, args: &Map<String, Value>, ac
             }
         }
     };
-    let done = run(&mut session, &planned, config, until);
+    let done = run(&mut session, &planned, config, time);
     // after a failover the idle ones lead to the former server
     let down = matches!(&done, Err(error) if error.kind == client::Kind::Down);
     if down {
@@ -394,8 +418,7 @@ pub(crate) fn call(service: &str, config: &Config, args: &Map<String, Value>, ac
 
 /// The test of a declaration: it connects and describes, and runs nothing.
 pub(crate) fn probe(service: &str, config: &Config) -> Result<String, String> {
-    let timeout = config.whole("TIMEOUT_MS").unwrap_or(TIMEOUT_MS);
-    let until = Instant::now() + Duration::from_millis(timeout);
+    let until = Time::of(config).end;
     let (database, statements, list) = declared(config)?;
     let place = place(config, &database, service)?;
     let mut connection = Connection::open(&place, until).map_err(|e| e.why)?;

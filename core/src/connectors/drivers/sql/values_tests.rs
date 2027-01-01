@@ -258,3 +258,14 @@ fn no_text_of_a_server_stops_the_reading() {
         }
     }
 }
+
+/// What a table gives back of a credential is masked in the base64 of a `bytea`
+/// too.
+#[test]
+fn the_base64_of_bytes_hides_a_credential_as_its_text_does() {
+    crate::secrets::hand_out("k8-kept-in-a-table-1");
+    let hex: String = b"is k8-kept-in-a-table-1".iter().map(|byte| format!("{byte:02x}")).collect();
+    let Value::String(base64) = read(17, Some(&format!("{}x{hex}", '\\'))) else { panic!("no text") };
+    assert_eq!(base64, "aXMgazgta2VwdC1pbi1hLXRhYmxlLTE=");
+    assert!(crate::secrets::handed_out().iter().any(|held| base64 == held.as_str()));
+}

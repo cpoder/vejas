@@ -193,6 +193,28 @@ fn the_server_stops_a_statement_at_the_calls_time() {
     assert_eq!(db.count(), "0");
 }
 
+/// A statement of the declaration does not take back what `READS` says.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_service_that_reads_cannot_make_itself_write() {
+    let mut db = Db::new("reads");
+    let write = "insert into $s.t values (1, 'x')";
+    for (name, first) in [
+        ("switch", "set local transaction_read_only = off"),
+        ("mode", "set transaction read write"),
+        ("config", "select set_config('transaction_read_only', 'off', true)"),
+    ] {
+        db.declare(name, None, &format!("SQL = [\"{first}\", \"{write}\"]\nREADS = true"));
+        let refused = call("live_reads", &db.config(name), &Map::new(), false).unwrap_err();
+        assert_eq!(refused.code.as_deref(), Some("25001"), "{name}: {}", refused.error);
+        assert!(!refused.left, "{name}");
+    }
+    db.declare("alone", None, &format!("SQL = \"{write}\"\nREADS = true"));
+    let refused = call("live_reads", &db.config("alone"), &Map::new(), false).unwrap_err();
+    assert_eq!(refused.code.as_deref(), Some("25006"), "{}", refused.error);
+    assert_eq!(db.count(), "0");
+}
+
 #[test]
 #[ignore = "needs VEJAS_TEST_POSTGRES"]
 fn the_test_of_a_declaration_says_what_it_takes_and_gives_and_runs_nothing() {

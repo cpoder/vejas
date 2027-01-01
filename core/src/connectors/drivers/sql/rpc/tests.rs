@@ -445,13 +445,14 @@ fn the_time_ends_each_wait() {
     stand.world().describe_ms = 2000;
     late(refused("describes", &config), false, Instant::now());
     stand.world().describe_ms = 0;
-    // for the statement, and for the end of its answer: a second more than the
-    // call's time, and nobody knows whether it was done
+    // for the statement, and for the end of its answer: nobody knows whether it
+    // was done
     for (service, fault) in [("runs", Fault::Mute), ("answers", Fault::Half)] {
         stand.world().faults.push_back(fault);
         let began = Instant::now();
         late(refused(service, &config), true, began);
-        assert!(began.elapsed() >= Duration::from_millis(1300), "{:?}", began.elapsed());
+        let took = began.elapsed();
+        assert!((300..1200).contains(&took.as_millis()), "{took:?}");
     }
     // a read has left nothing
     let read = stand.config(json!(READ), json!({"TIMEOUT_MS": 300, "READS": true}));
@@ -480,8 +481,9 @@ fn the_server_is_given_what_is_left_of_the_time() {
     let config = stand.config(json!(WRITE), json!({"TIMEOUT_MS": 500}));
     stand.world().describe_ms = 200;
     answered("left", &config).unwrap();
+    // and less than that, so that it says in time that it stopped
     let stop = stand.world().stops[0];
-    assert!((1..=300).contains(&stop), "{stop}");
+    assert!((1..=200).contains(&stop), "{stop}");
     stand.world().describe_ms = 700;
     let failure = refused("spent", &config);
     assert!(failure.timed_out && !failure.left, "{}", failure.error);

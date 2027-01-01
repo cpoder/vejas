@@ -324,8 +324,9 @@ settings of the [hold](../concepts/composition.md#while-a-system-is-down-the-hol
 In an `api` flow nothing is tried again: the caller gets 502, or 504 after a
 timeout.
 
-A call takes at most `TIMEOUT_MS`, 10 seconds unless set. The server gets what
-is left of that time as its own limit and ends the statement itself.
+A call takes at most `TIMEOUT_MS`, 10 seconds unless set. The server has a limit
+of its own, a fifth of that time before the end and one second at most: it ends
+the statement itself, and its word comes back in time.
 
 A statement that gives more than `ROWS_MAX` rows (1,000 unless set) is
 refused, and so is an answer of more than 8 MiB. Nothing is cut in silence, and
@@ -458,9 +459,9 @@ runs none of them, and says what each value and column is. It is
 
 ```text
 POST /connectors/test {"file": "services/orders_of.vjs"}
-200 {"detail":"PostgreSQL 17.11, as vejas on pages_shop, without TLS; takes customer (int4); gives id (text), status (text), total (numeric), placed_at (timestamptz)","ok":true}
+200 {"detail":"PostgreSQL 17.11, as vejas on shop, without TLS; takes customer (int4); gives id (text), status (text), total (numeric), placed_at (timestamptz)","ok":true}
 POST /connectors/test {"file": "services/place_order.vjs"}
-200 {"detail":"PostgreSQL 17.11, as vejas on pages_shop, without TLS; takes id (text), customer (int4), lines (jsonb); statement 1 gives no rows; statement 2 gives no rows","ok":true}
+200 {"detail":"PostgreSQL 17.11, as vejas on shop, without TLS; takes id (text), customer (int4), lines (jsonb); statement 1 gives no rows; statement 2 gives no rows","ok":true}
 ```
 
 A table or a column that does not exist is said here, before a flow meets it.
