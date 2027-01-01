@@ -29,8 +29,20 @@ fn called(name: &str, first: &str, case: &Value) -> String {
 
 #[test]
 fn the_table_of_cases() {
+    play(include_str!("csv_cases.jsonl"));
+}
+
+/// Texts and tables drawn at random and kept: Python's `csv` reader, strict,
+/// gives the same of each, with the rules it has not (an empty line, the width
+/// of a line, a text after a closing quote, a CR alone) added to it.
+#[test]
+fn the_drawn_cases() {
+    play(include_str!("csv_drawn.jsonl"));
+}
+
+fn play(cases: &str) {
     let (mut wrong, mut played) = (Vec::new(), 0);
-    for line in include_str!("csv_cases.jsonl").lines() {
+    for line in cases.lines() {
         let case: Value = serde_json::from_str(line).expect(line);
         played += 1;
         // options alone take a model of the columns that the value has
