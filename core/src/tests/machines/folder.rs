@@ -10,6 +10,7 @@ fn cluster() -> Cluster {
             route: "pass-route".into(),
             join: "pass-join".into(),
         },
+        public: false,
     }
 }
 
@@ -162,6 +163,7 @@ fn what_the_machines_share() {
     "What the machines of this cluster share. Whoever has its passwords is in: keep the file to yourself.",
     "Written by `vejas-runtime cluster`. The same file on every machine."
   ],
+  "clear-on-a-public-network": false,
   "name": "vejas",
   "passwords": {
     "join": "pass-join",
@@ -230,7 +232,7 @@ fn a_file_of_the_cluster_that_lacks_something_says_what() {
         ("4222", "\"4222\"", "its `ports.bus` is not a port"),
         ("6222", "0", "its `ports.routes` is not a port"),
         ("8686", "65536", "its `ports.http` is not a port"),
-        ("\"pass-sys\",", "\"pass-sys\"", "it is not JSON, line 11 column 5"),
+        ("\"pass-sys\",", "\"pass-sys\"", "it is not JSON, line 12 column 5"),
         (whole, "", "it is not JSON, line 1 column 0"),
     ] {
         assert!(whole.contains(from), "{from}");
@@ -259,4 +261,27 @@ fn the_file_of_the_containers_names_no_machine() {
         assert!(env.lines().any(|line| line.starts_with(&format!("{name}="))), "{name} is not in .env");
     }
     assert!(!COMPOSE.contains("4222") && !COMPOSE.contains("8686") && !COMPOSE.contains("10.0.0."));
+}
+
+/// Whether the cluster was made for a public network is kept: a machine that
+/// joins later is judged by it.
+#[test]
+fn a_cluster_on_a_public_network_says_so() {
+    let read = |text: &str| Cluster::read(text).unwrap_or_else(|why| panic!("{why}")).public;
+    let public = Cluster { public: true, ..cluster() }.json();
+    assert!(read(&public) && !read(&cluster().json()));
+    for other in ["", "\"clear-on-a-public-network\": \"true\",", "\"clear-on-a-public-network\": 1,"] {
+        assert!(!read(&public.replace("\"clear-on-a-public-network\": true,", other)), "{other}");
+    }
+}
+
+/// `.env` comes from another machine: a person may have changed its images.
+#[test]
+fn a_machine_keeps_the_images_that_came_and_has_its_own_owner() {
+    let came = "# mine\nVEJAS_IMAGE=registry.lan/vejas:1\nOWNER=1000:1001\nNATS_IMAGE=nats:2\n  OWNER=5:5\n";
+    assert_eq!(owned(came, (7, 8)), "# mine\nVEJAS_IMAGE=registry.lan/vejas:1\nNATS_IMAGE=nats:2\nOWNER=7:8\n");
+    assert_eq!(owned("", (7, 8)), "OWNER=7:8\n");
+    let own = containers((1, 2));
+    assert_eq!(owned(&own, (7, 8)), containers((7, 8)));
+    assert_eq!((image(came), image(&own), image("")), ("registry.lan/vejas:1", VEJAS_IMAGE, VEJAS_IMAGE));
 }

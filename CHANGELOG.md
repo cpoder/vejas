@@ -20,6 +20,15 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Added
 
+- **A cluster of three machines, made by commands.** `vejas-runtime cluster
+  init` writes the folder of the first machine, `cluster invite` and `cluster
+  join` bring each of the others with the passwords, the settings and the
+  workspace, `cluster status` says in a sentence how the cluster is and what to
+  do, and `cluster forget` takes out a machine that will not come back, or
+  replaces it with `invite --in-place-of`. What a removal would lose is said and
+  asked before. No certificate is made and no file is copied by hand. See
+  [a cluster of three machines](https://vejas.dev/docs/reference/command-line.html#a-cluster-of-three-machines)
+  and ADR-0046.
 - **The runtime's log as JSON.** With `VEJAS_LOG_FORMAT=json`, each line of the
   log is one object with its time, its unit and its message, masked as in the
   text log, for a log collector. In both formats a panic is now one line of the

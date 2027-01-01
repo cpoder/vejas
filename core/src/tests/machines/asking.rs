@@ -32,6 +32,18 @@ fn what_a_runtime_answers() {
     assert_eq!(runtime(at), Runtime::Silent);
 }
 
+/// The answers are those of a server (2.14.11), but for the one that is not
+/// understood.
+#[test]
+fn what_the_servers_answer_when_one_is_to_be_forgotten() {
+    let answer = |more: &str| removed(&serde_json::from_str(&format!(r#"{{"type":"io.nats.jetstream.api.v1.meta_server_remove_response",{more}}}"#)).unwrap());
+    assert_eq!(answer(r#""success":true"#), Ok(()));
+    assert_eq!(answer(r#""error":{"code":400,"err_code":10044,"description":"server is not a member of the cluster"}"#), Ok(()));
+    let busy = answer(r#""error":{"code":400,"err_code":10202,"description":"cluster member change is in progress"}"#);
+    assert_eq!(busy, Err("the servers answer: cluster member change is in progress".into()));
+    assert_eq!(answer(r#""success":false"#), Err("the servers answer: nothing that is understood".into()));
+}
+
 #[test]
 fn a_folder_that_is_not_a_machines_is_said() {
     let why = status(Path::new("/nonexistent")).unwrap_err();

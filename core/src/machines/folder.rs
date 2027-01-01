@@ -20,10 +20,13 @@ pub(crate) const SERVER_FILE: &str = "machine/nats.conf";
 pub(crate) const MACHINE_FILE: &str = "machine/machine.env";
 /// The containers: the file, and what `docker compose` reads beside it.
 const COMPOSE_FILE: &str = "compose.yml";
-const CONTAINERS_FILE: &str = ".env";
+pub(crate) const CONTAINERS_FILE: &str = ".env";
 pub(crate) const SETTINGS_FILE: &str = "vejas.env";
 /// The other files at the top of the folder.
 pub(crate) const TOP: [&str; 3] = [COMPOSE_FILE, SETTINGS_FILE, CONTAINERS_FILE];
+/// The files that every machine has from the first one: what an invitation
+/// sends, with the workspace.
+pub(crate) const SHARED: [&str; 4] = [COMPOSE_FILE, CLUSTER_FILE, SETTINGS_FILE, CONTAINERS_FILE];
 /// What the runtime runs, a person's own: the folder that is `VEJAS_ROOT`.
 pub(crate) const WORKSPACE_FOLDER: &str = "workspace";
 /// The folders that are made empty: the workspace's, and what the server keeps.
@@ -72,6 +75,8 @@ pub(crate) struct Cluster {
     pub(crate) name: String,
     pub(crate) ports: Ports,
     pub(crate) passwords: Passwords,
+    /// Its machines may have addresses that the internet reaches.
+    pub(crate) public: bool,
 }
 
 /// A machine: the name of its server and of its instance, and the address that
@@ -94,8 +99,17 @@ pub(crate) struct File {
 const COMPOSE: &str = include_str!("compose.yml");
 
 /// Who may read a file that holds a password or a token.
-const SECRET: u32 = 0o600;
+pub(crate) const SECRET: u32 = 0o600;
 const PLAIN: u32 = 0o644;
+
+/// In [`CLUSTER_FILE`], whether the option of `cluster init` was given.
+const PUBLIC: &str = "clear-on-a-public-network";
+
+/// Whether a cluster or a machine can have this name: it goes as it is in the
+/// configuration of the server and in a shell.
+pub(crate) fn is_a_name(name: &str) -> bool {
+    (1..=64).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
 
 impl Cluster {
     /// What [`CLUSTER_FILE`] says, or what is wrong with it: a value is never
@@ -121,6 +135,7 @@ impl Cluster {
                 route: password("route")?,
                 join: password("join")?,
             },
+            public: all[PUBLIC] == true,
         })
     }
 
@@ -135,7 +150,7 @@ impl Cluster {
     }
 
     fn json(&self) -> String {
-        let Cluster { name, ports, passwords } = self;
+        let Cluster { name, ports, passwords, public } = self;
         let all = json!({
             "//": [
                 "What the machines of this cluster share. Whoever has its passwords is in: keep the file to yourself.",
@@ -148,7 +163,8 @@ impl Cluster {
                 "sys": passwords.sys,
                 "vejas": passwords.vejas
             },
-            "ports": {"bus": ports.bus, "http": ports.http, "routes": ports.routes}
+            "ports": {"bus": ports.bus, "http": ports.http, "routes": ports.routes},
+            (PUBLIC): public
         });
         format!("{all:#}\n")
     }
@@ -260,6 +276,19 @@ impl Machine {
 /// does, when it does not say.
 pub(crate) fn copies_asked(text: &str) -> u64 {
     setting(text, "VEJAS_REPLICAS").and_then(|copies| copies.parse().ok()).unwrap_or(1)
+}
+
+/// The text of [`CONTAINERS_FILE`] for a machine whose files are `owner`'s: the
+/// rest is as it came.
+pub(crate) fn owned(text: &str, (user, group): (u32, u32)) -> String {
+    let others = text.lines().filter(|line| !line.trim_start().starts_with("OWNER="));
+    others.chain([format!("OWNER={user}:{group}").as_str()]).flat_map(|line| [line, "\n"]).collect()
+}
+
+/// The image of the runtime, from [`CONTAINERS_FILE`]: this program's own when
+/// it names none.
+pub(crate) fn image(text: &str) -> &str {
+    setting(text, "VEJAS_IMAGE").unwrap_or(VEJAS_IMAGE)
 }
 
 /// The addresses that a server dials, from [`SERVER_FILE`].
