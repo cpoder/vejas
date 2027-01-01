@@ -109,6 +109,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `respond`s write, with their usual reasons, and `default` where one is
   computed. `API_RESPONSE` types the lowest of the 2xx, else what is computed.
   A client generated from the description sees these statuses.
+- **The proposal queue is listed in a few round trips to the bus**, however
+  many records it has. A record that the bus does not give fails the listing,
+  with the reason.
 - **The Varpulis engine moves from 3a52f17f to 38961a92**, the code of 0.13.0.
   No rule has to change. A rule with an `and` between steps counts an event
   that comes late, as a sequence does, so on late events it can raise other
