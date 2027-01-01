@@ -103,7 +103,10 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- if .Values.hosts }}
 {{- /* a scraper asks a pod by its address */}}
 {{- $env = append $env (dict "name" "POD_IP" "valueFrom" (dict "fieldRef" (dict "fieldPath" "status.podIP"))) }}
-{{- $env = append $env (dict "name" "VEJAS_HOSTS" "value" (join "," (prepend .Values.hosts "$(POD_IP)"))) }}
+{{- /* the ingress passes its host on, which would be refused left out */}}
+{{- $names := prepend .Values.hosts "$(POD_IP)" }}
+{{- with .Values.ingress.host }}{{ $names = append $names . }}{{ end }}
+{{- $env = append $env (dict "name" "VEJAS_HOSTS" "value" (join "," (uniq $names))) }}
 {{- end }}
 {{- $tokens := list (list "VEJAS_TOKEN" false) (list "VEJAS_READ_TOKEN" true) }}
 {{- if .Values.governed }}

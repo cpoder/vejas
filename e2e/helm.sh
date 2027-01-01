@@ -182,6 +182,24 @@ kubectl rollout status deployment/nats-box --timeout 120s >/dev/null
 is 3 "$(bus stream info VEJAS --json | tr -d ' \n' | grep -o '"num_replicas":[0-9]*' | cut -d: -f2)" "copies of the stream"
 bus consumer add VEJAS e2e --pull --filter vx.checked --deliver all --ack none --defaults >/dev/null || stop_here "no consumer"
 
+# killed POD CONTAINER: SIGKILL on its node, and the wait for the kubelet to
+# start it again. Not a forced deletion of the pod: that can start a second NATS
+# server on the volume while the first still runs.
+killed() {
+  local node id
+  node=$(kubectl get pod "$1" -o jsonpath='{.spec.nodeName}')
+  id=$("$REAL_DOCKER" exec "$node" crictl ps -q --label "io.kubernetes.pod.name=$1" --label "io.kubernetes.container.name=$2")
+  [ -n "$id" ] || stop_here "no container $2 in $1"
+  # crictl gives up on a stop of no time and says so: the restart below shows it
+  "$REAL_DOCKER" exec "$node" crictl stop --timeout 0 "$id" >/dev/null 2>&1
+  for _ in $(seq 100); do
+    restarts=$(kubectl get pod "$1" -o jsonpath="{.status.containerStatuses[?(@.name==\"$2\")].restartCount}")
+    [ "${restarts:-0}" -ge 1 ] && return 0
+    sleep 0.2
+  done
+  ko "$1 was not killed, or is not started again"
+}
+
 say "a numbered load, with pods killed and an upgrade"
 # sends order n-1, n-2 ... each until it is answered 202, until /tmp/stop
 cat > "$T/load.sh" <<'SH'
@@ -203,13 +221,12 @@ kubectl run load --image="$IMAGE" --restart=Never --command -- bash -c "$(cat "$
 kubectl wait --for=condition=Ready pod/load --timeout 60s >/dev/null || stop_here "the load does not start"
 sleep 10
 victim=$(pods .metadata.name | head -1)
-kubectl delete pod "$victim" --grace-period=0 --force >/dev/null 2>&1
-ok "killed the Vejas pod $victim"
-rolled; sleep 10
+killed "$victim" vejas
+ok "killed the runtime of $victim"
+sleep 10
 leader=$(bus stream info VEJAS --json | tr -d ' \n' | grep -o '"leader":"[^"]*"' | cut -d'"' -f4)
-kubectl delete pod "$leader" --grace-period=0 --force >/dev/null 2>&1
+killed "$leader" nats
 ok "killed the NATS server $leader, which led the stream"
-sleep 5
 if ! kubectl rollout status statefulset/nats --timeout 180s >/dev/null 2>&1; then
   ko "the NATS server does not come back"
   { kubectl get pods -o wide; kubectl describe pod "$leader" | tail -15; kubectl logs "$leader" -c nats --tail 25; } >&2
