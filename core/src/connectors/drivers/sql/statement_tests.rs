@@ -30,6 +30,8 @@ fn each_name_is_a_parameter_and_a_path_written_twice_is_one() {
         // a text that goes on is read as its first part is
         ("select E'a' -- x\n  '\\'{a}' , 1", ""),
         ("select 1 -- {a} ; '\n, 2 /* {a} /* ' */ ; */", ""),
+        // a line ends at a carriage return too
+        ("select 1 -- x\r, {a}", "select 1 -- x\r, $1"),
         // a `$` in an identifier opens nothing
         ("select a$$, é$$ from t -- $$", ""),
         ("select '\\', {a}", "select '\\', $1"),

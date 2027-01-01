@@ -234,3 +234,27 @@ fn the_cases_kept_from_a_server() {
     }
     assert!(count > 300, "{count}");
 }
+
+/// Whatever a server sends for a value of a type, it is read.
+#[test]
+fn no_text_of_a_server_stops_the_reading() {
+    let pieces = [
+        "{", "}", "[", "]", "\"", "\\", ",", ":", ".", "-", "+", "=", " ", "0", "1", "9", "e", "x", "a", "é", "NULL",
+        "2026-11-27", "10:15:00", " BC", "\\x",
+    ];
+    let types = [16, 17, 20, 114, 700, 1009, 1007, 1082, 1114, 1184, 1185, 1700, 3807];
+    let mut state = 7u64;
+    for _ in 0..4000 {
+        let mut draw = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let text: String = (0..draw(12)).map(|_| pieces[draw(pieces.len())]).collect();
+        for oid in types {
+            let value = read(oid, Some(&text));
+            let _ = bound(oid, &value);
+        }
+    }
+}
