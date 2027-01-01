@@ -10,12 +10,15 @@ COPY core/ core/
 RUN cargo build --release --manifest-path core/Cargo.toml
 
 FROM debian:trixie-slim
-# ca-certificates only: the runtime's HTTP (webhooks, oauth-poll, http-poll) goes
-# through the in-binary ureq/rustls client — no `curl` shell-out anymore, so it is
-# not installed. The connector crates under connectors/ that still use curl are
+# openssh-client is for the folders of an SFTP server, which file-poll and file-out
+# reach with `ssh` (ADR-0056). The runtime's HTTP (webhooks, oauth-poll, http-poll)
+# goes through the in-binary ureq/rustls client — no `curl` shell-out anymore, so it
+# is not installed. The connector crates under connectors/ that still use curl are
 # not built into this image (it ships only vejas-runtime).
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates openssh-client \
+    && rm -rf /var/lib/apt/lists/* \
+    # ssh runs only for a user that has a name: this one is that of examples/protected
+    && useradd --uid 10001 --user-group --no-create-home --home-dir / --shell /usr/sbin/nologin vejas
 WORKDIR /app
 COPY flows/ flows/
 COPY services/ services/
