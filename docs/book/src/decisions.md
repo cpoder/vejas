@@ -58,3 +58,4 @@ to "why is it built this way", and the moat a rewrite would have to re-earn.
 - [ADR-0053 — 0053 — A flow computes on dates, and has no clock](https://github.com/cpoder/vejas/blob/master/docs/adr/0053-a-flow-computes-on-dates-and-has-no-clock.md)
 - [ADR-0054 — 0054 — A flow says the shape of a text](https://github.com/cpoder/vejas/blob/master/docs/adr/0054-a-flow-says-the-shape-of-a-text.md)
 - [ADR-0055 — 0055 — SQL statements are declared, and their values are bound](https://github.com/cpoder/vejas/blob/master/docs/adr/0055-sql-statements-are-declared-and-their-values-bound.md)
+- [ADR-0056 — 0056 — A file is taken once, and written whole](https://github.com/cpoder/vejas/blob/master/docs/adr/0056-a-file-is-taken-once-and-written-whole.md)

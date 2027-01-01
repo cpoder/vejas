@@ -27,6 +27,7 @@ pub mod answer;
 mod audit;
 mod body;
 mod drivers;
+mod folder;
 mod host;
 mod http_client;
 pub(crate) mod manifest;

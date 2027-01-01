@@ -3,6 +3,8 @@
 
 mod exec;
 mod exec_rpc;
+mod file_out;
+mod file_poll;
 mod http_in;
 mod http_out;
 /// What an http-out sink sends of the headers a flow set (ADR-0043, point 3).
@@ -25,6 +27,8 @@ use crate::connectors::Driver;
 use vejas_connector::settings::Setting;
 use exec::{ExecSink, ExecSource, ExecStreamSource};
 use exec_rpc::ExecRpc;
+use file_out::FileOut;
+use file_poll::FilePoll;
 use http_in::HttpIn;
 use http_out::HttpOut;
 use http_poll::HttpPoll;
@@ -52,6 +56,8 @@ pub fn driver_for(name: &str) -> Option<Box<dyn Driver>> {
         "mqtt-out" => Some(Box::new(MqttOut)),
         "kafka-in" => Some(Box::new(KafkaIn)),
         "kafka-out" => Some(Box::new(KafkaOut)),
+        "file-poll" => Some(Box::new(FilePoll)),
+        "file-out" => Some(Box::new(FileOut)),
         #[cfg(test)]
         "late" => Some(Box::new(super::places::tests::Late { alone: true })),
         #[cfg(test)]
@@ -70,6 +76,7 @@ pub fn catalog() -> Vec<(&'static str, &'static str, String)> {
         "http-in", "timer", "http-poll", "oauth-poll", "slack-out", "http-out",
         "exec-source", "exec-sink", "exec-stream-source", "exec-rpc",
         "mqtt-in", "mqtt-out", "kafka-in", "kafka-out",
+        "file-poll", "file-out",
     ]
     .iter()
     .filter_map(|n| driver_for(n).map(|d| (*n, d.kind(), about(d.about(), d.settings()))))

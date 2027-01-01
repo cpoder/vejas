@@ -59,15 +59,22 @@ ko(){ echo "✗ $1"; fail=1; }
 
 # psql in the server's container, as the superuser
 sql(){ docker exec -i "$PG_CONTAINER" psql -X -U "$PGUSER" -d "$1" -v ON_ERROR_STOP=1 -qAt -c "$2" < /dev/null; }
-# a signal to every process of the container: one from outside reaches the
-# first alone, whose children would go on serving
+# a signal to every process of the container but its first. One of the health
+# check that is being started can refuse it: the others have it, the command
+# fails, and it is sent again
+signal_all(){
+  for _ in $(seq 9); do docker exec "$PG_CONTAINER" sh -c "kill -$1 -1" 2> /dev/null && return; sleep 0.1; done
+  docker exec "$PG_CONTAINER" sh -c "kill -$1 -1"
+}
+# one from outside reaches the first process alone, whose children would go on
+# serving
 freeze(){
   FROZEN=1
   docker kill -s STOP "$PG_CONTAINER" > /dev/null
-  docker exec "$PG_CONTAINER" sh -c 'kill -STOP -1'
+  signal_all STOP
 }
 thaw(){
-  docker exec "$PG_CONTAINER" sh -c 'kill -CONT -1'
+  signal_all CONT
   docker kill -s CONT "$PG_CONTAINER" > /dev/null
   FROZEN=""
 }
