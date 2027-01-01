@@ -413,8 +413,6 @@ jobs:
         run: e2e/exec-stop.sh
       - name: An exec source loses no record, and each caller of exec-rpc has its own answer (e2e/exec-drivers.sh)
         run: e2e/exec-drivers.sh
-      - name: One reload runs at a time, and one supervisor reads a durable consumer at a time
-        run: e2e/reload-serial.sh
       - name: A new unit starts with what comes next, and a renamed one goes on (e2e/unit-start.sh)
         run: e2e/unit-start.sh
       - name: A rule with state keeps what it holds as its file is renamed (e2e/detect-renamed.sh)
@@ -423,8 +421,6 @@ jobs:
         run: e2e/lease-handoff.sh
       - name: Documented contracts hold (ADR-0029 R7 — doc examples vs master)
         run: e2e/doc-examples.sh
-      - name: An emit the stream does not store fails its run
-        run: e2e/emit-stored.sh
       - name: A poll and a timer keep their schedule over a restart
         run: e2e/polls-keep-schedule.sh
       - name: A flow sees its message as it came (ADR-0039)
@@ -458,20 +454,11 @@ jobs:
         run: e2e/wait-for-several.sh
       - name: Detect demo — signature vs behaviour, across a kill -9
         run: e2e/detect-demo/run.sh
-      - name: A flow owns its failures and its duplicates (ADR-0039)
-        run: e2e/flow-owns-failures.sh
       - name: Two deployments on one bus keep their own leases, state and letters
         run: e2e/two-deployments.sh
       - name: With VEJAS_REPLICAS=3 a deployment goes on over the loss of one of three NATS servers, its disk included (ADR-0046)
         timeout-minutes: 6
         run: e2e/three-servers.sh
-      - name: The commands alone make a cluster of three machines, and put another in the place of a lost one (ADR-0046)
-        timeout-minutes: 6
-        run: e2e/cluster-join.sh
-      - name: A flow holds its source while a system is down (ADR-0040)
-        run: e2e/flow-holds.sh
-      - name: The runs of a flow's message are counted, and one that ends the process becomes a dead letter (ADR-0015)
-        run: e2e/flow-runs.sh
       - name: A detect unit's engine losses are counted and said
         run: e2e/detect-losses.sh
       - name: A detect unit takes an event's time from its message's record time (ADR-0044 point 4)
@@ -532,8 +519,6 @@ jobs:
         run: e2e/approval-faults.sh
       - name: An emit subject cannot carry protocol
         run: e2e/emit-subject.sh
-      - name: A dead letter keeps its message and goes back once (e2e/letters.sh)
-        run: e2e/letters.sh
       - name: A setting that a connector does not read is an error (e2e/settings.sh)
         run: e2e/settings.sh
       - name: http-in survives a burst and a thread limit
@@ -554,21 +539,47 @@ jobs:
         run: e2e/http-accept.sh
       - name: Signed webhooks on http-in refuse what their sender did not sign (ADR-0037)
         run: e2e/http-in-signed.sh
-      - name: Dead letters announce themselves, without feeding themselves
-        run: e2e/dlq-events.sh
-      - name: The trace record keeps each hop, masked (ADR-0034 lot B)
-        run: e2e/trace-record.sh
-      - name: An event the bus did not confirm is never answered as taken
-        run: e2e/bus-down.sh
       - name: A flow invokes a service that answers from an HTTP API (ADR-0032)
         run: e2e/invoke-http.sh
       - name: The http connectors keep credentials out of logs and dead letters, and follow no redirect
         run: e2e/http-connectors-secrets.sh
       - name: A public runtime serves the console's reads and nothing else (ADR-0041)
         run: e2e/public-mode.sh
+      - name: One reload runs at a time, and one supervisor reads a durable consumer at a time
+        run: e2e/reload-serial.sh
+
+  # what becomes of a message: held, refused, lost by the stream, kept as a
+  # letter, and what is said of it
+  messages:
+    runs-on: ubuntu-latest
+    # a suite that waits on something that never comes fails the run in forty
+    # minutes, not in the six hours of GitHub's default
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/runtime
+      - name: A dead letter keeps its message and goes back once (e2e/letters.sh)
+        run: e2e/letters.sh
+      - name: Dead letters announce themselves, without feeding themselves
+        run: e2e/dlq-events.sh
+      - name: An event the bus did not confirm is never answered as taken
+        run: e2e/bus-down.sh
       - name: A sink holds its messages while its system is down (ADR-0040)
         run: e2e/sink-holds.sh
       - name: What the stream lets go of before a unit read it is said
         run: e2e/what-waits.sh
       - name: A unit that fails says so, and says when it works again (e2e/unit-health.sh)
         run: BIN=core/target/release/vejas-runtime e2e/unit-health.sh
+      - name: The trace record keeps each hop, masked (ADR-0034 lot B)
+        run: e2e/trace-record.sh
+      - name: A flow holds its source while a system is down (ADR-0040)
+        run: e2e/flow-holds.sh
+      - name: The runs of a flow's message are counted, and one that ends the process becomes a dead letter (ADR-0015)
+        run: e2e/flow-runs.sh
+      - name: A flow owns its failures and its duplicates (ADR-0039)
+        run: e2e/flow-owns-failures.sh
+      - name: The commands alone make a cluster of three machines, and put another in the place of a lost one (ADR-0046)
+        timeout-minutes: 6
+        run: e2e/cluster-join.sh
+      - name: An emit the stream does not store fails its run
+        run: e2e/emit-stored.sh
