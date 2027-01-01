@@ -568,7 +568,7 @@ The runtime's log is masked the same way, line by line, and so are the
 the replay) and an answer that says an error. What an `api` flow answers with
 `respond` is the flow's and is left as it is. One thing on the log is not the
 runtime's line: what the command of an `exec-rpc` writes on its standard error
-goes there as the command writes it. So does the message of a panic.
+goes there as the command writes it.
 
 The runtime's other answers about the bus are masked the same way before
 they leave it: the events of Activity and `/events`, dead letters, a unit's
@@ -650,6 +650,44 @@ Not built yet (ADR-0034, lot B): a flow's variables at each `invoke`, `emit`
 and `respond`, the code of a version that is neither on disk nor in the
 version store, and the provenance of each flow version (who wrote it, who
 approved it, the replay diff before it was promoted).
+
+## The log
+
+The runtime writes its log on its standard error, as text. With
+`VEJAS_LOG_FORMAT=json`, each line is one JSON object, which a log collector
+takes with no parsing rule to write:
+
+```json
+{"time":"2027-01-01T00:49:10.874Z","message":"panel + monitoring on http://127.0.0.1:32591"}
+{"time":"2027-01-01T00:49:13.822Z","unit":"flow:orders","message":"cannot read field \"value\" of 5"}
+{"time":"2027-01-01T00:49:11.100Z","unit":"connector:mq","message":"[vejas-mq] source started"}
+{"time":"2027-01-01T00:49:13.846Z","message":"thread 'flow:boom' panicked at src/faults.rs:29:9: test fault: the payload holds kaboom"}
+```
+
+- `time` is when the line is written, in UTC, to the millisecond.
+- `unit` is the unit whose name the line begins with, as `/topology` names it:
+  written `[connector:mq] …`, or `[vejas] flow:orders: …` in the text log. It
+  is also the connector whose `exec-stream-source` command wrote the line on
+  its standard error. Other lines have no `unit`, some that name a unit further
+  on among them (`flow:orders (vjs, native) consuming vx.in.orders`).
+- `message` is the rest of the line, masked [as the trace record is](#the-trace-record--one-event-hop-by-hop)
+  before it is written as JSON. A message of several lines, as a panic's trace (`RUST_BACKTRACE=1`),
+  stays one object.
+
+There is no level: the runtime gives none to its lines. To be alerted, read the
+[metrics](#metrics--prometheus), [`/readyz` and the `health` of each unit in
+`/topology`](#health-and-failures).
+
+What the command of an `exec-rpc` writes on its standard error is not the
+runtime's line and goes to the log as it is: a collector takes a line that is
+no JSON as a text. So does it with what a command of the runtime (`check`,
+`vjs-run` and the others) writes, which is always text, and with the lines of
+an MQ or AMQP bridge that runs alone. What a bridge writes when the runtime
+starts it with `exec-stream-source` is written by the runtime, in its format.
+
+A panic is one line of the log in both formats: the thread, the place, the
+message and, when `RUST_BACKTRACE` asks for it, the trace. Where the message
+cannot be masked, the line has the place alone.
 
 ## The event ring — what just happened
 

@@ -171,6 +171,7 @@ pub const TEXTS: &[&str] = &[
     "VEJAS_HTTP_ADDR",
     "VEJAS_INSTANCE",
     "VEJAS_KEY",
+    "VEJAS_LOG_FORMAT",
     "VEJAS_MESSAGE",
     "VEJAS_MQ_COMPETING",
     "VEJAS_MQ_DEDUPE_MESSAGE_ID",
