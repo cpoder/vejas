@@ -36,6 +36,7 @@ mod place;
 pub(crate) mod places;
 mod process;
 mod schedule;
+mod sftp;
 mod slot;
 mod snapshots;
 
