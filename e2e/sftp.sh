@@ -27,9 +27,9 @@
 #     runtime, are forty messages, and all are put away whole;
 #   - file-out holds its messages while the server is away, then writes them;
 #   - a server that stops answering is left, and the next turn goes on;
-#   - no secret is an argument or a variable of any program, nor in the log, the
-#     trace record, the dead letters or the temporary folder, and no program of
-#     a login is left.
+#   - no secret is an argument or a variable of any program that the runtime
+#     starts, nor in the log, in what the bus keeps or in the temporary folder,
+#     and no program of a login is left.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . e2e/lib.sh
@@ -44,13 +44,12 @@ ports_free "$NP_PORT" "$HP" "$PP" "$KP" "$NOWHERE" || exit 1
 
 S=$(mktemp -d); R=$S/root; B=$S/bookworm; T=$S/trixie
 mkdir -p "$R/connectors" "$S"/{bus,page,tmp,keys} "$B"/{in,out} "$T/out"
-RT=""; NP=""; WATCH=""; DEAF=""; fail=0
+RT=""; NP=""; DEAF=""; fail=0
 ok(){ echo "✓ $1"; }
 ko(){ echo "✗ $1"; fail=1; }
 cleanup(){
-  touch "$S/stop"
   kill $RT $NP $DEAF 2>/dev/null || true
-  wait $RT $NP $WATCH $DEAF 2>/dev/null || true
+  wait $RT $NP $DEAF 2>/dev/null || true
   docker rm -f vejas-sftp-bookworm vejas-sftp-trixie vejas-sftp-runtime vejas-sftp-bus > /dev/null 2>&1 || true
   rm -rf "$S"
 }
@@ -169,35 +168,29 @@ if [ -n "$IMAGE" ]; then
   exit $fail
 fi
 
-# every argument and every variable of each program of this machine, until the
-# end: none may hold a secret. The store's file and this script's own words are
-# left out, as no program is given them
-python3 - "$S" <<'EOF' &
-import os, sys, time
-at = sys.argv[1]
-key = open(f"{at}/partner_key").read().split("\n")[2].encode()
-secrets = {"the password": open(f"{at}/password", "rb").read(), "the passphrase": open(f"{at}/phrase", "rb").read(), "the key": key}
-found, logins = set(), set()
-while not os.path.exists(f"{at}/stop"):
-    for pid in filter(str.isdigit, os.listdir("/proc")):
-        for what in ("cmdline", "environ"):
-            try:
-                text = open(f"/proc/{pid}/{what}", "rb").read()
-            except OSError:
-                continue
-            found |= {f"{name} is in {what} of {text[:60]}" for name, secret in secrets.items() if secret in text}
-            if what == "cmdline" and text.startswith(b"ssh\0-F\0none"):
-                logins.add(pid)
-    open(f"{at}/watched.new", "w").write("".join(f"{one}\n" for one in sorted(found)) + f"{len(logins)} logins\n")
-    os.replace(f"{at}/watched.new", f"{at}/watched")
-    time.sleep(0.01)
+# each program that the runtime starts by its name is this one, which writes down
+# all that it was given and becomes the program of that name. Its output is not
+# its own: that of the program that waits is a file that ssh reads
+mkdir "$S"/{programs,started}
+cat > "$S/programs/.any" <<EOF
+#!/bin/bash
+name=\${0##*/}
+/bin/cat /proc/\$\$/cmdline /proc/\$\$/environ >> "$S/started/\$\$"; echo "\$name" >> "$S/names"
+exec -a "\$name" "\$(PATH='$PATH'; type -P "\$name")" "\$@"
 EOF
-WATCH=$!
+chmod 755 "$S/programs/.any"
+python3 - "$PATH" "$S/programs" <<'EOF'
+import os, sys
+for folder in filter(os.path.isdir, sys.argv[1].split(":")):
+    for name in os.listdir(folder):
+        if not os.path.lexists(f"{sys.argv[2]}/{name}"):
+            os.symlink(".any", f"{sys.argv[2]}/{name}")
+EOF
 
 nats-server -js -sd "$S/bus" -a 127.0.0.1 -p "$NP_PORT" >> "$S/nats.log" 2>&1 & NP=$!
 wait_for 20 nats -s $NURL server check connection || { echo "no bus" >&2; exit 1; }
 start(){ # [PATH]
-  env PATH="${1:-$PATH}" TMPDIR="$S/tmp" NATS_URL=$NURL VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1:$HP VEJAS_SECRETS_FILE="$S/secrets.json" \
+  env PATH="${1:-$S/programs}" TMPDIR="$S/tmp" NATS_URL=$NURL VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1:$HP VEJAS_SECRETS_FILE="$S/secrets.json" \
     "$S/vejas-runtime" >> "$S/rt.log" 2>&1 & RT=$!
   wait_for 30 healthy || { echo "✗ the runtime does not start"; tail -30 "$S/rt.log"; exit 1; }
 }
@@ -326,30 +319,28 @@ kill "$NP"; wait "$NP" 2>/dev/null || true; NP=""
 left(){ for at in /proc/[0-9]*; do tr '\0' ' ' < "$at/cmdline" 2>/dev/null | grep -E "^ssh -F none .* -p ($PP|$KP) |^sleep 11 $" || true; done; }
 none_left(){ [ -z "$(left)" ]; }
 wait_for 20 none_left && ok "no program of a login is left" || ko "left: $(left)"
-touch "$S/stop"; wait "$WATCH" || true; WATCH=""
-logins=$(tail -1 "$S/watched")
-[ "$(wc -l < "$S/watched")" = 1 ] && [ "${logins% logins}" -gt 20 ] && ok "no secret was an argument or a variable, in $logins" || ko "$(cat "$S/watched")"
 # all that the bus keeps is in its files: the messages, the trace record, the
 # dead letters
-python3 - "$S" <<'EOF' && ok "none is in the log or on the bus" || ko "a secret was written down"
+python3 - "$S" <<'EOF' && ok "no secret was an argument or a variable of a program, in $(grep -cx ssh "$S/names") logins, nor is one in the log or on the bus" || ko "a secret was given or written down"
 import json, pathlib, sys
 at = pathlib.Path(sys.argv[1])
 secrets = [(at / "password").read_text(), (at / "phrase").read_text(), *(at / "partner_key").read_text().split("\n")[1:-2]]
 forms = {form.encode() for secret in secrets for form in (secret, json.dumps(secret)[1:-1], json.dumps(secret, ensure_ascii=False)[1:-1])}
-files = [file for file in (at / "bus").rglob("*") if file.is_file()]
 bad = False
 # each place is read where something else of this script is found
-for place, files, known in (("the log", [at / "rt.log"], [b"connector:partner_in"]),
-                            ("the bus", files, [b"A-1,40", b"vxtrace.", b"../slip.txt"])):
+for place, folder, known in (("the log", at / "rt.log", [b"connector:partner_in"]),
+                             ("the bus", at / "bus", [b"A-1,40", b"vxtrace.", b"../slip.txt"]),
+                             ("a program", at / "started", [b"\0-F\0none\0", b"\0SSH_ASKPASS=", b"sleep"])):
+    files = [folder] if folder.is_file() else [file for file in folder.rglob("*") if file.is_file()]
     text = b"\n".join(file.read_bytes() for file in files)
     for secret in forms:
         if secret in text:
             bad = True
-            print(f"  {place} holds {secret[:3]}…")
+            print(f"  {place} has {secret[:3]}…")
     for other in known:
         if other not in text:
             bad = True
-            print(f"  {place} does not hold {other}")
+            print(f"  {place} does not have {other}")
 sys.exit(bad)
 EOF
 [ -z "$(ls -A "$S/tmp")" ] && ok "the temporary folder is empty" || ko "in the temporary folder: $(ls -A "$S/tmp")"
