@@ -5,8 +5,8 @@ escalating need (ADR-0007/0011):
 
 1. **A manifest on a built-in driver** — most SaaS is this: a `.vjs` file
    with `driver "http-poll"` (or `oauth-poll`, `http-out`, `http-in`,
-   `mqtt-in/out`, `kafka-in/out`, `timer`, `slack-out`…) and UPPERCASE config.
-   No code.
+   `mqtt-in/out`, `kafka-in/out`, `file-poll`, `file-out`, `timer`, `slack-out`…)
+   and UPPERCASE config. No code.
    The driver catalog with each config contract: `GET /drivers` or the
    `vejas_drivers` MCP tool.
 2. **An exec bridge** — `exec-source` / `exec-sink` / `exec-stream-source`
@@ -29,8 +29,8 @@ flows ([the certified catalog](../connectors/catalog.md)).
 
 ## The schedule of a poll and of a timer
 
-`timer`, `http-poll`, `oauth-poll` and `exec-source` take turns, one every
-`INTERVAL_SECS`.
+`timer`, `http-poll`, `oauth-poll`, `exec-source` and
+[`file-poll`](../guides/files.md) take turns, one every `INTERVAL_SECS`.
 The schedule is kept on the bus, in `<stream>_OFFSETS` under
 `schedule.<place>`, so it holds over a restart, and for the instance that takes
 over in a cluster. The place is the name of the file that the unit was made for:
@@ -43,8 +43,9 @@ the schedule holds over a new name too.
   `exec-source` goes
   at once and a timer waits one interval, counted from that start.
 - A turn counts once it went through: a timer's event is stored, or each
-  endpoint of a poll has been asked, whatever it answered, or the command of
-  an `exec-source` has ended. A run that ends
+  endpoint of a poll has been asked, whatever it answered, the command of
+  an `exec-source` has ended, or `file-poll` has gone through its folder or
+  failed to. A run that ends
   before that, a token endpoint that refuses for one, takes the turn again.
 - A clock set back puts the next turn one interval away at most.
 - When `<stream>_OFFSETS` does not answer, a start waits for it, 30 s at most,
