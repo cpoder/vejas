@@ -143,8 +143,9 @@ docker compose run --rm cluster invite --in-place-of m2
 ```
 
 and the printed line on the new machine, as before. Just after the loss,
-`invite` can answer that you should ask again in a few seconds: do so. The new machine has a name of its own, `m4`,
-and `m2` is forgotten once `m4` is there; its copies are made on `m4`.
+`invite` can answer that you should ask again in a few seconds: do so. The new
+machine has a name of its own, `m4`, and `m2` is forgotten once `m4` is there; its
+copies are made on `m4`.
 
 Do not start the former machine again with its folder. If it is started all the
 same, it is one machine more, empty, which adds no tolerance: run
