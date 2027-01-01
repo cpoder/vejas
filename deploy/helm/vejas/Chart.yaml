@@ -1,0 +1,11 @@
+apiVersion: v2
+name: vejas
+description: Vejas, integration flows on a NATS JetStream bus.
+type: application
+# Both are the version of core/Cargo.toml (e2e/helm-render.sh holds them to it).
+version: 0.10.0
+appVersion: "0.10.0"
+kubeVersion: ">=1.27.0-0"
+home: https://vejas.dev
+sources:
+  - https://github.com/cpoder/vejas

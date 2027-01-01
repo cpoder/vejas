@@ -389,8 +389,9 @@ and Ubuntu. Nothing of the machine's own configuration of `ssh` is read, nor of
 its user's.
 
 `ssh` runs only for a user that `/etc/passwd` names. The image names the user
-10001 of the [protected deployment](protected-deployment.md). For another user
-of a container the connector says `No user exists for uid 12345`: add the line.
+10001, as which the [protected deployment](protected-deployment.md) and the
+[Helm chart](kubernetes.md) run it. For another user of a container the
+connector says `No user exists for uid 12345`: add the line.
 
 ### When the server is away
 

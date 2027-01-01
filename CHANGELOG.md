@@ -36,6 +36,11 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `e.code` says in a `catch` what the server refused. `READS = true` makes the
   transaction read only. A flow on the bus keeps its message while the database
   is down or refuses the login. See the guide "A database from a flow".
+- **A Helm chart** (ADR-0057), in `deploy/helm/vejas`. It runs instances of the
+  runtime on a Kubernetes cluster, against a NATS server installed on its own:
+  flows from ConfigMaps or from an image built on the published one, governed
+  mode, an optional Ingress. It needs Kubernetes 1.27 and Vejas 0.11.0 or later.
+  See the guide "Kubernetes".
 - **A shown run says what the flow answers.** `vjs-run` prints a `respond` line
   after the emits, a golden case holds the answer under `expect_respond`,
   `vejas_run_flow`, `GET /preview` and `vejas_preview` give `respond`, a case
