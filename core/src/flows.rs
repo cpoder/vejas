@@ -35,6 +35,8 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
         let mut on_message = false;
         // The version could not be read.
         let mut unread = false;
+        // It took its text and its source: what ends it then is no refusal to start.
+        let mut started = false;
         let mut give_back: Vec<bus::Keeper> = Vec::new();
         let attempt = caught(|| -> Result<(), String> {
             let baseline = handle.text()?;
@@ -122,6 +124,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 // is genuinely malformed.
                 if prog.api.is_some() || prog.tool.is_some() {
                     let how = if prog.api.is_some() { "api" } else { "tool" };
+                    started = true;
                     set_state(&handle, |st| {
                         st.status = format!("serving ({how})");
                         st.started_at = Some(now_secs());
@@ -172,6 +175,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             if let Ok(floor) = js.ack_floor(&stream, &durable) {
                 guard.acked_to(floor);
             }
+            started = true;
             set_state(&handle, |st| {
                 st.status = "running".into();
                 st.started_at = Some(now_secs());
@@ -767,7 +771,9 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
         let failure = match attempt {
             Ok(Ok(())) => break 'outer,
             Ok(Err(e)) => {
-                eprintln!("[vejas] {}: {e}", handle.spec.name);
+                // a text that is refused runs nothing: said apart from a run that failed
+                let what = if started { "" } else { "does not start: " };
+                eprintln!("[vejas] {}: {what}{e}", handle.spec.name);
                 e
             }
             Err(text) => {
