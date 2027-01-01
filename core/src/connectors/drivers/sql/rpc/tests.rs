@@ -37,6 +37,8 @@ struct World {
     faults: VecDeque<Fault>,
     /// The connection, and the statements of each round trip.
     said: Vec<(usize, Vec<String>)>,
+    /// The time that each transaction gave the server.
+    stops: Vec<u64>,
     opened: usize,
     closed: usize,
 }
@@ -86,15 +88,25 @@ fn exact(socket: &mut TcpStream, n: usize) -> Option<Vec<u8>> {
     socket.read_exact(&mut bytes).ok().map(|()| bytes)
 }
 
+/// The first value that a Bind gives, as a number.
+fn first_value(body: &[u8]) -> Option<u64> {
+    // no portal's name, no statement's, no format codes, then the count
+    let body = body.get(6..)?;
+    let length = u32::from_be_bytes(body.get(..4)?.try_into().ok()?) as usize;
+    std::str::from_utf8(body.get(4..4 + length)?).ok()?.parse().ok()
+}
+
 /// The kinds of a round trip's messages, and its statements' texts.
-fn round_trip(socket: &mut TcpStream) -> Option<(String, Vec<String>)> {
-    let (mut kinds, mut texts) = (String::new(), Vec::new());
+fn round_trip(socket: &mut TcpStream, stops: &mut Vec<u64>) -> Option<(String, Vec<String>)> {
+    let (mut kinds, mut texts) = (String::new(), Vec::<String>::new());
     loop {
         let head = exact(socket, 5)?;
         let length = u32::from_be_bytes(head[1..].try_into().unwrap()) as usize;
         let body = exact(socket, length - 4)?;
         kinds.push(head[0] as char);
         match head[0] {
+            // the second statement of a transaction sets its time limit
+            b'B' if texts.len() == 2 && texts[1].starts_with("select set_config") => stops.extend(first_value(&body)),
             b'P' => texts.push(String::from_utf8_lossy(body[1..].split(|&b| b == 0).next().unwrap()).into_owned()),
             b'S' => return Some((kinds, texts)),
             b'X' => return None,
@@ -120,11 +132,13 @@ fn serve(world: &Mutex<World>, socket: &mut TcpStream, at: usize) {
     let _ = socket.write_all(&out);
     // in a transaction that waits for its commit
     let mut held = false;
-    while let Some((kinds, texts)) = round_trip(socket) {
+    let mut stops: Vec<u64> = Vec::new();
+    while let Some((kinds, texts)) = round_trip(socket, &mut stops) {
         let mut out = Vec::new();
         let (pause, fault) = {
             let mut world = world.lock().unwrap();
             world.said.push((at, texts.clone()));
+            world.stops.append(&mut stops);
             if kinds == "PDS" {
                 let count = (1..20).take_while(|n| texts[0].contains(&format!("${n}"))).count() as u16;
                 let mut types = count.to_be_bytes().to_vec();
@@ -464,10 +478,14 @@ fn the_wait_for_a_connection_counts_in_the_calls_time() {
 fn the_server_is_given_what_is_left_of_the_time() {
     let stand = Stand::new();
     let config = stand.config(json!(WRITE), json!({"TIMEOUT_MS": 500}));
+    stand.world().describe_ms = 200;
+    answered("left", &config).unwrap();
+    let stop = stand.world().stops[0];
+    assert!((1..=300).contains(&stop), "{stop}");
     stand.world().describe_ms = 700;
     let failure = refused("spent", &config);
     assert!(failure.timed_out && !failure.left, "{}", failure.error);
-    assert_eq!(stand.runs(), 0);
+    assert_eq!(stand.runs(), 1);
 }
 
 #[test]
