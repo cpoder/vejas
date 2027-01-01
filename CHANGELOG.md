@@ -20,6 +20,15 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Added
 
+- **Dates, amounts and pieces of text in a flow** (ADR-0053). `time`, `day`,
+  `format`, `later`, `earlier` and `between` read a date by a pattern in a
+  zone, move it, count from one to another and write it; `format` also writes a
+  number (`#,##0.00`, `000000`), and `slice` takes characters out of a text. An
+  instant and a day are texts that compare as time does. No zone, unit or
+  format is guessed, a literal pattern that would give a wrong date
+  (`dd/mm/yyyy`) does not load, the zone database is the one built into the
+  program, and a flow still has no clock. See
+  [Dates and amounts](https://vejas.dev/docs/guides/dates-and-amounts.html).
 - **A cluster of three machines, made by commands.** `vejas-runtime cluster
   init` writes the folder of the first machine, `cluster invite` and `cluster
   join` bring each of the others with the passwords, the settings and the

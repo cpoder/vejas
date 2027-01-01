@@ -13,7 +13,7 @@ VejasScript in 20 lines:
   ALERT_LEVELS = ["P1", "P2"]        <- UPPERCASE literal lists/scalars are editable constants
   x = priority                       <- the incoming event's top-level fields are variables; `event` is the whole document
   code = SEVERITY_CODES[priority] ?? "P3"
-  email = lower(requester?.email)    <- builtins: upper lower trim len str num split join replace round abs base64; ?. is null-safe
+  email = lower(requester?.email)    <- builtins: upper lower trim len str num split join replace round abs base64, and those on dates below; ?. is null-safe
   ids = orders[].id                  <- array projection
   big = orders[total > 100]          <- filtering: a name here is the item's field
   out = out + [{sku: l.sku}]         <- array concatenation builds lists inside a for
@@ -37,6 +37,18 @@ VejasScript in 20 lines:
       remember event.key for "7d"    <- marks the key once the run's emits are stored
   end
 
+Dates, amounts and pieces of text. There is no clock: a time is what the flow was given. An instant is a text such as "2026-11-27T10:15:00.000Z" (UTC) and a day one such as "2026-11-27": two instants, or two days, compare with == < > as time does. Pass a time that an event brings through time() before it is compared.
+  time(x)                             <- an RFC 3339 text with its offset, as an instant
+  time(x, "dd/MM/yyyy HH:mm", "Europe/Paris")   <- a text read on the clocks of a zone; a pattern that holds the offset (XXX) takes no zone
+  time(n, "seconds")                  <- or "milliseconds", since 1970-01-01 UTC: time(envelope.time, "milliseconds")
+  day(x)   day(x, "dd/MM/yyyy")       <- a day
+  format(t, "yyyyMMdd", "Europe/Paris")   <- an instant as the clocks of a zone show it; format(d, "dd/MM/yyyy") writes a day
+  format(n, "#,##0.00")               <- a number: `0` a digit always written, `#` one written if there is one, rounded as round does
+  later(t, "3 days")   earlier(t, "12h")   <- s m h d w, or a word up to years; months and years move a day, not an instant
+  between(a, b, "hours")              <- from a to b, two instants or two days, below 0 when b is before
+  slice(text, from, to)               <- the characters from `from` (the first is 0) up to, not including, `to`; below 0 counts from the end
+  Patterns: yyyy yy MM M MMM dd d DDD EEE HH H hh h (with a) mm m ss s S XXX XX; 'T' between quotes stands for itself. A zone is an IANA name, "UTC" or "+01:00", from the database in the program. A wrong literal pattern, zone, duration or unit does not load (`mm` is the minutes, `MM` the month).
+
 Exposing a flow (instead of, or besides, `source`):
   tool "what calling this flow does" <- exposes the flow as an MCP tool
   api "POST /orders"                 <- expose the flow as a SYNCHRONOUS HTTP endpoint under /api (POST /api/orders)
@@ -55,7 +67,7 @@ Rules:
 - `<`, `<=`, `>`, `>=` compare two numbers or two texts; `-`, `*`, `/`, `round`, `abs` take numbers, and a division by zero fails; `+` adds two numbers, joins two lists and, with a text, makes a text, where a missing value is nothing. Anything else fails the run and names the operation and its values: `??` says what a missing value is worth, `(total ?? 0) > LIMIT`. `==`, `!=` and `in` never fail: ask `x == null`.
 - `for` and a filter take a list, or null (no turn, an empty list). In a filter a name is the item's own field, null when the item has none: a value of the flow is a path (`event.status`, `line.sku`) or an UPPERCASE name.
 - A list takes a whole number between its brackets, or a condition: `lines[1]`, `orders[paid == true]`. A document read by a key it lacks, or by null, gives null: `LABELS[status] ?? "?"`.
-- A function given a value of another kind fails (`str(…)` makes a text); null in gives null out (`str(null)` is `""`), and `len(null)` is 0. An `emit` of a name or a path that is null fails: write `v ?? null` where null is meant.
+- A function given a value of another kind fails (`str(…)` makes a text); null in gives null out (`str(null)` is `""`), and `len(null)` is 0. On dates and in `slice`, null as the first value gives null, and a null pattern, zone, duration, unit or bound fails. An `emit` of a name or a path that is null fails: write `v ?? null` where null is meant.
 - A number is computed as on paper: `0.1 + 0.2` is `0.3`, `round(1.005, 2)` is `1.01`, and `0.0` and `0` are one number. An integer keeps all its digits, from -9223372036854775808 to 18446744073709551615, and a table is read by a number as by its text: `LABELS[404]`, `404 in LABELS`. A float of 16 digits or more is rounded to binary, and so is an integer beyond those bounds that an event brings: send a longer one as a text.
 - A flow file's first line is `# flow: <snake_case_name>`; it lives under flows/ (or packages/<pkg>/flows/).
 - Its sample input lives at flows/fixtures/<flow>.json (or packages/<pkg>/fixtures/) — one JSON event.
@@ -137,6 +149,11 @@ f-string holds one expression.
 | `num` | a number, a text or a boolean; null, or a text that is no number, gives null | the run fails |
 | `str` | anything; null is `""`, a text | |
 | `base64` | anything; null gives null | |
+| `time` `day` | a text, and for `time` a number with its unit; a null first value gives null, a null pattern, unit or zone fails | the run fails |
+| `format` | a number, an instant or a day, and a pattern; a null first value gives null, a null pattern or zone fails | the run fails |
+| `later` `earlier` | an instant or a day, and a duration; a null first value gives null, a null duration fails | the run fails |
+| `between` | two instants or two days, and a unit; a null first value gives null, a null second one or unit fails | the run fails |
+| `slice` | a text and whole numbers; a null text gives null, a null bound fails | the run fails |
 
 The error is one of the run's, as any other: `catch` takes it, the message
 comes back, then it is a dead letter. It gives the line, the operation as the
@@ -180,6 +197,8 @@ reads.
 
 ## Design notes
 
+- **Dates with no clock** (ADR-0053): the patterns, the zones and some
+  recipes are in [Dates and amounts](../guides/dates-and-amounts.md).
 - **Pure by construction** (ADR-0001): no I/O, clock, or network exists in
   the language. Effects happen only at the edges (`emit`, `respond`,
   `remember`), and what a run reads beyond its event (a system's answer
