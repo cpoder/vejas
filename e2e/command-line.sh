@@ -148,6 +148,17 @@ ends 0 '=emit vx.out {"rows":[{"id":"a,b","qty":2}]}' "" vjs-run flows/csv_in.vj
 ends 1 "" "line 3: read_csv: line 3 has 3 fields, and line 1 has 2" vjs-run flows/csv_in.vjs wide.json
 ends 0 '=emit vx.out "id,qty\r\n\"a,b\",2\r\n"' "" vjs-run flows/csv_out.vjs rows.json
 
+echo "── a run reads an XML by a model, refuses it with its line and its path, and writes one"
+model='O = {o: {"@id": "string", line: [{qty: "integer"}]}}'
+printf 'source "vx.in"\n%s\nemit "vx.out", read_xml(text, O)\n' "$model" > "$P/flows/xml_in.vjs"
+printf 'source "vx.in"\n%s\nemit "vx.out", write_xml(doc, O)\n' "$model" > "$P/flows/xml_out.vjs"
+printf '%s\n' '{"text": "<o id=\"A-1\"><note/><line><qty> 2 </qty></line></o>"}' > "$P/xml.json"
+printf '%s\n' '{"text": "<o>\n<line><qty>two</qty></line>\n</o>"}' > "$P/two.json"
+printf '%s\n' '{"doc": {"o": {"@id": "a&b", "line": [{"qty": 2}, null]}}}' > "$P/doc.json"
+ends 0 '=emit vx.out {"o":{"@id":"A-1","line":[{"qty":2}]}}' "" vjs-run flows/xml_in.vjs xml.json
+ends 1 "" 'line 3: read_xml: line 2, `o.line.qty`: a text of 3 characters is not a whole number' vjs-run flows/xml_in.vjs two.json
+ends 0 '=emit vx.out "<?xml version=\"1.0\" encoding=\"UTF-8\"?><o id=\"a&amp;b\"><line><qty>2</qty></line></o>"' "" vjs-run flows/xml_out.vjs doc.json
+
 echo "── a run's received() is its third argument, or the moment, which is then said"
 ends 0 '=emit vx.out {"at":"2027-01-01T09:30:00.000Z"}' "" vjs-run flows/at.vjs in.json 2027-01-01T10:30:00+01:00
 ends 1 "" 'the instant "yesterday": ' vjs-run flows/at.vjs in.json yesterday
