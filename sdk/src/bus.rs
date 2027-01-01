@@ -38,7 +38,7 @@ use async_nats::{
 };
 use bytes::Bytes;
 use futures_util::future::join_all;
-use futures_util::{FutureExt, StreamExt};
+use futures_util::{FutureExt, StreamExt, TryStreamExt};
 use ring::digest;
 use serde_json::{json, Value};
 use tokio::runtime::Runtime;
@@ -2851,6 +2851,17 @@ pub struct KvEntry {
     pub stored: std::time::SystemTime,
 }
 
+impl KvEntry {
+    /// None for a delete or purge marker.
+    fn of(entry: kv::Entry) -> Option<KvEntry> {
+        (entry.operation == kv::Operation::Put).then(|| KvEntry {
+            stored: at_nanos(entry.created.unix_timestamp_nanos()),
+            value: entry.value,
+            revision: entry.revision,
+        })
+    }
+}
+
 /// One write of a key: its value, None for a delete or purge marker, and its
 /// revision ([`Kv::last`], [`Kv::history`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4310,14 +4321,17 @@ impl Kv {
     /// was read ([`Kv::update`], [`Kv::delete_if`]), and when the server
     /// stored that revision. A deleted key holds none.
     pub fn entry(&self, key: &str) -> Result<Option<KvEntry>, String> {
-        match wait(self.store.entry(key)).map_err(|e| e.to_string())? {
-            Some(entry) if entry.operation == kv::Operation::Put => Ok(Some(KvEntry {
-                stored: at_nanos(entry.created.unix_timestamp_nanos()),
-                value: entry.value,
-                revision: entry.revision,
-            })),
-            _ => Ok(None),
-        }
+        Ok(wait(self.store.entry(key)).map_err(|e| e.to_string())?.and_then(KvEntry::of))
+    }
+
+    /// What each of `keys` holds, in their order, as [`Kv::entry`] reads one:
+    /// several are asked at a time, and the first that cannot be read ends it.
+    pub fn entries(&self, keys: &[String]) -> Result<Vec<Option<KvEntry>>, String> {
+        /// How many keys the server is asked at a time.
+        const AT_ONCE: usize = 32;
+        let asked = futures_util::stream::iter(keys.iter().map(|key| self.store.entry(key)));
+        let read = asked.buffered(AT_ONCE).map_ok(|entry| entry.and_then(KvEntry::of));
+        wait(read.try_collect()).map_err(|e| e.to_string())
     }
 
     /// A key's last write, a value or a delete marker, with its revision: what
@@ -8293,6 +8307,34 @@ pub(crate) mod live {
         for bad in ["2026-12-04T12:11:01", "2026-13-04T12:11:01Z", "2026-12-04 12:11:01Z", "2026-12-04T12:11:01.x1Z", ""] {
             assert_eq!(utc(bad), None, "{bad}");
         }
+    }
+
+    /// Keys are read together, in their order, a deleted one as none; and a
+    /// server that answers nothing is waited for once, not once a key.
+    #[test]
+    #[ignore]
+    fn several_keys_are_read_at_a_time() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        let kv = js.key_value(&KvConfig { bucket: "Q".into(), history: 2, ..Default::default() }).unwrap();
+        let keys: Vec<String> = (0..100).map(|n| format!("k-{n}")).collect();
+        for key in &keys {
+            kv.put(key, key).unwrap();
+        }
+        kv.delete("k-40").unwrap();
+        let asked: Vec<String> = keys.iter().rev().cloned().chain(["never".to_string()]).collect();
+        let read = kv.entries(&asked).unwrap();
+        assert_eq!(read.len(), 101);
+        for (key, entry) in asked.iter().zip(&read) {
+            assert_eq!(entry, &kv.entry(key).unwrap(), "{key}");
+            assert_eq!(entry.is_none(), key == "k-40" || key == "never", "{key}");
+        }
+        assert_eq!(kv.entries(&[]).unwrap(), []);
+        server.freeze(true);
+        let began = Instant::now();
+        assert!(kv.entries(&asked).is_err());
+        assert!(began.elapsed() < Duration::from_secs(20), "{:?}", began.elapsed());
+        server.freeze(false);
     }
 
     #[test]

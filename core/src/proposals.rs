@@ -275,6 +275,11 @@ pub struct Entry {
 /// What the queue needs of its bucket: `bus::Kv` in the runtime.
 pub trait Queue {
     fn entry(&self, id: &str) -> Result<Option<Entry>, String>;
+    /// What each of `ids` holds, in their order. One that cannot be read
+    /// fails them all.
+    fn entries(&self, ids: &[String]) -> Result<Vec<Option<Entry>>, String> {
+        ids.iter().map(|id| self.entry(id)).collect()
+    }
     /// Write `id` only if it holds nothing.
     fn create(&self, id: &str, value: &[u8]) -> Result<u64, String>;
     /// Write `id` only if `revision` is still its latest. When it does not
@@ -287,13 +292,23 @@ pub trait Queue {
     fn size(&self) -> Result<bus::KvSize, String>;
 }
 
-impl Queue for bus::Kv {
-    fn entry(&self, id: &str) -> Result<Option<Entry>, String> {
-        Ok(bus::Kv::entry(self, id)?.map(|entry| Entry {
+impl From<bus::KvEntry> for Entry {
+    fn from(entry: bus::KvEntry) -> Entry {
+        Entry {
             value: entry.value.to_vec(),
             revision: entry.revision,
             stored: entry.stored.duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs()),
-        }))
+        }
+    }
+}
+
+impl Queue for bus::Kv {
+    fn entry(&self, id: &str) -> Result<Option<Entry>, String> {
+        Ok(bus::Kv::entry(self, id)?.map(Entry::from))
+    }
+
+    fn entries(&self, ids: &[String]) -> Result<Vec<Option<Entry>>, String> {
+        Ok(bus::Kv::entries(self, ids)?.into_iter().map(|entry| entry.map(Entry::from)).collect())
     }
 
     fn create(&self, id: &str, value: &[u8]) -> Result<u64, String> {
@@ -363,9 +378,13 @@ impl Stored {
 /// the bus's, or the `submitted_at` of one written again while it waits. A decided one keeps the `created_at` its first transition
 /// copied from that stamp. A value that is not a record is none.
 pub fn read<Q: Queue + ?Sized>(q: &Q, id: &str) -> Result<Option<Stored>, String> {
-    let Some(entry) = q.entry(id)? else { return Ok(None) };
+    Ok(q.entry(id)?.and_then(|entry| stored(id, entry)))
+}
+
+/// What the queue holds under `id`, as a record. None when it is none.
+fn stored(id: &str, entry: Entry) -> Option<Stored> {
     let Ok(Value::Object(mut record)) = serde_json::from_slice::<Value>(&entry.value) else {
-        return Ok(None);
+        return None;
     };
     let pending = record.get("status").and_then(Value::as_str) == Some("pending");
     if pending || !record.get("created_at").is_some_and(Value::is_u64) {
@@ -374,18 +393,17 @@ pub fn read<Q: Queue + ?Sized>(q: &Q, id: &str) -> Result<Option<Stored>, String
         record.insert("created_at".into(), json!(since));
     }
     record.insert("id".into(), json!(id));
-    Ok(Some(Stored { record: Value::Object(record), revision: entry.revision, stamped: entry.stored }))
+    Some(Stored { record: Value::Object(record), revision: entry.revision, stamped: entry.stored })
 }
 
-/// Every record, newest first.
+/// Every record, newest first. One that cannot be read fails the listing: a
+/// queue shown without it would say that it is not there.
 pub fn list<Q: Queue + ?Sized>(q: &Q) -> Result<Vec<Stored>, String> {
-    let mut all = Vec::new();
-    for key in q.keys()?.into_iter().filter(|key| key != carry::COPIED) {
-        // a key deleted since it was listed, or a value that is no record
-        if let Ok(Some(stored)) = read(q, &key) {
-            all.push(stored);
-        }
-    }
+    // a name that is no id, which no one can decide either, is left out
+    let ids: Vec<String> = q.keys()?.into_iter().filter(|key| an_id(key) && key != carry::COPIED).collect();
+    let entries = q.entries(&ids)?;
+    // None: a key deleted since it was listed, or a value that is no record
+    let mut all: Vec<Stored> = ids.iter().zip(entries).filter_map(|(id, entry)| stored(id, entry?)).collect();
     all.sort_by_key(|stored| std::cmp::Reverse(stored.created_at()));
     Ok(all)
 }
@@ -720,6 +738,8 @@ pub(crate) mod tests {
         unanswered: Cell<bool>,
         /// The keys written as their only revision.
         only: RefCell<Vec<String>>,
+        /// The key that the bus does not give.
+        unread: RefCell<String>,
     }
 
     /// The bytes a write takes besides its value: its subject, its headers.
@@ -745,6 +765,9 @@ pub(crate) mod tests {
 
     impl Queue for Memory {
         fn entry(&self, id: &str) -> Result<Option<Entry>, String> {
+            if *self.unread.borrow() == id {
+                return Err("timed out".into());
+            }
             Ok(self.keys.borrow().get(id).map(|e| Entry { value: e.value.clone(), revision: e.revision, stored: e.stored }))
         }
 
@@ -837,6 +860,22 @@ pub(crate) mod tests {
         for not in ["", "*", ">", "p-1.>", "p-1/approve", "p 1", "p-1%2e", "é"] {
             assert!(!an_id(not), "{not:?}");
         }
+    }
+
+    #[test]
+    fn a_listing_gives_every_record_or_says_that_it_cannot() {
+        let (q, b) = (Memory::default(), Bounds::default());
+        for (at, id) in [(10, "p-a"), (30, "p-c"), (20, "p-b")] {
+            q.clock.set(at);
+            submit_as(&q, &b, id, change(id)).unwrap();
+        }
+        // a value that is no record, and a name that no decision takes
+        q.write("p-d", b"[]").unwrap();
+        q.write("p/e", &q.entry("p-a").unwrap().unwrap().value).unwrap();
+        let listed = || list(&q).map(|all| all.iter().map(|stored| stored.id().to_string()).collect::<Vec<_>>());
+        assert_eq!(listed().unwrap(), ["p-c", "p-b", "p-a"]);
+        q.unread.replace("p-b".into());
+        assert_eq!(listed().unwrap_err(), "timed out");
     }
 
     #[test]

@@ -181,7 +181,7 @@ fn not_dumpable() {
 fn log_line(line: &str) -> String {
     let shown = record::shown();
     let unit = line.strip_prefix("[vejas] ").and_then(|rest| rest.split_once(": ")).filter(|(name, _)| {
-        !name.contains(char::is_whitespace) && ["flow:", "connector:", "detect:", "service:"].iter().any(|kind| name.starts_with(kind))
+        !name.contains(char::is_whitespace) && vejas_connector::said::UNIT_KINDS.iter().any(|kind| name.starts_with(kind))
     });
     match unit {
         Some((name, said)) => format!("[vejas] {}: {}", shown.name(name), shown.error(said)),
@@ -205,6 +205,19 @@ fn main() {
     vejas_connector::said::mask_with(log_line);
     // and a dead letter keeps where its payload held a secret
     vejas_connector::dlq::places_with(|text| record::shown().places(text));
+    let arguments: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
+    // The runtime's log may be written as JSON, its first line included. A
+    // command is read by a person: its lines stay text.
+    if arguments.is_empty() {
+        match vejas_connector::said::asks_json(env::var_os("VEJAS_LOG_FORMAT").as_deref()) {
+            Ok(true) => vejas_connector::said::as_json(),
+            Ok(false) => {}
+            Err(why) => {
+                eprintln!("[vejas] {why}");
+                std::process::exit(1);
+            }
+        }
+    }
     // read before anything else writes a line: a line written by the masks'
     // own first reading of it would be withheld
     public::on();
@@ -214,7 +227,6 @@ fn main() {
     #[cfg(target_os = "linux")]
     not_dumpable();
     // With arguments this process is the one command they name, and ends with it.
-    let arguments: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
     match command_line::parse(&arguments) {
         Ok(None) => {}
         Ok(Some(command)) => std::process::exit(command.run()),
@@ -223,6 +235,8 @@ fn main() {
             std::process::exit(2);
         }
     }
+    // a panic of the runtime is a line of its log, masked as the others are
+    vejas_connector::said::report_panics();
 
     if let Err(why) = vejas_connector::names::here().check() {
         eprintln!("[vejas] {why}");

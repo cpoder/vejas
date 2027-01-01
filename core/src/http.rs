@@ -1449,7 +1449,7 @@ thread_local! {
 
 /// What stops the handling of a request is said once, on the line
 /// `handle_contained` writes for that request; on the runtime's other threads,
-/// as the standard library says it.
+/// as `said::report_panics` has it.
 pub(crate) fn one_line_per_request() {
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

@@ -29,6 +29,11 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   (`dd/mm/yyyy`) does not load, the zone database is the one built into the
   program, and a flow still has no clock. See
   [Dates and amounts](https://vejas.dev/docs/guides/dates-and-amounts.html).
+- **The runtime's log as JSON.** With `VEJAS_LOG_FORMAT=json`, each line of the
+  log is one object with its time, its unit and its message, masked as in the
+  text log, for a log collector. In both formats a panic is now one line of the
+  log, masked like the others. See
+  [the log](https://vejas.dev/docs/guides/observability.html#the-log).
 - **Named clients of the API flows.** `VEJAS_API_CLIENTS_FILE`, optional, names
   each client with the SHA-256 of its keys and the routes it may call. With it,
   `/api/…` asks every request for a credential, and a client's key opens its own
@@ -113,6 +118,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `respond`s write, with their usual reasons, and `default` where one is
   computed. `API_RESPONSE` types the lowest of the 2xx, else what is computed.
   A client generated from the description sees these statuses.
+- **The proposal queue is listed in a few round trips to the bus**, however
+  many records it has. A record that the bus does not give fails the listing,
+  with the reason.
 - **The Varpulis engine moves from 3a52f17f to 38961a92**, the code of 0.13.0.
   No rule has to change. A rule with an `and` between steps counts an event
   that comes late, as a sequence does, so on late events it can raise other

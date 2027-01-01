@@ -5,6 +5,8 @@
 # /dlq, /traces, an answer, the last_error of a letter at rest, the trace
 # record, the audit or a control message. Nor is one shown of a dead letter
 # whose payload held it, by a runtime started after the secret was rotated.
+# And with VEJAS_LOG_FORMAT=json, each line of the log is one object, with its
+# time and its unit, and none holds a secret.
 #   e2e/no-secret-said.sh                        (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -71,9 +73,9 @@ kill -0 $NP 2>/dev/null || { echo "nats-server did not start"; exit 1; }
 nats -s $URL sub 'vxc.>' > "$S/control" 2>&1 & SUB=$!
 start(){
   env -u SLACK_WEBHOOK_URL NATS_URL=$URL VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1:8850 VEJAS_TOKEN="$TOK" \
-    VEJAS_ACK_WAIT_SECS=1 VEJAS_TENANT=said VEJAS_STATUS_SECS=5 "$BIN" >> "$S/log" 2>&1 & RT=$!
+    VEJAS_ACK_WAIT_SECS=1 VEJAS_TENANT=said VEJAS_STATUS_SECS=5 "$BIN" >> "${LOG:-$S/log}" 2>&1 & RT=$!
   for _ in $(seq 1 100); do curl -sf -o /dev/null "$H/healthz" && break; sleep 0.1; done
-  kill -0 $RT 2>/dev/null || { echo "the runtime exited"; tail -20 "$S/log"; exit 1; }
+  kill -0 $RT 2>/dev/null || { echo "the runtime exited"; tail -20 "${LOG:-$S/log}"; exit 1; }
   for _ in $(seq 1 100); do [ "$(curl -s "$H/topology" | grep -o '"status":"running' | wc -l)" -ge 9 ] && break; sleep 0.1; done
 }
 start
@@ -147,6 +149,49 @@ curl -s "$H/events" >> "$S/dlq-again"
 curl -s "$H/traces?search=m5" >> "$S/dlq-again"
 n=$(grep -o -F -f "$S/secrets" "$S/dlq-again" | wc -l)
 [ "$n" = 0 ] && ok "after a rotation and a restart: none of the former secrets" || ko "after a restart: $n times a former secret"
+
+# the log as JSON: beside what failed above, a connector that is refused, a
+# command that writes on its standard error, and a secret with a quote and a
+# line end in it, which an emit's error quotes
+! matches '^{' < "$S/log" && ok "without VEJAS_LOG_FORMAT the log is text" || ko "a line of the text log begins with {"
+kill $RT; wait $RT 2>/dev/null
+printf 'driver "no-such-driver"\n' > "$R/connectors/bad.vjs"
+printf 'driver "exec-stream-source"\nSUBJECT = "vx.n.bridged"\nCMD = "echo [bridge] up >&2; exec sleep 600"\n' > "$R/connectors/bridge.vjs"
+export VEJAS_SECRET_FLOW_SUBJECT=$'Qm4"tR8xLp2\nZr7wVb3nHd9'
+VEJAS_LOG_FORMAT=json LOG="$S/json" start
+for subject in field subject; do nats -s $URL pub vx.n.$subject '{"id":"m6"}' > /dev/null 2>&1; done
+for _ in $(seq 1 100); do
+  matches -F 'cannot read field' < "$S/json" && matches -F 'a subject holds no' < "$S/json" && matches -F '[bridge] up' < "$S/json" && break
+  sleep 0.1
+done
+python3 - "$S/json" <<'PY' && ok "in JSON each line is one object, with its time and its unit, and no secret" || ko "the JSON log: $(head -c 2000 "$S/json")"
+import json, re, sys
+log = open(sys.argv[1], encoding="utf-8").read()
+lines = [json.loads(line) for line in log.split("\n")[:-1]]
+assert log.endswith("\n") and lines
+for line in lines:
+    assert list(line) in (["time", "message"], ["time", "unit", "message"]), line
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", line["time"]), line
+times = [line["time"] for line in lines]
+assert times == sorted(times), times
+def said(unit, text):
+    found = [line["message"] for line in lines if line.get("unit") == unit and text in line["message"]]
+    assert found, (unit, text)
+    return found[0]
+said("flow:field", "cannot read field")
+said("connector:bad", "no-such-driver")
+said("connector:bridge", "[bridge] up")
+assert "<secret>" in said("flow:subject", "a subject holds no")
+for part in ("Qm4", "tR8xLp2", "Zr7wVb3nHd9"):
+    assert part not in log, part
+PY
+for wrong in JSON ""; do
+  said=$(VEJAS_LOG_FORMAT="$wrong" NATS_URL=$URL VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1:8850 timeout 10 "$BIN" 2>&1); code=$?
+  [ $code = 1 ] && matches -F '`text` or `json`' <<< "$said" \
+    && ok "VEJAS_LOG_FORMAT=$wrong stops the start" || ko "VEJAS_LOG_FORMAT=$wrong: status $code: $(head -c 300 <<< "$said")"
+done
+said=$(VEJAS_LOG_FORMAT=json NATS_URL=$URL VEJAS_ROOT="$R" timeout 10 "$BIN" vjs-run "$R/flows/none.vjs" "$R/none.json" 2>&1)
+[ -n "$said" ] && ! matches '^{' <<< "$said" && ok "a command writes text" || ko "a command with VEJAS_LOG_FORMAT=json said: $said"
 
 [ $fail = 0 ] && echo "NO SECRET SAID" || { echo "A SECRET IS SAID"; tail -30 "$S/log"; }
 exit $fail
