@@ -327,6 +327,19 @@ pub(crate) fn dialled(text: &str) -> Vec<IpAddr> {
     addresses
 }
 
+/// The names of the machines that a server dials, from [`SERVER_FILE`]: each is
+/// said beside its address.
+pub(crate) fn dialled_names(text: &str) -> Vec<String> {
+    let name = |line: &str| line.trim().strip_prefix("\"nats://")?.rsplit_once('#').map(|(_, name)| name.trim().to_string());
+    let mut names = Vec::new();
+    for name in text.lines().filter_map(name).filter(|name| is_a_name(name)) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 /// What `name` is set to: the last line that sets it, as a shell reads them.
 fn setting<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     let set = |line: &'a str| line.trim().strip_prefix(name)?.strip_prefix('=');

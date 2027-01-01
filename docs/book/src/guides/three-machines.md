@@ -168,6 +168,9 @@ name, one after the other:
 docker compose run --rm cluster invite --in-place-of m2 --with-its-name
 ```
 
+Until the second one is there too, only the machine that was left has your
+messages: do not stop it, and do not replace it.
+
 [What can be lost, and what must never start again](../reference/command-line.md#a-cluster-of-three-machines).
 
 ## From one machine that already runs

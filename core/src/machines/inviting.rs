@@ -55,6 +55,8 @@ pub(crate) struct Invite {
     pub(crate) instead: Option<String>,
     /// It has the name of that one too, which is not forgotten.
     pub(crate) again: bool,
+    /// What that one alone may have can be lost.
+    pub(crate) only_copies: bool,
     /// How long the invitation can be used.
     pub(crate) within: Duration,
 }
@@ -65,6 +67,9 @@ impl Invite {
         let quiet = |quiet: super::status::Quiet| quiet.said().trim_end().to_string();
         let seen = asking::look(&folder).map_err(quiet)?;
         let place = seen.place(self.instead.as_deref(), self.again)?;
+        if let Some(why) = self.instead.as_deref().filter(|_| self.again && !self.only_copies).and_then(|name| seen.only_there(name)) {
+            return Err(why);
+        }
         // what cannot be sent is said before there is an invitation
         let sent = files::read(&self.dir)?;
         let images = fs::read_to_string(self.dir.join(CONTAINERS_FILE)).unwrap_or_default();
@@ -83,7 +88,10 @@ impl Invite {
             only: seen.hidden.clone().unwrap_or_default(),
             short: seen.short_of(name, &place.name),
         });
-        let who = if self.again { comes_again(&place.name, &seen.holders(), &seen.awaited()) } else { comes(&place.name, lost.as_ref()) };
+        let who = match self.again {
+            true => comes_again(&place.name, &seen.holders(), &seen.awaited(), seen.lost_with(&place.name).as_deref()),
+            false => comes(&place.name, lost.as_ref()),
+        };
         print!("{}", said(&who, &invitation, image(&images), self.within));
         let size = counted(sent.files, sent.bytes);
         drop(sent);
@@ -100,8 +108,9 @@ impl Invite {
         serving.starts(address, &folder)?;
         println!();
         if self.again {
-            let others = asking::look(&folder).map_err(quiet)?.awaited();
-            others.first().into_iter().for_each(|next| println!("{}\n", awaits(&others, next)));
+            let seen = asking::look(&folder).map_err(quiet)?;
+            let others = seen.awaited();
+            others.first().into_iter().for_each(|next| println!("{}\n", awaits(&others, &again(next, seen.lost_with(next).is_some()))));
         }
         asking::status_after(&self.dir, SETTLES_WITHIN)?;
         Ok(0)
@@ -121,10 +130,11 @@ impl Invite {
     }
 }
 
-/// What is said when `others` are to come again after this one, `next` first.
+/// What is said when `others` are to come again after this one, the first of
+/// them by the command `next`.
 fn awaits(others: &[String], next: &str) -> String {
     let has = if others.len() == 1 { "has" } else { "have" };
-    format!("Nothing goes on before {} {has} come too: {}", named(others), again(next))
+    format!("Nothing goes on before {} {has} come too: {next}", named(others))
 }
 
 /// The machine that the new one replaces. Of the streams and the consumers:
@@ -344,25 +354,36 @@ fn comes(name: &str, lost: Option<&Lost>) -> String {
 
 /// What is said of a machine that comes with the name of a lost one, for when
 /// those that are `lost` are not anywhere, and what is left is on the machines
-/// `left`.
-fn comes_again(name: &str, left: &[String], lost: &[String]) -> String {
-    let (left_one, lost_one) = (left.len() == 1, lost.len() == 1);
-    let (left, lost) = (named(left), named(lost));
-    let (has, it, them) = if left_one { ("has", "it", "it") } else { ("have", "they", "them") };
-    let instead = match lost_one {
-        true => format!("This is for {lost} lost for good. If its disk can be read, start it again instead: everything goes on."),
-        false => format!(
-            "This is for {lost} lost for good. If the disk of one can be read, start that one again instead: everything goes on. \
-             If they run where {left} cannot reach them, they go on without {them}."
-        ),
+/// `left`. `with` is what no machine that is up has, and that the lost one may
+/// have.
+fn comes_again(name: &str, left: &[String], lost: &[String], with: Option<&str>) -> String {
+    let (one, nobody) = (left.len() == 1, left.is_empty());
+    let left = named(left);
+    let (has, it, them) = if one { ("has", "it", "it") } else { ("have", "they", "them") };
+    let mut lines = match lost {
+        // a cluster that has nothing may know of none
+        [] => Vec::new(),
+        [lost] => vec![format!("This is for {lost} lost for good. If its disk can be read, start it again instead: everything goes on.")],
+        several => {
+            let they_go_on = if nobody { String::new() } else { format!(" If they run where {left} cannot reach them, they go on without {them}.") };
+            vec![format!(
+                "This is for {} lost for good. If the disk of one can be read, start that one again instead: everything goes on.{they_go_on}",
+                named(several)
+            )]
+        }
     };
-    format!(
-        "{instead}\n\
-         What {left} {has} is what is left. What {it} did not have yet when the others stopped is lost, even if its sender was told \
-         that it was stored.\n\
-         The former {name} must never start again: two machines would have one name.\n\
-         The new machine will be {name} again, and begins empty."
-    )
+    if let Some(what) = with {
+        lines.push(format!("No machine that is up has {what}: with {name}, all of it is lost."));
+    }
+    if !nobody {
+        lines.push(format!(
+            "What {left} {has} is what is left. What {it} did not have yet when the others stopped is lost, even if its sender was told \
+             that it was stored."
+        ));
+    }
+    lines.push(format!("The former {name} must never start again: two machines would have one name."));
+    lines.push(format!("The new machine will be {name} again, and begins empty."));
+    lines.join("\n")
 }
 
 /// What is printed once the invitation waits: `who` comes, the line that a

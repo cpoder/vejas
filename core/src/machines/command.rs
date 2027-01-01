@@ -103,6 +103,7 @@ const TABLE: &[Row] = &[Row {
     options: &[
         Choice { name: "--in-place-of", value: Some(("<name>", "")), does: "the lost machine whose place it takes" },
         Choice { name: ITS_NAME, value: None, does: "its name too, when too few machines are left to forget it" },
+        Choice { name: ONLY_COPIES, value: None, does: "then, what it alone may have is lost" },
         Choice { name: "--for", value: Some(("<time>", "15m")), does: "how long the invitation serves, 1m to 24h" },
         Choice { name: "--dir", value: Some(("<dir>", ".")), does: "the folder of this machine" },
     ],
@@ -112,7 +113,11 @@ const TABLE: &[Row] = &[Row {
         if again && instead.is_none() {
             return Err(format!("`{ITS_NAME}` is the name of a lost machine: say which one with `--in-place-of <name>`"));
         }
-        Ok(Asked::Invite(Invite { dir: given.dir(), instead, again, within: given.time("--for")? }))
+        let only_copies = given.options.contains_key(ONLY_COPIES);
+        if only_copies && !again {
+            return Err(format!("`{ONLY_COPIES}` goes with `{ITS_NAME}`: without it, the invitation says what would be lost"));
+        }
+        Ok(Asked::Invite(Invite { dir: given.dir(), instead, again, only_copies, within: given.time("--for")? }))
     },
 }, Row {
     name: "join",

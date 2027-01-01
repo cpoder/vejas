@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use vejas_connector::bus::{self, Bus, Message};
 
-use super::folder::{copies_asked, dialled, Cluster, Machine, CLUSTER_FILE, MACHINE_FILE, SERVER_FILE, SETTINGS_FILE};
+use super::folder::{copies_asked, dialled, dialled_names, Cluster, Machine, CLUSTER_FILE, MACHINE_FILE, SERVER_FILE, SETTINGS_FILE};
 use super::here;
 use super::status::{led, Answers, Quiet, Runtime, Seen, GROUPS};
 
@@ -24,6 +24,9 @@ const NOT_A_MEMBER: u64 = 10044;
 const CONNECTS_WITHIN: Duration = Duration::from_secs(5);
 /// How long the servers are given to answer a question.
 const ANSWERS_WITHIN: Duration = Duration::from_secs(2);
+/// The same for a server that is up, on all that it keeps: hundreds of streams
+/// make a long answer.
+const KEPT_WITHIN: Duration = Duration::from_secs(5);
 /// How many streams and consumers are asked at once.
 const AT_ONCE: usize = 16;
 /// How long a runtime is given to answer `/readyz`.
@@ -35,6 +38,8 @@ pub(crate) struct Folder {
     pub(crate) me: Machine,
     /// Where servers are asked: this machine's, and those that it dials.
     servers: Vec<IpAddr>,
+    /// The names of those that it dials.
+    dialled: Vec<String>,
     copies: u64,
     /// The runtimes answer over TLS.
     pub(crate) tls: bool,
@@ -87,13 +92,14 @@ pub(crate) fn read(dir: &Path) -> Result<Folder, String> {
     let me = Machine::read(&text(MACHINE_FILE)?).map_err(|why| wrong(MACHINE_FILE, why))?;
     let settings = text(SETTINGS_FILE)?;
     let mut servers = vec![me.address];
-    for address in dialled(&text(SERVER_FILE)?) {
+    let server = text(SERVER_FILE)?;
+    for address in dialled(&server) {
         if !servers.contains(&address) {
             servers.push(address);
         }
     }
     let tls = settings.lines().any(|line| line.trim().starts_with("VEJAS_TLS_CERT_FILE="));
-    Ok(Folder { cluster, me, servers, copies: copies_asked(&settings), tls })
+    Ok(Folder { cluster, me, servers, dialled: dialled_names(&server), copies: copies_asked(&settings), tls })
 }
 
 /// A connection as `user` to the first of `servers` that takes one.
@@ -130,8 +136,12 @@ pub(crate) fn connect(folder: &Folder, servers: &[IpAddr], user: &str, password:
 
 /// The documents that the servers answer to `subject`, until they are `enough`.
 pub(crate) fn each(bus: &Bus, subject: &str, asked: &str, enough: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+    each_within(ANSWERS_WITHIN, bus, subject, asked, enough)
+}
+
+fn each_within(within: Duration, bus: &Bus, subject: &str, asked: &str, enough: impl Fn(&[Value]) -> bool) -> Vec<Value> {
     let read = |all: &[Message]| all.iter().filter_map(|one| serde_json::from_slice(&one.data).ok()).collect::<Vec<Value>>();
-    let answers = bus.request_all(subject, asked.to_string(), ANSWERS_WITHIN, |all| enough(&read(all)));
+    let answers = bus.request_all(subject, asked.to_string(), within, |all| enough(&read(all)));
     read(&answers.unwrap_or_default())
 }
 
@@ -149,10 +159,10 @@ fn ask(folder: &Folder) -> Result<Answers, Quiet> {
     }
     // Before what they keep: a machine that one counts, and that has no copy
     // afterwards, is one that had it, never one that is given it.
-    let of = |asked: &&str| each(&sys, "$SYS.REQ.SERVER.PING.RAFTZ", asked, |all| all.len() >= servers.len());
+    let of = |asked: &&str| each_within(KEPT_WITHIN, &sys, "$SYS.REQ.SERVER.PING.RAFTZ", asked, |all| all.len() >= servers.len());
     let groups = GROUPS.iter().flat_map(of).collect();
     let asked = json!({"accounts": true, "streams": true, "consumer": true, "config": true});
-    let kept = each(&sys, "$SYS.REQ.SERVER.PING.JSZ", &asked.to_string(), |all| all.len() >= servers.len());
+    let kept = each_within(KEPT_WITHIN, &sys, "$SYS.REQ.SERVER.PING.JSZ", &asked.to_string(), |all| all.len() >= servers.len());
     let all = match connect(folder, &folder.servers, "vejas", &passwords.vejas) {
         // without a leader nobody gives them
         Ok(bus) if led(&kept) => every(&bus),
@@ -161,7 +171,7 @@ fn ask(folder: &Folder) -> Result<Answers, Quiet> {
         Err(_) => None,
     };
     let (streams, consumers) = all.unzip();
-    Ok(Answers { servers, kept, streams, consumers: consumers.unwrap_or_default(), groups })
+    Ok(Answers { servers, kept, streams, consumers: consumers.unwrap_or_default(), groups, dialled: folder.dialled.clone() })
 }
 
 /// The names of every stream, and those of every consumer after its stream.

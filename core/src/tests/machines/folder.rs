@@ -118,6 +118,8 @@ fn the_server_of_a_machine_dials_those_before_it_then_itself_three_times_in_all_
         // each is asked once how the cluster is
         let addresses: Vec<IpAddr> = machines(number).iter().map(|machine| machine.address).collect();
         assert_eq!(dialled(text(&files, "machine/nats.conf")), addresses);
+        let names: Vec<String> = machines(number).into_iter().map(|machine| machine.name).collect();
+        assert_eq!(dialled_names(text(&files, "machine/nats.conf")), names);
     }
     // two machines of five are there, and this one counts the five
     let [m1, m2, m3] = &machines(3)[..] else { panic!() };
@@ -133,7 +135,7 @@ fn the_list_of_the_first_machine_is_completed_once() {
     let (cluster, m1) = (cluster(), machine("m1", "10.0.0.1"));
     let three = with_routes(1, &[to(1, ""), to(1, "/2"), to(1, "/3")]);
     assert_eq!(cluster.completed(&m1, FIRST).as_deref(), Some(three.as_str()));
-    assert_eq!(dialled(&three), [m1.address]);
+    assert_eq!((dialled(&three), dialled_names(&three)), (vec![m1.address], vec!["m1".to_string()]));
     assert_eq!(cluster.completed(&m1, &three), None, "it has them");
     // what a person wrote elsewhere stays
     let more = |text: &str| text.replace("  store_dir: \"data\"\n", "  store_dir: \"/disk/nats\"\n  max_file: 20G\n");

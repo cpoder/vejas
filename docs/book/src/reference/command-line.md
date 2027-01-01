@@ -109,6 +109,7 @@ configuration of its NATS server, and what that server keeps.
 | `invite` | Invites a new machine: prints the line to run on it, gives it the files, and ends once it is in the cluster and its runtime is ready, or has only to wait for another machine. |
 | `--in-place-of <name>` | The new machine takes the place of this one, which is lost and is then forgotten. |
 | `--with-its-name` | The new machine takes its name too, and begins empty: for when fewer than a majority of the machines are left, which can forget nobody. |
+| `--with-its-only-copies` | With `--with-its-name`: does so even when no other machine has what that one held, which is then lost. |
 | `--for <time>` | How long the invitation serves, `15m` by default, from `1m` to `24h`. |
 | `--dir <dir>` | The folder of the machine that invites, the current one by default. |
 | `join <invitation>` | Writes the folder of a new machine, on that machine. |
@@ -234,6 +235,12 @@ vejas-runtime cluster invite --in-place-of m3 --with-its-name
 
 Nothing goes on before `m3` has come too. The streams then go on from what `m1`
 had, and have their copies again.
+
+Until then `m1` alone has what is left. If it stops meanwhile, start it again:
+nothing is lost. If its disk is lost too, `status` on another machine says what
+only `m1` held, and `invite` refuses to give its name again before you add
+`--with-its-only-copies`. What `m1` held is then lost, and the cluster goes on
+without it.
 
 - What `m1` did not have yet when the others stopped is lost, even if its sender
   was told that it was stored, and nobody can tell from `m1` what that was.

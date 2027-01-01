@@ -1,0 +1,8 @@
+{"servers":[{"data":{"server_name":"m2","host":"10.0.0.3"}},
+{"data":{"server_name":"m3","host":"10.0.0.4"}}],"kept":[
+{"server":{"name":"m2"},"data":{"meta_cluster":{"cluster_size":3},"account_details":[{"name":"VEJAS","stream_detail":[]}]}},
+{"server":{"name":"m3"},"data":{"meta_cluster":{"cluster_size":3},"account_details":[{"name":"VEJAS","stream_detail":[]}]}}],"groups":[
+{"server":{"name":"m2"},"data":{"SYS":{"_meta_":{"state":"CANDIDATE","size":3,"quorum_needed":2,"pindex":0,"peers":{}}}}},
+{"server":{"name":"m3"},"data":{"SYS":{"_meta_":{"state":"FOLLOWER","size":3,"quorum_needed":2,"pindex":0,"peers":{}}}}},
+{"server":{"name":"m2"},"data":{}},
+{"server":{"name":"m3"},"data":{}}],"dialled":["m1","m2"]}

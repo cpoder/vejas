@@ -38,7 +38,9 @@ one again when it is started with what it had: `cluster status` compares what
 each group of servers counts with the copies that there are, and `cluster forget`
 has them count those copies. When fewer than a majority are left,
 nothing can be counted nor forgotten, and the lost ones come again, empty, under
-their own names. `cluster status` says who is there, what waits and what to do.
+their own names. A machine that may have the only copy of something is not
+replaced, by either way, before a person has written that it can be lost.
+`cluster status` says who is there, what waits and what to do.
 
 ## Context
 

@@ -60,7 +60,7 @@ fn a_successor_and_what_it_cannot_have_are_said_first() {
 #[test]
 fn a_machine_that_comes_again_says_what_is_left_and_what_must_not_be() {
     let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
-    let text = said(&comes_again("m2", &names(&["m1"]), &names(&["m2", "m3"])), &invitation("10.0.0.1:4222"), "", Duration::from_secs(900));
+    let text = said(&comes_again("m2", &names(&["m1"]), &names(&["m2", "m3"]), None), &invitation("10.0.0.1:4222"), "", Duration::from_secs(900));
     let first: Vec<&str> = text.lines().take(4).collect();
     let left = "What m1 has is what is left. What it did not have yet when the others stopped is lost, even if its sender was told that it was stored.";
     assert_eq!(
@@ -73,12 +73,23 @@ fn a_machine_that_comes_again_says_what_is_left_and_what_must_not_be() {
             "The new machine will be m2 again, and begins empty. On the new machine, in the folder that will be its own:",
         ]
     );
-    let last = comes_again("m3", &names(&["m1"]), &names(&["m3"]));
+    let last = comes_again("m3", &names(&["m1"]), &names(&["m3"]), None);
     assert!(last.starts_with(&format!("This is for m3 lost for good. If its disk can be read, start it again instead: everything goes on.\n{left}\n")), "{last}");
-    let two = comes_again("m4", &names(&["m1", "m5"]), &names(&["m2", "m3", "m4"]));
+    let two = comes_again("m4", &names(&["m1", "m5"]), &names(&["m2", "m3", "m4"]), None);
     assert!(two.contains(" If they run where m1 and m5 cannot reach them, they go on without them.\nWhat m1 and m5 have is what is left. What they did not have yet "), "{two}");
-    assert_eq!(awaits(&names(&["m3"]), "m3"), "Nothing goes on before m3 has come too: `vejas-runtime cluster invite --in-place-of m3 --with-its-name`");
-    assert!(awaits(&names(&["m3", "m4"]), "m3").starts_with("Nothing goes on before m3 and m4 have come too: `vejas-runtime cluster invite --in-place-of m3 "));
+    assert_eq!(awaits(&names(&["m3"]), &again("m3", false)), "Nothing goes on before m3 has come too: `vejas-runtime cluster invite --in-place-of m3 --with-its-name`");
+    assert!(awaits(&names(&["m3", "m4"]), &again("m3", false)).starts_with("Nothing goes on before m3 and m4 have come too: `vejas-runtime cluster invite --in-place-of m3 "));
+    // nobody has anything left, and what goes with the name was accepted
+    assert_eq!(
+        comes_again("m1", &[], &names(&["m1"]), Some("what the cluster held")),
+        "This is for m1 lost for good. If its disk can be read, start it again instead: everything goes on.\n\
+         No machine that is up has what the cluster held: with m1, all of it is lost.\n\
+         The former m1 must never start again: two machines would have one name.\n\
+         The new machine will be m1 again, and begins empty."
+    );
+    let some = comes_again("m1", &names(&["m2"]), &names(&["m1"]), Some("what KV_VEJAS_PROPOSALS held"));
+    assert!(some.contains("\nNo machine that is up has what KV_VEJAS_PROPOSALS held: with m1, all of it is lost.\nWhat m2 has is what is left. "), "{some}");
+    assert!(awaits(&names(&["m3"]), &again("m3", true)).ends_with("`vejas-runtime cluster invite --in-place-of m3 --with-its-name --with-its-only-copies`"));
 }
 
 #[test]
@@ -112,7 +123,7 @@ fn the_first_machine_has_its_whole_list_before_it_invites() {
     }
     let server = scratch.0.join(SERVER_FILE);
     fs::set_permissions(&server, fs::Permissions::from_mode(0o600)).unwrap();
-    let invite = Invite { dir: scratch.0.clone(), instead: None, again: false, within: Duration::from_secs(60) };
+    let invite = Invite { dir: scratch.0.clone(), instead: None, again: false, only_copies: false, within: Duration::from_secs(60) };
     let folder = asking::read(&scratch.0).unwrap_or_else(|why| panic!("{why}"));
     // it cannot be written: nothing has its name in the end
     fs::create_dir(scratch.0.join("machine/nats.conf.new")).unwrap();
@@ -131,7 +142,7 @@ fn the_first_machine_has_its_whole_list_before_it_invites() {
 /// What stops the command before there is an invitation.
 #[test]
 fn a_folder_that_is_not_a_machines_invites_nobody() {
-    let invite = Invite { dir: "/nonexistent".into(), instead: None, again: false, within: Duration::from_secs(60) };
+    let invite = Invite { dir: "/nonexistent".into(), instead: None, again: false, only_copies: false, within: Duration::from_secs(60) };
     let why = invite.run().unwrap_err();
     assert!(why.contains("`cluster.json` cannot be read") && why.contains("--dir"), "{why}");
 }
