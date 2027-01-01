@@ -6,7 +6,7 @@ const NOW: u64 = 1_800_000_000_000;
 
 fn place() -> Place {
     let machine = |name: &str, address: &str| Machine { name: name.into(), address: address.parse().unwrap() };
-    Place { name: "m3".into(), others: vec![machine("m1", "10.0.0.1"), machine("m2", "10.0.0.2")] }
+    Place { name: "m3".into(), others: vec![machine("m1", "10.0.0.1"), machine("m2", "10.0.0.2")], servers: 5 }
 }
 
 /// The files' text of these tests: 2500 bytes, no two parts of them the same.
@@ -323,7 +323,7 @@ fn two_programs_that_differ_are_told_so() {
         }
         fn say(&mut self, _: &str) {}
     }
-    let whole = r#"{"name": "m3", "machines": [{"name": "m1", "address": "10.0.0.1"}], "parts": 1, "bytes": 9, "now": 5}"#;
+    let whole = r#"{"name": "m3", "machines": [{"name": "m1", "address": "10.0.0.1"}], "servers": 3, "parts": 1, "bytes": 9, "now": 5}"#;
     let place = |answer| {
         let mut says = Says(self::invitation("10.0.0.1:4222"), answer);
         Joiner::new(&mut says, &invitation, [1; 16]).place("10.0.0.3".parse().unwrap())
@@ -332,6 +332,7 @@ fn two_programs_that_differ_are_told_so() {
     for (from, to) in [
         ("m3", "../m3"), ("m3", "m3\\\"\\nlisten: x"), ("m3", ""), ("\"m1\"", "\"m 1\""), ("10.0.0.1", "db1"),
         ("\"parts\": 1", "\"parts\": 0"), ("\"parts\": 1", "\"parts\": 513"), ("\"parts\": 1", "\"parts\": 4294967297"),
+        ("\"servers\": 3", "\"servers\": 1"), ("\"servers\": 3", "\"servers\": 1001"), ("\"servers\": 3, ", ""),
         ("\"bytes\": 9", "\"bytes\": -1"), ("\"now\": 5", "\"later\": 5"), (r#"{"name": "m1", "address": "10.0.0.1"}"#, ""),
         (whole, "[]"), (whole, "not JSON"), (whole, ""),
     ] {

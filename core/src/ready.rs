@@ -11,6 +11,13 @@ use std::time::{Duration, Instant};
 
 use vejas_connector::{bus, RUNNING};
 
+use crate::versions;
+
+/// What an instance of a cluster says until it has read the published versions
+/// of its flows: before that no flow runs on it, and its `/api` routes answer
+/// 503.
+pub(crate) const VERSIONS_UNREAD: &str = "the published versions are not read yet";
+
 /// How long the server has to answer the round trip.
 const ANSWERS_WITHIN: Duration = Duration::from_secs(1);
 /// The bus is asked this often at most.
@@ -35,10 +42,11 @@ pub(crate) fn stop_asked(drain: Duration) {
 
 /// Why this instance takes no request now; None when it does.
 pub(crate) fn not_ready() -> Option<&'static str> {
-    why(STOP.0.load(Ordering::SeqCst), LOADED.load(Ordering::SeqCst), bus_connected(), bus_answers)
+    let versions = versions::answers().is_ok();
+    why(STOP.0.load(Ordering::SeqCst), LOADED.load(Ordering::SeqCst), bus_connected(), bus_answers, versions)
 }
 
-fn why(stopping: bool, loaded: bool, connected: bool, answers: impl FnOnce() -> bool) -> Option<&'static str> {
+fn why(stopping: bool, loaded: bool, connected: bool, answers: impl FnOnce() -> bool, versions: bool) -> Option<&'static str> {
     if stopping {
         Some("stopping")
     } else if !loaded {
@@ -47,6 +55,8 @@ fn why(stopping: bool, loaded: bool, connected: bool, answers: impl FnOnce() -> 
         Some("the bus is not reached")
     } else if !answers() {
         Some("the bus does not answer")
+    } else if !versions {
+        Some(VERSIONS_UNREAD)
     } else {
         None
     }

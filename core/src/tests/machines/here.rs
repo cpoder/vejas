@@ -205,6 +205,30 @@ fn a_command_that_is_cut_as_it_moves_the_files_is_ended_by_the_next() {
     }
 }
 
+/// A file that is there is given another text whole: it keeps its mode, and
+/// nothing else is left beside it.
+#[test]
+fn a_file_is_rewritten_whole_with_the_mode_it_has() {
+    let scratch = Scratch::new("rewritten");
+    let path = scratch.0.join("nats.conf");
+    fs::write(&path, "former, which is longer").unwrap();
+    // what a command that was cut has left there is anyone's to read
+    fs::write(scratch.0.join("nats.conf.new"), "cut").unwrap();
+    fs::set_permissions(scratch.0.join("nats.conf.new"), Permissions::from_mode(0o644)).unwrap();
+    for given in [0o600, 0o640, 0o400] {
+        fs::set_permissions(&path, Permissions::from_mode(given)).unwrap();
+        rewritten(&path, &format!("{given:o}")).unwrap();
+        assert_eq!((fs::read_to_string(&path).unwrap(), mode(path.clone())), (format!("{given:o}"), given));
+        assert_eq!(scratch.names(), ["nats.conf"]);
+    }
+    // what cannot be written leaves the former one
+    fs::create_dir(scratch.0.join("nats.conf.new")).unwrap();
+    assert!(rewritten(&path, "other").is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "400");
+    assert!(rewritten(&scratch.0.join("none"), "other").is_err());
+    assert_eq!(scratch.names(), ["nats.conf", "nats.conf.new"]);
+}
+
 /// A move that fails gives back what the others had moved.
 #[test]
 fn a_move_that_cannot_be_leaves_nothing() {

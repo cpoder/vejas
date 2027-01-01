@@ -65,9 +65,9 @@ from that folder:
 docker compose up -d
 ```
 
-`invite` ends once the new machine is in the cluster and its runtime is ready.
-Then invite the third one in the same way. `status` exits with code 0 when all
-is well:
+`invite` ends once the new machine is in the cluster and its runtime runs. Then
+invite the third one in the same way: nothing is done before it is there.
+`status` exits with code 0 when all is well:
 
 ```
 3 machines, all up. 3 streams with three copies, all current.
@@ -151,12 +151,27 @@ machine has a name of its own, `m4`, and `m2` is forgotten once `m4` is there; i
 copies are made on `m4`.
 
 Do not start the former machine again with its folder. If it is started all the
-same, it is one machine more, empty, which adds no tolerance: run
+same, it is one machine more, empty, which adds no tolerance, and some streams may
+then wait when one of the others stops: `status` says so. Run
 `docker compose down` on it, then on another one:
 
 ```sh
 docker compose run --rm cluster forget m2
 ```
+
+**Two machines lost at once**: nothing is taken any more, and the one that is left
+can forget nobody. Start one of the two again if its disk can be read: everything
+goes on. If both are lost for good, they come again empty, each under its own
+name, one after the other:
+
+```sh
+docker compose run --rm cluster invite --in-place-of m2 --with-its-name
+```
+
+Until the second one is there too, only the machine that was left has your
+messages: do not stop it, and do not replace it.
+
+[What can be lost, and what must never start again](../reference/command-line.md#a-cluster-of-three-machines).
 
 ## From one machine that already runs
 
