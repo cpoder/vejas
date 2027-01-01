@@ -69,10 +69,10 @@ pub(crate) fn replay_literal(
     let mut shadows = Shadows::new(&before, &after, root, &pkg);
     let replay_source = match hydrated {
         Some((js, subject, seqs)) => {
-            connectors::read_each(&js, &stream, subject, &seqs, |seq, subject, data, envelope, _| {
+            connectors::read_each(&js, &stream, subject, &seqs, |seq, subject, data, envelope, received| {
                 let message = Message::of(data);
                 let envelope = envelope.to_value(&subject);
-                shadows.compare(&message, Some(&envelope), seqs.len(), |_| {
+                shadows.compare(&message, Some(&envelope), received, seqs.len(), |_| {
                     (
                         json!({"ts": Value::Null, "subject": subject, "preview": preview_of(message.event())}),
                         json!({"seq": seq, "subject": subject}),
@@ -95,7 +95,7 @@ pub(crate) fn replay_literal(
                 };
                 let message = Message::of(&data);
                 // an event of the trace ring has no envelope
-                let goes_on = shadows.compare(&message, None, ring.len(), |_| {
+                let goes_on = shadows.compare(&message, None, entry.received(), ring.len(), |_| {
                     (
                         json!({"ts": entry.ts, "subject": entry.subject, "preview": entry.preview()}),
                         json!({"ts": entry.ts, "subject": entry.subject}),
@@ -181,6 +181,7 @@ impl<'a> Shadows<'a> {
         &mut self,
         message: &Message,
         envelope: Option<&Value>,
+        received: Option<i64>,
         total: usize,
         said: impl FnOnce(&Value) -> (Value, Value),
     ) -> Result<bool, String> {
@@ -193,8 +194,8 @@ impl<'a> Shadows<'a> {
         // (ADR-0042, point 5)
         let envelope = envelope.map(|e| shadow_envelope(e, &self.scrub, &mut hidden));
         let began = Instant::now();
-        let b = unrefused(message.shadow(self.before, &event, self.root, self.pkg, envelope.as_ref(), &mut self.call))?;
-        let a = unrefused(message.shadow(self.after, &event, self.root, self.pkg, envelope.as_ref(), &mut self.call))?;
+        let b = unrefused(message.shadow(self.before, &event, self.root, self.pkg, envelope.as_ref(), received, &mut self.call))?;
+        let a = unrefused(message.shadow(self.after, &event, self.root, self.pkg, envelope.as_ref(), received, &mut self.call))?;
         self.call.ran(began.elapsed());
         self.compared += 1;
         let changed = compared(&b, &a);
@@ -295,10 +296,10 @@ pub(crate) fn time_travel(root: &Path, file: &str, candidate_src: &str, n: usize
     // a message that is not JSON, when either version runs it (ADR-0039)
     let seqs = recent(&js, &stream, &source_subj, n, |message| message.runs_in(&current) || message.runs_in(&candidate))?;
     let mut shadows = Shadows::new(&current, &candidate, root, &pkg);
-    connectors::read_each(&js, &stream, &source_subj, &seqs, |seq, subject, data, envelope, _| {
+    connectors::read_each(&js, &stream, &source_subj, &seqs, |seq, subject, data, envelope, received| {
         let message = Message::of(data);
         let envelope = envelope.to_value(&subject);
-        shadows.compare(&message, Some(&envelope), seqs.len(), |event| {
+        shadows.compare(&message, Some(&envelope), received, seqs.len(), |event| {
             (json!({"seq": seq, "subject": subject, "preview": preview_of(event)}), json!({"seq": seq, "subject": subject}))
         })
     })?;
@@ -324,7 +325,7 @@ mod tests {
         let ns: Vec<i64> = ns.collect();
         for &n in &ns {
             let message = Message::of(json!({"n": n}).to_string().as_bytes());
-            if !shadows.compare(&message, None, ns.len(), |_| (json!({"seq": n}), json!({"seq": n}))).unwrap() {
+            if !shadows.compare(&message, None, None, ns.len(), |_| (json!({"seq": n}), json!({"seq": n}))).unwrap() {
                 break;
             }
         }

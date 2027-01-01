@@ -7,10 +7,10 @@ use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
 
-use crate::api::API_RUN_TIME;
+use crate::api::{now_millis, API_RUN_TIME};
 use crate::canary::envelope_given;
 use crate::files::{guard_path, relative_to};
-use crate::flows::invoke_span;
+use crate::flows::{invoke_span, received_attr};
 use crate::tool_reach::{self, reach, Reach};
 use crate::travel::flow_proc_name;
 use crate::units::pkg_of_path;
@@ -145,6 +145,7 @@ impl Checked {
         engine.carry(Some(hop.context()));
         engine.record_steps(record::on());
         let out = run(&self.prog, &mut engine);
+        let received = engine.received_read();
         for span in engine.take_spans() {
             metrics::span(invoke_span(&self.unit, span));
         }
@@ -155,14 +156,17 @@ impl Checked {
         if let Some(caller) = incoming {
             span = span.attr("vejas.caller.trace_id", format!("{:032x}", caller.trace_id));
         }
+        span = received_attr(span, received);
         Ran { out, engine, span, steps }
     }
 
     /// Run the tool on `args`. `incoming` is the caller's trace: the run begins
     /// one of its own, which names it.
     pub(crate) fn run(self, root: &Path, args: &Value, incoming: Option<&trace::Context>) -> ToolAnswer {
+        let came = now_millis();
         let hop = trace::Hop::begin(None);
-        let engine = vjs::Engine::of_tool(root.to_path_buf(), self.pkg(root), self.snapshot.clone());
+        let mut engine = vjs::Engine::of_tool(root.to_path_buf(), self.pkg(root), self.snapshot.clone());
+        engine.arrived(Some(came));
         let given = self.given(None);
         let ran = self.on(root, &hop, incoming, engine, |prog, engine| vjs::run_with(prog, args, given, engine));
         let Told { text, is_error, answered, span } = told(&self.unit, ran.span, ran.out.map(|run| run.response));

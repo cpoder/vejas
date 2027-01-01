@@ -103,8 +103,13 @@ fn preview_in(
     // service can send the id for its system to know the call by
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let id = proposals::new_id(now.as_secs());
-    let given = tool.given(Some(&json!({"id": id, "time": u64::try_from(now.as_millis()).unwrap_or(u64::MAX)})));
+    let came = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
+    let received = i64::try_from(came).ok();
+    let given = tool.given(Some(&json!({"id": id, "time": came})));
     let mut engine = vjs::Engine::of_action(root.to_path_buf(), tool.pkg(root), tool.snapshot.clone(), Acting::preview());
+    // the instant of `envelope.time`, which the record keeps for the run that
+    // acts
+    engine.arrived(received);
     engine.remember_in(Some(world.memory(&tool.unit)));
     let mut ran = tool.on(root, &hop, incoming, engine, |prog, engine| run_acting(prog, args, given.clone(), engine));
     let (ctx, result) = ran.out;
@@ -131,6 +136,7 @@ fn preview_in(
             given,
             took,
             went: ran.engine.went().unwrap_or_default(),
+            received,
         };
         small_enough(&asked)?;
         Ok(Some(Box::new(asked)))
@@ -341,6 +347,8 @@ pub(crate) struct Asked {
     pub(crate) given: Map<String, Value>,
     pub(crate) took: Vec<Taken>,
     pub(crate) went: String,
+    /// When the call came, in milliseconds since 1970.
+    pub(crate) received: Option<i64>,
 }
 
 impl Asked {
@@ -348,7 +356,7 @@ impl Asked {
         json!({
             "id": self.id, "tool": self.tool, "about": self.about, "unit": self.unit, "file": self.file,
             "version": self.version, "baseline": self.baseline, "trace_id": self.trace_id, "shown": self.shown,
-            "raw": {"input": self.input, "given": self.given, "took": tape::to_json(&self.took), "went": self.went},
+            "raw": {"input": self.input, "given": self.given, "took": tape::to_json(&self.took), "went": self.went, "received": self.received},
         })
     }
 
@@ -380,6 +388,9 @@ impl Asked {
             given: part(raw, "given", Value::is_object)?.as_object().cloned().unwrap_or_default(),
             took: tape::from_json(part(raw, "took", Value::is_array)?)?,
             went: text(raw, "went")?,
+            // a record that an older version wrote has none, and its tool
+            // could not call `received()`
+            received: raw["received"].as_i64(),
         })
     }
 }
@@ -851,6 +862,9 @@ fn perform_in(world: &impl World, root: &Path, tool: Checked, asked: &Asked) -> 
     let hop = trace::Hop::begin(None);
     let acting = Acting::action(asked.took.clone(), asked.went.clone());
     let mut engine = vjs::Engine::of_action(root.to_path_buf(), tool.pkg(root), tool.snapshot.clone(), acting);
+    // when the call came, as its preview had it: never the moment of the
+    // approval
+    engine.arrived(asked.received);
     engine.remember_in(Some(world.memory(&tool.unit)));
     let ran = tool.on(root, &hop, None, engine, |prog, engine| run_acting(prog, &asked.input, asked.given.clone(), engine));
     let (ctx, result) = ran.out;

@@ -47,6 +47,13 @@ pub(crate) enum Event {
 }
 
 impl Entry {
+    /// When the event of this entry arrived: as its delivery says, else the
+    /// second the entry was made, as for a request.
+    pub(crate) fn received(&self) -> Option<i64> {
+        let delivery = self.delivery.as_ref().and_then(bus::Delivery::received);
+        delivery.or_else(|| i64::try_from(self.ts).ok()?.checked_mul(1000))
+    }
+
     /// Its preview: the one given, or the start of the event it keeps.
     pub(crate) fn preview(&self) -> String {
         match &self.event {

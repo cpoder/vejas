@@ -807,10 +807,10 @@ pub(crate) fn golden_from_event(root: &Path, flow_unit: &str, seq: u64, ts: Opti
     if ts.is_some_and(|ts| entry.as_ref().is_none_or(|e| e.ts != ts)) {
         return Err(Refused(409, "this event is no longer kept: nothing was saved".into()));
     }
-    let event = {
+    let (event, came) = {
         let entry = entry.ok_or(none)?;
         let data = entry.event_bytes()?.ok_or(none)?;
-        Message::of(&data).event().clone()
+        (Message::of(&data).event().clone(), entry.received())
     };
     // map the unit back to its flow file (repo-relative)
     let file = vjs_files(root)
@@ -831,12 +831,16 @@ pub(crate) fn golden_from_event(root: &Path, flow_unit: &str, seq: u64, ts: Opti
     // re-run to capture the real emits (deterministic — the flow is pure),
     // with their options; the ring keeps no envelope, so the run is given an
     // empty one, as the case's run will be
-    let expect_emits = shown_emits(root, &file, &flow, &event, None)?;
+    let came = came.unwrap_or_else(now_millis);
+    let (expect_emits, received) = shown_emits(root, &file, &flow, &event, None, came)?;
     let stem = file
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
-    let case = json!({ "flow": rel, "input": event, "expect_emits": expect_emits });
+    let mut case = json!({ "flow": rel, "input": event, "expect_emits": expect_emits });
+    if let Some(at) = received {
+        case["received"] = vjs::instant_text(at)?.into();
+    }
     let dir = root.join("tests").join("vjs");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let body = serde_json::to_string_pretty(&case).unwrap_or_default();

@@ -1058,10 +1058,11 @@ impl Message {
         root: &Path,
         pkg: &str,
         envelope: Option<&Value>,
+        received: Option<i64>,
         call: &mut budget::Call,
     ) -> Value {
         if self.runs_in(prog) {
-            shadow_emits(prog, event, root, pkg, envelope, call)
+            shadow_emits(prog, event, root, pkg, envelope, received, call)
         } else {
             // no run: none was refused
             budget::not_crowded();
