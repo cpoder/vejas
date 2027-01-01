@@ -746,7 +746,7 @@ impl<'t, 'm> Reader<'t, 'm, '_> {
                 Declaration { prefix: prefix.to_string(), address, changes }
             })
             .collect();
-        Ok(Holds::Learnt(Box::new(Seen { id, element: Learnt::declaring(declarations), nil })))
+        Ok(Holds::Learnt(Box::new(Seen { id, element: Learnt::named_in(uri, declarations), nil })))
     }
 
     /// Notes the attributes of the open element of a sample.

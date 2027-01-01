@@ -13,6 +13,7 @@ const MARK: char = '\u{feff}';
 const STRING: &str = "\"string\"";
 const ONCE: &str =
     "Each of these came once under its element in all the sample: write [ … ] around what can come again.";
+const TWO_NAMESPACES: &str = "one name stands for two namespaces: that model is written by hand";
 const KINDS: &str =
     "Every kind is \"string\": change it to \"number\", \"integer\" or \"boolean\" where the value is one.";
 
@@ -82,6 +83,8 @@ fn said_by(bytes: &[u8]) -> Result<Charset, String> {
 /// all those that are one part.
 #[derive(Default)]
 pub(super) struct Learnt {
+    /// The namespace that its name is in, "" for none.
+    address: String,
     declarations: Vec<Declaration>,
     /// Attributes, elements and `#text`, in the order each first appears.
     parts: Vec<Part>,
@@ -142,8 +145,8 @@ impl Clash {
 }
 
 impl Learnt {
-    pub(super) fn declaring(declarations: Vec<Declaration>) -> Learnt {
-        Learnt { declarations, ..Learnt::default() }
+    pub(super) fn named_in(address: &str, declarations: Vec<Declaration>) -> Learnt {
+        Learnt { address: address.into(), declarations, ..Learnt::default() }
     }
 
     /// The element holds a text that is not white space.
@@ -188,8 +191,7 @@ impl Learnt {
             return into.merge(other).map_err(|clash| clash.under(&part.key));
         }
         if self.keys.contains_key(key) {
-            let why = "one name stands for two namespaces: that model is written by hand".into();
-            return Err(Clash { keys: vec![key.into()], why });
+            return Err(Clash { keys: vec![key.into()], why: TWO_NAMESPACES.into() });
         }
         self.ids.insert(id.clone(), self.parts.len());
         self.keys.insert(key.into(), self.parts.len());
@@ -212,6 +214,11 @@ impl Learnt {
                 }
                 None => self.declarations.push(declaration),
             }
+        }
+        // the model reads a name without a prefix in any namespace, and writes
+        // it in one
+        if self.address != other.address {
+            return Err(Clash { keys: Vec::new(), why: TWO_NAMESPACES.into() });
         }
         for part in other.parts {
             self.put(part.id, &part.key, part.element, false)?;

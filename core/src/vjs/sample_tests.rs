@@ -151,6 +151,15 @@ fn what_is_refused() {
             "<r><p:a xmlns:p='u'/><p:a xmlns:p='v'/></r>",
             "line 1, `r.p:a`: one name stands for two namespaces: that model is written by hand",
         ),
+        // a flow would write them all in one namespace
+        (
+            "<r><a/><a xmlns='u'/></r>",
+            "line 1, `r.a`: one name stands for two namespaces: that model is written by hand",
+        ),
+        (
+            "<r><a><b/></a>\n<a xmlns='u'><b xmlns=''/></a></r>",
+            "line 2, `r.a`: one name stands for two namespaces: that model is written by hand",
+        ),
         (&deep, "line 1: the elements nest more than 64 deep, which the model of a flow cannot"),
         ("id,id\n", "line 1: the column `id` comes twice"),
         ("a,b\n1,2\n3\n", "a flow cannot read this sample with its model: read_csv: line 3 has 1 field, and line 1 has 2"),
@@ -209,14 +218,14 @@ fn a_key_is_bare_when_the_language_takes_it_so() {
 
 /// The documents drawn for `read_xml` that it reads: the model of each is
 /// loaded and reads it, and what is read is read again once written. Their
-/// own model named a part of them, so two of them hold what no model of all
-/// their parts says, and one is nil at its root, which `write_xml` has no root
-/// to write for.
+/// own model named a part of them, so some hold what no model of all their
+/// parts says, and one is nil at its root, which `write_xml` has no root to
+/// write for.
 #[test]
 fn the_model_of_a_drawn_document_writes_what_it_reads() {
     const OTHERWISE: [&str; 3] =
-        ["declared with two addresses", "`xsi:nil` is true, and the element holds", "there is no root to write"];
-    let (mut read, mut otherwise, mut differ) = (0, 0, Vec::new());
+        ["one name stands for two namespaces", "`xsi:nil` is true, and the element holds", "there is no root to write"];
+    let (mut read, mut otherwise, mut differ) = (0, [0; 3], Vec::new());
     for line in include_str!("xml_drawn.jsonl").lines() {
         let case: Value = serde_json::from_str(line).unwrap();
         if case.get("value").is_none() {
@@ -232,12 +241,12 @@ fn the_model_of_a_drawn_document_writes_what_it_reads() {
         match again {
             Ok((first, second, _)) if first == second => read += 1,
             Ok((first, second, model)) => differ.push(format!("{text:?}\n{model}{first}\n{second}")),
-            // what no model of all the parts says, and a root that is nil
-            Err(why) if OTHERWISE.iter().any(|known| why.contains(known)) => otherwise += 1,
-            Err(why) => differ.push(format!("{text:?}\n{why}")),
+            Err(why) => match OTHERWISE.iter().position(|known| why.contains(known)) {
+                Some(known) => otherwise[known] += 1,
+                None => differ.push(format!("{text:?}\n{why}")),
+            },
         }
     }
-    assert_eq!(otherwise, 3);
     assert!(differ.is_empty(), "{read} held, {} did not:\n{}", differ.len(), differ.join("\n\n"));
-    assert!(read > 100, "{read}");
+    assert_eq!((read, otherwise), (126, [2, 1, 1]));
 }

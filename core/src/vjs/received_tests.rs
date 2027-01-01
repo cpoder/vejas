@@ -95,7 +95,7 @@ fn settings_and_constants_are_read_with_no_message() {
 #[test]
 fn every_place_that_runs_a_flow_says_when_what_it_runs_arrived() {
     // (file, function, whether it gives the time)
-    const PLACES: [(&str, &str, bool); 19] = [
+    const PLACES: [(&str, &str, bool); 20] = [
         ("action.rs", "perform_in", true),
         ("action.rs", "preview_in", true),
         ("api.rs", "run_api_flow", true),
@@ -107,7 +107,7 @@ fn every_place_that_runs_a_flow_says_when_what_it_runs_arrived() {
         ("tool_run.rs", "run", true),
         ("flows.rs", "supervise_vjs", true),
         // no run of a flow: settings of a connector or a service, and what is
-        // read of a file without running it
+        // read of a file without running it, or with the model made of it
         ("files.rs", "checked_script", false),
         ("flows.rs", "refuse_what_no_sink_carries", false),
         ("mcp.rs", "warned", false),
@@ -117,6 +117,7 @@ fn every_place_that_runs_a_flow_says_when_what_it_runs_arrived() {
         ("units.rs", "supervise_connector", false),
         ("workspace.rs", "read", false),
         ("vjs.rs", "run_settings", false),
+        ("vjs/sample.rs", "read_with", false),
     ];
     let mut found = Vec::new();
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
