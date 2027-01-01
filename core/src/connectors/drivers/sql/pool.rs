@@ -55,6 +55,19 @@ fn pools() -> MutexGuard<'static, Pools> {
     POOLS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+impl Pools {
+    /// `closed` connections of `key` are open no more. A service that has none
+    /// is forgotten, and its password with it.
+    fn closed(&mut self, key: &Key, closed: usize) {
+        if let Some(pool) = self.of.get_mut(key) {
+            pool.open = pool.open.saturating_sub(closed);
+            if pool.open == 0 {
+                self.of.remove(key);
+            }
+        }
+    }
+}
+
 /// One of the connections that a service may have: counted until it is
 /// dropped, or given back.
 pub(super) struct Slot {
@@ -65,9 +78,7 @@ pub(super) struct Slot {
 impl Drop for Slot {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
-            if let Some(pool) = pools().of.get_mut(&key) {
-                pool.open = pool.open.saturating_sub(1);
-            }
+            pools().closed(&key, 1);
             FREED.notify_all();
         }
     }
@@ -88,10 +99,10 @@ pub(super) fn take(key: &Key, max: usize, fresh: bool, until: Instant) -> Option
                 if session.connection.at_rest() {
                     return Some((slot(), Some(session)));
                 }
+                // closed without the lock: a close writes to its server
+                drop(session);
                 held = pools();
-                if let Some(pool) = held.of.get_mut(key) {
-                    pool.open = pool.open.saturating_sub(1);
-                }
+                held.closed(key, 1);
                 continue;
             }
         }
@@ -132,7 +143,7 @@ pub(super) fn drain(key: &Key) {
     let mut held = pools();
     let Some(pool) = held.of.get_mut(key) else { return };
     let idle = std::mem::take(&mut pool.idle);
-    pool.open = pool.open.saturating_sub(idle.len());
+    held.closed(key, idle.len());
     drop(held);
     drop(idle);
     FREED.notify_all();
@@ -171,6 +182,12 @@ fn reaper() {
         let Some(next) = next else { return };
         std::thread::sleep(next.saturating_duration_since(Instant::now()));
     }
+}
+
+/// Whether something is kept of the service `name`.
+#[cfg(test)]
+pub(super) fn known(name: &str) -> bool {
+    pools().of.keys().any(|key| key.service == name)
 }
 
 /// The idle connections of the service `name` are made as old as `by`, and

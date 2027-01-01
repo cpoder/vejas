@@ -1079,10 +1079,11 @@ function outcomeSays(p) {
   let why = null;
   if (call) {
     const s = call.service;
-    if (call.went === 'accepted') main.push(`${s} answered ${call.status}.`);
+    // a database has no status: it does what it is asked, or says why not
+    if (call.went === 'accepted') main.push(call.status ? `${s} answered ${call.status}.` : `${s} did it.`);
     else if (call.went === 'refused') {
       const error = bare(call.error);
-      main.push(sentence(`${s} answered ${call.status}${error ? `: ${error}` : ''}`));
+      main.push(sentence(`${s} ${call.status ? `answered ${call.status}` : 'refused it'}${error ? `: ${error}` : ''}`));
     }
     else if (call.went === 'no answer') main.push(`${s} gave no answer: whether it was done is not known. Look there before you ask again.`);
     else if (call.went === 'not sent') {

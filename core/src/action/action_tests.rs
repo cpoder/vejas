@@ -1115,3 +1115,28 @@ fn an_approved_action_has_when_its_call_came() {
     assert_eq!(published, 1, "{:?}", outcome.error);
     let _ = std::fs::remove_dir_all(&system.root);
 }
+
+/// A database answers no status: the code of its refusal says that it did
+/// nothing, unless it is one that leaves the commit unknown.
+#[test]
+fn what_a_database_came_to_is_told_without_a_status() {
+    let shown = json!({"calls": {"service": "default:orders"}});
+    let went = |gave: Option<Result<Option<u16>, Failure>>| {
+        let called = Called::of(&shown, gave.as_ref()).unwrap().json();
+        (called["went"].clone(), called["status"].clone(), called["error"].clone())
+    };
+    let failed = |code: Option<&str>, left: bool| {
+        let code = code.map(str::to_string);
+        Some(Err(Failure { code, left, ..Failure::unanswered("orders: no".into()) }))
+    };
+    for (gave, want, error) in [
+        (Some(Ok(None)), "accepted", Value::Null),
+        (failed(Some("23505"), false), "refused", json!("orders: no")),
+        (failed(Some("57P01"), true), "no answer", json!("orders: no")),
+        (failed(None, true), "no answer", json!("orders: no")),
+        (failed(None, false), "not sent", json!("orders: no")),
+        (None, "not sent", Value::Null),
+    ] {
+        assert_eq!(went(gave), (json!(want), Value::Null, error), "{want}");
+    }
+}

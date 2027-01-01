@@ -224,7 +224,14 @@ pub fn read(oid: u32, text: Option<&str>) -> Value {
         JSON | JSONB => document(text),
         TIMESTAMPTZ => instant(text, true).map_or_else(as_text, Value::String),
         TIMESTAMP => instant(text, false).map_or_else(as_text, Value::String),
-        BYTEA => bytes(text).map_or_else(as_text, |bytes| Value::String(STANDARD.encode(bytes))),
+        BYTEA => bytes(text).map_or_else(as_text, |bytes| {
+            let encoded = STANDARD.encode(&bytes);
+            // the base64 of a credential is masked as the credential is
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                crate::secrets::derived(text, &encoded);
+            }
+            Value::String(encoded)
+        }),
         _ => element(oid).and_then(|of| list(of, text)).unwrap_or_else(as_text),
     }
 }

@@ -567,6 +567,26 @@ fn a_failure_of_the_system_closes_the_connections_of_the_service() {
 }
 
 #[test]
+fn a_service_with_no_connection_is_forgotten() {
+    let stand = Stand::new();
+    let config = stand.config(json!(WRITE), json!({}));
+    // none could be opened
+    let mut nowhere = config.clone();
+    nowhere.0.insert("URL".into(), "postgres://127.0.0.1:1/play".into());
+    assert!(refused("forgotten", &nowhere).retry);
+    assert!(!pool::known("forgotten"));
+    // one is idle, and the server ends it
+    answered("forgotten", &config).unwrap();
+    assert!(pool::known("forgotten"));
+    stand.world().faults.push_back(Fault::Refused("57P01"));
+    refused("forgotten", &config);
+    assert!(!pool::known("forgotten"));
+    // an approved act has its own, for the time of its call
+    call("forgotten", &config, &named(), true).unwrap();
+    assert!(!pool::known("forgotten"));
+}
+
+#[test]
 fn a_description_that_is_out_of_date_is_made_again_once() {
     let stand = Stand::new();
     let config = stand.config(json!(WRITE), json!({}));
