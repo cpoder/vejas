@@ -469,7 +469,6 @@ impl<'a> Poll<'a> {
         let mut record = take.found.file.kept();
         record["folder"] = self.settings.path.as_str().into();
         record["ready"] = take.found.ready.as_ref().map(Listed::kept).into();
-        record["into"] = self.settings.goes_to(take.why.as_deref()).into();
         record["why"] = take.why.as_deref().into();
         let (key, record) = (self.key.clone(), record.to_string());
         self.over = false;
