@@ -94,7 +94,7 @@ echo "$OUT" | matches -F '"was":"ext-1"' && ok "under the id the message came wi
 [ -z "$(letters once)" ] && ok "and no letter is left" || ko "letters: $(letters once)"
 
 echo "── received() through a letter that is replayed, dies again and is replayed"
-when(){ printf '# flow: when\nsource "vx.when.in"\nemit f"vx.when.out.{%s}", {came: received()}\n' "$1" > "$R/flows/when.vjs"; reload; }
+when(){ printf '# flow: when\nsource "vx.when.in"\nALSO = 1\nemit f"vx.when.out.{%s}", {came: received()}\nif ALSO > 1:\n    emit "vx.when.also", {came: received()}\nend\n' "$1" > "$R/flows/when.vjs"; reload; }
 when zone
 for _ in $(seq 1 100); do nats -s $URL consumer info VEJAS flow_when > /dev/null 2>&1 && break; sleep 0.1; done
 nats -s $URL pub vx.when.in '{"zone":"north east"}' > /dev/null 2>&1
@@ -115,6 +115,25 @@ nats -s $URL pub vxdlq.flow_when '{"unit":"flow:when","original_subject":"vx.whe
 post /dlq/replay '{"unit":"flow:when"}' | matches '"replayed":1' || ko "the letter without received is not replayed"
 OUT=""; for _ in $(seq 1 50); do OUT=$(last VEJAS vx.when.out.old); [ -n "$OUT" ] && break; sleep 0.1; done
 [ "$OUT" = '{"came":"2023-11-14T22:13:20.000Z"}' ] && ok "a letter that has only first_seen gives that second" || ko "got: $OUT"
+# the two versions of a literal's replay, of a time travel and of a canary get the message's own instant
+CANDIDATE='"file":"flows/when.vjs","candidate":"source \"vx.when.in\"\nemit \"vx.when.out.x\", {came: received(), also: 1}\n"'
+instants(){ python3 -c '
+import json, sys
+said = json.load(sys.stdin)
+each = [[emit["payload"]["came"] for side in ("before", "after") for emit in r[side]["emits"]] for r in said["results"]]
+print(" ".join("=".join(sorted(set(both))) + ":" + str(len(both)) for both in each))'; }
+GOT=$(post /surface/replay '{"file":"flows/when.vjs","name":"ALSO","value":2,"n":9}' | tee "$S/replayed" | instants 2>/dev/null)
+echo " $GOT " | matches -F " $STORED:3 " && ok "a literal's replay gives it to both versions: $GOT" || ko "stored $STORED, the replay: ${GOT:-$(head -c 400 "$S/replayed")}"
+GOT=$(post /surface/timetravel "{$CANDIDATE,\"n\":9}" | tee "$S/travel" | instants 2>/dev/null)
+echo " $GOT " | matches -F " $STORED:2 " && ok "a time travel too: $GOT" || ko "stored $STORED, the time travel: ${GOT:-$(head -c 400 "$S/travel")}"
+post /surface/canary/start "{$CANDIDATE}" > "$S/canary"
+sleep 1
+nats -s $URL pub vx.when.in '{"zone":"west"}' > /dev/null 2>&1
+LAST=$(nats -s $URL req '$JS.API.STREAM.MSG.GET.VEJAS' '{"last_by_subj":"vx.when.in"}' --raw 2>/dev/null \
+  | python3 -c 'import json,sys; t=json.load(sys.stdin)["message"]["time"][:-1]; s,_,f=t.partition("."); print(s+"."+(f+"000")[:3]+"Z")')
+for _ in $(seq 1 100); do GOT=$(curl -s -m 5 "$H/surface/canary?file=flows/when.vjs" | tee "$S/seen" | instants 2>/dev/null); [ -n "$GOT" ] && break; sleep 0.1; done
+[ "$GOT" = "$LAST:2" ] && ok "a canary too: $GOT" || ko "stored $LAST, the canary: ${GOT:-$(head -c 400 "$S/seen")}"
+post /surface/canary/stop '{"file":"flows/when.vjs"}' > /dev/null
 
 echo "── a replay as soon as a unit's source has changed"
 pick moved zone; reload

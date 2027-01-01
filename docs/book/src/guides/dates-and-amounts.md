@@ -37,7 +37,7 @@ It is noted once, so that each run of the same thing gives the same:
 |---|---|
 | a flow on the bus | when the stream stored the message |
 | the replay of a dead letter | what it was for the message that died |
-| an `api` flow | when the request came, before its body was read |
+| an `api` flow | when the request came, before its body was read; a pipelined one, once the request before it is answered |
 | a tool | when the call came; a tool that acts gets, once approved, what its card showed |
 | a canary, a time travel, a replayed literal | what it was for the recorded message |
 | a golden case, `vjs-run`, `vejas_run_flow` | what you give: `"received"`, a third argument, `received`. `vjs-run` and `vejas_run_flow` take the moment when none is given, and say it |
