@@ -266,6 +266,15 @@ with its arguments, each message with its subject, payload and options, and each
 arguments, and each read with its time and its answer. Values that the
 [masks](../concepts/secrets.md) hide are hidden there.
 
+**What the panel shows.** The actions that wait come first on **To review**,
+each with what approving it does and the time it has left. What the preview went
+by is folded under that, and **Show all of it** reads what a card cuts.
+**Approve…** asks once more, with the call, the messages' subjects, the marks
+and the time left. Once decided, the card stays where it stands and says what
+became of it: `done`, `failed`, `unknown`, `rejected` or `expired`. An action of
+the last 24 hours that failed, or whose end is not known, comes first under
+**Decided recently**.
+
 **What is cut.** The card holds 500 lines and 64 KiB at most. What the action
 does is never cut: an action too big to show is refused. What it read gives way:
 a line is cut at 200 characters, a value at 40 lines, and what has no room is
