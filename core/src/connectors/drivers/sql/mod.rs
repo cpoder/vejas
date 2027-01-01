@@ -7,6 +7,8 @@
 mod scram;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod live;
 mod wire;
 
 use std::io;
@@ -341,7 +343,10 @@ fn sync(out: &mut Vec<u8>) {
 }
 
 /// A statement that the runtime sends of its own: begin, commit, rollback.
-const OWN: Step = Step { described: false, most: 1 };
+/// None gives more than one row, and each is asked for two: an Execute that
+/// stops at its count leaves the statement's timer running, and the next
+/// statement would run under the session's `statement_timeout`.
+const OWN: Step = Step { described: false, most: 2 };
 
 /// What came for a statement that ran to its end.
 #[derive(Default)]
@@ -521,6 +526,12 @@ impl Connection {
     /// The types of a statement's parameters and its columns. Nothing is run.
     pub(crate) fn describe(&mut self, statement: &str, until: Instant) -> Result<Described, Error> {
         self.ready(until)?;
+        let described = self.ask_description(statement);
+        self.close_if_broken();
+        described
+    }
+
+    fn ask_description(&mut self, statement: &str) -> Result<Described, Error> {
         if statement.contains('\0') {
             return Err(local(Kind::Fixed, "a statement holds a zero byte"));
         }
@@ -703,9 +714,25 @@ impl Connection {
     /// Runs the statements in one transaction, and commits it: one round trip.
     /// A transaction that writes and gives rows takes two, as the commit waits
     /// until the rows are known to be within `rows_max`; past it, nothing is
-    /// written and `more` is said. `stop_ms` is the server's `statement_timeout`.
+    /// written and `more` is said. `stop_ms` is the server's `statement_timeout`,
+    /// which does not time the commit itself: what a deferred constraint does
+    /// there, `until` alone bounds.
     pub(crate) fn transaction(&mut self, reads: bool, stop_ms: u64, work: &[Work], until: Instant) -> Result<Vec<Done>, Error> {
         self.ready(until)?;
+        let done = self.run(reads, stop_ms, work);
+        self.close_if_broken();
+        done
+    }
+
+    /// A connection that is not used again is closed at once: a session that
+    /// stayed would keep an open transaction and its locks.
+    fn close_if_broken(&mut self) {
+        if self.broken {
+            self.wire.close();
+        }
+    }
+
+    fn run(&mut self, reads: bool, stop_ms: u64, work: &[Work]) -> Result<Vec<Done>, Error> {
         for work in work {
             if work.text.contains('\0') {
                 return Err(local(Kind::Fixed, "a statement holds a zero byte"));

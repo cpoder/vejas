@@ -1,0 +1,679 @@
+//! The client against a real Postgres. The tests are ignored: they need
+//! `VEJAS_TEST_POSTGRES`, the address of a database whose user may create
+//! schemas and roles (`postgres://user:password@host:port/database`), and are
+//! run with `--ignored`. Each works in a schema of its own, which it drops.
+
+use std::time::{Duration, Instant};
+
+use super::*;
+
+const INT4: u32 = 23;
+const TEXT: u32 = 25;
+
+/// A database's address, as the variables give it.
+#[derive(Clone)]
+struct At {
+    host: String,
+    port: u16,
+    user: String,
+    password: String,
+    database: String,
+}
+
+fn at(url: &str) -> At {
+    let url = url::Url::parse(url).expect("an address postgres://user:password@host:port/database");
+    At {
+        host: url.host_str().unwrap().to_string(),
+        port: url.port().unwrap_or(5432),
+        user: url.username().to_string(),
+        password: url.password().unwrap_or_default().to_string(),
+        database: url.path().trim_start_matches('/').to_string(),
+    }
+}
+
+fn server() -> At {
+    at(&std::env::var("VEJAS_TEST_POSTGRES").expect("VEJAS_TEST_POSTGRES"))
+}
+
+fn place(at: &At, name: &str) -> Place {
+    Place {
+        host: at.host.clone(),
+        port: at.port,
+        database: at.database.clone(),
+        user: at.user.clone(),
+        password: at.password.clone(),
+        tls: None,
+        name: name.to_string(),
+    }
+}
+
+fn within(ms: u64) -> Instant {
+    Instant::now() + Duration::from_millis(ms)
+}
+
+fn soon() -> Instant {
+    within(60_000)
+}
+
+fn open(at: &At, name: &str) -> Connection {
+    Connection::open(&place(at, name), soon()).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn refused(place: &Place) -> Error {
+    match Connection::open(place, soon()) {
+        Ok(_) => panic!("it connected"),
+        Err(e) => e,
+    }
+}
+
+/// A statement that gives no rows.
+fn w(text: &str) -> Work {
+    Work { text: text.into(), parameters: vec![], values: vec![], gives_rows: false, rows_max: 1000 }
+}
+
+/// A statement that gives rows.
+fn r(text: &str, rows_max: u32) -> Work {
+    Work { gives_rows: true, rows_max, ..w(text) }
+}
+
+fn with(mut work: Work, parameters: &[u32], values: &[Option<&str>]) -> Work {
+    work.parameters = parameters.to_vec();
+    work.values = values.iter().map(|v| v.map(str::to_string)).collect();
+    work
+}
+
+fn write(c: &mut Connection, work: &[Work]) -> Result<Vec<Done>, Error> {
+    c.transaction(false, 0, work, soon())
+}
+
+fn read(c: &mut Connection, work: &[Work]) -> Result<Vec<Done>, Error> {
+    c.transaction(true, 0, work, soon())
+}
+
+/// The rows of one query.
+fn rows(c: &mut Connection, text: &str) -> Vec<Vec<Option<String>>> {
+    read(c, &[r(text, 10_000)]).unwrap_or_else(|e| panic!("{text}: {e}")).remove(0).rows
+}
+
+/// The one value of one query.
+fn one(c: &mut Connection, text: &str) -> String {
+    rows(c, text)[0][0].clone().unwrap()
+}
+
+fn code(result: Result<Vec<Done>, Error>) -> (String, Kind, bool) {
+    let error = result.expect_err("an error");
+    (error.code.clone().unwrap_or_else(|| error.why.clone()), error.kind, error.left)
+}
+
+/// Waits until the session named `name` runs `pg_sleep`.
+fn asleep(admin: &mut Connection, name: &str) -> String {
+    let text = format!("select pid from pg_stat_activity where application_name = '{name}' and wait_event = 'PgSleep'");
+    for _ in 0..500 {
+        if let Some(row) = rows(admin, &text).first() {
+            return row[0].clone().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("{name} never slept");
+}
+
+/// Waits until no session has the name `name`: what it was to do is done.
+fn gone(admin: &mut Connection, name: &str) {
+    let text = format!("select count(*) from pg_stat_activity where application_name = '{name}'");
+    for _ in 0..1000 {
+        if one(admin, &text) == "0" {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the session of {name} stays");
+}
+
+/// A schema of one test, with a table `t (id int primary key, v text)`.
+struct Db {
+    at: At,
+    /// The schema's name, and what the test's sessions are named after.
+    s: String,
+    c: Connection,
+}
+
+impl Db {
+    fn new(test: &str) -> Db {
+        Db::on(server(), test)
+    }
+
+    fn on(at: At, test: &str) -> Db {
+        let s = format!("sqlc_{test}_{}", std::process::id());
+        let mut c = open(&at, &s);
+        let make = [format!("create schema {s}"), format!("create table {s}.t (id int primary key, v text)")];
+        write(&mut c, &make.map(|text| w(&text))).unwrap();
+        Db { at, s, c }
+    }
+
+    fn run(&mut self, text: &str) {
+        let text = text.replace("$s", &self.s);
+        write(&mut self.c, &[w(&text)]).unwrap_or_else(|e| panic!("{text}: {e}"));
+    }
+
+    /// The rows of the table `t`.
+    fn count(&mut self) -> u64 {
+        one(&mut self.c, &format!("select count(*) from {}.t", self.s)).parse().unwrap()
+    }
+
+    /// A commit of a row of `t` takes `seconds` more.
+    fn slow_commit(&mut self, seconds: &str) {
+        self.run(&format!(
+            "create function $s.nap() returns trigger language plpgsql as 'begin perform pg_sleep({seconds}); return null; end'"
+        ));
+        self.run("create constraint trigger nap after insert on $s.t deferrable initially deferred for each row execute function $s.nap()");
+    }
+}
+
+impl Drop for Db {
+    fn drop(&mut self) {
+        let mut c = open(&self.at, "sqlc_drop");
+        let _ = write(&mut c, &[w(&format!("drop schema {} cascade", self.s))]);
+    }
+}
+
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_statement_is_described_and_not_run() {
+    let mut db = Db::new("describe");
+    let s = db.s.clone();
+    assert!(db.c.server().starts_with(char::is_numeric), "{}", db.c.server());
+    let described = db.c.describe(&format!("insert into {s}.t values ($1, $2) returning id, v as text"), soon()).unwrap();
+    assert_eq!(described.parameters, [INT4, TEXT]);
+    assert_eq!(described.columns.iter().map(|c| (c.name.as_str(), c.oid)).collect::<Vec<_>>(), [("id", INT4), ("text", TEXT)]);
+    assert_eq!(db.count(), 0);
+    let none = db.c.describe(&format!("delete from {s}.t"), soon()).unwrap();
+    assert_eq!((none.parameters.len(), none.columns.len()), (0, 0));
+    let empty = db.c.describe("", soon()).unwrap();
+    assert_eq!((empty.parameters.len(), empty.columns.len()), (0, 0));
+    for (text, code) in [
+        (format!("select nothing from {s}.t"), "42703"),
+        (format!("select * from {s}.nothing"), "42P01"),
+        ("select 1; select 2".to_string(), "42601"),
+        ("select $2::int".to_string(), "42P18"),
+    ] {
+        let error = db.c.describe(&text, soon()).expect_err(&text);
+        assert_eq!((error.code.as_deref(), error.kind, error.left), (Some(code), Kind::Down, false), "{text}");
+        assert!(db.c.at_rest(), "{text}");
+    }
+}
+
+/// One value of each type goes to the server as its text and comes back as
+/// the server writes it.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn values_go_and_come_as_their_texts() {
+    let mut db = Db::new("types");
+    let cases = [
+        ("bool", "t"),
+        ("int2", "-32768"),
+        ("int4", "2147483647"),
+        ("int8", "9007199254740993"),
+        ("float4", "1.5"),
+        ("float8", "-Infinity"),
+        ("numeric", "123456789012345678901234567890.50"),
+        ("json", r#"{"a": [1, null]}"#),
+        ("jsonb", r#"{"a": "é\"\\"}"#),
+        ("timestamptz", "2026-11-27 09:15:00.5+00"),
+        ("timestamp", "2026-11-27 10:15:00.123456"),
+        ("date", "0044-03-15 BC"),
+        ("bytea", r"\x00ff"),
+        ("int4[]", "{1,2,NULL}"),
+        ("text[]", r#"{"a,b","c\"d",NULL,""}"#),
+        ("text", " two\nlines, é 漢 🙂 \\ '\" "),
+        ("text", ""),
+        ("interval", "1 day 02:00:00"),
+        ("uuid", "00000000-0000-0000-0000-000000000001"),
+    ];
+    for (kind, value) in cases {
+        let text = format!("select $1::{kind} as one, null::{kind} as none");
+        let described = db.c.describe(&text, soon()).unwrap();
+        let work = with(r(&text, 1), &described.parameters, &[Some(value)]);
+        let done = read(&mut db.c, &[work]).unwrap_or_else(|e| panic!("{kind} {value}: {e}")).remove(0);
+        assert_eq!(done.rows, [[Some(value.to_string()), None]], "{kind}");
+        assert_eq!((done.columns[0].oid, done.count, done.more), (described.parameters[0], 1, false), "{kind}");
+    }
+    let said = read(&mut db.c, &[with(r("select $1::text is null", 1), &[TEXT], &[None])]).unwrap();
+    assert_eq!(said[0].rows[0][0].as_deref(), Some("t"));
+    // a zero byte in a value is the server's to refuse
+    let refused = read(&mut db.c, &[with(r("select $1::text", 1), &[TEXT], &[Some("a\0b")])]);
+    assert_eq!(code(refused), ("22021".into(), Kind::Fixed, false));
+    let refused = read(&mut db.c, &[with(r("select $1::int4", 1), &[INT4], &[Some("one")])]);
+    assert_eq!(code(refused), ("22P02".into(), Kind::Fixed, false));
+    assert!(db.c.at_rest());
+}
+
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn notices_an_empty_statement_and_rows_of_no_column() {
+    let mut db = Db::new("odd");
+    // more than a setting or two, among the answers
+    let notices = "do $$ begin for i in 1..200 loop raise notice 'note %', i; end loop; end $$";
+    let done = write(&mut db.c, &[w(notices), w("set application_name = 'sqlc_renamed'"), w("listen sqlc"), w("notify sqlc")]);
+    assert_eq!(done.unwrap().len(), 4);
+    assert!(db.c.at_rest());
+    let mut c = open(&db.at, &db.s);
+    let done = write(&mut c, &[w(""), w("-- nothing")]).unwrap();
+    assert_eq!(done.iter().map(|d| (d.rows.len(), d.count)).collect::<Vec<_>>(), [(0, 0), (0, 0)]);
+    let done = read(&mut c, &[r("select from generate_series(1, 3)", 10)]).unwrap();
+    assert_eq!((done[0].rows.len(), done[0].count, done[0].more), (3, 3, false));
+    assert!(done[0].rows.iter().all(Vec::is_empty));
+    // said to give no rows, and giving more than it may: it is committed
+    let insert = format!("insert into {}.t values (1, 'a')", db.s);
+    let many = Work { rows_max: 2, ..w("select from generate_series(1, 5)") };
+    let error = write(&mut c, &[w(&insert), many]).unwrap_err();
+    assert!(error.left && error.why.contains("it is committed"), "{error}");
+    assert_eq!(db.count(), 1);
+    assert!(c.at_rest());
+}
+
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn nothing_is_written_after_an_error() {
+    let mut db = Db::new("errors");
+    let s = db.s.clone();
+    db.run("create table $s.u (id int unique deferrable initially deferred)");
+    let first = w(&format!("insert into {s}.t values (1, 'a')"));
+    let again = w(&format!("insert into {s}.t values (1, 'b')"));
+    // one round trip: at a statement, then at the commit
+    let two = [first, again];
+    assert_eq!(code(write(&mut db.c, &two)), ("23505".into(), Kind::Fixed, false));
+    assert!(db.c.at_rest());
+    let twice = w(&format!("insert into {s}.u values (1), (1)"));
+    let insert = w(&format!("insert into {s}.t values (2, 'a')"));
+    assert_eq!(code(write(&mut db.c, &[insert, twice])), ("23505".into(), Kind::Fixed, false));
+    assert!(db.c.at_rest());
+    assert_eq!(db.count(), 0);
+    // held: at a statement, then at the commit
+    let returning = r(&format!("insert into {s}.t values (3, 'a') returning id"), 10);
+    let again = w(&format!("insert into {s}.t values (3, 'b')"));
+    assert_eq!(code(write(&mut db.c, &[returning, again])), ("23505".into(), Kind::Fixed, false));
+    assert!(db.c.at_rest());
+    let returning = r(&format!("insert into {s}.t values (4, 'a') returning id"), 10);
+    let twice = w(&format!("insert into {s}.u values (2), (2)"));
+    assert_eq!(code(write(&mut db.c, &[returning, twice])), ("23505".into(), Kind::Fixed, false));
+    assert!(db.c.at_rest());
+    assert_eq!(db.count(), 0);
+    assert_eq!(one(&mut db.c, &format!("select count(*) from {s}.u")), "0");
+}
+
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_read_writes_nothing() {
+    let mut db = Db::new("readonly");
+    let s = db.s.clone();
+    db.run("create sequence $s.n");
+    let insert = w(&format!("insert into {s}.t values (1, 'a')"));
+    assert_eq!(code(read(&mut db.c, &[insert])), ("25006".into(), Kind::Down, false));
+    let next = r(&format!("select nextval('{s}.n')"), 1);
+    assert_eq!(code(read(&mut db.c, &[next])), ("25006".into(), Kind::Down, false));
+    assert!(db.c.at_rest());
+    assert_eq!(db.count(), 0);
+}
+
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn past_rows_max_nothing_is_written() {
+    let mut db = Db::new("rows");
+    let s = db.s.clone();
+    let returning = format!("insert into {s}.t select g, 'a' from generate_series(1, 3) g returning id");
+    let with_insert = format!("with x as ({returning}) select * from x");
+    for text in [&returning, &with_insert] {
+        let done = write(&mut db.c, &[r(text, 2)]).unwrap();
+        assert_eq!((done[0].rows.len(), done[0].more), (2, true), "{text}");
+        assert!(db.c.at_rest());
+        assert_eq!(db.count(), 0, "{text}");
+        // as many as it may
+        let done = write(&mut db.c, &[r(text, 3)]).unwrap();
+        assert_eq!((done[0].rows.len(), done[0].more, done[0].count), (3, false, 3), "{text}");
+        assert_eq!(db.count(), 3);
+        let done = read(&mut db.c, &[r(&format!("select id from {s}.t order by id"), 2)]).unwrap();
+        assert_eq!((done[0].rows.len(), done[0].more), (2, true));
+        db.run("delete from $s.t");
+    }
+    // the second of two statements
+    let one = r(&format!("insert into {s}.t values (9, 'a') returning id"), 1);
+    let done = write(&mut db.c, &[one, r("select generate_series(1, 2)", 1)]).unwrap();
+    assert!(!done[0].more && done[1].more);
+    assert_eq!(db.count(), 0);
+}
+
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn the_server_stops_a_statement_that_takes_too_long() {
+    let mut db = Db::new("stop");
+    let s = db.s.clone();
+    let stopped = ("57014".to_string(), Kind::Again, false);
+    let nap = |seconds: &str| r(&format!("select pg_sleep({seconds})"), 1);
+    // a statement, its rows
+    assert_eq!(code(db.c.transaction(true, 200, &[nap("3")], soon())), stopped);
+    let slow_rows = r("select g, pg_sleep(0.05) from generate_series(1, 100) g", 1000);
+    assert_eq!(code(db.c.transaction(true, 300, &[slow_rows], soon())), stopped);
+    // Postgres does not time the commit: the client leaves at its own limit,
+    // and the server goes on
+    db.slow_commit("1");
+    let name = format!("{s}_commit");
+    let works = [w(&format!("insert into {s}.t values (1, 'a')")), r(&format!("insert into {s}.t values (2, 'a') returning id"), 1)];
+    for (i, work) in works.into_iter().enumerate() {
+        let mut c = open(&db.at, &name);
+        let error = c.transaction(false, 200, &[work], within(500)).unwrap_err();
+        assert!(error.left && error.code.is_none(), "{error}");
+        gone(&mut db.c, &name);
+        assert_eq!(db.count(), i as u64 + 1);
+    }
+    // each statement has its own time
+    let three = [nap("0.3"), nap("0.3"), nap("0.3")];
+    db.c.transaction(true, 600, &three, soon()).unwrap();
+    // what the session says does not hold inside
+    db.run("set statement_timeout = '100ms'");
+    db.c.transaction(true, 2000, &[nap("0.3")], soon()).unwrap();
+    db.c.transaction(true, 0, &[nap("0.3")], soon()).unwrap();
+    db.run("set statement_timeout = 0");
+    assert_eq!(code(db.c.transaction(true, 100, &[nap("1")], soon())), stopped);
+    // the time of a whole transaction, which Postgres has from 17 on
+    if db.c.server().split('.').next().unwrap().parse::<u32>().unwrap() >= 17 {
+        db.run("set transaction_timeout = '100ms'");
+        assert_eq!(code(db.c.transaction(true, 0, &[nap("1")], soon())), ("25P04".into(), Kind::Again, false));
+        assert!(!db.c.at_rest());
+    }
+}
+
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn the_client_leaves_at_its_time_limit() {
+    let mut db = Db::new("deadline");
+    let s = db.s.clone();
+    let nap = w("do $$ begin perform pg_sleep(2); end $$");
+    let insert = w(&format!("insert into {s}.t values (1, 'a')"));
+    for (reads, left) in [(true, false), (false, true)] {
+        let mut c = open(&db.at, &db.s);
+        let began = Instant::now();
+        let error = c.transaction(reads, 0, std::slice::from_ref(&nap), within(300)).unwrap_err();
+        assert!(began.elapsed() < Duration::from_millis(1500), "{:?}", began.elapsed());
+        assert_eq!((error.kind, error.code.clone(), error.left), (Kind::Down, None, left), "{error}");
+        assert!(!c.at_rest());
+    }
+    // held: the commit has not left, and nothing is written
+    let mut c = open(&db.at, "sqlc_deadline_held");
+    let returning = r(&format!("insert into {s}.t values (2, 'a') returning id"), 1);
+    let error = c.transaction(false, 0, &[returning, nap], within(300)).unwrap_err();
+    assert!(!error.left, "{error}");
+    gone(&mut db.c, "sqlc_deadline_held");
+    assert_eq!(db.count(), 0);
+    // one round trip: the server went on, and wrote
+    let mut c = open(&db.at, "sqlc_deadline_one");
+    let nap = w("do $$ begin perform pg_sleep(1); end $$");
+    let error = c.transaction(false, 0, &[insert, nap], within(300)).unwrap_err();
+    assert!(error.left, "{error}");
+    gone(&mut db.c, "sqlc_deadline_one");
+    assert_eq!(db.count(), 1);
+}
+
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_session_that_the_server_ends() {
+    let mut db = Db::new("terminate");
+    let s = db.s.clone();
+    let name = format!("{s}_ended");
+    let insert = format!("insert into {s}.t values (1, 'a')");
+    let end = |admin: &mut Connection, pid: &str| {
+        assert_eq!(one(admin, &format!("select pg_terminate_backend({pid}, 5000)")), "t");
+    };
+    // while it is idle
+    let mut c = open(&db.at, &name);
+    let pid = one(&mut c, "select pg_backend_pid()");
+    assert!(c.at_rest());
+    end(&mut db.c, &pid);
+    assert!(!c.at_rest());
+    let (said, kind, left) = code(write(&mut c, &[w(&insert)]));
+    assert_eq!((kind, left), (Kind::Down, false), "{said}");
+    assert!(!c.at_rest());
+    // during a statement, then during the commit
+    db.slow_commit("10");
+    for (work, left) in [
+        (vec![w("do $$ begin perform pg_sleep(10); end $$"), w(&insert)], false),
+        (vec![w(&insert)], true),
+        (vec![r(&format!("{insert} returning id"), 1)], true),
+    ] {
+        let mut c = open(&db.at, &name);
+        let (result, ()) = std::thread::scope(|scope| {
+            let running = scope.spawn(|| write(&mut c, &work));
+            let pid = asleep(&mut db.c, &name);
+            end(&mut db.c, &pid);
+            (running.join().unwrap(), ())
+        });
+        assert_eq!(code(result), ("57P01".into(), Kind::Down, left));
+        assert!(!c.at_rest());
+        gone(&mut db.c, &name);
+        assert_eq!(db.count(), 0);
+    }
+}
+
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn transactions_that_conflict() {
+    let mut db = Db::new("conflict");
+    let s = db.s.clone();
+    db.run("insert into $s.t values (1, 'a'), (2, 'b')");
+    let update = |id: u32, v: &str| w(&format!("update {s}.t set v = '{v}' where id = {id}"));
+    let nap = || w("do $$ begin perform pg_sleep(0.3); end $$");
+    let both = [[update(1, "x"), nap(), update(2, "x")], [update(2, "y"), nap(), update(1, "y")]];
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let running: Vec<_> = both.iter().map(|work| {
+            let at = db.at.clone();
+            scope.spawn(move || {
+                let mut c = open(&at, "sqlc_deadlock");
+                let result = write(&mut c, work);
+                assert!(c.at_rest());
+                result
+            })
+        }).collect();
+        running.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    let mut errors: Vec<_> = results.into_iter().filter_map(Result::err).collect();
+    assert_eq!(errors.len(), 1);
+    let error = errors.remove(0);
+    assert_eq!((error.code.as_deref(), error.kind, error.left), (Some("40P01"), Kind::Again, false));
+    let values = rows(&mut db.c, &format!("select distinct v from {s}.t"));
+    assert_eq!(values.len(), 1, "one transaction whole: {values:?}");
+    // a row that another holds
+    let name = format!("{s}_holds");
+    let mut holder = open(&db.at, &name);
+    std::thread::scope(|scope| {
+        let work = [update(1, "z"), w("do $$ begin perform pg_sleep(1); end $$")];
+        let holding = scope.spawn(move || write(&mut holder, &work).unwrap());
+        asleep(&mut db.c, &name);
+        let nowait = r(&format!("select id from {s}.t where id = 1 for update nowait"), 1);
+        assert_eq!(code(write(&mut db.c, &[nowait])), ("55P03".into(), Kind::Again, false));
+        holding.join().unwrap();
+    });
+}
+
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn who_may_not() {
+    let mut db = Db::new("who");
+    let s = db.s.clone();
+    let good = db.at.clone();
+    let mut wrong = place(&good, "sqlc");
+    wrong.password = "not-the-password".into();
+    let error = refused(&wrong);
+    assert_eq!((error.code.as_deref(), error.kind, error.left), (Some("28P01"), Kind::Down, false), "{error}");
+    let mut missing = place(&good, "sqlc");
+    missing.database = "sqlc_no_such_database".into();
+    let error = refused(&missing);
+    assert_eq!((error.code.as_deref(), error.kind), (Some("3D000"), Kind::Down), "{error}");
+    let role = format!("{s}_role");
+    db.run(&format!("create role {role} login password 'Pass word é 漢'"));
+    let mut other = place(&good, "sqlc");
+    other.user = role.clone();
+    other.password = "Pass word é 漢".into();
+    {
+        let mut c = Connection::open(&other, soon()).unwrap();
+        let text = format!("select * from {s}.t");
+        assert_eq!(code(read(&mut c, &[r(&text, 1)])), ("42501".into(), Kind::Down, false));
+        assert_eq!(c.describe(&text, soon()).unwrap_err().code.as_deref(), Some("42501"));
+        assert!(c.at_rest());
+    }
+    gone(&mut db.c, "sqlc");
+    db.run(&format!("drop role {role}"));
+}
+
+/// A database that keeps bytes and no characters.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_value_that_is_not_utf_8() {
+    let mut db = Db::new("ascii");
+    let name = format!("{}_db", db.s);
+    let mut c = open(&db.at, "sqlc_ascii_admin");
+    // a database is made outside a transaction: a simple query does it
+    let made = simple(&db.at, &format!("create database {name} template template0 encoding 'SQL_ASCII' locale 'C'"));
+    assert!(made, "the database is made");
+    let at = At { database: name.clone(), ..db.at.clone() };
+    {
+        let mut ascii = open(&at, "sqlc_ascii");
+        // the server looks itself at what it turns into UTF-8
+        assert_eq!(code(read(&mut ascii, &[r("select chr(255)", 1)])), ("22021".into(), Kind::Fixed, false));
+        assert!(ascii.at_rest());
+        write(&mut ascii, &[w("create table t (v text)")]).unwrap();
+        let held = write(&mut ascii, &[r("insert into t values ('a') returning chr(255)", 1)]).unwrap_err();
+        assert!(held.code.as_deref() == Some("22021") && !held.left, "{held}");
+        assert_eq!(one(&mut ascii, "select count(*) from t"), "0");
+        let error = ascii.describe("select 1 as \"é\"", soon());
+        assert_eq!(error.unwrap().columns[0].name, "é");
+    }
+    gone(&mut c, "sqlc_ascii");
+    assert!(simple(&db.at, &format!("drop database {name}")));
+    assert_eq!(db.count(), 0);
+}
+
+/// Runs a statement that takes no transaction around it.
+fn simple(at: &At, text: &str) -> bool {
+    let mut c = open(at, "sqlc_simple");
+    let mut out = Vec::new();
+    put(&mut out, b'Q', |out| super::text(out, text));
+    c.wire.until = soon();
+    c.wire.send(&out).unwrap();
+    let mut done = true;
+    loop {
+        match c.wire.message().unwrap().0 {
+            b'E' => done = false,
+            b'Z' => return done,
+            _ => {}
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_thousand_uses_of_two_connections_at_once() {
+    let db = Db::new("many");
+    let s = &db.s;
+    std::thread::scope(|scope| {
+        for half in [0, 1] {
+            let at = db.at.clone();
+            scope.spawn(move || {
+                let mut c = open(&at, s);
+                let add = format!("insert into {s}.t values ($1, $2)");
+                let find = format!("select v from {s}.t where id = $1");
+                for i in 0..500 {
+                    let id = (i * 2 + half).to_string();
+                    let values = [Some(id.as_str()), Some("v")];
+                    let work = with(w(&add), &[INT4, TEXT], &values);
+                    match i % 5 {
+                        0 | 1 => assert_eq!(write(&mut c, &[work]).unwrap()[0].count, 1),
+                        2 => {
+                            let work = with(r(&format!("{add} returning id"), 1), &[INT4, TEXT], &values);
+                            assert_eq!(write(&mut c, &[work]).unwrap()[0].rows[0][0].as_deref(), Some(id.as_str()));
+                        }
+                        3 => {
+                            let work = [with(w(&add), &[INT4, TEXT], &values), with(w(&add), &[INT4, TEXT], &values)];
+                            assert_eq!(code(write(&mut c, &work)).0, "23505");
+                        }
+                        _ => {
+                            let last = (i * 2 + half - 8).to_string();
+                            let work = with(r(&find, 1), &[INT4], &[Some(last.as_str())]);
+                            assert_eq!(read(&mut c, &[work]).unwrap()[0].rows.len(), 1);
+                        }
+                    }
+                    assert!(c.at_rest(), "{i}");
+                }
+            });
+        }
+    });
+    let mut c = open(&db.at, s);
+    assert_eq!(one(&mut c, &format!("select count(*) from {s}.t")), "600");
+}
+
+/// A long value out, and as much coming back: neither side waits for the
+/// other to read.
+fn a_long_request_and_a_long_answer(db: &mut Db, mut c: Connection) {
+    let s = db.s.clone();
+    let long = "x".repeat(30 << 20);
+    let first = r("select repeat('y', 1048576) from generate_series(1, 30)", 100);
+    let back = with(r("select $1::text", 1), &[TEXT], &[Some(&long)]);
+    let done = read(&mut c, &[first, back]).unwrap();
+    assert_eq!((done[0].rows.len(), done[1].rows[0][0].as_deref()), (30, Some(long.as_str())));
+    let first = r("select repeat('y', 1048576) from generate_series(1, 30)", 100);
+    let add = with(r(&format!("insert into {s}.t values (1, $1) returning v"), 1), &[TEXT], &[Some(&long)]);
+    let done = write(&mut c, &[first, add]).unwrap();
+    assert_eq!(done[1].rows[0][0].as_deref(), Some(long.as_str()));
+    assert!(c.at_rest());
+    assert_eq!(db.count(), 1);
+}
+
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn long_values_both_ways() {
+    let mut db = Db::new("long");
+    let c = open(&db.at, &db.s);
+    a_long_request_and_a_long_answer(&mut db, c);
+}
+
+/// A COPY is found by its answer. In one round trip the commit is on its way
+/// by then, and a `copy ... to stdout` asks nothing of the client: the error
+/// says that nobody knows. Held, or from stdin, nothing is written.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn copy_is_refused() {
+    let mut db = Db::new("copy");
+    let s = db.s.clone();
+    db.run("insert into $s.t values (1, 'a')");
+    let out = format!("copy {s}.t to stdout");
+    let from = format!("copy {s}.t from stdin");
+    let held = || r("select 1", 1);
+    for (text, returning, left, rows) in [
+        (&from, None, true, 1),
+        (&from, Some(held()), false, 1),
+        (&out, Some(held()), false, 1),
+        (&out, None, true, 0),
+    ] {
+        let mut c = open(&db.at, "sqlc_copy");
+        let mut work = vec![w(&format!("delete from {s}.t")), w(text)];
+        work.extend(returning);
+        let error = write(&mut c, &work).unwrap_err();
+        assert_eq!((error.kind, error.left), (Kind::Fixed, left), "{error}");
+        assert!(error.why.contains("cannot COPY") && !c.at_rest(), "{error}");
+        gone(&mut db.c, "sqlc_copy");
+        assert_eq!(db.count(), rows, "{text}");
+    }
+}
+
+/// The client cannot take back what a statement of the list committed: it
+/// says so.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_commit_among_the_statements_is_not_passed_off_as_done() {
+    let mut db = Db::new("commit");
+    let s = db.s.clone();
+    let insert = w(&format!("insert into {s}.t values (1, 'a')"));
+    let error = write(&mut db.c, &[insert, w("commit"), r("select 1", 1)]).unwrap_err();
+    assert!(error.left && error.why.contains("ended the transaction"), "{error}");
+    assert!(!db.c.at_rest());
+    db.c = open(&db.at, &db.s);
+    assert_eq!(db.count(), 1);
+}

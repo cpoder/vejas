@@ -3,6 +3,8 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -615,6 +617,46 @@ fn a_request_with_no_time_left_is_not_sent() {
     assert!(connection.transaction(false, 5000, &insert(), soon()).is_ok());
 }
 
+/// A statement of the runtime's own is run to its end, which an Execute that
+/// asks for just its one row would not do: Postgres would keep its timer.
+#[test]
+fn the_runtimes_own_statements_are_asked_for_more_rows_than_they_give() {
+    let (port, heard) = serve(|mut peer| {
+        peer.trusts();
+        let mut most = Vec::new();
+        loop {
+            let (kind, body) = peer.read();
+            match kind {
+                b'E' => most.push(u32::from_be_bytes(body[body.len() - 4..].try_into().unwrap())),
+                b'S' => break,
+                _ => {}
+            }
+        }
+        peer.say(WRITTEN);
+        peer.until_gone();
+        most
+    });
+    let mut connection = Connection::open(&place(port), soon()).unwrap();
+    connection.transaction(false, 5000, &insert(), soon()).unwrap();
+    drop(connection);
+    // begin, the time limit, the statement, commit
+    assert_eq!(heard.recv().unwrap(), [2, 2, 11, 2]);
+}
+
+/// Dropped or not, a connection that is not used again is closed.
+#[test]
+fn a_connection_that_failed_is_closed_at_once() {
+    let (port, heard) = serve(|mut peer| {
+        peer.trusts();
+        peer.batch();
+        peer.until_gone();
+    });
+    let mut connection = Connection::open(&place(port), soon()).unwrap();
+    connection.transaction(false, 5000, &insert(), within(200)).unwrap_err();
+    assert!(heard.recv_timeout(Duration::from_secs(5)).is_ok(), "the server still waits");
+    assert!(!connection.at_rest());
+}
+
 #[test]
 fn a_connection_with_something_to_read_is_not_at_rest() {
     for ends in [false, true] {
@@ -794,24 +836,23 @@ fn a_silent_or_slow_handshake_is_left_at_the_time_limit() {
 // what a server says that it should not
 
 /// A socket whose other end has said all that it will, and takes what comes.
+/// A socket whose other end has said all it will, and takes what comes. A
+/// pair of its own for each use, as a connection that fails closes it.
 fn ended() -> TcpStream {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (mut peer, _) = listener.accept().unwrap();
+    let (socket, mut peer) = UnixStream::pair().unwrap();
     peer.shutdown(std::net::Shutdown::Write).unwrap();
     std::thread::spawn(move || while peer.read(&mut [0; 4096]).is_ok_and(|n| n > 0) {});
-    socket
+    TcpStream::from(OwnedFd::from(socket))
 }
 
 /// A connection on which `answer` is what the server says.
-fn hearing(socket: &TcpStream, answer: &[u8]) -> Connection {
-    let wire = Wire::given(socket.try_clone().unwrap(), answer.to_vec(), soon());
+fn hearing(answer: &[u8]) -> Connection {
+    let wire = Wire::given(ended(), answer.to_vec(), soon());
     Connection { wire, at: "test:5432".into(), server: String::new(), broken: false }
 }
 
 #[test]
 fn a_length_is_not_taken_at_its_word() {
-    let socket = ended();
     for (length, says) in [
         (LONGEST as u32, "closed the connection"),
         (LONGEST as u32 + 1, "none of the protocol's"),
@@ -820,10 +861,10 @@ fn a_length_is_not_taken_at_its_word() {
         (0, "none of the protocol's"),
     ] {
         let answer = [&b"1"[..], &4u32.to_be_bytes(), b"D", &length.to_be_bytes(), b"some"].concat();
-        let mut connection = hearing(&socket, &answer);
+        let mut connection = hearing(&answer);
         let error = connection.describe("select 1", soon()).unwrap_err();
         assert!(error.why.contains(says) || error.why.contains("allows none"), "{length}: {error}");
-        let mut connection = hearing(&socket, &[&b"D"[..], &length.to_be_bytes(), b"some"].concat());
+        let mut connection = hearing(&[&b"D"[..], &length.to_be_bytes(), b"some"].concat());
         let error = connection.transaction(true, 0, &[], soon()).unwrap_err();
         assert!(error.why.contains(says), "{length}: {error}");
         assert!(connection.wire.held() < 1 << 16, "{length}: {}", connection.wire.held());
@@ -837,8 +878,7 @@ fn more_rows_than_asked_for_end_the_connection() {
     let another = answer[row].clone();
     answer.insert(row, another.clone());
     answer.insert(row, another);
-    let socket = ended();
-    let mut connection = hearing(&socket, &answer.concat());
+    let mut connection = hearing(&answer.concat());
     let error = connection.transaction(true, 0, &[work("select 1", true, 2)], soon()).unwrap_err();
     assert!(error.why.contains("allows none"), "{error}");
     assert!(connection.broken);
@@ -848,8 +888,7 @@ fn more_rows_than_asked_for_end_the_connection() {
 fn a_copy_is_refused() {
     for kind in [b'G', b'H'] {
         let answer = [messages(WRITTEN)[..7].concat(), msg(b'1', b""), msg(b'2', b""), msg(b'n', b""), msg(kind, &[0, 0, 0])].concat();
-        let socket = ended();
-        let error = hearing(&socket, &answer).transaction(false, 0, &insert(), soon()).unwrap_err();
+            let error = hearing(&answer).transaction(false, 0, &insert(), soon()).unwrap_err();
         assert!(error.why.contains("cannot COPY"), "{error}");
         assert_eq!((error.kind, error.left), (Kind::Fixed, true));
     }
@@ -915,7 +954,6 @@ impl Drawn {
 
 #[test]
 fn drawn_cuts_and_changes_of_recorded_answers() {
-    let socket = ended();
     let mut drawn = Drawn(0x5eed_5eed_5eed_5eed);
     let login = [asks(10, b"SCRAM-SHA-256\0\0"), asks(11, b"r=x,s=eA==,i=4096"), welcome()].concat();
     let trust = welcome();
@@ -935,7 +973,7 @@ fn drawn_cuts_and_changes_of_recorded_answers() {
             _ => &trust,
         };
         let answer = drawn.change(answer);
-        let mut connection = hearing(&socket, &answer);
+        let mut connection = hearing(&answer);
         let result = match which {
             0 | 3 => {
                 let result = connection.transaction(false, 0, &insert(), soon());

@@ -2,7 +2,7 @@
 //! wait ends at one instant, and the messages that come on it.
 
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -301,6 +301,11 @@ impl Wire {
         }
         let quiet = matches!(self.socket.peek(&mut [0u8; 1]), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
         self.socket.set_nonblocking(false).is_ok() && quiet
+    }
+
+    /// Ends the connection.
+    pub(super) fn close(&mut self) {
+        let _ = self.socket.shutdown(Shutdown::Both);
     }
 
     /// Says goodbye if that can be done at once.
