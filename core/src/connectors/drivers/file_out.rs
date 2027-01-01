@@ -112,11 +112,19 @@ impl Out {
     fn done_before(&self, name: &str, bytes: &[u8]) -> Result<bool, Failed> {
         let there = self.folder.look(At::top(name)).map_err(|e| failed(name, &e))?;
         let Some(there) = there else { return Ok(false) };
+        let another = || Failed::Lasting(format!("{name:?} is there with another content, and EXISTS is \"refuse\""));
         match there.entry {
             Entry::Folder => Err(Failed::Lasting(format!("{name:?} cannot be written: a folder has that name"))),
             _ if !self.keeps => Ok(false),
-            Entry::File if self.holds(OsStr::new(name), bytes).map_err(|e| failed(name, &e))? => Ok(true),
-            _ => Err(Failed::Lasting(format!("{name:?} is there with another content, and EXISTS is \"refuse\""))),
+            Entry::File => match self.holds(OsStr::new(name), bytes) {
+                Ok(true) => Ok(true),
+                Ok(false) => Err(another()),
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    Err(Failed::Lasting(format!("{name:?} is there and cannot be read to be compared, and EXISTS is \"refuse\": {e}")))
+                }
+                Err(e) => Err(failed(name, &e)),
+            },
+            Entry::Other => Err(another()),
         }
     }
 
@@ -137,11 +145,17 @@ impl Out {
         let named = if self.keeps { self.folder.rename_new(part, at) } else { self.folder.rename(part, at) };
         if let Err(e) = named {
             let _ = self.folder.remove(part);
-            // the name was taken since the look
-            if e.kind() == io::ErrorKind::AlreadyExists && self.done_before(name, bytes)? {
-                return Ok(there());
-            }
-            return Err(cannot(e));
+            return match e.kind() {
+                // the name was taken since the look
+                io::ErrorKind::AlreadyExists if self.done_before(name, bytes)? => Ok(there()),
+                // the folder took the file under another name: this one is
+                // refused, as that of another user's file can be, and not every
+                // file system says so in the same way
+                io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound => Err(Failed::answered(format!(
+                    "{name:?} cannot be written: the folder takes the file, and not under this name: {e}"
+                ))),
+                _ => Err(cannot(e)),
+            };
         }
         self.folder.sync().map_err(cannot)?;
         Ok(format!("{name:?}: {} bytes written", bytes.len()))
@@ -159,8 +173,15 @@ impl Driver for FileOut {
         &FILE_OUT
     }
     fn probe(&self, ctx: &Ctx) -> Result<String, String> {
-        writable(Out::of(&ctx.config)?.folder.as_ref())?;
-        Ok("the folder can be written".into())
+        let folder = Out::of(&ctx.config)?.folder;
+        writable(folder.as_ref())?;
+        let hidden = folder.list(&|_| false).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
+        Ok(if hidden {
+            "the folder can be written · it cannot be listed: after a power cut, the name of a file just written can be missing"
+        } else {
+            "the folder can be written"
+        }
+        .into())
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let subject = ctx.filter(&ctx.config.need("SUBJECT")?)?;
@@ -318,6 +339,61 @@ mod tests {
         folder.write("file", "");
         let not_a_folder = out(&folder, json!({"URL": format!("{}/file", folder.url())}));
         assert!(matches!(not_a_folder.write("a", b"x", "t"), Err(Failed::Down { .. })));
+    }
+
+    /// A partner's drop box: others put files in it and do not list it.
+    #[test]
+    fn a_folder_that_may_be_written_and_not_listed_takes_files() {
+        let folder = Temp::new();
+        folder.rights(0o300);
+        let written = ["refuse", "replace"].map(|exists| out(&folder, json!({"EXISTS": exists})).write(exists, b"x", "t"));
+        let said = FileOut.probe(&ctx("nats://127.0.0.1:1", config("file-out", &folder, json!({})), Arc::default()));
+        let listed = std::fs::read_dir(&folder.0).is_ok();
+        folder.rights(0o700);
+        assert!(written.iter().all(Result::is_ok), "{written:?}");
+        assert_eq!(folder.all(), ["refuse=x", "replace=x"]);
+        let hidden = "the folder can be written · it cannot be listed: after a power cut, the name of a file just written can be missing";
+        assert_eq!(said.unwrap(), if listed { "the folder can be written" } else { hidden });
+    }
+
+    /// A folder of `a=there` that answers `code` to one operation.
+    fn refuses(folder: &Temp, operation: &'static str, code: i32) -> Box<dyn Folder> {
+        Box::new(Meddled(folder.0.clone(), move |on: &str, _: &OsStr| {
+            if on == operation { Err(io::Error::from_raw_os_error(code)) } else { Ok(()) }
+        }))
+    }
+
+    /// The folder took the file under another name: what it refuses then is
+    /// the name, which another user's file has, and the next message may pass.
+    #[test]
+    fn a_name_that_the_folder_refuses_is_a_failure_of_its_message() {
+        let folder = Temp::new();
+        folder.write("a", "there");
+        let mut out_ = out(&folder, json!({}));
+        for code in [libc::EPERM, libc::EACCES, libc::ENOENT] {
+            out_.folder = refuses(&folder, "rename", code);
+            let Err(Failed::Answered { why, .. }) = out_.write("a", b"new", "t") else { panic!("{code}") };
+            assert!(why.starts_with("\"a\" cannot be written: the folder takes the file, and not under this name: "), "{why}");
+            assert_eq!(folder.all(), ["a=there"]);
+        }
+        // the folder itself refuses, or its disk is full
+        for (operation, code) in [("write_new", libc::EACCES), ("rename", libc::ENOSPC), ("rename", libc::EROFS), ("sync", libc::EIO)] {
+            out_.folder = refuses(&folder, operation, code);
+            assert!(matches!(out_.write("b", b"new", "t"), Err(Failed::Down { .. })), "{operation} {code}");
+        }
+    }
+
+    #[test]
+    fn exists_refuse_says_that_a_file_cannot_be_compared() {
+        let folder = Temp::new();
+        folder.write("a", "there");
+        let mut out_ = out(&folder, json!({"EXISTS": "refuse"}));
+        out_.folder = refuses(&folder, "open", libc::EACCES);
+        let why = lasting(out_.write("a", b"there", "t"));
+        assert_eq!(why, "\"a\" is there and cannot be read to be compared, and EXISTS is \"refuse\": Permission denied (os error 13)");
+        // the disk fails, and not the file
+        out_.folder = refuses(&folder, "open", libc::EIO);
+        assert!(matches!(out_.write("a", b"there", "t"), Err(Failed::Down { .. })));
     }
 
     #[test]

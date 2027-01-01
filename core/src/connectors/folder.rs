@@ -159,7 +159,9 @@ pub(super) trait Folder: Send + Sync {
     /// moved to. False when nothing has that name, and an error when what has
     /// it is no folder.
     fn apart(&self, name: &OsStr) -> io::Result<bool>;
-    /// Have the disk keep the names of the folder as they are.
+    /// Have the disk keep the names of the folder as they are. Where the
+    /// folder cannot be asked for it, the system writes them in its own time,
+    /// and that is no error: the files themselves are on the disk.
     fn sync(&self) -> io::Result<()>;
 }
 
@@ -294,7 +296,16 @@ impl Folder for Local {
     }
 
     fn sync(&self) -> io::Result<()> {
-        fs::File::open(&self.0)?.sync_all()
+        let folder = match fs::File::open(&self.0) {
+            // it may be written and not listed
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
+            opened => opened?,
+        };
+        match folder.sync_all() {
+            // its file system does not know how
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EBADF)) => Ok(()),
+            synced => synced,
+        }
     }
 }
 
@@ -470,9 +481,20 @@ pub(super) mod tests {
             all.into_iter().map(|name| format!("{name}={}", String::from_utf8_lossy(&self.read(&name).unwrap()))).collect()
         }
 
-        /// Write a file whole under another name, then give it its own.
+        pub(crate) fn rights(&self, mode: u32) {
+            fs::set_permissions(&self.0, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        }
+
+        /// Write a file whole under another name, then give it its own. It is
+        /// written at another time than the one it replaces, whatever the tick
+        /// of the file system's clock.
         pub(crate) fn put(&self, name: &str, bytes: impl AsRef<[u8]>) {
-            self.write(".of a partner", bytes);
+            let written = |name| fs::metadata(self.0.join(name)).and_then(|metadata| metadata.modified()).ok();
+            self.write(".of a partner", &bytes);
+            while written(".of a partner") == written(name) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                self.write(".of a partner", &bytes);
+            }
             fs::rename(self.0.join(".of a partner"), self.0.join(name)).unwrap();
         }
 
@@ -613,6 +635,24 @@ pub(super) mod tests {
         assert_eq!(why.raw_os_error(), Some(libc::EXDEV));
     }
 
+    /// The file is on the disk already: no message is written twice for the
+    /// name alone.
+    #[test]
+    fn a_folder_that_keeps_no_name_at_once_is_no_failure() {
+        // it may be written and not listed
+        let temp = Temp::new();
+        temp.rights(0o300);
+        let synced = Local(temp.0.clone()).sync();
+        temp.rights(0o700);
+        synced.unwrap();
+        // and the file system of /proc syncs no folder
+        let proc = Local("/proc".into());
+        assert_eq!(fs::File::open(&proc.0).unwrap().sync_all().unwrap_err().raw_os_error(), Some(libc::EINVAL));
+        proc.sync().unwrap();
+        // one that is not there is a failure
+        assert_eq!(Local(temp.0.join("away")).sync().unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
     #[test]
     fn a_listing_says_what_each_wanted_name_is_or_fails() {
         let temp = Temp::new();
@@ -628,11 +668,10 @@ pub(super) mod tests {
         assert!(looked.untouched(&listed[0].1) && looked.changed > 0);
         assert_eq!(looked.ino, fs::metadata(temp.0.join("a")).unwrap().ino());
         // a folder that may be listed and not entered: nothing says what a name is
-        let rights = |mode| fs::set_permissions(&temp.0, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
-        rights(0o400);
+        temp.rights(0o400);
         let (all, none) = (folder.list(&|name| name == "a").map(|listed| listed.len()), folder.list(&|_| false).map(|listed| listed.len()));
         let entered = fs::metadata(temp.0.join("a")).is_ok();
-        rights(0o700);
+        temp.rights(0o700);
         assert_eq!(none.unwrap(), 0);
         if entered {
             eprintln!("skipped: this user enters every folder");

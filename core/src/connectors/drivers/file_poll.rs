@@ -721,11 +721,10 @@ pub(super) mod tests {
     fn a_name_that_cannot_be_looked_at_fails_the_listing() {
         let folder = Temp::new();
         folder.write("a", "a");
-        let rights = |mode| std::fs::set_permissions(&folder.0, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
-        rights(0o400);
+        folder.rights(0o400);
         let listed = settings(&folder, json!({})).files().map(|files| files.len());
         let entered = std::fs::metadata(folder.0.join("a")).is_ok();
-        rights(0o700);
+        folder.rights(0o700);
         if entered {
             eprintln!("skipped: this user enters every folder");
             return;

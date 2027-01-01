@@ -214,6 +214,13 @@ the message is done, and with another content the message is a
 "note.txt" is there with another content, and EXISTS is "refuse"
 ```
 
+A file that is there and that the runtime may not read, to compare it, is a dead
+letter too.
+
+A name that the folder refuses is tried again, and is a dead letter once a later
+message passes. So it is for the file of another user in a folder with the
+sticky bit, as `/tmp`.
+
 ### A name that is refused
 
 A name is one file of the folder. A message is a dead letter when its name is
@@ -246,6 +253,10 @@ can then get it twice.
   cannot move a file, the file is published once and stays, and nothing else is
   taken until it can: `"r.csv" is published, and it cannot be put away:
   Permission denied (os error 13)`.
+- `file-out` has to write in its folder and to enter it, and does without
+  listing it, as in a drop box with the rights `0733`. The connector test then
+  says what that costs: `the folder can be written · it cannot be listed: after a
+  power cut, the name of a file just written can be missing`.
 - `done` and `failed` are folders on the same file system as the one that is
   read. A link in their place is not followed.
 - In a container, mount the folder as a volume and give it to the user of the
