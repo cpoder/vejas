@@ -210,11 +210,11 @@ fn a_number_and_a_document_are_held_as_the_message_writes_them() {
     let body = |whole: &str| {
         format!(r#"{{"total": {total}, "o": {{"net": {net}}}, "lines": {lines}, "raw": {raw}, "whole": {whole}, "said": 1.50}}"#)
     };
-    let (good, bad) = (body("2.0"), body("9007199254740993.0"));
+    let (good, bad) = (body("9007199254740993.0"), body("9007199254740993.5"));
     let letters = all(&sink, &[&good, &bad]);
-    assert!(letters.len() == 1 && letters[0].1.starts_with("Postgres 22P02"), "a whole number that a double changes: {letters:?}");
+    assert!(letters.len() == 1 && letters[0].1.starts_with("Postgres 22P02"), "a number that a double would round to a whole one: {letters:?}");
     let held = db.sql("select total, net, lines, raw, whole, said from $s.sums");
-    assert_eq!(held, [[total, net, lines, raw, "2", "1.50"].map(|one| Some(one.to_string()))]);
+    assert_eq!(held, [[total, net, lines, raw, "9007199254740993", "1.50"].map(|one| Some(one.to_string()))]);
 }
 
 /// A procedure says no number of rows.

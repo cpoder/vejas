@@ -283,8 +283,11 @@ fn a_number_and_a_document_of_a_message_are_bound_as_it_writes_them() {
         // an integer type reads no fraction and no exponent
         (int4, "2.0", "2"),
         (int8, "-15e2", "-1500"),
-        // a double would make another whole number of it: the server refuses it
-        (int8, "9007199254740993.0", "9007199254740993.0"),
+        // a double would make another whole number of it
+        (int8, "9007199254740993.0", "9007199254740993"),
+        (int4, "-5.000000000000000000", "-5"),
+        // the server refuses it, and nothing rounds it
+        (int8, "9007199254740993.10", "9007199254740993.10"),
     ] {
         for (name, body) in [
             ("v", format!(r#"{{"v": {written}}}"#)),

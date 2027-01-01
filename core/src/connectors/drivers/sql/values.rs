@@ -154,7 +154,12 @@ pub fn bound_of(oid: u32, value: &Value, name: &str, own: impl FnOnce() -> Optio
     // An integer type reads no fraction and no exponent: it is given the whole
     // number, unless a double may be another one. 15 digits are always exact.
     let digits = |text: &String| text.bytes().filter(u8::is_ascii_digit).count();
-    Ok(own().filter(|own| !whole || digits(own) > 15).or(bound))
+    // The zeros of a fraction that says nothing are left out.
+    let exact = |own: String| match own.split_once('.') {
+        Some((number, zeros)) if whole && zeros.bytes().all(|c| c == b'0') => number.to_string(),
+        _ => own,
+    };
+    Ok(own().filter(|own| !whole || digits(own) > 15).map(exact).or(bound))
 }
 
 /// [`bound_as`], for the message itself, `{@body}`: as it came, whatever it
