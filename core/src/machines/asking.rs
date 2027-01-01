@@ -14,7 +14,7 @@ use vejas_connector::bus::{self, Bus, Message};
 
 use super::folder::{copies_asked, dialled, Cluster, Machine, CLUSTER_FILE, MACHINE_FILE, SERVER_FILE, SETTINGS_FILE};
 use super::here;
-use super::status::{led, Answers, Quiet, Runtime, Seen};
+use super::status::{led, unled, Answers, Quiet, Runtime, Seen, GROUPS};
 
 /// What the servers answer when the one that they are to forget is none of
 /// theirs.
@@ -115,7 +115,7 @@ pub(crate) fn connect(folder: &Folder, servers: &[IpAddr], user: &str, password:
 }
 
 /// The documents that the servers answer to `subject`, until they are `enough`.
-pub(crate) fn each(bus: &Bus, subject: &str, asked: Value, enough: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+pub(crate) fn each(bus: &Bus, subject: &str, asked: &str, enough: impl Fn(&[Value]) -> bool) -> Vec<Value> {
     let read = |all: &[Message]| all.iter().filter_map(|one| serde_json::from_slice(&one.data).ok()).collect::<Vec<Value>>();
     let answers = bus.request_all(subject, asked.to_string(), ANSWERS_WITHIN, |all| enough(&read(all)));
     read(&answers.unwrap_or_default())
@@ -129,12 +129,12 @@ fn ask(folder: &Folder) -> Result<Answers, Quiet> {
         let known = all.iter().filter_map(|one| one["data"]["connect_urls"].as_array().map(Vec::len)).max();
         !all.is_empty() && all.len() >= known.unwrap_or(1)
     };
-    let servers = each(&sys, "$SYS.REQ.SERVER.PING.VARZ", json!({}), all_of_the_mesh);
+    let servers = each(&sys, "$SYS.REQ.SERVER.PING.VARZ", "{}", all_of_the_mesh);
     if servers.is_empty() {
         return Err(Quiet::Mute);
     }
     let asked = json!({"accounts": true, "streams": true, "consumer": true, "config": true});
-    let kept = each(&sys, "$SYS.REQ.SERVER.PING.JSZ", asked, |all| all.len() >= servers.len());
+    let kept = each(&sys, "$SYS.REQ.SERVER.PING.JSZ", &asked.to_string(), |all| all.len() >= servers.len());
     let all = match connect(folder, &folder.servers, "vejas", &passwords.vejas) {
         // without a leader nobody gives them
         Ok(bus) if led(&kept) => every(&bus),
@@ -143,7 +143,10 @@ fn ask(folder: &Folder) -> Result<Answers, Quiet> {
         Err(_) => None,
     };
     let (streams, consumers) = all.unzip();
-    Ok(Answers { servers, kept, streams, consumers: consumers.unwrap_or_default() })
+    let asked = if unled(&kept) { &GROUPS[..] } else { &[] };
+    let of = |asked: &&str| each(&sys, "$SYS.REQ.SERVER.PING.RAFTZ", asked, |all| all.len() >= servers.len());
+    let groups = asked.iter().flat_map(of).collect();
+    Ok(Answers { servers, kept, streams, consumers: consumers.unwrap_or_default(), groups })
 }
 
 /// The names of every stream, and those of every consumer after its stream.
@@ -166,7 +169,7 @@ pub(crate) fn remove(folder: &Folder, name: &str, id: &str) -> Result<(), String
     // Not by `Bus::request`, which adds a header: nats-server 2.14.11 neither
     // answers a removal that has one, nor does it.
     let asked = json!({"peer": name, "peer_id": id});
-    let answers = each(&sys, "$JS.API.SERVER.REMOVE", asked, |all| !all.is_empty());
+    let answers = each(&sys, "$JS.API.SERVER.REMOVE", &asked.to_string(), |all| !all.is_empty());
     removed(answers.first().ok_or_else(|| "the servers have not answered".to_string())?)
 }
 
@@ -177,7 +180,8 @@ pub(crate) fn take_from(folder: &Folder, name: &str, streams: &[String]) -> Resu
     let bus = connect(folder, &folder.servers, "vejas", &folder.cluster.passwords.vejas).map_err(|_| "no server answers".to_string())?;
     let mut refused = Ok(());
     for stream in streams {
-        let answers = each(&bus, &format!("$JS.API.STREAM.PEER.REMOVE.{stream}"), json!({"peer": name}), |all| !all.is_empty());
+        let asked = json!({"peer": name}).to_string();
+        let answers = each(&bus, &format!("$JS.API.STREAM.PEER.REMOVE.{stream}"), &asked, |all| !all.is_empty());
         let answered = answers.first().ok_or_else(|| "the bus has not answered".to_string()).and_then(removed);
         refused = refused.and(answered.map_err(|why| format!("{stream}: {why}")));
     }

@@ -67,6 +67,7 @@ struct Choice {
 
 const PUBLIC: &str = "--clear-on-a-public-network";
 const ONLY_COPIES: &str = "--with-its-only-copies";
+const ITS_NAME: &str = "--with-its-name";
 /// The argument of `join`: what is given to it is never quoted.
 const INVITATION: &str = "<invitation>";
 
@@ -101,12 +102,17 @@ const TABLE: &[Row] = &[Row {
     does: "invites a new machine, and waits until it is in the cluster",
     options: &[
         Choice { name: "--in-place-of", value: Some(("<name>", "")), does: "the lost machine whose place it takes" },
+        Choice { name: ITS_NAME, value: None, does: "its name too, when too few machines are left to forget it" },
         Choice { name: "--for", value: Some(("<time>", "15m")), does: "how long the invitation serves, 1m to 24h" },
         Choice { name: "--dir", value: Some(("<dir>", ".")), does: "the folder of this machine" },
     ],
     of: |given| {
-        let (instead, within) = (given.text("--in-place-of"), given.time("--for")?);
-        Ok(Asked::Invite(Invite { dir: given.dir(), instead: Some(instead).filter(|name| !name.is_empty()), within }))
+        let instead = Some(given.text("--in-place-of")).filter(|name| !name.is_empty());
+        let again = given.options.contains_key(ITS_NAME);
+        if again && instead.is_none() {
+            return Err(format!("`{ITS_NAME}` is the name of a lost machine: say which one with `--in-place-of <name>`"));
+        }
+        Ok(Asked::Invite(Invite { dir: given.dir(), instead, again, within: given.time("--for")? }))
     },
 }, Row {
     name: "join",

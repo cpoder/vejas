@@ -5,15 +5,11 @@ use crate::machines::folder::{Cluster, Machine, Passwords, Ports};
 use crate::machines::here::tests::{mode, Scratch};
 use crate::machines::invitation::tests::{invitation, PASSWORD};
 
-fn place(name: &str) -> Place {
-    Place { name: name.into(), others: vec![Machine { name: "m1".into(), address: "10.0.0.1".parse().unwrap() }], servers: 3 }
-}
-
 #[test]
 fn what_is_printed_once_the_invitation_waits() {
     let invitation = invitation("10.0.0.1:4222");
     let word = invitation.word();
-    let text = said(&place("m2"), None, &invitation, "registry.lan/vejas:1", Duration::from_secs(900));
+    let text = said(&comes("m2", None), &invitation, "registry.lan/vejas:1", Duration::from_secs(900));
     let expected = format!(
         "\
 The new machine will be m2. On the new machine, in the folder that will be its own:
@@ -37,7 +33,7 @@ It works once, for 15 minutes. Ctrl+C withdraws it.
 fn a_successor_and_what_it_cannot_have_are_said_first() {
     let (only, waits) = (vec!["LABELS".to_string(), "the consumer one of TAXES".to_string()], vec!["ORDERS".to_string()]);
     let lost = Lost { name: "m2", only, waits, short: None };
-    let text = said(&place("m4"), Some(&lost), &invitation("10.0.0.1:4222"), "", Duration::from_secs(3600));
+    let text = said(&comes("m4", Some(&lost)), &invitation("10.0.0.1:4222"), "", Duration::from_secs(3600));
     let first: Vec<&str> = text.lines().take(4).collect();
     assert_eq!(
         first,
@@ -52,11 +48,37 @@ fn a_successor_and_what_it_cannot_have_are_said_first() {
     assert!(text.contains("\nIt works once, for 1 hour. "), "{text}");
     // one that is not enough says so, and what comes after it
     let lost = Lost { name: "m3", only: Vec::new(), waits: Vec::new(), short: Some("m3 is forgotten once five machines are up.".into()) };
-    let text = said(&place("m6"), Some(&lost), &invitation("10.0.0.1:4222"), "", Duration::from_secs(60));
+    let text = said(&comes("m6", Some(&lost)), &invitation("10.0.0.1:4222"), "", Duration::from_secs(60));
     assert!(text.starts_with("The new machine will be m6. m3 is forgotten once five machines are up. On the new machine, "), "{text}");
     let back = "m2 is back, so it is not forgotten, and is one machine more. \
                 To take it away: `docker compose down` there, then `vejas-runtime cluster forget m2` here";
     assert_eq!(stays("m2"), back);
+}
+
+/// A name is given again only to what is lost for good, and a person reads
+/// what that means before the line to copy.
+#[test]
+fn a_machine_that_comes_again_says_what_is_left_and_what_must_not_be() {
+    let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+    let text = said(&comes_again("m2", &names(&["m1"]), &names(&["m2", "m3"])), &invitation("10.0.0.1:4222"), "", Duration::from_secs(900));
+    let first: Vec<&str> = text.lines().take(4).collect();
+    let left = "What m1 has is what is left. What it did not have yet when the others stopped is lost, even if its sender was told that it was stored.";
+    assert_eq!(
+        first,
+        [
+            "This is for m2 and m3 lost for good. If the disk of one can be read, start that one again instead: everything goes on. \
+             If they run where m1 cannot reach them, they go on without it.",
+            left,
+            "The former m2 must never start again: two machines would have one name.",
+            "The new machine will be m2 again, and begins empty. On the new machine, in the folder that will be its own:",
+        ]
+    );
+    let last = comes_again("m3", &names(&["m1"]), &names(&["m3"]));
+    assert!(last.starts_with(&format!("This is for m3 lost for good. If its disk can be read, start it again instead: everything goes on.\n{left}\n")), "{last}");
+    let two = comes_again("m4", &names(&["m1", "m5"]), &names(&["m2", "m3", "m4"]));
+    assert!(two.contains(" If they run where m1 and m5 cannot reach them, they go on without them.\nWhat m1 and m5 have is what is left. What they did not have yet "), "{two}");
+    assert_eq!(awaits(&names(&["m3"]), "m3"), "Nothing goes on before m3 has come too: `vejas-runtime cluster invite --in-place-of m3 --with-its-name`");
+    assert!(awaits(&names(&["m3", "m4"]), "m3").starts_with("Nothing goes on before m3 and m4 have come too: `vejas-runtime cluster invite --in-place-of m3 "));
 }
 
 #[test]
@@ -90,7 +112,7 @@ fn the_first_machine_has_its_whole_list_before_it_invites() {
     }
     let server = scratch.0.join(SERVER_FILE);
     fs::set_permissions(&server, fs::Permissions::from_mode(0o600)).unwrap();
-    let invite = Invite { dir: scratch.0.clone(), instead: None, within: Duration::from_secs(60) };
+    let invite = Invite { dir: scratch.0.clone(), instead: None, again: false, within: Duration::from_secs(60) };
     let folder = asking::read(&scratch.0).unwrap_or_else(|why| panic!("{why}"));
     // it cannot be written: nothing has its name in the end
     fs::create_dir(scratch.0.join("machine/nats.conf.new")).unwrap();
@@ -109,7 +131,7 @@ fn the_first_machine_has_its_whole_list_before_it_invites() {
 /// What stops the command before there is an invitation.
 #[test]
 fn a_folder_that_is_not_a_machines_invites_nobody() {
-    let invite = Invite { dir: "/nonexistent".into(), instead: None, within: Duration::from_secs(60) };
+    let invite = Invite { dir: "/nonexistent".into(), instead: None, again: false, within: Duration::from_secs(60) };
     let why = invite.run().unwrap_err();
     assert!(why.contains("`cluster.json` cannot be read") && why.contains("--dir"), "{why}");
 }

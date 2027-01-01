@@ -9,17 +9,16 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::json;
 use vejas_connector::bus::{Bus, Subscription};
 
 use super::asking::{self, Folder};
-use super::exchange::{Happened, Inviter, Place};
+use super::exchange::{Happened, Inviter};
 use super::files::{self, counted};
 use super::folder::{image, CONTAINERS_FILE, SERVER_FILE};
 use super::forgetting::{self, Step};
 use super::here;
 use super::invitation::Invitation;
-use super::status::{begun, Runtime};
+use super::status::{again, begun, named, Runtime};
 
 /// How long a new machine can be silent before it has every file: as long as it
 /// asks again for one answer.
@@ -49,6 +48,8 @@ pub(crate) struct Invite {
     pub(crate) dir: PathBuf,
     /// The lost machine that the new one replaces.
     pub(crate) instead: Option<String>,
+    /// It has the name of that one too, which is not forgotten.
+    pub(crate) again: bool,
     /// How long the invitation can be used.
     pub(crate) within: Duration,
 }
@@ -58,7 +59,7 @@ impl Invite {
         let folder = asking::read(&self.dir)?;
         let quiet = |quiet: super::status::Quiet| quiet.said().trim_end().to_string();
         let seen = asking::look(&folder).map_err(quiet)?;
-        let place = seen.place(self.instead.as_deref())?;
+        let place = seen.place(self.instead.as_deref(), self.again)?;
         // what cannot be sent is said before there is an invitation
         let sent = files::read(&self.dir)?;
         let images = fs::read_to_string(self.dir.join(CONTAINERS_FILE)).unwrap_or_default();
@@ -71,13 +72,14 @@ impl Invite {
         let heard = bus.subscribe(&invitation.subject())?;
         let sys = asking::connect(&folder, &own, "sys", &passwords.sys).map_err(quiet)?;
 
-        let lost = self.instead.as_deref().map(|name| Lost {
+        let lost = self.instead.as_deref().filter(|_| !self.again).map(|name| Lost {
             name,
             waits: seen.waits_for(name),
             only: seen.hidden.clone().unwrap_or_default(),
             short: seen.short_of(name, &place.name),
         });
-        print!("{}", said(&place, lost.as_ref(), &invitation, image(&images), self.within));
+        let who = if self.again { comes_again(&place.name, &seen.holders(), &seen.awaited()) } else { comes(&place.name, lost.as_ref()) };
+        print!("{}", said(&who, &invitation, image(&images), self.within));
         let size = counted(sent.files, sent.bytes);
         drop(sent);
         let read = || files::read(&self.dir);
@@ -92,12 +94,15 @@ impl Invite {
         }
         serving.starts(address, &folder)?;
         println!();
+        if self.again {
+            let now = asking::look(&folder).map_err(quiet)?;
+            let others: Vec<String> = seen.awaited().into_iter().filter(|one| *one != place.name && now.gone().contains(&one.as_str())).collect();
+            others.first().into_iter().for_each(|next| println!("{}\n", awaits(&others, next)));
+        }
         asking::status(&self.dir)?;
         Ok(0)
     }
-}
 
-impl Invite {
     /// Complete the list of the first machine's server, which reads it at its
     /// next start. One that is complete, or that a person wrote, stays as it is.
     fn completes(&self, folder: &Folder) -> Result<(), String> {
@@ -110,6 +115,12 @@ impl Invite {
             None => Ok(()),
         }
     }
+}
+
+/// What is said when `others` are to come again after this one, `next` first.
+fn awaits(others: &[String], next: &str) -> String {
+    let has = if others.len() == 1 { "has" } else { "have" };
+    format!("Nothing goes on before {} {has} come too: {}", named(others), again(next))
 }
 
 /// The machine that the new one replaces. Of the streams and the consumers:
@@ -209,7 +220,7 @@ impl Serving<'_> {
         };
         self.until(
             || {
-                let answers = asking::each(sys, "$SYS.REQ.SERVER.PING.VARZ", json!({}), |all| all.iter().any(is_it));
+                let answers = asking::each(sys, "$SYS.REQ.SERVER.PING.VARZ", "{}", |all| all.iter().any(is_it));
                 answers.iter().any(is_it).then_some(()).ok_or(String::new())
             },
             &format!("{name} is not there"),
@@ -295,10 +306,9 @@ fn stays(lost: &str) -> String {
     )
 }
 
-/// What is printed once the invitation waits: the line that a person copies, in
-/// its two forms, and what it is worth.
-fn said(place: &Place, lost: Option<&Lost>, invitation: &Invitation, image: &str, within: Duration) -> String {
-    let (name, word) = (&place.name, invitation.word());
+/// What the machine `name` is for the cluster, and what goes with the one that
+/// it replaces.
+fn comes(name: &str, lost: Option<&Lost>) -> String {
     let mut lines = String::new();
     let mut who = format!("The new machine will be {name}.");
     if let Some(Lost { name: lost, only, waits, short }) = lost {
@@ -319,16 +329,45 @@ fn said(place: &Place, lost: Option<&Lost>, invitation: &Invitation, image: &str
             Some(short) => format!("{who} {short}"),
         };
     }
-    lines
-        + &format!(
-            "{who} On the new machine, in the folder that will be its own:\n\n  \
-               vejas-runtime cluster join {word}\n\n\
-             or, without the program:\n\n  \
-               docker run --rm --network host --user \"$(id -u):$(id -g)\" -v \"$PWD\":/node -w /node {image} vejas-runtime cluster join {word}\n\n\
-             Whoever has this line gets the passwords of the cluster: send it by a private way.\n\
-             It works once, for {}. Ctrl+C withdraws it.\n\n",
-            lasting(within)
-        )
+    lines + &who
+}
+
+/// What is said of a machine that comes with the name of a lost one, for when
+/// those that are `lost` are not anywhere, and what is left is on the machines
+/// `left`.
+fn comes_again(name: &str, left: &[String], lost: &[String]) -> String {
+    let (left_one, lost_one) = (left.len() == 1, lost.len() == 1);
+    let (left, lost) = (named(left), named(lost));
+    let (has, it, them) = if left_one { ("has", "it", "it") } else { ("have", "they", "them") };
+    let instead = match lost_one {
+        true => format!("This is for {lost} lost for good. If its disk can be read, start it again instead: everything goes on."),
+        false => format!(
+            "This is for {lost} lost for good. If the disk of one can be read, start that one again instead: everything goes on. \
+             If they run where {left} cannot reach them, they go on without {them}."
+        ),
+    };
+    format!(
+        "{instead}\n\
+         What {left} {has} is what is left. What {it} did not have yet when the others stopped is lost, even if its sender was told \
+         that it was stored.\n\
+         The former {name} must never start again: two machines would have one name.\n\
+         The new machine will be {name} again, and begins empty."
+    )
+}
+
+/// What is printed once the invitation waits: `who` comes, the line that a
+/// person copies, in its two forms, and what it is worth.
+fn said(who: &str, invitation: &Invitation, image: &str, within: Duration) -> String {
+    let word = invitation.word();
+    format!(
+        "{who} On the new machine, in the folder that will be its own:\n\n  \
+           vejas-runtime cluster join {word}\n\n\
+         or, without the program:\n\n  \
+           docker run --rm --network host --user \"$(id -u):$(id -g)\" -v \"$PWD\":/node -w /node {image} vejas-runtime cluster join {word}\n\n\
+         Whoever has this line gets the passwords of the cluster: send it by a private way.\n\
+         It works once, for {}. Ctrl+C withdraws it.\n\n",
+        lasting(within)
+    )
 }
 
 /// "15 minutes", "1 hour".

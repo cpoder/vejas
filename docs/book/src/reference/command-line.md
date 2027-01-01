@@ -106,6 +106,7 @@ configuration of its NATS server, and what that server keeps.
 | `--clear-on-a-public-network` | Takes an address that is not of a private network. The machines speak to each other in clear, their passwords too. |
 | `invite` | Invites a new machine: prints the line to run on it, gives it the files, and ends once it is in the cluster and its runtime is ready. |
 | `--in-place-of <name>` | The new machine takes the place of this one, which is lost and is then forgotten. |
+| `--with-its-name` | The new machine takes its name too, and begins empty: for when fewer than a majority of the machines are left, which can forget nobody. |
 | `--for <time>` | How long the invitation serves, `15m` by default, from `1m` to `24h`. |
 | `--dir <dir>` | The folder of the machine that invites, the current one by default. |
 | `join <invitation>` | Writes the folder of a new machine, on that machine. |

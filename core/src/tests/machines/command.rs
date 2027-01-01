@@ -205,7 +205,7 @@ fn forget_takes_a_name_the_folder_and_a_switch() {
 #[test]
 fn invite_takes_a_name_a_time_and_the_folder() {
     let invite = |minutes: u64, instead: Option<&str>, dir: &str| {
-        Ok(Asked::Invite(Invite { dir: dir.into(), instead: instead.map(String::from), within: Duration::from_secs(minutes * 60) }))
+        Ok(Asked::Invite(Invite { dir: dir.into(), instead: instead.map(String::from), again: false, within: Duration::from_secs(minutes * 60) }))
     };
     assert_eq!(asks(&["invite"]), invite(15, None, "."));
     assert_eq!(asks(&["invite", "--in-place-of", "m2", "--for=2h", "--dir", "/srv/m1"]), invite(120, Some("m2"), "/srv/m1"));
@@ -217,6 +217,10 @@ fn invite_takes_a_name_a_time_and_the_folder() {
         assert_eq!(asks(&["invite", "--for", time]), Err(why));
     }
     assert!(asks(&["invite", "m2"]).unwrap_err().starts_with("`m2` is one argument too many"));
+    let again = Invite { dir: ".".into(), instead: Some("m2".into()), again: true, within: Duration::from_secs(900) };
+    assert_eq!(asks(&["invite", "--in-place-of", "m2", "--with-its-name"]), Ok(Asked::Invite(again)));
+    let whose = "`--with-its-name` is the name of a lost machine: say which one with `--in-place-of <name>`";
+    assert_eq!(asks(&["invite", "--with-its-name"]), Err(whose.into()));
 }
 
 /// An invitation is a secret, and so is each half of one that a terminal cut

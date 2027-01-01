@@ -281,7 +281,9 @@ pub(crate) fn rewritten(path: &Path, text: &str) -> std::io::Result<()> {
     let _mine = unfinished();
     let write = || {
         let is = fs::metadata(path)?;
-        let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(is.mode() & 0o777).open(&beside)?;
+        // what a command that was cut has left there
+        let _ = fs::remove_file(&beside);
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(is.mode() & 0o777).open(&beside)?;
         file.write_all(text.as_bytes())?;
         let made = file.metadata()?;
         // root writes in the folder of another
