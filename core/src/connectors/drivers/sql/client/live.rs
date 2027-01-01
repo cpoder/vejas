@@ -561,6 +561,49 @@ fn who_may_not() {
     db.run(&format!("drop role {role}"));
 }
 
+/// The server hashes a password once it has prepared it, and a login holds the
+/// same one: what each way of writing it comes to is the server's to say.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_password_of_any_characters_opens_a_session() {
+    let mut db = Db::new("passwords");
+    let role = format!("{}_role", db.s);
+    db.run(&format!("create role {role} login"));
+    let mut it = place(&db.at, "sqlc_passwords");
+    it.user = role.clone();
+    let of = |codes: &[u32]| codes.iter().map(|&c| char::from_u32(c).unwrap()).collect::<String>();
+    let mut wrong = Vec::new();
+    for password in [
+        "plain \\ ' \" \t~".into(),
+        "²µ½ ﬁ Ⅳ ｆｕｌｌ １２".into(),
+        // an accent apart, and one character
+        format!("e{}", of(&[0x301])),
+        "é".into(),
+        // spaces, and what shows nothing
+        format!("a{}b{}c{}", of(&[0xa0]), of(&[0x200b]), of(&[0x3000])),
+        format!("a{}b{}c", of(&[0xad]), of(&[0xfeff])),
+        // nothing would be left
+        of(&[0xad]),
+        // refused by the preparation: as it is written
+        format!("²{}", of(&[0x7])),
+        format!("²{}", of(&[0xe000])),
+        "漢字 한글 🙂".into(),
+        of(&[0x1112, 0x1161, 0x11ab]),
+        of(&[0x627, 0x628, 0x661]),
+        "x".repeat(300),
+        "²".repeat(300),
+    ] {
+        db.run(&format!("alter role {role} password '{}'", password.replace('\'', "''")));
+        it.password = password.clone();
+        if let Err(error) = Connection::open(&it, soon()) {
+            wrong.push(format!("{}: {error}", password.escape_unicode()));
+        }
+    }
+    gone(&mut db.c, "sqlc_passwords");
+    db.run(&format!("drop role {role}"));
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A database that keeps bytes and no characters.
 #[test]
 #[ignore = "needs VEJAS_TEST_POSTGRES"]
