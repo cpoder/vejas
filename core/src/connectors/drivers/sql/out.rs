@@ -489,9 +489,9 @@ impl Sink<'_> {
         match error.kind {
             // no message has a name that the table of `ONCE` can refuse
             _ if matches!(part, Some(Part::Once)) => Failed::down(why),
-            // It may be what the server falls on each time: the one behind it
-            // says. Nor does anybody know whether a commit without an answer
-            // was done.
+            // It may be what the server falls on each time, or the only row
+            // without a partition: the one behind it says. Nor does anybody
+            // know whether a commit without an answer was done.
             _ if error.unclear || error.left => Failed::answered(why),
             client::Kind::Fixed => Failed::Lasting(why),
             // the server's word on what it was given, and not this side's, for

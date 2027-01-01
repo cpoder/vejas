@@ -114,7 +114,8 @@ pub(crate) struct Error {
     /// done.
     pub(crate) left: bool,
     /// Nothing says whether what was asked is its cause: the session ended or
-    /// nothing came in time, once the values had begun to leave.
+    /// nothing came in time, once the values had begun to leave, or a partition
+    /// is missing for a row.
     pub(crate) unclear: bool,
     /// The statement of the transaction that failed, counted from 0, when that
     /// is known.
@@ -201,8 +202,9 @@ impl Said {
     }
 
     fn error(&self, left: bool) -> Error {
-        // two codes say two things each, and who raised them tells which
-        let kind = match (self.code.as_str(), self.raised_by.as_str()) {
+        // three codes say two things each, and who raised them tells which
+        let raised = (self.code.as_str(), self.raised_by.as_str());
+        let kind = match raised {
             // A value is too long for an index. Or else no number is left for a
             // transaction that writes, until the tables are vacuumed.
             ("54000", "GetNewTransactionId" | "GetNewMultiXactId") => Kind::Down,
@@ -216,7 +218,9 @@ impl Said {
             code: Some(self.code.clone()),
             why: clean(&format!("Postgres {}: {}", self.code, self.message)),
             left,
-            unclear: false,
+            // A row breaks a rule of its table. Or else it has no partition,
+            // as on the first day of a month that nobody made one for.
+            unclear: raised == ("23514", "ExecFindPartition"),
             at: None,
         }
     }
@@ -883,7 +887,8 @@ impl Connection {
                 }
                 // the end of the session is no statement's
                 let at = last.filter(|_| !said.fatal).map(|_| works.len() - 1);
-                return Err(Error { at, unclear: said.fatal, ..said.error(false) });
+                let error = said.error(false);
+                return Err(Error { at, unclear: error.unclear || said.fatal, ..error });
             }
             End::Large => {
                 let why = format!("the answer is more than {} bytes: select fewer rows or columns; nothing is written", self.bytes_max);

@@ -1232,16 +1232,18 @@ fn every_code_has_its_meaning() {
         }
     }
     // one code, and two things that it says
-    for (code, raised_by, kind) in [
-        ("54000", "index_form_tuple_context", Kind::Fixed),
-        ("54000", "GetNewTransactionId", Kind::Down),
-        ("54000", "GetNewMultiXactId", Kind::Down),
-        ("55000", "ExecOpenScanRelation", Kind::Down),
-        ("55000", "exec_stmt_raise", Kind::Fixed),
+    for (code, raised_by, kind, unclear) in [
+        ("54000", "index_form_tuple_context", Kind::Fixed, false),
+        ("54000", "GetNewTransactionId", Kind::Down, false),
+        ("54000", "GetNewMultiXactId", Kind::Down, false),
+        ("55000", "ExecOpenScanRelation", Kind::Down, false),
+        ("55000", "exec_stmt_raise", Kind::Fixed, false),
+        ("23514", "ExecConstraints", Kind::Fixed, false),
+        ("23514", "ExecFindPartition", Kind::Fixed, true),
     ] {
         let fields = format!("SERROR\0VERROR\0C{code}\0Mno\0Fa.c\0L154\0R{raised_by}\0\0");
         let error = Said { read: true, ..Said::of(fields.as_bytes()) }.error(false);
-        assert_eq!(error.kind, kind, "{code} by {raised_by}");
+        assert_eq!((error.kind, error.unclear), (kind, unclear), "{code} by {raised_by}");
     }
 }
 

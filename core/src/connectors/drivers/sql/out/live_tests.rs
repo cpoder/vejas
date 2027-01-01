@@ -431,12 +431,25 @@ fn what_is_away_for_every_message_is_the_fault_of_none() {
     assert!(matches!(&answer, Err(Failed::Down { why, .. }) if why.contains("55000")), "{answer:?}");
 }
 
-/// The database is well and its session goes on, but a sequence is at its end,
-/// a view was never filled.
+/// The database is well and its session goes on, but a partition is missing, a
+/// sequence is at its end, a view was never filled: what it says has the code
+/// of a wrong value, or of a rule that somebody wrote.
 #[test]
 #[ignore = "needs VEJAS_TEST_POSTGRES"]
 fn what_the_database_is_not_ready_for_is_the_fault_of_no_message() {
     let mut db = Db::new("out_unready");
+    db.sql("create table $s.parts (id int, at date) partition by range (at)");
+    db.sql("create table $s.p26 partition of $s.parts for values from ('2026-01-01') to ('2027-01-01')");
+    let ctx = unit(&db, "parts", json!("insert into $s.parts values ({id}, {at})"), json!({}));
+    let sink = Sink::of(&ctx).unwrap();
+    let hand = [r#"{"id": 1, "at": "2026-12-31"}"#, r#"{"id": 2, "at": "2027-01-01"}"#, r#"{"id": 3, "at": "2026-12-31"}"#];
+    assert_eq!(passed(write(&sink, &hand)), 1);
+    // the month that begins, or a date that nobody meant: the next one says
+    let answer = write(&sink, &hand[1..]);
+    assert!(matches!(&answer, Err(Failed::Answered { why, .. }) if why.contains("no partition")), "{answer:?}");
+    db.sql("create table $s.p27 partition of $s.parts for values from ('2027-01-01') to ('2028-01-01')");
+    assert_eq!(all(&sink, &hand[1..]), []);
+
     db.sql("create sequence $s.numbers start 2 maxvalue 2");
     let ctx = unit(&db, "numbers", json!("insert into $s.t values ({id}, nextval('$s.numbers'))"), json!({}));
     let sink = Sink::of(&ctx).unwrap();
