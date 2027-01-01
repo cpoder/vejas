@@ -1,0 +1,33 @@
+{{- with .Values.ingress }}
+{{- if .host }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "vejas.name" $ }}
+  labels:
+    {{- include "vejas.labels" $ | nindent 4 }}
+spec:
+  {{- with .className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- with .tlsSecret }}
+  tls:
+    - hosts: [{{ $.Values.ingress.host | quote }}]
+      secretName: {{ . }}
+  {{- end }}
+  rules:
+    - host: {{ .host | quote }}
+      http:
+        paths:
+          {{- with $.Values.ingestPorts }}
+          - path: /ingest/
+            pathType: Prefix
+            backend:
+              service: {name: {{ include "vejas.name" $ }}, port: {number: {{ first . }}}}
+          {{- end }}
+          - path: /api/
+            pathType: Prefix
+            backend:
+              service: {name: {{ include "vejas.name" $ }}, port: {number: 8686}}
+{{- end }}
+{{- end }}
