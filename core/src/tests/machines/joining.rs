@@ -34,10 +34,19 @@ fn what_a_new_machine_sees_by_itself() {
     }
     // this machine is the one that invites: its server has the port
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
-    let word = invitation(&server.local_addr().unwrap().to_string()).word();
+    let at = server.local_addr().unwrap();
+    let word = invitation(&at.to_string()).word();
     let why = join(&word, node()).run().unwrap_err();
-    let taken = format!("a program listens on {} already: stop it. Each port is the same on every machine", server.local_addr().unwrap());
-    assert_eq!(why, taken);
+    assert_eq!(why, "this is the machine that invites: run `join` on the new machine, or give its own address with --address");
+    // another machine on whose address a program has the port
+    let other = TcpListener::bind(("127.0.0.2", at.port())).unwrap();
+    let there = Join { address: Some("127.0.0.2".parse().unwrap()), ..join(&word, node()) };
+    let taken = format!(
+        "a program listens on {} already. If it is the bus of a machine of the cluster, this is not the new machine; \
+         otherwise stop it. Each port is the same on every machine",
+        other.local_addr().unwrap()
+    );
+    assert_eq!(there.run().unwrap_err(), taken);
     let elsewhere = Join { address: Some("203.0.113.5".parse().unwrap()), ..join(&word, node()) };
     assert!(elsewhere.run().unwrap_err().starts_with("203.0.113.5 is not an address of this machine"));
     assert!(scratch.names().is_empty());

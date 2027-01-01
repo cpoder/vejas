@@ -45,8 +45,7 @@ pub(crate) fn private(address: IpAddr) -> bool {
 }
 
 /// Listen on each port of `address` for a moment: the error says which one
-/// cannot be. Beside each port, what a person can do besides stopping the
-/// program that has it.
+/// cannot be. Beside each port, what a person can do when a program has it.
 pub(crate) fn can_listen(address: IpAddr, ports: &[(u16, &str)]) -> Result<(), String> {
     let mut held = Vec::new();
     for &(port, otherwise) in ports {
@@ -55,7 +54,7 @@ pub(crate) fn can_listen(address: IpAddr, ports: &[(u16, &str)]) -> Result<(), S
             ErrorKind::AddrNotAvailable => format!(
                 "{address} is not an address of this machine: `ip address` lists them. A container needs `--network host`"
             ),
-            ErrorKind::AddrInUse => format!("a program listens on {at} already: stop it{otherwise}"),
+            ErrorKind::AddrInUse => format!("a program listens on {at} already{otherwise}"),
             _ => format!("{at} cannot be listened on: {e}"),
         })?);
     }
@@ -234,7 +233,10 @@ fn moved(whole: &Path, dir: &Path) -> Result<bool, String> {
         done.push(name);
     }
     // the names are on the disk too before the command says so
-    File::open(dir).and_then(|dir| dir.sync_all()).map_err(|e| format!("{}: {e}", shown(dir)))?;
+    if let Err(e) = File::open(dir).and_then(|dir| dir.sync_all()) {
+        // the files are in place: the command has done what it was run for
+        eprintln!("{}", unconfirmed(&e));
+    }
     let _ = fs::remove_dir_all(whole);
     Ok(kept)
 }
@@ -250,6 +252,11 @@ fn synced(path: &Path) -> std::io::Result<()> {
         }
     }
     File::open(path)?.sync_all()
+}
+
+/// What is said when the disk does not say that it has the folder's names.
+fn unconfirmed(e: &std::io::Error) -> String {
+    format!("the disk has not confirmed the files of this folder ({e}): look at it before this machine is stopped")
 }
 
 fn not_written(path: &Path, e: &std::io::Error) -> String {

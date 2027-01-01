@@ -85,10 +85,17 @@ pub(crate) fn read(dir: &Path) -> Result<Sent, String> {
 }
 
 /// Note what is at `path`, and all that is in it. A link does not go: what it
-/// leads to may be anywhere.
+/// leads to may be anywhere. What goes away between the list of its folder and
+/// this look is left out, as in [`read`].
 fn look(dir: &Path, path: String, found: &mut Vec<Found>) -> Result<(), String> {
     let at = dir.join(&path);
-    let is = fs::symlink_metadata(&at).map_err(|e| not_read(&path, &e))?;
+    // a shared file and the workspace itself are at the top: they must be there
+    let listed = path.contains('/');
+    let is = match fs::symlink_metadata(&at) {
+        Ok(is) => is,
+        Err(e) if e.kind() == ErrorKind::NotFound && listed => return Ok(()),
+        Err(e) => return Err(not_read(&path, &e)),
+    };
     let (mode, shown) = (is.mode() & 0o777, shown(&path));
     if is.is_file() {
         found.push(Found { path, mode, size: Some(is.len()) });
@@ -99,7 +106,11 @@ fn look(dir: &Path, path: String, found: &mut Vec<Found>) -> Result<(), String> 
         return Err(format!("`{shown}` is {what}, which a new machine cannot be sent: put the file itself there, or take it away"));
     }
     let names = fs::read_dir(&at).and_then(|all| all.map(|entry| Ok(entry?.file_name())).collect::<Result<Vec<_>, _>>());
-    let mut names = names.map_err(|e| not_read(&path, &e))?;
+    let mut names = match names {
+        Ok(names) => names,
+        Err(e) if e.kind() == ErrorKind::NotFound && listed => return Ok(()),
+        Err(e) => return Err(not_read(&path, &e)),
+    };
     names.sort();
     found.push(Found { path: path.clone(), mode, size: None });
     for name in names {

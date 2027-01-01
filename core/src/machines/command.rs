@@ -336,9 +336,9 @@ impl Init {
         here::can_listen(
             self.address,
             &[
-                (bus, ", or give another port with --bus-port"),
-                (routes, ", or give another port with --route-port"),
-                (http, ", or give another port with --http-port"),
+                (bus, ": stop it, or give another port with --bus-port"),
+                (routes, ": stop it, or give another port with --route-port"),
+                (http, ": stop it, or give another port with --http-port"),
             ],
         )?;
         let cluster = Cluster {

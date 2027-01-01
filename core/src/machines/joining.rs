@@ -22,8 +22,12 @@ const EACH: Duration = Duration::from_secs(5);
 const REACHED_WITHIN: Duration = Duration::from_secs(5);
 /// How far apart two clocks can be without a word, in milliseconds.
 const APART: u64 = 2000;
-/// What a person can do of a port that is taken, besides stopping the program.
-const SAME_PORTS: &str = ". Each port is the same on every machine";
+/// What a person can do of a port that is taken. The program that has it may
+/// be the bus of the cluster, when this is not the new machine.
+const TAKEN: &str = ". If it is the bus of a machine of the cluster, this is not the new machine; otherwise stop it. \
+                     Each port is the same on every machine";
+/// What is said on the machine whose address is in the invitation.
+const INVITER: &str = "this is the machine that invites: run `join` on the new machine, or give its own address with --address";
 /// The folder is there, and the other machine has not answered since.
 const UNHEARD: &str = "The machine that invites has not heard that the files are here: `cluster invite` may have been stopped there. \
                        This folder is whole.";
@@ -53,7 +57,11 @@ impl Join {
         let reached_from = reached(at)?;
         let address = self.address.unwrap_or(reached_from);
         here::of_one_machine(address)?;
-        here::can_listen(address, &[(at.port(), SAME_PORTS)])?;
+        // its ports are taken by the cluster: that is said before they are tried
+        if address == at.ip() {
+            return Err(INVITER.into());
+        }
+        here::can_listen(address, &[(at.port(), TAKEN)])?;
         let mut way = Way { bus: connect(&invitation)?, subject: invitation.subject() };
         let mut joiner = Joiner::new(&mut way, &invitation, here::random()?);
 
@@ -72,7 +80,7 @@ impl Join {
         });
         let cluster = cluster.map_err(cut)?;
         let Ports { bus, routes, http } = cluster.ports;
-        here::can_listen(address, &[(bus, SAME_PORTS), (routes, SAME_PORTS), (http, SAME_PORTS)]).map_err(cut)?;
+        here::can_listen(address, &[(bus, TAKEN), (routes, TAKEN), (http, TAKEN)]).map_err(cut)?;
         reaches(&first.place.others, cluster.ports).map_err(cut)?;
 
         let new = New::begin(&self.dir, &given)?;

@@ -137,7 +137,11 @@ joins m2 127.0.0.3 000 && starts m2 && in_the_cluster 127.0.0.3 m2 m2 || exit 1
 # any machine of the cluster invites; what `join` refuses by itself leaves the
 # invitation as it was
 invites m2 || exit 1
-refused "a program listens on 127.0.0.3:$BUS already: stop it." "the address of a machine that is there" "$WORD" --address 127.0.0.3
+refused "a program listens on 127.0.0.2:$BUS already. If it is the bus of a machine of the cluster, this is not the new machine; otherwise stop it." \
+  "the address of a machine that is there" "$WORD" --address 127.0.0.2
+# the line pasted on the machine that invites: nothing is to be stopped there
+refused "this is the machine that invites: run \`join\` on the new machine, or give its own address with --address" \
+  "the machine that invites" "$WORD" --address 127.0.0.3
 joins m3 127.0.0.4 077 && starts m3 && in_the_cluster 127.0.0.4 m3 m3 || exit 1
 for m in m1 m2 m3; do all_well $m "status on $m"; done
 sends 1 20; came_out 20 "three machines"

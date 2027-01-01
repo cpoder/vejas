@@ -58,7 +58,7 @@ fn a_port_that_is_taken_is_named_with_what_a_person_can_do() {
     for (port, otherwise) in [(bus, ", or do this"), (routes, ""), (http, ", or do that")] {
         // held here, then let go
         let _held = TcpListener::bind(("127.0.0.1", port)).unwrap();
-        let line = format!("a program listens on 127.0.0.1:{port} already: stop it{otherwise}");
+        let line = format!("a program listens on 127.0.0.1:{port} already{otherwise}");
         assert_eq!(look(), Err(line));
     }
     assert_eq!(look(), Ok(()));
@@ -169,6 +169,14 @@ fn a_workspace_that_is_there_is_not_written_over() {
     std::os::unix::fs::symlink("/nonexistent", scratch.0.join("workspace")).unwrap();
     assert_eq!(refused(&scratch), format!("{} {why}", scratch.0.display()));
     assert_eq!(scratch.names(), ["workspace"]);
+}
+
+#[test]
+fn what_is_said_when_the_disk_does_not_confirm_the_folder() {
+    let full = std::io::Error::from_raw_os_error(28);
+    let line = "the disk has not confirmed the files of this folder (No space left on device (os error 28)): \
+                look at it before this machine is stopped";
+    assert_eq!(unconfirmed(&full), line);
 }
 
 const ALL: [&str; 6] = [".env", "cluster.json", "compose.yml", "machine", "vejas.env", "workspace"];

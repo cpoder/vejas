@@ -90,6 +90,17 @@ fn a_new_machine_has_the_files_of_the_first() {
 }
 
 #[test]
+fn what_goes_away_before_it_is_looked_at_is_left_out() {
+    let scratch = machine("goes-away");
+    let mut found = Vec::new();
+    assert_eq!(look(&scratch.0, "workspace/gone".into(), &mut found), Ok(()));
+    assert!(found.is_empty());
+    // what is at the top of a machine's folder must be there
+    let why = look(&scratch.0, "gone".into(), &mut found).unwrap_err();
+    assert!(why.starts_with("`gone` cannot be read, so nothing is sent: "), "{why}");
+}
+
+#[test]
 fn a_link_is_refused_by_its_name() {
     for (path, to) in [
         ("workspace/flows/other.vjs", "copy.vjs"),
