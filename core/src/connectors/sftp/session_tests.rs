@@ -2,7 +2,7 @@
 //! is written by hand, and a program of the shell stands for a login that
 //! goes wrong.
 
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -224,6 +224,8 @@ fn a_program_says_why_there_is_no_session() {
     for (script, said) in [
         ("echo 'Permission denied (publickey).' >&2; exit 255", "Permission denied (publickey)."),
         ("head -c 9 > /dev/null; echo 'Connection closed by remote host' >&2", "Connection closed by remote host"),
+        // the reason comes after the greetings
+        ("yes 'Welcome to this server' | head -n 2000 >&2; echo 'Host key verification failed.' >&2", "Welcome to this server Welcome"),
         ("echo 'This account is currently not available.'", "the server answers something else than SFTP, which begins with \"This account is currently not available."),
         // it gives back what it is asked
         ("exec cat", "the server's first answer says no version of SFTP"),
@@ -234,10 +236,24 @@ fn a_program_says_why_there_is_no_session() {
     ] {
         let ((kind, text), _, peak) = held_while(|| shell(script));
         assert!(kind == ErrorKind::NotConnected && text.starts_with(said), "{script}: {kind} {text}");
+        assert!(!script.contains("Host key") || text.ends_with(" Host key verification failed."), "{text}");
         assert!(peak < 1 << 20, "{script}: {peak}");
     }
     let (kind, text) = why(Program::start(&mut Command::new("/no/such/program")).map(drop));
     assert!(kind == ErrorKind::NotConnected && text.contains("cannot be started: No such file"), "{text}");
+}
+
+/// A warning that came before the first answer is not why the session ends.
+#[test]
+fn what_was_said_before_it_opened_is_not_why_it_ends() {
+    let (errors, mut says) = io::pipe().unwrap();
+    says.write_all(b"Warning: Permanently added the host to the list of known hosts.\n").unwrap();
+    let mut program = greeted(&[], |_, _, _| Err(vec![]));
+    program.errors = Some(errors.into());
+    let mut session = start(program, 5000).unwrap();
+    let id = session.ask(read(0)).unwrap();
+    drop(says);
+    assert_eq!(why(session.data(id)), (ErrorKind::ConnectionAborted, "the server ended the session".into()));
 }
 
 /// The memory of a session grows with what comes, whatever it is told to

@@ -88,7 +88,8 @@ pub(super) struct Session {
     /// What came and is no whole answer yet. It grows with what came, never
     /// with the length that an answer says.
     got: Vec<u8>,
-    /// The beginning of what the program said on its errors.
+    /// The end of what the program said on its errors: why it ends comes last,
+    /// after the greetings and the warnings.
     said: Vec<u8>,
     next: u32,
     /// Each request made whose answer was not taken.
@@ -153,6 +154,7 @@ impl Session {
         }
         session.home = home.map(|id| session.path(id)).transpose()?;
         session.open = true;
+        session.said.clear();
         Ok(session)
     }
 
@@ -408,12 +410,15 @@ impl Session {
     }
 
     /// Takes what the program has written on its errors, without a wait: their
-    /// beginning is kept.
+    /// end is kept.
     fn hear_errors(&mut self) {
         let Some(errors) = &mut self.errors else { return };
         let mut read = [0; SAID];
         match errors.read(&mut read) {
-            Ok(n) if n > 0 => self.said.extend_from_slice(&read[..n.min(SAID - self.said.len())]),
+            Ok(n) if n > 0 => {
+                self.said.extend_from_slice(&read[..n]);
+                self.said.drain(..self.said.len().saturating_sub(SAID));
+            }
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
             _ => self.errors = None,
         }
@@ -435,7 +440,7 @@ impl Session {
             }
             let _ = poll(&mut [PollFd::new(errors.as_fd(), PollFlags::POLLIN)], 10u16);
         }
-        let why = match (self.foreign(), wire::shown(&self.said)) {
+        let why = match (self.foreign(), wire::shown_end(&self.said)) {
             (Some(text), _) => text,
             (None, said) if !said.is_empty() => said,
             _ if self.got.is_empty() => "the server ended the session".into(),

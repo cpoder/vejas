@@ -180,6 +180,15 @@ pub(super) fn shown(text: &[u8]) -> String {
     text.trim_end().to_string()
 }
 
+/// The end of such a text, from the beginning of a line if it has one there.
+pub(super) fn shown_end(text: &[u8]) -> String {
+    let text = text.trim_ascii_end();
+    let end = &text[text.len().saturating_sub(300)..];
+    let cut = end.len() < text.len();
+    let line = end.iter().position(|byte| cut && *byte == b'\n');
+    shown(&end[line.map_or(0, |at| at + 1)..])
+}
+
 /// What is left to read of a packet. None: it ends before that.
 struct Left<'a>(&'a [u8]);
 

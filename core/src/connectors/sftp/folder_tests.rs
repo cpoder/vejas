@@ -299,6 +299,24 @@ fn a_path_of_the_login_begins_where_the_server_says() {
     }
 }
 
+/// One that is away says so; a path that leads nowhere is another folder's.
+#[test]
+fn a_server_that_is_away_does_not_say_where_a_path_leads() {
+    for (ends, is) in [(false, Some(false)), (true, None)] {
+        let (folder, sessions) = folder("/in", 5000, move |_| {
+            greeted(ALL, move |kind, id, mut fields| match kind {
+                16 if ends => Err(vec![]),
+                16 => Ok(Said::status(id, 2, "No such file").packet()),
+                _ => Ok(answer(kind, id, &mut fields).packet()),
+            })
+        });
+        // nobody is asked where the words say it
+        assert!(folder.is_at("sftp://host//in/").unwrap() && !folder.is_at("sftp://host:22/in").unwrap());
+        assert_eq!(sessions.load(Ordering::SeqCst), 0);
+        assert_eq!(folder.is_at("sftp://host/~/in").ok(), is, "{ends}");
+    }
+}
+
 /// The server ended it while nothing was asked, or it was let go: the next
 /// operation opens another, and says nothing of it.
 #[test]

@@ -24,7 +24,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::sync::{Mutex, PoisonError, TryLockError};
 
-use super::folder::{because, no_folder, nothing_there, one_name, At, Entry, Folder, Seen};
+use super::folder::{because, is_away, no_folder, nothing_there, one_name, At, Entry, Folder, Seen};
 use session::Session;
 pub(super) use session::{Pace, Program};
 use wire::{Ask, Attributes};
@@ -272,10 +272,13 @@ impl Sftp {
 }
 
 impl Folder for Sftp {
-    fn is_at(&self, path: &str) -> bool {
-        let Some(path) = path.strip_prefix(&self.server).filter(|path| path.starts_with('/')) else { return false };
+    fn is_at(&self, path: &str) -> io::Result<bool> {
+        let Some(path) = path.strip_prefix(&self.server).filter(|path| path.starts_with('/')) else { return Ok(false) };
         let parts = |path: &str| path.split('/').filter(|part| !matches!(*part, "" | ".")).map(String::from).collect::<Vec<_>>();
-        let one = self.with(|session, root| {
+        if parts(path) == parts(&self.path) {
+            return Ok(true);
+        }
+        let same = self.with(|session, root| {
             let other = match in_home(path) {
                 Some(rest) => {
                     let id = session.ask(Ask::Realpath(b"."))?;
@@ -287,7 +290,11 @@ impl Folder for Sftp {
             let [one, other] = asked.map(|id| session.path(id));
             Ok(one? == other?)
         });
-        parts(path) == parts(&self.path) || one.unwrap_or(false)
+        match same {
+            // one of them leads nowhere
+            Err(e) if !is_away(&e) => Ok(false),
+            same => same,
+        }
     }
 
     fn list(&self, takes: &dyn Fn(&OsStr) -> bool) -> io::Result<Vec<(OsString, Seen)>> {

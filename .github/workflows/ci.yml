@@ -180,6 +180,10 @@ jobs:
       - name: Install NATS (server)
         run: scripts/nats-server.sh
 
+      # the server of the tests of a folder that is reached through SFTP
+      - name: Install OpenSSH's sftp-server
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends openssh-sftp-server
+
       # all but those of a database, which the job sql plays, and two that a
       # release build is for: what one shows is played below, the other prints
       - name: The runtime against real servers, each test on one of its own

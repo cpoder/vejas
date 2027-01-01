@@ -154,8 +154,9 @@ impl Seen {
 /// it that a name goes through is a folder and no link: nothing it does
 /// reaches past it.
 pub(super) trait Folder: Send + Sync {
-    /// Whether `path` leads to this folder, however it is written.
-    fn is_at(&self, path: &str) -> bool;
+    /// Whether `path` leads to this folder, however it is written. An error
+    /// when a server that could tell is away.
+    fn is_at(&self, path: &str) -> io::Result<bool>;
     /// The names in it that `takes` wants, with what each is, in no order. An
     /// error when one of them cannot be looked at.
     fn list(&self, takes: &dyn Fn(&OsStr) -> bool) -> io::Result<Vec<(OsString, Seen)>>;
@@ -290,9 +291,9 @@ pub(super) fn nothing_there<T>(result: io::Result<T>) -> io::Result<Option<T>> {
 }
 
 impl Folder for Local {
-    fn is_at(&self, path: &str) -> bool {
+    fn is_at(&self, path: &str) -> io::Result<bool> {
         // paths are compared by their parts: a slash more is nothing
-        self.0 == Path::new(path) || one([fs::metadata(&self.0), fs::metadata(path)])
+        Ok(self.0 == Path::new(path) || one([fs::metadata(&self.0), fs::metadata(path)]))
     }
 
     fn list(&self, takes: &dyn Fn(&OsStr) -> bool) -> io::Result<Vec<(OsString, Seen)>> {
@@ -679,7 +680,7 @@ pub(super) mod tests {
     pub(crate) struct Meddled<F>(pub Box<dyn Folder>, pub F);
 
     impl<F: Fn(&str, &OsStr) -> io::Result<()> + Send + Sync> Folder for Meddled<F> {
-        fn is_at(&self, path: &str) -> bool {
+        fn is_at(&self, path: &str) -> io::Result<bool> {
             self.0.is_at(path)
         }
         fn list(&self, takes: &dyn Fn(&OsStr) -> bool) -> io::Result<Vec<(OsString, Seen)>> {
@@ -881,21 +882,21 @@ pub(super) mod tests {
         // as it is kept: a folder of this machine by its path
         let name = |path: String| if on == Kind::Here { path } else { on.url(&path) };
         for path in [format!("{path}"), format!("{path}/"), format!("/{path}/."), format!("{path}/sub/.."), format!("{beside}/link")] {
-            assert!(folder.is_at(&name(path.clone())), "{path}");
+            assert!(folder.is_at(&name(path.clone())).unwrap(), "{path}");
         }
         for path in [format!("{path}/sub"), format!("{beside}"), format!("{path}/away"), String::new()] {
-            assert!(!folder.is_at(&name(path.clone())), "{path}");
+            assert!(!folder.is_at(&name(path.clone())).unwrap(), "{path}");
         }
         // the same path somewhere else is another folder
         for other in [Kind::Here, Kind::OpenSsh, Kind::Other] {
-            assert_eq!(folder.is_at(&other.url(&path.to_string())), on != Kind::Here && other == on, "{other:?}");
+            assert_eq!(folder.is_at(&other.url(&path.to_string())).unwrap(), on != Kind::Here && other == on, "{other:?}");
         }
         // each file system counts for itself: both are number 1 of theirs
-        assert!(!Local("/proc".into()).is_at("/sys"));
+        assert!(!Local("/proc".into()).is_at("/sys").unwrap());
         // one that is away is known by its path alone
         let away = temp.inner("away").made();
-        assert!(away.is_at(&name(format!("{path}//away/"))));
-        assert!(!away.is_at(&name(format!("{path}/away too"))));
+        assert!(away.is_at(&name(format!("{path}//away/"))).unwrap());
+        assert!(!away.is_at(&name(format!("{path}/away too"))).unwrap());
     }
 
     #[test]

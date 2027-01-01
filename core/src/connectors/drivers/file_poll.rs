@@ -573,7 +573,7 @@ impl<'a> Poll<'a> {
         let Some(record) = kept.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else { return Ok(()) };
         let Some(file) = Listed::of(&record) else { return Ok(()) };
         let former = record["folder"].as_str().unwrap_or_default();
-        if !self.settings.folder.is_at(former) {
+        if !self.settings.folder.is_at(former).map_err(|e| self.settings.unread(e).to_string())? {
             self.failed(format!(
                 "{name:?} of the folder {former:?} was taken, and whether it was put away is not known: the unit reads {} now. \
                  If it was not, it is {:?} in the former folder, or still {name:?}",
