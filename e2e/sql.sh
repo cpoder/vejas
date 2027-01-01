@@ -9,9 +9,9 @@
 # in a container of its own: PGHOST and PGPORT say where the runtime reaches
 # it, PGUSER and PGPASSWORD are a superuser's, PG_CONTAINER is its name, for
 # psql (run inside it) and for the stops. It restarts and freezes that
-# container, turns TLS on in its server, and makes the databases shop and
-# vejas_e2e_sql and the roles vejas, e2e_writer and e2e_pool: it drops those
-# that it made before, and stops when somebody else made one.
+# container, turns TLS on in its server and off again, and makes the databases
+# shop and vejas_e2e_sql and the roles vejas, e2e_writer and e2e_pool: it drops
+# those that it made before, and stops when somebody else made one.
 # It binds NATS_PORT (28411) and HTTP_PORT (28412), and NOWHERE_PORT (28413)
 # must have nothing listening. What it shows:
 #   - every block of the guide (docs/book/src/guides/databases.md), played in
@@ -340,20 +340,27 @@ bad nowhere 502 'Connection refused'
 # ---- TLS --------------------------------------------------------------------
 
 echo "── a call is over TLS unless the declaration says otherwise"
+# turn on|off: the server's TLS
+turned(){ [ "$(sql postgres 'show ssl')" = "$1" ]; }
+turn(){
+  sql postgres "alter system set ssl = $1"
+  sql postgres "select pg_reload_conf()" > /dev/null
+  wait_for 20 turned "$1" || ko "the server does not turn TLS $1"
+}
+turn off
 bad tls 502 'the server speaks no TLS'
-docker cp -q core/src/tests/tls/server.pem "$PG_CONTAINER":/tmp/e2e.pem
-docker cp -q core/src/tests/tls/server-key.pem "$PG_CONTAINER":/tmp/e2e-key.pem
-docker exec -u root "$PG_CONTAINER" sh -c 'chown postgres /tmp/e2e.pem /tmp/e2e-key.pem && chmod 600 /tmp/e2e-key.pem'
-sql postgres "alter system set ssl_cert_file = '/tmp/e2e.pem'"
-sql postgres "alter system set ssl_key_file = '/tmp/e2e-key.pem'"
-sql postgres "alter system set ssl = on"
-sql postgres "select pg_reload_conf()" > /dev/null
-over_tls(){ [ "$(sql postgres 'show ssl')" = on ]; }
-wait_for 20 over_tls || ko "the server does not turn TLS on"
+for f in server.pem server-key.pem; do
+  docker exec -i -u root "$PG_CONTAINER" sh -c \
+    'cat > "$PGDATA/e2e-$1" && chown postgres "$PGDATA/e2e-$1" && chmod 600 "$PGDATA/e2e-$1"' sh $f < core/src/tests/tls/$f
+done
+sql postgres "alter system set ssl_cert_file = 'e2e-server.pem'"
+sql postgres "alter system set ssl_key_file = 'e2e-server-key.pem'"
+turn on
 GOT=$(answer /api/e2e/bad/tls)
 [[ "$GOT" == 200\ *'"ssl":true,"version":"TLSv1.3"'* ]] \
   && ok "a server whose certificate the authority of CA signed: $GOT" || ko "over TLS: $GOT"
 bad stranger 502 'its certificate is signed by no authority this runtime knows'
+turn off
 
 # ---- a tool's call that waits for a person ------------------------------------
 
