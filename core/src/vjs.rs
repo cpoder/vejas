@@ -39,7 +39,7 @@ use vejas_connector::subject;
 
 pub(crate) mod charsets;
 mod dated;
-mod numbers;
+pub(crate) mod numbers;
 mod times;
 mod written;
 #[cfg(test)]
