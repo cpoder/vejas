@@ -142,6 +142,7 @@ refused "a program listens on 127.0.0.2:$BUS already. If it is the bus of a mach
 # the line pasted on the machine that invites: nothing is to be stopped there
 refused "this is the machine that invites: run \`join\` on the new machine, or give its own address with --address" \
   "the machine that invites" "$WORD" --address 127.0.0.3
+refused "0.0.0.0 is not the address of one machine: give the one that the others reach this one at" "an address of them all" "$WORD" --address 0.0.0.0
 joins m3 127.0.0.4 077 && starts m3 && in_the_cluster 127.0.0.4 m3 m3 || exit 1
 for m in m1 m2 m3; do all_well $m "status on $m"; done
 sends 1 20; came_out 20 "three machines"
@@ -163,6 +164,20 @@ invites m3 --for 1m; LATE=$INVITE; LATE_OUT=$OUT; LATE_WORD=$WORD
 invites m1; kill -INT "$INVITE"
 ends "$INVITE" 130 && [ "$(cat "$OUT.err")" = "stopped: the invitation serves nobody now" ] && ok "Ctrl+C: $(cat "$OUT.err")" || ko "Ctrl+C: $(cat "$OUT.err")"
 refused "$NOBODY" "one that was withdrawn" "$WORD" --address 127.0.0.5
+
+echo "── what keeps a machine from coming"
+# the files are looked at before there is an invitation
+ln -s /etc/hostname "$W/services/host"
+asks_one m1 && ko "a workspace with a link is sent: $(cat "$OUT.out")" || { said "$OUT.err" "workspace/services/host" && ok "invite: $(cut -c1-90 "$OUT.err")" || ko "invite: $(cat "$OUT.err")"; }
+rm "$W/services/host"
+# a port of the new machine is taken, which it reads in the files that came
+invites m1; : > "$S/held"
+python3 -I -c 'import socket, sys, time
+held = socket.create_server((sys.argv[1], int(sys.argv[2]))); print("held", flush=True); time.sleep(60)' 127.0.0.5 $HTTP > "$S/held" & P[held]=$!
+until_ok 10 said "$S/held" held
+refused "a program listens on 127.0.0.5:$HTTP already" "a port of it is taken" "$WORD" --address 127.0.0.5
+kill "${P[held]}"; wait "${P[held]}" 2>/dev/null; unset "P[held]"
+kill -INT "$INVITE"; ends "$INVITE" 130
 
 echo "── join is stopped as it writes"
 mkdir "$W/many"; (cd "$W/many" && seq 4000 | split -l 1 -a 4 -); chmod -R go-rwx "$W/many"
@@ -222,7 +237,7 @@ echo "── no secret is said"
 shown=("$S"/init "$S"/plain "$S"/status "$S"/forget "$S"/*.join "$S"/refused* "$S"/*.out "$S"/*.err "$S"/*.log)
 # lines TEXT: how many lines of all this have it
 lines(){ cat "${shown[@]}" | grep -cF -e "$1"; }
-[ "$(lines "asks to join: it is m4")" = 2 ] && ok "a text that is there is found" || ko "the search finds $(lines "asks to join: it is m4") of 2 lines"
+[ "$(lines "asks to join: it is m4")" = 3 ] && ok "a text that is there is found" || ko "the search finds $(lines "asks to join: it is m4") of 3 lines"
 found=0
 nowhere(){ [ ${#1} -ge 16 ] && [ "$(lines "$1")" = 0 ] || { ko "$2: ${#1} letters, on $(lines "$1") lines"; found=1; }; }
 for name in vejas sys route join; do nowhere "$(value $name)" "the password of $name"; done

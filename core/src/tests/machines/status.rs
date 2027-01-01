@@ -456,10 +456,41 @@ fn a_machine_that_was_replaced_and_is_back_is_said_first() {
     // neither a machine more nor a successor comes before it is settled
     assert_eq!(seen.place(None).unwrap_err(), sentence);
     assert_eq!(seen.place(Some("m2")).unwrap_err(), sentence);
+    seen.machines.last_mut().unwrap().server = Server::Gone(None);
+    assert_eq!(seen.leaving("m3", None, &|_| true), Leaving::Not(sentence));
     // of the two, this machine is the one at the address of its folder
     seen.here = Machine { name: "m2".into(), address: "10.0.0.9".parse().unwrap() };
     let here: Vec<String> = seen.said().lines().filter(|line| line.contains("(this machine)")).map(String::from).collect();
     assert!(here.len() == 1 && here[0].contains("10.0.0.9"), "{here:?}");
+}
+
+/// A server that has just started, and finds no other, says that it leads all
+/// that it keeps.
+#[test]
+fn a_server_that_names_no_other_leads_nothing() {
+    let mut all: Value = serde_json::from_str(state!("three")).unwrap();
+    change(&mut all, |teller, stream, group| {
+        if teller == "m3" && stream.is_some() {
+            with_consumers(group, |kept| kept["cluster"] = serde_json::json!({"leader": "m3"}));
+        }
+    });
+    // what it did lead has no leader, and the rest the one that it had
+    assert_eq!(seen(&all.to_string(), Some(FOUR)).electing(), ["KV_STOCK", "the consumer flow_ship of ORDERS"]);
+}
+
+#[test]
+fn a_server_that_keeps_no_streams_is_said() {
+    let mut all: Value = serde_json::from_str(state!("three")).unwrap();
+    for kept in all["kept"].as_array_mut().unwrap().iter_mut().filter(|kept| kept["server"]["name"] == "m3") {
+        kept["data"] = serde_json::json!({"disabled": true});
+    }
+    let seen = seen(&all.to_string(), Some(FOUR));
+    assert!(seen.said().contains("\n  m3  10.0.0.4  up, keeps no streams") && !seen.well(), "{}", seen.said());
+    assert_eq!(seen.leaving("m3", None, &|_| true), Leaving::Up);
+    assert_eq!(
+        seen.place(None).unwrap_err(),
+        "m3 is up and keeps no streams, and a new machine needs every other. There: `docker compose logs nats`"
+    );
 }
 
 /// A cluster of five in the state of `answers`, with the streams that it gave.
@@ -587,9 +618,14 @@ fn fewer_machines_than_copies_forget_one_of_two_that_are_gone() {
     assert_eq!(seen.leaving("m2", None, &|_| false), Leaving::Can("f7sDjKXP".into()));
     assert!(seen.said().contains("cluster forget m2`") && seen.said().contains("cluster forget m3`"), "{}", seen.said());
     // one that is alone to be gone gets a successor first
+    let five_first = "five are to be up without m2, one for each copy of a stream, and 4 are: a new machine first";
     let seen = five_copies(state!("five-one-gone"));
-    assert!(refusal(&seen, "m2").starts_with("five are to be up without m2, one for each copy of a stream, and 4 are: a new machine first"));
+    assert!(refusal(&seen, "m2").starts_with(five_first));
     assert!(seen.said().contains("--in-place-of m2") && !seen.said().contains("cluster forget"), "{}", seen.said());
+    // so does one of a cluster that is to make five copies of what comes next
+    let mut seen = five(state!("five-one-gone"));
+    seen.asked = 5;
+    assert!(refusal(&seen, "m2").starts_with(five_first));
 }
 
 /// A machine that has no copy is named by its server's leader alone.

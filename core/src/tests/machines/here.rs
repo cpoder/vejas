@@ -121,6 +121,7 @@ fn what_a_killed_command_left_is_not_kept() {
     let scratch = Scratch::new("killed");
     std::mem::forget(whole(&scratch.0));
     assert_eq!(scratch.names(), [NEW]);
+    assert_eq!(mode(scratch.0.join(NEW)), 0o700, "it holds the passwords");
     fs::write(scratch.0.join(NEW).join("compose.yml"), "half").unwrap();
     assert_eq!(whole(&scratch.0).in_place(), Ok(false));
     assert_eq!(scratch.names(), [".env", "cluster.json", "compose.yml", "machine", "vejas.env", "workspace"]);
