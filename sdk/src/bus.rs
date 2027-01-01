@@ -243,11 +243,13 @@ impl Drop for Link {
 
 impl Link {
     /// When the server made `stream`, 0 when it does not say, None when it
-    /// does not answer for it.
-    fn stream_made(&self, stream: &str) -> Option<i64> {
+    /// does not answer for it: `silence` is how long that stands before it is
+    /// asked again.
+    fn stream_made(&self, stream: &str, silence: Duration) -> Option<i64> {
         let epoch = self.epoch();
         let mut all = self.made.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(kept) = all.get(stream).filter(|kept| kept.epoch == epoch && kept.asked.elapsed() < MADE_STANDS) {
+        let stands = |kept: &&Made| kept.asked.elapsed() < if kept.made.is_some() { MADE_STANDS } else { silence };
+        if let Some(kept) = all.get(stream).filter(|kept| kept.epoch == epoch).filter(stands) {
             return kept.made;
         }
         let ask = self.client.request(format!("$JS.API.STREAM.INFO.{stream}"), Bytes::new());
@@ -1714,12 +1716,36 @@ impl Message {
     /// message's sequence there. None for a message that no consumer
     /// delivered, or while the server does not answer for the stream.
     pub(crate) fn place(&self) -> Option<(&str, i64, u64)> {
-        let reply = self.reply.as_deref()?;
-        let sequence = parse_ack_subject(reply)?.stream_seq;
+        let (stream, delivery) = self.stream()?;
+        Some((stream, self.link.stream_made(stream, MADE_STANDS)?, delivery.stream_seq))
+    }
+
+    /// The stream that delivered it, and the delivery.
+    fn stream(&self) -> Option<(&str, Delivery)> {
+        let (reply, delivery) = (self.reply.as_deref()?, self.delivery()?);
         // the tokens of `parse_ack_subject`: the stream is two before the counts
         let tokens: Vec<&str> = reply.strip_prefix("$JS.ACK.")?.split('.').collect();
-        let stream = tokens.get(if tokens.len() == 7 { 0 } else { 2 })?;
-        Some((stream, self.link.stream_made(stream)?, sequence))
+        Some((tokens.get(if tokens.len() == 7 { 0 } else { 2 })?, delivery))
+    }
+
+    /// What tells this message from every other, the same at each delivery of
+    /// it and for the replay of its dead letter. For one that has the id `id`
+    /// ([`Envelope::id`]), that id and when its stream was made: an emit's id
+    /// names the message that it came from by its sequence, and a stream that
+    /// is made again gives its sequences to other messages. For one without,
+    /// its stream, its sequence there and when it arrived, which are those of
+    /// the message that died when it is a replay. None for a message that no
+    /// consumer delivered, and for one with an id while the server does not
+    /// answer for its stream.
+    pub(crate) fn name(&self, id: Option<&str>) -> Option<String> {
+        let (stream, delivery) = self.stream()?;
+        match id {
+            Some(id) => {
+                let made = self.link.stream_made(stream, Duration::from_secs(1))?;
+                Some(format!("{id}@{}", made.div_euclid(1_000_000)))
+            }
+            None => Some(format!("{stream}:{}:{}", delivery.message(), delivery.received()?)),
+        }
     }
 
     /// The JetStream delivery behind this message, if it is one.
@@ -6758,6 +6784,59 @@ pub(crate) mod live {
         assert_eq!(got[0].header(envelope::MSG_ID), Some("dlq:T:1:0"));
         assert_eq!(got[1].envelope().id, None);
         assert!(got[0].envelope().headers.is_empty(), "the runtime's header is no header of the message");
+    }
+
+    // A system that is to take each message once knows it by this name.
+    #[test]
+    #[ignore]
+    fn a_message_has_one_name_at_each_delivery_and_for_its_replay_and_no_other_has_it() {
+        let server = Server::start();
+        let known = Envelope { id: Some("T:1:0:flow:f:00".into()), ..Envelope::default() };
+        // a stream made for each bus, its first message without an id, its
+        // second one with the same id each time
+        let made = || {
+            let js = connect_own(&server.url()).unwrap().jetstream();
+            js.add_stream(&StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+            js.create_pull_consumer("T", "r", &["t.in".to_string()], Duration::ZERO, None).unwrap();
+            js.publish("t.in", "bare").unwrap();
+            js.publish_carrying("t.in", "known", &known).unwrap();
+            js
+        };
+        // the names that the next `n` deliveries have, each message given back
+        let names = |js: &JetStream, n: usize| {
+            let puller = js.pull_durable("T", "r", Some("t.in")).unwrap();
+            let (mut seen, mut came) = (std::collections::BTreeSet::new(), Vec::new());
+            let start = Instant::now();
+            while came.len() < n && start.elapsed() < Duration::from_secs(10) {
+                for msg in puller.round().unwrap() {
+                    let delivery = msg.delivery().unwrap();
+                    seen.insert((String::from_utf8_lossy(&msg.data).into_owned(), msg.name(msg.envelope().id.as_deref()).unwrap()));
+                    came.push((String::from_utf8_lossy(&msg.data).into_owned(), delivery));
+                    msg.nak().unwrap();
+                }
+            }
+            assert!(came.len() >= n, "{came:?}");
+            (seen, came)
+        };
+        let js = made();
+        let (seen, came) = names(&js, 6);
+        assert_eq!(seen.len(), 2, "one name each, at three deliveries: {seen:?}");
+        assert!(seen.iter().any(|(data, name)| data == "known" && name.starts_with("T:1:0:flow:f:00@")), "{seen:?}");
+        // the replay of each, a new message
+        let trace = Carried("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01", None);
+        for (data, envelope) in [("bare", Envelope::default()), ("known", known.clone())] {
+            let (_, died) = came.iter().find(|(of, _)| of == data).unwrap();
+            let of = (Some(died.message()), died.received());
+            js.publish_replay_with("t.in", data, &trace, "u", of, &envelope, &format!("dlq:{data}")).unwrap();
+        }
+        let (again, came) = names(&js, 8);
+        assert!(came.iter().any(|(_, delivery)| delivery.stream_seq > 2), "{came:?}");
+        assert_eq!(again, seen);
+        // a stream made again gives the same sequences to other messages
+        js.delete_stream("T").unwrap();
+        let (others, _) = names(&made(), 2);
+        assert_eq!(others.len(), 2);
+        assert!(others.is_disjoint(&seen), "{others:?} {seen:?}");
     }
 
     #[test]
