@@ -44,6 +44,13 @@ is `0`, minor versions may carry breaking changes — they are called out here.
     a byte or a character that an encoding does not have, and a third part of
     `respond` outside an `api` flow.
   See [Texts that are not JSON](https://vejas.dev/docs/guides/files-and-documents.html).
+- **A flow reads and writes an XML** (ADR-0054). `read_xml(text, model)` gives
+  the document that the model makes of the text, and `write_xml(value, model)`
+  writes it, in the model's order. A key is an element's name, `"@id"` an
+  attribute, `"#text"` the element's own text, `[ … ]` what comes several times,
+  and `"@xmlns:s"` the address that a prefix stands for. A text that is no XML,
+  a document type and a document that contradicts the model are refused with
+  their line and their place in the model. There is no XSD, XPath nor XSLT.
 - **A flow reads and writes a CSV** (ADR-0054). `read_csv(text)` gives a list of
   documents, one a row, with every value a text. `read_csv(text, model)` gives
   the columns of the model, each a `string`, a `number`, an `integer` or a

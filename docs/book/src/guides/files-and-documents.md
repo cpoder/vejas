@@ -6,8 +6,8 @@ what they take. Nothing is guessed: the flow or the declaration says the
 encoding and the content type, and what cannot be sent as said is refused.
 
 A CSV is read and written by its columns, with `read_csv` and `write_csv`
-([below](#reading-a-csv)). There is no function that reads an XML by its
-structure: a flow works on the text, with `split`, `slice` and `replace`.
+([below](#reading-a-csv)). An XML is read and written by a model of it, with
+`read_xml` and `write_xml` ([below](#reading-an-xml)).
 
 ## What comes in
 
@@ -130,6 +130,111 @@ A field that begins with `=`, `+`, `-` or `@` is a formula for a spreadsheet.
 `write_csv` writes the text as it is. When a text comes from outside, do not put
 it at the start of a field that a person opens in a spreadsheet.
 
+## Reading an XML
+
+A shop sends an order as an XML. `read_xml` takes the text and a model: the
+parts of the document that the flow wants, each with its kind. As for a CSV,
+write the model in an UPPERCASE constant.
+
+```json
+{"unreadable": {"error": "not JSON", "text": "<?xml version=\"1.0\"?>\n<po:order xmlns:po=\"urn:example:orders\" id=\"A-1\">\n  <customer>Éléonore</customer>\n  <line><sku>TEA-250</sku><qty>2</qty><price currency=\"EUR\">4.50</price></line>\n  <line><sku>CUP-1</sku><qty>6</qty><price currency=\"EUR\">3.20</price></line>\n</po:order>\n", "base64": null}}
+```
+
+```vjs
+# flow: read_order_file
+source "vx.files.orders"
+
+ORDER = {order: {
+  "@id": "string",
+  customer: "string",
+  note: "string",
+  line: [{sku: "string", qty: "integer", price: {"@currency": "string", "#text": "number"}}]
+}}
+
+bytes = unreadable.base64 ?? base64(unreadable.text)
+order = read_xml(decode(bytes, "utf-8"), ORDER).order
+
+for line in order.line:
+  price = line.price
+  emit "vx.erp.order_line", {order: order["@id"], customer: order.customer, sku: line.sku, qty: line.qty, price: price["#text"], currency: price["@currency"]}
+end
+emit "vx.erp.order", {id: order["@id"], note: order.note, lines: len(order.line)}
+```
+
+```text
+emit vx.erp.order_line {"currency":"EUR","customer":"Éléonore","order":"A-1","price":4.5,"qty":2,"sku":"TEA-250"}
+emit vx.erp.order_line {"currency":"EUR","customer":"Éléonore","order":"A-1","price":3.2,"qty":6,"sku":"CUP-1"}
+emit vx.erp.order {"id":"A-1","lines":2,"note":null}
+```
+
+- **Keys.** A key is the name of an element. `"@id"` is an attribute, and
+  `"#text"` the element's own text, for one that has attributes or elements
+  beside it, like `price` above. `line: [{…}]` is what can come several times.
+- **Kinds.** They are those of a CSV: `"string"`, `"number"`, `"integer"` and
+  `"boolean"`, which is also `1` or `0` here. An element that is there and empty
+  is `""` for a string and null for the other kinds.
+- **What is missing.** A part that the document does not have is null, and a
+  list without items is `[]`. What the model does not name is passed over, and
+  must be XML all the same.
+- **Namespaces.** A name without a prefix is taken whatever its namespace, as
+  `order` takes `po:order` above. To ask for one namespace, say its address:
+  `"s:Envelope"` with `"@xmlns:s": "http://…"` in the same element or one above
+  is that element of that address, whatever prefix the sender chose.
+- **Nil.** An element with `xsi:nil="true"` is null.
+- **Several roots.** When a document can be one of several, the model says them
+  all, as in `{order: {…}, error: {…}}`: the ones that it is not are null.
+- **Encoding.** `read_xml` takes a text, so `decode` reads the bytes first. The
+  encoding that `<?xml … ?>` names is passed over.
+
+## Writing an XML
+
+The same model writes. `write_xml` takes a document and a model, and gives the
+text, with the elements in the order of the model.
+
+```json
+{"id": "A-1", "customer": "Éléonore & Zoë", "items": [{"sku": "TEA-250", "qty": 2, "price": 4.5}, {"sku": "CUP-1", "qty": 6, "price": 3.2}]}
+```
+
+```vjs
+# flow: send_order_xml
+source "vx.shop.checkouts"
+
+ORDER = {order: {
+  "@xmlns": "urn:example:orders",
+  "@id": "string",
+  customer: "string",
+  note: "string",
+  line: [{sku: "string", qty: "integer", price: {"@currency": "string", "#text": "number"}}]
+}}
+
+lines = []
+for item in items:
+  lines = lines + [{sku: item.sku, qty: item.qty, price: {"@currency": "EUR", "#text": item.price}}]
+end
+xml = write_xml({order: {"@id": id, customer: customer, note: note, line: lines}}, ORDER)
+
+emit "vx.erp.order_xml", xml
+emit "vx.bank.order_xml", encode(replace(xml, "UTF-8", "ISO-8859-1"), "iso-8859-1")
+```
+
+```text
+emit vx.erp.order_xml "<?xml version=\"1.0\" encoding=\"UTF-8\"?><order xmlns=\"urn:example:orders\" id=\"A-1\"><customer>Éléonore &amp; Zoë</customer><line><sku>TEA-250</sku><qty>2</qty><price currency=\"EUR\">4.5</price></line><line><sku>CUP-1</sku><qty>6</qty><price currency=\"EUR\">3.2</price></line></order>"
+emit vx.bank.order_xml "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iSVNPLTg4NTktMSI/PjxvcmRlciB4bWxucz0idXJuOmV4YW1wbGU6b3JkZXJzIiBpZD0iQS0xIj48Y3VzdG9tZXI+yWzpb25vcmUgJmFtcDsgWm/rPC9jdXN0b21lcj48bGluZT48c2t1PlRFQS0yNTA8L3NrdT48cXR5PjI8L3F0eT48cHJpY2UgY3VycmVuY3k9IkVVUiI+NC41PC9wcmljZT48L2xpbmU+PGxpbmU+PHNrdT5DVVAtMTwvc2t1PjxxdHk+NjwvcXR5PjxwcmljZSBjdXJyZW5jeT0iRVVSIj4zLjI8L3ByaWNlPjwvbGluZT48L29yZGVyPg=="
+```
+
+A null or a missing part is left out, its element too, and so is a null in a
+list: `note` above is nowhere. `"@xmlns"` and `"@xmlns:…"` are the only keys of
+a model that hold a value, the address of a namespace, and `write_xml` writes it
+on the element.
+
+The text says UTF-8. For another encoding, change what it says before `encode`,
+as the second emit does, and post it with `BODY = "base64"`, as
+[below](#writing-bytes-in-an-encoding).
+
+`write_xml` refuses what would be lost or read back otherwise: a key that the
+model does not have, a value that its kind would not read back, a list where the
+model says one element, and one element where it says a list.
+
 ## Writing bytes in an encoding
 
 `encode` takes a text and an encoding, and gives the base64 of its bytes. This
@@ -192,10 +297,14 @@ the ERP answers an XML in ISO-8859-1, and the caller gets a CSV:
 # flow: invoice_csv
 api "GET /invoices/{id}/csv"
 
-o = invoke get_invoice(id: id)
-customer = split(split(o.body, "<customer>")[1], "</customer>")[0]
+INVOICE = {invoice: {customer: "string"}}
+ROW = {id: "string", customer: "string"}
 
-respond 200, f"id;customer\r\n{id};{customer}\r\n", {type: "text/csv"}
+o = invoke get_invoice(id: id)
+customer = read_xml(o.body, INVOICE).invoice.customer
+
+rows = [{id: id, customer: customer}]
+respond 200, write_csv(rows, ROW, {separator: ";"}), {type: "text/csv"}
 ```
 
 The caller gets status 200, `Content-Type: text/csv; charset=utf-8` and the
@@ -229,9 +338,22 @@ route writes are in [its description](expose-an-api.md).
 | a key of a row that the model does not have | ``write_csv: row 1 has `amuont`, and the model does not`` |
 | a value that its column would not read back | ``write_csv: row 1, column `qty`: "12,50" is not a number`` |
 | a row that is no document | `write_csv: row 1 is a text of 1 character, not a document` |
-| a model or options that are not written in the flow, a kind that is none, a model that holds a document or a list | the file does not load, and the error says which |
+| a text that is no XML | ``read_xml: line 1: </`custome`> closes `customer` `` |
+| a `&` that begins no reference | ``read_xml: line 1: `&` alone: in a text it is written `&amp;` `` |
+| an attribute written twice | ``read_xml: line 1: the attribute `id` is written twice`` |
+| a document type (`<!DOCTYPE`) | `read_xml: line 1: a document type is not read` |
+| a root that the model does not have | ``read_xml: line 1: the root is `invoice`, and the model holds `order` `` |
+| an element that comes twice, where the model says one | ``read_xml: line 3, `order.customer`: it comes twice, and the model holds it once: write customer: [ … ]`` |
+| a value that is not of its kind | ``read_xml: line 2, `order.line.qty`: "2,5" is not a whole number`` |
+| a key that the model does not have | ``write_xml: `order.line`, item 2, has `skuu`, and the model does not`` |
+| a list where the model says one element | ``write_xml: `order.customer` is no list in the model, and this is one: write customer: [ … ]`` |
+| a model or options that are not written in the flow, a kind that is none, a model of a CSV that holds a document or a list, a model of an XML with a name that XML does not have or a prefix that no key declares | the file does not load, and the error says which |
 
-An error of a run also begins with the line of the flow, such as `line 7: `.
+An error of a run also begins with the line of the flow, such as `line 7: `. The
+line that `read_xml` and `read_csv` name is the line of the text that they read.
+
+For an XML there is no XSD, no XPath and no XSLT. The order between elements of
+different names is not kept: each name has its key in the model.
 
 The encodings are `utf-8`, `us-ascii`, `iso-8859-1`, `iso-8859-15`,
 `windows-1252`, `utf-16le`, `utf-16be` and `utf-16`, which is read by its byte
