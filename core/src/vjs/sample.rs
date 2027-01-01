@@ -134,6 +134,15 @@ pub(super) struct Clash {
 }
 
 impl Clash {
+    fn two_addresses(prefix: &str) -> Clash {
+        let what = match prefix {
+            "" => "the default namespace".to_string(),
+            prefix => format!("the prefix `{prefix}`"),
+        };
+        let why = format!("{what} is declared with two addresses: that model is written by hand");
+        Clash { keys: Vec::new(), why }
+    }
+
     fn under(mut self, key: &str) -> Clash {
         self.keys.push(key.into());
         self
@@ -204,14 +213,7 @@ impl Learnt {
         for declaration in other.declarations {
             match self.declarations.iter().find(|mine| mine.prefix == declaration.prefix) {
                 Some(mine) if mine.address == declaration.address => {}
-                Some(_) => {
-                    let what = match declaration.prefix.as_str() {
-                        "" => "the default namespace".to_string(),
-                        prefix => format!("the prefix `{prefix}`"),
-                    };
-                    let why = format!("{what} is declared with two addresses: that model is written by hand");
-                    return Err(Clash { keys: Vec::new(), why });
-                }
+                Some(_) => return Err(Clash::two_addresses(&declaration.prefix)),
                 None => self.declarations.push(declaration),
             }
         }
@@ -222,6 +224,32 @@ impl Learnt {
         }
         for part in other.parts {
             self.put(part.id, &part.key, part.element, false)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the model says each name under it in the namespace that the
+    /// sample has it in: what one occurrence of an element declares is in
+    /// force, in the model, for all of them.
+    fn agrees(&self, key: &str, above: &[(&str, &str)]) -> Result<(), Clash> {
+        let here = self.declarations.iter().map(|d| (d.prefix.as_str(), d.address.as_str()));
+        let scope: Vec<(&str, &str)> = above.iter().copied().chain(here).collect();
+        let stands = |key: &str, address: &str| {
+            let prefix = key.trim_start_matches('@').split_once(':').map_or("", |(prefix, _)| prefix);
+            let said = scope.iter().rev().find(|(declared, _)| *declared == prefix).map_or("", |(_, said)| said);
+            match prefix == "xml" || said == address {
+                true => Ok(()),
+                false => Err(Clash::two_addresses(prefix)),
+            }
+        };
+        stands(key, &self.address)?;
+        for part in &self.parts {
+            let agrees = match (&part.element, &part.id.address) {
+                (Some((element, _)), _) => element.agrees(&part.key, &scope),
+                (None, Some(address)) => stands(&part.key, address),
+                (None, None) => Ok(()),
+            };
+            agrees.map_err(|clash| clash.under(&part.key))?;
         }
         Ok(())
     }
@@ -271,6 +299,7 @@ impl Learnt {
 
 fn of_xml(text: &str) -> Result<Drawn, String> {
     let top = xml::learn(text)?;
+    top.agrees("", &[]).map_err(|clash| format!("`{}`: {}", clash.path(), clash.why))?;
     let model = format!("MODEL = {}\n", top.written(0));
     prove(&model, "read_xml(event.text, MODEL)", text)?;
     let mut once = Vec::new();
@@ -291,11 +320,10 @@ fn of_xml(text: &str) -> Result<Drawn, String> {
 
 // ──────────────────────────────── a CSV ─────────────────────────────────
 
-/// The one of `,` `;` tab `|` that comes most often in the first line outside
-/// quotes, the comma when none comes.
-fn separator_of(text: &str) -> char {
-    const SEPARATORS: [char; 4] = [',', ';', '\t', '|'];
-    let mut counts = [0usize; 4];
+/// Those of `,` `;` tab `|` that come in the first line outside quotes, the
+/// most frequent first; the comma when none comes.
+fn separators_of(text: &str) -> Vec<char> {
+    let mut counts = [(',', 0usize), (';', 0), ('\t', 0), ('|', 0)];
     let (mut quoted, mut starts) = (false, true);
     for c in text.trim_start_matches(MARK).trim_start_matches(['\r', '\n']).chars() {
         // a quote opens only where a field begins; a doubled one closes and
@@ -308,18 +336,34 @@ fn separator_of(text: &str) -> char {
         if !quoted && c == '\n' {
             break;
         }
-        let found = SEPARATORS.iter().position(|s| *s == c).filter(|_| !quoted);
-        if let Some(at) = found {
-            counts[at] += 1;
-        }
+        let found = counts.iter_mut().find(|(separator, _)| *separator == c && !quoted);
         starts = found.is_some();
+        if let Some((_, count)) = found {
+            *count += 1;
+        }
     }
-    let most = (0..4).rev().max_by_key(|at| counts[*at]).unwrap_or(0);
-    SEPARATORS[most]
+    counts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    let found: Vec<char> = counts.iter().filter(|(_, count)| *count > 0).map(|(separator, _)| *separator).collect();
+    match found.is_empty() {
+        true => vec![','],
+        false => found,
+    }
 }
 
+/// The name of a column can hold one that is not the separator: it is the
+/// first with which the sample is read.
 fn of_csv(text: &str) -> Result<Drawn, String> {
-    let separator = separator_of(text);
+    let mut refused = None;
+    for separator in separators_of(text) {
+        match of_csv_by(text, separator) {
+            Ok(drawn) => return Ok(drawn),
+            Err(why) => refused = refused.or(Some(why)),
+        }
+    }
+    Err(refused.unwrap_or_default())
+}
+
+fn of_csv_by(text: &str, separator: char) -> Result<Drawn, String> {
     let Some(names) = csv::names(text, separator)? else { return Err("the file is empty".into()) };
     let columns: Vec<String> = names.iter().map(|name| format!("{}: {STRING}", key(name))).collect();
     let model = format!("MODEL = {}\n", lines(&columns, 0));

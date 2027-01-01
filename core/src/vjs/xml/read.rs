@@ -812,6 +812,10 @@ impl<'t, 'm> Reader<'t, 'm, '_> {
                 "" => Cow::Borrowed(""),
                 prefix => self.address(prefix, attribute.at)?,
             };
+            // `xsi:nil` says that the element is null, and is no value of it
+            if address == XSI_NS && local == "nil" {
+                continue;
+            }
             let Some(part) = parts.find(&parts.attributes, &address, local) else { continue };
             let plain = prefix.is_empty();
             match &mut taken[part] {

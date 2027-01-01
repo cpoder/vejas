@@ -115,6 +115,8 @@ fn what_each_csv_sample_gives() {
         // what stands between quotes counts for no separator
         ("\"a;b;c\",end,\"x \"\"y\"\"\"\n", "MODEL = {\n  \"a;b;c\": \"string\",\n  end: \"string\",\n  \"x \\\"y\\\"\": \"string\"\n}\n", once(&[])),
         ("5\";b;c\n", "MODEL = {\n  \"5\\\"\": \"string\",\n  b: \"string\",\n  c: \"string\"\n}\n", call("\";\"")),
+        // nor does one that the lines after it do not have
+        ("name, first name;city\nAda;Paris\n", "MODEL = {\n  \"name, first name\": \"string\",\n  city: \"string\"\n}\n", call("\";\"")),
         ("\"a;b\"\nx\n", "MODEL = {\n  \"a;b\": \"string\"\n}\n", call("\",\"")),
         ("password,\"a\nb\\{c}\",\n", "MODEL = {\n  password: \"string\",\n  \"a\\nb\\\\{c}\": \"string\",\n  \"\": \"string\"\n}\n", once(&[])),
     ] {
@@ -160,8 +162,22 @@ fn what_is_refused() {
             "<r><a><b/></a>\n<a xmlns='u'><b xmlns=''/></a></r>",
             "line 2, `r.a`: one name stands for two namespaces: that model is written by hand",
         ),
+        // what one occurrence declares would stand for the others in the model
+        (
+            "<r xmlns:p='u'><q:a xmlns:q='w' xmlns:p='v'><b/></q:a><q:a xmlns:q='w'><p:c/></q:a></r>",
+            "`r.q:a.p:c`: the prefix `p` is declared with two addresses: that model is written by hand",
+        ),
+        (
+            "<r xmlns:p='u'><a xmlns:p='v'><b/></a><a p:i='1'/></r>",
+            "`r.a.@p:i`: the prefix `p` is declared with two addresses: that model is written by hand",
+        ),
+        (
+            "<r><p:a xmlns:p='w' xmlns='u'><p:c/></p:a><p:a xmlns:p='w'><b/></p:a></r>",
+            "`r.p:a.b`: the default namespace is declared with two addresses: that model is written by hand",
+        ),
         (&deep, "line 1: the elements nest more than 64 deep, which the model of a flow cannot"),
         ("id,id\n", "line 1: the column `id` comes twice"),
+        ("a,b;c\n1\n", "a flow cannot read this sample with its model: read_csv: line 2 has 1 field, and line 1 has 2"),
         ("a,b\n1,2\n3\n", "a flow cannot read this sample with its model: read_csv: line 3 has 1 field, and line 1 has 2"),
     ] {
         assert_eq!(refused(sample.as_bytes(), None), why, "{:.80}", sample);
