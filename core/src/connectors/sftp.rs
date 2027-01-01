@@ -402,7 +402,16 @@ impl Folder for Sftp {
             };
             // it may have been taken since
             let id = session.ask(Ask::Lstat(&new.path))?;
-            Err(if session.look(id, to.1)?.is_some() { io::ErrorKind::AlreadyExists.into() } else { refused })
+            if session.look(id, to.1)?.is_some() {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            if !session.posix_rename {
+                return Err(refused);
+            }
+            // a server that makes a link of the new name refuses it on a file of
+            // another user, which the folder may well let move
+            let id = session.ask(Ask::PosixRename(&from.path, &new.path))?;
+            session.done(id)
         })
     }
 

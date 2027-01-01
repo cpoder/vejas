@@ -34,6 +34,8 @@ const TO_SAY: Duration = Duration::from_millis(500);
 const TO_END: Duration = Duration::from_secs(1);
 /// What is kept of a program's errors.
 const SAID: usize = 4 << 10;
+/// The most requests that wait for an answer, wanted or not.
+const UNANSWERED: usize = 1000;
 /// The bytes of one read and of one write, unless the server takes fewer.
 const PART: u32 = 32 << 10;
 
@@ -224,6 +226,9 @@ impl Session {
 
     /// Makes a request, whose answer is asked for by the id it gives.
     pub(super) fn ask(&mut self, ask: Ask) -> io::Result<u32> {
+        if self.waits.len() >= UNANSWERED {
+            return Err(self.end(lost("the server leaves requests without an answer")));
+        }
         let id = self.next;
         self.next = self.next.wrapping_add(1);
         let most = if let Ask::Read { most, .. } = ask { most } else { 0 };

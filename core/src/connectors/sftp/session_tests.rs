@@ -243,6 +243,22 @@ fn a_program_says_why_there_is_no_session() {
     assert!(kind == ErrorKind::NotConnected && text.contains("cannot be started: No such file"), "{text}");
 }
 
+/// Each request that is made has its place until its answer comes.
+#[test]
+fn a_server_that_leaves_answers_out_is_left() {
+    let program = greeted(&[], |kind, id, _| Ok(if kind == 4 { vec![] } else { Said::status(id, 0, "").packet() }));
+    let mut session = start(program, 5000).unwrap();
+    let mut each = (0..5000).map(|at| {
+        session.let_go(b"f");
+        let id = session.ask(read(at))?;
+        session.done(id)?;
+        session.forget();
+        Ok(())
+    });
+    let (kind, text) = why(each.find(io::Result::is_err).expect("an end"));
+    assert_eq!((kind, text.as_str()), (ErrorKind::ConnectionAborted, "the server leaves requests without an answer"));
+}
+
 /// A warning that came before the first answer is not why the session ends.
 #[test]
 fn what_was_said_before_it_opened_is_not_why_it_ends() {

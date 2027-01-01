@@ -259,6 +259,29 @@ fn a_rename_replaces_or_not_as_it_is_asked() {
     assert_eq!(why(new(&folder)).0, ErrorKind::AlreadyExists);
 }
 
+/// A server that gives a file its new name by a link refuses it on a file of
+/// another user, which the folder lets move.
+#[test]
+fn a_file_of_another_user_is_moved() {
+    for (extensions, asked_, moved) in [
+        (ALL, &[(7, "/in/x"), (18, "/in/a"), (7, "/in/x"), (200, "posix-rename@openssh.com")][..], true),
+        (&[], &[(7, "/in/x"), (18, "/in/a"), (7, "/in/x")], false),
+    ] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let theirs = seen.clone();
+        let (folder, _) = folder("/in", 5000, move |_| {
+            let theirs = theirs.clone();
+            greeted(extensions, move |kind, id, mut fields| {
+                theirs.lock().unwrap().push((kind, Fields(fields.0).text()));
+                Ok(if kind == 18 { Said::status(id, 3, "Permission denied") } else { answer(kind, id, &mut fields) }.packet())
+            })
+        });
+        let done = folder.rename_new(At::top("a"), At::top("x"));
+        assert_eq!(*seen.lock().unwrap(), asked(asked_));
+        assert_eq!(done.map_err(|e| e.kind()), if moved { Ok(()) } else { Err(ErrorKind::PermissionDenied) });
+    }
+}
+
 #[test]
 fn a_listing_without_an_end_is_left() {
     let (folder, sessions) = folder("/in", 5000, |_| {
