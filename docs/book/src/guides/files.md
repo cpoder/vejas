@@ -98,6 +98,18 @@ writes `a.pdf` again before the first one was taken removes `a.pdf.done` first,
 so that no half file is taken. `READY` and `SETTLE_SECS` do not go together: a
 connector that sets both is refused.
 
+A file can stay in the folder because its second file never comes, or because it
+changes each time it is looked at. Once it has waited for ten minutes and for
+three turns, `file-poll` says so in the log and as a failure of the connector,
+once as long as the file waits without a break:
+
+```text
+"a.pdf" has waited for 10 minutes: its ready file "a.pdf.done" is not there
+```
+
+Files that reach this in the same turn share one line for each reason, which
+names two of them. A restart begins the count anew.
+
 With a second file, the connector for PDF documents reads:
 
 ```

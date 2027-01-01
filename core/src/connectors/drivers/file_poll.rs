@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use vejas_connector::envelope::Envelope;
@@ -24,6 +24,9 @@ use crate::connectors::{Config, Ctx, Driver};
 const DELETE: &str = "delete";
 /// `SETTLE_SECS` when it is not written, which its row says too.
 const SETTLE_SECS: u64 = 10;
+/// A file is said to wait once it has for this long and for this many turns.
+const WAITS: Duration = Duration::from_secs(600);
+const WAITS_TURNS: u32 = 3;
 
 pub(super) struct FilePoll;
 static FILE_POLL: &[Setting] = &[
@@ -123,6 +126,20 @@ fn folders(after: &str, failed: &str) -> Result<(Option<String>, String), String
     Ok((after, inner("FAILED", failed)?))
 }
 
+/// Why a turn leaves a file that the pattern takes where it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Why {
+    NoReady,
+    Changes,
+}
+
+/// Since when a file waits, and for how many turns.
+struct Wait {
+    since: Instant,
+    turns: u32,
+    said: bool,
+}
+
 struct Settings {
     folder: Box<dyn Folder>,
     /// The folder's path, as it is said and kept.
@@ -206,20 +223,66 @@ impl Settings {
 
     /// The files that are whole: those with a ready file, or those that did
     /// not change for `SETTLE_SECS`, which `wait` lets pass (false: the unit
-    /// is to stop).
-    fn whole_files(&self, wait: impl FnOnce(Duration) -> bool) -> Result<Vec<Found>, String> {
+    /// is to stop). Beside them, the files that wait, and why.
+    fn whole_files(&self, wait: impl FnOnce(Duration) -> bool) -> Result<(Vec<Found>, Vec<(OsString, Why)>), String> {
         let mut files = self.files()?;
+        let mut waiting = Vec::new();
+        let mut keep = |files: &mut Vec<Found>, why: Why, whole: &dyn Fn(&Found) -> bool| {
+            files.retain(|found| {
+                let whole = whole(found);
+                if !whole {
+                    waiting.push((found.file.name.clone(), why));
+                }
+                whole
+            });
+        };
         if self.ready.is_some() {
-            files.retain(|found| found.ready.is_some());
+            keep(&mut files, Why::NoReady, &|found| found.ready.is_some());
         } else if !self.settle.is_zero() && !files.is_empty() {
             if !wait(self.settle) {
-                return Ok(Vec::new());
+                return Ok(Default::default());
             }
             let before: HashMap<OsString, Seen> = files.into_iter().map(|Found { file, .. }| (file.name, file.seen)).collect();
             files = self.files()?;
-            files.retain(|Found { file, .. }| before.get(&file.name).is_some_and(|seen| seen.same(&file.seen)));
+            keep(&mut files, Why::Changes, &|Found { file, .. }| before.get(&file.name).is_some_and(|seen| seen.same(&file.seen)));
         }
-        Ok(files)
+        Ok((files, waiting))
+    }
+
+    /// Count a turn for the files that wait, `waits` being what was counted
+    /// before: a file that does not wait in this turn is forgotten. The lines
+    /// to say of those that have now waited long enough, one for each reason.
+    fn overdue(&self, waits: &mut HashMap<OsString, Wait>, waiting: &[(OsString, Why)], now: Instant) -> Vec<String> {
+        let mut former = std::mem::take(waits);
+        let mut due = Vec::new();
+        for (name, why) in waiting {
+            let mut wait = former.remove(name).unwrap_or(Wait { since: now, turns: 0, said: false });
+            wait.turns = wait.turns.saturating_add(1);
+            let waited = now.duration_since(wait.since);
+            if !wait.said && wait.turns >= WAITS_TURNS && waited >= WAITS {
+                wait.said = true;
+                due.push((name, *why, waited));
+            }
+            waits.insert(name.clone(), wait);
+        }
+        let line = |why: Why| {
+            let files: Vec<_> = due.iter().filter(|(_, its, _)| *its == why).collect();
+            let first = files.first()?.0;
+            let why = match &self.ready {
+                Some(ready) if why == Why::NoReady => format!("its ready file {:?} is not there", ready.of_file(first)),
+                _ => "it changes each time it is looked at".into(),
+            };
+            // what each of them has waited at least
+            let minutes = files.iter().map(|(_, _, waited)| waited.as_secs() / 60).min()?;
+            Some(match files[..] {
+                [_] => format!("{first:?} has waited for {minutes} minutes: {why}"),
+                _ => {
+                    let names: Vec<String> = files.iter().take(2).map(|(name, ..)| format!("{name:?}")).collect();
+                    format!("{} files have waited for {minutes} minutes, as {}: {why}", files.len(), names.join(", "))
+                }
+            })
+        };
+        [Why::NoReady, Why::Changes].into_iter().filter_map(line).collect()
     }
 
     /// Whether the file and its ready file can be put away, for what the folder
@@ -457,6 +520,10 @@ struct Poll<'a> {
     key: String,
     /// The take that the key holds is over.
     over: bool,
+    /// The files that wait in the turn under way.
+    waiting: Vec<(OsString, Why)>,
+    /// What was counted of them, which a restart begins anew.
+    waits: HashMap<OsString, Wait>,
 }
 
 impl<'a> Poll<'a> {
@@ -469,6 +536,8 @@ impl<'a> Poll<'a> {
             kept: None,
             key: format!("file.{}", key_token(&ctx.place)),
             over: false,
+            waiting: Vec::new(),
+            waits: HashMap::new(),
         })
     }
 
@@ -589,7 +658,10 @@ impl<'a> Poll<'a> {
                 self.failed(format!("{name:?} goes to {:?}: {why}", self.settings.failed));
                 Some(why)
             }
-            Ok(Taken::Changed) => return Ok(true),
+            Ok(Taken::Changed) => {
+                self.waiting.push((found.file.name, Why::Changes));
+                return Ok(true);
+            }
             Ok(Taken::Stopped) => return Ok(false),
             Err(why) => {
                 // this one alone: the others may be taken
@@ -626,12 +698,21 @@ impl<'a> Poll<'a> {
         self.settings.cannot_move()?;
         self.finish()?;
         let ctx = self.ctx;
-        for found in self.settings.whole_files(|settle| ctx.pause(settle))? {
+        let (whole, waiting) = self.settings.whole_files(|settle| ctx.pause(settle))?;
+        self.waiting = waiting;
+        for found in whole {
             if !self.ctx.alive() || !self.take(found)? {
                 return Ok(false);
             }
         }
-        Ok(self.ctx.alive())
+        // a turn that the unit's stop cut says nothing and counts nothing
+        if !self.ctx.alive() {
+            return Ok(false);
+        }
+        for line in self.settings.overdue(&mut self.waits, &self.waiting, Instant::now()) {
+            self.failed(line);
+        }
+        Ok(true)
     }
 }
 
@@ -682,7 +763,6 @@ pub(super) mod tests {
     use std::process::Child;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::Instant;
 
     use vejas_connector::{Host, HopEvent};
 
@@ -790,7 +870,7 @@ pub(super) mod tests {
         folder.write("done-writing", "1");
         folder.write("still-writing", "1");
         let settle = settings(&folder, json!({"SETTLE_SECS": 5}));
-        let files = settle
+        let (files, mut waiting) = settle
             .whole_files(|waited| {
                 assert_eq!(waited, Duration::from_secs(5));
                 let mut file = std::fs::OpenOptions::new().append(true).open(folder.0.join("still-writing")).unwrap();
@@ -800,15 +880,19 @@ pub(super) mod tests {
             })
             .unwrap();
         assert_eq!(names(&files), ["done-writing"]);
+        // the one written to and the one that came since wait
+        waiting.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(waiting, [("late".into(), Why::Changes), ("still-writing".into(), Why::Changes)]);
         // the time alone says that it was written to
-        let files = settle.whole_files(|_| { written_at(&folder, "done-writing", 7); true }).unwrap();
+        let (files, _) = settle.whole_files(|_| { written_at(&folder, "done-writing", 7); true }).unwrap();
         assert!(!names(&files).contains(&"done-writing"), "{:?}", names(&files));
         // another file of the same size and the same time has its own wait
-        let files = settle.whole_files(|_| { folder.again("late", "2", false); true }).unwrap();
+        let (files, _) = settle.whole_files(|_| { folder.again("late", "2", false); true }).unwrap();
         assert_eq!(names(&files), ["done-writing", "still-writing"]);
-        assert!(settle.whole_files(|_| false).unwrap().is_empty());
+        let (files, waiting) = settle.whole_files(|_| false).unwrap();
+        assert!(files.is_empty() && waiting.is_empty());
         let at_once = settings(&folder, json!({"SETTLE_SECS": 0}));
-        assert_eq!(at_once.whole_files(|_| panic!("no wait")).unwrap().len(), 3);
+        assert_eq!(at_once.whole_files(|_| panic!("no wait")).unwrap().0.len(), 3);
     }
 
     #[test]
@@ -819,13 +903,75 @@ pub(super) mod tests {
         }
         let ready = settings(&folder, json!({"READY": "{name}.done", "PATTERN": "*"}));
         // a name of that form is never a file, whatever else is there
-        let files = ready.whole_files(|_| panic!("no wait")).unwrap();
+        let (files, waiting) = ready.whole_files(|_| panic!("no wait")).unwrap();
         assert_eq!(names(&files), ["a"]);
+        assert_eq!(waiting, [("b".into(), Why::NoReady)]);
         assert_eq!(files[0].ready.as_ref().unwrap().name, "a.done");
         assert!(Ready::of("ok-{name}").is_ok());
         for written in ["{name}", "done", "{name}.{name}", "x/{name}"] {
             assert!(Ready::of(written).unwrap_err().contains("{name}"), "{written}");
         }
+    }
+
+    fn waiting(why: Why, names: &[&str]) -> Vec<(OsString, Why)> {
+        names.iter().map(|name| (name.into(), why)).collect()
+    }
+
+    #[test]
+    fn a_file_that_has_waited_long_is_said_once() {
+        let folder = Temp::new();
+        let settings = settings(&folder, json!({"READY": "{name}.ok"}));
+        let (start, minutes) = (Instant::now(), |n: u64| Duration::from_secs(60 * n));
+        let (mut waits, a) = (HashMap::new(), waiting(Why::NoReady, &["a"]));
+        let mut turn = |files: &[(OsString, Why)], at: Duration| settings.overdue(&mut waits, files, start + at);
+        let line = |minutes: u64| vec![format!("\"a\" has waited for {minutes} minutes: its ready file \"a.ok\" is not there")];
+        let nothing = Vec::<String>::new();
+        // ten minutes, and two turns
+        assert_eq!(turn(&a, minutes(0)), nothing);
+        assert_eq!(turn(&a, minutes(10)), nothing);
+        assert_eq!(turn(&a, minutes(10)), line(10));
+        assert_eq!(turn(&a, minutes(30)), nothing);
+        // it left or was taken, and one of its name is there again
+        assert_eq!(turn(&[], minutes(31)), nothing);
+        assert_eq!(turn(&a, minutes(32)), nothing);
+        assert_eq!(turn(&a, minutes(33)), nothing);
+        // three turns, and not yet ten minutes
+        assert_eq!(turn(&a, minutes(42) - Duration::from_secs(1)), nothing);
+        // the time said is what it has waited
+        assert_eq!(turn(&a, minutes(57)), line(25));
+    }
+
+    #[test]
+    fn many_files_that_wait_make_one_line_for_each_reason() {
+        let folder = Temp::new();
+        let settings = settings(&folder, json!({"READY": "ok-{name}"}));
+        let (start, later) = (Instant::now(), Duration::from_secs(660));
+        let mut waits = HashMap::new();
+        let mut files = waiting(Why::NoReady, &["b"]);
+        assert!(settings.overdue(&mut waits, &files, start).is_empty());
+        files.extend(waiting(Why::NoReady, &["a", "c"]));
+        files.extend(waiting(Why::Changes, &["d"]));
+        assert!(settings.overdue(&mut waits, &files, start + Duration::from_secs(60)).is_empty());
+        assert!(settings.overdue(&mut waits, &files[1..], start + later).is_empty());
+        // `b` was away for a turn, and the others have their three
+        assert_eq!(
+            settings.overdue(&mut waits, &files, start + later),
+            [
+                "2 files have waited for 10 minutes, as \"a\", \"c\": its ready file \"ok-a\" is not there",
+                "\"d\" has waited for 10 minutes: it changes each time it is looked at",
+            ]
+        );
+        let mut waits = HashMap::new();
+        let files = waiting(Why::Changes, &["a", "b", "c"]);
+        // `a` has waited longer than the others: the time said is true of all
+        let after = |secs: u64| start + Duration::from_secs(secs);
+        assert!(settings.overdue(&mut waits, &files[..1], start).is_empty());
+        assert!(settings.overdue(&mut waits, &files, after(60)).is_empty());
+        assert!(settings.overdue(&mut waits, &files, after(120)).is_empty());
+        assert_eq!(
+            settings.overdue(&mut waits, &files, after(960)),
+            ["3 files have waited for 15 minutes, as \"a\", \"b\": it changes each time it is looked at"]
+        );
     }
 
     /// Put away the file `a` as it is listed now, and all that is said.
@@ -1427,7 +1573,7 @@ pub(super) mod tests {
             server.stop();
             std::thread::scope(|scope| {
                 let turn = scope.spawn(|| {
-                    let found = poll.settings.whole_files(|_| true).unwrap().remove(0);
+                    let found = poll.settings.whole_files(|_| true).unwrap().0.remove(0);
                     poll.take(found).unwrap()
                 });
                 std::thread::sleep(Duration::from_millis(300));
@@ -1569,6 +1715,73 @@ pub(super) mod tests {
             folder.names() == ["done"]
         }));
         assert_eq!(server.published().len(), 1);
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_file_that_waits_is_said_among_the_errors_of_its_unit() {
+        let (server, base) = (Server::start(), Temp::new());
+        let folder = Arc::new(Temp(base.0.join("in")));
+        std::fs::create_dir(&folder.0).unwrap();
+        for name in ["alone", "busy", "busy.done", "theirs", "theirs.done", "taken"] {
+            folder.write(name, "x");
+        }
+        // the oldest: its turn comes before that of `busy`
+        written_at(&folder, "theirs", 1);
+        let (ctx, hops) = source(&server, &folder, json!({"READY": "{name}.done"}));
+        let mut poll = Poll::open(&ctx).unwrap();
+        // one changes at each read, and the take of another fails
+        let (theirs, running) = (folder.clone(), ctx.running.clone());
+        let stops = Arc::new(AtomicBool::new(false));
+        let stop = stops.clone();
+        poll.settings.folder = Box::new(Meddled(folder.0.clone(), move |operation: &str, name: &OsStr| match operation {
+            "open" if name == "busy" => {
+                changed(&theirs, "busy", OTHER_OVER);
+                if stop.load(Ordering::SeqCst) {
+                    running.store(false, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+            "owner_moves" if name == "theirs" => Err(io::Error::from_raw_os_error(libc::EPERM)),
+            _ => Ok(()),
+        }));
+        let said = |hops: &Hops| {
+            let mut errors = hops.errors();
+            errors.retain(|error| error.contains("waited"));
+            errors
+        };
+        let counted = |poll: &Poll| {
+            let mut counted: Vec<_> = poll.waits.iter().map(|(name, wait)| (name.clone(), wait.turns)).collect();
+            counted.sort();
+            counted
+        };
+        assert!(poll.turn());
+        folder.write("taken.done", "");
+        assert!(poll.turn());
+        let two = [("alone".into(), 2), ("busy".into(), 2)];
+        assert_eq!((counted(&poll), said(&hops)), (two.to_vec(), vec![]), "{:?}", hops.errors());
+        for wait in poll.waits.values_mut() {
+            wait.since -= WAITS;
+        }
+        // a turn that cannot list, and one that the stop cuts
+        std::fs::rename(&folder.0, base.0.join("away")).unwrap();
+        assert!(poll.turn());
+        std::fs::rename(base.0.join("away"), &folder.0).unwrap();
+        // the stop comes as the last file is read
+        stops.store(true, Ordering::SeqCst);
+        assert!(!poll.turn());
+        stops.store(false, Ordering::SeqCst);
+        ctx.running.store(true, Ordering::SeqCst);
+        assert_eq!((counted(&poll), said(&hops)), (two.to_vec(), vec![]), "{:?}", hops.errors());
+        assert!(poll.turn());
+        assert_eq!(
+            said(&hops),
+            [
+                "\"alone\" has waited for 10 minutes: its ready file \"alone.done\" is not there",
+                "\"busy\" has waited for 10 minutes: it changes each time it is looked at",
+            ]
+        );
+        assert_eq!(done(&folder), ["taken"]);
     }
 
     #[test]
