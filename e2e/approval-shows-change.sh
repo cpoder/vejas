@@ -20,6 +20,10 @@
 #     nothing; "show" keeps the cards where they stood, the changes before
 #     the dead letters, and adds the new ones after them all, then the
 #     changes decided recently; a card shows its id;
+#   - the card of an action (ADR-0045, node): what approving does marked where
+#     a letter looks like another, the folds and `Show all of it`, the
+#     confirmation, the time left by the runtime's clock, the sentence of each
+#     outcome, what failed unseen, and a locked queue;
 #   - an approval without the SHA-256 is refused and the proposal stays
 #     pending; one with another SHA-256 is refused, and the proposal expires,
 #     audited, with nothing written;
@@ -328,7 +332,7 @@ const changed = panel.changeHtml([
   [' ', [`SEEN = "${cyrA}"`]],
 ]);
 // an action's text names its tool, and its card shows no evidence
-const action = {id: 'p-1', kind: 'action', tool: 'close_ticket', payload: {file: 'flows/a.vjs'},
+const action = {id: 'p-1', kind: 'action', tool: 'close_ticket', status: 'pending', payload: {file: 'flows/a.vjs'},
   change: {lines: [['@', ['calls crm, with']], [' ', ['é']]]}};
 action.change.sha256 = require('crypto').createHash('sha256').update('action close_ticket\n@calls crm, with\n é').digest('hex');
 const actionCard = panel.proposalCard(action);
@@ -368,7 +372,7 @@ process.stdout.write(JSON.stringify({
   click_key: panel.clickActs(0, now, [0, 0]),
   delta,
   action_read: approveSha(actionCard) === action.change.sha256 && !approveOff(actionCard)
-    && actionCard.includes('A call of the tool <code>close_ticket</code>') && !actionCard.includes('blind change'),
+    && actionCard.includes('class="act-tool">close_ticket</code>') && !actionCard.includes('blind change'),
 }));
 JS
 if node "$S/run.js" "$S/review.js" "$S/p.json" "$S/masked.json" > "$S/node.json" 2> "$S/node.err"; then
@@ -537,6 +541,228 @@ PY
   done < "$S/page.out"
 else
   ko "node could not run the review page's code: $(head -c 300 "$S/page.err")"
+fi
+
+echo "── the panel's own script: the page of an action (ADR-0045)"
+python3 - "$S/panel.html" "$S/page.js" "$S/act.js" <<'PY'
+import sys
+lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+# the review page's code, with the side bar's count and the words of an approval
+def function(head):
+    start = next(i for i, l in enumerate(lines) if l.startswith(head))
+    return lines[start:next(i for i in range(start, len(lines)) if lines[i] == "}") + 1]
+page = open(sys.argv[2], encoding="utf-8").read()
+open(sys.argv[3], "w", encoding="utf-8").write("\n".join([page] + function("function renderReviewCount(") + function("async function approvedSays(")))
+PY
+cat > "$S/act_run.js" <<'JS'
+const fs = require('fs');
+const crypto = require('crypto');
+const page = new Function(fs.readFileSync(process.argv[2], 'utf8').replace('const $$ = () => [];', () => 'const $$ = s => ELS[s] || [];') + `
+return {reviewRefresh, renderReviewCount, approvedSays, proposalCard, confirmAction, reviewText, sha256Hex, cardParts,
+  timeLeft, actionState, outcomeSays, nextEntry, decidedRow, actionAnswer, paintActions, ACT_FULL, S, ELS,
+  setRead: v => { REVIEW_READ = v; }, setLocked: v => { QUEUE_LOCKED = v; }, reopen: () => { REVIEW = null; }};`)();
+const check = (good, what, got) => console.log(good ? 'ok ' + what : `ko ${what}: ${JSON.stringify(got)}`.replace(/\n/g, ' '));
+const cyrA = String.fromCodePoint(0x0430), mark = `<span class="rv-na" title="U+0430">${cyrA}</span>`;
+// a word in two scripts, its Latin letters before and after the Cyrillic one
+const mixed = (before, after) => `<span class="rv-mix" title="One word in Latin and Cyrillic">${before}${mark}${after}</span>`;
+let now = 1.8e12;
+Date.now = () => now;
+const at = now / 1000;
+const entry = (lines, more) => {
+  const p = {id: 'p-1', kind: 'action', tool: 'close_ticket', status: 'pending', author: 'agent', created_at: at - 120,
+    expires_at: at + 600, change: {lines}, ...more};
+  p.change.sha256 = crypto.createHash('sha256').update(page.reviewText(p)).digest('hex');
+  return p;
+};
+const head = text => ['@', [` ${text}`]], line = (text, op = '+') => [op, [text]];
+const card = entry([
+  head(`calls default:cl${cyrA}se, with`), line('{'), line(`  "id": "${cyrA}42"`), line('}'),
+  head(`then sends vx.tools.cl${cyrA}sed, with key "k${cyrA}"`), line('{}'),
+  head(`then remembers "cl${cyrA}sed" for 1d`),
+  head(`after default:cl${cyrA}se it reads and answers: it sends and remembers nothing more`),
+  head('files'), line('flows/close.vjs 0a', ' '),
+  head('the agent gave'), line('{"id": 42}', ' '),
+  head('it read default:tickets, at 2027-01-15 16:05:33 UTC, with'), line('{}', ' '), head('it was answered'),
+  ...[1, 2, 3, 4, 5, 6].map(n => line(`row ${n}`, ' ')),
+  head('it asked seen "closed": no'),
+], {tool: `cl${cyrA}se`, about: 'Close a ticket'});
+const html = page.proposalCard(card, now);
+const effects = html.slice(html.indexOf('act-lead'), html.indexOf('What it went by'));
+const has = (text, part) => text.includes(part);
+check(has(effects, `default:${mixed('cl', 'se')}`), "a look-alike letter in the service's name of a card is marked", effects);
+check(has(effects, `&quot;id&quot;: &quot;${mark}42`), "one in an argument of the call is marked", effects);
+check(has(effects, `vx.tools.${mixed('cl', 'sed')}`), 'one in a subject is marked', effects);
+check(has(effects, `k${mark}`), 'one in a key is marked', effects);
+check(has(effects, `&quot;${mixed('cl', 'sed')}&quot;`), 'one in a mark is marked', effects);
+check(has(html, `class="act-tool">${mixed('cl', 'se')}</code>`), "one in the tool's name is marked", html.slice(0, 400));
+check(!has(effects, '@@') && ['calls', 'sends', 'remembers'].every(v => has(effects, `<span class="fx-v">${v}</span>`))
+  && has(effects, 'then it reads and answers, and sends and remembers nothing more.'), 'what approving does is drawn verb first', effects);
+check(has(html, '<div class="act-lead">If you approve, it</div>') && has(html, 'its own words: </span>Close a ticket'),
+  'a card that waits says what approving does, under the description', html.slice(0, 600));
+check(has(html, 'What it went by: what the agent gave, 2 reads, 1 file</summary>'), 'the folds are counted', html);
+check(/data-key="p-1-f0" open><summary>the agent gave/.test(html) && /data-key="p-1-f1"><summary>it read default:tickets at 16:05:33 UTC, with …</.test(html),
+  'a part of six lines or fewer is open, a longer one closed', html);
+check(!has(html, 'Show all of it'), 'a card that leaves nothing out offers no more', html);
+for (const [cut, what] of [[line('… 12 more lines: read the proposal by its id', ' '), 'lines'], [line('abc … 9 more characters', ' '), 'characters'],
+  [head('and 3 more parts of what it read: read the proposal by its id'), 'parts']]) {
+  const c = entry([head('calls crm, with'), line('{}'), head('the agent gave'), cut]);
+  check(has(page.proposalCard(c, now), 'data-act="act-full"'), `a card whose facts leave ${what} out offers all of it`, c.change.lines);
+  check(!has(page.proposalCard({...c, status: 'done', outcome: {}}, now), 'data-act="act-full"'), `one that ended does not (${what})`, what);
+}
+const long = entry([head('calls crm, with'), ...[1, 2, 3, 4, 5, 6, 7, 8].map(n => line(`arg ${n}`)), head('then sends vx.a'), line('secret-free')]);
+const confirmation = page.confirmAction(long);
+check(has(confirmation, 'arg 5') && !has(confirmation, 'arg 6') && has(confirmation, 'and 3 more lines on the card')
+  && has(confirmation, 'vx.a') && !has(confirmation, 'secret-free') && has(confirmation, 'expires in 10 min'),
+  'the confirmation names the call with its first five lines, each subject and the time left', confirmation);
+
+// the time left, by the runtime's clock: the page's is five minutes off
+for (const off of [300000, -300000]) {
+  page.S.skew = -off;
+  const real = now;
+  now = real + off;
+  page.setRead(true);
+  const draw = left => {
+    for (const sel of ['#review-body', '#review-new']) page.ELS[sel] = {innerHTML: '', addEventListener() {}};
+    page.S.proposals = [{...card, expires_at: real / 1000 + left}]; page.S.dlq = [];
+    page.reviewRefresh(true);
+    return page.ELS['#review-body'].innerHTML;
+  };
+  for (const [left, text, soon] of [[121, 'expires in 2 min', false], [61, 'expires in 1 min', true], [59, 'expires in 59 s', true]]) {
+    const drawn = draw(left);
+    check(has(drawn, `<span class="act-left num${soon ? ' soon' : ''}">${text}</span>`) && has(drawn, 'data-act="approve-ask"'),
+      `${left} s left with a clock ${off / 60000} min off: ${text}`, drawn.match(/act-left[^>]*>[^<]*/)?.[0]);
+  }
+  const over = draw(0);
+  check(has(over, 'data-state="expired"') && !has(over, 'approve-ask') && has(over, 'it can no longer be approved')
+    && has(over, '>What it asked for<') && has(over, 'id="act-count">0<'), `0 s left with a clock ${off / 60000} min off: expired, no button`, over.slice(0, 900));
+  now = real;
+}
+page.S.skew = 0;
+
+// a locked queue
+for (const sel of ['#review-body', '#review-new']) page.ELS[sel] = {innerHTML: '', addEventListener() {}};
+page.S.proposals = []; page.S.dlq = []; page.S.letters = 0;
+page.setLocked(true);
+page.reopen();
+page.reviewRefresh(true);
+const locked = page.ELS['#review-body'].innerHTML;
+check(has(locked, 'The queue is locked') && has(locked, 'id="approval-token"') && !/>0</.test(locked.split('Dead letters')[0])
+  && !has(locked, 'Actions waiting') && !has(locked, 'Proposed changes'), 'a locked queue says so, with the field and no count of 0', locked);
+const pill = () => page.ELS['#review-count'] = {innerHTML: '', textContent: '', hidden: true, attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, removeAttribute() {}};
+let el = pill();
+page.renderReviewCount();
+check(!el.hidden && el.textContent === '' && has(el.innerHTML, 'i-key'), 'its pill is a key', el);
+page.setLocked(false);
+
+// the sections: what waits to act, above the changes
+page.reopen();
+page.S.proposals = [{id: 'p-c', kind: 'literal', status: 'pending', payload: {}, change: {lines: [], sha256: ''}}, card];
+page.reviewRefresh(true);
+const both = page.ELS['#review-body'].innerHTML;
+const where = part => both.indexOf(part);
+check(where('Actions waiting <span class="count" id="act-count">1<') >= 0 && where('Actions waiting') < where('Proposed changes <span class="count">1<')
+  && both.split('id="approval-token"').length === 2 && where('id="approval-token"') < where('class="it prop act'),
+  'the actions come above the changes, the token once, above the first card', both.slice(0, 600));
+
+// the card where it stands, painted again as its time goes
+const node = more => ({textContent: '', innerHTML: '', classList: {toggle() {}}, ...more});
+let times = 0;
+// as a browser does, it gives its text back written otherwise
+const whole = {get innerHTML() { return this.text; }, set innerHTML(v) { times++; this.text = v.replace(/&quot;/g, '"'); }};
+Object.assign(page.ELS, {'.act': [node({dataset: {id: 'p-1', state: 'pending'}})], '.act-full': whole,
+  '.act-left': node(), '.act-lead': node(), '.gone-as': node(), '.act-end': node({innerHTML: 'its buttons'}), '#act-count': node()});
+page.ACT_FULL.set('p-1', '<pre>{&quot;id&quot;: 42}</pre>');
+const paint = later => { now += later; page.paintActions(page.ELS['#review-body']); };
+paint(0);
+paint(595000);
+check(times === 1, 'what `Show all of it` read is drawn once: a person reads in it', times);
+check(page.ELS['.act-left'].textContent === 'expires in 5 s' && page.ELS['.act-end'].innerHTML === 'its buttons' && page.ELS['#act-count'].textContent === 1,
+  'the time left goes down on the card, and its buttons stay', [page.ELS['.act-left'], page.ELS['.act-end']]);
+paint(5000);
+check(page.ELS['.gone-as'].textContent === 'expired' && has(page.ELS['.act-end'].innerHTML, 'it can no longer be approved')
+  && page.ELS['.act-lead'].textContent === 'What it asked for' && page.ELS['#act-count'].textContent === 0,
+  'at the end of its time the card says so where its buttons were', [page.ELS['.gone-as'], page.ELS['.act-end']]);
+now -= 600000;
+page.ACT_FULL.clear();
+for (const sel of ['.act', '.act-full', '.act-left', '.act-lead', '.gone-as', '.act-end', '#act-count']) delete page.ELS[sel];
+
+// what became of it, from the outcome alone
+const outcome = more => ({status: 'done', call: {service: 'default:close', went: 'accepted', status: 200, error: null},
+  answered: {status: 200, body: '{}'}, error: null, sent: [], not_sent: [], unconfirmed: [], remembered: [], not_remembered: [], ...more});
+const call = (went, status, error) => ({service: 'default:close', went, status, error});
+const cases = [
+  ['done', outcome({sent: ['vx.a'], remembered: ['closed']}), 'default:close answered 200. 1 message sent, 1 mark kept.', []],
+  ['failed', outcome({call: call('refused', 422, 'default:close: HTTP 422: the ticket is closed already'), answered: null,
+    error: 'default:close: HTTP 422: the ticket is closed already', not_sent: ['vx.a'], not_remembered: ['closed']}),
+    'default:close answered 422: the ticket is closed already. Nothing was sent.', []],
+  ['failed', outcome({call: call('refused', 422, 'close: HTTP 422: {"error":"closed"}'), answered: null, error: 'close: HTTP 422: {"error":"closed"}'}),
+    'default:close answered 422: {&quot;error&quot;:&quot;closed&quot;}. Nothing was sent.', []],
+  ['failed', outcome({call: call('refused', 503, 'default:close: HTTP 503'), answered: null, error: 'default:close: HTTP 503'}),
+    'default:close answered 503. Nothing was sent.', []],
+  ['failed', outcome({call: call('not sent', null, 'default:close: network: refused'), answered: null,
+    error: 'default:close: network: refused: nothing was made', not_sent: ['vx.a']}), 'default:close was not called: network: refused.', []],
+  ['unknown', outcome({call: call('no answer', null, 'default:close: timeout after 9 ms'), answered: null, error: 'default:close: timeout after 9 ms'}),
+    'default:close gave no answer: whether it was done is not known. Look there before you ask again.', []],
+  ['failed', outcome({sent: ['vx.a'], not_sent: ['vx.b'], unconfirmed: ['vx.c'], not_remembered: ['k'], error: 'publish vx.b: full'}),
+    'default:close answered 200. 1 message sent.', ['Not sent: vx.b.', 'Not confirmed: vx.c.', 'Not confirmed as kept: &quot;k&quot;.', 'publish vx.b: full.']],
+  ['failed', outcome({answered: {status: 409, body: ''}}), 'default:close answered 200.', ['The tool answered 409.']],
+  ['done', outcome({call: null, sent: ['vx.a', 'vx.b']}), '2 messages sent.', []],
+];
+for (const [status, o, main, warn] of cases) {
+  const drawn = page.proposalCard({...card, status, outcome: o}, now);
+  const said = /<p class="act-said">(.*?)<\/p>/.exec(drawn)?.[1];
+  const warned = [...drawn.matchAll(/<p class="act-warn">(.*?)<\/p>/g)].map(m => m[1]);
+  check(said === main && JSON.stringify(warned) === JSON.stringify(warn) && has(drawn, `<span class="gone-as">${status}</span>`)
+    && has(drawn, '>What was approved<') && !has(drawn, 'approve-ask'), `${status}: ${main} ${warn.join(' ')}`.trim().replace(/&quot;/g, '"'), [said, warned]);
+}
+const rejected = page.proposalCard({...card, status: 'rejected', decided_by: 'ann'}, now);
+check(has(rejected, '<p class="act-said">Rejected by ann.</p>') && has(rejected, '>What it asked for<'), 'rejected says who, and what it asked for', rejected.slice(-600));
+check(page.outcomeSays({status: 'unknown', reason: 'the runtime stopped during the action'}).main === 'The runtime stopped during the action.',
+  'an end with no outcome says the reason the queue gives', 0);
+check(page.outcomeSays({status: 'done', outcome: outcome({}), audit: 'refused: x'}).warn[0] === 'The audit refused the record of this outcome.',
+  'a record that the audit refused is said', 0);
+check(page.nextEntry({status: 'done'}, {status: 'running'}).status === 'done' && page.nextEntry({status: 'pending'}).status === 'gone',
+  'an action that ended is not read back to what it was', 0);
+check(page.actionAnswer(card, {proposal: {status: 'running', outcome: {status: 'done'}}, recorded: 'no'}, 'approve').status === 'done',
+  'an outcome the queue did not take is the card all the same', 0);
+
+// what ended badly, for who has not seen it
+const failed = {...card, id: 'p-bad', status: 'failed', decided_at: at - 60, decided_by: 'ann', outcome: cases[1][1]};
+const fine = {...card, id: 'p-fine', status: 'done', decided_at: at - 60, outcome: cases[0][1]};
+// listed after more than the list holds of the others
+page.S.proposals = [...[1, 2, 3, 4, 5, 6, 7, 8].map(n => ({...fine, id: `p-fine${n}`})), failed];
+el = pill();
+page.renderReviewCount();
+check(!el.hidden && el.textContent === '!' && el.attrs['aria-label'] === 'An action failed, or its end is not known',
+  'nothing waits and an action failed unseen: the side bar says so', el);
+page.reviewRefresh(true);
+const decided = page.ELS['#review-body'].innerHTML;
+check(has(decided, 'data-key="decided" open><summary>Decided recently') && decided.indexOf('>failed</b>') < decided.indexOf('>done</b>')
+  && has(decided, '<b class="act-word failed">failed</b>') && has(decided, '<span class="bad">default:close: HTTP 422'),
+  'a failure of the last day comes first, in an open list, in its ink', decided);
+el = pill();
+page.renderReviewCount();
+check(el.hidden, 'once the list drew it, the side bar is quiet', el);
+page.S.proposals = [{...failed, id: 'p-old', decided_at: at - 90000}];
+el = pill();
+page.renderReviewCount();
+page.reviewRefresh(true);
+check(el.hidden && has(page.ELS['#review-body'].innerHTML, 'data-key="decided"><summary>'), 'an older failure opens nothing', el);
+
+(async () => {
+  const words = await page.approvedSays({outcome: 'x', proposal: {...failed}});
+  check(words === 'close_ticket: default:close answered 422: the ticket is closed already. Nothing was sent.'.replace('close_ticket', card.tool),
+    "an action's approval says what became of it", words);
+  const refused = await page.approvedSays({outcome: 'applied, and the audit refused its record', proposal: {kind: 'version', payload: {}}});
+  check(refused === 'applied, and the audit refused its record', "a change's approval says the outcome that is more than applied", refused);
+})();
+JS
+if node "$S/act_run.js" "$S/act.js" > "$S/act.out" 2> "$S/act.err"; then
+  while read -r verdict what; do
+    if [ "$verdict" = ok ]; then ok "an action: $what"; else ko "an action: $what"; fi
+  done < "$S/act.out"
+else
+  ko "node could not run the page of an action: $(head -c 600 "$S/act.err")"
 fi
 
 echo "── an approval without the SHA-256 is refused, and the proposal stays pending"
