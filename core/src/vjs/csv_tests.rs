@@ -31,7 +31,7 @@ fn called(name: &str, first: &str, case: &Value) -> String {
 fn the_table_of_cases() {
     let (mut wrong, mut played) = (Vec::new(), 0);
     for line in include_str!("csv_cases.jsonl").lines() {
-        let mut case: Value = serde_json::from_str(line).expect(line);
+        let case: Value = serde_json::from_str(line).expect(line);
         played += 1;
         // options alone take a model of the columns that the value has
         if case.get("model").is_none() && case.get("options").is_some() {
@@ -45,10 +45,17 @@ fn the_table_of_cases() {
             }
             continue;
         }
-        let got = x(&called("read_csv", "event.text", &case), json!({"text": case["text"].take()}));
+        // a case with rows writes them into its text, one without reads it
+        let writes = case.get("rows").is_some();
+        let (name, first, of) = match writes {
+            true => ("write_csv", "event.rows", "text"),
+            false => ("read_csv", "event.text", "value"),
+        };
+        let event = json!({"text": case["text"], "rows": case["rows"]});
+        let got = x(&called(name, first, &case), event);
         let right = match (&got, case["error"].as_str()) {
-            (Ok(value), None) => *value == case["value"],
-            (Err(said), Some(why)) => *said == format!("line 1: read_csv: {why}"),
+            (Ok(value), None) => *value == case[of],
+            (Err(said), Some(why)) => *said == format!("line 1: {name}: {why}"),
             _ => false,
         };
         if !right {
@@ -86,6 +93,63 @@ fn a_secret_is_not_quoted() {
     assert!(!said.contains("hunter"), "{said}");
     let said = x("x = read_csv(event.password, {a: \"number\"})", json!({"password": "a\nhunter2"})).unwrap_err();
     assert!(!said.contains("hunter"), "{said}");
+}
+
+/// A text of `n` characters among those that a CSV treats apart.
+fn drawn(seed: &mut u64, n: u64) -> String {
+    const OF: [&str; 12] = ["a", "é", " ", ",", ";", "\"", "\r", "\n", "\t", "|", "\u{feff}", "1"];
+    let mut next = || {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *seed >> 33
+    };
+    (0..next() % n).map(|_| OF[(next() % OF.len() as u64) as usize]).collect()
+}
+
+#[test]
+fn what_write_csv_gives_read_csv_gives_back() {
+    let mut seed = 1;
+    for (model, options) in [
+        ("{a: \"string\"}", "{separator: \",\"}"),
+        ("{a: \"string\"}", "{header: false}"),
+        ("{c: \"string\", a: \"string\", b: \"string\"}", "{separator: \";\"}"),
+        ("{c: \"string\", a: \"string\", b: \"string\"}", "{separator: \"\\t\", header: false}"),
+    ] {
+        let src = format!("x = read_csv(write_csv(event.rows, {model}, {options}), {model}, {options})");
+        let names: &[&str] = if model.contains("c:") { &["a", "b", "c"] } else { &["a"] };
+        for _ in 0..200 {
+            let rows: Vec<Value> = (0..drawn(&mut seed, 5).chars().count())
+                .map(|_| Value::Object(names.iter().map(|n| (n.to_string(), drawn(&mut seed, 6).into())).collect()))
+                .collect();
+            let rows = Value::Array(rows);
+            assert_eq!(x(&src, json!({"rows": rows})).unwrap(), rows, "{src}");
+        }
+    }
+}
+
+#[test]
+fn a_secret_of_a_row_is_not_quoted_as_it_is_written() {
+    for rows in [json!([{"hunter2": 1}]), json!([{"a": "hunter2"}]), json!(["hunter2"])] {
+        let said = x("x = write_csv(event.password, {a: \"number\"})", json!({"password": rows})).unwrap_err();
+        assert!(!said.contains("hunter"), "{said}");
+    }
+}
+
+#[test]
+fn a_text_that_would_pass_a_value_is_not_written() {
+    // 5,000 rows of nothing in 5,000 columns, and 9 MiB of quotes
+    let columns: Vec<String> = (0..5000).map(|i| format!("c{i}: \"string\"")).collect();
+    for (what, src, rows) in [
+        ("5,000 columns", format!("x = write_csv(event.rows, {{{}}})", columns.join(", ")), Value::Array(vec![json!({}); 5000])),
+        ("quotes that double", "x = write_csv(event.rows, {a: \"string\"})".to_string(), json!([{"a": "\"".repeat(9 << 20)}])),
+    ] {
+        let prog = parse(&src).unwrap();
+        let mut engine = Engine::live(std::env::temp_dir(), "default".into());
+        let event = json!({"rows": rows});
+        let (ran, _, peak) = crate::budget::held_while(|| run(&prog, &event, &mut engine).map(drop));
+        assert!(peak < 4 * crate::budget::VALUE, "{what}: the run held {} MiB", peak >> 20);
+        let why = ran.unwrap_err();
+        assert!(why.ends_with(&crate::budget::value_error()), "{what}: {why}");
+    }
 }
 
 /// Each hostile text gives rows or an error, and holds no more than a run may.

@@ -79,3 +79,30 @@
 {"load":"x = read_csv(event.text, {a: \"string\"}, {delimiter: \";\"})","error":"read_csv: the options take separator and header, not `delimiter`"}
 {"load":"x = read_csv(event.text, {a: \"string\"}, event.options)","error":"read_csv: the options are written in the flow:"}
 {"load":"x = read_csv(event.text, {a: \"string\"}, \";\")","error":"read_csv: the options are written in the flow:"}
+{"rows":[],"model":"{a: \"string\", b: \"number\"}","text":"a,b\r\n"}
+{"rows":null,"model":"{a: \"string\", b: \"number\"}","text":"a,b\r\n"}
+{"rows":null,"model":"{a: \"string\"}","options":"{header: false}","text":""}
+{"rows":[{"a":"x","b":1}],"model":"{z: \"string\", b: \"number\", a: \"string\"}","text":"z,b,a\r\n,1,x\r\n"}
+{"rows":[{"a":"x,y","b":"say \"no\"","c":"one\ntwo","d":" front","e":"back ","f":"in the middle","g":"\r"}],"model":"{a: \"string\", b: \"string\", c: \"string\", d: \"string\", e: \"string\", f: \"string\", g: \"string\"}","text":"a,b,c,d,e,f,g\r\n\"x,y\",\"say \"\"no\"\"\",\"one\ntwo\",\" front\",\"back \",in the middle,\"\r\"\r\n"}
+{"rows":[{"n":12.5,"i":3,"b":true,"s":7},{"n":null,"b":false,"s":false},{"n":"1.50","i":"-7","b":"TRUE","s":""},{"n":0.1,"i":2.0,"b":"","s":"=1+1"}],"model":"{n: \"number\", i: \"integer\", b: \"boolean\", s: \"string\"}","text":"n,i,b,s\r\n12.5,3,true,7\r\n,,false,false\r\n1.50,-7,TRUE,\r\n0.1,2.0,,=1+1\r\n"}
+{"rows":[{"a":null},{"a":""},{}],"model":"{a: \"string\"}","text":"a\r\n\"\"\r\n\"\"\r\n\"\"\r\n"}
+{"rows":[{}],"model":"{\"\": \"string\"}","text":"\"\"\r\n\"\"\r\n"}
+{"rows":[{}],"model":"{a: \"string\", b: \"string\"}","text":"a,b\r\n,\r\n"}
+{"rows":[{"a":"\ufeffx"}],"model":"{a: \"string\"}","options":"{header: false}","text":"\"\ufeffx\"\r\n"}
+{"rows":[{"a;b":"1;2","c":"x,y"}],"model":"{\"a;b\": \"string\", c: \"string\"}","options":"{separator: \";\"}","text":"\"a;b\";c\r\n\"1;2\";x,y\r\n"}
+{"rows":[{"a":"x\ty","b":"z"}],"model":"{a: \"string\", b: \"string\"}","options":"{separator: \"\\t\", header: false}","text":"\"x\ty\"\tz\r\n"}
+{"rows":[{"a":"x","b":"y z"}],"model":"{a: \"string\", b: \"string\"}","options":"{separator: \"§\"}","text":"a§b\r\nx§y z\r\n"}
+{"rows":[{"a":"1"},{"a":"2","amuont":3}],"model":"{a: \"string\"}","error":"row 2 has `amuont`, and the model does not"}
+{"rows":[{"a":"1"},null],"model":"{a: \"string\"}","error":"row 2 is null, not a document"}
+{"rows":[["1"]],"model":"{a: \"string\"}","error":"row 1 is a list of 1, not a document"}
+{"rows":{"a":"1"},"model":"{a: \"string\"}","error":"it takes a list of rows, and this is a document of 1 field"}
+{"rows":[{"a":{"b":1}}],"model":"{a: \"string\"}","error":"row 1, column `a`: a document of 1 field is not a text"}
+{"rows":[{"a":[1,2]}],"model":"{a: \"number\"}","error":"row 1, column `a`: a list of 2 is not a number"}
+{"rows":[{"a":"12,50"}],"model":"{a: \"number\"}","error":"row 1, column `a`: \"12,50\" is not a number"}
+{"rows":[{"a":true}],"model":"{a: \"number\"}","error":"row 1, column `a`: true is not a number"}
+{"rows":[{"a":1.5}],"model":"{a: \"integer\"}","error":"row 1, column `a`: 1.5 is not a whole number"}
+{"rows":[{"a":1}],"model":"{a: \"boolean\"}","error":"row 1, column `a`: 1 is not true or false"}
+{"load":"x = write_csv(event.rows, {a: \"int\"})","error":"write_csv: the model: a: `int` is no kind: write `integer`"}
+{"load":"x = write_csv(event.rows, event.model)","error":"write_csv: a model is written in the flow:"}
+{"load":"x = write_csv(event.rows, {a: [\"string\"]})","error":"write_csv: a model of a CSV holds no document nor list"}
+{"load":"x = write_csv(event.rows)","error":"`write_csv` takes 2 or 3 arguments, and has 1"}

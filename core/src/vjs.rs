@@ -6413,7 +6413,7 @@ fn text_ref<'v>(v: &'v Value, meter: &mut crate::budget::Meter) -> Result<std::b
 /// The arguments each function takes: its name, the fewest, the most. `seen`,
 /// `secret` and `received` are read in `eval`, those of `dated::NAMES`, of
 /// `charsets::NAMES` and of `csv::NAMES` there, the others in `builtin`.
-const ARITY: [(&str, usize, usize); 25] = [
+const ARITY: [(&str, usize, usize); 26] = [
     ("upper", 1, 1),
     ("lower", 1, 1),
     ("trim", 1, 1),
@@ -6439,6 +6439,7 @@ const ARITY: [(&str, usize, usize); 25] = [
     ("slice", 2, 3),
     ("received", 0, 0),
     ("read_csv", 1, 3),
+    ("write_csv", 2, 3),
 ];
 
 /// Why a call of `name` with `given` arguments does not load.

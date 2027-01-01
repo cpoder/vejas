@@ -1,4 +1,4 @@
-//! `read_csv` (ADR-0054): RFC 4180 with what files hold beside
+//! `read_csv` and `write_csv` (ADR-0054): RFC 4180 with what files hold beside
 //! it, read strictly. A text between the two is never guessed nor repaired:
 //! what does not hold fails, and says on which line of the text.
 
@@ -13,7 +13,7 @@ use super::{hides, told, walk, At, Expr, Node, Stmt};
 use crate::budget::Meter;
 
 /// Their names. `ARITY` says what each takes.
-pub(super) const NAMES: [&str; 1] = ["read_csv"];
+pub(super) const NAMES: [&str; 2] = ["read_csv", "write_csv"];
 
 /// What a call's model and options say, read once as the flow loads. The
 /// parser makes the place, `check` fills it.
@@ -397,9 +397,125 @@ fn twice(name: &str, hidden: bool) -> String {
     }
 }
 
+// ──────────────────────────────── writing ───────────────────────────────
+
+/// A text being written, each field counted before it is put.
+struct Written {
+    out: String,
+    separator: char,
+}
+
+impl Written {
+    /// Puts one field, between quotes when it would not be read back bare.
+    fn field(&mut self, text: &str, first: bool, meter: &mut Meter) -> Result<(), String> {
+        let separator = self.separator;
+        meter.walk(text.len())?;
+        // a mark at the start of the text would be left out as it is read
+        let quote = text.contains([separator, '"', '\r', '\n'])
+            || text.starts_with(' ')
+            || text.ends_with(' ')
+            || (first && self.out.is_empty() && text.starts_with(MARK));
+        let doubled = if quote { text.matches('"').count() } else { 0 };
+        // its separator, its quotes and the end of its line
+        meter.room(self.out.len().saturating_add(text.len()).saturating_add(doubled + separator.len_utf8() + 4))?;
+        if !first {
+            self.out.push(separator);
+        }
+        if !quote {
+            self.out.push_str(text);
+            return Ok(());
+        }
+        self.out.push('"');
+        for (i, part) in text.split('"').enumerate() {
+            if i > 0 {
+                self.out.push_str("\"\"");
+            }
+            self.out.push_str(part);
+        }
+        self.out.push('"');
+        Ok(())
+    }
+
+    /// Ends the line that began at `from`. A line of one empty field is written
+    /// `""`: an empty line is no row.
+    fn end(&mut self, from: usize) {
+        if self.out.len() == from {
+            self.out.push_str("\"\"");
+        }
+        self.out.push_str("\r\n");
+    }
+}
+
+/// The text of a value in a column of that kind: what `str()` writes of it,
+/// when the model would read it back. None for a value that is not of it.
+fn field_of<'v>(value: &'v Value, kind: Kind, meter: &mut Meter) -> Result<Option<Cow<'v, str>>, String> {
+    Ok(match value {
+        Value::Null => Some(Cow::Borrowed("")),
+        // a text that reads as the kind is written as it is
+        Value::String(text) => {
+            meter.walk(text.len())?;
+            (kind == Kind::Text || text.is_empty() || of_kind(text, kind).is_some()).then_some(Cow::Borrowed(text.as_str()))
+        }
+        Value::Bool(_) if matches!(kind, Kind::Text | Kind::Boolean) => Some(Cow::Owned(meter.json_text(value)?)),
+        Value::Number(number) if kind != Kind::Boolean => {
+            let whole = kind != Kind::Integer || super::numbers::whole(number).is_some();
+            match whole {
+                true => Some(Cow::Owned(meter.json_text(value)?)),
+                false => None,
+            }
+        }
+        _ => None,
+    })
+}
+
+/// The line of names, then a line a row, in the model's order.
+fn write(rows: &Value, shape: &Csv, from: Option<&Expr>, meter: &mut Meter) -> Result<String, String> {
+    let rows = match rows {
+        Value::Null => &[][..],
+        Value::Array(rows) => rows.as_slice(),
+        other => return Err(format!("it takes a list of rows, and this is {}", told(from, other))),
+    };
+    let hidden = from.is_some_and(hides);
+    let modelled: HashSet<&str> = shape.columns.iter().map(|(name, _)| name.as_str()).collect();
+    let mut text = Written { out: String::new(), separator: shape.separator };
+    if shape.header {
+        for (at, (name, _)) in shape.columns.iter().enumerate() {
+            text.field(name, at == 0, meter)?;
+        }
+        text.end(0);
+    }
+    for (n, row) in rows.iter().enumerate().map(|(at, row)| (at + 1, row)) {
+        let Value::Object(fields) = row else {
+            return Err(format!("row {n} is {}, not a document", told(from, row)));
+        };
+        meter.tick()?;
+        // its columns are looked up, and its keys too
+        meter.walk(shape.columns.len().saturating_add(fields.len()).saturating_mul(super::SLOT))?;
+        if let Some(key) = fields.keys().find(|key| !modelled.contains(key.as_str())) {
+            let key = match hidden {
+                true => "a key".to_string(),
+                false => quoted(key),
+            };
+            return Err(format!("row {n} has {key}, and the model does not"));
+        }
+        let line = text.out.len();
+        for (at, (name, kind)) in shape.columns.iter().enumerate() {
+            let value = fields.get(name).unwrap_or(&super::NULL);
+            let Some(field) = field_of(value, *kind, meter)? else {
+                let told = told(from, value);
+                return Err(format!("row {n}, column {}: {told} is not {}", quoted(name), kind_named(*kind)));
+            };
+            text.field(&field, at == 0, meter)?;
+        }
+        text.end(line);
+    }
+    Ok(text.out)
+}
+
 // ──────────────────────────────── in a run ──────────────────────────────
 
-/// `read_csv(text[, model[, options]])`, on its values.
+/// `read_csv(text[, model[, options]])` and `write_csv(rows, model[, options])`,
+/// on their values.
 pub(super) fn call(name: &str, args: &[Expr], values: &[&Value], at: &At, meter: &mut Meter) -> Result<Value, String> {
     let value = values.first().copied().unwrap_or(&super::NULL);
     let says = |why: String| at.say(format!("{name}: {why}"));
@@ -407,6 +523,10 @@ pub(super) fn call(name: &str, args: &[Expr], values: &[&Value], at: &At, meter:
         Some(Expr::Shaped(shape, _)) => Some(shape.get().ok_or_else(|| says(WRITTEN.into()))?),
         _ => None,
     };
+    if name == "write_csv" {
+        let shape = shape.ok_or_else(|| says(WRITTEN.into()))?;
+        return write(value, shape, args.first(), meter).map(Value::String).map_err(says);
+    }
     let text = match value {
         Value::Null => return Ok(Value::Array(Vec::new())),
         Value::String(text) => text,
