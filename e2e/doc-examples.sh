@@ -317,7 +317,7 @@ import re, subprocess, sys
 page, binary, at = sys.argv[1], sys.argv[2], sys.argv[3]
 book = open(page, encoding="utf-8").read()
 shown = re.findall(r"^```json\n(.*?)^```\n\n```vjs\n(.*?)^```\n\n```text\n(.*?)^```", book, re.M | re.S)
-wrong = 0 if len(shown) == 2 == book.count("```vjs\n") else 1
+wrong = 0 if len(shown) == 4 == book.count("```vjs\n") else 1
 for event, flow, printed in shown:
     for name, text in (("shown.vjs", flow), ("shown.json", event)):
         open(f"{at}/{name}", "w", encoding="utf-8").write(text)
