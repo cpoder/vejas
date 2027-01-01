@@ -759,26 +759,21 @@ impl Program {
         (written, computed)
     }
 
-    /// The keys of the document that the file writes for `name`, a blank text
-    /// left out: none when it never sets it. None when only a run can tell.
-    pub(crate) fn keys_of(&self, name: &str) -> Option<Vec<&str>> {
+    /// The fields of the document that the file writes for `name`, each with
+    /// its text, or None for one that is no text there: no field when it never
+    /// sets it. None when only a run can tell.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn fields_of<'a>(&'a self, name: &str) -> Option<Vec<(&'a str, Option<&'a str>)>> {
         match self.sets(name) {
             0 => Some(Vec::new()),
             1 => self.stmts.iter().find_map(|stmt| match stmt {
-                Stmt::Assign(path, Expr::Doc(fields)) if path.len() == 1 && path[0] == name => Some(
-                    fields
-                        .iter()
-                        .filter(|(_, value)| !matches!(value, Expr::Lit(Value::String(text)) if text.trim().is_empty()))
-                        .map(|(key, _)| key.as_str())
-                        .collect(),
-                ),
-                Stmt::Assign(path, Expr::Lit(Value::Object(fields))) if path.len() == 1 && path[0] == name => Some(
-                    fields
-                        .iter()
-                        .filter(|(_, value)| value.as_str().is_none_or(|text| !text.trim().is_empty()))
-                        .map(|(key, _)| key.as_str())
-                        .collect(),
-                ),
+                Stmt::Assign(path, Expr::Doc(fields)) if path.len() == 1 && path[0] == name => {
+                    let text = |value: &'a Expr| if let Expr::Lit(Value::String(text)) = value { Some(text.as_str()) } else { None };
+                    Some(fields.iter().map(|(key, value)| (key.as_str(), text(value))).collect())
+                }
+                Stmt::Assign(path, Expr::Lit(Value::Object(fields))) if path.len() == 1 && path[0] == name => {
+                    Some(fields.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect())
+                }
                 _ => None,
             }),
             _ => None,

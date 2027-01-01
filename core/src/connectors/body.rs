@@ -44,34 +44,31 @@ fn kind_of(value: &Value) -> &'static str {
     }
 }
 
-/// The refusal of a declaration that has `BODY = way` and no `Content-Type` in
-/// its `HEADERS`.
-pub(super) fn unsaid_type(way: &str) -> String {
-    format!(
-        "BODY is {way:?}: say its Content-Type in HEADERS, for example \
-         {{\"Content-Type\": \"text/csv; charset=utf-8\"}}"
-    )
-}
-
-pub(super) fn is_content_type(name: &str) -> bool {
-    name.eq_ignore_ascii_case("content-type")
-}
-
-/// The settings a run reads: a `BODY` comes with its `Content-Type`.
-pub(super) fn says_its_type(config: &Config) -> Result<(), String> {
-    let Some(way) = config.str("BODY") else { return Ok(()) };
-    let said = config.fields("HEADERS").iter().any(|(name, value)| is_content_type(name) && !value.trim().is_empty());
-    if !said {
-        return Err(unsaid_type(&way));
+/// What is wrong with a declaration that has `BODY = way` and these `HEADERS`:
+/// each by its name, with its text, or None for one that only a run can tell.
+pub(super) fn refused(way: &str, headers: &[(&str, Option<&str>)]) -> Result<(), String> {
+    let types = || headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("content-type")).map(|(_, text)| *text);
+    if !types().any(|text| text.is_none_or(|text| !text.trim().is_empty())) {
+        return Err(format!(
+            "BODY is {way:?}: say its Content-Type in HEADERS, for example \
+             {{\"Content-Type\": \"text/csv; charset=utf-8\"}}"
+        ));
     }
-    let other = config.fields("HEADERS").into_iter().filter(|(name, _)| is_content_type(name));
-    match other.filter_map(|(_, value)| super::answer::other_than_utf8(&value).map(str::to_string)).next() {
+    match types().flatten().find_map(super::answer::other_than_utf8) {
         Some(named) if way == "text" => Err(format!(
             "BODY is \"text\", which is sent in UTF-8, and its Content-Type says charset={named}: \
              say utf-8, or send the bytes with BODY = \"base64\""
         )),
         _ => Ok(()),
     }
+}
+
+/// [`refused`], of the settings that a run reads.
+pub(super) fn says_its_type(config: &Config) -> Result<(), String> {
+    let Some(way) = config.str("BODY") else { return Ok(()) };
+    let headers = config.fields("HEADERS");
+    let headers: Vec<_> = headers.iter().map(|(name, text)| (name.as_str(), Some(text.as_str()))).collect();
+    refused(&way, &headers)
 }
 
 #[cfg(test)]
@@ -170,7 +167,7 @@ mod tests {
 
     #[test]
     fn a_declaration_with_a_body_says_its_type() {
-        let why = unsaid_type("text");
+        let why = refused("text", &[]).unwrap_err();
         let service = |more: &str| {
             crate::connectors::manifest::check_source(&format!("driver \"http-rpc\"\nURL = \"http://h/\"\n{more}\n"))
         };
@@ -185,6 +182,12 @@ mod tests {
             assert_eq!(declared("BODY = \"text\"\nHEADERS = {\"Content-Type\": \"text/csv\", Authorization: secret(\"a/b\")}"), Ok(()));
             // what a run computes is the run's to look at
             assert_eq!(declared("h = {\"Content-Type\": \"text/csv\"}\nHEADERS = h\nBODY = \"text\""), Ok(()));
+            assert_eq!(declared("HEADERS = {\"Content-Type\": secret(\"a/b\")}\nBODY = \"text\""), Ok(()));
+            // a text goes in UTF-8, and its type says no other charset
+            let latin = "HEADERS = {\"content-type\": \"text/csv; charset=latin1\"}";
+            let other = declared(&format!("BODY = \"Text\"\n{latin}")).unwrap_err();
+            assert!(other.ends_with("its Content-Type says charset=latin1: say utf-8, or send the bytes with BODY = \"base64\""), "{other}");
+            assert_eq!(declared(&format!("BODY = \"base64\"\n{latin}")), Ok(()));
             assert!(declared("BODY = \"csv\"\nHEADERS = {\"Content-Type\": \"text/csv\"}").unwrap_err().contains("text or base64"));
         }
         let read = |settings: Value| says_its_type(&declared(settings));

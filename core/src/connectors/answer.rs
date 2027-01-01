@@ -457,27 +457,20 @@ fn text(value: &Value) -> String {
     }
 }
 
-/// A body as JSON where it reads as JSON, else as text: the text that the
-/// `charset` of `content_type` says, where `decode` knows it. Where the bytes
-/// are read as neither and are not UTF-8, the text has U+FFFD for what does not
-/// fit, and their base64 comes with it (ADR-0054).
+/// A body as JSON where it reads as JSON, whatever its type says: JSON is UTF-8
+/// (RFC 8259). Else as the text, or the JSON, that the `charset` of
+/// `content_type` says, where `decode` knows it. Where the bytes are read as
+/// neither and are not UTF-8, the text has U+FFFD for what does not fit, and
+/// their base64 comes with it (ADR-0054).
 fn read(body: &[u8], content_type: Option<&str>) -> (Value, Option<Value>) {
-    let text = |text: String| serde_json::from_str(&text).unwrap_or(Value::String(text));
-    let said = content_type.and_then(charset_of);
-    // JSON is UTF-8 (RFC 8259): one that reads as it is, is read so
-    if content_type.is_some_and(is_json) {
-        if let Ok(value) = serde_json::from_slice(body) {
-            return (value, None);
-        }
-    }
-    if let Some(charset) = said {
-        // bytes that the charset does not have are read as without one
-        if let Ok(Ok(decoded)) = charsets::decode(body, charset, &mut |_| Ok(())) {
-            return (text(decoded), None);
-        }
-    }
     if let Ok(value) = serde_json::from_slice(body) {
         return (value, None);
+    }
+    if let Some(charset) = content_type.and_then(charset_of) {
+        // bytes that the charset does not have are read as without one
+        if let Ok(Ok(text)) = charsets::decode(body, charset, &mut |_| Ok(())) {
+            return (serde_json::from_str(&text).unwrap_or(Value::String(text)), None);
+        }
     }
     match std::str::from_utf8(body) {
         Ok(text) => (Value::String(text.to_string()), None),
@@ -494,9 +487,19 @@ fn charset_of(content_type: &str) -> Option<Charset> {
     charset_said(content_type).and_then(Charset::named)
 }
 
-/// The `charset` of a `Content-Type`, as it is written.
+/// The `charset` of a `Content-Type`, as it is written. A `;` between quotes
+/// ends no parameter.
 fn charset_said(content_type: &str) -> Option<&str> {
-    content_type.split(';').skip(1).find_map(|parameter| {
+    let (mut quoted, mut escaped) = (false, false);
+    let ends = |c: char| {
+        if std::mem::take(&mut escaped) {
+            return false;
+        }
+        escaped = quoted && c == '\\';
+        quoted ^= c == '"';
+        c == ';' && !quoted
+    };
+    content_type.split(ends).skip(1).find_map(|parameter| {
         let (name, value) = parameter.split_once('=')?;
         name.trim().eq_ignore_ascii_case("charset").then(|| value.trim().trim_matches('"'))
     })
@@ -582,12 +585,32 @@ mod tests {
             assert_eq!(as_read(b"caf\xe9", Some(content_type)), (json!("café"), Value::Null), "{content_type}");
         }
         assert_eq!(as_read(b"{\"a\": \"\xe9\"}", Some("application/json; charset=iso-8859-1")).0, json!({"a": "é"}));
-        // JSON that is UTF-8 is JSON whatever the charset says
-        let json_type = Some("application/problem+json; charset=iso-8859-1");
-        assert_eq!(as_read("{\"a\": \"é\"}".as_bytes(), json_type).0, json!({"a": "é"}));
+        // JSON that is UTF-8 is JSON whatever its type says
+        for content_type in ["application/problem+json; charset=iso-8859-1", "text/plain; charset=ISO-8859-1", "text/x; charset=utf-16"] {
+            assert_eq!(as_read("{\"a\": \"é\"}".as_bytes(), Some(content_type)).0, json!({"a": "é"}), "{content_type}");
+        }
+        // the mark before a text in UTF-8 is none of it
+        assert_eq!(as_read(b"\xef\xbb\xbf{\"a\": 1}", Some("application/json; charset=utf-8")).0, json!({"a": 1}));
         assert_eq!(as_read("é".as_bytes(), Some("text/plain; charset=iso-8859-1")).0, json!("Ã©"));
         // a byte that the charset lacks
         assert_eq!(as_read(b"\x81", Some("text/plain; charset=windows-1252")).1, json!("gQ=="));
+    }
+
+    #[test]
+    fn a_charset_is_a_parameter_of_its_own() {
+        for (content_type, said) in [
+            ("text/csv", None),
+            ("text/csv; charset=latin1", Some("latin1")),
+            ("text/csv;CHARSET = \"utf-16\" ; header=present", Some("utf-16")),
+            ("charset=utf-16", None),
+            // between quotes it is the value of another one
+            ("text/csv; name=\"a;charset=utf-16\"", None),
+            ("text/csv; name=\"a;charset=utf-16\"; charset=latin1", Some("latin1")),
+            ("text/csv; name=\"a\\\";charset=utf-16\"; charset=latin1", Some("latin1")),
+            ("text/csv; name=\"a\\\\\"; charset=latin1", Some("latin1")),
+        ] {
+            assert_eq!(charset_said(content_type), said, "{content_type}");
+        }
     }
 
     fn args(v: Value) -> Map<String, Value> {

@@ -89,8 +89,8 @@ as it is.
 - Where the answer's `Content-Type` names a `charset` that `decode` knows
   (`text/xml; charset=ISO-8859-1`), `body` is the text that it says. An answer
   whose bytes are not UTF-8, with no such charset, also has `base64`, the
-  bytes; in `body`, each byte that does not fit is then `�`. A JSON answer
-  whose bytes are UTF-8 is read as such, whatever charset its type names.
+  bytes; in `body`, each byte that does not fit is then `�`. JSON in UTF-8 is
+  read as such, whatever the type says.
 - A status listed in `ANSWERS` is an answer; by default, any 2xx.
   `ANSWERS = [200, 404]` lets the flow decide what a 404 means. A call
   follows no redirect, which would take the service's headers elsewhere: a

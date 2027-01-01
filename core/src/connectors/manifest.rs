@@ -94,16 +94,14 @@ fn check_of(prog: &Program, only: Option<&str>) -> Result<(), String> {
         // what is needed and absent is said of the file, not of the one name
         Some(one) => table.iter().filter(|s| s.needed).map(|s| s.name).chain([one]).map(String::from).collect(),
     };
-    // a BODY that the file writes, and HEADERS that name no content type
+    // a BODY that the file writes goes with what its HEADERS say
     let way = literals.iter().find(|(name, _)| *name == "BODY").and_then(|(_, value)| value.as_str());
     let way = way.filter(|_| only.is_none_or(|one| one == "BODY") && table.iter().any(|s| s.name == "BODY"));
     let literals = literals.into_iter().filter(|(name, _)| only.is_none_or(|one| one == *name));
     settings::check_written(driver, table, &set, literals, &own)?;
-    match way {
-        Some(way) if prog.keys_of("HEADERS").is_some_and(|keys| !keys.iter().any(|k| body::is_content_type(k))) => {
-            Err(body::unsaid_type(&way.to_ascii_lowercase()))
-        }
-        _ => Ok(()),
+    match way.zip(prog.fields_of("HEADERS")) {
+        Some((way, headers)) => body::refused(&way.to_ascii_lowercase(), &headers),
+        None => Ok(()),
     }
 }
 

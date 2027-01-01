@@ -157,8 +157,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 - **A service's answer is read by the charset that its `Content-Type` names**,
   where that is one of the encodings of `decode`, and no longer as UTF-8
-  whatever it says. A flow that calls a system whose type names one charset and
-  that sends another has to read the bytes again
+  whatever it says. JSON in UTF-8 is read as before. A flow that calls a system
+  whose type names one charset and that sends another has to read the bytes again
   ([upgrading](https://vejas.dev/docs/guides/upgrading.html)).
 - **The API's description lists the statuses that a flow answers**: those its
   `respond`s write, with their usual reasons, and `default` where one is

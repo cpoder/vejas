@@ -88,7 +88,7 @@ same setting for its argument `body`
 
 ## A service's answer, and an answer to a caller
 
-A service gives the body of an answer as a text. Where the answer's
+A service gives the body of an answer that is not JSON as a text. Where the answer's
 `Content-Type` names a charset that `decode` knows, `body` is the text that it
 says. Where the bytes are not UTF-8 and no such charset is named, the answer
 also holds `base64`, the bytes, for `decode` with the encoding that you know.

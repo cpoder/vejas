@@ -38,9 +38,9 @@ cannot send what it was given as said refuses it, and nothing leaves.
    `us-ascii`, `iso-8859-1`, `iso-8859-15`, `windows-1252`, `utf-16le`,
    `utf-16be` and `utf-16`. A byte that the encoding does not have, and a
    character that it cannot write, fail the run and are named with their place.
-   The answer of a service is read by the charset that its `Content-Type`
-   names; where the bytes are not UTF-8 and no such charset reads them, the
-   answer also holds `base64`, the bytes.
+   The answer of a service is JSON in UTF-8, or else is read by the charset that
+   its `Content-Type` names; where the bytes are not UTF-8 and no such charset
+   reads them, the answer also holds `base64`, the bytes.
 
 3. **An answer with a type.** In an `api` flow,
    `respond status, value, {type: "text/csv"}` sends a text under that type,

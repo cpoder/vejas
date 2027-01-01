@@ -139,8 +139,9 @@ What keeps the rule real, rather than aspirational:
   that use that word read with it taken out.
 - **Keep each credential as a secret of its own.** The masks know a secret as
   the store gives it, without the white space at its ends, and as `base64()`
-  makes it. A part that a flow takes of one, with `split` for instance, is
-  not known to them.
+  and `encode()` make it, alone or in a text of 256 bytes at most. A part that
+  a flow takes of one, with `split` for instance, is not known to them, nor is
+  the base64 of a longer text that holds one.
 - Secret **paths** are listed (`GET /secrets`), each `ok`, `missing` or
   `unreadable`; values are never returned.
 - **Shadow runs hold no value.** Whatever shows a run instead of performing
