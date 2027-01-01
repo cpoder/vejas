@@ -256,7 +256,8 @@ fn json_of(file: &Path) -> Result<Value, String> {
     serde_json::from_str(&text_of(file)?).map_err(|e| format!("{} is not JSON: {e}", file.display()))
 }
 
-/// Run a flow on an input, live but for its emits, which are printed.
+/// Run a flow on an input, live but for its emits and its answer, which are
+/// printed.
 fn vjs_run(flow: &Path, input: &Path, received: Option<&str>) -> Result<i32, String> {
     let came = match received {
         Some(text) => vjs::instant_of(text).map_err(|why| format!("the instant {text:?}: {why}"))?,
@@ -278,7 +279,21 @@ fn vjs_run(flow: &Path, input: &Path, received: Option<&str>) -> Result<i32, Str
             None => println!("emit {s} {p}"),
         }
     }
+    if let Some(answer) = ctx.shown_answer() {
+        println!("{}", answer_line(answer));
+    }
     Ok(0)
+}
+
+/// An answer as `vjs-run` prints it, written as `respond` is: the status, the
+/// body, and `{type, base64}` in that order where the flow gives a type.
+fn answer_line(answer: Value) -> String {
+    let mut line = format!("respond {} {}", answer["status"], answer["body"]);
+    if let Some(kind) = answer.get("type") {
+        let base64 = if answer["base64"] == true { r#","base64":true"# } else { "" };
+        line += &format!(r#" {{"type":{kind}{base64}}}"#);
+    }
+    line
 }
 
 /// Run the golden cases of a folder, each `*.json` in it.
@@ -317,8 +332,11 @@ fn cases_of(dir: &Path) -> Result<Vec<PathBuf>, String> {
 /// "input_file": path, "envelope": {...} (optional: what a flow that reads
 /// `envelope` is given), "received": instant (what `received()` gives: a
 /// case whose flow reads it says it), "expect_emits": [{"subject": s, "payload": {...},
-/// "options": {...}}]} or {"expect_error": "substring"}. An emit that sets no
-/// option lists none.
+/// "options": {...}}], "expect_respond": {"status": n, "body": ..., "type": t,
+/// "base64": true}} or {"expect_error": "substring"}. An emit that sets no
+/// option lists none. "expect_respond" is compared when the case has it, whole,
+/// `null` for a flow that answers nothing; a case that has it and no
+/// "expect_emits" expects no emit.
 pub(crate) fn run_case(case: &Path) -> Result<(), String> {
     let case = json_of(case)?;
     let flow = case["flow"].as_str().ok_or("the case names no \"flow\"")?;
@@ -339,28 +357,100 @@ pub(crate) fn run_case(case: &Path) -> Result<(), String> {
         let mut engine = vjs::Engine::shadow(vejas_root(), pkg_of_path(&project_of(Path::new(flow)), Path::new(flow)));
         engine.arrived(received);
         let given = envelope_given(&prog, case.get("envelope"), true);
-        let ran = vjs::run_with(&prog, &input, given, &mut engine).map(|ctx| Value::Array(ctx.shown_emits()));
+        let ran = vjs::run_with(&prog, &input, given, &mut engine).map(|ctx| {
+            (Value::Array(ctx.shown_emits()), ctx.shown_answer().unwrap_or(Value::Null))
+        });
         unsaid = received.is_none() && engine.asked_received();
         ran
     });
     if unsaid {
         return Err("the flow reads `received()`: say when its message arrived, \"received\": \"2027-01-01T00:39:12.123Z\"".into());
     }
+    let answer = case.get("expect_respond");
+    let none = Value::Array(Vec::new());
+    let emits = match case.get("expect_emits") {
+        None if answer.is_some() => &none,
+        _ => &case["expect_emits"],
+    };
     match (run, case["expect_error"].as_str()) {
         (Err(e), Some(want)) if e.contains(want) => Ok(()),
         (Err(e), Some(want)) => Err(format!("error mismatch: got {e:?}, want substring {want:?}")),
         (Err(e), None) => Err(format!("unexpected error: {e}")),
         (Ok(_), Some(want)) => Err(format!("expected error {want:?}, flow succeeded")),
-        (Ok(got), None) if got == case["expect_emits"] => Ok(()),
-        (Ok(got), None) => {
-            Err(format!("emits mismatch\n     got:  {got}\n     want: {}", case["expect_emits"]))
-        }
+        (Ok((got, _)), None) if got != *emits => Err(format!("emits mismatch\n     got:  {got}\n     want: {emits}")),
+        (Ok((_, got)), None) => match answer {
+            Some(want) if got != *want => Err(format!("answer mismatch\n     got:  {got}\n     want: {want}")),
+            _ => Ok(()),
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `run_case` says of a case of a flow, with `expected` its fields.
+    fn held(flow: &str, expected: Value) -> Result<(), String> {
+        static CASES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = CASES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("vejas-case-{}-{n}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("flow.vjs"), flow).unwrap();
+        let mut case = serde_json::json!({"flow": dir.join("flow.vjs").to_str().unwrap(), "input": {}});
+        case.as_object_mut().unwrap().extend(expected.as_object().unwrap().clone());
+        fs::write(dir.join("case.json"), case.to_string()).unwrap();
+        let held = run_case(&dir.join("case.json"));
+        fs::remove_dir_all(&dir).unwrap();
+        held
+    }
+
+    #[test]
+    fn a_golden_case_compares_the_answer_whole_when_it_has_one() {
+        use serde_json::json;
+        let flow = "api \"GET /x\"\nrespond 201, \"a;b\", {type: \"text/csv\"}\n";
+        let answer = json!({"status": 201, "body": "a;b", "type": "text/csv; charset=utf-8"});
+        assert_eq!(held(flow, json!({"expect_respond": answer})), Ok(()));
+        assert_eq!(held(flow, json!({"expect_respond": answer, "expect_emits": []})), Ok(()));
+        for (field, other) in [("status", json!(200)), ("body", json!("a")), ("type", json!("text/plain"))] {
+            let mut want = answer.clone();
+            want[field] = other;
+            let mismatch = format!("answer mismatch\n     got:  {answer}\n     want: {want}");
+            assert_eq!(held(flow, json!({"expect_respond": want})), Err(mismatch));
+        }
+        // compared whole: a case that leaves the type out does not hold
+        assert!(held(flow, json!({"expect_respond": {"status": 201, "body": "a;b"}})).is_err());
+        // `null` is a flow that answers nothing
+        assert!(held(flow, json!({"expect_respond": null})).is_err());
+        let quiet = "emit \"vx.a\", {}\n";
+        let emits = json!([{"subject": "vx.a", "payload": {}}]);
+        assert_eq!(held(quiet, json!({"expect_respond": null, "expect_emits": emits})), Ok(()));
+        assert!(held(quiet, json!({"expect_respond": answer, "expect_emits": emits})).is_err());
+        // an answer and no `expect_emits`: no emit is expected
+        assert_eq!(
+            held(quiet, json!({"expect_respond": null})),
+            Err(format!("emits mismatch\n     got:  {emits}\n     want: []"))
+        );
+        // a case without it passes as before
+        assert_eq!(held(flow, json!({"expect_emits": []})), Ok(()));
+        // a run that fails shows no answer
+        let fails = "respond 200, {}\nx = 1 / 0\n";
+        assert_eq!(held(fails, json!({"expect_error": "cannot divide", "expect_respond": answer})), Ok(()));
+    }
+
+    #[test]
+    fn an_answer_is_printed_as_respond_is_written() {
+        use serde_json::json;
+        assert_eq!(answer_line(json!({"status": 200, "body": {"id": 1}})), r#"respond 200 {"id":1}"#);
+        assert_eq!(answer_line(json!({"status": 204, "body": null})), "respond 204 null");
+        assert_eq!(
+            answer_line(json!({"status": 200, "body": "id\r\n", "type": "text/csv; charset=utf-8"})),
+            r#"respond 200 "id\r\n" {"type":"text/csv; charset=utf-8"}"#
+        );
+        assert_eq!(
+            answer_line(json!({"status": 200, "body": "AAH/", "type": "application/pdf", "base64": true})),
+            r#"respond 200 "AAH/" {"type":"application/pdf","base64":true}"#
+        );
+    }
 
     fn asked(arguments: &[&str]) -> Result<Option<Command>, String> {
         parse(&arguments.iter().map(OsString::from).collect::<Vec<_>>())

@@ -2003,6 +2003,21 @@ function readersLine(subject) {
   const rs = readersOf(subject);
   return `<p class="reader">${icon('plug')}${rs.length ? `Read by ${orList(rs.map(whoHtml), 'and')}.` : 'Nothing in this runtime reads it: another system takes it from the bus.'}</p>`;
 }
+// What an `api` flow answers the sample: the status, the type where the flow
+// gives one, and the value, masked as a sample's emit is. A text under a type
+// of its own shows as its lines. Nothing for a flow that never answers.
+// e2e/panel-values.sh runs from here to the end mark under node.
+function sampleAnswer(shape, ctx, preview) {
+  const answers = (shape.steps || []).some(s => s.kind === 'respond')
+    || (shape.rules || []).some(r => (r.then || []).some(a => a.startsWith('respond')));
+  const got = preview && preview.respond;
+  if (!got) return answers && preview && !preview.error && ctx.input !== undefined ? '<p class="note">With the sample event, it answers nothing.</p>' : '';
+  const body = masked(got.body);
+  const value = got.type && typeof body === 'string' ? body : JSON.stringify(body, null, 2);
+  const kind = got.type ? `, <code>${esc(got.type)}</code>${got.base64 ? ', given in base64' : ''}` : '';
+  return `<details class="more"><summary>What the sample answers</summary><p class="note">Status <code>${esc(String(got.status))}</code>${kind}.</p><pre class="json">${esc(value)}</pre></details>`;
+}
+// end of the sample answer
 function stopSends(f, shape, ctx, preview) {
   const sends = [];
   for (const s of shape.sends || []) if (!sends.some(x => x.subject === s.subject && x.subject != null)) sends.push(s);
@@ -2023,10 +2038,12 @@ function stopSends(f, shape, ctx, preview) {
   for (const svc of viaSvc) for (const subj of svc.emits) {
     blocks.push(`<div class="send"><p>Through its service <a href="${hrefSvc(svc.name)}">${esc(shortName(svc.name))}</a>, to <span class="subject out">${esc(subj)}</span>.</p>${readersLine(subj)}</div>`);
   }
+  const answer = sampleAnswer(shape, ctx, preview);
   if (!blocks.length) {
-    const answers = (shape.steps || []).some(s => s.kind === 'respond');
-    return stop('out', 'out', answers ? 'Answers' : 'Sends', '', `<p class="note">${answers ? 'It answers the caller and sends nothing on the bus.' : 'It sends nothing on the bus.'}</p>`);
+    const answers = answer || (shape.steps || []).some(s => s.kind === 'respond');
+    return stop('out', 'out', answers ? 'Answers' : 'Sends', '', `<p class="note">${answers ? 'It answers the caller and sends nothing on the bus.' : 'It sends nothing on the bus.'}</p>${answer}`);
   }
+  if (answer) blocks.push(`<div class="send">${answer}</div>`);
   return stop('out', 'out', 'Sends', one ? `to <span class="subject out">${esc(sends[0].subject)}</span>` : '', blocks.join(''));
 }
 

@@ -500,7 +500,7 @@ pub(crate) fn preview_json(root: &Path, file: &str) -> Result<String, String> {
     let prog = flow.prog.clone()?;
     let fixture = fixture_path_for(&path);
     if !fixture.exists() {
-        return Ok(json!({"fixture": null, "entries": {}, "emits": [], "error": null}).to_string());
+        return Ok(json!({"fixture": null, "entries": {}, "emits": [], "respond": null, "error": null}).to_string());
     }
     let event: Value = serde_json::from_str(
         &fs::read_to_string(&fixture).map_err(|e| e.to_string())?,
@@ -511,23 +511,24 @@ pub(crate) fn preview_json(root: &Path, file: &str) -> Result<String, String> {
     // a fixture is an event that arrives now, and the answer says when
     engine.arrived(Some(now_millis()));
     // a fixture is an event: the envelope it is given is an empty one
-    let (emits, error, pipeline) = match vjs::run_with(&prog, &event, envelope_given(&prog, None, true), &mut engine) {
+    let (emits, respond, error, pipeline) = match vjs::run_with(&prog, &event, envelope_given(&prog, None, true), &mut engine) {
         Ok(ctx) => {
-            let emits = ctx.shown_emits();
+            let (emits, respond) = (ctx.shown_emits(), ctx.shown_answer());
             let mut vars = ctx.vars.clone();
             vars.remove("event");
             vars.remove("envelope");
-            (emits, Value::Null, Value::Object(vars))
+            (emits, respond, Value::Null, Value::Object(vars))
         }
         // no room for it among the runs: there is no preview to show
         Err(e) if budget::crowded() => return Err(e),
-        Err(e) => (vec![], Value::String(e), Value::Null),
+        Err(e) => (vec![], None, Value::String(e), Value::Null),
     };
     let mut answer = json!({
         "fixture": fixture.display().to_string(),
         "input": event,
         "entries": {},
         "emits": emits,
+        "respond": respond,
         "pipeline": pipeline,
         "error": error,
         "invokes": prog.invokes,
@@ -536,4 +537,36 @@ pub(crate) fn preview_json(root: &Path, file: &str) -> Result<String, String> {
         answer["received"] = vjs::instant_text(at)?.into();
     }
     Ok(answer.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_preview_and_a_shown_run_say_what_an_api_flow_answers() {
+        let root = std::env::temp_dir().join(format!("vejas-answer-{}", std::process::id()));
+        let flows = root.join("flows");
+        fs::create_dir_all(flows.join("fixtures")).unwrap();
+        fs::write(flows.join("fixtures/a.json"), "{}").unwrap();
+        let preview = |src: &str| -> Value {
+            fs::write(flows.join("a.vjs"), src).unwrap();
+            serde_json::from_str(&preview_json(&root, "flows/a.vjs").unwrap()).unwrap()
+        };
+        let answer = json!({"status": 200, "body": {"id": 1}});
+        assert_eq!(preview("api \"GET /a\"\nrespond 200, {id: 1}\n")["respond"], answer);
+        let shown = run_flow_on_input(&root, "flows/a.vjs", &json!({}), None, 0).unwrap();
+        assert_eq!(shown.respond, Some(answer.clone()));
+        // a golden case captured from an event of the flow holds it
+        let unit = flow_proc_name(&root, &flows.join("a.vjs"));
+        record_trace(&unit, "api", true, None, vec![], "{}".into(), Some(processed(json!({}))), None, None);
+        let seq = ring().unit(&unit).last().unwrap().seq;
+        let saved = golden_from_event(&root, &unit, seq, None).map_err(|_| "no case").unwrap();
+        let case = fs::read_to_string(root.join("tests/vjs").join(saved["case"].as_str().unwrap())).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&case).unwrap()["expect_respond"], answer);
+        // a run that fails answers nothing, and neither does one that only emits
+        assert_eq!(preview("api \"GET /a\"\nrespond 200, {}\nx = 1 / 0\n")["respond"], Value::Null);
+        assert_eq!(preview("api \"GET /a\"\nemit \"vx.a\", {}\n")["respond"], Value::Null);
+        fs::remove_dir_all(&root).unwrap();
+    }
 }
