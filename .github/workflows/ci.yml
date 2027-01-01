@@ -35,6 +35,9 @@ jobs:
       - name: A sink's batches, settled and kept in progress, against a real server (ADR-0044 point 6)
         run: cargo test --manifest-path sdk/Cargo.toml sink::live -- --ignored
 
+      - name: The name of a message, one at each delivery and for the replay of its dead letter, against a real server
+        run: cargo test --manifest-path sdk/Cargo.toml a_message_has_one_name -- --ignored
+
       - name: A publish no one answers while its stream has no leader, against a server that answers as a cluster does
         run: cargo test --manifest-path sdk/Cargo.toml no_leader_ -- --ignored
 
