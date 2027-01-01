@@ -23,17 +23,21 @@ pub(crate) enum Model {
     Doc(Vec<(String, Model)>),
     /// A list, and the model of each of its items.
     List(Box<Model>),
+    /// A key that holds its value, as `@xmlns` does: the text written there,
+    /// None for what is no text.
+    Held(Option<String>),
 }
 
 const KINDS: &str = "write the kind, `string`, `number` or `boolean`";
 
 /// The model that `written` is, or why it is none, with the place of the
-/// part that is wrong.
-pub(super) fn read(written: &Expr) -> Result<Model, String> {
-    read_at(written, &mut Vec::new())
+/// part that is wrong. With `held`, a key `@xmlns` or `@xmlns:…` holds its
+/// value instead of a kind.
+pub(super) fn read(written: &Expr, held: bool) -> Result<Model, String> {
+    read_at(written, held, &mut Vec::new())
 }
 
-fn read_at<'a>(written: &'a Expr, path: &mut Vec<&'a str>) -> Result<Model, String> {
+fn read_at<'a>(written: &'a Expr, held: bool, path: &mut Vec<&'a str>) -> Result<Model, String> {
     let says = |path: &[&str], why: String| match path.is_empty() {
         true => why,
         false => format!("{}: {why}", path.join(".")),
@@ -53,13 +57,19 @@ fn read_at<'a>(written: &'a Expr, path: &mut Vec<&'a str>) -> Result<Model, Stri
             let mut parts = Vec::with_capacity(fields.len());
             for (name, part) in fields {
                 path.push(name);
-                parts.push((name.clone(), read_at(part, path)?));
+                let value = held && (name == "@xmlns" || name.starts_with("@xmlns:"));
+                let part = match (value, part) {
+                    (true, Expr::Lit(Value::String(text))) => Model::Held(Some(text.clone())),
+                    (true, _) => Model::Held(None),
+                    (false, _) => read_at(part, held, path)?,
+                };
+                parts.push((name.clone(), part));
                 path.pop();
             }
             Ok(Model::Doc(parts))
         }
         Expr::Array(items) => match items.as_slice() {
-            [item] => Ok(Model::List(Box::new(read_at(item, path)?))),
+            [item] => Ok(Model::List(Box::new(read_at(item, held, path)?))),
             _ => Err(says(path, format!("a list holds one item, the model of each of its items, and this one holds {}", items.len()))),
         },
         _ => Err(says(path, KINDS.into())),

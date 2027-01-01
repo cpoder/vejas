@@ -60,6 +60,14 @@ cannot send what it was given as said refuses it, and nothing leaves.
    not of its kind, another separator than the one said, and, as it writes, a
    key that the model does not have.
 
+5. **XML.** `read_xml(text, model)` and `write_xml(value, model)`: XML 1.0 with
+   its namespaces, by a reader of our own, strict. A library that we looked at
+   takes texts that are no XML, an attribute written twice, a second root or `&`
+   alone, and we would have had to refuse each one beside it. The reader
+   refuses those and every other text that is no XML, a document type
+   (`<!DOCTYPE`), and a document that contradicts the model; there is no XSD,
+   no XSLT and no XPath.
+
 **One model, written in the flow, reads and writes.** A model is a document
 literal that says what a text holds: the names, their order, what is a list,
 and the kind of each value (`string`, `number`, `integer`, `boolean`), as
@@ -67,21 +75,19 @@ and the kind of each value (`string`, `number`, `integer`, `boolean`), as
 part is null, a list without items is empty. What is written has the model's
 order, since a receiver checks it.
 
-It is built for CSV, whose model holds columns only, and where a column of the
-model that the file lacks is refused.
-
-### Decided, not built
-
-XML comes next (`read_xml`, `write_xml`), by the same model. A document type
-(`<!DOCTYPE`) is not read. There is no XSD, no XSLT and no XPath.
+The model of a CSV holds columns only, and a column of the model that the file
+lacks is refused. The model of an XML is a tree: `"@name"` is an attribute,
+`"#text"` an element's own text, and `"@xmlns"` or `"@xmlns:…"` holds the
+address of a namespace, so that a name counts by its address and not by the
+prefix that the sender chose.
 
 ## Consequences
 
 - A wrong encoding or a file that changed its columns is a failed run with its
   reason, and a dead letter, where a guess would have sent wrong values on.
 - The author writes more: the `Content-Type`, the encoding, the model.
-- An XML is still text to a flow until it is read by a model: `split`, `slice`
-  and `replace` work on it.
+- An XML is read only as far as a model says it: what it does not name is
+  passed over, and the order between elements of different names is not kept.
 - An encoding outside the list needs a new release.
 - A body is a value of the run, so it fits a message: a file larger than that
   is not covered here.
