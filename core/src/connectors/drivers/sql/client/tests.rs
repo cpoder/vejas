@@ -419,7 +419,7 @@ fn nothing_is_of_a_value_before_the_server_has_it_nor_when_the_session_ends() {
             let mut connection = Connection::open(&place(port), soon()).unwrap();
             let error = connection.transaction(false, 5000, &returning(10), soon()).unwrap_err();
             assert_eq!((error.kind, error.code.as_deref()), (kind, Some(code)), "{severity} {answered} {error}");
-            assert!(!error.left, "{severity} {answered} {error}");
+            assert_eq!((error.unclear, error.left), (!goes_on, false), "{severity} {answered} {error}");
         }
     }
 }

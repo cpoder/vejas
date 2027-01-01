@@ -113,6 +113,9 @@ pub(crate) struct Error {
     /// What would commit had left when it failed: nobody knows whether it was
     /// done.
     pub(crate) left: bool,
+    /// Nothing says whether what was asked is its cause: the session ended or
+    /// nothing came in time, once the values had begun to leave.
+    pub(crate) unclear: bool,
     /// The statement of the transaction that failed, counted from 0, when that
     /// is known.
     pub(crate) at: Option<usize>,
@@ -160,7 +163,7 @@ fn clean(text: &str) -> String {
 }
 
 fn local(kind: Kind, why: &str) -> Error {
-    Error { kind, code: None, why: clean(why), left: false, at: None }
+    Error { kind, code: None, why: clean(why), left: false, unclear: false, at: None }
 }
 
 /// An error that the server gave: its code and its message, never the detail,
@@ -213,6 +216,7 @@ impl Said {
             code: Some(self.code.clone()),
             why: clean(&format!("Postgres {}: {}", self.code, self.message)),
             left,
+            unclear: false,
             at: None,
         }
     }
@@ -226,7 +230,7 @@ fn lost(at: &str, error: &io::Error, left: bool) -> Error {
         (None, io::ErrorKind::UnexpectedEof) => "the server closed the connection".to_string(),
         (None, _) => error.to_string(),
     };
-    Error { kind: Kind::Down, code: None, why: clean(&format!("Postgres at {at}: {why}")), left, at: None }
+    Error { kind: Kind::Down, code: None, why: clean(&format!("Postgres at {at}: {why}")), left, unclear: false, at: None }
 }
 
 fn unexpected(what: &str) -> io::Error {
@@ -860,7 +864,10 @@ impl Connection {
                 error.left = true;
                 return Err(error);
             }
-            End::Ready(_) => return Err(lost(&self.at, &unexpected("the transaction is not where it should be"), false)),
+            End::Ready(_) => {
+                let error = lost(&self.at, &unexpected("the transaction is not where it should be"), false);
+                return Err(Error { unclear: true, ..error });
+            }
             End::Refused(said, state) => {
                 match state {
                     Some(b'E') => self.rollback(),
@@ -876,18 +883,18 @@ impl Connection {
                 }
                 // the end of the session is no statement's
                 let at = last.filter(|_| !said.fatal).map(|_| works.len() - 1);
-                return Err(Error { at, ..said.error(false) });
+                return Err(Error { at, unclear: said.fatal, ..said.error(false) });
             }
             End::Large => {
                 let why = format!("the answer is more than {} bytes: select fewer rows or columns; nothing is written", self.bytes_max);
                 return Err(local(Kind::Fixed, &why));
             }
             End::Lost(e) => {
-                let mut error = lost(&self.at, &e, false);
-                if e.kind() == io::ErrorKind::Unsupported {
-                    error.kind = Kind::Fixed;
-                }
-                return Err(error);
+                let error = lost(&self.at, &e, false);
+                return Err(match e.kind() {
+                    io::ErrorKind::Unsupported => Error { kind: Kind::Fixed, ..error },
+                    _ => Error { unclear: true, ..error },
+                });
             }
         }
 
@@ -914,7 +921,8 @@ impl Connection {
     fn commit(&mut self) -> Result<(), Error> {
         if Instant::now() >= self.wire.until {
             self.rollback();
-            return Err(local(Kind::Down, &format!("Postgres at {}: no time left to commit: nothing is written", self.at)));
+            let error = local(Kind::Down, &format!("Postgres at {}: no time left to commit: nothing is written", self.at));
+            return Err(Error { unclear: true, ..error });
         }
         let mut out = Vec::new();
         statement(&mut out, "commit", &[], OWN);
@@ -929,7 +937,8 @@ impl Connection {
             Some("ROLLBACK") => return Err(local(Kind::Fixed, "Postgres rolled the transaction back at its commit")),
             _ => {}
         }
-        Err(match end {
+        let goes_on = matches!(end, End::Refused(_, Some(_)));
+        let error = match end {
             End::Lost(e) => lost(&self.at, &e, true),
             End::Refused(said, state) => {
                 // An error that the server gave says that nothing was done,
@@ -941,7 +950,8 @@ impl Connection {
                 Said { read: true, fatal: state.is_none(), ..said }.error(unsure)
             }
             End::Ready(_) | End::Large => lost(&self.at, &unexpected("the commit is not answered as it should be"), true),
-        })
+        };
+        Err(Error { unclear: !goes_on, ..error })
     }
 }
 

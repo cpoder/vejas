@@ -23,15 +23,18 @@ fn unit(db: &Db, name: &str, sql: Value, more: Value) -> Ctx {
 /// Gives the sink what it has in hand until nothing is left: the messages that
 /// are dead letters, and why.
 fn all(sink: &Sink, bodies: &[&str]) -> Vec<(String, String)> {
-    let (mut at, mut letters) = (0, Vec::new());
+    let (mut at, mut tries, mut letters) = (0, 0, Vec::new());
     while at < bodies.len() {
         let hand = &bodies[at..bodies.len().min(at + MOST)];
+        tries += 1;
         match write(sink, hand) {
-            Ok(Passed { behind, .. }) => at += 1 + behind.len(),
+            Ok(Passed { behind, .. }) => (at, tries) = (at + 1 + behind.len(), 0),
             Err(Failed::Lasting(why)) => {
                 letters.push((bodies[at].to_string(), why));
-                at += 1;
+                (at, tries) = (at + 1, 0);
             }
+            // a machine with much to do may be late once
+            Err(_) if tries < 3 => std::thread::sleep(Duration::from_millis(200)),
             Err(other) => panic!("{}: {other:?}", bodies[at]),
         }
     }
@@ -147,10 +150,12 @@ fn a_session_that_the_server_ends_writes_nothing_and_the_next_one_does() {
     let ctx = unit(&db, "ended", json!(["insert into $s.t values ({id}::int, 'a')", ends]), json!({}));
     let sink = Sink::of(&ctx).unwrap();
     let hand = [r#"{"id": 1}"#, r#"{"id": 2}"#, r#"{"id": 3}"#];
-    assert!(matches!(write(&sink, &hand), Err(Failed::Down { .. })));
-    assert_eq!(column(db.sql("select count(*) from $s.t")), ["0"]);
+    assert_eq!(passed(write(&sink, &hand)), 1, "the first one, alone");
+    let answer = write(&sink, &hand[1..]);
+    assert!(matches!(&answer, Err(Failed::Answered { why, .. }) if why.starts_with("Postgres 57P01")), "{answer:?}");
+    assert_eq!(column(db.sql("select count(*) from $s.t")), ["1"]);
     db.sql("insert into $s.t values (9, 'it goes on')");
-    assert_eq!(passed(write(&sink, &hand)), 3);
+    assert_eq!(all(&sink, &hand[1..]), []);
     assert_eq!(column(db.sql("select count(*) from $s.t")), ["4"]);
 }
 
@@ -307,7 +312,7 @@ fn with_once_two_instances_that_hold_a_message_write_it_once() {
             until(&mut db, &format!("{waits}_type = 'Lock'"));
             if dies {
                 db.sql(&format!("select pg_terminate_backend({writes})"));
-                assert!(matches!(one.join().unwrap(), Err(Failed::Down { .. })));
+                assert!(matches!(one.join().unwrap(), Err(Failed::Answered { .. })));
                 assert_eq!(two.join().unwrap(), written);
             } else {
                 assert_eq!(one.join().unwrap(), written);

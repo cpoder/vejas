@@ -361,17 +361,20 @@ impl Sink<'_> {
                 Err(error) => error,
             };
             let late = error.kind != client::Kind::Fixed && Instant::now() >= time.stop;
-            if late {
+            let unclear = error.unclear || error.left;
+            // Too many for the time that they have, or one of them, and nothing
+            // says which, makes them all fail: with fewer at once it is soon
+            // alone, and the others are written.
+            if late || error.at.is_none() {
                 self.width.set((all / 2).max(1));
             }
             let (message, part) = error.at.map(|at| self.part(at, all)).unzip();
             let first = match message {
                 // those before the one that failed are written without it
                 Some(at @ 1..) => at,
-                // Alone, the first one says whose fault it is. Nobody is asked
-                // once the system is gone, nor while what was written is not
-                // known.
-                None if all > 1 && !error.left && (late || error.kind != client::Kind::Down) => 1,
+                // Alone, the first one says whose fault it is. Where the server
+                // is gone it finds no login, which is the fault of none.
+                None if all > 1 && (late || unclear || error.kind != client::Kind::Down) => 1,
                 _ => return Err(self.failed(error, part, late.then_some(time.whole))),
             };
             messages.truncate(first);
@@ -484,10 +487,12 @@ impl Sink<'_> {
         };
         let why = format!("{late}{why}");
         match error.kind {
-            // the commit may have been done: nobody knows
-            _ if error.left => Failed::answered(why),
             // no message has a name that the table of `ONCE` can refuse
             _ if matches!(part, Some(Part::Once)) => Failed::down(why),
+            // It may be what the server falls on each time: the one behind it
+            // says. Nor does anybody know whether a commit without an answer
+            // was done.
+            _ if error.unclear || error.left => Failed::answered(why),
             client::Kind::Fixed => Failed::Lasting(why),
             // the server's word on what it was given, and not this side's, for
             // which no time was left or the tables change

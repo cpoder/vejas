@@ -245,7 +245,17 @@ fn serve(base: &Mutex<Base>, socket: &mut TcpStream) {
                             continue;
                         }
                     }
-                    ("gone", _) => return end(&mut ids, "gone"),
+                    ("gone", code) => {
+                        if !code.is_empty() {
+                            base.lock().unwrap().lets_in = "57P03";
+                        }
+                        return end(&mut ids, "gone");
+                    }
+                    ("fatal", code) => {
+                        refused(&mut out, "FATAL", code);
+                        let _ = socket.write_all(&out);
+                        return end(&mut ids, "ended");
+                    }
                     ("mute", _) => {
                         end(&mut ids, "mute");
                         return until_gone(socket);
@@ -459,7 +469,8 @@ fn what_a_failure_says_of_its_message_goes_by_its_kind() {
 }
 
 /// Until the server has read a statement it was given no value: what it says
-/// before is said of the system, whatever its code.
+/// before is said of the system, whatever its code. What ends the session
+/// later may be the message's doing, whatever its code too.
 #[test]
 fn what_is_refused_before_a_value_is_given_makes_no_dead_letter() {
     let stand = Stand::new();
@@ -477,21 +488,72 @@ fn what_is_refused_before_a_value_is_given_makes_no_dead_letter() {
         assert_eq!(given(&sink, 3, &["", ""]), why, "{code} at the statement");
         assert_eq!(given(&sink, 3, &["", ""]), why, "{code} at the description");
         stand.base().reads = "";
+        let why = Err(Failed::answered(format!("Postgres {code}: refused by the test")));
+        assert_eq!(given(&sink, 3, &[&format!("fatal {code}"), ""]), why, "{code} at the end of the session");
     }
 }
 
-/// Without the system, no message can be asked alone.
+/// A session that ends says nothing of whose fault it is: the first message is
+/// asked alone, and the loop asks the one behind it. A server that is gone with
+/// its session lets nobody in, which is the fault of none.
 #[test]
-fn a_connection_that_is_lost_holds_the_first_message() {
+fn a_session_that_ends_is_answered_and_a_server_that_is_gone_is_down() {
     let stand = Stand::new();
     let ctx = stand.ctx("gone", json!(WRITE), json!({}));
     let sink = Sink::of(&ctx).unwrap();
-    let Err(Failed::Down { why, .. }) = given(&sink, 1, &["", "gone", ""]) else { panic!("not down") };
+    assert_eq!(passed(given(&sink, 1, &["", "gone", ""])), 1);
+    assert_eq!(stand.tried(), [("1 2".into(), "gone"), at_once("1")]);
+    let Err(Failed::Answered { why, .. }) = given(&sink, 2, &["gone", ""]) else { panic!("not answered") };
     assert!(why.starts_with("Postgres at 127.0.0.1:"), "{why}");
-    assert_eq!(stand.tried(), [("1 2".into(), "gone")]);
-    stand.base().healed = true;
-    assert_eq!(passed(given(&sink, 1, &["", "gone", ""])), 3);
-    assert_eq!(stand.base().opened, 2);
+    assert_eq!(passed(given(&sink, 3, &["", ""])), 1, "fewer at once, and more as they pass");
+    assert_eq!(passed(given(&sink, 4, &["", ""])), 2);
+    assert_eq!(given(&sink, 6, &["", "gone for good"]), Err(Failed::down("Postgres 57P03: refused by the test")));
+}
+
+/// Nothing says which message it is that ends the session, or that the commit
+/// is refused for. Each time the next transactions are smaller: those before it
+/// are written, and those behind it once the loop has settled it.
+#[test]
+fn a_message_that_makes_all_of_them_fail_is_soon_alone() {
+    let stand = Stand::new();
+    for (n, does) in ["gone", "fatal 57P01", "commit 23503"].into_iter().enumerate() {
+        let ctx = stand.ctx(&format!("poison_{n}"), json!(WRITE), json!({}));
+        let sink = Sink::of(&ctx).unwrap();
+        let (mut first, mut failed) = (1, Vec::new());
+        let mut each = [""; 64];
+        each[40] = does;
+        while first <= 64 {
+            match given(&sink, first, &each[first - 1..]) {
+                Ok(passed) => first += 1 + passed.behind.len(),
+                Err(why) => {
+                    let its = if does.starts_with("commit") { matches!(why, Failed::Lasting(_)) } else { matches!(why, Failed::Answered { .. }) };
+                    assert!(its, "{does}, {first}: {why:?}");
+                    failed.push(first);
+                    first += 1;
+                }
+            }
+        }
+        assert_eq!(failed, [41], "{does}");
+        let others = (1..=64).filter(|n| *n != 41).map(|n| n.to_string());
+        let (written, transactions) = {
+            let mut base = stand.base();
+            (std::mem::take(&mut base.written), std::mem::take(&mut base.tried).len())
+        };
+        assert_eq!(written, others.collect::<Vec<_>>(), "{does}");
+        assert!(transactions <= 20, "{does}: {transactions} transactions");
+    }
+}
+
+/// Of several messages it says nothing: the first is accused of a commit that
+/// failed only once it is alone.
+#[test]
+fn a_commit_of_several_with_no_answer_is_the_fault_of_none() {
+    let stand = Stand::new();
+    let ctx = stand.ctx("doubts", json!(WRITE), json!({}));
+    let sink = Sink::of(&ctx).unwrap();
+    assert_eq!(passed(given(&sink, 1, &["", "commit lost"])), 1);
+    assert_eq!(stand.tried(), [("1 2".into(), "lost"), at_once("1")]);
+    assert!(matches!(given(&sink, 2, &["commit lost", ""]), Err(Failed::Answered { .. })));
 }
 
 /// The server may have done it: nobody knows.
@@ -500,8 +562,8 @@ fn a_commit_with_no_answer_is_tried_again() {
     let stand = Stand::new();
     let ctx = stand.ctx("doubt", json!(WRITE), json!({}));
     let sink = Sink::of(&ctx).unwrap();
-    assert!(matches!(given(&sink, 1, &["", "commit lost", ""]), Err(Failed::Answered { .. })));
-    assert_eq!(stand.tried(), [("1 2 3".into(), "lost")]);
+    assert!(matches!(given(&sink, 1, &["commit lost"]), Err(Failed::Answered { .. })));
+    assert_eq!(stand.tried(), [("1".into(), "lost")]);
 }
 
 #[test]
@@ -538,13 +600,14 @@ fn a_statement_that_the_server_ends_in_time_is_the_failure_of_its_message() {
     assert_eq!(given(&sink, 2, &["takes 60000", ""]), Err(Failed::answered(why)));
 }
 
-/// The first message alone says whether it was too much at once.
+/// The first message alone says whether it was too much at once, and the one
+/// behind it whether the server answers at all.
 #[test]
-fn a_server_that_answers_nothing_holds_the_first_message() {
+fn a_server_that_answers_nothing_is_asked_for_the_first_message_alone() {
     let stand = Stand::new();
     let ctx = stand.ctx("mute", json!(WRITE), json!({"TIMEOUT_MS": 300}));
     let sink = Sink::of(&ctx).unwrap();
-    let Err(Failed::Down { why, .. }) = given(&sink, 1, &["mute", ""]) else { panic!("not down") };
+    let Err(Failed::Answered { why, .. }) = given(&sink, 1, &["mute", ""]) else { panic!("not answered") };
     assert!(why.ends_with("no answer in time"), "{why}");
     assert_eq!(stand.tried(), [("1".into(), "mute"), ("1".into(), "mute")]);
 }
@@ -669,8 +732,9 @@ fn with_once_a_commit_with_no_answer_is_not_done_twice() {
     let stand = Stand::new();
     let ctx = once(&stand, "once_doubt");
     let sink = Sink::of(&ctx).unwrap();
-    assert!(matches!(given(&sink, 1, &["", "commit lost", ""]), Err(Failed::Answered { .. })));
-    assert_eq!(given(&sink, 1, &["", "commit lost", ""]), already(3));
+    // the first one alone, and more again as they pass
+    assert_eq!(given(&sink, 1, &["", "commit lost", ""]), already(1));
+    assert_eq!(given(&sink, 2, &["commit lost", ""]), already(2));
     assert_eq!(stand.base().written, ["1", "2", "3"]);
 }
 

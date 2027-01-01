@@ -61,7 +61,7 @@ pub(super) fn learn(
     };
     let left = until.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
     // nothing of what a caller asks has left: it is not what fails
-    let ours = |error: Error| Error { kind: Kind::Down, at: None, ..error };
+    let ours = |error: Error| Error { kind: Kind::Down, unclear: false, at: None, ..error };
     let done = connection.transaction(true, left.as_millis() as u64, &[work], until).map_err(ours)?;
     for row in done.into_iter().flatten().flat_map(|done| done.rows) {
         let [Some(asked), Some(listed), Some(oid), Some(comma), Some(name)] = &row[..] else { continue };

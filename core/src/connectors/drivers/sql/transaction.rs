@@ -170,7 +170,7 @@ pub(super) fn key(config: &Config, service: &str) -> Key {
 
 /// An error of this side, and not of the server.
 pub(super) fn own(kind: client::Kind, why: impl Into<String>) -> client::Error {
-    client::Error { kind, code: None, why: why.into(), left: false, at: None }
+    client::Error { kind, code: None, why: why.into(), left: false, unclear: false, at: None }
 }
 
 /// Describes a statement and learns the types that it names. With `rows`, what
