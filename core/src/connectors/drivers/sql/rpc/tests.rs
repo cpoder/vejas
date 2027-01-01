@@ -265,6 +265,8 @@ impl Stand {
                 };
                 std::thread::spawn(move || {
                     serve(&world, &mut socket, at);
+                    // a connection is counted once the client can see its end
+                    drop(socket);
                     world.lock().unwrap().closed += 1;
                 });
             }
