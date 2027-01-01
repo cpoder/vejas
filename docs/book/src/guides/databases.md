@@ -2,6 +2,8 @@
 
 When each message of a subject is to become rows, no flow is needed: see
 [messages into a database](messages-to-a-database.md).
+When each row of a table is to become a message, no flow is needed either: see
+[rows of a table into messages](rows-of-a-table.md).
 
 A flow reads and writes a PostgreSQL database through a
 [service](../concepts/composition.md) that declares `driver "sql-rpc"`. The

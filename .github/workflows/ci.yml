@@ -168,6 +168,9 @@ jobs:
       - name: A connector writes messages in a database as the guide says, through stops and kills (e2e/sql-out.sh)
         run: e2e/sql-out.sh
 
+      - name: A connector takes rows as the guide says, through stops and kills (e2e/sql-poll.sh)
+        run: e2e/sql-poll.sh
+
       - name: The server's log
         if: failure()
         run: docker logs "$PG_CONTAINER" 2>&1 | tail -200
