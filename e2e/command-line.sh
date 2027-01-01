@@ -112,6 +112,32 @@ ends 1 "" "flows/bad.vjs: " vjs-run flows/bad.vjs in.json
 ends 1 "" "none.json cannot be read: " vjs-run flows/good.vjs none.json
 ends 1 "" "words.txt is not JSON: " vjs-run flows/good.vjs words.txt
 
+echo "── a run of an api flow prints what it answers, after its emits"
+mkdir -p "$P/api" "$P/answers"
+cat > "$P/api/order.vjs" <<'VJS'
+api "POST /orders"
+respond 201, {id: event.who}
+emit "vx.out", {by: event.who}
+VJS
+cat > "$P/api/table.vjs" <<'VJS'
+api "GET /table"
+respond 200, "id;by\r\n1;" + event.who + "\r\n", {type: "text/csv"}
+VJS
+ends 0 $'=emit vx.out {"by":"ada"}\nrespond 201 {"id":"ada"}' "" vjs-run api/order.vjs in.json
+ends 0 '=respond 200 "id;by\r\n1;ada\r\n" {"type":"text/csv; charset=utf-8"}' "" vjs-run api/table.vjs in.json
+
+echo "── a golden case of an answer holds, or shows the two"
+answer='{"status": 201, "body": {"id": "ada"}}'
+emits='[{"subject": "vx.out", "payload": {"by": "ada"}}]'
+echo "{\"flow\": \"api/order.vjs\", \"input\": {\"who\": \"ada\"}, \"expect_emits\": $emits, \"expect_respond\": $answer}" > "$P/answers/1_holds.json"
+echo "{\"flow\": \"api/order.vjs\", \"input\": {\"who\": \"bob\"}, \"expect_emits\": [{\"subject\": \"vx.out\", \"payload\": {\"by\": \"bob\"}}], \"expect_respond\": $answer}" > "$P/answers/2_other.json"
+echo "{\"flow\": \"api/order.vjs\", \"input\": {\"who\": \"ada\"}, \"expect_emits\": $emits, \"expect_respond\": null}" > "$P/answers/3_none.json"
+ends 1 "1 passed, 2 failed" "" vjs-test answers
+for line in "  ✓ 1_holds" $'  ✗ 2_other: answer mismatch\n     got:  {"body":{"id":"bob"},"status":201}\n     want: {"body":{"id":"ada"},"status":201}' \
+  $'  ✗ 3_none: answer mismatch\n     got:  {"body":{"id":"ada"},"status":201}\n     want: null'; do
+  holds "$S/out" "$line" && ok "it says: $line" || ko "it does not say: $line"
+done
+
 echo "── a run's received() is its third argument, or the moment, which is then said"
 ends 0 '=emit vx.out {"at":"2027-01-01T09:30:00.000Z"}' "" vjs-run flows/at.vjs in.json 2027-01-01T10:30:00+01:00
 ends 1 "" 'the instant "yesterday": ' vjs-run flows/at.vjs in.json yesterday
