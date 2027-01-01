@@ -41,7 +41,7 @@ pub(crate) mod charsets;
 mod dated;
 mod csv;
 mod model;
-mod numbers;
+pub(crate) mod numbers;
 mod texts;
 mod times;
 mod written;
@@ -2035,7 +2035,7 @@ impl<'a> Parser<'a> {
         collect_static(&prog.stmts, &consts, &mut emits, &mut invokes);
         prog.emit_subjects = emits.list;
         prog.invokes = invokes.list;
-        if prog.driver.as_deref() == Some("http-rpc") {
+        if prog.driver.as_deref().is_some_and(|d| crate::connectors::answer::DRIVERS.contains(&d)) {
             if let Some(Err(why)) = reads_claim(&prog) {
                 prog.warnings.push(why);
             }
@@ -3798,8 +3798,9 @@ struct Declared {
     settings: Vec<String>,
     /// Whether the declaration holds `READS = true`.
     reads: bool,
-    /// Its URL, when the declaration writes it as a literal.
-    url: Option<String>,
+    /// What says which arguments it takes, its `URL` or its `SQL`, when the
+    /// declaration writes it as a literal.
+    takes: Option<Value>,
 }
 
 /// A service that declares a driver answers a call only as a declaration can.
@@ -3821,8 +3822,9 @@ pub(crate) fn answers_calls(prog: &Program, key: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The settings a declaration names, and its URL when written as a literal.
-fn declared_shape(prog: &Program) -> (Vec<String>, Option<String>) {
+/// The settings a declaration names, and what says which arguments it takes
+/// when written as a literal.
+fn declared_shape(prog: &Program) -> (Vec<String>, Option<Value>) {
     let settings = prog
         .stmts
         .iter()
@@ -3831,8 +3833,9 @@ fn declared_shape(prog: &Program) -> (Vec<String>, Option<String>) {
             _ => None,
         })
         .collect();
-    let url = prog.surface.iter().find(|e| e.name == "URL").and_then(|e| e.value.as_str()).map(String::from);
-    (settings, url)
+    let key = crate::connectors::answer::takes(prog.driver.as_deref().unwrap_or_default());
+    let takes = prog.surface.iter().find(|e| e.name == key).map(|e| e.value.clone());
+    (settings, takes)
 }
 
 /// Each invoke of `stmts`, with the names of its arguments.
@@ -4184,10 +4187,11 @@ impl Engine {
         hop: Option<&crate::trace::Hop>,
     ) -> Result<Map<String, Value>, String> {
         if self.calls == Calls::Shown {
-            if let Some(url) = &declared.url {
+            if let Some(takes) = &declared.takes {
                 let given: Vec<&str> = args.keys().map(String::as_str).collect();
                 let settings: Vec<&str> = declared.settings.iter().map(String::as_str).collect();
-                crate::connectors::answer::fits(url, &given, &settings).map_err(|e| format!("{name}: {e}"))?;
+                crate::connectors::answer::fits_declared(&declared.driver, takes, &given, &settings)
+                    .map_err(|e| format!("{name}: {e}"))?;
             }
             let given = |(k, v): (&String, &Value)| format!("{k}: {}", told_as(self.open_args.contains(k), v));
             let mut call: String = args.iter().map(given).collect::<Vec<_>>().join(", ");
@@ -4345,6 +4349,7 @@ impl Engine {
             "error": error,
             "service": failure.as_ref().map(|f| f.service.as_str()).filter(|s| !s.is_empty()),
             "status": failure.as_ref().and_then(|f| f.status),
+            "code": failure.as_ref().and_then(|f| f.code.as_deref()),
             "attempts": attempt,
         }))
     }
@@ -4453,11 +4458,12 @@ impl Engine {
                 problems.push(format!("invoke {name}: {e}"));
                 continue;
             }
-            let (settings, url) = declared_shape(&service);
-            let Some(url) = url else { continue };
+            let (settings, takes) = declared_shape(&service);
+            let Some(takes) = takes else { continue };
             let given: Vec<&str> = args.iter().map(String::as_str).collect();
             let settings: Vec<&str> = settings.iter().map(String::as_str).collect();
-            if let Err(e) = crate::connectors::answer::fits(&url, &given, &settings) {
+            let driver = service.driver.as_deref().unwrap_or_default();
+            if let Err(e) = crate::connectors::answer::fits_declared(driver, &takes, &given, &settings) {
                 problems.push(format!("invoke {name}: {e}"));
             }
         }
@@ -4610,8 +4616,13 @@ impl Engine {
     pub fn service_makes(&mut self, name: &str) -> Result<Vec<String>, String> {
         let (pkg, svc) = self.resolve(name)?;
         let service = self.service(&pkg, &svc)?;
-        if service.answers.is_some() {
-            return Ok(["status", "body", "headers"].map(String::from).to_vec());
+        if let Some(declared) = &service.answers {
+            let names: &[&str] = match (&*declared.driver, &declared.takes) {
+                ("sql-rpc", Some(Value::Array(_))) => &["results"],
+                ("sql-rpc", _) => &["rows", "count"],
+                _ => &["status", "body", "headers"],
+            };
+            return Ok(names.iter().map(|name| name.to_string()).collect());
         }
         let mut own = Names::default();
         collect_own(&service.stmts, &mut own);
@@ -4718,7 +4729,7 @@ impl Engine {
         let answers = match &prog.driver {
             None => None,
             Some(driver) => {
-                let (settings, url) = declared_shape(&prog);
+                let (settings, takes) = declared_shape(&prog);
                 // Its settings are its UPPERCASE names, evaluated as a
                 // connector's manifest is: secret() resolves here. A run that
                 // is shown calls nothing, so it resolves nothing either.
@@ -4750,7 +4761,7 @@ impl Engine {
                     driver: Arc::from(driver.as_str()),
                     config: crate::connectors::Config(config),
                     settings,
-                    url,
+                    takes,
                 })
             }
         };

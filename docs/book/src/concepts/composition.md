@@ -3,7 +3,8 @@
 A flow does one job end to end. When it needs something it does not hold, it
 calls a **service** with `invoke`: a piece of logic several flows share
 (format an alert, classify a ticket, shape a payload), or a system that
-answers (the current state of an order, from an API). The flow writes the
+answers (the current state of an order, from an API or a database). The flow
+writes the
 call the same way in both cases, and a service can move from one to the
 other without touching the flows that call it.
 
@@ -164,6 +165,31 @@ as it is.
 - The credentials stay in the declaration, through `secret()`; the flow
   never sees them.
 
+
+### A service that is a database
+
+A declaration with `driver "sql-rpc"` is a statement on a PostgreSQL database,
+or a list of statements run in one transaction
+([a database from a flow](../guides/databases.md)):
+
+```
+driver "sql-rpc"
+URL = "postgres://db.example:5432/shop"
+USERNAME = "vejas"
+PASSWORD = secret("shop/password")
+READS = true
+SQL = "select id, total from orders where customer = {customer}"
+```
+
+`o = invoke orders_of(customer: id)` then gives `{rows, count}` with the
+arguments. Each `{name}` of the statement is an argument, bound as a value. The
+hold, the `catch`, the flow that takes its messages one by one, the call made
+at least once and the run that is shown without a call are as above and below.
+In a `catch`, `e.code` is the code of PostgreSQL and `e.status` is null.
+`READS = true`, written once as it is, makes the transaction read only, and is
+all that a tool that only reads asks of it. There is no `traceparent` for a
+database, and no `ANSWERS` or `RETRY_ON`: what is tried again goes by the code
+of the error.
 
 ## While a system is down: the hold
 

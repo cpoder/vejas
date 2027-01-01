@@ -589,14 +589,16 @@ pub(crate) struct Called {
 impl Called {
     /// The call that the card `shown` lists, by what it `gave` the run that
     /// made it.
-    fn of(shown: &Value, gave: Option<&Result<u16, Failure>>) -> Option<Called> {
+    fn of(shown: &Value, gave: Option<&Result<Option<u16>, Failure>>) -> Option<Called> {
         let service = shown["calls"]["service"].as_str()?.to_string();
         let (went, status, error) = match gave {
             None => (Went::NotSent, None, None),
-            Some(Ok(status)) => (Went::Accepted, Some(*status), None),
+            Some(Ok(status)) => (Went::Accepted, *status, None),
             Some(Err(failure)) => {
                 let went = match failure.status {
                     Some(_) => Went::Refused,
+                    // a database answers a refusal with its code
+                    None if failure.code.is_some() && !failure.left => Went::Refused,
                     None if failure.left => Went::NoAnswer,
                     None => Went::NotSent,
                 };

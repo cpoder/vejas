@@ -707,6 +707,10 @@ const cases = [
     'default:close answered 200. 1 message sent.', ['Not sent: vx.b.', 'Not confirmed: vx.c.', 'Not confirmed as kept: &quot;k&quot;.', 'publish vx.b: full.']],
   ['failed', outcome({answered: {status: 409, body: ''}}), 'default:close answered 200.', ['The tool answered 409.']],
   ['done', outcome({call: null, sent: ['vx.a', 'vx.b']}), '2 messages sent.', []],
+  // a database answers no status
+  ['done', outcome({call: {...call('accepted', null, null), service: 'default:orders'}, sent: ['vx.a']}), 'default:orders did it. 1 message sent.', []],
+  ['failed', outcome({call: {...call('refused', null, 'default:orders: duplicate key value'), service: 'default:orders'}, answered: null,
+    error: 'default:orders: duplicate key value'}), 'default:orders refused it: duplicate key value. Nothing was sent.', []],
 ];
 for (const [status, o, main, warn] of cases) {
   const drawn = page.proposalCard({...card, status, outcome: o}, now);

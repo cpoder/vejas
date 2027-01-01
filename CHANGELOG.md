@@ -20,6 +20,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Added
 
+- **A PostgreSQL database from a flow** (ADR-0055). A service that declares
+  `driver "sql-rpc"` runs the statements written in it, in one transaction, and
+  a flow calls it with `invoke`: each `{name}` is bound as a value, and
+  `e.code` says in a `catch` what the server refused. `READS = true` makes the
+  transaction read only. A flow on the bus keeps its message while the database
+  is down or refuses the login. See the guide "A database from a flow".
 - **A shown run says what the flow answers.** `vjs-run` prints a `respond` line
   after the emits, a golden case holds the answer under `expect_respond`,
   `vejas_run_flow`, `GET /preview` and `vejas_preview` give `respond`, a case
