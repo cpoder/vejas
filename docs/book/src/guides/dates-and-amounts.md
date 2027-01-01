@@ -84,6 +84,9 @@ because each would give a wrong date with nothing said:
 - A pattern to read with no year, no month or no day; with neither an offset
   nor a zone, or with both.
 
+To write the minutes or the seconds alone, take them out of a whole time:
+`slice(format(at, "HH:mm:ss", "Europe/Paris"), 6)` is the seconds.
+
 A value that does not read fails the run, and `try` / `catch` takes it. null as
 the first value gives null; a null pattern, zone, duration or unit fails.
 
@@ -92,8 +95,9 @@ the first value gives null; a null pattern, zone, duration or unit fails.
 `format(n, pattern)` writes a number: `0` is a digit that is always written,
 `#` one that is written if there is one, `,` in the whole part groups by three,
 `.` begins the decimals. It rounds as `round` does, and never cuts a number
-that has more digits than the pattern. A sign or a currency goes around it, in
-an f-string. A text is not a number: `num()` makes one.
+that has more digits than the pattern. A number below zero has its minus in
+front. A currency or a unit goes around it, in an f-string. A text is not a
+number: `num()` makes one.
 
 ## Recipes
 
@@ -140,7 +144,7 @@ emit "vx.billing.dates", {due: due, reminder: earlier(due, REMIND_BEFORE), month
 emit vx.billing.dates {"due":"2027-03-02","month_end":"2027-03-31","reminder":"2027-02-23"}
 ```
 
-A month added to a day that the next month has not gives its last day:
+A month added to a day that the next month lacks gives the last day of that one:
 `later("2026-01-31", "1 month")` is `"2026-02-28"`.
 
 ### Tomorrow at 8:00, over a change of the clocks
