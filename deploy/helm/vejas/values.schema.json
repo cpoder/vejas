@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "global": {"type": "object"},
+    "replicas": {"type": "integer", "minimum": 0},
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": {"type": "string", "minLength": 1},
+        "tag": {"type": "string"},
+        "pullSecrets": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "workspace": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "flows": {"type": "string"},
+        "connectors": {"type": "string"},
+        "services": {"type": "string"},
+        "detects": {"type": "string"},
+        "fromImage": {"type": "string", "pattern": "^(/.+)?$"}
+      }
+    },
+    "bus": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "servers": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "secret": {"type": "string"},
+        "copies": {"enum": [1, 3, 5]},
+        "caSecret": {"type": "string"}
+      }
+    },
+    "tokens": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"secret": {"type": "string", "minLength": 1}}
+    },
+    "governed": {"type": "boolean"},
+    "ingestPorts": {"type": "array", "uniqueItems": true, "items": {"type": "integer", "minimum": 1, "maximum": 65535, "not": {"const": 8686}}},
+    "hosts": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "ingress": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "host": {"type": "string"},
+        "className": {"type": "string"},
+        "tlsSecret": {"type": "string"}
+      }
+    },
+    "resources": {"type": "object"},
+    "env": {"type": "array", "items": {"type": "object", "required": ["name"]}},
+    "envFrom": {"type": "array", "items": {"type": "object"}}
+  }
+}

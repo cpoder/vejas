@@ -297,6 +297,48 @@ jobs:
       - name: The commands of the guide "Three machines" hold, on this image (ADR-0046)
         timeout-minutes: 10
         run: VEJAS_IMAGE=vejas:ci e2e/three-machines.sh
+      - name: Keep the image for the job of the Helm chart
+        run: docker save vejas:ci | gzip -1 > vejas-image.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vejas-image
+          path: vejas-image.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  # The Helm chart (ADR-0057): it lints and renders as kept, then the guide
+  # "Kubernetes" is played on this image in a kind cluster.
+  helm:
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      # both by their releases, checked by their SHA-256
+      - name: Install Helm and kind
+        run: |
+          curl -fsSLo helm.tar.gz https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz
+          curl -fsSLo helm3.tar.gz https://get.helm.sh/helm-v3.22.2-linux-amd64.tar.gz
+          curl -fsSLo kind https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          sha256sum -c <<'END'
+          6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656  helm.tar.gz
+          ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd  helm3.tar.gz
+          aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  kind
+          END
+          mkdir -p helm4 helm3
+          tar xzf helm.tar.gz -C helm4 --strip-components=1
+          tar xzf helm3.tar.gz -C helm3 --strip-components=1
+          sudo install -m 755 helm4/helm kind /usr/local/bin/
+      - name: The chart lints, renders as kept and refuses wrong values, with Helm 4 and Helm 3
+        run: |
+          e2e/helm-render.sh
+          PATH="$PWD/helm3:$PATH" e2e/helm-render.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: vejas-image
+      - run: docker load -i vejas-image.tar.gz
+      - name: The guide "Kubernetes" holds, in a kind cluster (e2e/helm.sh)
+        run: VEJAS_IMAGE=vejas:ci e2e/helm.sh
 
   # A detect unit's engine, or a flow's run, panics where the test says, on
   # a build with the test-faults feature, which no release build and no
