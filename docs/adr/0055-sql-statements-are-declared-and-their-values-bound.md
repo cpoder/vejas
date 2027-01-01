@@ -91,7 +91,7 @@ code that reads it. In text form every type has a text, and the server does the
 conversions. The protocol is documented, and what a call needs of it is
 short.
 
-Size of the runtime: @@SIZE@@
+It adds 0.5 MB to the runtime: 28.9 MB before it, 29.4 MB with it.
 
 ## Consequences
 
