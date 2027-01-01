@@ -89,7 +89,9 @@ The file is written in the folder under `.vejas-….part`, made of the unit's
 place and the message's sequence, flushed to the disk, and renamed. A reader of
 the folder sees the former file or the whole new one. With `EXISTS = "refuse"`
 the name is given by the operation above, and a file that is there with the
-same content means that the message is done.
+same content means that the message is done. What a try leaves when the folder
+goes away in the middle of it is replaced by the next one; of a message that
+became a dead letter, it is removed once another is written.
 
 ## Consequences
 

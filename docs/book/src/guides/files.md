@@ -339,7 +339,7 @@ POST /connectors/test {"file": "connectors/partner_in.vjs"}
 200 {"detail":"HOST_KEY is needed. files.example.com shows the keys below. Ask the server's owner for the SHA256 of theirs: where one is the same, write that key as HOST_KEY · ssh-ed25519 AAAA… is SHA256:… · ssh-rsa AAAA… is SHA256:…","ok":false}
 ```
 
-Ask the partner for the SHA256 of its key by another way, as the telephone. It
+Ask the partner for the SHA256 of its key by another way, such as the telephone. It
 reads it on the server:
 
 ```bash

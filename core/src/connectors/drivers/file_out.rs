@@ -1,5 +1,7 @@
 //! file-out: writes one file for each message of a subject.
 
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io;
 use std::sync::atomic::AtomicBool;
@@ -103,6 +105,9 @@ struct Out {
     way: Way,
     /// `EXISTS = "refuse"`.
     keeps: bool,
+    /// The names that files were begun under, and that the folder may have
+    /// yet: it went away since, or nothing was asked of it.
+    begun: RefCell<BTreeSet<String>>,
 }
 
 impl Out {
@@ -111,6 +116,7 @@ impl Out {
             folder: folder::of(config, running)?.0,
             way: Way::of(config)?,
             keeps: config.need("EXISTS")? == "refuse",
+            begun: RefCell::default(),
         })
     }
 
@@ -147,26 +153,34 @@ impl Out {
         }
     }
 
-    /// Write the file under another name, on the disk, then give it its own.
+    /// Write the file of a message. Once it is done, or a dead letter, what
+    /// was begun of it goes, and of those before it: one that comes again
+    /// replaces its own, and a dead letter does not come again.
     fn write(&self, name: &str, bytes: &[u8], part: &str) -> Result<String, Failed> {
-        let cannot = |e: io::Error| failed(name, &e);
-        let (at, part) = (At::top(name), At::top(part));
-        let there = || format!("{name:?} is there already");
-        match self.done_before(name, bytes) {
-            Ok(false) => {}
-            Err(tried_again @ (Failed::Down { .. } | Failed::Answered { .. })) => return Err(tried_again),
-            done => {
-                // nothing is written, and a stop may have left what was begun
-                let _ = self.folder.remove(part);
-                return done.map(|_| there());
-            }
+        let mut begun = self.begun.borrow_mut();
+        // also when nothing is written now: a stop may have left it
+        begun.insert(part.into());
+        let written = self.put(name, bytes, part, &mut begun);
+        if !matches!(written, Err(Failed::Down { .. } | Failed::Answered { .. })) {
+            begun.retain(|part| self.folder.remove(At::top(part)).is_err_and(|e| is_away(&e)));
         }
-        self.folder.write_own(part.1, bytes).map_err(cannot)?;
-        let named = if self.keeps { self.folder.rename_new(part, at) } else { self.folder.rename(part, at) };
+        written
+    }
+
+    /// Write the file under another name, on the disk, then give it its own.
+    fn put(&self, name: &str, bytes: &[u8], part: &str, begun: &mut BTreeSet<String>) -> Result<String, Failed> {
+        let cannot = |e: io::Error| failed(name, &e);
+        let (at, under) = (At::top(name), At::top(part));
+        let there = || format!("{name:?} is there already");
+        if self.done_before(name, bytes)? {
+            return Ok(there());
+        }
+        self.folder.write_own(under.1, bytes).map_err(cannot)?;
+        let named = if self.keeps { self.folder.rename_new(under, at) } else { self.folder.rename(under, at) };
         if let Err(e) = named {
             // one that is away has it until the next try
             if !is_away(&e) {
-                let _ = self.folder.remove(part);
+                let _ = self.folder.remove(under);
             }
             return match e.kind() {
                 // the name was taken since the look
@@ -180,6 +194,7 @@ impl Out {
                 _ => Err(cannot(e)),
             };
         }
+        begun.remove(part);
         self.folder.sync().map_err(cannot)?;
         Ok(format!("{name:?}: {} bytes written", bytes.len()))
     }
@@ -233,6 +248,7 @@ impl Driver for FileOut {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::Ordering;
+    use std::sync::Mutex;
 
     use serde_json::{json, Value};
 
@@ -248,6 +264,7 @@ mod tests {
         a_folder_that_may_be_written_and_not_listed_takes_files,
         a_name_that_the_folder_refuses_is_a_failure_of_its_message,
         exists_refuse_says_that_a_file_cannot_be_compared,
+        what_a_lost_session_left_goes_once_another_message_is_written,
     );
     on_each_kind!(live on_kinds_with_a_bus:
         a_name_with_a_slash_is_a_dead_letter_and_the_next_is_written,
@@ -498,6 +515,50 @@ mod tests {
         out_.folder = folder.made();
         out_.write("a", b"new", "t").unwrap();
         assert_eq!(folder.all(), ["a=new"]);
+    }
+
+    /// The message that it was begun for may be a dead letter since, which
+    /// nobody writes again.
+    fn what_a_lost_session_left_goes_once_another_message_is_written(on: Kind) {
+        let folder = Temp::on(on);
+        let (asked, lost) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let mut out_ = out(&folder, json!({}));
+        let (seen, loses) = (asked.clone(), lost.clone());
+        out_.folder = Box::new(Meddled(folder.made(), move |operation: &str, name: &OsStr| {
+            seen.lock().unwrap().push(format!("{operation} {}", name.display()));
+            let mut loses = loses.lock().unwrap();
+            if loses.first() == Some(&operation) {
+                loses.remove(0);
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            Ok(())
+        }));
+        // the session is lost before the file has its name
+        let fails = |operations: &[&'static str], name: &str, part: &str| {
+            *lost.lock().unwrap() = operations.to_vec();
+            assert!(matches!(out_.write(name, b"1", part), Err(Failed::Answered { .. })), "{operations:?}");
+        };
+        fails(&["rename"], "a", "p1");
+        assert_eq!(folder.all(), ["p1=1"]);
+        out_.write("b", b"2", "p2").unwrap();
+        assert_eq!(folder.all(), ["b=2"]);
+        // or as it is written
+        folder.write("p3", "half");
+        fails(&["write_own"], "c", "p3");
+        out_.write("b", b"4", "p4").unwrap();
+        assert_eq!(folder.all(), ["b=4"]);
+        // of two messages, and it is lost again as what they left is removed
+        fails(&["rename"], "a", "p5");
+        fails(&["rename"], "a", "p6");
+        *lost.lock().unwrap() = vec!["remove"];
+        out_.write("b", b"7", "p7").unwrap();
+        assert_eq!(folder.all(), ["b=7", "p5=1"]);
+        out_.write("b", b"8", "p8").unwrap();
+        assert_eq!(folder.all(), ["b=8"]);
+        // nothing more is asked for the messages after that
+        asked.lock().unwrap().clear();
+        out_.write("b", b"9", "p9").unwrap();
+        assert_eq!(*asked.lock().unwrap(), ["look b", "write_own p9", "rename p9", "sync "]);
     }
 
     fn exists_refuse_says_that_a_file_cannot_be_compared(on: Kind) {
