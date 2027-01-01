@@ -3,7 +3,8 @@
 # dies, is shown by its length and is replayed byte for byte; the audit says
 # under which version it died. A flow that skips what it has seen by
 # `envelope.id` takes the replay of its letter, under the id the message came
-# with. Two replays of one letter at once send it once. A request that does
+# with, and `received()` gives the first message's instant, however often its
+# letter goes back. Two replays of one letter at once send it once. A request that does
 # not name its letters is refused, and a purge of one leaves the others.
 #   e2e/letters.sh                           (needs the nats CLI)
 set -uo pipefail
@@ -91,6 +92,29 @@ post /dlq/replay '{"unit":"flow:once"}' | matches '"replayed":1' && ok "replayed
 OUT=""; for _ in $(seq 1 50); do OUT=$(last VEJAS vx.once.out.north-east); [ -n "$OUT" ] && break; sleep 0.1; done
 echo "$OUT" | matches -F '"was":"ext-1"' && ok "under the id the message came with" || ko "got: $OUT"
 [ -z "$(letters once)" ] && ok "and no letter is left" || ko "letters: $(letters once)"
+
+echo "── received() through a letter that is replayed, dies again and is replayed"
+when(){ printf '# flow: when\nsource "vx.when.in"\nemit f"vx.when.out.{%s}", {came: received()}\n' "$1" > "$R/flows/when.vjs"; reload; }
+when zone
+for _ in $(seq 1 100); do nats -s $URL consumer info VEJAS flow_when > /dev/null 2>&1 && break; sleep 0.1; done
+nats -s $URL pub vx.when.in '{"zone":"north east"}' > /dev/null 2>&1
+waits_for when 1 || ko "no letter for when"
+# when the stream stored the message, to the millisecond
+STORED=$(nats -s $URL req '$JS.API.STREAM.MSG.GET.VEJAS' '{"last_by_subj":"vx.when.in"}' --raw 2>/dev/null \
+  | python3 -c 'import json,sys; t=json.load(sys.stdin)["message"]["time"][:-1]; s,_,f=t.partition("."); print(s+"."+(f+"000")[:3]+"Z")')
+FIRST_LETTER=$(seq_of when)
+post /dlq/replay '{"unit":"flow:when"}' | matches '"replayed":1' || ko "not replayed"
+for _ in $(seq 1 100); do now=$(seq_of when); [ -n "$now" ] && [ "$now" != "$FIRST_LETTER" ] && break; sleep 0.1; done
+[ -n "$now" ] && [ "$now" != "$FIRST_LETTER" ] && ok "dead again" || ko "no second letter: $(letters when)"
+when 'replace(zone, " ", "-")'
+post /dlq/replay '{"unit":"flow:when"}' | matches '"replayed":1' || ko "not replayed twice"
+OUT=""; for _ in $(seq 1 50); do OUT=$(last VEJAS vx.when.out.north-east); [ -n "$OUT" ] && break; sleep 0.1; done
+[ "$OUT" = "{\"came\":\"$STORED\"}" ] && ok "the instant the first message was stored: $STORED" || ko "stored $STORED, got: $OUT"
+# a letter with no "received", its first_seen alone
+nats -s $URL pub vxdlq.flow_when '{"unit":"flow:when","original_subject":"vx.when.in","payload":"{\"zone\":\"old\"}","first_seen":1700000000,"last_error":"x"}' > /dev/null 2>&1
+post /dlq/replay '{"unit":"flow:when"}' | matches '"replayed":1' || ko "the letter without received is not replayed"
+OUT=""; for _ in $(seq 1 50); do OUT=$(last VEJAS vx.when.out.old); [ -n "$OUT" ] && break; sleep 0.1; done
+[ "$OUT" = '{"came":"2023-11-14T22:13:20.000Z"}' ] && ok "a letter that has only first_seen gives that second" || ko "got: $OUT"
 
 echo "── a replay as soon as a unit's source has changed"
 pick moved zone; reload

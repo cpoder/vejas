@@ -3355,7 +3355,7 @@ fn no_message_yet(prog: &Program) -> Result<(), String> {
             if let Some(at) = called(std::slice::from_ref(stmt)) {
                 let name = &path[0];
                 return Err(at.say(format!(
-                    "there is no message when a connector's settings are read, nor for `{name}`: a name in small letters holds what `received()` gives"
+                    "`{name}` is a setting, read before there is a message: a name in small letters holds what `received()` gives"
                 )));
             }
         }

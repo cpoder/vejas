@@ -84,7 +84,7 @@ fn settings_and_constants_are_read_with_no_message() {
         assert!(why.ends_with("there is no message when a connector's settings are read"), "{why}");
     }
     let why = parse("source \"vx.in\"\nAT = later(received(), \"1h\")\n").err().unwrap();
-    assert!(why.starts_with("line 2: there is no message when a connector's settings are read, nor for `AT`"), "{why}");
+    assert!(why.starts_with("line 2: `AT` is a setting, read before there is a message"), "{why}");
     assert!(parse("source \"vx.in\"\nat = received()\n").is_ok());
 }
 
