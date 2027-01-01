@@ -22,8 +22,9 @@
 #   - without HOST_KEY the connector test shows the keys of the server, with the
 #     SHA256 that the command of the page gives there;
 #   - each reason of the page's table is said as the page prints it;
-#   - forty files, through a server that is killed, a session that is killed and
-#     a kill -9 of the runtime, are forty messages, and all are put away whole;
+#   - forty files, through another program in the place of the one that runs, a
+#     server that is killed, a session that is killed and a kill -9 of the
+#     runtime, are forty messages, and all are put away whole;
 #   - file-out holds its messages while the server is away, then writes them;
 #   - a server that stops answering is left, and the next turn goes on;
 #   - no secret is an argument or a variable of any program, nor in the log, the
@@ -197,10 +198,13 @@ nats-server -js -sd "$S/bus" -a 127.0.0.1 -p "$NP_PORT" >> "$S/nats.log" 2>&1 & 
 wait_for 20 nats -s $NURL server check connection || { echo "no bus" >&2; exit 1; }
 start(){ # [PATH]
   env PATH="${1:-$PATH}" TMPDIR="$S/tmp" NATS_URL=$NURL VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1:$HP VEJAS_SECRETS_FILE="$S/secrets.json" \
-    "$BIN" >> "$S/rt.log" 2>&1 & RT=$!
+    "$S/vejas-runtime" >> "$S/rt.log" 2>&1 & RT=$!
   wait_for 30 healthy || { echo "✗ the runtime does not start"; tail -30 "$S/rt.log"; exit 1; }
 }
 stop(){ kill "$RT"; wait "$RT" 2>/dev/null || true; RT=""; }
+# as an upgrade does it: another file under the name of the one that runs
+installed(){ cp "$BIN" "$S/next" && mv "$S/next" "$S/vejas-runtime"; }
+installed
 # the page prints TEXT, and the test of NAME says it, once SED has put the
 # server of this script in place of the page's
 says(){ # NAME TEXT [SED]
@@ -277,7 +281,8 @@ wait_for 30 logged '"orders.csv" is on the bus already' && wait_for 30 there "$B
 pub vx.partner.out '{"name": "slip.txt", "body": "é\n"}'
 wait_for 30 there "$T/out/slip.txt" && [ "$(cat "$T/out/slip.txt")" = é ] && ok "a file is written" || ko "the file is not written: $(tail -3 "$S/rt.log")"
 
-echo "── forty files, through kills"
+echo "── forty files, through an upgrade of the program and kills"
+installed
 for n in $(seq -w 1 40); do printf 'file %s\n' "$n" > "$B/in/.f-$n" && mv "$B/in/.f-$n" "$B/in/f-$n"; done
 taken(){ [ "$(find "$B/in/done" -name 'f-*' | wc -l)" -ge "$1" ]; }
 wait_for 60 taken 5 || ko "nothing is taken"
