@@ -462,6 +462,42 @@ mod tests {
         }
     }
 
+    /// What it will hold is not known yet: the next try says.
+    #[test]
+    fn exists_refuse_judges_no_file_that_is_being_written() {
+        let folder = Arc::new(Temp::new());
+        folder.write("a", "there");
+        let mut out_ = out(&folder, json!({"EXISTS": "refuse"}));
+        let theirs = folder.clone();
+        out_.folder = Box::new(Meddled(folder.made(), move |operation: &str, _: &OsStr| {
+            if operation == "read" {
+                theirs.put("a", "other");
+            }
+            Ok(())
+        }));
+        let Err(Failed::Answered { why, .. }) = out_.write("a", b"there", "t") else { panic!("it is judged") };
+        assert_eq!(why, "\"a\" is there and changes while it is compared");
+        assert_eq!(folder.all(), ["a=other"]);
+    }
+
+    /// The next try does, on the session that it opens.
+    #[test]
+    fn nothing_more_is_asked_of_a_folder_that_went_away() {
+        let (folder, asked) = (Temp::new(), Arc::new(std::sync::Mutex::new(Vec::new())));
+        let mut out_ = out(&folder, json!({}));
+        let seen = asked.clone();
+        out_.folder = Box::new(Meddled(folder.made(), move |operation: &str, _: &OsStr| {
+            seen.lock().unwrap().push(operation.to_string());
+            if operation == "rename" { Err(io::ErrorKind::ConnectionAborted.into()) } else { Ok(()) }
+        }));
+        assert!(matches!(out_.write("a", b"new", "t"), Err(Failed::Answered { .. })));
+        assert_eq!(asked.lock().unwrap().last().unwrap(), "rename");
+        assert_eq!(folder.all(), ["t=new"]);
+        out_.folder = folder.made();
+        out_.write("a", b"new", "t").unwrap();
+        assert_eq!(folder.all(), ["a=new"]);
+    }
+
     fn exists_refuse_says_that_a_file_cannot_be_compared(on: Kind) {
         let folder = Temp::on(on);
         folder.write("a", "there");

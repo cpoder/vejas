@@ -1397,6 +1397,26 @@ pub(super) mod tests {
         }
     }
 
+    /// The next start takes what it left.
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn what_a_stop_cuts_short_is_no_failure() {
+        let (server, folder) = (Server::start(), Temp::new());
+        folder.write("a", "a");
+        let (ctx, hops) = source(&server, &folder, json!({}));
+        let mut poll = Poll::open(&ctx).unwrap();
+        let running = ctx.running.clone();
+        poll.settings.folder = Box::new(Meddled(folder.made(), move |operation: &str, _: &OsStr| {
+            if operation != "read" {
+                return Ok(());
+            }
+            running.store(false, Ordering::SeqCst);
+            Err(io::Error::new(io::ErrorKind::ConnectionAborted, "the unit is to stop"))
+        }));
+        assert!(!poll.turn(), "the turn is not done");
+        assert_eq!((hops.errors(), folder.all(), server.published().len()), (vec![], vec!["a=a".to_string()], 0));
+    }
+
     #[test]
     #[ignore = "starts a nats-server"]
     fn a_file_put_back_after_a_stop_is_a_new_one() {

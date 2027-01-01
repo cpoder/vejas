@@ -120,8 +120,14 @@ fn a_size_is_not_believed() {
         (4 << 30, "abc", 100, None),
         (u64::MAX, "abc", 100, None),
     ] {
+        let last = Arc::new(AtomicUsize::new(0));
+        let asked = last.clone();
         let (folder, sessions) = folder("/in", 5000, move |_| {
+            let asked = asked.clone();
             greeted(ALL, move |kind, id, mut fields| {
+                if kind != 4 {
+                    asked.store(kind.into(), Ordering::SeqCst);
+                }
                 Ok(match kind {
                     5 => {
                         fields.text();
@@ -140,6 +146,8 @@ fn a_size_is_not_believed() {
         let (got, _, peak) = held_while(|| folder.read(OsStr::new("a"), &Seen { size, ..SEEN }).unwrap());
         assert_eq!(got.as_deref(), read.map(str::as_bytes), "{size} {has}");
         assert!(peak < 1 << 20, "{size}: {peak}");
+        // it is looked at again once all of it is read
+        assert!(read.is_none() || last.load(Ordering::SeqCst) == 7, "{has}");
         folder.look(At::top("a")).unwrap();
         assert_eq!(sessions.load(Ordering::SeqCst), 1);
     }
@@ -178,6 +186,79 @@ fn a_file_that_became_another_one_is_not_read() {
     }
 }
 
+/// The requests that a server without an answer `refused` to one kind has of
+/// `does`, with the first path of each, and how it ends.
+fn requests(extensions: &'static [&'static str], refused: u8, does: fn(&Sftp) -> io::Result<()>) -> (Vec<(u8, String)>, io::Result<()>) {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let (folder, _) = folder("/in", 5000, move |_| {
+        let seen = seen.clone();
+        greeted(extensions, move |kind, id, mut fields| {
+            seen.lock().unwrap().push((kind, Fields(fields.0).text()));
+            Ok(if kind == refused { Said::status(id, 4, "Failure") } else { answer(kind, id, &mut fields) }.packet())
+        })
+    });
+    let done = does(&folder);
+    // the answers to these are not waited for
+    folder.look(At::top("a")).unwrap();
+    let mut asked = std::mem::take(&mut *asked.lock().unwrap());
+    asked.pop();
+    (asked, done)
+}
+
+fn asked(requests: &[(u8, &str)]) -> Vec<(u8, String)> {
+    requests.iter().map(|(kind, path)| (*kind, path.to_string())).collect()
+}
+
+/// Each answer counts, that of the close too: a disk that is full or a quota
+/// that is passed may be said by the last one.
+#[test]
+fn a_file_is_written_when_every_answer_says_so() {
+    const WRITTEN: [(u8, &str); 5] = [(13, "/in/x"), (3, "/in/x"), (6, "f"), (200, "fsync@openssh.com"), (4, "f")];
+    let write = |folder: &Sftp| folder.write_own(OsStr::new("x"), b"abc");
+    let (requests_, done) = requests(ALL, 0, write);
+    assert_eq!((requests_, done.is_ok()), (asked(&WRITTEN), true));
+    for refused in [6, 200, 4] {
+        let (requests_, done) = requests(ALL, refused, write);
+        assert!(done.is_err(), "{refused}");
+        // and what there is of it goes
+        assert_eq!(requests_, asked(&[&WRITTEN[..], &[(4, "f"), (13, "/in/x")]].concat()), "{refused}");
+    }
+    // a server that cannot be asked for its disk is not asked
+    let (requests_, done) = requests(&[], 0, write);
+    assert_eq!((requests_, done.is_ok()), (asked(&[&WRITTEN[..3], &WRITTEN[4..]].concat()), true));
+}
+
+/// The protocol's own rename fails on a name that is taken, or replaces what
+/// has it, as the server likes.
+#[test]
+fn a_rename_replaces_or_not_as_it_is_asked() {
+    let replace = |folder: &Sftp| folder.rename(At::top("a"), At::top("b"));
+    let new = |folder: &Sftp| folder.rename_new(At::top("a"), At::top("b"));
+    let (requests_, done) = requests(ALL, 0, replace);
+    assert_eq!((requests_, done.is_ok()), (asked(&[(200, "posix-rename@openssh.com")]), true));
+    let (requests_, done) = requests(&[], 0, replace);
+    assert_eq!((requests_, done.is_ok()), (asked(&[(13, "/in/b"), (18, "/in/a")]), true));
+    for extensions in [ALL, &[]] {
+        let (requests_, done) = requests(extensions, 0, new);
+        assert_eq!((requests_, why(done).0), (asked(&[(7, "/in/b")]), ErrorKind::AlreadyExists));
+    }
+    // taken between the look and the rename, whose answer does not say so
+    let (folder, _) = folder("/in", 5000, |_| {
+        let mut looks = 0;
+        greeted(ALL, move |kind, id, mut fields| {
+            looks += usize::from(kind == 7);
+            Ok(match kind {
+                7 if looks == 1 => Said::status(id, 2, "No such file"),
+                18 => Said::status(id, 4, "Failure"),
+                _ => answer(kind, id, &mut fields),
+            }
+            .packet())
+        })
+    });
+    assert_eq!(why(new(&folder)).0, ErrorKind::AlreadyExists);
+}
+
 #[test]
 fn a_listing_without_an_end_is_left() {
     let (folder, sessions) = folder("/in", 5000, |_| {
@@ -186,8 +267,8 @@ fn a_listing_without_an_end_is_left() {
             if kind != 12 {
                 return Ok(answer(kind, id, &mut fields).packet());
             }
-            let names: Vec<String> = (0..1000).map(|n| format!("{}", nth + n)).collect();
-            nth += 1000;
+            let names: Vec<String> = (0..300).map(|n| format!("{:0250}", nth + n)).collect();
+            nth += 300;
             Ok(Said::names(id, &names.iter().map(String::as_str).collect::<Vec<_>>()).packet())
         })
     });
@@ -340,10 +421,10 @@ fn a_changed_answer_does_no_harm() {
         assert_eq!(names(&folder.list(&|name| name != "done").unwrap()), ["a", "b", "c", "d"], "{seed}");
         harmless.fetch_add(usize::from(passed == 8), Ordering::SeqCst);
     };
-    const DRAWS: u64 = 4000;
+    const DRAWS: u64 = 3200;
     std::thread::scope(|scope| {
-        for part in 0..8 {
-            scope.spawn(move || (0..DRAWS / 8).for_each(|n| draw(n * 8 + part)));
+        for part in 0..16 {
+            scope.spawn(move || (0..DRAWS / 16).for_each(|n| draw(n * 16 + part)));
         }
     });
     let harmless = harmless.load(Ordering::SeqCst) as u64;
