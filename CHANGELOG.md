@@ -24,7 +24,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `driver "sql-rpc"` runs the statements written in it, in one transaction, and
   a flow calls it with `invoke`: each `{name}` is bound as a value, and
   `e.code` says in a `catch` what the server refused. `READS = true` makes the
-  transaction read only. See the guide "A database from a flow".
+  transaction read only. A flow on the bus keeps its message while the database
+  is down or refuses the login. See the guide "A database from a flow".
 - **Bodies that are not JSON** (ADR-0054). A flow sends and reads CSV, XML,
   text in another encoding than UTF-8 and files, and says what each one is.
   - `BODY`, a setting of `http-out` and of a service on `http-rpc`, sends the

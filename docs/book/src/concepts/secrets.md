@@ -3,7 +3,9 @@
 The rule is absolute (ADR-0008): **a credential never appears as a literal**
 — not in a flow, not in a manifest, not in the panel, not in `git diff`.
 
-`secret("path/key")` resolves at run time, fail-closed, from:
+`secret("path/key")` resolves at run time, fail-closed, from one store: Vault
+when `VAULT_ADDR` is set, else the file when `VEJAS_SECRETS_FILE` is, else the
+environment.
 
 - `VEJAS_SECRET_<PATH>` environment entries (containers, CI);
 - a file store (`VEJAS_SECRETS_FILE`) for dev. Sets take turns on a lock

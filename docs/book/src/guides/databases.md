@@ -259,6 +259,11 @@ POST /api/orders {"id": "A-3", "customer": 2, "lines": [{"line": 1, "sku": "cup"
 201 {"customer":2,"id":"A-3","lines":[{"line":1,"price":4.5,"quantity":2,"sku":"cup"},{"line":2,"price":18,"quantity":1,"sku":"pot"}],"results":[{"count":0,"rows":[]},{"count":0,"rows":[]}]}
 ```
 
+The server describes all the statements of a list before the first one runs, so
+a statement cannot use a table that another one of the list creates. The first
+can say how the transaction is isolated, as in `"set transaction isolation level
+serializable"`.
+
 Write statements that can run twice, as here with `on conflict … do nothing`,
 or an `update` that sets a value and adds nothing. A call can be made again
 after it was done:
@@ -390,14 +395,15 @@ the statement wants there. A row comes back by the type of each column:
 | `numeric` | a number when a number holds it exactly, else its text | a number, or its text |
 | `real`, `double precision` | a number; `"NaN"`, `"Infinity"` and `"-Infinity"` as texts | a number, or its text |
 | `json`, `jsonb` | the value | any value |
-| `timestamptz` | an instant, `2026-12-28T09:15:00.000Z` | the same text |
+| `timestamptz` | an instant, `2026-12-28T09:15:00.000Z` | the same text, or one with an offset |
 | `timestamp` | `2026-12-28T09:15:00.000`, with no zone | the same, with no zone or offset but UTC |
 | `date` | `2026-12-28` | the same text |
+| `time` | `09:15:00` | the same text |
 | `bytea` | the base64 of its bytes | a base64 |
-| an array of these | a list | a list |
+| an array | a list: of these, or of texts for another type | a list |
 | every other type, and `infinity` or a date before Christ | the text that PostgreSQL writes | the text that PostgreSQL reads |
 
-`null` is NULL both ways.
+`null` is NULL both ways. A domain is read and given as the type that it is over.
 
 ```
 # service: as_types
@@ -421,9 +427,17 @@ GET /api/types
 200 {"at":"2026-12-28T09:15:00.000Z","big":9007199254740993,"bytes":"AP8=","day":"2026-12-28","doc":{"a":1},"list":[1,2,null],"local":"2026-12-28T10:15:00.000","long":"12345678901234567.89","nan":"NaN","price":12.5,"wait":"1 day 02:00:00"}
 ```
 
-A document goes only where the statement takes `json` or `jsonb`, and a
-`timestamp` refuses a text with an offset or a zone other than UTC, which it
-would drop.
+A document goes only where the statement takes `json` or `jsonb`. A number of a
+document that a flow cannot hold exactly comes as its text, and goes back as a
+text. A document that has a key twice comes whole as its text.
+
+PostgreSQL drops without a word what a type has no place for: the hour of an
+instant that a `date` takes, its day for a `time`, its offset for a `timestamp`
+or a `time`. The runtime refuses such a value and says what to write. To store
+the day that an instant is in Paris, the statement says so:
+`({at}::timestamptz at time zone 'Europe/Paris')::date`. A number is refused for
+these types and for a `timestamptz`: `to_timestamp({at})` takes the seconds since
+1970.
 
 ## The account and the connections
 
@@ -440,11 +454,21 @@ on a statement that calls one.
 
 An instance opens at most `CONNECTIONS_MAX` connections for each service (4
 unless set). Calls past that wait, inside their time limit. An idle connection
-is closed after 60 seconds, so after a change of password the former
-connections close within a minute.
+is closed after 60 seconds.
 
-A pooler in transaction mode between the runtime and the server, such as
-PgBouncer, changes nothing for a service: a call leaves nothing in its session.
+When the role gets another password, change the secret too. While the server
+refuses the login, a flow on the bus holds its message, and goes on once it has
+read the new secret. The connections opened with the former password close
+within a minute.
+
+When a table changes while the runtime runs, each call still writes a value as
+the type that its column has then: before the commit, what the statement takes
+and gives is compared with what the server described.
+
+A call leaves nothing in its session, unless a function that it calls does: a
+setting, a temporary table, a lock of the session. So a pooler in transaction
+mode between the runtime and the server, such as PgBouncer, changes nothing for a
+service.
 
 TLS is on unless the declaration says `TLS = false`, which sends everything in
 clear: keep it for a server on the same machine or a private network. The

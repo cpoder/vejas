@@ -33,12 +33,21 @@ values are bound by the server. One call is one transaction.**
 
 3. **One transaction.** The statements of a list are done together or not at
    all. `READS = true` makes the transaction read only, and the server refuses
-   a write.
+   a write. The commit of a transaction that writes is sent by itself, once
+   every answer has been read and judged: one more round trip, and a call that
+   fails before it is known to have written nothing.
 
 4. **Nothing cut or rounded in silence.** More rows than `ROWS_MAX` or an
    answer of more than 8 MiB is refused, and nothing is written. A value that a
    number of the flow cannot hold exactly stays the text that the server
-   writes.
+   writes. What a `date`, a `time` or a `timestamp` would drop of a value is
+   refused too, with the cast that says what is meant.
+
+   A statement is described once for each connection. Each call compares what
+   the server says of it then with what the values were written for, before the
+   commit, and describes it again where a table has changed. A domain is read
+   as the type that it is over, and an array of any type as a list: the runtime
+   asks the server's catalogue once for a type that it does not know.
 
 5. **Errors by their code.** The code of PostgreSQL says whether the call is
    tried again. In a `catch`, `e.code` holds it. The text of an error holds the
@@ -46,7 +55,9 @@ values are bound by the server. One call is one transaction.**
 
 6. **Our own small client.** It speaks version 3 of the protocol over the
    standard library's sockets and the TLS library that the runtime already
-   has, and logs in with SCRAM-SHA-256. Every value travels as text.
+   has, and logs in with SCRAM-SHA-256. Every value travels as text. A password
+   is prepared as the server prepares it (SASLprep), by a crate of Unicode
+   tables that the runtime had already for its URLs.
 
 ### Refused, when the declaration is read
 
