@@ -236,13 +236,15 @@ impl Seen {
             let streams = names.iter().filter(|name| !there(name)).cloned();
             streams.chain(alone.map(|(stream, name)| consumer_named(name, stream))).collect()
         });
+        // once every machine is up, a group waits for nobody
+        let away = machines.iter().any(|machine| machine.server != Server::Up);
         Seen {
             machines,
             here: me.clone(),
             counted: meta().filter_map(|(_, meta)| meta["cluster_size"].as_u64()).max().unwrap_or(0) as usize,
             members: members_of(&answers.kept),
             led: led(&answers.kept),
-            empty: empty_of(&answers.groups, &up),
+            empty: if away { empty_of(&answers.groups, &up) } else { BTreeSet::new() },
             kept,
             hidden,
             named: named_of(&answers.kept),
@@ -258,13 +260,10 @@ pub(crate) fn led(kept: &[Value]) -> bool {
     kept.iter().any(|kept| kept["server"]["name"].is_string() && kept["server"]["name"] == kept["data"]["meta_cluster"]["leader"])
 }
 
-/// Whether a group has no leader that a server knows of: that of the servers,
-/// or that of a stream or a consumer.
+/// Whether no server says that it leads the others, or a stream or a consumer.
+/// The others name for some seconds one that is gone.
 pub(crate) fn unled(kept: &[Value]) -> bool {
-    let accounts = kept.iter().flat_map(|kept| list(&kept["data"]["account_details"]));
-    let streams = accounts.filter(|account| account["name"] == ACCOUNT).flat_map(|account| list(&account["stream_detail"]));
-    let mut groups = streams.flat_map(|stream| [stream].into_iter().chain(list(&stream["consumer_detail"])));
-    !led(kept) || groups.any(|kept| kept["cluster"]["leader"].as_str().is_none_or(str::is_empty))
+    !led(kept) || kept_of(kept, &[]).iter().any(|kept| kept.on.is_empty())
 }
 
 /// How long the leader of the servers has not heard a machine that is gone: it
@@ -300,10 +299,12 @@ impl Seen {
                 Some(machine) if !matches!(machine.server, Server::Gone(_)) => {
                     return Err(format!("{name} is up. If it is to be replaced, there first: `docker compose down`"));
                 }
-                Some(_) if again && !self.waits() && self.led => {
-                    return Err(format!("{name} can be forgotten, and the new machine gets a name of its own: leave --with-its-name out"));
+                Some(_) if again && !self.waits() => {
+                    return Err(match self.led && self.complete {
+                        true => format!("{name} can be forgotten, and the new machine gets a name of its own: leave --with-its-name out"),
+                        false => self.unsaid(),
+                    });
                 }
-                Some(_) if again && !self.waits() => return Err(self.sentence()),
                 Some(_) => {}
             }
         }
@@ -425,7 +426,7 @@ impl Seen {
         let behind = self.behind();
         if !self.complete {
             Some("a machine has not said what it keeps".into())
-        } else if let Some(name) = self.electing().first() {
+        } else if let Some(name) = self.electing().first().map(|kept| kept.name()) {
             Some(format!("no copy leads {name}"))
         } else if !behind.is_empty() {
             Some(format!("{} still {} what the others have", named(&behind), if behind.len() == 1 { "takes" } else { "take" }))
@@ -603,7 +604,7 @@ impl Seen {
     }
 
     /// The machines whose server does not answer.
-    pub(crate) fn gone(&self) -> Vec<&str> {
+    fn gone(&self) -> Vec<&str> {
         self.machines.iter().filter(|m| matches!(m.server, Server::Gone(_))).map(|m| m.name.as_str()).collect()
     }
 
@@ -650,8 +651,8 @@ impl Seen {
 
     /// What no copy leads though a majority of its copies is up: it is choosing
     /// one.
-    fn electing(&self) -> Vec<String> {
-        self.kept.iter().filter(|kept| kept.on.is_empty() && self.lost(kept).is_empty()).map(Kept::name).collect()
+    fn electing(&self) -> Vec<&Kept> {
+        self.kept.iter().filter(|kept| kept.on.is_empty() && self.lost(kept).is_empty()).collect()
     }
 
     /// What is said of another machine that stops, while one is gone and the
@@ -700,12 +701,12 @@ impl Seen {
         if up < needed {
             return format!("{count} Everything waits until {} are.", word(needed));
         }
-        let gone: Vec<String> = self.gone().into_iter().map(String::from).collect();
-        if !gone.is_empty() && (!self.led || !self.empty.is_empty()) {
+        let away = self.away();
+        if !away.is_empty() && (!self.led || !self.empty.is_empty()) {
             return format!(
                 "{}, without a leader: they choose one in a few seconds, or wait for {} if one of the {} began empty.",
                 count.trim_end_matches('.'),
-                named(&gone),
+                named(&away),
                 word(up)
             );
         }
@@ -784,6 +785,11 @@ impl Seen {
     /// The machines whose server is up and keeps streams.
     fn up(&self) -> Vec<&str> {
         self.machines.iter().filter(|m| m.server == Server::Up).map(|m| m.name.as_str()).collect()
+    }
+
+    /// The machines that are not up: the others may have to wait for them.
+    fn away(&self) -> Vec<String> {
+        self.machines.iter().filter(|m| m.server != Server::Up).map(|m| m.name.clone()).collect()
     }
 
     fn streams(&self) -> impl Iterator<Item = &Kept> {
@@ -903,10 +909,13 @@ impl Seen {
         }
         let electing = self.electing();
         if self.empty.is_empty() {
-            lines.extend(electing.iter().map(|name| format!("No copy leads {name}: ask again in a few seconds.")));
+            lines.extend(electing.iter().map(|kept| format!("No copy leads {}: ask again in a few seconds.", kept.name())));
         } else if !electing.is_empty() {
-            let (wait, them) = if electing.len() == 1 { ("waits", "it") } else { ("wait", "them") };
-            lines.push(begun(format!("{} {wait} for {}: no copy leads {them}.", counted(&electing), named(&self.awaited()))));
+            // a consumer goes with its own stream
+            let with = |kept: &Kept| kept.consumer.is_some() && electing.iter().any(|one| one.consumer.is_none() && one.stream == kept.stream);
+            let names: Vec<String> = electing.iter().filter(|kept| !with(kept)).map(|kept| kept.name()).collect();
+            let (wait, them) = if names.len() == 1 { ("waits", "it") } else { ("wait", "them") };
+            lines.push(begun(format!("{} {wait} for {}: no copy leads {them}.", counted(&names), named(&self.away()))));
         }
         for Waiting { names, lost, copies, .. } in self.waiting() {
             let its = if names.len() == 1 { "its" } else { "their" };
@@ -1212,7 +1221,8 @@ fn empty_of(answers: &[Value], up: &[String]) -> BTreeSet<String> {
     let heard = |name: &String| answers.iter().filter(|answer| answer["server"]["name"] == name.as_str()).count() == GROUPS.len();
     let mut empty = BTreeSet::new();
     for servers in all.values() {
-        let led = servers.iter().any(|(_, group)| group["leader"].as_str().is_some_and(|leader| !leader.is_empty()));
+        // as it says itself: the others name for some seconds one that is gone
+        let led = servers.iter().any(|(_, group)| group["state"] == "LEADER");
         let needed = servers.iter().filter_map(|(_, group)| group["quorum_needed"].as_u64()).max().unwrap_or(0);
         let some = servers.iter().filter(|(_, group)| group["pindex"].as_u64() > Some(0));
         let some: Vec<String> = some.map(|(server, _)| server.to_string()).collect();

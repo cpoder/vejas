@@ -487,7 +487,9 @@ fn a_server_that_names_no_other_leads_nothing() {
         }
     });
     // what it did lead has no leader, and the rest the one that it had
-    assert_eq!(seen(&all.to_string(), Some(FOUR)).electing(), ["KV_STOCK", "the consumer flow_ship of ORDERS"]);
+    let without_a_leader = seen(&all.to_string(), Some(FOUR));
+    let names: Vec<String> = without_a_leader.electing().into_iter().map(Kept::name).collect();
+    assert_eq!(names, ["KV_STOCK", "the consumer flow_ship of ORDERS"]);
 }
 
 #[test]
@@ -761,7 +763,8 @@ fn a_machine_that_is_left_alone_says_how_the_others_come_again() {
 /// neither can lead, whether the servers have a leader or not.
 #[test]
 fn the_second_machine_that_comes_again_waits_for_the_third() {
-    for (answers, led) in [(state!("lost-two-one-came"), false), (state!("lost-two-one-came-early"), true)] {
+    let states = [state!("lost-two-one-came"), state!("lost-two-one-came-early"), state!("lost-two-one-came-at-once")];
+    for (answers, led) in states.into_iter().zip([false, true, true]) {
         let seen = lost(answers);
         let said = seen.said();
         assert_eq!((seen.led, seen.awaited(), seen.holders()), (led, vec!["m3".to_string()], vec!["m1".to_string()]), "{said}");
@@ -775,9 +778,16 @@ fn the_second_machine_that_comes_again_waits_for_the_third() {
         let others: Vec<&str> = place.others.iter().map(|other| other.name.as_str()).collect();
         assert_eq!((place.name.as_str(), &others[..], place.servers), ("m3", &["m1", "m2"][..], 3));
     }
+    let at_once = lost(state!("lost-two-one-came-at-once")).said();
+    assert!(at_once.contains("\nKV_VEJAS_PROPOSALS and VEJAS_TRACES wait for m3: no copy leads them.\n"), "{at_once}");
     let early = lost(state!("lost-two-one-came-early")).said();
-    let waiting = "\nKV_VEJAS_PROPOSALS, VEJAS, the consumer flow_copy of VEJAS and VEJAS_TRACES wait for m3: no copy leads them.\n";
-    assert!(early.contains(waiting), "{early}");
+    assert!(early.contains("\nKV_VEJAS_PROPOSALS, VEJAS and VEJAS_TRACES wait for m3: no copy leads them.\n"), "{early}");
+    // a consumer whose stream is led waits by itself
+    let mut all: Value = serde_json::from_str(state!("lost-two-one-came-early")).unwrap();
+    all["kept"][0]["data"]["account_details"][0]["stream_detail"][2]["cluster"]["leader"] = "m1".into();
+    let alone = lost(&all.to_string()).said();
+    let waiting = "\nKV_VEJAS_PROPOSALS, the consumer flow_copy of VEJAS and VEJAS_TRACES wait for m3: no copy leads them.\n";
+    assert!(alone.contains(waiting), "{alone}");
 }
 
 /// A machine that did not answer may have what the others lack, and two that
@@ -849,4 +859,61 @@ fn a_machine_that_is_there_is_started_before_another_comes_again() {
     let said = without.said();
     assert!(said.ends_with("\nOn m3: `docker compose restart nats`, then `docker compose logs nats`.\n"), "{said}");
     assert!(without.place(Some("m2"), true).unwrap_err().starts_with("m3 is up and keeps no streams, and a new machine needs every other."));
+}
+
+/// A group that waits names the machine it waits for, whichever one that is.
+/// Once every machine is up it waits for nobody, and chooses a leader.
+#[test]
+fn what_waits_names_the_machine_that_is_not_up() {
+    let waits = "\nKV_VEJAS_PROPOSALS, VEJAS and VEJAS_TRACES wait for m3: no copy leads them.\n";
+    // its server runs without its streams
+    let mut without = lost(state!("lost-two-one-came-early"));
+    without.machines[2].server = Server::WithoutStreams;
+    assert!(without.said().contains(waits), "{}", without.said());
+    // it is this machine
+    let mut here = lost(state!("lost-two-one-came-early"));
+    here.here = Machine { name: "m3".into(), address: "10.0.0.4".parse().unwrap() };
+    assert!(here.said().contains(waits), "{}", here.said());
+    // it has come, empty too
+    let mut all: Value = serde_json::from_str(state!("lost-two-one-came-early")).unwrap();
+    all["servers"].as_array_mut().unwrap().push(serde_json::json!({"data": {"server_name": "m3", "host": "10.0.0.4"}}));
+    for of in ["kept", "groups"] {
+        let m2: Vec<Value> = all[of].as_array().unwrap().iter().filter(|one| one["server"]["name"] == "m2").cloned().collect();
+        let m3 = m2.into_iter().map(|mut one| {
+            one["server"]["name"] = "m3".into();
+            one
+        });
+        all[of].as_array_mut().unwrap().extend(m3);
+    }
+    let came = lost(&all.to_string());
+    let said = came.said();
+    assert_eq!((came.up().len(), came.awaited()), (3, Vec::new()), "{said}");
+    assert!(said.contains("\nNo copy leads VEJAS: ask again in a few seconds.\n") && !said.contains(" for : "), "{said}");
+    assert!(!said.contains("--in-place-of") && !said.contains("without a leader"), "{said}");
+}
+
+/// For some seconds the last machine names leaders that are gone, or that came
+/// again empty: a group is led by the one that says so itself, and the groups
+/// are asked for when there is none.
+#[test]
+fn a_leader_that_only_the_others_name_leads_nothing() {
+    let kept = |answers: &str| serde_json::from_str::<Value>(answers).unwrap()["kept"].as_array().unwrap().clone();
+    let named = kept(state!("lost-two-one-came-at-once"));
+    let streams = &named[0]["data"]["account_details"][0]["stream_detail"];
+    assert_eq!((&streams[0]["cluster"]["leader"], &streams[3]["cluster"]["leader"]), (&"m2".into(), &"m3".into()));
+    assert!(unled(&named) && led(&named));
+    assert!([state!("lost-two-leads"), state!("lost-two-alone"), state!("lost-two-restarted")].iter().all(|answers| unled(&kept(answers))));
+    assert!([state!("three"), state!("gone-10s")].iter().all(|answers| !unled(&kept(answers))));
+}
+
+/// A machine whose server has just started has not said what it keeps: whether
+/// the lost one can be forgotten is not known yet.
+#[test]
+fn a_name_is_not_refused_before_every_machine_has_said_what_it_keeps() {
+    let mut all: Value = serde_json::from_str(state!("lost-two-one-came-at-once")).unwrap();
+    for of in ["kept", "groups"] {
+        all[of].as_array_mut().unwrap().retain(|one| one["server"]["name"] == "m1");
+    }
+    let wait = "a machine has not said what it keeps: ask again in a few seconds";
+    assert_eq!(lost(&all.to_string()).place(Some("m3"), true).unwrap_err(), wait);
 }

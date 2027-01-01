@@ -95,8 +95,7 @@ impl Invite {
         serving.starts(address, &folder)?;
         println!();
         if self.again {
-            let now = asking::look(&folder).map_err(quiet)?;
-            let others: Vec<String> = seen.awaited().into_iter().filter(|one| *one != place.name && now.gone().contains(&one.as_str())).collect();
+            let others = asking::look(&folder).map_err(quiet)?.awaited();
             others.first().into_iter().for_each(|next| println!("{}\n", awaits(&others, next)));
         }
         asking::status(&self.dir)?;

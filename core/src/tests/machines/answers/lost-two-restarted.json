@@ -1,4 +1,4 @@
 {"servers":[{"data":{"server_name":"m1","host":"10.0.0.2"}}],"kept":[
 {"server":{"name":"m1"},"data":{"meta_cluster":{"cluster_size":3},"account_details":[{"name":"VEJAS","stream_detail":[{"name":"KV_VEJAS_PROPOSALS","config":{"num_replicas":3},"cluster":{"leader":"m1"}},{"name":"KV_VEJAS_VERSIONS","config":{"num_replicas":3},"cluster":{"leader":"m1"}},{"name":"VEJAS","config":{"num_replicas":3},"cluster":{"leader":"m1"},"consumer_detail":[{"config":{"durable_name":"flow_copy","num_replicas":0},"cluster":{}}]},{"name":"VEJAS_TRACES","config":{"num_replicas":3},"cluster":{"leader":"m1"}}]}]}}],"groups":[
-{"server":{"name":"m1"},"data":{"SYS":{"_meta_":{"quorum_needed":2,"pindex":30,"peers":{"LuIoXmBr":{"name":""},"f7sDjKXP":{"name":""}}}}}},
+{"server":{"name":"m1"},"data":{"SYS":{"_meta_":{"state":"FOLLOWER","quorum_needed":2,"pindex":30,"peers":{"LuIoXmBr":{"name":""},"f7sDjKXP":{"name":""}}}}}},
 {"server":{"name":"m1"},"data":{}}]}
