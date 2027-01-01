@@ -136,6 +136,8 @@ impl Seen {
 /// it that a name goes through is a folder and no link: nothing it does
 /// reaches past it.
 pub(super) trait Folder: Send + Sync {
+    /// Whether `path` leads to this folder, however it is written.
+    fn is_at(&self, path: &str) -> bool;
     /// The names in it that `takes` wants, with what each is, in no order. An
     /// error when one of them cannot be looked at.
     fn list(&self, takes: &dyn Fn(&OsStr) -> bool) -> io::Result<Vec<(OsString, Seen)>>;
@@ -196,10 +198,9 @@ fn no_folder(name: &OsStr) -> io::Error {
     io::Error::new(io::ErrorKind::NotADirectory, format!("{name:?} is no folder: a link is not followed"))
 }
 
-/// Whether two names are of one file.
-fn one_file(one: &Path, other: &Path) -> bool {
-    let file = |path| fs::symlink_metadata(path).map(|metadata| (metadata.dev(), metadata.ino()));
-    matches!((file(one), file(other)), (Ok(one), Ok(other)) if one == other)
+/// Whether two looks, of a path each, were at one file or one folder.
+fn one(looks: [io::Result<fs::Metadata>; 2]) -> bool {
+    matches!(looks, [Ok(one), Ok(other)] if (one.dev(), one.ino()) == (other.dev(), other.ino()))
 }
 
 fn nothing_there<T>(result: io::Result<T>) -> io::Result<Option<T>> {
@@ -211,6 +212,11 @@ fn nothing_there<T>(result: io::Result<T>) -> io::Result<Option<T>> {
 }
 
 impl Folder for Local {
+    fn is_at(&self, path: &str) -> bool {
+        // paths are compared by their parts: a slash more is nothing
+        self.0 == Path::new(path) || one([fs::metadata(&self.0), fs::metadata(path)])
+    }
+
     fn list(&self, takes: &dyn Fn(&OsStr) -> bool) -> io::Result<Vec<(OsString, Seen)>> {
         let mut listed = Vec::new();
         for entry in fs::read_dir(&self.0)? {
@@ -263,7 +269,9 @@ impl Folder for Local {
         match fs::hard_link(&from, &to) {
             Ok(()) => fs::remove_file(&from),
             // a stop came between the two: both are names of one file
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && one_file(&from, &to) => fs::remove_file(&from),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && one([&from, &to].map(fs::symlink_metadata)) => {
+                fs::remove_file(&from)
+            }
             Err(e) if matches!(e.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound) => Err(e),
             // no link can be made: the file system has none, or the file is
             // another user's
@@ -522,6 +530,9 @@ pub(super) mod tests {
     }
 
     impl<F: Fn(&str, &OsStr) -> io::Result<()> + Send + Sync> Folder for Meddled<F> {
+        fn is_at(&self, path: &str) -> bool {
+            Local(self.0.clone()).is_at(path)
+        }
         fn list(&self, takes: &dyn Fn(&OsStr) -> bool) -> io::Result<Vec<(OsString, Seen)>> {
             self.after("list", OsStr::new(""))?.list(takes)
         }
@@ -633,6 +644,26 @@ pub(super) mod tests {
         temp.write("a", "a");
         let why = fs::rename(temp.0.join("a"), far.0.join("a")).unwrap_err();
         assert_eq!(why.raw_os_error(), Some(libc::EXDEV));
+    }
+
+    #[test]
+    fn a_folder_is_known_however_its_path_is_written() {
+        let (temp, beside) = (Temp::new(), Temp::new());
+        fs::create_dir(temp.0.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&temp.0, beside.0.join("link")).unwrap();
+        let (folder, path, beside) = (Local(temp.0.clone()), temp.0.display(), beside.0.display());
+        for path in [format!("{path}"), format!("{path}/"), format!("/{path}/."), format!("{path}/sub/.."), format!("{beside}/link")] {
+            assert!(folder.is_at(&path), "{path}");
+        }
+        for path in [format!("{path}/sub"), format!("{beside}"), format!("{path}/away"), String::new()] {
+            assert!(!folder.is_at(&path), "{path}");
+        }
+        // each file system counts for itself: both are number 1 of theirs
+        assert!(!Local("/proc".into()).is_at("/sys"));
+        // one that is away is known by its path alone
+        let away = Local(temp.0.join("away"));
+        assert!(away.is_at(&format!("{path}//away/")));
+        assert!(!away.is_at(&format!("{path}/away too")));
     }
 
     /// The file is on the disk already: no message is written twice for the

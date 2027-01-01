@@ -241,9 +241,8 @@ impl Settings {
     /// since. Done again after a stop, it ends what was begun (`again`).
     fn put_away(&self, take: &Take, again: bool, say: &dyn Fn(String)) -> Result<(), String> {
         let Take { found: Found { file, ready }, why, read } = take;
-        let aside = |what: &str| OsString::from(format!("{OWN}{}.{what}", &file.digest()[..16]));
         if let Some(ready) = ready {
-            let own = aside("ready");
+            let own = file.aside("ready");
             let removed = match self.set_aside(ready, &own, |_| Ok(!again)) {
                 Ok(false) => Ok(()),
                 Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
@@ -252,7 +251,7 @@ impl Settings {
             };
             removed.map_err(|e| format!("its ready file cannot be removed: {e}"))?;
         }
-        let own = aside("gone");
+        let own = file.aside("gone");
         // whether a file holds what was read of this one
         let holds = |now: Listed| match read {
             Some(read) => Ok(self.read(&now)?.is_some_and(|bytes| digest(&bytes) == *read)),
@@ -365,6 +364,11 @@ impl Listed {
         let mut said = self.name.as_bytes().to_vec();
         said.extend(format!("\0{modified}\0{size}\0{changed}").into_bytes());
         digest(&said)
+    }
+
+    /// The name it has, or its ready file, once it is set aside.
+    fn aside(&self, what: &str) -> OsString {
+        format!("{OWN}{}.{what}", &self.digest()[..16]).into()
     }
 
     /// The id of its message.
@@ -534,10 +538,14 @@ impl<'a> Poll<'a> {
         let kept = self.store().map_err(cannot)?.get(&key).map_err(cannot)?;
         let Some(record) = kept.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else { return Ok(()) };
         let Some(file) = Listed::of(&record) else { return Ok(()) };
-        if record["folder"] != self.settings.path.as_str() {
+        let former = record["folder"].as_str().unwrap_or_default();
+        if !self.settings.folder.is_at(former) {
             self.failed(format!(
-                "{:?} of the folder {} was taken, and whether it was put away is not known: the unit reads {} now",
-                file.name, record["folder"], self.settings.path
+                "{name:?} of the folder {former:?} was taken, and whether it was put away is not known: the unit reads {} now. \
+                 If it was not, it is {:?} in the former folder, or still {name:?}",
+                self.settings.path,
+                file.aside("gone"),
+                name = file.name
             ));
             self.over = true;
             return Ok(());
@@ -1249,6 +1257,15 @@ pub(super) mod tests {
         (ctx(&server.url, config("file-poll", folder, settings), hops.clone()), hops)
     }
 
+    /// The folder where none can be made in it: a take stops once its file is
+    /// set aside.
+    fn no_folder_made(folder: &Temp) -> Box<dyn Folder> {
+        Box::new(Meddled(folder.0.clone(), |operation: &str, _: &OsStr| match operation {
+            "make_folder" => Err(io::Error::from_raw_os_error(libc::EACCES)),
+            _ => Ok(()),
+        }))
+    }
+
     fn done(folder: &Temp) -> Vec<String> {
         Temp::names(&std::mem::ManuallyDrop::new(Temp(folder.0.join("done"))))
     }
@@ -1408,10 +1425,7 @@ pub(super) mod tests {
         folder.write("b", "b");
         let (ctx, hops) = source(&server, &folder, json!({"PATTERN": "?"}));
         let mut poll = Poll::open(&ctx).unwrap();
-        poll.settings.folder = Box::new(Meddled(folder.0.clone(), |operation: &str, _: &OsStr| match operation {
-            "make_folder" => Err(io::Error::from_raw_os_error(libc::EACCES)),
-            _ => Ok(()),
-        }));
+        poll.settings.folder = no_folder_made(&folder);
         assert!(poll.turn());
         assert!(poll.turn());
         assert_eq!(bodies(&server), ["a"]);
@@ -1434,14 +1448,48 @@ pub(super) mod tests {
         former.write("a", "a");
         folder.write("a", "other");
         let (ctx, _) = source(&server, &former, json!({}));
-        assert!(Poll::open(&ctx).unwrap().take_all().unwrap());
+        let mut poll = Poll::open(&ctx).unwrap();
+        poll.settings.folder = no_folder_made(&former);
+        assert!(poll.turn());
+        let [gone] = &former.names()[..] else { panic!("{:?}", former.names()) };
         let (ctx, hops) = source(&server, &folder, json!({}));
         let mut poll = Poll::open(&ctx).unwrap();
         assert!(poll.turn());
         assert!(poll.turn());
-        let errors = hops.errors();
-        assert!(errors.len() == 1 && errors[0].contains("whether it was put away is not known"), "{errors:?}");
+        let (was, is) = (former.0.display(), folder.0.display());
+        let told = format!(
+            "\"a\" of the folder \"{was}\" was taken, and whether it was put away is not known: the unit reads {is} now. \
+             If it was not, it is {gone:?} in the former folder, or still \"a\""
+        );
+        assert_eq!(hops.errors(), [told]);
         assert_eq!((bodies(&server), folder.all()), (vec!["a".into(), "other".into()], vec!["done/a=other".to_string()]));
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_take_is_ended_in_its_folder_however_the_url_writes_it() {
+        let (server, beside) = (Server::start(), Temp::new());
+        let ways: [fn(&Temp, &Temp) -> String; 3] = [
+            |folder, _| format!("{}/", folder.url()),
+            |folder, _| format!("{}/../{}", folder.url(), folder.0.file_name().unwrap().to_str().unwrap()),
+            |folder, beside| {
+                std::os::unix::fs::symlink(&folder.0, beside.0.join("link")).unwrap();
+                format!("{}/link", beside.url())
+            },
+        ];
+        for way in ways {
+            let folder = Temp::new();
+            folder.write("a", "a");
+            let (ctx, _) = source(&server, &folder, json!({}));
+            let mut poll = Poll::open(&ctx).unwrap();
+            poll.settings.folder = no_folder_made(&folder);
+            assert!(poll.turn());
+            let url = way(&folder, &beside);
+            let (ctx, hops) = source(&server, &folder, json!({"URL": &url}));
+            assert!(Poll::open(&ctx).unwrap().turn());
+            assert_eq!((folder.all(), hops.errors()), (vec!["done/a=a".to_string()], vec![]), "{url}");
+        }
+        assert_eq!(server.published().len(), 3);
     }
 
     #[test]
