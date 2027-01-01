@@ -378,7 +378,7 @@ impl Sink<'_> {
             // Nobody heard whether the commit was done: the table of `ONCE` is
             // asked before anything is said of a message.
             if let (true, Some(once)) = (error.left, &self.once) {
-                match self.unheard(once, &messages, time) {
+                match self.unheard(once, &messages) {
                     Ok(0) => {}
                     Ok(count) => return self.already(once, &messages[..count]),
                     Err(asked) => {
@@ -460,11 +460,12 @@ impl Sink<'_> {
 
     /// How many of `messages`, from the first, a transaction wrote whose commit
     /// was not answered. An insert of their names waits for its end: the server
-    /// may go on to commit what its client has left. Nothing of this stays.
-    fn unheard(&self, once: &Once, messages: &[Read], time: Time) -> Result<usize, Failed> {
+    /// may go on to commit what its client has left. Nothing of this stays. It
+    /// has a time of its own, since the commit may have taken all of the other.
+    fn unheard(&self, once: &Once, messages: &[Read]) -> Result<usize, Failed> {
         // an insert of one row never writes two: the transaction is undone
         let work = messages.iter().map(|message| Given { statement: &once.insert, values: &message.once, body: &[], least: 2 });
-        let done = self.made(&Asked { work: work.collect(), reads: false, rows_max: None }, time)?;
+        let done = self.made(&Asked { work: work.collect(), reads: false, rows_max: None }, self.time())?;
         let done = done.map_err(|error| Failed::down(once.why(&error)))?;
         Ok(done.iter().take_while(|one| one.count == Some(0)).count())
     }

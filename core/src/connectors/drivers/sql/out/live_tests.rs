@@ -433,6 +433,25 @@ fn with_once_a_commit_that_goes_on_without_its_client_is_waited_for() {
     assert_eq!(column(db.sql("select id from $s.t order by id")), ["1", "2", "3", "4"]);
 }
 
+/// The server does not time a commit, and goes on with one that outlasts its
+/// try: it is done in the end, or it is not, and then the next message says.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn with_once_a_commit_that_outlasts_its_try_is_waited_for() {
+    let mut db = Db::new("out_late");
+    db.sql("create function $s.late() returns trigger language plpgsql as 'begin perform pg_sleep(3); if new.id = 3 then raise ''not that one''; end if; return null; end'");
+    db.sql("create constraint trigger late after insert on $s.t deferrable initially deferred for each row execute function $s.late()");
+    db.sql("create table $s.done (unit text, message text, at timestamptz not null default now(), primary key (unit, message))");
+    let at = json!({"ONCE": format!("{}.done", db.schema), "TIMEOUT_MS": 2_000});
+    let ctx = unit(&db, "late", json!("insert into $s.t values ({id}, 'a')"), at);
+    let sink = Sink::of(&ctx).unwrap();
+    let said = Some(format!("already written ({}.done)", db.schema));
+    assert_eq!(write(&sink, &[r#"{"id": 2}"#]), Ok(Passed { first: said, behind: vec![], already: true }));
+    let answer = write(&sink, &[r#"{"id": 3}"#]);
+    assert!(matches!(&answer, Err(Failed::Answered { why, .. }) if why.ends_with("no answer in time")), "{answer:?}");
+    assert_eq!(column(db.sql("select id from $s.t order by id")), ["2"]);
+}
+
 /// Alone in its transaction, or behind others.
 #[test]
 #[ignore = "needs VEJAS_TEST_POSTGRES"]
