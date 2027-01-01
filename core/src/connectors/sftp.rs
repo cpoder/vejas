@@ -55,6 +55,8 @@ pub(super) struct Sftp {
     /// Its path on the server; one that begins with `/~/` is in the folder of
     /// the login.
     path: String,
+    /// What stands after the path in the folder's name: ` as partner`.
+    whose: String,
     pace: Pace,
     /// The session, while there is one, and the folder's path in it.
     line: Mutex<Option<(Session, Vec<u8>)>>,
@@ -238,7 +240,20 @@ impl Session {
 
 impl Sftp {
     pub(super) fn new(opens: Box<Opens>, server: String, path: String, pace: Pace) -> Sftp {
-        Sftp { opens, server, path, pace, line: Mutex::default() }
+        Sftp { opens, server, path, whose: String::new(), pace, line: Mutex::default() }
+    }
+
+    /// The folder of one user: `/~/in` of two of them are two folders. They
+    /// stand after the path in its name, as the masks take what is before an
+    /// `@` for a credential.
+    fn of(mut self, user: &str) -> Sftp {
+        self.whose = format!(" as {user}");
+        self
+    }
+
+    /// The folder's name, as it is said and kept.
+    fn name(&self) -> String {
+        [&*self.server, &self.path, &self.whose].concat()
     }
 
     fn open_session(&self) -> io::Result<(Session, Vec<u8>)> {
@@ -276,7 +291,8 @@ impl Sftp {
 
 impl Folder for Sftp {
     fn is_at(&self, path: &str) -> io::Result<bool> {
-        let Some(path) = path.strip_prefix(&self.server).filter(|path| path.starts_with('/')) else { return Ok(false) };
+        let path = path.strip_prefix(&self.server).and_then(|path| path.strip_suffix(&self.whose));
+        let Some(path) = path.filter(|path| path.starts_with('/')) else { return Ok(false) };
         let parts = |path: &str| path.split('/').filter(|part| !matches!(*part, "" | ".")).map(String::from).collect::<Vec<_>>();
         if parts(path) == parts(&self.path) {
             return Ok(true);

@@ -57,12 +57,12 @@ fn named(changes: Value) -> Result<String, String> {
 #[test]
 fn a_url_says_a_server_and_a_folder_as_it_is_written() {
     for (url, name) in [
-        ("sftp://files.example.com/in", "sftp://partner@files.example.com:22/in"),
-        ("sftp://Files.Example.com:22/in", "sftp://partner@files.example.com:22/in"),
-        ("sftp://files-1_b:2222/~/in", "sftp://partner@files-1_b:2222/~/in"),
-        ("sftp://10.0.0.7/", "sftp://partner@10.0.0.7:22/"),
-        ("sftp://[2001:DB8:0::7]:2222/in@home/50% é", "sftp://partner@[2001:db8::7]:2222/in@home/50% é"),
-        ("sftp://[::1]/in", "sftp://partner@[::1]:22/in"),
+        ("sftp://files.example.com/in", "sftp://files.example.com:22/in as partner"),
+        ("sftp://Files.Example.com:22/in", "sftp://files.example.com:22/in as partner"),
+        ("sftp://files-1_b:2222/~/in", "sftp://files-1_b:2222/~/in as partner"),
+        ("sftp://10.0.0.7/", "sftp://10.0.0.7:22/ as partner"),
+        ("sftp://[2001:DB8:0::7]:2222/in@home/50% é", "sftp://[2001:db8::7]:2222/in@home/50% é as partner"),
+        ("sftp://[::1]/in", "sftp://[::1]:22/in as partner"),
     ] {
         assert_eq!(named(json!({"URL": url})).as_deref(), Ok(name), "{url}");
     }
@@ -107,14 +107,24 @@ fn a_folder_is_that_of_its_server_user_and_path_whatever_the_login() {
     ] {
         assert_eq!(of(same.clone()), first, "{same}");
     }
+    let here = folder::of(&config(json!({})), &running()).unwrap().0;
+    assert!(here.is_at(&first).unwrap());
     for other in [
         json!({"USERNAME": "other"}),
         json!({"URL": "sftp://files.example.org/in"}),
         json!({"URL": "sftp://files.example.com:2222/in"}),
-        json!({"URL": "sftp://files.example.com/~/in"}),
     ] {
         assert_ne!(of(other.clone()), first, "{other}");
+        // told with no session, which would fail here
+        assert!(!here.is_at(&of(other.clone())).unwrap(), "{other}");
     }
+    assert_ne!(of(json!({"URL": "sftp://files.example.com/~/in"})), first);
+}
+
+#[test]
+fn the_name_of_a_folder_is_said_whole_where_all_is_masked() {
+    let name = named(json!({})).unwrap();
+    assert_eq!(crate::record::shown().error(&name), name);
 }
 
 #[test]
@@ -370,7 +380,7 @@ fn a_login_that_fails_is_a_folder_that_is_away() {
     // nothing listens there, whether ssh is installed or not
     let config = config(json!({"URL": "sftp://127.0.0.1:1/in"}));
     let (folder, name) = folder::of(&config, &running()).unwrap();
-    assert_eq!(name, "sftp://partner@127.0.0.1:1/in");
+    assert_eq!(name, "sftp://127.0.0.1:1/in as partner");
     let why = folder.look(At::top("a")).unwrap_err();
     assert!(folder::is_away(&why) && !why.to_string().contains(PASSWORD), "{why}");
 }

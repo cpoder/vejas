@@ -114,11 +114,10 @@ impl Place {
         }
     }
 
-    /// The server and its user, with the port in every case. The folder's name
-    /// begins with it: `/~/in` of two users are two folders.
-    fn server(&self, user: &str) -> String {
+    /// What the folder's name begins with, the port in every case.
+    fn server(&self) -> String {
         let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
-        format!("{SCHEME}{user}@{host}:{}", self.port)
+        format!("{SCHEME}{host}:{}", self.port)
     }
 }
 
@@ -485,10 +484,10 @@ pub(in crate::connectors) fn folder(config: &Config, running: &Arc<AtomicBool>) 
         return Err("a folder on a server needs Linux: what ssh reads at a login is under /proc".into());
     }
     let login = Ssh::of(config)?;
-    let server = login.place.server(&login.user);
-    let path = login.place.path.clone();
+    let (server, path, user) = (login.place.server(), login.place.path.clone(), login.user.clone());
     let pace = Pace { limit: login.limit, running: running.clone() };
-    let name = format!("{server}{path}");
     let opens: Box<Opens> = Box::new(move || login.start());
-    Ok((Sftp::new(opens, server, path, pace), name))
+    let folder = Sftp::new(opens, server, path, pace).of(&user);
+    let name = folder.name();
+    Ok((folder, name))
 }
