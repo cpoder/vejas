@@ -106,8 +106,12 @@ fn what_is_refused_says_why() {
     ] {
         assert_eq!(Statement::read(sql, false).map(|s| s.text), Err(why), "{sql}");
     }
-    assert_eq!(Statement::read("select {@other}", true).map(|s| s.text), Err(none("{@other}")));
-    assert_eq!(Statement::read("select {@id.x}", true).map(|s| s.text), Err(none("{@id.x}")));
+    for name in ["{@other}", "{@id.x}", "{@}"] {
+        let why = format!("{name} names no value: beside its fields, a message has {{@body}}, {{@id}}, {{@key}}, {{@time}}, {{@subject}}");
+        assert_eq!(Statement::read(&format!("select {name}"), true).map(|s| s.text), Err(why));
+        assert_eq!(Statement::read(&format!("select {name}"), false).map(|s| s.text), Err(none(name)));
+    }
+    assert_eq!(Statement::read("select {a-b}", true).map(|s| s.text), Err(none("{a-b}")));
 }
 
 #[test]
@@ -133,12 +137,27 @@ fn a_command_that_a_call_cannot_hold_is_refused_by_its_first_word() {
         assert_eq!(refused(sql), format!("{first}: {why}"), "{sql}");
     }
     for sql in [
+        "create temp table x (id int)", "CREATE TEMPORARY TABLE IF NOT EXISTS x AS select 1", "create local temp table x (id int)",
+        "create temp view x as select 1", "create temp table x (id int) on commit delete rows",
+    ] {
+        let why = "it would last for the calls that come after on the same connection: end it with on commit drop";
+        assert_eq!(refused(sql), format!("a temporary table: {why}"), "{sql}");
+    }
+    for sql in [
+        "create temp table x (id int) on commit drop", "create temporary table x ON  COMMIT\n DROP as select 1", "create table x (id int)",
         "set local x = 1", "set /* a */ LOCAL x = 1", "set transaction isolation level serializable",
         "set constraints all deferred", "update t set a = 1", "(select 1)", "with a as (select 1) select * from a",
         "lock table t", "select 'commit'", "insert into copy values (1)",
     ] {
         assert_eq!(read(sql).text, sql);
     }
+    // the words of a sink
+    let refused = |sql: &str| Statement::read(sql, true).map(|s| s.text).unwrap_err();
+    assert_eq!(refused("commit"), "commit: the sink opens the transaction of its messages, and ends it");
+    assert_eq!(
+        refused("set x = 1"),
+        "set: it would last for the messages that come after on the same connection: write set local"
+    );
 }
 
 #[test]
@@ -237,13 +256,61 @@ fn a_sink_has_the_names_of_the_envelope() {
 fn the_values_are_bound_to_the_types_and_a_refusal_names_the_path() {
     let s = read("select {o.n}, {o.lines}");
     let values = [json!(2.0), json!([{"a": 1}])];
-    assert_eq!(s.bind(&[23, 3802], &values), Ok(vec![Some("2".into()), Some("[{\"a\":1}]".into())]));
+    assert_eq!(s.bind(&[23, 3802], &values, b""), Ok(vec![Some("2".into()), Some("[{\"a\":1}]".into())]));
     assert_eq!(
-        s.bind(&[23, 25], &values),
+        s.bind(&[23, 25], &values, b""),
         Err("{o.lines} is a list: the statement takes text there: write {o.lines}::jsonb".into())
     );
     let count = "the server reads 1 parameters in the statement, and 2 are written";
-    assert_eq!(s.bind(&[23], &values), Err(count.into()));
+    assert_eq!(s.bind(&[23], &values, b""), Err(count.into()));
+}
+
+/// A number that a double would round, and a document that would be written
+/// again, reach the server as the message has them.
+#[test]
+fn a_number_and_a_document_of_a_message_are_bound_as_it_writes_them() {
+    let envelope = Envelope { key: Some("k".into()), ..Envelope::default() };
+    let bound = |name: &str, oid: u32, body: &str| {
+        let s = Statement::read(&format!("select {{{name}}}"), true).unwrap();
+        let document: Map<String, Value> = serde_json::from_str(body).unwrap();
+        let values = s.values(&document, Some(Enveloped { envelope: &envelope, subject: "s" })).unwrap();
+        s.bind(&[oid], &values, body.as_bytes()).map(|mut bound| bound.remove(0))
+    };
+    let (numeric, float8, text, int4, int8, json, jsonb) = (1700, 701, 25, 23, 20, 114, 3802);
+    for (oid, written, given) in [
+        (numeric, "12345678901234567.89", "12345678901234567.89"),
+        (numeric, "123456789012345678901234567890", "123456789012345678901234567890"),
+        (numeric, "-1.50", "-1.50"),
+        (numeric, "1E-2", "1E-2"),
+        (numeric, "7", "7"),
+        (float8, "0.10", "0.10"),
+        (text, "1.50", "1.50"),
+        (jsonb, r#"[ {"n" : 1.10,  "a": "b\/c"}, 12345678901234567890.5 ]"#, r#"[ {"n" : 1.10,  "a": "b\/c"}, 12345678901234567890.5 ]"#),
+        (json, r#""b\/c""#, r#""b\/c""#),
+        (json, " true ", "true"),
+        // an integer type reads no fraction and no exponent
+        (int4, "2.0", "2"),
+        (int8, "-15e2", "-1500"),
+        // a double would make another whole number of it
+        (int8, "9007199254740993.0", "9007199254740993"),
+        (int4, "-5.000000000000000000", "-5"),
+        // the server refuses it, and nothing rounds it
+        (int8, "9007199254740993.10", "9007199254740993.10"),
+    ] {
+        for (name, body) in [
+            ("v", format!(r#"{{"v": {written}}}"#)),
+            ("o.l[1].v", format!(r#"{{"o": {{"l": [0.5, {{"w": 0.5, "v": {written}}}, 0.5]}}, "v": 0.5}}"#)),
+            // of two values of one name, the last one is the value
+            ("v", format!(r#"{{"v": 0.5, "v": {written}}}"#)),
+        ] {
+            assert_eq!(bound(name, oid, &body), Ok(Some(given.into())), "{oid} {body}");
+        }
+    }
+    assert_eq!(bound("v", jsonb, r#"{"v": null}"#), Ok(None), "no value, and not the null of a document");
+    // what came beside the message is not read in it
+    assert_eq!(bound("@key", jsonb, r#"{"@key": 0.5}"#), Ok(Some(r#""k""#.into())));
+    let why = "{v} is a document: the statement takes numeric there";
+    assert_eq!(bound("v", numeric, r#"{"v": {"n": 0.5}}"#), Err(why.into()));
 }
 
 /// A generator that gives the same draws at each run.
@@ -342,7 +409,7 @@ fn drawn_statements_are_read_as_they_were_built() {
         }
         let read = read(&sql);
         assert_eq!(read.text, text, "{sql}");
-        assert_eq!(read.bind(&vec![25; seen.len()], &vec![Value::Null; seen.len()]).map(|v| v.len()), Ok(seen.len()));
+        assert_eq!(read.bind(&vec![25; seen.len()], &vec![Value::Null; seen.len()], b"").map(|v| v.len()), Ok(seen.len()));
     }
 }
 

@@ -73,7 +73,13 @@ pub(crate) struct Work {
     /// What [`Connection::describe`] gave, for which `values` are written.
     pub(crate) described: Described,
     pub(crate) values: Vec<Option<String>>,
-    pub(crate) rows_max: u32,
+    /// The most rows that it may give. None: all that it gives are asked for,
+    /// and none is kept.
+    pub(crate) rows_max: Option<u32>,
+    /// The rows that it has to write. When it writes fewer, the transaction is
+    /// undone, and what its statements did is the answer all the same, up to
+    /// one that is refused.
+    pub(crate) least: u64,
 }
 
 /// What a statement did.
@@ -81,8 +87,9 @@ pub(crate) struct Work {
 pub(crate) struct Done {
     pub(crate) columns: Vec<Column>,
     pub(crate) rows: Vec<Vec<Option<String>>>,
-    /// The rows that the server says were given or written.
-    pub(crate) count: u64,
+    /// The rows that the server says were given or written. None of a command
+    /// of which it says no number, as `call`.
+    pub(crate) count: Option<u64>,
     /// It had more rows than `rows_max`.
     pub(crate) more: bool,
 }
@@ -106,6 +113,13 @@ pub(crate) struct Error {
     /// What would commit had left when it failed: nobody knows whether it was
     /// done.
     pub(crate) left: bool,
+    /// Nothing says whether what was asked is its cause: the session ended or
+    /// nothing came in time, once the values had begun to leave, or a partition
+    /// is missing for a row.
+    pub(crate) unclear: bool,
+    /// The statement of the transaction that failed, counted from 0, when that
+    /// is known.
+    pub(crate) at: Option<usize>,
 }
 
 impl std::fmt::Display for Error {
@@ -116,19 +130,26 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// What an error of the server means for the one who asked, by its code.
-/// `read` says that the server had read the statement as it is written: the
-/// error is then of a value, or of what the statement does.
+/// What an error of the server means for the one who asked. `read` says that
+/// the server had read the statement as it is written and had its values: the
+/// error is then of a value, or of what the statement does, and its code says
+/// which. Without that it is of no value, whatever its code: of the server, of
+/// who asks, or of the statement.
 pub(crate) fn kind_of(code: &str, read: bool) -> Kind {
     match code {
-        // a value that is a small language of its own: a text search, a path
-        // in a document
-        "42601" if read => Kind::Fixed,
+        _ if !read => Kind::Down,
         // a conflict with another transaction, a time limit of the server
         "40001" | "40P01" | "55P03" | "57014" | "57P05" | "25P03" | "25P04" => Kind::Again,
-        // the session or the server ends, or the database is not there, or
-        // the transaction may not write
-        "57P01" | "57P02" | "57P03" | "57P04" | "3D000" | "25006" => Kind::Down,
+        // a value that is a small language of its own: a text search, a path
+        // in a document
+        "42601" => Kind::Fixed,
+        // what it holds is damaged
+        "XX001" | "XX002" => Kind::Down,
+        // the session or the server ends, a database or a schema is not there,
+        // a server behind this one cannot be reached, a sequence is at its end,
+        // a table is not ready, or the statement is none that this transaction
+        // may run
+        "57P01" | "57P02" | "57P03" | "57P04" | "3D000" | "3F000" | "HV00N" | "2200H" | "55000" | "25001" | "25006" | "2D000" => Kind::Down,
         // the connection, the server's resources and its disks, who asks, what
         // is not supported, and what the statement names or may not touch
         _ if ["08", "53", "58", "28", "42", "0A"].iter().any(|class| code.starts_with(class)) => Kind::Down,
@@ -143,7 +164,7 @@ fn clean(text: &str) -> String {
 }
 
 fn local(kind: Kind, why: &str) -> Error {
-    Error { kind, code: None, why: clean(why), left: false }
+    Error { kind, code: None, why: clean(why), left: false, unclear: false, at: None }
 }
 
 /// An error that the server gave: its code and its message, never the detail,
@@ -151,15 +172,18 @@ fn local(kind: Kind, why: &str) -> Error {
 struct Said {
     code: String,
     message: String,
+    /// The function of the server that raised it.
+    raised_by: String,
     /// The session ends with it.
     fatal: bool,
-    /// The server had read the statement.
+    /// What [`kind_of`] calls so.
     read: bool,
 }
 
 impl Said {
     fn of(body: &[u8]) -> Said {
-        let (mut code, mut message, mut severity, mut plain) = (String::new(), String::new(), String::new(), String::new());
+        let (mut code, mut message, mut raised_by) = (String::new(), String::new(), String::new());
+        let (mut severity, mut plain) = (String::new(), String::new());
         for field in body.split(|&b| b == 0) {
             let Some((&name, value)) = field.split_first() else { break };
             let value = String::from_utf8_lossy(value).into_owned();
@@ -169,19 +193,35 @@ impl Said {
                 b'S' => severity = value,
                 // not translated, where `S` may be
                 b'V' => plain = value,
+                b'R' => raised_by = value,
                 _ => {}
             }
         }
         let severity = if plain.is_empty() { severity } else { plain };
-        Said { code, message, fatal: severity == "FATAL" || severity == "PANIC", read: false }
+        Said { code, message, raised_by, fatal: severity == "FATAL" || severity == "PANIC", read: false }
     }
 
     fn error(&self, left: bool) -> Error {
+        // three codes say two things each, and who raised them tells which
+        let raised = (self.code.as_str(), self.raised_by.as_str());
+        let kind = match raised {
+            // A value is too long for an index. Or else no number is left for a
+            // transaction that writes, until the tables are vacuumed.
+            ("54000", "GetNewTransactionId" | "GetNewMultiXactId") => Kind::Down,
+            // A table is not ready. Or else a function of this database says
+            // so of a row.
+            ("55000", "exec_stmt_raise") if self.read => Kind::Fixed,
+            (code, _) => kind_of(code, self.read),
+        };
         Error {
-            kind: kind_of(&self.code, self.read),
+            kind: if self.fatal && kind == Kind::Fixed { Kind::Down } else { kind },
             code: Some(self.code.clone()),
             why: clean(&format!("Postgres {}: {}", self.code, self.message)),
             left,
+            // A row breaks a rule of its table. Or else it has no partition,
+            // as on the first day of a month that nobody made one for.
+            unclear: raised == ("23514", "ExecFindPartition"),
+            at: None,
         }
     }
 }
@@ -194,7 +234,7 @@ fn lost(at: &str, error: &io::Error, left: bool) -> Error {
         (None, io::ErrorKind::UnexpectedEof) => "the server closed the connection".to_string(),
         (None, _) => error.to_string(),
     };
-    Error { kind: Kind::Down, code: None, why: clean(&format!("Postgres at {at}: {why}")), left }
+    Error { kind: Kind::Down, code: None, why: clean(&format!("Postgres at {at}: {why}")), left, unclear: false, at: None }
 }
 
 fn unexpected(what: &str) -> io::Error {
@@ -353,7 +393,7 @@ fn bind(out: &mut Vec<u8>, values: &[Option<&str>]) {
 struct Step {
     /// It is described: what it takes and gives.
     described: bool,
-    /// The most rows that it was asked for.
+    /// The most rows that it was asked for. 0: all of them, and none is kept.
     most: u32,
 }
 
@@ -390,6 +430,14 @@ struct Got {
     tag: Option<String>,
     /// A value or a name is not UTF-8.
     garbled: bool,
+}
+
+impl Got {
+    /// The rows that the server counts: its tag ends with their number, but
+    /// for `call`, `show`, `explain`.
+    fn count(&self) -> Option<u64> {
+        self.tag.as_deref()?.rsplit(' ').next()?.parse().ok()
+    }
 }
 
 /// How the answers to a pipeline ended.
@@ -590,7 +638,7 @@ impl Connection {
                 (Some((described, garbled)), None) => {
                     self.broken = false;
                     if garbled {
-                        return Err(local(Kind::Fixed, "a column's name is not UTF-8"));
+                        return Err(local(Kind::Down, "a column's name is not UTF-8"));
                     }
                     Ok(described)
                 }
@@ -663,8 +711,12 @@ impl Connection {
             let mut got = Got::default();
             let (mut parsed, mut parameters, mut bound) = (false, None, false);
             loop {
-                // a row past the bound is not waited for
                 let (kind, length) = self.wire.head()?;
+                if kind == b'D' && bound && step.described && step.most == 0 {
+                    self.wire.skip()?;
+                    continue;
+                }
+                // a row past the bound is not waited for
                 if kind == b'D' && step.described {
                     bytes = bytes.saturating_add(length.saturating_sub(4) as u64);
                     if bytes > self.bytes_max {
@@ -697,10 +749,13 @@ impl Connection {
                     // the most rows asked for, or an empty statement
                     b's' | b'I' if bound => break,
                     b'E' => {
-                        let said = Said { read: parsed, ..Said::of(&body) };
+                        let said = Said::of(&body);
                         let state = if said.fatal { None } else { self.state().ok() };
+                        // no value is given before the description, and none
+                        // to a statement of the runtime's own
+                        let read = got.described.is_some();
                         all.push(got);
-                        return Ok(End::Refused(said, state));
+                        return Ok(End::Refused(Said { read, fatal: state.is_none(), ..said }, state));
                     }
                     // a COPY is answered with messages of its own
                     b'G' | b'H' | b'W' => return Err(io::Error::new(io::ErrorKind::Unsupported, "a statement cannot COPY")),
@@ -785,7 +840,8 @@ impl Connection {
                 steps.push(OWN);
             }
             // one more than allowed, which says that there are more
-            let step = Step { described: true, most: work.rows_max.min(i32::MAX as u32 - 1) + 1 };
+            let most = work.rows_max.map_or(0, |most| most.min(i32::MAX as u32 - 1) + 1);
+            let step = Step { described: true, most };
             let values: Vec<Option<&str>> = work.values.iter().map(Option::as_deref).collect();
             statement(&mut out, &work.text, &values, step);
             steps.push(step);
@@ -797,9 +853,13 @@ impl Connection {
         sync(&mut out);
 
         let (got, end) = self.pipeline(&out, &steps);
+        // one that is refused is the last that is read
+        let last = got.len().checked_sub(1).filter(|&last| steps[last].described);
         let works: Vec<Got> = got.into_iter().zip(&steps).filter(|(_, step)| step.described).map(|(got, _)| got).collect();
         let stands = |(got, work): (&Got, &Work)| got.described.as_ref().is_none_or(|now| *now == work.described);
         let stands = works.iter().zip(work).all(stands);
+        let short = works.iter().zip(work).any(|(got, work)| got.count().is_some_and(|rows| rows < work.least));
+        let told = |works: Vec<Got>| -> Vec<Done> { works.into_iter().zip(work).map(|(got, work)| done(got, work.rows_max)).collect() };
         match end {
             End::Ready(b'I') if reads => self.broken = false,
             End::Ready(b'T') if !reads => self.broken = false,
@@ -808,7 +868,10 @@ impl Connection {
                 error.left = true;
                 return Err(error);
             }
-            End::Ready(_) => return Err(lost(&self.at, &unexpected("the transaction is not where it should be"), false)),
+            End::Ready(_) => {
+                let error = lost(&self.at, &unexpected("the transaction is not where it should be"), false);
+                return Err(Error { unclear: true, ..error });
+            }
             End::Refused(said, state) => {
                 match state {
                     Some(b'E') => self.rollback(),
@@ -816,25 +879,34 @@ impl Connection {
                     _ => {}
                 }
                 // what a value was written for may be why it is refused
-                return if stands || said.fatal { Err(said.error(false)) } else { Ok(None) };
+                if !stands && !said.fatal {
+                    return Ok(None);
+                }
+                if short {
+                    return Ok(Some(told(works)));
+                }
+                // the end of the session is no statement's
+                let at = last.filter(|_| !said.fatal).map(|_| works.len() - 1);
+                let error = said.error(false);
+                return Err(Error { at, unclear: error.unclear || said.fatal, ..error });
             }
             End::Large => {
                 let why = format!("the answer is more than {} bytes: select fewer rows or columns; nothing is written", self.bytes_max);
                 return Err(local(Kind::Fixed, &why));
             }
             End::Lost(e) => {
-                let mut error = lost(&self.at, &e, false);
-                if e.kind() == io::ErrorKind::Unsupported {
-                    error.kind = Kind::Fixed;
-                }
-                return Err(error);
+                let error = lost(&self.at, &e, false);
+                return Err(match e.kind() {
+                    io::ErrorKind::Unsupported => Error { kind: Kind::Fixed, ..error },
+                    _ => Error { unclear: true, ..error },
+                });
             }
         }
 
         let garbled = works.iter().any(|got| got.garbled);
-        let done: Vec<Done> = works.into_iter().zip(work).map(|(got, work)| done(got, work.rows_max)).collect();
+        let done = told(works);
         if !reads {
-            if !stands || garbled || done.iter().any(|done| done.more) {
+            if !stands || garbled || short || done.iter().any(|done| done.more) {
                 self.rollback();
             } else {
                 self.commit()?;
@@ -854,7 +926,8 @@ impl Connection {
     fn commit(&mut self) -> Result<(), Error> {
         if Instant::now() >= self.wire.until {
             self.rollback();
-            return Err(local(Kind::Down, &format!("Postgres at {}: no time left to commit: nothing is written", self.at)));
+            let error = local(Kind::Down, &format!("Postgres at {}: no time left to commit: nothing is written", self.at));
+            return Err(Error { unclear: true, ..error });
         }
         let mut out = Vec::new();
         statement(&mut out, "commit", &[], OWN);
@@ -869,7 +942,8 @@ impl Connection {
             Some("ROLLBACK") => return Err(local(Kind::Fixed, "Postgres rolled the transaction back at its commit")),
             _ => {}
         }
-        Err(match end {
+        let goes_on = matches!(end, End::Refused(_, Some(_)));
+        let error = match end {
             End::Lost(e) => lost(&self.at, &e, true),
             End::Refused(said, state) => {
                 // An error that the server gave says that nothing was done,
@@ -877,19 +951,19 @@ impl Connection {
                 // server), and the end of the session.
                 let unsure = said.fatal || said.code.starts_with("08") || said.code.starts_with("57P");
                 self.broken = state != Some(b'I');
-                said.error(unsure)
+                // what was left to the commit is of the statements
+                Said { read: true, fatal: state.is_none(), ..said }.error(unsure)
             }
             End::Ready(_) | End::Large => lost(&self.at, &unexpected("the commit is not answered as it should be"), true),
-        })
+        };
+        Err(Error { unclear: !goes_on, ..error })
     }
 }
 
-fn done(mut got: Got, rows_max: u32) -> Done {
-    let more = got.rows.len() > rows_max as usize;
-    got.rows.truncate(rows_max as usize);
-    // the tag ends with the number of rows, but for `call`, `show`, `explain`
-    let counted = got.tag.as_deref().and_then(|tag| tag.rsplit(' ').next()?.parse().ok());
-    let count = counted.unwrap_or(got.rows.len() as u64);
+fn done(mut got: Got, rows_max: Option<u32>) -> Done {
+    let more = rows_max.is_some_and(|most| got.rows.len() > most as usize);
+    got.rows.truncate(rows_max.unwrap_or(0) as usize);
+    let count = got.count();
     let columns = got.described.map(|described| described.columns).unwrap_or_default();
     Done { columns, rows: got.rows, count, more }
 }

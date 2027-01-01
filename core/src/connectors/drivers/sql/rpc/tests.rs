@@ -58,13 +58,13 @@ struct Stand {
     port: u16,
 }
 
-fn message(out: &mut Vec<u8>, kind: u8, body: &[u8]) {
+pub(in super::super) fn message(out: &mut Vec<u8>, kind: u8, body: &[u8]) {
     out.push(kind);
     out.extend_from_slice(&(body.len() as u32 + 4).to_be_bytes());
     out.extend_from_slice(body);
 }
 
-fn columns_message(out: &mut Vec<u8>, columns: &[(&str, u32)]) {
+pub(in super::super) fn columns_message(out: &mut Vec<u8>, columns: &[(&str, u32)]) {
     if columns.is_empty() {
         return message(out, b'n', &[]);
     }
@@ -78,7 +78,7 @@ fn columns_message(out: &mut Vec<u8>, columns: &[(&str, u32)]) {
     message(out, b'T', &body);
 }
 
-fn row_message(out: &mut Vec<u8>, row: &[Option<&str>]) {
+pub(in super::super) fn row_message(out: &mut Vec<u8>, row: &[Option<&str>]) {
     let mut body = (row.len() as u16).to_be_bytes().to_vec();
     for value in row {
         match value {
@@ -92,7 +92,7 @@ fn row_message(out: &mut Vec<u8>, row: &[Option<&str>]) {
     message(out, b'D', &body);
 }
 
-fn exact(socket: &mut TcpStream, n: usize) -> Option<Vec<u8>> {
+pub(in super::super) fn exact(socket: &mut TcpStream, n: usize) -> Option<Vec<u8>> {
     let mut bytes = vec![0; n];
     socket.read_exact(&mut bytes).ok().map(|()| bytes)
 }
@@ -115,7 +115,7 @@ fn round_trip(socket: &mut TcpStream) -> Option<(String, Vec<String>)> {
 }
 
 /// The tag of a statement of the runtime's own.
-fn tag_of(text: &str) -> Option<&'static [u8]> {
+pub(in super::super) fn tag_of(text: &str) -> Option<&'static [u8]> {
     match text {
         "begin" | "begin read only" => Some(b"BEGIN\0"),
         "commit" => Some(b"COMMIT\0"),
@@ -150,7 +150,7 @@ impl World {
 }
 
 /// Waits until the client has left.
-fn until_gone(socket: &mut TcpStream) {
+pub(in super::super) fn until_gone(socket: &mut TcpStream) {
     while socket.read(&mut [0; 1024]).is_ok_and(|n| n > 0) {}
 }
 
@@ -265,6 +265,8 @@ impl Stand {
                 };
                 std::thread::spawn(move || {
                     serve(&world, &mut socket, at);
+                    // a connection is counted once the client can see its end
+                    drop(socket);
                     world.lock().unwrap().closed += 1;
                 });
             }
@@ -527,6 +529,14 @@ fn the_time_ends_each_wait() {
     let read = stand.config(json!(READ), json!({"TIMEOUT_MS": 300, "READS": true}));
     stand.world().faults.push_back(Fault::Mute);
     late(refused("reads", &read), false, Instant::now());
+}
+
+/// A `call` says none.
+#[test]
+fn where_the_server_says_no_number_the_rows_that_came_are_counted() {
+    let columns = vec![client::Column { name: "n".into(), oid: 23 }];
+    let done = Done { columns, rows: vec![vec![Some("5".into())]], count: None, more: false };
+    assert_eq!(documents(done), json!({"rows": [{"n": 5}], "count": 1}));
 }
 
 #[test]

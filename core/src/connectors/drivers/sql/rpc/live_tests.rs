@@ -3,6 +3,7 @@
 //! (`postgres://user:password@host:port/database`, a user that may create
 //! schemas), and are run with `--ignored`. Each works in a schema of its own.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -16,21 +17,21 @@ use super::super::client::{Connection, Described, Place, Work};
 use super::*;
 use crate::vjs::{parse, run, Engine};
 
-fn server() -> url::Url {
+pub(in super::super) fn server() -> url::Url {
     let given = std::env::var("VEJAS_TEST_POSTGRES").expect("VEJAS_TEST_POSTGRES");
     url::Url::parse(&given).expect("an address postgres://user:password@host:port/database")
 }
 
 /// A schema of one test, and a project whose services are on it.
-struct Db {
-    schema: String,
+pub(in super::super) struct Db {
+    pub(in super::super) schema: String,
     admin: Connection,
     root: PathBuf,
 }
 
 impl Db {
     /// With a table `t (id int primary key, v text)`.
-    fn new(name: &str) -> Db {
+    pub(in super::super) fn new(name: &str) -> Db {
         let at = server();
         let place = Place {
             host: at.host_str().unwrap().to_string(),
@@ -53,11 +54,11 @@ impl Db {
     }
 
     /// Runs one statement, `$s` being the schema.
-    fn sql(&mut self, text: &str) -> Vec<Vec<Option<String>>> {
+    pub(in super::super) fn sql(&mut self, text: &str) -> Vec<Vec<Option<String>>> {
         let text = text.replace("$s", &self.schema);
         let until = Instant::now() + Duration::from_secs(30);
         let described = self.admin.describe(&text, until).unwrap_or_else(|e| panic!("{text}: {e}"));
-        let work = [Work { text, isolates: false, described, values: vec![], rows_max: 1000 }];
+        let work = [Work { text, isolates: false, described, values: vec![], rows_max: Some(1000), least: 0 }];
         let done = self.admin.transaction(false, 0, &work, until).unwrap_or_else(|e| panic!("{e}"));
         done.expect("what was described").remove(0).rows
     }
@@ -113,7 +114,7 @@ impl Drop for Db {
         let drop = format!("drop schema if exists {} cascade", self.schema);
         let until = Instant::now() + Duration::from_secs(30);
         let described = Described { parameters: vec![], columns: vec![] };
-        let work = [Work { text: drop, isolates: false, described, values: vec![], rows_max: 1 }];
+        let work = [Work { text: drop, isolates: false, described, values: vec![], rows_max: Some(1), least: 0 }];
         let _ = self.admin.transaction(false, 10_000, &work, until);
         let _ = std::fs::remove_dir_all(&self.root);
     }
@@ -473,35 +474,53 @@ fn the_test_of_a_declaration_says_what_it_takes_and_gives_and_runs_nothing() {
     assert!(probe("gone", &db.config("gone")).unwrap_err().starts_with("Postgres 42703"));
 }
 
+/// What is done to one connection with the server.
+pub(in super::super) enum Way {
+    /// It is closed as soon as it is open.
+    Closed,
+    /// It is closed when the client sends this text, which the server gets.
+    After(&'static str),
+    /// The same, and the server does not get it.
+    Before(&'static str),
+}
+
 /// Passes bytes between a client and the server, until it is stopped: then
 /// nothing listens, and every connection is closed.
-struct Proxy {
-    port: u16,
+pub(in super::super) struct Proxy {
+    pub(in super::super) port: u16,
+    /// What is done to the next connections, in their order.
+    pub(in super::super) ways: Arc<Mutex<VecDeque<Way>>>,
     stopped: Arc<AtomicBool>,
     sockets: Arc<Mutex<Vec<TcpStream>>>,
 }
 
-fn pass(mut from: TcpStream, mut to: TcpStream) {
+fn pass(mut from: TcpStream, mut to: TcpStream, way: Option<Way>) {
     std::thread::spawn(move || {
         let mut bytes = [0; 4096];
         while let Ok(n @ 1..) = from.read(&mut bytes) {
-            if to.write_all(&bytes[..n]).is_err() {
+            let sends = |text: &str| bytes[..n].windows(text.len()).any(|part| part == text.as_bytes());
+            if matches!(way, Some(Way::Before(text)) if sends(text)) || to.write_all(&bytes[..n]).is_err() {
+                break;
+            }
+            if matches!(way, Some(Way::After(text)) if sends(text)) {
                 break;
             }
         }
-        let _ = to.shutdown(Shutdown::Both);
+        for socket in [from, to] {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
     });
 }
 
 impl Proxy {
-    fn new() -> Proxy {
+    pub(in super::super) fn new() -> Proxy {
         let at = server();
         let to = format!("{}:{}", at.host_str().unwrap(), at.port().unwrap_or(5432));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let proxy = Proxy { port, stopped: Arc::default(), sockets: Arc::default() };
-        let (stopped, sockets) = (proxy.stopped.clone(), proxy.sockets.clone());
+        let proxy = Proxy { port, ways: Arc::default(), stopped: Arc::default(), sockets: Arc::default() };
+        let (ways, stopped, sockets) = (proxy.ways.clone(), proxy.stopped.clone(), proxy.sockets.clone());
         std::thread::spawn(move || {
             while !stopped.load(Ordering::SeqCst) {
                 let Ok((client, _)) = listener.accept() else {
@@ -509,12 +528,16 @@ impl Proxy {
                     continue;
                 };
                 client.set_nonblocking(false).unwrap();
+                let way = ways.lock().unwrap().pop_front();
+                if matches!(way, Some(Way::Closed)) {
+                    continue;
+                }
                 let server = TcpStream::connect(&to).unwrap();
                 let mut all = sockets.lock().unwrap();
                 all.push(client.try_clone().unwrap());
                 all.push(server.try_clone().unwrap());
-                pass(client.try_clone().unwrap(), server.try_clone().unwrap());
-                pass(server, client);
+                pass(client.try_clone().unwrap(), server.try_clone().unwrap(), way);
+                pass(server, client, None);
             }
         });
         proxy
@@ -522,10 +545,15 @@ impl Proxy {
 
     fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
-        for socket in self.sockets.lock().unwrap().iter() {
+        self.cut();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    /// Ends the connections that are open.
+    pub(in super::super) fn cut(&self) {
+        for socket in self.sockets.lock().unwrap().drain(..) {
             let _ = socket.shutdown(Shutdown::Both);
         }
-        std::thread::sleep(Duration::from_millis(50));
     }
 }
 

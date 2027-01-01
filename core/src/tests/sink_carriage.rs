@@ -120,6 +120,45 @@ fn the_load_check_reads_services_default_subjects_and_exec_options() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A sink that writes in a database sends the parts that its SQL names. One
+/// whose SQL is not in its text refuses nothing: the hop says what it does not
+/// send.
+#[test]
+fn the_load_check_reads_the_parts_that_a_statement_names() {
+    let sink = |name: &str, more: &str| {
+        let head = format!("driver \"sql-out\"\nSUBJECT = \"vx.{name}\"\nURL = \"postgres://db/shop\"\nUSERNAME = \"vejas\"\n");
+        (name.to_string(), format!("{head}{more}\n"))
+    };
+    let sinks = [
+        sink("keyed", "SQL = \"insert into t values ({id}, {@key})\""),
+        sink("list", "SQL = [\"insert into t values ({id}, {@time})\", \"insert into u values ({@key?}, {@body})\"]"),
+        sink("plain", "SQL = \"insert into t values ({id})\""),
+        sink("knowing", "SQL = \"insert into t values ({id}, {@key})\"\nOPTIONS = \"body\""),
+        sink("computed", "table = \"t\"\nSQL = \"insert into \" + table + \" values ({id})\""),
+        sink("twice", "SQL = \"insert into t values ({id})\"\nif ENV == \"dev\" {\n  SQL = \"insert into t values ({id}, {@key})\"\n}"),
+    ];
+    let root = project(&sinks.iter().map(|(name, text)| (name.as_str(), text.as_str())).collect::<Vec<_>>());
+    let refused = |subject: &str, options: &str| {
+        let flow = format!("source \"vx.in\"\nemit \"vx.{subject}\", {{}}, {options}\n");
+        refuse_what_no_sink_carries(&vjs::parse(&flow).unwrap(), &root, "default")
+    };
+    assert_eq!(
+        refused("keyed", "{key: k, time: 5}").unwrap_err(),
+        "line 2: this emit sets the time of vx.keyed, which connector:keyed (sql-out) reads and does not send as its manifest stands: \
+         name it in its SQL, {@time}, set it only on a subject that carries it, or write OPTIONS = \"body\" in connector:keyed's manifest to leave it out"
+    );
+    let e = refused("plain", "{key: k, time: 5}").unwrap_err();
+    assert!(e.contains("sets the key and time of vx.plain") && e.contains("name them in its SQL, {@key} and {@time}, set them only"), "{e}");
+    assert_eq!(refused("keyed", "{key: k}"), Ok(()));
+    assert_eq!(refused("list", "{key: k, time: 5}"), Ok(()));
+    for subject in ["knowing", "computed", "twice"] {
+        assert_eq!(refused(subject, "{key: k, time: 5, headers: {h: 1}}"), Ok(()), "{subject}");
+    }
+    let e = refused("list", "{headers: {h: 1}}").unwrap_err();
+    assert!(e.contains("the headers of vx.list") && e.contains("has no place for"), "{e}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// An `api` flow refused at load does not run: its route answers 503 with
 /// the reason (ADR-0043, point 3).
 #[test]

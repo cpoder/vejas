@@ -5,13 +5,18 @@
 //! The scanner knows what Postgres reads as quoted or as a comment, where a
 //! brace is only a brace.
 
+use std::collections::HashMap;
+
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use vejas_connector::envelope::{rfc3339_of_millis, Envelope};
 
-use super::values::bound_as;
+use super::values::{bound_body, bound_of};
 
-/// The names of a message's envelope, for a sink.
-const ENVELOPE: [&str; 4] = ["@id", "@key", "@time", "@subject"];
+/// The message as it came, for a sink.
+const BODY: &str = "@body";
+/// The names that a sink's statement takes of a message beside its fields.
+const ENVELOPE: [&str; 5] = [BODY, "@id", "@key", "@time", "@subject"];
 
 /// One step of a path into a document: `.sku`, `[0]`.
 #[derive(Clone, Debug, PartialEq)]
@@ -142,7 +147,7 @@ fn dollar(b: &[u8], i: usize) -> Option<usize> {
 
 /// A name of ASCII letters, digits and `_` that starts with no digit, at the
 /// start of `text`: the name and what follows it.
-fn name(text: &str) -> Option<(&str, &str)> {
+pub(super) fn name(text: &str) -> Option<(&str, &str)> {
     let b = text.as_bytes();
     if !b.first().is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_') {
         return None;
@@ -233,20 +238,26 @@ fn words(sql: &str) -> impl Iterator<Item = String> + '_ {
 }
 
 /// Refused by its first word: what would end or begin the transaction that a
-/// call is, what the client does not carry, and what would last on the
-/// connection after the call.
-fn refused_command(sql: &str) -> Result<(), String> {
+/// call is, or a sink's message, what the client does not carry, and what
+/// would last on the connection after it.
+fn refused_command(sql: &str, sink: bool) -> Result<(), String> {
     let mut words = words(sql);
     let Some(first) = words.next() else { return Ok(()) };
-    let lasts = || Err(format!("{first}: it would last for the calls that come after on the same connection: write set local"));
+    let (one, those) = match sink {
+        true => ("the sink opens the transaction of its messages, and ends it", "messages"),
+        false => ("one call is one transaction, which the service opens and ends", "calls"),
+    };
+    let lasts = |what: &str, write: &str| Err(format!("{what}: it would last for the {those} that come after on the same connection: {write}"));
     match first.as_str() {
         "begin" | "start" | "commit" | "end" | "rollback" | "abort" | "savepoint" | "release" | "prepare" | "execute"
-        | "deallocate" | "declare" | "fetch" | "move" | "close" => {
-            Err(format!("{first}: one call is one transaction, which the service opens and ends"))
-        }
+        | "deallocate" | "declare" | "fetch" | "move" | "close" => Err(format!("{first}: {one}")),
         "copy" => Err("copy is not carried: use insert … select from jsonb_to_recordset({lines}::jsonb)".into()),
-        "listen" | "unlisten" | "discard" | "reset" => lasts(),
-        "set" if !matches!(words.next().as_deref(), Some("local" | "transaction" | "constraints")) => lasts(),
+        "listen" | "unlisten" | "discard" | "reset" => lasts(&first, "write set local"),
+        "set" if !matches!(words.next().as_deref(), Some("local" | "transaction" | "constraints")) => lasts("set", "write set local"),
+        "create" if words.take(2).any(|word| word == "temp" || word == "temporary") => {
+            let text = sql.to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+            if text.contains("on commit drop") { Ok(()) } else { lasts("a temporary table", "end it with on commit drop") }
+        }
         _ => Ok(()),
     }
 }
@@ -276,8 +287,21 @@ impl Statement {
         modes.is_empty()
     }
 
-    /// Read the SQL of a manifest. With `envelope`, `{@id}`, `{@key}`,
-    /// `{@time}` and `{@subject}` are names.
+    /// Whether it sets a constant for its transaction: `set local …`.
+    pub fn sets(&self) -> bool {
+        words(&self.text).next().is_some_and(|first| first == "set")
+    }
+
+    /// Whether it may leave something of its own for the rest of its
+    /// transaction: a table that it makes, or a value that it sets by the
+    /// function that does. What a function of the database does of that cannot
+    /// be seen here.
+    pub fn leaves(&self) -> bool {
+        words(&self.text).next().is_some_and(|first| first == "create") || self.text.to_ascii_lowercase().contains("set_config")
+    }
+
+    /// Read the SQL of a manifest. With `envelope`, a sink's, `{@body}`,
+    /// `{@id}`, `{@key}`, `{@time}` and `{@subject}` are names.
     pub fn read(sql: &str, envelope: bool) -> Result<Statement, String> {
         let b = sql.as_bytes();
         let mut out = Statement { text: String::with_capacity(sql.len()), parameters: Vec::new() };
@@ -361,7 +385,7 @@ impl Statement {
         if !said {
             return Err("the statement is empty".into());
         }
-        refused_command(sql)?;
+        refused_command(sql, envelope)?;
         Ok(out)
     }
 
@@ -402,6 +426,10 @@ impl Statement {
         let inner = &sql[i + 1..close];
         let (written, optional) = inner.strip_suffix('?').map_or((inner, false), |inner| (inner, true));
         let path = path(written, envelope).ok_or_else(|| {
+            if envelope && written.starts_with('@') {
+                let names = ENVELOPE.map(|name| format!("{{{name}}}")).join(", ");
+                return format!("{whole} names no value: beside its fields, a message has {names}");
+            }
             format!(
                 "{whole} names no value: a name is letters, digits and `_`, then `.field` or `[0]` to go into a document"
             )
@@ -458,9 +486,23 @@ impl Statement {
         self.parameters.iter().map(|parameter| parameter.value(given, envelope)).collect()
     }
 
+    /// Whether it names `name`.
+    pub fn takes(&self, name: &str) -> bool {
+        self.names().any(|one| one == name)
+    }
+
+    /// Why a parameter of these types cannot be the message as it came, when
+    /// the statement writes `{@body}` there.
+    pub fn refuses_the_body(&self, types: &[u32]) -> Result<(), String> {
+        let bodies = self.names().zip(types).filter(|(name, _)| *name == BODY);
+        bodies.map(|(_, &oid)| bound_body(oid, &[]).map(drop)).collect()
+    }
+
     /// `values` in the text form of the types the server gives the parameters,
-    /// None for NULL. A refusal names the value's path, never the value.
-    pub fn bind(&self, types: &[u32], values: &[Value]) -> Result<Vec<Option<String>>, String> {
+    /// None for NULL. `body` is the message that they come from, which goes
+    /// where the statement writes `{@body}`; a service has none. A refusal
+    /// names the value's path, never the value.
+    pub fn bind(&self, types: &[u32], values: &[Value], body: &[u8]) -> Result<Vec<Option<String>>, String> {
         if types.len() != self.parameters.len() || values.len() != self.parameters.len() {
             return Err(format!(
                 "the server reads {} parameters in the statement, and {} are written",
@@ -469,11 +511,31 @@ impl Statement {
             ));
         }
         let each = self.parameters.iter().zip(types).zip(values);
-        each.map(|((parameter, &oid), value)| bound_as(oid, value, &parameter.written)).collect()
+        each.map(|((parameter, &oid), value)| match parameter.written.as_str() {
+            BODY => bound_body(oid, body).map(Some),
+            written => bound_of(oid, value, written, || parameter.text_in(body)),
+        })
+        .collect()
     }
 }
 
 impl Parameter {
+    /// The text of its value in the message `body`, as the message writes it.
+    /// None for what came beside the message, and where there is no message.
+    fn text_in(&self, body: &[u8]) -> Option<String> {
+        if self.written.starts_with('@') {
+            return None;
+        }
+        let mut at: &RawValue = serde_json::from_slice(body).ok()?;
+        for step in &self.path {
+            at = match step {
+                Step::Field(name) => serde_json::from_str::<HashMap<String, &RawValue>>(at.get()).ok()?.remove(name)?,
+                Step::Index(item) => serde_json::from_str::<Vec<&RawValue>>(at.get()).ok()?.get(*item)?,
+            };
+        }
+        Some(at.get().to_string())
+    }
+
     fn value(&self, given: &Map<String, Value>, envelope: Option<Enveloped>) -> Result<Value, String> {
         let written = &self.written;
         let absent = || {
@@ -489,6 +551,8 @@ impl Parameter {
                 "@id" => envelope.id.clone(),
                 "@key" => envelope.key.clone(),
                 "@time" => envelope.time.map(rfc3339_of_millis),
+                // given beside the values, as its bytes
+                BODY => Some(String::new()),
                 _ => Some(subject.to_string()),
             });
             return found.map_or_else(absent, |text| Ok(Value::String(text)));

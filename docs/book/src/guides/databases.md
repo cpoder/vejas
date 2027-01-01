@@ -1,5 +1,8 @@
 # A database from a flow
 
+When each message of a subject is to become rows, no flow is needed: see
+[messages into a database](messages-to-a-database.md).
+
 A flow reads and writes a PostgreSQL database through a
 [service](../concepts/composition.md) that declares `driver "sql-rpc"`. The
 statement is written in the declaration, and the flow gives it its values:
@@ -322,7 +325,8 @@ settings of the [hold](../concepts/composition.md#while-a-system-is-down-the-hol
 
 | What happened | What the runtime does |
 |---|---|
-| the system is down, or not as the statement wants it: no connection or a lost one, a server that stops or has no room (08, 53, 57P01 to 57P04), a login or a database that is refused (28, 3D000), a statement that names what is not there or that the role may not touch (42), something not supported (0A), a write in a read only transaction (25006) | tried again: a flow on the bus holds its message until the call goes through |
+| the system is down: no connection or a lost one, a server that stops or has no room (08, 53, 57P01 to 57P04, HV00N), and whatever it refuses before it has the values: a login (28, 3D000), a statement that it cannot read | tried again: a flow on the bus holds its message until the call goes through |
+| the database is not as the statement wants it: a name that is not there or that the role may not touch (42, 3F000), something not supported (0A) or not in this transaction (25001, 25006, 2D000), a table that is not ready (55000, unless a `raise` in the database gives it), a sequence at its end (2200H), a server that has no transaction number left (54000), damaged data (XX001, XX002) | tried again in the same way |
 | a conflict with another transaction or a time limit (40001, 40P01, 55P03, 57014, 57P05, 25P03, 25P04), and the time of the call that ran out | tried again in the same way |
 | every other code, such as a value that cannot be read (22) or a constraint (23), and `raise exception` | no later try changes it: `catch` takes it at once, or the message is a dead letter |
 

@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use super::client::{Column, Connection, Described, Error, Work};
+use super::client::{Column, Connection, Described, Error, Kind, Work};
 use super::values;
 
 /// A type, as a value of it is read and written.
@@ -56,10 +56,13 @@ pub(super) fn learn(
         isolates: false,
         described: under(),
         values: vec![Some(format!("{{{}}}", asked.join(",")))],
-        rows_max: unknown.len() as u32,
+        rows_max: Some(unknown.len() as u32),
+        least: 0,
     };
     let left = until.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
-    let done = connection.transaction(true, left.as_millis() as u64, &[work], until)?;
+    // nothing of what a caller asks has left: it is not what fails
+    let ours = |error: Error| Error { kind: Kind::Down, unclear: false, at: None, ..error };
+    let done = connection.transaction(true, left.as_millis() as u64, &[work], until).map_err(ours)?;
     for row in done.into_iter().flatten().flat_map(|done| done.rows) {
         let [Some(asked), Some(listed), Some(oid), Some(comma), Some(name)] = &row[..] else { continue };
         let (Ok(asked), Ok(oid)) = (asked.parse(), oid.parse()) else { continue };

@@ -134,6 +134,21 @@ pub enum Sends {
     /// These parts: a part a flow sets that is not among them is refused at
     /// load, or named on the hop when the subject is computed.
     Parts(Carries),
+    /// These parts, and the rest is left out knowingly: `OPTIONS = "body"` of
+    /// a sink whose manifest names elsewhere the parts that it sends.
+    Only(Carries),
+}
+
+impl Sends {
+    /// What is sent of what a message came with, and the parts that a flow set
+    /// and that are left out while the manifest says nothing of it.
+    pub(crate) fn of(self, kept: &Envelope) -> (Envelope, Vec<&'static str>) {
+        match self {
+            Sends::Body => (Envelope::default(), Vec::new()),
+            Sends::Parts(parts) => (kept.sent_by(parts), kept.not_carried(parts)),
+            Sends::Only(parts) => (kept.sent_by(parts), Vec::new()),
+        }
+    }
 }
 
 impl Envelope {
@@ -551,6 +566,16 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_sink_leaves_out_is_said_unless_its_manifest_says_it() {
+        let kept = Envelope { key: Some("k".into()), time: Some(5), ..Envelope::default() };
+        let key = Carries { key: true, ..Carries::NOTHING };
+        let sent = Envelope { time: None, ..kept.clone() };
+        assert_eq!(Sends::Parts(key).of(&kept), (sent.clone(), vec!["time"]));
+        assert_eq!(Sends::Only(key).of(&kept), (sent, vec![]));
+        assert_eq!(Sends::Body.of(&kept), (Envelope::default(), vec![]));
+    }
 
     #[test]
     fn a_name_is_quoted_cut_once_escaped() {

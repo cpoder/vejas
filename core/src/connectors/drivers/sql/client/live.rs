@@ -69,12 +69,12 @@ fn refused(place: &Place) -> Error {
 /// A statement, which `run` describes.
 fn w(text: &str) -> Work {
     let described = Described { parameters: vec![], columns: vec![] };
-    Work { text: text.into(), isolates: false, described, values: vec![], rows_max: 1000 }
+    Work { text: text.into(), isolates: false, described, values: vec![], rows_max: Some(1000), least: 0 }
 }
 
 /// A statement that gives so many rows at most.
 fn r(text: &str, rows_max: u32) -> Work {
-    Work { rows_max, ..w(text) }
+    Work { rows_max: Some(rows_max), ..w(text) }
 }
 
 fn with(work: Work, values: &[Option<&str>]) -> Work {
@@ -86,7 +86,7 @@ fn run(c: &mut Connection, reads: bool, stop_ms: u64, work: &[Work], until: Inst
     let mut works = Vec::new();
     for one in work {
         let described = c.describe(&one.text, until)?;
-        works.push(Work { text: one.text.clone(), isolates: false, described, values: one.values.clone(), rows_max: one.rows_max });
+        works.push(Work { text: one.text.clone(), isolates: false, described, values: one.values.clone(), rows_max: one.rows_max, least: 0 });
     }
     c.transaction(reads, stop_ms, &works, until).map(|done| done.expect("what was described"))
 }
@@ -244,7 +244,7 @@ fn values_go_and_come_as_their_texts() {
         let work = with(r(&text, 1), &[Some(value)]);
         let done = read(&mut db.c, &[work]).unwrap_or_else(|e| panic!("{kind} {value}: {e}")).remove(0);
         assert_eq!(done.rows, [[Some(value.to_string()), None]], "{kind}");
-        assert_eq!((done.columns[0].oid, done.count, done.more), (described.parameters[0], 1, false), "{kind}");
+        assert_eq!((done.columns[0].oid, done.count, done.more), (described.parameters[0], Some(1), false), "{kind}");
     }
     let said = read(&mut db.c, &[with(r("select $1::text is null", 1), &[None])]).unwrap();
     assert_eq!(said[0].rows[0][0].as_deref(), Some("t"));
@@ -267,9 +267,9 @@ fn notices_an_empty_statement_and_rows_of_no_column() {
     assert!(db.c.at_rest());
     let mut c = open(&db.at, &db.s);
     let done = write(&mut c, &[w(""), w("-- nothing")]).unwrap();
-    assert_eq!(done.iter().map(|d| (d.rows.len(), d.count)).collect::<Vec<_>>(), [(0, 0), (0, 0)]);
+    assert_eq!(done.iter().map(|d| (d.rows.len(), d.count)).collect::<Vec<_>>(), [(0, None), (0, None)]);
     let done = read(&mut c, &[r("select from generate_series(1, 3)", 10)]).unwrap();
-    assert_eq!((done[0].rows.len(), done[0].count, done[0].more), (3, 3, false));
+    assert_eq!((done[0].rows.len(), done[0].count, done[0].more), (3, Some(3), false));
     assert!(done[0].rows.iter().all(Vec::is_empty));
     // rows of no column are counted too: more than it may, and nothing is written
     let insert = format!("insert into {}.t values (1, 'a')", db.s);
@@ -286,14 +286,14 @@ fn the_count_of_each_command() {
     let s = db.s.clone();
     db.run("create procedure $s.p(inout n int) language plpgsql as 'begin n := n + 1; end'");
     for (text, count) in [
-        (format!("insert into {s}.t values (1, 'a'), (2, 'b')"), 2),
-        (format!("update {s}.t set v = 'c' returning id"), 2),
-        (format!("select id from {s}.t"), 2),
-        (format!("call {s}.p(4)"), 1),
-        ("show server_version".into(), 1),
-        ("explain select 1".into(), 1),
-        (format!("delete from {s}.t where id > 9"), 0),
-        (format!("create table {s}.u (id int)"), 0),
+        (format!("insert into {s}.t values (1, 'a'), (2, 'b')"), Some(2)),
+        (format!("update {s}.t set v = 'c' returning id"), Some(2)),
+        (format!("select id from {s}.t"), Some(2)),
+        (format!("call {s}.p(4)"), None),
+        ("show server_version".into(), None),
+        ("explain select 1".into(), None),
+        (format!("delete from {s}.t where id > 9"), Some(0)),
+        (format!("create table {s}.u (id int)"), None),
     ] {
         let done = write(&mut db.c, &[r(&text, 10)]).unwrap_or_else(|e| panic!("{text}: {e}"));
         assert_eq!(done[0].count, count, "{text}");
@@ -358,7 +358,7 @@ fn past_rows_max_nothing_is_written() {
         assert_eq!(db.count(), 0, "{text}");
         // as many as it may
         let done = write(&mut db.c, &[r(text, 3)]).unwrap();
-        assert_eq!((done[0].rows.len(), done[0].more, done[0].count), (3, false, 3), "{text}");
+        assert_eq!((done[0].rows.len(), done[0].more, done[0].count), (3, false, Some(3)), "{text}");
         assert_eq!(db.count(), 3);
         let done = read(&mut db.c, &[r(&format!("select id from {s}.t order by id"), 2)]).unwrap();
         assert_eq!((done[0].rows.len(), done[0].more), (2, true));
@@ -460,7 +460,7 @@ fn a_statement_that_is_not_what_was_described() {
             let described = db.c.describe(text, soon()).unwrap();
             let values = described.parameters.iter().map(|_| Some("a".to_string())).collect();
             db.run(&format!("alter table $s.u {change}"));
-            let work = [Work { text: text.clone(), isolates: false, described, values, rows_max: 1 }];
+            let work = [Work { text: text.clone(), isolates: false, described, values, rows_max: Some(1), least: 0 }];
             let done = db.c.transaction(false, 0, &work, soon());
             let seen = done.map(|done| done.is_none()).map_err(|error| error.code.clone().unwrap_or_else(|| error.to_string()));
             assert_eq!(seen, differs.map_err(str::to_string), "{change}: {text}");
@@ -687,7 +687,7 @@ fn a_thousand_uses_of_two_connections_at_once() {
                     let values = [Some(id.as_str()), Some("v")];
                     let work = with(w(&add), &values);
                     match i % 5 {
-                        0 | 1 => assert_eq!(write(&mut c, &[work]).unwrap()[0].count, 1),
+                        0 | 1 => assert_eq!(write(&mut c, &[work]).unwrap()[0].count, Some(1)),
                         2 => {
                             let work = with(r(&format!("{add} returning id"), 1), &values);
                             assert_eq!(write(&mut c, &[work]).unwrap()[0].rows[0][0].as_deref(), Some(id.as_str()));
