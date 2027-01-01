@@ -400,9 +400,14 @@ keeps one while messages come, and closes it after a minute without any. A
 session that is lost in the middle of a turn ends it, and the next turn goes on
 from there. `file-out` [holds its
 messages](../concepts/composition.md#while-a-system-is-down-the-hold) until it
-can log in again. A login that the server refuses is tried again too, and some
-servers lock a user after a few: correct the setting, or remove the connector
-until it is known. What is said then is what `ssh` or the server says:
+can log in again. A session that is lost in the middle of a write is an error
+of that message, which is tried again. When its last try is lost so and the
+message after it passes, it is a [dead letter](dlq-replay.md), and nothing is
+wrong with it: replay it.
+
+A login that the server refuses is tried again too, and some servers lock a
+user after a few: correct the setting, or remove the connector until it is
+known. What is said then is what `ssh` or the server says:
 
 | The connector says | What it means |
 |---|---|

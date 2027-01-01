@@ -11,10 +11,9 @@ RUN cargo build --release --manifest-path core/Cargo.toml
 
 FROM debian:trixie-slim
 # openssh-client is for the folders of an SFTP server, which file-poll and file-out
-# reach with `ssh` (ADR-0056). The runtime's HTTP (webhooks, oauth-poll, http-poll)
-# goes through the in-binary ureq/rustls client — no `curl` shell-out anymore, so it
-# is not installed. The connector crates under connectors/ that still use curl are
-# not built into this image (it ships only vejas-runtime).
+# reach with `ssh` (ADR-0056). There is no `curl`: the runtime's HTTP (webhooks,
+# oauth-poll, http-poll) is its own, by ureq and rustls, and the connector crates
+# under connectors/ that use curl are not built into this image.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates openssh-client \
     && rm -rf /var/lib/apt/lists/* \
     # ssh runs only for a user that has a name: this one is that of examples/protected
