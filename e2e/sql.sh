@@ -9,8 +9,9 @@
 # in a container of its own: PGHOST and PGPORT say where the runtime reaches
 # it, PGUSER and PGPASSWORD are a superuser's, PG_CONTAINER is its name, for
 # psql (run inside it) and for the stops. It restarts and freezes that
-# container, and drops and makes the databases pages_shop and vejas_e2e_sql
-# and the roles vejas, e2e_writer and e2e_pool.
+# container, turns TLS on in its server, and makes the databases shop and
+# vejas_e2e_sql and the roles vejas, e2e_writer and e2e_pool: it drops those
+# that it made before, and stops when somebody else made one.
 # It binds NATS_PORT (28411) and HTTP_PORT (28412), and NOWHERE_PORT (28413)
 # must have nothing listening. What it shows:
 #   - every block of the guide (docs/book/src/guides/databases.md), played in
@@ -27,7 +28,11 @@
 #   - a value that reads like SQL is stored as it is;
 #   - a wrong password, a missing database and a server that is not there are
 #     said with their reason, and neither a password nor a database's address
-#     is in the log, the answers or the trace record.
+#     is in the log, the answers or the trace record;
+#   - a call is over TLS unless the declaration says otherwise, to a server
+#     whose certificate the authority of CA signed, and to no other;
+#   - a tool's call is made once a person has approved it, once, and what the
+#     database refuses is told as refused.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . e2e/lib.sh
@@ -39,7 +44,7 @@ PGHOST="${PGHOST:-127.0.0.1}"; PGPORT="${PGPORT:-5432}"; PGUSER="${PGUSER:-postg
 NP_PORT="${NATS_PORT:-28411}"; HP="${HTTP_PORT:-28412}"; NOWHERE="${NOWHERE_PORT:-28413}"
 NURL=nats://127.0.0.1:$NP_PORT; H=http://127.0.0.1:$HP
 PAGE=docs/book/src/guides/databases.md
-GUIDE_DB=pages_shop   # the database that the page's printed answers name
+GUIDE_DB=shop         # the database that the page's declarations name
 DB=vejas_e2e_sql
 ports_free "$NP_PORT" "$HP" "$NOWHERE" || exit 1
 
@@ -85,10 +90,23 @@ VERSION=$(sql postgres 'show server_version' | cut -d' ' -f1)
 
 # ---- the databases, the roles, the declarations -------------------------
 
+# what this script makes says so: nothing else of that name is touched
+MADE='made by e2e/sql.sh'
+# own KIND NAME CATALOG COLUMN: NAME is not there, or is of this script
+own(){
+  local by
+  by=$(sql postgres "select coalesce(shobj_description(oid, '$3'), 'somebody else') from $3 where $4 = '$2'")
+  [ -z "$by" ] || [ "$by" = "$MADE" ] \
+    || { echo "the server has a $1 $2 that this script did not make: give it a server of its own" >&2; exit 1; }
+}
+for d in $GUIDE_DB $DB; do own database $d pg_database datname; done
+for r in vejas e2e_writer e2e_pool; do own role $r pg_authid rolname; done
 for d in $GUIDE_DB $DB; do sql postgres "drop database if exists $d with (force)"; done
 for r in vejas e2e_writer e2e_pool; do sql postgres "drop role if exists $r"; done
-sql postgres "create database $GUIDE_DB"
-sql postgres "create database $DB"
+for d in $GUIDE_DB $DB; do
+  sql postgres "create database $d"
+  sql postgres "comment on database $d is '$MADE'"
+done
 
 # the page's statements, and its declarations as the page says to write them
 # for a database on this machine without TLS
@@ -106,13 +124,14 @@ for block in re.findall(r"^```(?:vjs)?\n(# (?:flow|service): .*?)^```", book, re
 PY
 docker exec -i "$PG_CONTAINER" psql -X -U "$PGUSER" -d $GUIDE_DB -v ON_ERROR_STOP=1 -q < "$S/guide.sql"
 
-RIGHT="right-e2e-$$-Zq7"; WRONG="wrong-e2e-$$-Xv3"
+RIGHT="right-e2e-$$-Zq7"; WRONG="wrong-e2e-$$-Xv3"; PERSON="person-e2e-$$-Lk5"
 sql $DB "create table orders (id text primary key, v text);
   create table pool_calls (n int);
   create role e2e_writer login password '$RIGHT';
   create role e2e_pool login password '$RIGHT';
   grant select, insert on orders to e2e_writer;
   grant insert on pool_calls to e2e_pool"
+for r in vejas e2e_writer e2e_pool; do sql postgres "comment on role $r is '$MADE'"; done
 
 # service NAME URL USERNAME SECRET LINE...
 service(){
@@ -136,6 +155,12 @@ service e2e_pool $AT/$DB e2e_pool e2e/right 'CONNECTIONS_MAX = 2' \
 service e2e_login $AT/$DB e2e_writer e2e/wrong 'SQL = "select 1 as one"'
 service e2e_database $AT/e2e_no_such_database e2e_writer e2e/right 'SQL = "select 1 as one"'
 service e2e_nowhere postgres://127.0.0.1:$NOWHERE/$DB e2e_writer e2e/right 'SQL = "select 1 as one"'
+service e2e_insert $AT/$DB e2e_writer e2e/right 'SQL = "insert into orders (id, v) values ({id}, {v})"'
+# two over TLS, as a service is that does not say TLS = false
+OVER='SQL = "select ssl, version from pg_stat_ssl where pid = pg_backend_pid()"'
+service e2e_tls $AT/$DB e2e_writer e2e/right 'READS = true' "$OVER" "CA = \"$PWD/core/src/tests/tls/ca.pem\""
+service e2e_stranger $AT/$DB e2e_writer e2e/right 'READS = true' "$OVER"
+sed -i '/^TLS = false$/d' "$R/services/e2e_tls.vjs" "$R/services/e2e_stranger.vjs"
 
 flow e2e_keeps <<'V'
 # flow: e2e_keeps
@@ -163,7 +188,15 @@ api "GET /e2e/pool/{n}"
 
 respond 200, invoke e2e_pool(n: n)
 V
-for f in login database nowhere; do
+flow e2e_order <<'V'
+# flow: e2e_order
+tool "Adds an order."
+
+emit "vx.sqle2e.added", {id: event.id}
+o = invoke e2e_insert(id: event.id, v: "by a tool")
+respond 200, {added: o.count}
+V
+for f in login database nowhere tls stranger; do
   flow e2e_$f <<V
 # flow: e2e_$f
 api "GET /e2e/bad/$f"
@@ -185,6 +218,7 @@ consuming(){ [ "$(grep -c 'consuming vx.sqle2e.in' "$S/rt.log")" -ge 1 ]; }
 start(){
   NATS_URL=$NURL VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1:$HP VEJAS_ACK_WAIT_SECS=4 VEJAS_DLQ_EVENT_SECS=0 \
     VEJAS_SECRET_SHOP_PASSWORD=change-me VEJAS_SECRET_E2E_RIGHT="$RIGHT" VEJAS_SECRET_E2E_WRONG="$WRONG" \
+    VEJAS_APPROVAL_TOKEN="$PERSON" \
     "$BIN" >> "$S/rt.log" 2>&1 & RT=$!
   wait_for 30 healthy && wait_for 30 consuming || { echo "✗ the runtime does not start"; tail -30 "$S/rt.log"; exit 1; }
 }
@@ -303,6 +337,60 @@ bad login 502 'Postgres 28P01: password authentication failed for user \"e2e_wri
 bad database 502 'Postgres 3D000: database \"e2e_no_such_database\" does not exist'
 bad nowhere 502 'Connection refused'
 
+# ---- TLS --------------------------------------------------------------------
+
+echo "── a call is over TLS unless the declaration says otherwise"
+bad tls 502 'the server speaks no TLS'
+docker cp -q core/src/tests/tls/server.pem "$PG_CONTAINER":/tmp/e2e.pem
+docker cp -q core/src/tests/tls/server-key.pem "$PG_CONTAINER":/tmp/e2e-key.pem
+docker exec -u root "$PG_CONTAINER" sh -c 'chown postgres /tmp/e2e.pem /tmp/e2e-key.pem && chmod 600 /tmp/e2e-key.pem'
+sql postgres "alter system set ssl_cert_file = '/tmp/e2e.pem'"
+sql postgres "alter system set ssl_key_file = '/tmp/e2e-key.pem'"
+sql postgres "alter system set ssl = on"
+sql postgres "select pg_reload_conf()" > /dev/null
+over_tls(){ [ "$(sql postgres 'show ssl')" = on ]; }
+wait_for 20 over_tls || ko "the server does not turn TLS on"
+GOT=$(answer /api/e2e/bad/tls)
+[[ "$GOT" == 200\ *'"ssl":true,"version":"TLSv1.3"'* ]] \
+  && ok "a server whose certificate the authority of CA signed: $GOT" || ko "over TLS: $GOT"
+bad stranger 502 'its certificate is signed by no authority this runtime knows'
+
+# ---- a tool's call that waits for a person ------------------------------------
+
+echo "── a tool's call is made once a person has approved it"
+# the value at the path of keys given, of the JSON read
+at(){ python3 -c 'import json, sys
+v = json.load(sys.stdin)
+for key in sys.argv[1:]: v = v[int(key)] if isinstance(v, list) else v[key]
+print(v if isinstance(v, str) else json.dumps(v))' "$@" 2> /dev/null || true; }
+# agent TOOL ARGUMENTS: what the tool answers
+agent(){
+  curl -s -m 20 -H 'Content-Type: application/json' \
+    -d "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"tools/call\", \"params\": {\"name\": \"$1\", \"arguments\": $2}}" \
+    $H/mcp | at result content 0 text
+}
+action(){ agent vejas_proposals "{\"id\": \"$1\"}" | at proposals 0 "${@:2}"; }
+# ordered ID STATUS WENT: the tool's call for ID, approved, comes to STATUS and
+# WENT; its action in ACT
+ordered(){
+  local sha code before after
+  before=$(sql $DB "select count(*) from orders where id = '$1'")
+  ACT=$(agent flow_e2e_order "{\"id\": \"$1\"}" | at action)
+  sha=$(action "$ACT" change sha256)
+  [ -n "$sha" ] && [ "$(sql $DB "select count(*) from orders where id = '$1'")" = "$before" ] \
+    && ok "$1: the call waits, and nothing is written" || ko "$1: no action waits, or it is done already"
+  code=$(curl -s -m 30 -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -H "X-Approval-Token: $PERSON" \
+    -d "{\"diff_sha256\": \"$sha\"}" "$H/proposals/$ACT/approve")
+  after=$(sql $DB "select count(*) from orders where id = '$1' and v = 'by a tool'")
+  [ "$(action "$ACT" status) $(action "$ACT" outcome call went) $after" = "$2 $3 1" ] \
+    && ok "$1: approved ($code), $2: the database $3 it, and the order is there once" \
+    || ko "$1: approved ($code): $(action "$ACT" outcome), $after orders"
+}
+ordered act-1 done accepted
+ordered act-1 failed refused
+ERROR=$(action "$ACT" outcome call error)
+[[ "$ERROR" == *'Postgres 23505: '* ]] && ok "with its reason: $ERROR" || ko "no reason: $ERROR"
+
 # ---- the connections, once idle ----------------------------------------------
 
 echo "── an idle connection is closed after 60 s"
@@ -377,7 +465,7 @@ wait_for 20 held && ok "the flow holds its message" || ko "the flow is not held"
 BEGAN=$(now_ms)
 GOT=$(answer /api/e2e/rows/evil)
 TOOK=$(($(now_ms) - BEGAN))
-[[ "$GOT" =~ ^50[24]\ \{\"error\":\"e2e_read:\ .*timeout\ after\ 1500\ ms ]] && [ "$TOOK" -lt 6000 ] \
+[[ "$GOT" =~ ^50[24]\ \{\"error\":\"e2e_read:\ .*timeout\ after\ 1500\ ms ]] && [ "$TOOK" -lt 2400 ] \
   && ok "an api caller meanwhile: $GOT ($TOOK ms)" || ko "an api caller meanwhile, after $TOOK ms: $GOT"
 thaw
 wait_for 60 server_up || ko "the server does not come back"
@@ -405,8 +493,8 @@ LETTERS=$(curl -s -m 5 $H/dlq | python3 -c 'import json,sys
 for d in json.load(sys.stdin)["dead_letters"]: print(d.get("error"), d.get("payload"))')
 [ -z "$LETTERS" ] && ok "no letter is dead" || ko "dead letters:
 $LETTERS"
-[ "$(sql $DB "select count(*) from orders where id <> 'evil'")" = 90 ] \
-  && ok "90 messages sent, 90 rows: none is missing" || ko "rows: $(sql $DB "select count(*) from orders where id <> 'evil'") for 90 messages"
+SENT=$(sql $DB "select count(*) from orders where id ~ '^(restart|frozen|killed)-'")
+[ "$SENT" = 90 ] && ok "90 messages sent, 90 rows: none is missing" || ko "rows: $SENT for 90 messages"
 
 # ---- what is never written ---------------------------------------------------
 
@@ -420,7 +508,7 @@ matches -F 'password authentication failed' < "$S/rt.log" && ok "the log holds t
   || ko "the log does not say the failure of the login"
 for f in rt.log answers record; do
   found=""
-  for text in "$RIGHT" "$WRONG" "$AT/" "postgres://127.0.0.1:$NOWHERE"; do
+  for text in "$RIGHT" "$WRONG" "$PERSON" "$AT/" "postgres://127.0.0.1:$NOWHERE"; do
     if matches -F -- "$text" < "$S/$f"; then found="$found $text"; fi
   done
   [ -z "$found" ] && ok "$f: neither a password nor a database's URL" || ko "$f holds:$found"

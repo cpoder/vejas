@@ -443,6 +443,9 @@ unless set). Calls past that wait, inside their time limit. An idle connection
 is closed after 60 seconds, so after a change of password the former
 connections close within a minute.
 
+A pooler in transaction mode between the runtime and the server, such as
+PgBouncer, changes nothing for a service: a call leaves nothing in its session.
+
 TLS is on unless the declaration says `TLS = false`, which sends everything in
 clear: keep it for a server on the same machine or a private network. The
 server's certificate is checked against the host of `URL`. `CA`, `CLIENT_CERT`

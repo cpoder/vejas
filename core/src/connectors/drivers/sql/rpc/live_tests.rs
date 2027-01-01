@@ -197,7 +197,7 @@ fn the_server_stops_a_statement_at_the_calls_time() {
 #[test]
 #[ignore = "needs VEJAS_TEST_POSTGRES"]
 fn a_service_that_reads_cannot_make_itself_write() {
-    let mut db = Db::new("reads");
+    let mut db = Db::new("stays_reading");
     let write = "insert into $s.t values (1, 'x')";
     for (name, first) in [
         ("switch", "set local transaction_read_only = off"),
