@@ -62,10 +62,16 @@ pub(super) fn is_content_type(name: &str) -> bool {
 pub(super) fn says_its_type(config: &Config) -> Result<(), String> {
     let Some(way) = config.str("BODY") else { return Ok(()) };
     let said = config.fields("HEADERS").iter().any(|(name, value)| is_content_type(name) && !value.trim().is_empty());
-    if said {
-        Ok(())
-    } else {
-        Err(unsaid_type(&way))
+    if !said {
+        return Err(unsaid_type(&way));
+    }
+    let other = config.fields("HEADERS").into_iter().filter(|(name, _)| is_content_type(name));
+    match other.filter_map(|(_, value)| super::answer::other_than_utf8(&value).map(str::to_string)).next() {
+        Some(named) if way == "text" => Err(format!(
+            "BODY is \"text\", which is sent in UTF-8, and its Content-Type says charset={named}: \
+             say utf-8, or send the bytes with BODY = \"base64\""
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -187,5 +193,13 @@ mod tests {
         assert_eq!(read(json!({"BODY": "text", "HEADERS": {"Content-Type": ""}})).unwrap_err(), why);
         assert_eq!(read(json!({"BODY": "text", "HEADERS": {"CONTENT-TYPE": "a/b"}})), Ok(()));
         assert_eq!(read(json!({})), Ok(()));
+        let latin = json!({"Content-Type": "text/csv; Charset=\"ISO-8859-1\""});
+        assert_eq!(
+            read(json!({"BODY": "text", "HEADERS": latin.clone()})).unwrap_err(),
+            "BODY is \"text\", which is sent in UTF-8, and its Content-Type says charset=ISO-8859-1: \
+             say utf-8, or send the bytes with BODY = \"base64\""
+        );
+        assert_eq!(read(json!({"BODY": "base64", "HEADERS": latin})), Ok(()));
+        assert_eq!(read(json!({"BODY": "text", "HEADERS": {"Content-Type": "text/csv; charset=UTF-8"}})), Ok(()));
     }
 }

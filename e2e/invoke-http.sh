@@ -38,6 +38,19 @@ printf 'driver "http-rpc"\nKEY = secret("orders/key")\nURL = "http://127.0.0.1:9
   > "$R/services/get_keyed.vjs"
 printf '# flow: keyed\napi "POST /keyed"\no = invoke get_keyed(id: id)\nrespond 200, {s: o.status}\n' > "$R/flows/keyed.vjs"
 
+# a body as it is (ADR-0054): a text and bytes, by a sink and by a service, and
+# an answer in another encoding than UTF-8
+for way in text base64; do
+  kind=$([ $way = text ] && echo "text/csv; charset=utf-8" || echo application/pdf)
+  printf 'driver "http-out"\nSUBJECT = "vx.body.%s"\nURL = "http://127.0.0.1:%s/sink-%s"\nHEADERS = {"Content-Type": "%s"}\nBODY = "%s"\n' \
+    $way $API_PORT $way "$kind" $way > "$R/connectors/$way.vjs"
+  printf 'driver "http-rpc"\nMETHOD = "POST"\nURL = "http://127.0.0.1:%s/service-%s"\nHEADERS = {"Content-Type": "%s"}\nBODY = "%s"\n' \
+    $API_PORT $way "$kind" $way > "$R/services/send_$way.vjs"
+done
+printf 'driver "http-rpc"\nURL = "http://127.0.0.1:%s/latin"\n' $API_PORT > "$R/services/get_latin.vjs"
+printf '# flow: files\napi "POST /files"\ncsv = "id;nom\\n1;é €\\n"\npdf = encode(csv, "windows-1252")\nemit "vx.body.text", csv\nemit "vx.body.base64", pdf\na = invoke send_text(body: csv)\nb = invoke send_base64(body: pdf)\no = invoke get_latin()\nrespond 200, {got: o.body}\n' \
+  > "$R/flows/files.vjs"
+
 # The API: flaky-* fails twice then answers, down-* always 503, gone-* 404,
 # slow-* answers after a second, lag-* after 2.5 s. It writes one line per
 # call: id, traceparent.
@@ -47,6 +60,11 @@ calls = collections.Counter()
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         oid = self.path.rsplit("/", 1)[-1]
+        if oid == "latin":
+            body = "<n>é</n>".encode("latin-1")
+            self.send_response(200); self.send_header("Content-Type", "text/xml; charset=ISO-8859-1")
+            self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            return
         calls[oid] += 1
         with open(sys.argv[2], "a") as f:
             f.write("%s %s\n" % (oid, self.headers.get("traceparent", "-")))
@@ -59,6 +77,11 @@ class H(http.server.BaseHTTPRequestHandler):
         body = b"{\"status\":\"OK\"}" if status == 200 else b"{\"error\":\"no\"}"
         self.send_response(status); self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        with open(sys.argv[2] + self.path.replace("/", "."), "ab") as f:
+            f.write(self.headers["Content-Type"].encode() + b"|" + body)
+        self.send_response(200); self.send_header("Content-Length", "0"); self.end_headers()
     def log_message(self, *a): pass
 http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 ' $API_PORT "$S/calls" & API=$!
@@ -129,6 +152,25 @@ for _ in $(seq 1 150); do [ "$(count '"id":"lag-' "$S/ready")" -ge 3 ] && break;
 sleep 3  # time for a second run of one of them to call and emit again
 [ "$(count '^lag-' "$S/calls")" = "3" ] && ok "three calls of 2.5 s, against an ack_wait of 1 s" || ko "$(count '^lag-' "$S/calls") calls"
 [ "$(count '"id":"lag-' "$S/ready")" = "3" ] && ok "three emits" || ko "$(count '"id":"lag-' "$S/ready") emits"
+
+echo "── a body sent as it is, and an answer in Latin-1"
+C=$(curl -s -m 10 -o "$S/files" -w '%{http_code}' -X POST "$H/api/files")
+[ "$C" = "200" ] && grep -q '"got":"<n>é</n>"' "$S/files" && ok "the answer is read by its charset" || ko "$C: $(cat "$S/files")"
+printf 'id;nom\n1;é €\n' > "$S/utf8"; printf 'id;nom\n1;\xe9 \x80\n' > "$S/cp1252"
+for _ in $(seq 1 50); do [ -s "$S/calls.sink-text" ] && [ -s "$S/calls.sink-base64" ] && break; sleep 0.1; done
+for to in sink service; do
+  { printf 'text/csv; charset=utf-8|'; cat "$S/utf8"; } | cmp -s - "$S/calls.$to-text" \
+    && ok "a $to sends a text as it is, under its type" || ko "the $to sent $(cat "$S/calls.$to-text")"
+  { printf 'application/pdf|'; cat "$S/cp1252"; } | cmp -s - "$S/calls.$to-base64" \
+    && ok "a $to sends the bytes of a base64" || ko "the $to sent $(od -c "$S/calls.$to-base64")"
+done
+nats -s $URL pub vx.body.text '{"id":"no-text"}' > /dev/null 2>&1
+nats -s $URL pub vx.body.text '"behind"' > /dev/null 2>&1
+L=""; for _ in $(seq 1 100); do L=$(letter no-text); [ -n "$L" ] && break; sleep 0.1; done
+[ "$L" = '1 BODY is "text", and the message is an object' ] && ok "what is no text is a dead letter at once: $L" || ko "letter: '$L'"
+for _ in $(seq 1 50); do grep -q behind "$S/calls.sink-text" && break; sleep 0.1; done
+grep -q 'utf-8|behind' "$S/calls.sink-text" && ! grep -q no-text "$S/calls.sink-text" \
+  && ok "it never left, and the message behind it did" || ko "the sink sent $(cat "$S/calls.sink-text")"
 
 [ $fail -eq 0 ] && echo "INVOKE HTTP HOLDS" || echo "INVOKE HTTP REGRESSION — do not ship"
 exit $fail

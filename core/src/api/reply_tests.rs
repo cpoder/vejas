@@ -40,8 +40,15 @@ fn a_value_that_the_type_does_not_take_fails_the_run() {
         let said = vjs::run(&prog, &json!({"bad": "b\r\nX: 1"}), &mut engine).err().unwrap_or_default();
         assert!(said.starts_with(&format!("line 2: respond: {why}")), "{src}: {said}");
     }
+    // a text is not sent under the name of another encoding, its bytes are
+    let prog = vjs::parse("api \"GET /a\"\nrespond 200, \"é\", {type: \"text/plain; charset=iso-8859-1\"}\n").unwrap();
+    let mut engine = vjs::Engine::live(std::env::temp_dir(), "default".into());
+    assert_eq!(
+        vjs::run(&prog, &json!({}), &mut engine).err().unwrap_or_default(),
+        "line 2: respond: a text is sent in UTF-8, and the type says charset=iso-8859-1: say utf-8, or send the bytes with base64: true"
+    );
     // under a type that names its charset, none is added; another JSON type
-    for (kind, sent) in [("text/plain; CHARSET=us-ascii", "text/plain; CHARSET=us-ascii"), ("TEXT/html", "TEXT/html; charset=utf-8")] {
+    for (kind, sent) in [("text/plain; CHARSET=utf-8", "text/plain; CHARSET=utf-8"), ("TEXT/html", "TEXT/html; charset=utf-8")] {
         let prog = vjs::parse(&format!("api \"GET /a\"\nrespond 200, \"a\", {{type: \"{kind}\"}}\n")).unwrap();
         let mut engine = vjs::Engine::live(std::env::temp_dir(), "default".into());
         let ctx = vjs::run(&prog, &json!({}), &mut engine).unwrap();

@@ -491,11 +491,21 @@ fn read(body: &[u8], content_type: Option<&str>) -> (Value, Option<Value>) {
 /// The encoding that a `Content-Type` names in its `charset`, when it is one
 /// that `decode` knows.
 fn charset_of(content_type: &str) -> Option<Charset> {
+    charset_said(content_type).and_then(Charset::named)
+}
+
+/// The `charset` of a `Content-Type`, as it is written.
+fn charset_said(content_type: &str) -> Option<&str> {
     content_type.split(';').skip(1).find_map(|parameter| {
         let (name, value) = parameter.split_once('=')?;
-        let value = value.trim().trim_matches('"');
-        name.trim().eq_ignore_ascii_case("charset").then(|| Charset::named(value)).flatten()
+        name.trim().eq_ignore_ascii_case("charset").then(|| value.trim().trim_matches('"'))
     })
+}
+
+/// The `charset` that a `Content-Type` names when it is not UTF-8: a text is
+/// sent in UTF-8, and under such a type it would not be what the type says.
+pub(crate) fn other_than_utf8(content_type: &str) -> Option<&str> {
+    charset_said(content_type).filter(|named| !named.eq_ignore_ascii_case("utf-8") && !named.eq_ignore_ascii_case("utf8"))
 }
 
 /// `application/json`, or a type that ends with `+json`.

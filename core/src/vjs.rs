@@ -4943,6 +4943,11 @@ fn reply_of(part: &Value, body: &Value, meter: &mut crate::budget::Meter) -> Res
         let Value::String(text) = body else {
             return Err(format!("a {kind} answer is a text, and the value is {}", told(None, body)));
         };
+        if let Some(other) = crate::connectors::answer::other_than_utf8(kind) {
+            return Err(format!(
+                "a text is sent in UTF-8, and the type says charset={other}: say utf-8, or send the bytes with base64: true"
+            ));
+        }
         meter.walk(text.len())?;
         let named = kind.split(';').skip(1).any(|p| p.trim_start().get(..8).is_some_and(|p| p.eq_ignore_ascii_case("charset=")));
         if kind.get(..5).is_some_and(|start| start.eq_ignore_ascii_case("text/")) && !named {
