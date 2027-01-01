@@ -70,8 +70,10 @@ impl Invite {
         let heard = bus.subscribe(&invitation.subject())?;
         let sys = asking::connect(&folder, &own, "sys", &passwords.sys).map_err(quiet)?;
 
-        let (instead, only) = (self.instead.as_deref(), seen.hidden.unwrap_or_default());
-        print!("{}", said(&place, instead, &only, &invitation, image(&images), self.within));
+        let instead = self.instead.as_deref();
+        let waits = instead.map(|lost| seen.waits_for(lost)).unwrap_or_default();
+        let only = seen.hidden.unwrap_or_default();
+        print!("{}", said(&place, instead, &only, &waits, &invitation, image(&images), self.within));
         let size = counted(sent.files, sent.bytes);
         drop(sent);
         let read = || files::read(&self.dir);
@@ -81,7 +83,7 @@ impl Invite {
         serving.gives(address)?;
         serving.comes(&sys, address, &folder)?;
         if let Some(lost) = instead {
-            serving.replaces(lost, &only, &folder)?;
+            serving.replaces(lost, &[only, waits].concat(), &folder)?;
         }
         serving.starts(address, &folder)?;
         println!();
@@ -187,11 +189,11 @@ impl Serving<'_> {
     }
 
     /// Have the servers forget the machine that the new one replaces, once they
-    /// count the new one: its copies go there. `only` is what a person was told
-    /// that it alone had. One that is back by then stays.
-    fn replaces(&mut self, lost: &str, only: &[String], folder: &Folder) -> Result<(), String> {
+    /// count the new one: its copies go there. `told` is what a person was told
+    /// loses by it. One that is back by then stays.
+    fn replaces(&mut self, lost: &str, told: &[String], folder: &Folder) -> Result<(), String> {
         let (name, mut back) = (self.name, false);
-        let accepted = |kept: &str| only.iter().any(|said| said == kept);
+        let accepted = |kept: &str| told.iter().any(|said| said == kept);
         leaves(Some(lost));
         self.until(
             || match forgetting::step(folder, lost, Some(name), &accepted) {
@@ -263,9 +265,10 @@ fn stays(lost: &str) -> String {
 }
 
 /// What is printed once the invitation waits: the line that a person copies, in
-/// its two forms, and what it is worth. `only` is what had its only copy on the
-/// machine that is replaced, the streams and the consumers.
-fn said(place: &Place, instead: Option<&str>, only: &[String], invitation: &Invitation, image: &str, within: Duration) -> String {
+/// its two forms, and what it is worth. Of the streams and the consumers, `only`
+/// is what had its only copy on the machine that is replaced, and `waits` what
+/// waits for it.
+fn said(place: &Place, instead: Option<&str>, only: &[String], waits: &[String], invitation: &Invitation, image: &str, within: Duration) -> String {
     let (name, word) = (&place.name, invitation.word());
     let mut lines = String::new();
     let lost = instead.unwrap_or_default();
@@ -273,6 +276,12 @@ fn said(place: &Place, instead: Option<&str>, only: &[String], invitation: &Invi
         lines += &format!(
             "{kept} had its only copy on {lost}: once {lost} is forgotten, it begins again with nothing. \
              If the disk of {lost} can be read, start {lost} again instead.\n"
+        );
+    }
+    for kept in waits.iter().filter(|_| instead.is_some()) {
+        lines += &format!(
+            "{kept} waits for {lost}: once {lost} is forgotten it goes on from the copies that are left, which may lack its last \
+             messages. If the disk of {lost} can be read, start {lost} again instead.\n"
         );
     }
     let who = match instead {
