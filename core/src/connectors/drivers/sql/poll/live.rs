@@ -25,6 +25,9 @@ const KINDS: &str = "with taken as (delete from $s.outbox where id in \
     (select id from $s.outbox order by id limit 100 for update skip locked) returning id, kind) \
     select kind from taken order by id";
 
+/// What commits a transaction, and not what begins one.
+const COMMIT: &str = "commit\0";
+
 type Then = (usize, Box<dyn Fn() + Send>);
 
 /// What a unit says, and what is done as soon as it has published so many
@@ -89,6 +92,12 @@ impl Bench {
         self.db.sql("select count(*) from $s.outbox")[0][0].as_ref().unwrap().parse().unwrap()
     }
 
+    /// The unit's place: one for each test, since the units of one place take
+    /// turns.
+    fn place(&self) -> String {
+        format!("connector:orders_{}", self.db.schema)
+    }
+
     /// The unit of a manifest with these settings, beside those that say where
     /// things are. `$s` of its `SQL` is the schema.
     fn ctx(&self, given: Value) -> Ctx {
@@ -102,7 +111,7 @@ impl Bench {
         all["SQL"] = all["SQL"].as_str().unwrap().replace("$s", &self.db.schema).into();
         Ctx {
             name: format!("connector:{}", self.db.schema),
-            place: "connector:orders".into(),
+            place: self.place(),
             nats_url: format!("nats://{}", self.bus.at),
             stream: "T".into(),
             subj_root: "vx".into(),
@@ -151,23 +160,51 @@ impl Bench {
         ask("UPDATE", config.to_string());
     }
 
-    /// A transaction that took rows and goes on, as a session that is lost
-    /// leaves it.
+    /// A take that goes on, as a session that is lost leaves it.
     fn taken(&self, sql: &str) -> (Connection, Opened) {
+        self.goes_on(&[&alone("vx", &self.place()).text, sql])
+    }
+
+    /// A transaction that has run these and goes on.
+    fn goes_on(&self, texts: &[&str]) -> (Connection, Opened) {
         let (ctx, until) = (self.ctx(json!({})), soon());
         let mut connection = Source::of(&ctx).unwrap().session(until).unwrap().connection;
-        let text = sql.replace("$s", &self.db.schema);
-        let described = connection.describe(&text, until).unwrap();
-        let work = [Work { text, isolates: false, described, values: vec![], rows_max: Some(1000), least: 0 }];
+        let mut work = Vec::new();
+        for text in texts {
+            let text = text.replace("$s", &self.db.schema);
+            let described = connection.describe(&text, until).unwrap();
+            work.push(Work { text, isolates: false, described, values: vec![], rows_max: Some(1000), least: 0 });
+        }
         let opened = connection.begin(60_000, &work, until).unwrap().unwrap();
         (connection, opened)
+    }
+
+    /// Ends a take that goes on, once the unit has said that it waits for it
+    /// and for longer than a take of it may last.
+    fn ends_it(&self, mut session: Connection, done: bool) -> std::thread::JoinHandle<()> {
+        let said = self.said.clone();
+        std::thread::spawn(move || {
+            let published = said.published.load(Ordering::SeqCst);
+            comes(|| said.troubles.lock().unwrap().iter().any(|why| why.as_deref() == Some(HELD)));
+            std::thread::sleep(Duration::from_millis(2500));
+            assert_eq!(said.published.load(Ordering::SeqCst), published);
+            match done {
+                true => session.commit(soon()).unwrap(),
+                false => assert!(session.undo(soon())),
+            }
+        })
+    }
+
+    /// How often the unit has said that it waits for another take.
+    fn held(&self) -> usize {
+        self.said.troubles.lock().unwrap().iter().filter(|why| why.as_deref() == Some(HELD)).count()
     }
 
     /// Keeps on the bus, as the unit does before it publishes, a take of the
     /// rows of `opened` in the transaction `number`: their ids.
     fn keeps(&self, opened: &Opened, number: u64) -> Vec<String> {
         let ctx = self.ctx(json!({}));
-        let (source, done) = (Source::of(&ctx).unwrap(), &opened.done[0]);
+        let (source, done) = (Source::of(&ctx).unwrap(), opened.done.last().unwrap());
         let rows: Vec<Bytes> = done.rows.iter().map(|row| source.message(&done.columns, row.clone(), &opened.times).known_by).collect();
         let mut record = Record::default().next(1, Some(number), rows.iter().map(|row| &row[..]));
         let mut kept = Kept::of(&self.bus.js, &ctx.place);
@@ -229,8 +266,8 @@ fn rows_are_published_in_their_order_and_once() {
             assert!(headers.lines().any(|line| line == header), "{header}: {headers}");
         }
     }
-    let ids = bench.ids();
-    let well = |id: &String| id.strip_prefix("sql:connector:orders:").is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|c| c.is_ascii_hexdigit()));
+    let (ids, own) = (bench.ids(), format!("sql:{}:", ctx.place));
+    let well = |id: &String| id.strip_prefix(&own).is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|c| c.is_ascii_hexdigit()));
     assert!(ids.iter().all(well), "{}", ids[0]);
     assert_eq!(distinct(ids), 2300);
     poll.turn();
@@ -243,8 +280,15 @@ fn equal_rows_are_as_many_messages() {
     let mut bench = Bench::new("equal");
     bench.put(&["a", "a", "b", "a"]);
     let ctx = bench.ctx(json!({"SQL": KINDS}));
-    started(&ctx).turn();
+    let mut poll = started(&ctx);
+    poll.turn();
     assert_eq!((bench.kinds(), distinct(bench.ids())), (["a", "a", "b", "a"].map(String::from).into(), 4));
+    // and more of them than a take gives, in one turn
+    bench.put(&["c"; 7]);
+    let ctx = bench.ctx(json!({"SQL": KINDS.replace("limit 100", "limit 2")}));
+    poll = started(&ctx);
+    poll.turn();
+    assert_eq!((bench.left(), bench.kinds().len(), distinct(bench.ids()), poll.again), (0, 11, 11, false));
 }
 
 /// The third row is larger than what the stream stores. Those around it are on
@@ -278,7 +322,7 @@ fn a_row_that_the_bus_refuses_undoes_its_take() {
 #[test]
 #[ignore = "needs VEJAS_TEST_POSTGRES"]
 fn a_commit_whose_answer_is_lost_is_asked_about() {
-    for (name, way) in [("done", Way::After("commit")), ("undone", Way::Before("commit"))] {
+    for (name, way) in [("done", Way::After(COMMIT)), ("undone", Way::Before(COMMIT))] {
         let proxy = Proxy::new();
         let mut bench = Bench::new(name);
         bench.port = proxy.port;
@@ -319,38 +363,34 @@ fn a_table_that_changes_between_two_takes() {
 }
 
 /// A session that was left holds the first rows, and the statement steps over
-/// them. Its transaction is undone in the end, or committed.
+/// them. Its transaction is undone in the end, or committed, and the take that
+/// waits for it gives each row the id that it is to have. So it is for a role
+/// that gives up a lock early, and whose transactions see what was there when
+/// they began.
 #[test]
 #[ignore = "needs VEJAS_TEST_POSTGRES"]
 fn nothing_is_taken_before_the_last_take_has_ended() {
     for done in [false, true] {
         let mut bench = Bench::new("goes_on");
+        let role = format!("{}_role", bench.db.schema);
+        bench.db.sql(&format!("create role {role} superuser login password 'play-only'"));
+        bench.db.sql(&format!("alter role {role} set lock_timeout = 50"));
+        bench.db.sql(&format!("alter role {role} set default_transaction_isolation = 'repeatable read'"));
         bench.put(&["a", "b", "c", "d"]);
-        let (mut session, opened) = bench.taken(&TAKE.replace("limit 100", "limit 2"));
+        let (session, opened) = bench.taken(&TAKE.replace("limit 100", "limit 2"));
         let ids = bench.keeps(&opened, opened.number.unwrap());
-        let ctx = bench.ctx(json!({"TIMEOUT_MS": 2000}));
-        let mut poll = started(&ctx);
-        // twice, and it is said once
-        for _ in 0..2 {
-            comes(|| {
-                poll.turn();
-                assert_eq!(bench.kinds(), Vec::<String>::new());
-                bench.said.failed().iter().any(|why| why.ends_with("has not ended on its server: nothing is taken before it has"))
-            });
-        }
-        let said = |why: &Option<String>| why.as_ref().is_some_and(|why| why.contains("has not ended"));
-        assert_eq!(bench.said.troubles.lock().unwrap().iter().filter(|why| said(why)).count(), 1);
-        match done {
-            true => session.commit(soon()).unwrap(),
-            false => assert!(session.undo(soon())),
-        }
-        goes_through(&bench, &mut poll);
-        assert_eq!(bench.left(), 0);
+        let ctx = bench.ctx(json!({"TIMEOUT_MS": 1000, "USERNAME": role, "PASSWORD": "play-only"}));
+        let ends = bench.ends_it(session, done);
+        goes_through(&bench, &mut started(&ctx));
+        ends.join().unwrap();
+        // however often it has tried
+        assert_eq!((bench.held(), bench.left()), (1, 0));
         let (kinds, given) = (bench.kinds(), bench.ids());
         match done {
             true => assert!(kinds == ["c", "d"] && given.iter().all(|id| !ids.contains(id)), "{kinds:?}"),
             false => assert!(kinds == ["a", "b", "c", "d"] && given[..2] == ids[..] && distinct(given) == 4, "{kinds:?}"),
         }
+        bench.db.sql(&format!("drop role {role}"));
     }
 }
 
@@ -364,7 +404,7 @@ fn rows_that_come_before_those_that_are_owed_leave_them_their_ids() {
     bench.port = proxy.port;
     bench.db.sql("insert into $s.outbox select n, 'k' || n, null from generate_series(10, 14) n");
     let ctx = bench.ctx(json!({"SQL": TAKE.replace("limit 100", "limit 3")}));
-    proxy.ways.lock().unwrap().push_back(Way::Before("commit"));
+    proxy.ways.lock().unwrap().push_back(Way::Before(COMMIT));
     let mut poll = started(&ctx);
     poll.turn();
     assert_eq!((bench.said.failed().len(), bench.left()), (1, 5));
@@ -375,20 +415,33 @@ fn rows_that_come_before_those_that_are_owed_leave_them_their_ids() {
     assert_eq!(distinct(bench.ids()), 7);
 }
 
-/// As after a restore of the database: the take is taken for done.
+/// The server lost the last take when it crashed: its number is one that the
+/// server has not reached, or another transaction has it, the take of a unit
+/// of another name, which none waits for. The rows are where they were, and
+/// have the ids that they had. Or the number is too old: nobody can say, and
+/// the take is taken for done.
 #[test]
 #[ignore = "needs VEJAS_TEST_POSTGRES"]
-fn a_server_that_does_not_know_the_last_take() {
-    let mut bench = Bench::new("unknown");
-    bench.put(&["a", "b"]);
-    let (mut session, opened) = bench.taken(TAKE);
-    let ids = bench.keeps(&opened, opened.number.unwrap() + 1_000_000_000);
-    assert!(session.undo(soon()));
-    let ctx = bench.ctx(json!({}));
-    started(&ctx).turn();
-    assert_eq!((bench.said.failed().len(), bench.left()), (0, 0));
-    assert_eq!(bench.kinds(), ["a", "b"]);
-    assert!(bench.ids().iter().all(|id| !ids.contains(id)));
+fn a_server_that_does_not_have_the_last_take() {
+    for case in ["ahead", "another", "old"] {
+        let mut bench = Bench::new("unknown");
+        bench.put(&["a", "b"]);
+        let (mut session, opened) = bench.taken(TAKE);
+        let (_other, goes_on) = bench.goes_on(&[&alone("vx", "connector:others").text, "select pg_current_xact_id()::text"]);
+        let number = match case {
+            "ahead" => opened.number.unwrap() + 1_000_000_000,
+            "another" => goes_on.number.unwrap(),
+            _ => 100,
+        };
+        let ids = bench.keeps(&opened, number);
+        assert!(session.undo(soon()));
+        let ctx = bench.ctx(json!({}));
+        started(&ctx).turn();
+        assert_eq!((bench.said.failed().len(), bench.held(), bench.left()), (0, 0, 0));
+        assert_eq!(bench.kinds(), ["a", "b"]);
+        let given = bench.ids();
+        assert!(if case == "old" { given.iter().all(|id| !ids.contains(id)) } else { given == ids }, "{case}: {given:?}");
+    }
 }
 
 /// A table with a mark: the same row, with the same contents, as often as
@@ -451,7 +504,7 @@ fn rows_that_come_again_with_another_time_have_the_ids_that_they_had() {
     bench.db.sql("create table $s.orders (id int primary key, kind text, sent_at timestamptz, day timestamp)");
     bench.db.sql("insert into $s.orders values (1, 'a'), (2, 'b')");
     let ctx = bench.ctx(json!({"SQL": "update $s.orders set sent_at = now(), day = now() where sent_at is null returning *"}));
-    proxy.ways.lock().unwrap().push_back(Way::Before("commit"));
+    proxy.ways.lock().unwrap().push_back(Way::Before(COMMIT));
     let mut poll = started(&ctx);
     poll.turn();
     assert_eq!((bench.said.failed().len(), bench.messages().len()), (1, 2));
@@ -606,7 +659,7 @@ fn a_bus_that_does_not_answer_is_waited_for_as_long_as_a_take_lasts() {
 
 /// A row was published by a take that was undone. Somebody takes it out of the
 /// table, and puts an equal one there later. A take that finds nothing says
-/// that it is gone, once no session that was lost can hold it.
+/// that it is gone.
 #[test]
 #[ignore = "needs VEJAS_TEST_POSTGRES"]
 fn a_row_that_is_gone_is_owed_no_more() {
@@ -615,14 +668,11 @@ fn a_row_that_is_gone_is_owed_no_more() {
     bench.port = proxy.port;
     bench.put(&["a"]);
     let ctx = bench.ctx(json!({"SQL": KINDS}));
-    proxy.ways.lock().unwrap().push_back(Way::Before("commit"));
+    proxy.ways.lock().unwrap().push_back(Way::Before(COMMIT));
     let mut poll = started(&ctx);
     poll.turn();
     assert_eq!((bench.said.failed().len(), bench.kinds().len()), (1, 1));
     bench.db.sql("delete from $s.outbox");
-    poll.turn();
-    assert!(poll.record.owes() && poll.locked > Instant::now() + Duration::from_secs(20));
-    poll.locked = Instant::now();
     poll.turn();
     assert!(!poll.record.owes());
     // as the bus keeps it too
@@ -632,8 +682,9 @@ fn a_row_that_is_gone_is_owed_no_more() {
     assert_eq!((bench.said.failed().len(), bench.kinds().len(), distinct(bench.ids())), (0, 2, 2));
 }
 
-/// A session whose statement was not answered may hold the rows that are owed:
-/// a take that finds none says nothing of them.
+/// A take is published and not committed, and the session of the next one is
+/// lost before its statement is answered, with the rows that are owed. They
+/// come under the ids that they had once its server has ended it.
 #[test]
 #[ignore = "needs VEJAS_TEST_POSTGRES"]
 fn rows_that_a_lost_session_holds_are_still_owed() {
@@ -641,24 +692,19 @@ fn rows_that_a_lost_session_holds_are_still_owed() {
     let mut bench = Bench::new("held");
     bench.port = proxy.port;
     bench.put(&["a"]);
-    let ctx = bench.ctx(json!({"SQL": KINDS}));
-    // the first take is published and not committed, the second one is lost
-    // before its statement is answered
-    proxy.ways.lock().unwrap().extend([Way::Before("commit"), Way::After("skip locked")]);
+    let ctx = bench.ctx(json!({"SQL": KINDS, "TIMEOUT_MS": 1000}));
+    proxy.ways.lock().unwrap().push_back(Way::Before(COMMIT));
     let mut poll = started(&ctx);
-    poll.turn();
-    assert_eq!((bench.said.failed().len(), bench.kinds().len()), (1, 1));
-    poll.locked = Instant::now();
-    poll.learn().unwrap();
-    poll.turn();
-    assert_eq!(bench.said.failed().len(), 1);
+    comes(|| {
+        poll.turn();
+        !bench.said.failed().is_empty() && bench.messages().len() == 1
+    });
     // as the server would still have it
-    let (mut session, _) = bench.taken("select id from $s.outbox for update");
-    poll.turn();
-    assert!(bench.said.failed().is_empty() && poll.record.owes());
-    assert!(session.undo(soon()));
-    poll.turn();
-    assert_eq!((bench.said.failed().len(), bench.left(), bench.kinds().len()), (0, 0, 1));
+    let (session, _) = bench.taken("select id from $s.outbox for update");
+    let ends = bench.ends_it(session, false);
+    goes_through(&bench, &mut poll);
+    ends.join().unwrap();
+    assert_eq!((bench.held(), bench.left(), bench.messages().len()), (1, 0, 1));
 }
 
 /// Another instance took over, and wrote its take over the one that this
@@ -667,10 +713,10 @@ fn rows_that_a_lost_session_holds_are_still_owed() {
 #[ignore = "needs VEJAS_TEST_POSTGRES"]
 fn an_instance_that_was_replaced_publishes_nothing() {
     let mut bench = Bench::new("replaced");
-    bench.put(&["a", "b"]);
     let ctx = bench.ctx(json!({}));
     let mut former = started(&ctx);
-    former.learn().unwrap();
+    former.turn();
+    bench.put(&["a", "b"]);
     started(&ctx).turn();
     bench.put(&["c"]);
     former.turn();
@@ -690,7 +736,7 @@ fn a_unit_that_is_renamed_knows_what_it_owes() {
     bench.port = proxy.port;
     bench.put(&["a", "b"]);
     let ctx = bench.ctx(json!({}));
-    proxy.ways.lock().unwrap().push_back(Way::Before("commit"));
+    proxy.ways.lock().unwrap().push_back(Way::Before(COMMIT));
     started(&ctx).turn();
     assert_eq!((bench.said.failed().len(), bench.left()), (1, 2));
     let renamed = Ctx { name: format!("{}_renamed", ctx.name), ..bench.ctx(json!({})) };

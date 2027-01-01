@@ -458,20 +458,18 @@ fn a_transaction_that_gives_too_many_rows_does_not_stay_open() {
 #[test]
 fn a_server_says_how_a_transaction_ended() {
     let said = |value: Option<&str>| [row_of_answer(value), msg(b'Z', b"I")].concat();
-    let ahead = [error_of("ERROR", "22023", "transaction ID 12 is in the future"), msg(b'Z', b"I")].concat();
     let denied = [error_of("ERROR", "42501", "permission denied"), msg(b'Z', b"I")].concat();
-    let answers = [said(Some("committed")), said(Some("aborted")), said(Some("in progress")), said(None), ahead, denied];
+    let answers = [said(Some("committed")), said(Some("aborted")), said(Some("in progress")), said(None), denied];
     let (mut connection, heard) = answering(answers.to_vec());
     let mut ended = || connection.how_ended(12, soon());
     assert_eq!(ended().unwrap(), Ended::Done);
     assert_eq!(ended().unwrap(), Ended::Undone);
-    assert_eq!(ended().unwrap(), Ended::GoesOn);
-    assert!(matches!(ended().unwrap(), Ended::Unknown(why) if why.contains("too old")));
-    assert!(matches!(ended().unwrap(), Ended::Unknown(why) if why.contains("in the future")));
+    assert_eq!(ended().unwrap(), Ended::Undone);
+    assert_eq!(ended().unwrap(), Ended::Unknown);
     assert_eq!(ended().unwrap_err().code.as_deref(), Some("42501"));
     assert!(connection.at_rest());
     drop(connection);
-    assert!(heard.recv().unwrap().iter().all(|(_, texts)| texts == &["select pg_xact_status('12'::xid8)"]));
+    assert!(heard.recv().unwrap().iter().all(|(_, texts)| texts.len() == 1 && texts[0].contains("pg_xact_status('12'::xid8)")));
 }
 
 /// A write that gives rows, against a server that answers its first round trip

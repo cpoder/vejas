@@ -3,11 +3,16 @@
 //! committed once the bus has every one: no row is taken without its message.
 //! What fails on the way undoes the take, and its rows come again with a later
 //! one, under the ids that they were published under ([`super::take`]).
+//!
+//! The server has one take of a unit at a time ([`alone`]). When one begins,
+//! the rows of any other are back in the table or gone from it, those of a
+//! session that was lost too, and of an instance that was replaced.
 
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use ring::digest::{digest, SHA256};
 use serde_json::Value;
 use vejas_connector::envelope::{self, Envelope, MAX_BYTES};
 use vejas_connector::settings::{joined, needed, text, whole, Setting, DAY_MS, YEAR_SECS};
@@ -40,7 +45,8 @@ static SQL_POLL: LazyLock<Vec<Setting>> = LazyLock::new(|| {
 
 /// How many rows leave before the bus has answered for them.
 const AT_ONCE: usize = 1_000;
-/// Until the server is asked again how a take has ended.
+/// Until a take that has waited for another one in vain is tried again: a role
+/// may give up a lock at once.
 const LOOK: Duration = Duration::from_millis(500);
 /// More than what the write of a key has beside its value.
 const BESIDE: usize = 256;
@@ -48,9 +54,12 @@ const BESIDE: usize = 256;
 /// likely a time in seconds.
 const SECONDS_BELOW: i64 = 100_000_000_000;
 
-/// What the transaction that is open has written, and whether the server
-/// counts that.
-const WROTE: &str = "select coalesce(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::text, current_setting('track_counts') from pg_stat_xact_all_tables";
+/// What the transaction that is open has written, and how much of that it has
+/// deleted, if the server counts it.
+const WROTE: &str = "select coalesce(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::text, coalesce(sum(n_tup_del), 0)::text, current_setting('track_counts') from pg_stat_xact_all_tables";
+
+/// What is said while [`alone`] waits.
+const HELD: &str = "another take of this unit has not ended on the database's server, and nothing is taken before it has";
 
 /// What a statement has to do for its rows to be given once.
 const FORMS: &str = "take them out with `delete from ... returning ...`, or mark them with `update ... set sent_at = now() where sent_at is null returning ...`";
@@ -108,10 +117,22 @@ pub(crate) fn written(name: &str, value: &Value) -> Result<(), String> {
     }
 }
 
+/// What each take begins with: it waits until no other one of the unit is
+/// alive on the server, whatever has become of whoever began it, and keeps any
+/// other waiting until its own transaction has ended. It gives the transaction
+/// no number. A unit is known by the root of its instance's subjects, as others
+/// may use the database, and by its place there.
+fn alone(root: &str, place: &str) -> Statement {
+    let whole = digest(&SHA256, format!("sql-poll {root} {place}").as_bytes());
+    let key = i64::from_be_bytes(std::array::from_fn(|at| whole.as_ref()[at]));
+    Statement::read(&format!("select 1 from pg_advisory_xact_lock('{key}'::bigint)"), false).expect("one statement, without a value")
+}
+
 /// What a manifest asks for.
 struct Source<'a> {
     ctx: &'a Ctx,
     database: Database,
+    alone: Statement,
     statement: Statement,
     key_field: Option<String>,
     time_field: Option<String>,
@@ -125,7 +146,7 @@ impl Source<'_> {
         let statement = statement(&config.need("SQL")?)?;
         trust::refused(config, config.switch("TLS"), "TLS: with TLS = false")?;
         let (key_field, time_field) = (config.str("KEY_FIELD"), config.str("TIME_FIELD"));
-        Ok(Source { ctx, database, statement, key_field, time_field, key: transaction::key(config, &ctx.name) })
+        Ok(Source { ctx, database, alone: alone(&ctx.subj_root, &ctx.place), statement, key_field, time_field, key: transaction::key(config, &ctx.name) })
     }
 
     fn time(&self) -> Time {
@@ -248,6 +269,19 @@ struct Message {
     not_sent: Vec<String>,
 }
 
+/// Why a take gives nothing.
+enum Missed {
+    /// Another take of the unit goes on, and was waited for in vain.
+    Held,
+    Failed(String),
+}
+
+impl From<String> for Missed {
+    fn from(why: String) -> Missed {
+        Missed::Failed(why)
+    }
+}
+
 /// The unit at work.
 struct Poll<'a> {
     source: Source<'a>,
@@ -258,10 +292,8 @@ struct Poll<'a> {
     kept: Kept,
     /// The last take that the bus keeps, and what is owed.
     record: Record,
-    /// Nobody has heard how that take ended.
+    /// The commit of that take left, and nobody has heard how it ended.
     unsure: bool,
-    /// Until when a session that was lost may have rows locked.
-    locked: Instant,
     /// That a take gives the rows of the one before was said.
     again: bool,
     /// Why the last turn failed, which is said once.
@@ -281,8 +313,6 @@ impl<'a> Poll<'a> {
             js,
             record: Record::default(),
             unsure: false,
-            // a run before this one may have left a session
-            locked: lost_until(source.time()),
             again: false,
             why: None,
             source,
@@ -328,7 +358,12 @@ impl<'a> Poll<'a> {
                 }
                 // what the unit's stop cuts is undone, and is no failure
                 Err(_) if !ctx.alive() => return,
-                Err(why) => {
+                // not put off by an interval: it ends within seconds
+                Err(Missed::Held) => {
+                    self.waits(HELD);
+                    ctx.pause(LOOK);
+                }
+                Err(Missed::Failed(why)) => {
                     self.waits(&why);
                     ctx.failed(&self.subject, why);
                     return;
@@ -338,71 +373,49 @@ impl<'a> Poll<'a> {
     }
 
     /// One take. True when another one may find more.
-    fn take(&mut self) -> Result<bool, String> {
-        self.learn()?;
-        let (time, began) = (self.source.time(), Instant::now());
+    fn take(&mut self) -> Result<bool, Missed> {
+        let time = self.source.time();
         let (slot, kept) = self.source.slot(false, time.end)?;
         let (mut session, opened) = {
-            let work = vec![Given { statement: &self.source.statement, values: &[], body: &[], least: 0 }];
+            let given = |statement| Given { statement, values: &[], body: &[], least: 0 };
+            let work = vec![given(&self.source.alone), given(&self.source.statement)];
             let asked = Asked { work, reads: false, rows_max: Some(self.rows_max) };
             transaction::opened(kept, || self.source.session(time.end), &asked, time)?
         };
         let (took, down) = match opened {
-            Ok(opened) => (self.publish(&mut session, opened, began, time), false),
-            Err(error) => (Err(error.why), error.kind == client::Kind::Down),
+            Ok(opened) => (self.publish(&mut session, opened, time), false),
+            // by the time of the take, or by one that the role has
+            Err(error) if error.at == Some(0) && matches!(error.code.as_deref(), Some("57014" | "55P03")) => (Err(Missed::Held), false),
+            Err(error) => (Err(Missed::Failed(error.why)), error.kind == client::Kind::Down),
         };
         // whatever failed, nothing is taken
-        if took.is_err() && session.connection.undo(time.end) && std::mem::take(&mut self.unsure) {
-            self.undone();
+        if took.is_err() {
+            session.connection.undo(time.end);
         }
-        if !session.connection.at_rest() {
-            self.locked = lost_until(time);
-        } else if !down {
+        if session.connection.at_rest() && !down {
             pool::give(slot, session);
         }
         took
     }
 
-    /// Learns how the last take ended, where nobody has heard it. None begins
-    /// before it has: it holds its rows, a statement that steps over them
-    /// (`skip locked`) would take the next ones, and they would come after
-    /// those under other ids.
-    fn learn(&mut self) -> Result<(), String> {
+    /// Learns how the last take ended, where nobody has heard it. It has, since
+    /// the one that is open began: see [`alone`].
+    fn learn(&mut self, session: &mut Session, time: Time) -> Result<(), String> {
         if !self.kept.is_known() {
             let name = &self.source.ctx.name;
             let record = self.kept.read(|why| eprintln!("[{name}] {why}"));
             self.record = record.map_err(|why| format!("what the bus keeps of the last take cannot be read: {why}"))?;
             self.unsure = true;
         }
-        let Some(number) = self.record.number.filter(|_| self.unsure) else {
-            self.unsure = false;
-            return Ok(());
-        };
-        let time = self.source.time();
-        let (slot, kept) = self.source.slot(false, time.end)?;
-        let mut session = kept.map_or_else(|| self.source.session(time.end), Ok)?;
-        let waits = format!("the last take, transaction {number}, has not ended on its server: nothing is taken before it has");
-        let ended = loop {
+        if let Some(number) = self.record.number.filter(|_| self.unsure) {
             let ended = session.connection.how_ended(number, time.end);
-            if !matches!(ended, Ok(Ended::GoesOn)) {
-                break ended;
+            match ended.map_err(|error| format!("how the last take ended cannot be asked: {}", error.why))? {
+                Ended::Done => {}
+                Ended::Undone => self.undone(),
+                Ended::Unknown => self.say(&format!(
+                    "the last take, transaction {number}, is too old for the server to say how it ended, and is taken for done: if it was not, its rows come again under other ids"
+                )),
             }
-            self.waits(&waits);
-            let again = time.left().is_some_and(|left| u128::from(left) > LOOK.as_millis());
-            if !again || !self.source.ctx.pause(LOOK) {
-                break ended;
-            }
-        };
-        if session.connection.at_rest() {
-            pool::give(slot, session);
-        }
-        match ended.map_err(|error| format!("how the last take ended cannot be asked: {}", error.why))? {
-            Ended::GoesOn => return Err(waits),
-            Ended::Done => {}
-            Ended::Undone => self.undone(),
-            Ended::Unknown(why) => self.say(&format!(
-                "the server cannot say how the last take ended ({why}), and it is taken for done: if it was not, its rows come again under other ids"
-            )),
         }
         self.unsure = false;
         Ok(())
@@ -427,17 +440,20 @@ impl<'a> Poll<'a> {
 
     /// Publishes what the open transaction took, and commits it. After an
     /// error its caller undoes it, if it is still open.
-    fn publish(&mut self, session: &mut Session, opened: Opened, began: Instant, time: Time) -> Result<bool, String> {
+    fn publish(&mut self, session: &mut Session, opened: Opened, time: Time) -> Result<bool, Missed> {
         let Opened { mut done, number, times } = opened;
-        let done = done.pop().ok_or("the server has not said what SQL did")?;
+        let done = done.pop().ok_or_else(|| "the server has not said what SQL did".to_string())?;
         if done.more {
-            return Err(format!("SQL gives more than {} rows: put a `limit` in it, or raise ROWS_MAX", self.rows_max));
+            return Err(format!("SQL gives more than {} rows: put a `limit` in it, or raise ROWS_MAX", self.rows_max).into());
         }
+        self.learn(session, time)?;
         if done.rows.is_empty() {
-            return self.nothing(session, began, time);
+            self.nothing()?;
+            session.connection.commit(time.end).map_err(|error| error.why)?;
+            return Ok(false);
         }
         if number.is_none() {
-            return Err(format!("SQL gives rows and writes nothing, and they would be published at each take: {FORMS}"));
+            return Err(format!("SQL gives rows and writes nothing, and they would be published at each take: {FORMS}").into());
         }
         self.source.fits(&done.columns)?;
         let mut messages: Vec<Message> = done.rows.into_iter().map(|row| self.source.message(&done.columns, row, &times)).collect();
@@ -448,58 +464,62 @@ impl<'a> Poll<'a> {
             let (size, room) = (message.payload.len(), self.js.room(&message.envelope));
             if size > room {
                 let which = self.which(at, message);
-                return Err(format!("{which} is {size} bytes, and a message of the bus takes {room}: nothing is taken before it is shorter, or out of the table"));
+                return Err(format!("{which} is {size} bytes, and a message of the bus takes {room}: nothing is taken before it is shorter, or out of the table").into());
             }
         }
-        let again = self.record.same_rows(&next);
-        if again {
-            self.comes_again(session, time)?;
-        }
+        let again = self.record.same_rows(&next) && self.comes_again(session, messages.len(), time)?;
         // on the bus before any row of it is
         let (record, gone) = next.written(self.room())?;
         self.kept.write(&record).map_err(|why| format!("the bus does not keep what the take is: {why}"))?;
         self.let_go(gone);
-        (self.record, self.unsure) = (next, true);
-        self.publish_each(&messages, time)?;
-        if let Err(error) = session.connection.commit(time.end) {
-            if !error.left && session.connection.at_rest() {
-                self.unsure = false;
-                self.undone();
-            }
-            return Err(format!("its rows are published, and not committed: {}", error.why));
+        self.record = next;
+        // its commit has not left: it is undone, whoever hears of it
+        if let Err(why) = self.publish_each(&messages, time) {
+            self.undone();
+            return Err(why.into());
         }
-        self.unsure = false;
+        if let Err(error) = session.connection.commit(time.end) {
+            match error.left {
+                true => self.unsure = true,
+                false => self.undone(),
+            }
+            return Err(format!("its rows are published, and not committed: {}", error.why).into());
+        }
         Ok(!again)
     }
 
-    /// Ends a take that gave no row. It saw all that was in the table, unless
-    /// a session that was lost had some rows locked: nothing is owed any more.
-    fn nothing(&mut self, session: &mut Session, began: Instant, time: Time) -> Result<bool, String> {
-        session.connection.commit(time.end).map_err(|error| error.why)?;
+    /// A take gave no row. All that was in the table was seen, and nothing is
+    /// owed any more.
+    fn nothing(&mut self) -> Result<(), String> {
         // an equal row that comes later is another one
         self.record.rows.clear();
-        if began >= self.locked && self.record.owes() {
+        if self.record.owes() {
             let mut settled = self.record.settled();
             let (record, _) = settled.written(self.room())?;
             self.kept.write(&record).map_err(|why| format!("the bus does not keep that nothing is left: {why}"))?;
             self.record = settled;
         }
-        Ok(false)
+        Ok(())
     }
 
-    /// The take gives the rows of the one before, which was committed. An
+    /// A take gives `rows` rows, equal to those of the one before, which was
+    /// committed: whether they are the same ones, which stay where they are. An
     /// error when its statement only reads them, or locks them.
-    fn comes_again(&mut self, session: &mut Session, time: Time) -> Result<(), String> {
+    fn comes_again(&mut self, session: &mut Session, rows: usize, time: Time) -> Result<bool, String> {
         let wrote = session.connection.ask(WROTE, time.end).map_err(|error| error.why)?;
-        if let [Some(rows), Some(counts)] = &wrote[..] {
-            if rows == "0" && counts == "on" {
+        if let [Some(wrote), Some(deleted), Some(counts)] = &wrote[..] {
+            if wrote == "0" && counts == "on" {
                 return Err(format!("SQL gives the rows of the take before again, and writes nothing: {FORMS}"));
+            }
+            // equal ones, each of which is taken once
+            if deleted.parse().is_ok_and(|deleted: usize| deleted >= rows) {
+                return Ok(false);
             }
         }
         if !std::mem::replace(&mut self.again, true) {
             self.say("SQL gives the rows of the take before again: they are published once a turn. An `update` has a `where` that leaves out what it has marked");
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Which row of its take a message is, for somebody who looks for it.
@@ -562,13 +582,6 @@ impl<'a> Poll<'a> {
             ..HopEvent::default()
         });
     }
-}
-
-/// When a session that is lost now has ended, at the latest. Its server ends a
-/// statement that lasts for the time of a take, and then a transaction that
-/// hears nothing for as long.
-fn lost_until(time: Time) -> Instant {
-    Instant::now() + 2 * time.whole
 }
 
 #[cfg(test)]

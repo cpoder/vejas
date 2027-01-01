@@ -110,15 +110,13 @@ pub(crate) struct Opened {
     pub(crate) times: Vec<String>,
 }
 
-/// How a transaction ended, as the server that gave it its number says.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// How a transaction that goes on no more ended, as its server says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Ended {
     Done,
     Undone,
-    /// It is still open, or its commit waits for a copy of the server.
-    GoesOn,
-    /// This server cannot say, and why.
-    Unknown(String),
+    /// It is too old for the server to say.
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -847,6 +845,10 @@ impl Connection {
     /// [`Connection::commit`] or [`Connection::undo`], and this connection
     /// serves for nothing else meanwhile. Dropped with it, it is undone. The
     /// server undoes it too once it hears nothing for `stop_ms`.
+    ///
+    /// Each statement sees what was committed before it began, whatever the
+    /// role would have: after one that waited, the next one sees what it waited
+    /// for.
     pub(crate) fn begin(&mut self, stop_ms: u64, work: &[Work], until: Instant) -> Result<Option<Opened>, Error> {
         self.ready(until)?;
         let opened = self.run(Ends::ByItsCaller, stop_ms, work);
@@ -914,19 +916,22 @@ impl Connection {
         row.ok_or_else(|| lost(&self.at, &unexpected("no answer to the question"), false))
     }
 
-    /// How the transaction `number` ended.
+    /// How the transaction `number` ended, which goes on no more.
+    ///
+    /// One that the server never had, or that it lost in a crash before anything
+    /// of it was on its disk, did nothing. Its number is one that the server has
+    /// not reached: `pg_xact_status` is then an error, which would end the
+    /// transaction that asks. Or another transaction has been given it: one
+    /// that goes on is seen to be another, one that is committed is not.
     pub(crate) fn how_ended(&mut self, number: u64, until: Instant) -> Result<Ended, Error> {
-        match self.ask(&format!("select pg_xact_status('{number}'::xid8)"), until) {
-            Ok(said) => Ok(match said.first().and_then(Option::as_deref) {
-                Some("committed") => Ended::Done,
-                Some("aborted") => Ended::Undone,
-                Some("in progress") => Ended::GoesOn,
-                _ => Ended::Unknown("it is too old for the server to remember it".into()),
-            }),
-            // a number that this server has not reached is of another one
-            Err(error) if error.code.as_deref() == Some("22023") => Ok(Ended::Unknown(error.why)),
-            Err(error) => Err(error),
-        }
+        let ask = format!(
+            "select case when '{number}'::xid8 < pg_snapshot_xmax(pg_current_snapshot()) then pg_xact_status('{number}'::xid8) else 'aborted' end"
+        );
+        Ok(match self.ask(&ask, until)?.first().and_then(Option::as_deref) {
+            Some("committed") => Ended::Done,
+            Some("aborted" | "in progress") => Ended::Undone,
+            _ => Ended::Unknown,
+        })
     }
 
     /// A connection that is not used again is closed at once: a session that
@@ -953,7 +958,11 @@ impl Connection {
         let limit = format!("set local statement_timeout = {stop_ms}");
         let silence = format!("set local idle_in_transaction_session_timeout = {stop_ms}");
         let settings = [
-            if reads { "begin read only" } else { "begin" },
+            match ends {
+                Ends::AtOnce => "begin read only",
+                Ends::Judged => "begin",
+                Ends::ByItsCaller => "begin isolation level read committed",
+            },
             // no select: a statement may begin with `set transaction
             // isolation level`, which no query may come before
             limit.as_str(),

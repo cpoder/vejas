@@ -112,6 +112,26 @@ fn nothing_is_owed_once_a_take_gave_no_row() {
     assert_ne!(ids(&two), ids(&first(&["a"])));
 }
 
+/// A row that changed after its take was undone never comes, and where others
+/// come all the time no take is without a row.
+#[test]
+fn what_is_owed_ends_two_minutes_after_the_first_take_that_follows() {
+    let had = ids(&first(&["a", "b"]));
+    // nobody could take anything for a day
+    let one = undone(first(&["a", "b"]));
+    let one = after(&one, one.mark + 86_400_000_000, &["c"]);
+    let later = |record: &Record, by: u64, text: &str| after(record, one.mark + by, &[text]);
+    let two = later(&one, OWED_FOR, "b");
+    assert!(ids(&two) == had[1..] && two.owes());
+    // once more, and "a" is another row
+    let three = later(&two, OWED_FOR + 1, "d");
+    assert!(!three.owes() && ids(&later(&three, OWED_FOR + 2, "a")) != had[..1]);
+    // a take that is undone begins the two minutes again, for all
+    let again = later(&undone(two), 2 * OWED_FOR, "d");
+    let again = Record::read(again.clone().written(1 << 20).unwrap().0.as_bytes()).unwrap();
+    assert_eq!(ids(&later(&again, 3 * OWED_FOR, "a")), had[..1]);
+}
+
 #[test]
 fn a_take_that_gives_the_rows_of_the_last_one_is_known() {
     let one = first(&["a", "b", "b"]);
@@ -189,6 +209,7 @@ fn a_record_that_is_damaged_says_so() {
         with("mark", json!(-1)),
         with("mark", json!(1.5)),
         with("mark", json!(LAST_MARK + 1)),
+        with("since", Value::Null),
         with("number", json!("4")),
         with("number", json!(-4)),
         with("rows", Value::Null),

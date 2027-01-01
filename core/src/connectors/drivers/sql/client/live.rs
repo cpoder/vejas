@@ -451,7 +451,6 @@ fn a_transaction_that_stays_open_and_how_it_ended() {
     let opened = begin(&mut c, "insert into $s.t values (1, 'a') returning id");
     assert_eq!(opened.done[0].rows, [[Some("1".to_string())]]);
     let number = opened.number.expect("it wrote");
-    assert_eq!(db.c.how_ended(number, soon()).unwrap(), Ended::GoesOn);
     assert_eq!(db.count(), 0);
     let wrote = format!("select n_tup_ins from pg_stat_xact_all_tables where relid = '{s}.t'::regclass");
     assert_eq!(c.ask(&wrote, soon()).unwrap(), [Some("1".to_string())]);
@@ -489,9 +488,43 @@ fn a_transaction_that_stays_open_and_how_it_ended() {
     drop(c);
     gone(&mut db.c, &name);
     assert_eq!((db.c.how_ended(number, soon()).unwrap(), db.count()), (Ended::Undone, 1));
-    // as another server would be asked
-    let ended = db.c.how_ended(number + 1_000_000_000, soon()).unwrap();
-    assert!(matches!(&ended, Ended::Unknown(why) if why.contains("in the future")), "{ended:?}");
+    // one that the server has not reached, and what is open stays so
+    let mut c = open(&db.at, &name);
+    begin(&mut c, "insert into $s.t values (3, 'c') returning id");
+    assert_eq!(c.how_ended(number + 1_000_000_000, soon()).unwrap(), Ended::Undone);
+    // and one of when the server was made
+    assert_eq!(c.how_ended(100, soon()).unwrap(), Ended::Unknown);
+    c.commit(soon()).unwrap();
+    assert_eq!(db.count(), 2);
+}
+
+/// Whatever isolation the role has, the second statement of a transaction that
+/// stays open sees what was committed while the first one waited.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_transaction_that_stays_open_sees_what_it_waited_for() {
+    let mut db = Db::new("waited");
+    let s = db.s.clone();
+    db.c.ask(&format!("insert into {s}.t values (1, 'a') returning 1"), soon()).unwrap();
+    let (mut one, mut two) = (open(&db.at, "one"), open(&db.at, "two"));
+    two.ask("select set_config('default_transaction_isolation', 'repeatable read', false)", soon()).unwrap();
+    let begin = |c: &mut Connection, texts: [&str; 2]| {
+        let work = texts.map(|text| {
+            let text = text.replace("$s", &s);
+            Work { described: c.describe(&text, soon()).unwrap(), ..w(&text) }
+        });
+        c.begin(30_000, &work, soon()).unwrap().unwrap()
+    };
+    let waits = "select 1 from pg_advisory_xact_lock(hashtext('$s'))";
+    let first = begin(&mut one, [waits, "delete from $s.t returning id"]);
+    let ends = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        one.commit(soon()).unwrap();
+    });
+    let second = begin(&mut two, [waits, "delete from $s.t returning id"]);
+    ends.join().unwrap();
+    assert_eq!((second.done[1].rows.len(), two.how_ended(first.number.unwrap(), soon()).unwrap()), (0, Ended::Done));
+    assert!(two.undo(soon()));
 }
 
 /// A table that changes between the description of a statement and its run:

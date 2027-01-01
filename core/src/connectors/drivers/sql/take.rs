@@ -23,6 +23,10 @@ use crate::connectors::drivers::key_token;
 /// The most rows that are kept of takes that were undone. With as many of the
 /// take itself, the record is under a message of the bus (1 MiB).
 pub(super) const OWED_MAX: usize = 10_000;
+/// How long rows are owed once takes go through again, in microseconds. One
+/// that has not come by then has changed, or has gone. The day its text comes
+/// back it is another message, which its former id would have taken for a copy.
+const OWED_FOR: u64 = 120_000_000;
 
 /// The bytes of a row in the record: its digest, then its id.
 const ROW: usize = 32;
@@ -59,6 +63,9 @@ pub(super) struct Record {
     /// Those of takes before it that were undone, and that came again neither
     /// in a take that was committed nor in this one. The oldest come first.
     owed: Vec<Row>,
+    /// The mark of the first take after the last one that was undone. 0: none
+    /// was made yet.
+    since: u64,
 }
 
 /// The first 16 bytes of a digest.
@@ -74,7 +81,7 @@ impl Record {
     /// A row that is owed has the id that it had. Any other one has the digest
     /// of the take's mark, its text, and how many equal rows that are not owed
     /// stand before it. So the same text, sent again on purpose, is another
-    /// message.
+    /// message. Those that are still owed after [`OWED_FOR`] are let go.
     pub(super) fn next<'a>(&self, now: u64, number: Option<u64>, texts: impl Iterator<Item = &'a [u8]>) -> Record {
         let mark = now.max(self.mark + 1);
         let mut owed: HashMap<[u8; 16], VecDeque<usize>> = HashMap::new();
@@ -99,13 +106,16 @@ impl Record {
             Row { digest, id: half(id.finish().as_ref()) }
         });
         let rows = rows.collect();
-        let owed = self.owed.iter().zip(came).filter(|(_, came)| !came).map(|(row, _)| *row).collect();
-        Record { mark, number, rows, owed }
+        let since = if self.since == 0 { mark } else { self.since };
+        let stays = mark - since <= OWED_FOR;
+        let owed = self.owed.iter().zip(came).filter(|(_, came)| stays && !came).map(|(row, _)| *row).collect();
+        Record { mark, number, rows, owed, since }
     }
 
     /// It was undone: its rows are still in the table, and are owed. How many
     /// of the oldest are let go, for which there is no place.
     pub(super) fn undone(&mut self) -> usize {
+        self.since = 0;
         self.owed.append(&mut self.rows);
         self.owes_at_most(OWED_MAX)
     }
@@ -147,7 +157,7 @@ impl Record {
         };
         let gone = self.owes_at_most(left / 4 * 3 / ROW);
         let packed = |rows: &[Row]| B64.encode(rows.iter().flat_map(|row| [row.digest, row.id]).flatten().collect::<Vec<u8>>());
-        let record = json!({"mark": self.mark, "number": self.number, "rows": packed(&self.rows), "owed": packed(&self.owed)});
+        let record = json!({"mark": self.mark, "number": self.number, "since": self.since, "rows": packed(&self.rows), "owed": packed(&self.owed)});
         Ok((record.to_string(), gone))
     }
 
@@ -160,12 +170,13 @@ impl Record {
             Ok::<_, String>(packed.chunks_exact(ROW).map(|row| Row { digest: half(row), id: half(&row[16..]) }).collect())
         };
         // far under what a number holds: each take has one that is more
-        let mark = record["mark"].as_u64().filter(|mark| *mark <= LAST_MARK).ok_or("its mark is no time")?;
+        let time = |name: &str| record[name].as_u64().filter(|time| *time <= LAST_MARK).ok_or(format!("its {name} is no time"));
+        let mark = time("mark")?;
         let number = match &record["number"] {
             Value::Null => None,
             number => Some(number.as_u64().ok_or("its number is none")?),
         };
-        Ok(Record { mark, number, rows: rows("rows")?, owed: rows("owed")? })
+        Ok(Record { mark, number, rows: rows("rows")?, owed: rows("owed")?, since: time("since")?.min(mark) })
     }
 }
 
