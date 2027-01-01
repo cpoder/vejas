@@ -57,6 +57,15 @@ fn a_value_that_the_type_does_not_take_fails_the_run() {
 }
 
 #[test]
+fn the_type_of_a_respond_goes_with_its_try() {
+    let src = "api \"GET /a\"\ntry:\n  respond 200, \"a;b\", {type: \"text/csv\"}\n  x = decode(\"***\", \"utf-8\")\ncatch:\nend\n";
+    let prog = vjs::parse(src).unwrap();
+    let mut engine = vjs::Engine::live(std::env::temp_dir(), "default".into());
+    let ctx = vjs::run(&prog, &json!({}), &mut engine).unwrap();
+    assert!(ctx.response.is_none() && ctx.reply.is_none());
+}
+
+#[test]
 fn a_third_part_that_is_none_does_not_load() {
     let api = |part: &str| vjs::parse(&format!("api \"GET /a\"\nrespond 200, \"a\", {part}\n")).err().unwrap_or_default();
     for (part, why) in [
