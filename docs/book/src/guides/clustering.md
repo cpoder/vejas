@@ -316,7 +316,9 @@ directly, past the balancer, is cut at the stop.
 ## A bus of three servers
 
 A NATS cluster of three servers with JetStream goes on when one of them is
-lost, its disk included, when what it holds has three copies. In order:
+lost, its disk included, when what it holds has three copies. [Three
+machines](three-machines.md) makes such a cluster with `vejas-runtime cluster`.
+By hand, in order:
 
 1. Give every runtime the three of them:
    `NATS_URL=nats://a:4222,nats://b:4222,nats://c:4222`. With one name, a

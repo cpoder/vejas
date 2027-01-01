@@ -27,6 +27,7 @@
 - [Change safely: versions, time-travel, canary](guides/change-safely.md)
 - [Governed mode: proposals & approvals](guides/governed-mode.md)
 - [Cluster & zero-downtime](guides/clustering.md)
+- [Three machines](guides/three-machines.md)
 - [Upgrade from 0.8](guides/upgrading.md)
 - [The rules view](guides/rules-view.md)
 - [Observability](guides/observability.md)
