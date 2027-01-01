@@ -10,8 +10,9 @@
 # it, PGUSER and PGPASSWORD are a superuser's, PG_CONTAINER is its name, for
 # psql (run inside it) and for the stops. It restarts and freezes that
 # container, turns TLS on in its server and off again, and makes the databases
-# shop and vejas_e2e_sql and the roles vejas, e2e_writer and e2e_pool: it drops
-# those that it made before, and stops when somebody else made one.
+# shop and vejas_e2e_sql and the roles vejas, e2e_writer, e2e_pool and
+# e2e_turner: it drops those that it made before, and stops when somebody else
+# made one.
 # It binds NATS_PORT (28411) and HTTP_PORT (28412), and NOWHERE_PORT (28413)
 # must have nothing listening. What it shows:
 #   - every block of the guide (docs/book/src/guides/databases.md), played in
@@ -21,6 +22,8 @@
 #     restarted, while it is frozen for longer than TIMEOUT_MS and while the
 #     runtime is killed between a commit and the acknowledgement: every
 #     message is one row, no letter is dead, each has its result on the bus;
+#   - while its role has another password than the one that it gives, a flow
+#     holds its messages, and writes them once the secret is changed;
 #   - an api caller meanwhile gets 502 or 504 with a reason within the call's
 #     time, and 200 at the next call once the server is back;
 #   - twenty calls at once with CONNECTIONS_MAX = 2 are all answered over two
@@ -100,9 +103,9 @@ own(){
     || { echo "the server has a $1 $2 that this script did not make: give it a server of its own" >&2; exit 1; }
 }
 for d in $GUIDE_DB $DB; do own database $d pg_database datname; done
-for r in vejas e2e_writer e2e_pool; do own role $r pg_authid rolname; done
+for r in vejas e2e_writer e2e_pool e2e_turner; do own role $r pg_authid rolname; done
 for d in $GUIDE_DB $DB; do sql postgres "drop database if exists $d with (force)"; done
-for r in vejas e2e_writer e2e_pool; do sql postgres "drop role if exists $r"; done
+for r in vejas e2e_writer e2e_pool e2e_turner; do sql postgres "drop role if exists $r"; done
 for d in $GUIDE_DB $DB; do
   sql postgres "create database $d"
   sql postgres "comment on database $d is '$MADE'"
@@ -125,13 +128,15 @@ PY
 docker exec -i "$PG_CONTAINER" psql -X -U "$PGUSER" -d $GUIDE_DB -v ON_ERROR_STOP=1 -q < "$S/guide.sql"
 
 RIGHT="right-e2e-$$-Zq7"; WRONG="wrong-e2e-$$-Xv3"; PERSON="person-e2e-$$-Lk5"
+FIRST="first-e2e-$$-Mj2"; SECOND="second-e2e-$$-Wd8"
 sql $DB "create table orders (id text primary key, v text);
   create table pool_calls (n int);
   create role e2e_writer login password '$RIGHT';
   create role e2e_pool login password '$RIGHT';
-  grant select, insert on orders to e2e_writer;
+  create role e2e_turner login password '$FIRST';
+  grant select, insert on orders to e2e_writer, e2e_turner;
   grant insert on pool_calls to e2e_pool"
-for r in vejas e2e_writer e2e_pool; do sql postgres "comment on role $r is '$MADE'"; done
+for r in vejas e2e_writer e2e_pool e2e_turner; do sql postgres "comment on role $r is '$MADE'"; done
 
 # service NAME URL USERNAME SECRET LINE...
 service(){
@@ -145,6 +150,8 @@ flow(){ cat > "$R/flows/$1.vjs"; }
 AT="postgres://$PGHOST:$PGPORT"
 HOLD=('TIMEOUT_MS = 1500' 'ATTEMPTS = 2' 'DELAY_MS = 200' 'PROBE_MAX_MS = 500')
 service e2e_keep $AT/$DB e2e_writer e2e/right "${HOLD[@]}" \
+  'SQL = "insert into orders (id, v) values ({id}, {v}) on conflict (id) do nothing"'
+service e2e_turn $AT/$DB e2e_turner e2e/turn "${HOLD[@]}" \
   'SQL = "insert into orders (id, v) values ({id}, {v}) on conflict (id) do nothing"'
 service e2e_linger $AT/$DB e2e_writer e2e/right 'TIMEOUT_MS = 5000' 'DELAY_MS = 200' 'PROBE_MAX_MS = 500' \
   'READS = true' 'SQL = "select pg_sleep({secs}::float8)"'
@@ -168,6 +175,13 @@ source "vx.sqle2e.in"
 
 invoke e2e_keep(id: id, v: v)
 invoke e2e_linger(secs: secs)
+emit "vx.sqle2e.out", {id: id}
+V
+flow e2e_turns <<'V'
+# flow: e2e_turns
+source "vx.sqle2e.turn"
+
+invoke e2e_turn(id: id, v: v)
 emit "vx.sqle2e.out", {id: id}
 V
 flow e2e_one <<'V'
@@ -214,11 +228,12 @@ nats -s $NURL sub 'vxtrace.>' > "$S/record" 2>&1 & SUBS="$SUBS $!"
 wait_for 10 grep -q Subscribing "$S/results" && wait_for 10 grep -q Subscribing "$S/record" \
   || { echo "no subscription" >&2; exit 1; }
 healthy(){ curl -sf -o /dev/null -m 2 $H/healthz; }
-consuming(){ [ "$(grep -c 'consuming vx.sqle2e.in' "$S/rt.log")" -ge 1 ]; }
+consuming(){ [ "$(grep -cE 'consuming vx.sqle2e.(in|turn)' "$S/rt.log")" -ge 2 ]; }
+printf '{"shop/password": "change-me", "e2e/right": "%s", "e2e/wrong": "%s", "e2e/turn": "%s"}' \
+  "$RIGHT" "$WRONG" "$FIRST" > "$S/secrets.json"
 start(){
   NATS_URL=$NURL VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1:$HP VEJAS_ACK_WAIT_SECS=4 VEJAS_DLQ_EVENT_SECS=0 \
-    VEJAS_SECRET_SHOP_PASSWORD=change-me VEJAS_SECRET_E2E_RIGHT="$RIGHT" VEJAS_SECRET_E2E_WRONG="$WRONG" \
-    VEJAS_APPROVAL_TOKEN="$PERSON" \
+    VEJAS_SECRETS_FILE="$S/secrets.json" VEJAS_APPROVAL_TOKEN="$PERSON" \
     "$BIN" >> "$S/rt.log" 2>&1 & RT=$!
   wait_for 30 healthy && wait_for 30 consuming || { echo "✗ the runtime does not start"; tail -30 "$S/rt.log"; exit 1; }
 }
@@ -410,19 +425,19 @@ wait_for $LEFT none_pooled \
 # ---- the bus, and a server that stops -----------------------------------------
 
 # publish PREFIX FROM TO [SLOW]: messages PREFIX-FROM..PREFIX-TO, each 0.1 s in
-# the database, the one numbered SLOW 2 s
+# the database, the one numbered SLOW 2 s. TO: the last word of their subject
 publish(){
-  python3 - "$NP_PORT" "$@" <<'PY'
+  python3 - "$NP_PORT" "${TO:-in}" "$@" <<'PY'
 import json, socket, sys
-port, prefix, first, last = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
-slow = int(sys.argv[5]) if len(sys.argv) > 5 else None
+port, to, prefix, first, last = int(sys.argv[1]), sys.argv[2].encode(), sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
+slow = int(sys.argv[6]) if len(sys.argv) > 6 else None
 s = socket.create_connection(("127.0.0.1", port), timeout=5)
 f = s.makefile("rb")
 f.readline()
 out = b'CONNECT {"verbose":false,"pedantic":false}\r\n'
 for n in range(first, last + 1):
     data = json.dumps({"id": f"{prefix}-{n}", "v": f"value {n}", "secs": 2 if n == slow else 0.1}).encode()
-    out += b"PUB vx.sqle2e.in %d\r\n%s\r\n" % (len(data), data)
+    out += b"PUB vx.sqle2e.%s %d\r\n%s\r\n" % (to, len(data), data)
 s.sendall(out + b"PING\r\n")
 while True:
     line = f.readline()
@@ -436,7 +451,7 @@ rows_reach(){ [ "$(rows "$1")" -ge "$2" ]; }
 results(){ grep -o "\"id\":\"$1-[0-9]*\"" "$S/results" | sort -u | wc -l || true; }
 results_reach(){ [ "$(results "$1")" -ge "$2" ]; }
 held(){ curl -s -m 5 $H/topology | python3 -c 'import json,sys
-sys.exit(0 if any(f["name"] == "flow:e2e_keeps" and f["status"] == "held" for f in json.load(sys.stdin)["flows"]) else 1)'; }
+sys.exit(0 if any(f["name"] == "flow:" + sys.argv[1] and f["status"] == "held" for f in json.load(sys.stdin)["flows"]) else 1)' "$1"; }
 # all PREFIX COUNT: every message is a row and has its result
 all(){
   wait_for 40 rows_reach "$1" "$2" && wait_for 40 results_reach "$1" "$2" \
@@ -468,7 +483,7 @@ STOPPED=$(docker exec "$PG_CONTAINER" sh -c 'cat /proc/[0-9]*/status 2>/dev/null
 [ "$AT_STOP" -lt 30 ] && [ "$STOPPED" -ge 2 ] \
   && ok "frozen ($STOPPED processes) with $((30 - AT_STOP)) of 30 messages not yet written" \
   || ko "the freeze missed: $AT_STOP written, $STOPPED processes stopped"
-wait_for 20 held && ok "the flow holds its message" || ko "the flow is not held"
+wait_for 20 held e2e_keeps && ok "the flow holds its message" || ko "the flow is not held"
 BEGAN=$(now_ms)
 GOT=$(answer /api/e2e/rows/evil)
 TOOK=$(($(now_ms) - BEGAN))
@@ -479,6 +494,19 @@ wait_for 60 server_up || ko "the server does not come back"
 GOT=$(answer /api/e2e/rows/evil)
 [[ "$GOT" == 200\ * ]] && ok "the next api call is answered 200" || ko "the next api call after the freeze: $GOT"
 all frozen 30
+
+echo "── the role gets another password, and the secret later"
+TO=turn publish turned 1 5
+wait_for 20 rows_reach turned 5 || ko "turned: the flow does not write"
+sql postgres "alter role e2e_turner password '$SECOND'"
+# a connection that is open would go on
+sql postgres "select pg_terminate_backend(pid) from pg_stat_activity where usename = 'e2e_turner'" > /dev/null
+TO=turn publish turned 6 20
+wait_for 20 held e2e_turns && [ "$(rows turned)" = 5 ] \
+  && ok "the login is refused, and the flow holds its message" || ko "the flow is not held: $(rows turned) rows"
+GOT=$(post /secrets/set "{\"ref\": \"e2e/turn\", \"value\": \"$SECOND\"}")
+[[ "$GOT" == 200\ * ]] && ok "the secret is changed" || ko "the secret is not changed: $GOT"
+all turned 20
 
 echo "── the runtime is killed between a commit and the acknowledgement"
 publish killed 1 20 8
@@ -500,8 +528,8 @@ LETTERS=$(curl -s -m 5 $H/dlq | python3 -c 'import json,sys
 for d in json.load(sys.stdin)["dead_letters"]: print(d.get("error"), d.get("payload"))')
 [ -z "$LETTERS" ] && ok "no letter is dead" || ko "dead letters:
 $LETTERS"
-SENT=$(sql $DB "select count(*) from orders where id ~ '^(restart|frozen|killed)-'")
-[ "$SENT" = 90 ] && ok "90 messages sent, 90 rows: none is missing" || ko "rows: $SENT for 90 messages"
+SENT=$(sql $DB "select count(*) from orders where id ~ '^(restart|frozen|turned|killed)-'")
+[ "$SENT" = 110 ] && ok "110 messages sent, 110 rows: none is missing" || ko "rows: $SENT for 110 messages"
 
 # ---- what is never written ---------------------------------------------------
 
@@ -515,7 +543,7 @@ matches -F 'password authentication failed' < "$S/rt.log" && ok "the log holds t
   || ko "the log does not say the failure of the login"
 for f in rt.log answers record; do
   found=""
-  for text in "$RIGHT" "$WRONG" "$PERSON" "$AT/" "postgres://127.0.0.1:$NOWHERE"; do
+  for text in "$RIGHT" "$WRONG" "$FIRST" "$SECOND" "$PERSON" "$AT/" "postgres://127.0.0.1:$NOWHERE"; do
     if matches -F -- "$text" < "$S/$f"; then found="$found $text"; fi
   done
   [ -z "$found" ] && ok "$f: neither a password nor a database's URL" || ko "$f holds:$found"
