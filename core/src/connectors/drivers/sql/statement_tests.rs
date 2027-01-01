@@ -257,6 +257,51 @@ fn the_values_are_bound_to_the_types_and_a_refusal_names_the_path() {
     assert_eq!(s.bind(&[23], &values, b""), Err(count.into()));
 }
 
+/// A number that a double would round, and a document that would be written
+/// again, reach the server as the message has them.
+#[test]
+fn a_number_and_a_document_of_a_message_are_bound_as_it_writes_them() {
+    let envelope = Envelope { key: Some("k".into()), ..Envelope::default() };
+    let bound = |name: &str, oid: u32, body: &str| {
+        let s = Statement::read(&format!("select {{{name}}}"), true).unwrap();
+        let document: Map<String, Value> = serde_json::from_str(body).unwrap();
+        let values = s.values(&document, Some(Enveloped { envelope: &envelope, subject: "s" })).unwrap();
+        s.bind(&[oid], &values, body.as_bytes()).map(|mut bound| bound.remove(0))
+    };
+    let (numeric, float8, text, int4, int8, json, jsonb) = (1700, 701, 25, 23, 20, 114, 3802);
+    for (oid, written, given) in [
+        (numeric, "12345678901234567.89", "12345678901234567.89"),
+        (numeric, "123456789012345678901234567890", "123456789012345678901234567890"),
+        (numeric, "-1.50", "-1.50"),
+        (numeric, "1E-2", "1E-2"),
+        (numeric, "7", "7"),
+        (float8, "0.10", "0.10"),
+        (text, "1.50", "1.50"),
+        (jsonb, r#"[ {"n" : 1.10,  "a": "b\/c"}, 12345678901234567890.5 ]"#, r#"[ {"n" : 1.10,  "a": "b\/c"}, 12345678901234567890.5 ]"#),
+        (json, r#""b\/c""#, r#""b\/c""#),
+        (json, " true ", "true"),
+        // an integer type reads no fraction and no exponent
+        (int4, "2.0", "2"),
+        (int8, "-15e2", "-1500"),
+        // a double would make another whole number of it: the server refuses it
+        (int8, "9007199254740993.0", "9007199254740993.0"),
+    ] {
+        for (name, body) in [
+            ("v", format!(r#"{{"v": {written}}}"#)),
+            ("o.l[1].v", format!(r#"{{"o": {{"l": [0.5, {{"w": 0.5, "v": {written}}}, 0.5]}}, "v": 0.5}}"#)),
+            // of two values of one name, the last one is the value
+            ("v", format!(r#"{{"v": 0.5, "v": {written}}}"#)),
+        ] {
+            assert_eq!(bound(name, oid, &body), Ok(Some(given.into())), "{oid} {body}");
+        }
+    }
+    assert_eq!(bound("v", jsonb, r#"{"v": null}"#), Ok(None), "no value, and not the null of a document");
+    // what came beside the message is not read in it
+    assert_eq!(bound("@key", jsonb, r#"{"@key": 0.5}"#), Ok(Some(r#""k""#.into())));
+    let why = "{v} is a document: the statement takes numeric there";
+    assert_eq!(bound("v", numeric, r#"{"v": {"n": 0.5}}"#), Err(why.into()));
+}
+
 /// A generator that gives the same draws at each run.
 struct Draws(u64);
 

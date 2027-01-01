@@ -118,6 +118,7 @@ pub(crate) fn callable(config: &Config, args: &Map<String, Value>) -> Result<(),
 
 fn documents(done: Done) -> Value {
     let Done { columns, rows, count, .. } = done;
+    let count = count.unwrap_or(rows.len() as u64);
     let rows: Vec<Value> = rows
         .into_iter()
         .map(|row| {

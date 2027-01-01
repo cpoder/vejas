@@ -190,6 +190,41 @@ fn the_message_as_it_came_is_what_a_column_of_each_kind_holds() {
     assert!(said.contains(takes) && said.ends_with(".doc, read as jsonb), @body (text), @body (varchar), @body (bytea)"), "{said}");
 }
 
+/// What a double rounds, and what a document written again would lose.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_number_and_a_document_are_held_as_the_message_writes_them() {
+    let mut db = Db::new("out_digits");
+    db.sql("create domain $s.amount as numeric check (value > 0)");
+    db.sql("create table $s.sums (total numeric, net $s.amount, lines jsonb, raw json, whole int8, said text)");
+    let sql = "insert into $s.sums values ({total}, {o.net}, {lines}, {raw}, {whole}, {said})";
+    let ctx = unit(&db, "digits", json!(sql), json!({}));
+    let sink = Sink::of(&ctx).unwrap();
+    let (total, net, raw) = ("12345678901234567.89", "0.10", r#"{"b": 1.10,  "a": "c\/d"}"#);
+    let lines = r#"[{"price": 12345678901234567.89}]"#;
+    let body = |whole: &str| {
+        format!(r#"{{"total": {total}, "o": {{"net": {net}}}, "lines": {lines}, "raw": {raw}, "whole": {whole}, "said": 1.50}}"#)
+    };
+    let (good, bad) = (body("2.0"), body("9007199254740993.0"));
+    let letters = all(&sink, &[&good, &bad]);
+    assert!(letters.len() == 1 && letters[0].1.starts_with("Postgres 22P02"), "a whole number that a double changes: {letters:?}");
+    let held = db.sql("select total, net, lines, raw, whole, said from $s.sums");
+    assert_eq!(held, [[total, net, lines, raw, "2", "1.50"].map(|one| Some(one.to_string()))]);
+}
+
+/// A procedure says no number of rows.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_procedure_is_called_and_done() {
+    let mut db = Db::new("out_call");
+    db.sql("create procedure $s.p(n int) language sql as 'insert into $s.t values (n, null)'");
+    let ctx = unit(&db, "call", json!(["call $s.p({id})", "delete from $s.t where id = 0"]), json!({}));
+    let sink = Sink::of(&ctx).unwrap();
+    let said = Some("done, 0 rows".to_string());
+    assert_eq!(write(&sink, &[r#"{"id": 7}"#]), Ok(Passed { first: said, behind: vec![] }));
+    assert_eq!(column(db.sql("select id from $s.t")), ["7"]);
+}
+
 #[test]
 #[ignore = "needs VEJAS_TEST_POSTGRES"]
 fn a_transaction_is_isolated_as_its_first_statement_says() {

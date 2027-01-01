@@ -245,7 +245,13 @@ impl Sink<'_> {
     fn passed(&self, done: &[Done]) -> Passed {
         let mut each = done.chunks(self.statements.len()).map(|done| {
             let rows = done.iter().zip(&self.statements).filter(|(_, statement)| !statement.isolates());
-            let rows: Vec<String> = rows.map(|(done, _)| format!("{} row{}", done.count, if done.count == 1 { "" } else { "s" })).collect();
+            let rows: Vec<String> = rows
+                .map(|(done, _)| match done.count {
+                    Some(1) => "1 row".into(),
+                    Some(count) => format!("{count} rows"),
+                    None => "done".into(),
+                })
+                .collect();
             Some(rows.join(", "))
         });
         Passed { first: each.next().flatten(), behind: each.collect() }

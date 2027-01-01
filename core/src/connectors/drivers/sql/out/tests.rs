@@ -186,7 +186,9 @@ fn serve(base: &Mutex<Base>, socket: &mut TcpStream) {
                         continue;
                     }
                 }
-                message(&mut out, b'C', b"INSERT 0 1\0");
+                // a command that says no number of rows
+                let tag: &[u8] = if statement.starts_with("call ") { b"CALL\0" } else { b"INSERT 0 1\0" };
+                message(&mut out, b'C', tag);
             }
             b'S' => {
                 if !run {
@@ -295,6 +297,14 @@ fn the_messages_in_hand_are_one_transaction_and_their_order_is_kept() {
     assert_eq!(stand.tried(), [at_once("1 1 2 2 3 3"), at_once("4 4")]);
     let base = stand.base();
     assert_eq!((base.opened, base.described.len()), (1, 2), "one connection, and each statement described once");
+}
+
+#[test]
+fn a_command_that_says_no_number_of_rows_is_done() {
+    let stand = Stand::new();
+    let ctx = stand.ctx("called", json!([WRITE, "call p({id})"]), json!({}));
+    let said = Some("1 row, done".to_string());
+    assert_eq!(given(&Sink::of(&ctx).unwrap(), 1, &[""]), Ok(Passed { first: said, behind: vec![] }));
 }
 
 #[test]
@@ -467,6 +477,7 @@ fn a_statement_takes_what_came_with_the_message_and_the_message_itself() {
     // as it came, and not written again
     let body = r#"{"b": 1.10,  "a": 12345678901234567890.123}"#;
     assert_eq!(last("json", "insert into j values ({@body})", body.as_bytes()).unwrap(), [body]);
+    assert_eq!(last("part", "insert into j values ({a})", body.as_bytes()).unwrap(), ["12345678901234567890.123"]);
     assert_eq!(last("bytes", "insert into b values ({@body})", b"\x00\xffA").unwrap(), ["\\x00ff41"]);
     let why = "the message is not UTF-8: a jsonb cannot hold it, and a bytea can";
     assert_eq!(last("utf8", "insert into j values ({@body})", b"\xff"), Err(Failed::Lasting(why.into())));

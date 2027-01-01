@@ -5,10 +5,13 @@
 //! The scanner knows what Postgres reads as quoted or as a comment, where a
 //! brace is only a brace.
 
+use std::collections::HashMap;
+
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use vejas_connector::envelope::{rfc3339_of_millis, Envelope};
 
-use super::values::{bound_as, bound_body};
+use super::values::{bound_body, bound_of};
 
 /// The message as it came, for a sink.
 const BODY: &str = "@body";
@@ -479,8 +482,9 @@ impl Statement {
     }
 
     /// `values` in the text form of the types the server gives the parameters,
-    /// None for NULL, and `body` where the statement writes `{@body}`. A
-    /// refusal names the value's path, never the value.
+    /// None for NULL. `body` is the message that they come from, which goes
+    /// where the statement writes `{@body}`; a service has none. A refusal
+    /// names the value's path, never the value.
     pub fn bind(&self, types: &[u32], values: &[Value], body: &[u8]) -> Result<Vec<Option<String>>, String> {
         if types.len() != self.parameters.len() || values.len() != self.parameters.len() {
             return Err(format!(
@@ -492,13 +496,29 @@ impl Statement {
         let each = self.parameters.iter().zip(types).zip(values);
         each.map(|((parameter, &oid), value)| match parameter.written.as_str() {
             BODY => bound_body(oid, body).map(Some),
-            written => bound_as(oid, value, written),
+            written => bound_of(oid, value, written, || parameter.text_in(body)),
         })
         .collect()
     }
 }
 
 impl Parameter {
+    /// The text of its value in the message `body`, as the message writes it.
+    /// None for what came beside the message, and where there is no message.
+    fn text_in(&self, body: &[u8]) -> Option<String> {
+        if self.written.starts_with('@') {
+            return None;
+        }
+        let mut at: &RawValue = serde_json::from_slice(body).ok()?;
+        for step in &self.path {
+            at = match step {
+                Step::Field(name) => serde_json::from_str::<HashMap<String, &RawValue>>(at.get()).ok()?.remove(name)?,
+                Step::Index(item) => serde_json::from_str::<Vec<&RawValue>>(at.get()).ok()?.get(*item)?,
+            };
+        }
+        Some(at.get().to_string())
+    }
+
     fn value(&self, given: &Map<String, Value>, envelope: Option<Enveloped>) -> Result<Value, String> {
         let written = &self.written;
         let absent = || {

@@ -529,6 +529,14 @@ fn the_time_ends_each_wait() {
     late(refused("reads", &read), false, Instant::now());
 }
 
+/// A `call` says none.
+#[test]
+fn where_the_server_says_no_number_the_rows_that_came_are_counted() {
+    let columns = vec![client::Column { name: "n".into(), oid: 23 }];
+    let done = Done { columns, rows: vec![vec![Some("5".into())]], count: None, more: false };
+    assert_eq!(documents(done), json!({"rows": [{"n": 5}], "count": 1}));
+}
+
 #[test]
 fn the_wait_for_a_connection_counts_in_the_calls_time() {
     let stand = Stand::new();

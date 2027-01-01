@@ -83,8 +83,9 @@ pub(crate) struct Work {
 pub(crate) struct Done {
     pub(crate) columns: Vec<Column>,
     pub(crate) rows: Vec<Vec<Option<String>>>,
-    /// The rows that the server says were given or written.
-    pub(crate) count: u64,
+    /// The rows that the server says were given or written. None of a command
+    /// of which it says no number, as `call`.
+    pub(crate) count: Option<u64>,
     /// It had more rows than `rows_max`.
     pub(crate) more: bool,
 }
@@ -906,8 +907,7 @@ fn done(mut got: Got, rows_max: Option<u32>) -> Done {
     let more = rows_max.is_some_and(|most| got.rows.len() > most as usize);
     got.rows.truncate(rows_max.unwrap_or(0) as usize);
     // the tag ends with the number of rows, but for `call`, `show`, `explain`
-    let counted = got.tag.as_deref().and_then(|tag| tag.rsplit(' ').next()?.parse().ok());
-    let count = counted.unwrap_or(got.rows.len() as u64);
+    let count = got.tag.as_deref().and_then(|tag| tag.rsplit(' ').next()?.parse().ok());
     let columns = got.described.map(|described| described.columns).unwrap_or_default();
     Done { columns, rows: got.rows, count, more }
 }

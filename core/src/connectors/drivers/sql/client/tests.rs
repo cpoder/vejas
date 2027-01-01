@@ -333,7 +333,7 @@ fn a_write_commits_by_itself_once_its_answer_is_read() {
     });
     let mut connection = Connection::open(&place(port), soon()).unwrap();
     let done = run(&mut connection, false, &insert(), soon()).unwrap();
-    assert_eq!(done, [Done { columns: vec![], rows: vec![], count: 1, more: false }]);
+    assert_eq!(done, [Done { columns: vec![], rows: vec![], count: Some(1), more: false }]);
     let (first, second) = heard.recv().unwrap();
     assert_eq!(first.0, "PBEPBEPBEPBEPDBES");
     let settings = ["statement_timeout = 5000", "idle_in_transaction_session_timeout = 5000", "extra_float_digits = 1"];
@@ -371,18 +371,19 @@ fn a_write_that_gives_rows_commits_once_they_are_read() {
     let done = done.unwrap().unwrap();
     assert_eq!(done[0].columns, [Column { name: "id".into(), oid: 23 }, Column { name: "v".into(), oid: 25 }]);
     assert_eq!(done[0].rows, [vec![Some("2".into()), None]]);
-    assert_eq!((done[0].count, done[0].more), (1, false));
+    assert_eq!((done[0].count, done[0].more), (Some(1), false));
     assert_eq!(texts[texts.len() - 2..], ["|", "commit"]);
     assert_eq!(texts.iter().filter(|t| *t == "commit").count(), 1);
 }
 
 #[test]
-fn a_command_that_says_no_count_counts_the_rows_that_it_gives() {
+fn a_command_that_says_no_count_has_none() {
     let mut first = messages(RETURNED);
     let tag = first.iter().rposition(|message| message[0] == b'C').unwrap();
     first[tag] = msg(b'C', b"CALL\0");
     let (done, ..) = held(10, first.concat(), COMMITTED.to_vec());
-    assert_eq!(done.unwrap().unwrap()[0].count, 1);
+    let done = done.unwrap().unwrap();
+    assert_eq!((done[0].rows.len(), done[0].count), (1, None));
 }
 
 /// A code of a statement's text is of a value once the server has read the
@@ -1054,7 +1055,7 @@ fn rows_that_are_not_asked_for_are_not_kept() {
     let unread = [Work { rows_max: None, ..one }];
     let mut connection = hearing(&answer.concat());
     let done = run(&mut connection, true, &unread, soon()).unwrap();
-    assert_eq!((done[0].rows.len(), done[0].count, done[0].more), (0, 4, false));
+    assert_eq!((done[0].rows.len(), done[0].count, done[0].more), (0, Some(4), false));
     assert!(!connection.broken && connection.wire.held() <= 1 << 16, "{}", connection.wire.held());
     // one that says less than its own length is no message
     answer[row] = [&b"D"[..], &3u32.to_be_bytes()].concat();

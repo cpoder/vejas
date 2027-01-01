@@ -138,6 +138,25 @@ pub fn bound_as(oid: u32, value: &Value, name: &str) -> Result<Option<String>, S
     Ok(Some(text))
 }
 
+/// [`bound_as`], for a value of a message. `own` is the text that the message
+/// has for it: what a number that is no integer and a document are given as,
+/// since a double may round the one, and the other may differ when it is
+/// written again. The numbers of a list that goes to an array are the value's,
+/// as a flow reads them.
+pub fn bound_of(oid: u32, value: &Value, name: &str, own: impl FnOnce() -> Option<String>) -> Result<Option<String>, String> {
+    let bound = bound_as(oid, value, name)?;
+    let whole = match value {
+        Value::Null => return Ok(bound),
+        _ if matches!(oid, JSON | JSONB) => false,
+        Value::Number(n) if n.is_f64() => matches!(oid, INT2 | INT4 | INT8 | OID),
+        _ => return Ok(bound),
+    };
+    // An integer type reads no fraction and no exponent: it is given the whole
+    // number, unless a double may be another one. 15 digits are always exact.
+    let digits = |text: &String| text.bytes().filter(u8::is_ascii_digit).count();
+    Ok(own().filter(|own| !whole || digits(own) > 15).or(bound))
+}
+
 /// [`bound_as`], for the message itself, `{@body}`: as it came, whatever it
 /// holds.
 pub fn bound_body(oid: u32, body: &[u8]) -> Result<String, String> {
