@@ -10,10 +10,9 @@ use serde_json::{Map, Value};
 use super::super::model::Kind;
 use super::super::texts::{kind_named, of_kind, quoted};
 use super::super::{hides, told, Expr, SLOT};
-use super::{in_name, is_char, split, starts_name, Content, Parts, What, Xml, XMLNS_NS, XML_NS};
+use super::{in_name, is_char, split, starts_name, Content, Parts, What, Xml, XMLNS_NS, XML_NS, XSI_NS};
 use crate::budget::Meter;
 
-const XSI_NS: &str = "http://www.w3.org/2001/XMLSchema-instance";
 /// A text that begins with it holds the same without it.
 const MARK: char = '\u{feff}';
 /// The attributes of one element that are compared one with another; past

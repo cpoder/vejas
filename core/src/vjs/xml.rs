@@ -21,6 +21,8 @@ pub(super) const NAMES: [&str; 2] = ["read_xml", "write_xml"];
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 /// The namespace of `xmlns` itself, which nothing declares.
 const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
+/// The namespace of `xsi:nil`.
+const XSI_NS: &str = "http://www.w3.org/2001/XMLSchema-instance";
 
 #[derive(Debug)]
 pub struct Xml {
@@ -207,6 +209,9 @@ fn parts(written: Vec<(String, Model)>, path: &mut Vec<String>, scope: &mut Scop
             let Model::Kind(kind) = part else {
                 return Err(format!("{at}: an attribute holds one value, and its model is a kind"));
             };
+            if name.uri.as_deref() == Some(XSI_NS) && name.local() == "nil" {
+                return Err(format!("{at}: this is no part: an element that is nil is read as null"));
+            }
             taken_once(&parts, &parts.attributes, &name, path, &key)?;
             parts.attributes.entry(name.local().to_string()).or_default().push(parts.items.len());
             What::Attribute(name, kind)
