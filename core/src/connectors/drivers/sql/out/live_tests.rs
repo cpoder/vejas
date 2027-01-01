@@ -3,7 +3,7 @@
 
 use serde_json::json;
 
-use super::super::rpc::live_tests::{server, Db, Proxy};
+use super::super::rpc::live_tests::{server, Db, Proxy, Way};
 use super::tests::{ctx, named, passed, write};
 use super::*;
 
@@ -288,7 +288,8 @@ fn with_once_what_comes_again_is_not_written_again() {
 }
 
 /// The one that is slow, and the one to which the bus gave the message again.
-/// The second waits for what the first one does.
+/// The second waits for what the first one does. Where the first one's session
+/// ends, its message is written by the other, and is accused of nothing.
 #[test]
 #[ignore = "needs VEJAS_TEST_POSTGRES"]
 fn with_once_two_instances_that_hold_a_message_write_it_once() {
@@ -312,7 +313,7 @@ fn with_once_two_instances_that_hold_a_message_write_it_once() {
             until(&mut db, &format!("{waits}_type = 'Lock'"));
             if dies {
                 db.sql(&format!("select pg_terminate_backend({writes})"));
-                assert!(matches!(one.join().unwrap(), Err(Failed::Answered { .. })));
+                assert_eq!(one.join().unwrap(), already);
                 assert_eq!(two.join().unwrap(), written);
             } else {
                 assert_eq!(one.join().unwrap(), written);
@@ -450,6 +451,34 @@ fn with_once_a_commit_that_outlasts_its_try_is_waited_for() {
     let answer = write(&sink, &[r#"{"id": 3}"#]);
     assert!(matches!(&answer, Err(Failed::Answered { why, .. }) if why.ends_with("no answer in time")), "{answer:?}");
     assert_eq!(column(db.sql("select id from $s.t order by id")), ["2"]);
+}
+
+/// Nobody hears whether a commit was done, and nobody can ask; then the session
+/// of the next try ends before the server has said a word of the name. The
+/// message is accused of that only where it is not written.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn with_once_the_table_is_asked_before_a_message_is_accused() {
+    let mut db = Db::new("out_accused");
+    db.sql("create table $s.done (unit text, message text, at timestamptz not null default now(), primary key (unit, message))");
+    let proxy = Proxy::new();
+    let at = json!({"ONCE": format!("{}.done", db.schema), "URL": format!("postgres://127.0.0.1:{}{}", proxy.port, server().path())});
+    for (id, commit) in [(1, Way::After("commit")), (2, Way::Before("commit"))] {
+        let ctx = unit(&db, &format!("accused_{id}"), json!("insert into $s.t values ({id}, 'a')"), at.clone());
+        // each try is that of another run
+        let tries = |id: usize| write(&Sink::of(&ctx).unwrap(), &[&json!({"id": id}).to_string()]);
+        proxy.ways.lock().unwrap().extend([commit, Way::Closed, Way::Before("statement_timeout")]);
+        let answer = tries(id);
+        assert!(matches!(&answer, Err(Failed::Down { why, .. }) if why.contains("; whether the message is written is not known: ")), "{answer:?}");
+        let answer = tries(id);
+        match id {
+            1 => assert_eq!(answer, Ok(Passed { first: Some(format!("already written ({}.done)", db.schema)), behind: vec![], already: true })),
+            _ => assert!(matches!(answer, Err(Failed::Answered { .. })), "{answer:?}"),
+        }
+        assert!(proxy.ways.lock().unwrap().is_empty());
+        assert_eq!(passed(tries(id + 10)), 1, "the one behind it");
+    }
+    assert_eq!(column(db.sql("select id from $s.t order by id")), ["1", "11", "12"]);
 }
 
 /// Alone in its transaction, or behind others.

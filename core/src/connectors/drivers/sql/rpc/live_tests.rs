@@ -3,6 +3,7 @@
 //! (`postgres://user:password@host:port/database`, a user that may create
 //! schemas), and are run with `--ignored`. Each works in a schema of its own.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -473,23 +474,41 @@ fn the_test_of_a_declaration_says_what_it_takes_and_gives_and_runs_nothing() {
     assert!(probe("gone", &db.config("gone")).unwrap_err().starts_with("Postgres 42703"));
 }
 
+/// What is done to one connection with the server.
+pub(in super::super) enum Way {
+    /// It is closed as soon as it is open.
+    Closed,
+    /// It is closed when the client sends this text, which the server gets.
+    After(&'static str),
+    /// The same, and the server does not get it.
+    Before(&'static str),
+}
+
 /// Passes bytes between a client and the server, until it is stopped: then
 /// nothing listens, and every connection is closed.
 pub(in super::super) struct Proxy {
     pub(in super::super) port: u16,
+    /// What is done to the next connections, in their order.
+    pub(in super::super) ways: Arc<Mutex<VecDeque<Way>>>,
     stopped: Arc<AtomicBool>,
     sockets: Arc<Mutex<Vec<TcpStream>>>,
 }
 
-fn pass(mut from: TcpStream, mut to: TcpStream) {
+fn pass(mut from: TcpStream, mut to: TcpStream, way: Option<Way>) {
     std::thread::spawn(move || {
         let mut bytes = [0; 4096];
         while let Ok(n @ 1..) = from.read(&mut bytes) {
-            if to.write_all(&bytes[..n]).is_err() {
+            let sends = |text: &str| bytes[..n].windows(text.len()).any(|part| part == text.as_bytes());
+            if matches!(way, Some(Way::Before(text)) if sends(text)) || to.write_all(&bytes[..n]).is_err() {
+                break;
+            }
+            if matches!(way, Some(Way::After(text)) if sends(text)) {
                 break;
             }
         }
-        let _ = to.shutdown(Shutdown::Both);
+        for socket in [from, to] {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
     });
 }
 
@@ -500,8 +519,8 @@ impl Proxy {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let proxy = Proxy { port, stopped: Arc::default(), sockets: Arc::default() };
-        let (stopped, sockets) = (proxy.stopped.clone(), proxy.sockets.clone());
+        let proxy = Proxy { port, ways: Arc::default(), stopped: Arc::default(), sockets: Arc::default() };
+        let (ways, stopped, sockets) = (proxy.ways.clone(), proxy.stopped.clone(), proxy.sockets.clone());
         std::thread::spawn(move || {
             while !stopped.load(Ordering::SeqCst) {
                 let Ok((client, _)) = listener.accept() else {
@@ -509,12 +528,16 @@ impl Proxy {
                     continue;
                 };
                 client.set_nonblocking(false).unwrap();
+                let way = ways.lock().unwrap().pop_front();
+                if matches!(way, Some(Way::Closed)) {
+                    continue;
+                }
                 let server = TcpStream::connect(&to).unwrap();
                 let mut all = sockets.lock().unwrap();
                 all.push(client.try_clone().unwrap());
                 all.push(server.try_clone().unwrap());
-                pass(client.try_clone().unwrap(), server.try_clone().unwrap());
-                pass(server, client);
+                pass(client.try_clone().unwrap(), server.try_clone().unwrap(), way);
+                pass(server, client, None);
             }
         });
         proxy

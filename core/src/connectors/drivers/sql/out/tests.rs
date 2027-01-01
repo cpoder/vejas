@@ -212,7 +212,7 @@ fn serve(base: &Mutex<Base>, socket: &mut TcpStream) {
                 }
                 let shown = |at: usize| bound.get(at).and_then(Option::as_deref).map(text).unwrap_or_default();
                 if statement.contains("on conflict (unit, message) do nothing") {
-                    let (name, base) = (shown(1), base.lock().unwrap());
+                    let (name, mut base) = (shown(1), base.lock().unwrap());
                     ids.push(format!("<{name}>"));
                     let new = match base.once_does {
                         "takes none" => false,
@@ -221,6 +221,8 @@ fn serve(base: &Mutex<Base>, socket: &mut TcpStream) {
                             true
                         }
                         "" => !base.once.contains(&name) && names.insert(name),
+                        // its row is taken away just after
+                        "forgets" => !base.once.remove(&name) && names.insert(name),
                         "gone" => return,
                         code => {
                             refusal(&mut out, code);
@@ -770,10 +772,47 @@ fn with_once_a_commit_with_no_answer_is_not_done_twice() {
     let Err(Failed::Down { why, .. }) = given(&sink, 6, &["commit lost for good"]) else { panic!("not down") };
     let (first, then) = why.split_once("; ").unwrap();
     assert!(first.starts_with("Postgres at 127.0.0.1:"), "{why}");
-    assert_eq!(then, "whether the commit was done is not known: Postgres 57P03: refused by the test");
+    assert_eq!(then, "whether the message is written is not known: Postgres 57P03: refused by the test");
     stand.base().lets_in = "";
     assert_eq!(given(&sink, 6, &["commit lost for good"]), already(1));
     assert_eq!(stand.base().written, ["1", "2", "3", "4", "5", "6"]);
+}
+
+/// A session that ends before the server has said a word of the name, or that
+/// says nothing: the message may have been written before, by this sink or by
+/// another one. None is accused until the table has said that it was not.
+#[test]
+fn with_once_the_table_is_asked_before_a_message_is_accused() {
+    let stand = Stand::new();
+    for (n, ends) in ["gone", "fatal 57P01", "mute"].into_iter().enumerate() {
+        let ctx = stand.ctx(&format!("once_accused_{n}"), json!(WRITE), json!({"ONCE": "once", "TIMEOUT_MS": 300}));
+        let run = |first: usize, does: &[&str]| given(&Sink::of(&ctx).unwrap(), first, does);
+        let (one, two) = (2 * n + 1, 2 * n + 2);
+        // nobody heard that it was done, and nobody could ask
+        assert!(matches!(run(one, &["commit lost for good"]), Err(Failed::Down { .. })), "{ends}");
+        stand.base().lets_in = "";
+        // the next try remembers nothing of that, as another run would not
+        assert_eq!(run(one, &[ends, ""]), already(1), "{ends}");
+        // one that is not written may be why it ends: the one behind it says
+        assert!(matches!(run(two, &[ends, ""]), Err(Failed::Answered { .. })), "{ends}");
+        // of several nobody is asked: the first is alone first
+        stand.tried();
+        assert_eq!(passed(run(two, &["", ends])), 1, "{ends}");
+        let names = |of: &[usize]| of.iter().map(|n| format!("<{n}>")).chain(of.iter().map(usize::to_string)).collect::<Vec<_>>().join(" ");
+        let how = ["gone", "ended", "mute"][n];
+        assert_eq!(stand.tried(), [(names(&[two, two + 1]), how), at_once(&names(&[two]))], "{ends}");
+    }
+    assert_eq!(stand.base().written, ["1", "2", "3", "4", "5", "6"]);
+    // nobody can say of it, or the table says nothing of any name
+    let ctx = once(&stand, "once_accused_by_none");
+    let why = |does: &str| match given(&Sink::of(&ctx).unwrap(), 7, &[does]) {
+        Err(Failed::Down { why, .. }) => why.split_once("; whether the message is written is not known: ").unwrap().1.to_string(),
+        answer => panic!("{answer:?}"),
+    };
+    assert_eq!(why("gone for good"), "Postgres 57P03: refused by the test");
+    stand.base().lets_in = "";
+    stand.base().once_does = "takes none";
+    assert_eq!(why("gone"), format!("ONCE: once: {KEPT_OUT}"));
 }
 
 /// The sink is given again what is behind those that it settled, as the loop
@@ -887,6 +926,9 @@ fn with_once_a_name_that_is_kept_out_while_the_sink_runs_holds_its_message() {
     stand.base().once_does = "";
     assert_eq!(passed(given(&sink, 3, &["", ""])), 2);
     assert_eq!(stand.base().written, ["1", "2", "3", "4"]);
+    // one that is taken out of it before it is read is that of a new message
+    stand.base().once_does = "forgets";
+    assert_eq!(given(&sink, 4, &[""]), Ok(Passed { first: Some("1 row".into()), ..Passed::default() }));
 }
 
 #[test]

@@ -378,16 +378,19 @@ impl Sink<'_> {
             if late || error.at.is_none() {
                 self.width.set((all / 2).max(1));
             }
-            // Nobody heard whether the commit was done: the table of `ONCE` is
-            // asked before anything is said of a message.
-            if let (true, Some(once)) = (error.left, &self.once) {
+            // The server did not say whether the commit was done, or of a
+            // message alone it said nothing at all, which may have been written
+            // before: the table of `ONCE` is asked first. What a statement is
+            // refused for needs no asking, since its name was new a moment ago.
+            let unsaid = error.left || (all == 1 && unclear && error.at.is_none());
+            if let (true, Some(once)) = (unsaid, &self.once) {
                 match self.already(once, &messages) {
                     Ok(None) => {}
-                    // the server took them now
-                    Ok(Some(passed)) => return Ok(Passed { already: false, ..passed }),
+                    // after its commit, the server took it now
+                    Ok(Some(passed)) => return Ok(Passed { already: !error.left, ..passed }),
                     Err(asked) => {
-                        let commit = self.failed(error, None, late.then_some(time.whole));
-                        return Err(Failed::down(format!("{}; whether the commit was done is not known: {}", commit.why(), asked.why())));
+                        let failed = self.failed(error, None, late.then_some(time.whole));
+                        return Err(Failed::down(format!("{}; whether the message is written is not known: {}", failed.why(), asked.why())));
                     }
                 }
             }
