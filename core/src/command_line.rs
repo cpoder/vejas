@@ -286,17 +286,12 @@ fn vjs_run(flow: &Path, input: &Path, received: Option<&str>) -> Result<i32, Str
 }
 
 /// An answer as `vjs-run` prints it, written as `respond` is: the status, the
-/// body, and `{type, base64}` where the flow gives a type.
-fn answer_line(mut answer: Value) -> String {
-    let (Value::Number(status), body) = (answer["status"].take(), answer["body"].take()) else {
-        unreachable!("an answer has a status");
-    };
-    let mut line = format!("respond {status} {body}");
-    if let Some(parts) = answer.as_object_mut() {
-        parts.retain(|name, _| name != "status" && name != "body");
-        if !parts.is_empty() {
-            line = format!("{line} {answer}");
-        }
+/// body, and `{type, base64}` in that order where the flow gives a type.
+fn answer_line(answer: Value) -> String {
+    let mut line = format!("respond {} {}", answer["status"], answer["body"]);
+    if let Some(kind) = answer.get("type") {
+        let base64 = if answer["base64"] == true { r#","base64":true"# } else { "" };
+        line += &format!(r#" {{"type":{kind}{base64}}}"#);
     }
     line
 }
@@ -450,6 +445,10 @@ mod tests {
         assert_eq!(
             answer_line(json!({"status": 200, "body": "id\r\n", "type": "text/csv; charset=utf-8"})),
             r#"respond 200 "id\r\n" {"type":"text/csv; charset=utf-8"}"#
+        );
+        assert_eq!(
+            answer_line(json!({"status": 200, "body": "AAH/", "type": "application/pdf", "base64": true})),
+            r#"respond 200 "AAH/" {"type":"application/pdf","base64":true}"#
         );
     }
 
