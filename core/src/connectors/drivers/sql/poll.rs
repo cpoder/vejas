@@ -554,4 +554,6 @@ fn lost_until(time: Time) -> Instant {
 }
 
 #[cfg(test)]
+mod live;
+#[cfg(test)]
 mod tests;

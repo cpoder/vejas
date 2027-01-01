@@ -452,6 +452,11 @@ pub(crate) mod tests {
             Server { child, store, at, nc, js }
         }
 
+        /// The process of the server.
+        pub(crate) fn pid(&self) -> u32 {
+            self.child.id()
+        }
+
         /// The message, given by the durable consumer `durable`.
         pub(crate) fn message(&self, durable: &str) -> bus::Message {
             let source = ["vx.in".to_string()];
