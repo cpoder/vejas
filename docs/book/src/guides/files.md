@@ -71,7 +71,8 @@ the time it was last written in `modified`, and its content in `body`.
 
 - `PATTERN` takes the names, with `*` for any characters and `?` for one. It is
   `*` unless set. A name that begins with a dot is taken only by a pattern that
-  begins with a dot.
+  begins with a dot. The files are those of the folder itself: a pattern that is
+  empty or holds a `/` is refused.
 - `INTERVAL_SECS` is the time between two turns, 60 seconds unless set.
 - The oldest file goes first, by the time it was last written.
 - A file goes whole in one message, so the message has to fit on the bus: about
@@ -91,6 +92,11 @@ knows that it is complete:
 Take one of the first two when the partner can do it. With the third, a writer
 that stops for longer than `SETTLE_SECS` in the middle of a file has its half
 file taken: give it more than the longest pause.
+
+The second file speaks for whatever has the name of the first. A partner that
+writes `a.pdf` again before the first one was taken removes `a.pdf.done` first,
+so that no half file is taken. `READY` and `SETTLE_SECS` do not go together: a
+connector that sets both is refused.
 
 With a second file, the connector for PDF documents reads:
 

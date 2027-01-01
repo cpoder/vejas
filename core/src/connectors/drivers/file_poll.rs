@@ -22,6 +22,8 @@ use crate::connectors::{Config, Ctx, Driver};
 
 /// The folder that `AFTER = "delete"` does not move to.
 const DELETE: &str = "delete";
+/// `SETTLE_SECS` when it is not written, which its row says too.
+const SETTLE_SECS: u64 = 10;
 
 pub(super) struct FilePoll;
 static FILE_POLL: &[Setting] = &[
@@ -31,7 +33,7 @@ static FILE_POLL: &[Setting] = &[
     folder::CHARSET,
     setting("PATTERN", Kind::Text { default: Some("*") }, "the names it takes, with `*` and `?`; a name that begins with a dot only by a pattern that does"),
     whole("INTERVAL_SECS", 1, YEAR_SECS, 60, "the seconds between two turns"),
-    whole("SETTLE_SECS", 0, YEAR_SECS, 10, "a file is taken once its size and its time have not changed for that long; 0: files come whole"),
+    setting("SETTLE_SECS", Kind::Whole { least: 0, most: YEAR_SECS, default: None }, "a file is taken once its size and its time have not changed for that long (10 when unset); 0: files come whole; not with READY"),
     text("READY", "the name of the file that says one is whole, as \"{name}.done\": no wait then, and it is removed with its file"),
     needed("AFTER", "what becomes of a file once published: \"done\", or the name of another folder inside this one, it is moved there; \"delete\""),
     setting("FAILED", Kind::Text { default: Some("failed") }, "the folder inside this one for a file that cannot be published"),
@@ -139,13 +141,21 @@ impl Settings {
         let path = path_of(&config.need("URL")?)?;
         let (after, failed) = folders(&config.need("AFTER")?, &config.need("FAILED")?)?;
         let ready = config.str("READY").filter(|ready| !ready.is_empty()).map(|ready| Ready::of(&ready)).transpose()?;
+        let settle = config.whole("SETTLE_SECS").ok();
+        if ready.is_some() && settle.is_some() {
+            return Err("READY says when a file is whole, and SETTLE_SECS has no effect then: write one of the two".into());
+        }
+        let pattern = config.need("PATTERN")?;
+        if pattern.is_empty() || pattern.contains('/') {
+            return Err(format!("PATTERN is what the names of the files look like, as \"*.csv\", with no folder in it: {pattern:?} takes none"));
+        }
         Ok(Settings {
             path: path.display().to_string(),
             folder: Box::new(Local(path)),
             way: Way::of(config)?,
-            pattern: config.need("PATTERN")?,
+            pattern,
             ready,
-            settle: Duration::from_secs(config.whole("SETTLE_SECS")?),
+            settle: Duration::from_secs(settle.unwrap_or(SETTLE_SECS)),
             after,
             failed,
         })
@@ -740,6 +750,24 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_setting_that_takes_nothing_or_does_nothing_is_refused() {
+        let folder = Temp::new();
+        let refused = |more: Value| Settings::of(&config("file-poll", &folder, more)).err().unwrap_or_default();
+        for pattern in ["", "sub/*.csv", "/"] {
+            let says = format!("PATTERN is what the names of the files look like, as \"*.csv\", with no folder in it: {pattern:?} takes none");
+            assert_eq!(refused(json!({"PATTERN": pattern})), says);
+        }
+        // the default written out is written
+        for secs in [0, 10, 30] {
+            let says = "READY says when a file is whole, and SETTLE_SECS has no effect then: write one of the two";
+            assert_eq!(refused(json!({"READY": "{name}.ok", "SETTLE_SECS": secs})), says);
+        }
+        let settle = |more: Value| settings(&folder, more).settle.as_secs();
+        assert_eq!((settle(json!({})), settle(json!({"SETTLE_SECS": 3, "READY": ""}))), (10, 3));
+        assert!(settings(&folder, json!({"READY": "{name}.ok"})).ready.is_some());
+    }
+
+    #[test]
     fn a_name_that_cannot_be_looked_at_fails_the_listing() {
         let folder = Temp::new();
         folder.write("a", "a");
@@ -1266,7 +1294,7 @@ pub(super) mod tests {
     /// A source at work on `folder`, and what it told its host.
     fn source(server: &Server, folder: &Temp, more: Value) -> (Ctx, Arc<Hops>) {
         let hops = Arc::new(Hops::default());
-        let mut settings = json!({"SETTLE_SECS": 0});
+        let mut settings = if more["READY"].is_null() { json!({"SETTLE_SECS": 0}) } else { json!({}) };
         settings.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         (ctx(&server.url, config("file-poll", folder, settings), hops.clone()), hops)
     }

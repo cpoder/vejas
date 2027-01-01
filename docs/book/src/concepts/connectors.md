@@ -737,7 +737,7 @@ Neither asks for a signature.
 | `CHARSET` | a text |  | the encoding of the file with BODY = "text", as decode() and encode() name it; utf-8 when unset |
 | `PATTERN` | a text | `*` | the names it takes, with `*` and `?`; a name that begins with a dot only by a pattern that does |
 | `INTERVAL_SECS` | a whole number, 1 to 31536000 | `60` | the seconds between two turns |
-| `SETTLE_SECS` | a whole number, 0 to 31536000 | `10` | a file is taken once its size and its time have not changed for that long; 0: files come whole |
+| `SETTLE_SECS` | a whole number, 0 to 31536000 |  | a file is taken once its size and its time have not changed for that long (10 when unset); 0: files come whole; not with READY |
 | `READY` | a text |  | the name of the file that says one is whole, as "{name}.done": no wait then, and it is removed with its file |
 | `AFTER` | a text | needed | what becomes of a file once published: "done", or the name of another folder inside this one, it is moved there; "delete" |
 | `FAILED` | a text | `failed` | the folder inside this one for a file that cannot be published |
