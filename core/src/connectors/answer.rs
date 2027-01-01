@@ -17,6 +17,7 @@ use super::trust;
 use super::body;
 use super::Config;
 use crate::trace;
+use crate::vjs::charsets::{self, Charset};
 
 /// The drivers a service can declare.
 pub const DRIVERS: &[&str] = &["http-rpc"];
@@ -330,7 +331,12 @@ fn http_rpc(
     }
     let mut out = Map::new();
     out.insert("status".into(), status.into());
-    out.insert("body".into(), read(&answer.body));
+    let content_type = answer.headers.get("content-type").and_then(Value::as_str);
+    let (body, bytes) = read(&answer.body, content_type);
+    out.insert("body".into(), body);
+    if let Some(bytes) = bytes {
+        out.insert("base64".into(), bytes);
+    }
     out.insert("headers".into(), Value::Object(answer.headers));
     Ok(out)
 }
@@ -451,9 +457,51 @@ fn text(value: &Value) -> String {
     }
 }
 
-/// A body as JSON where it reads as JSON, else as text.
-fn read(body: &[u8]) -> Value {
-    serde_json::from_slice(body).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(body).into_owned()))
+/// A body as JSON where it reads as JSON, else as text: the text that the
+/// `charset` of `content_type` says, where `decode` knows it. Where the bytes
+/// are read as neither and are not UTF-8, the text has U+FFFD for what does not
+/// fit, and their base64 comes with it (ADR-0054).
+fn read(body: &[u8], content_type: Option<&str>) -> (Value, Option<Value>) {
+    let text = |text: String| serde_json::from_str(&text).unwrap_or(Value::String(text));
+    let said = content_type.and_then(charset_of);
+    // JSON is UTF-8 (RFC 8259): one that reads as it is, is read so
+    if content_type.is_some_and(is_json) {
+        if let Ok(value) = serde_json::from_slice(body) {
+            return (value, None);
+        }
+    }
+    if let Some(charset) = said {
+        // bytes that the charset does not have are read as without one
+        if let Ok(Ok(decoded)) = charsets::decode(body, charset, &mut |_| Ok(())) {
+            return (text(decoded), None);
+        }
+    }
+    if let Ok(value) = serde_json::from_slice(body) {
+        return (value, None);
+    }
+    match std::str::from_utf8(body) {
+        Ok(text) => (Value::String(text.to_string()), None),
+        Err(_) => {
+            let bytes = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, body);
+            (Value::String(String::from_utf8_lossy(body).into_owned()), Some(Value::String(bytes)))
+        }
+    }
+}
+
+/// The encoding that a `Content-Type` names in its `charset`, when it is one
+/// that `decode` knows.
+fn charset_of(content_type: &str) -> Option<Charset> {
+    content_type.split(';').skip(1).find_map(|parameter| {
+        let (name, value) = parameter.split_once('=')?;
+        let value = value.trim().trim_matches('"');
+        name.trim().eq_ignore_ascii_case("charset").then(|| Charset::named(value)).flatten()
+    })
+}
+
+/// `application/json`, or a type that ends with `+json`.
+pub(crate) fn is_json(content_type: &str) -> bool {
+    let essence = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    essence == "application/json" || essence.ends_with("+json")
 }
 
 /// The start of a refused answer's body, for the error: what of the URL could
@@ -502,6 +550,34 @@ mod tests {
             // a flow's service holds all the same, with the run itself as its probe
             assert_eq!(held(json!({"HEALTH_URL": url, "BASE_URL": "orders.example"})), Some((3, 1000, 60, false)));
         }
+    }
+
+    #[test]
+    fn an_answer_is_read_by_its_charset_and_keeps_bytes_that_are_not_utf_8() {
+        let as_read = |body: &[u8], content_type: Option<&str>| {
+            let (text, base64) = read(body, content_type);
+            (text, base64.unwrap_or(Value::Null))
+        };
+        // UTF-8, as it has always been: JSON, else the text
+        for content_type in [None, Some("application/json"), Some("text/plain; charset=utf-8"), Some("text/x; charset=klingon")] {
+            assert_eq!(as_read(b"{\"a\": 1}", content_type), (json!({"a": 1}), Value::Null), "{content_type:?}");
+            assert_eq!(as_read("<a>é</a>".as_bytes(), content_type), (json!("<a>é</a>"), Value::Null), "{content_type:?}");
+        }
+        // bytes that are not: their base64 comes with the text
+        let lost = String::from_utf8_lossy(b"caf\xe9").into_owned();
+        for content_type in [None, Some("text/plain"), Some("text/plain; charset=utf-8"), Some("text/plain; charset=klingon")] {
+            assert_eq!(as_read(b"caf\xe9", content_type), (json!(lost), json!("Y2Fm6Q==")), "{content_type:?}");
+        }
+        for content_type in ["text/xml; charset=ISO-8859-1", "text/csv;header=present; Charset=\"windows-1252\""] {
+            assert_eq!(as_read(b"caf\xe9", Some(content_type)), (json!("café"), Value::Null), "{content_type}");
+        }
+        assert_eq!(as_read(b"{\"a\": \"\xe9\"}", Some("application/json; charset=iso-8859-1")).0, json!({"a": "é"}));
+        // JSON that is UTF-8 is JSON whatever the charset says
+        let json_type = Some("application/problem+json; charset=iso-8859-1");
+        assert_eq!(as_read("{\"a\": \"é\"}".as_bytes(), json_type).0, json!({"a": "é"}));
+        assert_eq!(as_read("é".as_bytes(), Some("text/plain; charset=iso-8859-1")).0, json!("Ã©"));
+        // a byte that the charset lacks
+        assert_eq!(as_read(b"\x81", Some("text/plain; charset=windows-1252")).1, json!("gQ=="));
     }
 
     fn args(v: Value) -> Map<String, Value> {
@@ -588,8 +664,8 @@ mod tests {
         let texts = config(json!({"ANSWERS": ["500", 502], "RETRY_ON": "500"}));
         assert_eq!([500, 502, 503].map(|s| texts.lists("ANSWERS", s).unwrap()), [true, true, false]);
         assert_eq!(texts.lists("RETRY_ON", 500), Some(true));
-        assert_eq!(read(b"{\"a\":1}"), json!({"a": 1}));
-        assert_eq!(read(b"plain"), json!("plain"));
+        assert_eq!(read(b"{\"a\":1}", None).0, json!({"a": 1}));
+        assert_eq!(read(b"plain", None).0, json!("plain"));
         assert_eq!(refusal("http://h/x", b"  "), "");
         assert_eq!(refusal("http://h/x", b"{\"error\":\"gone\"}"), ": {\"error\":\"gone\"}");
         let url = "http://h/x?key=LIT-K3Y-1234&page=1";

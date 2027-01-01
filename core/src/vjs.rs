@@ -37,6 +37,7 @@ use serde_json::{json, Map, Number, Value};
 use vejas_connector::pull::subject_matches;
 use vejas_connector::subject;
 
+pub(crate) mod charsets;
 mod dated;
 mod numbers;
 mod times;
@@ -1927,6 +1928,7 @@ impl<'a> Parser<'a> {
             .map(|e| (e.name.as_str(), &e.value))
             .collect();
         dated::check(&stmts, &set_once)?;
+        charsets::check(&stmts, &set_once)?;
         let constants: HashMap<&str, &str> = surface
             .iter()
             .filter(|e| counts.get(e.name.as_str()) == Some(&1))
@@ -5469,6 +5471,8 @@ fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, Stri
             } else if dated::NAMES.contains(&name.as_str()) {
                 dated::charge(name, &vals, &mut engine.meter)?;
                 dated::call(name, args, &vals).map_err(|why| at.say(why))?
+            } else if charsets::NAMES.contains(&name.as_str()) {
+                charsets::call(name, args, &vals, at, &mut engine.meter)?
             } else {
                 if let Some(why) = unfit(name, args, &vals) {
                     return Err(at.say(why));
@@ -6192,9 +6196,9 @@ fn text_ref<'v>(v: &'v Value, meter: &mut crate::budget::Meter) -> Result<std::b
 }
 
 /// The arguments each function takes: its name, the fewest, the most. `seen`,
-/// `secret` and `received` are read in `eval`, those of `dated::NAMES` there, the others
-/// in `builtin`.
-const ARITY: [(&str, usize, usize); 22] = [
+/// `secret` and `received` are read in `eval`, those of `dated::NAMES` and of
+/// `charsets::NAMES` there, the others in `builtin`.
+const ARITY: [(&str, usize, usize); 24] = [
     ("upper", 1, 1),
     ("lower", 1, 1),
     ("trim", 1, 1),
@@ -6207,6 +6211,8 @@ const ARITY: [(&str, usize, usize); 22] = [
     ("round", 1, 2),
     ("abs", 1, 1),
     ("base64", 1, 1),
+    ("decode", 2, 2),
+    ("encode", 2, 2),
     ("seen", 1, 1),
     ("secret", 1, 1),
     ("time", 1, 3),
@@ -6618,7 +6624,7 @@ mod tests {
             for n in 0..=most + 1 {
                 assert_eq!(call(name, n).is_ok(), (least..=most).contains(&n), "{name} with {n}");
             }
-            if !["seen", "secret", "received"].contains(&name) && !dated::NAMES.contains(&name) {
+            if !["seen", "secret", "received"].contains(&name) && !dated::NAMES.contains(&name) && !charsets::NAMES.contains(&name) {
                 let mut meter = crate::budget::Meter::start(u64::MAX);
                 assert!(builtin(name, &vec![&NULL; most], &mut meter).is_ok(), "{name}");
             }
