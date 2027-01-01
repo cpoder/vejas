@@ -178,12 +178,8 @@ impl<'t> Records<'t> {
             let (field, after) = match self.rest.strip_prefix('"') {
                 Some(inside) => self.between_quotes(inside, begins)?,
                 None => {
-                    let separator = self.separator;
-                    let end = self.rest.find(|c| c == separator || c == '\n').unwrap_or(self.rest.len());
-                    let (mut raw, after) = self.rest.split_at(end);
-                    if after.starts_with('\n') {
-                        raw = raw.strip_suffix('\r').unwrap_or(raw);
-                    }
+                    let end = self.rest.find([self.separator, '\r', '\n']).unwrap_or(self.rest.len());
+                    let (raw, after) = self.rest.split_at(end);
                     (Field { raw, doubled: false }, after)
                 }
             };
@@ -203,6 +199,13 @@ impl<'t> Records<'t> {
                 self.line += 1;
             } else if after.is_empty() {
                 self.rest = after;
+            } else if after.starts_with('\r') {
+                // Taken for a character of the field, it would make one line of
+                // a whole file: of a file without a model, no row at all.
+                let line = self.line;
+                return Err(format!(
+                    "line {line}: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"
+                ));
             } else {
                 return Err(format!("line {begins}: a text follows a closing quote (a quote in a field is written twice)"));
             }
@@ -287,10 +290,11 @@ fn read(text: &str, shape: Option<&Csv>, from: Option<&Expr>, meter: &mut Meter)
 
     let mut names: Vec<Cow<str>> = Vec::new();
     let mut width = shape.map_or(0, |s| s.columns.len());
+    // the line of the names: an empty one may come before it
+    let mut first = 1;
     if header {
-        if records.next(&mut fields)?.is_none() {
-            return Ok(Value::Array(Vec::new()));
-        }
+        let Some(line) = records.next(&mut fields)? else { return Ok(Value::Array(Vec::new())) };
+        first = line;
         width = fields.len();
         if let [only] = fields.as_slice() {
             let only = only.text();
@@ -320,7 +324,7 @@ fn read(text: &str, shape: Option<&Csv>, from: Option<&Expr>, meter: &mut Meter)
             let mut columns = Vec::with_capacity(shape.columns.len());
             for (name, kind) in &shape.columns {
                 match places.get(name.as_str()) {
-                    Some((_, true)) => return Err(twice(name, hidden)),
+                    Some((_, true)) => return Err(twice(name, first, hidden)),
                     Some((at, false)) => columns.push((name.as_str(), *kind, *at)),
                     None => {
                         let mut has: Vec<String> = match hidden {
@@ -333,7 +337,7 @@ fn read(text: &str, shape: Option<&Csv>, from: Option<&Expr>, meter: &mut Meter)
                             has.push(format!("and {} more", names.len() - NAMES_LISTED));
                         }
                         return Err(format!(
-                            "line 1: there is no column {}: the first line has {}",
+                            "line {first}: there is no column {}: the first line has {}",
                             quoted(name),
                             has.join(", ")
                         ));
@@ -346,7 +350,7 @@ fn read(text: &str, shape: Option<&Csv>, from: Option<&Expr>, meter: &mut Meter)
         None => {
             let mut seen = HashSet::with_capacity(names.len());
             if let Some(name) = names.iter().find(|name| !seen.insert((*name).as_ref())) {
-                return Err(twice(name, hidden));
+                return Err(twice(name, first, hidden));
             }
             names.iter().enumerate().map(|(at, name)| (name.as_ref(), Kind::Text, at)).collect()
         }
@@ -359,7 +363,7 @@ fn read(text: &str, shape: Option<&Csv>, from: Option<&Expr>, meter: &mut Meter)
     while let Some(line) = records.next(&mut fields)? {
         if fields.len() != width {
             let than = match header {
-                true => format!("line 1 has {width}"),
+                true => format!("line {first} has {width}"),
                 false => format!("the model has {width} column{}", if width == 1 { "" } else { "s" }),
             };
             return Err(format!("line {line} has {}, and {than}", counted(fields.len())));
@@ -390,10 +394,10 @@ fn read(text: &str, shape: Option<&Csv>, from: Option<&Expr>, meter: &mut Meter)
     Ok(Value::Array(out))
 }
 
-fn twice(name: &str, hidden: bool) -> String {
+fn twice(name: &str, line: usize, hidden: bool) -> String {
     match hidden {
-        true => "line 1: a column's name comes twice".into(),
-        false => format!("line 1: the column {} comes twice", quoted(name)),
+        true => format!("line {line}: a column's name comes twice"),
+        false => format!("line {line}: the column {} comes twice", quoted(name)),
     }
 }
 

@@ -13,7 +13,12 @@
 {"text":"a,b\n,\n","value":[{"a":"","b":""}]}
 {"text":"a,b\n1,","value":[{"a":"1","b":""}]}
 {"text":"a\n\"\"\n","value":[{"a":""}]}
-{"text":"a,b\nx\ry,z\r","value":[{"a":"x\ry","b":"z\r"}]}
+{"text":"a,b\n\"x\ry\",\"\r\"\r\n","value":[{"a":"x\ry","b":"\r"}]}
+{"text":"a,b\nx\ry,z\n","error":"line 2: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
+{"text":"a,b\r1,2\r3,4\r","error":"line 1: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
+{"text":"a,b\n1,2\n3,4\r","error":"line 3: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
+{"text":"a,b\n\"1\n1\",2\r3,4","error":"line 3: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
+{"text":"\n\r\n\ra\n1\n","error":"line 3: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
 {"text":"a,\n1,2\n","value":[{"a":"1","":"2"}]}
 {"text":"a,b\n1\n","error":"line 2 has 1 field, and line 1 has 2"}
 {"text":"a,b,c,d,e\n1,2,3,4\n","error":"line 2 has 4 fields, and line 1 has 5"}
@@ -22,8 +27,10 @@
 {"text":"a,b\n\"1\n1\",\"2\n3,4\n","error":"line 3: a quote is opened and never closed"}
 {"text":"a,b\n\"1\" ,2\n","error":"line 2: a text follows a closing quote (a quote in a field is written twice)"}
 {"text":"a,b\n\"1\n1\"x,2\n","error":"line 2: a text follows a closing quote (a quote in a field is written twice)"}
-{"text":"a,b\n1,\"2\"\r","error":"line 2: a text follows a closing quote (a quote in a field is written twice)"}
+{"text":"a,b\n1,\"2\"\r","error":"line 2: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
 {"text":"a,a\n1,2\n","error":"line 1: the column `a` comes twice"}
+{"text":"\n\na,a\n1,2\n","error":"line 3: the column `a` comes twice"}
+{"text":"\n\na,b\n\n1\n","error":"line 5 has 1 field, and line 3 has 2"}
 {"text":"id;name\n1;x\n","error":"the first line is one column, `id;name`: read_csv(text, {…}, {separator: \";\"})"}
 {"text":"id\tname\n","error":"the first line is one column, `id\\tname`: read_csv(text, {…}, {separator: \"\\t\"})"}
 {"text":"id|name\n","model":"{id: \"string\"}","error":"the first line is one column, `id|name`: read_csv(text, MODEL, {separator: \"|\"})"}
@@ -34,6 +41,7 @@
 {"text":"b,zz,a,zz\n2,x,1,y\n","model":"{a: \"number\", b: \"number\"}","value":[{"a":1,"b":2}]}
 {"text":"a,b,a\n1,2,3\n","model":"{a: \"string\"}","error":"line 1: the column `a` comes twice"}
 {"text":"id,name\n1,x\n","model":"{id: \"string\", qty: \"number\"}","error":"line 1: there is no column `qty`: the first line has `id`, `name`"}
+{"text":"\n\r\nid,name\n1,x\n","model":"{id: \"string\", qty: \"number\"}","error":"line 3: there is no column `qty`: the first line has `id`, `name`"}
 {"text":"x,paid\n,\n","model":"{x: \"number\", paid: \"boolean\"}","value":[{"x":null,"paid":null}]}
 {"text":"n,i,b,s\n 12.50 ,3.0,TRUE,\n-1e3,-7,False, 1 \n","model":"{n: \"number\", i: \"integer\", b: \"boolean\", s: \"string\"}","value":[{"n":12.5,"i":3,"b":true,"s":""},{"n":-1000,"i":-7,"b":false,"s":" 1 "}]}
 {"text":"i\n18446744073709551615\n","model":"{i: \"integer\"}","value":[{"i":18446744073709551615}]}

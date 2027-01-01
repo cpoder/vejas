@@ -1,220 +1,169 @@
-{"text": "\u00e9,\n\"1\",\"\"\n,\n ,\n\n", "value": [{"": "", "\u00e9": "1"}, {"": "", "\u00e9": ""}, {"": "", "\u00e9": " "}]}
-{"text": "\u00e9,x y\r\n\"\",\"1\"\r\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "\u00e9", "c1": "x y"}, {"c0": "", "c1": "1"}]}
-{"text": " \t\r\n\ufeff;", "error": "the first line is one column, ` \\t`: read_csv(text, {\u2026}, {separator: \"\\t\"})"}
-{"text": ";x y;a\r\n1;\"\"x;b\r\n\";\";\u00e9\";", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 2: a text follows a closing quote (a quote in a field is written twice)"}
-{"text": "a 11  \n \"x y", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: there is no column `a`: the first line has `a 11  `"}
-{"text": "\",1| ax yb\n\ufeff", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: a quote is opened and never closed"}
-{"text": "b,x y,a\r\nb,\"a\"\";\n\",\r\n\"\",,\"a,\"\r\n\"\n\",\"1a\",\"\"\r\n\r\na,\"\",\"1 ; \"\r\n\r\n", "value": [{"a": "", "b": "b", "x y": "a\";\n"}, {"a": "a,", "b": "", "x y": ""}, {"a": "", "b": "\n", "x y": "1a"}, {"a": "1 ; ", "b": "a", "x y": ""}]}
-{"text": "x y,b,\n , 1,\n\";\",,\"\nb,\"\"\n\n\"\", ,\"\"\n", "error": "line 3: a quote is opened and never closed"}
-{"text": ",x y\n\"\"\"\"\ufeff\",a\",\", \nb\"\n,\"1a;\r\n\"\n\"\",\"\"", "error": "line 2: a text follows a closing quote (a quote in a field is written twice)"}
-{"text": "\ufeff\"", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: a quote is opened and never closed"}
-{"text": ",\u00e9\r\n\"a\",\"\"\r\n\"\r\n\"\"\r\n,\",a\r\n,\"\u00e9\"\r\n\"1\u00e9\" ,\"\"", "error": "line 7: a text follows a closing quote (a quote in a field is written twice)"}
-{"text": "\u00e9\ufeff1,\"b", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 1: a quote is opened and never closed"}
-{"text": "\"bx y\u00e9\r \u00e9b\"1", "error": "line 1: a text follows a closing quote (a quote in a field is written twice)"}
-{"text": "a;b\na\u00e9\u00e9b;a \n\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": "a\u00e9\u00e9b"}]}
-{"text": ",\n\"a1a\r\n\", a\n\n;,\n,\"\"\n\";,\", a \n", "error": "line 1: the column `` comes twice"}
-{"text": "a;c\r\n;\r\n;\r\n;\"a \u00e9\"\"\"\r\n\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": ""}, {"a": ""}, {"a": ""}]}
-{"text": "b\ta\tx y\r\n\t\"\r\n\"\t\"\"\r\n\r\n, ;;\t\"\t\"\"\nb,\" \r\n\u00e9\t\t\"\"\r\n\t\u00e9\t", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 5: a text follows a closing quote (a quote in a field is written twice)"}
-{"text": "b\tb\n\"1\"\t\n\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: the column `b` comes twice"}
-{"text": "x y,b\n\u00e9;1,\"\"", "value": [{"b": "", "x y": "\u00e9;1"}]}
-{"text": "c\ta\tb\n\n \"\t\"\"\"\r\n\"\t b\"b\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": "\"\r\n", "b": " b\"b"}]}
-{"text": "a\tb\t\u00e9\r\n\"\r\na\"\"\r\n\"\t,\"a\t;;\r\n; \t\t", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": "\r\na\"\r\n", "b": ",\"a"}, {"a": "; ", "b": ""}]}
-{"text": "c\ta\tb\r\n\"\"\t\",a; \"\t\"b,\"\r\n\", \r\n\t\"\t\t\"\n1\u00e9 \"\r\n\r\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": ",a; ", "b": "b,"}, {"a": "", "b": "\n1\u00e9 "}]}
-{"text": "a\ta", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: there is no column `b`: the first line has `a`, `a`"}
-{"text": "x y,b\r\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "x y", "c1": "b"}]}
-{"text": "x y,a\r\n1;,\",\"\r\n\r\n", "value": [{"a": ",", "x y": "1;"}]}
-{"text": "b,\u00e9\r\n\r\n,\"\"\r\n,\r\n,\"\r\n\"\r\n ;b,\",\"\" \r\n", "error": "line 7: a quote is opened and never closed"}
-{"text": "a;b\r\n  ;\r\n\"\";\r\n\"\";,;;;", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 4 has 5 fields, and line 1 has 2"}
-{"text": "\u00e9,c\n,\n\nb1,1a", "value": [{"c": "", "\u00e9": ""}, {"c": "1a", "\u00e9": "b1"}]}
-{"text": "a;c\n\"\u00e9\u00e9\";", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": "\u00e9\u00e9"}]}
-{"text": "b\tb\t\u00e9\r\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: the column `b` comes twice"}
-{"text": "\ufeffa;a;a\r\n\"b\";\"\",\"a\n\"", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: the column `a` comes twice"}
-{"text": "\ufeff;c\n\n,;\n\"\";\n;\";,\"\"1\"\n\"1;\";\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: there is no column `a`: the first line has ``, `c`"}
-{"text": "b,a\r\n\r\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "b", "c1": "a"}]}
-{"text": "\u00e9;b\r\n\u00e9\";\"\"\r\n\"b\";1\r\n\"\r\nbb \";;\"\n\nbb\";", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: there is no column `a`: the first line has `\u00e9`, `b`"}
-{"text": "x y,c,x y\n,\"\",\"b;,\u00e9\"x\n\"\",,1b\n,,\"\u00e9\"\n\n", "error": "line 1: the column `x y` comes twice"}
-{"text": "\r\t\ufeff\r|\t\"x yb", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: a quote is opened and never closed"}
-{"text": "c,a,a\n1,\"\",\"\" \n\"a\",,\n,,\"\"\n\" ,\"\",\",\"", "error": "line 1: the column `a` comes twice"}
-{"text": "a;b\r\n;\u00e9 b;\";\u00e9\n;\";\r\n\"\";", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 2 has 4 fields, and line 1 has 2"}
-{"text": "a\tb\t\r\n\"\"\t1;\t\"\"\r\n\"\"\t\"a;\"\t\r\n\" ;\"\t\"\"\t\r\n\r\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": "", "b": "1;"}, {"a": "", "b": "a;"}, {"a": " ;", "b": ""}]}
-{"text": "\"\u00e9\ufeff\n a;\n\u00e9\ufeff\t", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: a quote is opened and never closed"}
-{"text": "\u00e9;a;a\r\n;\"\"\"\r\n\";\"\"\r\n\"\"x;1b\u00e9;\r\n;\"\";\"\"\r\n\"a;\" \";\"\"\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: the column `a` comes twice"}
-{"text": "\u00e9,\u00e9\r\n\"\",\r\n\"\",\"\"\r\n\"\"\";\",;a\r\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "\u00e9", "c1": "\u00e9"}, {"c0": "", "c1": ""}, {"c0": "", "c1": ""}, {"c0": "\";", "c1": ";a"}]}
-{"text": "b,\u00e9\r\n\"\",\"\"\r\n\"  \u00e9\n\",\r\n;,\"b\u00e9\"\r\n", "value": [{"b": "", "\u00e9": ""}, {"b": "  \u00e9\n", "\u00e9": ""}, {"b": ";", "\u00e9": "b\u00e9"}]}
-{"text": ",b\n\"\",\"\naba\"b\n\"\",1ba\n\"\r\n1\"\",\",\"\"\n\"\",\u00e9", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 2: a text follows a closing quote (a quote in a field is written twice)"}
-{"text": "b,c,\u00e9\n\"\n", "error": "line 2: a quote is opened and never closed"}
-{"text": "\u00e9,x y\r\n\"\",\u00e9", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "\u00e9", "c1": "x y"}, {"c0": "", "c1": "\u00e9"}]}
-{"text": "b\tx y\ta\n\"\u00e9\u00e9\" \t\"\n\"\"\"\t\n\"\"\t\" a\t\u00e9\"\t\"\t\"\n\n\"b\"\t\u00e9\"\"\t;b", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 2: a text follows a closing quote (a quote in a field is written twice)"}
-{"text": "x y,a,b\n,\t\",\"\u00e9a1\r\n\"\n\"aa\",,\n1,,\"\"\n,,1", "value": [{"a": "\t\"", "b": "\u00e9a1\r\n", "x y": ""}, {"a": "", "b": "", "x y": "aa"}, {"a": "", "b": "", "x y": "1"}, {"a": "", "b": "1", "x y": ""}]}
-{"text": ",\t\"\u00e9\n1 1 \t,", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: a quote is opened and never closed"}
-{"text": "\t \n\"x y", "error": "the first line is one column, `\\t `: read_csv(text, {\u2026}, {separator: \"\\t\"})"}
-{"text": " 1;|\n b\n\t", "error": "the first line is one column, ` 1;|`: read_csv(text, {\u2026}, {separator: \";\"})"}
-{"text": " ", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: there is no column `b`: the first line has ` `"}
-{"text": "\n\"x yx y\t\n\r,; ", "error": "line 2: a quote is opened and never closed"}
-{"text": "\"\t||", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: a quote is opened and never closed"}
-{"text": "b\tb\tx y\r\n\r\n;\u00e9\t\"\u00e9,\"\t\"\" \r\n\r\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: the column `b` comes twice"}
-{"text": "a;\u00e9\n\n;\"\"", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": ""}]}
-{"text": "\u00e9,b,a\r\n,\"a;\",\r\n\"\",\"\",;\r\n\r\n", "value": [{"a": "", "b": "a;", "\u00e9": ""}, {"a": ";", "b": "", "\u00e9": ""}]}
-{"text": ";a;\u00e9\r\n;\";\"\"\r\n\"\n aa\";a\u00e91;\"\"\r\n\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 2 has 2 fields, and line 1 has 3"}
-{"text": "a;a", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: the column `a` comes twice"}
-{"text": "x y,c\r\n\"\",b\r\n\"\",b\r\n,\r\n\u00e9\",\" 1\"\r\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "x y", "c1": "c"}, {"c0": "", "c1": "b"}, {"c0": "", "c1": "b"}, {"c0": "", "c1": ""}, {"c0": "\u00e9\"", "c1": " 1"}]}
-{"text": "x y;a;b\r\n\"\";\"\";1,\r\n\r\n;;\r\n\r\n\"1\";\",,a\n\";\"1\"\r\n;; \r\n\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": ""}, {"a": ""}, {"a": ",,a\n"}, {"a": ""}]}
-{"text": "b\ta\r\n\t\"b\"\r\n\t1\"\r\n\"\"\t;a\u00e9b", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": "b", "b": ""}, {"a": "1\"", "b": ""}, {"a": ";a\u00e9b", "b": ""}]}
-{"text": "\u00e9\tb\ta\n\"\"\tb \t\"\"", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": "", "b": "b "}]}
-{"text": "\ufeffa;\n\n\"\";1b\n\n\"\"; \n\"\r\n\"\"1\n\";\"\"\"a\"\n\"\"\"\"\"\";\n\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": ""}, {"a": ""}, {"a": "\r\n\"1\n"}, {"a": "\"\""}]}
-{"text": "\nba\",a\"1|1\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "ba\"", "c1": "a\"1|1"}]}
-{"text": "b\r\"|,x y,\u00e9\"\"", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 1 has 3 fields, and the model has 2 columns"}
-{"text": "x y;a;b\r\n\u00e91;\"\";\r\n\" b\";\"\r\n \"x;\r\n;\"\"\"\";\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 3: a text follows a closing quote (a quote in a field is written twice)"}
-{"text": "\ufeff ,bb\r1\n;b,\"", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 2: a quote is opened and never closed"}
+{"text": "x y\tx 1y\nbb;a\t\";\"\n\"\"\t\"\"\n\"\t\n\"\"\t\"a\"\t\t\"1aaa\"\n\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: there is no column `b`: the first line has `x y`, `x 1y`"}
+{"text": "x y,\n\u00e9 ,\", ;\u00e9\"\n\",\u00e9\",\n\"\",\n", "value": [{"": ", ;\u00e9", "x y": "\u00e9 "}, {"": "", "x y": ",\u00e9"}, {"": "", "x y": ""}]}
+{"text": "a,\n1 ,;\n\"\n,ba\",\"a;1,\"\n\n", "value": [{"": ";", "a": "1 "}, {"": "a;1,", "a": "\n,ba"}]}
+{"text": "\" ", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: a quote is opened and never closed"}
+{"text": "\u00e9,b,c", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 1 has 3 fields, and the model has 2 columns"}
+{"text": "c;c;\u00e9\r\n\r\n\u00e9;  ,;\"\na;\r\n\"\r\n1;\"\";\r\n\";b ;\";;", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: there is no column `a`: the first line has `c`, `c`, `\u00e9`"}
+{"text": "a\tb\r\n;\"1 \t \"a\r\n\",1\"\t\"\"\r\n\r\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": ";\"1 ", "b": " \"a"}, {"a": ",1", "b": ""}]}
+{"text": "a\tx y\tb\r\n\r\n\r\n,\u00e9\"\tbb,b\t\t1 \r\n\"a\t\ta\"\t\t \r\n\t\t\"b\r\n\"\r\n\r\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 4 has 4 fields, and line 1 has 3"}
+{"text": "a|\t\" \"\"1,\n|a", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: a quote is opened and never closed"}
+{"text": "\"", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: a quote is opened and never closed"}
+{"text": "\rb\ufeff\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 1: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
+{"text": "a,c\n, \n,; \n\" ,,\" ,\",\", \"\n\u00e9,\n\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 4: a text follows a closing quote (a quote in a field is written twice)"}
+{"text": "\u00e9,a,a\n\n\"\",,\"\"\n\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 1 has 3 fields, and the model has 2 columns"}
+{"text": "a\n\"\n\n\n\"b\"\" \u00e9\";\n\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 2: a text follows a closing quote (a quote in a field is written twice)"}
 {"text": "\u00e9;a\r\n;a\r\n;\"\"\r\n\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": "a"}, {"a": ""}]}
-{"text": "b\t\u00e9\ta\r\n\t;;\t\r\n\r\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": "", "b": ""}]}
-{"text": "b\ta\t\u00e9,\r\n\r\n\t\t\"\tb ;\"\r\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": "", "b": ""}]}
-{"text": ",c\r\n,\"\"\r\n\"\",\"\"\r\n\"\",", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "", "c1": "c"}, {"c0": "", "c1": ""}, {"c0": "", "c1": ""}, {"c0": "", "c1": ""}]}
-{"text": "a;c\n\nb1\u00e9b;\"\"\n\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": "b1\u00e9b"}]}
-{"text": "c,b\n\"b,\" ;\"\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 2: a text follows a closing quote (a quote in a field is written twice)"}
-{"text": "b,c,\u00e9\n\"1\r\n\",11\",\n", "value": [{"b": "1\r\n", "c": "11\"", "\u00e9": ""}]}
-{"text": "b;a\n\"\";,\n\n1;\"b \r\n,\"\n\"\";\"\r\n\"\n\";\";b\n\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": ","}, {"a": "b \r\n,"}, {"a": "\r\n"}, {"a": "b"}]}
-{"text": "c\tb\tx y\n\"\n,\r\n,\"\t\"b1 \t\"\t\";\"\n\n\t\"\"\t\"\"\n\t\t\"\r\n;\"\t\n\"a\"\"\"\t\t", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: there is no column `a`: the first line has `c`, `b`, `x y`"}
-{"text": "b\r\n1\r\n\"\"x\r\n\"1\"\r\n\r\n\r\n", "error": "line 3: a text follows a closing quote (a quote in a field is written twice)"}
-{"text": "\t,\u00e9x y\r\u00e91b\"", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: there is no column `a`: the first line has `\\t,\u00e9x y\\r\u00e91b\\\"`"}
+{"text": "\"a\t1", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 1: a quote is opened and never closed"}
+{"text": "x y\tb\tb\n \t\"\"\t\"\"\n\u00e9\t\"\r\n\u00e9\"\t\" \r\n\t\u00e9\"x\n\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: the column `b` comes twice"}
+{"text": ";c;a\n\"\";\n\";\",;b \";,", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 2 has 2 fields, and line 1 has 3"}
+{"text": "\u00e9,c", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "\u00e9", "c1": "c"}]}
+{"text": "\u00e9\n ", "value": [{"\u00e9": " "}]}
+{"text": "c,a\n\",b\",\n\n\"b;1 \",a\n\n\"\",\"\"\n\"\"\n", "error": "line 7 has 1 field, and line 1 has 2"}
+{"text": " ,;\t;\nx y\ufeff,b\"\"", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": " ", "c1": ";\t;"}, {"c0": "x y\ufeff", "c1": "b\"\""}]}
+{"text": "\u00e9,x y\n\n ,\"\n\n\"\r\n\r\n\",\"\"\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 7: a quote is opened and never closed"}
 {"text": "x y\ta\tb\r\n1,\t; \t\r\n\t\"aa\"\",\"\t\r\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": "; ", "b": ""}, {"a": "aa\",", "b": ""}]}
-{"text": "a;b\r\n;\"a a,\"\r\n;\";\u00e9\";;\r\n\"\r\n,\";\"\";\"a;1\n\"\r\n\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 3 has 4 fields, and line 1 has 2"}
-{"text": "a\t\u00e9\n\"\"\t;ba \n\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: there is no column `b`: the first line has `a`, `\u00e9`"}
-{"text": "c\tb\ta\r\n\"\"\t\", \r\n\u00e9\"\ta\r\n \t \t\",\"", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": "a", "b": ", \r\n\u00e9"}, {"a": ",", "b": " "}]}
-{"text": "a\r\n\u00e9\u00e91\r\n\r\n\"a1a,\"\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": "\u00e9\u00e91"}, {"a": "a1a,"}]}
-{"text": "x y\r\n\";\"\r\n;b\r\n\"\"\r\n\r\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: there is no column `b`: the first line has `x y`"}
-{"text": "\ufeffa;b\r\n\"a\u00e9a;\";1\" \r\n;\r\n\"b1\"x;", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 4: a text follows a closing quote (a quote in a field is written twice)"}
-{"text": "\u00e9;a\n\"\"\"\";\";\"\n\",;\";\n;\n;,\n\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": ";"}, {"a": ""}, {"a": ""}, {"a": ","}]}
-{"text": "c,b\r\n\r\n;,\"\u00e9\n\"\r\n,\u00e9\r\n\r\n\"\" ,", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 7: a text follows a closing quote (a quote in a field is written twice)"}
-{"text": "c,\r\n\u00e9,\r\n ,\"b\r\n\",\",\"b\u00e9\"", "error": "line 3: a text follows a closing quote (a quote in a field is written twice)"}
-{"text": "a;a;x y\n\"\u00e9\n\";1\"", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: the column `a` comes twice"}
-{"text": "b\t\ta\nb \";\t;\t,aa\r\n\"\r\n\n,1\"\t\"\"\t\n\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": ",aa", "b": "b \";"}, {"a": "", "b": "\r\n\n,1"}]}
-{"text": "b\tb\t\u00e9\r\n;b\u00e9\t\"ba\"\t\"\"\r\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: the column `b` comes twice"}
-{"text": "x y,a\n\",\"\"\n,1\n\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 2: a quote is opened and never closed"}
-{"text": "a\tb\nb;\n,\u00e9\t\"\"  a\" ", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 2 has 1 field, and line 1 has 2"}
-{"text": "b,\n\"a\"\"\n\n\n,\n\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 2: a quote is opened and never closed"}
-{"text": "\u00e9,x y\n\"a\"\",1\"\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 2 has 1 field, and the model has 2 columns"}
-{"text": "\u00e9;a;c\r\n\"\";\"b;b\r\n;\"\";\"\u00e9\r\nbab1;;\"\"\r\n1;\"\r\n\"\"\";\";1;,\"\r\n\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 2: a text follows a closing quote (a quote in a field is written twice)"}
-{"text": "\u00e9,,x y\r\n\"a\r\n\", \",\",\"\r\n1\u00e9,\"\",\r\n,bab,\"  \n\"\"\"\r\n\"\u00e9\u00e9\r\n1\"x, ,", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 1 has 3 fields, and the model has 2 columns"}
-{"text": ",b\r\n\"a ,\r\n\"\r\n;\u00e9;\",", "error": "line 2 has 1 field, and line 1 has 2"}
-{"text": "\"\rx y;1\ufeff", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: a quote is opened and never closed"}
-{"text": "x y \"a\t ", "error": "the first line is one column, `x y \\\"a\\t `: read_csv(text, {\u2026}, {separator: \"\\t\"})"}
-{"text": "a,\n,b\"\n,\n", "value": [{"": "b\"", "a": ""}, {"": "", "a": ""}]}
-{"text": "a\tb\t\r\n1b\t\"b\"\t\"\r\n\"\" ,\"\r\n, ;\t\"\"\tab", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": "1b", "b": "b"}, {"a": ", ;", "b": ""}]}
-{"text": "\u00e9\r\n\",\u00e91\n\"\r\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 1 has 1 field, and the model has 2 columns"}
-{"text": "a;\u00e9\n; \n;1\n\";\"\"\n\n ;\";\"\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 6: a quote is opened and never closed"}
-{"text": "\u00e9,a,c\n 1 ,,\"\r\n \"\n\n\n", "value": [{"a": "", "c": "\r\n ", "\u00e9": " 1 "}]}
-{"text": "\n\"\ufeff1|\n\" ", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 2: a text follows a closing quote (a quote in a field is written twice)"}
-{"text": "a\tc\tb\n\"\t;b1\"\t\";\"\t;\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": "\t;b1", "b": ";"}]}
-{"text": "\n\n\"\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 3: a quote is opened and never closed"}
-{"text": "a\t\tb\n;\t\t\"\"\n\"\t\"\t\u00e9\t\"\"\"\"\"\"\n\"\u00e9\r\n\n\"\"\"\t\t\r\n1\n\"\na,a\"\t\"\"\"a\"\t,1\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 7 has 1 field, and line 1 has 3"}
-{"text": "b,x y,b\r\n,,\u00e91\"\"\r\n\r\n", "error": "line 1: the column `b` comes twice"}
-{"text": "a,", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "a", "c1": ""}]}
-{"text": "a,b\n,\"a\n\"", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "a", "c1": "b"}, {"c0": "", "c1": "a\n"}]}
-{"text": "\ta\tb\n\" \"\t\" \t\"\"\n\t\ta\"\",\n\"\t\tb,\"\tb\u00e9\tb\n\t\t\"\u00e9b\" \n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 2 has 6 fields, and line 1 has 3"}
-{"text": "a,,x y\n;\",,,;b\n,;a,1b;", "error": "line 2 has 4 fields, and line 1 has 3"}
-{"text": "| |,b;\t\u00e9", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "| |", "c1": "b;\t\u00e9"}]}
-{"text": "\u00e9,c\r\n\",\"a\r\n \u00e9\"\r\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 2: a text follows a closing quote (a quote in a field is written twice)"}
-{"text": "\ufeffa;\r\n\"\n\";\"1;\"\r\n\"\";\"\"\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": "\n"}, {"a": ""}]}
-{"text": "x y;a\r\n;\r\na,;\"\"\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": ""}, {"a": ""}]}
-{"text": "x y,\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "x y", "c1": ""}]}
-{"text": "c\ta\tb\r\n\"\"\tb,\u00e9\t\"\n;a;\"\r\n\t\"\t\u00e9,\n\"\t\r\n\"\n\"\r\n1\u00e9\t ; ,\t\"\"", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 6 has 1 field, and line 1 has 3"}
-{"text": "a,,x y\r\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 1 has 3 fields, and the model has 2 columns"}
-{"text": "\u00e9,a\n\"\u00e9 \", a\n;,", "value": [{"a": " a", "\u00e9": "\u00e9 "}, {"a": "", "\u00e9": ";"}]}
-{"text": "a\t\tb\r\n\t\"\"\t\"\" \r\n\"\n \"\t\"\t\"\n\n;,\"\r\n\"\t\"\"\"\t\r\n\"\u00e9\t\"\t1 \t\"\"", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 2: a text follows a closing quote (a quote in a field is written twice)"}
+{"text": "\r\n\"b\n\"|,a\r\n\"b\"\r\n\"\",b\r\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 2: a text follows a closing quote (a quote in a field is written twice)"}
+{"text": " a \r,\"aa\n\ra", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 1: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
+{"text": "1;\t,b\u00e9\n\r;a ", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 2: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
+{"text": "b,a\n,aa\n\"\",\u00e9;", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "b", "c1": "a"}, {"c0": "", "c1": "aa"}, {"c0": "", "c1": "\u00e9;"}]}
+{"text": "c,a\r\r\n", "error": "line 1: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
+{"text": "a\tb\r\n \t", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": " ", "b": ""}]}
+{"text": "b\ta\n1b\u00e9\t \"\u00e9\n\"\"\t", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": " \"\u00e9", "b": "1b\u00e9"}, {"a": "", "b": ""}]}
+{"text": "\u00e9\ta\tb\r\n\r\n\u00e9\n\t\"\"\t\r\n\r\n  \t\" \"\t\r\n\ta\t\"\"\r\n\r\n\"\"\t\"bb \n\t\"x\t;\r\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 3 has 1 field, and line 1 has 3"}
+{"text": "\"\u00e9\ufeff\n a;\n\u00e9\ufeff\t", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: a quote is opened and never closed"}
+{"text": "|x y |x yb , ", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "|x y |x yb ", "c1": " "}]}
+{"text": "\t\u00e9\t\t;\u00e9| 1\"", "error": "the first line is one column, `\\t\u00e9\\t\\t;\u00e9| 1\\\"`: read_csv(text, {\u2026}, {separator: \";\"})"}
+{"text": "c,x y,b\r\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 1 has 3 fields, and the model has 2 columns"}
+{"text": "\ufeffa;c\r\n\"1;\r\na\";\r\n\r\n\"\";\"; \"\" \"\r\n;\u00e9ab\r\n;\"\u00e91\r\n\u00e9\"\r\n\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": "1;\r\na"}, {"a": ""}, {"a": ""}, {"a": ""}]}
+{"text": "\u00e9;a;\u00e9\r\n\u00e9,;\r\n;\u00e9; \"\"\r\n\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 2 has 2 fields, and line 1 has 3"}
+{"text": "\r,\n\na \t\"\rx y|", "error": "line 1: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
+{"text": "\"a1", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 1: a quote is opened and never closed"}
+{"text": "a;x y;\r\n\" \r\n\r\n\n\";;\"a;\"", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": " \r\n\r\n\n"}]}
+{"text": "\ufeffa\r\"\"\na;\n\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
+{"text": "x y;c;a\nb;;\"\"\n\"\";\u00e9;\"\" \n\"\";\u00e9;\"\"\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 3: a text follows a closing quote (a quote in a field is written twice)"}
+{"text": "x y,,c\n\",\",,\"\nb,,\"a\"\n\n\",\";b\",\"\"\n\n", "error": "line 2: a text follows a closing quote (a quote in a field is written twice)"}
+{"text": "\rb;c;a\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
+{"text": "a\tb\tb\n\"\n\"\t\"\"\t\"1\"\n\t\"\u00e9\r\na\"\"\"\t\"a,\"\n\"\t\"\"\tabb\n\"\t\t,a\n\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: the column `b` comes twice"}
+{"text": "|x y", "error": "the first line is one column, `|x y`: read_csv(text, {\u2026}, {separator: \"|\"})"}
+{"text": "x y,\" ", "error": "line 1: a quote is opened and never closed"}
+{"text": "b\ta\n\n\"\"\t\"\u00e9\"\n\"\r\n\"\t; \"\na  \t", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": "\u00e9", "b": ""}, {"a": "; \"", "b": "\r\n"}, {"a": "", "b": "a  "}]}
+{"text": "c,b\n\"\",\"\"b1\n\"\n\" ,\"\u00e9\"\n\"b\u00e9 ;\",\"\"\n\n1\u00e9\u00e9,", "error": "line 2: a text follows a closing quote (a quote in a field is written twice)"}
+{"text": "b,c\n\ufeff1b,1\",  ,b\n", "error": "line 2 has 4 fields, and line 1 has 2"}
 {"text": "\"", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: a quote is opened and never closed"}
-{"text": "\u00e9\"\"b|x y|\t\"", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: a quote is opened and never closed"}
-{"text": "a,\u00e9\r\naa\"a,\"\"\r\nba,1b\r\n\"\r\n\",\u00e9\r\n\r\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "a", "c1": "\u00e9"}, {"c0": "aa\"a", "c1": ""}, {"c0": "ba", "c1": "1b"}, {"c0": "\r\n", "c1": "\u00e9"}]}
-{"text": "\ufeffb,a\r\nb,;a\",\r\n\r\n", "error": "line 2 has 3 fields, and line 1 has 2"}
-{"text": "b\n\";;\na\" \n\"1;;;1\u00e9\n\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: there is no column `a`: the first line has `b`"}
-{"text": "a\tb\n\tb,\n;\u00e9\t\"\"\t\"\"\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 3 has 3 fields, and line 1 has 2"}
-{"text": ",a,a\n\"b\u00e9\",;;\u00e9;,\n\"1\"1,\",\"\"\",\",;\"", "error": "line 1: the column `a` comes twice"}
-{"text": "c,b\r\n \n", "error": "line 2 has 1 field, and line 1 has 2"}
-{"text": "c;a\r\n\u00e9\u00e91; \r\n\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": " "}]}
-{"text": "a\t\tb\na\"\t\t\n\"\n\"\t\"\"\t \n b,\t\"\n\n;,\"\t\" \"\u00e9\n\"x\n\"\"\t\t1", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 5: a text follows a closing quote (a quote in a field is written twice)"}
-{"text": ",a\n; ,\n\",\"\"\n\"1a\",\"\n\"b,,,\",\"\r\n\"", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 3: a text follows a closing quote (a quote in a field is written twice)"}
-{"text": "b,\u00e9\n1,\"\"", "value": [{"b": "1", "\u00e9": ""}]}
-{"text": ";a\n;\r\n,\n\", \";\n\" ,\";\"\"", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 3 has 1 field, and line 1 has 2"}
-{"text": "b\ta\t\u00e9\r\n\"\"\t \"\t\"\t\"\"\"\r\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": " \"", "b": ""}]}
-{"text": "cx y,\u00e9,x y\n,b,\"\u00e9\"\n", "value": [{"cx y": "", "x y": "\u00e9", "\u00e9": "b"}]}
-{"text": "a,\n\u00e9\u00e9a\",\"\n \r\n,\"\n\"\",\n\",,\",\";\"\n\n,b  ;\n\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "a", "c1": ""}, {"c0": "\u00e9\u00e9a\"", "c1": "\n \r\n,"}, {"c0": "", "c1": ""}, {"c0": ",,", "c1": ";"}, {"c0": "", "c1": "b  ;"}]}
-{"text": "b;a;a\n\n;\"\";\n\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: the column `a` comes twice"}
-{"text": "c\tb\tb\r\n\";\t\"\t\t\" \n\"\r\n1\t\ta\r\n\"\"\t\",ba\n\"\t1;b1\r\n \ta\u00e9\t\r\n\r\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: the column `b` comes twice"}
-{"text": "b\n\"1\"\n\"b\n", "error": "line 3: a quote is opened and never closed"}
-{"text": "\ufeff\ta1\r\t", "error": "the first line is one column, `\\ta1\\r\\t`: read_csv(text, {\u2026}, {separator: \"\\t\"})"}
-{"text": "\ufeffb,c\n\"a,\",\n\na\"\n\"\",\n,11a1", "error": "line 4 has 1 field, and line 1 has 2"}
+{"text": ",\ufeffa,,x y\n\"\",,1b\n", "error": "line 1: the column `` comes twice"}
+{"text": "a;a;\r\n;;\u00e9\r\n,;a1;\"\"\"\"\r\n\"\";\"\";\"\r\n\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: the column `a` comes twice"}
+{"text": "\u00e9\r\n\u00e9\r\n\r\n", "value": [{"\u00e9": "\u00e9"}]}
+{"text": "a,c\n\"\",\n,\n\n", "value": [{"a": "", "c": ""}, {"a": "", "c": ""}]}
+{"text": "\ufeffc,a,x y\r\n\"\"x,b\",\r\n\"\",\" \n\",\",\"\"\u00e9b\"\r\n\r\n", "error": "line 2: a text follows a closing quote (a quote in a field is written twice)"}
+{"text": "\ufeff;a\r\n ;b\u00e9ab\r\n\"\r\n\u00e9\";b \r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": "b\u00e9ab"}, {"a": "b "}]}
+{"text": "\u00e9,\n\",\n,\"\"\n\",\",\",\"\n", "error": "line 4: a quote is opened and never closed"}
+{"text": "x y,c,b\n\"\n;\",,b;\u00e9b\n,\"\",\"\"\n", "value": [{"b": "b;\u00e9b", "c": "", "x y": "\n;"}, {"b": "", "c": "", "x y": ""}]}
+{"text": "1,,\"aa\ufeff| \"\", ", "error": "line 1: a quote is opened and never closed"}
+{"text": "x y", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: there is no column `a`: the first line has `x y`"}
+{"text": "a;\u00e9\r\n\"\u00e9\n \n\";\r\n\n ;a\r\nb;,\"1", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": "\u00e9\n \n"}, {"a": " "}, {"a": "b"}]}
+{"text": "c,\u00e9\n\",\"\",\u00e9,b\n\n1,,\na 1,", "error": "line 2: a quote is opened and never closed"}
+{"text": " \u00e9\t", "error": "the first line is one column, ` \u00e9\\t`: read_csv(text, {\u2026}, {separator: \"\\t\"})"}
+{"text": ";|,\";\n\"\r", "error": "line 2: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
+{"text": "|| ;\r;\r\"\"", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
+{"text": "\t\u00e9\ta\r\n\r\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: there is no column `b`: the first line has ``, `\u00e9`, `a`"}
+{"text": "\ufeffa\tb\n\"\r\n\"1\u00e9\r\n\"\t\",1\"\nb1,\t\"b\"\n\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 2: a text follows a closing quote (a quote in a field is written twice)"}
+{"text": ",\rb\t\ufeff\nx y ", "error": "line 1: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
+{"text": ",c\n\"\r\nbb\r\n\",\n\"\",\"\"", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "", "c1": "c"}, {"c0": "\r\nbb\r\n", "c1": ""}, {"c0": "", "c1": ""}]}
+{"text": "\u00e9\tb\ta\n\"\"\t\ta\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": "a", "b": ""}]}
+{"text": "c,c\r\n,\"b\"\"\r\n\r\n\"\r\n,\r\n\"\r\n\",\"\"\r\n,", "error": "line 1: the column `c` comes twice"}
+{"text": "\u00e9,x y\n\" ,\"\"\n\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 2: a quote is opened and never closed"}
+{"text": "c,a,a\n1,\"\",\"\" \n\"a\",,\n,,\"\"\n\" ,\"\",\",\"", "error": "line 1: the column `a` comes twice"}
+{"text": "\n\"", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 2: a quote is opened and never closed"}
+{"text": "x y,b\r\n\"\",\"\r\n \"x\r\n\u00e9b,\",\"x\r\n\"a\",a\r\n\";ab \",b\u00e9\r\n\r\n", "error": "line 2: a text follows a closing quote (a quote in a field is written twice)"}
+{"text": ",c,b\r\n\"\",,\r\nb\",\"\r\n\u00e9\",\"\"\r\n", "value": [{"": "", "b": "", "c": ""}, {"": "b\"", "b": "", "c": "\r\n\u00e9"}]}
+{"text": "a\tb\tx y\r\n\t\"\"\tb\r\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": "", "b": ""}]}
+{"text": "\ufeffx y,;\u00e9,b\r\n\"\",;\u00e9,\"\"\r\n", "value": [{";\u00e9": ";\u00e9", "b": "", "x y": ""}]}
+{"text": "b;a\n\"\";\n\"a\"\";;\";\",\"\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": ""}, {"a": ","}]}
+{"text": "b\ta\t\u00e9\n\"\"\t\t\n\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": "", "b": ""}]}
+{"text": "\n\"\n\";,\"\"b\"\n\"\u00e9\u00e9\"\n\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 2: a text follows a closing quote (a quote in a field is written twice)"}
+{"text": "c\tb\tx y\n\"\n,\r\n,\"\t\"b1 \t\"\t\";\"\n\n\t\"\"\t\"\"\n\t\t\"\r\n;\"\t\n\"a\"\"\"\t\t", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: there is no column `a`: the first line has `c`, `b`, `x y`"}
+{"text": "a\t\tb\n;\t\t\"\"\n\"\t\"\t\u00e9\t\"\"\"\"\"\"\n\"\u00e9\r\n\n\"\"\"\t\t\r\n1\n\"\na,a\"\t\"\"\"a\"\t,1\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 7 has 1 field, and line 1 has 3"}
+{"text": " \r1  ", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 1: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
+{"text": "x y;a\n\"\nb\"\";\";,;,;\n;,\n\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 2 has 4 fields, and line 1 has 2"}
+{"text": "\u00e9,x y,c\n\"\",\"1,\"\"\n,, \n\n\n\n,,", "error": "line 2: a quote is opened and never closed"}
+{"text": "a;a\r\n\"\";\"\r\n1\"\r\n\"\";\"a\r\n1 \"1;\"b\"x", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: the column `a` comes twice"}
+{"text": "x y;;a\n1  ;\"\"\" \";\"\"\n\";,;b\";a,;\",\"\n\u00e9;;\"\"\n;;1\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": ""}, {"a": ","}, {"a": ""}, {"a": "1"}]}
+{"text": "x y,b\r\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "x y", "c1": "b"}]}
+{"text": "a;a;\u00e9\n\n\"\";;\"\"\na;;\",\"\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: the column `a` comes twice"}
+{"text": "x y,\r\n;b,;\r\n;,\"\u00e9 \"\r\n1,\r\n", "value": [{"": ";", "x y": ";b"}, {"": "\u00e9 ", "x y": ";"}, {"": "", "x y": "1"}]}
+{"text": ",", "error": "line 1: the column `` comes twice"}
+{"text": "a\u00e9b\ufeff \r,,x y", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
+{"text": ";;\"\n\n\u00e9x y1\n\ufeff\t\ufeff\"", "error": "the first line is one column, `;;\\\"`: read_csv(text, {\u2026}, {separator: \";\"})"}
+{"text": "\ufeff,x y\n\"ba\",;1\n\"\",\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "", "c1": "x y"}, {"c0": "ba", "c1": ";1"}, {"c0": "", "c1": ""}]}
+{"text": "\ufeffa,|\n,\"\",b,\"\"\n,\n", "error": "line 2 has 4 fields, and line 1 has 2"}
+{"text": "b\tb\tb\r\n\"b,\"\t;;\u00e9\t\r\n\"\"\t\"\r\n\u00e9a\n\"\t;bb\r\n\"\"\t\t\"\"\r\n\" \tb \t\"\r\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: the column `b` comes twice"}
+{"text": "b,b\r\n,\r\n\",,\"\"\r\n\r\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 3: a quote is opened and never closed"}
+{"text": "c;\u00e9\r\n\"b\"\"\";\r\n\r\n;1;\"\"\r\n\"\r\n\";\";\"\r\n\r\n\"\"\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: there is no column `a`: the first line has `c`, `\u00e9`"}
+{"text": "a\tb\ta\n\"\u00e9\"\t\"\"\t\"1\"\"\"\n\ta\t\"\"\u00e9", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: the column `a` comes twice"}
+{"text": "a;b\n\"\";\"\n;\"\n\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": ""}]}
+{"text": "b\"\rb\ufeff\ufeff\"\"", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 1: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
+{"text": "\"\r\tbx y|x y x y\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: a quote is opened and never closed"}
+{"text": "a;\u00e9;x y\r\na;;\u00e91", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": "a"}]}
+{"text": "b;a\n\" ;;\r\n\";\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": ""}]}
+{"text": "\ufeffa;b;\r\n\"\"\r\n ,a\";;\"1\"\r\n\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 2 has 1 field, and line 1 has 3"}
+{"text": "\u00e9,c\r\n\",\"a\r\n \u00e9\"\r\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 2: a text follows a closing quote (a quote in a field is written twice)"}
+{"text": "\u00e9\ta\tb\r\n\t;\t\"\r\nb\"\r\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": ";", "b": "\r\nb"}]}
+{"text": "\ufeffa;a;a\r\n\"b\";\"\",\"a\n\"", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: the column `a` comes twice"}
+{"text": "b\tb\nb\u00e9\t\" \"", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: the column `b` comes twice"}
+{"text": "\ufeff;x y;a\r\n\r\n\r\n\"\";;;\"\" \r\n;\"\"\",aa\";\";\"\r\n\"ba;;\";\"b  ;\";\",\"\r\n\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 4: a text follows a closing quote (a quote in a field is written twice)"}
+{"text": "a,x y", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "a", "c1": "x y"}]}
+{"text": "\ufeffa\r\nba\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": "ba"}]}
+{"text": "a\tc\tb\n\na;\n;\t;\t\u00e9\"\n\t\"\"\t\"\"\n\t\"\"\t \n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 3 has 1 field, and line 1 has 3"}
+{"text": "\n, \ufeffx y\"", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "", "c1": " \ufeffx y\""}]}
+{"text": "x y,\nb1a,\n\n", "value": [{"": "", "x y": "b1a"}]}
+{"text": "a\r\ufeff;\r|\"\"|", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
+{"text": "a\r\n\r\n\r\n\"b1\",\"\"\r\n", "error": "line 4 has 2 fields, and line 1 has 1"}
+{"text": "a,\r\n,;b\u00e9\r\n", "value": [{"": ";b\u00e9", "a": ""}]}
+{"text": "a;b;a\n1;\u00e9,;\"1,\"\n\";\u00e9\";;\"\"\";a \"\n\"\";;\n\n\u00e9,;;\"\"\";\u00e9\u00e9\"\n\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: the column `a` comes twice"}
+{"text": "b\ta\t\u00e9,\r\n\r\n\t\t\"\tb ;\"\r\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": "", "b": ""}]}
+{"text": "||,;b", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "||", "c1": ";b"}]}
+{"text": "b,|\",;a,\",\"\"\"a ,\"\n\"\r\n1,\n\",\"a\"\n\"\"\"\"\"\u00e9 \",\"\"", "error": "line 1: a text follows a closing quote (a quote in a field is written twice)"}
+{"text": "x y;a;\n\" \n\"\"b\";,b,;\"\"\n;;b\n\na  ;\"\";\"\"\n\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": ",b,"}, {"a": ""}, {"a": ""}]}
+{"text": "b\ta\t\u00e9\n\"\r\n \ta1\"\tb;\t", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": "b;", "b": "\r\n \ta1"}]}
+{"text": "a\tx y\tb\n\"a;b\r\n\"\t \"\t\"\u00e9\na;\"\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": "a;b\r\n", "b": "\u00e9\na;"}]}
+{"text": "b \r\ufeff;\ufeff", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
+{"text": "\n\";,a;\"\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 2 has 1 field, and the model has 2 columns"}
+{"text": "a,\u00e9\r\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "a", "c1": "\u00e9"}]}
+{"text": "a\tb\t\r\n\"\"\t1;\t\"\"\r\n\"\"\t\"a;\"\t\r\n\" ;\"\t\"\"\t\r\n\r\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": "", "b": "1;"}, {"a": "", "b": "a;"}, {"a": " ;", "b": ""}]}
+{"text": "x y,1", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "x y", "c1": "1"}]}
+{"text": "\" ", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: a quote is opened and never closed"}
+{"text": "\u00e9;a;\r\n\"\u00e9a\";;\r\n\"a\";\"\";\";\"x\r\n;;b\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 3: a text follows a closing quote (a quote in a field is written twice)"}
+{"text": "1b1\r\r\u00e9x ya\"", "error": "line 1: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
+{"text": "1\n\ufeffx y", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: there is no column `a`: the first line has `1`"}
+{"text": "\t\u00e9\"", "error": "the first line is one column, `\\t\u00e9\\\"`: read_csv(text, {\u2026}, {separator: \"\\t\"})"}
+{"text": "|\"\u00e9aa \ufeff|1\u00e9x y\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: there is no column `a`: the first line has `|\\\"\u00e9aa \\u{feff}|1\u00e9x y`"}
+{"text": "\n;\"\u00e9 \r\t\n\ufeff\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 2: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
+{"text": "\"b\t\u00e9\n\"\"\t\"\"\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: a quote is opened and never closed"}
+{"text": "1\tb ,\ufeff\r 1x ya", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
+{"text": "b,c\r\n,\r\n\" a\n \",;\r\n\r\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "b", "c1": "c"}, {"c0": "", "c1": ""}, {"c0": " a\n ", "c1": ";"}]}
 {"text": "\",;\rb\"a\u00e9\n| 1", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: a text follows a closing quote (a quote in a field is written twice)"}
-{"rows": [{"a": "\n"}, {"a": "\r"}], "model": "{a: \"string\"}", "text": "a\r\n\"\n\"\r\n\"\r\"\r\n"}
-{"rows": [{"b": "\n", "a": "\u00e9\r\r \t"}, {"b": "", "a": "\t \r\n|;"}, {"b": "  ;\t\"", "a": "a\""}, {"b": "", "a": ""}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\n\"\n\";\"\u00e9\r\r \t\"\r\n;\"\t \r\n|;\"\r\n\"  ;\t\"\"\";\"a\"\"\"\r\n;\r\n", "options": "{separator: \";\"}"}
-{"rows": [{"b": "\r\n \r\nx y\t", "a": "\n;\"1x y"}, {"b": "\u00e9", "a": "a"}], "model": "{b: \"string\", a: \"string\"}", "text": "\"\r\n \r\nx y\t\"\t\"\n;\"\"1x y\"\r\n\u00e9\ta\r\n", "options": "{separator: \"\\t\", header: false}"}
-{"rows": [{"a": " "}], "model": "{a: \"string\"}", "text": "a\r\n\" \"\r\n"}
-{"rows": [{"c": "\u00e9", "a": "1 ", "b": ",\n"}, {"c": ";b;\u00e9\ufeff", "a": "=x yx y\ufeffa", "b": ""}, {"c": "\"", "a": "\r\n", "b": "\r "}, {"c": "|", "a": "\r\n", "b": ";"}], "model": "{c: \"string\", a: \"string\", b: \"string\"}", "text": "c,a,b\r\n\u00e9,\"1 \",\",\n\"\r\n;b;\u00e9\ufeff,=x yx y\ufeffa,\r\n\"\"\"\",\"\r\n\",\"\r \"\r\n|,\"\r\n\",;\r\n"}
-{"rows": [{"a": "\"\t"}], "model": "{a: \"string\"}", "text": "a\r\n\"\"\"\t\"\r\n"}
-{"rows": [{"a": "1"}, {"a": "\r\n1"}], "model": "{a: \"string\"}", "text": "1\r\n\"\r\n1\"\r\n", "options": "{header: false}"}
-{"rows": [{"b": ";;", "a": "="}, {"b": ";", "a": ""}], "model": "{b: \"string\", a: \"string\"}", "text": ";;\t=\r\n;\t\r\n", "options": "{separator: \"\\t\", header: false}"}
-{"rows": [{"a": ""}, {"a": "b"}], "model": "{a: \"string\"}", "text": "a\r\n\"\"\r\nb\r\n"}
-{"rows": [{"b": "\u00e9\r\n,\"b", "a": "a,"}, {"b": "bb", "a": ",\t"}, {"b": "|", "a": "\r\n"}, {"b": "\ufeff\r\n\r\nx y\r", "a": "b"}], "model": "{b: \"string\", a: \"string\"}", "text": "\"\u00e9\r\n,\"\"b\"\ta,\r\nbb\t\",\t\"\r\n|\t\"\r\n\"\r\n\"\ufeff\r\n\r\nx y\r\"\tb\r\n", "options": "{separator: \"\\t\", header: false}"}
-{"rows": [{"a": ""}, {"a": "; ;|\u00e9"}], "model": "{a: \"string\"}", "text": "\"\"\r\n; ;|\u00e9\r\n", "options": "{header: false}"}
-{"rows": [{"b": "b\r;11", "a": "b\t a="}, {"b": "x y\t", "a": "1"}], "model": "{b: \"string\", a: \"string\"}", "text": "\"b\r;11\"\t\"b\t a=\"\r\n\"x y\t\"\t1\r\n", "options": "{separator: \"\\t\", header: false}"}
-{"rows": [{"c": "\r, \nx y", "a": "\n\u00e9 b ", "b": "\n=\tb "}], "model": "{c: \"string\", a: \"string\", b: \"string\"}", "text": "c,a,b\r\n\"\r, \nx y\",\"\n\u00e9 b \",\"\n=\tb \"\r\n"}
-{"rows": [{"b": "1", "a": "=|"}, {"b": ",", "a": ";"}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\n1;=|\r\n,;\";\"\r\n", "options": "{separator: \";\"}"}
-{"rows": [{"b": "\n", "a": "\u00e9"}, {"b": "", "a": "\u00e9"}, {"b": "", "a": ""}, {"b": "b", "a": ""}], "model": "{b: \"string\", a: \"string\"}", "text": "\"\n\"\t\u00e9\r\n\t\u00e9\r\n\t\r\nb\t\r\n", "options": "{separator: \"\\t\", header: false}"}
-{"rows": [{"a": "\""}], "model": "{a: \"string\"}", "text": "\"\"\"\"\r\n", "options": "{header: false}"}
-{"rows": [{"b": "1|\r1;", "a": ""}, {"b": "\t", "a": ";"}, {"b": " |", "a": "\n"}, {"b": "1\n1\ufeff|", "a": "\na"}], "model": "{b: \"string\", a: \"string\"}", "text": "\"1|\r1;\"\t\r\n\"\t\"\t;\r\n\" |\"\t\"\n\"\r\n\"1\n1\ufeff|\"\t\"\na\"\r\n", "options": "{separator: \"\\t\", header: false}"}
-{"rows": [{"c": "\u00e9=", "a": ";", "b": "1"}, {"c": "\ufeff\ufeff\ufeff;\r", "a": "\ufeff", "b": ";"}, {"c": "b\t ;1", "a": " \t", "b": "  "}, {"c": " ", "a": "", "b": "\n1"}], "model": "{c: \"string\", a: \"string\", b: \"string\"}", "text": "c,a,b\r\n\u00e9=,;,1\r\n\"\ufeff\ufeff\ufeff;\r\",\ufeff,;\r\nb\t ;1,\" \t\",\"  \"\r\n\" \",,\"\n1\"\r\n"}
-{"rows": [{"a": ""}], "model": "{a: \"string\"}", "text": "\"\"\r\n", "options": "{header: false}"}
-{"rows": [{"b": "x y", "a": "|\u00e9"}, {"b": "1 \ufeff\r\n,", "a": ""}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\nx y;|\u00e9\r\n\"1 \ufeff\r\n,\";\r\n", "options": "{separator: \";\"}"}
-{"rows": [{"a": "\r\n1"}, {"a": "\ufeff\r\u00e9\ufeff\n"}, {"a": "\t"}, {"a": ""}], "model": "{a: \"string\"}", "text": "a\r\n\"\r\n1\"\r\n\"\ufeff\r\u00e9\ufeff\n\"\r\n\t\r\n\"\"\r\n"}
-{"rows": [{"c": "\r\n\n", "a": "", "b": "a"}, {"c": "", "a": "\r", "b": "\n1\nb "}], "model": "{c: \"string\", a: \"string\", b: \"string\"}", "text": "c,a,b\r\n\"\r\n\n\",,a\r\n,\"\r\",\"\n1\nb \"\r\n"}
-{"rows": [{"a": "=="}], "model": "{a: \"string\"}", "text": "a\r\n==\r\n"}
-{"rows": [{"a": ""}], "model": "{a: \"string\"}", "text": "\"\"\r\n", "options": "{header: false}"}
-{"rows": [{"a": "\r"}, {"a": "\n1\ufeffa\u00e9"}, {"a": "\r bx y1"}, {"a": " \n \t1"}], "model": "{a: \"string\"}", "text": "\"\r\"\r\n\"\n1\ufeffa\u00e9\"\r\n\"\r bx y1\"\r\n\" \n \t1\"\r\n", "options": "{header: false}"}
-{"rows": [{"a": ",\r"}, {"a": "\r\n"}], "model": "{a: \"string\"}", "text": "a\r\n\",\r\"\r\n\"\r\n\"\r\n"}
-{"rows": [{"b": "\"\t", "a": "\r"}, {"b": "x y1", "a": "\""}, {"b": "\r", "a": "=\r\nab|"}, {"b": "", "a": "x y"}], "model": "{b: \"string\", a: \"string\"}", "text": "\"\"\"\t\"\t\"\r\"\r\nx y1\t\"\"\"\"\r\n\"\r\"\t\"=\r\nab|\"\r\n\tx y\r\n", "options": "{separator: \"\\t\", header: false}"}
-{"rows": [{"a": "1b"}], "model": "{a: \"string\"}", "text": "1b\r\n", "options": "{header: false}"}
-{"rows": [{"a": "b"}, {"a": "=\t"}, {"a": "\u00e9"}, {"a": ""}], "model": "{a: \"string\"}", "text": "a\r\nb\r\n=\t\r\n\u00e9\r\n\"\"\r\n"}
-{"rows": [{"b": "x y\r\n|=", "a": "|"}], "model": "{b: \"string\", a: \"string\"}", "text": "\"x y\r\n|=\"\t|\r\n", "options": "{separator: \"\\t\", header: false}"}
-{"rows": [{"a": ";x y=a\n"}, {"a": ""}, {"a": " \r\n\ufeff \r\n"}, {"a": "\n\u00e9"}], "model": "{a: \"string\"}", "text": "a\r\n\";x y=a\n\"\r\n\"\"\r\n\" \r\n\ufeff \r\n\"\r\n\"\n\u00e9\"\r\n"}
-{"rows": [{"b": "", "a": ""}], "model": "{b: \"string\", a: \"string\"}", "text": "\t\r\n", "options": "{separator: \"\\t\", header: false}"}
-{"rows": [{"c": "\n\"b=\r\n", "a": "", "b": "|\n"}, {"c": "\u00e9\r", "a": "=", "b": "\r\n\u00e9"}, {"c": "\r\nb;=;", "a": " ", "b": "\naa,1"}, {"c": "", "a": "x y", "b": "\r\n"}], "model": "{c: \"string\", a: \"string\", b: \"string\"}", "text": "c,a,b\r\n\"\n\"\"b=\r\n\",,\"|\n\"\r\n\"\u00e9\r\",=,\"\r\n\u00e9\"\r\n\"\r\nb;=;\",\" \",\"\naa,1\"\r\n,x y,\"\r\n\"\r\n"}
-{"rows": [{"a": ""}], "model": "{a: \"string\"}", "text": "\"\"\r\n", "options": "{header: false}"}
-{"rows": [{"a": " \u00e9=x y\""}, {"a": ""}, {"a": "\ufeff=\"\r="}, {"a": ""}], "model": "{a: \"string\"}", "text": "\" \u00e9=x y\"\"\"\r\n\"\"\r\n\"\ufeff=\"\"\r=\"\r\n\"\"\r\n", "options": "{header: false}"}
-{"rows": [{"b": "a", "a": "a"}], "model": "{b: \"string\", a: \"string\"}", "text": "a\ta\r\n", "options": "{separator: \"\\t\", header: false}"}
-{"rows": [{"a": " "}], "model": "{a: \"string\"}", "text": "\" \"\r\n", "options": "{header: false}"}
-{"rows": [{"b": "\r\t \u00e9\r", "a": ""}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\n\"\r\t \u00e9\r\";\r\n", "options": "{separator: \";\"}"}
-{"rows": [{"a": "x y"}], "model": "{a: \"string\"}", "text": "x y\r\n", "options": "{header: false}"}
-{"rows": [{"a": "1=\t\n\u00e9"}], "model": "{a: \"string\"}", "text": "a\r\n\"1=\t\n\u00e9\"\r\n"}
-{"rows": [{"a": "\t"}], "model": "{a: \"string\"}", "text": "\t\r\n", "options": "{header: false}"}
-{"rows": [{"c": "x y,", "a": "a", "b": ""}], "model": "{c: \"string\", a: \"string\", b: \"string\"}", "text": "c,a,b\r\n\"x y,\",a,\r\n"}
-{"rows": [{"c": "\r\"b\na", "a": "|", "b": "=x y"}], "model": "{c: \"string\", a: \"string\", b: \"string\"}", "text": "c,a,b\r\n\"\r\"\"b\na\",|,=x y\r\n"}
-{"rows": [{"b": "\u00e9x y||a", "a": " "}, {"b": "\u00e9", "a": ""}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\n\u00e9x y||a;\" \"\r\n\u00e9;\r\n", "options": "{separator: \";\"}"}
-{"rows": [{"a": "1\ufeff"}], "model": "{a: \"string\"}", "text": "a\r\n1\ufeff\r\n"}
-{"rows": [{"a": ";;\tx y,"}], "model": "{a: \"string\"}", "text": "\";;\tx y,\"\r\n", "options": "{header: false}"}
-{"rows": [{"b": "\ufeffa11x y", "a": "\u00e9"}, {"b": "=|", "a": ""}], "model": "{b: \"string\", a: \"string\"}", "text": "\"\ufeffa11x y\"\t\u00e9\r\n=|\t\r\n", "options": "{separator: \"\\t\", header: false}"}
-{"rows": [{"a": "a;=,\t"}, {"a": "b"}, {"a": "a"}, {"a": ""}], "model": "{a: \"string\"}", "text": "a\r\n\"a;=,\t\"\r\nb\r\na\r\n\"\"\r\n"}
-{"rows": [{"b": "\ufeff\"\n\u00e9;", "a": "\n\u00e9"}], "model": "{b: \"string\", a: \"string\"}", "text": "\"\ufeff\"\"\n\u00e9;\"\t\"\n\u00e9\"\r\n", "options": "{separator: \"\\t\", header: false}"}
-{"rows": [{"c": "", "a": "1", "b": "\""}, {"c": "1a", "a": "|", "b": "=1\r\nx y\""}], "model": "{c: \"string\", a: \"string\", b: \"string\"}", "text": "c,a,b\r\n,1,\"\"\"\"\r\n1a,|,\"=1\r\nx y\"\"\"\r\n"}
-{"rows": [{"b": "\u00e9b", "a": ""}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\n\u00e9b;\r\n", "options": "{separator: \";\"}"}
-{"rows": [{"c": ",", "a": "", "b": ""}], "model": "{c: \"string\", a: \"string\", b: \"string\"}", "text": "c,a,b\r\n\",\",,\r\n"}
-{"rows": [{"a": ";"}], "model": "{a: \"string\"}", "text": "a\r\n;\r\n"}
-{"rows": [{"b": "1=", "a": "\ufeff"}, {"b": "|", "a": "\r"}, {"b": "x y\n", "a": "|x y"}, {"b": "|", "a": ",;"}], "model": "{b: \"string\", a: \"string\"}", "text": "1=\t\ufeff\r\n|\t\"\r\"\r\n\"x y\n\"\t|x y\r\n|\t,;\r\n", "options": "{separator: \"\\t\", header: false}"}
-{"rows": [{"b": "b", "a": "1"}, {"b": "\r\n", "a": "\r"}], "model": "{b: \"string\", a: \"string\"}", "text": "b\t1\r\n\"\r\n\"\t\"\r\"\r\n", "options": "{separator: \"\\t\", header: false}"}
-{"rows": [{"b": "", "a": "b;x y\u00e9a"}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\n;\"b;x y\u00e9a\"\r\n", "options": "{separator: \";\"}"}
-{"rows": [{"c": "ba", "a": "=", "b": ""}, {"c": "\t ", "a": "|;\u00e9\"b", "b": "\"x y"}], "model": "{c: \"string\", a: \"string\", b: \"string\"}", "text": "c,a,b\r\nba,=,\r\n\"\t \",\"|;\u00e9\"\"b\",\"\"\"x y\"\r\n"}
-{"rows": [{"a": "=|"}, {"a": "|\n"}, {"a": ""}, {"a": "\ufeff1\r,\r"}], "model": "{a: \"string\"}", "text": "a\r\n=|\r\n\"|\n\"\r\n\"\"\r\n\"\ufeff1\r,\r\"\r\n"}
-{"rows": [{"c": "\r\r\na=|", "a": "b", "b": ",\n"}, {"c": "\n", "a": "bb", "b": "\u00e9x y"}, {"c": "\t", "a": "\ufeff\r\n", "b": ";"}, {"c": "", "a": "\r", "b": "b"}], "model": "{c: \"string\", a: \"string\", b: \"string\"}", "text": "c,a,b\r\n\"\r\r\na=|\",b,\",\n\"\r\n\"\n\",bb,\u00e9x y\r\n\t,\"\ufeff\r\n\",;\r\n,\"\r\",b\r\n"}
-{"rows": [{"a": "\t\u00e9\n|b"}], "model": "{a: \"string\"}", "text": "a\r\n\"\t\u00e9\n|b\"\r\n"}
-{"rows": [{"a": "a"}, {"a": " "}, {"a": "=x yx y  "}, {"a": "b"}], "model": "{a: \"string\"}", "text": "a\r\n\" \"\r\n\"=x yx y  \"\r\nb\r\n", "options": "{header: false}"}
-{"rows": [{"b": "b\u00e9", "a": "x y|"}], "model": "{b: \"string\", a: \"string\"}", "text": "b\u00e9\tx y|\r\n", "options": "{separator: \"\\t\", header: false}"}
-{"rows": [{"b": "\u00e9", "a": "\r\n"}, {"b": "b\r11\n", "a": "\r"}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\n\u00e9;\"\r\n\"\r\n\"b\r11\n\";\"\r\"\r\n", "options": "{separator: \";\"}"}
-{"rows": [{"a": ""}], "model": "{a: \"string\"}", "text": "\"\"\r\n", "options": "{header: false}"}
-{"rows": [{"c": "\t", "a": "", "b": ""}, {"c": "\"", "a": ",", "b": ""}], "model": "{c: \"string\", a: \"string\", b: \"string\"}", "text": "c,a,b\r\n\t,,\r\n\"\"\"\",\",\",\r\n"}
-{"rows": [{"a": ""}, {"a": "\r"}, {"a": "\ufeff"}, {"a": ""}], "model": "{a: \"string\"}", "text": "a\r\n\"\"\r\n\"\r\"\r\n\ufeff\r\n\"\"\r\n"}
-{"rows": [{"b": "\r\n", "a": "\t"}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\n\"\r\n\";\t\r\n", "options": "{separator: \";\"}"}
-{"rows": [{"b": "", "a": ";a"}], "model": "{b: \"string\", a: \"string\"}", "text": "\t;a\r\n", "options": "{separator: \"\\t\", header: false}"}
-{"rows": [{"b": "\t;=\r\n\u00e9", "a": ";"}, {"b": "\r\n\t", "a": "\r"}], "model": "{b: \"string\", a: \"string\"}", "text": "\"\t;=\r\n\u00e9\"\t;\r\n\"\r\n\t\"\t\"\r\"\r\n", "options": "{separator: \"\\t\", header: false}"}
-{"rows": [{"a": ","}, {"a": ";x y1|\t"}], "model": "{a: \"string\"}", "text": "\",\"\r\n;x y1|\t\r\n", "options": "{header: false}"}
-{"rows": [{"a": "\""}, {"a": "\r\n\r\n"}, {"a": " "}, {"a": "\rb=\r\n,"}], "model": "{a: \"string\"}", "text": "a\r\n\"\"\"\"\r\n\"\r\n\r\n\"\r\n\" \"\r\n\"\rb=\r\n,\"\r\n"}
+{"text": "b,b\r\n\r\n,\"1\n,\r\n\"\r\n\r\n1\u00e9,\"1;a,\"\r\n\",\u00e9b\r\n\r\n", "error": "line 1: the column `b` comes twice"}
+{"text": "\"| ,,\"b\r1,", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 1: a text follows a closing quote (a quote in a field is written twice)"}
+{"text": "\ufeff\r|\rba\u00e9\t1", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
+{"text": "a x y, \u00e9,\r\r\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
+{"text": ",\u00e9\r\n\r\nb,\"\u00e9,\"\r\n\"\u00e9\"a,\"x,\"\",,\"\u00e9,\"\r\n\r\n\"\",\"1\"\r\n\",b;\r\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 4: a text follows a closing quote (a quote in a field is written twice)"}
+{"text": "a\t\u00e9\ta\n\";\n\"\t\t\"\"\n\t\t\"\"\n a1\t\t\"\t;\n \"\n\" \"\t\ta\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: there is no column `b`: the first line has `a`, `\u00e9`, `a`"}
+{"text": "; ;\",\u00e9,b", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: a quote is opened and never closed"}
+{"text": "\ufeff,\u00e9,a\n,,\n\"bb,,\",\"ba\",\",\"\n \",\"\n\",\n\n", "value": [{"": "", "a": "", "\u00e9": ""}, {"": "bb,,", "a": ",", "\u00e9": "ba"}, {"": " \"", "a": "", "\u00e9": "\n"}]}
+{"text": "\ufeff\u00e9,b,x y\n,,\u00e9", "value": [{"b": "", "x y": "\u00e9", "\u00e9": ""}]}
+{"text": "x y;a;\r\n\r\n;\";b\"; \"b\r\n\u00e9;\"\r\nb\";\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": ";b"}, {"a": "\r\nb"}]}
+{"text": "c;x y;a\n\",1; \";\"\u00e9;\n\n\";\",\n\u00e9b\";b,;\n1;;a,\n\"a;\";\"\";\n\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 2 has 5 fields, and line 1 has 3"}
+{"text": ",\u00e9,a", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 1 has 3 fields, and the model has 2 columns"}
+{"text": "x y,a\r\n\"1\nb\r\n\",\"\u00e9\"\r\n,\r\n\r\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "x y", "c1": "a"}, {"c0": "1\nb\r\n", "c1": "\u00e9"}, {"c0": "", "c1": ""}]}
+{"text": "a\tb\n\",b\n;\"\t\"\n\n\"1b\"\t\u00e9\n \t\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 2: a text follows a closing quote (a quote in a field is written twice)"}
+{"text": "a\r\n\"\"x\r\n\u00e9\r\n\" \"\r\na\r\n\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 2: a text follows a closing quote (a quote in a field is written twice)"}
+{"text": "b\ta\tx y\r\n\t\"\r\n\"\t\"\"\r\n\r\n, ;;\t\"\t\"\"\nb,\" \r\n\u00e9\t\t\"\"\r\n\t\u00e9\t", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 5: a text follows a closing quote (a quote in a field is written twice)"}
+{"text": "\tb\ta\na\t\ta\u00e9,\t\n\"\t\"1\u00e9;;\"\t\"\"\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 2 has 4 fields, and line 1 has 3"}
+{"text": "  \nb\t1 a|\ufeff\ufeff", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: there is no column `b`: the first line has `  `"}
+{"text": "a,\u00e9\n\" \",1b\n;,1\n,b1,a", "error": "line 4 has 3 fields, and line 1 has 2"}
+{"text": "a\tb\n\",\r\n;\r\n\"\t\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "value": [{"a": ",\r\n;\r\n", "b": ""}]}
+{"text": "c;a;b\r\nb1b;\"\";\"\"\"\n\"\";\"\r\n,b,;;1\r\n\", a\u00e9\";\"\u00e9\u00e9\u00e9b\";\"\u00e9;;a\"\r\n\u00e9,;\";\"\"\";\"\r\n\"\",;\"\r\n\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": ""}, {"a": ""}, {"a": "\u00e9\u00e9\u00e9b"}, {"a": ";\""}]}
+{"text": ",c,\u00e9\r\n,\",\",\u00e9\r\n\" \",,\u00e9\r\n\r\n", "value": [{"": "", "c": ",", "\u00e9": "\u00e9"}, {"": " ", "c": "", "\u00e9": "\u00e9"}]}
 {"rows": [{"a": ",|"}], "model": "{a: \"string\"}", "text": "\",|\"\r\n", "options": "{header: false}"}
 {"rows": [{"a": ""}, {"a": ""}], "model": "{a: \"string\"}", "text": "\"\"\r\n\"\"\r\n", "options": "{header: false}"}
 {"rows": [{"a": "x y"}, {"a": ","}, {"a": ""}, {"a": ""}], "model": "{a: \"string\"}", "text": "a\r\nx y\r\n\",\"\r\n\"\"\r\n\"\"\r\n"}
@@ -229,6 +178,7 @@
 {"rows": [{"b": "", "a": "b"}, {"b": "b\"\r\n1b", "a": "x y\"\"x yx y"}], "model": "{b: \"string\", a: \"string\"}", "text": "\tb\r\n\"b\"\"\r\n1b\"\t\"x y\"\"\"\"x yx y\"\r\n", "options": "{separator: \"\\t\", header: false}"}
 {"rows": [{"b": "", "a": ";\t"}], "model": "{b: \"string\", a: \"string\"}", "text": "\t\";\t\"\r\n", "options": "{separator: \"\\t\", header: false}"}
 {"rows": [{"c": "", "a": ",", "b": "ba"}, {"c": "\n\u00e9", "a": "\ufeff", "b": "x y"}], "model": "{c: \"string\", a: \"string\", b: \"string\"}", "text": "c,a,b\r\n,\",\",ba\r\n\"\n\u00e9\",\ufeff,x y\r\n"}
+{"rows": [{"b": "\u00e9x y||a", "a": " "}, {"b": "\u00e9", "a": ""}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\n\u00e9x y||a;\" \"\r\n\u00e9;\r\n", "options": "{separator: \";\"}"}
 {"rows": [{"b": "a\n", "a": "="}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\n\"a\n\";=\r\n", "options": "{separator: \";\"}"}
 {"rows": [{"a": "1"}, {"a": "\"="}], "model": "{a: \"string\"}", "text": "a\r\n1\r\n\"\"\"=\"\r\n"}
 {"rows": [{"b": "\u00e9", "a": " "}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\n\u00e9;\" \"\r\n", "options": "{separator: \";\"}"}
@@ -244,6 +194,7 @@
 {"rows": [{"b": "b1\u00e91a", "a": ",\t"}], "model": "{b: \"string\", a: \"string\"}", "text": "b1\u00e91a\t\",\t\"\r\n", "options": "{separator: \"\\t\", header: false}"}
 {"rows": [{"a": "\r"}, {"a": "\""}], "model": "{a: \"string\"}", "text": "a\r\n\"\r\"\r\n\"\"\"\"\r\n"}
 {"rows": [{"c": "", "a": "=\"", "b": ""}], "model": "{c: \"string\", a: \"string\", b: \"string\"}", "text": "c,a,b\r\n,\"=\"\"\",\r\n"}
+{"rows": [{"a": ";;\tx y,"}], "model": "{a: \"string\"}", "text": "\";;\tx y,\"\r\n", "options": "{header: false}"}
 {"rows": [{"c": "|bx y \n", "a": "\r\n", "b": "1"}], "model": "{c: \"string\", a: \"string\", b: \"string\"}", "text": "c,a,b\r\n\"|bx y \n\",\"\r\n\",1\r\n"}
 {"rows": [{"c": "\t;", "a": "", "b": ""}, {"c": "", "a": "", "b": ""}], "model": "{c: \"string\", a: \"string\", b: \"string\"}", "text": "c,a,b\r\n\t;,,\r\n,,\r\n"}
 {"rows": [{"b": "a", "a": ""}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\na;\r\n", "options": "{separator: \";\"}"}
@@ -251,6 +202,7 @@
 {"rows": [{"b": ";", "a": ""}, {"b": "\ufeff", "a": "|"}], "model": "{b: \"string\", a: \"string\"}", "text": ";\t\r\n\ufeff\t|\r\n", "options": "{separator: \"\\t\", header: false}"}
 {"rows": [{"a": "=\ufeff\ufeffab"}, {"a": ""}, {"a": ""}, {"a": ""}], "model": "{a: \"string\"}", "text": "=\ufeff\ufeffab\r\n\"\"\r\n\"\"\r\n\"\"\r\n", "options": "{header: false}"}
 {"rows": [{"a": " "}, {"a": "\"\r\n=\"a"}], "model": "{a: \"string\"}", "text": "a\r\n\" \"\r\n\"\"\"\r\n=\"\"a\"\r\n"}
+{"rows": [{"a": "b"}, {"a": "=\t"}, {"a": "\u00e9"}, {"a": ""}], "model": "{a: \"string\"}", "text": "a\r\nb\r\n=\t\r\n\u00e9\r\n\"\"\r\n"}
 {"rows": [{"c": "", "a": "ba\t=\ufeff", "b": "\ufeff\ufeff"}, {"c": "\t", "a": "a", "b": ""}], "model": "{c: \"string\", a: \"string\", b: \"string\"}", "text": "c,a,b\r\n,ba\t=\ufeff,\ufeff\ufeff\r\n\t,a,\r\n"}
 {"rows": [{"b": ",", "a": "x yb\n\ufeff\ufeff"}, {"b": "", "a": ""}, {"b": "\"", "a": ""}, {"b": "|", "a": "\r"}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\n,;\"x yb\n\ufeff\ufeff\"\r\n;\r\n\"\"\"\";\r\n|;\"\r\"\r\n", "options": "{separator: \";\"}"}
 {"rows": [{"c": "\t ", "a": "\"", "b": ",\t"}, {"c": "", "a": "", "b": "\ufeff"}, {"c": "", "a": "bb\r\t\u00e9", "b": "\tb"}, {"c": "", "a": "", "b": "1|\"\ufeffa"}], "model": "{c: \"string\", a: \"string\", b: \"string\"}", "text": "c,a,b\r\n\"\t \",\"\"\"\",\",\t\"\r\n,,\ufeff\r\n,\"bb\r\t\u00e9\",\tb\r\n,,\"1|\"\"\ufeffa\"\r\n"}
@@ -292,9 +244,57 @@
 {"rows": [{"a": "a"}, {"a": "\r\n|=\t1"}], "model": "{a: \"string\"}", "text": "a\r\n\"\r\n|=\t1\"\r\n", "options": "{header: false}"}
 {"rows": [{"b": "", "a": ""}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\n;\r\n", "options": "{separator: \";\"}"}
 {"rows": [{"a": "x y"}], "model": "{a: \"string\"}", "text": "a\r\nx y\r\n"}
+{"rows": [{"b": "x y", "a": "|\u00e9"}, {"b": "1 \ufeff\r\n,", "a": ""}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\nx y;|\u00e9\r\n\"1 \ufeff\r\n,\";\r\n", "options": "{separator: \";\"}"}
 {"rows": [{"a": "\n\t"}, {"a": " b"}, {"a": "\r"}, {"a": ""}], "model": "{a: \"string\"}", "text": "a\r\n\"\n\t\"\r\n\" b\"\r\n\"\r\"\r\n\"\"\r\n"}
 {"rows": [{"b": "\u00e9", "a": "x y\ufeff"}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\n\u00e9;x y\ufeff\r\n", "options": "{separator: \";\"}"}
 {"rows": [{"a": ""}, {"a": ""}, {"a": "\u00e9"}, {"a": "a\r"}], "model": "{a: \"string\"}", "text": "\"\"\r\n\"\"\r\n\u00e9\r\n\"a\r\"\r\n", "options": "{header: false}"}
 {"rows": [{"c": "\"", "a": "", "b": "\r\n=;\t "}], "model": "{c: \"string\", a: \"string\", b: \"string\"}", "text": "c,a,b\r\n\"\"\"\",,\"\r\n=;\t \"\r\n"}
 {"rows": [{"a": "="}], "model": "{a: \"string\"}", "text": "=\r\n", "options": "{header: false}"}
 {"rows": [{"a": "\n"}], "model": "{a: \"string\"}", "text": "a\r\n\"\n\"\r\n"}
+{"rows": [{"a": "\r"}, {"a": "\"|"}, {"a": "a"}, {"a": "\t"}], "model": "{a: \"string\"}", "text": "a\r\n\"\r\"\r\n\"\"\"|\"\r\na\r\n\t\r\n"}
+{"rows": [{"b": "", "a": ""}, {"b": "x y", "a": " \ufeffaaa"}, {"b": "", "a": ""}, {"b": "", "a": "|\ufeff;b="}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\n;\r\nx y;\" \ufeffaaa\"\r\n;\r\n;\"|\ufeff;b=\"\r\n", "options": "{separator: \";\"}"}
+{"rows": [{"b": "b=", "a": "\n"}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\nb=;\"\n\"\r\n", "options": "{separator: \";\"}"}
+{"rows": [{"b": "\r\n  b\ufeff", "a": "1\r"}], "model": "{b: \"string\", a: \"string\"}", "text": "\"\r\n  b\ufeff\"\t\"1\r\"\r\n", "options": "{separator: \"\\t\", header: false}"}
+{"rows": [{"b": "|", "a": "1"}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\n|;1\r\n", "options": "{separator: \";\"}"}
+{"rows": [{"c": " ", "a": "\r1\u00e9a\u00e9", "b": "\r\nx y1a;"}, {"c": "", "a": "\u00e9", "b": ""}, {"c": "a", "a": ";", "b": "\"b1| "}, {"c": "", "a": ";", "b": ";"}], "model": "{c: \"string\", a: \"string\", b: \"string\"}", "text": "c,a,b\r\n\" \",\"\r1\u00e9a\u00e9\",\"\r\nx y1a;\"\r\n,\u00e9,\r\na,;,\"\"\"b1| \"\r\n,;,;\r\n"}
+{"rows": [{"c": "\r\n\rx y \ufeff", "a": "\u00e9\u00e9", "b": ""}, {"c": ",a;\n\r", "a": "=", "b": "1"}, {"c": "||\u00e9|1", "a": ",\u00e9", "b": ";"}, {"c": "\ufeff", "a": "\r\n1=\r", "b": ""}], "model": "{c: \"string\", a: \"string\", b: \"string\"}", "text": "c,a,b\r\n\"\r\n\rx y \ufeff\",\u00e9\u00e9,\r\n\",a;\n\r\",=,1\r\n||\u00e9|1,\",\u00e9\",;\r\n\ufeff,\"\r\n1=\r\",\r\n"}
+{"rows": [{"c": "a", "a": "x y", "b": "1x y;b\n"}], "model": "{c: \"string\", a: \"string\", b: \"string\"}", "text": "c,a,b\r\na,x y,\"1x y;b\n\"\r\n"}
+{"rows": [{"a": "\ufeff\u00e9"}], "model": "{a: \"string\"}", "text": "a\r\n\ufeff\u00e9\r\n"}
+{"rows": [{"a": " "}], "model": "{a: \"string\"}", "text": "\" \"\r\n", "options": "{header: false}"}
+{"rows": [{"a": "b"}], "model": "{a: \"string\"}", "text": "b\r\n", "options": "{header: false}"}
+{"rows": [{"b": "1", "a": "x y"}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\n1;x y\r\n", "options": "{separator: \";\"}"}
+{"rows": [{"b": "\u00e9", "a": ""}, {"b": "\ufeff", "a": "x yb"}, {"b": "a", "a": "b\" \ufeff\r\n"}, {"b": "\t", "a": "="}], "model": "{b: \"string\", a: \"string\"}", "text": "\u00e9\t\r\n\ufeff\tx yb\r\na\t\"b\"\" \ufeff\r\n\"\r\n\"\t\"\t=\r\n", "options": "{separator: \"\\t\", header: false}"}
+{"rows": [{"c": "", "a": "1||\r\n", "b": "x yb"}], "model": "{c: \"string\", a: \"string\", b: \"string\"}", "text": "c,a,b\r\n,\"1||\r\n\",x yb\r\n"}
+{"rows": [{"b": " ", "a": "\ufeff"}], "model": "{b: \"string\", a: \"string\"}", "text": "\" \"\t\ufeff\r\n", "options": "{separator: \"\\t\", header: false}"}
+{"rows": [{"b": "x y", "a": "\ufeff\ufeff\r\r1"}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\nx y;\"\ufeff\ufeff\r\r1\"\r\n", "options": "{separator: \";\"}"}
+{"rows": [{"a": ""}], "model": "{a: \"string\"}", "text": "\"\"\r\n", "options": "{header: false}"}
+{"rows": [{"c": "\u00e9\r\n", "a": "", "b": "=\r"}, {"c": "\t,", "a": "\u00e9", "b": "x y,, \""}, {"c": ",", "a": "\ufeff\n", "b": "a"}, {"c": " b", "a": "b", "b": ""}], "model": "{c: \"string\", a: \"string\", b: \"string\"}", "text": "c,a,b\r\n\"\u00e9\r\n\",,\"=\r\"\r\n\"\t,\",\u00e9,\"x y,, \"\"\"\r\n\",\",\"\ufeff\n\",a\r\n\" b\",b,\r\n"}
+{"rows": [{"c": "", "a": ",", "b": "= \r  "}], "model": "{c: \"string\", a: \"string\", b: \"string\"}", "text": "c,a,b\r\n,\",\",\"= \r  \"\r\n"}
+{"rows": [{"a": "\r\n"}], "model": "{a: \"string\"}", "text": "\"\r\n\"\r\n", "options": "{header: false}"}
+{"rows": [{"b": "\r\r\n", "a": ""}, {"b": "b\ufeff,\"|", "a": "\r"}, {"b": "=\t", "a": "\r\n;;|a"}, {"b": "=a", "a": "\r\n"}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\n\"\r\r\n\";\r\n\"b\ufeff,\"\"|\";\"\r\"\r\n=\t;\"\r\n;;|a\"\r\n=a;\"\r\n\"\r\n", "options": "{separator: \";\"}"}
+{"rows": [{"b": "b", "a": "\u00e9"}], "model": "{b: \"string\", a: \"string\"}", "text": "b\t\u00e9\r\n", "options": "{separator: \"\\t\", header: false}"}
+{"rows": [{"a": "|\r\n\"1x y"}], "model": "{a: \"string\"}", "text": "\"|\r\n\"\"1x y\"\r\n", "options": "{header: false}"}
+{"rows": [{"b": ", \t;b", "a": ""}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\n\", \t;b\";\r\n", "options": "{separator: \";\"}"}
+{"rows": [{"a": ""}], "model": "{a: \"string\"}", "text": "\"\"\r\n", "options": "{header: false}"}
+{"rows": [{"b": "\t\nb\ufeff;", "a": ";\r"}, {"b": "", "a": "\n"}, {"b": "\u00e9", "a": "b"}, {"b": "\n", "a": ""}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\n\"\t\nb\ufeff;\";\";\r\"\r\n;\"\n\"\r\n\u00e9;b\r\n\"\n\";\r\n", "options": "{separator: \";\"}"}
+{"rows": [{"b": "|\u00e9", "a": "\t,"}, {"b": "", "a": "\ufeff="}], "model": "{b: \"string\", a: \"string\"}", "text": "|\u00e9\t\"\t,\"\r\n\t\ufeff=\r\n", "options": "{separator: \"\\t\", header: false}"}
+{"rows": [{"b": "|", "a": "|"}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\n|;|\r\n", "options": "{separator: \";\"}"}
+{"rows": [{"b": "\u00e9", "a": ",b"}, {"b": "a", "a": "\u00e9"}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\n\u00e9;,b\r\na;\u00e9\r\n", "options": "{separator: \";\"}"}
+{"rows": [{"a": ""}, {"a": ""}, {"a": "\r\n,"}, {"a": "\""}], "model": "{a: \"string\"}", "text": "\"\"\r\n\"\"\r\n\"\r\n,\"\r\n\"\"\"\"\r\n", "options": "{header: false}"}
+{"rows": [{"b": "x y", "a": ""}], "model": "{b: \"string\", a: \"string\"}", "text": "x y\t\r\n", "options": "{separator: \"\\t\", header: false}"}
+{"rows": [{"b": "\r\ta\"b", "a": ",=,\n;"}, {"b": ";\r\nb\u00e9 ", "a": ";"}], "model": "{b: \"string\", a: \"string\"}", "text": "\"\r\ta\"\"b\"\t\",=,\n;\"\r\n\";\r\nb\u00e9 \"\t;\r\n", "options": "{separator: \"\\t\", header: false}"}
+{"rows": [{"b": "\u00e9\n=\n\t", "a": "\n\t"}, {"b": "a", "a": ""}], "model": "{b: \"string\", a: \"string\"}", "text": "\"\u00e9\n=\n\t\"\t\"\n\t\"\r\na\t\r\n", "options": "{separator: \"\\t\", header: false}"}
+{"rows": [{"a": ",\r\rb\n"}, {"a": "a"}], "model": "{a: \"string\"}", "text": "a\r\n\",\r\rb\n\"\r\na\r\n"}
+{"rows": [{"a": "1| \t,"}, {"a": "\ufeff,"}, {"a": "\t"}, {"a": "bbb,;"}], "model": "{a: \"string\"}", "text": "\"1| \t,\"\r\n\"\ufeff,\"\r\n\t\r\n\"bbb,;\"\r\n", "options": "{header: false}"}
+{"rows": [{"a": "\ufeff"}, {"a": "= \ufeff\r\n"}, {"a": "\n=aaa"}, {"a": "\"b\n\r\n1"}], "model": "{a: \"string\"}", "text": "a\r\n\ufeff\r\n\"= \ufeff\r\n\"\r\n\"\n=aaa\"\r\n\"\"\"b\n\r\n1\"\r\n"}
+{"rows": [{"b": "\n", "a": ""}, {"b": "", "a": "1"}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\n\"\n\";\r\n;1\r\n", "options": "{separator: \";\"}"}
+{"rows": [{"b": "", "a": " "}], "model": "{b: \"string\", a: \"string\"}", "text": "\t\" \"\r\n", "options": "{separator: \"\\t\", header: false}"}
+{"rows": [{"b": "", "a": ""}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\n;\r\n", "options": "{separator: \";\"}"}
+{"rows": [{"a": ""}], "model": "{a: \"string\"}", "text": "a\r\n\"\"\r\n"}
+{"rows": [{"b": " ", "a": "x y"}, {"b": "=", "a": ""}], "model": "{b: \"string\", a: \"string\"}", "text": "\" \"\tx y\r\n=\t\r\n", "options": "{separator: \"\\t\", header: false}"}
+{"rows": [{"a": "\n"}, {"a": ""}], "model": "{a: \"string\"}", "text": "a\r\n\"\n\"\r\n\"\"\r\n"}
+{"rows": [{"a": "\r"}], "model": "{a: \"string\"}", "text": "\"\r\"\r\n", "options": "{header: false}"}
+{"rows": [{"b": "", "a": "\""}, {"b": "", "a": ","}], "model": "{b: \"string\", a: \"string\"}", "text": "\t\"\"\"\"\r\n\t,\r\n", "options": "{separator: \"\\t\", header: false}"}
+{"rows": [{"b": "\r\n", "a": "\ufeff\r"}, {"b": "\n", "a": "1\""}, {"b": ";", "a": "\r\n"}, {"b": "b", "a": "\u00e9"}], "model": "{b: \"string\", a: \"string\"}", "text": "b;a\r\n\"\r\n\";\"\ufeff\r\"\r\n\"\n\";\"1\"\"\"\r\n\";\";\"\r\n\"\r\nb;\u00e9\r\n", "options": "{separator: \";\"}"}
+{"rows": [{"c": "x y=11x y", "a": "\ufeff", "b": "\""}], "model": "{c: \"string\", a: \"string\", b: \"string\"}", "text": "c,a,b\r\nx y=11x y,\ufeff,\"\"\"\"\r\n"}
+{"rows": [{"a": ""}, {"a": "="}, {"a": ""}, {"a": "\n"}], "model": "{a: \"string\"}", "text": "a\r\n\"\"\r\n=\r\n\"\"\r\n\"\n\"\r\n"}
