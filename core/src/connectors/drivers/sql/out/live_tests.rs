@@ -165,7 +165,7 @@ fn a_statement_that_gives_rows_is_run_to_its_end() {
     let sink = Sink::of(&ctx).unwrap();
     let done = write(&sink, &[r#"{"n": 50000}"#, r#"{"n": 0}"#, r#"{"n": 7}"#]).unwrap();
     let said = |one: &str| Some(one.to_string());
-    assert_eq!(done, Passed { first: said("50000 rows"), behind: vec![said("0 rows"), said("7 rows")] });
+    assert_eq!(done, Passed { first: said("50000 rows"), behind: vec![said("0 rows"), said("7 rows")], already: false });
     assert_eq!(column(db.sql("select last_value from $s.made")), ["100014"]);
 }
 
@@ -221,7 +221,7 @@ fn a_procedure_is_called_and_done() {
     let ctx = unit(&db, "call", json!(["call $s.p({id})", "delete from $s.t where id = 0"]), json!({}));
     let sink = Sink::of(&ctx).unwrap();
     let said = Some("done, 0 rows".to_string());
-    assert_eq!(write(&sink, &[r#"{"id": 7}"#]), Ok(Passed { first: said, behind: vec![] }));
+    assert_eq!(write(&sink, &[r#"{"id": 7}"#]), Ok(Passed { first: said, ..Passed::default() }));
     assert_eq!(column(db.sql("select id from $s.t")), ["7"]);
 }
 
@@ -233,7 +233,7 @@ fn a_transaction_is_isolated_as_its_first_statement_says() {
     let sql = json!(["set transaction isolation level serializable", "insert into $s.levels values (current_setting('transaction_isolation'))"]);
     let ctx = unit(&db, "level", sql, json!({}));
     let sink = Sink::of(&ctx).unwrap();
-    assert_eq!(write(&sink, &["{}"]), Ok(Passed { first: Some("1 row".into()), behind: vec![] }));
+    assert_eq!(write(&sink, &["{}"]), Ok(Passed { first: Some("1 row".into()), ..Passed::default() }));
     assert_eq!(column(db.sql("select level from $s.levels")), ["serializable"]);
 }
 
@@ -291,8 +291,8 @@ fn with_once_two_instances_that_hold_a_message_write_it_once() {
     db.sql("create table $s.log (at bigserial, id int)");
     let sql = json!(["insert into $s.log (id) values ({id})", "select pg_sleep({s}) as \"$s\""]);
     once(&mut db, "twice", &sql);
-    let written = Ok(Passed { first: Some("1 row, 1 row".into()), behind: vec![] });
-    let already = Ok(Passed { first: Some(format!("already written ({}.done)", db.schema)), behind: vec![] });
+    let written = Ok(Passed { first: Some("1 row, 1 row".into()), ..Passed::default() });
+    let already = Ok(Passed { first: Some(format!("already written ({}.done)", db.schema)), behind: vec![], already: true });
     let waits = "select pid from pg_stat_activity where datname = current_database() and query like '%$s%' and wait_event";
     for dies in [false, true] {
         let message = json!({"id": i32::from(dies), "s": 1}).to_string();
@@ -368,8 +368,8 @@ fn with_once_a_message_of_any_name_is_written_once() {
     let names = [format!("a{}b", char::from(0)), long.clone(), format!("{long}b"), "漢 é".into(), String::new(), "it's".into()];
     let bodies: Vec<String> = (0..names.len()).map(|id| json!({"id": id}).to_string()).collect();
     let messages: Vec<(Option<&str>, &str)> = names.iter().map(|name| Some(name.as_str())).zip(bodies.iter().map(String::as_str)).collect();
-    for said in ["1 row".to_string(), format!("already written ({}.done)", db.schema)] {
-        assert_eq!(named(&sink, &messages), Ok(Passed { first: Some(said.clone()), behind: vec![Some(said); names.len() - 1] }));
+    for (said, already) in [("1 row".to_string(), false), (format!("already written ({}.done)", db.schema), true)] {
+        assert_eq!(named(&sink, &messages), Ok(Passed { first: Some(said.clone()), behind: vec![Some(said); names.len() - 1], already }));
     }
 }
 

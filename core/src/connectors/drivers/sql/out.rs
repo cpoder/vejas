@@ -418,7 +418,7 @@ impl Sink<'_> {
     /// What is told of `count` messages that were written before.
     fn already(&self, count: usize) -> Passed {
         let said = self.once.as_ref().map(|once| format!("already written ({})", once.table));
-        Passed { first: said.clone(), behind: vec![said; count - 1] }
+        Passed { first: said.clone(), behind: vec![said; count - 1], already: true }
     }
 
     /// What is told of the `all` messages that were written: the rows that each
@@ -437,7 +437,7 @@ impl Sink<'_> {
                 .collect();
             Some(rows.join(", "))
         });
-        Passed { first: each.next().flatten(), behind: each.collect() }
+        Passed { first: each.next().flatten(), behind: each.collect(), already: false }
     }
 
     /// What an error says of the message that it is about, at this part of it.

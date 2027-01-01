@@ -40,6 +40,9 @@ enum Handler<'a> {
 pub struct Passed {
     pub first: Option<String>,
     pub behind: Vec<Option<String>>,
+    /// The system had them before, and took none of them now: that says nothing
+    /// of a message that it answered an error a moment ago.
+    pub already: bool,
 }
 
 impl Passed {
@@ -1111,7 +1114,13 @@ impl<M: Messages> Again for Tries<'_, M> {
             }
             match self.messages.deliver(tried) {
                 Ok(passed) => {
+                    let already = passed.already;
                     self.messages.passed(tried, passed, at.probes);
+                    // behind another one, this says nothing of those before:
+                    // the one after it takes its place
+                    if already && tried > 0 {
+                        continue;
+                    }
                     for _ in 0..tried {
                         if !self.messages.letter(0, Because::TakesOthers, at.probes) {
                             break;
@@ -1256,7 +1265,7 @@ impl Messages for InTurn<'_, '_, '_> {
         let outcome = match self.handler {
             Handler::One(make) => {
                 let one = &queue[at];
-                make(&one.msg.data, &one.envelope, &one.carried, one.stream_seq()).map(|first| Passed { first, behind: Vec::new() })
+                make(&one.msg.data, &one.envelope, &one.carried, one.stream_seq()).map(|first| Passed { first, ..Passed::default() })
             }
             Handler::Several { most, most_bytes, make } => {
                 // one that is asked behind a failure is asked alone
@@ -1780,7 +1789,7 @@ mod live {
                 given.lock().unwrap().push(each.iter().map(|one| text(one.data)).collect());
                 let done = hops.0.lock().unwrap().len() + each.len().min(6);
                 running.store(done < all, Ordering::SeqCst);
-                Ok(Passed { first: None, behind: vec![None; each.len().min(6) - 1] })
+                Ok(Passed { behind: vec![None; each.len().min(6) - 1], ..Passed::default() })
             })
             .unwrap();
         };
@@ -2448,7 +2457,7 @@ mod tests {
         /// does, and give what is still in hand at the end. `system` answers
         /// a message by the number of the call.
         fn deliver(&self, pace: &Pace, hand: &[u32], stream: &[u32], system: &dyn Fn(u32, usize) -> Answer) -> Vec<u32> {
-            let system = |given: &[u32], n: usize| system(given[0], n).map(|first| Passed { first, behind: vec![] });
+            let system = |given: &[u32], n: usize| system(given[0], n).map(|first| Passed { first, ..Passed::default() });
             self.deliver_several(pace, hand, stream, 1, &system)
         }
 
@@ -2565,7 +2574,7 @@ mod tests {
 
     /// The first `n` messages of a call passed.
     fn passed(n: usize) -> Answers {
-        Ok(Passed { first: None, behind: vec![None; n - 1] })
+        Ok(Passed { behind: vec![None; n - 1], ..Passed::default() })
     }
 
     #[test]
@@ -2925,6 +2934,26 @@ mod tests {
         assert_eq!(seen.holds(), (1, true));
         let shown = seen.shown.lock().unwrap();
         assert!(shown.iter().all(|held| held.on.stream_seq == Some(3)), "{shown:?}");
+    }
+
+    // The system is locked for all, and the sink finds that it has the second
+    // and the third one already. They are settled, and the fourth one says.
+    #[test]
+    fn a_message_that_the_system_had_already_accuses_none_before_it() {
+        let hand = |failing: usize, hand: &[u32]| {
+            let seen = Seen::default();
+            seen.deliver_several(&pace(), hand, &[], 1, &|given, n| match given[0] {
+                2 | 3 => Ok(Passed { already: true, ..Passed::default() }),
+                _ if n <= failing => Err(Failed::answered("57014")),
+                _ => passed(given.len()),
+            });
+            seen.became()
+        };
+        assert_eq!(hand(8, &[1, 2, 3, 4]), became(&[(2, SENT), (3, SENT), (1, SENT), (4, SENT)]));
+        // it takes the fourth one, just after it refused the first
+        assert_eq!(hand(5, &[1, 2, 3, 4]), became(&[(2, SENT), (3, SENT), (4, SENT), (1, "TakesOthers")]));
+        // and one that comes first is settled as any other
+        assert_eq!(hand(0, &[2, 3, 4]), became(&[(2, SENT), (3, SENT), (4, SENT)]));
     }
 
     // What tells whose fault an error is must be the next one's own answer.

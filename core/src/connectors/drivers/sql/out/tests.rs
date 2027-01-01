@@ -332,8 +332,8 @@ fn the_messages_in_hand_are_one_transaction_and_their_order_is_kept() {
     let ctx = stand.ctx("together", json!([WRITE, "insert into log values ({id})"]), json!({}));
     let sink = Sink::of(&ctx).unwrap();
     let said = Some("1 row, 1 row".to_string());
-    assert_eq!(given(&sink, 1, &["", "", ""]), Ok(Passed { first: said.clone(), behind: vec![said.clone(), said.clone()] }));
-    assert_eq!(given(&sink, 4, &[""]), Ok(Passed { first: said, behind: vec![] }));
+    assert_eq!(given(&sink, 1, &["", "", ""]), Ok(Passed { first: said.clone(), behind: vec![said.clone(), said.clone()], already: false }));
+    assert_eq!(given(&sink, 4, &[""]), Ok(Passed { first: said, ..Passed::default() }));
     assert_eq!(stand.tried(), [at_once("1 1 2 2 3 3"), at_once("4 4")]);
     let base = stand.base();
     assert_eq!((base.opened, base.described.len()), (1, 2), "one connection, and each statement described once");
@@ -344,7 +344,7 @@ fn a_command_that_says_no_number_of_rows_is_done() {
     let stand = Stand::new();
     let ctx = stand.ctx("called", json!([WRITE, "call p({id})"]), json!({}));
     let said = Some("1 row, done".to_string());
-    assert_eq!(given(&Sink::of(&ctx).unwrap(), 1, &[""]), Ok(Passed { first: said, behind: vec![] }));
+    assert_eq!(given(&Sink::of(&ctx).unwrap(), 1, &[""]), Ok(Passed { first: said, ..Passed::default() }));
 }
 
 #[test]
@@ -585,7 +585,7 @@ fn once(stand: &Stand, name: &str) -> Ctx {
 
 fn already(count: usize) -> Result<Passed, Failed> {
     let said = Some("already written (once)".to_string());
-    Ok(Passed { first: said.clone(), behind: vec![said; count - 1] })
+    Ok(Passed { first: said.clone(), behind: vec![said; count - 1], already: true })
 }
 
 /// The names come first, and a group that is written already is settled by one
@@ -596,7 +596,7 @@ fn with_once_a_group_that_comes_again_is_not_written_again() {
     let ctx = once(&stand, "once_again");
     let sink = Sink::of(&ctx).unwrap();
     let row = Some("1 row".to_string());
-    assert_eq!(given(&sink, 1, &["", "", ""]), Ok(Passed { first: row.clone(), behind: vec![row.clone(), row] }));
+    assert_eq!(given(&sink, 1, &["", "", ""]), Ok(Passed { first: row.clone(), behind: vec![row.clone(), row], already: false }));
     assert_eq!(given(&sink, 1, &["", "", ""]), already(3));
     assert_eq!(stand.tried(), [at_once("<1> <2> <3> 1 2 3"), ("<1> <2> <3> 1 2 3".into(), "undone")]);
     assert_eq!(stand.base().written, ["1", "2", "3"]);
@@ -624,7 +624,7 @@ fn with_once_what_is_new_among_what_is_written_is_written() {
         let sink = Sink::of(&ctx).unwrap();
         let (mut next, mut told) = (*group.start(), Vec::new());
         while next <= *group.end() {
-            let Passed { first, behind } = given(&sink, next, &vec![""; group.end() + 1 - next]).unwrap();
+            let Passed { first, behind, .. } = given(&sink, next, &vec![""; group.end() + 1 - next]).unwrap();
             next += 1 + behind.len();
             told.extend(std::iter::once(first).chain(behind).map(|said| said.unwrap() != "1 row"));
         }
@@ -707,7 +707,7 @@ fn with_once_what_isolates_comes_before_the_name() {
     let isolates = "set transaction isolation level serializable";
     let ctx = stand.ctx("once_isolates", json!([isolates, WRITE, "call p({id})"]), json!({"ONCE": "once"}));
     let sink = Sink::of(&ctx).unwrap();
-    assert_eq!(given(&sink, 1, &[""]), Ok(Passed { first: Some("1 row, done".into()), behind: vec![] }));
+    assert_eq!(given(&sink, 1, &[""]), Ok(Passed { first: Some("1 row, done".into()), ..Passed::default() }));
     assert_eq!(given(&sink, 1, &[""]), already(1));
     assert_eq!(given(&sink, 2, &["22001"]), Err(Failed::Lasting("statement 2: Postgres 22001: refused by the test".into())));
     assert_eq!(stand.tried(), [at_once(" <1> 1 1"), (" <1> 1 1".into(), "undone"), (" <2> 2".into(), "undone")]);
