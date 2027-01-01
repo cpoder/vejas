@@ -5,11 +5,14 @@
 
 use std::fs::{self, File};
 use std::io::{self, PipeWriter, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
+
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 
 use super::wire_tests::Said;
 use super::{Opens, Pace, Program, Sftp};
@@ -21,25 +24,42 @@ pub(in crate::connectors) fn openssh() -> Command {
     Command::new(at)
 }
 
-/// What answers to each request, given its kind, its id and its fields: the
-/// packets to write, or None to end there.
-pub(in crate::connectors) fn served(mut answers: impl FnMut(u8, u32, &[u8]) -> Option<Vec<u8>> + Send + 'static) -> Program {
+/// What a server writes for a request: Err says these bytes and ends there.
+pub(super) type Says = Result<Vec<u8>, Vec<u8>>;
+
+/// A server that answers each request with what `answers` makes of its kind,
+/// its id and its fields. The first packet has the version in place of an id.
+pub(super) fn served(answers: impl FnMut(u8, u32, Fields) -> Says + Send + 'static) -> Program {
+    served_while(None, answers)
+}
+
+/// The same, which ends when no request comes for `patience`.
+pub(super) fn served_while(patience: Option<Duration>, mut answers: impl FnMut(u8, u32, Fields) -> Says + Send + 'static) -> Program {
     let (mut requests, input) = io::pipe().unwrap();
     let (output, mut says) = io::pipe().unwrap();
     std::thread::spawn(move || {
         let mut head = [0; 9];
-        // the first packet has the version where the others have their id
-        while requests.read_exact(&mut head).is_ok() {
+        let comes = |requests: &io::PipeReader| {
+            let wait = patience.map_or(PollTimeout::NONE, |patience| PollTimeout::try_from(patience).unwrap());
+            poll(&mut [PollFd::new(requests.as_fd(), PollFlags::POLLIN)], wait) == Ok(1)
+        };
+        while comes(&requests) && requests.read_exact(&mut head).is_ok() {
             let length = u32::from_be_bytes(head[..4].try_into().unwrap()) as usize;
             let mut fields = vec![0; length - 5];
             requests.read_exact(&mut fields).unwrap();
-            let Some(answer) = answers(head[4], u32::from_be_bytes(head[5..].try_into().unwrap()), &fields) else { return };
-            if says.write_all(&answer).is_err() {
+            let answer = answers(head[4], u32::from_be_bytes(head[5..].try_into().unwrap()), Fields(&fields));
+            let ends = answer.is_err();
+            if says.write_all(&answer.unwrap_or_else(|last| last)).is_err() || ends {
                 return;
             }
         }
     });
     Program { input: input.into(), output: output.into(), errors: None, child: None }
+}
+
+/// The same once it has said what it is, a server with these extensions.
+pub(super) fn greeted(extensions: &'static [&'static str], mut answers: impl FnMut(u8, u32, Fields) -> Says + Send + 'static) -> Program {
+    served(move |kind, id, fields| if kind == 1 { Ok(version(extensions)) } else { answers(kind, id, fields) })
 }
 
 /// The first answer of a server with these extensions.
@@ -60,7 +80,7 @@ impl Fields<'_> {
         u64::from(self.u32()) << 32 | u64::from(self.u32())
     }
     pub(super) fn text(&mut self) -> String {
-        String::from_utf8(self.bytes().to_vec()).unwrap()
+        String::from_utf8_lossy(self.bytes()).into_owned()
     }
     pub(super) fn bytes(&mut self) -> &[u8] {
         let length = self.u32() as usize;

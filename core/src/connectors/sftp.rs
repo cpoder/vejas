@@ -7,8 +7,12 @@
 //! replace what has it.
 
 #[cfg(test)]
+mod folder_tests;
+#[cfg(test)]
 pub(super) mod server_tests;
 mod session;
+#[cfg(test)]
+mod session_tests;
 mod wire;
 #[cfg(test)]
 mod wire_tests;
