@@ -23,7 +23,7 @@ fn an_api_flow_gets_when_its_request_came() {
     let file = root.join("flows/rcv_api.vjs").display().to_string();
     let call = ApiCall { body: b"{}".to_vec(), params: serde_json::Map::new(), headers: Vec::new(), request: json!({}), recorded_path: "/".into(), received: CAME };
     let flow = versions::running(&root, std::path::Path::new(&file)).unwrap();
-    let (code, out) = run_api_flow(&root, &file, &flow, call, "POST", None);
+    let (code, out, _) = run_api_flow(&root, &file, &flow, call, "POST", None);
     let _ = std::fs::remove_dir_all(&root);
     assert_eq!((code, out), (200, format!("{{\"at\":\"{AT}\"}}")));
 }

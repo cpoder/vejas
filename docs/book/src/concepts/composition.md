@@ -69,6 +69,12 @@ as it is.
 - `{name}` in `URL` takes the argument `name`, percent-encoded, or the
   setting `name` as written. Every argument must appear in the URL, except
   `body`, which is sent as the JSON body. `METHOD` is `GET` unless set.
+- `BODY = "text"` or `BODY = "base64"` sends the argument `body` as it is, for
+  a system that does not read JSON: the characters of a text, in UTF-8, or the
+  bytes that a base64 holds. A call without `body` sends none. Anything else
+  is refused before a request is made, and `catch` takes it. `HEADERS` then
+  has to say the `Content-Type`: without it, the flow that calls the service
+  does not load ([texts that are not JSON](../guides/files-and-documents.md)).
 - The settings are the service's own. An argument may not have the name of
   one, so a flow cannot choose the host its credentials go to. An argument
   may not make a segment of the path empty, `.` or `..`, which would reach
@@ -80,6 +86,11 @@ as it is.
 - The answer is `{status, body, headers}`, with the arguments the flow
   passed, as a service of code gives them back. `body` is parsed when it is
   JSON and is text otherwise; header names are in lower case.
+- Where the answer's `Content-Type` names a `charset` that `decode` knows
+  (`text/xml; charset=ISO-8859-1`), `body` is the text that it says. An answer
+  whose bytes are not UTF-8, with no such charset, also has `base64`, the
+  bytes; in `body`, each byte that does not fit is then `�`. JSON in UTF-8 is
+  read as such, whatever the type says.
 - A status listed in `ANSWERS` is an answer; by default, any 2xx.
   `ANSWERS = [200, 404]` lets the flow decide what a 404 means. A call
   follows no redirect, which would take the service's headers elsewhere: a

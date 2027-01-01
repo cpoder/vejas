@@ -62,7 +62,7 @@ fn not_shown(request: tiny_http::Request, code: u16, why: String) {
 /// trace record is.
 pub(crate) fn respond(request: tiny_http::Request, code: u16, body: String, ctype: &str) {
     let body = if code >= 400 { refusal(body, ctype) } else { body };
-    answer(request, code, body, ctype)
+    answer(request, code, body.into_bytes(), ctype)
 }
 
 /// `200 ready`, or `503 not ready: <why>`, which no cache keeps.
@@ -95,13 +95,35 @@ fn refusal(body: String, ctype: &str) -> String {
 }
 
 /// An answer as it is given: what an `api` flow answers is the flow's.
-fn answer(request: tiny_http::Request, code: u16, body: String, ctype: &str) {
+fn answer(request: tiny_http::Request, code: u16, body: Vec<u8>, ctype: &str) {
     let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], ctype.as_bytes()).unwrap();
     let _ = request.respond(
-        tiny_http::Response::from_string(body)
+        tiny_http::Response::from_data(body)
             .with_status_code(code)
             .with_header(header),
     );
+}
+
+/// An answer under the type that the flow gives (ADR-0054).
+fn answer_as(request: tiny_http::Request, code: u16, body: Vec<u8>, ctype: &str) {
+    let mut response = tiny_http::Response::from_data(body).with_status_code(code);
+    for (name, value) in headers_of(ctype) {
+        response = response.with_header(tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap());
+    }
+    let _ = request.respond(response);
+}
+
+/// What goes with an answer of that type: a browser reads it as that type and
+/// no other. What can hold a script, HTML and XML, it shows as a page of
+/// another site: its scripts run, and read nothing of what this server gives.
+pub(crate) fn headers_of(ctype: &str) -> Vec<(&'static str, &str)> {
+    let mut headers = vec![("Content-Type", ctype), ("X-Content-Type-Options", "nosniff")];
+    let essence = ctype.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    if essence.ends_with("html") || essence.ends_with("xml") {
+        let apart = "sandbox allow-downloads allow-forms allow-modals allow-popups allow-scripts";
+        headers.push(("Content-Security-Policy", apart));
+    }
+    headers
 }
 
 /// A request's body as it came, for an `api` flow. The server bounds it
@@ -511,11 +533,17 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 };
                 let call = ApiCall { body, params, headers, request: given, recorded_path, received: came };
                 let incoming = request_trace(&request);
-                let (code, out) = run_api_flow(&root, &file, &flow, call, &m, incoming);
+                let (code, out, reply) = run_api_flow(&root, &file, &flow, call, &m, incoming);
                 if code == 503 && budget::crowded() {
                     return again(request, out);
                 }
-                answer(request, code, out, "application/json")
+                match reply {
+                    Some(reply) => {
+                        let bytes = reply.bytes.unwrap_or_else(|| out.into_bytes());
+                        answer_as(request, code, bytes, &reply.content_type)
+                    }
+                    None => answer(request, code, out.into_bytes(), "application/json"),
+                }
             }
             Ok(None) if who.as_ref().is_some_and(|who| api_door(who, None, !is_read_method(&method)) == ApiDoor::Unknown) => {
                 api_unauthorized(request, refused)

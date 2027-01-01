@@ -299,6 +299,15 @@ subject computed at run time or a sink added later, the sink names on its
 hop: `vejas.not_sent` in the trace record, `not sent: key` in `/events`, and
 once on the log.
 
+`http-out` posts each message as it is on the bus: the JSON of an emit, or the bytes
+that a source published. With `BODY = "text"` the message is a JSON string and
+the request holds its characters, in UTF-8; with `BODY = "base64"` it holds the
+bytes of that string's base64. `HEADERS` then says the `Content-Type`, and the
+unit does not start without it; with `BODY = "text"` a `charset` there that is
+not UTF-8 is refused. A message that says no such body never leaves: it is a
+dead letter at once, and those behind it go on
+([texts that are not JSON](../guides/files-and-documents.md)).
+
 ## Certificates
 
 ### Whom the runtime trusts
@@ -513,6 +522,7 @@ Neither asks for a signature.
 | `FORWARD_HEADERS` | a text |  | the credential headers a message may set, comma-separated ("Authorization"); none when unset |
 | `OPTIONS` | a text |  | "body" sends the body alone, without the headers a flow set |
 | `TEST_BODY` | any value |  | a harmless payload, which makes the test probe possible |
+| `BODY` | text or base64 |  | the body as it is, from a text or from the base64 of its bytes; HEADERS then says the Content-Type |
 | `CA` | a text |  | a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset |
 | `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
 | `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
@@ -676,6 +686,7 @@ Neither asks for a signature.
 | `TIMEOUT_MS` | a whole number, 1 to 86400000 | `10000` | how long a call waits for its answer |
 | `ANSWERS` | a list of statuses, 100 to 599 |  | the statuses that are an answer; 200 to 299 when unset |
 | `RETRY_ON` | a list of statuses, 100 to 599 |  | the statuses a later delivery may pass, in place of 401, 407, 429 and 500 and over |
+| `BODY` | text or base64 |  | the body as it is, from a text or from the base64 of its bytes; HEADERS then says the Content-Type |
 | `CA` | a text |  | a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset |
 | `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
 | `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |

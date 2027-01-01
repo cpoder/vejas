@@ -14,8 +14,10 @@ use vejas_connector::settings::{joined, needed, setting, whole, Kind, Setting, D
 use super::http_client::{act_agent_of, call_agent, call_agent_of, excerpt, http_call, requestable, urlencode, NoAnswer, Unanswered};
 pub(crate) use super::audit::reads_the_same;
 use super::trust;
+use super::body;
 use super::Config;
 use crate::trace;
+use crate::vjs::charsets::{self, Charset};
 
 /// The drivers a service can declare.
 pub const DRIVERS: &[&str] = &["http-rpc"];
@@ -34,6 +36,7 @@ pub(crate) static HTTP_RPC: LazyLock<Vec<Setting>> = LazyLock::new(|| {
         whole("TIMEOUT_MS", 1, DAY_MS, TIMEOUT_MS, "how long a call waits for its answer"),
         setting("ANSWERS", Kind::Statuses, "the statuses that are an answer; 200 to 299 when unset"),
         setting("RETRY_ON", Kind::Statuses, "the statuses a later delivery may pass, in place of 401, 407, 429 and 500 and over"),
+        body::BODY,
     ];
     joined(&[&own, trust::SETTINGS, HOLD])
 });
@@ -276,7 +279,18 @@ fn url_of(config: &Config, args: &Map<String, Value>) -> Result<String, String> 
 /// The failure of a call of the service the flow names `name` that cannot be
 /// made with `args`: the one that making it would give.
 pub fn callable(name: &str, config: &Config, args: &Map<String, Value>) -> Result<(), Failure> {
-    url_of(config, args).map(drop).map_err(|e| Failure::unresolved(name, format!("{name}: {e}"), false))
+    let made = url_of(config, args).and_then(|_| body_of(config, args));
+    made.map(drop).map_err(|e| Failure::unresolved(name, format!("{name}: {e}"), false))
+}
+
+/// The bytes of the call's body: the argument `body` as JSON, or as `BODY`
+/// says. None without one.
+fn body_of(config: &Config, args: &Map<String, Value>) -> Result<Option<Vec<u8>>, String> {
+    let Some(value) = args.get("body") else { return Ok(None) };
+    match config.str("BODY") {
+        Some(way) => body::bytes(&way, "the argument body", value).map(Some),
+        None => Ok(Some(serde_json::to_vec(value).unwrap_or_default())),
+    }
 }
 
 /// `driver "http-rpc"`: one HTTP request, its answer `{status, body, headers}`.
@@ -288,7 +302,7 @@ fn http_rpc(
 ) -> Result<Map<String, Value>, Why> {
     let method = config.str("METHOD").unwrap_or_default().to_ascii_uppercase();
     let url = url_of(config, args).map_err(Why::fixed)?;
-    let body = args.get("body").map(|b| serde_json::to_vec(b).unwrap_or_default());
+    let body = body_of(config, args).map_err(Why::fixed)?;
     let mut headers = config.fields("HEADERS");
     if body.is_some() && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
         headers.push(("Content-Type".into(), "application/json".into()));
@@ -317,7 +331,12 @@ fn http_rpc(
     }
     let mut out = Map::new();
     out.insert("status".into(), status.into());
-    out.insert("body".into(), read(&answer.body));
+    let content_type = answer.headers.get("content-type").and_then(Value::as_str);
+    let (body, bytes) = read(&answer.body, content_type);
+    out.insert("body".into(), body);
+    if let Some(bytes) = bytes {
+        out.insert("base64".into(), bytes);
+    }
     out.insert("headers".into(), Value::Object(answer.headers));
     Ok(out)
 }
@@ -438,9 +457,67 @@ fn text(value: &Value) -> String {
     }
 }
 
-/// A body as JSON where it reads as JSON, else as text.
-fn read(body: &[u8]) -> Value {
-    serde_json::from_slice(body).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(body).into_owned()))
+/// A body as JSON where it reads as JSON, whatever its type says: JSON is UTF-8
+/// (RFC 8259). Else as the text, or the JSON, that the `charset` of
+/// `content_type` says, where `decode` knows it. Where the bytes are read as
+/// neither and are not UTF-8, the text has U+FFFD for what does not fit, and
+/// their base64 comes with it (ADR-0054).
+fn read(body: &[u8], content_type: Option<&str>) -> (Value, Option<Value>) {
+    if let Ok(value) = serde_json::from_slice(body) {
+        return (value, None);
+    }
+    if let Some(charset) = content_type.and_then(charset_of) {
+        // bytes that the charset does not have are read as without one
+        if let Ok(Ok(text)) = charsets::decode(body, charset, &mut |_| Ok(())) {
+            return (serde_json::from_str(&text).unwrap_or(Value::String(text)), None);
+        }
+    }
+    match std::str::from_utf8(body) {
+        Ok(text) => (Value::String(text.to_string()), None),
+        Err(_) => {
+            let text = String::from_utf8_lossy(body).into_owned();
+            let bytes = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, body);
+            // a credential that the system gives back is masked in both
+            crate::secrets::derived(&text, &bytes);
+            (Value::String(text), Some(Value::String(bytes)))
+        }
+    }
+}
+
+/// The encoding that a `Content-Type` names in its `charset`, when it is one
+/// that `decode` knows.
+fn charset_of(content_type: &str) -> Option<Charset> {
+    charset_said(content_type).and_then(Charset::named)
+}
+
+/// The `charset` of a `Content-Type`, as it is written. A `;` between quotes
+/// ends no parameter.
+fn charset_said(content_type: &str) -> Option<&str> {
+    let (mut quoted, mut escaped) = (false, false);
+    let ends = |c: char| {
+        if std::mem::take(&mut escaped) {
+            return false;
+        }
+        escaped = quoted && c == '\\';
+        quoted ^= c == '"';
+        c == ';' && !quoted
+    };
+    content_type.split(ends).skip(1).find_map(|parameter| {
+        let (name, value) = parameter.split_once('=')?;
+        name.trim().eq_ignore_ascii_case("charset").then(|| value.trim().trim_matches('"'))
+    })
+}
+
+/// The `charset` that a `Content-Type` names when it is not UTF-8: a text is
+/// sent in UTF-8, and under such a type it would not be what the type says.
+pub(crate) fn other_than_utf8(content_type: &str) -> Option<&str> {
+    charset_said(content_type).filter(|named| !named.eq_ignore_ascii_case("utf-8") && !named.eq_ignore_ascii_case("utf8"))
+}
+
+/// `application/json`, or a type that ends with `+json`.
+pub(crate) fn is_json(content_type: &str) -> bool {
+    let essence = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    essence == "application/json" || essence.ends_with("+json")
 }
 
 /// The start of a refused answer's body, for the error: what of the URL could
@@ -488,6 +565,65 @@ mod tests {
             assert_eq!(health(&config(settings.clone()), 1000, true).err().as_deref(), Some("HEALTH_URL is not an http or https URL"), "{url}");
             // a flow's service holds all the same, with the run itself as its probe
             assert_eq!(held(json!({"HEALTH_URL": url, "BASE_URL": "orders.example"})), Some((3, 1000, 60, false)));
+        }
+    }
+
+    #[test]
+    fn an_answer_is_read_by_its_charset_and_keeps_bytes_that_are_not_utf_8() {
+        let as_read = |body: &[u8], content_type: Option<&str>| {
+            let (text, base64) = read(body, content_type);
+            (text, base64.unwrap_or(Value::Null))
+        };
+        // UTF-8, as it has always been: JSON, else the text
+        for content_type in [None, Some("application/json"), Some("text/plain; charset=utf-8"), Some("text/x; charset=klingon")] {
+            assert_eq!(as_read(b"{\"a\": 1}", content_type), (json!({"a": 1}), Value::Null), "{content_type:?}");
+            assert_eq!(as_read("<a>é</a>".as_bytes(), content_type), (json!("<a>é</a>"), Value::Null), "{content_type:?}");
+        }
+        // bytes that are not: their base64 comes with the text
+        let lost = String::from_utf8_lossy(b"caf\xe9").into_owned();
+        for content_type in [None, Some("text/plain"), Some("text/plain; charset=utf-8"), Some("text/plain; charset=klingon")] {
+            assert_eq!(as_read(b"caf\xe9", content_type), (json!(lost), json!("Y2Fm6Q==")), "{content_type:?}");
+        }
+        for content_type in ["text/xml; charset=ISO-8859-1", "text/csv;header=present; Charset=\"windows-1252\""] {
+            assert_eq!(as_read(b"caf\xe9", Some(content_type)), (json!("café"), Value::Null), "{content_type}");
+        }
+        assert_eq!(as_read(b"{\"a\": \"\xe9\"}", Some("application/json; charset=iso-8859-1")).0, json!({"a": "é"}));
+        // JSON that is UTF-8 is JSON whatever its type says
+        for content_type in ["application/problem+json; charset=iso-8859-1", "text/plain; charset=ISO-8859-1", "text/x; charset=utf-16"] {
+            assert_eq!(as_read("{\"a\": \"é\"}".as_bytes(), Some(content_type)).0, json!({"a": "é"}), "{content_type}");
+        }
+        // the mark before a text in UTF-8 is none of it
+        assert_eq!(as_read(b"\xef\xbb\xbf{\"a\": 1}", Some("application/json; charset=utf-8")).0, json!({"a": 1}));
+        assert_eq!(as_read("é".as_bytes(), Some("text/plain; charset=iso-8859-1")).0, json!("Ã©"));
+        // a byte that the charset lacks
+        assert_eq!(as_read(b"\x81", Some("text/plain; charset=windows-1252")).1, json!("gQ=="));
+    }
+
+    /// What a system gives back of a credential is masked in the base64 of its
+    /// answer too.
+    #[test]
+    fn the_base64_of_an_answer_hides_a_credential_as_its_text_does() {
+        crate::secrets::hand_out("k7-echoed-secret-value-1");
+        let (text, base64) = read(b"caf\xe9: k7-echoed-secret-value-1", None);
+        assert_eq!(text, json!("caf\u{fffd}: k7-echoed-secret-value-1"));
+        let base64 = base64.unwrap();
+        assert!(crate::secrets::handed_out().iter().any(|held| base64 == held.as_str()), "{base64}");
+    }
+
+    #[test]
+    fn a_charset_is_a_parameter_of_its_own() {
+        for (content_type, said) in [
+            ("text/csv", None),
+            ("text/csv; charset=latin1", Some("latin1")),
+            ("text/csv;CHARSET = \"utf-16\" ; header=present", Some("utf-16")),
+            ("charset=utf-16", None),
+            // between quotes it is the value of another one
+            ("text/csv; name=\"a;charset=utf-16\"", None),
+            ("text/csv; name=\"a;charset=utf-16\"; charset=latin1", Some("latin1")),
+            ("text/csv; name=\"a\\\";charset=utf-16\"; charset=latin1", Some("latin1")),
+            ("text/csv; name=\"a\\\\\"; charset=latin1", Some("latin1")),
+        ] {
+            assert_eq!(charset_said(content_type), said, "{content_type}");
         }
     }
 
@@ -575,8 +711,8 @@ mod tests {
         let texts = config(json!({"ANSWERS": ["500", 502], "RETRY_ON": "500"}));
         assert_eq!([500, 502, 503].map(|s| texts.lists("ANSWERS", s).unwrap()), [true, true, false]);
         assert_eq!(texts.lists("RETRY_ON", 500), Some(true));
-        assert_eq!(read(b"{\"a\":1}"), json!({"a": 1}));
-        assert_eq!(read(b"plain"), json!("plain"));
+        assert_eq!(read(b"{\"a\":1}", None).0, json!({"a": 1}));
+        assert_eq!(read(b"plain", None).0, json!("plain"));
         assert_eq!(refusal("http://h/x", b"  "), "");
         assert_eq!(refusal("http://h/x", b"{\"error\":\"gone\"}"), ": {\"error\":\"gone\"}");
         let url = "http://h/x?key=LIT-K3Y-1234&page=1";
