@@ -405,9 +405,12 @@ of that message, which is tried again. When its last try is lost so and the
 message after it passes, it is a [dead letter](dlq-replay.md), and nothing is
 wrong with it: replay it.
 
-A login that the server refuses is tried again too, and some servers lock a
-user after a few: correct the setting, or remove the connector until it is
-known. What is said then is what `ssh` or the server says:
+A login that the server refuses is tried again too. Once its password or its key
+is another one in the [secret store](../concepts/secrets.md), the connector
+starts again with that one. Some servers lock a user after a few refusals:
+remove the connector until you have the right secret.
+
+What is said then is what `ssh` or the server says:
 
 | The connector says | What it means |
 |---|---|

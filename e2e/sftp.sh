@@ -25,6 +25,8 @@
 #   - files that go on coming through another program in the place of the one that
 #     runs, a server that is killed, a session that is killed and a kill -9 of the
 #     runtime are one message each, and all are put away whole;
+#   - a password that is changed on the server, then in the secret store, is
+#     the next one that the connector gives;
 #   - file-out holds its messages while the server is away, then writes them;
 #   - a server that stops answering is left, and the next turn goes on;
 #   - no secret is an argument or a variable of any program that the runtime
@@ -77,6 +79,7 @@ pub(){ nats -s $NURL pub "$1" "$2" > /dev/null 2>&1; }
 # secret is given to a program but by its input, from here on
 PASSWORD="o'k \"é\" %h \$HOME \\ $(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
 PHRASE="a phrase & $(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
+NEXT="another one $(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
 ssh-keygen -q -t ed25519 -N "$PHRASE" -C partner -f "$S/partner_key"
 cp "$S/partner_key.pub" "$S/keys/partner"
 ssh-keygen -q -t ed25519 -N '' -C other -f "$S/other_key"
@@ -136,12 +139,17 @@ connector(){ # NAME URL KEY PASSWORD-LINES LINE...
 
 # ---- the bus and the runtime --------------------------------------------
 
-printf '%s' "$PASSWORD" > "$S/password"; printf '%s' "$PHRASE" > "$S/phrase"
-python3 - "$S" > "$S/secrets.json" <<'EOF'
+printf '%s' "$PASSWORD" > "$S/password"; printf '%s' "$PHRASE" > "$S/phrase"; printf '%s' "$NEXT" > "$S/next"
+# the file of the secret store, with the password that is in FILE
+store(){
+  python3 - "$S" "$1" > "$S/written.json" <<'EOF'
 import json, sys
 read = lambda name: open(f"{sys.argv[1]}/{name}").read()
-print(json.dumps({"partner/password": read("password"), "partner/key": read("partner_key"), "partner/passphrase": read("phrase"), "partner/wrong": "a wrong one", "partner/other": read("other_key")}))
+print(json.dumps({"partner/password": read(sys.argv[2]), "partner/key": read("partner_key"), "partner/passphrase": read("phrase"), "partner/wrong": "a wrong one", "partner/other": read("other_key")}))
 EOF
+  mv "$S/written.json" "$S/secrets.json"
+}
+store password
 healthy(){ curl -sf -o /dev/null -m 2 $H/healthz; }
 # what the connector test answers of NAME
 tried(){ curl -s -m 60 -X POST -d "{\"file\": \"connectors/$1.vjs\"}" $H/connectors/test \
@@ -296,6 +304,13 @@ counts vx.partner.file $((ALL + 1)) && ok "each is one message" || ko "$(count v
 wrong=0; for n in $(seq -w 1 $ALL); do [ "$(cat "$B/in/done/f-$n" 2>/dev/null)" = "file $n" ] || wrong=$((wrong + 1)); done
 [ $wrong = 0 ] && [ -z "$(ls "$B/in" -A | grep -v '^done$' || true)" ] && ok "each is whole, and nothing else is there" || ko "$wrong are wrong; in the folder: $(ls -A "$B/in")"
 
+echo "── another password"
+printf 'partner:%s\n' "$NEXT" | docker exec -i vejas-sftp-bookworm chpasswd
+cp "$S/orders.csv" "$B/in/after.csv"
+wait_for 30 logged 'cannot be read: the server refuses the login: partner@127.0.0.1: Permission denied' && ok "the server refuses the former one" || ko "nothing says that the login is refused"
+store next
+wait_for 30 there "$B/in/done/after.csv" && ok "the one that the store has now opens it" || ko "the file that came meanwhile is not taken: $(tail -3 "$S/rt.log")"
+
 # the programs of a login: ssh, and the one that waits, whose input is a file
 # without a name
 left(){
@@ -344,7 +359,7 @@ wait_for 20 none_left && ok "no program of a login is left" || ko "left: $(left)
 python3 - "$S" <<'EOF' && ok "no secret was an argument or a variable of a program, in $(grep -cx ssh "$S/names") logins, nor is one in the log or on the bus" || ko "a secret was given or written down"
 import json, pathlib, sys
 at = pathlib.Path(sys.argv[1])
-secrets = [(at / "password").read_text(), (at / "phrase").read_text(), *(at / "partner_key").read_text().split("\n")[1:-2]]
+secrets = [*((at / name).read_text() for name in ("password", "next", "phrase")), *(at / "partner_key").read_text().split("\n")[1:-2]]
 forms = {form.encode() for secret in secrets for form in (secret, json.dumps(secret)[1:-1], json.dumps(secret, ensure_ascii=False)[1:-1])}
 bad = False
 # each place is read where something else of this script is found

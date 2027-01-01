@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -18,6 +18,7 @@ use super::session::{Pace, Session};
 use crate::connectors::folder::tests::Temp;
 use crate::connectors::folder::{self, At};
 use crate::connectors::Config;
+use crate::secrets::default_store;
 
 const PASSWORD: &str = "correct horse 42!";
 const PASSPHRASE: &str = "battery staple 43!";
@@ -361,6 +362,23 @@ fn why_there_is_no_session_is_said_with_what_ssh_wrote() {
     script(&folder.0.join("asks"), "#!/bin/sh\n");
     let why = session(&folder, key, ENOUGH).map(drop).unwrap_err().to_string();
     assert_eq!(why, "the server refuses the login: partner@files: Permission denied (publickey).");
+}
+
+#[test]
+fn a_refused_login_has_the_secret_store_read_again() {
+    const KEPT: &str = "VEJAS_SECRET_SFTP_LOGIN_PASSWORD";
+    let read = || default_store().get("sftp/login/password").unwrap();
+    std::env::set_var(KEPT, "the-first-one-Kd93vQ");
+    assert_eq!(read(), "the-first-one-Kd93vQ");
+    std::env::set_var(KEPT, "the-next-one-Wm4tHc");
+    let folder = stand_in("echo 'partner@files: Permission denied (password).' >&2; exit 255");
+    // half of the time after which the store is read in any case
+    let until = Instant::now() + Duration::from_secs(15);
+    while read() != "the-next-one-Wm4tHc" {
+        assert!(Instant::now() < until, "the store is not read again");
+        session(&folder, json!({}), ENOUGH).map(drop).unwrap_err();
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[test]

@@ -382,6 +382,8 @@ impl Login for Held {
         if !text.contains(": Permission denied (") {
             return words;
         }
+        // the password or the key may have been changed where it is kept
+        crate::secrets::soon();
         // ssh does not say that a passphrase opens no key
         let asked = self.passphrase.as_ref().is_some_and(|mut pipe| matches!(pipe.read(&mut [0]), Ok(0)));
         let too = if asked { " Check KEY_PASSWORD too: it was asked for, and ssh does not say when it opens no key" } else { "" };
