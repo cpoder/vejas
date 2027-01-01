@@ -677,3 +677,116 @@ fn a_commit_among_the_statements_is_not_passed_off_as_done() {
     db.c = open(&db.at, &db.s);
     assert_eq!(db.count(), 1);
 }
+
+/// TLS and the ways to log in, on a server of the test certificates
+/// (`tests/tls`), also published on `127.0.0.2`, whose `pg_hba.conf` starts:
+///
+/// ```text
+/// host all sqlc_reject all reject
+/// host all sqlc_md5    all md5
+/// host all sqlc_clear  all password
+/// host all all         all scram-sha-256
+/// ```
+///
+/// `VEJAS_TEST_POSTGRES_TLS` is its address.
+mod tls {
+    use std::sync::Arc;
+
+    use rustls::{ClientConfig, RootCertStore};
+
+    use super::*;
+    use crate::connectors::trust::testing::{certificates, CLIENT_CA, ROOT};
+
+    fn tls_server() -> At {
+        at(&std::env::var("VEJAS_TEST_POSTGRES_TLS").expect("VEJAS_TEST_POSTGRES_TLS"))
+    }
+
+    fn trusting(authority: &str) -> Option<Arc<ClientConfig>> {
+        let mut roots = RootCertStore::empty();
+        roots.add_parsable_certificates(certificates(authority));
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder = ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap();
+        Some(Arc::new(builder.with_root_certificates(roots).with_no_client_auth()))
+    }
+
+    fn secure(at: &At, name: &str) -> Place {
+        Place { tls: trusting(ROOT), ..place(at, name) }
+    }
+
+    fn over_tls(at: &At, name: &str) -> Connection {
+        Connection::open(&secure(at, name), soon()).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Whether the server says that the session is under TLS.
+    fn encrypted(c: &mut Connection) -> String {
+        one(c, "select ssl from pg_stat_ssl where pid = pg_backend_pid()")
+    }
+
+    #[test]
+    #[ignore = "needs VEJAS_TEST_POSTGRES_TLS"]
+    fn over_tls_with_scram_and_long_values() {
+        let mut db = Db::on(tls_server(), "tls");
+        let mut c = over_tls(&db.at, "sqlc_tls");
+        assert_eq!(encrypted(&mut c), "t");
+        assert_eq!(encrypted(&mut db.c), "f");
+        a_long_request_and_a_long_answer(&mut db, c);
+        let mut c = over_tls(&db.at, "sqlc_tls_late");
+        let error = c.transaction(false, 0, &[w("do $$ begin perform pg_sleep(1); end $$")], within(300)).unwrap_err();
+        assert!(error.left && !c.at_rest(), "{error}");
+        gone(&mut db.c, "sqlc_tls_late");
+    }
+
+    #[test]
+    #[ignore = "needs VEJAS_TEST_POSTGRES_TLS"]
+    fn the_ways_to_log_in() {
+        let mut db = Db::on(tls_server(), "ways");
+        db.run("select pg_advisory_xact_lock(1)");
+        for (role, encryption) in [("sqlc_clear", "scram-sha-256"), ("sqlc_md5", "md5"), ("sqlc_reject", "scram-sha-256")] {
+            if one(&mut db.c, &format!("select count(*) from pg_roles where rolname = '{role}'")) == "0" {
+                db.run(&format!("set password_encryption = '{encryption}'"));
+                db.run(&format!("create role {role} login password 'play-only'"));
+            }
+        }
+        let good = db.at.clone();
+        let of = |user: &str, tls: bool| {
+            let mut place = if tls { secure(&good, "sqlc_ways") } else { place(&good, "sqlc_ways") };
+            place.user = user.to_string();
+            place
+        };
+        // a password in clear goes over TLS only
+        let mut c = Connection::open(&of("sqlc_clear", true), soon()).unwrap();
+        assert_eq!((one(&mut c, "select current_user"), encrypted(&mut c).as_str()), ("sqlc_clear".to_string(), "t"));
+        let error = refused(&of("sqlc_clear", false));
+        assert!(error.code.is_none() && error.why.contains("over TLS only"), "{error}");
+        for tls in [false, true] {
+            let error = refused(&of("sqlc_md5", tls));
+            assert!(error.code.is_none() && error.why.contains("md5"), "{error}");
+            let error = refused(&of("sqlc_reject", tls));
+            assert_eq!((error.code.as_deref(), error.kind), (Some("28000"), Kind::Down), "{error}");
+            assert!(error.why.contains("rejects"), "{error}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs VEJAS_TEST_POSTGRES_TLS"]
+    fn a_certificate_that_does_not_hold() {
+        let good = tls_server();
+        let mut unknown = place(&good, "sqlc");
+        unknown.tls = trusting(CLIENT_CA);
+        let error = refused(&unknown);
+        assert!(error.why.contains("no authority this runtime knows") && !error.left, "{error}");
+        // the certificate is for localhost and 127.0.0.1
+        let other = At { host: "127.0.0.2".into(), ..good.clone() };
+        let error = refused(&secure(&other, "sqlc"));
+        assert!(error.why.contains("another name") && !error.left, "{error}");
+        let named = At { host: "localhost".into(), ..good };
+        over_tls(&named, "sqlc");
+    }
+
+    #[test]
+    #[ignore = "needs VEJAS_TEST_POSTGRES_TLS"]
+    fn a_server_without_tls() {
+        let error = refused(&secure(&server(), "sqlc"));
+        assert!(error.why.contains("speaks no TLS") && !error.left, "{error}");
+    }
+}
