@@ -386,17 +386,41 @@ fn a_command_that_says_no_count_has_none() {
     assert_eq!((done[0].rows.len(), done[0].count), (1, None));
 }
 
-/// A code of a statement's text is of a value once the server has read the
-/// text: a text search, a path in a document.
+/// What the server refuses is of a value once it has the values, and as long as
+/// its session goes on. The code of a statement's text is then that of a value
+/// too: a text search, a path in a document.
 #[test]
-fn a_statement_that_was_read_is_not_refused_for_its_text() {
+fn nothing_is_of_a_value_before_the_server_has_it_nor_when_the_session_ends() {
     let all = messages(RETURNED);
-    let read = all.iter().rposition(|message| message[0] == b'1').unwrap();
-    for (answered, kind) in [(read, Kind::Down), (read + 1, Kind::Fixed)] {
-        let refusal = [error_of("ERROR", "42601", "syntax error"), msg(b'Z', b"E")].concat();
-        let (done, ..) = held(10, [all[..answered].concat(), refusal].concat(), ROLLED_BACK.to_vec());
-        let error = done.unwrap_err();
-        assert_eq!((error.kind, error.code.as_deref(), error.left), (kind, Some("42601"), false), "{error}");
+    let described = all.iter().rposition(|message| message[0] == b'T').unwrap();
+    let ended = |code| if kind_of(code, true) == Kind::Again { Kind::Again } else { Kind::Down };
+    for code in ["42601", "22P02", "P0001", "XX000", "57014"] {
+        for (answered, severity, goes_on, kind) in [
+            // as it reads the statement, then once it has described it
+            (described - 2, "ERROR", true, Kind::Down),
+            (described + 1, "ERROR", true, kind_of(code, true)),
+            (described + 1, "ERROR", false, ended(code)),
+            (described + 1, "FATAL", false, ended(code)),
+            (described + 1, "PANIC", false, ended(code)),
+            // a statement of the runtime's own: the first one
+            (0, "ERROR", true, Kind::Down),
+        ] {
+            let before = [all[..answered].concat(), error_of(severity, code, "refused")].concat();
+            let (port, _heard) = serve(move |mut peer| {
+                peer.trusts();
+                peer.batch();
+                peer.say(&before);
+                if goes_on {
+                    peer.say(&msg(b'Z', b"E"));
+                    peer.batch();
+                    peer.say(ROLLED_BACK);
+                }
+            });
+            let mut connection = Connection::open(&place(port), soon()).unwrap();
+            let error = connection.transaction(false, 5000, &returning(10), soon()).unwrap_err();
+            assert_eq!((error.kind, error.code.as_deref()), (kind, Some(code)), "{severity} {answered} {error}");
+            assert!(!error.left, "{severity} {answered} {error}");
+        }
     }
 }
 
@@ -1197,16 +1221,27 @@ fn every_code_has_its_meaning() {
     for (codes, kind) in [
         (&["40001", "40P01", "55P03", "57014", "57P05", "25P03", "25P04"][..], Kind::Again),
         (
-            &["08000", "08006", "08P01", "53100", "53300", "57P01", "57P02", "57P03", "57P04", "58000", "58030", "28000", "28P01", "3D000", "25006", "42501", "42P01", "42703", "42601", "0A000"],
+            &["08000", "08006", "08P01", "53100", "53300", "57P01", "57P02", "57P03", "57P04", "58000", "58030", "28000", "28P01", "3D000", "25006", "42501", "42P01", "42703", "0A000", "55000", "XX001", "XX002", "3F000", "HV00N", "25001", "2D000", "2200H"],
             Kind::Down,
         ),
-        (&["22001", "22P02", "22021", "23502", "23505", "23503", "P0001", "P0002", "XX000", "57000", "25P02", "40000", "54000", ""], Kind::Fixed),
+        (&["22001", "22P02", "22021", "23502", "23505", "23503", "P0001", "P0002", "XX000", "57000", "25P02", "40000", "42601", "54000", ""], Kind::Fixed),
     ] {
         for code in codes {
-            assert_eq!(kind_of(code, false), kind, "{code}");
-            let read = if *code == "42601" { Kind::Fixed } else { kind };
-            assert_eq!(kind_of(code, true), read, "{code}, once the statement is read");
+            assert_eq!(kind_of(code, true), kind, "{code}");
+            assert_eq!(kind_of(code, false), Kind::Down, "{code}, before the server has a value");
         }
+    }
+    // one code, and two things that it says
+    for (code, raised_by, kind) in [
+        ("54000", "index_form_tuple_context", Kind::Fixed),
+        ("54000", "GetNewTransactionId", Kind::Down),
+        ("54000", "GetNewMultiXactId", Kind::Down),
+        ("55000", "ExecOpenScanRelation", Kind::Down),
+        ("55000", "exec_stmt_raise", Kind::Fixed),
+    ] {
+        let fields = format!("SERROR\0VERROR\0C{code}\0Mno\0Fa.c\0L154\0R{raised_by}\0\0");
+        let error = Said { read: true, ..Said::of(fields.as_bytes()) }.error(false);
+        assert_eq!(error.kind, kind, "{code} by {raised_by}");
     }
 }
 

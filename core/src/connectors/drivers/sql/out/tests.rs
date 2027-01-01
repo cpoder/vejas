@@ -39,6 +39,10 @@ struct Base {
     /// What that table does in place of keeping a name: `takes none`, `takes
     /// it twice`, or the code that it refuses it with.
     once_does: &'static str,
+    /// The code that it refuses a login with, and the one that it refuses to
+    /// read a statement with.
+    lets_in: &'static str,
+    reads: &'static str,
 }
 
 #[derive(Clone)]
@@ -77,7 +81,11 @@ fn values(body: &[u8]) -> Vec<Option<Vec<u8>>> {
 }
 
 fn refusal(out: &mut Vec<u8>, code: &str) {
-    message(out, b'E', format!("SERROR\0VERROR\0C{code}\0Mrefused by the test\0\0").as_bytes());
+    refused(out, "ERROR", code);
+}
+
+fn refused(out: &mut Vec<u8>, severity: &str, code: &str) {
+    message(out, b'E', format!("S{severity}\0V{severity}\0C{code}\0Mrefused by the test\0\0").as_bytes());
 }
 
 impl Base {
@@ -114,6 +122,12 @@ fn serve(base: &Mutex<Base>, socket: &mut TcpStream) {
     let Some(head) = exact(socket, 4) else { return };
     let _ = exact(socket, u32::from_be_bytes(head.try_into().unwrap()) as usize - 4);
     let mut out = Vec::new();
+    let lets_in = base.lock().unwrap().lets_in;
+    if !lets_in.is_empty() {
+        refused(&mut out, "FATAL", lets_in);
+        let _ = socket.write_all(&out);
+        return;
+    }
     message(&mut out, b'R', &[0; 4]);
     message(&mut out, b'S', b"server_version\x0017.11\0");
     message(&mut out, b'Z', b"I");
@@ -132,9 +146,11 @@ fn serve(base: &Mutex<Base>, socket: &mut TcpStream) {
         match kind {
             b'P' => {
                 statement = text(body[1..].split(|&b| b == 0).next().unwrap());
-                if statement.contains("nowhere") {
-                    refusal(&mut out, "42P01");
+                let reads = if statement.contains("nowhere") { "42P01" } else { base.lock().unwrap().reads };
+                if !reads.is_empty() && statement.contains("into ") {
+                    refusal(&mut out, reads);
                     (skips, run) = (true, true);
+                    state = if state == b'I' { b'I' } else { b'E' };
                     continue;
                 }
                 message(&mut out, b'1', &[]);
@@ -440,6 +456,28 @@ fn what_a_failure_says_of_its_message_goes_by_its_kind() {
         assert_eq!(given(&sink, 1, &[code, ""]), Err(Failed::down(said(code))));
     }
     assert!(stand.tried().iter().all(|(_, how)| *how == "undone"));
+}
+
+/// Until the server has read a statement it was given no value: what it says
+/// before is said of the system, whatever its code.
+#[test]
+fn what_is_refused_before_a_value_is_given_makes_no_dead_letter() {
+    let stand = Stand::new();
+    for (n, code) in ["55000", "XX000", "P0001", "3F000", "22P02", "28P01", "57P03", "57014", "55P03", "40001"].into_iter().enumerate() {
+        let why = Err(Failed::down(format!("Postgres {code}: refused by the test")));
+        let ctx = stand.ctx(&format!("early_{n}"), json!(WRITE), json!({}));
+        let sink = Sink::of(&ctx).unwrap();
+        stand.base().lets_in = code;
+        assert_eq!(given(&sink, 1, &["", ""]), why, "{code} at the login");
+        stand.base().lets_in = "";
+        assert_eq!(passed(given(&sink, 1, &["", ""])), 2);
+        // a schema that is away, a column that is of another type now: once
+        // where the statement is described already, and once where it is not
+        stand.base().reads = code;
+        assert_eq!(given(&sink, 3, &["", ""]), why, "{code} at the statement");
+        assert_eq!(given(&sink, 3, &["", ""]), why, "{code} at the description");
+        stand.base().reads = "";
+    }
 }
 
 /// Without the system, no message can be asked alone.

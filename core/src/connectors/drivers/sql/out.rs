@@ -385,7 +385,7 @@ impl Sink<'_> {
         let (slot, kept) = pool::take(&self.key, 1, false, time.end).ok_or_else(|| Failed::down("its connection was not given back in time"))?;
         let fresh = || {
             let place = self.place().map_err(|why| own(client::Kind::Down, why));
-            place.and_then(|place| transaction::session(&place, &self.key, time.end)).map_err(|error| self.failed(error, None, None))
+            place.and_then(|place| transaction::session(&place, &self.key, time.end)).map_err(|error| Failed::down(error.why))
         };
         let (session, done) = transaction::made(kept, fresh, asked, time)?;
         transaction::put_back(slot, session, &self.key, &done, true);
@@ -489,8 +489,10 @@ impl Sink<'_> {
             // no message has a name that the table of `ONCE` can refuse
             _ if matches!(part, Some(Part::Once)) => Failed::down(why),
             client::Kind::Fixed => Failed::Lasting(why),
-            client::Kind::Again => Failed::answered(why),
-            client::Kind::Down => Failed::down(why),
+            // the server's word on what it was given, and not this side's, for
+            // which no time was left or the tables change
+            client::Kind::Again if error.code.is_some() => Failed::answered(why),
+            client::Kind::Again | client::Kind::Down => Failed::down(why),
         }
     }
 }

@@ -398,6 +398,62 @@ fn with_once_a_trigger_that_comes_while_the_sink_runs_holds_it() {
     assert_eq!(db.sql("select count(*), count(distinct message) from $s.done"), [[Some("6".to_string()), Some("6".into())]]);
 }
 
+/// The schema of a function, or the database itself, is away for a while: the
+/// server says so with codes that it has for values too.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn what_is_away_for_every_message_is_the_fault_of_none() {
+    let mut db = Db::new("out_away");
+    db.sql("drop schema if exists $s_g cascade");
+    db.sql("create schema $s_f");
+    db.sql("create function $s_f.add(n int) returns void language sql as 'insert into $s.t values (n)'");
+    let ctx = unit(&db, "function", json!("select $s_f.add({id})"), json!({}));
+    let sink = Sink::of(&ctx).unwrap();
+    assert_eq!(passed(write(&sink, &[r#"{"id": 1}"#])), 1);
+    db.sql("alter schema $s_f rename to $s_g");
+    for _ in 0..2 {
+        let answer = write(&sink, &[r#"{"id": 2}"#, r#"{"id": 3}"#]);
+        assert!(matches!(&answer, Err(Failed::Down { why, .. }) if why.contains("3F000")), "{answer:?}");
+    }
+    db.sql("alter schema $s_g rename to $s_f");
+    assert_eq!(all(&sink, &[r#"{"id": 2}"#, r#"{"id": 3}"#]), []);
+    db.sql("drop schema $s_f cascade");
+    // a database that lets nobody in
+    let at = server();
+    let url = json!({"URL": format!("postgres://{}:{}/template0", at.host_str().unwrap(), at.port().unwrap_or(5432))});
+    let ctx = unit(&db, "closed", json!("select {id}::int"), url);
+    let answer = write(&Sink::of(&ctx).unwrap(), &[r#"{"id": 1}"#]);
+    assert!(matches!(&answer, Err(Failed::Down { why, .. }) if why.contains("55000")), "{answer:?}");
+}
+
+/// The database is well and its session goes on, but a sequence is at its end,
+/// a view was never filled.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn what_the_database_is_not_ready_for_is_the_fault_of_no_message() {
+    let mut db = Db::new("out_unready");
+    db.sql("create sequence $s.numbers start 2 maxvalue 2");
+    let ctx = unit(&db, "numbers", json!("insert into $s.t values ({id}, nextval('$s.numbers'))"), json!({}));
+    let sink = Sink::of(&ctx).unwrap();
+    assert_eq!(passed(write(&sink, &[r#"{"id": 1}"#])), 1);
+    let answer = write(&sink, &[r#"{"id": 2}"#]);
+    assert!(matches!(&answer, Err(Failed::Down { why, .. }) if why.contains("2200H")), "{answer:?}");
+    db.sql("alter sequence $s.numbers maxvalue 9");
+    assert_eq!(all(&sink, &[r#"{"id": 2}"#]), []);
+
+    db.sql("create materialized view $s.rates as select 1 as rate with no data");
+    let ctx = unit(&db, "rates", json!("insert into $s.t select {id}::int, rate::text from $s.rates"), json!({}));
+    let sink = Sink::of(&ctx).unwrap();
+    let answer = write(&sink, &[r#"{"id": 3}"#]);
+    assert!(matches!(&answer, Err(Failed::Down { why, .. }) if why.contains("55000")), "{answer:?}");
+    db.sql("refresh materialized view $s.rates");
+    assert_eq!(all(&sink, &[r#"{"id": 3}"#]), []);
+    // the same code, which a rule of this database gives of a row
+    db.sql("create function $s.closed() returns trigger language plpgsql as 'begin raise exception ''closed'' using errcode = ''55000''; end'");
+    db.sql("create trigger closed before insert on $s.t for each row when (new.id = 4) execute function $s.closed()");
+    assert_eq!(all(&sink, &[r#"{"id": 4}"#, r#"{"id": 5}"#]), [(r#"{"id": 4}"#.to_string(), "Postgres 55000: closed".to_string())]);
+}
+
 /// Before the first message, and in the test of the unit.
 #[test]
 #[ignore = "needs VEJAS_TEST_POSTGRES"]

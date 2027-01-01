@@ -126,19 +126,26 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// What an error of the server means for the one who asked, by its code.
-/// `read` says that the server had read the statement as it is written: the
-/// error is then of a value, or of what the statement does.
+/// What an error of the server means for the one who asked. `read` says that
+/// the server had read the statement as it is written and had its values: the
+/// error is then of a value, or of what the statement does, and its code says
+/// which. Without that it is of no value, whatever its code: of the server, of
+/// who asks, or of the statement.
 pub(crate) fn kind_of(code: &str, read: bool) -> Kind {
     match code {
-        // a value that is a small language of its own: a text search, a path
-        // in a document
-        "42601" if read => Kind::Fixed,
+        _ if !read => Kind::Down,
         // a conflict with another transaction, a time limit of the server
         "40001" | "40P01" | "55P03" | "57014" | "57P05" | "25P03" | "25P04" => Kind::Again,
-        // the session or the server ends, or the database is not there, or
-        // the transaction may not write
-        "57P01" | "57P02" | "57P03" | "57P04" | "3D000" | "25006" => Kind::Down,
+        // a value that is a small language of its own: a text search, a path
+        // in a document
+        "42601" => Kind::Fixed,
+        // what it holds is damaged
+        "XX001" | "XX002" => Kind::Down,
+        // the session or the server ends, a database or a schema is not there,
+        // a server behind this one cannot be reached, a sequence is at its end,
+        // a table is not ready, or the statement is none that this transaction
+        // may run
+        "57P01" | "57P02" | "57P03" | "57P04" | "3D000" | "3F000" | "HV00N" | "2200H" | "55000" | "25001" | "25006" | "2D000" => Kind::Down,
         // the connection, the server's resources and its disks, who asks, what
         // is not supported, and what the statement names or may not touch
         _ if ["08", "53", "58", "28", "42", "0A"].iter().any(|class| code.starts_with(class)) => Kind::Down,
@@ -161,15 +168,18 @@ fn local(kind: Kind, why: &str) -> Error {
 struct Said {
     code: String,
     message: String,
+    /// The function of the server that raised it.
+    raised_by: String,
     /// The session ends with it.
     fatal: bool,
-    /// The server had read the statement.
+    /// What [`kind_of`] calls so.
     read: bool,
 }
 
 impl Said {
     fn of(body: &[u8]) -> Said {
-        let (mut code, mut message, mut severity, mut plain) = (String::new(), String::new(), String::new(), String::new());
+        let (mut code, mut message, mut raised_by) = (String::new(), String::new(), String::new());
+        let (mut severity, mut plain) = (String::new(), String::new());
         for field in body.split(|&b| b == 0) {
             let Some((&name, value)) = field.split_first() else { break };
             let value = String::from_utf8_lossy(value).into_owned();
@@ -179,16 +189,27 @@ impl Said {
                 b'S' => severity = value,
                 // not translated, where `S` may be
                 b'V' => plain = value,
+                b'R' => raised_by = value,
                 _ => {}
             }
         }
         let severity = if plain.is_empty() { severity } else { plain };
-        Said { code, message, fatal: severity == "FATAL" || severity == "PANIC", read: false }
+        Said { code, message, raised_by, fatal: severity == "FATAL" || severity == "PANIC", read: false }
     }
 
     fn error(&self, left: bool) -> Error {
+        // two codes say two things each, and who raised them tells which
+        let kind = match (self.code.as_str(), self.raised_by.as_str()) {
+            // A value is too long for an index. Or else no number is left for a
+            // transaction that writes, until the tables are vacuumed.
+            ("54000", "GetNewTransactionId" | "GetNewMultiXactId") => Kind::Down,
+            // A table is not ready. Or else a function of this database says
+            // so of a row.
+            ("55000", "exec_stmt_raise") if self.read => Kind::Fixed,
+            (code, _) => kind_of(code, self.read),
+        };
         Error {
-            kind: kind_of(&self.code, self.read),
+            kind: if self.fatal && kind == Kind::Fixed { Kind::Down } else { kind },
             code: Some(self.code.clone()),
             why: clean(&format!("Postgres {}: {}", self.code, self.message)),
             left,
@@ -609,7 +630,7 @@ impl Connection {
                 (Some((described, garbled)), None) => {
                     self.broken = false;
                     if garbled {
-                        return Err(local(Kind::Fixed, "a column's name is not UTF-8"));
+                        return Err(local(Kind::Down, "a column's name is not UTF-8"));
                     }
                     Ok(described)
                 }
@@ -720,10 +741,13 @@ impl Connection {
                     // the most rows asked for, or an empty statement
                     b's' | b'I' if bound => break,
                     b'E' => {
-                        let said = Said { read: parsed, ..Said::of(&body) };
+                        let said = Said::of(&body);
                         let state = if said.fatal { None } else { self.state().ok() };
+                        // no value is given before the description, and none
+                        // to a statement of the runtime's own
+                        let read = got.described.is_some();
                         all.push(got);
-                        return Ok(End::Refused(said, state));
+                        return Ok(End::Refused(Said { read, fatal: state.is_none(), ..said }, state));
                     }
                     // a COPY is answered with messages of its own
                     b'G' | b'H' | b'W' => return Err(io::Error::new(io::ErrorKind::Unsupported, "a statement cannot COPY")),
@@ -913,7 +937,8 @@ impl Connection {
                 // server), and the end of the session.
                 let unsure = said.fatal || said.code.starts_with("08") || said.code.starts_with("57P");
                 self.broken = state != Some(b'I');
-                said.error(unsure)
+                // what was left to the commit is of the statements
+                Said { read: true, fatal: state.is_none(), ..said }.error(unsure)
             }
             End::Ready(_) | End::Large => lost(&self.at, &unexpected("the commit is not answered as it should be"), true),
         })
