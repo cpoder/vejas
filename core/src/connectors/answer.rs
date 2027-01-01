@@ -14,6 +14,7 @@ use vejas_connector::settings::{joined, needed, setting, whole, Kind, Setting, D
 use super::http_client::{act_agent_of, call_agent, call_agent_of, excerpt, http_call, requestable, urlencode, NoAnswer, Unanswered};
 pub(crate) use super::audit::reads_the_same;
 use super::trust;
+use super::body;
 use super::Config;
 use crate::trace;
 
@@ -34,6 +35,7 @@ pub(crate) static HTTP_RPC: LazyLock<Vec<Setting>> = LazyLock::new(|| {
         whole("TIMEOUT_MS", 1, DAY_MS, TIMEOUT_MS, "how long a call waits for its answer"),
         setting("ANSWERS", Kind::Statuses, "the statuses that are an answer; 200 to 299 when unset"),
         setting("RETRY_ON", Kind::Statuses, "the statuses a later delivery may pass, in place of 401, 407, 429 and 500 and over"),
+        body::BODY,
     ];
     joined(&[&own, trust::SETTINGS, HOLD])
 });
@@ -276,7 +278,18 @@ fn url_of(config: &Config, args: &Map<String, Value>) -> Result<String, String> 
 /// The failure of a call of the service the flow names `name` that cannot be
 /// made with `args`: the one that making it would give.
 pub fn callable(name: &str, config: &Config, args: &Map<String, Value>) -> Result<(), Failure> {
-    url_of(config, args).map(drop).map_err(|e| Failure::unresolved(name, format!("{name}: {e}"), false))
+    let made = url_of(config, args).and_then(|_| body_of(config, args));
+    made.map(drop).map_err(|e| Failure::unresolved(name, format!("{name}: {e}"), false))
+}
+
+/// The bytes of the call's body: the argument `body` as JSON, or as `BODY`
+/// says. None without one.
+fn body_of(config: &Config, args: &Map<String, Value>) -> Result<Option<Vec<u8>>, String> {
+    let Some(value) = args.get("body") else { return Ok(None) };
+    match config.str("BODY") {
+        Some(way) => body::bytes(&way, "the argument body", value).map(Some),
+        None => Ok(Some(serde_json::to_vec(value).unwrap_or_default())),
+    }
 }
 
 /// `driver "http-rpc"`: one HTTP request, its answer `{status, body, headers}`.
@@ -288,7 +301,7 @@ fn http_rpc(
 ) -> Result<Map<String, Value>, Why> {
     let method = config.str("METHOD").unwrap_or_default().to_ascii_uppercase();
     let url = url_of(config, args).map_err(Why::fixed)?;
-    let body = args.get("body").map(|b| serde_json::to_vec(b).unwrap_or_default());
+    let body = body_of(config, args).map_err(Why::fixed)?;
     let mut headers = config.fields("HEADERS");
     if body.is_some() && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
         headers.push(("Content-Type".into(), "application/json".into()));

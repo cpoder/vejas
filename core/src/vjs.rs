@@ -758,6 +758,32 @@ impl Program {
         (written, computed)
     }
 
+    /// The keys of the document that the file writes for `name`, a blank text
+    /// left out: none when it never sets it. None when only a run can tell.
+    pub(crate) fn keys_of(&self, name: &str) -> Option<Vec<&str>> {
+        match self.sets(name) {
+            0 => Some(Vec::new()),
+            1 => self.stmts.iter().find_map(|stmt| match stmt {
+                Stmt::Assign(path, Expr::Doc(fields)) if path.len() == 1 && path[0] == name => Some(
+                    fields
+                        .iter()
+                        .filter(|(_, value)| !matches!(value, Expr::Lit(Value::String(text)) if text.trim().is_empty()))
+                        .map(|(key, _)| key.as_str())
+                        .collect(),
+                ),
+                Stmt::Assign(path, Expr::Lit(Value::Object(fields))) if path.len() == 1 && path[0] == name => Some(
+                    fields
+                        .iter()
+                        .filter(|(_, value)| value.as_str().is_none_or(|text| !text.trim().is_empty()))
+                        .map(|(key, _)| key.as_str())
+                        .collect(),
+                ),
+                _ => None,
+            }),
+            _ => None,
+        }
+    }
+
     /// How many statements set the variable `name`.
     pub fn sets(&self, name: &str) -> usize {
         assignments(&self.stmts).get(name).copied().unwrap_or(0)

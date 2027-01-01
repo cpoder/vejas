@@ -513,6 +513,7 @@ Neither asks for a signature.
 | `FORWARD_HEADERS` | a text |  | the credential headers a message may set, comma-separated ("Authorization"); none when unset |
 | `OPTIONS` | a text |  | "body" sends the body alone, without the headers a flow set |
 | `TEST_BODY` | any value |  | a harmless payload, which makes the test probe possible |
+| `BODY` | text or base64 |  | the body as it is, from a text or from the base64 of its bytes; HEADERS then says the Content-Type |
 | `CA` | a text |  | a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset |
 | `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
 | `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
@@ -676,6 +677,7 @@ Neither asks for a signature.
 | `TIMEOUT_MS` | a whole number, 1 to 86400000 | `10000` | how long a call waits for its answer |
 | `ANSWERS` | a list of statuses, 100 to 599 |  | the statuses that are an answer; 200 to 299 when unset |
 | `RETRY_ON` | a list of statuses, 100 to 599 |  | the statuses a later delivery may pass, in place of 401, 407, 429 and 500 and over |
+| `BODY` | text or base64 |  | the body as it is, from a text or from the base64 of its bytes; HEADERS then says the Content-Type |
 | `CA` | a text |  | a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset |
 | `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
 | `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
