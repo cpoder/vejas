@@ -283,6 +283,17 @@ impl Statement {
         modes.is_empty()
     }
 
+    /// Whether it sets a constant for its transaction: `set local …`.
+    pub fn sets(&self) -> bool {
+        words(&self.text).next().is_some_and(|first| first == "set")
+    }
+
+    /// Whether it may set a value for its transaction, by the function that
+    /// does. What a function of the database sets cannot be seen here.
+    pub fn may_set(&self) -> bool {
+        self.text.to_ascii_lowercase().contains("set_config")
+    }
+
     /// Read the SQL of a manifest. With `envelope`, a sink's, `{@body}`,
     /// `{@id}`, `{@key}`, `{@time}` and `{@subject}` are names.
     pub fn read(sql: &str, envelope: bool) -> Result<Statement, String> {

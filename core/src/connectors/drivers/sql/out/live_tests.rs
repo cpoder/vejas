@@ -403,6 +403,20 @@ fn with_once_a_trigger_that_comes_while_the_sink_runs_holds_it() {
     assert_eq!(db.sql("select count(*), count(distinct message) from $s.done"), [[Some("6".to_string()), Some("6".into())]]);
 }
 
+/// Alone in its transaction, or behind others.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn what_a_message_sets_is_not_seen_by_the_next_one() {
+    let mut db = Db::new("out_sets");
+    db.sql("create table $s.log (at bigserial, id int, tenant text)");
+    for (n, sets) in ["select set_config('play.tenant', 'x', true)", "set local play.tenant = 'x'"].into_iter().enumerate() {
+        let insert = "insert into $s.log (id, tenant) values ({id}, coalesce(current_setting('play.tenant', true), ''))";
+        let ctx = unit(&db, &format!("sets_{n}"), json!([insert, sets]), json!({}));
+        assert_eq!(all(&Sink::of(&ctx).unwrap(), &[r#"{"id": 1}"#, r#"{"id": 2}"#, r#"{"id": 3}"#]), []);
+        assert_eq!(column(db.sql("select tenant from $s.log where tenant <> ''")), Vec::<String>::new(), "{sets}");
+    }
+}
+
 /// The schema of a function, or the database itself, is away for a while: the
 /// server says so with codes that it has for values too.
 #[test]

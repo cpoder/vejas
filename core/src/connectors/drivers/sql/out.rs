@@ -219,6 +219,8 @@ struct Sink<'a> {
     list: bool,
     /// How many of them, from the first, say how the transaction reads.
     isolating: usize,
+    /// Each message has a transaction of its own.
+    alone: bool,
     once: Option<Once>,
     /// The first field of a message that they name.
     field: Option<String>,
@@ -241,7 +243,12 @@ impl Sink<'_> {
         let key = transaction::key(config, &ctx.name);
         let once = config.str("ONCE").as_deref().map(Once::of).transpose()?;
         let isolating = statements.iter().take_while(|one| one.isolates()).count();
-        let sink = Sink { ctx, database, statements, list, isolating, once, field, sends, key, width: Cell::new(0) };
+        // What a statement sets lasts to the end of its transaction, and no
+        // message is to see what another one set. The constants that each
+        // message sets first are set again before its other statements.
+        let set_first = statements.iter().take_while(|one| one.sets()).count();
+        let alone = isolating > 0 || statements.iter().skip(set_first).any(Statement::sets) || statements.iter().any(Statement::may_set);
+        let sink = Sink { ctx, database, statements, list, isolating, alone, once, field, sends, key, width: Cell::new(0) };
         sink.width.set(sink.most());
         Ok(sink)
     }
@@ -302,7 +309,7 @@ impl Sink<'_> {
     /// The most messages that one transaction may hold.
     fn most(&self) -> usize {
         // what sets the isolation of a transaction comes first in it
-        if self.isolating > 0 { 1 } else { MOST }
+        if self.alone { 1 } else { MOST }
     }
 
     /// What the statements take of a message, or why it can never be written.

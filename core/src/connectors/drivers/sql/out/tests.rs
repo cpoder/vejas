@@ -886,6 +886,30 @@ fn a_name_that_the_table_may_refuse_is_kept_as_its_digest() {
     assert!(kept.iter().all(|name| name.len() == 71 && name.starts_with("sha256:")), "{kept:?}");
 }
 
+/// What a statement sets lasts to the end of its transaction, and a message has
+/// one of its own then. Those that each of them sets first are set again.
+#[test]
+fn a_message_sees_nothing_of_what_another_one_sets() {
+    let stand = Stand::new();
+    for (n, (sql, alone)) in [
+        (json!([WRITE, "set local role writer"]), true),
+        (json!([WRITE, "set constraints all deferred", "insert into u values ({id})"]), true),
+        (json!([WRITE, "select set_config('app.tenant', {does?}, true)"]), true),
+        // it may set nothing for one of them
+        (json!(["select SET_CONFIG('app.tenant', {does}, true) where {does?} is not null", WRITE]), true),
+        (json!(["set local role writer", "set constraints all deferred", WRITE]), false),
+        (json!([WRITE, "insert into u values ({id})"]), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ctx = stand.ctx(&format!("sets_{n}"), sql.clone(), json!({}));
+        let sink = Sink::of(&ctx).unwrap();
+        assert_eq!(passed(given(&sink, 1, &["", "", ""])), if alone { 1 } else { 3 }, "{sql}");
+        assert_eq!(sink.most(), if alone { 1 } else { MOST }, "{sql}");
+    }
+}
+
 #[test]
 fn a_manifest_alone_is_checked() {
     let check = |lines: &str| {
