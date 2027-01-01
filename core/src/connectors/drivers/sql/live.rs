@@ -790,3 +790,315 @@ mod tls {
         assert!(error.why.contains("speaks no TLS") && !error.left, "{error}");
     }
 }
+
+/// What is known after a failure: a request or an answer lost on the way, by a
+/// proxy between the client and the server.
+mod lost {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use super::*;
+
+    /// The message at which the connection is lost, counted from the login's
+    /// end: the client's, which the server does not get, or the server's,
+    /// which the client does not get once the server has answered in full.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Lose {
+        Request(usize),
+        Answer(usize),
+    }
+
+    #[derive(Default)]
+    struct Seen {
+        /// The loss has happened.
+        lost: AtomicBool,
+        /// The execution of `commit` went to the server.
+        committed: AtomicBool,
+        /// The client has said something after its first Sync.
+        second: AtomicBool,
+    }
+
+    /// A message with its type, as it came.
+    fn message(from: &mut TcpStream) -> Option<Vec<u8>> {
+        let mut head = vec![0; 5];
+        from.read_exact(&mut head).ok()?;
+        let length = u32::from_be_bytes(head[1..].try_into().unwrap()) as usize;
+        head.resize(1 + length, 0);
+        from.read_exact(&mut head[5..]).ok()?;
+        Some(head)
+    }
+
+    fn requests(mut client: TcpStream, mut server: TcpStream, lose: Lose, seen: Arc<Seen>) {
+        let mut head = [0; 4];
+        client.read_exact(&mut head).unwrap();
+        let mut startup = head.to_vec();
+        startup.resize(u32::from_be_bytes(head) as usize, 0);
+        client.read_exact(&mut startup[4..]).unwrap();
+        server.write_all(&startup).unwrap();
+        let (mut n, mut synced, mut commit) = (0, false, false);
+        while let Some(message) = message(&mut client) {
+            let kind = message[0];
+            // 'p' is a part of the login
+            if kind != b'p' {
+                n += 1;
+                if synced {
+                    seen.second.store(true, Ordering::SeqCst);
+                }
+                if lose == Lose::Request(n) {
+                    seen.lost.store(true, Ordering::SeqCst);
+                    let _ = client.shutdown(Shutdown::Both);
+                    break;
+                }
+            }
+            if kind == b'P' {
+                commit = message[5..].starts_with(b"\0commit\0");
+            }
+            if kind == b'E' && commit {
+                seen.committed.store(true, Ordering::SeqCst);
+            }
+            synced |= kind == b'S';
+            if server.write_all(&message).is_err() {
+                break;
+            }
+        }
+        let _ = server.shutdown(Shutdown::Write);
+    }
+
+    fn answers(mut server: TcpStream, mut client: TcpStream, lose: Lose, seen: Arc<Seen>) {
+        let (mut n, mut logged_in) = (0, false);
+        while let Some(mut said) = message(&mut server) {
+            if logged_in {
+                n += 1;
+                if lose == Lose::Answer(n) {
+                    seen.lost.store(true, Ordering::SeqCst);
+                    // all that the request asked for is done by then
+                    while said[0] != b'Z' {
+                        match message(&mut server) {
+                            Some(next) => said = next,
+                            None => break,
+                        }
+                    }
+                    let _ = client.shutdown(Shutdown::Both);
+                    let _ = server.shutdown(Shutdown::Write);
+                    return;
+                }
+            }
+            logged_in |= said[0] == b'Z';
+            // the client may have left; what the server says is still taken
+            let _ = client.write_all(&said);
+        }
+        let _ = client.shutdown(Shutdown::Both);
+    }
+
+    /// A proxy to `to` for one connection, and what it saw.
+    fn proxy(to: &At, lose: Lose) -> (At, Arc<Seen>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Seen::default());
+        let (to_host, to_port, saw) = (to.host.clone(), to.port, seen.clone());
+        std::thread::spawn(move || {
+            let (client, _) = listener.accept().unwrap();
+            let server = TcpStream::connect((to_host.as_str(), to_port)).unwrap();
+            let (back, there, saw_back) = (client.try_clone().unwrap(), server.try_clone().unwrap(), saw.clone());
+            std::thread::spawn(move || requests(back, there, lose, saw_back));
+            answers(server, client, lose, saw);
+        });
+        (At { host: "127.0.0.1".into(), port, ..to.clone() }, seen)
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(super) enum Shape {
+        /// A write in one round trip.
+        Once,
+        /// A write that gives rows, in two.
+        Held,
+        Read,
+    }
+
+    impl Shape {
+        /// Runs a transaction of this shape, which is to add the row `id`.
+        pub(super) fn run(self, c: &mut Connection, s: &str, first: Option<&str>, v: &str, until: Instant) -> Result<Vec<Done>, Error> {
+            let add = format!("insert into {s}.t values (1, '{v}')");
+            let work = match self {
+                Shape::Once => w(&add),
+                Shape::Held => r(&format!("{add} returning id"), 1),
+                Shape::Read => r(&format!("select id from {s}.t"), 10),
+            };
+            let works: Vec<Work> = first.map(w).into_iter().chain([work]).collect();
+            c.transaction(self == Shape::Read, 0, &works, until)
+        }
+    }
+
+    #[test]
+    #[ignore = "needs VEJAS_TEST_POSTGRES"]
+    fn a_request_or_an_answer_lost_at_each_message() {
+        let mut db = Db::new("lost");
+        let s = db.s.clone();
+        let name = format!("{s}_lost");
+        for shape in [Shape::Once, Shape::Held, Shape::Read] {
+            for request in [true, false] {
+                let (mut places, mut unsure, mut written_unsaid) = (0, 0, 0);
+                for n in 1.. {
+                    db.run("delete from $s.t");
+                    let lose = if request { Lose::Request(n) } else { Lose::Answer(n) };
+                    let (at, seen) = proxy(&db.at, lose);
+                    let mut c = open(&at, &name);
+                    let result = shape.run(&mut c, &s, None, "a", soon());
+                    drop(c);
+                    gone(&mut db.c, &name);
+                    let written = db.count();
+                    let case = format!("{shape:?} {lose:?}: {result:?}, {written} written");
+                    let (lost, committed, second) =
+                        (seen.lost.load(Ordering::SeqCst), seen.committed.load(Ordering::SeqCst), seen.second.load(Ordering::SeqCst));
+                    match &result {
+                        // done, and the commit's answer had come
+                        Ok(_) => assert_eq!(written, u64::from(shape != Shape::Read), "{case}"),
+                        Err(error) => {
+                            assert!(lost, "{case}");
+                            let left = match shape {
+                                Shape::Once => true,
+                                Shape::Held => second,
+                                Shape::Read => false,
+                            };
+                            assert_eq!((error.left, error.kind), (left, Kind::Down), "{case}");
+                            assert_eq!(written, u64::from(shape != Shape::Read && committed), "{case}");
+                            places += 1;
+                            unsure += u64::from(error.left);
+                            written_unsaid += written;
+                        }
+                    }
+                    if !lost {
+                        assert!(result.is_ok(), "{case}");
+                        break;
+                    }
+                }
+                let what = if request { "requests" } else { "answers" };
+                println!("{shape:?}, {what}: {places} errors, {unsure} with left, {written_unsaid} of them written");
+                assert!(places >= 9, "{places}");
+            }
+        }
+    }
+}
+
+/// The server frozen, then killed, around a request. The variable
+/// `VEJAS_TEST_POSTGRES_TO_STOP` is the name of a container of these tests'
+/// own and its address, with a space between; `docker start` must be able to
+/// bring it back.
+mod stopped {
+    use std::process::Command;
+
+    use super::lost::Shape;
+    use super::*;
+
+    fn docker(arguments: &[&str]) {
+        let done = Command::new("docker").args(arguments).output().expect("docker");
+        assert!(done.status.success(), "docker {arguments:?}: {}", String::from_utf8_lossy(&done.stderr));
+    }
+
+    /// Stops every process of the container. A signal from outside reaches its
+    /// first process alone, whose children would go on serving.
+    fn freeze_all(container: &str) {
+        docker(&["kill", "-s", "STOP", container]);
+        docker(&["exec", container, "sh", "-c", "kill -STOP -1"]);
+    }
+
+    fn thaw(container: &str) {
+        docker(&["exec", container, "sh", "-c", "kill -CONT -1"]);
+        docker(&["kill", "-s", "CONT", container]);
+    }
+
+    fn back(at: &At) -> Connection {
+        for _ in 0..200 {
+            if let Ok(c) = Connection::open(&place(at, "sqlc_back"), within(1000)) {
+                return c;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("the server does not come back");
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Moment {
+        Idle,
+        Statement,
+        Commit,
+    }
+
+    #[test]
+    #[ignore = "needs VEJAS_TEST_POSTGRES_TO_STOP"]
+    fn a_server_that_freezes_or_dies() {
+        let given = std::env::var("VEJAS_TEST_POSTGRES_TO_STOP").expect("VEJAS_TEST_POSTGRES_TO_STOP");
+        let (container, url) = given.split_once(' ').expect("a container and an address");
+        let mut db = Db::on(at(url), "stopped");
+        let s = db.s.clone();
+        db.run("create function $s.nap() returns trigger language plpgsql as \
+                'begin if new.v = ''slow'' then perform pg_sleep(1); end if; return null; end'");
+        db.run("create constraint trigger nap after insert on $s.t deferrable initially deferred for each row execute function $s.nap()");
+        let name = format!("{s}_stopped");
+        for freeze in [true, false] {
+            for shape in [Shape::Once, Shape::Held, Shape::Read] {
+                for moment in [Moment::Idle, Moment::Statement, Moment::Commit] {
+                    if shape == Shape::Read && moment == Moment::Commit {
+                        continue;
+                    }
+                    db.run("delete from $s.t");
+                    let mut c = open(&db.at, &name);
+                    let stop = || match freeze {
+                        true => freeze_all(container),
+                        false => docker(&["kill", container]),
+                    };
+                    let first = (moment == Moment::Statement).then_some("do $$ begin perform pg_sleep(1); end $$");
+                    let v = if moment == Moment::Commit { "slow" } else { "a" };
+                    let until = within(if freeze { 2000 } else { 20_000 });
+                    let began = Instant::now();
+                    let result = if moment == Moment::Idle {
+                        stop();
+                        shape.run(&mut c, &s, first, v, until)
+                    } else {
+                        std::thread::scope(|scope| {
+                            let running = scope.spawn(|| shape.run(&mut c, &s, first, v, until));
+                            asleep(&mut db.c, &name);
+                            stop();
+                            running.join().unwrap()
+                        })
+                    };
+                    let took = began.elapsed();
+                    match freeze {
+                        true => {
+                            // nor is a new connection waited for past its limit
+                            let began = Instant::now();
+                            assert!(Connection::open(&place(&db.at, "sqlc_frozen"), within(300)).is_err());
+                            assert!(began.elapsed() < Duration::from_secs(2));
+                            thaw(container);
+                        }
+                        false => {
+                            docker(&["start", container]);
+                            db.c = back(&db.at);
+                        }
+                    }
+                    assert!(!c.at_rest());
+                    drop(c);
+                    gone(&mut db.c, &name);
+                    let written = db.count();
+                    let how = if freeze { "frozen" } else { "killed" };
+                    let error = result.expect_err("an error");
+                    println!("{how} {shape:?} {moment:?}: left {}, {written} written, after {took:?}: {error}", error.left);
+                    // a killed server may still say why it ends: before the
+                    // commit's turn, that is its word that nothing is done
+                    let left = match shape {
+                        Shape::Once => error.code.is_none() || moment == Moment::Commit,
+                        Shape::Held => moment == Moment::Commit,
+                        Shape::Read => false,
+                    };
+                    assert!(error.code.is_none() || !freeze, "{error}");
+                    assert_eq!((error.left, error.kind), (left, Kind::Down), "{how} {shape:?} {moment:?}: {error}");
+                    // a server that thaws does all that had reached it
+                    let done = freeze && shape != Shape::Read && (shape == Shape::Once || moment == Moment::Commit);
+                    assert_eq!(written, u64::from(done), "{how} {shape:?} {moment:?}: {error}");
+                }
+            }
+        }
+    }
+}
