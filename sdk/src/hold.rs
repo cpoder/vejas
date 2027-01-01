@@ -444,6 +444,7 @@ impl<'a> Hold<'a> {
             millis: self.began.elapsed().as_millis() as u64,
             tries: self.state.tries,
             probes: self.state.probes,
+            last_error: self.state.last_error.clone(),
         }
     }
 }
@@ -458,13 +459,14 @@ impl Drop for Hold<'_> {
 }
 
 /// What the trace record says of a hold: the service, how long the message
-/// was in hand, its tries and the probes.
+/// was in hand, its tries, the probes, and why the last that failed did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HoldNote {
     pub service: String,
     pub millis: u64,
     pub tries: i64,
     pub probes: u64,
+    pub last_error: String,
 }
 
 impl HoldNote {
@@ -473,6 +475,7 @@ impl HoldNote {
             .attr("vejas.hold.ms", self.millis)
             .attr("vejas.hold.tries", self.tries)
             .attr("vejas.hold.probes", self.probes)
+            .attr("vejas.hold.last_error", self.last_error.clone())
     }
 }
 
@@ -924,6 +927,53 @@ mod tests {
         let read = crate::settings::read("a sink", HOLD, config.as_object().cloned().unwrap(), &Default::default());
         let pace = Pace::of(&read.ok().unwrap(), None);
         assert_eq!((pace.attempts, pace.delay.as_millis(), pace.max.as_millis()), (9, 20, 500));
+    }
+
+    /// A system that fails its first tries for these reasons, then answers.
+    struct Fails(Vec<&'static str>);
+
+    impl Fails {
+        fn next(&mut self) -> Option<Down> {
+            let why = (!self.0.is_empty()).then(|| self.0.remove(0))?;
+            let pace = Pace { attempts: 3, delay: Duration::ZERO, max: Duration::ZERO, health: None };
+            Some(Down { service: "crm".into(), why: why.into(), status: None, after: None, pace })
+        }
+    }
+
+    impl Again for Fails {
+        type End = ();
+        fn again(&mut self, _: Try) -> Result<Over<()>, Down> {
+            self.next().map_or(Ok(Over { end: (), transition: "resumed", status: None }), Err)
+        }
+        fn release(&mut self, _: &Down) -> Option<()> {
+            None
+        }
+        fn on(&self) -> On {
+            On { subject: "vx.t".into(), stream_seq: None, trace: trace::Hop::begin(None).context() }
+        }
+    }
+
+    #[test]
+    fn a_hop_says_why_the_last_try_that_failed_did() {
+        struct Unseen;
+        impl Host for Unseen {
+            fn observing(&self) -> bool {
+                false
+            }
+            fn hop(&self, _: crate::hop::HopEvent<'_>) {}
+        }
+        // in hand, then held
+        for (whys, tries, probes) in [(vec!["refused", "timed out"], 3, 0), (vec!["refused", "timed out", "HTTP 503", "HTTP 502"], 5, 2)] {
+            let (last, acts) = (*whys.last().unwrap(), Acts::default());
+            let holder = Holder { name: "flow:t", says: "[flow:t]", host: &Unseen, acts: &acts, alive: &|| true, place: None };
+            let mut system = Fails(whys);
+            let Ended::Over((), note) = hold(&holder, system.next().unwrap(), &mut system) else { panic!("it was told to stop") };
+            assert_eq!((note.tries, note.probes, note.last_error.as_str()), (tries, probes, last));
+            let hop = trace::Hop::begin(None);
+            let span = note.on(Span::hop(&hop, crate::span::Kind::Client, "flow:t", 0));
+            let said = span.attrs.iter().find(|(name, _)| *name == "vejas.hold.last_error");
+            assert!(matches!(said, Some((_, crate::span::Attr::Str(why))) if why == last));
+        }
     }
 
     #[test]

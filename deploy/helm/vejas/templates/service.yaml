@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "vejas.name" . }}
+  labels:
+    {{- include "vejas.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "vejas.selector" . | nindent 4 }}
+  ports:
+    - {name: http, port: 8686, targetPort: http}
+    {{- range .Values.ingestPorts }}
+    - {name: ingest-{{ . }}, port: {{ . }}, targetPort: ingest-{{ . }}}
+    {{- end }}

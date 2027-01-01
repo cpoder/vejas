@@ -1,0 +1,5 @@
+# one instance, its flows in a ConfigMap
+image: {tag: v0.11.0}
+workspace: {flows: flows-1}
+bus:
+  servers: [nats://nats:4222]

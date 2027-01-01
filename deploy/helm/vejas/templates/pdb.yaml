@@ -1,0 +1,14 @@
+{{- /* with one pod, a budget would stop a node from being drained */}}
+{{- if gt (int .Values.replicas) 1 }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "vejas.name" . }}
+  labels:
+    {{- include "vejas.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "vejas.selector" . | nindent 6 }}
+{{- end }}

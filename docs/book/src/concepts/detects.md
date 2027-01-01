@@ -427,6 +427,9 @@ unit's next event arrived. A named pattern the engine cannot compile is now
 refused at load; it used to be dropped with a log line.
 `e2e/detect/run.sh` (D10) runs these patterns on the bus.
 
+The guide [Wait for several messages](../guides/wait-for-several.md) has a flow
+that runs once all the messages of an order are there.
+
 ## Timers
 
 A `timer(period)` source fires on the runtime's wall clock: Vejas owns the

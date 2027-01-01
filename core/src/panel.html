@@ -99,7 +99,7 @@
   .head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
   h1 { margin: 0; font-size: 26px; line-height: 1.2; font-weight: 700; letter-spacing: -.01em; }
   .head .actions { margin-left: auto; display: flex; gap: 8px; }
-  .lede { color: var(--ink2); margin: 6px 0 26px; max-width: 74ch; }
+  .lede { color: var(--ink2); margin: 6px 0 26px; max-width: 65ch; text-wrap: pretty; }
   .lede b { color: var(--ink); font-weight: 600; }
   .lede b.bad { color: var(--err); }
   .state { display: inline-flex; align-items: center; gap: 7px; font-size: 13.5px; font-weight: 600;
@@ -255,7 +255,7 @@
 
   .section { margin-top: 32px; }
   .section > h2, .section > summary > h2 { font-size: 18px; margin: 0 0 4px; display: inline-flex; gap: 10px; align-items: center; }
-  .section > p { margin: 0 0 12px; color: var(--ink2); max-width: 74ch; }
+  .section > p { margin: 0 0 12px; color: var(--ink2); max-width: 65ch; text-wrap: pretty; }
   details.section > summary { cursor: pointer; }
   details.section > p { margin: 6px 0 12px; color: var(--ink2); }
   .count { font-size: 13px; font-weight: 700; color: var(--ink2); background: var(--sunk); border-radius: 999px; padding: 0 9px; }
@@ -354,8 +354,7 @@
   .confirm p { margin: 0 0 6px; }
   .confirm .acts { display: flex; gap: 6px; margin-top: 10px; }
   /* reviewed text: raw, every line, wrapped, read in the order it is stored */
-  .rv { margin-top: 10px; font: 12.5px/1.6 var(--mono); background: var(--surface); border: 1px solid var(--line2);
-        border-radius: 8px; overflow: hidden; }
+  .rv { margin-top: 10px; font: 12.5px/1.6 var(--mono); border-radius: 8px; overflow: hidden; }
   .rv-l { display: grid; grid-template-columns: 1.4em minmax(0, 1fr); column-gap: 6px; padding: 0 10px; overflow: hidden; }
   .rv-l > .rv-t, .rv-raw { white-space: pre-wrap; overflow-wrap: anywhere; direction: ltr; unicode-bidi: bidi-override; }
   .rv-add { background: var(--ok-wash); }
@@ -3146,7 +3145,7 @@ function reviewDraw(body) {
   }
   // where the first card that a token approves is
   const token = `<div class="token"><label for="approval-token">Approval token</label><input type="password" id="approval-token" autocomplete="off" value="${esc(approvalToken)}"><span class="muted">Kept in this tab only, never stored.</span><span class="bad" id="token-why" role="alert"></span></div>`;
-  const intro = `<p>An agent or a person proposes, and a person decides. Read the whole change before approving it: approving applies exactly the change shown, at once, and is refused if the file moved since. A proposal never changes a credential: a person changes one in the secret store or in the repository. Approving takes the approval token, which is not the agent's: the agent that proposed cannot approve itself.</p>`;
+  const intro = `<p>An agent or a person proposes, and a person decides. Read the whole change: approving applies exactly what is shown, at once.</p>`;
   const actions = cards.filter(isAct), changes = cards.filter(p => !isAct(p));
   const locked = QUEUE_LOCKED && !cards.length;
   const now = serverNow();

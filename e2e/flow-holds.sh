@@ -280,6 +280,8 @@ STATE=$(hold flow:pay)
   || ko "during the outage: p2 $(calls /pay/p2), p3 $(calls /pay/p3) calls, letters: $(letters)"
 P1=$(calls /pay/p1)
 [ "$P1" -ge 3 ] && ok "the held message is tried in hand, then probed: $P1 calls" || ko "p1: $P1 calls"
+TID=$(curl -s "$H/topology" | python3 -c 'import json,sys
+print(next(f for f in json.load(sys.stdin)["flows"] if f["name"] == "flow:pay")["hold"]["trace_id"])')
 [ "$(calls /pay/h1)" = 2 ] && [ "$(calls /health)" -ge 2 ] \
   && ok "with a HEALTH_URL, the probes ask it and the message waits: $(calls /pay/h1) runs, $(calls /health) probes" \
   || ko "health: h1 $(calls /pay/h1), health $(calls /health)"
@@ -297,6 +299,11 @@ sleep 0.3
 [ "$(event resumed flow:pay)" = 1 ] && [ "$(event resumed flow:payh)" = 1 ] && [ "$(gauge flow:pay)" = 0 ] \
   && [ "$(hold flow:pay | cut -d' ' -f1-2)" = "running None" ] \
   && ok "resumed: announced, the gauge down, the state clear" || ko "resumed $(event resumed flow:pay), gauge $(gauge flow:pay), $(hold flow:pay)"
+# why TRACE: what the hop of the run that passed says of the last try before it
+why(){ curl -s "$H/traces/$1" | python3 -c 'import json,sys
+print(next((h["attributes"].get("vejas.hold.last_error") for h in json.load(sys.stdin)["hops"] if h["unit"] == "flow:pay" and h["ok"]), None))' 2>/dev/null; }
+for _ in $(seq 1 50); do why "$TID" | matches 503 && break; sleep 0.1; done
+why "$TID" | matches "HTTP 503" && ok "the trace of the run that passed says why the last try before it did not" || ko "trace $TID: $(why "$TID")"
 
 echo "── a person releases the held message, or has the flow probe now"
 down

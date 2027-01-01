@@ -20,53 +20,9 @@ jobs:
       - name: Install NATS (server)
         run: scripts/nats-server.sh
 
-      - name: The lease against a real server, each test on a server of its own (ADR-0020, ADR-0044 point 2)
-        run: cargo test --manifest-path sdk/Cargo.toml lease::tests -- --ignored
-
-      - name: The KV read a compare-and-delete stands on, against a real server (ADR-0021)
-        run: cargo test --manifest-path sdk/Cargo.toml an_entry_gives_the_revision -- --ignored
-
-      - name: A rollup write leaves a key its only revision, against a real server (ADR-0045)
-        run: cargo test --manifest-path sdk/Cargo.toml a_rollup_write -- --ignored
-
-      - name: The bounds of a bucket that exists, against a real server (ADR-0045 point 8)
-        run: cargo test --manifest-path sdk/Cargo.toml a_bucket_takes_its_bounds -- --ignored
-
-      - name: A sink's batches, settled and kept in progress, against a real server (ADR-0044 point 6)
-        run: cargo test --manifest-path sdk/Cargo.toml sink::live -- --ignored
-
-      - name: The name of a message, one at each delivery and for the replay of its dead letter, against a real server
-        run: cargo test --manifest-path sdk/Cargo.toml a_message_has_one_name -- --ignored
-
-      - name: A publish no one answers while its stream has no leader, against a server that answers as a cluster does
-        run: cargo test --manifest-path sdk/Cargo.toml no_leader_ -- --ignored
-
-      - name: Every server that answers a request is heard, against a real server
-        run: cargo test --manifest-path sdk/Cargo.toml a_request_that_several_answer -- --ignored
-
-      - name: A large batch waits for each group of the stream's answers, against a real server
-        run: cargo test --manifest-path sdk/Cargo.toml a_batch_waits -- --ignored
-
-      - name: A pull learns that its consumer is gone, whether a pull waited on it or not, against a real server
-        run: cargo test --manifest-path sdk/Cargo.toml consumer_ -- --ignored
-
-      - name: One request for messages at a time, through a stall of the bus, a cut and a loss, against a real server (ADR-0035)
-        run: cargo test --manifest-path sdk/Cargo.toml -- --ignored of_a_round a_server_that_stalled a_bus_that_was_away end_a_round a_request_that_is_lost a_request_that_no_one_took a_wait_ends_when_its_handle_is_told
-
-      - name: An object store lists its objects with their metadata and deletes one, against a real server (a detect unit's snapshots, where each stands)
-        run: cargo test --manifest-path sdk/Cargo.toml objects_ -- --ignored
-
-      - name: The last records of a subject are found however many of others came after them, against a real server (ADR-0018)
-        run: cargo test --manifest-path sdk/Cargo.toml the_last_records -- --ignored
-
-      - name: What a stream held is read again, each message once, through lost connections, against a real server
-        run: cargo test --manifest-path sdk/Cargo.toml a_read_of_the_past -- --ignored
-
-      - name: The ack of a consumer's first new delivery is heard, whoever reads it, against a real server
-        run: cargo test --manifest-path sdk/Cargo.toml an_ack_of_the_first_new_delivery -- --ignored
-
-      - name: A bus of its own closes its connection once nothing holds it, against a real server
-        run: cargo test --manifest-path sdk/Cargo.toml closes_its_connection -- --ignored
+      # all of them, by no name: one that is written later is played too
+      - name: The crate against real servers, each test on one of its own
+        run: cargo test --manifest-path sdk/Cargo.toml -- --ignored
 
       - name: IBM MQ on the crate
         run: cargo test --manifest-path connectors/mq/Cargo.toml
@@ -224,32 +180,14 @@ jobs:
       - name: Install NATS (server)
         run: scripts/nats-server.sh
 
-      - name: http-in over a socket, each test with a real server of its own
-        run: cargo test --manifest-path core/Cargo.toml http_in::tests -- --ignored
-
-      - name: What a flow keeps of a message on the bus, against a real server (ADR-0015, ADR-0040)
-        run: "cargo test --manifest-path core/Cargo.toml flows:: -- --ignored --test-threads=1"
-
-      - name: An event too large to be kept is read on the stream
-        run: "cargo test --manifest-path core/Cargo.toml events::tests -- --ignored"
-
-      - name: The decisions on an action, each test on a bus of its own (ADR-0045)
-        run: "cargo test --manifest-path core/Cargo.toml action::queue -- --ignored"
-
-      - name: The places of the connectors, their record and a rename, against a real server (ADR-0047)
-        run: "cargo test --manifest-path core/Cargo.toml places::tests -- --ignored --test-threads=1"
-
-      - name: The first requests find the runtime's stream made, against a real server
-        run: "cargo test --manifest-path core/Cargo.toml connectors::tests -- --ignored"
-
-      - name: What a unit whose state is lost reads again of its stream, against a real server
-        run: "cargo test --manifest-path core/Cargo.toml rebuild::tests -- --ignored"
-
-      - name: The alerts that a detect does not publish, against a real server
-        run: "cargo test --manifest-path core/Cargo.toml detects::tests -- --ignored"
-
-      - name: What an exec source says of its lines at a stop, against a real server
-        run: "cargo test --manifest-path core/Cargo.toml connectors::drivers::exec::tests -- --ignored"
+      # all but those of a database, which the job sql plays, and two that a
+      # release build is for: what one shows is played below, the other prints
+      - name: The runtime against real servers, each test on one of its own
+        run: >-
+          cargo test --manifest-path core/Cargo.toml -- --ignored
+          --skip connectors::drivers::sql::
+          --skip sets_in_place_go_through_gets_in_a_loop
+          --skip what_a_read_costs
 
       - name: The vendored tiny_http's own tests (third_party/tiny_http/README.md)
         run: cargo test --lib --manifest-path third_party/tiny_http/Cargo.toml
@@ -315,6 +253,9 @@ jobs:
       - name: The Salesforce connector against a stand-in of the Bulk API 2.0 (e2e/salesforce.sh)
         run: e2e/salesforce.sh
 
+      - name: Files are taken and written as the guide says (e2e/files.sh)
+        run: e2e/files.sh
+
       # Every script in the repo — bundled flows/services/connectors AND every
       # example (.vjs and .vjs.example, nested dirs included) — must parse.
       # Examples are contract, not dead documentation.
@@ -359,6 +300,48 @@ jobs:
       - name: The commands of the guide "Three machines" hold, on this image (ADR-0046)
         timeout-minutes: 10
         run: VEJAS_IMAGE=vejas:ci e2e/three-machines.sh
+      - name: Keep the image for the job of the Helm chart
+        run: docker save vejas:ci | gzip -1 > vejas-image.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vejas-image
+          path: vejas-image.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  # The Helm chart (ADR-0057): it lints and renders as kept, then the guide
+  # "Kubernetes" is played on this image in a kind cluster.
+  helm:
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      # both by their releases, checked by their SHA-256
+      - name: Install Helm and kind
+        run: |
+          curl -fsSLo helm.tar.gz https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz
+          curl -fsSLo helm3.tar.gz https://get.helm.sh/helm-v3.22.2-linux-amd64.tar.gz
+          curl -fsSLo kind https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          sha256sum -c <<'END'
+          6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656  helm.tar.gz
+          ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd  helm3.tar.gz
+          aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  kind
+          END
+          mkdir -p helm4 helm3
+          tar xzf helm.tar.gz -C helm4 --strip-components=1
+          tar xzf helm3.tar.gz -C helm3 --strip-components=1
+          sudo install -m 755 helm4/helm kind /usr/local/bin/
+      - name: The chart lints, renders as kept and refuses wrong values, with Helm 4 and Helm 3
+        run: |
+          e2e/helm-render.sh
+          PATH="$PWD/helm3:$PATH" e2e/helm-render.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: vejas-image
+      - run: docker load -i vejas-image.tar.gz
+      - name: The guide "Kubernetes" holds, in a kind cluster (e2e/helm.sh)
+        run: VEJAS_IMAGE=vejas:ci e2e/helm.sh
 
   # A detect unit's engine, or a flow's run, panics where the test says, on
   # a build with the test-faults feature, which no release build and no
@@ -430,8 +413,6 @@ jobs:
         run: e2e/exec-stop.sh
       - name: An exec source loses no record, and each caller of exec-rpc has its own answer (e2e/exec-drivers.sh)
         run: e2e/exec-drivers.sh
-      - name: One reload runs at a time, and one supervisor reads a durable consumer at a time
-        run: e2e/reload-serial.sh
       - name: A new unit starts with what comes next, and a renamed one goes on (e2e/unit-start.sh)
         run: e2e/unit-start.sh
       - name: A rule with state keeps what it holds as its file is renamed (e2e/detect-renamed.sh)
@@ -440,8 +421,6 @@ jobs:
         run: e2e/lease-handoff.sh
       - name: Documented contracts hold (ADR-0029 R7 — doc examples vs master)
         run: e2e/doc-examples.sh
-      - name: An emit the stream does not store fails its run
-        run: e2e/emit-stored.sh
       - name: A poll and a timer keep their schedule over a restart
         run: e2e/polls-keep-schedule.sh
       - name: A flow sees its message as it came (ADR-0039)
@@ -471,22 +450,15 @@ jobs:
         run: e2e/detect/run.sh
       - name: A rule over two logs raises the same alert when one comes late (e2e/detect/late-log.sh)
         run: e2e/detect/late-log.sh
+      - name: A unit waits for several messages before a flow runs, as the guide says
+        run: e2e/wait-for-several.sh
       - name: Detect demo — signature vs behaviour, across a kill -9
         run: e2e/detect-demo/run.sh
-      - name: A flow owns its failures and its duplicates (ADR-0039)
-        run: e2e/flow-owns-failures.sh
       - name: Two deployments on one bus keep their own leases, state and letters
         run: e2e/two-deployments.sh
       - name: With VEJAS_REPLICAS=3 a deployment goes on over the loss of one of three NATS servers, its disk included (ADR-0046)
         timeout-minutes: 6
         run: e2e/three-servers.sh
-      - name: The commands alone make a cluster of three machines, and put another in the place of a lost one (ADR-0046)
-        timeout-minutes: 6
-        run: e2e/cluster-join.sh
-      - name: A flow holds its source while a system is down (ADR-0040)
-        run: e2e/flow-holds.sh
-      - name: The runs of a flow's message are counted, and one that ends the process becomes a dead letter (ADR-0015)
-        run: e2e/flow-runs.sh
       - name: A detect unit's engine losses are counted and said
         run: e2e/detect-losses.sh
       - name: A detect unit takes an event's time from its message's record time (ADR-0044 point 4)
@@ -547,8 +519,6 @@ jobs:
         run: e2e/approval-faults.sh
       - name: An emit subject cannot carry protocol
         run: e2e/emit-subject.sh
-      - name: A dead letter keeps its message and goes back once (e2e/letters.sh)
-        run: e2e/letters.sh
       - name: A setting that a connector does not read is an error (e2e/settings.sh)
         run: e2e/settings.sh
       - name: http-in survives a burst and a thread limit
@@ -569,21 +539,47 @@ jobs:
         run: e2e/http-accept.sh
       - name: Signed webhooks on http-in refuse what their sender did not sign (ADR-0037)
         run: e2e/http-in-signed.sh
-      - name: Dead letters announce themselves, without feeding themselves
-        run: e2e/dlq-events.sh
-      - name: The trace record keeps each hop, masked (ADR-0034 lot B)
-        run: e2e/trace-record.sh
-      - name: An event the bus did not confirm is never answered as taken
-        run: e2e/bus-down.sh
       - name: A flow invokes a service that answers from an HTTP API (ADR-0032)
         run: e2e/invoke-http.sh
       - name: The http connectors keep credentials out of logs and dead letters, and follow no redirect
         run: e2e/http-connectors-secrets.sh
       - name: A public runtime serves the console's reads and nothing else (ADR-0041)
         run: e2e/public-mode.sh
+      - name: One reload runs at a time, and one supervisor reads a durable consumer at a time
+        run: e2e/reload-serial.sh
+
+  # what becomes of a message: held, refused, lost by the stream, kept as a
+  # letter, and what is said of it
+  messages:
+    runs-on: ubuntu-latest
+    # a suite that waits on something that never comes fails the run in forty
+    # minutes, not in the six hours of GitHub's default
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/runtime
+      - name: A dead letter keeps its message and goes back once (e2e/letters.sh)
+        run: e2e/letters.sh
+      - name: Dead letters announce themselves, without feeding themselves
+        run: e2e/dlq-events.sh
+      - name: An event the bus did not confirm is never answered as taken
+        run: e2e/bus-down.sh
       - name: A sink holds its messages while its system is down (ADR-0040)
         run: e2e/sink-holds.sh
       - name: What the stream lets go of before a unit read it is said
         run: e2e/what-waits.sh
       - name: A unit that fails says so, and says when it works again (e2e/unit-health.sh)
         run: BIN=core/target/release/vejas-runtime e2e/unit-health.sh
+      - name: The trace record keeps each hop, masked (ADR-0034 lot B)
+        run: e2e/trace-record.sh
+      - name: A flow holds its source while a system is down (ADR-0040)
+        run: e2e/flow-holds.sh
+      - name: The runs of a flow's message are counted, and one that ends the process becomes a dead letter (ADR-0015)
+        run: e2e/flow-runs.sh
+      - name: A flow owns its failures and its duplicates (ADR-0039)
+        run: e2e/flow-owns-failures.sh
+      - name: The commands alone make a cluster of three machines, and put another in the place of a lost one (ADR-0046)
+        timeout-minutes: 6
+        run: e2e/cluster-join.sh
+      - name: An emit the stream does not store fails its run
+        run: e2e/emit-stored.sh

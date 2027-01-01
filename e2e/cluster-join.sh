@@ -118,6 +118,11 @@ came_out(){ until_ok 60 out "$1" && ok "$2: the $1 messages came out, each once"
 # how many of the messages that came in the stream holds
 held(){ bus stream subjects VEJAS vx.in.a --json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["vx.in.a"])'; }
 holds(){ [ "$(held 2>/dev/null)" = "$1" ]; }
+# settled: no machine has a message in hand. One that is stopped with a message
+# that it wrote and did not ack has it given to another, and it comes out again
+settled(){ bus req '$JS.API.CONSUMER.LIST.VEJAS' '' --raw | python3 -I -c 'import json, sys
+units = json.load(sys.stdin)["consumers"]
+sys.exit(not units or any(unit["num_pending"] or unit["num_ack_pending"] for unit in units))' 2>/dev/null; }
 well(){ cluster "$1" status > "$S/status" 2>&1 && said "$S/status" "3 machines, all up."; }
 all_well(){ until_ok 90 well "$1" && ok "$2: $(head -1 "$S/status")" || ko "$2: $(cat "$S/status")"; }
 
@@ -238,6 +243,7 @@ four(){
 }
 until_ok 60 four && ok "it is one more machine: $(head -1 "$S/status")" || ko "status: $(cat "$S/status")"
 sends 61 70
+until_ok 30 settled || ko "a message is in hand still"
 lose former
 forgotten(){ cluster m1 forget m2 > "$S/forget" 2>&1; }
 until_ok 60 forgotten && said "$S/forget" "m2 is forgotten." && said "$S/forget" "3 machines, all up." \

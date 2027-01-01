@@ -20,12 +20,23 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Added
 
+- **Files in a folder** (ADR-0056). `driver "file-poll"` publishes each file
+  that comes into a folder once, as `{name, size, modified, body}`, then moves
+  or removes it; `driver "file-out"` writes a file from a message, which a
+  reader of the folder never sees half written. A file that has waited ten
+  minutes to be taken is said, with the reason. See the guide "Files in a
+  folder".
 - **A PostgreSQL database from a flow** (ADR-0055). A service that declares
   `driver "sql-rpc"` runs the statements written in it, in one transaction, and
   a flow calls it with `invoke`: each `{name}` is bound as a value, and
   `e.code` says in a `catch` what the server refused. `READS = true` makes the
   transaction read only. A flow on the bus keeps its message while the database
   is down or refuses the login. See the guide "A database from a flow".
+- **A Helm chart** (ADR-0057), in `deploy/helm/vejas`. It runs instances of the
+  runtime on a Kubernetes cluster, against a NATS server installed on its own:
+  flows from ConfigMaps or from an image built on the published one, governed
+  mode, an optional Ingress. It needs Kubernetes 1.27 and Vejas 0.11.0 or later.
+  See the guide "Kubernetes".
 - **A shown run says what the flow answers.** `vjs-run` prints a `respond` line
   after the emits, a golden case holds the answer under `expect_respond`,
   `vejas_run_flow`, `GET /preview` and `vejas_preview` give `respond`, a case
@@ -185,6 +196,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   within a minute once a certificate was refused. An error of a system's
   certificate says what to do. See
   [certificates](https://vejas.dev/docs/concepts/connectors.html#certificates).
+- **A trace says why a message was tried again.** The hop of a message that
+  passed after a try that failed, or after a hold, has the error of the last
+  try that failed in `vejas.hold.last_error`, beside `vejas.hold.tries`.
 
 ### Changed
 
@@ -245,6 +259,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   start**, for flows, sinks and rules without state. The consumer of the former
   name says which unit goes on from it before the new one is made, so a file
   given its first name back goes on where the other name stopped.
+- **A password of the bus may hold any character.** The user, the password and the
+  token of `NATS_URL` are read as a URL writes them: `p@ss` is given as
+  `p%40ss`, and the `=` that ends a base64 may stand as it is. A password that
+  holds a `%` before two hexadecimal digits is now written with `%25`.
 - A replayed letter is deleted without the server writing over it first, and a
   replay of many letters is far quicker. A letter discarded one by one is
   still written over.

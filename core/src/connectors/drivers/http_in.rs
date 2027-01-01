@@ -528,8 +528,7 @@ impl Framing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader};
-    use std::process::{Child, Command, Stdio};
+    use std::process::Child;
     use std::sync::atomic::AtomicBool;
 
     #[test]
@@ -617,21 +616,7 @@ mod tests {
             static STARTED: AtomicUsize = AtomicUsize::new(0);
             let nth = STARTED.fetch_add(1, Ordering::Relaxed);
             let store = std::env::temp_dir().join(format!("vejas-http-in-{}-{nth}", std::process::id()));
-            let mut child = Command::new("nats-server")
-                .args(["-js", "-a", "127.0.0.1", "-p", "-1", "-sd"])
-                .arg(&store)
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("nats-server on PATH");
-            let mut log = BufReader::new(child.stderr.take().unwrap()).lines().map_while(Result::ok);
-            let port: u16 = log
-                .by_ref()
-                .find_map(|l| l.split("Listening for client connections on ").nth(1)?.rsplit(':').next()?.trim().parse().ok())
-                .expect("the port nats-server listens on");
-            log.by_ref().find(|l| l.contains("Server is ready")).expect("nats-server ready");
-            // read to the end, so that the server never waits on a full pipe
-            thread::spawn(move || log.count());
+            let (child, port) = crate::flows::hold::tests::nats_server(&store, &[]);
             let js = bus::connect(&format!("nats://127.0.0.1:{port}")).unwrap().jetstream();
             js.add_stream(&bus::StreamConfig::bus("T", "vx")).unwrap();
             Server { child, store, js }

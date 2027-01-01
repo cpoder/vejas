@@ -1,0 +1,12 @@
+# three instances on an existing bus, everything turned on
+replicas: 3
+image: {tag: v0.11.0}
+workspace: {flows: flows-1, connectors: connectors-1, services: services-1, detects: detects-1}
+bus:
+  servers: [tls://a.example:4222, tls://b.example:4222, tls://c.example:4222]
+  copies: 3
+  caSecret: bus-ca
+governed: true
+ingestPorts: [8787, 8788]
+hosts: [vejas.example]
+ingress: {host: vejas.example, className: nginx, tlsSecret: vejas-tls}
