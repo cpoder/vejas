@@ -198,3 +198,18 @@ fn a_hostile_text_stays_within_the_budget_of_a_run() {
     let said = x("x = read_csv(event.text)", json!({"text": format!("a\n{}", "1\n".repeat(mib / 2))})).unwrap_err();
     assert!(said.ends_with(&crate::budget::value_error()), "{said}");
 }
+
+#[test]
+fn each_row_takes_a_step() {
+    use crate::budget::Meter;
+    const ROWS: usize = 10_000;
+    let shape = super::Csv { columns: vec![("a".into(), super::Kind::Text)], separator: ',', said: false, header: true };
+
+    let mut meter = Meter::start(u64::MAX);
+    let read = super::read(&format!("a\n{}", "1\n".repeat(ROWS)), Some(&shape), None, &mut meter).unwrap();
+    assert!(meter.spent() >= ROWS as u64, "read: {} steps", meter.spent());
+
+    let mut meter = Meter::start(u64::MAX);
+    super::write(&read, &shape, None, &mut meter).unwrap();
+    assert!(meter.spent() >= ROWS as u64, "written: {} steps", meter.spent());
+}
