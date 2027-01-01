@@ -158,7 +158,8 @@ GET /api/customers?q=%27%20or%20%271%27%3D%271
 200 {"count":0,"q":"' or '1'='1","rows":[]}
 ```
 
-The name of a table or of a column cannot be a value. Write one service for
+The name of a table or of a column cannot be a value: `"{table}"` is refused,
+and in `from {table}` the server answers a syntax error. Write one service for
 each statement.
 
 A value that the statement names has to be given by the call. With `{name?}`
@@ -215,8 +216,9 @@ POST /api/orders/pick {"ids": ["A-1", "A-2", "A-7"]}
 
 The arguments of a call are the names that the statement writes, and nothing
 else. An argument that no statement names, one that has the name of a setting
-(`URL`, `SQL`), and a missing one that has no `?` are refused where the call is
-written: the flow does not load. `{order.id}` and `{lines[0].sku}` go into a
+(`URL`, `SQL`), and a missing one that has no `?` are refused before the
+database is reached. `vejas-runtime vjs-check` says so without a run:
+`invoke orders_of: the argument more appears nowhere in its SQL`. `{order.id}` and `{lines[0].sku}` go into a
 document that the argument `order` or `lines` holds.
 
 ## Writing
@@ -306,7 +308,8 @@ POST /api/customers {"id": 5, "name": "Dan", "email": null}
 422 {"error":"add_customer: Postgres 23502: null value in column \"email\" of relation \"customers\" violates not-null constraint"}
 ```
 
-The text of an error has the code and the message of the server, and not its
+The second customer has an email that is taken. The third has none, which is
+another code. The text of an error has the code and the message of the server, and not its
 detail, which holds values.
 
 What is tried again goes by the code, and a service of `sql-rpc` takes the
@@ -314,9 +317,12 @@ settings of the [hold](../concepts/composition.md#while-a-system-is-down-the-hol
 
 | What happened | What the runtime does |
 |---|---|
-| no connection, a lost one, a server that stops or has no room (08, 53, 57P01 to 57P04), a login or a database that is refused (28, 3D000), a statement that names what is not there or that the role may not touch (42), something not supported (0A), a write in a read only transaction (25006) | the system is down, or not as the statement wants it: a flow on the bus holds its message |
-| a conflict with another transaction or a time limit (40001, 40P01, 55P03, 57014, 57P05, 25P03, 25P04) | the call is tried again later |
+| the system is down, or not as the statement wants it: no connection or a lost one, a server that stops or has no room (08, 53, 57P01 to 57P04), a login or a database that is refused (28, 3D000), a statement that names what is not there or that the role may not touch (42), something not supported (0A), a write in a read only transaction (25006) | tried again: a flow on the bus holds its message until the call goes through |
+| a conflict with another transaction or a time limit (40001, 40P01, 55P03, 57014, 57P05, 25P03, 25P04), and the time of the call that ran out | tried again in the same way |
 | every other code, such as a value that cannot be read (22) or a constraint (23), and `raise exception` | no later try changes it: `catch` takes it at once, or the message is a dead letter |
+
+In an `api` flow nothing is tried again: the caller gets 502, or 504 after a
+timeout.
 
 A call takes at most `TIMEOUT_MS`, 10 seconds unless set. The server gets what
 is left of that time as its own limit and ends the statement itself.
@@ -326,7 +332,7 @@ refused, and so is an answer of more than 8 MiB. Nothing is cut in silence, and
 a call that is refused for one of these wrote nothing.
 
 ```
-# service: all_orders
+# service: mark_late
 driver "sql-rpc"
 URL = "postgres://db.example:5432/shop"
 USERNAME = "vejas"
@@ -349,7 +355,7 @@ SQL = "select count(*) from orders, pg_sleep(2)"
 # flow: late_orders
 api "POST /orders/late"
 
-respond 200, invoke all_orders()
+respond 200, invoke mark_late()
 ```
 
 ```
@@ -359,9 +365,12 @@ api "GET /slow"
 respond 200, invoke slow_count()
 ```
 
+`mark_late` would change three orders where two rows are the most, so the call
+is refused and every order is as it was. `slow_count` is ended by the server:
+
 ```text
 POST /api/orders/late
-502 {"error":"all_orders: more than 2 rows: add a limit to the statement, or raise ROWS_MAX"}
+502 {"error":"mark_late: more than 2 rows: add a limit to the statement, or raise ROWS_MAX"}
 GET /api/slow
 504 {"error":"slow_count: timeout after 500 ms: Postgres 57014: canceling statement due to statement timeout"}
 GET /api/orders
@@ -381,7 +390,7 @@ the statement wants there. A row comes back by the type of each column:
 | `real`, `double precision` | a number; `"NaN"`, `"Infinity"` and `"-Infinity"` as texts | a number, or its text |
 | `json`, `jsonb` | the value | any value |
 | `timestamptz` | an instant, `2026-12-28T09:15:00.000Z` | the same text |
-| `timestamp` | `2026-12-28T09:15:00.000`, with no zone | the same, with no zone or offset |
+| `timestamp` | `2026-12-28T09:15:00.000`, with no zone | the same, with no zone or offset but UTC |
 | `date` | `2026-12-28` | the same text |
 | `bytea` | the base64 of its bytes | a base64 |
 | an array of these | a list | a list |
@@ -412,13 +421,14 @@ GET /api/types
 ```
 
 A document goes only where the statement takes `json` or `jsonb`, and a
-`timestamp` refuses a text with a zone, which it would drop.
+`timestamp` refuses a text with an offset or a zone other than UTC, which it
+would drop.
 
 ## The account and the connections
 
 Give the runtime a role of its own, with the rights that its statements need
-and no more, as the `grant` lines above do. A flow can do nothing that the
-declarations do not write, and the server refuses what the role may not do.
+and no more, as the `grant` lines above do. A flow reaches the database only by the
+statements of the declarations, and the server refuses what the role may not do.
 
 `READS = true` makes the transaction read only: the server refuses a write, and
 a [tool that only reads](../concepts/agents-mcp.md#tools-that-only-read) may
