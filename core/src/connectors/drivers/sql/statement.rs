@@ -147,7 +147,7 @@ fn dollar(b: &[u8], i: usize) -> Option<usize> {
 
 /// A name of ASCII letters, digits and `_` that starts with no digit, at the
 /// start of `text`: the name and what follows it.
-fn name(text: &str) -> Option<(&str, &str)> {
+pub(super) fn name(text: &str) -> Option<(&str, &str)> {
     let b = text.as_bytes();
     if !b.first().is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_') {
         return None;

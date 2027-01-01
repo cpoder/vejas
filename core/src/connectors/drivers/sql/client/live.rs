@@ -69,7 +69,7 @@ fn refused(place: &Place) -> Error {
 /// A statement, which `run` describes.
 fn w(text: &str) -> Work {
     let described = Described { parameters: vec![], columns: vec![] };
-    Work { text: text.into(), isolates: false, described, values: vec![], rows_max: Some(1000) }
+    Work { text: text.into(), isolates: false, described, values: vec![], rows_max: Some(1000), least: 0 }
 }
 
 /// A statement that gives so many rows at most.
@@ -86,7 +86,7 @@ fn run(c: &mut Connection, reads: bool, stop_ms: u64, work: &[Work], until: Inst
     let mut works = Vec::new();
     for one in work {
         let described = c.describe(&one.text, until)?;
-        works.push(Work { text: one.text.clone(), isolates: false, described, values: one.values.clone(), rows_max: one.rows_max });
+        works.push(Work { text: one.text.clone(), isolates: false, described, values: one.values.clone(), rows_max: one.rows_max, least: 0 });
     }
     c.transaction(reads, stop_ms, &works, until).map(|done| done.expect("what was described"))
 }
@@ -460,7 +460,7 @@ fn a_statement_that_is_not_what_was_described() {
             let described = db.c.describe(text, soon()).unwrap();
             let values = described.parameters.iter().map(|_| Some("a".to_string())).collect();
             db.run(&format!("alter table $s.u {change}"));
-            let work = [Work { text: text.clone(), isolates: false, described, values, rows_max: Some(1) }];
+            let work = [Work { text: text.clone(), isolates: false, described, values, rows_max: Some(1), least: 0 }];
             let done = db.c.transaction(false, 0, &work, soon());
             let seen = done.map(|done| done.is_none()).map_err(|error| error.code.clone().unwrap_or_else(|| error.to_string()));
             assert_eq!(seen, differs.map_err(str::to_string), "{change}: {text}");

@@ -252,6 +252,8 @@ pub(super) struct Given<'a> {
     pub(super) values: &'a [Value],
     /// The message as it came, for a sink.
     pub(super) body: &'a [u8],
+    /// The rows that it has to write, or else nothing is written.
+    pub(super) least: u64,
 }
 
 /// A transaction, as the one who makes it asks for it.
@@ -277,7 +279,7 @@ enum Tried {
 /// The transaction, once, with each statement described on this connection.
 fn attempt(session: &mut Session, asked: &Asked, time: Time) -> Result<Tried, client::Error> {
     let mut work = Vec::new();
-    for (at, &Given { statement, values, body }) in asked.work.iter().enumerate() {
+    for (at, &Given { statement, values, body, least }) in asked.work.iter().enumerate() {
         let described = match session.described.get(&statement.text) {
             Some(described) => described.clone(),
             None => {
@@ -290,7 +292,8 @@ fn attempt(session: &mut Session, asked: &Asked, time: Time) -> Result<Tried, cl
             Ok(values) => values,
             Err(why) => return Ok(Tried::Unwritten(client::Error { at: Some(at), ..own(client::Kind::Fixed, why) })),
         };
-        work.push(Work { text: statement.text.clone(), isolates: statement.isolates(), described, values, rows_max: asked.rows_max });
+        let isolates = statement.isolates();
+        work.push(Work { text: statement.text.clone(), isolates, described, values, rows_max: asked.rows_max, least });
     }
     let Some(left) = time.left() else {
         return Err(own(client::Kind::Again, "no time left: nothing was run"));
@@ -306,7 +309,7 @@ fn attempt(session: &mut Session, asked: &Asked, time: Time) -> Result<Tried, cl
 
 /// The transaction, made once more where what was described is out of date: a
 /// table was changed since.
-fn run(session: &mut Session, asked: &Asked, time: Time) -> Result<Vec<Done>, client::Error> {
+pub(super) fn run(session: &mut Session, asked: &Asked, time: Time) -> Result<Vec<Done>, client::Error> {
     let before = asked.work.iter().any(|one| session.described.contains_key(&one.statement.text));
     match attempt(session, asked, time)? {
         Tried::Done(done) => return Ok(done),

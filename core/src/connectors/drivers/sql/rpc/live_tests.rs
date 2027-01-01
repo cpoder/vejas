@@ -57,7 +57,7 @@ impl Db {
         let text = text.replace("$s", &self.schema);
         let until = Instant::now() + Duration::from_secs(30);
         let described = self.admin.describe(&text, until).unwrap_or_else(|e| panic!("{text}: {e}"));
-        let work = [Work { text, isolates: false, described, values: vec![], rows_max: Some(1000) }];
+        let work = [Work { text, isolates: false, described, values: vec![], rows_max: Some(1000), least: 0 }];
         let done = self.admin.transaction(false, 0, &work, until).unwrap_or_else(|e| panic!("{e}"));
         done.expect("what was described").remove(0).rows
     }
@@ -113,7 +113,7 @@ impl Drop for Db {
         let drop = format!("drop schema if exists {} cascade", self.schema);
         let until = Instant::now() + Duration::from_secs(30);
         let described = Described { parameters: vec![], columns: vec![] };
-        let work = [Work { text: drop, isolates: false, described, values: vec![], rows_max: Some(1) }];
+        let work = [Work { text: drop, isolates: false, described, values: vec![], rows_max: Some(1), least: 0 }];
         let _ = self.admin.transaction(false, 10_000, &work, until);
         let _ = std::fs::remove_dir_all(&self.root);
     }

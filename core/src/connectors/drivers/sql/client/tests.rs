@@ -172,7 +172,7 @@ fn refused_to_open(place: &Place) -> Error {
 /// A statement with no parameter, described as what it gives.
 fn work(text: &str, gives: &[(&str, u32)], rows_max: u32) -> Work {
     let columns = gives.iter().map(|(name, oid)| Column { name: name.to_string(), oid: *oid }).collect();
-    Work { text: text.into(), isolates: false, described: Described { parameters: vec![], columns }, values: vec![], rows_max: Some(rows_max) }
+    Work { text: text.into(), isolates: false, described: Described { parameters: vec![], columns }, values: vec![], rows_max: Some(rows_max), least: 0 }
 }
 
 fn insert() -> [Work; 1] {
@@ -849,7 +849,7 @@ fn answers_while_written_to(mut peer: Peer) {
 
 fn big() -> [Work; 1] {
     let described = Described { parameters: vec![25], columns: vec![] };
-    [Work { text: "insert into t values ($1)".into(), isolates: false, described, values: vec![Some("v".repeat(24 << 20))], rows_max: Some(1) }]
+    [Work { text: "insert into t values ($1)".into(), isolates: false, described, values: vec![Some("v".repeat(24 << 20))], rows_max: Some(1), least: 0 }]
 }
 
 #[test]

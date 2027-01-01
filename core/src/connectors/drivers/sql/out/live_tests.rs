@@ -4,7 +4,7 @@
 use serde_json::json;
 
 use super::super::rpc::live_tests::{server, Db};
-use super::tests::{ctx, passed, write};
+use super::tests::{ctx, named, passed, write};
 use super::*;
 
 /// How the unit `name` is run on the server, `$s` being the schema.
@@ -235,4 +235,189 @@ fn a_transaction_is_isolated_as_its_first_statement_says() {
     let sink = Sink::of(&ctx).unwrap();
     assert_eq!(write(&sink, &["{}"]), Ok(Passed { first: Some("1 row".into()), behind: vec![] }));
     assert_eq!(column(db.sql("select level from $s.levels")), ["serializable"]);
+}
+
+/// How the unit `name` is run when it writes each message once.
+fn onced(db: &Db, name: &str, sql: &Value) -> Ctx {
+    unit(db, name, sql.clone(), json!({"ONCE": format!("{}.done", db.schema)}))
+}
+
+/// The same as another instance, with a connection of its own in this process.
+fn other(db: &Db, name: &str, sql: &Value) -> Ctx {
+    let ctx = onced(db, name, sql);
+    Ctx { name: ctx.service().to_string(), ..ctx }
+}
+
+/// The first of them, once it has its table, which its own error says how to
+/// make.
+fn once(db: &mut Db, name: &str, sql: &Value) -> Ctx {
+    let ctx = onced(db, name, sql);
+    let why = Sink::of(&ctx).unwrap().start().unwrap_err();
+    let (said, table) = why.split_once(": create table ").unwrap_or_else(|| panic!("{why}"));
+    assert!(said.starts_with("ONCE: Postgres 42P01"), "{said}");
+    db.sql(&format!("create table {table}"));
+    ctx
+}
+
+/// Whatever its statements would do a second time: one would be refused, and
+/// the other would write a second row.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn with_once_what_comes_again_is_not_written_again() {
+    let mut db = Db::new("out_once");
+    db.sql("create table $s.log (at bigserial, id int)");
+    let ctx = once(&mut db, "once", &json!(["insert into $s.t values ({id}, {v})", "insert into $s.log (id) values ({id})"]));
+    let sink = Sink::of(&ctx).unwrap();
+    sink.start().unwrap();
+    assert!(db.sql("select * from $s.done").is_empty(), "the test of the table keeps nothing");
+    let bodies: Vec<String> = (0..300).map(|id| json!({"id": id, "v": "a"}).to_string()).collect();
+    let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
+    // what comes again is the whole, its end, and a part with what is new
+    for group in [&bodies[..200], &bodies[..200], &bodies[130..200], &bodies[190..]] {
+        assert_eq!(all(&sink, group), []);
+    }
+    assert_eq!(column(db.sql("select id from $s.log order by at")), (0..300).map(|id| id.to_string()).collect::<Vec<_>>());
+    assert_eq!(db.sql("select count(*) from $s.t")[0][0].as_deref(), Some("300"));
+    let kept = db.sql("select unit, count(distinct message) from $s.done group by unit");
+    assert_eq!(kept, [[Some(ctx.service().to_string()), Some("300".into())]]);
+}
+
+/// The one that is slow, and the one to which the bus gave the message again.
+/// The second waits for what the first one does.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn with_once_two_instances_that_hold_a_message_write_it_once() {
+    let mut db = Db::new("out_twice");
+    db.sql("create table $s.log (at bigserial, id int)");
+    let sql = json!(["insert into $s.log (id) values ({id})", "select pg_sleep({s}) as \"$s\""]);
+    once(&mut db, "twice", &sql);
+    let written = Ok(Passed { first: Some("1 row, 1 row".into()), behind: vec![] });
+    let already = Ok(Passed { first: Some(format!("already written ({}.done)", db.schema)), behind: vec![] });
+    let waits = "select pid from pg_stat_activity where datname = current_database() and query like '%$s%' and wait_event";
+    for dies in [false, true] {
+        let message = json!({"id": i32::from(dies), "s": 1}).to_string();
+        std::thread::scope(|scope| {
+            let run = |ctx: Ctx| {
+                let message = &message;
+                scope.spawn(move || write(&Sink::of(&ctx).unwrap(), &[message]))
+            };
+            let one = run(onced(&db, "twice", &sql));
+            let writes = until(&mut db, &format!("{waits} = 'PgSleep'"));
+            let two = run(other(&db, "twice", &sql));
+            until(&mut db, &format!("{waits}_type = 'Lock'"));
+            if dies {
+                db.sql(&format!("select pg_terminate_backend({writes})"));
+                assert!(matches!(one.join().unwrap(), Err(Failed::Down { .. })));
+                assert_eq!(two.join().unwrap(), written);
+            } else {
+                assert_eq!(one.join().unwrap(), written);
+                assert_eq!(two.join().unwrap(), already);
+            }
+        });
+    }
+    assert_eq!(column(db.sql("select id from $s.log order by at")), ["0", "1"]);
+}
+
+/// Both read the whole backlog at once, as after a cut of the bus.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn with_once_two_instances_that_hold_a_backlog_write_it_once() {
+    let mut db = Db::new("out_race");
+    db.sql("create table $s.log (at bigserial, id int)");
+    let sql = json!("insert into $s.log (id) values ({id})");
+    once(&mut db, "race", &sql);
+    let bodies: Vec<String> = (0..2000).map(|id| json!({"id": id}).to_string()).collect();
+    let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
+    let together = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for ctx in [onced(&db, "race", &sql), other(&db, "race", &sql)] {
+            let (bodies, together) = (&bodies, &together);
+            scope.spawn(move || {
+                let sink = Sink::of(&ctx).unwrap();
+                sink.start().unwrap();
+                together.wait();
+                assert_eq!(all(&sink, bodies), []);
+            });
+        }
+    });
+    let ids = column(db.sql("select count(*) || ' ' || count(distinct id) from $s.log"));
+    assert_eq!(ids, ["2000 2000"]);
+}
+
+/// The first value that `sql` gives, once it gives a row.
+fn until(db: &mut Db, sql: &str) -> String {
+    let end = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < end {
+        if let Some(row) = db.sql(sql).into_iter().next() {
+            return row[0].clone().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("no row: {sql}")
+}
+
+/// Whoever publishes may choose the id that a message has.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn with_once_a_message_of_any_name_is_written_once() {
+    let mut db = Db::new("out_names");
+    let ctx = once(&mut db, "names", &json!("insert into $s.t values ({id}, 'a')"));
+    let sink = Sink::of(&ctx).unwrap();
+    // text that no compression makes short enough for the key of an index
+    let long: String = (0..200).map(|n| crate::review::sha256_hex(&n.to_string())).collect();
+    let names = [format!("a{}b", char::from(0)), long.clone(), format!("{long}b"), "漢 é".into(), String::new(), "it's".into()];
+    let bodies: Vec<String> = (0..names.len()).map(|id| json!({"id": id}).to_string()).collect();
+    let messages: Vec<(Option<&str>, &str)> = names.iter().map(|name| Some(name.as_str())).zip(bodies.iter().map(String::as_str)).collect();
+    for said in ["1 row".to_string(), format!("already written ({}.done)", db.schema)] {
+        assert_eq!(named(&sink, &messages), Ok(Passed { first: Some(said.clone()), behind: vec![Some(said); names.len() - 1] }));
+    }
+}
+
+/// Before the first message, and in the test of the unit.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn with_once_a_table_that_cannot_keep_a_name_is_refused() {
+    let mut db = Db::new("out_no_once");
+    let schema = db.schema.clone();
+    let role = format!("{schema}_role");
+    db.sql(&format!("create role {role} login password 'role-only'"));
+    db.sql(&format!("grant usage on schema $s to {role}"));
+    db.sql(&format!("grant insert on $s.t to {role}"));
+    db.sql("create function $s.none() returns trigger language plpgsql as 'begin return null; end'");
+    let (good, asks) = ("(unit text, message text, at timestamptz not null default now(), primary key (unit, message))", "create table");
+    let as_role = json!({"USERNAME": role, "PASSWORD": "role-only"});
+    for (n, (made, more, why)) in [
+        ("create table $s.o (unit text, message text)", json!({}), "ONCE: Postgres 42P10"),
+        ("create table $s.o (unit text, message text primary key)", json!({}), "ONCE: Postgres 42P10"),
+        ("create table $s.o (message text primary key)", json!({}), "ONCE: Postgres 42703"),
+        ("create table $s.o (unit text, message text, n int not null, primary key (unit, message))", json!({}), "ONCE: Postgres 23502"),
+        (&format!("create table $s.o {good}"), as_role.clone(), "ONCE: Postgres 42501"),
+        (&format!("create table $s.o {good}"), json!({}), ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (mut config, sql) = (json!({"ONCE": format!("{schema}.o")}), json!("insert into $s.t values ({id}, 'a')"));
+        config.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let ctx = unit(&db, &format!("no_once_{n}"), sql, config);
+        db.sql("drop table if exists $s.o");
+        db.sql(made);
+        let said = SqlOut.probe(&ctx);
+        if why.is_empty() {
+            assert!(said.unwrap().ends_with(&format!("; writes each message once, by {schema}.o")));
+            db.sql("create trigger none before insert on $s.o for each row execute function $s.none()");
+            assert!(SqlOut.probe(&ctx).unwrap_err().starts_with(&format!("ONCE: {schema}.o: a rule or a trigger keeps a name out of it")));
+            continue;
+        }
+        let said = said.unwrap_err();
+        assert!(said.starts_with(why) && Sink::of(&ctx).unwrap().start().unwrap_err() == said, "{made}: {said}");
+        assert_eq!(said.contains(asks), why.contains(" 42P10") || why.contains(" 42703"), "{said}");
+        if why.contains("42501") {
+            db.sql(&format!("grant select, insert on $s.o to {role}"));
+            assert!(SqlOut.probe(&ctx).is_ok());
+        }
+    }
+    db.sql("drop schema $s cascade");
+    db.sql(&format!("drop role {role}"));
+    db.sql("create schema $s");
 }

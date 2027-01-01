@@ -7,19 +7,24 @@
 //! written without it; when nobody knows which one it was, the first is
 //! written alone. So each failure that the sink tells is the one of its
 //! message, and no message pays for another.
+//!
+//! With `ONCE`, the name of each message goes in a table of the same
+//! transaction. One whose name is there is written already, by a transaction
+//! whose messages came again because nobody heard that it was committed.
 
 use std::cell::Cell;
+use std::ops::Range;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use vejas_connector::hold::HOLD;
-use vejas_connector::settings::{joined, needed, whole, Kind, Setting, DAY_MS};
+use vejas_connector::settings::{joined, needed, text, whole, Kind, Setting, DAY_MS};
 use vejas_connector::{Carries, Envelope, Failed, Passed, Sends};
 
 use super::client::{self, Done, Place};
 use super::pool::{self, Key, Session};
-use super::statement::{Enveloped, Statement};
+use super::statement::{name, Enveloped, Statement};
 use super::transaction::{self, describe_each, own, Asked, Database, Given, Time, DATABASE, TIMEOUT_MS};
 use crate::connectors::{trust, Ctx, Driver};
 
@@ -36,6 +41,7 @@ static SQL_OUT: LazyLock<Vec<Setting>> = LazyLock::new(|| {
             needed: true,
             about: "a statement, or a list of statements that are all done or none; {name} is a value of the message, and {@body} the message itself",
         },
+        text("ONCE", "a table that keeps the name of each message that is written, in the same transaction: one that comes again is not written again"),
         whole("TIMEOUT_MS", 1, DAY_MS, TIMEOUT_MS, "how long a transaction takes at most"),
     ];
     // a database has no URL that says whether it is up
@@ -55,11 +61,13 @@ impl Driver for SqlOut {
     fn settings(&self) -> &'static [Setting] {
         &SQL_OUT
     }
-    /// It connects and has each statement described, and runs none.
+    /// It connects, has each statement described and runs none. The table of
+    /// `ONCE` is tried, and nothing of it is kept.
     fn probe(&self, ctx: &Ctx) -> Result<String, String> {
         let sink = Sink::of(ctx)?;
-        let (_, reached, takes) = sink.connect(sink.time().end)?;
-        Ok(format!("{reached}; takes {takes}"))
+        let (_, reached, takes) = sink.connect(sink.time())?;
+        let once = sink.once.as_ref().map(|once| format!("; writes each message once, by {}", once.table));
+        Ok(format!("{reached}; takes {takes}{}", once.unwrap_or_default()))
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let subject = ctx.filter(&ctx.config.need("SUBJECT")?)?;
@@ -68,7 +76,7 @@ impl Driver for SqlOut {
         let reached = sink.start()?;
         eprintln!("[{}] sql-out {subject} -> {reached}", ctx.name);
         ctx.consume_several(&subject, Sends::Parts(sink.sends), (sink.most(), MOST_BYTES), |each| {
-            sink.write(each.iter().map(|one| sink.read(one.data, one.envelope, one.subject)))
+            sink.write(each.iter().map(|one| sink.read(one.data, one.envelope, one.subject, || one.name())))
         })
     }
     /// What its SQL may name of a message beside the body. It has no place for
@@ -94,7 +102,64 @@ pub(crate) fn written(name: &str, value: &Value) -> Result<(), String> {
     match (name, value) {
         ("URL", Value::String(url)) => transaction::database(url).map(drop),
         ("SQL", sql) if !sql.is_null() => statements(sql).map(drop),
+        ("ONCE", Value::String(table)) => Once::of(table).map(drop),
         _ => Ok(()),
+    }
+}
+
+/// The table of `ONCE`.
+struct Once {
+    table: String,
+    /// It writes a row for a name that the table does not have, and none for
+    /// one that it has. It names the key, so that a row that another key
+    /// refuses is an error.
+    insert: Statement,
+}
+
+impl Once {
+    fn of(table: &str) -> Result<Once, String> {
+        let parts: Vec<&str> = table.split('.').collect();
+        if parts.len() > 2 || !parts.iter().all(|part| matches!(name(part), Some((_, "")))) {
+            return Err("ONCE is the name of a table, vejas_done or schema.vejas_done, of letters, digits and _".into());
+        }
+        let insert = "(unit, message) values ({unit}, {message}) on conflict (unit, message) do nothing";
+        Ok(Once { table: table.into(), insert: Statement::read(&format!("insert into {table} {insert}"), false)? })
+    }
+
+    /// The values of its insert, for the message `message` of `unit`.
+    fn values(unit: &str, message: &str) -> Vec<Value> {
+        vec![json!(unit), json!(message)]
+    }
+
+    /// Why the server refuses its insert, and what it wants.
+    fn why(&self, error: &client::Error) -> String {
+        let table = &self.table;
+        let wants = match error.code.as_deref() {
+            // the server said nothing of it
+            None => return error.why.clone(),
+            // the table, a column of it, or its key
+            Some("42P01" | "42703" | "42P10") => format!(
+                ": create table {table} (unit text, message text, at timestamptz not null default now(), primary key (unit, message))"
+            ),
+            Some("42501") => format!(": the role needs select and insert on {table}"),
+            _ => String::new(),
+        };
+        format!("ONCE: {}{wants}", error.why)
+    }
+}
+
+/// The longest name of a message that the table of `ONCE` is given: a key that
+/// is too long for its index would be refused each time.
+const NAME_BYTES: usize = 500;
+
+/// A message's name as the table of `ONCE` keeps it: itself, or its digest
+/// when it is long or holds more than the characters of ASCII that can be
+/// seen, for which a database may have no place. Whoever publishes a message
+/// may choose its id, and none may stop the sink.
+fn kept(name: String) -> String {
+    match name.len() <= NAME_BYTES && name.bytes().all(|c| (b' '..=b'~').contains(&c)) {
+        true => name,
+        false => format!("sha256:{}", crate::review::sha256_hex(&name)),
     }
 }
 
@@ -102,7 +167,18 @@ pub(crate) fn written(name: &str, value: &Value) -> Result<(), String> {
 struct Read<'a> {
     /// The value of each parameter of each statement.
     values: Vec<Vec<Value>>,
+    /// Those of the insert of `ONCE`.
+    once: Vec<Value>,
     body: &'a [u8],
+}
+
+/// What a statement of a transaction is for its message.
+#[derive(Clone, Copy)]
+enum Part {
+    /// The insert of `ONCE`.
+    Once,
+    /// This one of the manifest's statements.
+    Statement(usize),
 }
 
 struct Sink<'a> {
@@ -110,6 +186,9 @@ struct Sink<'a> {
     database: Database,
     statements: Vec<Statement>,
     list: bool,
+    /// How many of them, from the first, say how the transaction reads.
+    isolating: usize,
+    once: Option<Once>,
     /// The first field of a message that they name.
     field: Option<String>,
     sends: Carries,
@@ -129,7 +208,11 @@ impl Sink<'_> {
         let names = |name: &str| statements.iter().any(|one| one.takes(name));
         let sends = Carries { key: names("@key"), headers: false, time: names("@time"), id: names("@id") };
         let key = transaction::key(config, &ctx.name);
-        Ok(Sink { ctx, database, statements, list, field, sends, key, width: Cell::new(MOST) })
+        let once = config.str("ONCE").as_deref().map(Once::of).transpose()?;
+        let isolating = statements.iter().take_while(|one| one.isolates()).count();
+        let sink = Sink { ctx, database, statements, list, isolating, once, field, sends, key, width: Cell::new(0) };
+        sink.width.set(sink.most());
+        Ok(sink)
     }
 
     fn time(&self) -> Time {
@@ -140,25 +223,44 @@ impl Sink<'_> {
         transaction::place(&self.ctx.config, &self.database, self.ctx.service())
     }
 
-    /// A new session, on which each statement was described; what it reached;
-    /// and what the statements take.
-    fn connect(&self, until: Instant) -> Result<(Session, String, String), String> {
+    /// A new session, on which each statement was described and the table of
+    /// `ONCE` tried; what it reached; and what the statements take.
+    fn connect(&self, time: Time) -> Result<(Session, String, String), String> {
         let place = self.place()?;
-        let mut session = transaction::session(&place, &self.key, until).map_err(|error| error.why)?;
-        let described = describe_each(&mut session, (&self.statements, self.list), false, until)?;
+        let mut session = transaction::session(&place, &self.key, time.end).map_err(|error| error.why)?;
+        let described = describe_each(&mut session, (&self.statements, self.list), false, time.end)?;
         let takes = transaction::takes(&session, &self.statements, &described);
         let texts = self.statements.iter().map(|one| one.text.clone());
         session.described = texts.zip(described).collect();
+        if let Some(once) = &self.once {
+            self.tried(once, &mut session, time)?;
+        }
         let reached = transaction::reached(&session, &place);
         Ok((session, reached, takes))
+    }
+
+    /// Whether the table of `ONCE` takes a name once: a first insert of one
+    /// that no message has writes its row, and a second one finds it.
+    fn tried(&self, once: &Once, session: &mut Session, time: Time) -> Result<(), String> {
+        let values = Once::values(self.ctx.service(), "");
+        let insert = |least| Given { statement: &once.insert, values: &values, body: &[], least };
+        // an insert of one row never writes two: the transaction is undone
+        let asked = Asked { work: vec![insert(1), insert(2)], reads: false, rows_max: None };
+        let done = transaction::run(session, &asked, time).map_err(|error| once.why(&error))?;
+        let why = match done.iter().map(|done| done.count).collect::<Vec<_>>()[..] {
+            [Some(1), Some(0)] => return Ok(()),
+            [Some(0), ..] => "a rule or a trigger keeps a name out of it, and each message would be taken for one that is written",
+            _ => "it takes one name twice, and a message that comes again would be written again",
+        };
+        Err(format!("ONCE: {}: {why}", once.table))
     }
 
     /// Connects, and keeps the connection for the first message: what it
     /// reached.
     fn start(&self) -> Result<String, String> {
-        let until = self.time().end;
-        let (slot, _) = pool::take(&self.key, 1, true, until).ok_or("its former run has not given back its connection")?;
-        let (session, reached, _) = self.connect(until)?;
+        let time = self.time();
+        let (slot, _) = pool::take(&self.key, 1, true, time.end).ok_or("its former run has not given back its connection")?;
+        let (session, reached, _) = self.connect(time)?;
         pool::give(slot, session);
         Ok(reached)
     }
@@ -166,11 +268,12 @@ impl Sink<'_> {
     /// The most messages that one transaction may hold.
     fn most(&self) -> usize {
         // what sets the isolation of a transaction comes first in it
-        if self.statements.iter().any(Statement::isolates) { 1 } else { MOST }
+        if self.isolating > 0 { 1 } else { MOST }
     }
 
     /// What the statements take of a message, or why it can never be written.
-    fn read<'m>(&self, body: &'m [u8], envelope: &Envelope, subject: &str) -> Result<Read<'m>, Failed> {
+    /// `name` is what tells it from every other, None while that is not known.
+    fn read<'m>(&self, body: &'m [u8], envelope: &Envelope, subject: &str, name: impl FnOnce() -> Option<String>) -> Result<Read<'m>, Failed> {
         let document = match &self.field {
             Some(field) => serde_json::from_slice::<Map<String, Value>>(body)
                 .map_err(|_| Failed::Lasting(format!("the message is no JSON document, and the SQL names {{{field}}}")))?,
@@ -178,7 +281,15 @@ impl Sink<'_> {
         };
         let envelope = Enveloped { envelope, subject };
         let values = self.statements.iter().map(|statement| statement.values(&document, Some(envelope)));
-        Ok(Read { values: values.collect::<Result<_, _>>().map_err(Failed::Lasting)?, body })
+        let values = values.collect::<Result<_, _>>().map_err(Failed::Lasting)?;
+        let once = match &self.once {
+            Some(_) => {
+                let name = name().ok_or_else(|| Failed::down("the bus does not say when it made the message's stream, which ONCE writes with its id"))?;
+                Once::values(self.ctx.service(), &kept(name))
+            }
+            None => Vec::new(),
+        };
+        Ok(Read { values, once, body })
     }
 
     /// Writes the first message of `each` and as many of those behind it as
@@ -197,10 +308,20 @@ impl Sink<'_> {
             let (time, all, began) = (self.time(), messages.len(), Instant::now());
             let error = match self.transaction(&messages, time)? {
                 Ok(done) => {
-                    if all == self.width.get() && began.elapsed() < time.whole / 4 {
-                        self.width.set(MOST.min(all * 2));
+                    let known = self.known(&done, all);
+                    match known.iter().position(|known| *known) {
+                        None => {
+                            if all == self.width.get() && began.elapsed() < time.whole / 4 {
+                                self.width.set(self.most().min(all * 2));
+                            }
+                            return Ok(self.passed(&done, all));
+                        }
+                        // all those that are written already are settled at once
+                        Some(0) => return Ok(self.already(known.iter().take_while(|known| **known).count())),
+                        // the transaction was undone: those before are new
+                        Some(new) => messages.truncate(new),
                     }
-                    return Ok(self.passed(&done));
+                    continue;
                 }
                 Err(error) => error,
             };
@@ -208,14 +329,15 @@ impl Sink<'_> {
             if late {
                 self.width.set((all / 2).max(1));
             }
-            let first = match error.at.map(|at| at / self.statements.len()) {
+            let (message, part) = error.at.map(|at| self.part(at, all)).unzip();
+            let first = match message {
                 // those before the one that failed are written without it
                 Some(at @ 1..) => at,
                 // Alone, the first one says whose fault it is. Nobody is asked
                 // once the system is gone, nor while what was written is not
                 // known.
                 None if all > 1 && !error.left && (late || error.kind != client::Kind::Down) => 1,
-                _ => return Err(self.failed(error, late.then_some(time.whole))),
+                _ => return Err(self.failed(error, part, late.then_some(time.whole))),
             };
             messages.truncate(first);
         }
@@ -228,25 +350,68 @@ impl Sink<'_> {
         let (slot, kept) = pool::take(&self.key, 1, false, time.end).ok_or_else(|| Failed::down("its connection was not given back in time"))?;
         let fresh = || {
             let place = self.place().map_err(|why| own(client::Kind::Down, why));
-            place.and_then(|place| transaction::session(&place, &self.key, time.end)).map_err(|error| self.failed(error, None))
+            place.and_then(|place| transaction::session(&place, &self.key, time.end)).map_err(|error| self.failed(error, None, None))
         };
-        let work = messages.iter().flat_map(|message| {
-            let each = self.statements.iter().zip(&message.values);
-            each.map(|(statement, values)| Given { statement, values, body: message.body })
+        let part = |part: Range<usize>| {
+            messages.iter().flat_map(move |message| {
+                let each = self.statements[part.clone()].iter().zip(&message.values[part.clone()]);
+                each.map(|(statement, values)| Given { statement, values, body: message.body, least: 0 })
+            })
+        };
+        // The names come first, all of them: what is written already is then
+        // known whatever its statements do a second time, and two instances
+        // that hold the same messages wait for one another before they have
+        // written anything.
+        let names = self.once.iter().flat_map(|once| {
+            messages.iter().map(|message| Given { statement: &once.insert, values: &message.once, body: &[], least: 1 })
         });
+        let work = part(0..self.isolating).chain(names).chain(part(self.isolating..self.statements.len()));
         let asked = Asked { work: work.collect(), reads: false, rows_max: None };
         let (session, done) = transaction::made(kept, fresh, &asked, time)?;
         transaction::put_back(slot, session, &self.key, &done, true);
         Ok(done)
     }
 
-    /// What is told of the messages that were written: the rows that each of
-    /// their statements wrote.
-    fn passed(&self, done: &[Done]) -> Passed {
-        let mut each = done.chunks(self.statements.len()).map(|done| {
-            let rows = done.iter().zip(&self.statements).filter(|(_, statement)| !statement.isolates());
-            let rows: Vec<String> = rows
-                .map(|(done, _)| match done.count {
+    /// The inserts of `ONCE` in a transaction of `all` messages.
+    fn names(&self, all: usize) -> usize {
+        if self.once.is_some() { all } else { 0 }
+    }
+
+    /// The message, and the part of it, that is the statement `at` of a
+    /// transaction of `all` messages.
+    fn part(&self, at: usize, all: usize) -> (usize, Part) {
+        let (first, names) = (self.isolating * all, self.names(all));
+        let rest = self.statements.len() - self.isolating;
+        match at.checked_sub(first) {
+            None => (at / self.isolating, Part::Statement(at % self.isolating)),
+            Some(at) if at < names => (at, Part::Once),
+            Some(at) => ((at - names) / rest, Part::Statement(self.isolating + (at - names) % rest)),
+        }
+    }
+
+    /// Whether each of the `all` messages of a transaction was written by
+    /// another one before, as far as its statements went. None is, without
+    /// `ONCE`.
+    fn known(&self, done: &[Done], all: usize) -> Vec<bool> {
+        let names = done.iter().skip(self.isolating * all).take(self.names(all));
+        names.map(|name| name.count == Some(0)).collect()
+    }
+
+    /// What is told of `count` messages that were written before.
+    fn already(&self, count: usize) -> Passed {
+        let said = self.once.as_ref().map(|once| format!("already written ({})", once.table));
+        Passed { first: said.clone(), behind: vec![said; count - 1] }
+    }
+
+    /// What is told of the `all` messages that were written: the rows that each
+    /// of their statements wrote.
+    fn passed(&self, done: &[Done], all: usize) -> Passed {
+        let rest = self.statements.len() - self.isolating;
+        let own = &done[done.len() - rest * all..];
+        let mut each = (0..all).map(|message| {
+            let rows: Vec<String> = own[rest * message..rest * (message + 1)]
+                .iter()
+                .map(|done| match done.count {
                     Some(1) => "1 row".into(),
                     Some(count) => format!("{count} rows"),
                     None => "done".into(),
@@ -257,15 +422,21 @@ impl Sink<'_> {
         Passed { first: each.next().flatten(), behind: each.collect() }
     }
 
-    /// What an error says of the message that it is about. `timeout`: its time
-    /// had ended.
-    fn failed(&self, error: client::Error, timeout: Option<Duration>) -> Failed {
-        let of = transaction::of_list(error.at.filter(|_| self.list).map(|at| at % self.statements.len()));
+    /// What an error says of the message that it is about, at this part of it.
+    /// `timeout`: its time had ended.
+    fn failed(&self, error: client::Error, part: Option<Part>, timeout: Option<Duration>) -> Failed {
         let late = timeout.map(|whole| format!("timeout after {} ms: ", whole.as_millis())).unwrap_or_default();
-        let why = format!("{late}{of}{}", error.why);
+        let why = match (part, &self.once) {
+            (Some(Part::Once), Some(once)) => once.why(&error),
+            (Some(Part::Statement(at)), _) if self.list => format!("{}{}", transaction::of_list(Some(at)), error.why),
+            _ => error.why,
+        };
+        let why = format!("{late}{why}");
         match error.kind {
             // the commit may have been done: nobody knows
             _ if error.left => Failed::answered(why),
+            // no message has a name that the table of `ONCE` can refuse
+            _ if matches!(part, Some(Part::Once)) => Failed::down(why),
             client::Kind::Fixed => Failed::Lasting(why),
             client::Kind::Again => Failed::answered(why),
             client::Kind::Down => Failed::down(why),

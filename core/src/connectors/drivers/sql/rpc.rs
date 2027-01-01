@@ -157,7 +157,7 @@ pub(crate) fn call(service: &str, config: &Config, args: &Map<String, Value>, ac
     };
     let given = planned.statements.iter().zip(&planned.values);
     let asked = Asked {
-        work: given.map(|(statement, values)| Given { statement, values, body: &[] }).collect(),
+        work: given.map(|(statement, values)| Given { statement, values, body: &[], least: 0 }).collect(),
         reads: config.switch("READS"),
         rows_max: Some(config.whole("ROWS_MAX").unwrap_or(ROWS_MAX) as u32),
     };

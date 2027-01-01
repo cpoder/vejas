@@ -76,6 +76,10 @@ pub(crate) struct Work {
     /// The most rows that it may give. None: all that it gives are asked for,
     /// and none is kept.
     pub(crate) rows_max: Option<u32>,
+    /// The rows that it has to write. When it writes fewer, the transaction is
+    /// undone, and what its statements did is the answer all the same, up to
+    /// one that is refused.
+    pub(crate) least: u64,
 }
 
 /// What a statement did.
@@ -397,6 +401,14 @@ struct Got {
     tag: Option<String>,
     /// A value or a name is not UTF-8.
     garbled: bool,
+}
+
+impl Got {
+    /// The rows that the server counts: its tag ends with their number, but
+    /// for `call`, `show`, `explain`.
+    fn count(&self) -> Option<u64> {
+        self.tag.as_deref()?.rsplit(' ').next()?.parse().ok()
+    }
 }
 
 /// How the answers to a pipeline ended.
@@ -814,6 +826,8 @@ impl Connection {
         let works: Vec<Got> = got.into_iter().zip(&steps).filter(|(_, step)| step.described).map(|(got, _)| got).collect();
         let stands = |(got, work): (&Got, &Work)| got.described.as_ref().is_none_or(|now| *now == work.described);
         let stands = works.iter().zip(work).all(stands);
+        let short = works.iter().zip(work).any(|(got, work)| got.count().is_some_and(|rows| rows < work.least));
+        let told = |works: Vec<Got>| -> Vec<Done> { works.into_iter().zip(work).map(|(got, work)| done(got, work.rows_max)).collect() };
         match end {
             End::Ready(b'I') if reads => self.broken = false,
             End::Ready(b'T') if !reads => self.broken = false,
@@ -833,6 +847,9 @@ impl Connection {
                 if !stands && !said.fatal {
                     return Ok(None);
                 }
+                if short {
+                    return Ok(Some(told(works)));
+                }
                 // the end of the session is no statement's
                 let at = last.filter(|_| !said.fatal).map(|_| works.len() - 1);
                 return Err(Error { at, ..said.error(false) });
@@ -851,9 +868,9 @@ impl Connection {
         }
 
         let garbled = works.iter().any(|got| got.garbled);
-        let done: Vec<Done> = works.into_iter().zip(work).map(|(got, work)| done(got, work.rows_max)).collect();
+        let done = told(works);
         if !reads {
-            if !stands || garbled || done.iter().any(|done| done.more) {
+            if !stands || garbled || short || done.iter().any(|done| done.more) {
                 self.rollback();
             } else {
                 self.commit()?;
@@ -906,8 +923,7 @@ impl Connection {
 fn done(mut got: Got, rows_max: Option<u32>) -> Done {
     let more = rows_max.is_some_and(|most| got.rows.len() > most as usize);
     got.rows.truncate(rows_max.unwrap_or(0) as usize);
-    // the tag ends with the number of rows, but for `call`, `show`, `explain`
-    let count = got.tag.as_deref().and_then(|tag| tag.rsplit(' ').next()?.parse().ok());
+    let count = got.count();
     let columns = got.described.map(|described| described.columns).unwrap_or_default();
     Done { columns, rows: got.rows, count, more }
 }
