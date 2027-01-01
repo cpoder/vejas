@@ -484,16 +484,16 @@ impl PassedOn {
     }
 }
 
-fn passed_on(child: &mut Group) -> PassedOn {
+fn passed_on(unit: &str, child: &mut Group) -> PassedOn {
     let end = Arc::new(Mutex::new(Vec::new()));
     let (close, closed) = sync_channel(1);
     if let Some(pipe) = child.child().stderr.take() {
-        let end = end.clone();
+        let (end, unit) = (end.clone(), unit.to_string());
         thread::spawn(move || {
             let (mut pipe, mut line) = (BufReader::new(pipe), Vec::new());
             // a line is read in parts past READ_TO_SAY: nothing is held whole
             while matches!((&mut pipe).take(READ_TO_SAY as u64).read_until(b'\n', &mut line), Ok(1..)) {
-                eprintln!("{}", String::from_utf8_lossy(&line).trim_end());
+                vejas_connector::said::line_of(&unit, format_args!("{}", String::from_utf8_lossy(&line).trim_end()));
                 let mut end = end.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 end.append(&mut line);
                 if end.len() > 2 * READ_TO_SAY {
@@ -1054,7 +1054,7 @@ impl Driver for ExecStreamSource {
             )
             .map_err(|e| e.to_string())?;
 
-            let errors = passed_on(&mut child);
+            let errors = passed_on(&ctx.name, &mut child);
             let mut runs_on = RunsOn::begin(&ctx.name, health::WORKS_AFTER);
 
             // per-run offset state: advanced in memory per record, flushed to KV on
