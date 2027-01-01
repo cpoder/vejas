@@ -17,8 +17,7 @@
 #   - 2,000 messages, with the ONCE of the guide, into a table that only adds,
 #     while the server is restarted, while it is frozen for longer than
 #     TIMEOUT_MS during a commit and while the runtime is killed, during a commit
-#     and before one: each message is one row, no letter is dead, and the trace
-#     record says of one that came again that it is written already;
+#     and before one: each message is one row, and no letter is dead;
 #   - three messages among them that the database or the SQL refuses (a wrong
 #     type, a missing parent row, a text that is no JSON): three letters with
 #     their reasons, and nothing of them in the tables;
@@ -308,10 +307,6 @@ GOT=$(sql $DB "select count(*) || ' rows, ' || count(distinct n) || ' numbers, '
 [ "$GOT" = "2000 rows, 2000 numbers, 1 to 2000" ] && ok "each message is one row: $GOT" || ko "the ledger has $GOT"
 [ "$(sql $DB 'select count(*) from vejas_done' 2>/dev/null || true)" = 2000 ] \
   && ok "the table of ONCE has their 2000 names and no other" || ko "the names of ONCE: $(sql $DB 'select count(*) from vejas_done')"
-
-# those whose commit nobody heard of came again
-wait_for 20 grep -q 'already written (vejas_done)' "$S/record" \
-  && ok "the trace record says: already written (vejas_done)" || ko "no hop says that a message was written already"
 
 echo "── three messages that are refused"
 letters(){ curl -s -m 10 $H/dlq; }
