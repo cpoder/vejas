@@ -343,6 +343,131 @@ fn a_write_commits_by_itself_once_its_answer_is_read() {
     assert_eq!(second, ("PBES".to_string(), vec!["commit".to_string()]));
 }
 
+/// The answers to the statements of a transaction that stays open: a write,
+/// then the question of its number.
+fn opened(number: Option<&str>) -> Vec<u8> {
+    let end = WRITTEN.len() - 6;
+    let mut answer = WRITTEN[..end].to_vec();
+    answer.extend(row_of_answer(number));
+    answer.extend(&WRITTEN[end..]);
+    answer
+}
+
+/// The answers to a question whose only row is `value`.
+fn row_of_answer(value: Option<&str>) -> Vec<u8> {
+    let mut row = vec![0, 1];
+    row.extend(value.map_or(-1, |value| value.len() as i32).to_be_bytes());
+    row.extend(value.unwrap_or_default().as_bytes());
+    [msg(b'1', b""), msg(b'2', b""), msg(b'D', &row), msg(b's', b"")].concat()
+}
+
+/// A connection whose server answers each of its round trips with the next of
+/// these, and what each of them asked, once the connection is gone.
+fn answering(answers: Vec<Vec<u8>>) -> (Connection, mpsc::Receiver<Vec<(String, Vec<String>)>>) {
+    let (port, heard) = serve(move |mut peer| {
+        peer.trusts();
+        let asked = answers.iter().map(|answer| {
+            let asked = peer.batch();
+            peer.say(answer);
+            asked
+        });
+        let asked = asked.collect();
+        peer.until_gone();
+        asked
+    });
+    (Connection::open(&place(port), soon()).unwrap(), heard)
+}
+
+/// It is its caller's to end, and the connection serves for nothing else.
+#[test]
+fn a_transaction_stays_open_until_its_caller_ends_it() {
+    let asked = [row_of_answer(Some("3")), msg(b'Z', b"T")].concat();
+    let (mut connection, heard) =
+        answering(vec![opened(Some("4242")), asked, COMMITTED.to_vec(), opened(None), ROLLED_BACK.to_vec(), opened(Some("7"))]);
+    let begin = |connection: &mut Connection| connection.begin(5000, &insert(), soon()).unwrap().unwrap();
+    let opened = begin(&mut connection);
+    assert_eq!(opened.done, [Done { columns: vec![], rows: vec![], count: Some(1), more: false }]);
+    assert_eq!(opened.number, Some(4242));
+    assert!(!connection.at_rest());
+    let busy = run(&mut connection, false, &insert(), soon()).unwrap_err();
+    assert!(busy.why.ends_with("a transaction is open on this connection") && !busy.left, "{busy}");
+    assert!(connection.describe("select 1", soon()).is_err());
+    assert_eq!(connection.ask("select 3", soon()).unwrap(), [Some("3".to_string())]);
+    connection.commit(soon()).unwrap();
+    assert!(connection.at_rest());
+    // nothing is open: no commit is sent, which the server would say was done
+    let none = connection.commit(soon()).unwrap_err();
+    assert!(none.why.ends_with("no transaction is open on this connection") && !none.left, "{none}");
+    assert!(!connection.undo(soon()));
+
+    assert_eq!(begin(&mut connection).number, None, "one that has written nothing");
+    assert!(connection.undo(soon()));
+    assert!(connection.at_rest());
+    assert_eq!(begin(&mut connection).number, Some(7));
+    // given up as it is: the session ends, and the server undoes it
+    drop(connection);
+    let asked = heard.recv().unwrap();
+    assert_eq!(asked[0].1[4..], ["insert into rec_sqlcl.t values (1, 'a')", NUMBER]);
+    let sent: Vec<&str> = asked.iter().skip(1).map(|(_, texts)| texts.last().unwrap().as_str()).collect();
+    assert_eq!(sent, ["select 3", "commit", NUMBER, "rollback", NUMBER]);
+}
+
+/// The commit of a transaction that was left open says what it said before.
+#[test]
+fn an_open_transaction_whose_commit_is_refused_or_lost_says_which() {
+    let refused = [error_of("ERROR", "23505", "taken"), msg(b'Z', b"I")].concat();
+    for (answer, left, rest) in [(ROLLED_BACK.to_vec(), false, false), (refused, false, true), (vec![], true, false)] {
+        let (port, _) = serve(move |mut peer| {
+            peer.trusts();
+            peer.batch();
+            peer.say(&opened(Some("9")));
+            peer.batch();
+            peer.say(&answer);
+            if !answer.is_empty() {
+                peer.until_gone();
+            }
+        });
+        let mut connection = Connection::open(&place(port), soon()).unwrap();
+        connection.begin(5000, &insert(), soon()).unwrap().unwrap();
+        let error = connection.commit(soon()).unwrap_err();
+        assert_eq!((error.left, connection.at_rest()), (left, rest), "{error}");
+        assert!(!connection.undo(soon()), "there is nothing left to undo");
+    }
+}
+
+/// Too many rows: nothing is open, and nothing can be committed.
+#[test]
+fn a_transaction_that_gives_too_many_rows_does_not_stay_open() {
+    let end = RETURNED.len() - 6;
+    let answer = [&RETURNED[..end], &row_of_answer(Some("9")), &RETURNED[end..]].concat();
+    let (mut connection, heard) = answering(vec![answer, ROLLED_BACK.to_vec()]);
+    let opened = connection.begin(5000, &returning(0), soon()).unwrap().unwrap();
+    assert!(opened.done[0].more);
+    assert!(!connection.commit(soon()).unwrap_err().left);
+    assert!(connection.at_rest());
+    drop(connection);
+    assert_eq!(heard.recv().unwrap()[1].1, ["rollback"]);
+}
+
+#[test]
+fn a_server_says_how_a_transaction_ended() {
+    let said = |value: Option<&str>| [row_of_answer(value), msg(b'Z', b"I")].concat();
+    let ahead = [error_of("ERROR", "22023", "transaction ID 12 is in the future"), msg(b'Z', b"I")].concat();
+    let denied = [error_of("ERROR", "42501", "permission denied"), msg(b'Z', b"I")].concat();
+    let answers = [said(Some("committed")), said(Some("aborted")), said(Some("in progress")), said(None), ahead, denied];
+    let (mut connection, heard) = answering(answers.to_vec());
+    let mut ended = || connection.how_ended(12, soon());
+    assert_eq!(ended().unwrap(), Ended::Done);
+    assert_eq!(ended().unwrap(), Ended::Undone);
+    assert_eq!(ended().unwrap(), Ended::GoesOn);
+    assert!(matches!(ended().unwrap(), Ended::Unknown(why) if why.contains("too old")));
+    assert!(matches!(ended().unwrap(), Ended::Unknown(why) if why.contains("in the future")));
+    assert_eq!(ended().unwrap_err().code.as_deref(), Some("42501"));
+    assert!(connection.at_rest());
+    drop(connection);
+    assert!(heard.recv().unwrap().iter().all(|(_, texts)| texts == &["select pg_xact_status('12'::xid8)"]));
+}
+
 /// A write that gives rows, against a server that answers its first round trip
 /// with `first` and its second with `second`.
 fn held(rows_max: u32, first: Vec<u8>, second: Vec<u8>) -> (Result<Option<Vec<Done>>, Error>, Vec<String>, bool) {
@@ -1026,7 +1151,7 @@ fn heard(answer: &[u8]) -> (Connection, std::thread::JoinHandle<Vec<u8>>) {
         sent
     });
     let wire = Wire::given(TcpStream::from(OwnedFd::from(socket)), answer.to_vec(), soon());
-    (Connection { wire, at: "test:5432".into(), server: String::new(), broken: false, bytes_max: 1 << 20 }, sent)
+    (Connection { wire, at: "test:5432".into(), server: String::new(), broken: false, open: false, bytes_max: 1 << 20 }, sent)
 }
 
 fn hearing(answer: &[u8]) -> Connection {

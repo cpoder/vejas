@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use vejas_connector::settings::{needed, setting, text, Setting};
 
-use super::client::{self, Connection, Done, Place, Work};
+use super::client::{self, Connection, Done, Opened, Place, Work};
 use super::pool::{self, Key, Session, Slot};
 use super::statement::Statement;
 use super::{types, values};
@@ -267,7 +267,7 @@ pub(super) struct Asked<'a> {
 
 /// What came of a transaction that met no error.
 enum Tried {
-    Done(Vec<Done>),
+    Done(Opened),
     /// A statement takes or gives something else than what was described.
     /// Nothing is written.
     Changed,
@@ -277,7 +277,8 @@ enum Tried {
 }
 
 /// The transaction, once, with each statement described on this connection.
-fn attempt(session: &mut Session, asked: &Asked, time: Time) -> Result<Tried, client::Error> {
+/// With `stays` it is left open ([`Connection::begin`]).
+fn attempt(session: &mut Session, asked: &Asked, time: Time, stays: bool) -> Result<Tried, client::Error> {
     let mut work = Vec::new();
     for (at, &Given { statement, values, body, least }) in asked.work.iter().enumerate() {
         let described = match session.described.get(&statement.text) {
@@ -298,29 +299,37 @@ fn attempt(session: &mut Session, asked: &Asked, time: Time) -> Result<Tried, cl
     let Some(left) = time.left() else {
         return Err(own(client::Kind::Again, "no time left: nothing was run"));
     };
-    let Some(mut done) = session.connection.transaction(asked.reads, left, &work, time.end)? else {
+    let opened = match stays {
+        true => session.connection.begin(left, &work, time.end)?,
+        false => session.connection.transaction(asked.reads, left, &work, time.end)?.map(|done| Opened { done, number: None }),
+    };
+    let Some(mut opened) = opened else {
         return Ok(Tried::Changed);
     };
-    for column in done.iter_mut().flat_map(|done| &mut done.columns) {
+    for column in opened.done.iter_mut().flat_map(|done| &mut done.columns) {
         column.oid = types::base(&session.types, column.oid);
     }
-    Ok(Tried::Done(done))
+    Ok(Tried::Done(opened))
 }
 
 /// The transaction, made once more where what was described is out of date: a
 /// table was changed since.
 pub(super) fn run(session: &mut Session, asked: &Asked, time: Time) -> Result<Vec<Done>, client::Error> {
+    tried(session, asked, time, false).map(|opened| opened.done)
+}
+
+fn tried(session: &mut Session, asked: &Asked, time: Time, stays: bool) -> Result<Opened, client::Error> {
     let before = asked.work.iter().any(|one| session.described.contains_key(&one.statement.text));
-    match attempt(session, asked, time)? {
-        Tried::Done(done) => return Ok(done),
+    match attempt(session, asked, time, stays)? {
+        Tried::Done(opened) => return Ok(opened),
         Tried::Unwritten(error) if !before => return Err(error),
         Tried::Unwritten(_) | Tried::Changed => {}
     }
     for one in &asked.work {
         session.described.remove(&one.statement.text);
     }
-    match attempt(session, asked, time)? {
-        Tried::Done(done) => Ok(done),
+    match attempt(session, asked, time, stays)? {
+        Tried::Done(opened) => Ok(opened),
         Tried::Unwritten(error) => Err(error),
         Tried::Changed => Err(own(client::Kind::Again, "its tables change while it is called: nothing is written")),
     }
@@ -379,20 +388,44 @@ pub(super) fn made<E>(
     asked: &Asked,
     time: Time,
 ) -> Result<(Session, Result<Vec<Done>, client::Error>), E> {
+    let (session, opened) = ran(kept, fresh, asked, time, false)?;
+    Ok((session, opened.map(|opened| opened.done)))
+}
+
+/// [`made`], up to its commit: the transaction is left open on the session,
+/// for its caller to end.
+#[allow(clippy::type_complexity)]
+pub(super) fn opened<E>(
+    kept: Option<Session>,
+    fresh: impl Fn() -> Result<Session, E>,
+    asked: &Asked,
+    time: Time,
+) -> Result<(Session, Result<Opened, client::Error>), E> {
+    ran(kept, fresh, asked, time, true)
+}
+
+#[allow(clippy::type_complexity)]
+fn ran<E>(
+    kept: Option<Session>,
+    fresh: impl Fn() -> Result<Session, E>,
+    asked: &Asked,
+    time: Time,
+    stays: bool,
+) -> Result<(Session, Result<Opened, client::Error>), E> {
     let stayed = kept.is_some();
     let mut session = kept.map_or_else(&fresh, Ok)?;
-    let mut done = run(&mut session, asked, time);
+    let mut opened = tried(&mut session, asked, time, stays);
     // The server's own error can come from what a session that stayed open
     // remembers, as the types that its functions met before they were made
     // again: nothing is written, and a new session says whether it does.
     let internal =
         |error: &client::Error| !error.left && error.code.as_deref().is_some_and(|code| code.starts_with("XX"));
-    if stayed && done.as_ref().is_err_and(internal) {
+    if stayed && opened.as_ref().is_err_and(internal) {
         drop(session);
         session = fresh()?;
-        done = run(&mut session, asked, time);
+        opened = tried(&mut session, asked, time, stays);
     }
-    Ok((session, done))
+    Ok((session, opened))
 }
 
 /// What becomes of a session that made a transaction: it is kept for the next

@@ -48,6 +48,8 @@ pub(crate) struct Connection {
     server: String,
     /// It does not answer as it should: it is not used again.
     broken: bool,
+    /// A transaction waits for its commit ([`Connection::begin`]).
+    open: bool,
     /// The most bytes of rows that a transaction may be answered with.
     pub(crate) bytes_max: u64,
 }
@@ -92,6 +94,28 @@ pub(crate) struct Done {
     pub(crate) count: Option<u64>,
     /// It had more rows than `rows_max`.
     pub(crate) more: bool,
+}
+
+/// A transaction whose statements are done, and that its caller ends.
+#[derive(Debug)]
+pub(crate) struct Opened {
+    /// Nothing is open any more when one of them had more rows than it may
+    /// give.
+    pub(crate) done: Vec<Done>,
+    /// Its number, by which its server says later how it ended. None: it has
+    /// written nothing, and locked no row.
+    pub(crate) number: Option<u64>,
+}
+
+/// How a transaction ended, as the server that gave it its number says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Ended {
+    Done,
+    Undone,
+    /// It is still open, or its commit waits for a copy of the server.
+    GoesOn,
+    /// This server cannot say, and why.
+    Unknown(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -418,6 +442,23 @@ fn sync(out: &mut Vec<u8>) {
 /// transaction's settings. None gives a row.
 const OWN: Step = Step { described: false, most: 0 };
 
+/// A question of the runtime's own, whose first row is its answer.
+const ASKED: Step = Step { described: false, most: 1 };
+
+/// The number of a transaction. One that has written nothing has none.
+const NUMBER: &str = "select pg_current_xact_id_if_assigned()::text";
+
+/// Who ends a transaction.
+#[derive(Clone, Copy, PartialEq)]
+enum Ends {
+    /// It reads, and its commit goes with its statements.
+    AtOnce,
+    /// Its commit goes once their answers were judged.
+    Judged,
+    /// Its caller.
+    ByItsCaller,
+}
+
 /// What came for a statement.
 #[derive(Default)]
 struct Got {
@@ -477,7 +518,7 @@ impl Connection {
                 other => return Err(failed(wrong_kind(other))),
             }
         }
-        let mut connection = Connection { wire, at: at.clone(), server: String::new(), broken: true, bytes_max: ANSWER_MAX };
+        let mut connection = Connection { wire, at: at.clone(), server: String::new(), broken: true, open: false, bytes_max: ANSWER_MAX };
         connection.log_in(place)?;
         connection.broken = false;
         Ok(connection)
@@ -600,6 +641,9 @@ impl Connection {
         if self.broken {
             return Err(local(Kind::Down, &format!("Postgres at {}: the connection is not used again", self.at)));
         }
+        if self.open {
+            return Err(local(Kind::Down, &format!("Postgres at {}: a transaction is open on this connection", self.at)));
+        }
         if Instant::now() >= until {
             return Err(local(Kind::Down, &format!("Postgres at {}: no time left", self.at)));
         }
@@ -608,7 +652,7 @@ impl Connection {
 
     /// Open, and nothing to read: it can be used again.
     pub(crate) fn at_rest(&mut self) -> bool {
-        !self.broken && self.wire.quiet()
+        !self.broken && !self.open && self.wire.quiet()
     }
 
     /// The types of a statement's parameters and its columns. Nothing is run.
@@ -789,20 +833,109 @@ impl Connection {
     /// bounds. It is also how long the server waits for the commit.
     pub(crate) fn transaction(&mut self, reads: bool, stop_ms: u64, work: &[Work], until: Instant) -> Result<Option<Vec<Done>>, Error> {
         self.ready(until)?;
-        let done = self.run(reads, stop_ms, work);
+        let opened = self.run(if reads { Ends::AtOnce } else { Ends::Judged }, stop_ms, work);
+        self.close_if_broken();
+        Ok(opened?.map(|opened| opened.done))
+    }
+
+    /// [`Connection::transaction`], of one that writes, up to its commit: what
+    /// its statements did, with its number. It stays open until
+    /// [`Connection::commit`] or [`Connection::undo`], and this connection
+    /// serves for nothing else meanwhile. Dropped with it, it is undone. The
+    /// server undoes it too once it hears nothing for `stop_ms`.
+    pub(crate) fn begin(&mut self, stop_ms: u64, work: &[Work], until: Instant) -> Result<Option<Opened>, Error> {
+        self.ready(until)?;
+        let opened = self.run(Ends::ByItsCaller, stop_ms, work);
+        self.close_if_broken();
+        opened
+    }
+
+    /// Commits the transaction that is open. Once the commit has left, an
+    /// error says whether the server had undone it.
+    pub(crate) fn commit(&mut self, until: Instant) -> Result<(), Error> {
+        self.ends(until)?;
+        let done = self.send_commit();
         self.close_if_broken();
         done
+    }
+
+    /// Undoes the transaction that is open: whether the server said that it
+    /// did. If not, the connection is closed, and the server undoes it once it
+    /// sees that.
+    pub(crate) fn undo(&mut self, until: Instant) -> bool {
+        let open = self.ends(until).is_ok();
+        if open {
+            self.rollback();
+            self.close_if_broken();
+        }
+        open && !self.broken
+    }
+
+    /// The transaction that is open is none any more after what comes now.
+    fn ends(&mut self, until: Instant) -> Result<(), Error> {
+        self.wire.until = until;
+        match std::mem::take(&mut self.open) {
+            true => Ok(()),
+            false => Err(local(Kind::Down, &format!("Postgres at {}: no transaction is open on this connection", self.at))),
+        }
+    }
+
+    /// The first row of what `sql`, a question of the runtime's own, gives: in
+    /// the transaction that is open, or by itself.
+    pub(crate) fn ask(&mut self, sql: &str, until: Instant) -> Result<Vec<Option<String>>, Error> {
+        let open = std::mem::take(&mut self.open);
+        let asked = self.ready(until).and_then(|()| self.question(sql, open));
+        self.open = open;
+        self.close_if_broken();
+        asked
+    }
+
+    fn question(&mut self, sql: &str, open: bool) -> Result<Vec<Option<String>>, Error> {
+        let mut out = Vec::new();
+        statement(&mut out, sql, &[], ASKED);
+        sync(&mut out);
+        let (mut got, end) = self.pipeline(&out, &[ASKED]);
+        let (well, failed) = if open { (b'T', b'E') } else { (b'I', b'I') };
+        match end {
+            End::Ready(state) if state == well => self.broken = false,
+            End::Refused(said, state) => {
+                // what was open takes nothing more but its end
+                self.broken = said.fatal || state != Some(failed);
+                return Err(said.error(false));
+            }
+            End::Lost(e) => return Err(lost(&self.at, &e, false)),
+            End::Ready(_) | End::Large => return Err(lost(&self.at, &unexpected("the question is not answered as it should be"), false)),
+        }
+        let row = got.pop().and_then(|mut got| got.rows.pop());
+        row.ok_or_else(|| lost(&self.at, &unexpected("no answer to the question"), false))
+    }
+
+    /// How the transaction `number` ended.
+    pub(crate) fn how_ended(&mut self, number: u64, until: Instant) -> Result<Ended, Error> {
+        match self.ask(&format!("select pg_xact_status('{number}'::xid8)"), until) {
+            Ok(said) => Ok(match said.first().and_then(Option::as_deref) {
+                Some("committed") => Ended::Done,
+                Some("aborted") => Ended::Undone,
+                Some("in progress") => Ended::GoesOn,
+                _ => Ended::Unknown("it is too old for the server to remember it".into()),
+            }),
+            // a number that this server has not reached is of another one
+            Err(error) if error.code.as_deref() == Some("22023") => Ok(Ended::Unknown(error.why)),
+            Err(error) => Err(error),
+        }
     }
 
     /// A connection that is not used again is closed at once: a session that
     /// stayed would keep an open transaction and its locks.
     fn close_if_broken(&mut self) {
         if self.broken {
+            self.open = false;
             self.wire.close();
         }
     }
 
-    fn run(&mut self, reads: bool, stop_ms: u64, work: &[Work]) -> Result<Option<Vec<Done>>, Error> {
+    fn run(&mut self, ends: Ends, stop_ms: u64, work: &[Work]) -> Result<Option<Opened>, Error> {
+        let reads = ends == Ends::AtOnce;
         for work in work {
             if work.text.contains('\0') {
                 return Err(local(Kind::Fixed, "a statement holds a zero byte"));
@@ -850,9 +983,18 @@ impl Connection {
             statement(&mut out, "commit", &[], OWN);
             steps.push(OWN);
         }
+        if ends == Ends::ByItsCaller {
+            statement(&mut out, NUMBER, &[], ASKED);
+            steps.push(ASKED);
+        }
         sync(&mut out);
 
-        let (got, end) = self.pipeline(&out, &steps);
+        let (mut got, end) = self.pipeline(&out, &steps);
+        let number = match ends {
+            Ends::ByItsCaller if got.len() == steps.len() => got.last_mut().and_then(|got| got.rows.pop()),
+            _ => None,
+        };
+        let number = number.and_then(|row| row.first()?.as_deref()?.parse().ok());
         // one that is refused is the last that is read
         let last = got.len().checked_sub(1).filter(|&last| steps[last].described);
         let works: Vec<Got> = got.into_iter().zip(&steps).filter(|(_, step)| step.described).map(|(got, _)| got).collect();
@@ -883,7 +1025,7 @@ impl Connection {
                     return Ok(None);
                 }
                 if short {
-                    return Ok(Some(told(works)));
+                    return Ok(Some(Opened { done: told(works), number: None }));
                 }
                 // the end of the session is no statement's
                 let at = last.filter(|_| !said.fatal).map(|_| works.len() - 1);
@@ -908,8 +1050,10 @@ impl Connection {
         if !reads {
             if !stands || garbled || short || done.iter().any(|done| done.more) {
                 self.rollback();
+            } else if ends == Ends::ByItsCaller {
+                self.open = true;
             } else {
-                self.commit()?;
+                self.send_commit()?;
             }
         }
         if !stands {
@@ -918,12 +1062,12 @@ impl Connection {
         if garbled {
             return Err(local(Kind::Fixed, "a value is not UTF-8: the database's encoding does not hold it as a text"));
         }
-        Ok(Some(done))
+        Ok(Some(Opened { done, number }))
     }
 
     /// Commits what was run. Once the commit has left, an error says whether
     /// the server had undone it.
-    fn commit(&mut self) -> Result<(), Error> {
+    fn send_commit(&mut self) -> Result<(), Error> {
         if Instant::now() >= self.wire.until {
             self.rollback();
             let error = local(Kind::Down, &format!("Postgres at {}: no time left to commit: nothing is written", self.at));

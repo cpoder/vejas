@@ -434,6 +434,60 @@ fn the_client_leaves_at_its_time_limit() {
     }
 }
 
+/// A transaction that stays open until its caller ends it, by a commit, by a
+/// rollback, or with its session; and what another session is told of it.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_transaction_that_stays_open_and_how_it_ended() {
+    let mut db = Db::new("opened");
+    let s = db.s.clone();
+    let name = format!("{s}_open");
+    let mut c = open(&db.at, &name);
+    let begin = |c: &mut Connection, text: &str| {
+        let text = text.replace("$s", &s);
+        let described = c.describe(&text, soon()).unwrap();
+        c.begin(30_000, &[Work { described, ..w(&text) }], soon()).unwrap().unwrap()
+    };
+    let opened = begin(&mut c, "insert into $s.t values (1, 'a') returning id");
+    assert_eq!(opened.done[0].rows, [[Some("1".to_string())]]);
+    let number = opened.number.expect("it wrote");
+    assert_eq!(db.c.how_ended(number, soon()).unwrap(), Ended::GoesOn);
+    assert_eq!(db.count(), 0);
+    let wrote = format!("select n_tup_ins from pg_stat_xact_all_tables where relid = '{s}.t'::regclass");
+    assert_eq!(c.ask(&wrote, soon()).unwrap(), [Some("1".to_string())]);
+    c.commit(soon()).unwrap();
+    assert_eq!(db.c.how_ended(number, soon()).unwrap(), Ended::Done);
+    assert_eq!(db.count(), 1);
+
+    let number = begin(&mut c, "delete from $s.t returning id").number.expect("it wrote");
+    assert!(c.undo(soon()));
+    assert_eq!((db.c.how_ended(number, soon()).unwrap(), db.count()), (Ended::Undone, 1));
+
+    // one that reads has no number, and one that locks a row has one
+    assert_eq!(begin(&mut c, "select id from $s.t").number, None);
+    assert!(c.undo(soon()));
+    assert!(begin(&mut c, "select id from $s.t for update").number.is_some());
+    c.commit(soon()).unwrap();
+
+    // a question that the server refuses leaves nothing to commit
+    begin(&mut c, "delete from $s.t returning id");
+    assert!(c.ask("select nobody", soon()).is_err());
+    let error = c.commit(soon()).unwrap_err();
+    assert!(!error.left, "{error}");
+    assert_eq!(db.count(), 1);
+
+    drop(c);
+    gone(&mut db.c, &name);
+    let mut c = open(&db.at, &name);
+    let number = begin(&mut c, "delete from $s.t returning id").number.expect("it wrote");
+    drop(c);
+    gone(&mut db.c, &name);
+    assert_eq!((db.c.how_ended(number, soon()).unwrap(), db.count()), (Ended::Undone, 1));
+    // as another server would be asked
+    let ended = db.c.how_ended(number + 1_000_000_000, soon()).unwrap();
+    assert!(matches!(&ended, Ended::Unknown(why) if why.contains("in the future")), "{ended:?}");
+}
+
 /// A table that changes between the description of a statement and its run:
 /// what it takes, what it gives, and that it gives anything.
 #[test]
