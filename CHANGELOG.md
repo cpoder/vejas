@@ -20,6 +20,17 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Added
 
+- **`received()`: when the message, the request or the call arrived** (ADR-0053),
+  an instant such as `2027-01-01T00:39:12.123Z`. A flow writes "received at" or
+  "due in 15 minutes" and gives the same at each run: a bus message has the time
+  the stream stored it, at every delivery, at the replay of its dead letter, on
+  a canary and in a time travel; a tool that acts sends what its card showed,
+  however late it is approved; an `api` flow has the time its request came. A
+  golden case says it (`"received"`, which a captured case holds), `vjs-run`
+  takes it as a third argument and `vejas_run_flow` as `received`. The trace
+  record of a run that asked for it has `vejas.received`, and a dead letter
+  keeps `received`. A connector's or a service's settings and an UPPERCASE
+  constant cannot call it.
 - **Dates, amounts and pieces of text in a flow** (ADR-0053). `time`, `day`,
   `format`, `later`, `earlier` and `between` read a date by a pattern in a
   zone, move it, count from one to another and write it; `format` also writes a

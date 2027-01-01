@@ -81,6 +81,8 @@ A case is a `.json` file:
 
 - `input_file` names a JSON file, in place of `input`.
 - `envelope` is what a flow that reads `envelope` is given.
+- `received` is the instant that `received()` gives, as
+  `"2027-01-01T00:39:12.123Z"`. A case whose flow reads it has to say it.
 - An emit that sets options lists them under `options`.
 - `expect_error`, in place of `expect_emits`, is a part of the error the run
   ends with.

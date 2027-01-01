@@ -19,6 +19,12 @@ pub(crate) fn run_flow_on_input(
     shown_emits(root, &path, &flow, input, envelope, received)
 }
 
+/// `at` in milliseconds since 1970.
+pub(crate) fn millis_of(at: std::time::SystemTime) -> i64 {
+    let since = at.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+}
+
 /// The moment, in milliseconds since 1970: what a request or a call that
 /// comes now is given as when it arrived (ADR-0053). Taken once, by who takes
 /// it in.

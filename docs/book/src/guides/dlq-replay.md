@@ -184,7 +184,8 @@ its beginning.
 ## What a letter keeps
 
 A letter holds the message as it came. `first_seen` is when the stream
-stored it, `dead_at` when it became a letter. `carried` holds its key, time,
+stored it, `dead_at` when it became a letter. `received` is what `received()`
+gave the flow, an instant to the millisecond. `carried` holds its key, time,
 id and headers, as a flow reads them in `envelope` (64 headers and 16 KB at
 most); a header given several times reads joined in
 `carried.headers`, and `carried.repeats` holds each value. `tracestate` is
@@ -230,7 +231,10 @@ there. A letter written by an earlier version has no `masked`.
   `{"unit": "flow:orders"}` (a unit's) or `{"all": true}`. Anything else is
   refused: 400 on the routes, an error from the tools.
 - A replay is the same event. The flow reads the same `envelope.id` as at the
-  first delivery, along with the key, the time, each header and the bytes. It
+  first delivery, along with the key, the time, each header and the bytes, and
+  `received()` gives what it gave the message that died, however often its
+  letter goes back (a letter with no `received` gives the second of its
+  `first_seen`). It
   is published under an id of the letter's own, so the stream keeps one of
   two replays of a letter sent within its duplicate window: the second one
   answers that another replay has just sent it. If a letter was sent again

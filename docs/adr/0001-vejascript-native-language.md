@@ -2,6 +2,9 @@
 
 - Status: Accepted
 - Date: 2026-08-19
+- 2027-01-01: a run has no clock because a message runs more than once and each
+  run has to give the same. `received()`, when what runs arrived, is noted once
+  (ADR-0053, point 4).
 
 ## Context
 

@@ -364,7 +364,8 @@ attributes (`messaging.system=nats`, `messaging.destination.name`,
 `vejas.unit`, `vejas.flow.version` (the content hash of the version that ran,
 see [change safely](change-safely.md)), `vejas.flow.baseline` when a
 promoted version overrides git, `vejas.delivery.attempt`, `vejas.emits`,
-`vejas.dlq=true` on a dead-lettered run, and `code.file.path`, the unit's file
+`vejas.dlq=true` on a dead-lettered run, `vejas.received` on a run that
+called `received()` (the instant it got), and `code.file.path`, the unit's file
 under the project root. An `invoke` span is named
 `invoke package:service`. A failure sets the span status to error, with
 `error.message`.
