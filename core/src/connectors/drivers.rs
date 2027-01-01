@@ -18,6 +18,7 @@ pub(super) use kafka::token as key_token;
 mod mqtt;
 mod oauth_poll;
 mod slack_out;
+mod sql;
 mod timer;
 
 use crate::connectors::Driver;
