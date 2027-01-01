@@ -83,7 +83,7 @@ fn a_statement_gives_columns_and_those_that_the_manifest_names() {
 fn a_row_is_a_message_with_its_key_and_its_time() {
     let message = |given: Value, row: [Option<&str>; 3]| {
         let ctx = ctx(given);
-        Source::of(&ctx).unwrap().message(&columns(), row.map(|text| text.map(str::to_string)).into())
+        Source::of(&ctx).unwrap().message(&columns(), row.map(|text| text.map(str::to_string)).into(), &[])
     };
     let row = [Some("9007199254740993"), Some("new"), Some("2027-01-01 11:00:00.5+01")];
     let plain = message(json!({}), row);
@@ -104,6 +104,25 @@ fn a_row_is_a_message_with_its_key_and_its_time() {
     }
     let timed = message(json!({"TIME_FIELD": "at"}), row);
     assert_eq!((timed.envelope.time, timed.envelope.time_from_field, timed.said), (Some(1_798_797_600_500), true, None));
+}
+
+/// A mark that the take sets is in the message, and not in what its row is
+/// known by. Another time is.
+#[test]
+fn a_row_is_known_without_the_time_of_its_take() {
+    let ctx = ctx(json!({}));
+    let source = Source::of(&ctx).unwrap();
+    let message = |at: Option<&str>, times: [&str; 2]| {
+        let row = [Some("1"), Some("new"), at].map(|text| text.map(str::to_string));
+        source.message(&columns(), row.into(), &times.map(str::to_string))
+    };
+    let (one, two) = ("2027-01-01 11:00:00.5+01", "2027-01-01 11:00:07+01");
+    let (first, second) = (message(Some(one), [one, "x"]), message(Some(two), ["x", two]));
+    assert!(first.payload != second.payload && first.known_by == second.known_by, "{:?}", first.known_by);
+    let others = [message(Some(one), [two, two]), message(Some(two), [one, one]), message(None, [one, one])];
+    for other in &others {
+        assert!(other.known_by == other.payload && other.known_by != first.known_by, "{:?}", other.known_by);
+    }
 }
 
 #[test]

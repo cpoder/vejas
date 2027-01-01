@@ -168,7 +168,7 @@ impl Bench {
     fn keeps(&self, opened: &Opened, number: u64) -> Vec<String> {
         let ctx = self.ctx(json!({}));
         let (source, done) = (Source::of(&ctx).unwrap(), &opened.done[0]);
-        let rows: Vec<Bytes> = done.rows.iter().map(|row| source.message(&done.columns, row.clone()).payload).collect();
+        let rows: Vec<Bytes> = done.rows.iter().map(|row| source.message(&done.columns, row.clone(), &opened.times).known_by).collect();
         let mut record = Record::default().next(1, Some(number), rows.iter().map(|row| &row[..]));
         let mut kept = Kept::of(&self.bus.js, &ctx.place);
         kept.read(|why| panic!("{why}")).unwrap();
@@ -440,9 +440,30 @@ fn a_statement_that_takes_nothing_is_refused() {
     assert_eq!(bench.left(), 2);
 }
 
+/// A statement that returns the mark that it sets: its time is another one at
+/// each try, and the row is the same.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn rows_that_come_again_with_another_time_have_the_ids_that_they_had() {
+    let proxy = Proxy::new();
+    let mut bench = Bench::new("marks");
+    bench.port = proxy.port;
+    bench.db.sql("create table $s.orders (id int primary key, kind text, sent_at timestamptz, day timestamp)");
+    bench.db.sql("insert into $s.orders values (1, 'a'), (2, 'b')");
+    let ctx = bench.ctx(json!({"SQL": "update $s.orders set sent_at = now(), day = now() where sent_at is null returning *"}));
+    proxy.ways.lock().unwrap().push_back(Way::Before("commit"));
+    let mut poll = started(&ctx);
+    poll.turn();
+    assert_eq!((bench.said.failed().len(), bench.messages().len()), (1, 2));
+    poll.turn();
+    // the bus knows the ids, and has each row once
+    assert_eq!((bench.said.failed().len(), bench.said.published.load(Ordering::SeqCst), bench.messages().len()), (0, 4, 2));
+}
+
 /// What writes its rows and leaves them where they are gives them at each
-/// turn, and not without a pause. So does one that only locks them, where the
-/// server does not count what is written.
+/// turn, and not without a pause, whether or not it returns the mark that it
+/// sets. So does one that only locks them, where the server does not count
+/// what is written.
 #[test]
 #[ignore = "needs VEJAS_TEST_POSTGRES"]
 fn rows_that_stay_are_published_once_a_turn() {
@@ -450,9 +471,11 @@ fn rows_that_stay_are_published_once_a_turn() {
     let (at, role) = (server(), format!("{}_uncounted", bench.db.schema));
     bench.db.sql(&format!("create role {role} superuser login password 'play-only'"));
     bench.db.sql(&format!("alter role {role} set track_counts = off"));
+    bench.db.sql("alter table $s.outbox add column sent_at timestamptz");
     bench.put(&["a", "b"]);
     for (sql, user, password) in [
         ("update $s.outbox set kind = kind returning id, kind", at.username(), at.password().unwrap_or_default()),
+        ("update $s.outbox set sent_at = now() returning *", at.username(), at.password().unwrap_or_default()),
         ("select id + 10 as id, kind from $s.outbox for update", &role, "play-only"),
     ] {
         let before = bench.messages().len();
@@ -566,7 +589,7 @@ fn a_bus_that_does_not_answer_is_waited_for_as_long_as_a_take_lasts() {
     let ctx = bench.ctx(json!({"TIMEOUT_MS": 1500}));
     let poll = Poll::of(&ctx).unwrap();
     signals(&bench.bus, "-STOP")();
-    let row = poll.source.message(&[Column { name: "id".into(), oid: 20 }], vec![Some("1".into())]);
+    let row = poll.source.message(&[Column { name: "id".into(), oid: 20 }], vec![Some("1".into())], &[]);
     let began = Instant::now();
     let why = poll.publish_each(&[row], poll.source.time()).unwrap_err();
     assert!(why.starts_with("the bus has not confirmed its rows"), "{why}");

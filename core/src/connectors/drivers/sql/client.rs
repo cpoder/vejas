@@ -97,7 +97,7 @@ pub(crate) struct Done {
 }
 
 /// A transaction whose statements are done, and that its caller ends.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct Opened {
     /// Nothing is open any more when one of them had more rows than it may
     /// give.
@@ -105,6 +105,9 @@ pub(crate) struct Opened {
     /// Its number, by which its server says later how it ended. None: it has
     /// written nothing, and locked no row.
     pub(crate) number: Option<u64>,
+    /// Its time, `now()`, as the values that hold it are given: with the
+    /// session's zone, and without.
+    pub(crate) times: Vec<String>,
 }
 
 /// How a transaction ended, as the server that gave it its number says.
@@ -445,8 +448,9 @@ const OWN: Step = Step { described: false, most: 0 };
 /// A question of the runtime's own, whose first row is its answer.
 const ASKED: Step = Step { described: false, most: 1 };
 
-/// The number of a transaction. One that has written nothing has none.
-pub(crate) const NUMBER: &str = "select pg_current_xact_id_if_assigned()::text";
+/// The number of a transaction, and its time. One that has written nothing
+/// has no number.
+pub(crate) const NUMBER: &str = "select pg_current_xact_id_if_assigned()::text, now()::text, localtimestamp::text";
 
 /// Who ends a transaction.
 #[derive(Clone, Copy, PartialEq)]
@@ -990,11 +994,12 @@ impl Connection {
         sync(&mut out);
 
         let (mut got, end) = self.pipeline(&out, &steps);
-        let number = match ends {
+        let of_it = match ends {
             Ends::ByItsCaller if got.len() == steps.len() => got.last_mut().and_then(|got| got.rows.pop()),
             _ => None,
         };
-        let number = number.and_then(|row| row.first()?.as_deref()?.parse().ok());
+        let mut of_it = of_it.unwrap_or_default().into_iter();
+        let number = of_it.next().flatten().and_then(|number| number.parse().ok());
         // one that is refused is the last that is read
         let last = got.len().checked_sub(1).filter(|&last| steps[last].described);
         let works: Vec<Got> = got.into_iter().zip(&steps).filter(|(_, step)| step.described).map(|(got, _)| got).collect();
@@ -1025,7 +1030,7 @@ impl Connection {
                     return Ok(None);
                 }
                 if short {
-                    return Ok(Some(Opened { done: told(works), number: None }));
+                    return Ok(Some(Opened { done: told(works), ..Opened::default() }));
                 }
                 // the end of the session is no statement's
                 let at = last.filter(|_| !said.fatal).map(|_| works.len() - 1);
@@ -1062,7 +1067,7 @@ impl Connection {
         if garbled {
             return Err(local(Kind::Fixed, "a value is not UTF-8: the database's encoding does not hold it as a text"));
         }
-        Ok(Some(Opened { done, number }))
+        Ok(Some(Opened { done, number, times: of_it.flatten().collect() }))
     }
 
     /// Commits what was run. Once the commit has left, an error says whether

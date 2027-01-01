@@ -307,7 +307,7 @@ fn attempt(session: &mut Session, asked: &Asked, time: Time, stays: bool) -> Res
     };
     let opened = match stays {
         true => session.connection.begin(left, &work, time.end)?,
-        false => session.connection.transaction(asked.reads, left, &work, time.end)?.map(|done| Opened { done, number: None }),
+        false => session.connection.transaction(asked.reads, left, &work, time.end)?.map(|done| Opened { done, ..Opened::default() }),
     };
     let Some(mut opened) = opened else {
         return Ok(Tried::Changed);

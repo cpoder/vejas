@@ -463,6 +463,12 @@ fn a_transaction_that_stays_open_and_how_it_ended() {
     assert!(c.undo(soon()));
     assert_eq!((db.c.how_ended(number, soon()).unwrap(), db.count()), (Ended::Undone, 1));
 
+    // its time is written as the values that it gives to rows
+    let opened = begin(&mut c, "insert into $s.t values (2, 'b') returning now(), now()::timestamp, clock_timestamp()");
+    let row: Vec<String> = opened.done[0].rows[0].iter().flatten().cloned().collect();
+    assert_eq!((&row[..2], opened.times.contains(&row[2])), (&opened.times[..], false));
+    assert!(c.undo(soon()));
+
     // one that reads has no number, and one that locks a row has one
     assert_eq!(begin(&mut c, "select id from $s.t").number, None);
     assert!(c.undo(soon()));

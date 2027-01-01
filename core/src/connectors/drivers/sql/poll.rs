@@ -178,8 +178,10 @@ impl Source<'_> {
         Ok(())
     }
 
-    /// The message of a row, whose id is not known yet.
-    fn message(&self, columns: &[Column], row: Vec<Option<String>>) -> Message {
+    /// The message of a row that a transaction of this time took
+    /// ([`Opened::times`]). Its id is not known yet.
+    fn message(&self, columns: &[Column], row: Vec<Option<String>>, times: &[String]) -> Message {
+        let known_by = known_by(columns, &row, times);
         let row = transaction::document(columns, row);
         let mut envelope = Envelope::default();
         let (mut said, mut not_sent) = (None, Vec::new());
@@ -199,8 +201,23 @@ impl Source<'_> {
             (envelope.time, said) = time_of(field, &row[field]);
             envelope.time_from_field = envelope.time.is_some();
         }
-        Message { payload: row.to_string().into(), envelope, said, not_sent }
+        let payload = Bytes::from(row.to_string());
+        let known_by = known_by.unwrap_or_else(|| payload.clone());
+        Message { payload, known_by, envelope, said, not_sent }
     }
+}
+
+/// What a row is known by when it comes again, if that is not the whole row:
+/// the time of its take, which the next one does not give, is left out. So a
+/// row that is returned with the mark that it was just given (`sent_at =
+/// now()`) is the one that was undone, or that stays where it is.
+fn known_by(columns: &[Column], row: &[Option<String>], times: &[String]) -> Option<Bytes> {
+    let stays = |value: &Option<String>| value.as_ref().is_none_or(|value| !times.contains(value));
+    (!row.iter().all(stays)).then(|| {
+        let stay = columns.iter().zip(row).filter(|(_, value)| stays(value));
+        let (columns, row): (Vec<Column>, Vec<Option<String>>) = stay.map(|(column, value)| (column.clone(), value.clone())).unzip();
+        transaction::document(&columns, row).to_string().into()
+    })
 }
 
 /// The time that the value of the column `field` gives, in milliseconds, as
@@ -224,6 +241,7 @@ fn time_of(field: &str, value: &Value) -> (Option<i64>, Option<String>) {
 /// A row, as it is published.
 struct Message {
     payload: Bytes,
+    known_by: Bytes,
     envelope: Envelope,
     /// What its hop says beside it.
     said: Option<String>,
@@ -410,7 +428,7 @@ impl<'a> Poll<'a> {
     /// Publishes what the open transaction took, and commits it. After an
     /// error its caller undoes it, if it is still open.
     fn publish(&mut self, session: &mut Session, opened: Opened, began: Instant, time: Time) -> Result<bool, String> {
-        let Opened { mut done, number } = opened;
+        let Opened { mut done, number, times } = opened;
         let done = done.pop().ok_or("the server has not said what SQL did")?;
         if done.more {
             return Err(format!("SQL gives more than {} rows: put a `limit` in it, or raise ROWS_MAX", self.rows_max));
@@ -422,8 +440,8 @@ impl<'a> Poll<'a> {
             return Err(format!("SQL gives rows and writes nothing, and they would be published at each take: {FORMS}"));
         }
         self.source.fits(&done.columns)?;
-        let mut messages: Vec<Message> = done.rows.into_iter().map(|row| self.source.message(&done.columns, row)).collect();
-        let mut next = self.record.next((now_nanos() / 1_000) as u64, number, messages.iter().map(|message| &message.payload[..]));
+        let mut messages: Vec<Message> = done.rows.into_iter().map(|row| self.source.message(&done.columns, row, &times)).collect();
+        let mut next = self.record.next((now_nanos() / 1_000) as u64, number, messages.iter().map(|message| &message.known_by[..]));
         for (at, row) in next.rows.iter().enumerate() {
             let message = &mut messages[at];
             message.envelope.id = Some(row.id(&self.source.ctx.place));

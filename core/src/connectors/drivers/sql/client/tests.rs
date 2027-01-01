@@ -344,20 +344,26 @@ fn a_write_commits_by_itself_once_its_answer_is_read() {
 }
 
 /// The answers to the statements of a transaction that stays open: a write,
-/// then the question of its number.
+/// then the question of its number and its time.
 fn opened(number: Option<&str>) -> Vec<u8> {
     let end = WRITTEN.len() - 6;
     let mut answer = WRITTEN[..end].to_vec();
-    answer.extend(row_of_answer(number));
+    answer.extend(row_of(&[number, Some("10:00+01"), Some("10:00")]));
     answer.extend(&WRITTEN[end..]);
     answer
 }
 
 /// The answers to a question whose only row is `value`.
 fn row_of_answer(value: Option<&str>) -> Vec<u8> {
-    let mut row = vec![0, 1];
-    row.extend(value.map_or(-1, |value| value.len() as i32).to_be_bytes());
-    row.extend(value.unwrap_or_default().as_bytes());
+    row_of(&[value])
+}
+
+fn row_of(values: &[Option<&str>]) -> Vec<u8> {
+    let mut row = (values.len() as u16).to_be_bytes().to_vec();
+    for value in values {
+        row.extend(value.map_or(-1, |value| value.len() as i32).to_be_bytes());
+        row.extend(value.unwrap_or_default().as_bytes());
+    }
     [msg(b'1', b""), msg(b'2', b""), msg(b'D', &row), msg(b's', b"")].concat()
 }
 
@@ -387,7 +393,7 @@ fn a_transaction_stays_open_until_its_caller_ends_it() {
     let begin = |connection: &mut Connection| connection.begin(5000, &insert(), soon()).unwrap().unwrap();
     let opened = begin(&mut connection);
     assert_eq!(opened.done, [Done { columns: vec![], rows: vec![], count: Some(1), more: false }]);
-    assert_eq!(opened.number, Some(4242));
+    assert_eq!((opened.number, opened.times), (Some(4242), vec!["10:00+01".to_string(), "10:00".to_string()]));
     assert!(!connection.at_rest());
     let busy = run(&mut connection, false, &insert(), soon()).unwrap_err();
     assert!(busy.why.ends_with("a transaction is open on this connection") && !busy.left, "{busy}");

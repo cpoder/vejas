@@ -69,7 +69,7 @@ fn half(whole: &[u8]) -> [u8; 16] {
 impl Record {
     /// The take after this one, whose end is known ([`Record::undone`] was
     /// called if it was undone): what the transaction `number` took at `now`,
-    /// with these texts to publish.
+    /// whose rows are known by these texts.
     ///
     /// A row that is owed has the id that it had. Any other one has the digest
     /// of the take's mark, its text, and how many equal rows that are not owed
