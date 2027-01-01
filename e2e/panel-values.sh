@@ -25,6 +25,30 @@ const is = (name, got, want) => {
 };
 const refused = f => { try { f(); return false; } catch { return true; } };
 
+// what an `api` flow answers the sample, on the flow's page
+const oneLine = re => re.exec(page)[0];
+const sampleAnswer = new Function([
+  oneLine(/^const esc = .*$/m), oneLine(/^const keyAsRead = .*$/m), oneLine(/^const isSecretKey = .*$/m),
+  "const SECRET_KEY_PATTERN = 'password';",
+  page.slice(at('// A path to a value'), at('const masked = ')), oneLine(/^const masked = .*$/m),
+  page.slice(at('// What an `api` flow answers the sample'), at('// end of the sample answer')),
+  'return sampleAnswer;'].join('\n'))();
+const responds = {steps: [{kind: 'respond'}]}, sample = {input: {}};
+const answered = preview => sampleAnswer(responds, sample, preview).replace(/<[^>]*>/g, '|').split('|').filter(Boolean);
+is('an answer: its status and its value', answered({respond: {status: 201, body: {id: 1}}}),
+  ['What the sample answers', 'Status ', '201', '.', '{\n  &quot;id&quot;: 1\n}']);
+is('a text under a type of its own shows as its lines', answered({respond: {status: 200, body: 'id;n\n1;2', type: 'text/csv; charset=utf-8'}}),
+  ['What the sample answers', 'Status ', '200', ', ', 'text/csv; charset=utf-8', '.', 'id;n\n1;2']);
+is('bytes are said to be in base64', answered({respond: {status: 200, body: 'AAH/', type: 'application/pdf', base64: true}}).slice(-4),
+  [', ', 'application/pdf', ', given in base64.', 'AAH/']);
+is('a credential is masked as in a sample emit', answered({respond: {status: 200, body: {password: 'x'}}}).at(-1),
+  '{\n  &quot;password&quot;: &quot;hidden&quot;\n}');
+is('a sample the flow does not answer', answered({respond: null}), ['With the sample event, it answers nothing.']);
+is('a flow that never answers shows nothing', sampleAnswer({steps: [{kind: 'emit'}]}, sample, {respond: null}), '');
+is('a flow that answers only under a rule', sampleAnswer({rules: [{then: ['respond 200']}]}, sample, {respond: null}) !== '', true);
+is('a run that failed shows no answer', sampleAnswer(responds, sample, {respond: null, error: 'x'}), '');
+is('no sample: nothing about an answer', sampleAnswer(responds, {}, {respond: null}), '');
+
 // a value, what is typed after what its field shows, what is sent
 for (const [name, value, typed, sent] of [
   ['a list of texts gains a text', ['Paris', 'Lyon'], ', Metz', ['Paris', 'Lyon', 'Metz']],

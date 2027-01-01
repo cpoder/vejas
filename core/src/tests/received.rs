@@ -31,7 +31,7 @@ fn an_api_flow_gets_when_its_request_came() {
 #[test]
 fn a_shown_run_gets_the_instant_it_is_given_and_says_it() {
     let root = project("rcv_shown", FLOW);
-    let (emits, read) = run_flow_on_input(&root, "flows/rcv_shown.vjs", &json!({}), None, CAME).unwrap();
+    let Shown { emits, received: read, .. } = run_flow_on_input(&root, "flows/rcv_shown.vjs", &json!({}), None, CAME).unwrap();
     assert_eq!((&emits[0]["payload"]["at"], read), (&json!(AT), Some(CAME)));
     // `vejas_run_flow` takes it as an argument, else the moment
     let registry: Registry = Default::default();
