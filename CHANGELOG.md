@@ -46,7 +46,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   workspace, `cluster status` says in a sentence how the cluster is and what to
   do, and `cluster forget` takes out a machine that will not come back, or
   replaces it with `invite --in-place-of`. What a removal would lose is said and
-  asked before. No certificate is made and no file is copied by hand. See
+  asked before. No certificate is made and no file is copied by hand. The guide
+  [Three machines](https://vejas.dev/docs/guides/three-machines.html) goes from
+  nothing, or from one machine that runs, to such a cluster. See
   [a cluster of three machines](https://vejas.dev/docs/reference/command-line.html#a-cluster-of-three-machines)
   and ADR-0046.
 - **The runtime's log as JSON.** With `VEJAS_LOG_FORMAT=json`, each line of the

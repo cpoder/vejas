@@ -1,7 +1,7 @@
 # 0046 — A cluster loses a machine and nothing else
 
-- Status: Proposed; points 2, 3 and 4 are built. The bench of point 7 gives the
-  numbers before it is accepted.
+- Status: Proposed; points 2, 3, 4 and 6 are built. The bench of point 7 gives
+  the numbers before it is accepted.
 - Date: 2026-12-16
 - Amends: ADR-0020 (the bus itself is replicated, and how a machine joins)
 
@@ -9,7 +9,6 @@ Amendment, 2026-12-31. Points 2 and 3 are built. What exists with fewer copies
 is not raised by the runtime (point 2). For point 3, `NATS_URL` takes the
 servers, a connection pings its server every 10 s and reconnects to another,
 and a message whose emit no server stored is not acked: it comes again, within
-the unit's attempts, and the run that failed is counted.
 the unit's attempts, and the run that failed is counted.
 
 Amendment, 2026-12-31. Point 4 is built. `/readyz` is on the runtime's port and
@@ -20,6 +19,21 @@ connection gives nothing back within a second to a round trip of the connection
 every instance shares, a stream's leader for one. `VEJAS_DRAIN_SECS` keeps an
 instance serving for that long once a stop is asked. The address that moves is
 the operator's balancer.
+
+Amendment, 2027-01-01. Point 6 is built. A person runs the commands where the
+cluster's files are, and no tool of an agent issues an invitation: it holds
+every password of the cluster, and whoever approved it on a page would not see
+where it goes. `cluster invite` prints it and waits; it works once, for
+fifteen minutes unless `--for` says otherwise, and no file keeps it. `cluster
+join` writes the folder of the new machine and starts nothing: a command in a
+container cannot start others without the host's docker socket, which would
+give it the whole machine. To leave, `docker compose down` is enough: a
+runtime that is asked to stop hands its work over, and `cluster forget` on
+another machine takes the name out of the servers' count. A machine that
+replaces a lost one gets a name of its own, and the servers forget the lost
+one, so that the two never have one name. When fewer than a majority are left,
+nothing can be counted nor forgotten. `cluster status` says who is there, what
+waits and what to do.
 
 ## Context
 
@@ -79,7 +93,7 @@ The need, in order: survive the loss of a machine, then add capacity.
    today. A store on the bus, replicated and encrypted, would remove that
    dependency: not decided here.
 
-6. **A machine joins; nothing reaches into it.**
+6. **A machine joins; nothing reaches into it** (amended below).
    - **Issuing a token.** A tool issues a join token. It is a tool that acts,
      so it waits for a human (ADR-0045). The token is single-use and expires
      after 15 minutes. It names the cluster's servers and carries a
