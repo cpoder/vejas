@@ -785,6 +785,8 @@ pub(super) mod tests {
     on_each_kind!(on_kinds:
         no_name_leads_out_of_the_folder,
         a_folder_is_known_however_its_path_is_written,
+        a_listing_says_what_each_wanted_name_is_or_fails,
+        a_new_name_is_given_only_when_it_is_free,
     );
 
     fn no_name_leads_out_of_the_folder(on: Kind) {
@@ -930,32 +932,35 @@ pub(super) mod tests {
         assert_eq!(Local(temp.0.join("away")).sync().unwrap_err().kind(), io::ErrorKind::NotFound);
     }
 
-    #[test]
-    fn a_listing_says_what_each_wanted_name_is_or_fails() {
-        let temp = Temp::new();
+    fn a_listing_says_what_each_wanted_name_is_or_fails(on: Kind) {
+        let temp = Temp::on(on);
         temp.write("a", "12");
         temp.write("b", "1");
         fs::create_dir(temp.0.join("c")).unwrap();
-        let folder = Local(temp.0.clone());
+        let folder = temp.made();
         let mut listed = folder.list(&|name| name != "b").unwrap();
         listed.sort_by(|(a, _), (b, _)| a.cmp(b));
         let said: Vec<_> = listed.iter().map(|(name, seen)| (name.to_str().unwrap(), seen.entry, seen.size)).collect();
         assert_eq!((said.len(), said[0], said[1].1), (2, ("a", Entry::File, 2), Entry::Folder), "{said:?}");
         let looked = folder.look(At::top("a")).unwrap().unwrap();
-        assert!(looked.untouched(&listed[0].1) && looked.changed > 0);
-        assert_eq!(looked.ino, fs::metadata(temp.0.join("a")).unwrap().ino());
+        assert!(looked.untouched(&listed[0].1));
+        // a server says neither its number nor when it last changed
+        let ino = fs::metadata(temp.0.join("a")).unwrap().ino();
+        assert_eq!((looked.changed > 0, looked.ino), if on == Kind::Here { (true, ino) } else { (false, 0) });
         // a folder that may be listed and not entered: nothing says what a name is
         temp.rights(0o400);
         let (all, none) = (folder.list(&|name| name == "a").map(|listed| listed.len()), folder.list(&|_| false).map(|listed| listed.len()));
         let entered = fs::metadata(temp.0.join("a")).is_ok();
         temp.rights(0o700);
-        assert_eq!(none.unwrap(), 0);
         if entered {
             eprintln!("skipped: this user enters every folder");
             return;
         }
         let why = all.unwrap_err();
-        assert!(why.kind() == io::ErrorKind::PermissionDenied && why.to_string().starts_with("\"a\": "), "{why}");
+        // OpenSSH's server leaves such names out, were they wanted or not
+        let of = if on == Kind::OpenSsh { "no name of it can be looked at: " } else { "\"a\": " };
+        assert!(why.kind() == io::ErrorKind::PermissionDenied && why.to_string().starts_with(of), "{why}");
+        assert_eq!(none.ok(), (on != Kind::OpenSsh).then_some(0));
     }
 
     #[test]
@@ -976,20 +981,24 @@ pub(super) mod tests {
         }
     }
 
-    #[test]
-    fn a_new_name_is_given_only_when_it_is_free() {
-        let temp = Temp::new();
-        let folder = Local(temp.0.clone());
+    fn a_new_name_is_given_only_when_it_is_free(on: Kind) {
+        let temp = Temp::on(on);
+        let folder = temp.made();
         let give = |from: &str, to: &str| folder.rename_new(At::top(from), At::top(to)).map_err(|e| e.kind());
         temp.write("a", "1");
         temp.write("b", "2");
         assert_eq!(give("a", "b"), Err(io::ErrorKind::AlreadyExists));
         assert_eq!(temp.all(), ["a=1", "b=2"]);
         assert_eq!(give("a", "c"), Ok(()));
-        assert_eq!(give("a", "c"), Err(io::ErrorKind::NotFound));
+        assert_eq!(give("a", "free"), Err(io::ErrorKind::NotFound));
         assert_eq!(temp.all(), ["b=2", "c=1"]);
         // a stop between the two steps left both names: the same again ends it
         fs::hard_link(temp.0.join("c"), temp.0.join("d")).unwrap();
+        if on != Kind::Here {
+            // where nothing says that both are one file, each name is kept
+            assert_eq!(give("c", "d"), Err(io::ErrorKind::AlreadyExists));
+            fs::remove_file(temp.0.join("d")).unwrap();
+        }
         assert_eq!(give("c", "d"), Ok(()));
         assert_eq!(temp.all(), ["b=2", "d=1"]);
         // what can have no link, as a folder, has the same answer
