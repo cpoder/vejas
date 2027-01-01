@@ -112,6 +112,16 @@ ends 1 "" "flows/bad.vjs: " vjs-run flows/bad.vjs in.json
 ends 1 "" "none.json cannot be read: " vjs-run flows/good.vjs none.json
 ends 1 "" "words.txt is not JSON: " vjs-run flows/good.vjs words.txt
 
+echo "── a run reads a CSV by a model, refuses it with its line, and writes one"
+printf 'source "vx.in"\nROW = {id: "string", qty: "integer"}\nemit "vx.out", {rows: read_csv(text, ROW)}\n' > "$P/flows/csv_in.vjs"
+printf 'source "vx.in"\nROW = {id: "string", qty: "integer"}\nemit "vx.out", write_csv(rows, ROW)\n' > "$P/flows/csv_out.vjs"
+printf '%s\n' '{"text": "qty,id,note\r\n2,\"a,b\",x\r\n"}' > "$P/csv.json"
+printf '%s\n' '{"text": "id,qty\na,1\nb,2,3\n"}' > "$P/wide.json"
+printf '%s\n' '{"rows": [{"id": "a,b", "qty": 2}]}' > "$P/rows.json"
+ends 0 '=emit vx.out {"rows":[{"id":"a,b","qty":2}]}' "" vjs-run flows/csv_in.vjs csv.json
+ends 1 "" "line 3: read_csv: line 3 has 3 fields, and line 1 has 2" vjs-run flows/csv_in.vjs wide.json
+ends 0 '=emit vx.out "id,qty\r\n\"a,b\",2\r\n"' "" vjs-run flows/csv_out.vjs rows.json
+
 echo "── a run's received() is its third argument, or the moment, which is then said"
 ends 0 '=emit vx.out {"at":"2027-01-01T09:30:00.000Z"}' "" vjs-run flows/at.vjs in.json 2027-01-01T10:30:00+01:00
 ends 1 "" 'the instant "yesterday": ' vjs-run flows/at.vjs in.json yesterday
