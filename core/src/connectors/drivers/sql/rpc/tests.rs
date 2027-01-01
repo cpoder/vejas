@@ -332,6 +332,22 @@ fn refused(service: &str, config: &Config) -> Unmade {
     answered(service, config).unwrap_err()
 }
 
+/// The limit that the server is given never ends before the time at which the
+/// call tells its own limit from a statement that was cancelled.
+#[test]
+fn what_the_server_is_given_reaches_the_time_to_stop() {
+    for micros in (1..40).map(|n| n * 370) {
+        let now = Instant::now();
+        let stop = now + Duration::from_micros(micros);
+        let time = Time { whole: Duration::from_secs(1), stop, end: now + Duration::from_secs(1) };
+        if let Some(left) = time.left() {
+            assert!(Instant::now() + Duration::from_millis(left) >= stop, "{micros} microseconds: {left}");
+        }
+    }
+    let past = Instant::now();
+    assert_eq!(Time { whole: Duration::from_secs(1), stop: past, end: past }.left(), None);
+}
+
 #[test]
 fn a_url_is_one_database_and_no_secret() {
     let at = |host: &str, port, name: &str| Ok(Database { host: host.into(), port, name: name.into() });

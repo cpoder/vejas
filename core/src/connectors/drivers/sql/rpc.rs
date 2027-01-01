@@ -42,10 +42,12 @@ impl Time {
         Time { whole, stop: end - GRACE.min(whole / 5), end }
     }
 
-    /// What the server is given, in milliseconds. None when none is left.
+    /// What the server is given, in milliseconds rounded up: what it stops by
+    /// itself ends at `stop` at the earliest, which tells it from a statement
+    /// that somebody cancels. None when none is left.
     fn left(&self) -> Option<u64> {
         let left = self.stop.saturating_duration_since(Instant::now());
-        (!left.is_zero()).then(|| (left.as_millis() as u64).max(1))
+        (!left.is_zero()).then(|| left.as_nanos().div_ceil(1_000_000) as u64)
     }
 }
 
