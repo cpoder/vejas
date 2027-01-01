@@ -466,7 +466,7 @@ pub(crate) fn answer_ssh(to: &mut impl Write) -> Option<i32> {
     Some(if password_at(&PathBuf::from(path), to).is_ok() { 0 } else { 1 })
 }
 
-fn password_at(path: &PathBuf, to: &mut impl Write) -> io::Result<()> {
+pub(super) fn password_at(path: &PathBuf, to: &mut impl Write) -> io::Result<()> {
     let mut line = Vec::new();
     File::open(path)?.take(PASSWORD_MAX as u64 + 1).read_to_end(&mut line)?;
     // no password: an answer without one would be tried

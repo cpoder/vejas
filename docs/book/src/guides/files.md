@@ -400,7 +400,9 @@ keeps one while messages come, and closes it after a minute without any. A
 session that is lost in the middle of a turn ends it, and the next turn goes on
 from there. `file-out` [holds its
 messages](../concepts/composition.md#while-a-system-is-down-the-hold) until it
-can log in again. What is said then is what `ssh` or the server says:
+can log in again. A login that the server refuses is tried again too, and some
+servers lock a user after a few: correct the setting, or remove the connector
+until it is known. What is said then is what `ssh` or the server says:
 
 | The connector says | What it means |
 |---|---|

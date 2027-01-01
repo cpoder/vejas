@@ -13,7 +13,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde_json::{json, Value};
 
-use super::login::{keys_shown, place, Ssh, SETTINGS};
+use super::login::{keys_shown, password_at, place, Ssh, SETTINGS};
 use super::session::{Pace, Session};
 use crate::connectors::folder::tests::Temp;
 use crate::connectors::folder::{self, At};
@@ -344,6 +344,8 @@ fn why_there_is_no_session_is_said_with_what_ssh_wrote() {
             "partner@files.example.com: Permission denied (publickey).\r\n",
             "the server refuses the login: partner@files.example.com: Permission denied (publickey). Check KEY_PASSWORD too: it was asked for, and ssh does not say when it opens no key",
         ),
+        // what a server says before the login is its own, and is masked as all is
+        (json!({}), "see https://partner:walrus-walrus@files.example.com\r\n", "see https://partner:<masked>@files.example.com"),
     ] {
         cases.push((login, wrote.into(), says.into()));
     }
@@ -415,4 +417,18 @@ fn the_keys_that_a_server_shows_are_said_to_be_compared() {
     }
     let why = keys_shown(&place, &folder.0.join("none")).unwrap_err();
     assert_eq!(why, "ssh is not installed on this machine: it comes with the package openssh-client");
+}
+
+#[test]
+fn the_program_that_ssh_asks_answers_with_the_line_or_not_at_all() {
+    let folder = Temp::new();
+    let answers = |holds: Option<&str>| {
+        let (path, mut said) = (folder.0.join("line"), Vec::new());
+        holds.map_or_else(|| std::fs::remove_file(&path), |text| std::fs::write(&path, text)).unwrap();
+        password_at(&path, &mut said).map(|()| String::from_utf8(said).unwrap()).map_err(|e| e.kind())
+    };
+    assert_eq!(answers(Some("o'k %h $HOME \\ é\n")).unwrap(), "o'k %h $HOME \\ é\n");
+    // what was read already is gone: an empty answer would be tried as a password
+    assert_eq!(answers(Some("")), Err(ErrorKind::UnexpectedEof));
+    assert_eq!(answers(None), Err(ErrorKind::NotFound));
 }

@@ -22,9 +22,9 @@
 #   - without HOST_KEY the connector test shows the keys of the server, with the
 #     SHA256 that the command of the page gives there;
 #   - each reason of the page's table is said as the page prints it;
-#   - forty files, through another program in the place of the one that runs, a
-#     server that is killed, a session that is killed and a kill -9 of the
-#     runtime, are forty messages, and all are put away whole;
+#   - files that go on coming through another program in the place of the one that
+#     runs, a server that is killed, a session that is killed and a kill -9 of the
+#     runtime are one message each, and all are put away whole;
 #   - file-out holds its messages while the server is away, then writes them;
 #   - a server that stops answering is left, and the next turn goes on;
 #   - no secret is an argument or a variable of any program that the runtime
@@ -44,12 +44,12 @@ ports_free "$NP_PORT" "$HP" "$PP" "$KP" "$NOWHERE" || exit 1
 
 S=$(mktemp -d); R=$S/root; B=$S/bookworm; T=$S/trixie
 mkdir -p "$R/connectors" "$S"/{bus,page,tmp,keys} "$B"/{in,out} "$T/out"
-RT=""; NP=""; DEAF=""; fail=0
+RT=""; NP=""; DEAF=""; WRITER=""; fail=0
 ok(){ echo "✓ $1"; }
 ko(){ echo "✗ $1"; fail=1; }
 cleanup(){
-  kill $RT $NP $DEAF 2>/dev/null || true
-  wait $RT $NP $DEAF 2>/dev/null || true
+  kill $RT $NP $DEAF $WRITER 2>/dev/null || true
+  wait $RT $NP $DEAF $WRITER 2>/dev/null || true
   docker rm -f vejas-sftp-bookworm vejas-sftp-trixie vejas-sftp-runtime vejas-sftp-bus > /dev/null 2>&1 || true
   rm -rf "$S"
 }
@@ -274,23 +274,26 @@ wait_for 30 logged '"orders.csv" is on the bus already' && wait_for 30 there "$B
 pub vx.partner.out '{"name": "slip.txt", "body": "é\n"}'
 wait_for 30 there "$T/out/slip.txt" && [ "$(cat "$T/out/slip.txt")" = é ] && ok "a file is written" || ko "the file is not written: $(tail -3 "$S/rt.log")"
 
-echo "── forty files, through an upgrade of the program and kills"
+echo "── files that go on coming, through an upgrade of the program and kills"
 installed
-for n in $(seq -w 1 40); do printf 'file %s\n' "$n" > "$B/in/.f-$n" && mv "$B/in/.f-$n" "$B/in/f-$n"; done
+ALL=150
+# ten a second: whatever is stopped, the next ones need another session
+for n in $(seq -w 1 $ALL); do printf 'file %s\n' "$n" > "$B/in/.f-$n" && mv "$B/in/.f-$n" "$B/in/f-$n"; sleep 0.1; done & WRITER=$!
 taken(){ [ "$(find "$B/in/done" -name 'f-*' | wc -l)" -ge "$1" ]; }
-wait_for 60 taken 5 || ko "nothing is taken"
+wait_for 60 taken 15 || ko "nothing is taken"
 docker kill vejas-sftp-bookworm > /dev/null; docker start vejas-sftp-bookworm > /dev/null
-wait_for 60 taken 15 || ko "nothing is taken once the server is back"
+wait_for 60 taken 45 || ko "nothing is taken once the server is back"
 # the sessions of this runtime, and nobody else's
 sessions(){ ps -o pid=,comm= --ppid "$RT" | awk '$2 == "ssh" { print $1 }'; }
 killed(){ kill -9 $(sessions); }
 wait_for 10 killed || ko "no session to kill"
-wait_for 60 taken 25 || ko "nothing is taken after a session was killed"
+wait_for 60 taken 75 || ko "nothing is taken after a session was killed"
 kill -9 "$RT"; wait "$RT" 2>/dev/null || true
 start
-wait_for 60 taken 40 && ok "all are put away" || ko "$(find "$B/in/done" -name 'f-*' | wc -l) of 40 are put away"
-counts vx.partner.file 41 && ok "each is one message" || ko "$(count vx.partner.file) messages for 41 files"
-wrong=0; for n in $(seq -w 1 40); do [ "$(cat "$B/in/done/f-$n" 2>/dev/null)" = "file $n" ] || wrong=$((wrong + 1)); done
+wait "$WRITER"; WRITER=""
+wait_for 60 taken $ALL && ok "all are put away" || ko "$(find "$B/in/done" -name 'f-*' | wc -l) of $ALL are put away"
+counts vx.partner.file $((ALL + 1)) && ok "each is one message" || ko "$(count vx.partner.file) messages for $((ALL + 1)) files"
+wrong=0; for n in $(seq -w 1 $ALL); do [ "$(cat "$B/in/done/f-$n" 2>/dev/null)" = "file $n" ] || wrong=$((wrong + 1)); done
 [ $wrong = 0 ] && [ -z "$(ls "$B/in" -A | grep -v '^done$' || true)" ] && ok "each is whole, and nothing else is there" || ko "$wrong are wrong; in the folder: $(ls -A "$B/in")"
 
 echo "── a server that is away"
@@ -316,7 +319,15 @@ wait_for 20 letter && ok "a message that is no file is a dead letter" || ko "no 
 stop
 kill "$NP"; wait "$NP" 2>/dev/null || true; NP=""
 # a runtime that is killed cannot end the program that waits: its time does
-left(){ for at in /proc/[0-9]*; do tr '\0' ' ' < "$at/cmdline" 2>/dev/null | grep -E "^ssh -F none .* -p ($PP|$KP) |^sleep 11 $" || true; done; }
+left(){
+  local at
+  for at in $(grep -lxE 'ssh|sleep' /proc/[0-9]*/comm 2>/dev/null); do
+    at=${at%/comm}
+    # what it has as its input is a file without a name
+    case "$(readlink "$at/fd/0" 2>/dev/null)" in /memfd:*) tr '\0' ' ' < "$at/cmdline" ;; esac
+    tr '\0' ' ' < "$at/cmdline" 2>/dev/null | grep -E "^ssh -F none .* -p ($PP|$KP|$NOWHERE) " || true
+  done
+}
 none_left(){ [ -z "$(left)" ]; }
 wait_for 20 none_left && ok "no program of a login is left" || ko "left: $(left)"
 # all that the bus keeps is in its files: the messages, the trace record, the
