@@ -5,10 +5,11 @@
 # out once. A machine is lost, its folder too, and another takes its place with
 # `--in-place-of`, under a name of its own: the lost one is forgotten, the copies
 # are current again, and nothing is lost. The former one is started again: it
-# comes as one more machine, and `forget` takes it away once it is stopped. Each
-# message comes out once all along. An invitation serves
-# once: used, withdrawn, past its time, cut or of another cluster, it writes
-# nothing. No password is in what a command, a server or a runtime says.
+# comes as one more machine, and `forget` takes it away once it is stopped: no
+# stream counts it, and another machine can stop. Each message comes out once all
+# along. An invitation serves once: used, withdrawn, past its time, cut or of
+# another cluster, it writes nothing. No password is in what a command, a server
+# or a runtime says.
 #
 # The machines are 127.0.0.2 to 127.0.0.5, with the same ports and no container.
 #   e2e/cluster-join.sh      (needs nats-server and the nats CLI; BIN=path/to/vejas-runtime)
@@ -106,12 +107,17 @@ refused(){
 
 # the bus as the runtimes see it; the password is in no argument
 bus(){ NATS_USER=vejas NATS_PASSWORD=$PASSWORD nats -s "nats://127.0.0.2:$BUS" --timeout 3s "$@" 2>/dev/null; }
-stored(){ bus req vx.in.a "{\"id\": $1}" --raw | matches -F '"stream"'; }
-# sends FROM TO: a message for each number, each until the stream has it
+stored(){ bus req vx.in.a "{\"id\": $1}" -H "Nats-Msg-Id:in-$1" --raw | matches -F '"stream"'; }
+# sends FROM TO: a message for each number, each until the stream says that it
+# has it. One whose answer was lost goes again, and its id keeps it from being
+# stored twice
 sends(){ local i; for i in $(seq "$1" "$2"); do until_ok 30 stored "$i" || { ko "message $i is not stored"; return 1; }; done; }
 out(){ [ "$(tr -dc '0-9\n' < "$S/sink" | sort -n | xargs)" = "$(seq "$1" | xargs)" ]; }
 # came_out N WHAT: the messages 1 to N have all come out, each once
-came_out(){ until_ok 60 out "$1" && ok "$2: the $1 messages came out, each once" || ko "$2: $(wc -l < "$S/sink") lines for $1 messages, $(sort "$S/sink" | uniq -d | wc -l) of them again"; }
+came_out(){ until_ok 60 out "$1" && ok "$2: the $1 messages came out, each once" || ko "$2: $(wc -l < "$S/sink") lines for $1 messages, of which again: $(sort "$S/sink" | uniq -d | xargs); the stream holds $(held)"; }
+# how many of the messages that came in the stream holds
+held(){ bus stream subjects VEJAS vx.in.a --json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["vx.in.a"])'; }
+holds(){ [ "$(held 2>/dev/null)" = "$1" ]; }
 well(){ cluster "$1" status > "$S/status" 2>&1 && said "$S/status" "3 machines, all up."; }
 all_well(){ until_ok 90 well "$1" && ok "$2: $(head -1 "$S/status")" || ko "$2: $(cat "$S/status")"; }
 
@@ -223,7 +229,13 @@ sends 41 60; came_out 60 "after the loss"
 
 echo "── the former m2 is started again"
 starts former
-four(){ cluster m1 status > "$S/status" 2>&1 && said "$S/status" "4 machines, all up."; }
+# the servers may count it, or not, for the streams that it had: `status` says
+# which, and what to do
+four(){
+  cluster m1 status > "$S/status" 2>&1 && { said "$S/status" "4 machines, all up."; return; }
+  said "$S/status" "4 machines are up, but some streams wait if one stops." && said "$S/status" "too, which has no copy of" &&
+    said "$S/status" 'On m2: `docker compose down`, then `vejas-runtime cluster forget m2` here.'
+}
 until_ok 60 four && ok "it is one more machine: $(head -1 "$S/status")" || ko "status: $(cat "$S/status")"
 sends 61 70
 lose former
@@ -231,22 +243,37 @@ forgotten(){ cluster m1 forget m2 > "$S/forget" 2>&1; }
 until_ok 60 forgotten && said "$S/forget" "m2 is forgotten." && said "$S/forget" "3 machines, all up." \
   && ok "once it is stopped, forget takes it away" || ko "forget: $(cat "$S/forget")"
 all_well m1 "then"
-came_out 70 "after all this"
+# groups SERVERS WHAT [ACCOUNT]: of each group of the streams and the consumers,
+# as each of so many servers has it, WHAT of it, and how many say the same. SYS
+# has one, that of the servers themselves
+groups(){
+  NATS_USER=sys NATS_PASSWORD=$(value sys) nats -s "nats://127.0.0.2:$BUS" --timeout 3s req --raw --replies "$1" '$SYS.REQ.SERVER.PING.RAFTZ' "{\"account\": \"${3:-VEJAS}\"}" 2>/dev/null |
+    python3 -I -c 'import json, sys
+for line in filter(str.strip, sys.stdin):
+    for group in json.loads(line)["data"]["'"${3:-VEJAS}"'"].values(): print('"$2"')' | sort | uniq -c | tr -s ' \n' ' '
+}
+COUNTS=$(groups 3 'len(group["peers"]) + 1'); [[ "$COUNTS" =~ ^\ [1-9][0-9]*\ 3\ $ ]] && ok "each group of servers counts three of them" || ko "groups, and how many servers they count: $COUNTS"
+lose m3
+sends 71 80; came_out 80 "after all this, with m3 stopped"
+starts m3
+all_well m1 "m3 is back"
 
 echo "── an invitation past its time"
 ends "$LATE" 1 && said "$LATE_OUT.err" "nobody used the invitation in 1 minute: it is withdrawn" && ok "invite ends by itself: $(cat "$LATE_OUT.err")" || ko "$(cat "$LATE_OUT.out" "$LATE_OUT.err")"
 refused "nobody waits for this invitation at 127.0.0.4" "one whose time is over" "$LATE_WORD" --address 127.0.0.6
 
 echo "── two machines of three are lost for good"
-# how many of the messages that came in the stream holds
-held(){ bus stream subjects VEJAS vx.in.a --json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["vx.in.a"])'; }
-holds(){ [ "$(held 2>/dev/null)" = "$1" ]; }
-holds 70 || ko "the stream holds $(held) messages, not 70"
+holds 80 || ko "the stream holds $(held) messages, not 80"
 lose m3; lose m4; rm -rf "$S/m3" "$S/m4"
 WAY='If m3 and m4 are lost for good: `vejas-runtime cluster invite --in-place-of m3 --with-its-name`, then the same for m4.'
 way(){ cluster m1 status > "$S/status" 2>&1; said "$S/status" "$WAY"; }
 until_ok 30 way && ok "status: $(head -1 "$S/status")" || ko "status: $(cat "$S/status")"
 forget_says "$WAY" m3
+# for some seconds m1 still leads what it led: a machine that comes back by
+# then is enough, and m4 gets a successor as any lost machine does
+state='group["state"]' STATES=
+leads_nothing(){ STATES="$(groups 1 "$state" SYS),$(groups 1 "$state")"; [[ $STATES =~ ^[^,]+,[^,]+$ && $STATES != *LEADER* ]]; }
+until_ok 60 leads_nothing && ok "m1 leads nothing by itself:$STATES" || ko "m1 alone, and its groups:$STATES"
 # again NAME ADDRESS: a new machine takes the name of a lost one
 again(){ invites m1 --in-place-of "$1" --with-its-name && joins "$1" "$2" 022 && starts "$1" && in_the_cluster "$2" "$1" "$1"; }
 # whether m3 can read the published versions before m4 has come depends on who
@@ -255,8 +282,8 @@ RUNS="is ready|$WAITS" again m3 127.0.0.4 || exit 1
 said "$OUT.out" "Nothing goes on before m4 has come too" && ok "invite: nothing goes on before m4 has come" || ko "invite said: $(tail -n 5 "$OUT.out")"
 again m4 127.0.0.5 || exit 1
 all_well m1 "both are there again"
-holds 70 && ok "the stream holds the 70 messages" || ko "the stream holds $(held) messages, not 70"
-sends 71 80; came_out 80 "after the way back"
+holds 80 && ok "the stream holds the 80 messages" || ko "the stream holds $(held) messages, not 80"
+sends 81 90; came_out 90 "after the way back"
 
 echo "── no secret is said"
 # everything that a command, a server or a runtime wrote

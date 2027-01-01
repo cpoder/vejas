@@ -151,7 +151,8 @@ machine has a name of its own, `m4`, and `m2` is forgotten once `m4` is there; i
 copies are made on `m4`.
 
 Do not start the former machine again with its folder. If it is started all the
-same, it is one machine more, empty, which adds no tolerance: run
+same, it is one machine more, empty, which adds no tolerance, and some streams may
+then wait when one of the others stops: `status` says so. Run
 `docker compose down` on it, then on another one:
 
 ```sh

@@ -14,7 +14,7 @@ use vejas_connector::bus::{self, Bus, Message};
 
 use super::folder::{copies_asked, dialled, Cluster, Machine, CLUSTER_FILE, MACHINE_FILE, SERVER_FILE, SETTINGS_FILE};
 use super::here;
-use super::status::{led, unled, Answers, Quiet, Runtime, Seen, GROUPS};
+use super::status::{led, Answers, Quiet, Runtime, Seen, GROUPS};
 
 /// What the servers answer when the one that they are to forget is none of
 /// theirs.
@@ -24,6 +24,8 @@ const NOT_A_MEMBER: u64 = 10044;
 const CONNECTS_WITHIN: Duration = Duration::from_secs(5);
 /// How long the servers are given to answer a question.
 const ANSWERS_WITHIN: Duration = Duration::from_secs(2);
+/// How many streams and consumers are asked at once.
+const AT_ONCE: usize = 16;
 /// How long a runtime is given to answer `/readyz`.
 const READY_WITHIN: Duration = Duration::from_secs(3);
 
@@ -145,6 +147,10 @@ fn ask(folder: &Folder) -> Result<Answers, Quiet> {
     if servers.is_empty() {
         return Err(Quiet::Mute);
     }
+    // Before what they keep: a machine that one counts, and that has no copy
+    // afterwards, is one that had it, never one that is given it.
+    let of = |asked: &&str| each(&sys, "$SYS.REQ.SERVER.PING.RAFTZ", asked, |all| all.len() >= servers.len());
+    let groups = GROUPS.iter().flat_map(of).collect();
     let asked = json!({"accounts": true, "streams": true, "consumer": true, "config": true});
     let kept = each(&sys, "$SYS.REQ.SERVER.PING.JSZ", &asked.to_string(), |all| all.len() >= servers.len());
     let all = match connect(folder, &folder.servers, "vejas", &passwords.vejas) {
@@ -155,9 +161,6 @@ fn ask(folder: &Folder) -> Result<Answers, Quiet> {
         Err(_) => None,
     };
     let (streams, consumers) = all.unzip();
-    let asked = if unled(&kept) { &GROUPS[..] } else { &[] };
-    let of = |asked: &&str| each(&sys, "$SYS.REQ.SERVER.PING.RAFTZ", asked, |all| all.len() >= servers.len());
-    let groups = asked.iter().flat_map(of).collect();
     Ok(Answers { servers, kept, streams, consumers: consumers.unwrap_or_default(), groups })
 }
 
@@ -200,14 +203,41 @@ pub(crate) fn take_from(folder: &Folder, name: &str, streams: &[String]) -> Resu
     refused
 }
 
+/// Ask the servers to count, for each of `counted`, the machines that have a
+/// copy, and no other ([`super::status::Kept::recount`]): what no copy leads has
+/// one that leads it again. Each is asked, and the error is the first that was
+/// refused. That one does not answer is no error: the next look says how it is.
+pub(crate) fn count_again(folder: &Folder, counted: &[(String, String)]) -> Result<(), String> {
+    let bus = connect(folder, &folder.servers, "vejas", &folder.cluster.passwords.vejas).map_err(|_| "no server answers".to_string())?;
+    let ask = |(subject, body): &(String, String)| {
+        let answers = each(&bus, subject, body, |all| !all.is_empty());
+        let error = answers.first().map(|answer| &answer["error"]).filter(|error| !error.is_null());
+        error.map_or(Ok(()), |error| Err(format!("{subject}: {}", described(error))))
+    };
+    let mut refused = Ok(());
+    for some in counted.chunks(AT_ONCE) {
+        let answered: Vec<Result<(), String>> = thread::scope(|scope| {
+            let asked: Vec<_> = some.iter().map(|one| scope.spawn(|| ask(one))).collect();
+            asked.into_iter().filter_map(|one| one.join().ok()).collect()
+        });
+        refused = answered.into_iter().fold(refused, |refused, answer| refused.and(answer));
+    }
+    refused
+}
+
 /// What the leader of the servers answered. One that is not a member is
 /// forgotten already.
 fn removed(answer: &Value) -> Result<(), String> {
     if answer["success"] == true || answer["error"]["err_code"] == NOT_A_MEMBER {
         return Ok(());
     }
-    let why = answer["error"]["description"].as_str().unwrap_or("nothing that is understood");
-    Err(format!("the servers answer: {}", why.chars().filter(|c| !c.is_control()).take(200).collect::<String>()))
+    Err(described(&answer["error"]))
+}
+
+/// An error of the servers, as they say it.
+fn described(error: &Value) -> String {
+    let why = error["description"].as_str().unwrap_or("nothing that is understood");
+    format!("the servers answer: {}", why.chars().filter(|c| !c.is_control()).take(200).collect::<String>())
 }
 
 /// The names that the bus gives at `subject`, a page after the other, in the

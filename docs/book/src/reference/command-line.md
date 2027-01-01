@@ -250,6 +250,10 @@ servers remove what it kept. Its containers start with the machine.
 
 - To take it away, run `docker compose down` on it, then `cluster forget` on
   another one.
+- Some streams and consumers may count it among their copies, though it has none:
+  they then wait when one of the others stops. `status` names them, and `cluster
+  forget` has them count their own copies alone. If the machine is to stay, start
+  it again once it is forgotten.
 - Its `workspace/` is what it was when it stopped, so its runtime would run former
   flows beside the others: bring it up to date first, or do not start it. The same
   holds for any machine that was away while flows changed.

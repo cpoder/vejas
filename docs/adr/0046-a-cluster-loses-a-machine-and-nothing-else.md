@@ -15,8 +15,10 @@ Amendment, 2026-12-31. Point 4 is built. `/readyz` is on the runtime's port and
 on an `http-in` port. It answers `503` while the units load, once a stop is
 asked, while the connection to the bus is down, and when the server of that
 connection gives nothing back within a second to a round trip of the connection
-(a message to its own inbox), asked once a second at most. It does not say what
-every instance shares, a stream's leader for one. `VEJAS_DRAIN_SECS` keeps an
+(a message to its own inbox), asked once a second at most. In a cluster it
+answers `503` until the instance has read the published versions, which are part
+of what it serves (2027-01-01). It does not say what every instance shares, a
+stream's leader for one. `VEJAS_DRAIN_SECS` keeps an
 instance serving for that long once a stop is asked. The address that moves is
 the operator's balancer.
 
@@ -31,7 +33,10 @@ give it the whole machine. To leave, `docker compose down` is enough: a
 runtime that is asked to stop hands its work over, and `cluster forget` on
 another machine takes the name out of the servers' count. A machine that
 replaces a lost one gets a name of its own, and the servers forget the lost
-one, so that the two never have one name. When fewer than a majority are left,
+one, so that the two never have one name. A server before 2.15 can count the lost
+one again when it is started with what it had: `cluster status` compares what
+each group of servers counts with the copies that there are, and `cluster forget`
+has them count those copies. When fewer than a majority are left,
 nothing can be counted nor forgotten, and the lost ones come again, empty, under
 their own names. `cluster status` says who is there, what waits and what to do.
 
