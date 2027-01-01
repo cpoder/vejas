@@ -446,7 +446,7 @@ const OWN: Step = Step { described: false, most: 0 };
 const ASKED: Step = Step { described: false, most: 1 };
 
 /// The number of a transaction. One that has written nothing has none.
-const NUMBER: &str = "select pg_current_xact_id_if_assigned()::text";
+pub(crate) const NUMBER: &str = "select pg_current_xact_id_if_assigned()::text";
 
 /// Who ends a transaction.
 #[derive(Clone, Copy, PartialEq)]

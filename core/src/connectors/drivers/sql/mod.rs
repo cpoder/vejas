@@ -4,6 +4,7 @@
 
 mod client;
 pub(crate) mod out;
+pub(crate) mod poll;
 mod pool;
 pub(crate) mod rpc;
 mod statement;

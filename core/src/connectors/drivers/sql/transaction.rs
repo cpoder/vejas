@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use vejas_connector::settings::{needed, setting, text, Setting};
 
-use super::client::{self, Connection, Done, Opened, Place, Work};
+use super::client::{self, Column, Connection, Done, Opened, Place, Work};
 use super::pool::{self, Key, Session, Slot};
 use super::statement::Statement;
 use super::{types, values};
@@ -238,6 +238,12 @@ pub(super) fn takes(session: &Session, statements: &[Statement], described: &[cl
         }
     }
     if takes.is_empty() { "nothing".into() } else { takes.join(", ") }
+}
+
+/// The document of a row, each value as its column's type says.
+pub(super) fn document(columns: &[Column], row: Vec<Option<String>>) -> Value {
+    let fields = columns.iter().zip(row);
+    Value::Object(fields.map(|(column, value)| (column.name.clone(), values::read(column.oid, value.as_deref()))).collect())
 }
 
 /// What the parameters of a statement are written as.

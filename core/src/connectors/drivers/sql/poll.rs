@@ -1,0 +1,557 @@
+//! The source that takes rows (Postgres). One statement takes them out of
+//! their table and gives them, each one is published, and the transaction is
+//! committed once the bus has every one: no row is taken without its message.
+//! What fails on the way undoes the take, and its rows come again with a later
+//! one, under the ids that they were published under ([`super::take`]).
+
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use serde_json::Value;
+use vejas_connector::envelope::{self, Envelope, MAX_BYTES};
+use vejas_connector::settings::{joined, needed, text, whole, Setting, DAY_MS, YEAR_SECS};
+use vejas_connector::span::{now_nanos, Kind, Span};
+use vejas_connector::{bus, trace, trace_preview, HopEvent};
+
+use super::client::{self, Column, Ended, Opened, Place};
+use super::pool::{self, Key, Session, Slot};
+use super::statement::Statement;
+use super::take::{Kept, Record, OWED_MAX};
+use super::transaction::{self, Asked, Database, Given, Time, DATABASE, TIMEOUT_MS};
+use crate::connectors::schedule::{First, Schedule};
+use crate::connectors::{trust, Ctx, Driver};
+
+/// `ROWS_MAX`, when a manifest has none.
+const ROWS_MAX: u64 = 1_000;
+
+static SQL_POLL: LazyLock<Vec<Setting>> = LazyLock::new(|| {
+    let own = [
+        needed("SQL", "the statement that takes rows and gives them: delete ... returning, or update ... returning of those that a mark says are to be sent"),
+        needed("SUBJECT", "where each row is published"),
+        whole("INTERVAL_SECS", 1, YEAR_SECS, 60, "the seconds between two turns; a turn takes until nothing is left"),
+        text("KEY_FIELD", "a column that gives the key of the messages"),
+        text("TIME_FIELD", "a column that gives their time"),
+        whole("ROWS_MAX", 1, OWED_MAX as u64, ROWS_MAX, "the most rows that one take may give"),
+        whole("TIMEOUT_MS", 1, DAY_MS, TIMEOUT_MS, "how long a take lasts at most, with its publishing"),
+    ];
+    joined(&[DATABASE, &own, trust::SETTINGS])
+});
+
+/// How many rows leave before the bus has answered for them.
+const AT_ONCE: usize = 1_000;
+/// Until the server is asked again how a take has ended.
+const LOOK: Duration = Duration::from_millis(500);
+/// More than what the write of a key has beside its value.
+const BESIDE: usize = 256;
+/// Under this, a number of milliseconds is a day before March 1973, and more
+/// likely a time in seconds.
+const SECONDS_BELOW: i64 = 100_000_000_000;
+
+/// What the transaction that is open has written, and whether the server
+/// counts that.
+const WROTE: &str = "select coalesce(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::text, current_setting('track_counts') from pg_stat_xact_all_tables";
+
+/// What a statement has to do for its rows to be given once.
+const FORMS: &str = "take them out with `delete from ... returning ...`, or mark them with `update ... set sent_at = now() where sent_at is null returning ...`";
+
+pub(in crate::connectors) struct SqlPoll;
+
+impl Driver for SqlPoll {
+    fn kind(&self) -> &'static str {
+        "source:poll"
+    }
+    fn about(&self) -> &'static str {
+        "Takes rows out of a table of a Postgres database with one statement, publishes each of them, and commits once the bus has them all: no row is taken without its message. It goes on until nothing is left, then waits for INTERVAL_SECS."
+    }
+    fn settings(&self) -> &'static [Setting] {
+        &SQL_POLL
+    }
+    /// It connects and has the statement described. It does not run it, which
+    /// would take the rows.
+    fn probe(&self, ctx: &Ctx) -> Result<String, String> {
+        let source = Source::of(ctx)?;
+        let (_, reached, gives) = source.connect(source.time().end)?;
+        Ok(format!("{reached}; gives {gives}; it was not run, as it takes the rows"))
+    }
+    fn run(&self, ctx: &Ctx) -> Result<(), String> {
+        let mut poll = Poll::of(ctx)?;
+        let interval = ctx.config.whole("INTERVAL_SECS")?;
+        // what is missing there is said at the start
+        let reached = poll.start()?;
+        eprintln!("[{}] sql-poll every {interval}s: {reached} -> {}", ctx.name, poll.subject);
+        let js = poll.js.clone();
+        let mut schedule = Schedule::open(ctx, &js, interval, First::AtOnce);
+        while let Some(due) = schedule.wait() {
+            poll.turn();
+            if ctx.alive() {
+                schedule.done(due);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The statement that `SQL` writes.
+fn statement(sql: &str) -> Result<Statement, String> {
+    let statement = Statement::read(sql, false).map_err(|why| format!("SQL: {why}"))?;
+    let name = statement.names().next().map(|name| format!("SQL names a value, {{{name}}}: a source is given none"));
+    name.map_or(Ok(statement), Err)
+}
+
+/// What is wrong with the literal that a file writes for `name`.
+pub(crate) fn written(name: &str, value: &Value) -> Result<(), String> {
+    match (name, value) {
+        ("URL", Value::String(url)) => transaction::database(url).map(drop),
+        ("SQL", Value::String(sql)) => statement(sql).map(drop),
+        _ => Ok(()),
+    }
+}
+
+/// What a manifest asks for.
+struct Source<'a> {
+    ctx: &'a Ctx,
+    database: Database,
+    statement: Statement,
+    key_field: Option<String>,
+    time_field: Option<String>,
+    key: Key,
+}
+
+impl Source<'_> {
+    fn of(ctx: &Ctx) -> Result<Source<'_>, String> {
+        let config = &ctx.config;
+        let database = transaction::database(&config.need("URL")?)?;
+        let statement = statement(&config.need("SQL")?)?;
+        trust::refused(config, config.switch("TLS"), "TLS: with TLS = false")?;
+        let (key_field, time_field) = (config.str("KEY_FIELD"), config.str("TIME_FIELD"));
+        Ok(Source { ctx, database, statement, key_field, time_field, key: transaction::key(config, &ctx.name) })
+    }
+
+    fn time(&self) -> Time {
+        Time::of(&self.ctx.config)
+    }
+
+    /// The place of its connection, which waits for a former run to give it
+    /// back, and the one that is idle.
+    fn slot(&self, fresh: bool, until: Instant) -> Result<(Slot, Option<Session>), String> {
+        pool::take(&self.key, 1, fresh, until).ok_or_else(|| "its former run has not given back its connection".into())
+    }
+
+    fn place(&self) -> Result<Place, String> {
+        transaction::place(&self.ctx.config, &self.database, self.ctx.service())
+    }
+
+    fn session(&self, until: Instant) -> Result<Session, String> {
+        transaction::session(&self.place()?, &self.key, until).map_err(|error| error.why)
+    }
+
+    /// A new session, on which the statement was described: what it reached,
+    /// and the columns that the statement gives.
+    fn connect(&self, until: Instant) -> Result<(Session, String, String), String> {
+        let place = self.place()?;
+        let mut session = transaction::session(&place, &self.key, until).map_err(|error| error.why)?;
+        let numbered = session.connection.describe(client::NUMBER, until);
+        numbered.map_err(|error| match error.code.as_deref() {
+            Some("42883") => "the server does not say the number of a transaction: PostgreSQL 13 or later is needed".into(),
+            _ => error.why,
+        })?;
+        let described = transaction::describe(&mut session, &self.statement, true, until).map_err(|error| error.why)?;
+        self.fits(&described.columns)?;
+        let gives: Vec<String> = described.columns.iter().map(|one| transaction::typed(&session, &one.name, one.oid)).collect();
+        session.described.insert(self.statement.text.clone(), described);
+        let reached = transaction::reached(&session, &place);
+        Ok((session, reached, gives.join(", ")))
+    }
+
+    /// Whether a statement that gives these columns is one of this source.
+    fn fits(&self, columns: &[Column]) -> Result<(), String> {
+        if columns.is_empty() {
+            return Err("SQL gives no column, and there is nothing to publish: end it with `returning` and the columns of the message".into());
+        }
+        for (setting, field) in [("KEY_FIELD", &self.key_field), ("TIME_FIELD", &self.time_field)] {
+            if let Some(field) = field.as_ref().filter(|field| columns.iter().all(|one| one.name != **field)) {
+                let gives: Vec<&str> = columns.iter().map(|one| one.name.as_str()).collect();
+                return Err(format!("{setting}: SQL gives no column {field:?}, it gives {}", gives.join(", ")));
+            }
+        }
+        Ok(())
+    }
+
+    /// The message of a row, whose id is not known yet.
+    fn message(&self, columns: &[Column], row: Vec<Option<String>>) -> Message {
+        let row = transaction::document(columns, row);
+        let mut envelope = Envelope::default();
+        let (mut said, mut not_sent) = (None, Vec::new());
+        let key = self.key_field.as_ref().and_then(|field| match &row[field] {
+            Value::Null => None,
+            Value::String(key) => Some(key.clone()),
+            other => Some(other.to_string()),
+        });
+        if let Some(key) = key {
+            match envelope::uncarried(&key) {
+                Some(why) => not_sent.push(format!("key ({why})")),
+                None if key.len() > MAX_BYTES => not_sent.push(format!("key ({} bytes, past {MAX_BYTES})", key.len())),
+                None => envelope.key = Some(key),
+            }
+        }
+        if let Some(field) = &self.time_field {
+            (envelope.time, said) = time_of(field, &row[field]);
+            envelope.time_from_field = envelope.time.is_some();
+        }
+        Message { payload: row.to_string().into(), envelope, said, not_sent }
+    }
+}
+
+/// The time that the value of the column `field` gives, in milliseconds, as
+/// the other sources read theirs, and what is to be said of it.
+fn time_of(field: &str, value: &Value) -> (Option<i64>, Option<String>) {
+    let time = match value {
+        Value::String(text) => envelope::rfc3339_millis(text),
+        number => number.as_i64(),
+    };
+    let time = time.filter(|ms| *ms >= 0);
+    let said = match time {
+        None => Some(format!("{field} holds no time")),
+        Some(ms) if value.is_number() && ms < SECONDS_BELOW => {
+            Some(format!("{field} {ms} read as milliseconds: {}", envelope::rfc3339_of_millis(ms)))
+        }
+        Some(_) => None,
+    };
+    (time, said)
+}
+
+/// A row, as it is published.
+struct Message {
+    payload: Bytes,
+    envelope: Envelope,
+    /// What its hop says beside it.
+    said: Option<String>,
+    not_sent: Vec<String>,
+}
+
+/// The unit at work.
+struct Poll<'a> {
+    source: Source<'a>,
+    bus: bus::Bus,
+    js: bus::JetStream,
+    subject: String,
+    rows_max: u32,
+    kept: Kept,
+    /// The last take that the bus keeps, and what is owed.
+    record: Record,
+    /// Nobody has heard how that take ended.
+    unsure: bool,
+    /// Until when a session that was lost may have rows locked.
+    locked: Instant,
+    /// That a take gives the rows of the one before was said.
+    again: bool,
+    /// Why the last turn failed, which is said once.
+    why: Option<String>,
+}
+
+impl<'a> Poll<'a> {
+    fn of(ctx: &'a Ctx) -> Result<Poll<'a>, String> {
+        let source = Source::of(ctx)?;
+        let subject = ctx.subject(&ctx.config.need("SUBJECT")?)?;
+        let js = ctx.jetstream()?;
+        Ok(Poll {
+            bus: bus::connect(&ctx.nats_url)?,
+            subject,
+            rows_max: ctx.config.whole("ROWS_MAX")? as u32,
+            kept: Kept::of(&js, &ctx.place),
+            js,
+            record: Record::default(),
+            unsure: false,
+            // a run before this one may have left a session
+            locked: lost_until(source.time()),
+            again: false,
+            why: None,
+            source,
+        })
+    }
+
+    /// Connects, and keeps the connection for the first take: what it reached.
+    fn start(&self) -> Result<String, String> {
+        let until = self.source.time().end;
+        let (slot, _) = self.source.slot(true, until)?;
+        let (session, reached, _) = self.source.connect(until)?;
+        pool::give(slot, session);
+        Ok(reached)
+    }
+
+    fn say(&self, why: &str) {
+        eprintln!("[{}] {why}", self.source.ctx.name);
+    }
+
+    /// Why nothing is taken, until something is: a line when it is not what
+    /// was said last.
+    fn waits(&mut self, why: &str) {
+        if self.why.as_deref() != Some(why) {
+            self.say(why);
+            self.source.ctx.host.trouble(&self.source.ctx.name, "take", Some(why));
+            self.why = Some(why.into());
+        }
+    }
+
+    /// One take after the other, until one gives no row or fails.
+    fn turn(&mut self) {
+        let ctx = self.source.ctx;
+        while ctx.alive() {
+            match self.take() {
+                Ok(more) => {
+                    if self.why.take().is_some() {
+                        ctx.host.trouble(&ctx.name, "take", None);
+                        self.say("rows are taken again");
+                    }
+                    if !more {
+                        return;
+                    }
+                }
+                // what the unit's stop cuts is undone, and is no failure
+                Err(_) if !ctx.alive() => return,
+                Err(why) => {
+                    self.waits(&why);
+                    ctx.failed(&self.subject, why);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// One take. True when another one may find more.
+    fn take(&mut self) -> Result<bool, String> {
+        self.learn()?;
+        let (time, began) = (self.source.time(), Instant::now());
+        let (slot, kept) = self.source.slot(false, time.end)?;
+        let (mut session, opened) = {
+            let work = vec![Given { statement: &self.source.statement, values: &[], body: &[], least: 0 }];
+            let asked = Asked { work, reads: false, rows_max: Some(self.rows_max) };
+            transaction::opened(kept, || self.source.session(time.end), &asked, time)?
+        };
+        let (took, down) = match opened {
+            Ok(opened) => (self.publish(&mut session, opened, began, time), false),
+            Err(error) => (Err(error.why), error.kind == client::Kind::Down),
+        };
+        // whatever failed, nothing is taken
+        if took.is_err() && session.connection.undo(time.end) && std::mem::take(&mut self.unsure) {
+            self.undone();
+        }
+        if !session.connection.at_rest() {
+            self.locked = lost_until(time);
+        } else if !down {
+            pool::give(slot, session);
+        }
+        took
+    }
+
+    /// Learns how the last take ended, where nobody has heard it. None begins
+    /// before it has: it holds its rows, a statement that steps over them
+    /// (`skip locked`) would take the next ones, and they would come after
+    /// those under other ids.
+    fn learn(&mut self) -> Result<(), String> {
+        if !self.kept.is_known() {
+            let name = &self.source.ctx.name;
+            let record = self.kept.read(|why| eprintln!("[{name}] {why}"));
+            self.record = record.map_err(|why| format!("what the bus keeps of the last take cannot be read: {why}"))?;
+            self.unsure = true;
+        }
+        let Some(number) = self.record.number.filter(|_| self.unsure) else {
+            self.unsure = false;
+            return Ok(());
+        };
+        let time = self.source.time();
+        let (slot, kept) = self.source.slot(false, time.end)?;
+        let mut session = kept.map_or_else(|| self.source.session(time.end), Ok)?;
+        let waits = format!("the last take, transaction {number}, has not ended on its server: nothing is taken before it has");
+        let ended = loop {
+            let ended = session.connection.how_ended(number, time.end);
+            if !matches!(ended, Ok(Ended::GoesOn)) {
+                break ended;
+            }
+            self.waits(&waits);
+            let again = time.left().is_some_and(|left| u128::from(left) > LOOK.as_millis());
+            if !again || !self.source.ctx.pause(LOOK) {
+                break ended;
+            }
+        };
+        if session.connection.at_rest() {
+            pool::give(slot, session);
+        }
+        match ended.map_err(|error| format!("how the last take ended cannot be asked: {}", error.why))? {
+            Ended::GoesOn => return Err(waits),
+            Ended::Done => {}
+            Ended::Undone => self.undone(),
+            Ended::Unknown(why) => self.say(&format!(
+                "the server cannot say how the last take ended ({why}), and it is taken for done: if it was not, its rows come again under other ids"
+            )),
+        }
+        self.unsure = false;
+        Ok(())
+    }
+
+    /// The last take was undone.
+    fn undone(&mut self) {
+        let gone = self.record.undone();
+        self.let_go(gone);
+    }
+
+    /// The bytes that a record may take on the bus.
+    fn room(&self) -> usize {
+        self.js.max_payload().saturating_sub(BESIDE)
+    }
+
+    fn let_go(&self, gone: usize) {
+        if gone > 0 {
+            self.say(&format!("{gone} rows of takes that were undone are past those whose ids are kept: they may come twice under two ids"));
+        }
+    }
+
+    /// Publishes what the open transaction took, and commits it. After an
+    /// error its caller undoes it, if it is still open.
+    fn publish(&mut self, session: &mut Session, opened: Opened, began: Instant, time: Time) -> Result<bool, String> {
+        let Opened { mut done, number } = opened;
+        let done = done.pop().ok_or("the server has not said what SQL did")?;
+        if done.more {
+            return Err(format!("SQL gives more than {} rows: put a `limit` in it, or raise ROWS_MAX", self.rows_max));
+        }
+        if done.rows.is_empty() {
+            return self.nothing(session, began, time);
+        }
+        if number.is_none() {
+            return Err(format!("SQL gives rows and writes nothing, and they would be published at each take: {FORMS}"));
+        }
+        self.source.fits(&done.columns)?;
+        let mut messages: Vec<Message> = done.rows.into_iter().map(|row| self.source.message(&done.columns, row)).collect();
+        let mut next = self.record.next((now_nanos() / 1_000) as u64, number, messages.iter().map(|message| &message.payload[..]));
+        for (at, row) in next.rows.iter().enumerate() {
+            let message = &mut messages[at];
+            message.envelope.id = Some(row.id(&self.source.ctx.place));
+            let (size, room) = (message.payload.len(), self.js.room(&message.envelope));
+            if size > room {
+                let which = self.which(at, message);
+                return Err(format!("{which} is {size} bytes, and a message of the bus takes {room}: nothing is taken before it is shorter, or out of the table"));
+            }
+        }
+        let again = self.record.same_rows(&next);
+        if again {
+            self.comes_again(session, time)?;
+        }
+        // on the bus before any row of it is
+        let (record, gone) = next.written(self.room())?;
+        self.kept.write(&record).map_err(|why| format!("the bus does not keep what the take is: {why}"))?;
+        self.let_go(gone);
+        (self.record, self.unsure) = (next, true);
+        self.publish_each(&messages, time)?;
+        if let Err(error) = session.connection.commit(time.end) {
+            if !error.left && session.connection.at_rest() {
+                self.unsure = false;
+                self.undone();
+            }
+            return Err(format!("its rows are published, and not committed: {}", error.why));
+        }
+        self.unsure = false;
+        Ok(!again)
+    }
+
+    /// Ends a take that gave no row. It saw all that was in the table, unless
+    /// a session that was lost had some rows locked: nothing is owed any more.
+    fn nothing(&mut self, session: &mut Session, began: Instant, time: Time) -> Result<bool, String> {
+        session.connection.commit(time.end).map_err(|error| error.why)?;
+        // an equal row that comes later is another one
+        self.record.rows.clear();
+        if began >= self.locked && self.record.owes() {
+            let mut settled = self.record.settled();
+            let (record, _) = settled.written(self.room())?;
+            self.kept.write(&record).map_err(|why| format!("the bus does not keep that nothing is left: {why}"))?;
+            self.record = settled;
+        }
+        Ok(false)
+    }
+
+    /// The take gives the rows of the one before, which was committed. An
+    /// error when its statement only reads them, or locks them.
+    fn comes_again(&mut self, session: &mut Session, time: Time) -> Result<(), String> {
+        let wrote = session.connection.ask(WROTE, time.end).map_err(|error| error.why)?;
+        if let [Some(rows), Some(counts)] = &wrote[..] {
+            if rows == "0" && counts == "on" {
+                return Err(format!("SQL gives the rows of the take before again, and writes nothing: {FORMS}"));
+            }
+        }
+        if !std::mem::replace(&mut self.again, true) {
+            self.say("SQL gives the rows of the take before again: they are published once a turn. An `update` has a `where` that leaves out what it has marked");
+        }
+        Ok(())
+    }
+
+    /// Which row of its take a message is, for somebody who looks for it.
+    fn which(&self, at: usize, message: &Message) -> String {
+        let key = self.source.key_field.as_ref().zip(message.envelope.key.as_ref());
+        let key = key.map(|(field, key)| format!(" ({field} {})", envelope::quoted(key, 200)));
+        format!("row {} of the take{}", at + 1, key.unwrap_or_default())
+    }
+
+    /// Publishes the rows in their order. An error when the bus has not said,
+    /// in the time of the take, that it has every one of them.
+    fn publish_each(&self, messages: &[Message], time: Time) -> Result<(), String> {
+        for (turn, messages) in messages.chunks(AT_ONCE).enumerate() {
+            if !self.source.ctx.alive() {
+                return Err("the unit is to stop".into());
+            }
+            let left = time.left().ok_or("the bus does not take its rows within TIMEOUT_MS")?;
+            let which = |at: usize| self.which(turn * AT_ONCE + at, &messages[at]);
+            let mut batch = self.bus.batch_of_a_source();
+            batch.wait_at_most(Duration::from_millis(left));
+            let (start, mut hops) = (now_nanos(), Vec::with_capacity(messages.len()));
+            for (at, message) in messages.iter().enumerate() {
+                let hop = trace::Hop::begin(None);
+                let held = batch.publish_with(&self.subject, message.payload.clone(), &hop.context(), &message.envelope);
+                held.map_err(|why| format!("{} cannot be published: {why}", which(at)))?;
+                hops.push(hop);
+            }
+            let answered = batch.confirm_answered().map_err(|why| format!("the bus has not confirmed its rows: {why}"))?;
+            let mut refused = answered.refused.into_iter().map(|refused| (refused.index, refused.error)).collect::<Vec<_>>();
+            refused.sort_unstable();
+            for (at, (message, hop)) in messages.iter().zip(&hops).enumerate() {
+                if refused.iter().all(|(refused, _)| *refused != at) {
+                    self.hop(message, hop, start);
+                }
+            }
+            if let Some((at, why)) = refused.first() {
+                return Err(format!("{} is refused by the bus, and the take is undone: {why}", which(*at)));
+            }
+        }
+        Ok(())
+    }
+
+    /// The hop of a row that the bus has, whatever becomes of its take.
+    fn hop(&self, message: &Message, hop: &trace::Hop, start: u128) {
+        let (ctx, id) = (self.source.ctx, message.envelope.id.as_deref().unwrap_or_default());
+        let span = ctx.host.wants(hop.sampled, false).then(|| {
+            Span::hop(hop, Kind::Producer, &ctx.name, start).messaging("send", &self.subject).attr("messaging.message.id", id)
+        });
+        ctx.host.hop(HopEvent {
+            unit: &ctx.name,
+            subject: &self.subject,
+            trace: Some(hop),
+            emits: vec![self.subject.clone()],
+            preview: trace_preview(&message.payload),
+            summary: message.said.clone(),
+            span,
+            input: Some(&message.payload),
+            envelope: Some(&message.envelope),
+            not_sent: message.not_sent.clone(),
+            ..HopEvent::default()
+        });
+    }
+}
+
+/// When a session that is lost now has ended, at the latest. Its server ends a
+/// statement that lasts for the time of a take, and then a transaction that
+/// hears nothing for as long.
+fn lost_until(time: Time) -> Instant {
+    Instant::now() + 2 * time.whole
+}
+
+#[cfg(test)]
+mod tests;

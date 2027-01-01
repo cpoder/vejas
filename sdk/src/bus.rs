@@ -1119,6 +1119,12 @@ impl Batch {
         self.hold(subject, headers, payload)
     }
 
+    /// Waits for each group of answers no longer than `wait`, for a source
+    /// that holds something open meanwhile.
+    pub fn wait_at_most(&mut self, wait: Duration) {
+        self.wait = self.wait.min(wait);
+    }
+
     /// How many publishes are held: the mark to give [`Batch::rollback`].
     pub fn held(&self) -> usize {
         self.held.len()

@@ -34,6 +34,7 @@ use mqtt::{MqttIn, MqttOut};
 use oauth_poll::OAuthPoll;
 use slack_out::SlackOut;
 use sql::out::SqlOut;
+use sql::poll::SqlPoll;
 use timer::Timer;
 
 /// The compiled-in driver catalog. New drivers are added here (and, later,
@@ -55,6 +56,7 @@ pub fn driver_for(name: &str) -> Option<Box<dyn Driver>> {
         "kafka-in" => Some(Box::new(KafkaIn)),
         "kafka-out" => Some(Box::new(KafkaOut)),
         "sql-out" => Some(Box::new(SqlOut)),
+        "sql-poll" => Some(Box::new(SqlPoll)),
         #[cfg(test)]
         "late" => Some(Box::new(super::places::tests::Late { alone: true })),
         #[cfg(test)]
@@ -72,7 +74,7 @@ pub fn catalog() -> Vec<(&'static str, &'static str, String)> {
     let mut drivers: Vec<_> = [
         "http-in", "timer", "http-poll", "oauth-poll", "slack-out", "http-out",
         "exec-source", "exec-sink", "exec-stream-source", "exec-rpc",
-        "mqtt-in", "mqtt-out", "kafka-in", "kafka-out", "sql-out",
+        "mqtt-in", "mqtt-out", "kafka-in", "kafka-out", "sql-out", "sql-poll",
     ]
     .iter()
     .filter_map(|n| driver_for(n).map(|d| (*n, d.kind(), about(d.about(), d.settings()))))

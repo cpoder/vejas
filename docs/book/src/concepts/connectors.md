@@ -748,3 +748,22 @@ Neither asks for a signature.
 | `ATTEMPTS` | a whole number, 1 to 1000000 | `3` | the tries in hand, the first one included, before the unit says that it holds |
 | `DELAY_MS` | a whole number, 1 to 86400000 | `1000` | the wait between two tries in hand, and before the first probe |
 | `PROBE_MAX_MS` | a whole number, 1 to 86400000 | `60000` | the longest wait between two probes (an hour at most is waited) |
+
+### `sql-poll`
+
+| Setting | Value | Unless set | What it does |
+|---|---|---|---|
+| `URL` | a text | needed | the database: postgres://host:port/database |
+| `USERNAME` | a text | needed | the role that logs in |
+| `PASSWORD` | a text |  | its password, given with secret() |
+| `TLS` | true or false | `true` | false: everything goes in clear, for a server on this machine or a private network |
+| `SQL` | a text | needed | the statement that takes rows and gives them: delete ... returning, or update ... returning of those that a mark says are to be sent |
+| `SUBJECT` | a text | needed | where each row is published |
+| `INTERVAL_SECS` | a whole number, 1 to 31536000 | `60` | the seconds between two turns; a turn takes until nothing is left |
+| `KEY_FIELD` | a text |  | a column that gives the key of the messages |
+| `TIME_FIELD` | a text |  | a column that gives their time |
+| `ROWS_MAX` | a whole number, 1 to 10000 | `1000` | the most rows that one take may give |
+| `TIMEOUT_MS` | a whole number, 1 to 86400000 | `10000` | how long a take lasts at most, with its publishing |
+| `CA` | a text |  | a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset |
+| `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
+| `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
