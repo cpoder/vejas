@@ -296,6 +296,18 @@ counts vx.partner.file $((ALL + 1)) && ok "each is one message" || ko "$(count v
 wrong=0; for n in $(seq -w 1 $ALL); do [ "$(cat "$B/in/done/f-$n" 2>/dev/null)" = "file $n" ] || wrong=$((wrong + 1)); done
 [ $wrong = 0 ] && [ -z "$(ls "$B/in" -A | grep -v '^done$' || true)" ] && ok "each is whole, and nothing else is there" || ko "$wrong are wrong; in the folder: $(ls -A "$B/in")"
 
+# the programs of a login: ssh, and the one that waits, whose input is a file
+# without a name
+left(){
+  local at
+  for at in $(grep -lxE 'ssh|sleep' /proc/[0-9]*/comm 2>/dev/null); do
+    at=${at%/comm}
+    case "$(readlink "$at/fd/0" 2>/dev/null)" in /memfd:*) tr '\0' ' ' < "$at/cmdline" ;; esac
+    tr '\0' ' ' < "$at/cmdline" 2>/dev/null | grep -E "^ssh -F none .* -p ($PP|$KP|$NOWHERE) " || true
+  done
+}
+none_left(){ [ -z "$(left)" ]; }
+
 echo "── a server that is away"
 docker kill vejas-sftp-trixie > /dev/null
 for n in 1 2 3; do pub vx.partner.out "{\"name\": \"held-$n\", \"body\": \"$n\"}"; done
@@ -308,6 +320,14 @@ printed 'the server gives no answer within 30s'; printed 'Connection timed out d
 docker kill -s STOP vejas-sftp-bookworm > /dev/null
 silent(){ logged 'cannot be read: the server gives no answer within 6s' || logged 'cannot be read: Connection timed out during banner exchange'; }
 wait_for 60 silent && ok "a server that is silent is left" || ko "nothing is said of a silent server"
+# a runtime that is killed cannot end the program that waits: its time does
+waits(){ left | matches '^sleep '; }
+idle(){ ! waits; }
+# at the beginning of a login, which takes two seconds here
+wait_for 20 idle && wait_for 20 waits || true
+kill -9 "$RT"; wait "$RT" 2>/dev/null || true
+waits && ok "the runtime is killed in the middle of a login" || ko "no login was under way"
+start
 cp "$S/orders.csv" "$B/in/last.csv"
 docker kill -s CONT vejas-sftp-bookworm > /dev/null
 wait_for 60 there "$B/in/done/last.csv" && ok "the next turn goes on" || ko "the file that came meanwhile is not taken"
@@ -318,17 +338,6 @@ letter(){ curl -s -m 5 $H/dlq | matches -F '../slip.txt'; }
 wait_for 20 letter && ok "a message that is no file is a dead letter" || ko "no dead letter: $(curl -s -m 5 $H/dlq | cut -c1-300)"
 stop
 kill "$NP"; wait "$NP" 2>/dev/null || true; NP=""
-# a runtime that is killed cannot end the program that waits: its time does
-left(){
-  local at
-  for at in $(grep -lxE 'ssh|sleep' /proc/[0-9]*/comm 2>/dev/null); do
-    at=${at%/comm}
-    # what it has as its input is a file without a name
-    case "$(readlink "$at/fd/0" 2>/dev/null)" in /memfd:*) tr '\0' ' ' < "$at/cmdline" ;; esac
-    tr '\0' ' ' < "$at/cmdline" 2>/dev/null | grep -E "^ssh -F none .* -p ($PP|$KP|$NOWHERE) " || true
-  done
-}
-none_left(){ [ -z "$(left)" ]; }
 wait_for 20 none_left && ok "no program of a login is left" || ko "left: $(left)"
 # all that the bus keeps is in its files: the messages, the trace record, the
 # dead letters
