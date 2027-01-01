@@ -111,9 +111,9 @@ pub fn bound_as(oid: u32, value: &Value, name: &str) -> Result<Option<String>, S
             let bytes = bytes.ok_or_else(|| format!("{{{name}}} is no base64: a bytea takes the base64 of its bytes"))?;
             bytes.iter().fold(String::from("\\x"), |hex, byte| hex + &format!("{byte:02x}"))
         }
-        (_, Value::String(text)) if oid == TIMESTAMP && offset(text) => {
+        (_, Value::String(text)) if oid == TIMESTAMP && zoned(text) => {
             return Err(format!(
-                "{{{name}}} has an offset from UTC, which a timestamp would drop: write {{{name}}}::timestamptz, \
+                "{{{name}}} has an offset or a zone, which a timestamp would drop: write {{{name}}}::timestamptz, \
                  or give the time without it"
             ));
         }
@@ -141,12 +141,18 @@ fn written(oid: u32, n: &Number) -> String {
     }
 }
 
-/// Whether the text of a time says an offset from UTC that is not zero:
-/// `10:00:00+02:00`, `10:00-05`.
-fn offset(text: &str) -> bool {
+/// Whether the text of a time says a zone that is not UTC: `+02:00`, `-05`,
+/// `CET`, `Europe/Paris`. Postgres drops it from a timestamp without a word.
+fn zoned(text: &str) -> bool {
     let Some((_, time)) = text.split_once(':') else { return false };
-    let Some(sign) = time.rfind(['+', '-']) else { return false };
-    time[sign + 1..].bytes().take_while(|c| c.is_ascii_digit() || *c == b':').any(|c| matches!(c, b'1'..=b'9'))
+    let offset = time.rfind(['+', '-']).is_some_and(|sign| {
+        time[sign + 1..].bytes().take_while(|c| c.is_ascii_digit() || *c == b':').any(|c| matches!(c, b'1'..=b'9'))
+    });
+    let named = time.split(|c: char| !c.is_alphabetic()).any(|word| {
+        let word = word.to_ascii_lowercase();
+        !matches!(word.as_str(), "" | "t" | "z" | "ut" | "utc" | "gmt" | "am" | "pm" | "ad" | "bc")
+    });
+    offset || named
 }
 
 /// A list as an array's text, each element quoted.
@@ -160,7 +166,7 @@ fn array(of: u32, items: &[Value], name: &str, depth: usize) -> Result<String, S
             Value::Null => out.push_str("NULL"),
             // in an array of json, a list is an element and no dimension
             Value::Array(inner) if !matches!(of, JSON | JSONB) => {
-                // Postgres 16 reads `{{},{}}` as the empty array
+                // Postgres 17 reads `{{},{}}` as the empty array
                 if inner.is_empty() {
                     return Err(format!("{{{name}}} has an empty list in a list, which an array cannot keep"));
                 }
@@ -200,7 +206,8 @@ pub fn read(oid: u32, text: Option<&str>) -> Value {
             "f" => Value::Bool(false),
             _ => as_text(),
         },
-        INT2 | INT4 | INT8 | FLOAT4 | FLOAT8 | NUMERIC => number(text),
+        INT2 | INT4 | INT8 | NUMERIC => number(text),
+        FLOAT4 | FLOAT8 => float(text),
         JSON | JSONB => document(text),
         TIMESTAMPTZ => instant(text, true).map_or_else(as_text, Value::String),
         TIMESTAMP => instant(text, false).map_or_else(as_text, Value::String),
@@ -250,6 +257,16 @@ fn exact(text: &str) -> Option<Number> {
 
 fn number(text: &str) -> Value {
     exact(text).map_or_else(|| Value::String(text.into()), Value::Number)
+}
+
+/// A float column holds a float, and so does a flow: any text of a finite one
+/// is a number. Postgres writes 1e23 as `9.999999999999999e+22`, the same
+/// float.
+fn float(text: &str) -> Value {
+    match text.parse::<f64>() {
+        Ok(f) if f.is_finite() => num(f),
+        _ => Value::String(text.into()),
+    }
 }
 
 /// The value a JSON text writes, each of its numbers by the rule of numbers.

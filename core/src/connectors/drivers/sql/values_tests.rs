@@ -30,6 +30,8 @@ fn a_value_is_written_as_its_parameter_reads_it() {
         (1114, json!("2027-01-01T10:00:00Z"), "2027-01-01T10:00:00Z"),
         (1114, json!("2027-01-01 10:00:00+00:00"), "2027-01-01 10:00:00+00:00"),
         (1114, json!("2027-01-01T10:00:00.5-00"), "2027-01-01T10:00:00.5-00"),
+        (1114, json!("2027-01-01 10:00:00 pm UTC"), "2027-01-01 10:00:00 pm UTC"),
+        (1114, json!("0044-03-15 12:00:00 BC"), "0044-03-15 12:00:00 BC"),
         (1184, json!("2027-01-01T10:00:00+02:00"), "2027-01-01T10:00:00+02:00"),
         (1082, json!("2027-01-01"), "2027-01-01"),
         (1009, json!([]), "{}"),
@@ -52,8 +54,8 @@ fn a_value_is_written_as_its_parameter_reads_it() {
 #[test]
 fn what_cannot_be_written_is_refused_without_its_value() {
     let base64 = "{value} is no base64: a bytea takes the base64 of its bytes";
-    let offset = "{value} has an offset from UTC, which a timestamp would drop: write {value}::timestamptz, or give \
-                  the time without it";
+    let offset = "{value} has an offset or a zone, which a timestamp would drop: write {value}::timestamptz, or \
+                  give the time without it";
     let empty = "{value} has an empty list in a list, which an array cannot keep";
     let text = |what: &str| format!("{{value}} is {what}: the statement takes text there: write {{value}}::jsonb");
     for (oid, value, why) in [
@@ -72,6 +74,8 @@ fn what_cannot_be_written_is_refused_without_its_value() {
         (1114, json!("2027-01-01 10:00:00.25-05"), offset.into()),
         (1114, json!("2027-01-01 10:00:00+00:30"), offset.into()),
         (1115, json!(["2027-01-01T10:00:00+01:00"]), offset.into()),
+        (1114, json!("2027-01-01 10:00:00 CET"), offset.into()),
+        (1114, json!("2027-01-01 10:00:00 Europe/Paris"), offset.into()),
         (1007, json!([[]]), empty.into()),
         (1007, json!([[1], []]), empty.into()),
         (
@@ -111,7 +115,27 @@ fn a_number_is_a_number_when_written_back_it_is_the_same() {
         ("Infinity", json!("Infinity")),
         ("-Infinity", json!("-Infinity")),
     ] {
-        for oid in [20, 701, 1700] {
+        for oid in [20, 1700] {
+            assert_eq!(read(oid, Some(text)), value, "{oid} {text}");
+        }
+    }
+}
+
+#[test]
+fn a_float_column_is_a_number_when_it_is_finite() {
+    for (text, value) in [
+        ("12.5", json!(12.5)),
+        ("-0", json!(0)),
+        ("100000", json!(100000)),
+        ("1e+16", json!(1e16)),
+        // Postgres's own writing of 1e23, the same float
+        ("9.999999999999999e+22", json!(1e23)),
+        ("5e-324", json!(5e-324)),
+        ("NaN", json!("NaN")),
+        ("Infinity", json!("Infinity")),
+        ("-Infinity", json!("-Infinity")),
+    ] {
+        for oid in [700, 701] {
             assert_eq!(read(oid, Some(text)), value, "{oid} {text}");
         }
     }
@@ -187,4 +211,26 @@ fn a_type_has_a_name_and_two_columns_have_two() {
     assert_eq!(columns::<&str>(&[]), Ok(()));
     let two = "two columns are named \"id\": name one with `as`";
     assert_eq!(columns(&["id", "n", "id"]), Err(two.into()));
+}
+
+/// What Postgres 16 and 17 write for many values of each type, and what they
+/// read back: `{oid, text, value}` is a column, `{oid, value, bound}` a
+/// parameter. The values were compared with the server's own `to_json` and
+/// `encode`, and each bound text sent back to it.
+#[test]
+fn the_cases_kept_from_a_server() {
+    let mut count = 0;
+    for line in include_str!("cases.jsonl").lines() {
+        let case: Value = serde_json::from_str(line).unwrap();
+        let oid = case["oid"].as_u64().unwrap() as u32;
+        match case.get("text") {
+            Some(text) => assert_eq!(read(oid, text.as_str()), case["value"], "{line}"),
+            None => {
+                let bound = bound(oid, &case["value"]);
+                assert_eq!(bound, Ok(case["bound"].as_str().map(str::to_string)), "{line}");
+            }
+        }
+        count += 1;
+    }
+    assert!(count > 300, "{count}");
 }
