@@ -59,7 +59,7 @@ impl Holding<'_> {
     fn run(&mut self) -> Rerun {
         // Held on a refused credential: the declarations read their secrets
         // again, as between two messages.
-        if matches!(self.last.status, Some(401 | 407)) {
+        if self.last.refuses_the_credential() {
             self.engine.refresh(SERVICES_FRESH);
         }
         let busy = self.hand.busy();

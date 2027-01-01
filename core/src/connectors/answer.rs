@@ -159,6 +159,12 @@ impl Failure {
         self.retry && self.hold.is_some()
     }
 
+    /// Whether the system refused the credential: the value kept in the secret
+    /// store may have been changed since it was read.
+    pub fn refuses_the_credential(&self) -> bool {
+        matches!(self.status, Some(401 | 407)) || self.code.as_deref().is_some_and(sql::refuses_the_login)
+    }
+
     /// What the flow holds its message for, after a run that failed with
     /// `why`. None: it does not hold on this failure.
     pub fn down(&self, why: &str) -> Option<Down> {

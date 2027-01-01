@@ -1,10 +1,11 @@
-//! SCRAM-SHA-256 as Postgres speaks it (RFC 5802 and 7677), on `ring`: no
-//! channel binding, and the password as it is written, in UTF-8.
+//! SCRAM-SHA-256 as Postgres speaks it (RFC 5802 and 7677), on `ring`, with no
+//! channel binding.
 
 use std::num::NonZeroU32;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
+use icu_normalizer::ComposingNormalizerBorrowed;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::{digest, hmac, pbkdf2};
 
@@ -31,7 +32,7 @@ impl Scram {
     }
 
     fn with_nonce(user: &str, password: &str, nonce: String) -> Scram {
-        Scram { password: password.as_bytes().to_vec(), first_bare: format!("n={user},r={nonce}"), nonce, expect: None }
+        Scram { password: prepared(password), first_bare: format!("n={user},r={nonce}"), nonce, expect: None }
     }
 
     /// The client-first message: no channel binding (`n`), no authzid.
@@ -91,9 +92,70 @@ impl Scram {
     }
 }
 
+/// A password as Postgres hashes it: prepared by SASLprep (RFC 4013), which
+/// writes `²` as `2`, or as it is written when it holds what that refuses.
+///
+/// Two of the refusals take long tables and are left out: a character that
+/// Unicode 3.2 did not have, and letters read from the right among others. They
+/// would matter in a password that also holds a character to rewrite.
+fn prepared(password: &str) -> Vec<u8> {
+    if password.is_ascii() {
+        return password.into();
+    }
+    let mapped: String = password
+        .chars()
+        .filter_map(|c| match u32::from(c) {
+            // the spaces
+            0xa0 | 0x1680 | 0x2000..=0x200b | 0x202f | 0x205f | 0x3000 => Some(' '),
+            // what shows nothing
+            0xad | 0x34f | 0x1806 | 0x180b..=0x180d | 0x200c | 0x200d | 0x2060 | 0xfe00..=0xfe0f | 0xfeff => None,
+            _ => Some(c),
+        })
+        .collect();
+    if mapped.is_empty() || mapped.chars().any(prohibited) {
+        return password.into();
+    }
+    ComposingNormalizerBorrowed::new_nfkc().normalize(&mapped).into_owned().into_bytes()
+}
+
+/// The tables C.2 to C.9 of RFC 3454: controls, private use, no characters,
+/// and what changes how a text is shown.
+fn prohibited(c: char) -> bool {
+    let c = u32::from(c);
+    c & 0xfffe == 0xfffe
+        || matches!(
+            c,
+            0..=0x1f | 0x7f..=0x9f | 0x340 | 0x341 | 0x6dd | 0x70f | 0x180e | 0x200e | 0x200f | 0x2028..=0x202e
+                | 0x2061..=0x2063 | 0x206a..=0x206f | 0x2ff0..=0x2ffb | 0xe000..=0xf8ff | 0xfdd0..=0xfdef
+                | 0xfff9..=0xffff | 0x1d173..=0x1d17a | 0xe0001 | 0xe0020..=0xe007f | 0xf0000..
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_password_is_prepared_as_postgres_does() {
+        let text = |c: u32| char::from_u32(c).unwrap();
+        for (password, as_hashed) in [
+            ("plain \t~".to_string(), "plain \t~".to_string()),
+            ("pass².µ".into(), format!("pass2.{}", text(0x3bc))),
+            // one character, or a letter and its accent
+            ("é".into(), "é".into()),
+            (format!("e{}", text(0x301)), "é".into()),
+            (format!("a{}b{}c", text(0xa0), text(0x200b)), "a b c".into()),
+            (format!("a{}b{}c", text(0xad), text(0xfeff)), "abc".into()),
+            ("漢字 🙂".into(), "漢字 🙂".into()),
+            // as it is written: nothing would be left, or a control
+            (text(0xad).into(), text(0xad).into()),
+            ("²\u{7}".into(), "²\u{7}".into()),
+            (format!("²{}", text(0xe000)), format!("²{}", text(0xe000))),
+            (format!("²{}", text(0x1fffe)), format!("²{}", text(0x1fffe))),
+        ] {
+            assert_eq!(String::from_utf8(prepared(&password)).unwrap(), as_hashed, "{password:?}");
+        }
+    }
 
     const NONCE: &str = "rOprNGfwEbeRWgbNEkqO";
     const FIRST: &str =

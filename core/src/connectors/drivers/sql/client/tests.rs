@@ -20,13 +20,13 @@ use super::*;
 use crate::connectors::trust::testing::{certificates, ROOT, SERVER};
 
 // what a Postgres 17 answered
-const DESCRIBED: &[u8] = b"1\x00\x00\x00\x04t\x00\x00\x00\x0a\x00\x01\x00\x00\x00\x17T\x00\x00\x00/\x00\x02id\x00\x00\x00@7\x00\x01\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00v\x00\x00\x00@7\x00\x02\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x00Z\x00\x00\x00\x05I";
-const WRITTEN: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0aBEGIN\x001\x00\x00\x00\x042\x00\x00\x00\x04D\x00\x00\x00\x0c\x00\x01\x00\x00\x00\x025sC\x00\x00\x00\x0dSELECT 1\x001\x00\x00\x00\x042\x00\x00\x00\x04n\x00\x00\x00\x04C\x00\x00\x00\x0fINSERT 0 1\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0bCOMMIT\x00Z\x00\x00\x00\x05I";
-const RETURNED: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0aBEGIN\x001\x00\x00\x00\x042\x00\x00\x00\x04D\x00\x00\x00\x0c\x00\x01\x00\x00\x00\x025sC\x00\x00\x00\x0dSELECT 1\x001\x00\x00\x00\x042\x00\x00\x00\x04T\x00\x00\x00/\x00\x02id\x00\x00\x00@7\x00\x01\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00v\x00\x00\x00@7\x00\x02\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x00D\x00\x00\x00\x0f\x00\x02\x00\x00\x00\x012\xff\xff\xff\xffC\x00\x00\x00\x0fINSERT 0 1\x00Z\x00\x00\x00\x05T";
+const DESCRIBED: &[u8] = b"1\x00\x00\x00\x04t\x00\x00\x00\x0a\x00\x01\x00\x00\x00\x17T\x00\x00\x00/\x00\x02id\x00\x00\x00Xl\x00\x01\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00v\x00\x00\x00Xl\x00\x02\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x00Z\x00\x00\x00\x05I";
+const WRITTEN: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0aBEGIN\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x04t\x00\x00\x00\x06\x00\x00n\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0fINSERT 0 1\x00Z\x00\x00\x00\x05T";
+const RETURNED: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0aBEGIN\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x04t\x00\x00\x00\x06\x00\x00T\x00\x00\x00/\x00\x02id\x00\x00\x00Xl\x00\x01\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00v\x00\x00\x00Xl\x00\x02\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x002\x00\x00\x00\x04D\x00\x00\x00\x0f\x00\x02\x00\x00\x00\x012\xff\xff\xff\xffC\x00\x00\x00\x0fINSERT 0 1\x00Z\x00\x00\x00\x05T";
 const COMMITTED: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0bCOMMIT\x00Z\x00\x00\x00\x05I";
-const TWICE: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0aBEGIN\x001\x00\x00\x00\x042\x00\x00\x00\x04D\x00\x00\x00\x0c\x00\x01\x00\x00\x00\x025sC\x00\x00\x00\x0dSELECT 1\x001\x00\x00\x00\x042\x00\x00\x00\x04n\x00\x00\x00\x04E\x00\x00\x00\xabSERROR\x00VERROR\x00C23505\x00Mduplicate key value violates unique constraint \x22t_pkey\x22\x00DKey (id)=(1) already exists.\x00srec_sqlcl\x00tt\x00nt_pkey\x00Fnbtinsert.c\x00L666\x00R_bt_check_unique\x00\x00Z\x00\x00\x00\x05E";
+const TWICE: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0aBEGIN\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x04t\x00\x00\x00\x06\x00\x00n\x00\x00\x00\x042\x00\x00\x00\x04E\x00\x00\x00\xabSERROR\x00VERROR\x00C23505\x00Mduplicate key value violates unique constraint \x22t_pkey\x22\x00DKey (id)=(1) already exists.\x00srec_sqlcl\x00tt\x00nt_pkey\x00Fnbtinsert.c\x00L666\x00R_bt_check_unique\x00\x00Z\x00\x00\x00\x05E";
 const ROLLED_BACK: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0dROLLBACK\x00Z\x00\x00\x00\x05I";
-const READ: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0aBEGIN\x001\x00\x00\x00\x042\x00\x00\x00\x04D\x00\x00\x00\x0c\x00\x01\x00\x00\x00\x025sC\x00\x00\x00\x0dSELECT 1\x001\x00\x00\x00\x042\x00\x00\x00\x04T\x00\x00\x00\x1a\x00\x01g\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00D\x00\x00\x00\x0b\x00\x01\x00\x00\x00\x011D\x00\x00\x00\x0b\x00\x01\x00\x00\x00\x012D\x00\x00\x00\x0b\x00\x01\x00\x00\x00\x013s\x00\x00\x00\x041\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0bCOMMIT\x00Z\x00\x00\x00\x05I";
+const READ: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0aBEGIN\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0dSELECT 0\x001\x00\x00\x00\x04t\x00\x00\x00\x06\x00\x00T\x00\x00\x00\x1a\x00\x01g\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x002\x00\x00\x00\x04D\x00\x00\x00\x0b\x00\x01\x00\x00\x00\x011D\x00\x00\x00\x0b\x00\x01\x00\x00\x00\x012D\x00\x00\x00\x0b\x00\x01\x00\x00\x00\x013s\x00\x00\x00\x041\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0bCOMMIT\x00Z\x00\x00\x00\x05I";
 
 const READY: &[u8] = b"Z\x00\x00\x00\x05I";
 const PASSWORD: &str = "play-only";
@@ -115,6 +115,14 @@ impl Peer {
         self.startup();
         self.say(&welcome());
     }
+
+    /// Answers a write, then its commit.
+    fn writes(&mut self) {
+        self.batch();
+        self.say(WRITTEN);
+        self.batch();
+        self.say(COMMITTED);
+    }
 }
 
 /// The port of a server that gives its one connection to `script`, and what the
@@ -158,16 +166,27 @@ fn refused_to_open(place: &Place) -> Error {
     }
 }
 
-fn work(text: &str, gives_rows: bool, rows_max: u32) -> Work {
-    Work { text: text.into(), parameters: vec![], values: vec![], gives_rows, rows_max }
+/// A statement with no parameter, described as what it gives.
+fn work(text: &str, gives: &[(&str, u32)], rows_max: u32) -> Work {
+    let columns = gives.iter().map(|(name, oid)| Column { name: name.to_string(), oid: *oid }).collect();
+    Work { text: text.into(), isolates: false, described: Described { parameters: vec![], columns }, values: vec![], rows_max }
 }
 
 fn insert() -> [Work; 1] {
-    [work("insert into rec_sqlcl.t values (1, 'a')", false, 10)]
+    [work("insert into rec_sqlcl.t values (1, 'a')", &[], 10)]
 }
 
 fn returning(rows_max: u32) -> [Work; 1] {
-    [work("insert into rec_sqlcl.t values (2, null) returning id, v", true, rows_max)]
+    [work("insert into rec_sqlcl.t values (2, null) returning id, v", &[("id", 23), ("v", 25)], rows_max)]
+}
+
+fn numbers(rows_max: u32) -> [Work; 1] {
+    [work("select g from generate_series(1, 5) g", &[("g", 23)], rows_max)]
+}
+
+/// A transaction whose statements are still what was described.
+fn run(connection: &mut Connection, reads: bool, work: &[Work], until: Instant) -> Result<Vec<Done>, Error> {
+    connection.transaction(reads, 5000, work, until).map(|done| done.expect("what was described"))
 }
 
 /// The server's side of SCRAM-SHA-256, with its signature made wrong by `wrong`.
@@ -299,26 +318,27 @@ fn a_server_that_is_not_there_is_said_with_where() {
 }
 
 #[test]
-fn a_write_takes_one_round_trip() {
+fn a_write_commits_by_itself_once_its_answer_is_read() {
     let (port, heard) = serve(|mut peer| {
         peer.trusts();
-        let batch = peer.batch();
+        let first = peer.batch();
         peer.say(WRITTEN);
-        batch
+        let second = peer.batch();
+        peer.say(COMMITTED);
+        (first, second)
     });
     let mut connection = Connection::open(&place(port), soon()).unwrap();
-    let done = connection.transaction(false, 5000, &insert(), soon()).unwrap();
+    let done = run(&mut connection, false, &insert(), soon()).unwrap();
     assert_eq!(done, [Done { columns: vec![], rows: vec![], count: 1, more: false }]);
-    let (kinds, texts) = heard.recv().unwrap();
-    assert_eq!(kinds, "PBEPBEPBDEPBES");
-    assert_eq!(texts[0], "begin");
-    assert_eq!(texts[1], "select set_config('statement_timeout', $1, true), set_config('extra_float_digits', '1', true)");
-    assert_eq!(texts[3], "commit");
+    let (first, second) = heard.recv().unwrap();
+    assert_eq!(first.0, "PBEPBEPBEPDBES");
+    assert_eq!(first.1, ["begin", "set local statement_timeout = 5000", "set local extra_float_digits = 1", "insert into rec_sqlcl.t values (1, 'a')"]);
+    assert_eq!(second, ("PBES".to_string(), vec!["commit".to_string()]));
 }
 
 /// A write that gives rows, against a server that answers its first round trip
 /// with `first` and its second with `second`.
-fn held(rows_max: u32, first: Vec<u8>, second: Vec<u8>) -> (Result<Vec<Done>, Error>, Vec<String>, bool) {
+fn held(rows_max: u32, first: Vec<u8>, second: Vec<u8>) -> (Result<Option<Vec<Done>>, Error>, Vec<String>, bool) {
     let (port, heard) = serve(move |mut peer| {
         peer.trusts();
         let mut texts = peer.batch().1;
@@ -328,6 +348,7 @@ fn held(rows_max: u32, first: Vec<u8>, second: Vec<u8>) -> (Result<Vec<Done>, Er
         texts.push("|".into());
         texts.extend(second_batch.1);
         peer.say(&second);
+        peer.until_gone();
         texts
     });
     let mut connection = Connection::open(&place(port), soon()).unwrap();
@@ -340,7 +361,7 @@ fn held(rows_max: u32, first: Vec<u8>, second: Vec<u8>) -> (Result<Vec<Done>, Er
 #[test]
 fn a_write_that_gives_rows_commits_once_they_are_read() {
     let (done, texts, _) = held(10, RETURNED.to_vec(), COMMITTED.to_vec());
-    let done = done.unwrap();
+    let done = done.unwrap().unwrap();
     assert_eq!(done[0].columns, [Column { name: "id".into(), oid: 23 }, Column { name: "v".into(), oid: 25 }]);
     assert_eq!(done[0].rows, [vec![Some("2".into()), None]]);
     assert_eq!((done[0].count, done[0].more), (1, false));
@@ -351,7 +372,7 @@ fn a_write_that_gives_rows_commits_once_they_are_read() {
 #[test]
 fn a_write_that_gives_too_many_rows_is_rolled_back() {
     let (done, texts, _) = held(0, RETURNED.to_vec(), ROLLED_BACK.to_vec());
-    let done = done.unwrap();
+    let done = done.unwrap().unwrap();
     assert!(done[0].more && done[0].rows.is_empty());
     assert_eq!(texts[texts.len() - 2..], ["|", "rollback"]);
     assert!(!texts.contains(&"commit".to_string()));
@@ -380,24 +401,23 @@ fn a_statement_that_ends_the_transaction_is_not_passed_off_as_done() {
         peer.until_gone();
     });
     let mut connection = Connection::open(&place(port), soon()).unwrap();
-    let error = connection.transaction(false, 5000, &returning(10), soon()).unwrap_err();
+    let error = run(&mut connection, false, &returning(10), soon()).unwrap_err();
     assert!(error.why.contains("ended the transaction"), "{error}");
     assert!(error.left && !connection.at_rest());
 }
 
 #[test]
 fn a_commit_that_rolls_back_is_an_error() {
-    let mut answer = messages(WRITTEN);
-    let at = answer.len() - 2;
-    answer[at] = msg(b'C', b"ROLLBACK\0");
     let (port, _) = serve(move |mut peer| {
         peer.trusts();
         peer.batch();
-        peer.say(&answer.concat());
+        peer.say(WRITTEN);
+        peer.batch();
+        peer.say(ROLLED_BACK);
         peer.until_gone();
     });
     let mut connection = Connection::open(&place(port), soon()).unwrap();
-    let error = connection.transaction(false, 5000, &insert(), soon()).unwrap_err();
+    let error = run(&mut connection, false, &insert(), soon()).unwrap_err();
     assert_eq!((error.kind, error.left), (Kind::Fixed, false), "{error}");
 }
 
@@ -411,13 +431,14 @@ fn a_read_gives_the_rows_it_may_and_says_that_there_are_more() {
         batch
     });
     let mut connection = Connection::open(&place(port), soon()).unwrap();
-    let work = [work("select g from generate_series(1, 5) g", true, 2)];
-    let done = connection.transaction(true, 5000, &work, soon()).unwrap();
+    let done = run(&mut connection, true, &numbers(2), soon()).unwrap();
     assert_eq!(done[0].rows, [vec![Some("1".into())], vec![Some("2".into())]]);
     assert!(done[0].more && connection.at_rest());
     drop(connection);
     let (kinds, texts) = heard.recv().unwrap();
-    assert_eq!((kinds.as_str(), texts[0].as_str()), ("PBEPBEPBDEPBES", "begin read only"));
+    assert_eq!((kinds.as_str(), texts[0].as_str()), ("PBEPBEPBEPBEPDBEPBES", "begin read only"));
+    // the query after which nothing makes it write
+    assert_eq!(texts[3..], ["select where false", "select g from generate_series(1, 5) g", "commit"]);
 }
 
 #[test]
@@ -432,31 +453,92 @@ fn an_answer_of_more_bytes_than_allowed_is_refused_and_nothing_is_written() {
         });
         let mut connection = Connection::open(&place(port), soon()).unwrap();
         connection.bytes_max = bytes_max;
-        let work = [work("select g from generate_series(1, 5) g", true, 2)];
-        let done = connection.transaction(true, 5000, &work, soon());
+        let done = run(&mut connection, true, &numbers(2), soon());
         (done, connection.at_rest())
     };
     let (done, rest) = read(21);
     assert!(done.is_ok() && rest);
     let (done, rest) = read(20);
     let error = done.unwrap_err();
-    assert_eq!((error.kind, error.left, rest), (Kind::Fixed, false, true));
+    assert_eq!((error.kind, error.left, rest), (Kind::Fixed, false, false));
     assert_eq!(error.why, "the answer is more than 20 bytes: select fewer rows or columns; nothing is written");
 
-    // a write that gives rows is rolled back
+    // a write that gives rows is never committed: the connection is closed
     let (port, heard) = serve(|mut peer| {
         peer.trusts();
         peer.batch();
         peer.say(RETURNED);
-        let second = peer.batch().1;
-        peer.say(ROLLED_BACK);
-        second
+        let mut after = Vec::new();
+        let _ = peer.0.read_to_end(&mut after);
+        after
     });
     let mut connection = Connection::open(&place(port), soon()).unwrap();
     connection.bytes_max = 3;
-    let error = connection.transaction(false, 5000, &returning(10), soon()).unwrap_err();
+    let error = run(&mut connection, false, &returning(10), soon()).unwrap_err();
     assert_eq!((error.kind, error.left), (Kind::Fixed, false));
-    assert_eq!(heard.recv().unwrap(), ["rollback"]);
+    let after = heard.recv().unwrap();
+    assert!(!after.windows(6).any(|w| w == b"commit"), "{after:?}");
+}
+
+/// A row is refused for the length that it says, before it has come: one that
+/// no message may have, too.
+#[test]
+fn a_row_that_is_too_long_is_not_waited_for() {
+    let before = [&messages(RETURNED)[..13].concat()[..], b"D"].concat();
+    for length in [1 << 20, LONGEST as u32, LONGEST as u32 + 1, u32::MAX] {
+        let answer = [&before[..], &length.to_be_bytes(), b"some"].concat();
+        let (port, _heard) = serve(move |mut peer| {
+            peer.trusts();
+            peer.batch();
+            peer.say(&answer);
+            peer.until_gone();
+        });
+        let mut connection = Connection::open(&place(port), soon()).unwrap();
+        connection.bytes_max = 1000;
+        let from = Instant::now();
+        let error = run(&mut connection, false, &returning(10), soon()).unwrap_err();
+        assert!(error.why.starts_with("the answer is more than 1000 bytes"), "{length}: {error}");
+        assert_eq!((error.kind, error.left), (Kind::Fixed, false));
+        assert!(from.elapsed() < Duration::from_secs(5) && !connection.at_rest());
+    }
+}
+
+/// The table has changed since a statement was described: its values are those
+/// of the former types, and nothing is written of them.
+#[test]
+fn a_statement_that_is_not_what_was_described_writes_nothing() {
+    let answer = messages(RETURNED);
+    let another = |at: usize, kind: u8, body: &[u8]| {
+        let mut answer = answer.clone();
+        answer[at] = msg(kind, body);
+        answer
+    };
+    // the parameters, the columns, and that it gives rows
+    let took = another(10, b't', &[0, 1, 0, 0, 0, 25]);
+    let mut gives = answer.clone();
+    let at = gives[11].windows(4).position(|w| w == [0, 0, 0, 23]).unwrap();
+    gives[11][at + 3] = 20;
+    let mut nothing = another(11, b'n', b"");
+    nothing.remove(13);
+    for (what, answer) in [("a parameter", took), ("a column", gives), ("no row", nothing)] {
+        // it runs to its end, or the server refuses the value
+        let refused = [answer[..12].concat(), error_of("ERROR", "22P02", "no"), msg(b'Z', b"E")].concat();
+        for (ends, answer) in [(true, answer.concat()), (false, refused)] {
+            let (done, texts, rest) = held(10, answer, ROLLED_BACK.to_vec());
+            assert!(matches!(done, Ok(None)), "{what}, {ends}: {done:?}");
+            assert_eq!(texts[texts.len() - 2..], ["|", "rollback"], "{what}, {ends}");
+            assert!(rest, "{what}, {ends}");
+        }
+        // as does what it was before the server says what it is
+        let early = [answer_to(9), error_of("ERROR", "42P01", "no"), msg(b'Z', b"E")].concat();
+        let (done, ..) = held(10, early, ROLLED_BACK.to_vec());
+        assert_eq!(done.unwrap_err().code.as_deref(), Some("42P01"), "{what}");
+    }
+}
+
+/// The first messages of the answer to a write that gives rows.
+fn answer_to(n: usize) -> Vec<u8> {
+    messages(RETURNED)[..n].concat()
 }
 
 #[test]
@@ -494,20 +576,19 @@ fn a_refused_description_leaves_the_connection_in_use() {
     assert!(connection.describe("select 1", soon()).is_ok());
 }
 
-/// An error in place of each message of the answer to a write: where it comes,
-/// what is said of it, and whether the connection serves again.
+/// An error in place of each message of the answers to a write: where it
+/// comes, what is said of it, and whether the connection serves again.
 #[test]
 fn an_error_at_each_place_of_the_pipeline() {
-    let answer = messages(WRITTEN);
-    let commit = answer.len() - 2;
-    // its ParseComplete and BindComplete
-    let awaits_commit = commit - 2;
-    for at in 0..=commit {
+    let (first, second) = (messages(WRITTEN), messages(COMMITTED));
+    // before the last of each, which says that the server is ready
+    let places = (0..first.len() - 1).map(|at| (false, at)).chain((0..second.len() - 1).map(|at| (true, at)));
+    for (commits, at) in places {
         for (severity, code) in [("ERROR", "23505"), ("FATAL", "57P01"), ("ERROR", "08P01")] {
-            let mut said: Vec<u8> = answer[..at].concat();
+            let mut said: Vec<u8> = if commits { second[..at].concat() } else { first[..at].concat() };
             said.extend(error_of(severity, code, "no"));
             // inside the transaction, after `begin`
-            let state = if at >= 3 && at < awaits_commit { b'E' } else { b'I' };
+            let state = if !commits && at >= 3 { b'E' } else { b'I' };
             if severity == "ERROR" {
                 said.extend(msg(b'Z', &[state]));
             }
@@ -515,6 +596,10 @@ fn an_error_at_each_place_of_the_pipeline() {
             let (port, heard) = serve(move |mut peer| {
                 peer.trusts();
                 peer.batch();
+                if commits {
+                    peer.say(WRITTEN);
+                    peer.batch();
+                }
                 peer.say(&said);
                 if severity == "FATAL" {
                     return Vec::new();
@@ -529,16 +614,16 @@ fn an_error_at_each_place_of_the_pipeline() {
                 texts
             });
             let mut connection = Connection::open(&place(port), soon()).unwrap();
-            let error = connection.transaction(false, 5000, &insert(), soon()).unwrap_err();
-            assert_eq!(error.code.as_deref(), Some(code), "{at}: {error}");
+            let error = run(&mut connection, false, &insert(), soon()).unwrap_err();
+            assert_eq!(error.code.as_deref(), Some(code), "{commits} {at}: {error}");
             // nothing of the detail, which holds values
             assert_eq!(error.why, format!("Postgres {code}: no"));
-            let unsure = code == "08P01" || (code == "57P01" && at >= awaits_commit);
-            assert_eq!(error.left, unsure, "{at} {code}");
-            assert_eq!(connection.at_rest(), severity == "ERROR", "{at} {code}");
+            // once the commit has left, two of these do not say what became of it
+            assert_eq!(error.left, commits && code != "23505", "{commits} {at} {code}");
+            assert_eq!(connection.at_rest(), severity == "ERROR", "{commits} {at} {code}");
             drop(connection);
             let texts = heard.recv().unwrap();
-            assert_eq!(texts, if rolls_back { vec!["rollback".to_string()] } else { vec![] }, "{at} {code}");
+            assert_eq!(texts, if rolls_back { vec!["rollback".to_string()] } else { vec![] }, "{commits} {at} {code}");
         }
     }
 }
@@ -548,30 +633,28 @@ fn an_error_of_a_read_has_left_nothing() {
     let (port, _) = serve(|mut peer| {
         peer.trusts();
         peer.batch();
-        peer.say(&messages(READ)[..8].concat());
+        peer.say(&messages(READ)[..11].concat());
     });
     let mut connection = Connection::open(&place(port), soon()).unwrap();
-    let error = connection.transaction(true, 5000, &[work("select 1", true, 5)], soon()).unwrap_err();
+    let error = run(&mut connection, true, &numbers(5), soon()).unwrap_err();
     assert!(!error.left && error.why.contains("closed the connection"), "{error}");
 }
 
-/// The answer to a transaction cut at each of its bytes, then the server gone.
+/// The answers to a transaction cut at each of their bytes, then the server
+/// gone.
 #[test]
 fn a_server_that_closes_at_each_byte_of_its_answer() {
-    // (the rows it may give, reads, its first answer, its second)
+    // (the statements, reads, the answer, that of the commit)
     for (works, reads, first, second) in [
-        (insert(), false, WRITTEN, None),
+        (insert(), false, WRITTEN, Some(COMMITTED)),
         (returning(10), false, RETURNED, Some(COMMITTED)),
-        ([work("select 1", true, 2)], true, READ, None),
+        (numbers(2), true, READ, None),
     ] {
-        let last = second.unwrap_or(first);
-        // where the answer of the commit ends, or of the last statement
-        let done_from = last.len() - READY.len();
-        let cuts = match second {
-            Some(second) => (0..first.len()).map(|n| (n, None)).chain((0..second.len()).map(|n| (first.len(), Some(n)))).collect::<Vec<_>>(),
-            None => (0..first.len()).map(|n| (n, None)).collect(),
-        };
-        for (n, m) in cuts {
+        // where the answer of the commit ends
+        let done_from = second.map_or(0, |second| second.len() - READY.len());
+        let firsts = (0..first.len()).map(|n| (n, None));
+        let seconds = (0..second.map_or(0, <[u8]>::len)).map(|m| (first.len(), Some(m)));
+        for (n, m) in firsts.chain(seconds) {
             let (port, _) = serve(move |mut peer| {
                 peer.trusts();
                 peer.batch();
@@ -582,17 +665,15 @@ fn a_server_that_closes_at_each_byte_of_its_answer() {
                 }
             });
             let mut connection = Connection::open(&place(port), soon()).unwrap();
-            let work = Work { text: works[0].text.clone(), parameters: vec![], values: vec![], ..works[0] };
-            let result = connection.transaction(reads, 5000, &[work], soon());
-            let answered = if second.is_some() { m.is_some_and(|m| m >= done_from) } else { n >= done_from };
+            let result = run(&mut connection, reads, &works, soon());
+            // a read whose end is cut is made again
+            let answered = m.is_some_and(|m| m >= done_from);
             match result {
                 Ok(_) => assert!(answered, "{n} {m:?}"),
                 Err(e) => {
                     assert!(!answered, "{n} {m:?}: {e}");
-                    // what would commit has left: with the statements of a
-                    // write that gives no rows, else with the second trip
-                    let left = !reads && (second.is_none() || m.is_some());
-                    assert_eq!((e.left, e.kind), (left, Kind::Down), "{n} {m:?}: {e}");
+                    // nothing is written before the commit has left
+                    assert_eq!((e.left, e.kind), (m.is_some(), Kind::Down), "{n} {m:?}: {e}");
                 }
             }
             assert!(!connection.at_rest(), "{n} {m:?}");
@@ -630,8 +711,8 @@ fn a_silent_or_slow_server_is_left_at_the_time_limit() {
         let from = Instant::now();
         let error = match Connection::open(&place(port), within(700)) {
             Ok(mut connection) => {
-                let error = connection.transaction(false, 5000, &insert(), within(700)).unwrap_err();
-                assert!(error.left && !connection.at_rest());
+                let error = run(&mut connection, false, &insert(), within(700)).unwrap_err();
+                assert!(!error.left && !connection.at_rest());
                 error
             }
             Err(error) => error,
@@ -645,41 +726,42 @@ fn a_silent_or_slow_server_is_left_at_the_time_limit() {
 fn a_request_with_no_time_left_is_not_sent() {
     let (port, _) = serve(|mut peer| {
         peer.trusts();
-        peer.batch();
-        peer.say(WRITTEN);
+        peer.writes();
         peer.until_gone();
     });
     let mut connection = Connection::open(&place(port), soon()).unwrap();
-    let error = connection.transaction(false, 5000, &insert(), Instant::now()).unwrap_err();
+    let error = run(&mut connection, false, &insert(), Instant::now()).unwrap_err();
     assert!(!error.left && error.why.contains("no time left"), "{error}");
     assert!(connection.at_rest());
-    assert!(connection.transaction(false, 5000, &insert(), soon()).is_ok());
+    assert!(run(&mut connection, false, &insert(), soon()).is_ok());
 }
 
-/// A statement of the runtime's own is run to its end, which an Execute that
-/// asks for just its one row would not do: Postgres would keep its timer.
+/// A statement of the runtime's own is run to its end: after an Execute that
+/// stops at a count, Postgres would keep the timer of the session's limit.
 #[test]
-fn the_runtimes_own_statements_are_asked_for_more_rows_than_they_give() {
+fn a_statement_is_asked_for_one_row_more_than_it_may_give() {
     let (port, heard) = serve(|mut peer| {
         peer.trusts();
         let mut most = Vec::new();
-        loop {
-            let (kind, body) = peer.read();
-            match kind {
-                b'E' => most.push(u32::from_be_bytes(body[body.len() - 4..].try_into().unwrap())),
-                b'S' => break,
-                _ => {}
+        for answer in [WRITTEN, COMMITTED] {
+            loop {
+                let (kind, body) = peer.read();
+                match kind {
+                    b'E' => most.push(u32::from_be_bytes(body[body.len() - 4..].try_into().unwrap())),
+                    b'S' => break,
+                    _ => {}
+                }
             }
+            peer.say(answer);
         }
-        peer.say(WRITTEN);
         peer.until_gone();
         most
     });
     let mut connection = Connection::open(&place(port), soon()).unwrap();
-    connection.transaction(false, 5000, &insert(), soon()).unwrap();
+    run(&mut connection, false, &insert(), soon()).unwrap();
     drop(connection);
-    // begin, the time limit, the statement, commit
-    assert_eq!(heard.recv().unwrap(), [2, 2, 11, 2]);
+    // begin, the two settings, the statement, commit: 0 is no count
+    assert_eq!(heard.recv().unwrap(), [0, 0, 0, 11, 0]);
 }
 
 /// Dropped or not, a connection that is not used again is closed.
@@ -691,7 +773,7 @@ fn a_connection_that_failed_is_closed_at_once() {
         peer.until_gone();
     });
     let mut connection = Connection::open(&place(port), soon()).unwrap();
-    connection.transaction(false, 5000, &insert(), within(200)).unwrap_err();
+    run(&mut connection, false, &insert(), within(200)).unwrap_err();
     assert!(heard.recv_timeout(Duration::from_secs(5)).is_ok(), "the server still waits");
     assert!(!connection.at_rest());
 }
@@ -718,20 +800,24 @@ fn a_connection_with_something_to_read_is_not_at_rest() {
 /// written stops reading until its answers are read.
 fn answers_while_written_to(mut peer: Peer) {
     // `begin` and the settings, then the head of the long statement
-    for _ in 0..6 {
+    for _ in 0..9 {
         peer.read();
     }
-    let answer = messages(WRITTEN);
-    peer.say(&answer[..6].concat());
+    let mut answer = messages(WRITTEN);
+    // it takes one text
+    answer[10] = msg(b't', &[0, 1, 0, 0, 0, 25]);
+    peer.say(&answer[..9].concat());
     peer.say(&msg(b'N', &vec![b'x'; 1 << 20]).repeat(24));
     peer.batch();
-    peer.say(&answer[6..].concat());
+    peer.say(&answer[9..].concat());
+    peer.batch();
+    peer.say(COMMITTED);
     peer.until_gone();
 }
 
 fn big() -> [Work; 1] {
-    let value = Some("v".repeat(24 << 20));
-    [Work { text: "insert into t values ($1)".into(), parameters: vec![25], values: vec![value], gives_rows: false, rows_max: 1 }]
+    let described = Described { parameters: vec![25], columns: vec![] };
+    [Work { text: "insert into t values ($1)".into(), isolates: false, described, values: vec![Some("v".repeat(24 << 20))], rows_max: 1 }]
 }
 
 #[test]
@@ -741,7 +827,7 @@ fn answers_are_read_while_a_long_request_is_written() {
         answers_while_written_to(peer);
     });
     let mut connection = Connection::open(&place(port), soon()).unwrap();
-    connection.transaction(false, 5000, &big(), soon()).unwrap();
+    run(&mut connection, false, &big(), soon()).unwrap();
 }
 
 // TLS
@@ -777,15 +863,14 @@ fn over_tls_a_password_in_clear_is_taken_and_a_transaction_goes_through() {
         peer.say(&asks(3, b""));
         let password = peer.read();
         peer.say(&welcome());
-        peer.batch();
-        peer.say(WRITTEN);
+        peer.writes();
         peer.until_gone();
         password
     });
     let mut place = place(port);
     place.tls = trusting(ROOT);
     let mut connection = Connection::open(&place, soon()).unwrap();
-    assert!(connection.transaction(false, 5000, &insert(), soon()).is_ok());
+    assert!(run(&mut connection, false, &insert(), soon()).is_ok());
     assert!(connection.at_rest());
     drop(connection);
     assert_eq!(heard.recv().unwrap(), (b'p', format!("{PASSWORD}\0").into_bytes()));
@@ -801,7 +886,7 @@ fn over_tls_answers_are_read_while_a_long_request_is_written() {
     let mut place = place(port);
     place.tls = trusting(ROOT);
     let mut connection = Connection::open(&place, soon()).unwrap();
-    connection.transaction(false, 5000, &big(), soon()).unwrap();
+    run(&mut connection, false, &big(), soon()).unwrap();
 }
 
 #[test]
@@ -874,20 +959,22 @@ fn a_silent_or_slow_handshake_is_left_at_the_time_limit() {
 
 // what a server says that it should not
 
-/// A socket whose other end has said all that it will, and takes what comes.
-/// A socket whose other end has said all it will, and takes what comes. A
-/// pair of its own for each use, as a connection that fails closes it.
-fn ended() -> TcpStream {
+/// A connection on which `answer` is what the server says, all that it will,
+/// and what it is sent, once the connection is gone.
+fn heard(answer: &[u8]) -> (Connection, std::thread::JoinHandle<Vec<u8>>) {
     let (socket, mut peer) = UnixStream::pair().unwrap();
     peer.shutdown(std::net::Shutdown::Write).unwrap();
-    std::thread::spawn(move || while peer.read(&mut [0; 4096]).is_ok_and(|n| n > 0) {});
-    TcpStream::from(OwnedFd::from(socket))
+    let sent = std::thread::spawn(move || {
+        let mut sent = Vec::new();
+        let _ = peer.read_to_end(&mut sent);
+        sent
+    });
+    let wire = Wire::given(TcpStream::from(OwnedFd::from(socket)), answer.to_vec(), soon());
+    (Connection { wire, at: "test:5432".into(), server: String::new(), broken: false, bytes_max: 1 << 20 }, sent)
 }
 
-/// A connection on which `answer` is what the server says.
 fn hearing(answer: &[u8]) -> Connection {
-    let wire = Wire::given(ended(), answer.to_vec(), soon());
-    Connection { wire, at: "test:5432".into(), server: String::new(), broken: false, bytes_max: 1 << 20 }
+    heard(answer).0
 }
 
 #[test]
@@ -918,7 +1005,7 @@ fn more_rows_than_asked_for_end_the_connection() {
     answer.insert(row, another.clone());
     answer.insert(row, another);
     let mut connection = hearing(&answer.concat());
-    let error = connection.transaction(true, 0, &[work("select 1", true, 2)], soon()).unwrap_err();
+    let error = run(&mut connection, true, &numbers(2), soon()).unwrap_err();
     assert!(error.why.contains("allows none"), "{error}");
     assert!(connection.broken);
 }
@@ -926,10 +1013,10 @@ fn more_rows_than_asked_for_end_the_connection() {
 #[test]
 fn a_copy_is_refused() {
     for kind in [b'G', b'H'] {
-        let answer = [messages(WRITTEN)[..7].concat(), msg(b'1', b""), msg(b'2', b""), msg(b'n', b""), msg(kind, &[0, 0, 0])].concat();
-            let error = hearing(&answer).transaction(false, 0, &insert(), soon()).unwrap_err();
+        let answer = [messages(WRITTEN)[..13].concat(), msg(kind, &[0, 0, 0])].concat();
+        let error = run(&mut hearing(&answer), false, &insert(), soon()).unwrap_err();
         assert!(error.why.contains("cannot COPY"), "{error}");
-        assert_eq!((error.kind, error.left), (Kind::Fixed, true));
+        assert_eq!((error.kind, error.left), (Kind::Fixed, false));
     }
 }
 
@@ -996,15 +1083,15 @@ fn drawn_cuts_and_changes_of_recorded_answers() {
     let mut drawn = Drawn(0x5eed_5eed_5eed_5eed);
     let login = [asks(10, b"SCRAM-SHA-256\0\0"), asks(11, b"r=x,s=eA==,i=4096"), welcome()].concat();
     let trust = welcome();
-    let refused = [messages(TWICE).concat(), ROLLED_BACK.to_vec()].concat();
-    let held = [RETURNED, COMMITTED].concat();
+    let refused = [TWICE, ROLLED_BACK].concat();
+    let (written, returned) = ([WRITTEN, COMMITTED].concat(), [RETURNED, COMMITTED].concat());
     let (mut through, mut failed) = (0, 0);
     let from = Instant::now();
     for turn in 0..20_000 {
         let which = turn % 7;
         let answer: &[u8] = match which {
-            0 => WRITTEN,
-            1 => &held,
+            0 => &written,
+            1 => &returned,
             2 => READ,
             3 => &refused,
             4 => DESCRIBED,
@@ -1012,26 +1099,29 @@ fn drawn_cuts_and_changes_of_recorded_answers() {
             _ => &trust,
         };
         let answer = drawn.change(answer);
-        let mut connection = hearing(&answer);
+        let (mut connection, sent) = heard(&answer);
         let result = match which {
-            0 | 3 => {
-                let result = connection.transaction(false, 0, &insert(), soon());
-                // nothing of a write is said to be done without its commit,
-                // nor not done without the server's word
+            0 | 1 | 3 => {
+                let work = if which == 1 { returning(3) } else { insert() };
+                let result = connection.transaction(false, 0, &work, soon());
+                assert!(connection.wire.held() < 1 << 20, "{turn}");
+                drop(connection);
+                // nothing of a write is said to be done without its commit, nor
+                // not done once it has left, but on the server's word
+                let asked = sent.join().unwrap().windows(7).any(|w| w == b"commit\0");
                 match &result {
-                    Ok(_) => assert!(answer.windows(7).any(|w| w == b"COMMIT\0"), "{turn}"),
-                    Err(e) => assert!(e.left || e.code.is_some() || e.kind == Kind::Fixed, "{turn}: {e}"),
+                    Ok(Some(done)) => assert!(done[0].more || asked && answer.windows(7).any(|w| w == b"COMMIT\0"), "{turn}"),
+                    Ok(None) => assert!(!asked, "{turn}"),
+                    Err(e) => assert!(e.left || !asked || e.code.is_some() || e.kind == Kind::Fixed, "{turn}: {e}"),
                 }
-                result.map(drop)
-            }
-            1 => {
-                let result = connection.transaction(false, 0, &returning(3), soon());
-                if let Ok(done) = &result {
-                    assert!(done[0].more || answer.windows(7).any(|w| w == b"COMMIT\0"), "{turn}");
+                through += usize::from(result.is_ok());
+                failed += usize::from(result.is_err());
+                if let Err(error) = result {
+                    assert!(error.why.chars().count() <= 300 && !error.why.chars().any(char::is_control), "{turn}: {error:?}");
                 }
-                result.map(drop)
+                continue;
             }
-            2 => connection.transaction(true, 0, &[work("select 1", true, 2)], soon()).map(drop),
+            2 => connection.transaction(true, 0, &numbers(2), soon()).map(drop),
             4 => connection.describe("select 1", soon()).map(drop),
             _ => connection.log_in(&place(1)),
         };

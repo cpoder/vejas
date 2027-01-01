@@ -7,6 +7,7 @@ use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::client::{Connection, Described};
+use super::types::Type;
 
 /// How long a connection stays open with nothing to do.
 pub(super) const IDLE: Duration = Duration::from_secs(60);
@@ -22,10 +23,18 @@ pub(super) struct Key {
     pub(super) tls: (bool, Option<String>, Option<String>, Option<String>),
 }
 
-/// An open connection, with what it was told about its statements.
+/// An open connection, with what it was told about its statements and about
+/// the types that they name.
 pub(super) struct Session {
     pub(super) connection: Connection,
     pub(super) described: HashMap<String, Described>,
+    pub(super) types: HashMap<u32, Type>,
+}
+
+impl Session {
+    pub(super) fn new(connection: Connection) -> Session {
+        Session { connection, described: HashMap::new(), types: HashMap::new() }
+    }
 }
 
 struct Idle {

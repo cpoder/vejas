@@ -12,9 +12,10 @@ use serde_json::{json, Map, Value};
 use super::super::pool;
 use super::*;
 
-/// What the server does at the next transaction, in place of answering it.
+/// What the server does in place of answering.
 enum Fault {
-    /// The first statement of the manifest is refused with this code.
+    /// The first statement of the manifest is described, and refused with this
+    /// code.
     Refused(&'static str),
     /// It answers, and then closes the connection.
     Leaves,
@@ -28,13 +29,19 @@ enum Fault {
 struct World {
     /// The type of every parameter.
     parameter: u32,
+    /// What it becomes, one for each of the next transactions.
+    changes: VecDeque<u32>,
+    /// What the server says of the types that are asked for by number.
+    types: Vec<Vec<Option<&'static str>>>,
     columns: Vec<(&'static str, u32)>,
     /// What each statement gives, when it has columns.
     rows: Vec<Vec<Option<&'static str>>>,
     login_ms: u64,
     describe_ms: u64,
     run_ms: u64,
+    /// At the next transactions, and at their commits.
     faults: VecDeque<Fault>,
+    at_commit: VecDeque<Fault>,
     /// The connection, and the statements of each round trip.
     said: Vec<(usize, Vec<String>)>,
     /// The time that each transaction gave the server.
@@ -88,16 +95,8 @@ fn exact(socket: &mut TcpStream, n: usize) -> Option<Vec<u8>> {
     socket.read_exact(&mut bytes).ok().map(|()| bytes)
 }
 
-/// The first value that a Bind gives, as a number.
-fn first_value(body: &[u8]) -> Option<u64> {
-    // no portal's name, no statement's, no format codes, then the count
-    let body = body.get(6..)?;
-    let length = u32::from_be_bytes(body.get(..4)?.try_into().ok()?) as usize;
-    std::str::from_utf8(body.get(4..4 + length)?).ok()?.parse().ok()
-}
-
 /// The kinds of a round trip's messages, and its statements' texts.
-fn round_trip(socket: &mut TcpStream, stops: &mut Vec<u64>) -> Option<(String, Vec<String>)> {
+fn round_trip(socket: &mut TcpStream) -> Option<(String, Vec<String>)> {
     let (mut kinds, mut texts) = (String::new(), Vec::<String>::new());
     loop {
         let head = exact(socket, 5)?;
@@ -105,13 +104,46 @@ fn round_trip(socket: &mut TcpStream, stops: &mut Vec<u64>) -> Option<(String, V
         let body = exact(socket, length - 4)?;
         kinds.push(head[0] as char);
         match head[0] {
-            // the second statement of a transaction sets its time limit
-            b'B' if texts.len() == 2 && texts[1].starts_with("select set_config") => stops.extend(first_value(&body)),
             b'P' => texts.push(String::from_utf8_lossy(body[1..].split(|&b| b == 0).next().unwrap()).into_owned()),
             b'S' => return Some((kinds, texts)),
             b'X' => return None,
             _ => {}
         }
+    }
+}
+
+/// The tag of a statement of the runtime's own.
+fn tag_of(text: &str) -> Option<&'static [u8]> {
+    match text {
+        "begin" | "begin read only" => Some(b"BEGIN\0"),
+        "commit" => Some(b"COMMIT\0"),
+        "rollback" => Some(b"ROLLBACK\0"),
+        "select where false" => Some(b"SELECT 0\0"),
+        text if text.starts_with("set local ") => Some(b"SET\0"),
+        _ => None,
+    }
+}
+
+impl World {
+    /// The columns and the rows of a statement.
+    fn given(&self, text: &str) -> (Vec<(&'static str, u32)>, &[Vec<Option<&'static str>>]) {
+        if text.starts_with("with recursive under") {
+            return (vec![("asked", 26), ("listed", 16), ("oid", 26), ("comma", 16), ("name", 25)], &self.types);
+        }
+        if text.starts_with("select") {
+            return (self.columns.clone(), &self.rows);
+        }
+        (Vec::new(), &[])
+    }
+
+    /// What a statement takes and gives, as the server describes it.
+    fn describes(&self, out: &mut Vec<u8>, text: &str) {
+        let count = (1..20).take_while(|n| text.contains(&format!("${n}"))).count() as u16;
+        let parameter = if text.starts_with("with recursive under") { 1028 } else { self.parameter };
+        let mut types = count.to_be_bytes().to_vec();
+        (0..count).for_each(|_| types.extend_from_slice(&parameter.to_be_bytes()));
+        message(out, b't', &types);
+        columns_message(out, &self.given(text).0);
     }
 }
 
@@ -132,50 +164,47 @@ fn serve(world: &Mutex<World>, socket: &mut TcpStream, at: usize) {
     let _ = socket.write_all(&out);
     // in a transaction that waits for its commit
     let mut held = false;
-    let mut stops: Vec<u64> = Vec::new();
-    while let Some((kinds, texts)) = round_trip(socket, &mut stops) {
+    while let Some((kinds, texts)) = round_trip(socket) {
         let mut out = Vec::new();
         let (pause, fault) = {
             let mut world = world.lock().unwrap();
             world.said.push((at, texts.clone()));
-            world.stops.append(&mut stops);
+            let stop = texts.iter().find_map(|text| text.strip_prefix("set local statement_timeout = "));
+            world.stops.extend(stop.and_then(|stop| stop.parse::<u64>().ok()));
             if kinds == "PDS" {
-                let count = (1..20).take_while(|n| texts[0].contains(&format!("${n}"))).count() as u16;
-                let mut types = count.to_be_bytes().to_vec();
-                (0..count).for_each(|_| types.extend_from_slice(&world.parameter.to_be_bytes()));
                 message(&mut out, b'1', &[]);
-                message(&mut out, b't', &types);
-                let columns = if texts[0].starts_with("select") { &world.columns[..] } else { &[] };
-                columns_message(&mut out, columns);
+                world.describes(&mut out, &texts[0]);
                 message(&mut out, b'Z', b"I");
                 (world.describe_ms, None)
             } else {
                 let ends = texts.iter().any(|t| t == "commit" || t == "rollback");
                 let begins = texts.iter().any(|t| t.starts_with("begin"));
-                let fault = if begins { world.faults.pop_front() } else { None };
+                let fault = match (begins, texts[0].as_str()) {
+                    (true, _) if !texts.iter().any(|t| t.starts_with("with recursive under")) => {
+                        world.parameter = world.changes.pop_front().unwrap_or(world.parameter);
+                        world.faults.pop_front()
+                    }
+                    (false, "commit") => world.at_commit.pop_front(),
+                    _ => None,
+                };
                 for text in &texts {
                     message(&mut out, b'1', &[]);
-                    message(&mut out, b'2', &[]);
-                    let own = ["begin", "begin read only", "commit", "rollback"].contains(&text.as_str());
-                    let limits = text.starts_with("select set_config");
-                    if let (false, false, Some(Fault::Refused(code))) = (own, limits, &fault) {
+                    if let Some(tag) = tag_of(text) {
+                        message(&mut out, b'2', &[]);
+                        message(&mut out, b'C', tag);
+                        continue;
+                    }
+                    world.describes(&mut out, text);
+                    if let Some(Fault::Refused(code)) = &fault {
                         let error = format!("SERROR\0VERROR\0C{code}\0Mrefused by the test\0DKey (id)=(a secret value).\0\0");
                         message(&mut out, b'E', error.as_bytes());
                         break;
                     }
-                    if own {
-                        message(&mut out, b'C', format!("{}\0", text.split(' ').next().unwrap().to_uppercase()).as_bytes());
-                    } else if limits {
-                        row_message(&mut out, &[Some("1s"), Some("1")]);
-                        message(&mut out, b'C', b"SELECT 1\0");
-                    } else if text.starts_with("select") {
-                        columns_message(&mut out, &world.columns);
-                        world.rows.iter().for_each(|row| row_message(&mut out, row));
-                        message(&mut out, b'C', format!("SELECT {}\0", world.rows.len()).as_bytes());
-                    } else {
-                        message(&mut out, b'n', &[]);
-                        message(&mut out, b'C', b"INSERT 0 1\0");
-                    }
+                    message(&mut out, b'2', &[]);
+                    let (columns, rows) = world.given(text);
+                    rows.iter().for_each(|row| row_message(&mut out, row));
+                    let tag = if columns.is_empty() { "INSERT 0 1\0".into() } else { format!("SELECT {}\0", rows.len()) };
+                    message(&mut out, b'C', tag.as_bytes());
                 }
                 let failed = matches!(fault, Some(Fault::Refused(_)));
                 held = begins && !ends || held && !ends;
@@ -263,9 +292,14 @@ impl Stand {
         self.world().closed
     }
 
-    /// The round trips that ran a transaction.
+    /// The transactions that were begun.
     fn runs(&self) -> usize {
         self.world().said.iter().filter(|(_, texts)| texts.iter().any(|t| t.starts_with("begin"))).count()
+    }
+
+    /// The last statement of each round trip since the last look.
+    fn last_of_each(&self) -> Vec<String> {
+        self.world().said.drain(..).map(|(_, mut texts)| texts.pop().unwrap()).collect()
     }
 }
 
@@ -375,8 +409,12 @@ fn a_list_of_statements_is_one_transaction() {
     let config = stand.config(json!([WRITE, "insert into u values (1)"]), json!({}));
     let answer = answered("listed", &config).unwrap();
     assert_eq!(answer, json!({"results": [{"rows": [], "count": 1}, {"rows": [], "count": 1}]}));
-    assert_eq!(stand.runs(), 1);
-    assert_eq!(stand.world().said.last().unwrap().1.len(), 5);
+    let world = stand.world();
+    let trips: Vec<&[String]> = world.said.iter().map(|(_, texts)| &texts[..]).collect();
+    assert_eq!(trips.len(), 4, "{trips:?}");
+    // the two descriptions, the statements, and the commit once they are answered
+    assert_eq!(trips[2][3..], ["insert into t values ($1)", "insert into u values (1)"]);
+    assert_eq!(trips[3], ["commit"]);
 }
 
 #[test]
@@ -445,12 +483,17 @@ fn the_time_ends_each_wait() {
     stand.world().describe_ms = 2000;
     late(refused("describes", &config), false, Instant::now());
     stand.world().describe_ms = 0;
-    // for the statement, and for the end of its answer: nobody knows whether it
-    // was done
-    for (service, fault) in [("runs", Fault::Mute), ("answers", Fault::Half)] {
-        stand.world().faults.push_back(fault);
+    // for the statement, and for the end of its answer: nothing is written;
+    // for the commit, nobody knows whether it was done
+    for (service, commits, fault) in
+        [("runs", false, Fault::Mute), ("answers", false, Fault::Half), ("commits", true, Fault::Mute), ("committed", true, Fault::Half)]
+    {
+        let mut world = stand.world();
+        let faults = if commits { &mut world.at_commit } else { &mut world.faults };
+        faults.push_back(fault);
+        drop(world);
         let began = Instant::now();
-        late(refused(service, &config), true, began);
+        late(refused(service, &config), commits, began);
         let took = began.elapsed();
         assert!((300..1200).contains(&took.as_millis()), "{took:?}");
     }
@@ -532,7 +575,7 @@ fn a_connection_is_kept_and_closed_when_it_is_idle() {
 fn a_connection_that_the_server_ended_is_not_used() {
     let stand = Stand::new();
     let config = stand.config(json!(WRITE), json!({}));
-    stand.world().faults.push_back(Fault::Leaves);
+    stand.world().at_commit.push_back(Fault::Leaves);
     answered("ended", &config).unwrap();
     assert_eq!(stand.closed(1), 1);
     // it is looked at before it is used, and another is opened
@@ -589,30 +632,66 @@ fn a_service_with_no_connection_is_forgotten() {
 }
 
 #[test]
-fn a_description_that_is_out_of_date_is_made_again_once() {
+fn a_description_that_is_out_of_date_is_made_again_and_nothing_is_written_by_it() {
     let stand = Stand::new();
     let config = stand.config(json!(WRITE), json!({}));
+    let seven = args(json!({"name": "7"}));
+    let insert = "insert into t values ($1)";
     answered("stale", &config).unwrap();
-    // the column's type has changed
-    stand.world().parameter = 23;
-    stand.world().faults.push_back(Fault::Refused("42804"));
-    let answer = call("stale", &config, &args(json!({"name": "7"})), false).unwrap();
-    assert_eq!(answer["count"], 1);
-    assert_eq!(stand.runs(), 3);
-    // once: a second failure is the answer
-    stand.world().parameter = 25;
-    stand.world().faults.extend([Fault::Refused("22P02"), Fault::Refused("22P02")]);
-    assert_eq!(refused("stale", &config).code.as_deref(), Some("22P02"));
-    assert_eq!(stand.runs(), 5);
+    assert_eq!(stand.last_of_each(), [insert, insert, "commit"]);
+    // the column's type has changed: the server takes the value, or refuses it
+    for (parameter, fault) in [(23, None), (20, Some(Fault::Refused("22P02")))] {
+        stand.world().parameter = parameter;
+        stand.world().faults.extend(fault);
+        assert_eq!(call("stale", &config, &seven, false).unwrap()["count"], 1);
+        assert_eq!(stand.last_of_each(), [insert, "rollback", insert, insert, "commit"], "{parameter}");
+    }
     // a description that still holds: the call is not made again
     stand.world().faults.push_back(Fault::Refused("22001"));
-    refused("stale", &config);
-    assert_eq!(stand.runs(), 6);
-    // another class of error says nothing of the description
-    stand.world().parameter = 23;
-    stand.world().faults.push_back(Fault::Refused("23505"));
-    refused("stale", &config);
-    assert_eq!(stand.runs(), 7);
+    assert_eq!(call("stale", &config, &seven, false).unwrap_err().code.as_deref(), Some("22001"));
+    assert_eq!(stand.last_of_each(), [insert, "rollback"]);
+    // it changes at each try: the message comes back later
+    stand.world().changes.extend([25, 23]);
+    let failure = call("stale", &config, &seven, false).unwrap_err();
+    assert_eq!(failure.error, "its tables change while it is called: nothing is written");
+    assert_eq!((failure.retry, failure.left, failure.code), (true, false, None));
+    assert_eq!(stand.last_of_each(), [insert, "rollback", insert, insert, "rollback"]);
+}
+
+#[test]
+fn what_a_read_gives_is_described_again_too() {
+    let stand = Stand::new();
+    let config = stand.config(json!(READ), json!({"READS": true}));
+    answered("reread", &config).unwrap();
+    // a text, and then numbers under the same name
+    stand.world().columns = vec![("id", 25), ("name", 23)];
+    stand.world().rows = vec![vec![Some("1"), Some("7")]];
+    assert_eq!(answered("reread", &config).unwrap(), json!({"rows": [{"id": "1", "name": 7}], "count": 1}));
+    assert_eq!(stand.runs(), 3);
+}
+
+/// The server is asked once a connection what a type that it made is.
+#[test]
+fn a_type_of_the_database_is_asked_for_and_read_as_what_is_under_it() {
+    let stand = Stand::new();
+    stand.world().parameter = 50_001;
+    stand.world().columns = vec![("id", 50_002), ("name", 50_003)];
+    stand.world().types = vec![
+        vec![Some("50001"), Some("f"), Some("1700"), Some("t"), Some("amount")],
+        vec![Some("50002"), Some("f"), Some("23"), Some("t"), Some("small")],
+        vec![Some("50003"), Some("t"), Some("50004"), Some("t"), Some("status[]")],
+    ];
+    stand.world().rows = vec![vec![Some("1"), Some("{new,NULL,\"a b\"}")]];
+    let config = stand.config(json!(READ), json!({"READS": true}));
+    let answer = json!({"rows": [{"id": 1, "name": ["new", null, "a b"]}], "count": 1});
+    for _ in 0..2 {
+        assert_eq!(call("typed", &config, &args(json!({"name": 12.5})), false).unwrap(), *answer.as_object().unwrap());
+    }
+    let asked = stand.world().said.iter().filter(|(_, texts)| texts.iter().any(|t| t.starts_with("with recursive under"))).count();
+    assert_eq!(asked, 1);
+    let why = call("typed", &config, &args(json!({"name": {"a": 1}})), false).unwrap_err().error;
+    assert_eq!(why, "{name} is a document: the statement takes numeric there");
+    assert!(probe("typed", &config).unwrap().contains("takes name (amount, read as numeric); gives id (small, read as int4), name (status[], read as text[])"));
 }
 
 #[test]
@@ -622,8 +701,15 @@ fn a_value_that_the_former_type_could_not_take_is_described_again() {
     answered("retyped", &config).unwrap();
     // text, then jsonb: a document is refused for the first and not the second
     stand.world().parameter = 3802;
-    call("retyped", &config, &args(json!({"name": {"a": 1}})), false).unwrap();
+    let document = args(json!({"name": {"a": 1}}));
+    call("retyped", &config, &document, false).unwrap();
     assert_eq!(stand.runs(), 2);
+    // one that was described in this call is not asked for again
+    stand.world().parameter = 25;
+    stand.last_of_each();
+    let why = call("described_now", &config, &document, false).unwrap_err().error;
+    assert!(why.contains("write {name}::jsonb"), "{why}");
+    assert_eq!(stand.last_of_each(), ["insert into t values ($1)"]);
 }
 
 #[test]
@@ -642,6 +728,13 @@ fn the_call_of_an_approved_action_is_described_and_sent_once() {
     drop(world);
     // and that connection is not kept
     assert_eq!(stand.closed(1), 1);
+    // a table that changes while it is called: nothing of it was written, and
+    // it is committed once
+    stand.world().said.clear();
+    stand.world().changes.push_back(25);
+    call("acted", &config, &args(json!({"name": "7"})), true).unwrap();
+    let insert = "insert into t values ($1)";
+    assert_eq!(stand.last_of_each(), [insert, insert, "rollback", insert, insert, "commit"]);
 }
 
 #[test]

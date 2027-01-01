@@ -89,6 +89,9 @@ log = "0.4"
 # with the zone database built into the program: the machine's is never read,
 # so that two instances give the same.
 jiff = { version = "1.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
+# The form in which PostgreSQL hashes a password that is not ASCII (ADR-0055).
+# In the tree already, under url.
+icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
 
 [features]
 # Faults a test puts in a detect unit, where the environment says (`faults` in

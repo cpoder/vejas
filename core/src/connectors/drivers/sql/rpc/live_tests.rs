@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
-use super::super::client::{Connection, Place, Work};
+use super::super::client::{Connection, Described, Place, Work};
 use super::*;
 use crate::vjs::{parse, run, Engine};
 
@@ -57,9 +57,9 @@ impl Db {
         let text = text.replace("$s", &self.schema);
         let until = Instant::now() + Duration::from_secs(30);
         let described = self.admin.describe(&text, until).unwrap_or_else(|e| panic!("{text}: {e}"));
-        let gives_rows = !described.columns.is_empty();
-        let work = [Work { text, parameters: described.parameters, values: vec![], gives_rows, rows_max: 1000 }];
-        self.admin.transaction(false, 0, &work, until).unwrap_or_else(|e| panic!("{e}")).remove(0).rows
+        let work = [Work { text, isolates: false, described, values: vec![], rows_max: 1000 }];
+        let done = self.admin.transaction(false, 0, &work, until).unwrap_or_else(|e| panic!("{e}"));
+        done.expect("what was described").remove(0).rows
     }
 
     fn count(&mut self) -> String {
@@ -101,7 +101,8 @@ impl Drop for Db {
     fn drop(&mut self) {
         let drop = format!("drop schema if exists {} cascade", self.schema);
         let until = Instant::now() + Duration::from_secs(30);
-        let work = [Work { text: drop, parameters: vec![], values: vec![], gives_rows: false, rows_max: 1 }];
+        let described = Described { parameters: vec![], columns: vec![] };
+        let work = [Work { text: drop, isolates: false, described, values: vec![], rows_max: 1 }];
         let _ = self.admin.transaction(false, 10_000, &work, until);
         let _ = std::fs::remove_dir_all(&self.root);
     }
@@ -178,6 +179,176 @@ fn a_column_whose_type_changed_is_described_again() {
     db.sql("alter table $s.t alter column v type text");
     assert_eq!(added(4, json!("b"), true).unwrap()["rows"], json!([{"v": "b"}]));
     assert_eq!(db.count(), "4");
+}
+
+/// What a call stores and gives back on a connection that described the
+/// statement before its column changed is what one on a new connection does.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_value_is_written_as_the_type_that_its_column_has() {
+    let mut db = Db::new("types");
+    db.declare("keep", None, "SQL = \"insert into $s.m (id, v) values ({id}, {v}) returning v\"");
+    let config = db.config("keep");
+    for (n, (before, after, value)) in [
+        ("int", "text", json!("01230")),
+        ("bigint", "varchar(20)", json!("0033612345678")),
+        ("date", "timestamptz", json!("2026-12-28T10:15:00.000Z")),
+        ("date", "timestamp", json!("2026-12-28T10:15:00.000")),
+        ("real", "double precision", json!(1234567.891)),
+        ("real", "numeric(14,3)", json!(1234567.891)),
+        ("timestamptz", "text", json!("2026-12-28T10:15:00+02:00")),
+        ("numeric(10,2)", "text", json!(12.5)),
+        ("numeric(10,2)", "int", json!(12.5)),
+        ("double precision", "int", json!(12.5)),
+        ("jsonb", "text", json!("abc")),
+        ("boolean", "text", json!("yes")),
+        ("char(8)", "text", json!("ab  ")),
+        ("timestamp(0)", "timestamp", json!("2026-12-28T10:15:00.789")),
+        ("int", "bigint", json!(3_000_000_000u64)),
+        ("varchar(5)", "text", json!("abcdefgh")),
+        ("text", "bytea", json!("AP8=")),
+        ("text[]", "text", json!(["a"])),
+        ("text", "int[]", json!([1, 2])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        db.sql(&format!("create table $s.m (id int, v {before})"));
+        let (kept, new) = (format!("live_kept_{n}"), format!("live_new_{n}"));
+        call(&kept, &config, &args(json!({"id": 0, "v": null})), false).unwrap_or_else(|e| panic!("{}", e.error));
+        db.sql(&format!("alter table $s.m alter column v type {after} using null"));
+        let given = |service: &str| {
+            let answer = call(service, &config, &args(json!({"id": 1, "v": value})), false);
+            answer.map(|answer| answer["rows"].clone()).map_err(|failure| failure.error)
+        };
+        let case = format!("{before} to {after}, {value}");
+        let (now, then) = (given(&kept), given(&new));
+        assert_eq!(now, then, "{case}");
+        let stored = db.sql("select distinct v::text from $s.m where id > 0");
+        assert_eq!(stored.len(), usize::from(now.is_ok()), "{case}: {stored:?}");
+        db.sql("drop table $s.m");
+    }
+}
+
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_domain_is_what_it_is_over_and_an_array_is_a_list() {
+    let mut db = Db::new("domains");
+    for made in [
+        "create domain $s.amount as numeric check (value >= 0)",
+        "create domain $s.price as $s.amount",
+        "create domain $s.raw as bytea",
+        "create domain $s.doc as jsonb",
+        "create domain $s.small as int",
+        "create domain $s.words as text[]",
+        "create type $s.status as enum ('new', 'in hand')",
+        "create type $s.pair as (a int, b text)",
+        "create table $s.d (a $s.amount, p $s.price, r $s.raw, d $s.doc, i $s.small, w $s.words, \
+         s $s.status, l $s.status[], m $s.amount[], c $s.pair, b box[])",
+    ] {
+        db.sql(made);
+    }
+    db.declare("all", None, "SQL = \"insert into $s.d values ({a}, {p}, {r}, {d}, {i}, {w}, {s}, {l}, {m}, {c}, {b}) returning *\"");
+    let config = db.config("all");
+    let mut given = args(json!({
+        "a": 12.5, "p": 3, "r": "AP8=", "d": {"a": [1, null]}, "i": 5.0, "w": ["a", null, "b c"], "s": "in hand",
+        "l": ["new", "in hand", null], "m": [1.5, 2], "c": "(1,x)", "b": "{(1,1),(0,0)}",
+    }));
+    let mut row = Value::Object(given.clone());
+    row["i"] = json!(5);
+    for service in ["live_all", "live_all", "live_again"] {
+        let answer = call(service, &config, &given, false).unwrap_or_else(|e| panic!("{}", e.error));
+        assert_eq!(answer["rows"], json!([row]));
+    }
+    let said = probe("all", &config).unwrap();
+    for part in [".amount, read as numeric), p (", ".words, read as text[]), s (", ".status[], read as text[]), m ("] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    let mut refused = |name: &str, value: Value| {
+        let before = given.insert(name.into(), value);
+        let failure = call("live_all", &config, &given, false).unwrap_err();
+        given.insert(name.into(), before.unwrap());
+        (failure.code, failure.error)
+    };
+    assert_eq!(refused("a", json!(-1)).0.as_deref(), Some("23514"));
+    assert_eq!(refused("r", json!("?")).1, "{r} is no base64: a bytea takes the base64 of its bytes");
+    assert_eq!(refused("b", json!(["(1,1),(0,0)"])).1, "{b} is a list: the statement takes one value there, as its text");
+    assert_eq!(db.sql("select count(*) from $s.d")[0][0].as_deref(), Some("3"));
+}
+
+/// What a date, a time or a timestamp would drop is refused, and what the
+/// refusal says to write keeps it.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn an_instant_is_cut_only_where_the_statement_says_so() {
+    let mut db = Db::new("dates");
+    db.sql("create table $s.w (d date, t time, l timestamp, u timestamptz)");
+    db.declare("plain", None, "SQL = \"insert into $s.w values ({d?}, {t?}, {l?}, {u?})\"");
+    let config = db.config("plain");
+    let instant = json!("2026-12-29T00:30:00+01:00");
+    for (given, says) in [
+        (json!({"d": instant}), "write ({d}::timestamptz at time zone 'UTC')::date"),
+        (json!({"t": instant}), "write {t}::timestamptz::time"),
+        (json!({"l": instant}), "write {l}::timestamptz"),
+        (json!({"u": 1_798_500_600}), "write to_timestamp({u})"),
+    ] {
+        let failure = call("live_plain", &config, &args(given), false).unwrap_err();
+        assert!(failure.error.contains(says) && !failure.retry && !failure.left, "{}", failure.error);
+    }
+    assert_eq!(db.sql("select count(*) from $s.w")[0][0].as_deref(), Some("0"));
+    db.declare(
+        "told",
+        None,
+        "SQL = \"insert into $s.w values (({d}::timestamptz at time zone 'Europe/Paris')::date, {t}::timestamptz::time, \
+         {l}::timestamptz, to_timestamp({u})) returning *\"",
+    );
+    let given = args(json!({"d": instant, "t": instant, "l": instant, "u": 1_798_500_600}));
+    let answer = call("live_told", &db.config("told"), &given, false).unwrap_or_else(|e| panic!("{}", e.error));
+    let row = json!({
+        "d": "2026-12-29", "t": "23:30:00", "l": "2026-12-28T23:30:00.000", "u": "2026-12-28T23:30:00.000Z",
+    });
+    assert_eq!(answer["rows"], json!([row]));
+}
+
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn an_answer_that_is_too_long_is_refused_and_the_service_serves_on() {
+    let db = Db::new("long");
+    db.declare(
+        "long",
+        None,
+        "SQL = \"select repeat('x', {n}::int) as x from generate_series(1, {rows}::int)\"\nREADS = true",
+    );
+    let config = db.config("long");
+    let asked = |n: u32, rows: u32| call("live_long", &config, &args(json!({"n": n, "rows": rows})), false);
+    // a row longer than any message may be, and nine that are too many
+    for (n, rows) in [(70_000_000, 1), (1 << 20, 9)] {
+        let failure = asked(n, rows).unwrap_err();
+        assert_eq!(failure.error, "the answer is more than 8388608 bytes: select fewer rows or columns; nothing is written");
+        assert!(!failure.retry && !failure.left && !failure.timed_out);
+        assert_eq!(asked(2, 1).unwrap()["rows"], json!([{"x": "xx"}]));
+    }
+}
+
+/// The statement that says how a transaction is isolated comes before any
+/// query, those of the runtime included.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn the_first_statement_of_a_list_may_say_its_isolation() {
+    let db = Db::new("isolated");
+    for (name, mode, reads) in [
+        ("repeatable read", "isolation level repeatable read", true),
+        ("serializable", "isolation level serializable, read only, deferrable", true),
+        ("serializable", "isolation level serializable", false),
+    ] {
+        db.declare(
+            "level",
+            None,
+            &format!("SQL = [\"set transaction {mode}\", \"select current_setting('transaction_isolation') as level\"]\nREADS = {reads}"),
+        );
+        let answer = call("live_level", &db.config("level"), &Map::new(), false).unwrap_or_else(|e| panic!("{mode}: {}", e.error));
+        assert_eq!(answer["results"][1]["rows"], json!([{"level": name}]), "{mode}");
+    }
 }
 
 #[test]

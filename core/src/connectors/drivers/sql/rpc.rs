@@ -2,7 +2,6 @@
 //! transaction on a Postgres database, `{rows, count}`, or with a list of
 //! statements `{results: [{rows, count}, …]}`.
 
-use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -13,7 +12,7 @@ use vejas_connector::settings::{joined, needed, setting, text, whole, Kind, Sett
 use super::client::{self, Connection, Done, Place, Work};
 use super::pool::{self, Key, Session};
 use super::statement::Statement;
-use super::values;
+use super::{types, values};
 use crate::connectors::{trust, Config};
 
 const TIMEOUT_MS: u64 = 10_000;
@@ -249,34 +248,39 @@ fn key(config: &Config, service: &str) -> Key {
     }
 }
 
-/// An error of the client, or of what was described, as the call gives it.
-struct Failed {
-    error: client::Error,
-    /// The values could not be written as the types described: a description
-    /// that is out of date may say so.
-    unwritten: bool,
-}
-
-impl From<client::Error> for Failed {
-    fn from(error: client::Error) -> Self {
-        Failed { error, unwritten: false }
-    }
-}
-
 fn of_the_statement(why: String) -> client::Error {
     client::Error { kind: client::Kind::Fixed, code: None, why, left: false }
 }
 
-/// Describes a statement, and refuses what no document can hold.
-fn describe(connection: &mut Connection, text: &str, until: Instant) -> Result<client::Described, client::Error> {
-    let described = connection.describe(text, until)?;
+fn for_later(why: &str) -> client::Error {
+    client::Error { kind: client::Kind::Again, code: None, why: why.into(), left: false }
+}
+
+/// Describes a statement, refuses what no document can hold, and learns the
+/// types that it names.
+fn describe(session: &mut Session, text: &str, until: Instant) -> Result<client::Described, client::Error> {
+    let described = session.connection.describe(text, until)?;
     let names: Vec<&str> = described.columns.iter().map(|column| column.name.as_str()).collect();
     values::columns(&names).map_err(of_the_statement)?;
+    let columns = described.columns.iter().map(|column| column.oid);
+    let named = described.parameters.iter().copied().chain(columns);
+    types::learn(&mut session.connection, &mut session.types, named, until)?;
     Ok(described)
 }
 
+/// What came of a transaction that met no error.
+enum Tried {
+    Done(Vec<Done>),
+    /// A statement takes or gives something else than what was described.
+    /// Nothing is written.
+    Changed,
+    /// A value cannot be written as the type that was described. Nothing was
+    /// sent.
+    Unwritten(String),
+}
+
 /// The transaction, once, with each statement described on this connection.
-fn attempt(session: &mut Session, planned: &Planned, config: &Config, time: Time) -> Result<Vec<Done>, Failed> {
+fn attempt(session: &mut Session, planned: &Planned, config: &Config, time: Time) -> Result<Tried, client::Error> {
     let reads = config.switch("READS");
     let rows_max = config.whole("ROWS_MAX").unwrap_or(ROWS_MAX) as u32;
     let mut work = Vec::new();
@@ -284,62 +288,47 @@ fn attempt(session: &mut Session, planned: &Planned, config: &Config, time: Time
         let described = match session.described.get(&statement.text) {
             Some(described) => described.clone(),
             None => {
-                let described = describe(&mut session.connection, &statement.text, time.end)?;
+                let described = describe(session, &statement.text, time.end)?;
                 session.described.insert(statement.text.clone(), described.clone());
                 described
             }
         };
-        let bound = statement.bind(&described.parameters, values);
-        let bound = bound.map_err(|why| Failed { error: of_the_statement(why), unwritten: true })?;
-        work.push(Work {
-            text: statement.text.clone(),
-            parameters: described.parameters,
-            values: bound,
-            gives_rows: !described.columns.is_empty(),
-            rows_max,
-        });
+        let types: Vec<u32> = described.parameters.iter().map(|&oid| types::base(&session.types, oid)).collect();
+        let values = match statement.bind(&types, values) {
+            Ok(values) => values,
+            Err(why) => return Ok(Tried::Unwritten(why)),
+        };
+        work.push(Work { text: statement.text.clone(), isolates: statement.isolates(), described, values, rows_max });
     }
     let Some(left) = time.left() else {
-        return Err(client::Error { kind: client::Kind::Again, code: None, why: "no time left: nothing was run".into(), left: false }.into());
+        return Err(for_later("no time left: nothing was run"));
     };
-    Ok(session.connection.transaction(reads, left, &work, time.end)?)
-}
-
-/// Describes again what was described before this call. Whether one differs.
-fn changed(session: &mut Session, before: &HashMap<String, client::Described>, until: Instant) -> bool {
-    let mut changed = false;
-    for (text, was) in before {
-        match describe(&mut session.connection, text, until) {
-            Ok(now) => {
-                changed |= now != *was;
-                session.described.insert(text.clone(), now);
-            }
-            Err(_) => {
-                session.described.remove(text);
-            }
-        }
+    let Some(mut done) = session.connection.transaction(reads, left, &work, time.end)? else {
+        return Ok(Tried::Changed);
+    };
+    for column in done.iter_mut().flat_map(|done| &mut done.columns) {
+        column.oid = types::base(&session.types, column.oid);
     }
-    changed
+    Ok(Tried::Done(done))
 }
 
-/// The transaction, made once more when it failed as one whose description is
-/// out of date does, and the description is. The server had undone the first.
+/// The transaction, made once more where what was described is out of date: a
+/// table was changed since.
 fn run(session: &mut Session, planned: &Planned, config: &Config, time: Time) -> Result<Vec<Done>, client::Error> {
-    let before: HashMap<String, client::Described> = planned
-        .statements
-        .iter()
-        .filter_map(|one| session.described.get(&one.text).map(|was| (one.text.clone(), was.clone())))
-        .collect();
-    let failed = match attempt(session, planned, config, time) {
-        Ok(done) => return Ok(done),
-        Err(failed) => failed,
-    };
-    let code = failed.error.code.as_deref().unwrap_or_default();
-    let stale = failed.unwritten || code.starts_with("22") || code.starts_with("42");
-    if stale && !failed.error.left && !before.is_empty() && changed(session, &before, time.end) {
-        return attempt(session, planned, config, time).map_err(|failed| failed.error);
+    let before = planned.statements.iter().any(|one| session.described.contains_key(&one.text));
+    match attempt(session, planned, config, time)? {
+        Tried::Done(done) => return Ok(done),
+        Tried::Unwritten(why) if !before => return Err(of_the_statement(why)),
+        Tried::Unwritten(_) | Tried::Changed => {}
     }
-    Err(failed.error)
+    for one in &planned.statements {
+        session.described.remove(&one.text);
+    }
+    match attempt(session, planned, config, time)? {
+        Tried::Done(done) => Ok(done),
+        Tried::Unwritten(why) => Err(of_the_statement(why)),
+        Tried::Changed => Err(for_later("its tables change while it is called: nothing is written")),
+    }
 }
 
 fn documents(done: Done) -> Value {
@@ -352,6 +341,12 @@ fn documents(done: Done) -> Value {
         })
         .collect();
     json!({"rows": rows, "count": count})
+}
+
+/// Whether a code says that the database refused who logs in. A pooler such as
+/// PgBouncer says so with 08P01.
+pub(crate) fn refuses_the_login(code: &str) -> bool {
+    code.starts_with("28") || code == "08P01"
 }
 
 /// Makes the call of the service the flow names `service`. With `acts`, the
@@ -381,8 +376,12 @@ pub(crate) fn call(service: &str, config: &Config, args: &Map<String, Value>, ac
             // files that cannot be read: a later delivery may find them written
             let place = place(config, &planned.database, service).map_err(|why| Unmade { retry: true, ..Unmade::fixed(why) })?;
             match Connection::open(&place, time.end) {
-                Ok(connection) => Session { connection, described: HashMap::new() },
+                Ok(connection) => Session::new(connection),
                 Err(error) => {
+                    if error.code.as_deref().is_some_and(refuses_the_login) {
+                        // the password may have been changed where it is kept
+                        crate::secrets::soon();
+                    }
                     if error.kind == client::Kind::Down {
                         pool::drain(&key);
                     }
@@ -421,12 +420,12 @@ pub(crate) fn probe(service: &str, config: &Config) -> Result<String, String> {
     let until = Time::of(config).end;
     let (database, statements, list) = declared(config)?;
     let place = place(config, &database, service)?;
-    let mut connection = Connection::open(&place, until).map_err(|e| e.why)?;
-    let typed = |name: &str, oid: u32| format!("{name} ({})", values::type_name(oid));
+    let mut session = Session::new(Connection::open(&place, until).map_err(|e| e.why)?);
     let (mut takes, mut gives): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     for (at, statement) in statements.iter().enumerate() {
         let of = if list { format!("statement {} ", at + 1) } else { String::new() };
-        let described = describe(&mut connection, &statement.text, until).map_err(|e| format!("{of}{}", e.why))?;
+        let described = describe(&mut session, &statement.text, until).map_err(|e| format!("{of}{}", e.why))?;
+        let typed = |name: &str, oid: u32| format!("{name} ({})", types::said(&session.types, oid));
         for (name, &oid) in statement.names().zip(&described.parameters) {
             let one = typed(name, oid);
             if !takes.contains(&one) {
@@ -437,7 +436,7 @@ pub(crate) fn probe(service: &str, config: &Config) -> Result<String, String> {
         let columns = if columns.is_empty() { "no rows".into() } else { columns.join(", ") };
         gives.push(format!("{of}gives {columns}"));
     }
-    let server = connection.server().split(' ').next().unwrap_or_default();
+    let server = session.connection.server().split(' ').next().unwrap_or_default();
     let takes = if takes.is_empty() { "nothing".into() } else { takes.join(", ") };
     let tls = if place.tls.is_some() { "with TLS" } else { "without TLS" };
     Ok(format!(

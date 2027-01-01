@@ -15,7 +15,6 @@ use std::time::Instant;
 
 use crate::connectors::http_client::ANSWER_MAX;
 use crate::connectors::trust;
-use super::values;
 use scram::Scram;
 use wire::Wire;
 
@@ -59,11 +58,11 @@ pub(crate) struct Described {
 /// One statement of a transaction.
 pub(crate) struct Work {
     pub(crate) text: String,
-    /// The types of `$1`, `$2`…, as [`Connection::describe`] gave them.
-    pub(crate) parameters: Vec<u32>,
+    /// It says the transaction's isolation, and comes before any query.
+    pub(crate) isolates: bool,
+    /// What [`Connection::describe`] gave, for which `values` are written.
+    pub(crate) described: Described,
     pub(crate) values: Vec<Option<String>>,
-    /// Its description has columns.
-    pub(crate) gives_rows: bool,
     pub(crate) rows_max: u32,
 }
 
@@ -233,6 +232,14 @@ impl<'a> Body<'a> {
     }
 }
 
+/// The types of a statement's parameters.
+fn parameters_of(body: &[u8]) -> io::Result<Vec<u32>> {
+    let mut body = Body(body);
+    let types = (0..body.u16()?).map(|_| body.u32()).collect::<io::Result<_>>()?;
+    body.end()?;
+    Ok(types)
+}
+
 /// A column's name and type, and whether the name is UTF-8.
 fn columns_of(body: &[u8]) -> io::Result<(Vec<Column>, bool)> {
     let mut body = Body(body);
@@ -289,13 +296,20 @@ fn text(out: &mut Vec<u8>, text: &str) {
     out.push(0);
 }
 
-fn parse(out: &mut Vec<u8>, statement: &str, types: &[u32]) {
+/// The types of the parameters are left to the server, at each call: one that
+/// it is given would still stand after the column's type has changed, and the
+/// value would go through the former type without a word.
+fn parse(out: &mut Vec<u8>, statement: &str) {
     put(out, b'P', |out| {
         text(out, "");
         text(out, statement);
-        out.extend_from_slice(&(types.len() as u16).to_be_bytes());
-        types.iter().for_each(|oid| out.extend_from_slice(&oid.to_be_bytes()));
+        out.extend_from_slice(&[0, 0]);
     });
+}
+
+/// Asks what the unnamed statement takes and gives.
+fn describe(out: &mut Vec<u8>) {
+    put(out, b'D', |out| out.extend_from_slice(b"S\0"));
 }
 
 /// The values, and the results, in their text form.
@@ -320,20 +334,19 @@ fn bind(out: &mut Vec<u8>, values: &[Option<&str>]) {
 /// What one statement of a pipeline is answered with.
 #[derive(Clone, Copy)]
 struct Step {
-    /// Its portal is described: its columns, or that it has none.
+    /// It is described: what it takes and gives.
     described: bool,
     /// The most rows that it was asked for.
     most: u32,
 }
 
-/// Appends one statement: Parse, Bind, Describe of the portal when `step` says
-/// so, Execute.
-fn statement(out: &mut Vec<u8>, sql: &str, types: &[u32], values: &[Option<&str>], step: Step) {
-    parse(out, sql, types);
-    bind(out, values);
+/// Appends one statement: Parse, Describe when `step` says so, Bind, Execute.
+fn statement(out: &mut Vec<u8>, sql: &str, values: &[Option<&str>], step: Step) {
+    parse(out, sql);
     if step.described {
-        put(out, b'D', |out| out.extend_from_slice(b"P\0"));
+        describe(out);
     }
+    bind(out, values);
     put(out, b'E', |out| {
         text(out, "");
         out.extend_from_slice(&step.most.to_be_bytes());
@@ -344,26 +357,22 @@ fn sync(out: &mut Vec<u8>) {
     put(out, b'S', |_| {});
 }
 
-/// A statement that the runtime sends of its own: begin, commit, rollback.
-/// None gives more than one row, and each is asked for two: an Execute that
-/// stops at its count leaves the statement's timer running, and the next
-/// statement would run under the session's `statement_timeout`.
-const OWN: Step = Step { described: false, most: 2 };
+/// A statement that the runtime sends of its own: begin, commit, rollback, the
+/// transaction's settings. None gives a row.
+const OWN: Step = Step { described: false, most: 0 };
 
-/// What came for a statement that ran to its end.
+/// What came for a statement.
 #[derive(Default)]
 struct Got {
-    columns: Vec<Column>,
+    /// None for one of the runtime's own, and for one that the server refused
+    /// before it described it.
+    described: Option<Described>,
     rows: Vec<Vec<Option<String>>>,
     /// The command's tag; none when the rows asked for were all given before
     /// the statement's end.
     tag: Option<String>,
     /// A value or a name is not UTF-8.
     garbled: bool,
-    /// Why its columns make no document: two have one name.
-    twice: Option<String>,
-    /// Its rows are more bytes than an answer may hold.
-    large: bool,
 }
 
 /// How the answers to a pipeline ended.
@@ -372,6 +381,9 @@ enum End {
     Ready(u8),
     /// The server's error, and the state when it still answers.
     Refused(Said, Option<u8>),
+    /// The rows are more bytes than an answer may hold. What comes after is
+    /// not read: the connection ends there.
+    Large,
     /// The connection failed.
     Lost(io::Error),
 }
@@ -545,8 +557,8 @@ impl Connection {
             return Err(local(Kind::Fixed, "a statement holds a zero byte"));
         }
         let mut out = Vec::new();
-        parse(&mut out, statement, &[]);
-        put(&mut out, b'D', |out| out.extend_from_slice(b"S\0"));
+        parse(&mut out, statement);
+        describe(&mut out);
         sync(&mut out);
         self.broken = true;
         let answer = self.wire.send(&out).and_then(|()| self.description());
@@ -577,15 +589,7 @@ impl Connection {
             let (kind, body) = self.wire.message()?;
             match kind {
                 b'1' if !parsed => parsed = true,
-                b't' if parsed && parameters.is_none() => {
-                    let mut body = Body(&body);
-                    let mut types = Vec::new();
-                    for _ in 0..body.u16()? {
-                        types.push(body.u32()?);
-                    }
-                    body.end()?;
-                    parameters = Some(types);
-                }
+                b't' if parsed && parameters.is_none() => parameters = Some(parameters_of(&body)?),
                 b'T' | b'n' if parameters.is_some() && described.is_none() => {
                     let (columns, text) = if kind == b'T' { columns_of(&body)? } else { (Vec::new(), true) };
                     described = Some((columns, !text));
@@ -618,66 +622,65 @@ impl Connection {
         }
     }
 
-    /// Sends a pipeline and reads the answers: what each statement that ran to
-    /// its end gave, and how it ended. The connection stays out of use until
-    /// the caller has seen that it is as it should be.
+    /// Sends a pipeline and reads the answers: what each statement gave, and
+    /// how it ended. The connection stays out of use until the caller has seen
+    /// that it is as it should be.
     fn pipeline(&mut self, out: &[u8], steps: &[Step]) -> (Vec<Got>, End) {
         self.broken = true;
-        let mut done = Vec::new();
+        let mut all = Vec::new();
         let end = match self.wire.send(out) {
-            Ok(()) => self.answers(steps, &mut done).unwrap_or_else(End::Lost),
+            Ok(()) => self.answers(steps, &mut all).unwrap_or_else(End::Lost),
             Err(e) => End::Lost(e),
         };
-        (done, end)
+        (all, end)
     }
 
-    fn answers(&mut self, steps: &[Step], done: &mut Vec<Got>) -> io::Result<End> {
-        // the bytes of the rows read, and the rows past what is kept of them
+    /// Reads what each statement is answered with. The one that the server
+    /// refuses is among them too, as far as it went.
+    fn answers(&mut self, steps: &[Step], all: &mut Vec<Got>) -> io::Result<End> {
+        // the bytes of the rows read
         let mut bytes = 0u64;
         for &step in steps {
             let mut got = Got::default();
-            let (mut parsed, mut bound, mut described) = (false, false, !step.described);
-            let mut rows = 0;
+            let (mut parsed, mut parameters, mut bound) = (false, None, false);
             loop {
+                // a row past the bound is not waited for
+                let (kind, length) = self.wire.head()?;
+                if kind == b'D' && step.described {
+                    bytes = bytes.saturating_add(length.saturating_sub(4) as u64);
+                    if bytes > self.bytes_max {
+                        return Ok(End::Large);
+                    }
+                }
                 let (kind, body) = self.wire.message()?;
+                let described = got.described.is_some() || !step.described;
                 match kind {
                     b'1' if !parsed => parsed = true,
-                    b'2' if parsed && !bound => bound = true,
-                    b'T' if bound && !described => {
-                        let (columns, text) = columns_of(&body)?;
-                        let names: Vec<&str> = columns.iter().map(|column| column.name.as_str()).collect();
-                        got.twice = values::columns(&names).err();
-                        (got.columns, got.garbled, described) = (columns, !text, true);
+                    b't' if parsed && !described && parameters.is_none() => parameters = Some(parameters_of(&body)?),
+                    b'T' | b'n' if !described && parameters.is_some() => {
+                        let (columns, text) = if kind == b'T' { columns_of(&body)? } else { (Vec::new(), true) };
+                        got.garbled = !text;
+                        got.described = parameters.take().map(|parameters| Described { parameters, columns });
                     }
-                    b'n' if bound && !described => described = true,
-                    b'D' if bound && described && rows < step.most => {
-                        rows += 1;
-                        // not the row that the time limit is set by
-                        if step.described {
-                            bytes = bytes.saturating_add(body.len() as u64);
-                        }
-                        // past the bound, what comes is read and dropped
-                        if bytes > self.bytes_max {
-                            got.large = true;
-                            got.rows = Vec::new();
-                            continue;
-                        }
+                    b'2' if parsed && described && !bound => bound = true,
+                    b'D' if bound && got.rows.len() < step.most as usize => {
                         let (row, text) = row_of(&body)?;
-                        if step.described && row.len() != got.columns.len() {
+                        if got.described.as_ref().is_some_and(|described| described.columns.len() != row.len()) {
                             return Err(unexpected("a row that does not have the described columns"));
                         }
                         got.garbled |= !text;
                         got.rows.push(row);
                     }
-                    b'C' if bound && described => {
+                    b'C' if bound => {
                         got.tag = Some(String::from_utf8_lossy(Body(&body).name()?).into_owned());
                         break;
                     }
                     // the most rows asked for, or an empty statement
-                    b's' | b'I' if bound && described => break,
+                    b's' | b'I' if bound => break,
                     b'E' => {
                         let said = Said::of(&body);
                         let state = if said.fatal { None } else { self.state().ok() };
+                        all.push(got);
                         return Ok(End::Refused(said, state));
                     }
                     // a COPY is answered with messages of its own
@@ -686,63 +689,31 @@ impl Connection {
                     other => return Err(wrong_kind(other)),
                 }
             }
-            done.push(got);
+            all.push(got);
         }
-        match self.state() {
-            Ok(state) => Ok(End::Ready(state)),
-            Err(e) => Err(e),
-        }
+        self.state().map(End::Ready)
     }
 
     /// Ends a transaction that is to write nothing. The connection serves
     /// again when the server answers as it should.
     fn rollback(&mut self) {
         let mut out = Vec::new();
-        statement(&mut out, "rollback", &[], &[], OWN);
+        statement(&mut out, "rollback", &[], OWN);
         sync(&mut out);
         let (_, end) = self.pipeline(&out, &[OWN]);
         self.broken = !matches!(end, End::Ready(b'I'));
     }
 
-    /// The error of a pipeline that did not end well. `leaves`: it held the
-    /// commit of a transaction that writes; `at_commit`: only the commit's
-    /// answer was still to come.
-    fn failed(&mut self, end: End, leaves: bool, at_commit: bool) -> Error {
-        match end {
-            End::Lost(e) => {
-                let mut error = lost(&self.at, &e, leaves);
-                if e.kind() == io::ErrorKind::Unsupported {
-                    error.kind = Kind::Fixed;
-                }
-                error
-            }
-            End::Refused(said, state) => {
-                // An error that the server gave says that nothing was done,
-                // but for two: the connection's own (a pooler that lost its
-                // server), and a session's end while the commit was awaited.
-                let unsure = said.code.starts_with("08") || (at_commit && (said.fatal || said.code.starts_with("57P")));
-                match state {
-                    Some(b'E') => self.rollback(),
-                    Some(b'I') => self.broken = false,
-                    _ => {}
-                }
-                said.error(leaves && unsure)
-            }
-            End::Ready(_) => {
-                let mut error = lost(&self.at, &unexpected("the transaction is not where it should be"), leaves);
-                error.left = leaves;
-                error
-            }
-        }
-    }
-
-    /// Runs the statements in one transaction, and commits it: one round trip.
-    /// A transaction that writes and gives rows takes two, as the commit waits
-    /// until the rows are known to be within `rows_max`; past it, nothing is
-    /// written and `more` is said. `stop_ms` is the server's `statement_timeout`,
-    /// which does not time the commit itself: what a deferred constraint does
-    /// there, `until` alone bounds.
-    pub(crate) fn transaction(&mut self, reads: bool, stop_ms: u64, work: &[Work], until: Instant) -> Result<Vec<Done>, Error> {
+    /// Runs the statements in one transaction. The commit of one that writes
+    /// goes by itself, once the answers have been read and can be given: until
+    /// then nothing is written, whatever happens. None when a statement is no
+    /// more what its description says, which is that of a table before a
+    /// change: nothing is written.
+    ///
+    /// `stop_ms` is the server's `statement_timeout`, which does not time the
+    /// commit itself: what a deferred constraint does there, `until` alone
+    /// bounds.
+    pub(crate) fn transaction(&mut self, reads: bool, stop_ms: u64, work: &[Work], until: Instant) -> Result<Option<Vec<Done>>, Error> {
         self.ready(until)?;
         let done = self.run(reads, stop_ms, work);
         self.close_if_broken();
@@ -757,112 +728,136 @@ impl Connection {
         }
     }
 
-    fn run(&mut self, reads: bool, stop_ms: u64, work: &[Work]) -> Result<Vec<Done>, Error> {
+    fn run(&mut self, reads: bool, stop_ms: u64, work: &[Work]) -> Result<Option<Vec<Done>>, Error> {
         for work in work {
             if work.text.contains('\0') {
                 return Err(local(Kind::Fixed, "a statement holds a zero byte"));
             }
-            if work.values.len() != work.parameters.len() || work.values.len() > u16::MAX as usize {
+            if work.values.len() != work.described.parameters.len() || work.values.len() > u16::MAX as usize {
                 return Err(local(Kind::Fixed, "a statement's values are not as many as its parameters"));
             }
         }
-        let held = !reads && work.iter().any(|work| work.gives_rows);
 
         let (mut out, mut steps) = (Vec::new(), Vec::new());
-        statement(&mut out, if reads { "begin read only" } else { "begin" }, &[], &[], OWN);
-        let stop = stop_ms.to_string();
-        // the time limit, and floats written with all their digits whatever
-        // the role says
-        let limits = "select set_config('statement_timeout', $1, true), set_config('extra_float_digits', '1', true)";
-        statement(&mut out, limits, &[25], &[Some(stop.as_str())], OWN);
-        steps.extend([OWN, OWN]);
+        let limit = format!("set local statement_timeout = {stop_ms}");
+        let settings = [
+            if reads { "begin read only" } else { "begin" },
+            // no select: a statement may begin with `set transaction
+            // isolation level`, which no query may come before
+            limit.as_str(),
+            // floats with all their digits, whatever the role says
+            "set local extra_float_digits = 1",
+        ];
+        for own in settings {
+            statement(&mut out, own, &[], OWN);
+            steps.push(OWN);
+        }
+        let mut open = reads;
         for work in work {
+            // Once a query has run, the server lets nothing make a transaction
+            // that reads write.
+            if open && !work.isolates {
+                open = false;
+                statement(&mut out, "select where false", &[], OWN);
+                steps.push(OWN);
+            }
             // one more than allowed, which says that there are more
             let step = Step { described: true, most: work.rows_max.min(i32::MAX as u32 - 1) + 1 };
             let values: Vec<Option<&str>> = work.values.iter().map(Option::as_deref).collect();
-            statement(&mut out, &work.text, &work.parameters, &values, step);
+            statement(&mut out, &work.text, &values, step);
             steps.push(step);
         }
-        if !held {
-            statement(&mut out, "commit", &[], &[], OWN);
+        if reads {
+            statement(&mut out, "commit", &[], OWN);
             steps.push(OWN);
         }
         sync(&mut out);
 
-        let leaves = !reads && !held;
-        let (mut got, end) = self.pipeline(&out, &steps);
-        // once the commit is answered, it is done, whatever comes next
-        let committed = !held && got.len() == steps.len() && got.last().is_some_and(|c| c.tag.as_deref() == Some("COMMIT"));
+        let (got, end) = self.pipeline(&out, &steps);
+        let works: Vec<Got> = got.into_iter().zip(&steps).filter(|(_, step)| step.described).map(|(got, _)| got).collect();
+        let stands = |(got, work): (&Got, &Work)| got.described.as_ref().is_none_or(|now| *now == work.described);
+        let stands = works.iter().zip(work).all(stands);
         match end {
-            End::Ready(b'I') if committed => self.broken = false,
-            End::Ready(b'T') if held => self.broken = false,
-            _ if committed => {}
-            End::Ready(_) if !held && got.last().is_some_and(|c| c.tag.as_deref() == Some("ROLLBACK")) => {
-                return Err(local(Kind::Fixed, "Postgres rolled the transaction back at its commit"));
-            }
-            // a statement of the list ended the transaction itself
-            End::Ready(_) if held => {
+            End::Ready(b'I') if reads => self.broken = false,
+            End::Ready(b'T') if !reads => self.broken = false,
+            End::Ready(b'I') => {
                 let mut error = local(Kind::Fixed, "a statement ended the transaction: what came before it may be written");
                 error.left = true;
                 return Err(error);
             }
-            end => {
-                let at_commit = !held && got.len() + 1 == steps.len();
-                return Err(self.failed(end, leaves, at_commit));
+            End::Ready(_) => return Err(lost(&self.at, &unexpected("the transaction is not where it should be"), false)),
+            End::Refused(said, state) => {
+                match state {
+                    Some(b'E') => self.rollback(),
+                    Some(b'I') => self.broken = false,
+                    _ => {}
+                }
+                // what a value was written for may be why it is refused
+                return if stands || said.fatal { Err(said.error(false)) } else { Ok(None) };
+            }
+            End::Large => {
+                let why = format!("the answer is more than {} bytes: select fewer rows or columns; nothing is written", self.bytes_max);
+                return Err(local(Kind::Fixed, &why));
+            }
+            End::Lost(e) => {
+                let mut error = lost(&self.at, &e, false);
+                if e.kind() == io::ErrorKind::Unsupported {
+                    error.kind = Kind::Fixed;
+                }
+                return Err(error);
             }
         }
 
-        let works: Vec<Got> = got.drain(..).skip(2).take(work.len()).collect();
         let garbled = works.iter().any(|got| got.garbled);
-        let large = works.iter().any(|got| got.large);
-        // what the table was changed to give since the statement was described
-        let twice = works.iter().find_map(|got| got.twice.clone());
         let done: Vec<Done> = works.into_iter().zip(work).map(|(got, work)| done(got, work.rows_max)).collect();
-        let more = done.iter().any(|done| done.more);
-        if held {
-            if garbled || more || large || twice.is_some() {
+        if !reads {
+            if !stands || garbled || done.iter().any(|done| done.more) {
                 self.rollback();
             } else {
                 self.commit()?;
             }
         }
-        // the commit went with statements that were said to give no rows
-        if leaves && (more || garbled || large || twice.is_some()) {
-            let mut error = local(Kind::Fixed, "a statement gave rows that its description did not have: it is committed, and its answer cannot be given");
-            error.left = true;
-            return Err(error);
-        }
-        if let Some(why) = twice {
-            return Err(local(Kind::Fixed, &why));
-        }
-        if large {
-            let why = format!("the answer is more than {} bytes: select fewer rows or columns; nothing is written", self.bytes_max);
-            return Err(local(Kind::Fixed, &why));
+        if !stands {
+            return Ok(None);
         }
         if garbled {
             return Err(local(Kind::Fixed, "a value is not UTF-8: the database's encoding does not hold it as a text"));
         }
-        Ok(done)
+        Ok(Some(done))
     }
 
-    /// The second round trip of a transaction that writes and gives rows.
+    /// Commits what was run. Once the commit has left, an error says whether
+    /// the server had undone it.
     fn commit(&mut self) -> Result<(), Error> {
         if Instant::now() >= self.wire.until {
             self.rollback();
             return Err(local(Kind::Down, &format!("Postgres at {}: no time left to commit: nothing is written", self.at)));
         }
         let mut out = Vec::new();
-        statement(&mut out, "commit", &[], &[], OWN);
+        statement(&mut out, "commit", &[], OWN);
         sync(&mut out);
         let (got, end) = self.pipeline(&out, &[OWN]);
-        match got.first().and_then(|c| c.tag.as_deref()) {
+        match got.first().and_then(|got| got.tag.as_deref()) {
+            // once it is answered it is done, whatever comes next
             Some("COMMIT") => {
                 self.broken = !matches!(end, End::Ready(b'I'));
-                Ok(())
+                return Ok(());
             }
-            Some("ROLLBACK") => Err(local(Kind::Fixed, "Postgres rolled the transaction back at its commit")),
-            _ => Err(self.failed(end, true, true)),
+            Some("ROLLBACK") => return Err(local(Kind::Fixed, "Postgres rolled the transaction back at its commit")),
+            _ => {}
         }
+        Err(match end {
+            End::Lost(e) => lost(&self.at, &e, true),
+            End::Refused(said, state) => {
+                // An error that the server gave says that nothing was done,
+                // but for two: the connection's own (a pooler that lost its
+                // server), and the end of the session.
+                let unsure = said.fatal || said.code.starts_with("08") || said.code.starts_with("57P");
+                self.broken = state != Some(b'I');
+                said.error(unsure)
+            }
+            End::Ready(_) | End::Large => lost(&self.at, &unexpected("the commit is not answered as it should be"), true),
+        })
     }
 }
 
@@ -874,7 +869,8 @@ fn done(mut got: Got, rows_max: u32) -> Done {
         Some(tag) => tag.rsplit(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0),
         None => got.rows.len() as u64,
     };
-    Done { columns: got.columns, rows: got.rows, count, more }
+    let columns = got.described.map(|described| described.columns).unwrap_or_default();
+    Done { columns, rows: got.rows, count, more }
 }
 
 impl Drop for Connection {

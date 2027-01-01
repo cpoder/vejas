@@ -251,7 +251,31 @@ fn refused_command(sql: &str) -> Result<(), String> {
     }
 }
 
+/// What `set transaction` may say of a transaction that reads and stays so.
+const MODES: [&[&str]; 7] = [
+    &["isolation", "level", "serializable"],
+    &["isolation", "level", "repeatable", "read"],
+    &["isolation", "level", "read", "committed"],
+    &["isolation", "level", "read", "uncommitted"],
+    &["read", "only"],
+    &["deferrable"],
+    &["not", "deferrable"],
+];
+
 impl Statement {
+    /// Whether it says how the transaction reads, by the modes of [`MODES`]
+    /// and nothing else: the server takes it before any query only.
+    pub fn isolates(&self) -> bool {
+        // the commas between the modes may be left out
+        let text = self.text.replace(',', " ");
+        let words: Vec<String> = words(&text).collect();
+        let Some(mut modes) = words.strip_prefix(&["set".to_string(), "transaction".to_string()][..]) else { return false };
+        while let Some(mode) = MODES.iter().find(|mode| modes.len() >= mode.len() && mode.iter().zip(modes).all(|(a, b)| a == b)) {
+            modes = &modes[mode.len()..];
+        }
+        modes.is_empty()
+    }
+
     /// Read the SQL of a manifest. With `envelope`, `{@id}`, `{@key}`,
     /// `{@time}` and `{@subject}` are names.
     pub fn read(sql: &str, envelope: bool) -> Result<Statement, String> {

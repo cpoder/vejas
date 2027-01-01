@@ -26,6 +26,7 @@ const FLOAT8: u32 = 701;
 const BPCHAR: u32 = 1042;
 const VARCHAR: u32 = 1043;
 const DATE: u32 = 1082;
+const TIME: u32 = 1083;
 const TIMESTAMP: u32 = 1114;
 const TIMESTAMPTZ: u32 = 1184;
 const NUMERIC: u32 = 1700;
@@ -49,7 +50,7 @@ const TYPES: [(u32, &str, u32); 22] = [
     (BPCHAR, "bpchar", 1014),
     (VARCHAR, "varchar", 1015),
     (DATE, "date", 1182),
-    (1083, "time", 1183),
+    (TIME, "time", 1183),
     (TIMESTAMP, "timestamp", 1115),
     (TIMESTAMPTZ, "timestamptz", 1185),
     (1186, "interval", 1187),
@@ -64,6 +65,17 @@ const DEPTH: usize = 6;
 /// The type of the elements of an array type.
 fn element(oid: u32) -> Option<u32> {
     TYPES.iter().find(|(_, _, array)| *array == oid).map(|(of, ..)| *of)
+}
+
+/// Whether a type, or the one of the elements of an array, is known by name.
+pub fn knows(oid: u32) -> bool {
+    TYPES.iter().any(|(of, _, array)| *of == oid || *array == oid)
+}
+
+/// The array of a type, or the one of texts when its name is not known.
+pub fn array_of(oid: u32) -> u32 {
+    let array = |oid| TYPES.iter().find(|(of, ..)| *of == oid).map(|(.., array)| *array);
+    array(oid).or_else(|| array(TEXT)).unwrap_or(oid)
 }
 
 /// `int8`, `text[]`, else `type 12345`.
@@ -112,13 +124,16 @@ pub fn bound_as(oid: u32, value: &Value, name: &str) -> Result<Option<String>, S
             let bytes = bytes.ok_or_else(|| format!("{{{name}}} is no base64: a bytea takes the base64 of its bytes"))?;
             hex(&bytes)
         }
-        (_, Value::String(text)) if oid == TIMESTAMP && zoned(text) => {
+        (_, value) if matches!(oid, DATE | TIME | TIMESTAMP | TIMESTAMPTZ) && counted(value) => {
+            let wants = type_name(oid);
             return Err(format!(
-                "{{{name}}} has an offset or a zone, which a timestamp would drop: write {{{name}}}::timestamptz, \
-                 or give the time without it"
+                "{{{name}}} is a number, and a {wants} takes a text: write to_timestamp({{{name}}}) for seconds since 1970"
             ));
         }
-        (_, Value::String(text)) => text.clone(),
+        (_, Value::String(text)) => match dropped(oid, text, name) {
+            Some(why) => return Err(why),
+            None => text.clone(),
+        },
         (_, Value::Number(n)) => written(oid, n),
         (_, other) => other.to_string(),
     };
@@ -138,10 +153,10 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn structured(oid: u32, what: &str, name: &str) -> String {
-    if matches!(oid, TEXT | VARCHAR | BPCHAR) {
-        format!("{{{name}}} is {what}: the statement takes text there: write {{{name}}}::jsonb")
-    } else {
-        format!("{{{name}}} is {what}: the statement takes {} there", type_name(oid))
+    match oid {
+        TEXT | VARCHAR | BPCHAR => format!("{{{name}}} is {what}: the statement takes text there: write {{{name}}}::jsonb"),
+        oid if knows(oid) => format!("{{{name}}} is {what}: the statement takes {} there", type_name(oid)),
+        _ => format!("{{{name}}} is {what}: the statement takes one value there, as its text"),
     }
 }
 
@@ -154,12 +169,66 @@ fn written(oid: u32, n: &Number) -> String {
     }
 }
 
-/// Whether the text of a time says a zone that is not UTC: `+02:00`, `-05`,
-/// `CET`, `Europe/Paris`. Postgres drops it from a timestamp without a word.
-fn zoned(text: &str) -> bool {
-    let Some((_, time)) = text.split_once(':') else { return false };
-    let offset = time.rfind(['+', '-']).is_some_and(|sign| {
-        time[sign + 1..].bytes().take_while(|c| c.is_ascii_digit() || *c == b':').any(|c| matches!(c, b'1'..=b'9'))
+/// A number, or the text of one that counts seconds or milliseconds: Postgres
+/// would read its last four digits as a month and a day.
+fn counted(value: &Value) -> bool {
+    match value {
+        Value::Number(_) => true,
+        Value::String(text) => (9..=13).contains(&text.len()) && text.bytes().all(|c| c.is_ascii_digit()),
+        _ => false,
+    }
+}
+
+/// What Postgres would drop of a text without a word: the time of a date, the
+/// date of a time, and the zone of either kind that holds none.
+fn dropped(oid: u32, text: &str, name: &str) -> Option<String> {
+    let (dated, time) = date_and_time(text);
+    let has = |what: &str, of: &str| format!("{{{name}}} has {what}, which a {of} would drop");
+    match oid {
+        DATE if timed(time) => Some(format!(
+            "{}: write ({{{name}}}::timestamptz at time zone 'UTC')::date, with the zone whose day it is, or give the \
+             day alone",
+            has("a time", "date")
+        )),
+        TIME if dated => {
+            Some(format!("{}: write {{{name}}}::timestamptz::time, or give the time alone", has("a date", "time")))
+        }
+        TIME if zoned(text) => Some(format!("{}: give the time without it", has("an offset or a zone", "time"))),
+        TIMESTAMP if zoned(time) => Some(format!(
+            "{}: write {{{name}}}::timestamptz, or give the time without it",
+            has("an offset or a zone", "timestamp")
+        )),
+        _ => None,
+    }
+}
+
+/// Whether a text says a date before its time, and the time with its zone:
+/// what follows a date that it begins with (`2026-12-28`, `20261228`), else
+/// from the digits before the first `:`.
+fn date_and_time(text: &str) -> (bool, &str) {
+    let text = text.trim_start();
+    for shape in ["0000-00-00", "00000000"] {
+        if text.get(..shape.len()).is_some_and(|start| shaped(start, shape)) {
+            return (true, &text[shape.len()..]);
+        }
+    }
+    let Some(colon) = text.find(':') else { return (false, "") };
+    let (before, _) = text.split_at(text[..colon].trim_end_matches(|c: char| c.is_ascii_digit()).len());
+    (!matches!(before.trim_end(), "" | "T" | "t"), &text[before.len()..])
+}
+
+/// Whether a time is another than midnight.
+fn timed(time: &str) -> bool {
+    let time = time.trim_start_matches([' ', 'T', 't']);
+    time.bytes().take_while(|c| !c.is_ascii_alphabetic() && !matches!(c, b'+' | b'-')).any(|c| matches!(c, b'1'..=b'9'))
+}
+
+/// Whether a time says a zone that is not UTC: `+02:00`, `-05`, `CET`,
+/// `Europe/Paris`.
+fn zoned(time: &str) -> bool {
+    let offset = time.split(['+', '-']).skip(1).any(|after| {
+        let digits = after.trim_start().bytes().take_while(|c| c.is_ascii_digit() || *c == b':');
+        digits.into_iter().any(|c| matches!(c, b'1'..=b'9'))
     });
     let named = time.split(|c: char| !c.is_alphabetic()).any(|word| {
         let word = word.to_ascii_lowercase();
@@ -351,15 +420,17 @@ fn checked(text: &str) -> Option<String> {
     Some(out)
 }
 
+/// Whether `text` has the characters of `shape`, a digit for each `0`.
+fn shaped(text: &str, shape: &str) -> bool {
+    text.len() == shape.len()
+        && text.bytes().zip(shape.bytes()).all(|(c, s)| if s == b'0' { c.is_ascii_digit() } else { c == s })
+}
+
 /// `2026-11-27 09:15:00.5+00` as `2026-11-27T09:15:00.500Z`: three digits
 /// after the second, six when there are more than three. With `zoned`, the
 /// text ends with its offset. None for what is no such time: `infinity`, a
 /// year before Christ or past 9999.
 fn instant(text: &str, zoned: bool) -> Option<String> {
-    let shaped = |text: &str, shape: &str| {
-        text.len() == shape.len()
-            && text.bytes().zip(shape.bytes()).all(|(c, s)| if s == b'0' { c.is_ascii_digit() } else { c == s })
-    };
     let date = text.get(..10).filter(|date| shaped(date, "0000-00-00"))?;
     let time = text.get(11..19).filter(|time| shaped(time, "00:00:00"))?;
     if text.as_bytes()[10] != b' ' {

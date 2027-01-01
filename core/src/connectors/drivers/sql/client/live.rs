@@ -66,28 +66,37 @@ fn refused(place: &Place) -> Error {
     }
 }
 
-/// A statement that gives no rows.
+/// A statement, which `run` describes.
 fn w(text: &str) -> Work {
-    Work { text: text.into(), parameters: vec![], values: vec![], gives_rows: false, rows_max: 1000 }
+    let described = Described { parameters: vec![], columns: vec![] };
+    Work { text: text.into(), isolates: false, described, values: vec![], rows_max: 1000 }
 }
 
-/// A statement that gives rows.
+/// A statement that gives so many rows at most.
 fn r(text: &str, rows_max: u32) -> Work {
-    Work { gives_rows: true, rows_max, ..w(text) }
+    Work { rows_max, ..w(text) }
 }
 
-fn with(mut work: Work, parameters: &[u32], values: &[Option<&str>]) -> Work {
-    work.parameters = parameters.to_vec();
-    work.values = values.iter().map(|v| v.map(str::to_string)).collect();
-    work
+fn with(work: Work, values: &[Option<&str>]) -> Work {
+    Work { values: values.iter().map(|v| v.map(str::to_string)).collect(), ..work }
+}
+
+/// Each statement described, then all of them run as one transaction.
+fn run(c: &mut Connection, reads: bool, stop_ms: u64, work: &[Work], until: Instant) -> Result<Vec<Done>, Error> {
+    let mut works = Vec::new();
+    for one in work {
+        let described = c.describe(&one.text, until)?;
+        works.push(Work { text: one.text.clone(), isolates: false, described, values: one.values.clone(), rows_max: one.rows_max });
+    }
+    c.transaction(reads, stop_ms, &works, until).map(|done| done.expect("what was described"))
 }
 
 fn write(c: &mut Connection, work: &[Work]) -> Result<Vec<Done>, Error> {
-    c.transaction(false, 0, work, soon())
+    run(c, false, 0, work, soon())
 }
 
 fn read(c: &mut Connection, work: &[Work]) -> Result<Vec<Done>, Error> {
-    c.transaction(true, 0, work, soon())
+    run(c, true, 0, work, soon())
 }
 
 /// The rows of one query.
@@ -232,17 +241,17 @@ fn values_go_and_come_as_their_texts() {
     for (kind, value) in cases {
         let text = format!("select $1::{kind} as one, null::{kind} as none");
         let described = db.c.describe(&text, soon()).unwrap();
-        let work = with(r(&text, 1), &described.parameters, &[Some(value)]);
+        let work = with(r(&text, 1), &[Some(value)]);
         let done = read(&mut db.c, &[work]).unwrap_or_else(|e| panic!("{kind} {value}: {e}")).remove(0);
         assert_eq!(done.rows, [[Some(value.to_string()), None]], "{kind}");
         assert_eq!((done.columns[0].oid, done.count, done.more), (described.parameters[0], 1, false), "{kind}");
     }
-    let said = read(&mut db.c, &[with(r("select $1::text is null", 1), &[TEXT], &[None])]).unwrap();
+    let said = read(&mut db.c, &[with(r("select $1::text is null", 1), &[None])]).unwrap();
     assert_eq!(said[0].rows[0][0].as_deref(), Some("t"));
     // a zero byte in a value is the server's to refuse
-    let refused = read(&mut db.c, &[with(r("select $1::text", 1), &[TEXT], &[Some("a\0b")])]);
+    let refused = read(&mut db.c, &[with(r("select $1::text", 1), &[Some("a\0b")])]);
     assert_eq!(code(refused), ("22021".into(), Kind::Fixed, false));
-    let refused = read(&mut db.c, &[with(r("select $1::int4", 1), &[INT4], &[Some("one")])]);
+    let refused = read(&mut db.c, &[with(r("select $1::int4", 1), &[Some("one")])]);
     assert_eq!(code(refused), ("22P02".into(), Kind::Fixed, false));
     assert!(db.c.at_rest());
 }
@@ -262,12 +271,11 @@ fn notices_an_empty_statement_and_rows_of_no_column() {
     let done = read(&mut c, &[r("select from generate_series(1, 3)", 10)]).unwrap();
     assert_eq!((done[0].rows.len(), done[0].count, done[0].more), (3, 3, false));
     assert!(done[0].rows.iter().all(Vec::is_empty));
-    // said to give no rows, and giving more than it may: it is committed
+    // rows of no column are counted too: more than it may, and nothing is written
     let insert = format!("insert into {}.t values (1, 'a')", db.s);
-    let many = Work { rows_max: 2, ..w("select from generate_series(1, 5)") };
-    let error = write(&mut c, &[w(&insert), many]).unwrap_err();
-    assert!(error.left && error.why.contains("it is committed"), "{error}");
-    assert_eq!(db.count(), 1);
+    let done = write(&mut c, &[w(&insert), r("select from generate_series(1, 5)", 2)]).unwrap();
+    assert!(done[1].more);
+    assert_eq!(db.count(), 0);
     assert!(c.at_rest());
 }
 
@@ -279,7 +287,7 @@ fn nothing_is_written_after_an_error() {
     db.run("create table $s.u (id int unique deferrable initially deferred)");
     let first = w(&format!("insert into {s}.t values (1, 'a')"));
     let again = w(&format!("insert into {s}.t values (1, 'b')"));
-    // one round trip: at a statement, then at the commit
+    // at a statement, then at the commit
     let two = [first, again];
     assert_eq!(code(write(&mut db.c, &two)), ("23505".into(), Kind::Fixed, false));
     assert!(db.c.at_rest());
@@ -288,7 +296,7 @@ fn nothing_is_written_after_an_error() {
     assert_eq!(code(write(&mut db.c, &[insert, twice])), ("23505".into(), Kind::Fixed, false));
     assert!(db.c.at_rest());
     assert_eq!(db.count(), 0);
-    // held: at a statement, then at the commit
+    // the same after a statement that gives rows
     let returning = r(&format!("insert into {s}.t values (3, 'a') returning id"), 10);
     let again = w(&format!("insert into {s}.t values (3, 'b')"));
     assert_eq!(code(write(&mut db.c, &[returning, again])), ("23505".into(), Kind::Fixed, false));
@@ -350,9 +358,9 @@ fn the_server_stops_a_statement_that_takes_too_long() {
     let stopped = ("57014".to_string(), Kind::Again, false);
     let nap = |seconds: &str| r(&format!("select pg_sleep({seconds})"), 1);
     // a statement, its rows
-    assert_eq!(code(db.c.transaction(true, 200, &[nap("3")], soon())), stopped);
+    assert_eq!(code(run(&mut db.c, true, 200, &[nap("3")], soon())), stopped);
     let slow_rows = r("select g, pg_sleep(0.05) from generate_series(1, 100) g", 1000);
-    assert_eq!(code(db.c.transaction(true, 300, &[slow_rows], soon())), stopped);
+    assert_eq!(code(run(&mut db.c, true, 300, &[slow_rows], soon())), stopped);
     // Postgres does not time the commit: the client leaves at its own limit,
     // and the server goes on
     db.slow_commit("1");
@@ -360,24 +368,24 @@ fn the_server_stops_a_statement_that_takes_too_long() {
     let works = [w(&format!("insert into {s}.t values (1, 'a')")), r(&format!("insert into {s}.t values (2, 'a') returning id"), 1)];
     for (i, work) in works.into_iter().enumerate() {
         let mut c = open(&db.at, &name);
-        let error = c.transaction(false, 200, &[work], within(500)).unwrap_err();
+        let error = run(&mut c, false, 200, &[work], within(500)).unwrap_err();
         assert!(error.left && error.code.is_none(), "{error}");
         gone(&mut db.c, &name);
         assert_eq!(db.count(), i as u64 + 1);
     }
     // each statement has its own time
     let three = [nap("0.3"), nap("0.3"), nap("0.3")];
-    db.c.transaction(true, 600, &three, soon()).unwrap();
+    run(&mut db.c, true, 600, &three, soon()).unwrap();
     // what the session says does not hold inside
     db.run("set statement_timeout = '100ms'");
-    db.c.transaction(true, 2000, &[nap("0.3")], soon()).unwrap();
-    db.c.transaction(true, 0, &[nap("0.3")], soon()).unwrap();
+    run(&mut db.c, true, 2000, &[nap("0.3")], soon()).unwrap();
+    run(&mut db.c, true, 0, &[nap("0.3")], soon()).unwrap();
     db.run("set statement_timeout = 0");
-    assert_eq!(code(db.c.transaction(true, 100, &[nap("1")], soon())), stopped);
+    assert_eq!(code(run(&mut db.c, true, 100, &[nap("1")], soon())), stopped);
     // the time of a whole transaction, which Postgres has from 17 on
     if db.c.server().split('.').next().unwrap().parse::<u32>().unwrap() >= 17 {
         db.run("set transaction_timeout = '100ms'");
-        assert_eq!(code(db.c.transaction(true, 0, &[nap("1")], soon())), ("25P04".into(), Kind::Again, false));
+        assert_eq!(code(run(&mut db.c, true, 0, &[nap("1")], soon())), ("25P04".into(), Kind::Again, false));
         assert!(!db.c.at_rest());
     }
 }
@@ -387,30 +395,60 @@ fn the_server_stops_a_statement_that_takes_too_long() {
 fn the_client_leaves_at_its_time_limit() {
     let mut db = Db::new("deadline");
     let s = db.s.clone();
-    let nap = w("do $$ begin perform pg_sleep(2); end $$");
-    let insert = w(&format!("insert into {s}.t values (1, 'a')"));
-    for (reads, left) in [(true, false), (false, true)] {
-        let mut c = open(&db.at, &db.s);
+    // the commit has not left, and nothing is written
+    for reads in [true, false] {
+        let name = format!("{s}_{reads}");
+        let mut c = open(&db.at, &name);
+        let mut work = vec![w("do $$ begin perform pg_sleep(2); end $$")];
+        if !reads {
+            work.insert(0, w(&format!("insert into {s}.t values (1, 'a')")));
+        }
         let began = Instant::now();
-        let error = c.transaction(reads, 0, std::slice::from_ref(&nap), within(300)).unwrap_err();
+        let error = run(&mut c, reads, 0, &work, within(300)).unwrap_err();
         assert!(began.elapsed() < Duration::from_millis(1500), "{:?}", began.elapsed());
-        assert_eq!((error.kind, error.code.clone(), error.left), (Kind::Down, None, left), "{error}");
+        assert_eq!((error.kind, error.code.clone(), error.left), (Kind::Down, None, false), "{error}");
         assert!(!c.at_rest());
+        gone(&mut db.c, &name);
+        assert_eq!(db.count(), 0);
     }
-    // held: the commit has not left, and nothing is written
-    let mut c = open(&db.at, "sqlc_deadline_held");
-    let returning = r(&format!("insert into {s}.t values (2, 'a') returning id"), 1);
-    let error = c.transaction(false, 0, &[returning, nap], within(300)).unwrap_err();
-    assert!(!error.left, "{error}");
-    gone(&mut db.c, "sqlc_deadline_held");
-    assert_eq!(db.count(), 0);
-    // one round trip: the server went on, and wrote
-    let mut c = open(&db.at, "sqlc_deadline_one");
-    let nap = w("do $$ begin perform pg_sleep(1); end $$");
-    let error = c.transaction(false, 0, &[insert, nap], within(300)).unwrap_err();
-    assert!(error.left, "{error}");
-    gone(&mut db.c, "sqlc_deadline_one");
-    assert_eq!(db.count(), 1);
+}
+
+/// A table that changes between the description of a statement and its run:
+/// what it takes, what it gives, and that it gives anything.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_statement_that_is_not_what_was_described() {
+    let mut db = Db::new("changed");
+    let s = db.s.clone();
+    db.run("create table $s.u (id int, v text)");
+    let texts = [
+        format!("insert into {s}.u values (1, $1)"),
+        format!("insert into {s}.u (id) values (1) returning v"),
+        format!("insert into {s}.u values (1, $1) returning *"),
+    ];
+    // (the change, whether each statement is seen to differ; the server itself
+    // refuses the one that names a column which is gone)
+    for (change, differs) in [
+        ("alter column v type varchar(1)", [Ok(true), Ok(true), Ok(true)]),
+        ("alter column v type bytea using v::bytea", [Ok(true), Ok(true), Ok(true)]),
+        ("add column more int", [Ok(false), Ok(false), Ok(true)]),
+        ("rename column v to w", [Ok(false), Err("42703"), Ok(true)]),
+        ("alter column v set default 'x'", [Ok(false), Ok(false), Ok(false)]),
+    ] {
+        for (text, differs) in texts.iter().zip(differs) {
+            let described = db.c.describe(text, soon()).unwrap();
+            let values = described.parameters.iter().map(|_| Some("a".to_string())).collect();
+            db.run(&format!("alter table $s.u {change}"));
+            let work = [Work { text: text.clone(), isolates: false, described, values, rows_max: 1 }];
+            let done = db.c.transaction(false, 0, &work, soon());
+            let seen = done.map(|done| done.is_none()).map_err(|error| error.code.clone().unwrap_or_else(|| error.to_string()));
+            assert_eq!(seen, differs.map_err(str::to_string), "{change}: {text}");
+            assert!(db.c.at_rest(), "{change}: {text}");
+            assert_eq!(one(&mut db.c, &format!("select count(*) from {s}.u")), if differs == Ok(false) { "1" } else { "0" }, "{change}: {text}");
+            db.run("drop table $s.u");
+            db.run("create table $s.u (id int, v text)");
+        }
+    }
 }
 
 #[test]
@@ -583,20 +621,20 @@ fn a_thousand_uses_of_two_connections_at_once() {
                 for i in 0..500 {
                     let id = (i * 2 + half).to_string();
                     let values = [Some(id.as_str()), Some("v")];
-                    let work = with(w(&add), &[INT4, TEXT], &values);
+                    let work = with(w(&add), &values);
                     match i % 5 {
                         0 | 1 => assert_eq!(write(&mut c, &[work]).unwrap()[0].count, 1),
                         2 => {
-                            let work = with(r(&format!("{add} returning id"), 1), &[INT4, TEXT], &values);
+                            let work = with(r(&format!("{add} returning id"), 1), &values);
                             assert_eq!(write(&mut c, &[work]).unwrap()[0].rows[0][0].as_deref(), Some(id.as_str()));
                         }
                         3 => {
-                            let work = [with(w(&add), &[INT4, TEXT], &values), with(w(&add), &[INT4, TEXT], &values)];
+                            let work = [with(w(&add), &values), with(w(&add), &values)];
                             assert_eq!(code(write(&mut c, &work)).0, "23505");
                         }
                         _ => {
                             let last = (i * 2 + half - 8).to_string();
-                            let work = with(r(&find, 1), &[INT4], &[Some(last.as_str())]);
+                            let work = with(r(&find, 1), &[Some(last.as_str())]);
                             assert_eq!(read(&mut c, &[work]).unwrap()[0].rows.len(), 1);
                         }
                     }
@@ -617,11 +655,11 @@ fn a_long_request_and_a_long_answer(db: &mut Db, mut c: Connection) {
     c.bytes_max = u64::MAX;
     let long = "x".repeat(30 << 20);
     let first = r("select repeat('y', 1048576) from generate_series(1, 30)", 100);
-    let back = with(r("select $1::text", 1), &[TEXT], &[Some(&long)]);
+    let back = with(r("select $1::text", 1), &[Some(&long)]);
     let done = read(&mut c, &[first, back]).unwrap();
     assert_eq!((done[0].rows.len(), done[1].rows[0][0].as_deref()), (30, Some(long.as_str())));
     let first = r("select repeat('y', 1048576) from generate_series(1, 30)", 100);
-    let add = with(r(&format!("insert into {s}.t values (1, $1) returning v"), 1), &[TEXT], &[Some(&long)]);
+    let add = with(r(&format!("insert into {s}.t values (1, $1) returning v"), 1), &[Some(&long)]);
     let done = write(&mut c, &[first, add]).unwrap();
     assert_eq!(done[1].rows[0][0].as_deref(), Some(long.as_str()));
     assert!(c.at_rest());
@@ -636,9 +674,7 @@ fn long_values_both_ways() {
     a_long_request_and_a_long_answer(&mut db, c);
 }
 
-/// A COPY is found by its answer. In one round trip the commit is on its way
-/// by then, and a `copy ... to stdout` asks nothing of the client: the error
-/// says that nobody knows. Held, or from stdin, nothing is written.
+/// A COPY is found by its answer, before the commit: nothing is written.
 #[test]
 #[ignore = "needs VEJAS_TEST_POSTGRES"]
 fn copy_is_refused() {
@@ -647,21 +683,17 @@ fn copy_is_refused() {
     db.run("insert into $s.t values (1, 'a')");
     let out = format!("copy {s}.t to stdout");
     let from = format!("copy {s}.t from stdin");
-    let held = || r("select 1", 1);
-    for (text, returning, left, rows) in [
-        (&from, None, true, 1),
-        (&from, Some(held()), false, 1),
-        (&out, Some(held()), false, 1),
-        (&out, None, true, 0),
-    ] {
-        let mut c = open(&db.at, "sqlc_copy");
-        let mut work = vec![w(&format!("delete from {s}.t")), w(text)];
-        work.extend(returning);
-        let error = write(&mut c, &work).unwrap_err();
-        assert_eq!((error.kind, error.left), (Kind::Fixed, left), "{error}");
-        assert!(error.why.contains("cannot COPY") && !c.at_rest(), "{error}");
-        gone(&mut db.c, "sqlc_copy");
-        assert_eq!(db.count(), rows, "{text}");
+    for text in [&from, &out] {
+        for more in [None, Some(r("select 1", 1))] {
+            let mut c = open(&db.at, "sqlc_copy");
+            let mut work = vec![w(&format!("delete from {s}.t")), w(text)];
+            work.extend(more);
+            let error = write(&mut c, &work).unwrap_err();
+            assert_eq!((error.kind, error.left), (Kind::Fixed, false), "{error}");
+            assert!(error.why.contains("cannot COPY") && !c.at_rest(), "{error}");
+            gone(&mut db.c, "sqlc_copy");
+            assert_eq!(db.count(), 1, "{text}");
+        }
     }
 }
 
@@ -733,8 +765,8 @@ mod tls {
         assert_eq!(encrypted(&mut db.c), "f");
         a_long_request_and_a_long_answer(&mut db, c);
         let mut c = over_tls(&db.at, "sqlc_tls_late");
-        let error = c.transaction(false, 0, &[w("do $$ begin perform pg_sleep(1); end $$")], within(300)).unwrap_err();
-        assert!(error.left && !c.at_rest(), "{error}");
+        let error = run(&mut c, false, 0, &[w("do $$ begin perform pg_sleep(1); end $$")], within(300)).unwrap_err();
+        assert!(!error.left && !c.at_rest(), "{error}");
         gone(&mut db.c, "sqlc_tls_late");
     }
 
@@ -816,10 +848,10 @@ mod lost {
     struct Seen {
         /// The loss has happened.
         lost: AtomicBool,
-        /// The execution of `commit` went to the server.
+        /// The client has sent `commit`.
+        asked: AtomicBool,
+        /// Its execution went to the server.
         committed: AtomicBool,
-        /// The client has said something after its first Sync.
-        second: AtomicBool,
     }
 
     /// A message with its type, as it came.
@@ -839,14 +871,15 @@ mod lost {
         startup.resize(u32::from_be_bytes(head) as usize, 0);
         client.read_exact(&mut startup[4..]).unwrap();
         server.write_all(&startup).unwrap();
-        let (mut n, mut synced, mut commit) = (0, false, false);
+        let (mut n, mut commit) = (0, false);
         while let Some(message) = message(&mut client) {
             let kind = message[0];
             // 'p' is a part of the login
             if kind != b'p' {
                 n += 1;
-                if synced {
-                    seen.second.store(true, Ordering::SeqCst);
+                if kind == b'P' {
+                    commit = message[5..].starts_with(b"\0commit\0");
+                    seen.asked.fetch_or(commit, Ordering::SeqCst);
                 }
                 if lose == Lose::Request(n) {
                     seen.lost.store(true, Ordering::SeqCst);
@@ -854,13 +887,9 @@ mod lost {
                     break;
                 }
             }
-            if kind == b'P' {
-                commit = message[5..].starts_with(b"\0commit\0");
-            }
             if kind == b'E' && commit {
                 seen.committed.store(true, Ordering::SeqCst);
             }
-            synced |= kind == b'S';
             if server.write_all(&message).is_err() {
                 break;
             }
@@ -912,10 +941,9 @@ mod lost {
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub(super) enum Shape {
-        /// A write in one round trip.
-        Once,
-        /// A write that gives rows, in two.
-        Held,
+        Write,
+        /// A write that gives rows.
+        Returning,
         Read,
     }
 
@@ -924,12 +952,12 @@ mod lost {
         pub(super) fn run(self, c: &mut Connection, s: &str, first: Option<&str>, v: &str, until: Instant) -> Result<Vec<Done>, Error> {
             let add = format!("insert into {s}.t values (1, '{v}')");
             let work = match self {
-                Shape::Once => w(&add),
-                Shape::Held => r(&format!("{add} returning id"), 1),
+                Shape::Write => w(&add),
+                Shape::Returning => r(&format!("{add} returning id"), 1),
                 Shape::Read => r(&format!("select id from {s}.t"), 10),
             };
             let works: Vec<Work> = first.map(w).into_iter().chain([work]).collect();
-            c.transaction(self == Shape::Read, 0, &works, until)
+            super::run(c, self == Shape::Read, 0, &works, until)
         }
     }
 
@@ -939,7 +967,7 @@ mod lost {
         let mut db = Db::new("lost");
         let s = db.s.clone();
         let name = format!("{s}_lost");
-        for shape in [Shape::Once, Shape::Held, Shape::Read] {
+        for shape in [Shape::Write, Shape::Returning, Shape::Read] {
             for request in [true, false] {
                 let (mut places, mut unsure, mut written_unsaid) = (0, 0, 0);
                 for n in 1.. {
@@ -952,18 +980,15 @@ mod lost {
                     gone(&mut db.c, &name);
                     let written = db.count();
                     let case = format!("{shape:?} {lose:?}: {result:?}, {written} written");
-                    let (lost, committed, second) =
-                        (seen.lost.load(Ordering::SeqCst), seen.committed.load(Ordering::SeqCst), seen.second.load(Ordering::SeqCst));
+                    let (lost, committed, asked) =
+                        (seen.lost.load(Ordering::SeqCst), seen.committed.load(Ordering::SeqCst), seen.asked.load(Ordering::SeqCst));
                     match &result {
                         // done, and the commit's answer had come
                         Ok(_) => assert_eq!(written, u64::from(shape != Shape::Read), "{case}"),
                         Err(error) => {
                             assert!(lost, "{case}");
-                            let left = match shape {
-                                Shape::Once => true,
-                                Shape::Held => second,
-                                Shape::Read => false,
-                            };
+                            // nobody knows, once the commit has left
+                            let left = shape != Shape::Read && asked;
                             assert_eq!((error.left, error.kind), (left, Kind::Down), "{case}");
                             assert_eq!(written, u64::from(shape != Shape::Read && committed), "{case}");
                             places += 1;
@@ -1040,7 +1065,7 @@ mod stopped {
         db.run("create constraint trigger nap after insert on $s.t deferrable initially deferred for each row execute function $s.nap()");
         let name = format!("{s}_stopped");
         for freeze in [true, false] {
-            for shape in [Shape::Once, Shape::Held, Shape::Read] {
+            for shape in [Shape::Write, Shape::Returning, Shape::Read] {
                 for moment in [Moment::Idle, Moment::Statement, Moment::Commit] {
                     if shape == Shape::Read && moment == Moment::Commit {
                         continue;
@@ -1087,18 +1112,11 @@ mod stopped {
                     let how = if freeze { "frozen" } else { "killed" };
                     let error = result.expect_err("an error");
                     println!("{how} {shape:?} {moment:?}: left {}, {written} written, after {took:?}: {error}", error.left);
-                    // a killed server may still say why it ends: before the
-                    // commit's turn, that is its word that nothing is done
-                    let left = match shape {
-                        Shape::Once => error.code.is_none() || moment == Moment::Commit,
-                        Shape::Held => moment == Moment::Commit,
-                        Shape::Read => false,
-                    };
+                    let left = moment == Moment::Commit;
                     assert!(error.code.is_none() || !freeze, "{error}");
                     assert_eq!((error.left, error.kind), (left, Kind::Down), "{how} {shape:?} {moment:?}: {error}");
-                    // a server that thaws does all that had reached it
-                    let done = freeze && shape != Shape::Read && (shape == Shape::Once || moment == Moment::Commit);
-                    assert_eq!(written, u64::from(done), "{how} {shape:?} {moment:?}: {error}");
+                    // a server that thaws does what had reached it
+                    assert_eq!(written, u64::from(freeze && left), "{how} {shape:?} {moment:?}: {error}");
                 }
             }
         }

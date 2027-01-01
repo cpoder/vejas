@@ -267,14 +267,20 @@ impl Wire {
         }
     }
 
-    /// The next message: its type and its body. The memory it takes grows with
-    /// what has come, never with the length that it says.
-    pub(super) fn message(&mut self) -> io::Result<(u8, Vec<u8>)> {
+    /// The type of the next message and the length that it says, which stands
+    /// before its body and counts itself. Nothing is taken.
+    pub(super) fn head(&mut self) -> io::Result<(u8, usize)> {
         while self.got.len() - self.at < 5 {
             self.fill()?;
         }
         let head = &self.got[self.at..self.at + 5];
-        let (kind, length) = (head[0], u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize);
+        Ok((head[0], u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize))
+    }
+
+    /// The next message: its type and its body. The memory it takes grows with
+    /// what has come, never with the length that it says.
+    pub(super) fn message(&mut self) -> io::Result<(u8, Vec<u8>)> {
+        let (kind, length) = self.head()?;
         if !(4..=LONGEST).contains(&length) {
             let why = format!("a message {:?} of {length} bytes, which is none of the protocol's", kind as char);
             return Err(io::Error::new(io::ErrorKind::InvalidData, why));

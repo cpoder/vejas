@@ -8,6 +8,7 @@ pub(crate) mod rpc;
 mod statement;
 #[cfg(test)]
 mod statement_tests;
+mod types;
 mod values;
 #[cfg(test)]
 mod values_tests;
