@@ -57,27 +57,6 @@ RT=""; NP=""; SUBS=""; SAMPLER=""; FROZEN=""; fail=0
 ok(){ echo "✓ $1"; }
 ko(){ echo "✗ $1"; fail=1; }
 
-# psql in the server's container, as the superuser
-sql(){ docker exec -i "$PG_CONTAINER" psql -X -U "$PGUSER" -d "$1" -v ON_ERROR_STOP=1 -qAt -c "$2" < /dev/null; }
-# a signal to every process of the container but its first. One of the health
-# check that is being started can refuse it: the others have it, the command
-# fails, and it is sent again
-signal_all(){
-  for _ in $(seq 9); do docker exec "$PG_CONTAINER" sh -c "kill -$1 -1" 2> /dev/null && return; sleep 0.1; done
-  docker exec "$PG_CONTAINER" sh -c "kill -$1 -1"
-}
-# one from outside reaches the first process alone, whose children would go on
-# serving
-freeze(){
-  FROZEN=1
-  docker kill -s STOP "$PG_CONTAINER" > /dev/null
-  signal_all STOP
-}
-thaw(){
-  signal_all CONT
-  docker kill -s CONT "$PG_CONTAINER" > /dev/null
-  FROZEN=""
-}
 cleanup(){
   [ -z "$FROZEN" ] || thaw || true
   kill $RT $NP $SUBS $SAMPLER 2>/dev/null || true
@@ -86,14 +65,6 @@ cleanup(){
 }
 trap cleanup EXIT
 
-# wait_for SECONDS CMD...: until CMD succeeds, or SECONDS have passed
-wait_for(){
-  local until=$(($(now_ms) + $1 * 1000)); shift
-  while ! "$@" > /dev/null 2>&1; do
-    [ "$(now_ms)" -lt "$until" ] || return 1
-    sleep 0.1
-  done
-}
 server_up(){ sql postgres 'select 1'; }
 wait_for 60 server_up || { echo "no server in the container $PG_CONTAINER" >&2; exit 1; }
 VERSION=$(sql postgres 'show server_version' | cut -d' ' -f1)
@@ -102,13 +73,6 @@ VERSION=$(sql postgres 'show server_version' | cut -d' ' -f1)
 
 # what this script makes says so: nothing else of that name is touched
 MADE='made by e2e/sql.sh'
-# own KIND NAME CATALOG COLUMN: NAME is not there, or is of this script
-own(){
-  local by
-  by=$(sql postgres "select coalesce(shobj_description(oid, '$3'), 'somebody else') from $3 where $4 = '$2'")
-  [ -z "$by" ] || [ "$by" = "$MADE" ] \
-    || { echo "the server has a $1 $2 that this script did not make: give it a server of its own" >&2; exit 1; }
-}
 for d in $GUIDE_DB $DB; do own database $d pg_database datname; done
 for r in vejas e2e_writer e2e_pool e2e_turner; do own role $r pg_authid rolname; done
 for d in $GUIDE_DB $DB; do sql postgres "drop database if exists $d with (force)"; done

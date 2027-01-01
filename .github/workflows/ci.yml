@@ -164,6 +164,9 @@ jobs:
       - name: A flow calls a database as the guide says, through a server that stops (e2e/sql.sh)
         run: e2e/sql.sh
 
+      - name: A connector writes messages in a database as the guide says, through stops and kills (e2e/sql-out.sh)
+        run: e2e/sql-out.sh
+
       - name: The server's log
         if: failure()
         run: docker logs "$PG_CONTAINER" 2>&1 | tail -200
