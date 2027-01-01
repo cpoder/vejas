@@ -107,6 +107,18 @@ impl Wire {
         Err(failed)
     }
 
+    /// A wire on which `got` has come already.
+    #[cfg(test)]
+    pub(super) fn given(socket: TcpStream, got: Vec<u8>, until: Instant) -> Wire {
+        Wire { socket, tls: None, got, at: 0, until }
+    }
+
+    /// The memory that what was read takes.
+    #[cfg(test)]
+    pub(super) fn held(&self) -> usize {
+        self.got.capacity()
+    }
+
     /// The one byte that answers the request of TLS. No more is read: what
     /// comes before the handshake is not protected.
     pub(super) fn byte(&mut self) -> io::Result<u8> {
@@ -180,27 +192,38 @@ impl Wire {
 
     /// Takes in what is there to read now, without a wait.
     fn read_ahead(&mut self) -> io::Result<()> {
-        if self.got.len() - self.at >= AHEAD {
-            return Ok(());
-        }
         self.socket.set_nonblocking(true)?;
-        let mut chunk = [0u8; 16 * 1024];
-        let read = match self.tls.as_mut() {
-            None => self.socket.read(&mut chunk).map(|n| self.got.extend_from_slice(&chunk[..n])),
-            Some(tls) => tls.read_tls(&mut self.socket).and_then(|_| {
-                tls.process_new_packets().map_err(tls_error)?;
-                while let Ok(n @ 1..) = tls.reader().read(&mut chunk) {
-                    self.got.extend_from_slice(&chunk[..n]);
-                }
-                Ok(())
-            }),
-        };
+        let read = self.take_in();
         self.socket.set_nonblocking(false)?;
         match read {
-            // nothing there; an end is found by the write, or by the next read
+            // nothing more there; an end is found by the write, or by the next read
             Err(e) if e.kind() != io::ErrorKind::InvalidData => Ok(()),
             other => other,
         }
+    }
+
+    fn take_in(&mut self) -> io::Result<()> {
+        let mut chunk = [0u8; 16 * 1024];
+        while self.got.len() - self.at < AHEAD {
+            left(self.until)?;
+            match self.tls.as_mut() {
+                None => match self.socket.read(&mut chunk)? {
+                    0 => break,
+                    n => self.got.extend_from_slice(&chunk[..n]),
+                },
+                Some(tls) => {
+                    let n = tls.read_tls(&mut self.socket)?;
+                    tls.process_new_packets().map_err(tls_error)?;
+                    while let Ok(n @ 1..) = tls.reader().read(&mut chunk) {
+                        self.got.extend_from_slice(&chunk[..n]);
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Waits for more bytes, and adds them.
