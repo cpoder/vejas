@@ -106,7 +106,7 @@ configuration of its NATS server, and what that server keeps.
 | `--route-port <port>` | The port that the bus's servers speak to each other on, 6222 by default. |
 | `--http-port <port>` | The port of the runtime, 8686 by default. |
 | `--clear-on-a-public-network` | Takes an address that is not of a private network. The machines speak to each other in clear, their passwords too. |
-| `invite` | Invites a new machine: prints the line to run on it, gives it the files, and ends once it is in the cluster and its runtime is ready. |
+| `invite` | Invites a new machine: prints the line to run on it, gives it the files, and ends once it is in the cluster and its runtime is ready, or has only to wait for another machine. |
 | `--in-place-of <name>` | The new machine takes the place of this one, which is lost and is then forgotten. |
 | `--with-its-name` | The new machine takes its name too, and begins empty: for when fewer than a majority of the machines are left, which can forget nobody. |
 | `--for <time>` | How long the invitation serves, `15m` by default, from `1m` to `24h`. |
@@ -147,7 +147,7 @@ dials every other:
 10.0.0.2 asks to join: it is m2
 sent: 214 files, 1.2 MiB
 m2: its server is in the cluster
-m2: its runtime is ready
+m2: its runtime runs, and waits for another machine
 ```
 
 - **An invitation is a secret**: whoever has it gets the passwords of the

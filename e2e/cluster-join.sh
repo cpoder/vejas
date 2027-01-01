@@ -79,15 +79,18 @@ joins(){
     && ok "what holds a password is its owner's alone" || ko "modes: $(stat -c '%a %n' "$S/$1"/* "$S/$1"/machine/*)"
 }
 # in_the_cluster ADDRESS NAME FOLDER [LINE]: the last `invite` saw this machine
-# come. LINE is what it says between the server and the runtime
+# come. LINE is what it says between the server and the runtime; RUNS, what it
+# may say of the runtime, which is ready once no machine is missing
+WAITS="runs, and waits for another machine"
 in_the_cluster(){
   ends "$INVITE" 0 || { cat "$OUT.out" "$OUT.err"; return 1; }
+  local runs; runs=$(sed -n "s/^$2: its runtime //p" "$OUT.out")
   local steps="$1 asks to join: it is $2
 sent: $(sed -n 's/^m.* is in this folder, with \(.*\)\.$/\1/p' "$S/$3.join")
 $2: its server is in the cluster${4:+
 $4}
-$2: its runtime is ready"
-  [ "$(sed -n '/asks to join/,/runtime is ready/p' "$OUT.out")" = "$steps" ] && ok "invite says each step, and ends: $(sed -n '/runtime is ready/,$p' "$OUT.out" | sed -n 3p)" \
+$2: its runtime $runs"
+  [ "$(sed -n '/asks to join/,/: its runtime /p' "$OUT.out")" = "$steps" ] && [[ $runs =~ ^(${RUNS:-is ready})$ ]] && ok "invite says each step, and ends: $(sed -n '/: its runtime /,$p' "$OUT.out" | sed -n 3p)" \
     || ko "invite said: $(tail -n +10 "$OUT.out")"
 }
 # refused TEXT WHAT ARGUMENT...: `join` in a new folder ends with 1, says TEXT
@@ -133,7 +136,7 @@ echo "── the second and the third"
 invites m1 || exit 1
 USED=$WORD
 [ "$(tr '\0' ' ' < "/proc/$INVITE/cmdline")" = "$BIN cluster invite " ] && ok "no argument of invite has the invitation" || ko "its arguments: $(tr '\0' ' ' < "/proc/$INVITE/cmdline" | cut -c1-80)"
-joins m2 127.0.0.3 000 && starts m2 && in_the_cluster 127.0.0.3 m2 m2 || exit 1
+joins m2 127.0.0.3 000 && starts m2 && RUNS=$WAITS in_the_cluster 127.0.0.3 m2 m2 || exit 1
 # any machine of the cluster invites; what `join` refuses by itself leaves the
 # invitation as it was
 invites m2 || exit 1
@@ -246,7 +249,9 @@ until_ok 30 way && ok "status: $(head -1 "$S/status")" || ko "status: $(cat "$S/
 forget_says "$WAY" m3
 # again NAME ADDRESS: a new machine takes the name of a lost one
 again(){ invites m1 --in-place-of "$1" --with-its-name && joins "$1" "$2" 022 && starts "$1" && in_the_cluster "$2" "$1" "$1"; }
-again m3 127.0.0.4 || exit 1
+# whether m3 can read the published versions before m4 has come depends on who
+# leads them
+RUNS="is ready|$WAITS" again m3 127.0.0.4 || exit 1
 said "$OUT.out" "Nothing goes on before m4 has come too" && ok "invite: nothing goes on before m4 has come" || ko "invite said: $(tail -n 5 "$OUT.out")"
 again m4 127.0.0.5 || exit 1
 all_well m1 "both are there again"

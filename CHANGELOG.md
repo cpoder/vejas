@@ -113,7 +113,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   servers" says how to raise them.
 - **`GET /readyz`, for a load balancer** (ADR-0046). On the runtime's port and
   on an `http-in` port: `200` when the instance takes requests, or `503` with
-  why (starting, stopping, the bus is not reached, the bus does not answer).
+  why (starting, stopping, the bus is not reached, the bus does not answer, and
+  in a cluster the published versions are not read yet).
   `VEJAS_DRAIN_SECS`, 0 by default, keeps an instance serving for that long once
   a stop is asked, `/readyz` answering `503` from its start: with a balancer in
   front, set it, and give the orchestrator longer than the drain and the stop

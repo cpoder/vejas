@@ -42,17 +42,29 @@ pub(crate) struct Folder {
 /// process ends with: 0 when every machine is up and ready and every copy is
 /// current.
 pub(crate) fn status(dir: &Path) -> Result<i32, String> {
-    let folder = read(dir)?;
-    match look(&folder) {
-        Ok(mut seen) => {
-            ready(&mut seen, folder.cluster.ports.http, folder.tls);
-            print!("{}", seen.said());
-            Ok(i32::from(!seen.well()))
+    status_after(dir, Duration::ZERO)
+}
+
+/// The same, for the last words of an `invite`: what ends by itself, as when the
+/// servers choose who leads a stream and copy it, is waited for, `most` at the
+/// longest.
+pub(crate) fn status_after(dir: &Path, most: Duration) -> Result<i32, String> {
+    let (folder, since) = (read(dir)?, Instant::now());
+    loop {
+        let mut seen = match look(&folder) {
+            Ok(seen) => seen,
+            Err(quiet) => {
+                print!("{}", quiet.said());
+                return Ok(1);
+            }
+        };
+        ready(&mut seen, folder.cluster.ports.http, folder.tls);
+        if seen.settles() && since.elapsed() < most {
+            thread::sleep(Duration::from_millis(500));
+            continue;
         }
-        Err(quiet) => {
-            print!("{}", quiet.said());
-            Ok(1)
-        }
+        print!("{}", seen.said());
+        return Ok(i32::from(!seen.well()));
     }
 }
 

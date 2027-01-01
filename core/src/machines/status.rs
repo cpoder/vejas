@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::ready::VERSIONS_UNREAD;
+
 use super::exchange::Place;
 use super::folder::{Machine, MACHINES};
 
@@ -594,6 +596,17 @@ impl Seen {
             && !self.short()
     }
 
+    /// A machine is missing: what the bus keeps may have to wait for it.
+    pub(crate) fn lacks(&self) -> bool {
+        self.up().len() < self.total()
+    }
+
+    /// Something is not well, and there is only to wait.
+    pub(crate) fn settles(&self) -> bool {
+        let told = self.machines.iter().all(|machine| machine.runtime != Runtime::OverTls);
+        self.said().contains("ask again in a few seconds") || told && !self.lacks() && !self.well()
+    }
+
     /// Why a look that finds no machine of a name does not say that there is
     /// none.
     fn unsaid(&self) -> String {
@@ -955,6 +968,8 @@ impl Seen {
                 (Server::Gone(_), _) => ("up -d", "nats"),
                 // its streams begin with the server, which runs
                 (Server::WithoutStreams, _) => ("restart nats", "nats"),
+                // it waits, as the bus does, for the machine that is missing
+                (_, runtime) if unread(runtime) && self.lacks() => continue,
                 (_, Runtime::Silent | Runtime::NotReady(_)) => ("up -d", "vejas"),
                 _ => continue,
             };
@@ -1037,6 +1052,11 @@ fn counted(names: &[String]) -> String {
         0..=4 => named(names),
         many => format!("{many} streams"),
     }
+}
+
+/// This runtime has not read the published versions.
+fn unread(runtime: &Runtime) -> bool {
+    matches!(runtime, Runtime::NotReady(why) if why == VERSIONS_UNREAD)
 }
 
 /// How many copies of a group are to be there for one to lead it.

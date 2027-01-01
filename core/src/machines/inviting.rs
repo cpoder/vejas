@@ -11,6 +11,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use vejas_connector::bus::{Bus, Subscription};
 
+use crate::ready::VERSIONS_UNREAD;
+
 use super::asking::{self, Folder};
 use super::exchange::{Happened, Inviter};
 use super::files::{self, counted};
@@ -25,6 +27,9 @@ use super::status::{again, begun, named, Runtime};
 const SILENT: Duration = Duration::from_secs(60);
 /// When a person is told what can keep a machine from coming.
 const LATE: Duration = Duration::from_secs(60);
+/// How long a cluster that lacks no machine has to settle before the last words
+/// say how it is.
+const SETTLES_WITHIN: Duration = Duration::from_secs(15);
 
 /// What an `invite` that is stopped leaves to be done. The handler of Ctrl+C
 /// reads it from a thread of its own, hence the lock.
@@ -98,7 +103,7 @@ impl Invite {
             let others = asking::look(&folder).map_err(quiet)?.awaited();
             others.first().into_iter().for_each(|next| println!("{}\n", awaits(&others, next)));
         }
-        asking::status(&self.dir)?;
+        asking::status_after(&self.dir, SETTLES_WITHIN)?;
         Ok(0)
     }
 
@@ -253,24 +258,30 @@ impl Serving<'_> {
         Ok(())
     }
 
-    /// Wait until the runtime of the new machine is ready.
+    /// Wait until the runtime of the new machine is ready. It reads the
+    /// published versions first, which the bus cannot give while a machine is
+    /// missing: one that has only this to wait for is enough then.
     fn starts(&mut self, address: IpAddr, folder: &Folder) -> Result<(), String> {
         let name = self.name;
         if folder.tls {
             println!("{name}: its runtime answers over TLS, which this command does not speak: ask its /readyz yourself");
             return Ok(());
         }
-        let at = SocketAddr::new(address, folder.cluster.ports.http);
+        let (at, mut waits) = (SocketAddr::new(address, folder.cluster.ports.http), false);
         self.until(
             || match asking::runtime(at) {
                 Runtime::Ready => Ok(()),
+                Runtime::NotReady(why) if why == VERSIONS_UNREAD && asking::look(folder).is_ok_and(|seen| seen.lacks()) => {
+                    waits = true;
+                    Ok(())
+                }
                 Runtime::NotReady(why) => Err(format!("is not ready: {why}")),
                 _ => Err("does not answer".into()),
             },
             &format!("{name} is not ready"),
             |why| format!("{name}: its runtime {why}. There: `docker compose logs vejas`"),
         )?;
-        println!("{name}: its runtime is ready");
+        println!("{name}: its runtime {}", if waits { "runs, and waits for another machine" } else { "is ready" });
         Ok(())
     }
 

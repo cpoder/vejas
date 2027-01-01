@@ -249,6 +249,7 @@ it does not say that the instance can take a request.
 | `503 not ready: stopping` | a stop was asked |
 | `503 not ready: the bus is not reached` | its connection to the bus is down |
 | `503 not ready: the bus does not answer` | the server it is connected to gives nothing back within a second: a server that is frozen, a machine that is gone |
+| `503 not ready: the published versions are not read yet` | in a cluster, after a start: no flow runs on this instance, and its `/api` routes take no request, before it has read them from the bus |
 
 An `http-in` gives the same answers in JSON: `{"ok":true}`, or
 `{"error":"not ready: stopping"}`. The bus is asked once a second at most,

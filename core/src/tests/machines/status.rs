@@ -146,6 +146,44 @@ fn a_runtime_that_takes_no_request_is_said() {
     assert_eq!(sentence(&seen), "3 machines are up, but no runtime is ready: no flow runs.");
 }
 
+/// A runtime that has only the published versions to read waits for the machine
+/// that is missing: there is nothing to do about it.
+#[test]
+fn a_runtime_that_reads_the_versions_waits_with_the_bus() {
+    let unread = |seen: &mut Seen| seen.machines[1].runtime = Runtime::NotReady("the published versions are not read yet".into());
+    let log = "On m2: `docker compose up -d`, then `docker compose logs vejas`.";
+    let mut three = seen(state!("three"), Some(FOUR));
+    assert!(!three.lacks() && three.well());
+    unread(&mut three);
+    assert!(!three.lacks() && !three.well());
+    assert_eq!(sentence(&three), "3 machines are up, but the runtime of m2 is not ready.");
+    assert!(three.said().contains(log), "{}", three.said());
+    let mut two = seen(state!("two-two-runtimes"), Some(FOUR));
+    unread(&mut two);
+    assert!(two.lacks());
+    assert!(two.said().contains("not ready: the published versions are not read yet") && !two.said().contains(log), "{}", two.said());
+}
+
+/// The last words of an `invite` wait for what ends by itself, and not for a
+/// machine that is missing, nor for a runtime that is not asked.
+#[test]
+fn what_ends_by_itself_is_waited_for() {
+    let mut three = seen(state!("three"), Some(FOUR));
+    assert!(three.well() && !three.settles());
+    three.machines[2].runtime = Runtime::Silent;
+    assert!(three.settles());
+    for machine in &mut three.machines {
+        machine.runtime = Runtime::OverTls;
+    }
+    assert!(!three.well() && !three.settles());
+    three.led = false;
+    assert!(three.settles(), "{}", three.said());
+    for (name, settles) in [(state!("gone-1s"), true), (state!("gone-10s"), false), (state!("one"), false), (state!("lost-two-one-came"), false)] {
+        let seen = seen(name, Some(FOUR));
+        assert_eq!(seen.settles(), settles, "{}", seen.said());
+    }
+}
+
 #[test]
 fn without_the_names_of_the_streams_nothing_is_called_current() {
     let seen = seen(state!("three"), None);
