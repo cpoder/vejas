@@ -33,6 +33,7 @@
 - [Observability](guides/observability.md)
 - [A public demo, read only](guides/public-demo.md)
 - [Golden-traffic curation](guides/golden-traffic.md)
+- [Wait for several messages](guides/wait-for-several.md)
 - [Dates and amounts](guides/dates-and-amounts.md)
 - [Texts that are not JSON](guides/files-and-documents.md)
 - [A database from a flow](guides/databases.md)
