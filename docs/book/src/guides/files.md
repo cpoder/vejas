@@ -467,7 +467,7 @@ Every setting of the two connectors is listed under
 - Leave the files where they are: a file is moved or removed.
 - Walk subfolders.
 - Follow links.
-- Open several sessions to a server at once, or go through another server to
-  reach it.
+- Open several sessions to a server at once, go through another server to reach
+  it, or log in with a one-time code.
 - Reach a server by FTP or FTPS.
 - Append to a file.
