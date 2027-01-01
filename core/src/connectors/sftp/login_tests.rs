@@ -13,7 +13,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde_json::{json, Value};
 
-use super::login::{Ssh, SETTINGS};
+use super::login::{keys_shown, place, Ssh, SETTINGS};
 use super::session::{Pace, Session};
 use crate::connectors::folder::tests::Temp;
 use crate::connectors::folder::{self, At};
@@ -373,4 +373,36 @@ fn a_login_that_fails_is_a_folder_that_is_away() {
     assert_eq!(name, "sftp://partner@127.0.0.1:1/in");
     let why = folder.look(At::top("a")).unwrap_err();
     assert!(folder::is_away(&why) && !why.to_string().contains(PASSWORD), "{why}");
+}
+
+#[test]
+fn the_keys_that_a_server_shows_are_said_to_be_compared() {
+    let folder = Temp::new();
+    let (scan, place) = (folder.0.join("ssh-keyscan"), place("sftp://files.example.com:2222/in").unwrap());
+    let (ed25519, rsa) = (public("ssh-ed25519"), public("ssh-rsa"));
+    let lines = [
+        "# files.example.com:2222 SSH-2.0-OpenSSH_9.2",
+        &format!("[files.example.com]:2222 {rsa}"),
+        &format!("[files.example.com]:2222 {}", ed25519.replace("ssh-ed25519", "ssh-other")),
+        &format!("[files.example.com]:2222 {ed25519}"),
+    ];
+    script(&scan, &format!("#!/bin/sh\necho \"$*\" > ${{0%/*}}/arguments\ncat << 'END'\n{}\nEND\n", lines.join("\n")));
+    // as `ssh-keygen -l` says the same keys
+    let says = format!(
+        "HOST_KEY is needed. [files.example.com]:2222 shows the keys below. Ask the server's owner for the SHA256 of theirs: \
+         where one is the same, write that key as HOST_KEY · {ed25519} is SHA256:gNSIRW+2Iyiuvsdp/bgjy38bvWHw6wQm3tuoXrl3WjQ · {rsa} is SHA256:xgg3gJf7z6s52OKmI+eMFq3nlrZVs/ENVWg+0jFZb9w"
+    );
+    assert_eq!(keys_shown(&place, &scan).unwrap(), says);
+    assert_eq!(wrote(&folder, "arguments"), "-T 10 -p 2222 -- files.example.com\n");
+
+    for (script_, says) in [
+        ("for n in 1 2; do echo '# files'; echo 'getaddrinfo files.example.com: Name or service not known'; done >&2", "shows no key: getaddrinfo files.example.com: Name or service not known"),
+        ("exit 1", "shows no key: nothing answers there as an SSH server"),
+    ] {
+        script(&scan, &format!("#!/bin/sh\n{script_}\n"));
+        let why = keys_shown(&place, &scan).unwrap_err();
+        assert!(why.starts_with("HOST_KEY is needed, and [files.example.com]:2222") && why.ends_with(says), "{why}");
+    }
+    let why = keys_shown(&place, &folder.0.join("none")).unwrap_err();
+    assert_eq!(why, "ssh is not installed on this machine: it comes with the package openssh-client");
 }

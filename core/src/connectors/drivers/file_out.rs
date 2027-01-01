@@ -196,6 +196,7 @@ impl Driver for FileOut {
         &FILE_OUT
     }
     fn probe(&self, ctx: &Ctx) -> Result<String, String> {
+        sftp::compared(&ctx.config)?;
         let folder = Out::of(&ctx.config, &ctx.running)?.folder;
         writable(folder.as_ref())?;
         let hidden = folder.list(&|_| false).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied);

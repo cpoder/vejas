@@ -755,6 +755,7 @@ impl Driver for FilePoll {
         &FILE_POLL
     }
     fn probe(&self, ctx: &Ctx) -> Result<String, String> {
+        sftp::compared(&ctx.config)?;
         let settings = Settings::of(&ctx.config, &ctx.running)?;
         let files = settings.files()?;
         let first: Vec<String> = files.iter().take(3).map(|found| format!("{:?}", found.file.name)).collect();

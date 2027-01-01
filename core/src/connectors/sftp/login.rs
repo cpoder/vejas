@@ -29,7 +29,7 @@ use super::session::{Login, Pace, Program};
 use super::wire::shown_end;
 use super::{Opens, Sftp};
 use crate::connectors::folder::as_written;
-use crate::connectors::process::{in_memory, Group};
+use crate::connectors::process::{in_memory, output_within, Group, KEPT};
 use crate::connectors::Config;
 
 /// What the URL of a folder on a server begins with.
@@ -39,6 +39,7 @@ const PORT: u16 = 22;
 const TIMEOUT_MS: u64 = 30_000;
 /// The most bytes of a line that `ssh` takes as a password.
 const PASSWORD_MAX: usize = 1023;
+const NOT_INSTALLED: &str = "ssh is not installed on this machine: it comes with the package openssh-client";
 /// How long a login is kept ready, whatever `TIMEOUT_MS` says.
 const LOGIN_MOST: Duration = Duration::from_secs(600);
 
@@ -63,7 +64,7 @@ pub(in crate::connectors) fn refused(config: &Config) -> Result<(), String> {
 
 /// A server and the folder on it, as a URL says them.
 #[derive(Debug, PartialEq)]
-struct Place {
+pub(super) struct Place {
     /// In lower case, and an IPv6 address without its brackets.
     host: String,
     port: u16,
@@ -71,7 +72,7 @@ struct Place {
 }
 
 /// What `url` says. No refusal quotes it: it may come from `secret()`.
-fn place(url: &str) -> Result<Place, String> {
+pub(super) fn place(url: &str) -> Result<Place, String> {
     const NO_HOST: &str = "URL names no server: it is sftp://host/folder or sftp://host:port/folder, where host is a name or an address of letters, digits, dots, - and _, or an IPv6 address in brackets";
     let rest = url.strip_prefix(SCHEME).ok_or(NO_HOST)?;
     let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
@@ -134,6 +135,11 @@ fn parts(mut key: &[u8]) -> Option<Vec<&[u8]>> {
     Some(parts)
 }
 
+/// Whether it is a whole public key of that type.
+fn is_a_key(kind: &str, key: &[u8]) -> bool {
+    parts(key).is_some_and(|parts| parts.len() > 1 && parts[0] == kind.as_bytes())
+}
+
 /// The lines of a file of known hosts for the keys of `HOST_KEY`. What stands
 /// after a key is its comment, as in a `.pub` file.
 fn known_hosts(server: &str, keys: &str) -> Result<String, String> {
@@ -144,7 +150,7 @@ fn known_hosts(server: &str, keys: &str) -> Result<String, String> {
             return Err("HOST_KEY is the server's public key, its type and its text, as \"ssh-ed25519 AAAA…\", several with commas between them. A fingerprint (SHA256:…) is not enough".into());
         };
         let blob = STANDARD.decode(text).or_else(|_| STANDARD_NO_PAD.decode(text)).unwrap_or_default();
-        if parts(&blob).is_none_or(|parts| parts.len() < 2 || parts[0] != kind.as_bytes()) {
+        if !is_a_key(kind, &blob) {
             return Err("HOST_KEY holds a key that is cut, or that does not begin with its type: a line of known_hosts is given without the name of its host".into());
         }
         known += &format!("{server} {kind} {}\n", STANDARD.encode(blob));
@@ -288,7 +294,7 @@ impl Ssh {
             ssh.env("SSH_ASKPASS", &self.asks).env("SSH_ASKPASS_REQUIRE", "force").env(ASKED, &paths[2]);
         }
         let program = Program::start(&mut ssh).map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => io::Error::new(e.kind(), "ssh is not installed on this machine: it comes with the package openssh-client"),
+            io::ErrorKind::NotFound => io::Error::new(e.kind(), NOT_INSTALLED),
             _ => e,
         })?;
         Ok((program, Box::new(held)))
@@ -393,6 +399,57 @@ fn another_key(said: &str) -> Option<String> {
     }
     let kind = said.split_once("No ")?.1.split_once(" host key is known")?.0;
     Some(format!("the server's key is not that of HOST_KEY: it shows one of type {kind}, and HOST_KEY has none of that type. The login was not tried"))
+}
+
+/// For the connector test: what it says in place of a test when `HOST_KEY` is
+/// not given. No key that a server shows is taken as it comes: a person
+/// compares it.
+pub(in crate::connectors) fn compared(config: &Config) -> Result<(), String> {
+    let url = config.need("URL")?;
+    if !url.starts_with(SCHEME) || config.str("HOST_KEY").is_some_and(|keys| !keys.trim().is_empty()) {
+        return Ok(());
+    }
+    Err(keys_shown(&place(&url)?, &"ssh-keyscan".into())?)
+}
+
+/// The keys that a server shows, each with what it is compared by.
+pub(super) fn keys_shown(place: &Place, program: &PathBuf) -> Result<String, String> {
+    let mut scan = bare(program);
+    scan.args(["-T", "10", "-p", &place.port.to_string(), "--", &place.host]);
+    let (output, _) = output_within(&mut scan, Duration::from_secs(30), KEPT).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => NOT_INSTALLED.into(),
+        _ => format!("ssh-keyscan cannot be started: {e}"),
+    })?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut keys: Vec<(u8, String)> = text
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_ascii_whitespace().skip(1);
+            let (kind, key) = (words.next()?, words.next()?);
+            let blob = STANDARD.decode(key).ok().filter(|blob| is_a_key(kind, blob))?;
+            let hash = ring::digest::digest(&ring::digest::SHA256, &blob);
+            let first = match kind {
+                "ssh-ed25519" => 0,
+                "ssh-rsa" => 2,
+                _ => 1,
+            };
+            Some((first, format!("{kind} {key} is SHA256:{}", STANDARD_NO_PAD.encode(hash))))
+        })
+        .collect();
+    let server = place.known_as();
+    if keys.is_empty() {
+        // it says the same of each type of key, and a # begins what is no error
+        let said = String::from_utf8_lossy(&output.stderr);
+        let why = said.lines().find(|line| !line.starts_with('#') && !line.trim().is_empty());
+        let why = why.map_or("nothing answers there as an SSH server".into(), |why| shown_end(why.as_bytes()));
+        return Err(format!("HOST_KEY is needed, and {server} shows no key: {why}"));
+    }
+    keys.sort();
+    let keys: Vec<String> = keys.into_iter().map(|(_, key)| key).collect();
+    Ok(format!(
+        "HOST_KEY is needed. {server} shows the keys below. Ask the server's owner for the SHA256 of theirs: where one is the same, write that key as HOST_KEY · {}",
+        keys.join(" · ")
+    ))
 }
 
 /// The variable that makes this program the one that `ssh` asks for a password:
