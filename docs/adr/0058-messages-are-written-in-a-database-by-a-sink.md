@@ -45,11 +45,12 @@ the limits of ADR-0055, and the holds and dead letters of ADR-0040.**
    inserted in the message's own transaction: the name and the rows are
    committed together or not at all. No record on the bus can say that, since
    the bus and the database do not commit together. The name is the emit's id
-   (ADR-0043) with the date of the stream, or the message's place on the bus.
-   A message whose name is there is settled as sent. With `ONCE`, no message
-   becomes a dead letter before its table was asked whether it is written, and
-   while it cannot be asked the connector holds. The user makes the table,
-   gives the role `select` and `insert` on it, and removes its old rows.
+   (ADR-0043) and when its stream was made, or the message's place on the bus
+   and when it came. A message whose name is there is settled as sent. With
+   `ONCE`, no message becomes a dead letter before its table was asked whether
+   it is written, and while it cannot be asked the connector holds. The user
+   makes the table, gives the role `select` and `insert` on it, and removes its
+   old rows.
 
 6. **At its start** it connects, has each statement described and tries the
    table of `ONCE`. What is missing is the connector's error, before a message

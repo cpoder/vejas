@@ -81,9 +81,9 @@ of a flow gave it. A message published without one has no `{@time}`.
 
 `{name}`, `{order.id}` and `{lines[0].sku}` are values of the message's JSON
 document, bound by the server [as those of a service](databases.md#values). A
-value that may be absent is written `{name?}`. When the connector starts, the server describes each statement and
-none is run: a table or a column that is not there is the connector's error,
-and no message is taken.
+value that may be absent is written `{name?}`. When the connector starts, the
+server describes each statement and none is run: a table or a column that is
+not there is the connector's error, and no message is taken.
 
 ## Several statements
 

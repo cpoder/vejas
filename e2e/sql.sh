@@ -496,7 +496,7 @@ start
 all killed 20
 
 LETTERS=$(curl -s -m 5 $H/dlq | python3 -c 'import json,sys
-for d in json.load(sys.stdin)["dead_letters"]: print(d.get("error"), d.get("payload"))')
+for d in json.load(sys.stdin)["dead_letters"]: print(d.get("last_error"), d.get("payload"))')
 [ -z "$LETTERS" ] && ok "no letter is dead" || ko "dead letters:
 $LETTERS"
 SENT=$(sql $DB "select count(*) from orders where id ~ '^(restart|frozen|turned|killed)-'")

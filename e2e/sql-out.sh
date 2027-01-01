@@ -17,7 +17,8 @@
 #   - 2,000 messages, with the ONCE of the guide, into a table that only adds,
 #     while the server is restarted, while it is frozen for longer than
 #     TIMEOUT_MS during a commit and while the runtime is killed, during a commit
-#     and before one: each message is one row, and no letter is dead;
+#     and before one: each message is one row, no letter is dead, and the trace
+#     says which ones were there when they came again;
 #   - three messages among them that the database or the SQL refuses (a wrong
 #     type, a missing parent row, a text that is no JSON): three letters with
 #     their reasons, and nothing of them in the tables;
@@ -210,11 +211,13 @@ sql $DB "create table customers (id int primary key);
   create role e2e_sink login password '$FIRST';
   grant select, insert on ledger, vejas_done to e2e_sink;
   grant select on customers to e2e_sink;
-  create function slow() returns trigger language plpgsql as 'begin perform pg_sleep(0.004); return null; end';
-  create constraint trigger slow after insert on ledger deferrable initially deferred
-    for each row execute function slow();
-  create function slower() returns trigger language plpgsql as 'begin perform pg_sleep(0.008); return new; end';
-  create trigger slower before insert on ledger for each row execute function slower()"
+  create function at_commit() returns trigger language plpgsql as
+    'begin perform pg_advisory_xact_lock_shared(1); return null; end';
+  create constraint trigger at_commit after insert on ledger deferrable initially deferred
+    for each row execute function at_commit();
+  create function at_insert() returns trigger language plpgsql as
+    'begin perform pg_sleep(0.008), pg_advisory_xact_lock_shared(2); return new; end';
+  create trigger at_insert before insert on ledger for each row execute function at_insert()"
 sql postgres "comment on role e2e_sink is '$MADE'"
 cat > "$S/history/connectors/ledger-db.vjs" <<V
 driver "sql-out"
@@ -254,25 +257,36 @@ PY
 }
 rows(){ sql $DB 'select count(*) from ledger'; }
 reach(){ [ "$(rows)" -ge "$1" ]; }
-# sleeping STATEMENT: a session of the connector is in a statement that begins so
-sleeping(){
-  [ "$(sql $DB "select count(*) from pg_stat_activity where usename = 'e2e_sink' and wait_event = 'PgSleep'
-       and lower(query) like '$1%'")" != 0 ]
+# hold LOCK: from now on the connector waits, at its commit for lock 1, at its
+# next insert for lock 2, until let_go
+hold(){
+  docker exec -d "$PG_CONTAINER" psql -X -U "$PGUSER" -d $DB -c "select pg_advisory_lock($1), pg_sleep(600)"
+  wait_for 20 waiting
 }
+waiting(){ [ "$(sql $DB "select count(*) from pg_stat_activity where usename = 'e2e_sink' and wait_event = 'advisory'")" != 0 ]; }
+let_go(){ sql $DB "select pg_terminate_backend(pid) from pg_locks where locktype = 'advisory' and mode = 'ExclusiveLock'" > /dev/null; }
+gone(){ [ "$(sql $DB "select count(*) from pg_stat_activity where usename = 'e2e_sink'")" = 0 ]; }
 held(){ curl -s -m 5 $H/topology | python3 -c 'import json,sys
 sys.exit(0 if any(f["name"] == "connector:ledger-db" and f["status"] == "held" for f in json.load(sys.stdin)["connectors"]) else 1)'; }
-# kill_in STATEMENT ROWS WHEN
-kill_in(){
+# kill_at LOCK ROWS: with ROWS rows written, the runtime is killed while the
+# connector waits for LOCK. BEFORE and AFTER: the rows then, and once the server
+# has done with its session
+kill_at(){
   wait_for 40 reach "$2" || ko "no $2 rows are written: $(rows)"
-  wait_for 20 sleeping "$1" || ko "the connector is not seen $3"
+  hold "$1" || ko "the connector does not come to lock $1"
+  BEFORE=$(rows)
   stop -9
-  local at; at=$(rows)
-  [ "$at" -lt 2000 ] && ok "the runtime is killed $3, with $at rows written" || ko "the kill came too late: $at rows"
+  let_go
+  wait_for 20 gone || ko "the session of the connector does not end"
+  AFTER=$(rows)
   start "$S/history" ledger-db
 }
 
 publish 1 2000
-kill_in commit 100 'during a commit'
+kill_at 1 100
+[ "$BEFORE" -lt "$AFTER" ] && [ "$AFTER" -lt 2000 ] \
+  && ok "the runtime is killed during a commit, which the server does: $BEFORE rows, then $AFTER" \
+  || ko "no kill during a commit: $BEFORE rows, then $AFTER"
 
 wait_for 40 reach 500 || ko "no 500 rows: $(rows)"
 BOOTED=$(sql postgres 'select pg_postmaster_start_time()')
@@ -283,7 +297,7 @@ wait_for 60 server_up || ko "the server does not come back"
   && ok "the server is restarted with $AT rows written" || ko "the restart came too late: $AT rows"
 
 wait_for 40 reach 900 || ko "no 900 rows: $(rows)"
-wait_for 20 sleeping commit || ko "no commit is seen"
+hold 1 || ko "no commit is seen"
 AT=$(rows)
 freeze
 wait_for 20 held && [ "$AT" -lt 2000 ] \
@@ -291,8 +305,11 @@ wait_for 20 held && [ "$AT" -lt 2000 ] \
   || ko "the connector does not hold: $AT rows"
 thaw
 wait_for 60 server_up || ko "the server does not come back"
+let_go
 
-kill_in 'insert into ledger' 1300 'before a commit'
+kill_at 2 1300
+[ "$BEFORE" = "$AFTER" ] && [ "$AFTER" -lt 2000 ] \
+  && ok "the runtime is killed before a commit: $AFTER rows" || ko "no kill before a commit: $BEFORE rows, then $AFTER"
 
 # nothing waits on the bus and nothing is in hand
 drained(){
@@ -307,6 +324,8 @@ GOT=$(sql $DB "select count(*) || ' rows, ' || count(distinct n) || ' numbers, '
 [ "$GOT" = "2000 rows, 2000 numbers, 1 to 2000" ] && ok "each message is one row: $GOT" || ko "the ledger has $GOT"
 [ "$(sql $DB 'select count(*) from vejas_done' 2>/dev/null || true)" = 2000 ] \
   && ok "the table of ONCE has their 2000 names and no other" || ko "the names of ONCE: $(sql $DB 'select count(*) from vejas_done')"
+wait_for 20 grep -qF 'already written (vejas_done)' "$S/record" \
+  && ok "the trace says: already written (vejas_done)" || ko "no trace says that a message was already written"
 
 echo "── three messages that are refused"
 letters(){ curl -s -m 10 $H/dlq; }
