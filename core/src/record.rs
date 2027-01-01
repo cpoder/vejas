@@ -1045,6 +1045,7 @@ const PUBLIC_TEXT_ATTRS: &[&str] = &[
     "http.request.method",
     "messaging.message.id",
     "vejas.hold.service",
+    "vejas.received",
     "vejas.replay_of",
     "vejas.unit",
 ];

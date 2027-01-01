@@ -6,10 +6,30 @@ use super::*;
 /// and the options of those that set some (ADR-0042, point 5). A flow that
 /// reads `envelope` is given `envelope` (`{key, headers, time, id,
 /// subject}`), else an empty one, never the input's field of that name.
-pub(crate) fn run_flow_on_input(root: &Path, file: &str, input: &Value, envelope: Option<&Value>) -> Result<Vec<Value>, String> {
+/// `received` is when the input arrived, and comes back when the flow read it.
+pub(crate) fn run_flow_on_input(
+    root: &Path,
+    file: &str,
+    input: &Value,
+    envelope: Option<&Value>,
+    received: i64,
+) -> Result<(Vec<Value>, Option<i64>), String> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
     let flow = versions::running(root, &path)?;
-    shown_emits(root, &path, &flow, input, envelope)
+    shown_emits(root, &path, &flow, input, envelope, received)
+}
+
+/// `at` in milliseconds since 1970.
+pub(crate) fn millis_of(at: std::time::SystemTime) -> i64 {
+    let since = at.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// The moment, in milliseconds since 1970: what a request or a call that
+/// comes now is given as when it arrived (ADR-0053). Taken once, by who takes
+/// it in.
+pub(crate) fn now_millis() -> i64 {
+    i64::try_from(metrics::now_nanos() / 1_000_000).unwrap_or(i64::MAX)
 }
 
 /// A shown run of the source `flow` of the file at `path`: what it would emit.
@@ -19,11 +39,13 @@ pub(crate) fn shown_emits(
     flow: &versions::Running,
     input: &Value,
     envelope: Option<&Value>,
-) -> Result<Vec<Value>, String> {
+    received: i64,
+) -> Result<(Vec<Value>, Option<i64>), String> {
     let prog = flow.prog.clone()?;
     let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(root, path));
+    engine.arrived(Some(received));
     let ctx = vjs::run_with(&prog, input, envelope_given(&prog, envelope, true), &mut engine)?;
-    Ok(ctx.shown_emits())
+    Ok((ctx.shown_emits(), engine.received_read()))
 }
 
 // ───────────────────────── HTTP API (flow-as-endpoint) ─────────────────────────
@@ -419,6 +441,9 @@ pub(crate) struct ApiCall {
     pub(crate) request: Value,
     /// `request.path` as the record keeps it (`match_api_route`).
     pub(crate) recorded_path: String,
+    /// When the request came, in milliseconds since 1970: taken before its
+    /// body was read.
+    pub(crate) received: i64,
 }
 
 /// An `api` flow's event: the body as sent, or null when there is none. A
@@ -577,6 +602,7 @@ pub(crate) fn run_api_flow(
     let mut invoked = Vec::new();
     let mut steps = None;
     let mut failure = None;
+    let mut received = None;
     // what the flow was given, for the record
     let mut input = json!({"request": call.request.clone()});
     let caller = call.request.get("caller").and_then(Value::as_str).map(str::to_string);
@@ -611,6 +637,7 @@ pub(crate) fn run_api_flow(
         given.insert("request".into(), request);
         let mut engine = vjs::Engine::live(root.to_path_buf(), pkg_of_path(root, path));
         engine.allow(budget::run_time().min(API_RUN_TIME));
+        engine.arrived(Some(call.received));
         engine.trace_under(traced.then_some(&hop));
         engine.carry(Some(hop.context()));
         engine.record_steps(record::on());
@@ -619,6 +646,7 @@ pub(crate) fn run_api_flow(
         invoked = engine.take_spans();
         steps = engine.take_steps();
         failure = engine.take_failure();
+        received = engine.received_read();
         // the body goes to the record once the run is done with it, not copied
         input["event"] = event;
         run
@@ -715,6 +743,7 @@ pub(crate) fn run_api_flow(
             .attr("http.request.method", method)
             .attr("http.response.status_code", code as i64)
             .attr("vejas.emits", emits);
+        span = received_attr(span, received);
         if !route.is_empty() {
             span = span.attr("http.route", route);
         }

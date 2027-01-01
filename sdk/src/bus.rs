@@ -1549,6 +1549,9 @@ pub struct Delivery {
     /// name gives its sequences to other messages, stored at other times:
     /// the sequence and this time tell one message from another.
     pub stored: Option<i64>,
+    /// A dead letter's replay says when the message that died was stored
+    /// ([`REPLAY_STORED`]), in milliseconds since 1970.
+    pub replay_stored: Option<i64>,
     /// How many messages the consumer held for its readers behind this one,
     /// as it was sent. 0 when the reply subject does not say.
     pub more: u64,
@@ -1559,6 +1562,13 @@ impl Delivery {
     /// replay. A letter that dies again keeps the first message's name.
     pub fn message(&self) -> u64 {
         self.replay_of.unwrap_or(self.stream_seq)
+    }
+
+    /// When the event arrived, in milliseconds since 1970: when the stream
+    /// stored it, or, for a dead letter's replay, when it stored the message
+    /// that died. The same at each delivery and each replay.
+    pub fn received(&self) -> Option<i64> {
+        self.replay_stored.or_else(|| self.stored.map(|nanos| nanos.div_euclid(1_000_000)))
     }
 }
 
@@ -1572,6 +1582,16 @@ pub const REPLAY_OF: &str = "Vejas-Replay-Of";
 /// from, where every consumer of that subject reads it; the others ack it
 /// unread ([`Message::replay_elsewhere`]).
 pub const REPLAY_FOR: &str = "Vejas-Replay-For";
+
+/// The header a dead letter's replay carries: when the stream stored the
+/// message that died, in milliseconds since 1970 (ADR-0053). The replay is a
+/// new message, stored later; the event arrived when the first one did.
+pub const REPLAY_STORED: &str = "Vejas-Replay-Stored";
+
+/// The [`REPLAY_STORED`] of a message's headers.
+pub(crate) fn replay_stored(headers: Option<&HeaderMap>) -> Option<i64> {
+    headers.and_then(|headers| header(headers, REPLAY_STORED)).and_then(|v| v.trim().parse().ok())
+}
 
 impl Message {
     fn new(message: async_nats::Message, link: Arc<Link>) -> Message {
@@ -1706,7 +1726,14 @@ impl Message {
     pub fn delivery(&self) -> Option<Delivery> {
         let mut delivery = parse_ack_subject(self.reply.as_deref()?)?;
         delivery.replay_of = self.header(REPLAY_OF).and_then(|v| v.trim().parse().ok());
+        delivery.replay_stored = replay_stored(self.headers.as_ref());
         Some(delivery)
+    }
+
+    /// When the event of this message arrived ([`Delivery::received`]). None
+    /// for a message that no consumer delivered.
+    pub fn received(&self) -> Option<i64> {
+        self.delivery()?.received()
     }
 
     pub fn ack(&self) -> Result<(), String> {
@@ -1971,6 +1998,7 @@ fn parse_ack_subject(reply: &str) -> Option<Delivery> {
         number: tokens[at + 2].parse().ok()?,
         replay_of: None,
         stored: tokens[at + 3].parse().ok(),
+        replay_stored: None,
         more: tokens[at + 4].parse().unwrap_or(0),
     })
 }
@@ -3294,10 +3322,11 @@ impl JetStream {
         unit: &str,
         replay_of: Option<u64>,
     ) -> Result<u64, String> {
-        self.replay(subject, payload.as_ref(), trace, unit, replay_of, &Envelope::default(), None).map(|stored| stored.sequence)
+        self.replay(subject, payload.as_ref(), trace, unit, (replay_of, None), &Envelope::default(), None).map(|stored| stored.sequence)
     }
 
-    /// The same, sending back the key, headers and time the message came with
+    /// The same, sending back when the message that died arrived
+    /// ([`REPLAY_STORED`]) and the key, headers and time it came with
     /// (ADR-0042, point 5): the second chance runs on the message as it came.
     /// The trace and the message that died give way first; the unit, the
     /// envelope and the payload are the replay. It is published under
@@ -3310,11 +3339,11 @@ impl JetStream {
         payload: impl AsRef<[u8]>,
         trace: &impl TraceContext,
         unit: &str,
-        replay_of: Option<u64>,
+        (replay_of, received): (Option<u64>, Option<i64>),
         envelope: &Envelope,
         letter_id: &str,
     ) -> Result<Stored, String> {
-        self.replay(subject, payload.as_ref(), trace, unit, replay_of, envelope, Some(letter_id))
+        self.replay(subject, payload.as_ref(), trace, unit, (replay_of, received), envelope, Some(letter_id))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3324,7 +3353,7 @@ impl JetStream {
         payload: &[u8],
         trace: &dyn TraceContext,
         unit: &str,
-        replay_of: Option<u64>,
+        (replay_of, received): (Option<u64>, Option<i64>),
         envelope: &Envelope,
         letter_id: Option<&str>,
     ) -> Result<Stored, String> {
@@ -3332,6 +3361,9 @@ impl JetStream {
         let limit = self.max_payload();
         let mut headers = trace_headers(trace);
         headers.insert(REPLAY_FOR, unit);
+        if let Some(millis) = received {
+            headers.insert(REPLAY_STORED, millis.to_string().as_str());
+        }
         if let Some(seq) = replay_of {
             headers.insert(REPLAY_OF, seq.to_string().as_str());
         }
@@ -3354,6 +3386,9 @@ impl JetStream {
         if bytes.len() + headers_len(&headers) > limit {
             headers = HeaderMap::new();
             headers.insert(REPLAY_FOR, unit);
+            if let Some(millis) = received {
+                headers.insert(REPLAY_STORED, millis.to_string().as_str());
+            }
             merge(&mut headers);
             if bytes.len() + headers_len(&headers) > limit {
                 return Err(format!("a replay for {unit} would pass the server's limit"));
@@ -5558,6 +5593,7 @@ mod tests {
                 stream_seq: 17,
                 replay_of: None,
                 stored: Some(1_793_984_542_000_000_000),
+                replay_stored: None,
                 more: 0,
             })
         );
@@ -5570,6 +5606,7 @@ mod tests {
                 stream_seq: 41,
                 replay_of: None,
                 stored: Some(1_793_984_542_000_000_001),
+                replay_stored: None,
                 more: 5,
             })
         );
@@ -5578,6 +5615,12 @@ mod tests {
         assert_eq!(parse_ack_subject(odd).map(|d| (d.stream_seq, d.stored)), Some((17, None)));
         assert_eq!(parse_ack_subject("_INBOX.abc"), None);
         assert_eq!(parse_ack_subject("$JS.ACK.too.few"), None);
+        // the event arrived when the stream stored it, to the millisecond; a
+        // replay says when the message that died was
+        let mut delivery = parse_ack_subject(long).unwrap();
+        assert_eq!(delivery.received(), Some(1_793_984_542_000));
+        delivery.replay_stored = Some(7);
+        assert_eq!(delivery.received(), Some(7));
     }
 
     #[test]
@@ -6675,7 +6718,7 @@ pub(crate) mod live {
             implicit: true,
             time_from_field: true,
         };
-        js.publish_replay_with("t.in", "event", &Carried(tp, None), "flow:r", Some(3), &carried, "dlq:T:1:0").unwrap();
+        js.publish_replay_with("t.in", "event", &Carried(tp, None), "flow:r", (Some(3), Some(86_400_123)), &carried, "dlq:T:1:0").unwrap();
         let mut got: Vec<Message> = Vec::new();
         let start = Instant::now();
         while got.is_empty() && start.elapsed() < Duration::from_secs(5) {
@@ -6700,7 +6743,7 @@ pub(crate) mod live {
         // one that came with an id, one that came with none
         let came = Envelope { id: Some("ext-2".into()), ..Envelope::default() };
         let send = |envelope: &Envelope, letter: &str| {
-            js.publish_replay_with("t.in", "event", &trace, "flow:r", Some(1), envelope, letter).unwrap()
+            js.publish_replay_with("t.in", "event", &trace, "flow:r", (Some(1), None), envelope, letter).unwrap()
         };
         assert!(!send(&came, "dlq:T:1:0").duplicate);
         assert!(send(&came, "dlq:T:1:0").duplicate, "a second replay of the letter");
@@ -6745,6 +6788,8 @@ pub(crate) mod live {
         assert_eq!(got[0].delivery().unwrap().replay_of, None);
         let d = got[1].delivery().unwrap();
         assert_eq!((d.stream_seq, d.replay_of, d.message()), (replay, Some(died), died));
+        // a replay that says no time has its own
+        assert_eq!(got[1].received(), d.stored.map(|nanos| nanos / 1_000_000));
         assert_eq!(got[1].header("traceparent"), Some(tp), "still in the trace it died in");
         // for the unit whose letter it is; any other consumer of the subject leaves it
         assert_eq!(got[1].replay_for(), Some("flow:r"));

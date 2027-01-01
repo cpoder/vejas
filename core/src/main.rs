@@ -546,6 +546,10 @@ mod language_tests;
 mod sink_carriage_tests;
 
 #[cfg(test)]
+#[path = "tests/received.rs"]
+mod received_door_tests;
+
+#[cfg(test)]
 #[path = "tests/bind.rs"]
 mod bind_tests;
 

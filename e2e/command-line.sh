@@ -82,7 +82,7 @@ echo "no case" > "$P/empty/readme.txt"
 echo "── the usage and the version, on stdout"
 USAGE=$(at --help 2>/dev/null)
 for words in "With no argument, vejas-runtime starts the runtime." docs/book/src/reference/env-vars.md \
-  "check [<dir>]" "vjs-check <file>..." "vpl-check <file>..." "vjs-run <file> <input.json>" "vjs-test [<dir>]" \
+  "check [<dir>]" "vjs-check <file>..." "vpl-check <file>..." "vjs-run <file> <input.json> [<instant>]" "vjs-test [<dir>]" \
   secret-pattern "--version, -V, version" "--help, -h, help"; do
   [[ "$USAGE" == *"$words"* ]] && ok "the usage says: $words" || ko "the usage does not say: $words"
 done
@@ -110,6 +110,17 @@ ends 1 "" "flows/bad.vjs: " vjs-run flows/bad.vjs in.json
 ends 1 "" "none.json cannot be read: " vjs-run flows/good.vjs none.json
 ends 1 "" "words.txt is not JSON: " vjs-run flows/good.vjs words.txt
 
+echo "── a run's received() is its third argument, or the moment, which is then said"
+printf 'source "vx.in"\nemit "vx.out", {at: received()}\n' > "$P/flows/at.vjs"
+ends 0 '=emit vx.out {"at":"2027-01-01T09:30:00.000Z"}' "" vjs-run flows/at.vjs in.json 2027-01-01T10:30:00+01:00
+ends 1 "" 'the instant "yesterday": ' vjs-run flows/at.vjs in.json yesterday
+before=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
+at vjs-run flows/at.vjs in.json > "$S/out" 2> "$S/err"
+after=$(date -u -d '+1 second' +%Y-%m-%dT%H:%M:%S.000Z)
+said=$(sed -n 's/^received() is //p' "$S/err")
+[ -n "$said" ] && [ "$(cat "$S/out")" = "emit vx.out {\"at\":\"$said\"}" ] && [[ ! "$said" < "$before" && "$said" < "$after" ]] \
+  && ok "without it, the moment, said on the standard error: $said" || ko "printed $(cat "$S/out"), said $(cat "$S/err")"
+
 echo "── the golden cases of a folder, tests/vjs when none is given"
 ends 0 $'=  ✓ ada\n1 passed, 0 failed' "" vjs-test
 ends 0 $'=  ✓ ada\n1 passed, 0 failed' "" vjs-test tests/vjs
@@ -127,9 +138,9 @@ ends 0 "api[_-]?key" "" secret-pattern
 echo "── what is not understood is named, with the usage, on stderr"
 refused 'an argument is missing: the command is `vejas-runtime vjs-check <file>...`' vjs-check
 refused 'an argument is missing: the command is `vejas-runtime vpl-check <file>...`' vpl-check
-refused 'an argument is missing: the command is `vejas-runtime vjs-run <file> <input.json>`' vjs-run
-refused 'an argument is missing: the command is `vejas-runtime vjs-run <file> <input.json>`' vjs-run flows/good.vjs
-refused '`more` is one argument too many: the command is `vejas-runtime vjs-run <file> <input.json>`' vjs-run flows/good.vjs in.json more
+refused 'an argument is missing: the command is `vejas-runtime vjs-run <file> <input.json> [<instant>]`' vjs-run
+refused 'an argument is missing: the command is `vejas-runtime vjs-run <file> <input.json> [<instant>]`' vjs-run flows/good.vjs
+refused '`more` is one argument too many: the command is `vejas-runtime vjs-run <file> <input.json> [<instant>]`' vjs-run flows/good.vjs in.json 2027-01-01T09:30:00Z more
 refused '`more` is one argument too many: the command is `vejas-runtime vjs-test [<dir>]`' vjs-test tests/vjs more
 refused '`more` is one argument too many: the command is `vejas-runtime secret-pattern`' secret-pattern more
 refused '`more` is one argument too many: the command is `vejas-runtime --version`' --version more

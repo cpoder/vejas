@@ -1097,3 +1097,21 @@ fn the_hop_of_a_preview_names_its_action() {
     let line = record::rendered_line(&span, &extras);
     assert!(line.contains(&asked.id), "{line}");
 }
+
+/// The run that a person approves gives `received()` what the card was made
+/// with, that of the call, however long after: the record keeps it.
+#[test]
+fn an_approved_action_has_when_its_call_came() {
+    let system = System::new("action-received", "emit \"vx.out\", {at: received()}\no = invoke close(id: event.id)\nrespond 200, {}");
+    let asked = system.waits(json!({"id": 1}));
+    let came = asked.received.expect("the record keeps it");
+    let at = crate::vjs::instant_text(came).unwrap();
+    assert!(system.card(&asked).contains(&at), "{}", system.card(&asked));
+    std::thread::sleep(Duration::from_millis(20));
+    let outcome = system.perform(&asked);
+    let published = system.world.published.lock().unwrap().len();
+    // a run that gave another instant would hold what its card does not list,
+    // and send nothing
+    assert_eq!(published, 1, "{:?}", outcome.error);
+    let _ = std::fs::remove_dir_all(&system.root);
+}

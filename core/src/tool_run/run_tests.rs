@@ -267,3 +267,15 @@ fn an_error_of_the_tool_is_a_result_that_says_so() {
     assert_eq!(given["isError"], true, "{given}");
     let _ = fs::remove_dir_all(root);
 }
+
+/// A tool that reads gets when its call came.
+#[test]
+fn a_tool_that_reads_gets_when_its_call_came() {
+    let stand = Stand::ok("{}");
+    let root = project("received", &stand, "", "o = invoke get(id: 1)\nrespond 200, {at: received()}");
+    let now = || crate::vjs::instant_text(crate::api::now_millis()).unwrap();
+    let before = now();
+    let (text, is_error) = answered(root, json!({}));
+    let at = serde_json::from_str::<Value>(&text).unwrap()["at"].as_str().unwrap().to_string();
+    assert!(!is_error && before <= at && at <= now(), "{before} {at}");
+}

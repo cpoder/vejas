@@ -772,6 +772,7 @@ impl<'a> Hand<'a> {
                         message,
                         consumer: self.durable,
                         stored: pending.delivery.as_ref().and_then(|d| d.stored),
+                        received: pending.delivery.as_ref().and_then(bus::Delivery::received),
                         carried: &pending.kept,
                     };
                     match &id {

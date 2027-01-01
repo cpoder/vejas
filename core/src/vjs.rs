@@ -45,6 +45,8 @@ mod written;
 mod acting_tests;
 #[cfg(test)]
 mod dated_tests;
+#[cfg(test)]
+mod received_tests;
 pub(crate) mod tape;
 #[cfg(test)]
 pub(crate) mod tool_tests;
@@ -3293,6 +3295,16 @@ pub fn parse(src: &str) -> Result<Program, String> {
     parse_as(src, None)
 }
 
+/// An instant as the language writes it: `2026-11-27T10:15:00.123Z`.
+pub(crate) fn instant_text(millis: i64) -> Result<String, String> {
+    times::write_instant(millis)
+}
+
+/// The instant a text writes, as `time(x)` takes it.
+pub(crate) fn instant_of(text: &str) -> Result<i64, String> {
+    times::instant(text)
+}
+
 /// [`parse`], for the service `service`: an error of its run names it.
 fn parse_as(src: &str, service: Option<&str>) -> Result<Program, String> {
     let toks = lex(src)?;
@@ -3313,7 +3325,42 @@ fn parse_as(src: &str, service: Option<&str>) -> Result<Program, String> {
     // what a name means in a filter hangs on the names that the flow sets,
     // which the whole file gives
     program.keeps_merged = settle_filters(&program.stmts)?;
+    no_message_yet(&program)?;
     Ok(program)
+}
+
+/// Refuses `received()` where no message is: in the file of a connector or of
+/// a service that a driver runs, whose statements are its settings, and in an
+/// UPPERCASE constant, which is read as a setting of the file is.
+fn no_message_yet(prog: &Program) -> Result<(), String> {
+    let called = |stmts: &[Stmt]| {
+        let mut at = None;
+        walk(stmts, &mut |node| {
+            if let Node::Expr(Expr::Call(name, _, here)) = node {
+                if name == "received" && at.is_none() {
+                    at = Some(here.clone());
+                }
+            }
+        });
+        at
+    };
+    if prog.driver.is_some() {
+        if let Some(at) = called(&prog.stmts) {
+            return Err(at.say("there is no message when a connector's settings are read"));
+        }
+    }
+    for stmt in prog.stmts.iter() {
+        let Stmt::Assign(path, _) = stmt else { continue };
+        if path.len() == 1 && is_upper_name(&path[0]) {
+            if let Some(at) = called(std::slice::from_ref(stmt)) {
+                let name = &path[0];
+                return Err(at.say(format!(
+                    "`{name}` is a setting, read before there is a message: a name in small letters holds what `received()` gives"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 // ───────────────────────────── eval ─────────────────────────────
@@ -3410,6 +3457,11 @@ pub struct Engine {
     /// The delivery of the message the run takes, when a later one may
     /// follow: a message on the bus. None for a request, which has none.
     delivery: Option<i64>,
+    /// When the message, the request or the call of the runs arrived, in
+    /// milliseconds since 1970 (`Engine::arrived`), and whether the run has
+    /// called `received()`.
+    received: Option<i64>,
+    asked_received: bool,
     /// What `seen` reads: the keys the flow's runs remembered (ADR-0039).
     memory: Option<Arc<dyn Memory>>,
     /// A person released the held message (ADR-0040): the failure its
@@ -3929,6 +3981,8 @@ impl Engine {
             open_args: Vec::new(),
             called: false,
             delivery: None,
+            received: None,
+            asked_received: false,
             memory: None,
             releasing: None,
             meter: crate::budget::Meter::start(crate::budget::STEPS),
@@ -4078,6 +4132,22 @@ impl Engine {
     /// that a later delivery may change only on the message's last one.
     pub fn delivered(&mut self, delivery: Option<i64>) {
         self.delivery = delivery;
+    }
+    /// When what the runs that follow take arrived: the stored time of a
+    /// message, the moment a request or a call came (ADR-0053). It is noted
+    /// once and given by whoever runs, never read here, so that each run of
+    /// the same thing gives the same. None where nothing arrived: `received()`
+    /// then fails.
+    pub fn arrived(&mut self, millis: Option<i64>) {
+        self.received = millis;
+    }
+    /// Whether the last run called `received()`, in the flow or in a service.
+    pub fn asked_received(&self) -> bool {
+        self.asked_received
+    }
+    /// What the last run got from `received()`, if it called it.
+    pub fn received_read(&self) -> Option<i64> {
+        self.received.filter(|_| self.asked_received)
     }
     /// The runs that follow are the release of a held message (ADR-0040),
     /// whose service gave `held`: a call to that service answers with that
@@ -4938,6 +5008,7 @@ pub fn run_with(prog: &Program, event: &Value, given: Map<String, Value>, engine
 
 fn start(engine: &mut Engine) {
     engine.failure = None;
+    engine.asked_received = false;
     // each run has its budget, from its first copy of the event on
     engine.meter = crate::budget::Meter::start(crate::budget::STEPS);
     engine.started = engine.time.map(|_| std::time::Instant::now());
@@ -5365,6 +5436,10 @@ fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, Stri
                     error
                 })?;
                 Value::String(value)
+            } else if name == "received" {
+                engine.asked_received = true;
+                let came = engine.received.ok_or_else(|| at.say("there is no message here, so `received()` has nothing to give"))?;
+                Value::String(times::write_instant(came).map_err(|why| at.say(why))?)
             } else if dated::NAMES.contains(&name.as_str()) {
                 dated::charge(name, &vals, &mut engine.meter)?;
                 dated::call(name, args, &vals).map_err(|why| at.say(why))?
@@ -6090,10 +6165,10 @@ fn text_ref<'v>(v: &'v Value, meter: &mut crate::budget::Meter) -> Result<std::b
     })
 }
 
-/// The arguments each function takes: its name, the fewest, the most. `seen`
-/// and `secret` are read in `eval`, those of `dated::NAMES` there, the others
+/// The arguments each function takes: its name, the fewest, the most. `seen`,
+/// `secret` and `received` are read in `eval`, those of `dated::NAMES` there, the others
 /// in `builtin`.
-const ARITY: [(&str, usize, usize); 21] = [
+const ARITY: [(&str, usize, usize); 22] = [
     ("upper", 1, 1),
     ("lower", 1, 1),
     ("trim", 1, 1),
@@ -6115,6 +6190,7 @@ const ARITY: [(&str, usize, usize); 21] = [
     ("earlier", 2, 2),
     ("between", 3, 3),
     ("slice", 2, 3),
+    ("received", 0, 0),
 ];
 
 /// Why a call of `name` with `given` arguments does not load.
@@ -6125,6 +6201,7 @@ fn arity_refusal(name: &str, given: usize) -> Option<String> {
     };
     let takes = match (least, most) {
         _ if (least..=most).contains(&given) => return None,
+        (0, 0) => "no argument".to_string(),
         (1, 1) => "1 argument".to_string(),
         _ if least == most => format!("{most} arguments"),
         _ if most == least + 1 => format!("{least} or {most} arguments"),
@@ -6515,7 +6592,7 @@ mod tests {
             for n in 0..=most + 1 {
                 assert_eq!(call(name, n).is_ok(), (least..=most).contains(&n), "{name} with {n}");
             }
-            if !["seen", "secret"].contains(&name) && !dated::NAMES.contains(&name) {
+            if !["seen", "secret", "received"].contains(&name) && !dated::NAMES.contains(&name) {
                 let mut meter = crate::budget::Meter::start(u64::MAX);
                 assert!(builtin(name, &vec![&NULL; most], &mut meter).is_ok(), "{name}");
             }

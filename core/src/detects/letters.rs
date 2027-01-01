@@ -43,6 +43,7 @@ impl Letters<Unwritten> {
                 message,
                 consumer: kept.msg.consumer().unwrap_or(&begun.consumer),
                 stored: kept.msg.delivery().and_then(|d| d.stored),
+                received: kept.msg.received(),
                 carried: &kept.msg.envelope(),
             }, &id)?;
             if stored {

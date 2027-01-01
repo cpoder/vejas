@@ -7,7 +7,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::str::FromStr;
 
 use std::sync::mpsc::Sender;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use crate::util::{short_body, Abandon, BodyGuard, ChunkedReader, EqualReader, FusedReader};
 use crate::{HTTPVersion, Header, Method, Response, StatusCode};
@@ -81,6 +81,9 @@ pub struct Request {
 
     // Vejas patch: where what is left of the body goes when the request drops
     leftover: Option<Sender<Leftover>>,
+
+    // Vejas patch: when the request's first byte came
+    pub(crate) came: SystemTime,
 }
 
 /// Vejas patch: what a request leaves of its body when it drops, sent to its
@@ -282,10 +285,19 @@ where
         notify_when_responded: None,
         abandon,
         leftover,
+        came: SystemTime::now(),
     })
 }
 
 impl Request {
+    /// Vejas patch: when the request's first byte came. A small body is read
+    /// before the request is handed over, so who takes it then reads a later
+    /// clock.
+    #[inline]
+    pub fn received_at(&self) -> SystemTime {
+        self.came
+    }
+
     /// Returns true if the request was made through HTTPS.
     #[inline]
     pub fn secure(&self) -> bool {

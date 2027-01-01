@@ -58,6 +58,7 @@ respond 200, {v: o.out}'
 tool keyless 'o = invoke plain(id: 1)
 respond 200, {name: o.body.name}'
 tool acts 'emit "vx.tools.acted", {id: 1}'
+tool stamp 'emit "vx.tools.stamped", {came: received()}'
 service ticket ticket $'READS = true\n'
 printf 'driver "http-rpc"\nMETHOD = "POST"\nURL = "http://127.0.0.1:%s/close/{id}"\n' "$API_PORT" > "$R/services/close.vjs"
 tool close 't = invoke ticket(id: event.ticket)
@@ -392,6 +393,16 @@ code=$(approve "$ID4" "$SHA4")
 [ "$code" != 200 ] && status_is "$ID4" expired && [ "$(posted T4)" = 0 ] && ok "refused ($code), and nothing is made" \
   || ko "$code: $(record "$ID4")"
 cp "$S/close.vjs" "$R/services/close.vjs"
+
+echo "── what an approved action sends holds the instant of the call, as its card does"
+got=$(act flow_stamp '{}'); ID10=$(echo "$got" | get action)
+came=$(echo "$got" | get preview | grep -o '"came": "[^"]*"' | sed 's/: /:/')
+[ -n "$came" ] && ok "the card shows $came" || ko "$got"
+sleep 2
+code=$(approve "$ID10" "$(record "$ID10" change sha256)")
+until_ok grep -qF '"came"' "$S/out" || ko "the message did not leave"
+[ "$code" = 200 ] && [ -n "$came" ] && [ "$(grep -F '"came"' "$S/out")" = "{$came}" ] \
+  && ok "and it is what is sent, two seconds later" || ko "$code: shown $came, sent $(grep -F '"came"' "$S/out")"
 
 echo "── what cannot be asked stores nothing"
 before=$(queued)

@@ -265,10 +265,13 @@ page, binary, at = sys.argv[1], sys.argv[2], sys.argv[3]
 book = open(page, encoding="utf-8").read()
 recipes = re.findall(r"^```json\n(.*?)^```\n\n```vjs\n(.*?)^```\n\n```text\n(.*?)^```", book, re.M | re.S)
 wrong = 0 if recipes and len(recipes) == book.count("```vjs\n") else 1
+# the instant the page says its recipes that read received() were run with
+came = re.search(r"read `received\(\)` were run with\s+`([^`]+)`", book)
 for event, flow, shown in recipes:
     for name, text in (("recipe.vjs", flow), ("recipe.json", event)):
         open(f"{at}/{name}", "w", encoding="utf-8").write(text)
-    run = subprocess.run([binary, "vjs-run", f"{at}/recipe.vjs", f"{at}/recipe.json"],
+    instant = [came.group(1)] if came and "received()" in flow else []
+    run = subprocess.run([binary, "vjs-run", f"{at}/recipe.vjs", f"{at}/recipe.json", *instant],
                          capture_output=True, encoding="utf-8", timeout=20)
     if run.stdout != shown:
         print(flow.splitlines()[0], "printed", run.stdout or run.stderr)

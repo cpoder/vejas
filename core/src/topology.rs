@@ -508,6 +508,8 @@ pub(crate) fn preview_json(root: &Path, file: &str) -> Result<String, String> {
     .map_err(|e| format!("fixture: {e}"))?;
     // package context: services resolve relative to the file's package
     let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(root, &path));
+    // a fixture is an event that arrives now, and the answer says when
+    engine.arrived(Some(now_millis()));
     // a fixture is an event: the envelope it is given is an empty one
     let (emits, error, pipeline) = match vjs::run_with(&prog, &event, envelope_given(&prog, None, true), &mut engine) {
         Ok(ctx) => {
@@ -521,7 +523,7 @@ pub(crate) fn preview_json(root: &Path, file: &str) -> Result<String, String> {
         Err(e) if budget::crowded() => return Err(e),
         Err(e) => (vec![], Value::String(e), Value::Null),
     };
-    Ok(json!({
+    let mut answer = json!({
         "fixture": fixture.display().to_string(),
         "input": event,
         "entries": {},
@@ -529,6 +531,9 @@ pub(crate) fn preview_json(root: &Path, file: &str) -> Result<String, String> {
         "pipeline": pipeline,
         "error": error,
         "invokes": prog.invokes,
-    })
-    .to_string())
+    });
+    if let Some(at) = engine.received_read() {
+        answer["received"] = vjs::instant_text(at)?.into();
+    }
+    Ok(answer.to_string())
 }

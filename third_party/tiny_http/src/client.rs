@@ -6,7 +6,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::common::{ascii_space, HTTPVersion, Method};
 use crate::request::{BodyLimits, Leftover};
@@ -451,8 +451,11 @@ impl ClientConnection {
         let mut data_source = self.source.next().unwrap();
         std::mem::swap(&mut self.next_header_source, &mut data_source);
 
+        // Vejas patch: when the first byte came, before a small body is read
+        let came = started.and_then(|at| SystemTime::now().checked_sub(at.elapsed()));
+
         // building the next reader
-        let request = crate::request::new_request(
+        let mut request = crate::request::new_request(
             self.secure,
             method,
             path,
@@ -482,6 +485,9 @@ impl ClientConnection {
                 }
             }
         })?;
+        if let Some(came) = came {
+            request.came = came;
+        }
 
         // return the request
         Ok(request)

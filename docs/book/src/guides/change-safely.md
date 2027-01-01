@@ -103,6 +103,10 @@ Both obey the **shadow invariant**: the candidate runs in a shadow engine
 and its emits are *never* published. You are comparing outcomes, not
 double-sending them.
 
+A recorded message gives both versions the same `received()`, the time the
+stream stored it, in a canary as in a time travel or a replayed literal: a flow
+that sends it shows no change for that.
+
 Both take a flow's file, `flows/<name>.vjs` or
 `packages/<pkg>/flows/<name>.vjs` of an enabled package, and refuse any
 other.

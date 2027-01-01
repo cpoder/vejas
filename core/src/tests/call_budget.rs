@@ -94,7 +94,7 @@ fn a_shown_run_gives_its_emits_as_the_run_left_them() {
     assert!(ran.is_ok());
     drop(ran);
     let (out, _, shown) =
-        budget::held_while(|| shadow_emits(&prog, &event, &root, "", None, &mut budget::Call::default()));
+        budget::held_while(|| shadow_emits(&prog, &event, &root, "", None, None, &mut budget::Call::default()));
     assert_eq!(out["emits"][0]["payload"]["l"], event["l"]);
     assert!(shown < run + size / 2, "the run held {run} bytes at most, and its shown run {shown}: a list is {size}");
 }
@@ -442,7 +442,7 @@ fn a_shown_run_the_shared_bound_refused_ends_its_call() {
     record_trace("flow:full_probe", "vx.rp.full", true, None, vec![], "{}".into(), Some(processed(json!({}))), None, None);
     let replay = || replay_literal(&root, "flows/full_probe.vjs", "TH", None, &json!(2), 20);
     let preview = || preview_json(&root, "flows/full_probe.vjs");
-    let run = || run_flow_on_input(&root, "flows/full_probe.vjs", &json!({}), None);
+    let run = || run_flow_on_input(&root, "flows/full_probe.vjs", &json!({}), None, 0);
     assert!(replay().is_ok() && preview().is_ok() && run().is_ok(), "there is room");
     for why in [
         budget::crowded_while(1 << 20, replay).unwrap_err(),
@@ -460,7 +460,7 @@ fn a_version_that_does_not_run_a_message_was_not_refused() {
     let root = std::env::temp_dir();
     let mut call = budget::Call::default();
     budget::crowded_while(1 << 20, || {
-        let mut shadow = |data: &[u8]| Message::of(data).shadow(&prog, &json!({}), &root, "default", None, &mut call);
+        let mut shadow = |data: &[u8]| Message::of(data).shadow(&prog, &json!({}), &root, "default", None, None, &mut call);
         assert!(unrefused(shadow(b"{}")).is_err());
         // not JSON, which this flow leaves to the dead letters: no run
         assert!(unrefused(shadow(b"text")).is_ok());

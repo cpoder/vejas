@@ -342,6 +342,7 @@ fn pass_unreadable(unit: &Attempt, consumer: &str, stand: &mut Stand, guard: &mu
                 message: Some(seq),
                 consumer,
                 stored: next.mark.stored,
+                received: None,
                 carried: &headers,
             }, &id)
                 .map_err(|refusal| format!("stream seq {seq}: {err}, and its dead letter failed: {refusal}"))?;

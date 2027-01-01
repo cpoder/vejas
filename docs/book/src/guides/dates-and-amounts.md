@@ -24,11 +24,31 @@ A local time with no offset (`2026-11-27T11:15:00`) is neither, and `time(x)`
 fails on it. Read it in its zone:
 `time(x, "yyyy-MM-dd'T'HH:mm:ss", "Europe/Paris")`.
 
-## No clock
+## No clock, and when the message arrived
 
 A flow has no `now()`. A message can run more than once (a redelivery, a dead
 letter that is replayed, a preview, a canary, a golden test), and each run has
-to give the same. A bus message that has a time gives it in milliseconds:
+to give the same.
+
+`received()` is an instant: when the message, the request or the call arrived.
+It is noted once, so that each run of the same thing gives the same:
+
+| what runs | `received()` is |
+|---|---|
+| a flow on the bus | when the stream stored the message |
+| the replay of a dead letter | what it was for the message that died |
+| an `api` flow | when the request came, before its body was read |
+| a tool | when the call came; a tool that acts gets, once approved, what its card showed |
+| a canary, a time travel, a replayed literal | what it was for the recorded message |
+| a golden case, `vjs-run`, `vejas_run_flow` | what you give: `"received"`, a third argument, `received`. `vjs-run` and `vejas_run_flow` take the moment when none is given, and say it |
+| the preview of a fixture | the moment, which the answer says |
+
+A message that waits, because a system it needs is down or because it is a
+dead letter for a day, keeps the instant it came at. `received()` is when it
+arrived, not when it runs.
+
+The time at which something happened is another thing, and the message has to
+say it. A bus message that has a time gives it in milliseconds:
 `time(envelope.time, "milliseconds")`.
 
 ## Patterns of dates
@@ -102,7 +122,8 @@ number: `num()` makes one.
 ## Recipes
 
 Each flow below is shown with an event and with what `vejas-runtime vjs-run`
-prints for it.
+prints for it. Those that read `received()` were run with
+`2027-01-01T09:30:00Z` as the third argument.
 
 ### A local time, as a date and as an instant
 
@@ -191,6 +212,47 @@ end
 
 ```text
 emit vx.shop.late {"hours":26.5,"id":"A-42"}
+```
+
+### A deadline of 15 minutes
+
+```json
+{"id": "T-81"}
+```
+
+```vjs
+# flow: answer_due
+source "vx.helpdesk.tickets"
+
+ANSWER_IN = "15 minutes"
+
+emit "vx.helpdesk.deadlines", {id: id, received: received(), due: later(received(), ANSWER_IN)}
+```
+
+```text
+emit vx.helpdesk.deadlines {"due":"2027-01-01T09:45:00.000Z","id":"T-81","received":"2027-01-01T09:30:00.000Z"}
+```
+
+### A reading that arrives late
+
+```json
+{"sensor": "t-7", "sent_at": "2027-01-01T08:00:00+01:00"}
+```
+
+```vjs
+# flow: late_readings
+source "vx.plant.readings"
+
+LATE_HOURS = 2
+
+late = between(sent_at, received(), "hours")
+if late > LATE_HOURS:
+  emit "vx.plant.late", {sensor: sensor, hours: late}
+end
+```
+
+```text
+emit vx.plant.late {"hours":2.5,"sensor":"t-7"}
 ```
 
 ### Seconds since 1970, from a sensor

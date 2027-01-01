@@ -1,7 +1,6 @@
 # 0053 — A flow computes on dates, and has no clock
 
-- Status: Accepted (partial). Built: the functions on dates, amounts and pieces
-  of text. Not built: `received()` (point 4).
+- Status: Accepted
 - Date: 2027-01-01
 - Amends: ADR-0001 (why the language has no clock, and the functions it gains)
 
@@ -55,7 +54,27 @@ comes back would be sent downstream a second time as another one.
 
 4. **A flow has no clock.** What it can read is when its message, its request
    or its call reached the runtime, `received()`: noted once, the same at each
-   run. Not built.
+   run. It is an instant to the millisecond, and a step of the run's budget as
+   any call.
+
+   | What runs | Where the instant comes from |
+   |---|---|
+   | a flow on the bus | the time the stream stored the message |
+   | the replay of a dead letter | the header `Vejas-Replay-Stored`, from the letter's `received`, or the second of its `first_seen` when it has none |
+   | an `api` flow | the request, before its body is read |
+   | a tool that reads | the call |
+   | a tool that acts | `envelope.time`: the record of the action keeps it, and the approved run reads it there |
+   | a service | its caller |
+   | a canary | the message's, the same for both versions |
+   | a replayed literal, a time travel | the recorded message's stored time |
+   | the preview of a fixture | the moment, which the answer says |
+   | `vejas_run_flow`, `vjs-run` | what is given, else the moment, which is said |
+   | a golden case | its `"received"`; one whose flow reads it and does not say it fails |
+
+   A connector's or a service's settings and an UPPERCASE constant are read
+   before there is a message: a file that calls `received()` there does not
+   load. A run that has no such instant fails at the call rather than take the
+   moment.
 
 ## Consequences
 

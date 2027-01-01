@@ -22,6 +22,7 @@ ports_free "$NP_PORT" "$PORT" || exit 1
 
 mkdir -p "$R/flows"
 printf '# flow: import\napi "POST /import"\ntext = unreadable.text ?? ""\nemit "vx.import.seen", {bytes: len(text)}\nrespond 201, {bytes: len(text)}\n' > "$R/flows/import.vjs"
+printf '# flow: came\napi "POST /came"\nrespond 200, {came: received()}\n' > "$R/flows/came.vjs"
 printf '# flow: agent\napi "GET /agent"\nrespond 200, {agent: request.headers["user-agent"]}\n' > "$R/flows/agent.vjs"
 printf '# flow: café au lait\nsource "vx.coffee"\nLIMIT = 3\nemit "vx.none", {l: LIMIT}\n' > "$R/flows/café au lait.vjs"
 printf '# flow: route\nsource "vx.orders"\nLIMIT = 500\nemit "vx.out", {l: LIMIT}\n' > "$R/flows/route.vjs"
@@ -97,6 +98,21 @@ for size, sent in ((4000, 2000), (600, 200)):
     check(f"{sent} bytes of {size}: 400", status(got) == 400 and SHORT in body(got), got)
 time.sleep(0.5)
 check("neither ran the flow", ran > 0 and runs() == ran, (ran, runs()))
+
+# a small body, read before the request is handed on, sent in two halves
+from datetime import datetime
+half = request("POST", b"/api/came", b'{"a": "0123456789"}')
+s = socket.create_connection(("127.0.0.1", port), timeout=20)
+s.sendall(half[:-9])
+time.sleep(2)
+second = time.time()
+s.sendall(half[-9:])
+got = b""
+while chunk := s.recv(65536):
+    got += chunk
+s.close()
+came = datetime.fromisoformat(json.loads(body(got))["came"].replace("Z", "+00:00")).timestamp() if status(got) == 200 else 0
+check("received() is when the request began, not when its body ended", second - 3 < came < second - 1, (got, second))
 
 start = time.time()
 upgrade = [b"Connection: Upgrade, HTTP2-Settings", b"Upgrade: h2c", b"HTTP2-Settings: AAMAAABk", b"Host: localhost",

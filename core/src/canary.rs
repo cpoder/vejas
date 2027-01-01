@@ -290,9 +290,12 @@ pub(crate) fn shadow_emits(
     root: &Path,
     pkg: &str,
     envelope: Option<&Value>,
+    received: Option<i64>,
     call: &mut budget::Call,
 ) -> Value {
     let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg.to_string());
+    // when its message arrived, the same for each version that runs it
+    engine.arrived(received);
     // a flow that reads `envelope` is given the one its message came with
     // (ADR-0042, point 5), as it is live
     let given = envelope_given(prog, envelope, false);
@@ -471,9 +474,10 @@ pub(crate) fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Resu
                 // each run has its budget: a candidate that loops takes its
                 // steps on each message, and no more
                 let mut call = budget::Call::default();
-                let b = message.shadow(&current, &event, &root, &pkg, Some(&envelope), &mut call);
+                let received = m.received();
+                let b = message.shadow(&current, &event, &root, &pkg, Some(&envelope), received, &mut call);
                 let mut refused = budget::crowded();
-                let a = message.shadow(&candidate, &event, &root, &pkg, Some(&envelope), &mut call);
+                let a = message.shadow(&candidate, &event, &root, &pkg, Some(&envelope), received, &mut call);
                 refused |= budget::crowded();
                 // a run the shared bound refused gave nothing to compare
                 let ch = if refused { None } else { compared(&b, &a) };

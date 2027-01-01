@@ -415,7 +415,7 @@ fn a_constant_the_flow_sets_once_is_looked_at_as_a_literal() {
 
 #[test]
 fn a_name_that_does_not_exist_says_what_to_write() {
-    let clock = "a flow has no clock: the time of its message is `envelope.time`, when it has one";
+    let clock = "a flow has no clock: `received()` is when its message arrived";
     let read = "`time(text, pattern, zone)` reads an instant, `day(text, pattern)` a day";
     let write = "`format(t, pattern, zone)` writes an instant, `format(d, pattern)` a day";
     let moved = "`later(t, \"3 days\")` and `earlier(t, \"12h\")` move a time";

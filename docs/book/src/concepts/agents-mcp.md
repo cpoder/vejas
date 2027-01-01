@@ -50,7 +50,7 @@ names an action, whose outcome vejas_proposals gives.`, where one can approve.
 ### A call of a tool that reads
 
 `tools/call` over `/mcp` runs it, on the files as they were judged, with the
-arguments as its message. The result's text is the body of its `respond`, `{}`
+arguments as its message, and `received()` gives when the call came. The result's text is the body of its `respond`, `{}`
 without one. A status of 400 or more, and a run that fails, give a result with
 `isError: true`. A run emits nothing and remembers nothing, calls a system
 `VEJAS_TOOL_CALLS_MAX` times at most (20), and a call that gets no answer is
@@ -104,7 +104,8 @@ else.**
    `envelope.id`, and in `envelope.time` when it was asked: sent in the URL or
    the body, as in `invoke close(id: event.ticket, body: {request: envelope.id})`,
    the id is an idempotency key, by which the system knows a request that it
-   already took. It cannot go in a header: a service's `HEADERS` are settings of
+   already took. `received()` gives both runs the instant of `envelope.time`,
+   when the call came. It cannot go in a header: a service's `HEADERS` are settings of
    its declaration, which take no argument of the call.
 5. The agent reads what became of it with `vejas_proposals` and the action's
    `id`: its `status` is `pending`, `running`, `done`, `failed`, `rejected`,

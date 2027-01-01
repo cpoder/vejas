@@ -278,7 +278,7 @@ mod tests {
     #[test]
     fn the_hop_of_a_hold_names_its_delivery() {
         let spans = Spans::default();
-        let delivery = bus::Delivery { delivered: 3, number: 9, stream_seq: 42, replay_of: Some(7), stored: None, more: 0 };
+        let delivery = bus::Delivery { delivered: 3, number: 9, stream_seq: 42, replay_of: Some(7), stored: None, replay_stored: None, more: 0 };
         let message = trace::Hop::begin(None).context();
         held(&spans, "crm", &message, "vx.crm", b"{}", Some(delivery), &Envelope::default(), "down".into());
         let spans = spans.0.lock().unwrap();
