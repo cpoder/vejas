@@ -370,69 +370,39 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
-    /// Verifies a confirmed publish keeps the at-least-once contract: messages
-    /// actually persist, and a subject with no stream errors (never a false Ok).
-    /// Needs a live NATS on 127.0.0.1:4222; excluded from CI. Run:
-    /// `cargo test confirmed_publish -- --ignored --nocapture`
+    /// A confirmed publish keeps the at-least-once contract: its message is
+    /// stored, and a subject with no stream errors (never a false Ok).
     #[test]
     #[ignore]
     fn confirmed_publish_persists_or_errors() {
-        let url = crate::bus_url!();
-        let js = bus::connect(&url).expect("connect").jetstream();
-        let pid = std::process::id();
-        let stream = format!("PBFAST_{pid}");
-        let subject = format!("pbfast.{pid}.in");
-        let _ = js.delete_stream(&stream);
-        js.add_stream(&bus::StreamConfig {
-            name: stream.clone(),
-            subjects: vec![format!("pbfast.{pid}.>")],
-            ..Default::default()
-        })
-        .expect("add_stream");
+        let server = bus::live::Server::start();
+        let js = bus::connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&bus::StreamConfig { name: "KEPT".into(), subjects: vec!["kept.>".into()], ..Default::default() }).unwrap();
 
-        const N: usize = 400;
-        let t = Instant::now();
+        const N: u64 = 400;
         for _ in 0..N {
-            js.publish(&subject, b"x").expect("js.publish");
+            js.publish("kept.in", b"x").unwrap();
         }
-        eprintln!("[pbfast] js.publish={:.0}/s", N as f64 / t.elapsed().as_secs_f64());
+        assert_eq!(js.stream_state("KEPT").unwrap().messages, N);
 
-        // durability: all N messages actually landed on the stream
-        let msgs = js.stream_state(&stream).expect("info").messages;
-        assert!(msgs >= N as u64, "every confirmed publish persisted (have {msgs})");
-
-        // no-responders guard: a subject with no stream must ERROR, not false-Ok
-        let orphan = format!("orphan.{pid}.no.stream");
-        let r = js.publish(&orphan, b"x");
-        assert!(r.is_err(), "publish to a stream-less subject must error, got {r:?}");
-
-        let _ = js.delete_stream(&stream);
+        let orphan = js.publish("orphan.in", b"x");
+        assert!(orphan.is_err(), "no stream takes this subject: {orphan:?}");
     }
 
     /// Latency probe for `fetch_round` — the shared pull loop every sink/flow runs.
     /// Measures (A) idle empty-round wall time and (B) publish→receipt latency when
-    /// a message lands mid-idle. Needs a live NATS on 127.0.0.1:4222; excluded from
-    /// CI. Run: `cargo test fetch_round_latency_probe -- --ignored --nocapture`.
+    /// a message lands mid-idle, and prints them:
+    /// `cargo test fetch_round_latency_probe -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn fetch_round_latency_probe() {
-        let url = crate::bus_url!();
-        let nc = bus::connect(&url).expect("connect nats");
+        let server = bus::live::Server::start();
+        let nc = bus::connect(&server.url()).unwrap();
         let js = nc.jetstream();
-        let pid = std::process::id();
-        let stream = format!("PROBE_{pid}");
-        let subject = format!("probe.{pid}.in");
-        let _ = js.delete_stream(&stream);
-        js.add_stream(&bus::StreamConfig {
-            name: stream.clone(),
-            subjects: vec![format!("probe.{pid}.>")],
-            ..Default::default()
-        })
-        .expect("add_stream");
-        let durable = format!("probe_dur_{pid}");
-        let filter = [subject.clone()];
-        js.create_pull_consumer(&stream, &durable, &filter, Duration::ZERO, None).expect("consumer");
-        let sub = js.pull_durable(&stream, &durable, Some(&subject)).expect("pull_subscribe");
+        js.add_stream(&bus::StreamConfig { name: "PROBE".into(), subjects: vec!["probe.>".into()], ..Default::default() }).unwrap();
+        let subject = "probe.in";
+        js.create_pull_consumer("PROBE", "probe", &[subject.into()], Duration::ZERO, None).unwrap();
+        let sub = js.pull_durable("PROBE", "probe", Some(subject)).unwrap();
 
         // (A) idle: how long does an empty round block?
         let mut empties = Vec::new();
@@ -450,11 +420,11 @@ mod tests {
         let mut lat = Vec::new();
         for i in 0..30u32 {
             let delay_ms = 20 + (i as u64 * 23) % 280; // sweep across the ~252ms cycle
-            let (ncp, subj, payload) = (nc.clone(), subject.clone(), format!("m{i}"));
+            let (ncp, payload) = (nc.clone(), format!("m{i}"));
             let t0 = Instant::now();
             let pubber = std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(delay_ms));
-                ncp.publish(&subj, payload).expect("publish");
+                ncp.publish(subject, payload).expect("publish");
             });
             let detected = loop {
                 let msgs = fetch_round(&sub).expect("fetch");
@@ -477,7 +447,6 @@ mod tests {
             lat[lat.len() - 1],
             lat
         );
-        let _ = js.delete_stream(&stream);
     }
 
     /// A relay to the server on `port` that closes its first `times`
