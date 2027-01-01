@@ -146,13 +146,14 @@ pub(super) fn look(model: &Expr, literal: &mut Literal) -> Result<Xml, String> {
     let Model::Doc(roots) = model::read(&model, true).map_err(|why| format!("the model: {why}"))? else {
         return Err("a model of an XML is a document: the name of its root, with what it holds".into());
     };
-    let top = parts(roots, &mut Vec::new(), &mut Vec::new()).map_err(|why| format!("the model: {why}"))?;
+    let top = parts(roots, &mut Vec::new(), &mut Vec::new(), "").map_err(|why| format!("the model: {why}"))?;
     Ok(Xml { top })
 }
 
 /// The parts of a document of the model; `path` is empty for the top, which
-/// holds the roots.
-fn parts(written: Vec<(String, Model)>, path: &mut Vec<String>, scope: &mut Scope) -> Result<Parts, String> {
+/// holds the roots. `default` is the address that the `@xmlns` above puts on a
+/// name without a prefix, "" for none.
+fn parts(written: Vec<(String, Model)>, path: &mut Vec<String>, scope: &mut Scope, default: &str) -> Result<Parts, String> {
     let top = path.is_empty();
     let mut parts = Parts { frame: SLOT, ..Parts::default() };
     let outer = scope.len();
@@ -184,6 +185,9 @@ fn parts(written: Vec<(String, Model)>, path: &mut Vec<String>, scope: &mut Scop
         }
         parts.xmlns.push((key[1..].to_string(), address.clone()));
     }
+    let default = own_default(&written).unwrap_or(default).to_string();
+    // the address that each element without a prefix is written in
+    let mut plain: Vec<(String, String)> = Vec::new();
     for (key, part) in written {
         if matches!(part, Model::Held(_)) {
             continue;
@@ -214,6 +218,13 @@ fn parts(written: Vec<(String, Model)>, path: &mut Vec<String>, scope: &mut Scop
                 Model::List(item) => (*item, true),
                 part => (part, false),
             };
+            if !key.contains(':') {
+                let own = match &part {
+                    Model::Doc(written) => own_default(written),
+                    _ => None,
+                };
+                plain.push((key.clone(), own.unwrap_or(&default).to_string()));
+            }
             let (name, content) = match part {
                 Model::Kind(kind) => (name(&key, scope, &at)?, Content::Kind(kind)),
                 Model::Doc(written) => {
@@ -227,7 +238,7 @@ fn parts(written: Vec<(String, Model)>, path: &mut Vec<String>, scope: &mut Scop
                     let name = name(&key, scope, &at);
                     scope.truncate(outer);
                     path.push(key.clone());
-                    let held = self::parts(written, path, scope)?;
+                    let held = self::parts(written, path, scope, &default)?;
                     path.pop();
                     (name?, Content::Doc(Box::new(held)))
                 }
@@ -244,8 +255,31 @@ fn parts(written: Vec<(String, Model)>, path: &mut Vec<String>, scope: &mut Scop
         parts.keys.insert(key.clone(), parts.items.len());
         parts.items.push(Part { key, what });
     }
+    // an element without a prefix that is written in the namespace of a
+    // prefix would be read back by the key that says the prefix
+    for (key, address) in &plain {
+        for &other in parts.elements.get(key.as_str()).into_iter().flatten() {
+            let What::Element { name, .. } = &parts.items[other].what else { continue };
+            if name.uri.as_ref() == Some(address) {
+                return Err(format!(
+                    "{}: {} is written in the namespace of `@xmlns`, which is that of {}: they are one name",
+                    place(path, key),
+                    quoted(key),
+                    quoted(&parts.items[other].key)
+                ));
+            }
+        }
+    }
     scope.truncate(outer);
     Ok(parts)
+}
+
+/// The address of the `@xmlns` of a document of the model.
+fn own_default(written: &[(String, Model)]) -> Option<&str> {
+    written.iter().find_map(|(key, part)| match part {
+        Model::Held(Some(address)) if key == "@xmlns" => Some(address.as_str()),
+        _ => None,
+    })
 }
 
 fn place(path: &[String], key: &str) -> String {

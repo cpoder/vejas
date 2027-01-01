@@ -453,15 +453,14 @@ impl<'t, 'm> Reader<'t, 'm, '_> {
         let uri = self.element_name(name, at)?;
         let holds = self.holds(name, &uri, nil, at)?;
         let open = Open { name, at, declared, holds };
-        if let Holds::Doc(doc) = &open.holds {
-            self.made = self.made.saturating_add(doc.parts.frame);
-        } else {
-            self.made = self.made.saturating_add(SLOT);
-        }
         // what is not kept takes no room
-        if !matches!(open.holds, Holds::Nothing) {
-            meter.room(self.made)?;
-        }
+        let takes = match &open.holds {
+            Holds::Nothing => 0,
+            Holds::Kind { .. } => SLOT,
+            Holds::Doc(doc) => doc.parts.frame,
+        };
+        self.made = self.made.saturating_add(takes);
+        meter.room(self.made)?;
         self.open.push(open);
         self.read_attributes(meter)?;
         if empty {

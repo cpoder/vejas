@@ -18,6 +18,14 @@ fn the_table_of_cases() {
     play(include_str!("xml_cases.jsonl"));
 }
 
+/// Documents and values drawn at random and kept: Python's `xml.etree` takes
+/// and refuses the same, and gives the same of each by the model's rules, and
+/// reads what is written back to the same value.
+#[test]
+fn the_drawn_cases() {
+    play(include_str!("xml_drawn.jsonl"));
+}
+
 fn play(cases: &str) {
     let (mut wrong, mut played) = (Vec::new(), 0);
     for line in cases.lines() {
