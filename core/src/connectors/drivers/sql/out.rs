@@ -357,7 +357,10 @@ impl Sink<'_> {
                         // all those that are written already are settled at once
                         (Some(0), Some(once)) => {
                             let count = known.iter().take_while(|known| **known).count();
-                            return self.already(once, &messages[..count]);
+                            if let Some(passed) = self.already(once, &messages[..count])? {
+                                return Ok(passed);
+                            }
+                            // the row of the first was taken away since: it is new
                         }
                         // the transaction was undone: those before are new
                         (Some(new @ 1..), _) => messages.truncate(new),
@@ -378,9 +381,10 @@ impl Sink<'_> {
             // Nobody heard whether the commit was done: the table of `ONCE` is
             // asked before anything is said of a message.
             if let (true, Some(once)) = (error.left, &self.once) {
-                match self.unheard(once, &messages) {
-                    Ok(0) => {}
-                    Ok(count) => return self.already(once, &messages[..count]),
+                match self.already(once, &messages) {
+                    Ok(None) => {}
+                    // the server took them now
+                    Ok(Some(passed)) => return Ok(Passed { already: false, ..passed }),
                     Err(asked) => {
                         let commit = self.failed(error, None, late.then_some(time.whole));
                         return Err(Failed::down(format!("{}; whether the commit was done is not known: {}", commit.why(), asked.why())));
@@ -458,32 +462,32 @@ impl Sink<'_> {
         names.map(|name| name.count == Some(0)).collect()
     }
 
-    /// How many of `messages`, from the first, a transaction wrote whose commit
-    /// was not answered. An insert of their names waits for its end: the server
-    /// may go on to commit what its client has left. Nothing of this stays. It
-    /// has a time of its own, since the commit may have taken all of the other.
-    fn unheard(&self, once: &Once, messages: &[Read]) -> Result<usize, Failed> {
-        // an insert of one row never writes two: the transaction is undone
-        let work = messages.iter().map(|message| Given { statement: &once.insert, values: &message.once, body: &[], least: 2 });
-        let done = self.made(&Asked { work: work.collect(), reads: false, rows_max: None }, self.time())?;
-        let done = done.map_err(|error| Failed::down(once.why(&error)))?;
-        Ok(done.iter().take_while(|one| one.count == Some(0)).count())
-    }
-
-    /// What is told of `messages`, whose names their inserts did not write:
-    /// they were written before, up to one whose name the table has not.
-    fn already(&self, once: &Once, messages: &[Read]) -> Result<Passed, Failed> {
+    /// What is told of `messages` that the table of `ONCE` has, from the first
+    /// one up to one that it has not. None: the first one is not written.
+    ///
+    /// An insert of their names waits for the end of a transaction that wrote
+    /// them: the server may go on to commit what its client has left. One that
+    /// writes no row is of a name that is there, or that is kept out, and the
+    /// rows say which. This is one transaction, of which nothing stays. It has
+    /// a time of its own: a commit may have taken all of the other.
+    fn already(&self, once: &Once, messages: &[Read]) -> Result<Option<Passed>, Failed> {
         let names: Vec<&Value> = messages.iter().map(|message| &message.once[1]).collect();
         let values = [json!(self.ctx.service()), json!(names)];
-        let work = vec![Given { statement: &once.held, values: &values, body: &[], least: 0 }];
-        let asked = Asked { work, reads: true, rows_max: Some(names.len() as u32) };
+        let inserts = messages.iter().map(|message| Given { statement: &once.insert, values: &message.once, body: &[], least: 0 });
+        // it never gives more rows than names: the transaction is undone
+        let held = Given { statement: &once.held, values: &values, body: &[], least: names.len() as u64 + 1 };
+        let asked = Asked { work: inserts.chain([held]).collect(), reads: false, rows_max: Some(names.len() as u32) };
         let done = self.made(&asked, self.time())?.map_err(|error| Failed::down(once.why(&error)))?;
+        if done[0].count != Some(0) {
+            return Ok(None);
+        }
         let held: HashSet<&str> = done.iter().flat_map(|done| &done.rows).flatten().filter_map(Option::as_deref).collect();
-        match names.iter().take_while(|name| name.as_str().is_some_and(|name| held.contains(name))).count() {
+        let has = |(name, insert): &(&&Value, &Done)| insert.count == Some(0) && name.as_str().is_some_and(|name| held.contains(name));
+        match names.iter().zip(&done).take_while(has).count() {
             0 => Err(Failed::down(format!("ONCE: {}: {KEPT_OUT}", once.table))),
             count => {
                 let said = Some(format!("already written ({})", once.table));
-                Ok(Passed { first: said.clone(), behind: vec![said; count - 1], already: true })
+                Ok(Some(Passed { first: said.clone(), behind: vec![said; count - 1], already: true }))
             }
         }
     }

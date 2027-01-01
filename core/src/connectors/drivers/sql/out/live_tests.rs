@@ -428,7 +428,7 @@ fn with_once_a_commit_that_goes_on_without_its_client_is_waited_for() {
             proxy.cut();
             given.join().unwrap()
         });
-        assert_eq!(given, Ok(Passed { first: said.clone(), behind: vec![said.clone(); hand.len() - 1], already: true }));
+        assert_eq!(given, Ok(Passed { first: said.clone(), behind: vec![said.clone(); hand.len() - 1], already: false }));
     }
     assert_eq!(column(db.sql("select id from $s.t order by id")), ["1", "2", "3", "4"]);
 }
@@ -446,7 +446,7 @@ fn with_once_a_commit_that_outlasts_its_try_is_waited_for() {
     let ctx = unit(&db, "late", json!("insert into $s.t values ({id}, 'a')"), at);
     let sink = Sink::of(&ctx).unwrap();
     let said = Some(format!("already written ({}.done)", db.schema));
-    assert_eq!(write(&sink, &[r#"{"id": 2}"#]), Ok(Passed { first: said, behind: vec![], already: true }));
+    assert_eq!(write(&sink, &[r#"{"id": 2}"#]), Ok(Passed { first: said, behind: vec![], already: false }));
     let answer = write(&sink, &[r#"{"id": 3}"#]);
     assert!(matches!(&answer, Err(Failed::Answered { why, .. }) if why.ends_with("no answer in time")), "{answer:?}");
     assert_eq!(column(db.sql("select id from $s.t order by id")), ["2"]);

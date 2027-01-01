@@ -34,11 +34,15 @@ struct Base {
     /// Every message passes from now on, whatever it says.
     healed: bool,
     opened: usize,
+    /// How many transactions were begun.
+    begun: usize,
     /// The names in the table of `ONCE`.
     once: HashSet<String>,
     /// What that table does in place of keeping a name: `takes none`, `takes
-    /// it twice`, or the code that it refuses it with.
+    /// it twice`, or the code that it refuses it with; and the code that it
+    /// refuses to be read with.
     once_does: &'static str,
+    once_shows: &'static str,
     /// The code that it refuses a login with, and the one that it refuses to
     /// read a statement with.
     lets_in: &'static str,
@@ -167,6 +171,7 @@ fn serve(base: &Mutex<Base>, socket: &mut TcpStream) {
                     stop = ms.parse().unwrap();
                 }
                 if let Some(tag) = tag_of(&statement) {
+                    base.lock().unwrap().begun += usize::from(statement.starts_with("begin"));
                     match statement.as_str() {
                         "begin" => state = b'T',
                         // it is in one pipeline with its commit
@@ -228,6 +233,11 @@ fn serve(base: &Mutex<Base>, socket: &mut TcpStream) {
                 }
                 if statement.starts_with("select message from once") {
                     let (names_here, names, base) = (names.clone(), shown(1), base.lock().unwrap());
+                    if !base.once_shows.is_empty() {
+                        refusal(&mut out, base.once_shows);
+                        (state, skips) = (b'E', true);
+                        continue;
+                    }
                     let asked: Vec<&str> = names.trim_matches(['{', '}']).split(',').map(|name| name.trim_matches('"')).collect();
                     let held: Vec<&String> = base.once.iter().chain(&names_here).filter(|name| asked.contains(&name.as_str())).collect();
                     held.iter().for_each(|name| row_message(&mut out, &[Some(name.as_str())]));
@@ -719,8 +729,14 @@ fn already(count: usize) -> Result<Passed, Failed> {
     Ok(Passed { first: said.clone(), behind: vec![said; count - 1], already: true })
 }
 
-/// The names come first, and a group that is written already is settled by one
-/// transaction that is undone.
+/// The same of messages whose commit was done by this very try: the system
+/// takes messages now.
+fn just_now(count: usize) -> Result<Passed, Failed> {
+    Ok(Passed { already: false, ..already(count)? })
+}
+
+/// The names come first. A group that is written already is settled at once, by
+/// a transaction that is undone and the question to the table.
 #[test]
 fn with_once_a_group_that_comes_again_is_not_written_again() {
     let stand = Stand::new();
@@ -729,7 +745,8 @@ fn with_once_a_group_that_comes_again_is_not_written_again() {
     let row = Some("1 row".to_string());
     assert_eq!(given(&sink, 1, &["", "", ""]), Ok(Passed { first: row.clone(), behind: vec![row.clone(), row], already: false }));
     assert_eq!(given(&sink, 1, &["", "", ""]), already(3));
-    assert_eq!(stand.tried(), [at_once("<1> <2> <3> 1 2 3"), ("<1> <2> <3> 1 2 3".into(), "undone")]);
+    let asked = ("<1> <2> <3>".into(), "undone");
+    assert_eq!(stand.tried(), [at_once("<1> <2> <3> 1 2 3"), ("<1> <2> <3> 1 2 3".into(), "undone"), asked]);
     assert_eq!(stand.base().written, ["1", "2", "3"]);
 }
 
@@ -739,9 +756,13 @@ fn with_once_a_commit_with_no_answer_is_not_done_twice() {
     let stand = Stand::new();
     let ctx = once(&stand, "once_doubt");
     let sink = Sink::of(&ctx).unwrap();
-    assert_eq!(given(&sink, 1, &["", "commit lost", ""]), already(3));
-    assert_eq!(given(&sink, 4, &["commit lost"]), already(1));
+    assert_eq!(given(&sink, 1, &["", "commit lost", ""]), just_now(3));
+    assert_eq!(given(&sink, 4, &["commit lost"]), just_now(1));
     assert_eq!(stand.base().written, ["1", "2", "3", "4"]);
+    // the table is asked in one transaction: what it says is of one moment
+    assert_eq!(std::mem::take(&mut stand.base().begun), 4);
+    assert_eq!(given(&sink, 4, &[""]), already(1));
+    assert_eq!(stand.base().begun, 2);
     // nor is it done: the first of several is alone, and may be its cause
     assert_eq!(passed(given(&sink, 5, &["", "commit lost and not done"])), 1);
     assert!(matches!(given(&sink, 6, &["commit lost and not done", ""]), Err(Failed::Answered { .. })));
@@ -817,6 +838,13 @@ fn with_once_what_its_table_refuses_holds_the_sink() {
         assert_eq!(SqlOut.probe(&ctx).unwrap_err(), why);
         assert_eq!(Sink::of(&once(&stand, "once_no_start")).unwrap().start().unwrap_err(), why);
     }
+    stand.base().once_does = "";
+    // it takes the names, and the role may not read them any more
+    stand.base().once_shows = "42501";
+    let why = "ONCE: Postgres 42501: refused by the test: the role needs select and insert on once";
+    assert_eq!(given(&sink, 1, &["", ""]), Err(Failed::down(why)));
+    stand.base().once_shows = "";
+    assert_eq!(given(&sink, 1, &["", ""]), already(1));
     stand.base().once_does = "gone";
     let why = SqlOut.probe(&ctx).unwrap_err();
     assert!(why.starts_with("Postgres at 127.0.0.1:"), "{why}");
@@ -870,7 +898,8 @@ fn with_once_what_isolates_comes_before_the_name() {
     assert_eq!(given(&sink, 1, &[""]), Ok(Passed { first: Some("1 row, done".into()), ..Passed::default() }));
     assert_eq!(given(&sink, 1, &[""]), already(1));
     assert_eq!(given(&sink, 2, &["22001"]), Err(Failed::Lasting("statement 2: Postgres 22001: refused by the test".into())));
-    assert_eq!(stand.tried(), [at_once(" <1> 1 1"), (" <1> 1 1".into(), "undone"), (" <2> 2".into(), "undone")]);
+    let asked = ("<1>".into(), "undone");
+    assert_eq!(stand.tried(), [at_once(" <1> 1 1"), (" <1> 1 1".into(), "undone"), asked, (" <2> 2".into(), "undone")]);
 }
 
 /// Its stream's date is part of a message's name, which the bus says.
