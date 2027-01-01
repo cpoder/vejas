@@ -395,8 +395,8 @@ the statement wants there. A row comes back by the type of each column:
 | `numeric` | a number when a number holds it exactly, else its text | a number, or its text |
 | `real`, `double precision` | a number; `"NaN"`, `"Infinity"` and `"-Infinity"` as texts | a number, or its text |
 | `json`, `jsonb` | the value | any value |
-| `timestamptz` | an instant, `2026-12-28T09:15:00.000Z` | the same text, or one with an offset |
-| `timestamp` | `2026-12-28T09:15:00.000`, with no zone | the same, with no zone or offset but UTC |
+| `timestamptz` | an instant, `2026-12-28T09:15:00.000Z` | the same text, or one with another offset |
+| `timestamp` | `2026-12-28T09:15:00.000`, with no zone | the same, with no offset but UTC |
 | `date` | `2026-12-28` | the same text |
 | `time` | `09:15:00` | the same text |
 | `bytea` | the base64 of its bytes | a base64 |
@@ -435,9 +435,21 @@ PostgreSQL drops without a word what a type has no place for: the hour of an
 instant that a `date` takes, its day for a `time`, its offset for a `timestamp`
 or a `time`. The runtime refuses such a value and says what to write. To store
 the day that an instant is in Paris, the statement says so:
-`({at}::timestamptz at time zone 'Europe/Paris')::date`. A number is refused for
-these types and for a `timestamptz`: `to_timestamp({at})` takes the seconds since
-1970.
+`({at}::timestamptz at time zone 'Europe/Paris')::date`. An instant needs its
+offset: where a system sends a local time, the statement names the zone,
+`{at}::timestamp at time zone 'Europe/Paris'`. A number is refused for these
+types: `to_timestamp({at})` takes the seconds since 1970.
+
+A day or a time is given as the table writes it, with or without the `T`, the
+seconds and a fraction, or without the separators (`20261228T101500Z`).
+PostgreSQL reads many other texts, some by a guess (`01/02/03` is a day of
+February 2001), so they are refused here. `{day}::text::date` leaves the reading
+to the server, and `to_date({day}, 'DD/MM/YYYY')` says the order.
+
+A column that holds fewer digits than it is given rounds, as PostgreSQL does:
+12.345 in a `numeric(10,2)` is stored as 12.35. What a statement takes out of a
+document (`jsonb_to_recordset`) is read by PostgreSQL alone, and nothing of this
+is checked there. A session is in UTC: `current_date` is the day in UTC.
 
 ## The account and the connections
 
@@ -454,7 +466,16 @@ on a statement that calls one.
 
 An instance opens at most `CONNECTIONS_MAX` connections for each service (4
 unless set). Calls past that wait, inside their time limit. An idle connection
-is closed after 60 seconds.
+is closed after 60 seconds, or as soon as its server says that it has no room
+for another.
+
+The server has to hold them all: for each instance, one connection for a service
+called now and then, up to `CONNECTIONS_MAX` for a busy one. PostgreSQL takes
+100 in all unless told otherwise. A pooler brings the number down.
+
+A transaction whose runtime disappears before the commit, with its machine or
+its network, is ended by the server once the time limit of the call has passed
+again: it keeps no row locked.
 
 When the role gets another password, change the secret too. While the server
 refuses the login, a flow on the bus holds its message, and goes on once it has

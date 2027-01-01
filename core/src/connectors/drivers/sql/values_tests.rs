@@ -29,25 +29,40 @@ fn a_value_is_written_as_its_parameter_reads_it() {
         (17, json!(""), "\\x"),
         (1114, json!("2027-01-01T10:00:00Z"), "2027-01-01T10:00:00Z"),
         (1114, json!("2027-01-01 10:00:00+00:00"), "2027-01-01 10:00:00+00:00"),
-        (1114, json!("2027-01-01T10:00:00.5-00"), "2027-01-01T10:00:00.5-00"),
-        (1114, json!("2027-01-01 10:00:00 pm UTC"), "2027-01-01 10:00:00 pm UTC"),
+        (1114, json!("2027-01-01T10:00:00.5-00"), "2027-01-01T10:00:00.5 -00"),
+        (1114, json!("2027-01-01t10:00 gmt"), "2027-01-01t10:00 gmt"),
+        (1114, json!("2027-01-01"), "2027-01-01"),
         (1114, json!("0044-03-15 12:00:00 BC"), "0044-03-15 12:00:00 BC"),
         (1184, json!("2027-01-01T10:00:00+02:00"), "2027-01-01T10:00:00+02:00"),
         (1114, json!("20270101T100000Z"), "20270101T100000Z"),
         (1114, json!("2027-01-01T100000+0000"), "2027-01-01T100000+0000"),
-        (1114, json!("Fri, 01 Jan 2027 10:00:00 GMT"), "Fri, 01 Jan 2027 10:00:00 GMT"),
-        (1114, json!("01-01-2027 10:00"), "01-01-2027 10:00"),
         (1114, json!("infinity"), "infinity"),
-        (1184, json!("20270101T100000-0500"), "20270101T100000-0500"),
+        (1114, json!("294276-12-31 23:59:59.999999"), "294276-12-31 23:59:59.999999"),
+        // the server takes a `-` after digits for one of a date
+        (1184, json!("20270101T100000-0500"), "20270101T100000 -0500"),
+        (1184, json!("2027-01-01T240000-05:00"), "2027-01-01T240000 -05:00"),
+        (1184, json!(" 2027-01-01 10:00:00 +02 "), " 2027-01-01 10:00:00 +02 "),
+        (1184, json!("2027-01-01 10:00Z"), "2027-01-01 10:00Z"),
+        (1184, json!("1883-11-18 12:03:58-04:56:02"), "1883-11-18 12:03:58 -04:56:02"),
+        (1184, json!("0044-03-15 12:00:00+00 BC"), "0044-03-15 12:00:00+00 BC"),
+        (1184, json!("-infinity"), "-infinity"),
+        (1185, json!(["2027-01-01T10:00:00Z", null]), r#"{"2027-01-01T10:00:00Z",NULL}"#),
         (1082, json!("2027-01-01"), "2027-01-01"),
         (1082, json!("20270101"), "20270101"),
         (1082, json!("2027-01-01T00:00:00.000Z"), "2027-01-01T00:00:00.000Z"),
         (1082, json!("2027-01-01T00:00:00+01:00"), "2027-01-01T00:00:00+01:00"),
         (1082, json!("2027-01-01+01:00"), "2027-01-01+01:00"),
-        (1082, json!("01/02/2027 00:00"), "01/02/2027 00:00"),
+        (1082, json!("2027-01-01-05:00"), "2027-01-01 -05:00"),
+        (1082, json!("0044-03-15 -05:00 BC"), "0044-03-15 -05:00 BC"),
+        (1182, json!(["2027-01-01-05:00", null]), r#"{"2027-01-01 -05:00",NULL}"#),
+        (1082, json!("0044-03-15 BC"), "0044-03-15 BC"),
+        (1082, json!("infinity"), "infinity"),
         (1083, json!("10:15:00.5"), "10:15:00.5"),
         (1083, json!("T101500Z"), "T101500Z"),
-        (1083, json!("10:15 pm"), "10:15 pm"),
+        (1083, json!("1015"), "1015"),
+        // a type that holds them both, and one of no day
+        (1266, json!("10:15:00+02"), "10:15:00+02"),
+        (3912, json!("[01/02/2027,)"), "[01/02/2027,)"),
         (1186, json!(90), "90"),
         (1009, json!([]), "{}"),
         (1009, json!(["a,b", "c\"d", null, "NULL", "", "\\", "{}"]), r#"{"a,b","c\"d",NULL,"NULL","","\\","{}"}"#),
@@ -56,6 +71,7 @@ fn a_value_is_written_as_its_parameter_reads_it() {
         (1001, json!(["AA=="]), r#"{"\\x00"}"#),
         (199, json!([[1], "a", null]), r#"{"[1]","\"a\"",NULL}"#),
         (3807, json!([{"a": 1}]), r#"{"{\"a\":1}"}"#),
+        (3807, json!("{{1,2},{3,4}}"), "{{1,2},{3,4}}"),
         (999_999, json!("v"), "v"),
         (999_999, json!(3), "3"),
     ] {
@@ -69,12 +85,14 @@ fn a_value_is_written_as_its_parameter_reads_it() {
 #[test]
 fn what_cannot_be_written_is_refused_without_its_value() {
     let base64 = "{value} is no base64: a bytea takes the base64 of its bytes";
-    let offset = "{value} has an offset or a zone, which a timestamp would drop: write {value}::timestamptz, or \
-                  give the time without it";
+    let offset = "{value} has an offset, which a timestamp would drop: write {value}::timestamptz, or give the time \
+                  without it";
     let time = "{value} has a time, which a date would drop: write ({value}::timestamptz at time zone 'UTC')::date, \
                 with the zone whose day it is, or give the day alone";
     let date = "{value} has a date, which a time would drop: write {value}::timestamptz::time, or give the time alone";
-    let zone = "{value} has an offset or a zone, which a time would drop: give the time without it";
+    let zone = "{value} has an offset, which a time would drop: give the time without it";
+    let none = "{value} has no offset, and a timestamptz is an instant: write {value}::timestamp at time zone 'UTC', \
+                with the zone that it is in, or give it with its offset";
     let number = |of: &str| {
         format!("{{value}} is a number, and a {of} takes a text: write to_timestamp({{value}}) for seconds since 1970")
     };
@@ -96,25 +114,23 @@ fn what_cannot_be_written_is_refused_without_its_value() {
         (1114, json!("2027-01-01 10:00:00.25-05"), offset.into()),
         (1114, json!("2027-01-01 10:00:00+00:30"), offset.into()),
         (1115, json!(["2027-01-01T10:00:00+01:00"]), offset.into()),
-        (1114, json!("2027-01-01 10:00:00 CET"), offset.into()),
-        (1114, json!("2027-01-01 10:00:00 Europe/Paris"), offset.into()),
         (1114, json!("20270101T100000+0200"), offset.into()),
         (1114, json!("2027-01-01T100000-05"), offset.into()),
-        (1114, json!("2027-01-01 10:00:00 + 02:00"), offset.into()),
         (1114, json!("2027-01-01+01:00"), offset.into()),
-        (1114, json!("Fri, 01 Jan 2027 10:00:00 +0200"), offset.into()),
-        (1114, json!("01/02/2027 10:00 CET"), offset.into()),
+        (1114, json!("2027-01-01 10:00:00 -05:00 BC"), offset.into()),
+        (1184, json!("2027-01-01T10:00:00"), none.into()),
+        (1184, json!("2027-01-01 10:00"), none.into()),
+        (1184, json!("2027-01-01"), none.into()),
+        (1185, json!(["2027-01-01T10:00:00Z", "20270101T100000"]), none.into()),
         (1082, json!("2027-01-01T10:00:00.000Z"), time.into()),
         (1082, json!("2027-01-01T00:00:00.5"), time.into()),
         (1082, json!("20270101T235959"), time.into()),
-        (1082, json!("01/02/2027 10:00"), time.into()),
         (1182, json!(["2027-01-01", "2027-01-01T23:00:00Z"]), time.into()),
         (1083, json!("2027-01-01T10:00:00Z"), date.into()),
         (1083, json!("20270101 100000"), date.into()),
-        (1083, json!("01/02/2027 10:00"), date.into()),
+        (1083, json!("2027-01-01"), date.into()),
         (1083, json!("10:15:00+02:00"), zone.into()),
         (1083, json!("T101500-0500"), zone.into()),
-        (1083, json!("10:15 CET"), zone.into()),
         (1082, json!(20270101), number("date")),
         (1083, json!(101500), number("time")),
         (1114, json!(1798366500.25), number("timestamp")),
@@ -131,6 +147,59 @@ fn what_cannot_be_written_is_refused_without_its_value() {
         assert_eq!(bound(oid, &value), Err(why), "{oid} {value}");
     }
     assert!(bound(1007, &json!([[[[[[1]]]]]])).is_ok());
+}
+
+/// A form that says all that it holds to whoever reads it, or a cast of the
+/// statement that leaves it to the server.
+#[test]
+fn a_day_or_a_time_in_another_form_is_refused() {
+    let of = |oid: u32, text: &str| bound(oid, &json!(text)).err().unwrap_or_else(|| panic!("{oid} {text}"));
+    for text in [
+        "01/02/03",
+        "01/02/2027 00:00",
+        "28.12.2026",
+        "28 Dec 2026",
+        "Fri, 01 Jan 2027 10:00:00 GMT",
+        "01-01-2027 10:00",
+        "CET 2026-12-28 10:15:00",
+        "2026-12-28 CET 10:15:00",
+        "2026-12-28 10:15:00 CET",
+        "2026-12-28 10:15:00 Europe/Paris",
+        "2026-12-28 10:15:00 + 02:00",
+        "2026-12-28 10:15:00 pm UTC",
+        "2026-12-28 10:15:00,5",
+        "2026-12-28 10:15:00.",
+        "2026-12-28  10:15:00",
+        "2026-12-28T10Z",
+        "2026-12-28T250000Z",
+        "2026-12-28T240001Z",
+        "2026-12-28T106000Z",
+        "20261228T101561Z",
+        "2026-12-28 10:15:00+2",
+        "2026-12-28 10:15:00+02:",
+        "2026-1-2",
+        "2026-362",
+        "2026.362",
+        "2026-W53-1",
+        "J2461403",
+        "now",
+        "today",
+        "tomorrow 10:15",
+        "epoch",
+        "2026-12-28 BC BC",
+        "\u{662}\u{660}26-12-28",
+        "é",
+        "",
+    ] {
+        for (oid, name) in [(1082, "date"), (1083, "time"), (1114, "timestamp"), (1184, "timestamptz")] {
+            let why = of(oid, text);
+            assert!(why.starts_with(&format!("{{value}} is no {name} as ")), "{oid} {text}: {why}");
+            assert!(why.contains(&format!("write {{value}}::text::{name} to have")), "{oid} {text}: {why}");
+        }
+    }
+    assert!(of(1083, "infinity").starts_with("{value} is no time as 10:15:00 is one"));
+    assert!(of(1083, "10:15 pm").starts_with("{value} is no time as 10:15:00 is one"));
+    assert!(of(1114, "10:15:00").starts_with("{value} is no timestamp as 2026-12-28T10:15:00 is one"));
 }
 
 #[test]

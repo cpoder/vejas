@@ -130,10 +130,8 @@ pub fn bound_as(oid: u32, value: &Value, name: &str) -> Result<Option<String>, S
                 "{{{name}}} is a number, and a {wants} takes a text: write to_timestamp({{{name}}}) for seconds since 1970"
             ));
         }
-        (_, Value::String(text)) => match dropped(oid, text, name) {
-            Some(why) => return Err(why),
-            None => text.clone(),
-        },
+        (_, Value::String(text)) if matches!(oid, DATE | TIME | TIMESTAMP | TIMESTAMPTZ) => dated(oid, text, name)?,
+        (_, Value::String(text)) => text.clone(),
         (_, Value::Number(n)) => written(oid, n),
         (_, other) => other.to_string(),
     };
@@ -179,62 +177,124 @@ fn counted(value: &Value) -> bool {
     }
 }
 
-/// What Postgres would drop of a text without a word: the time of a date, the
-/// date of a time, and the zone of either kind that holds none.
-fn dropped(oid: u32, text: &str, name: &str) -> Option<String> {
-    let (dated, time) = date_and_time(text);
-    let has = |what: &str, of: &str| format!("{{{name}}} has {what}, which a {of} would drop");
+/// What a text says, in the forms of ISO 8601 and in those that Postgres
+/// writes: `2026-12-28`, `10:15`, `2026-12-28T10:15:00.5+02:00`,
+/// `20261228T101500Z`, `0044-03-15 10:15:00+00 BC`.
+struct Moment {
+    day: bool,
+    /// The time of the day, and whether it is another than midnight.
+    time: Option<bool>,
+    /// The zone, and whether it is another than UTC.
+    zone: Option<bool>,
+    /// The text as Postgres reads it: after digits, it takes the `-` of an
+    /// offset for one of a date.
+    given: String,
+}
+
+/// None for a text in another form. Postgres reads many others, some by a
+/// guess (`01/02/03`), some with a part left out (`CET 2026-12-28 10:15`).
+fn moment(text: &str) -> Option<Moment> {
+    let given = text;
+    let text = given.trim();
+    let (text, era) = text.strip_suffix(" BC").map_or((text, ""), |text| (text, " BC"));
+    let day = match text.bytes().take_while(u8::is_ascii_digit).count() {
+        // Postgres writes the years past 9999 with all their digits
+        year @ 4..=6 => after(&text[year..], "-00-00"),
+        8 => Some(&text[8..]),
+        _ => None,
+    };
+    let rest = day.unwrap_or(text);
+    let timed = match day {
+        Some(rest) => rest.strip_prefix(['T', 't', ' ']).and_then(clock),
+        None => Some(clock(rest.strip_prefix(['T', 't']).unwrap_or(rest))?),
+    };
+    let (time, rest) = timed.map_or((None, rest), |(time, rest)| (Some(time), rest));
+    let offset = rest.trim_start();
+    let given = if offset.starts_with('-') {
+        format!("{} {offset}{era}", text[..text.len() - offset.len()].trim_end())
+    } else {
+        given.to_owned()
+    };
+    Some(Moment { day: day.is_some(), time, zone: zone(offset)?, given })
+}
+
+/// Whether the time that `text` starts with is another than midnight, and what
+/// follows it. None too for an hour that no day has, written without its
+/// colons: Postgres takes `250000` for an hour of the next day.
+fn clock(text: &str) -> Option<(bool, &str)> {
+    let shapes = ["00:00:00", "00:00", "000000", "0000"];
+    let (shape, mut rest) = shapes.iter().find_map(|shape| Some((*shape, after(text, shape)?)))?;
+    if matches!(shape, "00:00:00" | "000000") {
+        if let Some(fraction) = rest.strip_prefix('.').filter(|f| f.starts_with(|c: char| c.is_ascii_digit())) {
+            rest = fraction.trim_start_matches(|c: char| c.is_ascii_digit());
+        }
+    }
+    let time = &text[..text.len() - rest.len()];
+    let other = time.bytes().any(|c| matches!(c, b'1'..=b'9'));
+    let two = |at: usize| time.get(at..at + 2).and_then(|digits| digits.parse::<u8>().ok()).unwrap_or(0);
+    let (hour, minute, second) = (two(0), two(2), two(4));
+    let in_a_day = if hour == 24 { !time[2..].bytes().any(|c| matches!(c, b'1'..=b'9')) } else { hour < 24 };
+    (shape.contains(':') || in_a_day && minute < 60 && second <= 60).then_some((other, rest))
+}
+
+/// What `text` says of a zone when it says nothing else: no zone, or whether
+/// it is another than UTC. None for another text, the name of a zone too.
+fn zone(text: &str) -> Option<Option<bool>> {
+    if text.is_empty() {
+        return Some(None);
+    }
+    if ["Z", "UTC", "GMT"].iter().any(|utc| text.eq_ignore_ascii_case(utc)) {
+        return Some(Some(false));
+    }
+    let offset = text.strip_prefix(['+', '-'])?;
+    let written = ["00", "00:00", "0000", "00:00:00"].iter().any(|shape| shaped(offset, shape));
+    written.then(|| Some(offset.bytes().any(|c| matches!(c, b'1'..=b'9'))))
+}
+
+/// What follows a start of this shape, if `text` has it.
+fn after<'a>(text: &'a str, shape: &str) -> Option<&'a str> {
+    let (start, rest) = text.split_at_checked(shape.len())?;
+    shaped(start, shape).then_some(rest)
+}
+
+/// A text as a type of days or times takes it, or why it is not given to it:
+/// Postgres would drop a part of it, or take as said what it does not say,
+/// without a word.
+fn dated(oid: u32, text: &str, name: &str) -> Result<String, String> {
+    let wants = type_name(oid);
+    let example = match oid {
+        DATE => "2026-12-28",
+        TIME => "10:15:00",
+        TIMESTAMP => "2026-12-28T10:15:00",
+        _ => "2026-12-28T10:15:00Z",
+    };
+    if oid != TIME && matches!(text, "infinity" | "-infinity") {
+        return Ok(text.to_owned());
+    }
+    let Some(Moment { day, time, zone, given }) = moment(text).filter(|said| said.day || oid == TIME) else {
+        return Err(format!(
+            "{{{name}}} is no {wants} as {example} is one: write {{{name}}}::text::{wants} to have PostgreSQL read it its \
+             own way"
+        ));
+    };
+    let has = |what: &str| format!("{{{name}}} has {what}, which a {wants} would drop");
     match oid {
-        DATE if timed(time) => Some(format!(
+        DATE if time == Some(true) => Err(format!(
             "{}: write ({{{name}}}::timestamptz at time zone 'UTC')::date, with the zone whose day it is, or give the \
              day alone",
-            has("a time", "date")
+            has("a time")
         )),
-        TIME if dated => {
-            Some(format!("{}: write {{{name}}}::timestamptz::time, or give the time alone", has("a date", "time")))
+        TIME if day => Err(format!("{}: write {{{name}}}::timestamptz::time, or give the time alone", has("a date"))),
+        TIME if zone == Some(true) => Err(format!("{}: give the time without it", has("an offset"))),
+        TIMESTAMP if zone == Some(true) => {
+            Err(format!("{}: write {{{name}}}::timestamptz, or give the time without it", has("an offset")))
         }
-        TIME if zoned(text) => Some(format!("{}: give the time without it", has("an offset or a zone", "time"))),
-        TIMESTAMP if zoned(time) => Some(format!(
-            "{}: write {{{name}}}::timestamptz, or give the time without it",
-            has("an offset or a zone", "timestamp")
+        TIMESTAMPTZ if zone.is_none() => Err(format!(
+            "{{{name}}} has no offset, and a {wants} is an instant: write {{{name}}}::timestamp at time zone 'UTC', with \
+             the zone that it is in, or give it with its offset"
         )),
-        _ => None,
+        _ => Ok(given),
     }
-}
-
-/// Whether a text says a date before its time, and the time with its zone:
-/// what follows a date that it begins with (`2026-12-28`, `20261228`), else
-/// from the digits before the first `:`.
-fn date_and_time(text: &str) -> (bool, &str) {
-    let text = text.trim_start();
-    for shape in ["0000-00-00", "00000000"] {
-        if text.get(..shape.len()).is_some_and(|start| shaped(start, shape)) {
-            return (true, &text[shape.len()..]);
-        }
-    }
-    let Some(colon) = text.find(':') else { return (false, "") };
-    let (before, _) = text.split_at(text[..colon].trim_end_matches(|c: char| c.is_ascii_digit()).len());
-    (!matches!(before.trim_end(), "" | "T" | "t"), &text[before.len()..])
-}
-
-/// Whether a time is another than midnight.
-fn timed(time: &str) -> bool {
-    let time = time.trim_start_matches([' ', 'T', 't']);
-    time.bytes().take_while(|c| !c.is_ascii_alphabetic() && !matches!(c, b'+' | b'-')).any(|c| matches!(c, b'1'..=b'9'))
-}
-
-/// Whether a time says a zone that is not UTC: `+02:00`, `-05`, `CET`,
-/// `Europe/Paris`.
-fn zoned(time: &str) -> bool {
-    let offset = time.split(['+', '-']).skip(1).any(|after| {
-        let digits = after.trim_start().bytes().take_while(|c| c.is_ascii_digit() || *c == b':');
-        digits.into_iter().any(|c| matches!(c, b'1'..=b'9'))
-    });
-    let named = time.split(|c: char| !c.is_alphabetic()).any(|word| {
-        let word = word.to_ascii_lowercase();
-        !matches!(word.as_str(), "" | "t" | "z" | "ut" | "utc" | "gmt" | "am" | "pm" | "ad" | "bc")
-    });
-    offset || named
 }
 
 /// A list as an array's text, each element quoted.
@@ -509,7 +569,9 @@ fn nested(of: u32, text: &str, depth: usize) -> Option<(Value, &str)> {
     }
     loop {
         if rest.starts_with('{') {
-            if depth == DEPTH {
+            // a list in an array of json is an element: what has more
+            // dimensions stays its text
+            if depth == DEPTH || matches!(of, JSON | JSONB) {
                 return None;
             }
             let (item, after) = nested(of, rest, depth + 1)?;

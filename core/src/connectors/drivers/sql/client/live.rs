@@ -281,6 +281,27 @@ fn notices_an_empty_statement_and_rows_of_no_column() {
 
 #[test]
 #[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn the_count_of_each_command() {
+    let mut db = Db::new("counts");
+    let s = db.s.clone();
+    db.run("create procedure $s.p(inout n int) language plpgsql as 'begin n := n + 1; end'");
+    for (text, count) in [
+        (format!("insert into {s}.t values (1, 'a'), (2, 'b')"), 2),
+        (format!("update {s}.t set v = 'c' returning id"), 2),
+        (format!("select id from {s}.t"), 2),
+        (format!("call {s}.p(4)"), 1),
+        ("show server_version".into(), 1),
+        ("explain select 1".into(), 1),
+        (format!("delete from {s}.t where id > 9"), 0),
+        (format!("create table {s}.u (id int)"), 0),
+    ] {
+        let done = write(&mut db.c, &[r(&text, 10)]).unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert_eq!(done[0].count, count, "{text}");
+    }
+}
+
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
 fn nothing_is_written_after_an_error() {
     let mut db = Db::new("errors");
     let s = db.s.clone();
@@ -885,6 +906,9 @@ mod lost {
     enum Lose {
         Request(usize),
         Answer(usize),
+        /// The client falls silent at its commit, as when its machine stops:
+        /// nobody ends the connection.
+        Commit,
     }
 
     #[derive(Default)]
@@ -923,6 +947,10 @@ mod lost {
                 if kind == b'P' {
                     commit = message[5..].starts_with(b"\0commit\0");
                     seen.asked.fetch_or(commit, Ordering::SeqCst);
+                }
+                if commit && lose == Lose::Commit {
+                    let _ = client.read_to_end(&mut Vec::new());
+                    return;
                 }
                 if lose == Lose::Request(n) {
                     seen.lost.store(true, Ordering::SeqCst);
@@ -1049,6 +1077,28 @@ mod lost {
                 assert!(places >= 9, "{places}");
             }
         }
+    }
+
+    /// The server ends the transaction that nobody commits, and its row is
+    /// free.
+    #[test]
+    #[ignore = "needs VEJAS_TEST_POSTGRES"]
+    fn a_client_that_falls_silent_before_its_commit_keeps_no_lock() {
+        let mut db = Db::new("silent");
+        let s = db.s.clone();
+        db.run("insert into $s.t values (1, 'a')");
+        let name = format!("{s}_silent");
+        let (at, _) = proxy(&db.at, Lose::Commit);
+        let mut c = open(&at, &name);
+        let change = |v: &str| w(&format!("update {s}.t set v = v || '{v}' where id = 1"));
+        let error = super::run(&mut c, false, 300, &[change("b")], within(500)).unwrap_err();
+        assert!(error.left, "{error}");
+        drop(c);
+        let from = Instant::now();
+        run(&mut db.c, false, 5000, &[change("c")], within(10_000)).unwrap();
+        assert!(from.elapsed() < Duration::from_secs(3), "{:?}", from.elapsed());
+        assert_eq!(one(&mut db.c, &format!("select v from {s}.t")), "ac");
+        gone(&mut db.c, &name);
     }
 }
 

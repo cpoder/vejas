@@ -48,6 +48,8 @@ struct World {
     stops: Vec<u64>,
     opened: usize,
     closed: usize,
+    /// How many connections it takes at once, when it says so.
+    room: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -155,9 +157,17 @@ fn until_gone(socket: &mut TcpStream) {
 fn serve(world: &Mutex<World>, socket: &mut TcpStream, at: usize) {
     let Some(head) = exact(socket, 4) else { return };
     let _ = exact(socket, u32::from_be_bytes(head.try_into().unwrap()) as usize - 4);
-    let pause = Duration::from_millis(world.lock().unwrap().login_ms);
+    let (pause, full) = {
+        let world = world.lock().unwrap();
+        (Duration::from_millis(world.login_ms), world.room.is_some_and(|room| world.opened - world.closed > room))
+    };
     std::thread::sleep(pause);
     let mut out = Vec::new();
+    if full {
+        message(&mut out, b'E', b"SFATAL\0VFATAL\0C53300\0Msorry, too many clients already\0\0");
+        let _ = socket.write_all(&out);
+        return;
+    }
     message(&mut out, b'R', &[0; 4]);
     message(&mut out, b'S', b"server_version\x0017.11 (a build)\0");
     message(&mut out, b'Z', b"I");
@@ -413,7 +423,7 @@ fn a_list_of_statements_is_one_transaction() {
     let trips: Vec<&[String]> = world.said.iter().map(|(_, texts)| &texts[..]).collect();
     assert_eq!(trips.len(), 4, "{trips:?}");
     // the two descriptions, the statements, and the commit once they are answered
-    assert_eq!(trips[2][3..], ["insert into t values ($1)", "insert into u values (1)"]);
+    assert_eq!(trips[2][4..], ["insert into t values ($1)", "insert into u values (1)"]);
     assert_eq!(trips[3], ["commit"]);
 }
 
@@ -609,6 +619,52 @@ fn a_failure_of_the_system_closes_the_connections_of_the_service() {
     assert_eq!(stand.closed(2), 2);
     answered("down", &config).unwrap();
     assert_eq!(stand.world().opened, 3);
+}
+
+#[test]
+fn a_server_without_room_is_given_back_the_idle_connections() {
+    let stand = Stand::new();
+    let config = stand.config(json!(WRITE), json!({"TIMEOUT_MS": 3000}));
+    stand.world().room = Some(1);
+    for service in ["room-1", "room-2", "room-1", "room-3"] {
+        answered(service, &config).unwrap_or_else(|e| panic!("{service}: {}", e.error));
+    }
+    assert_eq!(stand.runs(), 4);
+    // one that is in use is nobody's to close: the call says so at once
+    let until = Instant::now() + Duration::from_secs(5);
+    let held = pool::take(&key(&config, "room-3"), 4, false, until).unwrap();
+    let from = Instant::now();
+    let error = refused("room-1", &config);
+    assert_eq!(error.code.as_deref(), Some("53300"), "{}", error.error);
+    assert!(error.retry && from.elapsed() < Duration::from_secs(1), "{:?}", from.elapsed());
+    drop(held);
+    assert_eq!(stand.runs(), 4);
+}
+
+/// What a session remembers can be out of date, as the types that its
+/// functions met.
+#[test]
+fn an_internal_error_of_a_kept_connection_is_asked_of_a_new_one() {
+    let stand = Stand::new();
+    let config = stand.config(json!(WRITE), json!({}));
+    let fails = || stand.world().faults.push_back(Fault::Refused("XX000"));
+    answered("internal", &config).unwrap();
+    fails();
+    answered("internal", &config).unwrap();
+    assert_eq!((stand.closed(1), stand.counts(), stand.runs()), (1, (2, 1), 3));
+    // a new one says it too: the call has its answer
+    fails();
+    fails();
+    let error = refused("internal", &config);
+    assert_eq!((error.code.as_deref(), error.retry, error.left), (Some("XX000"), false, false));
+    assert_eq!((stand.counts().0, stand.runs()), (3, 5));
+    // on a connection that is new, once, as for an approved action
+    fails();
+    refused("internal-new", &config);
+    assert_eq!((stand.counts().0, stand.runs()), (4, 6));
+    fails();
+    assert!(call("internal", &config, &named(), true).is_err());
+    assert_eq!((stand.counts().0, stand.runs()), (5, 7));
 }
 
 #[test]

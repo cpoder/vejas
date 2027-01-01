@@ -37,11 +37,14 @@ values are bound by the server. One call is one transaction.**
    every answer has been read and judged: one more round trip, and a call that
    fails before it is known to have written nothing.
 
-4. **Nothing cut or rounded in silence.** More rows than `ROWS_MAX` or an
+4. **Nothing cut or guessed in silence.** More rows than `ROWS_MAX` or an
    answer of more than 8 MiB is refused, and nothing is written. A value that a
    number of the flow cannot hold exactly stays the text that the server
-   writes. What a `date`, a `time` or a `timestamp` would drop of a value is
-   refused too, with the cast that says what is meant.
+   writes. A day or a time is given in the forms of ISO 8601, and refused in
+   another: PostgreSQL would read `01/02/03` by a guess. What a `date`, a `time`
+   or a `timestamp` would drop of a value is refused, and an instant without an
+   offset too, each with the cast that says what is meant. A column's own cast
+   stays the server's: `numeric(10,2)` rounds, and the guide says so.
 
    A statement is described once for each connection. Each call compares what
    the server says of it then with what the values were written for, before the

@@ -349,6 +349,29 @@ pub(crate) fn refuses_the_login(code: &str) -> bool {
     code.starts_with("28") || code == "08P01"
 }
 
+/// How long a server takes at most to have the room of a session that it was
+/// told to end: the pauses double up to this one.
+const ENDS: Duration = Duration::from_millis(320);
+
+/// Opens a connection. A server that has no room for one is given back those
+/// that this instance keeps idle there, for any service, and asked again.
+fn open(place: &Place, until: Instant) -> Result<Connection, client::Error> {
+    let mut wait = Duration::from_millis(10);
+    let mut gave = false;
+    loop {
+        let full = match Connection::open(place, until) {
+            Err(error) if error.code.as_deref() == Some("53300") => error,
+            opened => return opened,
+        };
+        gave |= pool::make_room(&place.at());
+        if !gave || wait > ENDS || Instant::now() + wait >= until {
+            return Err(full);
+        }
+        std::thread::sleep(wait);
+        wait *= 2;
+    }
+}
+
 /// Makes the call of the service the flow names `service`. With `acts`, the
 /// call of an approved action: on a connection of its own, described there
 /// and sent once.
@@ -370,27 +393,33 @@ pub(crate) fn call(service: &str, config: &Config, args: &Map<String, Value>, ac
         let why = format!("timeout after {timeout} ms: its {max} connections were taken (CONNECTIONS_MAX)");
         return Err(Unmade { retry: true, timed_out: true, ..Unmade::fixed(why) });
     };
-    let mut session = match idle {
-        Some(session) => session,
-        None => {
-            // files that cannot be read: a later delivery may find them written
-            let place = place(config, &planned.database, service).map_err(|why| Unmade { retry: true, ..Unmade::fixed(why) })?;
-            match Connection::open(&place, time.end) {
-                Ok(connection) => Session::new(connection),
-                Err(error) => {
-                    if error.code.as_deref().is_some_and(refuses_the_login) {
-                        // the password may have been changed where it is kept
-                        crate::secrets::soon();
-                    }
-                    if error.kind == client::Kind::Down {
-                        pool::drain(&key);
-                    }
-                    return Err(unmade(error));
-                }
+    let fresh = || {
+        // files that cannot be read: a later delivery may find them written
+        let place = place(config, &planned.database, service).map_err(|why| Unmade { retry: true, ..Unmade::fixed(why) })?;
+        open(&place, time.end).map(Session::new).map_err(|error| {
+            if error.code.as_deref().is_some_and(refuses_the_login) {
+                // the password may have been changed where it is kept
+                crate::secrets::soon();
             }
-        }
+            if error.kind == client::Kind::Down {
+                pool::drain(&key);
+            }
+            unmade(error)
+        })
     };
-    let done = run(&mut session, &planned, config, time);
+    let kept = idle.is_some();
+    let mut session = idle.map_or_else(fresh, Ok)?;
+    let mut done = run(&mut session, &planned, config, time);
+    // The server's own error can come from what a session that stayed open
+    // remembers, as the types that its functions met before they were made
+    // again: nothing is written, and a new session says whether it does.
+    let internal =
+        |error: &client::Error| !error.left && error.code.as_deref().is_some_and(|code| code.starts_with("XX"));
+    if kept && done.as_ref().is_err_and(internal) {
+        drop(session);
+        session = fresh()?;
+        done = run(&mut session, &planned, config, time);
+    }
     // after a failover the idle ones lead to the former server
     let down = matches!(&done, Err(error) if error.kind == client::Kind::Down);
     if down {
@@ -420,7 +449,7 @@ pub(crate) fn probe(service: &str, config: &Config) -> Result<String, String> {
     let until = Time::of(config).end;
     let (database, statements, list) = declared(config)?;
     let place = place(config, &database, service)?;
-    let mut session = Session::new(Connection::open(&place, until).map_err(|e| e.why)?);
+    let mut session = Session::new(open(&place, until).map_err(|e| e.why)?);
     let (mut takes, mut gives): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     for (at, statement) in statements.iter().enumerate() {
         let of = if list { format!("statement {} ", at + 1) } else { String::new() };

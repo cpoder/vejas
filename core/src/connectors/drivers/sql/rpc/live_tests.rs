@@ -84,6 +84,17 @@ impl Db {
         std::fs::write(self.root.join("services").join(format!("{service}.vjs")), file).unwrap();
     }
 
+    /// The file of `service`, for another user.
+    fn as_user(&self, service: &str, user: &str, password: &str) {
+        let (at, file) = (server(), self.root.join("services").join(format!("{service}.vjs")));
+        let written = std::fs::read_to_string(&file).unwrap();
+        let changed = written
+            .replace(&format!("USERNAME = \"{}\"", at.username()), &format!("USERNAME = \"{user}\""))
+            .replace(&format!("PASSWORD = \"{}\"", at.password().unwrap_or_default()), &format!("PASSWORD = \"{password}\""));
+        assert_ne!(written, changed);
+        std::fs::write(file, changed).unwrap();
+    }
+
     fn engine(&self) -> Engine {
         Engine::live(self.root.clone(), "default".into())
     }
@@ -183,6 +194,69 @@ fn a_column_whose_type_changed_is_described_again() {
 
 /// What a call stores and gives back on a connection that described the
 /// statement before its column changed is what one on a new connection does.
+/// A session that stayed open remembers the types of its functions: the
+/// server answers each of their calls by an internal error once a type is made
+/// again.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_type_that_was_made_again_is_found_by_the_next_call() {
+    let mut db = Db::new("again");
+    let make = "create type $s.state as enum ('new')";
+    db.sql(make);
+    db.sql(
+        "create function $s.put(n int) returns text language plpgsql as 'declare s $s.state := ''new''; begin insert into \
+         $s.t values (n, s::text); return s::text; end'",
+    );
+    db.declare("put", None, "SQL = \"select $s.put({n}::int) as s\"");
+    let config = db.config("put");
+    for n in 1..4 {
+        let answer = call("live_again", &config, &args(json!({"n": n})), false).unwrap_or_else(|e| panic!("{n}: {}", e.error));
+        assert_eq!(answer["rows"], json!([{"s": "new"}]));
+        assert_eq!(db.count(), n.to_string());
+        db.sql("drop type $s.state");
+        db.sql(make);
+    }
+}
+
+/// The role takes one connection at once: each service has it in its turn.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_server_without_room_takes_the_call_of_each_service() {
+    let mut db = Db::new("room");
+    let role = format!("{}_one", db.schema);
+    db.sql(&format!("drop role if exists {role}"));
+    db.sql(&format!("create role {role} login password 'one-only' connection limit 1"));
+    db.sql(&format!("grant usage on schema $s to {role}"));
+    db.sql(&format!("grant select, insert on $s.t to {role}"));
+    let services = ["a", "b", "c"].map(|service| {
+        db.declare(service, None, "SQL = \"insert into $s.t values ({n}, 'a')\"\nTIMEOUT_MS = 3000");
+        db.as_user(service, &role, "one-only");
+        (format!("live_room_{service}"), db.config(service))
+    });
+    for n in 0..9 {
+        let (service, config) = &services[n % 3];
+        call(service, config, &args(json!({"n": n})), false).unwrap_or_else(|e| panic!("{n}: {}", e.error));
+    }
+    assert_eq!(db.count(), "9");
+    for (service, _) in &services {
+        pool::aged(service, pool::IDLE);
+    }
+    db.sql(&format!("drop owned by {role}"));
+    db.sql(&format!("drop role {role}"));
+}
+
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_value_that_is_a_small_language_is_refused_for_good() {
+    let db = Db::new("words");
+    db.declare("find", None, "SQL = \"select count(*) as n from $s.t where to_tsvector('simple', v) @@ {q}::tsquery\"");
+    let config = db.config("find");
+    let found = |q: &str| call("live_words", &config, &args(json!({"q": q})), false);
+    assert_eq!(found("a & b").unwrap_or_else(|e| panic!("{}", e.error))["rows"], json!([{"n": 0}]));
+    let error = found("a b").unwrap_err();
+    assert_eq!((error.code.as_deref(), error.retry), (Some("42601"), false), "{}", error.error);
+}
+
 #[test]
 #[ignore = "needs VEJAS_TEST_POSTGRES"]
 fn a_value_is_written_as_the_type_that_its_column_has() {

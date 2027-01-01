@@ -31,6 +31,16 @@ pub(crate) struct Place {
     pub(crate) name: String,
 }
 
+impl Place {
+    /// `host:port`, as an error says it.
+    pub(crate) fn at(&self) -> String {
+        match self.host.contains(':') {
+            true => format!("[{}]:{}", self.host, self.port),
+            false => format!("{}:{}", self.host, self.port),
+        }
+    }
+}
+
 pub(crate) struct Connection {
     wire: Wire,
     /// `host:port`, as an error says it.
@@ -107,16 +117,21 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// What an error of the server means for the one who asked, by its code.
-pub(crate) fn kind_of(code: &str) -> Kind {
+/// `read` says that the server had read the statement as it is written: the
+/// error is then of a value, or of what the statement does.
+pub(crate) fn kind_of(code: &str, read: bool) -> Kind {
     match code {
+        // a value that is a small language of its own: a text search, a path
+        // in a document
+        "42601" if read => Kind::Fixed,
         // a conflict with another transaction, a time limit of the server
         "40001" | "40P01" | "55P03" | "57014" | "57P05" | "25P03" | "25P04" => Kind::Again,
         // the session or the server ends, or the database is not there, or
         // the transaction may not write
         "57P01" | "57P02" | "57P03" | "57P04" | "3D000" | "25006" => Kind::Down,
-        // the connection, the server's resources, who asks, what is not
-        // supported, and what the statement names or may not touch
-        _ if ["08", "53", "28", "42", "0A"].iter().any(|class| code.starts_with(class)) => Kind::Down,
+        // the connection, the server's resources and its disks, who asks, what
+        // is not supported, and what the statement names or may not touch
+        _ if ["08", "53", "58", "28", "42", "0A"].iter().any(|class| code.starts_with(class)) => Kind::Down,
         // 22, 23, P0 and every other
         _ => Kind::Fixed,
     }
@@ -138,6 +153,8 @@ struct Said {
     message: String,
     /// The session ends with it.
     fatal: bool,
+    /// The server had read the statement.
+    read: bool,
 }
 
 impl Said {
@@ -156,12 +173,12 @@ impl Said {
             }
         }
         let severity = if plain.is_empty() { severity } else { plain };
-        Said { code, message, fatal: severity == "FATAL" || severity == "PANIC" }
+        Said { code, message, fatal: severity == "FATAL" || severity == "PANIC", read: false }
     }
 
     fn error(&self, left: bool) -> Error {
         Error {
-            kind: kind_of(&self.code),
+            kind: kind_of(&self.code, self.read),
             code: Some(self.code.clone()),
             why: clean(&format!("Postgres {}: {}", self.code, self.message)),
             left,
@@ -391,10 +408,7 @@ enum End {
 impl Connection {
     /// Connects, over TLS when `place` has it, and logs in.
     pub(crate) fn open(place: &Place, until: Instant) -> Result<Connection, Error> {
-        let at = match place.host.contains(':') {
-            true => format!("[{}]:{}", place.host, place.port),
-            false => format!("{}:{}", place.host, place.port),
-        };
+        let at = place.at();
         for (what, given) in [("user", &place.user), ("database", &place.database), ("password", &place.password), ("name", &place.name)] {
             if given.contains('\0') {
                 return Err(local(Kind::Down, &format!("Postgres at {at}: the {what} holds a zero byte")));
@@ -419,6 +433,11 @@ impl Connection {
         connection.log_in(place)?;
         connection.broken = false;
         Ok(connection)
+    }
+
+    /// `host:port`.
+    pub(crate) fn at(&self) -> &str {
+        &self.at
     }
 
     /// The version that the server says.
@@ -678,7 +697,7 @@ impl Connection {
                     // the most rows asked for, or an empty statement
                     b's' | b'I' if bound => break,
                     b'E' => {
-                        let said = Said::of(&body);
+                        let said = Said { read: parsed, ..Said::of(&body) };
                         let state = if said.fatal { None } else { self.state().ok() };
                         all.push(got);
                         return Ok(End::Refused(said, state));
@@ -712,7 +731,7 @@ impl Connection {
     ///
     /// `stop_ms` is the server's `statement_timeout`, which does not time the
     /// commit itself: what a deferred constraint does there, `until` alone
-    /// bounds.
+    /// bounds. It is also how long the server waits for the commit.
     pub(crate) fn transaction(&mut self, reads: bool, stop_ms: u64, work: &[Work], until: Instant) -> Result<Option<Vec<Done>>, Error> {
         self.ready(until)?;
         let done = self.run(reads, stop_ms, work);
@@ -740,11 +759,15 @@ impl Connection {
 
         let (mut out, mut steps) = (Vec::new(), Vec::new());
         let limit = format!("set local statement_timeout = {stop_ms}");
+        let silence = format!("set local idle_in_transaction_session_timeout = {stop_ms}");
         let settings = [
             if reads { "begin read only" } else { "begin" },
             // no select: a statement may begin with `set transaction
             // isolation level`, which no query may come before
             limit.as_str(),
+            // a runtime that is gone before its commit keeps no lock longer
+            // than its call
+            silence.as_str(),
             // floats with all their digits, whatever the role says
             "set local extra_float_digits = 1",
         ];
@@ -864,11 +887,9 @@ impl Connection {
 fn done(mut got: Got, rows_max: u32) -> Done {
     let more = got.rows.len() > rows_max as usize;
     got.rows.truncate(rows_max as usize);
-    // the tag ends with the number of rows, when the command has one
-    let count = match &got.tag {
-        Some(tag) => tag.rsplit(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0),
-        None => got.rows.len() as u64,
-    };
+    // the tag ends with the number of rows, but for `call`, `show`, `explain`
+    let counted = got.tag.as_deref().and_then(|tag| tag.rsplit(' ').next()?.parse().ok());
+    let count = counted.unwrap_or(got.rows.len() as u64);
     let columns = got.described.map(|described| described.columns).unwrap_or_default();
     Done { columns, rows: got.rows, count, more }
 }

@@ -20,15 +20,18 @@ use super::*;
 use crate::connectors::trust::testing::{certificates, ROOT, SERVER};
 
 // what a Postgres 17 answered
-const DESCRIBED: &[u8] = b"1\x00\x00\x00\x04t\x00\x00\x00\x0a\x00\x01\x00\x00\x00\x17T\x00\x00\x00/\x00\x02id\x00\x00\x00Xl\x00\x01\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00v\x00\x00\x00Xl\x00\x02\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x00Z\x00\x00\x00\x05I";
-const WRITTEN: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0aBEGIN\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x04t\x00\x00\x00\x06\x00\x00n\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0fINSERT 0 1\x00Z\x00\x00\x00\x05T";
-const RETURNED: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0aBEGIN\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x04t\x00\x00\x00\x06\x00\x00T\x00\x00\x00/\x00\x02id\x00\x00\x00Xl\x00\x01\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00v\x00\x00\x00Xl\x00\x02\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x002\x00\x00\x00\x04D\x00\x00\x00\x0f\x00\x02\x00\x00\x00\x012\xff\xff\xff\xffC\x00\x00\x00\x0fINSERT 0 1\x00Z\x00\x00\x00\x05T";
+const DESCRIBED: &[u8] = b"1\x00\x00\x00\x04t\x00\x00\x00\x0a\x00\x01\x00\x00\x00\x17T\x00\x00\x00/\x00\x02id\x00\x00\x00^\xd6\x00\x01\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00v\x00\x00\x00^\xd6\x00\x02\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x00Z\x00\x00\x00\x05I";
+const WRITTEN: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0aBEGIN\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x04t\x00\x00\x00\x06\x00\x00n\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0fINSERT 0 1\x00Z\x00\x00\x00\x05T";
+const RETURNED: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0aBEGIN\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x04t\x00\x00\x00\x06\x00\x00T\x00\x00\x00/\x00\x02id\x00\x00\x00^\xd6\x00\x01\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00v\x00\x00\x00^\xd6\x00\x02\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x002\x00\x00\x00\x04D\x00\x00\x00\x0f\x00\x02\x00\x00\x00\x012\xff\xff\xff\xffC\x00\x00\x00\x0fINSERT 0 1\x00Z\x00\x00\x00\x05T";
 const COMMITTED: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0bCOMMIT\x00Z\x00\x00\x00\x05I";
-const TWICE: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0aBEGIN\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x04t\x00\x00\x00\x06\x00\x00n\x00\x00\x00\x042\x00\x00\x00\x04E\x00\x00\x00\xabSERROR\x00VERROR\x00C23505\x00Mduplicate key value violates unique constraint \x22t_pkey\x22\x00DKey (id)=(1) already exists.\x00srec_sqlcl\x00tt\x00nt_pkey\x00Fnbtinsert.c\x00L666\x00R_bt_check_unique\x00\x00Z\x00\x00\x00\x05E";
+const TWICE: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0aBEGIN\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x04t\x00\x00\x00\x06\x00\x00n\x00\x00\x00\x042\x00\x00\x00\x04E\x00\x00\x00\xabSERROR\x00VERROR\x00C23505\x00Mduplicate key value violates unique constraint \x22t_pkey\x22\x00DKey (id)=(1) already exists.\x00srec_sqlcl\x00tt\x00nt_pkey\x00Fnbtinsert.c\x00L666\x00R_bt_check_unique\x00\x00Z\x00\x00\x00\x05E";
 const ROLLED_BACK: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0dROLLBACK\x00Z\x00\x00\x00\x05I";
-const READ: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0aBEGIN\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0dSELECT 0\x001\x00\x00\x00\x04t\x00\x00\x00\x06\x00\x00T\x00\x00\x00\x1a\x00\x01g\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x002\x00\x00\x00\x04D\x00\x00\x00\x0b\x00\x01\x00\x00\x00\x011D\x00\x00\x00\x0b\x00\x01\x00\x00\x00\x012D\x00\x00\x00\x0b\x00\x01\x00\x00\x00\x013s\x00\x00\x00\x041\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0bCOMMIT\x00Z\x00\x00\x00\x05I";
+const READ: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0aBEGIN\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0dSELECT 0\x001\x00\x00\x00\x04t\x00\x00\x00\x06\x00\x00T\x00\x00\x00\x1a\x00\x01g\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x002\x00\x00\x00\x04D\x00\x00\x00\x0b\x00\x01\x00\x00\x00\x011D\x00\x00\x00\x0b\x00\x01\x00\x00\x00\x012D\x00\x00\x00\x0b\x00\x01\x00\x00\x00\x013s\x00\x00\x00\x041\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0bCOMMIT\x00Z\x00\x00\x00\x05I";
 
 const READY: &[u8] = b"Z\x00\x00\x00\x05I";
+/// The messages that answer `begin` and the settings, and those that ask for
+/// them: three for each.
+const BEGUN: usize = 12;
 const PASSWORD: &str = "play-only";
 
 fn msg(kind: u8, body: &[u8]) -> Vec<u8> {
@@ -332,8 +335,11 @@ fn a_write_commits_by_itself_once_its_answer_is_read() {
     let done = run(&mut connection, false, &insert(), soon()).unwrap();
     assert_eq!(done, [Done { columns: vec![], rows: vec![], count: 1, more: false }]);
     let (first, second) = heard.recv().unwrap();
-    assert_eq!(first.0, "PBEPBEPBEPDBES");
-    assert_eq!(first.1, ["begin", "set local statement_timeout = 5000", "set local extra_float_digits = 1", "insert into rec_sqlcl.t values (1, 'a')"]);
+    assert_eq!(first.0, "PBEPBEPBEPBEPDBES");
+    let settings = ["statement_timeout = 5000", "idle_in_transaction_session_timeout = 5000", "extra_float_digits = 1"];
+    assert_eq!(first.1[0], "begin");
+    assert_eq!(first.1[1..4], settings.map(|setting| format!("set local {setting}")));
+    assert_eq!(first.1[4..], ["insert into rec_sqlcl.t values (1, 'a')"]);
     assert_eq!(second, ("PBES".to_string(), vec!["commit".to_string()]));
 }
 
@@ -368,6 +374,29 @@ fn a_write_that_gives_rows_commits_once_they_are_read() {
     assert_eq!((done[0].count, done[0].more), (1, false));
     assert_eq!(texts[texts.len() - 2..], ["|", "commit"]);
     assert_eq!(texts.iter().filter(|t| *t == "commit").count(), 1);
+}
+
+#[test]
+fn a_command_that_says_no_count_counts_the_rows_that_it_gives() {
+    let mut first = messages(RETURNED);
+    let tag = first.iter().rposition(|message| message[0] == b'C').unwrap();
+    first[tag] = msg(b'C', b"CALL\0");
+    let (done, ..) = held(10, first.concat(), COMMITTED.to_vec());
+    assert_eq!(done.unwrap().unwrap()[0].count, 1);
+}
+
+/// A code of a statement's text is of a value once the server has read the
+/// text: a text search, a path in a document.
+#[test]
+fn a_statement_that_was_read_is_not_refused_for_its_text() {
+    let all = messages(RETURNED);
+    let read = all.iter().rposition(|message| message[0] == b'1').unwrap();
+    for (answered, kind) in [(read, Kind::Down), (read + 1, Kind::Fixed)] {
+        let refusal = [error_of("ERROR", "42601", "syntax error"), msg(b'Z', b"E")].concat();
+        let (done, ..) = held(10, [all[..answered].concat(), refusal].concat(), ROLLED_BACK.to_vec());
+        let error = done.unwrap_err();
+        assert_eq!((error.kind, error.code.as_deref(), error.left), (kind, Some("42601"), false), "{error}");
+    }
 }
 
 #[test]
@@ -437,9 +466,9 @@ fn a_read_gives_the_rows_it_may_and_says_that_there_are_more() {
     assert!(done[0].more && connection.at_rest());
     drop(connection);
     let (kinds, texts) = heard.recv().unwrap();
-    assert_eq!((kinds.as_str(), texts[0].as_str()), ("PBEPBEPBEPBEPDBEPBES", "begin read only"));
+    assert_eq!((kinds.as_str(), texts[0].as_str()), ("PBEPBEPBEPBEPBEPDBEPBES", "begin read only"));
     // the query after which nothing makes it write
-    assert_eq!(texts[3..], ["select where false", "select g from generate_series(1, 5) g", "commit"]);
+    assert_eq!(texts[4..], ["select where false", "select g from generate_series(1, 5) g", "commit"]);
 }
 
 #[test]
@@ -515,15 +544,16 @@ fn a_statement_that_is_not_what_was_described_writes_nothing() {
         answer
     };
     // the parameters, the columns, and that it gives rows
-    let took = another(10, b't', &[0, 1, 0, 0, 0, 25]);
+    let took = another(BEGUN + 1, b't', &[0, 1, 0, 0, 0, 25]);
     let mut gives = answer.clone();
-    let at = gives[11].windows(4).position(|w| w == [0, 0, 0, 23]).unwrap();
-    gives[11][at + 3] = 20;
-    let mut nothing = another(11, b'n', b"");
-    nothing.remove(13);
+    let columns = &mut gives[BEGUN + 2];
+    let at = columns.windows(4).position(|w| w == [0, 0, 0, 23]).unwrap();
+    columns[at + 3] = 20;
+    let mut nothing = another(BEGUN + 2, b'n', b"");
+    nothing.remove(BEGUN + 4);
     for (what, answer) in [("a parameter", took), ("a column", gives), ("no row", nothing)] {
         // it runs to its end, or the server refuses the value
-        let refused = [answer[..12].concat(), error_of("ERROR", "22P02", "no"), msg(b'Z', b"E")].concat();
+        let refused = [answer[..BEGUN + 3].concat(), error_of("ERROR", "22P02", "no"), msg(b'Z', b"E")].concat();
         for (ends, answer) in [(true, answer.concat()), (false, refused)] {
             let (done, texts, rest) = held(10, answer, ROLLED_BACK.to_vec());
             assert!(matches!(done, Ok(None)), "{what}, {ends}: {done:?}");
@@ -531,7 +561,7 @@ fn a_statement_that_is_not_what_was_described_writes_nothing() {
             assert!(rest, "{what}, {ends}");
         }
         // as does what it was before the server says what it is
-        let early = [answer_to(9), error_of("ERROR", "42P01", "no"), msg(b'Z', b"E")].concat();
+        let early = [answer_to(BEGUN), error_of("ERROR", "42P01", "no"), msg(b'Z', b"E")].concat();
         let (done, ..) = held(10, early, ROLLED_BACK.to_vec());
         assert_eq!(done.unwrap_err().code.as_deref(), Some("42P01"), "{what}");
     }
@@ -761,8 +791,8 @@ fn a_statement_is_asked_for_one_row_more_than_it_may_give() {
     let mut connection = Connection::open(&place(port), soon()).unwrap();
     run(&mut connection, false, &insert(), soon()).unwrap();
     drop(connection);
-    // begin, the two settings, the statement, commit: 0 is no count
-    assert_eq!(heard.recv().unwrap(), [0, 0, 0, 11, 0]);
+    // begin, the three settings, the statement, commit: 0 is no count
+    assert_eq!(heard.recv().unwrap(), [0, 0, 0, 0, 11, 0]);
 }
 
 /// Dropped or not, a connection that is not used again is closed.
@@ -801,16 +831,16 @@ fn a_connection_with_something_to_read_is_not_at_rest() {
 /// written stops reading until its answers are read.
 fn answers_while_written_to(mut peer: Peer) {
     // `begin` and the settings, then the head of the long statement
-    for _ in 0..9 {
+    for _ in 0..BEGUN {
         peer.read();
     }
     let mut answer = messages(WRITTEN);
     // it takes one text
-    answer[10] = msg(b't', &[0, 1, 0, 0, 0, 25]);
-    peer.say(&answer[..9].concat());
+    answer[BEGUN + 1] = msg(b't', &[0, 1, 0, 0, 0, 25]);
+    peer.say(&answer[..BEGUN].concat());
     peer.say(&msg(b'N', &vec![b'x'; 1 << 20]).repeat(24));
     peer.batch();
-    peer.say(&answer[9..].concat());
+    peer.say(&answer[BEGUN..].concat());
     peer.batch();
     peer.say(COMMITTED);
     peer.until_gone();
@@ -1144,13 +1174,15 @@ fn every_code_has_its_meaning() {
     for (codes, kind) in [
         (&["40001", "40P01", "55P03", "57014", "57P05", "25P03", "25P04"][..], Kind::Again),
         (
-            &["08000", "08006", "08P01", "53100", "53300", "57P01", "57P02", "57P03", "57P04", "28000", "28P01", "3D000", "25006", "42501", "42P01", "42703", "42601", "0A000"],
+            &["08000", "08006", "08P01", "53100", "53300", "57P01", "57P02", "57P03", "57P04", "58000", "58030", "28000", "28P01", "3D000", "25006", "42501", "42P01", "42703", "42601", "0A000"],
             Kind::Down,
         ),
         (&["22001", "22P02", "22021", "23502", "23505", "23503", "P0001", "P0002", "XX000", "57000", "25P02", "40000", "54000", ""], Kind::Fixed),
     ] {
         for code in codes {
-            assert_eq!(kind_of(code), kind, "{code}");
+            assert_eq!(kind_of(code, false), kind, "{code}");
+            let read = if *code == "42601" { Kind::Fixed } else { kind };
+            assert_eq!(kind_of(code, true), read, "{code}, once the statement is read");
         }
     }
 }

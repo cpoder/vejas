@@ -1,6 +1,7 @@
 //! The connections of the services of `sql-rpc`: at most `CONNECTIONS_MAX` of
 //! one service open at once on an instance, the calls past it waiting. An idle
-//! one is used again, and closed after 60 seconds.
+//! one is used again, and closed after 60 seconds, or when its server has no
+//! room for another.
 
 use std::collections::HashMap;
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -65,15 +66,30 @@ fn pools() -> MutexGuard<'static, Pools> {
 }
 
 impl Pools {
-    /// `closed` connections of `key` are open no more. A service that has none
-    /// is forgotten, and its password with it.
-    fn closed(&mut self, key: &Key, closed: usize) {
+    /// A connection of `key` is open no more. A service that has none is
+    /// forgotten, and its password with it.
+    fn closed(&mut self, key: &Key) {
         if let Some(pool) = self.of.get_mut(key) {
-            pool.open = pool.open.saturating_sub(closed);
+            pool.open = pool.open.saturating_sub(1);
             if pool.open == 0 {
                 self.of.remove(key);
             }
         }
+    }
+
+    /// Takes out the idle connections that `which` says, for the caller to
+    /// close without the lock: a close writes to its server.
+    fn take_idle(&mut self, which: impl Fn(&Key, &Idle) -> bool) -> Vec<Idle> {
+        let mut taken = Vec::new();
+        for (key, pool) in &mut self.of {
+            let idle = std::mem::take(&mut pool.idle).into_iter();
+            let (out, stay): (Vec<Idle>, Vec<Idle>) = idle.partition(|idle| which(key, idle));
+            pool.open = pool.open.saturating_sub(out.len());
+            pool.idle = stay;
+            taken.extend(out);
+        }
+        self.of.retain(|_, pool| pool.open > 0);
+        taken
     }
 }
 
@@ -87,7 +103,7 @@ pub(super) struct Slot {
 impl Drop for Slot {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
-            pools().closed(&key, 1);
+            pools().closed(&key);
             FREED.notify_all();
         }
     }
@@ -111,7 +127,7 @@ pub(super) fn take(key: &Key, max: usize, fresh: bool, until: Instant) -> Option
                 // closed without the lock: a close writes to its server
                 drop(session);
                 held = pools();
-                held.closed(key, 1);
+                held.closed(key);
                 continue;
             }
         }
@@ -146,46 +162,42 @@ pub(super) fn give(mut slot: Slot, session: Session) {
     FREED.notify_all();
 }
 
+/// Closes the idle connections that `which` says. Whether there was one.
+fn close(which: impl Fn(&Key, &Idle) -> bool) -> bool {
+    let closed = pools().take_idle(which);
+    let some = !closed.is_empty();
+    drop(closed);
+    FREED.notify_all();
+    some
+}
+
 /// Closes the idle connections of `key`: after one failed for the system's
 /// sake, they may lead where it led.
 pub(super) fn drain(key: &Key) {
-    let mut held = pools();
-    let Some(pool) = held.of.get_mut(key) else { return };
-    let idle = std::mem::take(&mut pool.idle);
-    held.closed(key, idle.len());
-    drop(held);
-    drop(idle);
-    FREED.notify_all();
+    close(|of, _| of == key);
 }
 
-/// Closes what has been idle for [`IDLE`] at `now`, and forgets a service
-/// with no connection. When the next one is due, if one is idle.
-fn reap(held: &mut Pools, now: Instant, closed: &mut Vec<Idle>) -> Option<Instant> {
-    let mut next: Option<Instant> = None;
-    for pool in held.of.values_mut() {
-        let (old, young): (Vec<Idle>, Vec<Idle>) =
-            std::mem::take(&mut pool.idle).into_iter().partition(|idle| now.saturating_duration_since(idle.since) >= IDLE);
-        pool.open = pool.open.saturating_sub(old.len());
-        closed.extend(old);
-        pool.idle = young;
-        for idle in &pool.idle {
-            let due = idle.since + IDLE;
-            next = Some(next.map_or(due, |next| next.min(due)));
-        }
-    }
-    held.of.retain(|_, pool| pool.open > 0);
-    next
+/// Closes the idle connections of every service to the server `at`
+/// (`host:port`), which has no room for another. Whether there was one.
+pub(super) fn make_room(at: &str) -> bool {
+    close(|_, idle| idle.session.connection.at() == at)
+}
+
+/// Takes out what has been idle for [`IDLE`] at `now`, and says when the next
+/// one is due, if one is idle.
+fn reap(held: &mut Pools, now: Instant) -> (Vec<Idle>, Option<Instant>) {
+    let old = held.take_idle(|_, idle| now.saturating_duration_since(idle.since) >= IDLE);
+    let idle = held.of.values().flat_map(|pool| &pool.idle);
+    (old, idle.map(|idle| idle.since + IDLE).min())
 }
 
 /// The one thread that closes idle connections. It ends when none is idle.
 fn reaper() {
     loop {
-        let mut closed = Vec::new();
         let mut held = pools();
-        let next = reap(&mut held, Instant::now(), &mut closed);
+        let (closed, next) = reap(&mut held, Instant::now());
         held.reaping = next.is_some();
         drop(held);
-        // closed without the lock: a close writes to its server
         drop(closed);
         FREED.notify_all();
         let Some(next) = next else { return };
@@ -203,15 +215,15 @@ pub(super) fn known(name: &str) -> bool {
 /// what is due is closed: how many of its connections stay open.
 #[cfg(test)]
 pub(super) fn aged(name: &str, by: Duration) -> usize {
-    let mut closed = Vec::new();
     let mut held = pools();
     for (key, pool) in &mut held.of {
         if key.service == name {
             pool.idle.iter_mut().for_each(|idle| idle.since = Instant::now() - by);
         }
     }
-    reap(&mut held, Instant::now(), &mut closed);
+    let (closed, _) = reap(&mut held, Instant::now());
     let open = held.of.iter().filter(|(key, _)| key.service == name).map(|(_, pool)| pool.open).sum();
     drop(held);
+    drop(closed);
     open
 }
