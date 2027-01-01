@@ -966,8 +966,8 @@ mod tests {
 
     #[test]
     fn a_request_that_does_not_get_through_names_no_url_and_no_header() {
-        // a port nothing listens on any more: the connection is refused
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // nobody listens there: the connection is refused
+        let port = 1;
         let url = format!("http://svc:pw-SECRET-1@127.0.0.1:{port}/orders/1?api_key=SECRET-2");
         let Err(Unanswered { connected: false, why: NoAnswer::Network(e) }) = http_call(call_agent(), "GET", &url, &[], None, Duration::from_secs(2), None) else {
             panic!("the connection was not refused")

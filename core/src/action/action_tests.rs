@@ -729,7 +729,8 @@ fn what_the_call_came_to_is_in_the_outcome_caught_or_not() {
     let (fails, lacks, mute) = (status(500), status(404), Stand::new(|_| None));
     let open = open_systems().remove(0).1;
     let tls = serve_each("127.0.0.1", SERVER, None, |_| {});
-    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    // Nobody listens on port 1. One that is free now may be another test's a moment later.
+    let gone = 1;
     let at = |url: &str| format!("URL = \"{url}/x/{{id}}\"\n");
     let on = |path: &str| open.replace("PATH", path);
     let rows = [

@@ -306,7 +306,8 @@ fn the_servers_refusal_of_a_login_is_said_without_the_password() {
 
 #[test]
 fn a_server_that_is_not_there_is_said_with_where() {
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    // Nobody listens on port 1.
+    let port = 1;
     let error = refused_to_open(&place(port));
     assert!(error.why.starts_with(&format!("Postgres at 127.0.0.1:{port}: ")) && error.why.contains("refused"), "{error}");
     assert_eq!((error.kind, error.left), (Kind::Down, false));
