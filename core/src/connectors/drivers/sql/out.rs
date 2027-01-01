@@ -357,10 +357,8 @@ impl Sink<'_> {
                         // all those that are written already are settled at once
                         (Some(0), Some(once)) => {
                             let count = known.iter().take_while(|known| **known).count();
-                            if let Some(passed) = self.already(once, &messages[..count])? {
-                                return Ok(passed);
-                            }
-                            // the row of the first was taken away since: it is new
+                            let gone = || format!("ONCE: {}: the name of the message was there a moment ago, and is not any more", once.table);
+                            return self.already(once, &messages[..count])?.ok_or_else(|| Failed::down(gone()));
                         }
                         // the transaction was undone: those before are new
                         (Some(new @ 1..), _) => messages.truncate(new),

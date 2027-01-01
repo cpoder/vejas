@@ -926,8 +926,10 @@ fn with_once_a_name_that_is_kept_out_while_the_sink_runs_holds_its_message() {
     stand.base().once_does = "";
     assert_eq!(passed(given(&sink, 3, &["", ""])), 2);
     assert_eq!(stand.base().written, ["1", "2", "3", "4"]);
-    // one that is taken out of it before it is read is that of a new message
+    // one that is taken out of it while the sink asks: the next try finds it new
     stand.base().once_does = "forgets";
+    let why = "ONCE: once: the name of the message was there a moment ago, and is not any more";
+    assert_eq!(given(&sink, 4, &[""]), Err(Failed::down(why)));
     assert_eq!(given(&sink, 4, &[""]), Ok(Passed { first: Some("1 row".into()), ..Passed::default() }));
 }
 
