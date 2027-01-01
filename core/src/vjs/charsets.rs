@@ -392,6 +392,43 @@ mod tests {
         }
     }
 
+    /// `doubled("t", "x", 3)`: the lines that make a text of 2^3 times "x".
+    fn doubled(name: &str, unit: &str, n: usize) -> String {
+        format!("{name} = \"{unit}\"\nfor i in [{}]:\n  {name} = {name} + {name}\nend\n", vec!["1"; n].join(","))
+    }
+
+    #[test]
+    fn what_decode_and_encode_walk_takes_steps() {
+        // a character that the encoding lacks, at the end of 1 MiB: nothing
+        // is made, and the text was walked, 64 times
+        let src = format!(
+            "{}t = t + \"€\"\nfor i in [{}]:\n  try:\n    n = encode(t, \"us-ascii\")\n  catch:\n  end\nend\n",
+            doubled("t", "x", 20),
+            vec!["1"; 64].join(",")
+        );
+        let prog = parse(&src).unwrap();
+        let mut engine = Engine::live(std::env::temp_dir(), "default".into());
+        run(&prog, &json!({}), &mut engine).unwrap();
+        assert!(engine.spent() >= 64 * 1024, "{} steps", engine.spent());
+    }
+
+    #[test]
+    fn what_would_pass_a_value_is_refused_before_it_is_made() {
+        for (how, src) in [
+            // 8 MiB, twice that in utf-16, and a third more in base64
+            ("encode", format!("{}x = encode(s, \"utf-16le\")\n", doubled("s", "x", 23))),
+            // 6 MiB of the byte that iso-8859-15 reads as "€", three bytes
+            ("decode", format!("{}x = decode(b, \"iso-8859-15\")\n", doubled("b", "pKSk", 21))),
+        ] {
+            let prog = parse(&src).unwrap();
+            let mut engine = Engine::live(std::env::temp_dir(), "default".into());
+            let (ran, _, peak) = crate::budget::held_while(|| run(&prog, &json!({}), &mut engine).map(|_| ()));
+            let why = ran.unwrap_err();
+            assert!(why.ends_with(&crate::budget::value_error()), "{how}: {why}");
+            assert!(peak < 2 * crate::budget::VALUE, "{how}: the run held {} MiB", peak >> 20);
+        }
+    }
+
     #[test]
     fn what_encode_makes_of_a_secret_is_masked() {
         crate::secrets::hold("charsets/test", "pa55-of-the-charsets");
