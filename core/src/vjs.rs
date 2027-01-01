@@ -37,11 +37,14 @@ use serde_json::{json, Map, Number, Value};
 use vejas_connector::pull::subject_matches;
 use vejas_connector::subject;
 
+mod dated;
 mod numbers;
 mod times;
 mod written;
 #[cfg(test)]
 mod acting_tests;
+#[cfg(test)]
+mod dated_tests;
 pub(crate) mod tape;
 #[cfg(test)]
 pub(crate) mod tool_tests;
@@ -1888,6 +1891,14 @@ impl<'a> Parser<'a> {
         }
         let mut warnings = Vec::new();
         let counts = assignments(&stmts);
+        // what a date or a number is read and written with, as the source
+        // says it (ADR-0053)
+        let set_once: HashMap<&str, &Value> = surface
+            .iter()
+            .filter(|e| counts.get(e.name.as_str()) == Some(&1))
+            .map(|e| (e.name.as_str(), &e.value))
+            .collect();
+        dated::check(&stmts, &set_once)?;
         let constants: HashMap<&str, &str> = surface
             .iter()
             .filter(|e| counts.get(e.name.as_str()) == Some(&1))
@@ -5354,6 +5365,9 @@ fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, Stri
                     error
                 })?;
                 Value::String(value)
+            } else if dated::NAMES.contains(&name.as_str()) {
+                dated::charge(name, &vals, &mut engine.meter)?;
+                dated::call(name, args, &vals).map_err(|why| at.say(why))?
             } else {
                 if let Some(why) = unfit(name, args, &vals) {
                     return Err(at.say(why));
@@ -6077,8 +6091,9 @@ fn text_ref<'v>(v: &'v Value, meter: &mut crate::budget::Meter) -> Result<std::b
 }
 
 /// The arguments each function takes: its name, the fewest, the most. `seen`
-/// and `secret` are read in `eval`, the others in `builtin`.
-const ARITY: [(&str, usize, usize); 14] = [
+/// and `secret` are read in `eval`, those of `dated::NAMES` there, the others
+/// in `builtin`.
+const ARITY: [(&str, usize, usize); 21] = [
     ("upper", 1, 1),
     ("lower", 1, 1),
     ("trim", 1, 1),
@@ -6093,18 +6108,27 @@ const ARITY: [(&str, usize, usize); 14] = [
     ("base64", 1, 1),
     ("seen", 1, 1),
     ("secret", 1, 1),
+    ("time", 1, 3),
+    ("day", 1, 2),
+    ("format", 2, 3),
+    ("later", 2, 2),
+    ("earlier", 2, 2),
+    ("between", 3, 3),
+    ("slice", 2, 3),
 ];
 
 /// Why a call of `name` with `given` arguments does not load.
 fn arity_refusal(name: &str, given: usize) -> Option<String> {
     let Some(&(_, least, most)) = ARITY.iter().find(|(known, ..)| *known == name) else {
-        return Some(format!("there is no function `{name}`"));
+        let instead = dated::instead_of(name).map(|what| format!(": {what}")).unwrap_or_default();
+        return Some(format!("there is no function `{name}`{instead}"));
     };
     let takes = match (least, most) {
         _ if (least..=most).contains(&given) => return None,
         (1, 1) => "1 argument".to_string(),
         _ if least == most => format!("{most} arguments"),
-        _ => format!("{least} or {most} arguments"),
+        _ if most == least + 1 => format!("{least} or {most} arguments"),
+        _ => format!("{least} to {most} arguments"),
     };
     Some(format!("`{name}` takes {takes}, and has {given}"))
 }
@@ -6491,7 +6515,7 @@ mod tests {
             for n in 0..=most + 1 {
                 assert_eq!(call(name, n).is_ok(), (least..=most).contains(&n), "{name} with {n}");
             }
-            if !["seen", "secret"].contains(&name) {
+            if !["seen", "secret"].contains(&name) && !dated::NAMES.contains(&name) {
                 let mut meter = crate::budget::Meter::start(u64::MAX);
                 assert!(builtin(name, &vec![&NULL; most], &mut meter).is_ok(), "{name}");
             }

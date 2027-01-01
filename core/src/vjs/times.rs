@@ -419,6 +419,11 @@ impl Pattern {
         Ok(())
     }
 
+    /// Whether anything of a time is in it.
+    pub fn has_a_part(&self) -> bool {
+        self.fields().next().is_some()
+    }
+
     /// Whether the pattern says its offset.
     pub fn has_offset(&self) -> bool {
         self.has(Field::Offset(true))
