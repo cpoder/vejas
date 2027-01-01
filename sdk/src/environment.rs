@@ -449,8 +449,8 @@ mod tests {
     /// the list, and `NATS_URL` is read in one place.
     #[test]
     fn every_variable_read_is_a_number_of_the_table_or_a_text() {
-        // a stream a test names
-        const NO_VARIABLE: [&str; 1] = ["VEJAS_DLQ"];
+        // a stream a test names, and the image that a compose.yml reads
+        const NO_VARIABLE: [&str; 2] = ["VEJAS_DLQ", "VEJAS_IMAGE"];
         let here = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files = Vec::new();
         for dir in ["src", "../core/src", "../connectors/amqp/src", "../connectors/mq/src"] {

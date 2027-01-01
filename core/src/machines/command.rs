@@ -6,22 +6,32 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use ring::rand::{SecureRandom as _, SystemRandom};
 
 use super::asking;
-use super::folder::{Cluster, Machine, Passwords, Ports, EMPTY, SETTINGS_FILE};
+use super::folder::{is_a_name, Cluster, Machine, Passwords, Ports, EMPTY, SETTINGS_FILE, TOP};
+use super::forgetting::Forget;
 use super::here::{self, New};
+use super::invitation::HEAD;
+use super::inviting::Invite;
+use super::joining::Join;
 use crate::command_line::meant;
 
 /// What the arguments after `cluster` ask for.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Asked {
     Init(Init),
+    /// An invitation for a new machine.
+    Invite(Invite),
+    /// The folder of a new machine.
+    Join(Join),
     /// How the cluster of a machine's folder is.
     Status(PathBuf),
+    /// A machine that will not come back.
+    Forget(Forget),
     Help,
 }
 
@@ -50,12 +60,15 @@ struct Row {
 struct Choice {
     name: &'static str,
     /// Its value as the usage writes it, and the one it has when it is not
-    /// given. A switch has none.
+    /// given: empty, it has none. A switch takes no value.
     value: Option<(&'static str, &'static str)>,
     does: &'static str,
 }
 
 const PUBLIC: &str = "--clear-on-a-public-network";
+const ONLY_COPIES: &str = "--with-its-only-copies";
+/// The argument of `join`: what is given to it is never quoted.
+const INVITATION: &str = "<invitation>";
 
 const TABLE: &[Row] = &[Row {
     name: "init",
@@ -83,11 +96,52 @@ const TABLE: &[Row] = &[Row {
         }))
     },
 }, Row {
+    name: "invite",
+    argument: None,
+    does: "invites a new machine, and waits until it is in the cluster",
+    options: &[
+        Choice { name: "--in-place-of", value: Some(("<name>", "")), does: "the lost machine whose place it takes" },
+        Choice { name: "--for", value: Some(("<time>", "15m")), does: "how long the invitation serves, 1m to 24h" },
+        Choice { name: "--dir", value: Some(("<dir>", ".")), does: "the folder of this machine" },
+    ],
+    of: |given| {
+        let (instead, within) = (given.text("--in-place-of"), given.time("--for")?);
+        Ok(Asked::Invite(Invite { dir: given.dir(), instead: Some(instead).filter(|name| !name.is_empty()), within }))
+    },
+}, Row {
+    name: "join",
+    argument: Some(INVITATION),
+    does: "writes the folder of a new machine, on that machine",
+    options: &[
+        Choice { name: "--address", value: Some(("<address>", "")), does: "where the others reach it, if not where it calls from" },
+        Choice { name: "--dir", value: Some(("<dir>", ".")), does: "the folder" },
+    ],
+    of: |given| {
+        let address = Some(given.text("--address")).filter(|address| !address.is_empty());
+        Ok(Asked::Join(Join {
+            invitation: given.argument.to_string_lossy().into_owned(),
+            address: address.map(|address| address_of(&address)).transpose()?,
+            dir: given.dir(),
+        }))
+    },
+}, Row {
     name: "status",
     argument: None,
     does: "says how the cluster is, from the folder of one of its machines",
     options: &[Choice { name: "--dir", value: Some(("<dir>", ".")), does: "the folder" }],
     of: |given| Ok(Asked::Status(given.dir())),
+}, Row {
+    name: "forget",
+    argument: Some("<name>"),
+    does: "has the servers forget a machine that will not come back",
+    options: &[
+        Choice { name: ONLY_COPIES, value: None, does: "what it alone has a copy of begins again with nothing" },
+        Choice { name: "--dir", value: Some(("<dir>", ".")), does: "the folder of another machine" },
+    ],
+    of: |given| {
+        let name = given.argument.to_string_lossy().into_owned();
+        Ok(Asked::Forget(Forget { name, dir: given.dir(), only_copies: given.options.contains_key(ONLY_COPIES) }))
+    },
 }];
 
 /// What a command was given: its argument, and the value of each option, the
@@ -112,9 +166,26 @@ impl Given {
     }
 
     fn address(&self) -> Result<IpAddr, String> {
-        let given = self.argument.to_string_lossy();
-        given.parse().map_err(|_| format!("`{given}` is not an IP address: give the one that the other machines reach this one at"))
+        address_of(&self.argument.to_string_lossy())
     }
+
+    /// A time of minutes, `15m`, or of hours, `2h`.
+    fn time(&self, option: &str) -> Result<Duration, String> {
+        let given = self.text(option);
+        let count = |unit: char, minutes: u64| given.strip_suffix(unit)?.parse::<u64>().ok()?.checked_mul(minutes);
+        let minutes = count('m', 1).or_else(|| count('h', 60)).filter(|minutes| (1..=24 * 60).contains(minutes));
+        let minutes = minutes.ok_or_else(|| format!("`{option} {given}`: a time is written 15m or 2h, from 1m to 24h"))?;
+        Ok(Duration::from_secs(minutes * 60))
+    }
+}
+
+fn address_of(given: &str) -> Result<IpAddr, String> {
+    given.parse().map_err(|_| format!("{} is not an IP address: give the one that the other machines reach this one at", quoted(given)))
+}
+
+/// What a person wrote, as a line shows it: an invitation is a secret.
+pub(crate) fn quoted(given: &str) -> String {
+    if given.starts_with(HEAD) { "an invitation".into() } else { format!("`{given}`") }
 }
 
 /// What the arguments after `cluster` ask for, or a line on what was not
@@ -129,6 +200,9 @@ pub(crate) fn asked(arguments: &[OsString]) -> Result<Asked, String> {
     let name = name.to_string_lossy();
     let Some(row) = TABLE.iter().find(|row| row.name == name) else {
         let kind = if name.starts_with('-') { "option" } else { "command" };
+        if name.starts_with(HEAD) {
+            return Err("an invitation is for `vejas-runtime cluster join <invitation>`".into());
+        }
         return Err(format!("`{name}` is no {kind} of `vejas-runtime cluster`{}", meant(&name, TABLE.iter().map(|row| row.name))));
     };
     let command = format!("vejas-runtime cluster {}", row.written());
@@ -139,7 +213,9 @@ pub(crate) fn asked(arguments: &[OsString]) -> Result<Asked, String> {
         let text = a.to_string_lossy();
         if !text.starts_with('-') {
             if row.argument.is_none() || argument.is_some() {
-                return Err(format!("`{text}` is one argument too many: the command is `{command}`"));
+                // what a copy cut in two lines gives has the end of an invitation
+                let more = if row.argument == Some(INVITATION) { "an invitation is one word, and there".into() } else { quoted(&text) };
+                return Err(format!("{more} is one argument too many: the command is `{command}`"));
             }
             argument = Some(a.clone());
             continue;
@@ -150,7 +226,10 @@ pub(crate) fn asked(arguments: &[OsString]) -> Result<Asked, String> {
         };
         let Some(choice) = row.options.iter().find(|choice| choice.name == option) else {
             let meant = meant(&option, row.options.iter().map(|choice| choice.name));
-            return Err(format!("`{option}` is no option of `cluster {}`{meant}", row.name));
+            // the end of an invitation can begin with a `-`
+            let shown = row.argument != Some(INVITATION) || !meant.is_empty() || !option.contains(|c: char| c != '-' && !c.is_ascii_lowercase());
+            let option = if shown { format!("`{option}`") } else { "what begins with a `-`".into() };
+            return Err(format!("{option} is no option of `cluster {}`{meant}", row.name));
         };
         let value = match (choice.value, value) {
             (Some(_), Some(value)) => value,
@@ -195,7 +274,8 @@ pub(crate) fn usage() -> String {
     for row in TABLE {
         lines.push((format!("  {}", row.written()), row.does.into()));
         lines.extend(row.options.iter().map(|choice| {
-            let otherwise = choice.value.map(|(_, value)| format!(" ({value})")).unwrap_or_default();
+            let value = choice.value.map(|(_, value)| value).filter(|value| !value.is_empty());
+            let otherwise = value.map(|value| format!(" ({value})")).unwrap_or_default();
             (format!("      {}", choice.written()), format!("{}{otherwise}", choice.does))
         }));
     }
@@ -204,8 +284,21 @@ pub(crate) fn usage() -> String {
     format!(
         "usage: vejas-runtime cluster <command>\n\n\
          Three machines that hold the same streams go on when one of them is lost. Each\n\
-         has a folder, which starts it.\n\n{lines}"
+         has a folder, which starts it: `init` writes the first, then `invite` and `join`\n\
+         one more at a time. Start each machine before you invite the next.\n\n{lines}"
     )
+}
+
+/// `Ctrl+C` ends the command, which says so, unless it had done what it was run
+/// for. By itself it would not end one that is the first process of a container,
+/// or that a script started aside.
+fn ends_when_asked(says: impl Fn() -> String + Send + 'static) {
+    let _ = ctrlc::set_handler(move || {
+        if !here::stopped() {
+            eprintln!("{}", says());
+        }
+        std::process::exit(130)
+    });
 }
 
 impl Asked {
@@ -213,7 +306,16 @@ impl Asked {
     pub(crate) fn run(self) -> i32 {
         let ran = match self {
             Asked::Init(init) => init.run(),
+            Asked::Invite(invite) => {
+                ends_when_asked(super::inviting::stopped);
+                invite.run()
+            }
+            Asked::Join(join) => {
+                ends_when_asked(|| "stopped: to run `join` again, make another invitation".into());
+                join.run()
+            }
             Asked::Status(dir) => asking::status(&dir),
+            Asked::Forget(forget) => forget.run(),
             Asked::Help => {
                 print!("{}", usage());
                 Ok(0)
@@ -229,15 +331,24 @@ impl Asked {
 impl Init {
     fn run(&self) -> Result<i32, String> {
         self.may_be()?;
-        let new = New::begin(&self.dir)?;
-        here::can_listen(self.address, self.ports)?;
+        let new = New::begin(&self.dir, &TOP)?;
+        let Ports { bus, routes, http } = self.ports;
+        here::can_listen(
+            self.address,
+            &[
+                (bus, ": stop it, or give another port with --bus-port"),
+                (routes, ": stop it, or give another port with --route-port"),
+                (http, ": stop it, or give another port with --http-port"),
+            ],
+        )?;
         let cluster = Cluster {
             name: self.name.clone(),
             ports: self.ports,
-            passwords: Passwords { vejas: random::<32>()?, sys: random::<32>()?, route: random::<32>()?, join: random::<16>()? },
+            passwords: Passwords { vejas: secret::<32>()?, sys: secret::<32>()?, route: secret::<32>()?, join: secret::<16>()? },
+            public: self.public,
         };
         let first = Machine { name: "m1".into(), address: self.address };
-        let (write, read) = (random::<32>()?, random::<32>()?);
+        let (write, read) = (secret::<32>()?, secret::<32>()?);
         for file in cluster.files(&write, &read).iter().chain(&cluster.files_of(&first, &[], new.owner()?)) {
             new.write(file.path, file.mode, file.text.as_bytes())?;
         }
@@ -252,16 +363,13 @@ impl Init {
     /// Whether the machine may be a cluster's: its address, the name, the ports.
     fn may_be(&self) -> Result<(), String> {
         let Init { address, name, ports, .. } = self;
-        let of_a_name = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
-        if name.is_empty() || name.len() > 64 || !name.chars().all(of_a_name) {
+        if !is_a_name(name) {
             return Err(format!("`{name}` cannot name a cluster: a name has letters, digits, `-`, `_` and `.`, 64 at most"));
         }
         if ports.bus == ports.routes || ports.bus == ports.http || ports.routes == ports.http {
             return Err(format!("the bus, its servers and the runtime each have a port of their own, not {}, {} and {}", ports.bus, ports.routes, ports.http));
         }
-        if address.is_unspecified() || address.is_multicast() {
-            return Err(format!("{address} is not the address of one machine: give the one that the others reach this one at"));
-        }
+        here::of_one_machine(*address)?;
         if !self.public && !here::private(*address) {
             return Err(format!(
                 "{address} is not an address of a private network, and the machines of a cluster speak to each other in clear. \
@@ -301,10 +409,8 @@ impl Init {
 
 /// `N` random bytes, as a text that a URL, a shell and the server's
 /// configuration all take as it is.
-fn random<const N: usize>() -> Result<String, String> {
-    let mut bytes = [0; N];
-    SystemRandom::new().fill(&mut bytes).map_err(|_| "this machine gives no random bytes")?;
-    Ok(URL_SAFE_NO_PAD.encode(bytes))
+fn secret<const N: usize>() -> Result<String, String> {
+    Ok(URL_SAFE_NO_PAD.encode(here::random::<N>()?))
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
-//! What `cluster status` asks: the folder of the machine, its servers, then
-//! each runtime. Nothing waits long for a machine that does not answer, and no
-//! error quotes a password.
+//! What a command asks of a cluster: the folder of the machine, its servers,
+//! then each runtime. Nothing waits long for a machine that does not answer, and
+//! no error quotes a password.
 
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
@@ -14,7 +14,11 @@ use vejas_connector::bus::{self, Bus, Message};
 
 use super::folder::{copies_asked, dialled, Cluster, Machine, CLUSTER_FILE, MACHINE_FILE, SERVER_FILE, SETTINGS_FILE};
 use super::here;
-use super::status::{Answers, Quiet, Runtime, Seen};
+use super::status::{led, Answers, Quiet, Runtime, Seen};
+
+/// What the servers answer when the one that they are to forget is none of
+/// theirs.
+const NOT_A_MEMBER: u64 = 10044;
 
 /// How long a server is given to take a connection.
 const CONNECTS_WITHIN: Duration = Duration::from_secs(5);
@@ -24,13 +28,14 @@ const ANSWERS_WITHIN: Duration = Duration::from_secs(2);
 const READY_WITHIN: Duration = Duration::from_secs(3);
 
 /// What is read in the folder of a machine.
-struct Folder {
-    cluster: Cluster,
-    me: Machine,
+pub(crate) struct Folder {
+    pub(crate) cluster: Cluster,
+    pub(crate) me: Machine,
     /// Where servers are asked: this machine's, and those that it dials.
     servers: Vec<IpAddr>,
     copies: u64,
-    tls: bool,
+    /// The runtimes answer over TLS.
+    pub(crate) tls: bool,
 }
 
 /// The cluster of the folder `dir` as it is now, printed. Gives the status the
@@ -38,9 +43,8 @@ struct Folder {
 /// current.
 pub(crate) fn status(dir: &Path) -> Result<i32, String> {
     let folder = read(dir)?;
-    match ask(&folder) {
-        Ok(answers) => {
-            let mut seen = Seen::of(&answers, &folder.me, folder.copies);
+    match look(&folder) {
+        Ok(mut seen) => {
             ready(&mut seen, folder.cluster.ports.http, folder.tls);
             print!("{}", seen.said());
             Ok(i32::from(!seen.well()))
@@ -52,7 +56,12 @@ pub(crate) fn status(dir: &Path) -> Result<i32, String> {
     }
 }
 
-fn read(dir: &Path) -> Result<Folder, String> {
+/// The cluster of `folder` as its servers say it is. No runtime is asked.
+pub(crate) fn look(folder: &Folder) -> Result<Seen, Quiet> {
+    ask(folder).map(|answers| Seen::of(&answers, &folder.me, folder.copies))
+}
+
+pub(crate) fn read(dir: &Path) -> Result<Folder, String> {
     let shown = here::shown(dir);
     let text = |file: &str| {
         fs::read_to_string(dir.join(file)).map_err(|e| {
@@ -73,10 +82,10 @@ fn read(dir: &Path) -> Result<Folder, String> {
     Ok(Folder { cluster, me, servers, copies: copies_asked(&settings), tls })
 }
 
-/// A connection as `user` to the first of the servers that takes one.
-fn connect(folder: &Folder, user: &str, password: &str) -> Result<Bus, Quiet> {
+/// A connection as `user` to the first of `servers` that takes one.
+pub(crate) fn connect(folder: &Folder, servers: &[IpAddr], user: &str, password: &str) -> Result<Bus, Quiet> {
     let (tx, rx) = mpsc::channel();
-    for address in &folder.servers {
+    for address in servers {
         let server = SocketAddr::new(*address, folder.cluster.ports.bus);
         let url = format!("nats://{user}:{password}@{server}");
         let tx = tx.clone();
@@ -106,7 +115,7 @@ fn connect(folder: &Folder, user: &str, password: &str) -> Result<Bus, Quiet> {
 }
 
 /// The documents that the servers answer to `subject`, until they are `enough`.
-fn each(bus: &Bus, subject: &str, asked: Value, enough: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+pub(crate) fn each(bus: &Bus, subject: &str, asked: Value, enough: impl Fn(&[Value]) -> bool) -> Vec<Value> {
     let read = |all: &[Message]| all.iter().filter_map(|one| serde_json::from_slice(&one.data).ok()).collect::<Vec<Value>>();
     let answers = bus.request_all(subject, asked.to_string(), ANSWERS_WITHIN, |all| enough(&read(all)));
     read(&answers.unwrap_or_default())
@@ -114,7 +123,7 @@ fn each(bus: &Bus, subject: &str, asked: Value, enough: impl Fn(&[Value]) -> boo
 
 fn ask(folder: &Folder) -> Result<Answers, Quiet> {
     let passwords = &folder.cluster.passwords;
-    let sys = connect(folder, "sys", &passwords.sys)?;
+    let sys = connect(folder, &folder.servers, "sys", &passwords.sys)?;
     // each server says how many clients can reach: that many are in the mesh
     let all_of_the_mesh = |all: &[Value]| {
         let known = all.iter().filter_map(|one| one["data"]["connect_urls"].as_array().map(Vec::len)).max();
@@ -126,23 +135,75 @@ fn ask(folder: &Folder) -> Result<Answers, Quiet> {
     }
     let asked = json!({"accounts": true, "streams": true, "consumer": true, "config": true});
     let kept = each(&sys, "$SYS.REQ.SERVER.PING.JSZ", asked, |all| all.len() >= servers.len());
-    let streams = match connect(folder, "vejas", &passwords.vejas) {
-        Ok(bus) => names(&bus),
+    let all = match connect(folder, &folder.servers, "vejas", &passwords.vejas) {
+        // without a leader nobody gives them
+        Ok(bus) if led(&kept) => every(&bus),
+        Ok(_) => None,
         Err(Quiet::Refused) => return Err(Quiet::Refused),
         Err(_) => None,
     };
-    Ok(Answers { servers, kept, streams })
+    let (streams, consumers) = all.unzip();
+    Ok(Answers { servers, kept, streams, consumers: consumers.unwrap_or_default() })
 }
 
-/// The names of every stream; None when the bus does not give them.
-fn names(bus: &Bus) -> Option<Vec<String>> {
+/// The names of every stream, and those of every consumer after its stream.
+/// None when the bus does not give them all.
+fn every(bus: &Bus) -> Option<(Vec<String>, Vec<(String, String)>)> {
+    let streams = names(bus, "$JS.API.STREAM.NAMES", "streams")?;
+    let mut consumers = Vec::new();
+    for stream in &streams {
+        let of = names(bus, &format!("$JS.API.CONSUMER.NAMES.{stream}"), "consumers")?;
+        consumers.extend(of.into_iter().map(|name| (stream.clone(), name)));
+    }
+    Some((streams, consumers))
+}
+
+/// Ask the leader of the servers to forget the machine `name`, which the bus
+/// knows as `id`. That it says yes does not make it done: the next look says
+/// whether it is. The error says what to wait for.
+pub(crate) fn remove(folder: &Folder, name: &str, id: &str) -> Result<(), String> {
+    let sys = connect(folder, &folder.servers, "sys", &folder.cluster.passwords.sys).map_err(|_| "no server answers".to_string())?;
+    // Not by `Bus::request`, which adds a header: nats-server 2.14.11 neither
+    // answers a removal that has one, nor does it.
+    let asked = json!({"peer": name, "peer_id": id});
+    let answers = each(&sys, "$JS.API.SERVER.REMOVE", asked, |all| !all.is_empty());
+    removed(answers.first().ok_or_else(|| "the servers have not answered".to_string())?)
+}
+
+/// Ask each of `streams` to take the machine `name` from its copies: the
+/// servers make that copy again on another one. Every stream is asked, and the
+/// error is the first that was refused. Without headers, as [`remove`].
+pub(crate) fn take_from(folder: &Folder, name: &str, streams: &[String]) -> Result<(), String> {
+    let bus = connect(folder, &folder.servers, "vejas", &folder.cluster.passwords.vejas).map_err(|_| "no server answers".to_string())?;
+    let mut refused = Ok(());
+    for stream in streams {
+        let answers = each(&bus, &format!("$JS.API.STREAM.PEER.REMOVE.{stream}"), json!({"peer": name}), |all| !all.is_empty());
+        let answered = answers.first().ok_or_else(|| "the bus has not answered".to_string()).and_then(removed);
+        refused = refused.and(answered.map_err(|why| format!("{stream}: {why}")));
+    }
+    refused
+}
+
+/// What the leader of the servers answered. One that is not a member is
+/// forgotten already.
+fn removed(answer: &Value) -> Result<(), String> {
+    if answer["success"] == true || answer["error"]["err_code"] == NOT_A_MEMBER {
+        return Ok(());
+    }
+    let why = answer["error"]["description"].as_str().unwrap_or("nothing that is understood");
+    Err(format!("the servers answer: {}", why.chars().filter(|c| !c.is_control()).take(200).collect::<String>()))
+}
+
+/// The names that the bus gives at `subject`, a page after the other, in the
+/// list `of`; None when it does not.
+fn names(bus: &Bus, subject: &str, of: &str) -> Option<Vec<String>> {
     let mut names = Vec::new();
     loop {
         let asked = json!({"offset": names.len()}).to_string();
-        let answer = bus.request("$JS.API.STREAM.NAMES", asked, ANSWERS_WITHIN).ok()?;
+        let answer = bus.request(subject, asked, ANSWERS_WITHIN).ok()?;
         let answer: Value = serde_json::from_slice(&answer.data).ok()?;
         let total = answer["total"].as_u64()? as usize;
-        let page = answer["streams"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let page = answer[of].as_array().map(Vec::as_slice).unwrap_or_default();
         names.extend(page.iter().filter_map(|name| name.as_str().map(String::from)));
         if page.is_empty() || names.len() >= total {
             return Some(names);

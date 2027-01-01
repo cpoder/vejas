@@ -164,6 +164,9 @@ fn init_writes_the_folder_of_a_machine() {
     assert!(text("machine/nats.conf").contains(&format!("password: \"{join}\"")));
     let owner = std::os::unix::fs::MetadataExt::uid(&fs::metadata(&first.dir).unwrap());
     assert!(text(".env").contains(&format!("\nOWNER={owner}:")));
+    // a machine is forgotten by the others
+    let why = Forget { name: "m1".into(), dir: first.dir.clone(), only_copies: true }.run().unwrap_err();
+    assert_eq!(why, "m1 is the machine of this folder. `docker compose down` here, then `vejas-runtime cluster forget m1` on another one");
     // a second time, the folder is a machine's
     let again = first.run().unwrap_err();
     assert_eq!(again, format!("{} is a machine's already, it has `cluster.json`: give another one with --dir", first.dir.display()));
@@ -188,4 +191,64 @@ fn status_takes_the_folder() {
     assert_eq!(status(&["status", "--dir", "/srv/m1"]), Ok(Asked::Status("/srv/m1".into())));
     assert!(status(&["status", "m2"]).unwrap_err().contains("one argument too many"));
     assert!(status(&["stat"]).unwrap_err().contains("status"));
+}
+
+#[test]
+fn forget_takes_a_name_the_folder_and_a_switch() {
+    let forget = |name: &str, dir: &str, only_copies: bool| Ok(Asked::Forget(Forget { name: name.into(), dir: dir.into(), only_copies }));
+    assert_eq!(asks(&["forget", "m2"]), forget("m2", ".", false));
+    assert_eq!(asks(&["forget", "--dir", "/srv/m1", "m2", "--with-its-only-copies"]), forget("m2", "/srv/m1", true));
+    assert_eq!(asks(&["forget"]), Err("an argument is missing: the command is `vejas-runtime cluster forget <name>`".into()));
+    assert_eq!(asks(&["forget", "m2", "--with-its-only-copie"]), Err("`--with-its-only-copie` is no option of `cluster forget`; did you mean `--with-its-only-copies`?".into()));
+}
+
+#[test]
+fn invite_takes_a_name_a_time_and_the_folder() {
+    let invite = |minutes: u64, instead: Option<&str>, dir: &str| {
+        Ok(Asked::Invite(Invite { dir: dir.into(), instead: instead.map(String::from), within: Duration::from_secs(minutes * 60) }))
+    };
+    assert_eq!(asks(&["invite"]), invite(15, None, "."));
+    assert_eq!(asks(&["invite", "--in-place-of", "m2", "--for=2h", "--dir", "/srv/m1"]), invite(120, Some("m2"), "/srv/m1"));
+    for (time, minutes) in [("1m", 1), ("90m", 90), ("24h", 1440), ("1440m", 1440)] {
+        assert_eq!(asks(&["invite", "--for", time]), invite(minutes, None, "."));
+    }
+    for time in ["0m", "1441m", "25h", "15", "15s", "1d", "-1m", "m", "", "1.5h", "99999999999999999999m", "18446744073709551615h"] {
+        let why = format!("`--for {time}`: a time is written 15m or 2h, from 1m to 24h");
+        assert_eq!(asks(&["invite", "--for", time]), Err(why));
+    }
+    assert!(asks(&["invite", "m2"]).unwrap_err().starts_with("`m2` is one argument too many"));
+}
+
+/// An invitation is a secret, and so is each half of one that a terminal cut
+/// in two: no line on what was not understood shows it.
+#[test]
+fn join_takes_an_invitation_and_never_quotes_it() {
+    let word = crate::machines::invitation::tests::invitation("10.0.0.1:4222").word();
+    let (half, rest) = word.split_at(40);
+    let join = |address: Option<&str>, dir: &str| {
+        Ok(Asked::Join(Join { invitation: word.clone(), address: address.map(|address| address.parse().unwrap()), dir: dir.into() }))
+    };
+    assert_eq!(asks(&["join", &word]), join(None, "."));
+    assert_eq!(asks(&["join", "--address", "10.0.0.2", &word, "--dir=node"]), join(Some("10.0.0.2"), "node"));
+    let dashed = format!("-{rest}");
+    for (writing, line) in [
+        (&["join", half, rest][..], "an invitation is one word, and there is one argument too many: the command is `vejas-runtime cluster join <invitation>`"),
+        (&["join", half, &dashed], "what begins with a `-` is no option of `cluster join`"),
+        (&["join", &word, "--adress", "10.0.0.2"], "`--adress` is no option of `cluster join`; did you mean `--address`?"),
+        (&["join", &word, "--for", "1m"], "`--for` is no option of `cluster join`; did you mean `--dir`?"),
+        (&["join", "--address", &word], "an argument is missing: the command is `vejas-runtime cluster join <invitation>`"),
+        (&["join", &word, "--address", &word], "an invitation is not an IP address: give the one that the other machines reach this one at"),
+        (&["join"], "an argument is missing: the command is `vejas-runtime cluster join <invitation>`"),
+        (&[&word], "an invitation is for `vejas-runtime cluster join <invitation>`"),
+        (&["init", &word], "an invitation is not an IP address: give the one that the other machines reach this one at"),
+        (&["status", &word], "an invitation is one argument too many: the command is `vejas-runtime cluster status`"),
+    ] {
+        let why = asks(writing).unwrap_err();
+        assert_eq!(why, line);
+        assert!(!why.contains(&rest[..12]) && !why.contains(&half[3..15]), "{why}");
+    }
+    let shown = format!("{:?}", asks(&["join", &word]).unwrap());
+    assert!(!shown.contains(&word[..12]), "{shown}");
+    let above = crate::command_line::parse(&[OsString::from(&word)]).err().unwrap();
+    assert_eq!(above, "an invitation is no command of vejas-runtime");
 }

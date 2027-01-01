@@ -104,8 +104,18 @@ configuration of its NATS server, and what that server keeps.
 | `--route-port <port>` | The port that the bus's servers speak to each other on, 6222 by default. |
 | `--http-port <port>` | The port of the runtime, 8686 by default. |
 | `--clear-on-a-public-network` | Takes an address that is not of a private network. The machines speak to each other in clear, their passwords too. |
+| `invite` | Invites a new machine: prints the line to run on it, gives it the files, and ends once it is in the cluster and its runtime is ready. |
+| `--in-place-of <name>` | The new machine takes the place of this one, which is lost and is then forgotten. |
+| `--for <time>` | How long the invitation serves, `15m` by default, from `1m` to `24h`. |
+| `--dir <dir>` | The folder of the machine that invites, the current one by default. |
+| `join <invitation>` | Writes the folder of a new machine, on that machine. |
+| `--address <address>` | The address that the others reach it at. By default, the one that it reaches the inviting machine from. |
+| `--dir <dir>` | The folder, the current one by default. |
 | `status` | Says how the cluster is, from the folder of one of its machines. |
 | `--dir <dir>` | The folder, the current one by default. |
+| `forget <name>` | Has the servers forget a machine that will not come back: they make its copies again on the others. |
+| `--with-its-only-copies` | Forgets it even when a stream or a consumer has its only copy there, which then begins again with nothing, or waits for it, which then goes on from the copies that are left. |
+| `--dir <dir>` | The folder of another machine, the current one by default. |
 
 `cluster init` changes nothing that is there: it refuses a folder that has one
 of its files, and keeps a `workspace/` as it is. It looks first whether the
@@ -124,6 +134,96 @@ machine/data/        what its server keeps
 
 `cluster.json`, `vejas.env` and what is in `machine/` hold passwords: they are
 made for their owner alone to read.
+
+`cluster invite` is run on a machine of the cluster, once all of them are up. It
+prints the line to run on the new machine, says what happens, and ends with what
+`status` says. Start each machine before you invite the next, since a new one
+dials every other:
+
+```
+10.0.0.2 asks to join: it is m2
+sent: 214 files, 1.2 MiB
+m2: its server is in the cluster
+m2: its runtime is ready
+```
+
+- **An invitation is a secret**: whoever has it gets the passwords of the
+  cluster. `invite` keeps it in no file. It serves one run of `join`, which must
+  begin before its time is over; `Ctrl+C` withdraws it. The line with it stays in
+  the shell's history and, while `join` runs, in the list of processes: it is
+  worth nothing to one who comes second, and everything to one who has recorded
+  the exchange, who can read with it what was sent.
+- **What is sent** is `compose.yml`, `cluster.json`, `vejas.env`, `.env` and all of
+  `workspace/`, hidden files too: 64 MiB at most, and no symbolic link. It goes
+  over the bus of the cluster, sealed with a key that is in the invitation alone.
+- `cluster join` **writes nothing before it has everything**, its three ports are
+  free, and it reaches each of the other machines. It refuses a folder that has a
+  `workspace/` or one of the files. It says so when the clocks of the two machines
+  are more than 2 seconds apart.
+- **When `join` is stopped, or fails once it has its name**, make another
+  invitation: the first one answers no other run. A machine that is refused for
+  its address can ask again with `--address`, and the same invitation.
+- `join` that is killed as it moves the files into place is run again in the same
+  folder: it ends the move. Killed before that, it leaves `.cluster.new`, which
+  holds the passwords and is its owner's alone to read: the next `join` in that
+  folder removes it. Remove it by hand if the machine goes elsewhere.
+
+**A machine that is lost** is replaced by one with a name of its own: after `m1`,
+`m2` and `m3`, `cluster invite --in-place-of m2` invites `m4`. The other machines
+must be up, and their copies current. Once `m4` is there, `m2` is forgotten: the
+servers stop counting it and make its copies on `m4`. A stream or a consumer whose
+only copy was on `m2` is named before: it begins again with nothing.
+
+`cluster forget <name>` does the forgetting alone: for an `invite` that was stopped
+before its end, or for one machine too many. It is run on another machine, once the
+one to forget is down (`docker compose down` there). As many machines must be up as
+a stream has copies, three at least, and their copies current. When another machine
+is gone too, that number is not asked, since no new machine can come before one of
+the two is forgotten. When the machine that was forgotten has the highest number,
+the next new machine is given its name.
+
+**While a machine is gone**, `status` says whether another one can stop, or whether
+some streams would then wait: their three copies are not made again on the others
+before the lost machine is forgotten.
+
+**When two machines of five are lost** at once, a stream that had two of its three
+copies on them takes nothing: one copy is left, and no copy leads it. `status` names
+those streams. If one of the two machines can be started again, start it: the
+streams go on with all their messages. If both are lost for good, forget them one
+after the other, say `m2` and `m3`:
+
+```
+vejas-runtime cluster forget m2 --with-its-only-copies
+vejas-runtime cluster status
+vejas-runtime cluster forget m3
+```
+
+Without its option the first command is refused, and says what it costs: each
+stream goes on from the copy that is left, and the servers make the others again.
+What that copy did not have yet is lost, even if its sender was told that it was
+stored, and nobody can tell from the machines that are left what that was. The
+second needs no option once `status` no longer names a stream that waits for `m3`.
+Then invite two new machines.
+
+Streams of five copies go on: the three that are left are a majority. Forget one of
+the two machines, then invite two new ones, one after the other, each of them
+`--in-place-of` the other lost machine: it is forgotten once five machines are up.
+
+**Never lower the number of copies of a stream that no copy leads**
+(`num_replicas`): the servers delete the copy that is left, with its messages.
+
+**A former machine that is started again** comes back as one more machine, and the
+servers remove what it kept. Its containers start with the machine.
+
+- To take it away, run `docker compose down` on it, then `cluster forget` on
+  another one.
+- Its `workspace/` is what it was when it stopped, so its runtime would run former
+  flows beside the others: bring it up to date first, or do not start it. The same
+  holds for any machine that was away while flows changed.
+
+`status` says when two machines have one name, which a folder that is copied or an
+invitation that is given twice can do, and `invite` waits until one of them is
+stopped.
 
 `cluster status` asks the servers, then `/readyz` of each runtime. It begins
 with a sentence on what the state means, then has a line for each machine, the
