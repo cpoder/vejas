@@ -61,7 +61,8 @@ fn in_small_letters(
 
 /// The settings that a URL which is filled names, `{name}` by `{name}`.
 fn named_by_urls<'a>(driver: &str, value: impl Fn(&str) -> Option<&'a Value>) -> Vec<String> {
-    let service = answer::settings_of(driver).map(|_| "URL");
+    // the URL of sql-rpc is not filled
+    let service = (driver == "http-rpc").then_some("URL");
     let urls = service.into_iter().chain(["HEALTH_URL"]);
     urls.filter_map(|key| value(key)?.as_str()).flat_map(answer::names).collect()
 }
@@ -97,7 +98,11 @@ fn check_of(prog: &Program, only: Option<&str>) -> Result<(), String> {
     // a BODY that the file writes goes with what its HEADERS say
     let way = literals.iter().find(|(name, _)| *name == "BODY").and_then(|(_, value)| value.as_str());
     let way = way.filter(|_| only.is_none_or(|one| one == "BODY") && table.iter().any(|s| s.name == "BODY"));
-    let literals = literals.into_iter().filter(|(name, _)| only.is_none_or(|one| one == *name));
+    let literals: Vec<(&str, &Value)> =
+        literals.into_iter().filter(|(name, _)| only.is_none_or(|one| one == *name)).collect();
+    for (name, value) in &literals {
+        answer::written(driver, name, value)?;
+    }
     settings::check_written(driver, table, &set, literals, &own)?;
     match way.zip(prog.fields_of("HEADERS")) {
         Some((way, headers)) => body::refused(&way.to_ascii_lowercase(), &headers),
@@ -129,9 +134,10 @@ mod tests {
 
     use super::*;
 
-    const DRIVERS: [&str; 15] = [
+    const DRIVERS: [&str; 16] = [
         "http-in", "timer", "http-poll", "oauth-poll", "slack-out", "http-out", "exec-source", "exec-sink",
         "exec-stream-source", "exec-rpc", "mqtt-in", "mqtt-out", "kafka-in", "kafka-out", "http-rpc",
+        "sql-rpc",
     ];
 
     fn table(driver: &str) -> &'static [Setting] {
@@ -164,6 +170,7 @@ mod tests {
             (include_str!("drivers/kafka/out.rs"), &["kafka-out"]),
             (include_str!("drivers/kafka/connection.rs"), &["kafka-in", "kafka-out"]),
             (include_str!("answer.rs"), &["http-rpc"]),
+            (include_str!("drivers/sql/rpc.rs"), &["sql-rpc"]),
         ];
         let getters = ["need", "str", "whole", "switch", "texts", "fields", "value", "lists"];
         for (source, drivers) in sources {

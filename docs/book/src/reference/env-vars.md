@@ -127,7 +127,7 @@ for. It stops nothing.
 
 | Variable | Purpose |
 |---|---|
-| `VEJAS_SECRETS_FILE` | File-backed secret store (dev). `VEJAS_SECRET_<PATH>` env entries also resolve. |
+| `VEJAS_SECRETS_FILE` | File-backed secret store (dev), in place of the `VEJAS_SECRET_<PATH>` entries of the environment. |
 | `VAULT_ADDR` / `VAULT_TOKEN` / `VEJAS_VAULT_MOUNT` | HashiCorp Vault backend for `secret("path/key")`. |
 
 ## Clustering (ADR-0020)

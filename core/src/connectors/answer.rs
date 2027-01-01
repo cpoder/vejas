@@ -1,5 +1,6 @@
 //! Services that answer (ADR-0032). A file in `services/` may declare a
-//! connector instead of holding code: `driver "http-rpc"` and its settings. A
+//! connector instead of holding code: `driver "http-rpc"` or `driver "sql-rpc"`
+//! and its settings. A
 //! flow invokes it as it invokes VejasScript and gets what the system
 //! answered, or its run fails with an error that names the service and the
 //! cause, and says whether a later delivery of the message may try again.
@@ -15,12 +16,13 @@ use super::http_client::{act_agent_of, call_agent, call_agent_of, excerpt, http_
 pub(crate) use super::audit::reads_the_same;
 use super::trust;
 use super::body;
+use super::drivers::sql::rpc as sql;
 use super::Config;
 use crate::trace;
 use crate::vjs::charsets::{self, Charset};
 
 /// The drivers a service can declare.
-pub const DRIVERS: &[&str] = &["http-rpc"];
+pub const DRIVERS: &[&str] = &["http-rpc", "sql-rpc"];
 
 /// A service's `TIMEOUT_MS`, when it has none.
 const TIMEOUT_MS: u64 = 10_000;
@@ -43,7 +45,28 @@ pub(crate) static HTTP_RPC: LazyLock<Vec<Setting>> = LazyLock::new(|| {
 
 /// The table of a driver that a service declares.
 pub(crate) fn settings_of(driver: &str) -> Option<&'static [Setting]> {
-    (driver == "http-rpc").then(|| HTTP_RPC.as_slice())
+    match driver {
+        "http-rpc" => Some(HTTP_RPC.as_slice()),
+        "sql-rpc" => Some(sql::SQL_RPC.as_slice()),
+        _ => None,
+    }
+}
+
+/// The setting whose literal says which arguments a service of `driver` takes.
+pub(crate) fn takes(driver: &str) -> &'static str {
+    match driver {
+        "sql-rpc" => "SQL",
+        _ => "URL",
+    }
+}
+
+/// What is wrong with the literal that a file writes for `name`, beyond what
+/// its table says.
+pub(crate) fn written(driver: &str, name: &str, value: &Value) -> Result<(), String> {
+    match driver {
+        "sql-rpc" => sql::written(name, value),
+        _ => Ok(()),
+    }
 }
 
 /// Why a call gave its run no answer, and what the message does next.
@@ -55,6 +78,8 @@ pub struct Failure {
     pub service: String,
     /// The status the system answered with, when it answered.
     pub status: Option<u16>,
+    /// The code a database answered with, when it did.
+    pub code: Option<String>,
     /// Whether a request left. One without a `status` may have been taken or
     /// not: nobody knows.
     pub left: bool,
@@ -120,10 +145,10 @@ fn probe(config: &Config, timeout_ms: u64, own_tls: bool, up: fn(u16) -> bool) -
 /// the probe has the headers of the run that failed, and the next run reads the
 /// secrets as they stand. A sink needs none of this: it starts again when one
 /// of its secrets changes.
-fn held(config: &Config) -> Option<Pace> {
+fn held(config: &Config, own_tls: bool) -> Option<Pace> {
     let up = |status| matches!(status, 200..300 | 401 | 407);
     (config.str("WHEN_DOWN").as_deref() != Some("dead-letter"))
-        .then(|| Pace::of(config, probe(config, TIMEOUT_MS, true, up).unwrap_or_default()))
+        .then(|| Pace::of(config, probe(config, TIMEOUT_MS, own_tls, up).unwrap_or_default()))
 }
 
 impl Failure {
@@ -132,6 +157,12 @@ impl Failure {
     /// (ADR-0040).
     pub fn holds(&self) -> bool {
         self.retry && self.hold.is_some()
+    }
+
+    /// Whether the system refused the credential: the value kept in the secret
+    /// store may have been changed since it was read.
+    pub fn refuses_the_credential(&self) -> bool {
+        matches!(self.status, Some(401 | 407)) || self.code.as_deref().is_some_and(sql::refuses_the_login)
     }
 
     /// What the flow holds its message for, after a run that failed with
@@ -153,6 +184,7 @@ impl Failure {
                 error: shown(error),
                 service: String::new(),
                 status: None,
+                code: None,
                 left: false,
                 retry: false,
                 timed_out: false,
@@ -175,6 +207,7 @@ impl Failure {
             error: shown(error),
             service: String::new(),
             status: None,
+            code: None,
             left: false,
             retry: true,
             timed_out: false,
@@ -202,13 +235,14 @@ struct Why {
     retry: bool,
     timed_out: bool,
     status: Option<u16>,
+    code: Option<String>,
     left: bool,
 }
 
 impl Why {
     /// A cause no later try can change, known before a request leaves.
     fn fixed(error: String) -> Self {
-        Why { error, retry: false, timed_out: false, status: None, left: false }
+        Why { error, retry: false, timed_out: false, status: None, code: None, left: false }
     }
 }
 
@@ -222,7 +256,7 @@ pub fn call(
     args: &Map<String, Value>,
     trace: Option<&trace::Context>,
 ) -> Result<Map<String, Value>, Failure> {
-    called(name, driver, config, args, trace, call_agent_of)
+    called(name, driver, config, args, trace, false)
 }
 
 /// [`call`], for the call that an approved action makes: its request is sent
@@ -234,7 +268,7 @@ pub fn act(
     args: &Map<String, Value>,
     trace: Option<&trace::Context>,
 ) -> Result<Map<String, Value>, Failure> {
-    called(name, driver, config, args, trace, act_agent_of)
+    called(name, driver, config, args, trace, true)
 }
 
 type AgentOf = fn(&Config) -> Result<ureq::Agent, String>;
@@ -245,11 +279,19 @@ fn called(
     config: &Config,
     args: &Map<String, Value>,
     trace: Option<&trace::Context>,
-    agent_of: AgentOf,
+    acts: bool,
 ) -> Result<Map<String, Value>, Failure> {
     let answered = match driver {
-        "http-rpc" => http_rpc(config, args, trace, agent_of),
-        other => Err(Why::fixed(format!("no driver {other:?} answers a call; a service declares http-rpc"))),
+        "http-rpc" => http_rpc(config, args, trace, if acts { act_agent_of } else { call_agent_of }),
+        "sql-rpc" => sql::call(name, config, args, acts).map_err(|no| Why {
+            error: no.error,
+            retry: no.retry,
+            timed_out: no.timed_out,
+            status: None,
+            code: no.code,
+            left: no.left,
+        }),
+        other => Err(Why::fixed(format!("no driver {other:?} answers a call; a service declares {}", DRIVERS.join(" or ")))),
     };
     answered.map_err(|why| {
         let pace = Pace::of(config, None);
@@ -257,12 +299,14 @@ fn called(
             error: shown(format!("{name}: {}", why.error)),
             service: name.to_string(),
             status: why.status,
+            code: why.code,
             left: why.left,
             retry: why.retry,
             timed_out: why.timed_out,
             attempts: pace.attempts,
             delay: pace.delay,
-            hold: held(config),
+            // the `CA` and pair of sql-rpc are its database's
+            hold: held(config, driver == "http-rpc"),
         }
     })
 }
@@ -278,9 +322,21 @@ fn url_of(config: &Config, args: &Map<String, Value>) -> Result<String, String> 
 
 /// The failure of a call of the service the flow names `name` that cannot be
 /// made with `args`: the one that making it would give.
-pub fn callable(name: &str, config: &Config, args: &Map<String, Value>) -> Result<(), Failure> {
-    let made = url_of(config, args).and_then(|_| body_of(config, args));
-    made.map(drop).map_err(|e| Failure::unresolved(name, format!("{name}: {e}"), false))
+pub fn callable(name: &str, driver: &str, config: &Config, args: &Map<String, Value>) -> Result<(), Failure> {
+    let made = match driver {
+        "sql-rpc" => sql::callable(config, args),
+        _ => url_of(config, args).and_then(|_| body_of(config, args)).map(drop),
+    };
+    made.map_err(|e| Failure::unresolved(name, format!("{name}: {e}"), false))
+}
+
+/// The test of a declaration of `driver`, where it has one of its own: it
+/// reaches the system and runs nothing there.
+pub(crate) fn probe_declared(driver: &str, service: &str, config: &Config) -> Result<String, String> {
+    match driver {
+        "sql-rpc" => sql::probe(service, config),
+        other => Err(format!("driver {other:?} has no test of a declaration")),
+    }
 }
 
 /// The bytes of the call's body: the argument `body` as JSON, or as `BODY`
@@ -326,6 +382,7 @@ fn http_rpc(
             retry: config.lists("RETRY_ON", status).unwrap_or(retried(status)),
             timed_out: false,
             status: Some(status),
+            code: None,
             left: true,
         });
     }
@@ -376,6 +433,16 @@ fn pieces(template: &str) -> Result<Vec<Piece<'_>>, String> {
 pub(super) fn names(template: &str) -> Vec<String> {
     let pieces = pieces(template).unwrap_or_default().into_iter();
     pieces.filter_map(|piece| if let Piece::Name(name) = piece { Some(name.to_string()) } else { None }).collect()
+}
+
+/// Whether arguments named `args` fit a service of `driver` whose file writes
+/// `literal` for [`takes`], and whose declaration names `settings`.
+pub fn fits_declared(driver: &str, literal: &Value, args: &[&str], settings: &[&str]) -> Result<(), String> {
+    match (driver, literal) {
+        ("sql-rpc", sql) => sql::fits(sql, args, settings),
+        (_, Value::String(url)) => fits(url, args, settings),
+        _ => Ok(()),
+    }
 }
 
 /// Whether arguments named `args` fit a service whose URL is `template` and
@@ -549,7 +616,7 @@ mod tests {
 
     #[test]
     fn a_service_holds_unless_it_says_dead_letter() {
-        let held = |v: Value| held(&config(v)).map(|pace| (pace.attempts, pace.delay.as_millis(), pace.max.as_secs(), pace.health.is_some()));
+        let held = |v: Value| held(&config(v), true).map(|pace| (pace.attempts, pace.delay.as_millis(), pace.max.as_secs(), pace.health.is_some()));
         assert_eq!(held(json!({})), Some((3, 1000, 60, false)));
         assert_eq!(held(json!({"WHEN_DOWN": "dead-letter"})), None);
         assert_eq!(

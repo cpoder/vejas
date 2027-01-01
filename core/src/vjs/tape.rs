@@ -74,7 +74,7 @@ fn millis(time: Duration) -> u64 {
 fn failure_json(f: &Failure) -> Value {
     let hold = f.hold.as_ref().map(|p| json!({"attempts": p.attempts, "delay_ms": millis(p.delay), "max_ms": millis(p.max)}));
     json!({
-        "error": f.error, "service": f.service, "status": f.status, "left": f.left, "retry": f.retry,
+        "error": f.error, "service": f.service, "status": f.status, "code": f.code, "left": f.left, "retry": f.retry,
         "timed_out": f.timed_out, "attempts": f.attempts, "delay_ms": millis(f.delay), "hold": hold,
     })
 }
@@ -91,6 +91,10 @@ fn failure_of(doc: &Value) -> Option<Failure> {
         status: match &doc["status"] {
             Value::Null => None,
             status => Some(u16::try_from(status.as_u64()?).ok()?),
+        },
+        code: match &doc["code"] {
+            Value::Null => None,
+            code => Some(code.as_str()?.to_string()),
         },
         left: doc["left"].as_bool()?,
         retry: doc["retry"].as_bool()?,
@@ -140,9 +144,9 @@ pub(crate) struct Acting {
     pub(super) act: Option<Call>,
     /// The name that the code calls it by.
     pub(super) written: String,
-    /// What the call of an action gave: the status that its service took, or
-    /// its failure.
-    pub(super) gave: Option<Result<u16, Failure>>,
+    /// What the call of an action gave: the status that its service took, if
+    /// it answers with one, or its failure.
+    pub(super) gave: Option<Result<Option<u16>, Failure>>,
 }
 
 impl Acting {
@@ -188,7 +192,7 @@ impl Engine {
     }
     /// What the call of an action gave, whether a `catch` took it or not: the
     /// status that its service took, or its failure. None: it was not made.
-    pub(crate) fn gave(&self) -> Option<&Result<u16, Failure>> {
+    pub(crate) fn gave(&self) -> Option<&Result<Option<u16>, Failure>> {
         self.acting.as_ref().and_then(|acting| acting.gave.as_ref())
     }
     /// What the preview took from outside.
@@ -218,7 +222,7 @@ impl Engine {
                 )));
             }
             // a call that cannot be made is not the act: it fails in both runs
-            if let Err(failure) = answer::callable(name, &declared.config, args) {
+            if let Err(failure) = answer::callable(name, &declared.driver, &declared.config, args) {
                 return self.taken(Err(failure));
             }
         }
@@ -251,7 +255,8 @@ impl Engine {
                 self.calls = Calls::Acts { left, acted: true };
                 self.holds().act = Some(call());
                 let answer = self.reach(name, declared, args, hop, true);
-                let status = |answer: &Map<String, Value>| answer["status"].as_u64().and_then(|s| u16::try_from(s).ok()).unwrap_or(0);
+                // a database answers with no status
+                let status = |answer: &Map<String, Value>| answer.get("status").and_then(Value::as_u64).and_then(|s| u16::try_from(s).ok());
                 self.holds().gave = Some(answer.as_ref().map(status).map_err(Failure::clone));
                 self.taken(answer)
             }
@@ -325,6 +330,7 @@ mod tests {
             error: "crm:get: HTTP 503".into(),
             service: "crm:get".into(),
             status: Some(503),
+            code: Some("40001".into()),
             left: true,
             retry: true,
             timed_out: true,

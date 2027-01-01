@@ -729,7 +729,8 @@ fn what_the_call_came_to_is_in_the_outcome_caught_or_not() {
     let (fails, lacks, mute) = (status(500), status(404), Stand::new(|_| None));
     let open = open_systems().remove(0).1;
     let tls = serve_each("127.0.0.1", SERVER, None, |_| {});
-    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    // Nobody listens on port 1. One that is free now may be another test's a moment later.
+    let gone = 1;
     let at = |url: &str| format!("URL = \"{url}/x/{{id}}\"\n");
     let on = |path: &str| open.replace("PATH", path);
     let rows = [
@@ -1114,4 +1115,29 @@ fn an_approved_action_has_when_its_call_came() {
     // and send nothing
     assert_eq!(published, 1, "{:?}", outcome.error);
     let _ = std::fs::remove_dir_all(&system.root);
+}
+
+/// A database answers no status: the code of its refusal says that it did
+/// nothing, unless it is one that leaves the commit unknown.
+#[test]
+fn what_a_database_came_to_is_told_without_a_status() {
+    let shown = json!({"calls": {"service": "default:orders"}});
+    let went = |gave: Option<Result<Option<u16>, Failure>>| {
+        let called = Called::of(&shown, gave.as_ref()).unwrap().json();
+        (called["went"].clone(), called["status"].clone(), called["error"].clone())
+    };
+    let failed = |code: Option<&str>, left: bool| {
+        let code = code.map(str::to_string);
+        Some(Err(Failure { code, left, ..Failure::unanswered("orders: no".into()) }))
+    };
+    for (gave, want, error) in [
+        (Some(Ok(None)), "accepted", Value::Null),
+        (failed(Some("23505"), false), "refused", json!("orders: no")),
+        (failed(Some("57P01"), true), "no answer", json!("orders: no")),
+        (failed(None, true), "no answer", json!("orders: no")),
+        (failed(None, false), "not sent", json!("orders: no")),
+        (None, "not sent", Value::Null),
+    ] {
+        assert_eq!(went(gave), (json!(want), Value::Null, error), "{want}");
+    }
 }

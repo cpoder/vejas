@@ -57,8 +57,8 @@ cannot send what it was given as said refuses it, and nothing leaves.
    carriage return alone among them, which a lenient library would take and
    turn into wrong rows. It also refuses a line with another number of fields
    than the first, a column that the file lacks or names twice, a cell that is
-   not of its kind, another separator than the one said, and, as it writes, a
-   key that the model does not have.
+   not of its kind, a file whose separator is no comma when the flow says none,
+   and, as it writes, a key that the model does not have.
 
 5. **XML.** `read_xml(text, model)` and `write_xml(value, model)`: XML 1.0 with
    its namespaces, by a reader of our own, strict. A library that we looked at

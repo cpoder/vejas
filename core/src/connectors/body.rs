@@ -161,7 +161,7 @@ mod tests {
         let failure = super::super::answer::call("send", "http-rpc", &config, &args, None).unwrap_err();
         assert_eq!(failure.error, "send: BODY is \"text\", and the argument body is an object");
         assert!(!failure.left && !failure.retry);
-        let shown = super::super::answer::callable("send", &config, &args).unwrap_err();
+        let shown = super::super::answer::callable("send", "http-rpc", &config, &args).unwrap_err();
         assert_eq!(shown.error, failure.error);
     }
 
