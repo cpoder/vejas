@@ -244,7 +244,7 @@ proxy in front that lets the agent's network reach `/mcp` alone.
    A file that is a link stays one: approving writes the file it leads to,
    and a link that leads out of the root is refused. A file that declares a `driver` is refused too, in
    every mode: a connector's manifest, or an answering service such as an
-   `http-rpc` one. A driver decides what a unit reaches and with which
+   `http-rpc` or a `sql-rpc` one. A driver decides what a unit reaches and with which
    credentials, and a version cannot add one to a file. In a cluster only a
    flow reads its version, so a change to a service goes through git too.
 

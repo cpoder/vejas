@@ -106,7 +106,9 @@ else.**
    the id is an idempotency key, by which the system knows a request that it
    already took. `received()` gives both runs the instant of `envelope.time`,
    when the call came. It cannot go in a header: a service's `HEADERS` are settings of
-   its declaration, which take no argument of the call.
+   its declaration, which take no argument of the call. For a service of
+   `sql-rpc`, the call is its transaction: it is run once, on a connection
+   opened for it.
 5. The agent reads what became of it with `vejas_proposals` and the action's
    `id`: its `status` is `pending`, `running`, `done`, `failed`, `rejected`,
    `expired` or `unknown`, and `outcome` says

@@ -314,7 +314,8 @@ dead letter at once, and those behind it go on
 
 Every TLS connection that the runtime opens to call a system trusts the public
 certificate authorities that the binary carries and, beside them, those of the
-machine's store: the HTTP drivers and services, MQTT and Kafka over TLS, the
+machine's store: the HTTP drivers and services, the services of a database,
+MQTT and Kafka over TLS, the
 OTLP export and the Vault secret store. So a system whose certificate is signed
 by your company's authority is called with no setting on a machine that trusts
 it.
@@ -330,8 +331,8 @@ own.
 
 ### A connector's own authority and certificate
 
-`http-poll`, `oauth-poll`, `http-rpc`, `http-out`, `mqtt-in`, `mqtt-out`,
-`kafka-in` and `kafka-out` take three settings:
+`http-poll`, `oauth-poll`, `http-rpc`, `sql-rpc`, `http-out`, `mqtt-in`,
+`mqtt-out`, `kafka-in` and `kafka-out` take three settings:
 
 | Setting | What it is |
 |---|---|
@@ -351,18 +352,21 @@ CLIENT_KEY = secret("crm/client-key")
 
 A file that `CA` or `CLIENT_CERT` names is a file of the machine or the
 container that runs the runtime. The three go with `https://`, with
-`TLS = true` for MQTT, and with `SECURITY = SSL` or `SASL_SSL` for Kafka:
-where nothing would read them, the unit does not start. `oauth-poll` uses them
+`TLS = true` for MQTT, with `sql-rpc` unless it says `TLS = false`, and with
+`SECURITY = SSL` or `SASL_SSL` for Kafka: where nothing would read them, the
+unit does not start, and a call of the service fails. `oauth-poll` uses them
 for `TOKEN_URL` and `BASE_URL` alike. With Kafka they are the brokers': the
 `TOKEN_URL` of `OAUTHBEARER` goes by the first rule above. So does the
-`HEALTH_URL` of `mqtt-out` and `kafka-out`, while `http-out` and `http-rpc` ask
-theirs with these settings, as they call.
+`HEALTH_URL` of `mqtt-out`, `kafka-out` and `sql-rpc`, whose settings are the
+broker's or the database's, while `http-out` and `http-rpc` ask theirs with
+these settings, as they call.
 
 ### Renewed files
 
 The HTTP drivers and services read the files again within the hour, with no
 restart, and within a minute once a certificate was refused, the system's or
-theirs. MQTT reads them at each connection. Kafka reads them when the unit
+theirs. MQTT reads them at each connection, and `sql-rpc` each time it opens
+one. Kafka reads them when the unit
 starts: restart the runtime, or change the manifest (a comment counts).
 
 **A certificate with a new key**: write the file first, then the secret. Until
@@ -378,7 +382,9 @@ then change the system's certificate, and take the former out after that.
 
 ### What an error says
 
-An error of HTTP or MQTT begins with the host and port called. The OTLP export
+An error of HTTP or MQTT begins with the host and port called, and so does one
+of a database before it is connected (`Postgres at db.example:5432: …`). The
+OTLP export
 says the sentence alone on the log. Kafka's errors keep the words of its client.
 
 | The error | What to do |
@@ -433,8 +439,10 @@ file that is written over the API and an edit of a literal.
 A service's `RETRY_ON` takes the place of the list it replaces; a sink's adds to
 its own.
 
-`http-rpc` is the driver a service declares (`services/`); the settings that
-its URL names are its own.
+`http-rpc` and `sql-rpc` are the drivers that a service declares (`services/`).
+For `http-rpc`, the settings that its URL names are its own. `sql-rpc` is a
+[PostgreSQL database](../guides/databases.md): it takes the settings of its
+table and no other.
 
 On its port, `http-in` answers `GET /healthz`, that it listens, and
 `GET /readyz`, whether the instance takes a request, for a load balancer in
