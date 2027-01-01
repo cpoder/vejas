@@ -325,6 +325,11 @@ fn a_stream_that_names_a_machine_no_longer_counted_is_asked_once_it_is_led_and_c
         }
     };
     assert_eq!(of(&late), Leaving::Not(waits.into()));
+    // a consumer alone names it: its stream is asked
+    let by_its_consumers = |_: &str, group: &mut Value| {
+        group["cluster"]["replicas"].as_array_mut().unwrap().retain(|peer| peer["name"] != "m3");
+    };
+    assert_eq!(of(&by_its_consumers), asked(&["ORDERS"]));
 }
 
 /// Each copy that only the lost machine could complete keeps it, and so does

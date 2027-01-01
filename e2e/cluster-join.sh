@@ -181,6 +181,7 @@ said "$S/status" 'Replace m2, if it is lost: `vejas-runtime cluster invite --in-
 cluster m1 invite --in-place-of m3 > "$S/plain" 2>&1; said "$S/plain" "m3 is up. If it is to be replaced" && ok "a machine that is up keeps its place" || ko "$(cat "$S/plain")"
 # forget_says TEXT NAME: `forget` is refused, and says why
 forget_says(){ ! cluster m1 forget "$2" > "$S/forget" 2>&1 && said "$S/forget" "$1" && ok "forget: $(cut -c1-90 "$S/forget")" || ko "forget $2: $(cat "$S/forget")"; }
+forget_says "m1 is the machine of this folder" m1
 forget_says "m3 is up. If it is to go, there first" m3
 forget_says "the bus knows no machine m7, only m1, m2 and m3" m7
 sends 22 40
