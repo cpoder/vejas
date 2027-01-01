@@ -62,6 +62,7 @@ the old one.
 | [0050](0050-the-runtime-serves-tls.md) | The runtime serves TLS from a certificate and its key | Accepted |
 | [0051](0051-a-token-of-an-identity-provider-names-a-client.md) | A token of an identity provider names a client | Accepted |
 | [0052](0052-whom-the-runtime-trusts-when-it-calls.md) | Whom the runtime trusts when it calls, and how it says who it is | Accepted |
+| [0056](0056-a-file-is-taken-once-and-written-whole.md) | A file is taken once, and written whole | Proposed |
 
 ## Template
 
