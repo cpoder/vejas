@@ -140,8 +140,10 @@ Everything above holds on a server, but for what it cannot say:
 - **Times are whole seconds, and a file has neither a number nor a time of its
   last change.** So the digest of the content goes into the id of the message:
   two files of one name, one size and one second are two messages when they
-  differ. A file that is written again during its own take, with the same size
-  in the same second, counts as the one that was published.
+  differ. A file that somebody puts back as it was has the id of its first
+  message, and is no second one while the bus remembers it. A file that is
+  written again during its own take, with the same size in the same second,
+  counts as the one that was published.
 - **No operation gives a name only when it is free, on every server.** The name
   is looked at, then given. Where the server has OpenSSH's own operation, a file
   that `file-out` replaces is replaced in one step. Elsewhere the name is

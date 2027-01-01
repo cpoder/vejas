@@ -431,6 +431,10 @@ and 4,800 written.
   a file from another one of the same name. A file that is written again during
   its own take, with the same size in the same second, counts as the one that
   was published.
+- A file that is put back as it was, with its time, is no new message while the
+  bus remembers the first one, three minutes with the default ack wait. It is
+  put away again, and the log says `it is not published twice`. To send it again
+  sooner, give it another time, as `touch` does.
 - A file that replaces another one, in `file-out`, does it in one step on a
   server of OpenSSH. Another server may have no such operation: the name is then
   without a file for a moment.

@@ -79,6 +79,7 @@ PASSWORD="o'k \"é\" %h \$HOME \\ $(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
 PHRASE="a phrase & $(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
 ssh-keygen -q -t ed25519 -N "$PHRASE" -C partner -f "$S/partner_key"
 cp "$S/partner_key.pub" "$S/keys/partner"
+ssh-keygen -q -t ed25519 -N '' -C other -f "$S/other_key"
 
 image(){ # NAME RELEASE, the steps of its own on the input
   { printf 'FROM debian:%s-slim\n' "$2"
@@ -96,7 +97,7 @@ RUN mkdir -p /srv/partner && printf '%s\n' 'Port 22' 'PasswordAuthentication yes
 EOF
 # a session that is killed counts there as one that the client broke
 image vejas-sftp-trixie trixie <<'EOF'
-RUN mkdir -p /home/partner && chown partner /home/partner && printf '%s\n' 'Port 2222' 'PasswordAuthentication no' 'UsePAM no' \
+RUN mkdir -p /home/partner && chown partner /home/partner && printf '%s\n' 'Port 2222' 'PasswordAuthentication no' 'KbdInteractiveAuthentication no' 'UsePAM no' \
   'PerSourcePenalties no' 'StrictModes no' 'AuthorizedKeysFile /etc/ssh/keys/%u' 'Subsystem sftp /usr/lib/openssh/sftp-server' > /etc/ssh/sshd_config
 EOF
 docker run -d --name vejas-sftp-bookworm -p "127.0.0.1:$PP:22" -v "$B/in:/srv/partner/in" -v "$B/out:/srv/partner/out" vejas-sftp-bookworm > /dev/null
@@ -139,7 +140,7 @@ printf '%s' "$PASSWORD" > "$S/password"; printf '%s' "$PHRASE" > "$S/phrase"
 python3 - "$S" > "$S/secrets.json" <<'EOF'
 import json, sys
 read = lambda name: open(f"{sys.argv[1]}/{name}").read()
-print(json.dumps({"partner/password": read("password"), "partner/key": read("partner_key"), "partner/passphrase": read("phrase"), "partner/wrong": "a wrong one"}))
+print(json.dumps({"partner/password": read("password"), "partner/key": read("partner_key"), "partner/passphrase": read("phrase"), "partner/wrong": "a wrong one", "partner/other": read("other_key")}))
 EOF
 healthy(){ curl -sf -o /dev/null -m 2 $H/healthz; }
 # what the connector test answers of NAME
@@ -223,6 +224,7 @@ tried_only t_password "sftp://127.0.0.1:$PP/in" "$PASSWORD_KEY" 'PASSWORD = secr
 tried_only t_key "sftp://127.0.0.1:$PP/in" "$KEY_KEY" "$secret"
 tried_only t_folder "sftp://127.0.0.1:$PP/elsewhere" "$PASSWORD_KEY" "$secret"
 tried_only t_phrase "sftp://127.0.0.1:$KP/~/out" "$KEY_KEY" 'KEY = secret("partner/key")' 'KEY_PASSWORD = secret("partner/wrong")'
+tried_only t_other "sftp://127.0.0.1:$KP/~/out" "$KEY_KEY" 'KEY = secret("partner/other")'
 tried_only t_none "sftp://127.0.0.1:$PP/in" "" "$secret"
 here="s#files.example.com port 22#127.0.0.1 port $NOWHERE#; s#files.example.com#127.0.0.1#"
 says t_name 'ssh: Could not resolve hostname files.example.com: Name or service not known' 's#files.example.com#no-such-host.invalid#'
@@ -245,6 +247,8 @@ says t_refused 'ssh: connect to host files.example.com port 22: Connection timed
 kill "$DEAF"; wait "$DEAF" 2>/dev/null || true; DEAF=""
 says t_password 'the server refuses the login: partner@files.example.com: Permission denied (publickey,password).' "$here"
 says t_folder 'No such file'
+got=$(tried t_other)
+[ "${got#*cannot be read: }" = 'the server refuses the login: partner@127.0.0.1: Permission denied (publickey).' ] && ok "a key that the server does not know is refused" || ko "another key: $got"
 got=$(tried t_phrase)
 matches -F 'Check KEY_PASSWORD too' <<< "$got" && ok "a wrong passphrase is thought of" || ko "a wrong passphrase: $got"
 
@@ -265,6 +269,11 @@ opens partner_out 'the folder can be written' "the key opens the other"
 printf 'id,amount\nA-1,40\n' > "$S/orders.csv"
 cp "$S/orders.csv" "$B/in/orders.csv"
 wait_for 30 there "$B/in/done/orders.csv" && counts vx.partner.file 1 && ok "a file is taken and put away" || ko "the file is not taken: $(tail -3 "$S/rt.log")"
+# put back as it was, it is no new message
+mv "$B/in/done/orders.csv" "$B/in/orders.csv"
+printed 'it is not published twice'
+wait_for 30 logged '"orders.csv" is on the bus already' && wait_for 30 there "$B/in/done/orders.csv" && counts vx.partner.file 1 \
+  && ok "the same file, put back, is no new message" || ko "put back: $(count vx.partner.file) messages, $(tail -3 "$S/rt.log")"
 pub vx.partner.out '{"name": "slip.txt", "body": "é\n"}'
 wait_for 30 there "$T/out/slip.txt" && [ "$(cat "$T/out/slip.txt")" = é ] && ok "a file is written" || ko "the file is not written: $(tail -3 "$S/rt.log")"
 
