@@ -108,9 +108,10 @@ fn look(name: &str, args: &[Expr], constants: &HashMap<&str, &Value>, at: &At) -
         // a number with its unit, or a text with a pattern that says its offset
         ("time", 2) => {
             let number = matches!(written(0), Some(Value::Number(_)));
-            look_at(1, if number { "unit" } else { "pattern" }, &|text| match times::since(text) {
+            let word = matches!(written(1), Some(Value::String(text)) if times::meant_as_unit(text));
+            look_at(1, if number || word { "unit" } else { "pattern" }, &|text| match times::since(text) {
                 Ok(_) => Ok(()),
-                Err(why) if number => Err(why),
+                Err(why) if number || times::meant_as_unit(text) => Err(why),
                 Err(_) => Pattern::new(text)?.reads_instant(false),
             })
         }
@@ -255,7 +256,7 @@ fn time(call: &Call) -> Result<Value, String> {
             ))),
             2 => {
                 let unit = times::since(call.text(1, "unit")?).map_err(|e| call.of(1, "unit", e))?;
-                instant_text(times::since_1970(n.as_f64().unwrap_or(f64::NAN), unit)).map_err(|e| call.of_value(e))
+                instant_text(times::since_1970(n, unit)).map_err(|e| call.of_value(e))
             }
             _ => Err(call.not(0, "a text")),
         },
@@ -264,6 +265,11 @@ fn time(call: &Call) -> Result<Value, String> {
                 return instant_text(times::instant(text)).map_err(|e| call.of_value(e));
             }
             let pattern = call.text(1, "pattern")?;
+            if given == 2 && times::meant_as_unit(pattern) {
+                if let Err(why) = times::since(pattern) {
+                    return Err(call.of(1, "unit", why));
+                }
+            }
             if given == 2 && times::since(pattern).is_ok() {
                 return Err(call.says(format_args!(
                     "{} is a text, not a number of {pattern}: num(…) makes one",

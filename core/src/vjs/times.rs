@@ -1,6 +1,6 @@
 //! Instants, days, zones, patterns and durations: what a flow's functions on
-//! dates compute (ADR-0053). Plain Rust types, no value of the language. There
-//! is no clock here, and nothing of the machine: the zone database is the one
+//! dates compute (ADR-0053). Plain Rust types, no value of the language but its
+//! numbers. There is no clock here, and nothing of the machine: the zone database is the one
 //! built into the program.
 //!
 //! An instant is the milliseconds since 1970-01-01 UTC, in the years 1 to
@@ -13,7 +13,10 @@ use std::sync::OnceLock;
 use jiff::civil::{Date, DateTime, Weekday};
 use jiff::tz::{Offset, TimeZone, TimeZoneDatabase};
 use jiff::{Span, Timestamp};
+use serde_json::Number;
 use vejas_connector::envelope::rfc3339_millis;
+
+use super::written::every_digit;
 
 /// `0001-01-01T00:00:00.000Z`.
 const FIRST: i64 = -62_135_596_800_000;
@@ -114,21 +117,44 @@ pub fn since(unit: &str) -> Result<Since, String> {
     }
 }
 
+/// Whether `text`, which is no unit that `since` takes, is a word for one:
+/// read as a pattern, it would be refused for its letters.
+pub fn meant_as_unit(text: &str) -> bool {
+    const WORDS: [&str; 28] = [
+        "s", "sec", "secs", "second", "seconds", "ms", "msec", "milli", "millis", "millisecond", "milliseconds",
+        "us", "micros", "microsecond", "microseconds", "ns", "nanos", "nanosecond", "nanoseconds", "unix", "epoch",
+        "timestamp", "minute", "minutes", "hour", "hours", "day", "days",
+    ];
+    WORDS.iter().any(|word| text.eq_ignore_ascii_case(word))
+}
+
 /// The instant `n` units after 1970-01-01 UTC. A part of a millisecond is
-/// left out.
-pub fn since_1970(n: f64, unit: Since) -> Result<i64, String> {
-    let millis = match unit {
-        Since::Seconds => n * 1000.0,
-        Since::Milliseconds => n,
+/// left out, toward the past as a fraction of a second is cut in a text. It is
+/// cut on the digits the number is written with: a float times a thousand
+/// would give 1.001 seconds one millisecond less.
+pub fn since_1970(n: &Number, unit: Since) -> Result<i64, String> {
+    let text = every_digit(n);
+    let (negative, text) = match text.strip_prefix('-') {
+        Some(text) => (true, text),
+        None => (false, text.as_str()),
     };
-    // far past the last instant, and a float that an i64 holds
-    if !(-1e18..=1e18).contains(&millis) {
-        return Err(OUTSIDE.into());
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    // the digits of a second that are milliseconds
+    let places = match unit {
+        Since::Seconds => 3,
+        Since::Milliseconds => 0,
+    };
+    let kept = fraction.bytes().chain(std::iter::repeat(b'0')).take(places);
+    let mut millis: i64 = 0;
+    for digit in whole.bytes().chain(kept) {
+        let more = millis.checked_mul(10).and_then(|m| m.checked_add(i64::from(digit - b'0')));
+        millis = more.ok_or(OUTSIDE)?;
     }
-    // toward the past, as a fraction of a second is cut in a text
-    let nearest = millis.round();
-    let whole = if (millis - nearest).abs() < 1e-3 { nearest } else { millis.floor() };
-    within(whole as i64)
+    if negative {
+        let left = fraction.bytes().skip(places).any(|d| d != b'0');
+        millis = -millis - i64::from(left);
+    }
+    within(millis)
 }
 
 /// Whether `text` has the shape of a day, `2026-11-27`.
@@ -412,6 +438,30 @@ impl Pattern {
                 Field::Hour12(_) if !self.has(Field::Half) => {
                     let (short, long) = (field.letters(), field.letters().to_uppercase());
                     return Err(format!("`{short}` is a clock of 12 hours: write `{long}`, or add `a`"));
+                }
+                _ => {}
+            }
+        }
+        // what looks like a clock and is not one
+        let fields: Vec<Field> = self.fields().collect();
+        let is_hour = |at: Option<&Field>| matches!(at, Some(Field::Hour(_) | Field::Hour12(_)));
+        for (i, field) in fields.iter().enumerate() {
+            let before = i.checked_sub(1).and_then(|i| fields.get(i));
+            let letters = field.letters();
+            match field {
+                // right after the hour, or first with the hour right after, as
+                // in the order of a crontab
+                Field::Minute(n) if !is_hour(before) && !(i == 0 && is_hour(fields.get(1))) => {
+                    let month = "M".repeat(usize::from(*n));
+                    return Err(format!("`{letters}` is the minutes: the month is `{month}`"));
+                }
+                Field::Second(n) if !self.has(Field::Minute(1)) => {
+                    let minutes = "m".repeat(usize::from(*n));
+                    return Err(format!("`{letters}` is the seconds: the minutes are `{minutes}`"));
+                }
+                Field::Fraction(n) if !matches!(before, Some(Field::Second(_))) => {
+                    let seconds = "s".repeat(usize::from(*n).min(2));
+                    return Err(format!("`{letters}` is a part of a second: the seconds are `{seconds}`"));
                 }
                 _ => {}
             }

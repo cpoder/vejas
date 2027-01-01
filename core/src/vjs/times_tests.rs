@@ -49,16 +49,32 @@ fn an_instant_is_read_from_rfc_3339_and_written_in_utc() {
 
 #[test]
 fn a_number_since_1970_is_an_instant() {
-    let s = |n, unit| since(unit).and_then(|unit| since_1970(n, unit)).and_then(write_instant);
-    assert_eq!(s(0.0, "seconds").unwrap(), "1970-01-01T00:00:00.000Z");
-    assert_eq!(s(1_795_774_500.0, "seconds").unwrap(), "2026-11-27T10:15:00.000Z");
-    assert_eq!(s(1_795_774_500.123, "seconds").unwrap(), "2026-11-27T10:15:00.123Z");
-    assert_eq!(s(1_795_774_500_123.0, "milliseconds").unwrap(), "2026-11-27T10:15:00.123Z");
-    assert_eq!(s(0.0019, "seconds").unwrap(), "1970-01-01T00:00:00.001Z");
-    assert_eq!(s(-0.0005, "seconds").unwrap(), "1969-12-31T23:59:59.999Z");
-    assert_eq!(s(1e30, "seconds").unwrap_err(), OUTSIDE);
-    assert_eq!(s(f64::from(i32::MAX) * 1e6, "milliseconds").unwrap_err(), OUTSIDE);
-    assert_eq!(s(1.0, "ms").unwrap_err(), "a number is counted in \"seconds\" or \"milliseconds\" since 1970-01-01 UTC");
+    let s = |n: Value, unit| {
+        let Value::Number(n) = n else { panic!("{n} is no number") };
+        since(unit).and_then(|unit| since_1970(&n, unit)).and_then(write_instant)
+    };
+    for (n, unit, want) in [
+        (json!(0.0), "seconds", "1970-01-01T00:00:00.000Z"),
+        (json!(1_795_774_500), "seconds", "2026-11-27T10:15:00.000Z"),
+        (json!(1_795_774_500.123), "seconds", "2026-11-27T10:15:00.123Z"),
+        (json!(1_795_774_500_123.0), "milliseconds", "2026-11-27T10:15:00.123Z"),
+        (json!(0.0019), "seconds", "1970-01-01T00:00:00.001Z"),
+        (json!(-0.0005), "seconds", "1969-12-31T23:59:59.999Z"),
+        (json!(-1.001), "seconds", "1969-12-31T23:59:58.999Z"),
+        (json!(-1), "milliseconds", "1969-12-31T23:59:59.999Z"),
+        (json!(1.001), "seconds", "1970-01-01T00:00:01.001Z"),
+        (json!(1_798_763_911.123999), "seconds", "2027-01-01T00:38:31.123Z"),
+        (json!(1e-300), "seconds", "1970-01-01T00:00:00.000Z"),
+        (json!(-1e-300), "milliseconds", "1969-12-31T23:59:59.999Z"),
+    ] {
+        assert_eq!(s(n.clone(), unit).as_deref(), Ok(want), "{n} {unit}");
+    }
+    for n in [json!(1e30), json!(1e300), json!(-1e300), json!(u64::MAX), json!(i64::MIN)] {
+        for unit in ["seconds", "milliseconds"] {
+            assert_eq!(s(n.clone(), unit).unwrap_err(), OUTSIDE, "{n} {unit}");
+        }
+    }
+    assert_eq!(s(json!(1.0), "ms").unwrap_err(), "a number is counted in \"seconds\" or \"milliseconds\" since 1970-01-01 UTC");
 }
 
 #[test]
@@ -94,12 +110,13 @@ fn each_letter_writes_and_reads() {
         ("hh a", "04 AM"),
         ("H:m", "4:5"),
         ("H:mm", "4:05"),
-        ("H:s", "4:6"),
-        ("ss", "06"),
-        ("S", "7"),
-        ("SS", "78"),
-        ("SSS", "789"),
-        ("SSSSSSSSS", "789000000"),
+        ("H:m:s", "4:5:6"),
+        ("m H d M", "5 4 3 1"),
+        ("HH:mm:ss", "04:05:06"),
+        ("HH:mm:ss.S", "04:05:06.7"),
+        ("HH:mm:ss.SS", "04:05:06.78"),
+        ("HH:mm:ss,SSS", "04:05:06,789"),
+        ("HHmmssSSSSSSSSS", "040506789000000"),
         ("XXX", "Z"),
         ("XX", "Z"),
         ("'T' '' 'o''clock' ,.-/:é", "T ' o'clock ,.-/:é"),
@@ -189,6 +206,33 @@ fn a_pattern_that_would_be_wrong_in_silence_is_refused() {
     assert_eq!(refused("dd H:M"), "`M` is the month: the minutes are `m`");
     assert_eq!(refused("hh:mm"), "`hh` is a clock of 12 hours: write `HH`, or add `a`");
     assert_eq!(refused("h"), "`h` is a clock of 12 hours: write `H`, or add `a`");
+    // a part of a second where the seconds are meant
+    for (pattern, letters, seconds) in [
+        ("HH:mm:SS", "SS", "ss"),
+        ("H:m:S", "S", "s"),
+        ("HH:mm SSS", "SSS", "ss"),
+        ("SSS", "SSS", "ss"),
+    ] {
+        let want = format!("`{letters}` is a part of a second: the seconds are `{seconds}`");
+        assert_eq!(refused(pattern), want, "{pattern}");
+    }
+    for (pattern, letters, minutes) in [("HH:ss", "ss", "mm"), ("H:s", "s", "m"), ("ss", "ss", "mm")] {
+        let want = format!("`{letters}` is the seconds: the minutes are `{minutes}`");
+        assert_eq!(refused(pattern), want, "{pattern}");
+    }
+    // the minutes away from their hour are a month
+    for (pattern, letters, month) in [
+        ("yyyy-mm-dd HH", "mm", "MM"),
+        ("dd/mm HH", "mm", "MM"),
+        ("HH dd mm", "mm", "MM"),
+        ("m d H", "m", "M"),
+    ] {
+        let want = format!("`{letters}` is the minutes: the month is `{month}`");
+        assert_eq!(refused(pattern), want, "{pattern}");
+    }
+    for pattern in ["m H d M", "H:mm", "h'h'mm a", "mm HH", "HH:mm:ss.SSS"] {
+        assert!(Pattern::new(pattern).is_ok(), "{pattern}");
+    }
     let week_year = "`YYYY` is the year of a week, another one around the first of January: write `yyyy`";
     assert_eq!(refused("YYYY-MM-dd"), week_year);
     assert_eq!(refused("YYYY-ww"), week_year);
@@ -222,7 +266,7 @@ fn a_pattern_that_would_be_wrong_in_silence_is_refused() {
     assert!(offset.reads_instant(false).is_ok());
     let local = Pattern::new("yyyy-MM-dd").unwrap();
     assert_eq!(local.reads_instant(false).unwrap_err(), "the pattern holds no offset: say the zone");
-    for (pattern, letters) in [("yyyy-MM-dd HH", "HH"), ("yyyy-MM-dd XXX", "XXX"), ("SSS", "SSS"), ("a", "a")] {
+    for (pattern, letters) in [("yyyy-MM-dd HH", "HH"), ("yyyy-MM-dd XXX", "XXX"), ("mm HH", "mm"), ("a", "a")] {
         let pattern = Pattern::new(pattern).unwrap();
         let want = format!("`{letters}` is of the clock, and a day holds no hour");
         assert_eq!(pattern.reads_day().unwrap_err(), want);

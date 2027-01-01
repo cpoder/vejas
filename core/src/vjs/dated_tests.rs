@@ -261,6 +261,11 @@ fn a_computed_pattern_zone_duration_or_unit_is_looked_at_in_the_run() {
             "time: the unit, a text of 8 characters,: a number is counted in \"seconds\" or \"milliseconds\" since \
              1970-01-01 UTC",
         ),
+        (
+            "time(at, slice(\"microseconds\", 0))",
+            "time: the unit, a text of 12 characters,: a number is counted in \"seconds\" or \"milliseconds\" since \
+             1970-01-01 UTC",
+        ),
         // the pattern writes nothing of the time, whatever the zone
         (
             "format(at, slice(\"0.00\", 0), \"UTC\")",
@@ -294,7 +299,23 @@ fn a_literal_that_is_wrong_does_not_load() {
         ("time(at, \"yyyyMMdd\", \"Paris\")", &paris),
         (
             "time(epoch, \"minutes\")",
-            "time: the pattern \"minutes\": `i` is no part of a pattern (a text that stands for itself goes between \
+            "time: the unit \"minutes\": a number is counted in \"seconds\" or \"milliseconds\" since 1970-01-01 UTC",
+        ),
+        (
+            "time(at, \"ms\")",
+            "time: the unit \"ms\": a number is counted in \"seconds\" or \"milliseconds\" since 1970-01-01 UTC",
+        ),
+        (
+            "time(epoch, \"Epoch\")",
+            "time: the unit \"Epoch\": a number is counted in \"seconds\" or \"milliseconds\" since 1970-01-01 UTC",
+        ),
+        (
+            "format(at, \"HH:mm:SS\", \"UTC\")",
+            "format: the pattern \"HH:mm:SS\": `SS` is a part of a second: the seconds are `ss`",
+        ),
+        (
+            "time(at, \"fortnight\")",
+            "time: the pattern \"fortnight\": `f` is no part of a pattern (a text that stands for itself goes between \
              quotes, as `'T'`)",
         ),
         (

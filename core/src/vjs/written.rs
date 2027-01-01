@@ -27,6 +27,14 @@ fn two_runs(text: &str, first: char, then: char) -> Option<(usize, usize)> {
     tail.chars().all(|c| c == then).then_some((head, tail.len()))
 }
 
+/// Every digit of a number as it is written, with no exponent.
+pub(super) fn every_digit(n: &Number) -> String {
+    match n.as_f64() {
+        Some(f) if n.is_f64() => f.to_string(),
+        _ => n.to_string(),
+    }
+}
+
 impl Digits {
     pub fn new(pattern: &str) -> Result<Digits, String> {
         if pattern.len() > PATTERN_MAX {
@@ -57,11 +65,7 @@ impl Digits {
 
     /// `n` written by the pattern: at most some 500 characters.
     pub fn write(&self, n: &Number) -> String {
-        // every digit of the number, with no exponent
-        let text = match n.as_f64() {
-            Some(f) if n.is_f64() => f.to_string(),
-            _ => n.to_string(),
-        };
+        let text = every_digit(n);
         let (negative, text) = match text.strip_prefix('-') {
             Some(text) => (true, text),
             None => (false, text.as_str()),
