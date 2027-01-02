@@ -519,8 +519,15 @@ fn transactions_that_conflict() {
     let s = db.s.clone();
     db.run("insert into $s.t values (1, 'a'), (2, 'b')");
     let update = |id: u32, v: &str| w(&format!("update {s}.t set v = '{v}' where id = {id}"));
-    let nap = || w("do $$ begin perform pg_sleep(0.3); end $$");
-    let both = [[update(1, "x"), nap(), update(2, "x")], [update(2, "y"), nap(), update(1, "y")]];
+    // each has a row, and goes for the other's once both have one
+    let meet = |id: u32| {
+        let here = "select count(*) from pg_locks where locktype = 'advisory' and granted and classid = key::oid";
+        w(&format!(
+            "do $$ declare key int := hashtext('{s}'); begin perform pg_advisory_xact_lock(key, {id}); \
+             for i in 1..1000 loop exit when ({here}) = 2; perform pg_sleep(0.01); end loop; end $$"
+        ))
+    };
+    let both = [[update(1, "x"), meet(1), update(2, "x")], [update(2, "y"), meet(2), update(1, "y")]];
     let results: Vec<_> = std::thread::scope(|scope| {
         let running: Vec<_> = both.iter().map(|work| {
             let at = db.at.clone();
@@ -543,12 +550,13 @@ fn transactions_that_conflict() {
     let name = format!("{s}_holds");
     let mut holder = open(&db.at, &name);
     std::thread::scope(|scope| {
-        let work = [update(1, "z"), w("do $$ begin perform pg_sleep(1); end $$")];
-        let holding = scope.spawn(move || write(&mut holder, &work).unwrap());
-        asleep(&mut db.c, &name);
+        let work = [update(1, "z"), w("do $$ begin perform pg_sleep(20); end $$")];
+        let holding = scope.spawn(move || write(&mut holder, &work));
+        let pid = asleep(&mut db.c, &name);
         let nowait = r(&format!("select id from {s}.t where id = 1 for update nowait"), 1);
         assert_eq!(code(write(&mut db.c, &[nowait])), ("55P03".into(), Kind::Again, false));
-        holding.join().unwrap();
+        rows(&mut db.c, &format!("select pg_cancel_backend({pid})"));
+        assert_eq!(code(holding.join().unwrap()).0, "57014");
     });
 }
 

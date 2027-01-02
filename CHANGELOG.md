@@ -345,6 +345,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `$JS.API.CONSUMER.DELETE.OBJ_<stream>_DETECT_STATE.*`. Without the first a
   snapshot is read all at once; without the second the consumer of a read goes
   by itself after 30 s. The log says either.
+- `exec-rpc` reads to its end what its program wrote on its own before it asks
+  it for anything, also when that was more than a pipe holds and the machine has
+  much to do.
 
 ## [0.10.0] — 2026-12-27
 

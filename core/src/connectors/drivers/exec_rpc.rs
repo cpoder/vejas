@@ -46,6 +46,13 @@ const DRAIN_MOST: usize = 8 << 20;
 /// wait.
 const SETTLE: Duration = Duration::from_millis(5);
 
+/// The same where it had written enough to fill its output: it may wait to
+/// write the rest, and a machine with much to do gives it its turn late. A
+/// write that does not fit in a pipe's last page goes on the next one, so half
+/// of what a pipe can hold may fill it.
+const SETTLE_FULL: Duration = Duration::from_millis(100);
+const FULL: usize = 32 << 10;
+
 /// What is read of the program's output at a time.
 const CHUNK: usize = 64 << 10;
 
@@ -286,7 +293,10 @@ impl Program {
             }
             match self.fill(wait) {
                 0 => break,
-                n => (bytes, wait) = (bytes + n, SETTLE),
+                n => {
+                    bytes += n;
+                    wait = if bytes < FULL { SETTLE } else { SETTLE_FULL };
+                }
             }
         }
         self.stale = self.cutter.begun();
@@ -620,7 +630,11 @@ impl Driver for ExecRpc {
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::AsRawFd;
     use std::sync::atomic::Ordering;
+
+    use nix::sys::signal::{killpg, Signal};
+    use nix::unistd::Pid;
 
     use super::*;
 
@@ -673,6 +687,34 @@ mod tests {
     }
 
     const ECHO: &str = "while IFS= read -r line; do printf '%s\\n' \"$line\"; done";
+
+    /// Lines of 1,001 bytes, more of them than a read and a pipe hold together.
+    const MUCH: &str = "seq -f %01000g 200";
+
+    /// How many bytes wait to be read there.
+    #[allow(unsafe_code)]
+    fn waiting(out: &impl AsFd) -> usize {
+        let mut bytes: libc::c_int = 0;
+        // SAFETY: FIONREAD writes one c_int, and the descriptor is open for
+        // the length of the call.
+        let said = unsafe { libc::ioctl(out.as_fd().as_raw_fd(), libc::FIONREAD, &raw mut bytes) };
+        assert_eq!(said, 0, "FIONREAD");
+        bytes as usize
+    }
+
+    /// Wait until `bytes` of what the program writes are there, or until it
+    /// has filled its output and waits to write the rest.
+    fn written(program: &Program, bytes: usize) {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let piped = waiting(program.out.as_ref().unwrap());
+            if piped > 60_000 || program.read - program.at + piped >= bytes {
+                return;
+            }
+            assert!(Instant::now() < until, "{piped} bytes written");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
 
     #[test]
     fn a_request_is_one_line_and_what_is_not_json_is_none() {
@@ -741,10 +783,9 @@ mod tests {
     #[test]
     fn what_was_written_before_a_request_answers_none() {
         let ctx = ctx(json!({}));
-        for before in ["seq 200", "seq 20000", "printf '%3000s\\n' x"] {
+        for (before, bytes) in [("seq 200", 692), (MUCH, 200_200), ("printf '%3000s\\n' x", 3001)] {
             let mut program = program(&ctx, &format!("echo ready; {before}; {ECHO}"), 2000);
-            // past what a pipe holds, the program still waits to write the rest
-            thread::sleep(Duration::from_millis(200));
+            written(&program, bytes);
             for n in 0..10 {
                 let request = format!("{{\"n\":{n}}}");
                 assert_eq!(asked(&ctx, &mut program, &request), request, "{before}");
@@ -752,12 +793,33 @@ mod tests {
         }
     }
 
+    /// A program that waited for room in its output writes the rest once it is
+    /// given a turn, and a machine with much to do gives it one late.
+    #[test]
+    fn what_a_program_had_no_room_to_write_answers_none_either() {
+        let ctx = ctx(json!({}));
+        let mut program = program(&ctx, &format!("echo ready; {MUCH}; {ECHO}"), 2000);
+        written(&program, usize::MAX);
+        let group = Pid::from_raw(program.group.child().id() as i32);
+        killpg(group, Signal::SIGSTOP).unwrap();
+        let out = program.out.as_ref().unwrap().as_fd().try_clone_to_owned().unwrap();
+        let turn = thread::spawn(move || {
+            while waiting(&out) > 0 {
+                thread::sleep(Duration::from_millis(1));
+            }
+            thread::sleep(8 * SETTLE);
+            killpg(group, Signal::SIGCONT).unwrap();
+        });
+        assert_eq!(asked(&ctx, &mut program, "{\"n\":1}"), "{\"n\":1}");
+        turn.join().unwrap();
+    }
+
     #[test]
     fn a_line_begun_before_a_request_does_not_answer_it() {
         let ctx = ctx(json!({}));
         let script = "echo ready; printf 'begun '; read -r line; echo ended; printf '%s\\n' \"$line\"";
         let mut program = program(&ctx, script, 2000);
-        thread::sleep(Duration::from_millis(200));
+        written(&program, "begun ".len());
         assert_eq!(asked(&ctx, &mut program, "{}"), "{}");
     }
 
@@ -765,7 +827,7 @@ mod tests {
     fn a_program_that_never_stops_writing_is_not_asked() {
         let ctx = ctx(json!({}));
         let mut program = program(&ctx, "echo ready; exec yes", 2000);
-        thread::sleep(Duration::from_millis(200));
+        written(&program, usize::MAX);
         let began = Instant::now();
         assert_eq!(asked(&ctx, &mut program, "{}"), "Chatty");
         assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
