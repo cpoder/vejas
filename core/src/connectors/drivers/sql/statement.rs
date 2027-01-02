@@ -294,10 +294,23 @@ impl Statement {
 
     /// Whether it may leave something of its own for the rest of its
     /// transaction: a table that it makes, or a value that it sets by the
-    /// function that does. What a function of the database does of that cannot
-    /// be seen here.
+    /// function that does. A statement that calls may too, since its work is
+    /// in a function, which cannot be seen here. One that writes is taken to
+    /// leave nothing by the functions that it calls.
     pub fn leaves(&self) -> bool {
-        words(&self.text).next().is_some_and(|first| first == "create") || self.text.to_ascii_lowercase().contains("set_config")
+        let may = match words(&self.text).next().as_deref() {
+            Some("create" | "select" | "call" | "do" | "values" | "table") => true,
+            Some("with") => !self.writes(),
+            _ => false,
+        };
+        may || self.text.to_ascii_lowercase().contains("set_config")
+    }
+
+    /// Whether `insert`, `update`, `delete` or `merge` stands in it as a word
+    /// of its own.
+    fn writes(&self) -> bool {
+        let mut words = self.text.as_bytes().split(|&c| !in_word(c));
+        words.any(|word| ["insert", "update", "delete", "merge"].iter().any(|write| word.eq_ignore_ascii_case(write.as_bytes())))
     }
 
     /// Read the SQL of a manifest. With `envelope`, a sink's, `{@body}`,

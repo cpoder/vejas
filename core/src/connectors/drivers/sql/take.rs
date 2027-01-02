@@ -90,6 +90,34 @@ pub(super) struct Record {
     since: u64,
 }
 
+/// What a turn has given, as far as it takes to see that its table begins
+/// again: the texts of the rows of its first take, and those of a later one,
+/// which is another one at the second take, at the fourth, at the eighth and so
+/// on. Rows that come again for ever are met so, however many takes their round
+/// has.
+#[derive(Default)]
+pub(super) struct Round {
+    takes: u64,
+    first: HashSet<[u8; 16]>,
+    later: HashSet<[u8; 16]>,
+}
+
+impl Round {
+    /// `take` was committed.
+    pub(super) fn add(&mut self, take: &Record) {
+        self.takes += 1;
+        if self.takes.is_power_of_two() {
+            let kept = if self.takes == 1 { &mut self.first } else { &mut self.later };
+            *kept = take.rows.iter().map(|row| row.digest).collect();
+        }
+    }
+
+    /// Whether `take` has a row that is equal to one of those kept.
+    pub(super) fn has_one_of(&self, take: &Record) -> bool {
+        take.rows.iter().any(|row| self.first.contains(&row.digest) || self.later.contains(&row.digest))
+    }
+}
+
 /// The first 16 bytes of a digest.
 fn half(whole: &[u8]) -> [u8; 16] {
     std::array::from_fn(|at| whole[at])
