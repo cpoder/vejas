@@ -3,8 +3,12 @@
 //! at the units' durable consumers. What came and went while the bus was not
 //! reached is said of the stream. What it sees is on the log, on
 //! `<root>.dlq.events`, in `/metrics` and in the topology.
+//!
+//! The same thread says a folder of this machine that does not answer
+//! ([`connectors::silent`]), before it asks the bus anything.
 
 use super::*;
+use std::collections::BTreeMap;
 use std::sync::MutexGuard;
 use vejas_connector::clock::iso8601_utc;
 use vejas_connector::copies;
@@ -215,6 +219,11 @@ struct Looks {
     /// By consumer, those that are not given what the stream has for them.
     unfed: BTreeMap<String, Unfed>,
     units: BTreeMap<String, Unit>,
+    /// The consumers that the list of this look lacks, as those that elect a
+    /// leader: what was kept of them is kept.
+    missing: HashSet<String>,
+    /// The unit of each consumer, as it was last read.
+    unit_of: BTreeMap<String, String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -225,6 +234,8 @@ enum Event {
     Unseen { from: i64, to: i64, messages: u64 },
     Starved { unit: String, consumer: String, leader: String, since: i64 },
     Fed { unit: String, consumer: String },
+    /// `since` in seconds since 1970.
+    Silent { unit: String, folder: String, since: u64 },
 }
 
 impl Looks {
@@ -285,11 +296,14 @@ impl Looks {
         }
         // a consumer that is gone is no longer waited for
         for (consumer, gone) in was {
-            if gone.starved {
+            if self.missing.contains(&consumer) {
+                self.unfed.insert(consumer, gone);
+            } else if gone.starved {
                 events.push(Event::Fed { unit: gone.unit, consumer });
             }
         }
-        self.nothing_to.retain(|name, _| read.iter().any(|consumer| &consumer.name == name));
+        let missing = &self.missing;
+        self.nothing_to.retain(|name, _| missing.contains(name) || read.iter().any(|consumer| &consumer.name == name));
         events
     }
 
@@ -348,15 +362,23 @@ impl Looks {
             (self.last_seq, self.nothing_to) = (None, BTreeMap::new());
             self.created = stream.created;
         }
-        let before = std::mem::take(&mut self.undelivered);
-        self.units.values_mut().for_each(|unit| (unit.since, unit.messages) = (None, 0));
+        let mut before = std::mem::take(&mut self.undelivered);
+        // a unit that has a consumer missing is not judged by the others alone
+        let blind: std::collections::BTreeSet<String> = self.missing.iter().filter_map(|name| self.unit_of.get(name)).cloned().collect();
+        let missing = &self.missing;
+        self.unit_of.retain(|name, _| missing.contains(name));
+        self.unit_of.extend(read.iter().map(|consumer| (consumer.name.clone(), consumer.unit.clone())));
+        let judged = self.units.iter_mut().filter(|(name, _)| !blind.contains(*name));
+        judged.for_each(|(_, unit)| (unit.since, unit.messages) = (None, 0));
         let mut held: HashSet<&str> = HashSet::new();
         // one loss a look for a unit, whatever says it
         let mut lost: BTreeMap<&str, Loss> = BTreeMap::new();
         for consumer in read {
             let unit = self.units.entry(consumer.unit.clone()).or_default();
-            unit.since = unit.since.into_iter().chain(consumer.since).min();
-            unit.messages = unit.messages.saturating_add(consumer.waiting);
+            if !blind.contains(&consumer.unit) {
+                unit.since = unit.since.into_iter().chain(consumer.since).min();
+                unit.messages = unit.messages.saturating_add(consumer.waiting);
+            }
             if consumer.held {
                 held.insert(&consumer.unit);
             }
@@ -385,6 +407,11 @@ impl Looks {
                 self.undelivered.insert(consumer.name.clone(), waited);
             }
         }
+        for name in &self.missing {
+            if let Some(was) = before.remove(name) {
+                self.undelivered.insert(name.clone(), was);
+            }
+        }
         for (name, loss) in lost {
             let Some(unit) = self.units.get_mut(name) else { continue };
             unit.let_go = Some(loss);
@@ -392,11 +419,25 @@ impl Looks {
             unit.unsaid = Some(unit.unsaid.map_or(loss, |unsaid| unsaid.and(loss)));
             unit.saw = Some(at);
         }
-        self.units.retain(|name, unit| unit.looks_that_saw > 0 || read.iter().any(|c| &c.unit == name));
+        self.units.retain(|name, unit| unit.looks_that_saw > 0 || blind.contains(name) || read.iter().any(|c| &c.unit == name));
         let fed = self.feeds(stream.last_seq, read, at);
         let half = i64::try_from(stream.max_age.as_nanos() / 2).unwrap_or(i64::MAX);
         let mut events = Vec::new();
         for (name, unit) in &mut self.units {
+            // at once, every ten minutes while it goes on, and once it is over
+            let over = unit.saw.is_none_or(|saw| at.saturating_duration_since(saw) >= OVER_AFTER);
+            if over || unit.said.is_none_or(|said| at.saturating_duration_since(said) >= SAY_EVERY) {
+                if let Some(loss) = unit.unsaid.take() {
+                    events.push(Event::LetGo { unit: name.clone(), loss });
+                    unit.said = Some(at);
+                }
+            }
+            if over {
+                unit.said = None;
+            }
+            if blind.contains(name) {
+                continue;
+            }
             let long = unit.since.filter(|&since| half > 0 && now.saturating_sub(since) > half);
             if let Some(since) = long.filter(|_| !unit.long) {
                 events.push(Event::Waiting { unit: name.clone(), since });
@@ -412,17 +453,6 @@ impl Looks {
             if let Some(since) = unit.since.filter(|_| late && grows && !unit.behind && !held.contains(name.as_str())) {
                 events.push(Event::Behind { unit: name.clone(), since, messages: unit.messages });
                 unit.behind = true;
-            }
-            // at once, every ten minutes while it goes on, and once it is over
-            let over = unit.saw.is_none_or(|saw| at.saturating_duration_since(saw) >= OVER_AFTER);
-            if over || unit.said.is_none_or(|said| at.saturating_duration_since(said) >= SAY_EVERY) {
-                if let Some(loss) = unit.unsaid.take() {
-                    events.push(Event::LetGo { unit: name.clone(), loss });
-                    unit.said = Some(at);
-                }
-            }
-            if over {
-                unit.said = None;
             }
         }
         // after what is said of a unit that is behind: a starved one is said of
@@ -560,8 +590,8 @@ fn read(
     due: &Due,
     to_ask: &ToAsk,
     limited: bool,
-) -> Result<(Vec<Consumer>, Asked), String> {
-    let all = js.consumers(stream)?;
+) -> Result<(Vec<Consumer>, Asked, Vec<String>), String> {
+    let bus::ConsumerList { consumers: all, missing } = js.consumers(stream)?;
     let units: Vec<(String, String)> = registry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -649,7 +679,7 @@ fn read(
         let held = health::held(&unit);
         read.push(Consumer { name, unit, given, since, undelivered, made, first_given, pending, number, filters: own, copies, came_after, last, waiting, held, leader, ahead });
     }
-    Ok((read, asks))
+    Ok((read, asks, missing))
 }
 
 /// The key of a starved consumer's trouble, in its unit's health.
@@ -739,6 +769,12 @@ fn say(js: &bus::JetStream, stream: &str, state: &bus::StreamState, event: Event
             said["since"] = iso(since).into();
             ("starved", Some(unit), since)
         }
+        Event::Silent { unit, folder, since } => {
+            // its line was written when the folder was found silent
+            said["since"] = iso8601_utc(since).into();
+            said["folder"] = folder.into();
+            ("silent", Some(unit), i64::try_from(since).unwrap_or(i64::MAX))
+        }
         Event::Fed { unit, consumer } => {
             health::trouble(&unit, &starved_key(&consumer), None);
             eprintln!("[vejas] {unit}: its consumer {consumer} no longer waits for the bus to give it its messages");
@@ -793,10 +829,39 @@ struct Watch {
     looked: Option<u64>,
     pause: Duration,
     behind_after: i64,
+    /// The folders that did not answer at the last look, by unit and path,
+    /// with since when.
+    silent: BTreeMap<(String, String), u64>,
+    /// The events of those that no look with a bus has published yet.
+    owed: Vec<Event>,
 }
 
 impl Watch {
+    /// Say the folders that an operation has waited on for `behind_after`:
+    /// asked of nobody, so that a bus that is away hides none.
+    fn folders(&mut self) {
+        let after = Duration::from_nanos(u64::try_from(self.behind_after).unwrap_or(0));
+        let silent = connectors::silent::silent(after);
+        // before those that are silent are said: a unit has one such trouble
+        for (unit, folder) in self.silent.keys().filter(|of| !silent.contains_key(of)) {
+            health::trouble(unit, "folder", None);
+            eprintln!("[vejas] {unit}: the folder {folder} answers again");
+        }
+        for (of, since) in &silent {
+            let (unit, folder) = of;
+            let text = format!("the folder {folder} has not answered since {}", iso8601_utc(*since));
+            if !self.silent.contains_key(of) {
+                eprintln!("[vejas] {unit}: {text}");
+                self.owed.push(Event::Silent { unit: unit.clone(), folder: folder.clone(), since: *since });
+            }
+            // said again at each look: a run of the unit that starts clears it
+            health::trouble(unit, "folder", Some(&text));
+        }
+        self.silent = silent;
+    }
+
     fn look(&mut self, registry: &Registry) {
+        self.folders();
         let stream = &names::here().stream;
         if self.js.is_none() {
             self.js = bus::connect(&vejas_connector::bus_url!()).ok().map(|bus| bus.jetstream());
@@ -806,6 +871,9 @@ impl Watch {
         let Ok(Some(fill)) = js.stream_fill(stream) else { return };
         let next_for_room = room::look(js, stream, &fill);
         let state = fill.state;
+        for event in std::mem::take(&mut self.owed) {
+            say(js, stream, &state, event);
+        }
         let now = i64::try_from(vejas_connector::span::now_nanos()).unwrap_or(i64::MAX);
         // a stream that refuses at its limit in messages or bytes lets go of
         // nothing by it
@@ -832,7 +900,7 @@ impl Watch {
         // not under the lock while the bus answers
         let due = seen().as_ref().filter(|_| limited).map(|looks| looks.gone_past(&state)).unwrap_or_default();
         let to_ask = seen().as_ref().map(Looks::to_ask).unwrap_or_default();
-        let Ok((consumers, asks)) = read(js, stream, registry, &mut self.asked, &due, &to_ask, limited) else { return };
+        let Ok((consumers, mut asks, missing)) = read(js, stream, registry, &mut self.asked, &due, &to_ask, limited) else { return };
         // read again: past all that waited for what was read
         let after = if limited { js.stream_fill(stream).ok().flatten().map(|fill| fill.state) } else { None };
         if let Some(after) = &after {
@@ -842,12 +910,14 @@ impl Watch {
         if after.is_none() && limited {
             return;
         }
+        asks.extend(missing.iter().filter_map(|name| self.asked.remove_entry(name)));
         self.asked = asks;
         let after = after.as_ref().unwrap_or(&state);
         self.looked = counted.then_some(after.last_seq);
         let mut seen = seen();
         let looks = seen.get_or_insert_with(Looks::default);
         (looks.limited, looks.behind_after) = (limited, self.behind_after);
+        looks.missing = missing.into_iter().collect();
         let events = looks.look(&state, after, &consumers, now, Instant::now());
         // said again at each look: a run of the unit that starts clears it
         for (consumer, unfed) in looks.unfed.iter().filter(|(_, unfed)| unfed.starved) {
@@ -889,7 +959,8 @@ pub(crate) fn watch_what_waits(registry: &Registry) {
     let behind_after = i64::try_from(behind_after).unwrap_or(i64::MAX);
     // the units make the stream as they start: until it is seen, look again soon
     let pause = Duration::from_secs(1);
-    let mut watch = Watch { js: None, asked: Asked::new(), state: None, looked: None, pause, behind_after };
+    let (silent, owed) = Default::default();
+    let mut watch = Watch { js: None, asked: Asked::new(), state: None, looked: None, pause, behind_after, silent, owed };
     while RUNNING.load(Ordering::SeqCst) {
         watch.look(registry);
         let next = Instant::now() + watch.pause;
@@ -1429,6 +1500,25 @@ mod tests {
     }
 
     #[test]
+    fn what_was_kept_of_a_consumer_that_the_list_lacks_is_kept() {
+        let (mut looks, at) = (Looks::default(), Instant::now());
+        let mut waits = idle(8, holds(9));
+        (waits[0].since, waits[0].waiting, waits[0].undelivered) = (Some(9 * S), 4, Some((9, 9 * S)));
+        fed_at(&mut looks, 10, &waits, at, 0);
+        fed_at(&mut looks, 12, &waits, at, 30);
+        assert_eq!(fed_at(&mut looks, 14, &waits, at, 35), [starved(9)]);
+        looks.missing = HashSet::from(["flow_a".to_string()]);
+        assert_eq!(fed_at(&mut looks, 14, &[], at, 40), [], "it is not gone");
+        assert_eq!((looks.units["flow:a"].since, looks.units["flow:a"].messages), (Some(9 * S), 4));
+        assert!(looks.to_ask().starved.contains("flow_a"));
+        assert_eq!(looks.undelivered["flow_a"].seq, 9);
+        looks.missing.clear();
+        assert_eq!(fed_at(&mut looks, 14, &waits, at, 45), [], "starved as before, and not asked again");
+        assert_eq!(fed_at(&mut looks, 14, &[], at, 50), [fed()], "one that is gone");
+        assert!(looks.undelivered.is_empty() && !looks.units.contains_key("flow:a"));
+    }
+
+    #[test]
     fn a_consumer_that_is_not_given_what_the_look_before_saw_is_starved() {
         let (mut looks, at) = (Looks::default(), Instant::now());
         assert_eq!(fed_at(&mut looks, 10, &idle(8, holds(9)), at, 0), [], "the first look: nothing before");
@@ -1573,5 +1663,64 @@ mod tests {
         for (age, held, seconds) in [(0, 2, 1), (0, 150, 15), (0, 900, 30), (100, 900, 10), (604_800, 60, 6)] {
             assert_eq!(every(secs(age), Some(secs(held))), secs(seconds), "age {age}, held {held}");
         }
+    }
+
+    /// A watch that has seen nothing, and says a folder after `behind_after` seconds.
+    fn watch(behind_after: i64) -> Watch {
+        let (asked, silent, owed) = Default::default();
+        Watch { js: None, asked, state: None, looked: None, pause: Duration::from_secs(1), behind_after: behind_after * S, silent, owed }
+    }
+
+    fn health_of(unit: &str) -> (&'static str, Option<String>) {
+        let view = health::view_at(unit, "running", &health::Supervision::default(), None, Instant::now());
+        (view.health, view.last_error)
+    }
+
+    // the tests run with no bus
+    #[test]
+    fn a_folder_that_does_not_answer_is_said_once_without_a_bus_and_over_once_it_answers() {
+        use crate::connectors::silent::tests::Share;
+        let unit = "connector:waiting-silent";
+        let share = Share::new(unit, "/mnt/in");
+        let registry = Registry::default();
+        // a second, which no operation of another test's folder takes
+        let mut watch = watch(1);
+        let owed = |watch: &Watch| watch.owed.iter().filter(|e| matches!(e, Event::Silent { unit: of, .. } if of == unit)).count();
+
+        watch.look(&registry);
+        assert_eq!(health_of(unit), ("ok", None));
+        let asked = share.asked();
+        std::thread::sleep(Duration::from_millis(1100));
+        watch.look(&registry);
+        let (health, why) = health_of(unit);
+        let why = why.expect("said");
+        assert_eq!(health, "failing");
+        assert!(why.starts_with("the folder /mnt/in has not answered since 2") && why.ends_with('Z'), "{why}");
+        assert_eq!(owed(&watch), 1);
+
+        // a run of the unit that starts clears its troubles
+        health::run_starts(unit);
+        assert_eq!(health_of(unit), ("ok", None));
+        watch.look(&registry);
+        assert_eq!(health_of(unit), ("failing", Some(why)));
+        assert_eq!(owed(&watch), 1, "said once");
+
+        share.answers(asked, Ok(()));
+        watch.look(&registry);
+        assert_eq!(health_of(unit), ("ok", None));
+        assert_eq!(owed(&watch), 1, "no event of its end");
+        assert!(watch.silent.keys().all(|(of, _)| of != unit));
+    }
+
+    #[test]
+    fn a_folder_is_not_said_before_it_is_old_enough() {
+        use crate::connectors::silent::tests::Share;
+        let unit = "connector:waiting-young";
+        let share = Share::new(unit, "/mnt/young");
+        let asked = share.asked();
+        let mut watch = watch(3600);
+        watch.look(&Registry::default());
+        assert_eq!(health_of(unit), ("ok", None));
+        share.answers(asked, Ok(()));
     }
 }

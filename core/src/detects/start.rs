@@ -57,6 +57,8 @@ pub(super) struct Restored {
     pub(super) snapshot_stream: Option<i64>,
     /// The store holds no snapshot of the unit at all.
     pub(super) none: bool,
+    /// It reads a stream, and its snapshots stand on none ([`of_no_stream`]).
+    pub(super) no_stream: bool,
     /// The engine holds its state.
     pub(super) restored: bool,
     /// Where a version without state got to, further than the snapshot that
@@ -241,7 +243,8 @@ pub(super) fn restore(
     if !consumes {
         stand = None;
     }
-    Ok(Restored { now, stand, snapshot_stream, none, restored, read_on, lost, timers_clock })
+    let no_stream = now.is_some() && of_no_stream(&heads, unit.place);
+    Ok(Restored { now, stand, snapshot_stream, none, no_stream, restored, read_on, lost, timers_clock })
 }
 
 /// Where a unit with state stands on the bus stream as it is now, and what
@@ -480,9 +483,10 @@ fn place(
     })
 }
 
-/// A unit that has no consumer and no snapshot.
+/// A unit that has no consumer, and no snapshot that stands on a stream: none
+/// at all, or those of a rule of timers alone.
 fn new_on_bus(from: &Restored, theirs: &[UnitConsumer]) -> bool {
-    from.none && from.stand.is_none() && theirs.is_empty()
+    theirs.is_empty() && from.stand.is_none() && (from.none || from.no_stream)
 }
 
 /// Whether a unit that restored nothing and has nothing waiting reads a
@@ -748,16 +752,22 @@ fn said_by_consumer<'a>(
 /// unit reads its durable alone, as it did before units with state
 /// took a lease, and says so: it then deletes no consumer a version
 /// with state left, and where it has no durable yet, it starts
-/// after the furthest snapshot alone.
+/// after the furthest snapshot alone. A list that lacks a consumer of
+/// the unit fails the attempt of both.
 pub(super) fn readers(unit: &Attempt) -> Result<Vec<UnitConsumer>, String> {
     let Attempt { handle, js, stream, place, durable, stateful, .. } = *unit;
-    let theirs = match js.consumers(&stream) {
+    // a renamed unit has its holdings under the durable of its place too
+    let of_place = durable_of(&Kind::Detect, place);
+    let own = |name: &str| is_named_after(name, durable) || is_named_after(name, &of_place);
+    let alive = || RUNNING.load(Ordering::SeqCst) && !handle.stop.load(Ordering::SeqCst);
+    let theirs = match js.consumers_whole(&stream, &own, &alive) {
         Ok(all) => unit_consumers(&all, &handle.spec.name, place, &durable),
-        Err(e) if stateful => {
+        Err(bus::Unlisted::NotWhole(said)) => return Err(said),
+        Err(bus::Unlisted::NoList(e)) if stateful => {
             let subject = format!("$JS.API.CONSUMER.LIST.{stream}");
             return Err(unanswered(&format!("the consumers of {stream} cannot be listed"), &e, &subject));
         }
-        Err(e) => {
+        Err(bus::Unlisted::NoList(e)) => {
             eprintln!(
                 "[vejas] {}: the consumers of {stream} cannot be listed ({e}): it reads its durable {durable} \
                  alone, as before units with state took a lease (to list them takes the permission to \
@@ -805,7 +815,52 @@ fn kept_from(unit: &Attempt, theirs: &[UnitConsumer]) -> Result<Option<u64>, Str
 
 #[cfg(test)]
 mod got_to_tests {
-    use super::{got_to, read_without_state, said_by_consumer, takes_up_a_subject, UnitConsumer};
+    use super::{got_to, new_on_bus, of_no_stream, read_without_state, said_by_consumer, takes_up_a_subject, Restored, UnitConsumer};
+    use crate::connectors::{Head, Position};
+    use crate::detects::position::Stand;
+
+    #[test]
+    fn a_unit_is_new_without_a_consumer_and_a_snapshot_on_a_stream() {
+        let head = |object: &str, text: Option<&str>, created: Option<i64>, seq: u64, gone: bool| Head {
+            object: object.into(),
+            version: "v".into(),
+            text: text.map(str::to_string),
+            at: Position { stream_created: created, era: 0, seq },
+            stored: None,
+            taken_at: 0,
+            told: None,
+            gone,
+        };
+        let timers = || head("detect:r/1-a", Some("t"), None, 0, false);
+        let rows = [
+            ("those of timers alone", vec![timers(), head("detect:r", Some("t"), None, 0, false)], true),
+            ("one of a release that said no program, under a holding", vec![head("detect:r/1-a", None, None, 0, false)], true),
+            ("no snapshot", vec![], false),
+            ("one on a stream", vec![timers(), head("detect:r/2-b", Some("t"), Some(7), 0, false)], false),
+            ("one of a release that named no stream", vec![head("detect:r", None, None, 12, false)], false),
+            ("one of a release that said neither", vec![timers(), head("detect:r", None, None, 0, false)], false),
+            ("one whose bytes are gone", vec![head("detect:r/1-a", Some("t"), None, 0, true)], false),
+        ];
+        for (what, heads, none) in rows {
+            assert_eq!(of_no_stream(&heads, "detect:r"), none, "{what}");
+        }
+        let restored = |none, no_stream, stand| Restored {
+            now: None,
+            stand,
+            snapshot_stream: None,
+            none,
+            no_stream,
+            restored: false,
+            read_on: None,
+            lost: None,
+            timers_clock: None,
+        };
+        assert!(new_on_bus(&restored(true, false, None), &[]));
+        assert!(new_on_bus(&restored(false, true, None), &[]));
+        assert!(!new_on_bus(&restored(false, false, None), &[]), "a snapshot that says no place for another reason");
+        assert!(!new_on_bus(&restored(false, false, Some(Stand::at(0, 3, None))), &[]));
+        assert!(!new_on_bus(&restored(false, true, None), &[consumer(None, &[], 0, false)]));
+    }
 
     #[test]
     fn the_consumer_of_a_renamed_rule_says_its_place_and_its_names() {

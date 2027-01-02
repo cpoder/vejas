@@ -324,6 +324,10 @@ anything else. They carry metadata the runtime wrote itself.
   stream holds a message for it, stored at `since`, and another leader than
   `server` is asked for. Said at once and every five minutes while it lasts,
   with one message id, which makes the copies of several instances one.
+  A folder of the machine that does not answer adds `{transition: "silent", ts,
+  unit, since, folder}`: an operation of the unit on `folder`, its path as the
+  unit's file writes it, began at `since` and has not returned. Said once, and
+  nothing when it returns.
 - `vx.flow.events`: a flow or a sink holds its message while a system is down, and
   goes on (ADR-0040). `{transition, ts, unit, service, subject, stream_seq,
   since, held_secs, probes, status, trace_id}`, `transition` one of `held`,

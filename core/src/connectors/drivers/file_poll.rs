@@ -30,7 +30,7 @@ use crate::connectors::folder::{
     NAME_MAX, OWN,
 };
 use crate::connectors::schedule::{self, publish_waiting, Beat, First, Missed, Schedule, Through};
-use crate::connectors::{sftp, Config, Ctx, Driver};
+use crate::connectors::{sftp, silent, Config, Ctx, Driver};
 
 /// The folder that `AFTER = "delete"` does not move to.
 const DELETE: &str = "delete";
@@ -309,8 +309,8 @@ struct Settings {
 }
 
 impl Settings {
-    fn of(config: &Config, running: &Arc<AtomicBool>, own: String) -> Result<Settings, String> {
-        let (folder, path) = folder::of(config, running)?;
+    fn of(config: &Config, running: &Arc<AtomicBool>, unit: &str, own: String) -> Result<Settings, String> {
+        let (folder, path) = folder::of(config, running, unit)?;
         let (after, failed) = folders(&config.need("AFTER")?, &config.need("FAILED")?)?;
         let (ready, settle) = whole_when(config)?;
         let pattern = pattern_of(config)?;
@@ -855,7 +855,7 @@ impl<'a> Poll<'a> {
         Ok(Poll {
             ctx,
             js: ctx.jetstream()?,
-            settings: Settings::of(&ctx.config, &ctx.running, folder::own(ctx))?,
+            settings: Settings::of(&ctx.config, &ctx.running, &ctx.name, folder::own(ctx))?,
             subject: ctx.subject(&ctx.config.need("SUBJECT")?)?,
             kept: None,
             key: format!("file.{}", key_token(&ctx.place)),
@@ -1262,6 +1262,21 @@ fn files_left(names: &[String]) -> String {
     format!("{} {files} {wait}: {}{more}", names.len(), names[..names.len().min(3)].join(", "))
 }
 
+impl Settings {
+    /// What the test of the connector says of the folder.
+    fn tested(&self) -> Result<String, String> {
+        let (files, _) = self.listed()?;
+        let first: Vec<String> = files.iter().take(3).map(|found| format!("{:?}", found.file.name)).collect();
+        let mut said = format!("{} files of the folder match {:?}", files.len(), self.pattern);
+        if !first.is_empty() {
+            said = format!("{said}: {}", first.join(", "));
+        }
+        writable(self.folder.as_ref())?;
+        self.cannot_move().map_err(|e| e.to_string())?;
+        Ok(format!("{said} · the folder can be written"))
+    }
+}
+
 impl Driver for FilePoll {
     fn kind(&self) -> &'static str {
         "source:poll"
@@ -1274,16 +1289,12 @@ impl Driver for FilePoll {
     }
     fn probe(&self, ctx: &Ctx) -> Result<String, String> {
         sftp::compared(&ctx.config)?;
-        let settings = Settings::of(&ctx.config, &ctx.running, folder::own(ctx))?;
-        let (files, _) = settings.listed()?;
-        let first: Vec<String> = files.iter().take(3).map(|found| format!("{:?}", found.file.name)).collect();
-        let mut said = format!("{} files of the folder match {:?}", files.len(), settings.pattern);
-        if !first.is_empty() {
-            said = format!("{said}: {}", first.join(", "));
+        let settings = Settings::of(&ctx.config, &ctx.running, &ctx.name, folder::own(ctx))?;
+        if !folder::of_this_machine(&ctx.config) {
+            return settings.tested();
         }
-        writable(settings.folder.as_ref())?;
-        settings.cannot_move().map_err(|e| e.to_string())?;
-        Ok(format!("{said} · the folder can be written"))
+        let path = settings.path.clone();
+        silent::answered(&ctx.name, &path, silent::TEST_BOUND, move || settings.tested())
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let beat = schedule::beat(ctx, 60, Missed::Once)?;
@@ -1372,7 +1383,7 @@ pub(super) mod tests {
     const OURS: &str = ".vejas-0123abcd-";
 
     fn checked(folder: &Temp, more: Value) -> Result<Settings, String> {
-        Settings::of(&config("file-poll", folder, more), &runs(), OURS.into())
+        Settings::of(&config("file-poll", folder, more), &runs(), "connector:files", OURS.into())
     }
 
     fn settings(folder: &Temp, more: Value) -> Settings {

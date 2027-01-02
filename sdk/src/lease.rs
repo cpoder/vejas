@@ -101,6 +101,11 @@ fn bucket_name() -> &'static str {
 /// retry, which ADR-0020 keeps at one second, without a knob.
 const RETRY: Duration = Duration::from_secs(1);
 
+/// How often a unit that runs without its lease asks again for a bucket that
+/// its user of the bus has no right to: each try is a line of the log, and the
+/// server's permissions seldom change.
+const ASKS_A_REFUSED_ONE_AGAIN: Duration = Duration::from_secs(3600);
+
 /// How soon the thread of a unit notices that it has to stop.
 const TICK: Duration = Duration::from_millis(200);
 
@@ -219,7 +224,7 @@ pub fn unit_key(unit: &str) -> String {
 pub struct Bucket {
     kv: bus::Kv,
     ttl: Duration,
-    /// What it was opened on, to tell whether it is gone ([`Bucket::gone`]).
+    /// What it was opened on, to tell whether it is gone ([`Bucket::there`]).
     js: bus::JetStream,
     /// When its stream was made, None when the bus did not say: another time
     /// is another bucket ([`Lease::made`]).
@@ -271,13 +276,13 @@ impl Bucket {
         Ok(Bucket { kv, ttl: age, js: js.clone(), made })
     }
 
-    /// The bucket is gone: the server has no stream of it, deleted since it
-    /// was opened. A write to it then reaches no stream, and a key no
-    /// instance holds is taken by none until the bucket is made again. False
-    /// when the server cannot say.
-    fn gone(&self) -> bool {
+    /// Whether the server has the bucket's stream; None when it cannot say.
+    /// Without it the bucket is gone, deleted since it was opened: a write to
+    /// it reaches no stream, and a key no instance holds is taken by none
+    /// until the bucket is made again.
+    fn there(&self) -> Option<bool> {
         let name = bucket_name();
-        matches!(self.js.stream_state_if_any(&format!("KV_{name}")), Ok(None))
+        self.js.stream_state_if_any(&format!("KV_{name}")).ok().map(|state| state.is_some())
     }
 }
 
@@ -315,15 +320,48 @@ pub enum Singleton {
 /// while the bucket cannot be opened, this stands by and tries again every
 /// second. None if `alive` goes false first (asked to stop while standing
 /// by). `who` is the name the log lines start with (`vejas`, `vejas-mq`).
-pub fn stand_by(js: &bus::JetStream, key: &str, who: &str, alive: impl Fn() -> bool) -> Option<Singleton> {
-    stand_by_as(js, key, None, who, instance_id(), clustered(), alive)
+///
+/// `hear` is told why while the bus does not let this instance take the
+/// lease for another reason than a holder, once that has lasted a TTL, and
+/// None once it is over.
+pub fn stand_by(
+    js: &bus::JetStream,
+    key: &str,
+    who: &str,
+    alive: impl Fn() -> bool,
+    hear: impl Fn(Option<&str>),
+) -> Option<Singleton> {
+    stand_by_as(js, key, None, who, instance_id(), clustered(), alive, &hear, UNLEASED)
 }
+
+/// [`stand_by`] for a caller that stands by for the lease again ([`again`])
+/// when it is told to run unleased: the log says so.
+pub fn stand_by_source(
+    js: &bus::JetStream,
+    key: &str,
+    who: &str,
+    alive: impl Fn() -> bool,
+    hear: impl Fn(Option<&str>),
+) -> Option<Singleton> {
+    let then = "running without it, and taking it once the bus answers";
+    stand_by_as(js, key, None, who, instance_id(), clustered(), alive, &hear, then)
+}
+
+/// What the log says of a unit that runs with no lease and takes none later.
+const UNLEASED: &str = "running unleased";
 
 /// [`stand_by`], once no instance holds `former`, the key the same work was
 /// under before: a holder of it is an older release at that work, and two
 /// would run it.
-pub fn stand_by_after(js: &bus::JetStream, key: &str, former: &str, who: &str, alive: impl Fn() -> bool) -> Option<Singleton> {
-    stand_by_as(js, key, Some(former), who, instance_id(), clustered(), alive)
+pub fn stand_by_after(
+    js: &bus::JetStream,
+    key: &str,
+    former: &str,
+    who: &str,
+    alive: impl Fn() -> bool,
+    hear: impl Fn(Option<&str>),
+) -> Option<Singleton> {
+    stand_by_as(js, key, Some(former), who, instance_id(), clustered(), alive, &hear, UNLEASED)
 }
 
 fn stand_by_as(
@@ -334,16 +372,45 @@ fn stand_by_as(
     id: &str,
     clustered: bool,
     alive: impl Fn() -> bool,
+    hear: &dyn Fn(Option<&str>),
+    then: &str,
 ) -> Option<Singleton> {
     let mut said = false;
+    // since when the former key cannot be read, and whether that was said
+    let (mut unread, mut told) = (None::<Instant>, false);
     loop {
-        let bucket = open_for(js, key, who, clustered, &alive)?;
+        let bucket = open_for(js, key, who, clustered, &alive, then)?;
         let bucket = match bucket {
             Some(bucket) => bucket,
             None => return Some(Singleton::Unleased),
         };
         if let Some(old) = former {
-            match bucket.kv.get(old) {
+            let read = bucket.kv.get(old);
+            match &read {
+                Err(e) => {
+                    let since = *unread.get_or_insert_with(Instant::now);
+                    if !told && since.elapsed() >= bucket.ttl {
+                        // with the bus away, that is what is said
+                        if bucket.there() == Some(true) {
+                            told = true;
+                            let why = format!(
+                                "lease {key}: the bus does not give {old}, the key of an older release ({e}): this one cannot take the lease while this lasts"
+                            );
+                            eprintln!("[{who}] {why}, and it tries again every second");
+                            hear(Some(&why));
+                        } else {
+                            unread = None;
+                        }
+                    }
+                }
+                Ok(_) => {
+                    unread = None;
+                    if std::mem::take(&mut told) {
+                        hear(None);
+                    }
+                }
+            }
+            match read {
                 Ok(None) => former = None,
                 held => {
                     if let (Ok(Some(holder)), false) = (held, said) {
@@ -364,7 +431,7 @@ fn stand_by_as(
                 }
             }
         }
-        match take_as(&bucket, key, who, id, &alive) {
+        match take_as(&bucket, key, who, id, &alive, hear) {
             Acquired::Held(lease) => return Some(Singleton::Leased(lease)),
             Acquired::Stopped => return None,
             // made again as it opens
@@ -380,7 +447,8 @@ fn stand_by_as(
 /// revision of the key moved twice between looks: a take of our own, seen
 /// before it is known here, moves it once. `alive` is asked after each answer of the bus, before
 /// anything is written. The lease says of a later loss that its unit runs on
-/// ([`Lease::goes_on`]).
+/// ([`Lease::goes_on`]). A bucket that the server refuses to this user is asked
+/// for again once an hour.
 pub fn again(js: &bus::JetStream, key: &str, who: &str, alive: impl Fn() -> bool) -> Option<Lease> {
     again_as(js, key, who, instance_id(), alive)
 }
@@ -389,8 +457,11 @@ fn again_as(js: &bus::JetStream, key: &str, who: &str, id: &str, alive: impl Fn(
     // the key as last seen under our id: its revision, and how often it moved
     let own = Cell::new(None::<(u64, u8)>);
     while alive() {
+        let asked = Instant::now();
+        let opened = Bucket::open(js, who);
+        let refused = opened.is_err() && js.refuses_to_open(bucket_name(), asked);
         // one whose time the bus did not say is opened again
-        if let Some(bucket) = Bucket::open(js, who).ok().filter(|bucket| bucket.made.is_some()) {
+        if let Some(bucket) = opened.ok().filter(|bucket| bucket.made.is_some()) {
             let looked = Cell::new(None::<Instant>);
             let another = Cell::new(false);
             // whether this instance still stands by for the key
@@ -422,7 +493,7 @@ fn again_as(js: &bus::JetStream, key: &str, who: &str, id: &str, alive: impl Fn(
             };
             // looked at before the first write
             if waits() {
-                if let Acquired::Held(lease) = take_as(&bucket, key, who, id, &waits) {
+                if let Acquired::Held(lease) = take_as(&bucket, key, who, id, &waits, &|_| {}) {
                     lease.goes_on();
                     return Some(lease);
                 }
@@ -431,7 +502,10 @@ fn again_as(js: &bus::JetStream, key: &str, who: &str, id: &str, alive: impl Fn(
                 return None;
             }
         }
-        thread::sleep(RETRY);
+        let again = Instant::now() + if refused { ASKS_A_REFUSED_ONE_AGAIN } else { RETRY };
+        while alive() && Instant::now() < again {
+            thread::sleep(TICK);
+        }
     }
     None
 }
@@ -439,7 +513,14 @@ fn again_as(js: &bus::JetStream, key: &str, who: &str, id: &str, alive: impl Fn(
 /// Open the bucket for the singleton `key`: Some(None) when there is none
 /// and no cluster is declared, so that the singleton runs unleased; None if
 /// `alive` goes false first.
-fn open_for(js: &bus::JetStream, key: &str, who: &str, clustered: bool, alive: impl Fn() -> bool) -> Option<Option<Bucket>> {
+fn open_for(
+    js: &bus::JetStream,
+    key: &str,
+    who: &str,
+    clustered: bool,
+    alive: impl Fn() -> bool,
+    then: &str,
+) -> Option<Option<Bucket>> {
     let name = bucket_name();
     // from the first try: on a frozen server that one alone takes 20 s
     let first_try = Instant::now();
@@ -467,7 +548,7 @@ fn open_for(js: &bus::JetStream, key: &str, who: &str, clustered: bool, alive: i
             }
             Err(e) => {
                 eprintln!(
-                    "[{who}] no JetStream KV for the lease {key} ({e}): running unleased (single instance; VEJAS_CLUSTER is not set)"
+                    "[{who}] no JetStream KV for the lease {key} ({e}): {then} (single instance; VEJAS_CLUSTER is not set)"
                 );
                 return Some(None);
             }
@@ -487,7 +568,7 @@ enum Acquired {
     Held(Lease),
     /// `alive` went false first.
     Stopped,
-    /// The bucket is gone ([`Bucket::gone`]): the caller opens it again,
+    /// The bucket is gone ([`Bucket::there`]): the caller opens it again,
     /// which makes it again.
     Gone,
 }
@@ -495,11 +576,22 @@ enum Acquired {
 /// Block until this instance holds `key`, the lease of a unit of one part.
 /// A take that fails for another reason than a holder, while the bucket is
 /// gone, ends the wait ([`Acquired::Gone`]): deleted while no instance held
-/// the key, it is made again by none of them otherwise.
-fn take_as(bucket: &Bucket, key: &str, who: &str, id: &str, alive: impl Fn() -> bool) -> Acquired {
+/// the key, it is made again by none of them otherwise. Takes that fail so
+/// for a TTL while the bucket is there are said, once, on the log and to
+/// `hear`, which is told None once a take is stored or a holder is seen.
+fn take_as(
+    bucket: &Bucket,
+    key: &str,
+    who: &str,
+    id: &str,
+    alive: impl Fn() -> bool,
+    hear: &dyn Fn(Option<&str>),
+) -> Acquired {
     let name = bucket_name();
     let share = Share::start(bucket, Keys::One(key.to_string()), who, id);
     let mut looked = Instant::now().checked_sub(RETRY).unwrap_or_else(Instant::now);
+    // the log and `hear` have it that the bus does not write the key
+    let mut said = false;
     loop {
         if !alive() {
             return Acquired::Stopped; // dropped: what its thread took meanwhile is released
@@ -509,16 +601,42 @@ fn take_as(bucket: &Bucket, key: &str, who: &str, id: &str, alive: impl Fn() -> 
         let took = share.inner.state().held.values().next().map(|part| part.took);
         if lost || took.is_some() {
             let holding = format!("{}-{:016x}", took.unwrap_or(0), crate::trace::seed());
+            if said {
+                hear(None);
+            }
             return Acquired::Held(Lease { share, holding, made: bucket.made });
         }
         if looked.elapsed() >= RETRY && share.inner.refused.swap(false, Ordering::SeqCst) {
             looked = Instant::now();
-            if bucket.gone() {
-                eprintln!(
-                    "[{who}] lease {key}: the bucket {name} is gone, so no instance can take the lease: it is made again"
-                );
-                return Acquired::Gone;
+            match bucket.there() {
+                Some(false) => {
+                    eprintln!(
+                        "[{who}] lease {key}: the bucket {name} is gone, so no instance can take the lease: it is made again"
+                    );
+                    if said {
+                        hear(None);
+                    }
+                    return Acquired::Gone;
+                }
+                Some(true) if !said => {
+                    let refused = share.inner.state().untaken.clone();
+                    if let Some((_, error)) = refused.filter(|(since, _)| since.elapsed() >= bucket.ttl) {
+                        said = true;
+                        let why = format!(
+                            "lease {key}: the bus does not write it ({error}): no instance can take it while this lasts"
+                        );
+                        eprintln!("[{who}] {why}, and this one tries again every second");
+                        hear(Some(&why));
+                    }
+                }
+                Some(true) => {}
+                // with the bus away, that is what is said
+                None => share.inner.state().untaken = None,
             }
+        } else if said && share.inner.state().refused_at.contains_key(&0) {
+            said = false;
+            eprintln!("[{who}] lease {key}: it is written again: another instance holds it");
+            hear(None);
         }
         thread::sleep(TICK);
     }
@@ -527,7 +645,7 @@ fn take_as(bucket: &Bucket, key: &str, who: &str, id: &str, alive: impl Fn() -> 
 /// [`take_as`], for the tests: the lease, or None.
 #[cfg(test)]
 fn acquire_as(bucket: &Bucket, key: &str, who: &str, id: &str, alive: impl Fn() -> bool) -> Option<Lease> {
-    match take_as(bucket, key, who, id, alive) {
+    match take_as(bucket, key, who, id, alive, &|_| {}) {
         Acquired::Held(lease) => Some(lease),
         Acquired::Stopped | Acquired::Gone => None,
     }
@@ -567,9 +685,11 @@ impl Lease {
 
     /// True once the lease is lost: another instance holds it, or it aged
     /// out while this one stalled. The unit stops, and stands by again with
-    /// [`stand_by`].
+    /// [`stand_by`]. It looks at the date of the last renewal itself, so that
+    /// the answer does not hang on the lease's thread, which a log that takes
+    /// no line can hold.
     pub fn lost(&self) -> bool {
-        self.share.inner.lost.load(Ordering::SeqCst)
+        self.share.inner.is_lost()
     }
 
     /// Its unit runs on when the lease is lost, and stands by for it again
@@ -595,7 +715,7 @@ impl Lease {
     /// after it.
     pub fn watcher(&self) -> impl Fn() -> bool + Send + 'static {
         let inner = self.share.inner.clone();
-        move || inner.lost.load(Ordering::SeqCst) && !inner.stop.load(Ordering::SeqCst)
+        move || !inner.stop.load(Ordering::SeqCst) && inner.is_lost()
     }
 }
 
@@ -716,7 +836,10 @@ impl Share {
     /// What the owner runs: the parts held and not given up. The owner asks
     /// it often, and stops and releases what leaves it: a part given up stays
     /// renewed for a TTL, time for its owner to commit, and then ages out.
+    /// A part past its deadline is not among them, whether or not the thread
+    /// has seen it.
     pub fn running(&self) -> Vec<Held> {
+        self.inner.look();
         self.inner
             .state()
             .held
@@ -749,10 +872,7 @@ impl Share {
         loop {
             // Past its deadline, after a stall, a part is lost before any
             // write: another instance may hold its key now (`Inner::renewed`).
-            let overdue = inner.overdue(Instant::now());
-            if !overdue.is_empty() {
-                inner.state().unsaid.extend(overdue);
-            }
+            inner.look();
             let (state, revision) = inner.claim(inner.state(), held);
             drop(state);
             let Some(revision) = revision else { return false };
@@ -1000,8 +1120,14 @@ struct State {
     /// By part, the revision its key held when a take was refused, and since
     /// when this instance has seen that one.
     refused_at: BTreeMap<u32, (u64, Instant)>,
-    /// Parts a fence found lost, for the thread to say.
+    /// Parts that a fence or a look found lost, for the thread to say.
     unsaid: Vec<Lost>,
+    /// The lines of renewals that came back late: no line is written while
+    /// this state is locked, since a log that takes none would hold the lock.
+    late: Vec<String>,
+    /// Since when every take failed for another reason than a holder, and
+    /// the last error.
+    untaken: Option<(Instant, String)>,
     /// The member key was written.
     member: bool,
     /// When the last write of it that the bus took was sent.
@@ -1044,7 +1170,7 @@ struct Inner {
     refused: AtomicBool,
     #[cfg(test)]
     paused: AtomicBool,
-    /// Tests: the lines that said a lease was lost, or taken over.
+    /// Tests: the lines that said a lease was lost, taken over or renewed late.
     #[cfg(test)]
     said: Mutex<Vec<String>>,
 }
@@ -1390,6 +1516,7 @@ impl Inner {
         let (mut acquired, mut late, mut slow) = (Vec::new(), Vec::new(), Vec::new());
         let mut lost = std::mem::take(&mut self.state().unsaid);
         if back.is_empty() {
+            self.say_late();
             return lost;
         }
         {
@@ -1426,6 +1553,7 @@ impl Inner {
                     }
                     (Write::Take(index, above, stood), Ok(revision)) => {
                         state.refused_at.remove(&index);
+                        state.untaken = None;
                         state.held.insert(
                             index,
                             Part {
@@ -1446,6 +1574,7 @@ impl Inner {
                     (Write::Take(index, ..), Err(e)) => match last_sequence(&e) {
                         // the key is there: since when at this revision
                         Some(revision) => {
+                            state.untaken = None;
                             let seen = state.refused_at.entry(index).or_insert((revision, Instant::now()));
                             if seen.0 != revision {
                                 *seen = (revision, Instant::now());
@@ -1454,6 +1583,8 @@ impl Inner {
                         // a bucket made again counts its revisions anew
                         None => {
                             state.refused_at.remove(&index);
+                            let since = state.untaken.take().map_or_else(Instant::now, |(since, _)| since);
+                            state.untaken = Some((since, e));
                             self.refused.store(true, Ordering::SeqCst);
                         }
                     },
@@ -1461,6 +1592,7 @@ impl Inner {
             }
         }
         self.idle.notify_all();
+        self.say_late();
         for (key, above, stood) in acquired {
             if let Some(stood) = stood {
                 let line = format!(
@@ -1494,25 +1626,50 @@ impl Inner {
         lost
     }
 
+    /// Write the lines of the late renewals, once the state is free.
+    fn say_late(&self) {
+        let lines = std::mem::take(&mut self.state().late);
+        for line in lines {
+            eprintln!("{line}");
+            #[cfg(test)]
+            self.said.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(line);
+        }
+    }
+
+    /// Whether a unit of one part lost its lease, as of now.
+    fn is_lost(&self) -> bool {
+        self.look();
+        self.lost.load(Ordering::SeqCst)
+    }
+
+    /// Count lost what is past its deadline now, for whoever asks: a lock and
+    /// a comparison. The thread says it.
+    fn look(&self) {
+        let mut state = self.state();
+        let overdue = self.overdue_in(&mut state, Instant::now());
+        state.unsaid.extend(overdue);
+    }
+
     /// The parts whose last renewal that came back is older than the
     /// deadline: lost, whatever is still on the bus for them. A write that
     /// renews one late comes back to a part not held, and its key is deleted.
     fn overdue(&self, now: Instant) -> Vec<Lost> {
+        self.overdue_in(&mut self.state(), now)
+    }
+
+    fn overdue_in(&self, state: &mut State, now: Instant) -> Vec<Lost> {
         let deadline = self.deadline();
         let mut lost = Vec::new();
-        {
-            let mut state = self.state();
-            let late: Vec<u32> = state
-                .held
-                .iter()
-                .filter(|(_, part)| now.duration_since(part.renewed) >= deadline)
-                .map(|(&index, _)| index)
-                .collect();
-            for index in late {
-                if let Some(part) = state.held.remove(&index) {
-                    let error = part.failed.map(|(_, error)| error);
-                    lost.push(Lost { index, after: now.duration_since(part.renewed), error });
-                }
+        let late: Vec<u32> = state
+            .held
+            .iter()
+            .filter(|(_, part)| now.duration_since(part.renewed) >= deadline)
+            .map(|(&index, _)| index)
+            .collect();
+        for index in late {
+            if let Some(part) = state.held.remove(&index) {
+                let error = part.failed.map(|(_, error)| error);
+                lost.push(Lost { index, after: now.duration_since(part.renewed), error });
             }
         }
         if !lost.is_empty() {
@@ -1596,13 +1753,13 @@ impl Inner {
                 // the longest the key may have gone unwritten
                 let gap = last.elapsed();
                 if gap > self.ttl / 2 {
-                    eprintln!(
+                    state.late.push(format!(
                         "[{}] lease renewed late: {}: the renewal came back {:.1} s after the one before it went out, with a TTL of {:.0} s",
                         self.who,
                         self.keys.part(index),
                         gap.as_secs_f64(),
                         self.ttl.as_secs_f64()
-                    );
+                    ));
                 }
                 Renewed::Held
             }
@@ -2389,11 +2546,11 @@ mod tests {
         let old = acquire_as(&bucket, &former, "test", "old", || true).expect("the older one holds it");
         let js = bus::connect(&server.url()).unwrap().jetstream();
         let until = Instant::now() + Duration::from_millis(2500);
-        let new = stand_by_as(&js, &key, Some(&former), "test", "new", true, || Instant::now() < until);
+        let new = stand_by_as(&js, &key, Some(&former), "test", "new", true, || Instant::now() < until, &|_| {}, UNLEASED);
         assert!(new.is_none() && holder(&bucket, &key).is_none(), "the new one took nothing");
         drop(old);
         let until = Instant::now() + Duration::from_secs(10);
-        let new = stand_by_as(&js, &key, Some(&former), "test", "new", true, || Instant::now() < until);
+        let new = stand_by_as(&js, &key, Some(&former), "test", "new", true, || Instant::now() < until, &|_| {}, UNLEASED);
         assert!(matches!(new, Some(Singleton::Leased(_))), "the new one holds its own key");
         assert_eq!(holder(&bucket, &key).as_deref(), Some("new"));
         assert!(holder(&bucket, &former).is_none(), "the former key is not taken again");
@@ -2416,6 +2573,186 @@ mod tests {
         assert!(!a.fence(), "past its deadline: lost");
         assert!(a.lost());
         a.share.pause(false);
+    }
+
+    /// A holder whose thread stands, as one that waits on a log that nobody
+    /// reads, counts its lease lost all the same once its deadline is past:
+    /// whoever asks reads the date of the last renewal.
+    #[test]
+    #[ignore]
+    fn a_holder_whose_thread_stands_loses_its_lease_at_its_deadline() {
+        let server = Server::start();
+        let bucket = bucket(&server, 2);
+        let asked = acquire_as(&bucket, "unit_p", "test", "A", || true).expect("A holds it");
+        let watched = acquire_as(&bucket, "unit_q", "test", "A", || true).expect("A holds it");
+        let watcher = watched.watcher();
+        let share = Share::join_as(&bucket, "topic", "test", "A");
+        share.set_parts(1);
+        until("the part is taken", Duration::from_secs(10), || !share.running().is_empty());
+        let held = share.running()[0];
+        for share in [&asked.share, &watched.share, &share] {
+            share.pause(true);
+        }
+        // past the deadline (1.6 s), within the TTL (2 s)
+        thread::sleep(Duration::from_millis(1800));
+        assert!(asked.lost(), "the holder that asks");
+        assert!(watcher(), "the watcher");
+        assert!(share.running().is_empty(), "the part is run no more");
+        assert!(!share.renew(held), "the owner that commits is refused");
+    }
+
+    /// A renewal that comes back late is said once the lease's state is free:
+    /// a log that takes no line holds nobody who asks about the lease.
+    #[test]
+    #[ignore]
+    fn no_line_is_written_while_the_leases_state_is_held() {
+        let server = Server::start();
+        let bucket = bucket(&server, 10);
+        let a = acquire_as(&bucket, "unit_w", "test", "A", || true).expect("A holds it");
+        a.share.pause(true);
+        thread::sleep(Duration::from_millis(300));
+        // the write before this one went out more than half a TTL ago
+        a.share.inner.state().held.get_mut(&0).expect("held").renewed -= Duration::from_secs(6);
+        thread::scope(|scope| {
+            // a log that takes no line, let go as soon as the answer is there:
+            // the other tests of this process write on it too
+            let log = crate::said::taking_no_line();
+            let fence = scope.spawn(|| a.fence());
+            let free = (0..100).any(|_| {
+                thread::sleep(Duration::from_millis(10));
+                fence.is_finished() && a.share.inner.state.try_lock().is_ok()
+            });
+            drop(log);
+            assert!(free, "the fence waits for the log, or the state is held while a line waits to be written");
+            assert!(fence.join().expect("the fence"), "the lease holds");
+        });
+        until("the late renewal is said", Duration::from_secs(2), || {
+            a.share.inner.said.lock().unwrap().iter().any(|line| line.contains("lease renewed late"))
+        });
+    }
+
+    /// The bucket's stream with `max_bytes` as its limit.
+    fn limit(url: &str, max_bytes: i64) {
+        let bus = bus::connect_own(url).unwrap();
+        let stream = format!("KV_{}", bucket_name());
+        let ask = |subject: String, body: String| {
+            let answer = bus.request(&subject, body, Duration::from_secs(5)).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&answer.data).unwrap()
+        };
+        let mut config = ask(format!("$JS.API.STREAM.INFO.{stream}"), String::new())["config"].take();
+        config["max_bytes"] = max_bytes.into();
+        let updated = ask(format!("$JS.API.STREAM.UPDATE.{stream}"), config.to_string());
+        assert!(updated.get("error").is_none(), "{updated}");
+    }
+
+    /// A stand-by for `key`, and what it says to its `hear`.
+    fn heard(url: &str, key: &'static str, former: Option<&'static str>) -> (mpsc::Receiver<Option<String>>, Arc<AtomicBool>) {
+        let (tell, told) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let js = bus::connect(url).unwrap().jetstream();
+        thread::spawn(move || {
+            let alive = || !stopped.load(Ordering::SeqCst);
+            let hear = |why: Option<&str>| {
+                let _ = tell.send(why.map(str::to_string));
+            };
+            // held until the test is over
+            let held = stand_by_as(&js, key, former, "test", "B", true, alive, &hear, UNLEASED);
+            while alive() {
+                thread::sleep(TICK);
+            }
+            drop(held);
+        });
+        (told, stop)
+    }
+
+    /// A stand-by whose takes the bus refuses for a TTL says so, once, and
+    /// says its end: the key taken, or another instance seen to hold it.
+    #[test]
+    #[ignore]
+    fn a_stand_by_says_that_the_bus_does_not_write_its_lease() {
+        let server = Server::start();
+        let bucket = bucket(&server, 2);
+        for (key, other) in [("unit_f", false), ("unit_g", true)] {
+            limit(&server.url(), 1);
+            let (told, stop) = heard(&server.url(), key, None);
+            let why = told.recv_timeout(Duration::from_secs(10)).expect("said").expect("why");
+            assert!(why.contains(&format!("lease {key}: the bus does not write it (")), "{why}");
+            assert_eq!(holder(&bucket, key), None);
+            assert!(told.recv_timeout(Duration::from_secs(3)).is_err(), "said once");
+            limit(&server.url(), -1);
+            if other {
+                bucket.kv.create(key, b"A").expect("another takes it");
+            }
+            assert_eq!(told.recv_timeout(Duration::from_secs(5)).expect("its end"), None);
+            assert_eq!(holder(&bucket, key).as_deref(), Some(if other { "A" } else { "B" }));
+            stop.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A bucket that the server refuses to this user, or refuses to let it
+    /// make, is asked for once, and not again at each second.
+    #[test]
+    #[ignore]
+    fn a_bucket_that_the_user_may_not_open_is_not_asked_for_again_and_again() {
+        let config = std::env::temp_dir().join(format!("vejas-lease-may-not-{}.conf", std::process::id()));
+        let stream = format!("KV_{}", bucket_name());
+        let user = |name: &str, verbs: &[&str]| {
+            let deny: Vec<String> = verbs.iter().map(|verb| format!("\"$JS.API.STREAM.{verb}.{stream}\"")).collect();
+            format!("{{ user: {name}, password: {name}, permissions: {{ publish: {{ deny: [{}] }} }} }}", deny.join(", "))
+        };
+        let users = [user("b", &["INFO", "CREATE"]), user("c", &["CREATE"])].join(", ");
+        std::fs::write(&config, format!("authorization {{ users: [ {users} ] }}\n")).unwrap();
+        let server = Server::start_with(&["-c", config.to_str().unwrap()]);
+        // each request that is refused waits for its answer: one at a time
+        let refusals = |user: &str| {
+            let js = bus::connect_own(&format!("nats://{user}:{user}@127.0.0.1:{}", server.port())).unwrap().jetstream();
+            let over = AtomicBool::new(false);
+            thread::scope(|scope| {
+                let run = scope.spawn(|| again_as(&js, "unit_r", "test", "B", || !over.load(Ordering::SeqCst)).is_none());
+                let (mut since, mut refused) = (Instant::now(), 0);
+                let mut watched = Instant::now() + Duration::from_secs(60);
+                while Instant::now() < watched {
+                    if js.refuses_to_open(bucket_name(), since) {
+                        if refused == 0 {
+                            watched = Instant::now() + Duration::from_secs(14);
+                        }
+                        (since, refused) = (Instant::now(), refused + 1);
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                over.store(true, Ordering::SeqCst);
+                assert!(run.join().unwrap(), "no lease is taken");
+                refused
+            })
+        };
+        let (both, making) = thread::scope(|scope| {
+            let both = scope.spawn(|| refusals("b"));
+            (both.join(), refusals("c"))
+        });
+        let _ = std::fs::remove_file(config);
+        assert_eq!((both.unwrap(), making), (2, 1));
+    }
+
+    /// The same for the key of an older release that the bus does not give.
+    #[test]
+    #[ignore]
+    fn a_stand_by_says_that_the_former_key_cannot_be_read() {
+        let config = std::env::temp_dir().join(format!("vejas-lease-{}.conf", std::process::id()));
+        let may = r#"publish: { deny: ["$JS.API.DIRECT.GET.>", "$JS.API.STREAM.MSG.GET.>"] }"#;
+        std::fs::write(
+            &config,
+            format!("authorization {{ users: [ {{ user: a, password: a }}, {{ user: b, password: b, permissions: {{ {may} }} }} ] }}\nno_auth_user: a\n"),
+        )
+        .unwrap();
+        let server = Server::start_with(&["-c", config.to_str().unwrap()]);
+        let _made = bucket(&server, 2);
+        let blind = format!("nats://b:b@127.0.0.1:{}", server.port());
+        let (told, stop) = heard(&blind, "unit_new", Some("unit_old"));
+        let why = told.recv_timeout(Duration::from_secs(30)).expect("said").expect("why");
+        stop.store(true, Ordering::SeqCst);
+        let _ = std::fs::remove_file(config);
+        assert!(why.contains("the bus does not give unit_old, the key of an older release ("), "{why}");
     }
 
     /// What a renewal that came back does to a part, on the state alone: an
@@ -2500,14 +2837,14 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let waiting = bucket.clone();
         thread::spawn(move || {
-            let _ = tx.send(matches!(take_as(&waiting, "unit_g", "test", "B", || true), Acquired::Gone));
+            let _ = tx.send(matches!(take_as(&waiting, "unit_g", "test", "B", || true, &|_| {}), Acquired::Gone));
         });
         thread::sleep(Duration::from_millis(500));
         js.delete_stream(&format!("KV_{name}")).expect("the bucket deleted");
         assert!(rx.recv_timeout(Duration::from_secs(10)).expect("the wait ends"), "it ends on the bucket gone");
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            let _ = tx.send(matches!(stand_by_as(&js, "unit_g", None, "test", "B", true, || true), Some(Singleton::Leased(_))));
+            let _ = tx.send(matches!(stand_by_as(&js, "unit_g", None, "test", "B", true, || true, &|_| {}, UNLEASED), Some(Singleton::Leased(_))));
         });
         assert!(rx.recv_timeout(Duration::from_secs(10)).expect("a stand-by ends"), "the lease is taken in the bucket made again");
     }
@@ -3246,11 +3583,11 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let clustered = {
             let (js, stop) = (js.clone(), stop.clone());
-            thread::spawn(move || stand_by_as(&js, "solo", None, "test", "B", true, || !stop.load(Ordering::SeqCst)))
+            thread::spawn(move || stand_by_as(&js, "solo", None, "test", "B", true, || !stop.load(Ordering::SeqCst), &|_| {}, UNLEASED))
         };
         let alone = {
             let js = js.clone();
-            thread::spawn(move || stand_by_as(&js, "solo_alone", None, "test", "C", false, || true))
+            thread::spawn(move || stand_by_as(&js, "solo_alone", None, "test", "C", false, || true, &|_| {}, UNLEASED))
         };
         let alone = alone.join().unwrap();
         assert!(matches!(alone, Some(Singleton::Unleased)), "alone, a failed open runs unleased");
