@@ -357,6 +357,29 @@ fn the_hold_names_the_message_it_is_held_on_now() {
     unit.stop();
 }
 
+/// Room for a smaller emit only: the one that waits behind does not go first.
+#[test]
+#[ignore = "starts a nats-server"]
+fn a_smaller_emit_behind_does_not_go_first() {
+    let kit = Kit::start();
+    let unit = kit.flow("smaller", "emit f\"vx.out.{n}\", {n: n, pad: pad}");
+    let pad = "x".repeat(2000);
+    kit.publish("vx.s.smaller", 1, &format!(r#","pad":"{pad}""#));
+    kit.publish("vx.s.smaller", 2, r#","pad":"""#);
+    let room = kit.js.publish("vx.fill.small", vec![b'x'; 600]).unwrap();
+    kit.fill();
+    let mut unit = unit.start();
+    unit.held();
+    kit.js.delete_message("OUT", room, bus::Erase::AsItIs).unwrap();
+    kit.act(&unit, false);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(kit.out(), Vec::<u64>::new());
+    kit.free();
+    kit.act(&unit, false);
+    until(20, "stored", || kit.out() == [1, 2]);
+    unit.stop();
+}
+
 /// Of two emits of a run, one that its stream stored is not sent again.
 #[test]
 #[ignore = "starts a nats-server"]
