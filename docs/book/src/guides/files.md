@@ -281,6 +281,12 @@ For each file the connector publishes the message, then writes down on the bus
 that the file is taken, then puts the file away. A stop of the runtime or of the
 bus loses nothing: at the next turn the connector ends what it had begun.
 
+A power cut is no stop. What was put away in the last seconds before it can be
+back in the folder and come again, under the same id, which the bus drops for
+three minutes. A bus on the same machine loses what
+[What the bus keeps](../concepts/bus.md#what-the-bus-keeps) says it loses, and
+among it the message of a file that `AFTER = "delete"` has removed.
+
 One stop makes a file published a second time: the one that comes after the
 bus has the message and before it is written down. The second message has the
 same id as the first, and the bus drops it while it remembers the id, three
