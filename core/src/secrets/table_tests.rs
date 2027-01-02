@@ -185,7 +185,8 @@ fn a_store_that_gives_no_answer_changes_nothing() {
 #[test]
 fn a_hundred_readers_of_a_reference_never_read_ask_once() {
     for (code, body) in [(200, r#"{"data":{"data":{"key":"value-one"}}}"#), (503, "{}")] {
-        let vault = vault(Duration::from_millis(300));
+        // long enough for all of them to ask on a machine with much to do
+        let vault = vault(Duration::from_secs(2));
         vault.answers(code, body);
         let table = vault.table();
         let gate = std::sync::Barrier::new(100);

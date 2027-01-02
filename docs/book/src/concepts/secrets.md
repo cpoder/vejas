@@ -71,8 +71,8 @@ travel after a restart, until the stream drops them.
 
 **A value that changes in the store is used within 30 seconds**, or at once
 when a system refuses a credential: on a 401, 403 or 407, or where a database
-refuses the login, the store is read again, at most once every 5 seconds, and
-no request waits for it. A flow reads
+or an SFTP server refuses the login, the store is read again, at most once
+every 5 seconds, and no request waits for it. A flow reads
 it at its next run. A connector read its settings when it started: it is
 restarted, as a set from the panel restarts it. The messages wait on the bus
 meanwhile, as long as the stream keeps them

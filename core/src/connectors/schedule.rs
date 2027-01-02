@@ -171,7 +171,7 @@ impl<'a> Schedule<'a> {
 
 /// How a publish that waits for the bus ended.
 pub(super) enum Through {
-    Stored,
+    Stored(bus::Stored),
     /// The bus takes this message at no later try.
     Refused(String),
     /// The unit is to stop, and the bus has not taken it.
@@ -198,7 +198,7 @@ pub(super) fn publish_waiting(
         let (_, published) =
             publish_answered(&*ctx.host, &ctx.name, js, subject, bytes, None, Kind::Producer, envelope);
         let refusal = match published {
-            Ok(_) => break Through::Stored,
+            Ok(stored) => break Through::Stored(stored),
             Err(refusal) if refusal.lasting => break Through::Refused(refusal.error),
             Err(refusal) => refusal,
         };

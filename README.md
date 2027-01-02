@@ -113,8 +113,8 @@ drawing the route.
   Bundled drivers: `http-in`, `timer`, `http-poll`, `oauth-poll` (a generic
   OAuth2 REST poller that stands in for much of a SaaS catalog), `mqtt-in`,
   `mqtt-out`, `slack-out`, `http-out`, `file-poll` and `file-out` (the
-  [files of a folder](docs/book/src/guides/files.md)), `sql-out` and `sql-poll`
-  ([messages into a PostgreSQL
+  [files of a folder](docs/book/src/guides/files.md), on the machine or on an
+  SFTP server), `sql-out` and `sql-poll` ([messages into a PostgreSQL
   database](docs/book/src/guides/messages-to-a-database.md), [rows of a table
   into messages](docs/book/src/guides/rows-of-a-table.md)), plus the exec bridges
   (`exec-source`/`exec-sink`/`exec-stream-source`/`exec-rpc`), which wrap a

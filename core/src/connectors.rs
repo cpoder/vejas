@@ -36,6 +36,7 @@ mod place;
 pub(crate) mod places;
 mod process;
 mod schedule;
+mod sftp;
 mod slot;
 mod snapshots;
 
@@ -50,6 +51,7 @@ pub use host::host;
 pub use http_client::{http_request, SINK_TIMEOUT_MS};
 pub(crate) use http_client::{authorized, host_of, url_authorization};
 pub(crate) use process::RUNTIME_CREDENTIALS;
+pub(crate) use sftp::{answer_ssh, OURS};
 pub use process::{output_within, started_with_open_files, stop_commands, with_started_limits, without_runtime_credentials};
 pub use slot::Slot;
 pub use snapshots::{

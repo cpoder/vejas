@@ -147,10 +147,11 @@ pub fn publish_with(
     envelope: &Envelope,
 ) -> (trace::Hop, Result<u64, String>) {
     let (hop, published) = publish_answered(host, unit, js, subject, bytes, incoming, kind, envelope);
-    (hop, published.map_err(|refusal| refusal.error))
+    (hop, published.map(|stored| stored.sequence).map_err(|refusal| refusal.error))
 }
 
-/// [`publish_with`], saying whether a later try may store what was refused.
+/// [`publish_with`], saying whether the bus had a message of this id, and
+/// whether a later try may store what was refused.
 #[allow(clippy::too_many_arguments)]
 pub fn publish_answered(
     host: &dyn Host,
@@ -161,10 +162,10 @@ pub fn publish_answered(
     incoming: Option<trace::Context>,
     kind: Kind,
     envelope: &Envelope,
-) -> (trace::Hop, Result<u64, bus::Refusal>) {
+) -> (trace::Hop, Result<bus::Stored, bus::Refusal>) {
     let hop = trace::Hop::begin(incoming);
     let start_nanos = now_nanos();
-    let published = js.publish_answered(subject, bytes, &hop.context(), envelope).map(|stored| stored.sequence);
+    let published = js.publish_answered(subject, bytes, &hop.context(), envelope);
     let error = published.as_ref().err().map(|refusal| format!("publish: {}", refusal.error));
     let span = host.wants(hop.sampled, error.is_some()).then(|| {
         let mut span = Span::hop(&hop, kind, unit, start_nanos).messaging("send", subject);
