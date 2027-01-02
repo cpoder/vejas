@@ -410,6 +410,7 @@ pub(crate) fn publish_each(
                 subject: subj.clone(),
                 error: e.to_string(),
                 lasting: true,
+                of_the_bus: false,
                 payload: Default::default(),
             }),
             Err(e) => return Err(Unsent::Refused(format!("publish {subj}: {e}, so none of this request's events left"))),

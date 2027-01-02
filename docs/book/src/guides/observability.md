@@ -78,7 +78,8 @@ Units:
 - `vejas_emits_published_total{unit}`: messages the unit published to the bus.
 - `vejas_emit_duplicates_total{flow}`: those the stream dropped as copies, for a rule too (`flow="detect:…"`).
 - `vejas_dead_letters_total{unit}`: messages it dead-lettered.
-- `vejas_flow_held{unit,service}`: 1 while it holds its message.
+- `vejas_flow_held{unit,service}`: 1 while it holds its message; `service="the bus"`
+  while it waits for a stream to store what it emits.
 - `vejas_hold_probes_total{unit}`: probes made while it held.
 - `vejas_breaker_trips_total{unit}`: times it stopped after dead letters in a row.
 - `vejas_flow_panics_total{unit}`: panics a flow caught.
@@ -208,7 +209,10 @@ the stream has been under 70 %:
 ```
 
 From 99 % on it says that the stream is full: a message is refused where it does
-not fit, so a stream that refuses stands a little under its limit. Both are also
+not fit, so a stream that refuses stands a little under its limit. A unit whose
+emit is refused
+[holds on the bus](../concepts/composition.md#an-emit-the-bus-has-no-room-for)
+until there is room. Both are also
 events on `vx.dlq.events` (`stream_filling`, `stream_full`). These are messages of
 the stream too: one that does not fit is not published, and the log says so.
 `vejas_stream_bytes` and `vejas_stream_max_bytes` are the figures.
@@ -218,7 +222,6 @@ the stream too: one that does not fit is not published, and the log says so.
 The limits of this section let go of messages. A limit with `discard: new`, as
 `VEJAS_STREAM_MAX_BYTES` sets it, lets go of none: see
 [A stream that fills](#a-stream-that-fills).
-
 
 A limit of the stream, `VEJAS_STREAM_MAX_AGE_SECS`, a number of messages or of
 bytes, counts whether a unit read a message or not: what waits longer for a

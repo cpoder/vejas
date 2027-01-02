@@ -1367,7 +1367,8 @@ function errorHtml(st) {
   const next = h.next_probe_at ? `It tries again ${when(h.next_probe_at)}` : 'It waits for a person';
   // a sink's system has no name but the sink's
   const system = st.name === 'connector:' + h.service ? 'its system' : h.service;
-  return waits + callout(`Held since ${clock(h.since)}${system ? `, while ${system} is down` : ''}: ${h.last_error}`)
+  const waits_for = system === 'the bus' ? ', while the bus does not store what it sends' : system ? `, while ${system} is down` : '';
+  return waits + callout(`Held since ${clock(h.since)}${waits_for}: ${h.last_error}`)
     + `<p class="note">It keeps ${on}${behind}. ${next}.</p>`;
 }
 

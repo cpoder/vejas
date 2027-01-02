@@ -66,7 +66,7 @@ impl World for Fake {
         let refused = places.iter().filter_map(|&n| {
             let (subject, lasting) = next.iter().find(|(subject, _)| ctx.emits[n].0 == *subject)?;
             let (subject, error) = (subject.to_string(), "refused".to_string());
-            Some(Refused { index: n, subject, error, lasting: *lasting, payload: Default::default() })
+            Some(Refused { index: n, subject, error, lasting: *lasting, of_the_bus: false, payload: Default::default() })
         });
         Ok(refused.collect())
     }
