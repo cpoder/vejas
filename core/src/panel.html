@@ -957,6 +957,16 @@ function howLong(secs) {
 }
 // A step whose service answered from what it keeps (`CACHE_SECS`).
 const keptStep = ageMs => `no call: a kept answer, ${howLong(Math.floor(ageMs / 1000))} old`;
+// What the page of a service says of the answers it keeps, from its entry in
+// /topology: nothing for one that keeps none.
+function keptSentence(x) {
+  if (!x || typeof x.from_kept !== 'number') return '';
+  const kept = x.from_kept, calls = kept + x.from_system;
+  const said = `Its answers are kept${x.keeps_secs ? ` for ${howLong(x.keeps_secs)}` : ''}`;
+  if (!calls) return said + '.';
+  const n = v => v.toLocaleString('en-US');
+  return `${said}: ${n(kept)} of ${n(calls)} call${calls === 1 ? '' : 's'} since the start ${kept === 1 || calls === 1 ? 'was' : 'were'} answered so.`;
+}
 // (end of kept answers)
 // Evidence is the whole point of the queue: show it, below the change and as the
 // agent's own words, and if there is none say so plainly (approving blind is a
@@ -2618,9 +2628,11 @@ async function pageService(view, r, hooks) {
   const ctx = makeCtx(s.file, 'service');
   hooks.ctx = ctx;
   const callers = callersOf(s);
-  const readsOnly = (S.topo.services || []).some(x => x.file === s.file && x.reads);
+  const said = (S.topo.services || []).find(x => x.file === s.file && x.reads);
+  const readsOnly = !!said;
   let html = `<div class="head"><h1>${esc(shortName(s.name))}</h1><span class="tag">service</span>${readsOnly ? '<span class="tag" title="Its call changes nothing at its system (READS = true)">reads only</span>' : ''}${s.pkg && s.pkg !== 'default' ? `<span class="tag">package ${esc(s.pkg)}</span>` : ''}
     <div class="actions"><button class="btn" type="button" data-act="open-code">${icon('code')}Open the code</button></div></div>
+    ${keptSentence(said) ? `<p class="lede">${esc(keptSentence(said))}</p>` : ''}
     <p class="lede">${callers.length ? `Called by ${orList(callers.map(f => `<a href="${hrefFlow(f.name)}">${esc(shortName(f.name))}</a>`), 'and')}.` : 'No flow calls it.'} It runs inside the flow that calls it, on that flow's event.</p>`;
   if (!shape.error) {
     for (const p of shape.reads || []) ctx.fields.add(p.split('.')[0]);

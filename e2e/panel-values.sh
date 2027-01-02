@@ -263,6 +263,20 @@ const three = t => Promise.all(['/topology', '/surface', '/graph'].map(u => t.re
   on.review.letters = 0;
   later({}, false, on).lettersLeft();
   is('none left: the buttons for all are off', shown().slice(1), [['Replay all', true], ['Discard all', true]]);
+
+  // what the page of a service says of the answers it keeps
+  const {keptSentence, keptStep} = new Function([oneLine(/^const plural = .*$/m),
+    page.slice(at('// (kept answers)'), at('// (end of kept answers)')), 'return {keptSentence, keptStep};'].join('\n'))();
+  is('a service that keeps nothing says nothing', keptSentence({reads: true}), '');
+  is('before a call', keptSentence({keeps_secs: 600, from_system: 0, from_kept: 0}), 'Its answers are kept for 10 min.');
+  is('since the start', keptSentence({keeps_secs: 600, from_system: 106, from_kept: 1204}),
+    'Its answers are kept for 10 min: 1,204 of 1,310 calls since the start were answered so.');
+  is('one of them', keptSentence({keeps_secs: 604800, from_system: 1, from_kept: 1}),
+    'Its answers are kept for 7 days: 1 of 2 calls since the start was answered so.');
+  is('a number that the file does not write', keptSentence({from_system: 1, from_kept: 0}),
+    'Its answers are kept: 0 of 1 call since the start was answered so.');
+  is('a step that took a kept answer', [keptStep(3200), keptStep(5400000)],
+    ['no call: a kept answer, 3 s old', 'no call: a kept answer, 90 min old']);
   process.exit(failed);
 })();
 JS

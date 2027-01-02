@@ -148,3 +148,31 @@ fn a_preview_and_an_approved_action_neither_read_nor_keep() {
     assert_eq!(made(&root, ASK), json!(1), "the action kept its answer");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn the_topology_says_how_long_a_service_keeps_and_where_its_answers_came_from() {
+    let stand = stand();
+    // a name of its own: the counts are the process's, by the service's name
+    let root = workspace(
+        "kept-topology",
+        &[
+            ("services/topology_rate.vjs", &stand.service("READS = true\nCACHE_SECS = 600\n")),
+            ("services/topology_plain.vjs", &stand.service("READS = true\n")),
+        ],
+    );
+    let said = |file: &str| {
+        let topology = crate::topology::topology_json(&Default::default(), &root);
+        let services = topology["services"].as_array().unwrap();
+        let file = root.join(file).display().to_string();
+        let entry = services.iter().find(|entry| entry["file"] == *file).unwrap();
+        ["keeps_secs", "from_system", "from_kept"].map(|key| entry.get(key).cloned())
+    };
+    let rate = "services/topology_rate.vjs";
+    assert_eq!(said(rate), [Some(json!(600)), Some(json!(0)), Some(json!(0))]);
+    for _ in 0..3 {
+        made(&root, "a = invoke topology_rate(id: 1)\nn = a.body.n\n");
+    }
+    assert_eq!(said(rate), [Some(json!(600)), Some(json!(1)), Some(json!(2))]);
+    assert_eq!(said("services/topology_plain.vjs"), [None, None, None]);
+    let _ = fs::remove_dir_all(&root);
+}

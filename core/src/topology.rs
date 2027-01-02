@@ -90,11 +90,12 @@ pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
 /// Each service's file as it is, and its version: no unit moves when one
 /// changes, and a page that shows one has to know.
 fn service_files(root: &Path) -> Vec<Value> {
-    let files = vjs_files(root).into_iter().map(|(path, _)| path);
-    let services = files.filter(|path| path.parent().and_then(Path::file_name).is_some_and(|dir| dir == "services"));
+    let files = vjs_files(root).into_iter();
+    let services = files.filter(|(path, _)| path.parent().and_then(Path::file_name).is_some_and(|dir| dir == "services"));
     let public = public::on();
+    let counts = connectors::kept::table().counts();
     services
-        .map(|path| {
+        .map(|(path, pkg)| {
             let said = versions::answers().and_then(|()| versions::said_of(root, &path));
             let version = said.ok().and_then(|(version, _)| version);
             let mut entry = json!({
@@ -102,26 +103,51 @@ fn service_files(root: &Path) -> Vec<Value> {
                 "at": mtime_of(&path).to_string(),
                 "version": versions::Version::shown(version.as_ref(), public),
             });
-            if declares_reads(&path) {
+            if let Some(keeps) = declares_reads(&path) {
                 entry["reads"] = json!(true);
+                if let Some(keeps) = keeps {
+                    let name = format!("{pkg}:{}", path.file_stem().unwrap_or_default().to_string_lossy());
+                    say_kept(&mut entry, keeps, counts.iter().find(|(service, _)| **service == *name).map(|(_, counts)| *counts));
+                }
             }
             entry
         })
         .collect()
 }
 
-/// Whether the service at `path` is a declaration that only reads its system.
-fn declares_reads(path: &Path) -> bool {
+/// What a service that keeps its answers (`CACHE_SECS`) says of them: for how
+/// long, when the file writes the number, and how many calls since the start
+/// asked its system or were answered from what is kept.
+fn say_kept(entry: &mut Value, keeps_secs: Option<u64>, counts: Option<connectors::kept::Counts>) {
+    if let Some(secs) = keeps_secs {
+        entry["keeps_secs"] = json!(secs);
+    }
+    let counts = counts.unwrap_or_default();
+    entry["from_system"] = json!(counts.made);
+    entry["from_kept"] = json!(counts.given);
+}
+
+/// Whether the service at `path` is a declaration that only reads its system,
+/// None when it is not; and, when it says `CACHE_SECS`, the seconds that it
+/// writes there.
+fn declares_reads(path: &Path) -> Option<Option<Option<u64>>> {
     // a file that does not name READS is not parsed
-    let Ok(src) = fs::read_to_string(path) else { return false };
-    src.contains("READS")
-        && vjs::parse(&src).is_ok_and(|prog| {
-            prog.driver.is_some()
-                && tool_reach::reads_claim(&prog) == Some(Ok(()))
-                // one that the runtime refuses answers no call
-                && vjs::answers_calls(&prog, "").is_ok()
-                && connectors::manifest::check(&prog).is_ok()
+    let src = fs::read_to_string(path).ok()?;
+    if !src.contains("READS") {
+        return None;
+    }
+    let prog = vjs::parse(&src).ok()?;
+    let reads = prog.driver.is_some()
+        && tool_reach::reads_claim(&prog) == Some(Ok(()))
+        // one that the runtime refuses answers no call
+        && vjs::answers_calls(&prog, "").is_ok()
+        && connectors::manifest::check(&prog).is_ok();
+    reads.then(|| {
+        (prog.sets("CACHE_SECS") > 0).then(|| {
+            let written = prog.surface.iter().find(|entry| entry.name == "CACHE_SECS");
+            written.and_then(|entry| entry.value.as_u64().or_else(|| entry.value.as_str()?.parse().ok()))
         })
+    })
 }
 
 /// The unit's health beside its status (`health`).
