@@ -292,6 +292,7 @@ mod tests {
                 consumer: None,
                 place: None,
                 reads: Vec::new(),
+                configured: Vec::new(),
                 waiting: None,
                 rebuilding: Default::default(),
             }),

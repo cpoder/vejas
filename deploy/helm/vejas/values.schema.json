@@ -40,6 +40,7 @@
       "additionalProperties": false,
       "properties": {"secret": {"type": "string", "minLength": 1}}
     },
+    "environment": {"type": "string", "pattern": "^[A-Za-z0-9_-]*$"},
     "governed": {"type": "boolean"},
     "ingestPorts": {"type": "array", "uniqueItems": true, "items": {"type": "integer", "minimum": 1, "maximum": 65535, "not": {"const": 8686}}},
     "hosts": {"type": "array", "items": {"type": "string", "minLength": 1}},

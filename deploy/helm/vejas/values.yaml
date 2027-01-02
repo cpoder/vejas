@@ -17,6 +17,7 @@ bus:
   caSecret: "" # a private authority (key ca.crt), for tls:// servers
 tokens:
   secret: vejas-tokens # VEJAS_TOKEN, and VEJAS_READ_TOKEN to close the reads
+environment: "" # config("…") reads environments/<name>.json (VEJAS_ENVIRONMENT)
 governed: false # changes wait for a person: the Secret holds VEJAS_APPROVAL_TOKEN too
 ingestPorts: [8787] # the PORT of each http-in connector
 hosts: [] # the names the panel and the API are asked by (VEJAS_HOSTS)

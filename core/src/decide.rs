@@ -35,6 +35,9 @@ pub(crate) fn proposal_file(root: &Path, file: &str, clustered: bool) -> Result<
              the runtime does (ADR-0024)"
         ));
     }
+    if crate::files::environment_of(Path::new(file)).is_some() {
+        return Err(format!("{file}: {}", crate::access::ENVIRONMENT_CHANGES));
+    }
     if clustered {
         overlay_refusal(root, file)?;
     }

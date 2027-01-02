@@ -89,6 +89,9 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- if .Values.bus.caSecret }}
 {{- $plain = append $plain (list "SSL_CERT_FILE" "/etc/vejas/bus-ca/ca.crt") }}
 {{- end }}
+{{- with .Values.environment }}
+{{- $plain = append $plain (list "VEJAS_ENVIRONMENT" .) }}
+{{- end }}
 {{- if .Values.governed }}
 {{- $plain = append $plain (list "VEJAS_REQUIRE_APPROVAL" "1") }}
 {{- end }}

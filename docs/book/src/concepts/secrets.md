@@ -27,6 +27,16 @@ environment.
   standby node answers 307. A reference is `path/key`: one that holds `..`,
   `#`, `?`, `%` or a control character is refused.
 
+## Secrets and values of a machine
+
+`secret("erp/password")` and `config("erp/url")` both keep the project's files
+the same on every machine. A secret is a credential: it comes from the store
+above, is read as a run needs it, and is never shown. A value of `config` is
+anything else that differs: it comes from
+[the file of the environment](../guides/two-machines.md), is read at the start
+and at each reload, and the panel shows it. A file of an environment that
+holds a credential is refused.
+
 ## When a value is read
 
 The runtime keeps the value of each reference in use in one table, and every

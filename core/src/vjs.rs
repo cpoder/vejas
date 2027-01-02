@@ -739,6 +739,38 @@ pub struct SurfaceEntry {
     pub entry_spans: Vec<(String, (usize, usize))>,
 }
 
+/// A value of the environment that a constant holds: `config("erp/url")`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Configured {
+    pub constant: String,
+    /// Where it stands inside the constant: the keys, and the places in a
+    /// list; empty for the whole.
+    pub at: Vec<String>,
+    /// The name it was asked by.
+    pub name: String,
+    pub value: Value,
+    pub(crate) from: crate::configured::Origin,
+}
+
+/// What the parser says of a `config` that is not a constant's value.
+const CONFIG_PLACE: &str = "config(...) gives a constant its value: write URL = config(\"erp/url\") at the head of the file, and use URL";
+
+/// What a parse keeps of the values of the environment.
+#[derive(Default)]
+struct Config {
+    /// Read at the first `config` of the file.
+    table: Option<Arc<crate::configured::Table>>,
+    /// Where the literal being read stands inside its constant.
+    path: Vec<String>,
+    /// Those of the constant being read, then of the file.
+    read: Vec<Configured>,
+    /// The first of the constant being read that has no value: its line, why.
+    unset: Option<String>,
+    /// A constant is read again as an expression, which its model is read
+    /// from: a `config` there is its value.
+    again: bool,
+}
+
 pub struct Program {
     pub source: Option<String>,
     /// When set, this flow/service is exposed as an MCP tool (and as an API):
@@ -760,6 +792,8 @@ pub struct Program {
     pub(crate) response: Option<Arc<model::Model>>,
     pub stmts: Block,
     pub surface: Vec<SurfaceEntry>,
+    /// The values of `surface` that the environment gave.
+    pub configured: Vec<Configured>,
     pub emit_subjects: Vec<String>,
     pub invokes: Vec<String>,
     /// What loads and runs, and likely not as meant: said at load and by
@@ -1739,6 +1773,7 @@ struct Parser<'a> {
     quiet: bool,
     /// The source, for what a program keeps of it.
     text: Arc<Source>,
+    config: Config,
 }
 
 /// What a flow that holds a constant of another use under `EVENT` is told.
@@ -2013,7 +2048,11 @@ impl<'a> Parser<'a> {
                     let line = self.line();
                     self.i += 2;
                     let start = self.pos();
+                    let read = self.config.read.len();
                     if let Some((value, entry_spans, end)) = self.try_literal()? {
+                        for configured in &mut self.config.read[read..] {
+                            configured.constant.clone_from(&name);
+                        }
                         if let Some(first) = self.assigned.insert(name.clone(), line) {
                             let other = if name == "EVENT" && driver.is_none() { OTHER_NAME } else { "" };
                             return Err(format!("line {line}: the constant {name} is written twice, first on line {first}{other}"));
@@ -2096,7 +2135,11 @@ impl<'a> Parser<'a> {
             set_once.get(name).filter(|value| value.is_object() || value.is_array())?;
             let end = self.i;
             self.i = *written.get(name)?;
+            self.config.again = true;
+            let kept = self.config.read.len();
             let read = self.expr_deep(0).ok();
+            self.config.read.truncate(kept);
+            self.config.again = false;
             let optional = self.toks.get(*written.get(name)?..self.i)?.iter().any(|t| t.tok == Tok::Q);
             self.i = end;
             read.map(|(expr, _)| (expr, optional))
@@ -2175,6 +2218,7 @@ impl<'a> Parser<'a> {
             response,
             stmts,
             surface,
+            configured: std::mem::take(&mut self.config.read),
             emit_subjects: Vec::new(),
             invokes: Vec::new(),
             warnings,
@@ -2303,20 +2347,43 @@ impl<'a> Parser<'a> {
         &mut self,
     ) -> Result<Option<(Value, Vec<(String, (usize, usize))>, usize)>, String> {
         let save = self.i;
+        let configured = self.config.read.len();
+        self.config.unset = None;
+        self.config.path.clear();
         self.quiet = true;
         let read = self.literal_value();
         self.quiet = false;
         match read {
-            Ok((v, spans, end)) => match self.peek() {
-                Tok::Newline => Ok(Some((v, spans, end))),
-                _ => {
-                    self.i = save;
-                    Ok(None)
-                }
+            Ok((v, spans, end)) if *self.peek() == Tok::Newline => match self.config.unset.take() {
+                // a literal, whose name has no value: no expression to try
+                Some(why) => Err(why),
+                None => Ok(Some((v, spans, end))),
             },
-            Err(_) => {
+            _ => {
                 self.i = save;
+                self.config.read.truncate(configured);
                 Ok(None)
+            }
+        }
+    }
+
+    /// The value of `config("…")`, whose `config` was just read: a `null`
+    /// where the name has none, which `try_literal` says.
+    fn configured_value(&mut self) -> Result<Value, String> {
+        let line = self.line_of(self.toks[self.i - 1].pos);
+        self.next();
+        let Tok::Str(name) = self.next() else { return Err(self.err_before(CONFIG_PLACE)) };
+        self.eat(Tok::RParen, ")")?;
+        let table = self.config.table.get_or_insert_with(crate::configured::current);
+        match table.value(&name) {
+            Ok((value, from)) => {
+                let (at, constant) = (self.config.path.clone(), String::new());
+                self.config.read.push(Configured { constant, at, name, value: value.clone(), from });
+                Ok(value)
+            }
+            Err(why) => {
+                self.config.unset.get_or_insert_with(|| format!("line {line}: {why}"));
+                Ok(Value::Null)
             }
         }
     }
@@ -2329,6 +2396,10 @@ impl<'a> Parser<'a> {
 
     fn literal_here(&mut self) -> Result<(Value, Vec<(String, (usize, usize))>, usize), String> {
         match self.next() {
+            Tok::Ident(word) if word == "config" && *self.peek() == Tok::LParen => {
+                let value = self.configured_value()?;
+                Ok((value, vec![], self.read_to()))
+            }
             Tok::Str(_) | Tok::Num(_) | Tok::True | Tok::False | Tok::Null => {
                 let v = match &self.toks[self.i - 1].tok {
                     Tok::Str(s) => Value::String(s.clone()),
@@ -2352,8 +2423,10 @@ impl<'a> Parser<'a> {
                 let mut items = Vec::new();
                 self.skip_newlines();
                 while *self.peek() != Tok::RBrack {
-                    let (v, _, _) = self.literal_value()?;
-                    items.push(v);
+                    self.config.path.push(items.len().to_string());
+                    let read = self.literal_value();
+                    self.config.path.pop();
+                    items.push(read?.0);
                     self.separator(Tok::RBrack, true)?;
                 }
                 self.next();
@@ -2372,7 +2445,10 @@ impl<'a> Parser<'a> {
                     }
                     self.eat(Tok::Colon, ":")?;
                     let vstart = self.pos();
-                    let (v, _, vend) = self.literal_value()?;
+                    self.config.path.push(key.clone());
+                    let read = self.literal_value();
+                    self.config.path.pop();
+                    let (v, _, vend) = read?;
                     spans.push((key.clone(), (vstart, vend)));
                     map.insert(key, v);
                     self.separator(Tok::RBrace, true)?;
@@ -2646,6 +2722,7 @@ impl<'a> Parser<'a> {
                                 i: 0,
                                 src: self.src,
                                 text: self.text.clone(),
+                                config: Config::default(),
                                 newlines: self.newlines,
                                 windows: Vec::new(),
                                 models: Vec::new(),
@@ -2733,6 +2810,12 @@ impl<'a> Parser<'a> {
                 }
                 self.next();
                 (Expr::Doc(fields), deepest + 1)
+            }
+            Tok::Ident(name) if name == "config" && *self.peek() == Tok::LParen => {
+                if !self.config.again {
+                    return Err(self.err_before(CONFIG_PLACE));
+                }
+                (written_as(self.configured_value()?), 1)
             }
             Tok::Ident(name) => {
                 if *self.peek() == Tok::LParen {
@@ -3338,6 +3421,16 @@ impl Program {
             }
             _ => {}
         });
+        // what the environment gives is not written in the file
+        let given: Vec<String> = self
+            .configured
+            .iter()
+            .map(|c| std::iter::once(&c.constant).chain(&c.at).map(String::as_str).collect::<Vec<_>>().join("."))
+            .collect();
+        let of_the_environment = |at: &str| {
+            given.iter().any(|from| at.strip_prefix(from.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')))
+        };
+        out.retain(|written| !of_the_environment(&written.at));
         out
     }
 }
@@ -3618,6 +3711,7 @@ fn parse_as(src: &str, service: Option<&str>) -> Result<Program, String> {
         depth: 0,
         quiet: false,
         text,
+        config: Config::default(),
     };
     let mut program = p.program()?;
     // what a name means in a filter hangs on the names that the flow sets,
@@ -7036,6 +7130,46 @@ impl<'a> Part<'a> {
     }
 }
 
+impl Program {
+    /// Refuses an edit of `part` of the constant `name` where the environment
+    /// gives it, whole or in part: it is changed where it is written.
+    fn not_configured(&self, name: &str, part: &Part) -> Result<(), String> {
+        let edited: Vec<&str> = match part {
+            Part::Whole => vec![],
+            Part::Row(row) => vec![row],
+            Part::Rule(row, field) => vec![row, "map", field],
+        };
+        // the one holds the other
+        let touches = |c: &&Configured| c.constant == name && c.at.iter().zip(&edited).all(|(a, b)| a == b);
+        let Some(c) = self.configured.iter().find(touches) else { return Ok(()) };
+        let place = match &c.from {
+            crate::configured::Origin::File(file) => file,
+            crate::configured::Origin::Variable(variable) => variable,
+        };
+        let constant = std::iter::once(name).chain(c.at.iter().map(String::as_str)).collect::<Vec<_>>().join(".");
+        Err(format!("{constant} comes from config(\"{}\"): change it in {place}", c.name))
+    }
+}
+
+/// `value` as the expression that writes it, which a model is read from.
+fn written_as(value: Value) -> Expr {
+    match value {
+        Value::Object(table) => Expr::Doc(table.into_iter().map(|(key, value)| (key, written_as(value))).collect()),
+        Value::Array(items) => Expr::Array(items.into_iter().map(written_as).collect()),
+        value => Expr::Lit(value),
+    }
+}
+
+/// The names that `src` reads with `config`, as it is written.
+pub(crate) fn config_names(src: &str) -> Vec<String> {
+    let Ok(toks) = lex(src) else { return Vec::new() };
+    let named = toks.windows(3).filter_map(|three| match (&three[0].tok, &three[1].tok, &three[2].tok) {
+        (Tok::Ident(word), Tok::LParen, Tok::Str(name)) if word == "config" => Some(name.clone()),
+        _ => None,
+    });
+    named.collect()
+}
+
 /// The current value a `key` names in a business-surface literal, None when
 /// the literal or the value is absent.
 pub fn get_literal(src: &str, name: &str, key: Option<&str>) -> Option<Value> {
@@ -7058,7 +7192,7 @@ pub fn audit_key(src: &str, name: &str, key: Option<&str>) -> Value {
 /// The entries of the table written at `at`, each with where its value stands.
 fn entries_at(src: &str, toks: &[Spanned], at: usize) -> Result<Vec<(String, (usize, usize))>, String> {
     let i = toks.binary_search_by_key(&at, |t| t.pos).map_err(|_| "malformed table literal")?;
-    let mut p = Parser { toks, i, src, newlines: &[], windows: Vec::new(), models: Vec::new(), assigned: HashMap::new(), depth: 0, quiet: false, text: Arc::new(Source { text: "".into(), service: None }) };
+    let mut p = Parser { toks, i, src, newlines: &[], windows: Vec::new(), models: Vec::new(), assigned: HashMap::new(), depth: 0, quiet: false, text: Arc::new(Source { text: "".into(), service: None }), config: Config::default() };
     Ok(p.literal_value()?.1)
 }
 
@@ -7091,6 +7225,7 @@ pub fn set_literal(src: &str, name: &str, key: Option<&str>, new_value: &Value) 
         .find(|e| e.name == name)
         .ok_or_else(|| format!("no literal assignment {name:?}"))?;
     let part = Part::of(&entry.value, key)?;
+    prog.not_configured(name, &part)?;
     let toks = lex(src)?;
     let span = span_of(src, &toks, entry, part)?;
     let rendered = serde_json::to_string(new_value).map_err(|e| e.to_string())?;
@@ -7152,6 +7287,7 @@ pub fn remove_key(src: &str, name: &str, key: &str) -> Result<String, String> {
     let prog = parse(src)?;
     let entry = prog.surface.iter().find(|e| e.name == name).ok_or_else(|| format!("no literal assignment {name:?}"))?;
     let Part::Row(row) = Part::of(&entry.value, Some(key))? else { return Ok(src.to_string()) };
+    prog.not_configured(name, &Part::Row(row))?;
     let Some(&(_, (start, end))) = entry.entry_spans.iter().find(|(k, _)| k == row) else { return Ok(src.to_string()) };
     let tokens = lex(src)?;
     let significant = |t: &&Spanned| !matches!(t.tok, Tok::Newline);

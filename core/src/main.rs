@@ -33,6 +33,7 @@ macro_rules! eprintln {
 
 mod budget;
 mod cluster;
+mod configured;
 mod machines;
 mod command_line;
 mod connectors;
@@ -420,6 +421,12 @@ fn main() {
     // The versions first: one that runs may name a secret no file does, and
     // every secret is read before a unit starts (`panel::know_secrets`).
     versions_read(Duration::from_secs(2));
+
+    // the values of the environment, before a file that reads one is parsed
+    configured::reload(&root);
+    if let Some(said) = configured::current().said_at_start() {
+        eprintln!("[vejas] {said}");
+    }
 
     // flows AND declared connector instances start here (reload supervises both)
     let (total, started, _) = reload_units(&registry, &root);

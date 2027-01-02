@@ -633,6 +633,8 @@ jobs:
         run: e2e/shape.sh
       - name: A service that only reads keeps its answers for a while (ADR-0062)
         run: e2e/answers-kept.sh
+      - name: A value that differs between machines comes from the file of the environment (ADR-0063)
+        run: e2e/environments.sh
       - name: An emit the stream has no room for is waited for, one it never takes fails its run
         run: e2e/emit-stored.sh
       - name: An emit the bus has no room for is waited for, over reloads and stops (ADR-0040)
