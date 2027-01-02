@@ -1004,6 +1004,8 @@ struct State {
     unsaid: Vec<Lost>,
     /// The member key was written.
     member: bool,
+    /// When the last write of it that the bus took was sent.
+    member_at: Option<Instant>,
     /// Who holds each part, as the thread's view of the bucket saw it last.
     /// None while the view cannot say: its watch down, or not caught up.
     holders: Option<BTreeMap<u32, String>>,
@@ -1247,7 +1249,8 @@ impl Inner {
                     if keep {
                         next_member = now + self.every();
                     }
-                    view.refresh(&self.kv, &self.who);
+                    let written = self.state().member_at;
+                    view.refresh(&self.kv, &self.who, &self.token, written);
                     let holders = (0..parts)
                         .map(|part| view.holder(part).map(|holder| holder.map(|id| (part, id.to_string()))))
                         .collect::<Option<Vec<_>>>()
@@ -1405,7 +1408,11 @@ impl Inner {
                         Renewed::NotHeld(Some(revision)) => late.push((sent.key, revision)),
                     },
                     (Write::Member | Write::Mark, Ok(revision)) if stopped => late.push((sent.key, revision)),
-                    (Write::Member, result) => state.member |= result.is_ok(),
+                    (Write::Member, result) => {
+                        if result.is_ok() {
+                            (state.member, state.member_at) = (true, Some(sent.sent));
+                        }
+                    }
                     (Write::Mark | Write::Unmark, _) => {}
                     (Write::Take(..), Ok(revision)) if stopped || self.lost.load(Ordering::SeqCst) => {
                         late.push((sent.key, revision))
@@ -1803,6 +1810,10 @@ impl Inner {
 /// each refresh takes what has come. While the watch is down the view keeps
 /// what it saw, which ages out: the instance then counts itself alone, and
 /// tries the parts it does not hold.
+///
+/// A watch can be there and give nothing: the server that carries it may stop
+/// following the bucket. This instance writes its own member key there, so a
+/// watch that does not give it for a TTL hears nothing, and is opened again.
 struct View {
     unit: String,
     ttl: Duration,
@@ -1818,6 +1829,12 @@ struct View {
     behind: Option<Instant>,
     /// "Cannot be watched" was said, and not "watched again".
     down: bool,
+    /// When the watch that is open was opened.
+    opened: Option<Instant>,
+    /// When this instance's own member key, as a watch gave it, was written.
+    own_at: Option<Instant>,
+    /// "Gives nothing" was said, and its own key not seen since.
+    deaf: bool,
 }
 
 /// A key of a share, as its view saw it.
@@ -1843,10 +1860,31 @@ impl View {
             caught_up: false,
             behind: None,
             down: false,
+            opened: None,
+            own_at: None,
+            deaf: false,
         }
     }
 
-    fn refresh(&mut self, kv: &bus::Kv, who: &str) {
+    /// Whether the watch is to be opened again: for a TTL it has not given this
+    /// instance's own member key, which was written meanwhile. `written` is
+    /// when the last write of it that the bus took was sent.
+    fn hears_nothing(&self, now: Instant, written: Option<Instant>) -> bool {
+        let Some(opened) = self.opened else { return false };
+        let since = self.own_at.map_or(opened, |at| at.max(opened));
+        now.saturating_duration_since(since) >= self.ttl
+            && written.is_some_and(|at| at > since && now.saturating_duration_since(at) < self.ttl)
+    }
+
+    /// Give the watch up: a new one is opened at once, from the keys there are.
+    fn close(&mut self, now: Instant) {
+        self.watch = None;
+        self.opened = None;
+        self.caught_up = false;
+        self.next_open = now;
+    }
+
+    fn refresh(&mut self, kv: &bus::Kv, who: &str, token: &str, written: Option<Instant>) {
         let (now, ttl) = (Instant::now(), self.ttl);
         if !self.caught_up {
             self.behind.get_or_insert(now);
@@ -1866,6 +1904,7 @@ impl View {
                 Ok(Ok(watch)) => {
                     self.opening = None;
                     self.watch = Some(watch);
+                    self.opened = Some(now);
                     self.seen.clear();
                     if self.down {
                         self.down = false;
@@ -1883,7 +1922,7 @@ impl View {
                 }
             }
         }
-        let prefix = format!("{}.", self.unit);
+        let (prefix, own) = (format!("{}.", self.unit), format!("member.{token}"));
         while let Some(watch) = self.watch.as_mut() {
             match watch.next_change(Duration::ZERO) {
                 Ok(Some(change)) => {
@@ -1894,6 +1933,11 @@ impl View {
                         // out is not taken for a fresh one
                         let at = if self.caught_up { now } else { now.checked_sub(change.age.min(ttl)).unwrap_or(now) };
                         let holder = String::from_utf8_lossy(&change.value).into_owned();
+                        if key == own {
+                            self.own_at = self.own_at.max(Some(at));
+                            // a write that came after the watch opened
+                            self.deaf &= self.opened.is_none_or(|opened| at <= opened);
+                        }
                         match self.seen.get_mut(&key) {
                             Some(seen) => {
                                 seen.at = at;
@@ -1913,11 +1957,20 @@ impl View {
                 }
                 Ok(None) => break,
                 // opened again at once, from the keys there are
-                Err(_) => {
-                    self.watch = None;
-                    self.caught_up = false;
-                    self.next_open = now;
-                }
+                Err(_) => self.close(now),
+            }
+        }
+        // after what has come was taken: a thread that was held hears it first
+        if self.hears_nothing(now, written) {
+            // it is given the same time to catch up as the first one
+            self.close(now);
+            self.behind = None;
+            if !self.deaf {
+                self.deaf = true;
+                eprintln!(
+                    "[{who}] lease {}: the watch of the share's keys gives nothing, not even this instance's own key: it is opened again",
+                    self.unit
+                );
             }
         }
         self.seen.retain(|_, seen| seen.at.elapsed() < ttl);
@@ -2053,6 +2106,37 @@ mod tests {
     fn saw(view: &mut View, key: &str, holder: &str, ago: Duration) {
         let since = Instant::now() - ago;
         view.seen.insert(key.into(), Seen { at: Instant::now(), since, holder: holder.into() });
+    }
+
+    /// A view whose watch does not give this instance's own key for a TTL,
+    /// while the bus takes that key, is opened again, once a TTL.
+    #[test]
+    fn a_view_that_does_not_hear_its_own_key_is_opened_again_once_a_ttl() {
+        let ttl = Duration::from_secs(3);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut view = View::new("u", ttl);
+        // no watch is open: there is none to give up
+        assert!(!view.hears_nothing(at(9000), Some(at(8000))));
+        // one that gives the key as it is written, each second
+        view.opened = Some(start);
+        for second in 1..20 {
+            view.own_at = Some(at(second * 1000));
+            assert!(!view.hears_nothing(at(second * 1000 + 500), Some(at(second * 1000))), "{second}");
+        }
+        // one that gives it no more: the key was given last at 19 s
+        assert!(!view.hears_nothing(at(21_900), Some(at(21_000))), "within a TTL");
+        assert!(view.hears_nothing(at(22_000), Some(at(21_000))));
+        // not when the key is not written either: the bus is away
+        assert!(!view.hears_nothing(at(30_000), Some(at(19_000))));
+        assert!(!view.hears_nothing(at(30_000), Some(at(26_000))));
+        assert!(!view.hears_nothing(at(30_000), None));
+        // given up, then opened again: it has its own TTL
+        view.close(at(22_000));
+        assert!(!view.hears_nothing(at(26_000), Some(at(25_000))));
+        view.opened = Some(at(22_000));
+        assert!(!view.hears_nothing(at(24_900), Some(at(24_000))));
+        assert!(view.hears_nothing(at(25_000), Some(at(24_000))));
     }
 
     /// The members a view counts: the member keys seen, this instance always.
@@ -3444,6 +3528,42 @@ mod tests {
         let said = || a.inner.said.lock().unwrap().clone();
         until("A says the part is lost", Duration::from_secs(2), || !said().is_empty());
         assert!(said()[0].contains("X holds it now"), "{:?}", said());
+    }
+
+    /// The server stops giving a share's watches what is written, and goes on
+    /// saying that they are there. Each instance opens its own again, sees the
+    /// other's parts again, and keeps the parts it held.
+    #[test]
+    #[ignore]
+    fn a_share_whose_watch_gives_nothing_opens_it_again() {
+        let server = Server::start();
+        let bucket = bucket(&server, 2);
+        let (a, b) = (Share::join_as(&bucket, "kafka_d", "test", "A"), Share::join_as(&bucket, "kafka_d", "test", "B"));
+        a.set_parts(4);
+        b.set_parts(4);
+        let held = || (a.running(), b.running());
+        let seen = |share: &Share| share.inner.state().holders.as_ref().map_or(0, BTreeMap::len);
+        until("two parts each", Duration::from_secs(20), || held().0.len() == 2 && held().1.len() == 2);
+        until("each sees the four", Duration::from_secs(5), || seen(&a) == 4 && seen(&b) == 4);
+        let before = held();
+
+        let bus = bus::connect_own(&server.url()).unwrap();
+        let stream = format!("KV_{}", bucket_name());
+        let ask = |subject: String, body: &'static str| {
+            let answer = bus.request(&subject, body, Duration::from_secs(5)).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&answer.data).unwrap()
+        };
+        let names = ask(format!("$JS.API.CONSUMER.NAMES.{stream}"), "");
+        let names = names["consumers"].as_array().expect("consumers");
+        assert_eq!(names.len(), 2, "one watch each");
+        for name in names {
+            let subject = format!("$JS.API.CONSUMER.PAUSE.{stream}.{}", name.as_str().unwrap());
+            let paused = ask(subject, r#"{"pause_until":"2099-01-01T00:00:00Z"}"#);
+            assert_eq!(paused["paused"], true, "{paused}");
+        }
+        until("the views run out", Duration::from_secs(10), || seen(&a) < 4 && seen(&b) < 4);
+        until("each sees the four again", Duration::from_secs(20), || seen(&a) == 4 && seen(&b) == 4);
+        assert_eq!(held(), before, "nothing changed hands");
     }
 
     /// A link to `upstream` whose answers come late: what the client sends

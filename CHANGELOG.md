@@ -312,6 +312,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `Set-Cookie`, `Cookie` or `X-Session-Id`, in an object or in a list of
   `{name, value}` pairs, is masked in what is shown, recorded and told to an
   agent. A flow reads it as before.
+- **The runtime learns the other servers of a cluster while it is connected.**
+  Beside its connection to the bus it opens a second one and closes it at once,
+  once a minute, and every ten minutes after ten looks with nothing new. The
+  servers that the greeting names are then tried as the ones of `NATS_URL` are.
+  While the connection is down, the log and `/topology` give what refuses it,
+  such as a certificate that has ended.
 
 ### Fixed
 
@@ -319,6 +325,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   takes the leader's answer to what it asks the bus, which comes beside the
   other (error 10008), for the reads of its buckets, objects and streams too.
   A request that changes something is sent once.
+- **A watch of a shared unit's keys that gives nothing is opened again**: when
+  an instance does not see its own member key for a lease's length, it says so
+  and watches anew. The parts it holds stay with it.
 - **A unit that the bus gives nothing** is seen, said and healed. In a cluster,
   a server that has stopped following the stream could go on leading a unit's
   consumer, which then said that it had nothing to give. The looks at what
