@@ -56,7 +56,9 @@ the schedule holds over a new name too.
 - A clock set back puts the next turn one interval away at most.
 - When `<stream>_OFFSETS` does not answer, a start waits for it, 30 s at most,
   as for a bus that starts beside the runtime. Past that, and while the unit
-  runs, the turns go on and the log says so once.
+  runs, the turns go on and the log says so once. A timer by interval whose
+  start got no answer asks for the record again until the bus gives it or a turn
+  is over, as a calendar does: a tick that fell due while nothing ran goes then.
 
 ### At the times of a calendar
 
@@ -77,7 +79,9 @@ day of the month, the month and the day of the week.
   they show twice is the first of the two, and both when the hour field begins by
   `*`.
 - The first turn waits for the calendar's next time, a poll's too. An edit of
-  anything but `CRON` and `TIMEZONE` keeps the schedule.
+  anything but `CRON` and `TIMEZONE` keeps the schedule; an edit of one of the
+  two starts it from now, and the log says of the last turn taken that those
+  missed since are not looked at.
 - A turn that is past when the unit looks (it did not run, or the turn before
   took long) goes at once: one, however many there were. A timer's `MISSED`
   says `"all"` (each tick, 1,000 at most) or `"none"` instead of `"last"`.
@@ -98,25 +102,31 @@ through `vejas_write_flow`, `vejas_propose` or the panel. `vejas_write_flow` and
 says the `turns` of each unit that takes them, and the panel shows the next one.
 
 A tick or a page that the bus does not confirm is tried again, 0.5 s to 30 s
-apart, and the unit's `last_error` says so until it is through. One that the
-bus refuses for good, over the stream's size limit or on a sealed stream, is a
-failure of the unit, and the schedule goes on. A poll shows what it leaves out as a failure of the unit and a line on
-the log: a page over what the bus takes (the next ones follow), a next page
-past `MAX_PAGES`, the missing details of an `EXPAND`, an answer that is not
-JSON. A page of an `EXPAND` whose details get no answer three times in a row (a
-time limit, a connection that fails) is not published: it is asked again as a
-page that cannot be read. Its details are asked for while the page fits a
-message of the bus, and an answer with no list in `list_field` goes out as it
-is, with a line that says so. The `body` of an envelope is the JSON as the API
-wrote it, its spacing and the digits of its numbers included. A page of an
-`EXPAND` is written anew, and there a number of more than 17 digits is rounded.
-An answer takes 8 MiB at most, or what the bus takes if that is more; a
-token endpoint's takes 64 KiB. An `oauth-poll` unit reads `failing` until a turn
-of the endpoint, or of the `EXPAND`, that left something out leaves nothing out.
-A next link that begins with `/` is read under `BASE_URL`, its path included.
-`Retry-After` is not looked at: a 429 is a failure of the turn, and the next
-turn, or the next try of a calendar's turn, comes at its own time. An API that answers 200 with an error in its body is
-published as any page: the flow looks at it.
+apart, and the unit's `last_error` says so until it is through. Each try carries
+the same id, and the bus drops a copy while it remembers the id, three minutes
+on the stream that the runtime makes, with the default ack wait. A bus that goes
+away just after it stored one, and comes back later than that, stores it once
+more under the same id. One that the bus refuses for good, over the stream's
+size limit or on a sealed stream, is a failure of the unit, and the schedule
+goes on.
+
+A poll shows what it leaves out as a failure of the unit and a line on the log:
+a page over what the bus takes (the next ones follow), a next page past
+`MAX_PAGES`, the missing details of an `EXPAND`, an answer that is not JSON. A
+page of an `EXPAND` whose details get no answer three times in a row (a time
+limit, a connection that fails) is not published: it is asked again as a page
+that cannot be read. Its details are asked for while the page fits a message of
+the bus, and an answer with no list in `list_field` goes out as it is, with a
+line that says so. The `body` of an envelope is the JSON as the API wrote it,
+its spacing and the digits of its numbers included. A page of an `EXPAND` is
+written anew, and there a number of more than 17 digits is rounded. An answer
+takes 8 MiB at most, or what the bus takes if that is more; a token endpoint's
+takes 64 KiB. An `oauth-poll` unit reads `failing` until a turn of the endpoint,
+or of the `EXPAND`, that left something out leaves nothing out. A next link that
+begins with `/` is read under `BASE_URL`, its path included. `Retry-After` is
+not looked at: a 429 is a failure of the turn, and the next turn, or the next
+try of a calendar's turn, comes at its own time. An API that answers 200 with an
+error in its body is published as any page: the flow looks at it.
 
 ## While its system is down, a sink holds
 

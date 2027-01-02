@@ -455,6 +455,11 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   written anew.
 - **A page of `http-poll` that the bus stored ends its turn**, at a calendar's
   time too, when the bus made it wait.
+- **A timer by interval whose start gets no answer from the bus asks for its
+  record again,** until the bus gives it or a tick is sent: a tick that fell due
+  while nothing ran then goes.
+- **A unit whose `CRON` or `TIMEZONE` is another than the one of its last turn
+  says so on the log** at its start: the turns missed since are not looked at.
 - `kafka-in` says where it starts at a first start on a topic, and `mqtt-in`
   says when the broker has no session for it.
 - **A `kafka-in` partition held at a record** sends that record again at each
@@ -479,6 +484,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   when the dedupe setting is off, so a flow's `envelope.id` is no longer null
   for these messages. Where the broker's own id is the id on the bus, a try
   that the stream had already taken is not counted as a copy.
+- **A record of an `exec-source` or an `exec-stream-source` has an id on the
+  bus,** the same at every try to store it. A flow reads it in `envelope.id`,
+  and a sink that reads the source's subject sends it on.
 - **An `api` flow's first requests find the stream made.** In a project with
   no unit that makes it, the first request does, and those that come meanwhile
   wait for it. As long as the stream cannot be made, a request whose flow
