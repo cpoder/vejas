@@ -1762,7 +1762,8 @@ fn refusal(error: jetstream::context::PublishError) -> Result<Option<Said>, Stri
 /// Whether the server refused a publish for how the bus is now, and not for
 /// the message: its stream is full and discards new messages, the server or
 /// the account has no storage or resources left, the stream or the cluster has
-/// no leader, or the stream is offline. The code says it, except that one code is that of every store
+/// no leader, the stream is offline, or it is still storing a copy with this
+/// id. The code says it, except that one code is that of every store
 /// that did not take a message: its words say whether it is one subject that
 /// has its messages, or a message too large for the store.
 fn of_the_bus(code: jetstream::ErrorCode, words: &str) -> bool {
@@ -1778,6 +1779,8 @@ fn of_the_bus(code: jetstream::ErrorCode, words: &str) -> bool {
         | ErrorCode::CLUSTER_NOT_ASSIGNED
         | ErrorCode::CLUSTER_NOT_AVAILABLE
         | ErrorCode::CLUSTER_NOT_LEADER
+        // a copy with this id is being stored, and whether it will be is not known yet
+        | ErrorCode::STREAM_DUPLICATE_MESSAGE_CONFLICT
         // a server too old for the stream's settings, until it is upgraded
         | ErrorCode::STREAM_OFFLINE
         | ErrorCode::STREAM_OFFLINE_REASON => true,
@@ -9001,6 +9004,7 @@ pub(crate) mod live {
             (ErrorCode::INSUFFICIENT_RESOURCES, "insufficient resources", true),
             (ErrorCode::CLUSTER_NOT_AVAILABLE, "JetStream system temporarily unavailable", true),
             (ErrorCode::CLUSTER_NOT_LEADER, "JetStream cluster can not handle request", true),
+            (ErrorCode::STREAM_DUPLICATE_MESSAGE_CONFLICT, "duplicate message id is in process", true),
             (ErrorCode::STREAM_MESSAGE_EXCEEDS_MAXIMUM, "message size exceeds maximum allowed", false),
             (ErrorCode::STREAM_SEALED, "invalid operation on sealed stream", false),
             (ErrorCode::STREAM_WRONG_LAST_SEQUENCE, "wrong last sequence: 3", false),
