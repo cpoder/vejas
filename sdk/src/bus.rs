@@ -1047,6 +1047,14 @@ impl Bus {
         }
     }
 
+    /// Read the account's streams now, whether or not what was read before is
+    /// old: for a test that takes a stream away.
+    #[cfg(feature = "test-support")]
+    pub fn read_streams_again(&self) {
+        self.streams_lock().read_at = None;
+        self.read_streams();
+    }
+
     /// The account's streams as last read. Past [`STREAMS_SEEN_FOR`], a call
     /// starts a read in the background and takes what was read before: no
     /// batch waits for one. Before the first read ends, None. A list the server
@@ -1468,6 +1476,19 @@ impl Batch {
     /// holds (ADR-0043): their id was stored within its window, and this copy
     /// was dropped. Each is stored, once.
     pub fn confirm_answered(&mut self) -> Result<Answered, String> {
+        self.confirm_as(false)
+    }
+
+    /// The same, for publishes that a stream refused before for the state of
+    /// the bus: each waits for a stream's answer, and that no stream stores its
+    /// subject is a state of the bus too. The stream may be made again, and a
+    /// publish that nothing stores would be lost with no word of it. No such
+    /// publish waits as a source's does.
+    pub fn confirm_sent_again(&mut self) -> Result<Answered, String> {
+        self.confirm_as(true)
+    }
+
+    fn confirm_as(&mut self, again: bool) -> Result<Answered, String> {
         if self.held.is_empty() {
             return Ok(Answered::default());
         }
@@ -1483,7 +1504,8 @@ impl Batch {
         };
         let (epoch, group_wait) = (link.epoch(), self.wait);
         let js = &self.bus.0.js;
-        let (every, of_a_source) = (self.stored_only, self.of_a_source);
+        let (every, of_a_source) = (self.stored_only || again, self.of_a_source && !again);
+        let stored_only = self.stored_only;
         let bus = &self.bus;
         let held = &mut self.held;
         wait(async {
@@ -1548,7 +1570,7 @@ impl Batch {
                 };
                 let unheard = unheard(&link.client, &no_one, streams.as_deref(), &root, by).await;
                 // a source tries its whole batch again
-                if let (true, Some((_, why))) = (every, unheard.first()) {
+                if let (true, Some((_, why))) = (stored_only, unheard.first()) {
                     return Err(why.clone());
                 }
                 // by their place: another publish on the subject may have an
@@ -1558,6 +1580,10 @@ impl Batch {
                         (refused.error, refused.of_the_bus) = (unheard[at].1.clone(), true);
                     }
                 }
+            }
+            if again {
+                let none_stores = answered.refused.iter_mut().filter(|refused| refused.error == NO_STREAM);
+                none_stores.for_each(|refused| refused.of_the_bus = true);
             }
             Ok(answered)
         })
@@ -1691,9 +1717,12 @@ struct Said {
     of_the_bus: bool,
 }
 
+/// The refusal of a publish that no stream stores.
+const NO_STREAM: &str = "no stream stores this subject";
+
 impl Said {
     fn no_stream() -> Said {
-        Said { error: "no stream stores this subject".into(), lasting: false, of_the_bus: false }
+        Said { error: NO_STREAM.into(), lasting: false, of_the_bus: false }
     }
 }
 
@@ -9055,9 +9084,33 @@ pub(crate) mod live {
         for subject in subjects {
             batch.publish(subject, "x").unwrap();
         }
-        let refused = batch.confirm_each()?;
+        batch.confirm_each().map(lines)
+    }
+
+    fn lines(refused: Vec<Refused>) -> Vec<String> {
         let bus = |r: &Refused| if r.of_the_bus { ", the bus" } else { "" };
-        Ok(refused.into_iter().map(|r| format!("{} {} {}{}", r.subject, r.error, r.lasting, bus(&r))).collect())
+        refused.into_iter().map(|r| format!("{} {} {}{}", r.subject, r.error, r.lasting, bus(&r))).collect()
+    }
+
+    #[test]
+    #[ignore]
+    fn no_leader_a_publish_sent_again_takes_no_stream_for_a_state_of_the_bus() {
+        let server = Server::without_jetstream();
+        let cluster = Cluster::on(&server, json!({"total": 1, "streams": [stream("VEJAS", "vx.>")]}));
+        let bus = connect_own(&server.url()).unwrap();
+        bus.read_streams();
+        cluster.says(Some(error(STREAM_NOT_FOUND)));
+        // the subject of a stream that went, and one that no stream ever stored
+        let subjects = ["vx.a", "u.one"];
+        let none = |of_the_bus: &str| subjects.map(|s| format!("{s} no stream stores this subject false{of_the_bus}"));
+        // a run's own emit to a subject that no stream stores counts as read
+        assert_eq!(confirmed(bus.batch_stored("vx"), &subjects).unwrap(), none("")[..1]);
+        for made in [bus.batch_stored("vx"), bus.batch_of_a_source()] {
+            let mut batch = made;
+            batch.wait = Duration::from_secs(1);
+            subjects.iter().for_each(|subject| batch.publish(subject, "x").unwrap());
+            assert_eq!(batch.confirm_sent_again().map(|answered| lines(answered.refused)).unwrap(), none(", the bus"));
+        }
     }
 
     #[test]

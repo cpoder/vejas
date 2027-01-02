@@ -231,7 +231,7 @@ impl Again for Resending<'_, '_> {
             let mut refused = None;
             while let Some((n, emit)) = first.emits.front() {
                 let n = *n;
-                let sent = first.run.again(self.batch, &self.unit.handle.spec.name, n, emit).map(|()| self.batch.confirm_answered());
+                let sent = first.run.again(self.batch, &self.unit.handle.spec.name, n, emit).map(|()| self.batch.confirm_sent_again());
                 let answer = match sent {
                     // it can never leave, as the run's own refusal says
                     Err(error) => Some(bus::Refused {

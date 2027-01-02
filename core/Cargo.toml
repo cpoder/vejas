@@ -107,6 +107,7 @@ icu_normalizer = { version = "2.3", default-features = false, features = ["compi
 test-faults = []
 
 [dev-dependencies]
+vejas-connector = { path = "../sdk", features = ["test-support"] }
 # kafka-in's memory test writes LZ4 frames of 4 MiB linked blocks, as the
 # Java producer can. In the tree already, under rskafka.
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame", "safe-encode", "safe-decode", "checked-decode"] }

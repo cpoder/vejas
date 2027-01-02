@@ -148,7 +148,7 @@ impl Again for Resending<'_> {
         while let Some((about, refused)) = self.left.front() {
             let index = refused.index;
             let held = publish_emit(self.outbox, &refused.subject, refused.payload.clone(), &about.trace, None, about.id.clone());
-            let answer = match held.map(|()| self.outbox.confirm_answered()) {
+            let answer = match held.map(|()| self.outbox.confirm_sent_again()) {
                 Err(error) => Some(bus::Refused {
                     index,
                     subject: refused.subject.clone(),

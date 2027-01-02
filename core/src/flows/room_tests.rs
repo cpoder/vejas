@@ -332,6 +332,37 @@ fn a_flow_asks_again_at_once_after_a_try_that_stored_something() {
     unit.stop();
 }
 
+/// `OUT` is removed while the unit holds: the unit goes on holding, and says
+/// why, until the stream is made again.
+pub(crate) fn take_out_away_and_back(kit: &Kit, unit: &Run) {
+    kit.api("STREAM.DELETE.OUT", String::new());
+    kit.nc.read_streams_again();
+    let probes = unit.held()["probes"].as_u64().unwrap();
+    until(30, "two probes more", || !unit.hold().is_some_and(|h| h["probes"].as_u64() < Some(probes + 2)));
+    let held = unit.held();
+    assert!(held["last_error"].as_str().unwrap().contains("no stream stores this subject"), "{held}");
+    kit.stream("OUT", r#""subjects":["vx.out.>","vx.fill.>"],"discard":"new","max_bytes":200000"#);
+}
+
+/// An emit that the stream refused waits for a stream's word, though its
+/// stream is gone meanwhile: each is stored once the stream is made again.
+#[test]
+#[ignore = "starts a nats-server"]
+fn what_a_flow_sends_again_waits_for_a_stream_that_was_removed() {
+    let kit = Kit::start();
+    kit.fill();
+    let unit = kit.flow("gone", ONE_EMIT);
+    for n in 1..=3 {
+        kit.publish("vx.s.gone", n, "");
+    }
+    let mut unit = unit.start();
+    unit.held();
+    take_out_away_and_back(&kit, &unit);
+    until(30, "all stored", || kit.out().len() >= 3 && unit.hold().is_none());
+    assert_eq!((kit.out(), kit.letters()), (vec![1, 2, 3], 0));
+    unit.stop();
+}
+
 const ONE_EMIT: &str = r#"emit f"vx.out.{n}", {n: n}"#;
 
 /// A backlog longer than two rounds waits for room: each message runs once,
