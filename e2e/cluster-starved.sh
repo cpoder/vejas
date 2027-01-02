@@ -294,7 +294,16 @@ for kind in a pair; do
   [ "$twice" = 0 ] || ko "$twice of vx.out.$kind came out twice: $first"
 done
 ok "none came out twice"
-LETTERS=$(bus stream info VEJAS_DLQ --json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["state"]["messages"])') || ko "the dead letters cannot be counted"
+# the stream of the dead letters is made with the first one: none of it is none
+letters(){ bus req '$JS.API.STREAM.INFO.VEJAS_DLQ' '' --raw | python3 -I -c 'import json, sys
+said = json.load(sys.stdin)
+if "error" in said:
+    if said["error"]["err_code"] != 10059:
+        sys.exit(1)
+    print(0)
+else:
+    print(said["state"]["messages"])'; }
+LETTERS=$(letters) || ko "the dead letters cannot be counted"
 [ "$LETTERS" = 0 ] && ok "no dead letter" || ko "$LETTERS dead letters"
 LINE=$(cat "$S"/m?.runtime.log | grep -E 'the bus gives its consumer [^ ]+, which m2 leads, nothing' | head -1)
 [ -n "$LINE" ] && ok "a runtime said: $LINE" || ko "no runtime says that the bus gives a consumer of m2 nothing"
