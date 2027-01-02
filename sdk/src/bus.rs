@@ -50,6 +50,9 @@ use crate::envelope::{self, Envelope};
 use crate::left::Left;
 use crate::window::Window;
 
+#[path = "look.rs"]
+mod look;
+
 // ───────────────────────── the runtime ─────────────────────────
 
 /// Worker threads of the island. One connection is one task, and the worker runs
@@ -378,8 +381,10 @@ struct Away {
     url: String,
     /// In seconds of the epoch.
     since: u64,
-    /// Why the last try to connect failed.
+    /// Why the last try to connect failed, in the client's words.
     why: Option<String>,
+    /// What refused a connection of our own, which says more ([`look`]).
+    named: Option<String>,
 }
 
 static AWAY: Mutex<Vec<Away>> = Mutex::new(Vec::new());
@@ -396,10 +401,11 @@ pub fn away_since(url: &str) -> Option<u64> {
     away(url, |away| away.since)
 }
 
-/// Why it is still down: the client's words for the last try to connect. None
-/// while it is up, and before a try has failed.
+/// Why it is still down: what refused the last look at the servers, or else
+/// the client's words for the last try to connect. None while it is up, and
+/// before a try has failed.
 pub fn away_because(url: &str) -> Option<String> {
-    away(url, |away| away.why.clone()).flatten()
+    away(url, |away| away.named.clone().or_else(|| away.why.clone())).flatten()
 }
 
 /// The shared connection of `url` is up.
@@ -415,8 +421,17 @@ fn note_down(url: &str, why: Option<&str>) {
         Some(away) => away.why = why.or(away.why.take()),
         None => {
             let since = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-            all.push(Away { url: url.to_string(), since, why });
+            all.push(Away { url: url.to_string(), since, why, named: None });
         }
+    }
+}
+
+/// What a look at the servers found of why it is down, None when one takes a
+/// connection. Nothing is kept for a connection that is back by now.
+fn note_named(url: &str, named: Option<String>) {
+    let mut all = AWAY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(away) = all.iter_mut().find(|away| away.url == url) {
+        away.named = named;
     }
 }
 
@@ -479,13 +494,18 @@ impl Link {
     async fn open(servers: Vec<ServerAddr>, shared_as: Option<String>) -> Result<Arc<Link>, String> {
         let refusals: Arc<Refusals> = Arc::default();
         let heard_refused = refusals.clone();
-        let client = with_url_credentials(ConnectOptions::new(), &servers)
-            .name("vejas-runtime")
-            .ping_interval(PING)
+        let client = options(&servers)
             .event_callback(move |event| {
                 let refusals = heard_refused.clone();
                 let shared_as = shared_as.clone();
                 async move {
+                    // of a try that failed, what a look found says more
+                    let named = match (&shared_as, &event) {
+                        (Some(url), Event::ClientError(ClientError::Other(_))) => {
+                            away(url, |away| away.named.clone()).flatten()
+                        }
+                        _ => None,
+                    };
                     match (&shared_as, &event) {
                         (Some(url), Event::Connected) => note_up(url),
                         (Some(url), Event::Disconnected) => note_down(url, None),
@@ -499,7 +519,10 @@ impl Link {
                         Event::Connected | Event::Closed => {}
                         Event::Disconnected => eprintln!("[bus] disconnected, reconnecting"),
                         other => {
-                            let said = other.to_string();
+                            let said = match named {
+                                Some(why) => Event::ClientError(ClientError::Other(why)).to_string(),
+                                None => other.to_string(),
+                            };
                             // one of each, and only those `listed_if_allowed`
                             // and `refuses` ask about, the pulls, and the acks: each look
                             // asks for these on a subject of its own, and their
@@ -828,6 +851,7 @@ pub fn connect(url: &str) -> Result<Bus, String> {
     match open(url, Some(url.to_string())) {
         Ok(bus) => {
             note_up(url);
+            look::look_after(url.to_string(), bus.0.link.clone());
             registry.open.insert(url.to_string(), bus.clone());
             Ok(bus)
         }
@@ -860,7 +884,22 @@ fn with_url_credentials(options: ConnectOptions, servers: &[ServerAddr]) -> Conn
     }
 }
 
+/// What each connection of the runtime is opened with, the credentials among
+/// them those that `servers` name.
+fn options(servers: &[ServerAddr]) -> ConnectOptions {
+    with_url_credentials(ConnectOptions::new(), servers).name("vejas-runtime").ping_interval(PING)
+}
+
+/// The servers that a connection of `url` is opened to: those it names, then
+/// those a greeting of the bus has named since.
 fn servers_of(url: &str) -> Result<Vec<ServerAddr>, String> {
+    let mut servers = written(url)?;
+    servers.extend(look::learned(url));
+    Ok(servers)
+}
+
+/// The servers that `url` names.
+fn written(url: &str) -> Result<Vec<ServerAddr>, String> {
     url.split(',')
         .map(|server| {
             server
