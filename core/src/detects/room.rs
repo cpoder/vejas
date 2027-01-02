@@ -50,6 +50,14 @@ impl Waiter<'_> {
         let lease_lost = || lease.as_ref().is_some_and(|held| held.lost());
         let hand = InHand::start();
         for msg in self.messages {
+            // a letter of a message that raised one of these says that it ran
+            let seq = msg.delivery().map(|d| d.message());
+            let raised = |(about, _): &(About, bus::Refused)| {
+                about.message.as_ref().is_some_and(|(subject, of)| *subject == msg.subject && *of == seq)
+            };
+            if waiting.iter().any(raised) {
+                msg.because("its run is done, and its alert waited for the bus");
+            }
             let _ = msg.in_progress();
             hand.keep(msg.keeper(), Moment::now());
         }

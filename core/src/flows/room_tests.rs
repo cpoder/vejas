@@ -363,6 +363,45 @@ fn what_a_flow_sends_again_waits_for_a_stream_that_was_removed() {
     unit.stop();
 }
 
+/// The letter of a message whose run is done, and whose emits waited, says
+/// so: who replays it may call a service again. One that did not run says
+/// only that the stream let go of it.
+#[test]
+#[ignore = "starts a nats-server"]
+fn the_letter_of_a_message_whose_emits_waited_says_that_it_ran() {
+    let kit = Kit::start();
+    kit.fill();
+    // with an age limit the stream lets go of messages, and a letter is kept
+    let subjects = r#"["vx.s.>","vx.dlq.>","vx.flow.>","vx.proposals.>"]"#;
+    let aged = format!(r#"{{"name":"VEJAS","storage":"file","subjects":{subjects},"max_age":3600000000000}}"#);
+    kit.api("STREAM.UPDATE.VEJAS", aged);
+    let unit = kit.flow("said", ONE_EMIT);
+    kit.publish("vx.s.said", 1, "");
+    let mut unit = unit.start();
+    unit.held();
+    unit.stop();
+    // delivered again, the first runs alone: the second stays in hand behind it
+    kit.publish("vx.s.said", 2, "");
+    unit.go();
+    unit.held();
+    kit.js.purge_stream("VEJAS").unwrap();
+    unit.stop();
+    until(30, "both letters", || kit.letters() == 2);
+    let (stream, root) = letters_stream();
+    let mut said: Vec<(String, String)> = kit
+        .stored(&stream, &format!("{root}.>"))
+        .iter()
+        .map(|(_, letter)| {
+            let text = |field: &str| letter[field].as_str().unwrap_or_default().to_string();
+            (text("payload"), text("last_error"))
+        })
+        .collect();
+    said.sort();
+    let of = |n: u64, why: &str| (format!(r#"{{"n":{n}}}"#), why.to_string());
+    let waited = "its run is done, and its emits waited for the bus: the stream let go of it before its next run";
+    assert_eq!(said, [of(1, waited), of(2, "the stream let go of it before it was run")]);
+}
+
 const ONE_EMIT: &str = r#"emit f"vx.out.{n}", {n: n}"#;
 
 /// A backlog longer than two rounds waits for room: each message runs once,

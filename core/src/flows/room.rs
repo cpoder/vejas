@@ -92,6 +92,7 @@ pub(crate) fn wait(
     for Unstored { run, .. } in &unstored {
         // the run is done, and counts none: what comes again at a stop runs
         // again, as the message did not fail
+        run.msg.because("its run is done, and its emits waited for the bus");
         unit.runs.ended(&run.msg, run.runs, End::Held);
     }
     let hand = InHand::start();
