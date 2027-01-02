@@ -347,7 +347,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **A cluster where one server answers that it knows no leader** (error
   10008), as one with no room left may: what the runtime only reads of its
   buckets, objects and streams is asked again, of this server and of the
-  others. A request that changes something is sent once.
+  others, those that the servers name at that moment. A request that changes
+  something is sent once.
+- **What the connection to the bus has to say is written apart**: a log that
+  takes no line for a while, as a full pipe, holds no message.
 - **A watch of a shared unit's keys that gives nothing is opened again**: when
   an instance does not see its own member key for a lease's length, it says so
   and watches anew. The parts it holds stay with it.
