@@ -73,7 +73,7 @@ pub trait Broker {
     fn publish(&mut self, message: &Outgoing) -> (u64, bool);
     /// What the broker says next, waiting `within` at most.
     fn hear(&mut self, within: Duration) -> Option<Result<Said, Broke>>;
-    /// Whether the broker answers, within `within`, on the channel that is
+    /// Whether the broker answers, within `within`, on the connection that is
     /// published on. Ok(false) when `stop` said so first. With no answer, the
     /// connection is given up and the error says so. A channel that fails
     /// meanwhile is for [`Broker::hear`] to say.

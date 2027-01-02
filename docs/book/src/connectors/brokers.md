@@ -86,7 +86,7 @@ Operational notes that matter:
   - While the connection is away the sink holds, opens it again after half a
     second, then twice as long each time up to 30 s, and sends again what has
     no answer.
-  - After 30 s without a confirm the sink asks the broker, on the channel it
+  - After 30 s without a confirm the sink asks the broker, on the connection it
     publishes on, whether it is there, and again each 30 s. A broker that
     answers within 10 s, such as one whose quorum queue has no majority, gets
     nothing again: the sink holds, the log and `/topology` say `the broker

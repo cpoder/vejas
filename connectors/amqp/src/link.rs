@@ -427,31 +427,35 @@ impl Broker for Link {
     }
 
     fn there(&mut self, within: Duration, stop: &dyn Fn() -> bool) -> Result<bool, String> {
-        let Some(on) = self.publishing.take() else { return Ok(true) };
-        // `basic.qos` changes nothing for a channel that publishes, and no
-        // second channel is needed: `channel_max` may be 1. The channel goes
-        // into the thread that asks, and is dropped there if it is not given
-        // back: its drop waits for the broker.
+        let (Some(mut open), Some(on)) = (self.open.take(), self.publishing.take()) else {
+            self.lose();
+            return Ok(true);
+        };
+        // Asked on a channel of its own: the one that is published on may wait,
+        // at the broker, for the queue that does not confirm, and answers
+        // nothing until then. Where one channel is all there may be
+        // (`channel_max`), that one is asked; `basic.qos` changes nothing for
+        // what it publishes. Both go into the thread that asks and are dropped
+        // there if they are not given back: their drop waits for the broker.
         let asked = bounded(within, stop, move || {
-            let answer = on.channel.qos(0, 0, false);
-            Ok((on, answer))
+            let answer = match open.connection.open_channel(None) {
+                Ok(another) => another.close(),
+                Err(amiquip::Error::ExhaustedChannelIds) => on.channel.qos(0, 0, false),
+                Err(e) => Err(e),
+            };
+            // the channel first, for the drop
+            Ok((on, open, answer))
         });
         match asked {
-            Ok(Some((mut on, answer))) => {
+            Ok(Some((mut on, open, answer))) => {
                 if let Err(e) = answer {
-                    on.broke = Some(broke(e));
+                    on.broke = Some(Broke::Lost(format!("the connection is lost: {e}")));
                 }
-                self.publishing = Some(on);
+                (self.open, self.publishing) = (Some(open), Some(on));
                 Ok(true)
             }
-            Ok(None) => {
-                self.lose();
-                Ok(false)
-            }
-            Err(_) => {
-                self.lose();
-                Err(format!("no answer from the broker within {}s", within.as_secs()))
-            }
+            Ok(None) => Ok(false),
+            Err(_) => Err(format!("no answer from the broker within {}s", within.as_secs())),
         }
     }
 }
