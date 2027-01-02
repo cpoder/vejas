@@ -8638,6 +8638,26 @@ pub(crate) mod live {
     }
 
     #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_step_down_says_which_server_it_prefers() {
+        let server = Server::without_jetstream();
+        let mut asks = connect_own(&server.url()).unwrap().subscribe("$JS.API.CONSUMER.LEADER.STEPDOWN.>").unwrap();
+        connect(&server.url()).unwrap().read_by_the_server().unwrap();
+        let answered = std::thread::spawn(move || {
+            let ask = asks.next_timeout(Duration::from_secs(30)).unwrap();
+            ask.respond(json!({"success": true}).to_string()).unwrap();
+            (ask.subject.clone(), serde_json::from_slice::<Value>(&ask.data).unwrap())
+        });
+        let js = connect(&server.url()).unwrap().jetstream();
+        // the subscription is another connection's: heard by the server first
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(js.consumer_step_down("S", "c", "m3"), Ok(()));
+        let (subject, said) = answered.join().unwrap();
+        assert_eq!(subject, "$JS.API.CONSUMER.LEADER.STEPDOWN.S.c");
+        assert_eq!(said, json!({"placement": {"preferred": "m3"}}));
+    }
+
+    #[test]
     fn only_what_reads_is_asked_twice() {
         for read in ["INFO", "STREAM.INFO.S", "STREAM.LIST", "STREAM.MSG.GET.S", "CONSUMER.INFO.S.c", "CONSUMER.LIST.S"] {
             assert!(only_reads(&format!("$JS.API.{read}")), "{read}");
