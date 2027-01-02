@@ -52,6 +52,9 @@ $ vejas-runtime check .
 flows/orders.vjs:2: in environments/test.json: config("erp/page") has no value
 ```
 
+A name that only a variable gives needs a value in the files too: `check` does
+not read the variables.
+
 ## On a running machine
 
 Edit the file where the project is deployed, then `POST /reload`. The units
