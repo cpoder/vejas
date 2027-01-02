@@ -577,6 +577,11 @@ pub(crate) fn hold_act(registry: &Registry, unit: Option<&str>, release: bool, a
     let unit = unit.ok_or((400, "give the unit: {\"unit\": \"name\"}".to_string()))?;
     let handle = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(unit).cloned().ok_or((404, format!("no unit {unit}")))?;
     let holds_nothing = || (409, format!("{unit} holds no message on this instance"));
+    // a detect unit holds on the bus alone: its alerts wait until it stores
+    // them, or a stop makes each a dead letter
+    if release && handle.spec.kind == Kind::Detect {
+        return Err((409, format!("{unit} is a detect unit: its alerts wait until the bus stores them, and a stop makes each a dead letter")));
+    }
     let generation_now = || handle.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).hold.as_ref().and_then(|h| h["generation"].as_u64());
     let Some(hold) = handle.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).hold.clone() else {
         return Err(holds_nothing());

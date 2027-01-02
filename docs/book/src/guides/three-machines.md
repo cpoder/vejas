@@ -140,9 +140,11 @@ Two limits are written when the cluster is made, the same on the three machines:
   `vejas.env`): the rest is for the other streams.
 
 When the stream is full it refuses what comes: a webhook gets 503, sources wait,
-a flow's message is not acknowledged. Nothing is lost. The runtime says it from
-80 % on. Set an age limit (`VEJAS_STREAM_MAX_AGE_SECS`) so that old messages make
-room by themselves.
+and a flow or a detect unit
+[holds on the bus](../concepts/composition.md#an-emit-the-bus-has-no-room-for)
+until what it emits is stored. Nothing is lost. The runtime says it from 80 % on.
+Set an age limit (`VEJAS_STREAM_MAX_AGE_SECS`) so that old messages make room by
+themselves.
 
 A server that is past its own limit takes nothing more, and `status` says it.
 

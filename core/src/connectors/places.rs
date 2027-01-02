@@ -563,6 +563,7 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "starts a nats-server"]
     fn a_reload_that_renames_leaves_each_source_at_its_place() {
+        let _url = crate::flows::hold::tests::NATS_URL_SET.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let server = Server::start();
         std::env::set_var("NATS_URL", format!("nats://{}", server.at));
         let root = std::env::temp_dir().join(format!("vejas-places-{}", std::process::id()));

@@ -380,8 +380,10 @@ curl -s -m 5 -o /dev/null -X POST "$H/reload"
 until_true 10 log "consuming vx.div"
 halt
 nats -s $URL pub vx.div '{"id":"1"}' > /dev/null 2>&1
-held=$(nats -s $URL stream info VEJAS --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"]["messages"])')
-nats -s $URL stream edit VEJAS --max-msgs="$held" --discard=new -f > /dev/null 2>&1 || ko "the stream takes more: the check below proves nothing"
+# refused for its own subject: a stream with no room at all is waited for
+# (e2e/no-room.sh)
+nats -s $URL pub vx.out.div '{}' > /dev/null 2>&1
+nats -s $URL stream edit VEJAS --max-msgs-per-subject=1 --discard=new --discard-per-subject -f > /dev/null 2>&1 || ko "the stream takes more: the check below proves nothing"
 runtime refused 20
 until_true 35 has_letter div
 got=$(letter div)
