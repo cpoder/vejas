@@ -325,6 +325,15 @@ fn nowhere(at: &Position) -> bool {
     at.stream_created.is_none() && at.seq == 0
 }
 
+/// Whether a unit has snapshots and none of them stands on a stream, as those
+/// of a rule of timers alone. One stored under the unit's `place` that does not
+/// say its program can be of an earlier release, which did not say where it
+/// stood, and one whose bytes are gone says nothing: neither counts.
+pub(super) fn of_no_stream(heads: &[Head], place: &str) -> bool {
+    let says_none = |head: &Head| nowhere(&head.at) && !head.gone && !(head.object == place && head.text.is_none());
+    !heads.is_empty() && heads.iter().all(says_none)
+}
+
 /// Of a unit's snapshots, the one that decides of its start, whatever the
 /// holding that took it, so that every start picks the same.
 ///
