@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
-use super::model::{self, Kind, Model};
+use super::model::{self, Kind, Model, Of};
 use super::texts::{field_of, kind_named, of_kind, quoted, Literal, Shaped, NAMES_LISTED, WRITTEN};
 use super::{hides, told, At, Expr};
 use crate::budget::Meter;
@@ -32,7 +32,7 @@ const MARK: char = '\u{feff}';
 
 pub(super) fn look(model: &Expr, options: Option<&Expr>, literal: &mut Literal) -> Result<Csv, String> {
     let model = literal(model, WRITTEN)?;
-    let Model::Doc(parts) = model::read(&model, false).map_err(|why| format!("the model: {why}"))? else {
+    let Model::Doc(parts) = model::read(&model, Of::Csv).map_err(|why| format!("the model: {why}"))? else {
         return Err("a model of a CSV is a document: the names of its columns, each with its kind".into());
     };
     let mut columns = Vec::with_capacity(parts.len());

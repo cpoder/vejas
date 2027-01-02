@@ -59,10 +59,10 @@
 {"text":"n\n","model":"{n: \"number\"}","value":[]}
 {"load":"x = read_csv(event.text, {a: \"int\"})","error":"read_csv: the model: a: `int` is no kind: write `integer`"}
 {"load":"x = read_csv(event.text, {a: \"text\"})","error":"read_csv: the model: a: `text` is no kind: write `string`"}
-{"load":"x = read_csv(event.text, {a: \"\"})","error":"read_csv: the model: a: write the kind, `string`, `number` or `boolean`"}
-{"load":"x = read_csv(event.text, {a: 0})","error":"read_csv: the model: a: write the kind, `string`, `number` or `boolean`"}
-{"load":"x = read_csv(event.text, {a: true})","error":"read_csv: the model: a: write the kind, `string`, `number` or `boolean`"}
-{"load":"x = read_csv(event.text, {a: event.kind})","error":"read_csv: the model: a: write the kind, `string`, `number` or `boolean`"}
+{"load":"x = read_csv(event.text, {a: \"\"})","error":"read_csv: the model: a: write the kind, `string`, `number`, `integer` or `boolean`"}
+{"load":"x = read_csv(event.text, {a: 0})","error":"read_csv: the model: a: write the kind, `string`, `number`, `integer` or `boolean`"}
+{"load":"x = read_csv(event.text, {a: true})","error":"read_csv: the model: a: write the kind, `string`, `number`, `integer` or `boolean`"}
+{"load":"x = read_csv(event.text, {a: event.kind})","error":"read_csv: the model: a: write the kind, `string`, `number`, `integer` or `boolean`"}
 {"load":"x = read_csv(event.text, {a: []})","error":"read_csv: the model: a: a list holds one item, the model of each of its items, and this one holds 0"}
 {"load":"x = read_csv(event.text, {a: [\"string\", \"number\"]})","error":"read_csv: the model: a: a list holds one item, the model of each of its items, and this one holds 2"}
 {"load":"x = read_csv(event.text, {})","error":"read_csv: the model: an empty document names nothing: name a part"}

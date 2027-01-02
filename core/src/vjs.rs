@@ -41,9 +41,10 @@ pub(crate) mod charsets;
 pub(crate) mod sample;
 mod dated;
 mod csv;
-mod model;
+pub(crate) mod model;
 pub(crate) mod numbers;
 mod texts;
+pub(crate) mod shape;
 mod times;
 mod written;
 mod xml;
@@ -93,6 +94,8 @@ pub enum Tok {
     Comma,
     Dot,
     QDot,
+    /// `?` alone: a name of a document that may be missing, `name?:`.
+    Q,
     QQ,
     LBrace,
     RBrace,
@@ -231,6 +234,7 @@ fn lex_from(src: &str, from: usize, within: usize) -> Result<Vec<Spanned>, Strin
                     "<=" => (Tok::Le, 2),
                     ">=" => (Tok::Ge, 2),
                     _ => match c {
+                        '?' => (Tok::Q, 1),
                         ':' => (Tok::Colon, 1),
                         ',' => (Tok::Comma, 1),
                         '.' => (Tok::Dot, 1),
@@ -497,6 +501,11 @@ struct Source {
 const CODE_QUOTED: usize = 80;
 
 impl At {
+    /// Whether the text of the operation holds a `name?:`.
+    fn writes_optional(&self) -> bool {
+        lex(&self.src.text[self.start..self.end]).is_ok_and(|toks| toks.iter().any(|t| t.tok == Tok::Q))
+    }
+
     /// The line of the operation.
     fn line(&self) -> usize {
         1 + self.src.text[..self.start].matches('\n').count()
@@ -732,6 +741,11 @@ pub struct Program {
     /// When set, this file is a connector instance manifest: `driver "http-in"`
     /// plus UPPERCASE literal config. It is run by a native driver, not as a flow.
     pub driver: Option<String>,
+    /// The shape of what it takes, `EVENT` (ADR-0056): checked at the head of
+    /// each run, before the first statement.
+    pub(crate) event: Option<Arc<model::Model>>,
+    /// The shape that `API_RESPONSE` writes, for OpenAPI alone.
+    pub(crate) response: Option<Arc<model::Model>>,
     pub stmts: Block,
     pub surface: Vec<SurfaceEntry>,
     pub emit_subjects: Vec<String>,
@@ -1839,6 +1853,15 @@ impl<'a> Parser<'a> {
             None => Err(self.err(&format!("expected {what}, found {:?}", self.peek()))),
         }
     }
+    /// The key of a document, with the `?` that may follow it: `name?:` is
+    /// `"name?":`, which a shape reads as a name that may be missing.
+    fn optional(&mut self, mut key: String) -> String {
+        if *self.peek() == Tok::Q {
+            self.next();
+            key.push('?');
+        }
+        key
+    }
     fn at_end(&self) -> bool {
         self.i >= self.toks.len() - 1
     }
@@ -1997,14 +2020,53 @@ impl<'a> Parser<'a> {
         charsets::check(&stmts, &set_once)?;
         // a model is read from the literal its constant was written with,
         // which keeps the order of its keys
-        texts::check(&stmts, &mut |name| {
-            set_once.get(name).filter(|value| value.is_object())?;
+        let event_at = written.get("EVENT").and_then(|&i| self.toks.get(i)).map_or(0, |t| t.pos);
+        let mut literal = |name: &str| {
+            set_once.get(name).filter(|value| value.is_object() || value.is_array())?;
             let end = self.i;
             self.i = *written.get(name)?;
             let read = self.expr_deep(0).ok();
+            let optional = self.toks.get(*written.get(name)?..self.i)?.iter().any(|t| t.tok == Tok::Q);
             self.i = end;
-            read.map(|(expr, _)| expr)
-        })?;
+            read.map(|(expr, _)| (expr, optional))
+        };
+        texts::check(&stmts, &mut literal)?;
+        // a connector's constants are its settings: it takes no message
+        let (mut event, mut response) = (None, None);
+        if driver.is_none() {
+            let shaped = |name: &str| set_once.contains_key(name);
+            if counts.contains_key("EVENT") {
+                let refused = |why: String| format!("EVENT: {why}");
+                if !shaped("EVENT") {
+                    return Err(refused("the shape of what the flow takes is a literal, `EVENT = {…}`, written once".into()));
+                }
+                let at = event_at;
+                let read = literal("EVENT").map(|(expr, _)| model::read(&expr, model::Of::Shape));
+                let model = match read {
+                    Some(Ok(model)) => model,
+                    Some(Err(why)) => return Err(self.err_on(at, &refused(why))),
+                    None => return Err(self.err_on(at, &refused("it is the model of a document or of a list: `{name: \"string\"}`".into()))),
+                };
+                match &model {
+                    model::Model::Doc(_) => {}
+                    model::Model::List(_) if tool.is_none() => {}
+                    model::Model::List(_) => {
+                        return Err(self.err_on(at, &refused("the arguments of a tool are a document, never a list".into())))
+                    }
+                    _ => return Err(self.err_on(at, &refused("it is the model of a document or of a list".into()))),
+                }
+                if api.is_some() && counts.contains_key("API_REQUEST") {
+                    return Err(self.err_on(at, "API_REQUEST stands beside EVENT: EVENT says it, and checks it. Leave API_REQUEST out"));
+                }
+                event = Some(Arc::new(model));
+            }
+            // in the same notation, and for OpenAPI alone: what is none in it
+            // is read as before
+            if api.is_some() {
+                let read = literal("API_RESPONSE").and_then(|(expr, _)| model::read(&expr, model::Of::Shape).ok());
+                response = read.map(Arc::new);
+            }
+        }
         let constants: HashMap<&str, &str> = surface
             .iter()
             .filter(|e| counts.get(e.name.as_str()) == Some(&1))
@@ -2017,6 +2079,8 @@ impl<'a> Parser<'a> {
             tool,
             driver,
             api,
+            event,
+            response,
             stmts,
             surface,
             emit_subjects: Vec::new(),
@@ -2209,6 +2273,7 @@ impl<'a> Parser<'a> {
                 self.skip_newlines();
                 while *self.peek() != Tok::RBrace {
                     let key = self.word("key")?;
+                    let key = self.optional(key);
                     // no literal: the expression's parser says where
                     if map.contains_key(&key) {
                         return Err(self.err("a key written twice"));
@@ -2561,6 +2626,7 @@ impl<'a> Parser<'a> {
                     let line = self.line();
                     let at = self.pos();
                     let key = self.word("key")?;
+                    let key = self.optional(key);
                     if let Some(first) = keys.insert(key.clone(), line) {
                         let twice = format!("the key {key:?} is written twice in this document, first on line {first}");
                         return Err(self.err_on(at, &twice));
@@ -3608,6 +3674,10 @@ pub struct Engine {
     /// no bound, as for a run that calls nothing.
     time: Option<std::time::Duration>,
     started: Option<std::time::Instant>,
+    /// Why the run was refused at its head (`take_unfit`), and whether its
+    /// message was not JSON (`not_json`).
+    unfit: Option<Box<shape::Unfit>>,
+    not_json: Option<bool>,
 }
 
 /// The keys a flow's runs remembered (ADR-0039, point 4), which `seen` reads.
@@ -4122,7 +4192,22 @@ impl Engine {
             unloaded: HashMap::new(),
             time: None,
             started: None,
+            unfit: None,
+            not_json: None,
         }
+    }
+    /// Whether the message of the runs that follow was not JSON, where that is
+    /// known: a run on a document that nobody received judges by its form.
+    pub fn not_json(&mut self, not_json: bool) {
+        self.not_json = Some(not_json);
+    }
+    /// Why the last run was refused at its head, if it was.
+    pub(crate) fn take_unfit(&mut self) -> Option<Box<shape::Unfit>> {
+        self.unfit.take()
+    }
+    /// What stands for a masked value where a run is on a record's message.
+    fn masked(&self) -> Option<&'static str> {
+        (self.calls == Calls::Shown).then_some(crate::record::MASKED)
     }
     /// The time each run that follows has: past it, no call that waits is
     /// made.
@@ -5266,6 +5351,7 @@ pub fn run_with(prog: &Program, event: &Value, given: Map<String, Value>, engine
 
 fn start(engine: &mut Engine) {
     engine.failure = None;
+    engine.unfit = None;
     engine.asked_received = false;
     // each run has its budget, from its first copy of the event on
     engine.meter = crate::budget::Meter::start(crate::budget::STEPS);
@@ -5276,9 +5362,37 @@ fn start(engine: &mut Engine) {
 /// A run on the engine's meter as it stands.
 #[inline]
 fn run_on(prog: &Program, event: &Value, given: Map<String, Value>, engine: &mut Engine) -> Result<Ctx, String> {
+    if let Some(model) = &prog.event {
+        taken(prog, model, event, engine)?;
+    }
     let mut ctx = ctx_of(prog, event, given);
     exec_block(&prog.stmts, &mut ctx, engine)?;
     Ok(ctx)
+}
+
+/// Refuses, before the first statement, what has not the shape that the flow
+/// takes: a failure that no later delivery may change. A flow that reads
+/// `unreadable` is given what is not JSON unchecked.
+#[inline(never)]
+fn taken(prog: &Program, model: &model::Model, event: &Value, engine: &mut Engine) -> Result<(), String> {
+    if unreadable_event_shaped(event) && engine.not_json.unwrap_or(true) && prog.reads_var("unreadable") {
+        return Ok(());
+    }
+    let (unfit, walked) = shape::check(model, event, engine.masked());
+    engine.meter.walk(walked)?;
+    let Some(unfit) = unfit else { return Ok(()) };
+    let failure = crate::connectors::answer::Failure::unfit(format!("this flow does not take this: {unfit}"));
+    let error = failure.error.clone();
+    engine.failure = Some(failure);
+    engine.unfit = Some(Box::new(unfit));
+    Err(error)
+}
+
+/// Whether `event` is what the runtime makes of a message that is not JSON.
+fn unreadable_event_shaped(event: &Value) -> bool {
+    let Value::Object(event) = event else { return false };
+    let only = |doc: &Map<String, Value>| doc.len() == 3 && ["error", "text", "base64"].iter().all(|k| doc.contains_key(*k));
+    event.len() == 1 && matches!(event.get("unreadable"), Some(Value::Object(doc)) if only(doc))
 }
 
 /// What a run of `prog` starts from.
@@ -5719,6 +5833,8 @@ fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, Stri
                 dated::call(name, args, &vals).map_err(|why| at.say(why))?
             } else if charsets::NAMES.contains(&name.as_str()) {
                 charsets::call(name, args, &vals, at, &mut engine.meter)?
+            } else if name == "check" {
+                shaped_as(args, &vals, at, engine)?
             } else if csv::NAMES.contains(&name.as_str()) {
                 csv::call(name, args, &vals, at, &mut engine.meter)?
             } else if xml::NAMES.contains(&name.as_str()) {
@@ -6445,11 +6561,25 @@ fn text_ref<'v>(v: &'v Value, meter: &mut crate::budget::Meter) -> Result<std::b
     })
 }
 
+/// `check(value, MODEL)`: the value as it is when it has the shape, else the
+/// failure that says why not, which a `catch` takes.
+fn shaped_as(args: &[Expr], values: &[&Value], at: &At, engine: &mut Engine) -> Result<Value, String> {
+    let Some(Expr::Shaped(shape, _)) = args.get(1) else { return Err(at.say(texts::WRITTEN)) };
+    let Some(texts::Shaped::Check(model)) = shape.get() else { return Err(at.say(texts::WRITTEN)) };
+    let value = values.first().copied().unwrap_or(&NULL);
+    let (unfit, walked) = shape::check(model, value, engine.masked());
+    engine.meter.walk(walked)?;
+    match unfit {
+        None => Ok(value.clone()),
+        Some(unfit) => Err(at.say(format_args!("check: {unfit}"))),
+    }
+}
+
 /// The arguments each function takes: its name, the fewest, the most. `seen`,
 /// `secret` and `received` are read in `eval`, those of `dated::NAMES`, of
 /// `charsets::NAMES`, of `csv::NAMES` and of `xml::NAMES` there, the others in
 /// `builtin`.
-const ARITY: [(&str, usize, usize); 28] = [
+const ARITY: [(&str, usize, usize); 29] = [
     ("upper", 1, 1),
     ("lower", 1, 1),
     ("trim", 1, 1),
@@ -6478,6 +6608,7 @@ const ARITY: [(&str, usize, usize); 28] = [
     ("write_csv", 2, 3),
     ("read_xml", 2, 2),
     ("write_xml", 2, 2),
+    ("check", 2, 2),
 ];
 
 /// Why a call of `name` with `given` arguments does not load.
