@@ -188,7 +188,8 @@ line the file is refused. Where `READS = true` does not hold (a `METHOD` of
 `POST`), nothing is kept, and the load says why.
 
 - A good answer is kept whole: `status`, `body` and `headers`, or the rows of a
-  database. A failure is not kept: the next one to ask calls.
+  database. What is an answer is what `ANSWERS` says: a 404 listed there is kept
+  too. A failure is not kept: the next one to ask calls.
 - The answer is that of one request. Another argument, another setting (the
   `URL`, a header, the `SQL`) or a secret with a new value asks for another
   one.

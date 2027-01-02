@@ -816,9 +816,6 @@ pub fn render(gauges: &[Gauge]) -> String {
     out
 }
 
-/// The kafka-in and kafka-out units' counts, each family for the units that
-/// have it: a family of reads for kafka-in, of writes for kafka-out, and the
-/// logins refused and the records refused for both.
 /// The services that keep their answers (`CACHE_SECS`), those asked since the
 /// start, and what the table of all of them holds.
 fn render_kept(out: &mut String, services: &[(std::sync::Arc<str>, crate::connectors::kept::Counts)]) {
@@ -835,6 +832,9 @@ fn render_kept(out: &mut String, services: &[(std::sync::Arc<str>, crate::connec
     let _ = writeln!(out, "vejas_service_kept_bytes {}", services.iter().map(|(_, counts)| counts.bytes).sum::<usize>());
 }
 
+/// The kafka-in and kafka-out units' counts, each family for the units that
+/// have it: a family of reads for kafka-in, of writes for kafka-out, and the
+/// logins refused and the records refused for both.
 fn render_kafka(out: &mut String, map: &HashMap<String, Unit>) {
     let units: Vec<(&String, &Kafka)> = map.iter().filter_map(|(unit, u)| Some((unit, u.kafka.as_deref()?))).collect();
     if units.is_empty() {

@@ -103,9 +103,9 @@ fn service_files(root: &Path) -> Vec<Value> {
                 "at": mtime_of(&path).to_string(),
                 "version": versions::Version::shown(version.as_ref(), public),
             });
-            if let Some(keeps) = declares_reads(&path) {
+            if let Some(reads) = declares_reads(&path) {
                 entry["reads"] = json!(true);
-                if let Some(keeps) = keeps {
+                if let Reads::Keeps(keeps) = reads {
                     let name = format!("{pkg}:{}", path.file_stem().unwrap_or_default().to_string_lossy());
                     say_kept(&mut entry, keeps, counts.iter().find(|(service, _)| **service == *name).map(|(_, counts)| *counts));
                 }
@@ -127,10 +127,17 @@ fn say_kept(entry: &mut Value, keeps_secs: Option<u64>, counts: Option<connector
     entry["from_kept"] = json!(counts.given);
 }
 
-/// Whether the service at `path` is a declaration that only reads its system,
-/// None when it is not; and, when it says `CACHE_SECS`, the seconds that it
-/// writes there.
-fn declares_reads(path: &Path) -> Option<Option<Option<u64>>> {
+/// What a service that only reads does with its answers.
+enum Reads {
+    /// Each call asks its system.
+    Asks,
+    /// It says `CACHE_SECS`: the seconds, when the file writes the number.
+    Keeps(Option<u64>),
+}
+
+/// Whether the service at `path` is a declaration that only reads its system:
+/// None when it is not.
+fn declares_reads(path: &Path) -> Option<Reads> {
     // a file that does not name READS is not parsed
     let src = fs::read_to_string(path).ok()?;
     if !src.contains("READS") {
@@ -142,12 +149,14 @@ fn declares_reads(path: &Path) -> Option<Option<Option<u64>>> {
         // one that the runtime refuses answers no call
         && vjs::answers_calls(&prog, "").is_ok()
         && connectors::manifest::check(&prog).is_ok();
-    reads.then(|| {
-        (prog.sets("CACHE_SECS") > 0).then(|| {
-            let written = prog.surface.iter().find(|entry| entry.name == "CACHE_SECS");
-            written.and_then(|entry| entry.value.as_u64().or_else(|| entry.value.as_str()?.parse().ok()))
-        })
-    })
+    if !reads {
+        return None;
+    }
+    if prog.sets("CACHE_SECS") == 0 {
+        return Some(Reads::Asks);
+    }
+    let written = prog.surface.iter().find(|entry| entry.name == "CACHE_SECS");
+    Some(Reads::Keeps(written.and_then(|entry| entry.value.as_u64().or_else(|| entry.value.as_str()?.parse().ok()))))
 }
 
 /// The unit's health beside its status (`health`).
