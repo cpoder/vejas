@@ -41,6 +41,9 @@ mod sftp;
 mod slot;
 mod snapshots;
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
 pub use vejas_connector::{Config, Ctx, Driver};
 
 // What the rest of the runtime uses.
@@ -107,6 +110,19 @@ pub fn humanize(e: &str) -> String {
     } else {
         e.to_string()
     }
+}
+
+/// `answer`, with the next five turns of the calendar that `src`, the file of a
+/// unit, writes out in `CRON` and `TIMEZONE`.
+pub(crate) fn say_turns(answer: &mut Value, src: &str) {
+    let Ok(prog) = crate::vjs::parse(src) else { return };
+    if prog.driver.is_none() {
+        return;
+    }
+    let literal = |name: &str| prog.surface.iter().find(|e| e.name == name).and_then(|e| e.value.as_str());
+    let Some((cron, zone)) = literal("CRON").zip(literal("TIMEZONE")) else { return };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    answer["next_turns"] = serde_json::json!(schedule::next_five(cron, zone, now));
 }
 
 #[cfg(test)]

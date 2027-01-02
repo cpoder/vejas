@@ -7,13 +7,14 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
+use vejas_connector::clock::iso8601_utc;
 use vejas_connector::envelope::Envelope;
 use vejas_connector::offsets::open_offset_store;
 use vejas_connector::publish_answered;
 use vejas_connector::settings::{setting, Kind as Takes, Setting, YEAR_SECS};
 
 use crate::bus;
-use crate::connectors::calendar::Calendar;
+use crate::connectors::calendar::{Calendar, NEVER};
 use crate::connectors::drivers::key_token;
 use crate::connectors::Ctx;
 use crate::health;
@@ -325,6 +326,20 @@ impl At {
     }
 }
 
+impl Drop for Schedule<'_> {
+    fn drop(&mut self) {
+        health::turns(&self.ctx.name, None);
+    }
+}
+
+/// The next five turns of a calendar from `now`, as its zone's clocks show
+/// them: what a check of a manifest answers.
+pub(super) fn next_five(cron: &str, zone: &str, now: i64) -> Vec<String> {
+    let Ok(calendar) = Calendar::read(cron, zone) else { return Vec::new() };
+    let turns = std::iter::successors(Some(calendar.next_after(now)), |&ms| Some(calendar.next_after(ms)));
+    turns.take(5).take_while(|&ms| ms != NEVER).map(|ms| calendar.shown(ms)).collect()
+}
+
 pub(super) struct Schedule<'a> {
     ctx: &'a Ctx,
     js: &'a bus::JetStream,
@@ -339,6 +354,8 @@ pub(super) struct Schedule<'a> {
     next: u64,
     /// The turns of a calendar: `interval` and `next` are then unused.
     at: Option<Box<At>>,
+    /// When the last turn that was taken was due, which the record keeps too.
+    last: Option<u64>,
     /// The bus not answering is said once.
     said: bool,
     /// The unit's failures as the turn started.
@@ -361,6 +378,7 @@ impl<'a> Schedule<'a> {
             interval: interval_secs.max(1).saturating_mul(1000),
             next: 0,
             at,
+            last: None,
             said: false,
             errors: 0,
         };
@@ -394,7 +412,22 @@ impl<'a> Schedule<'a> {
             }
         }
         ctx.host.works(&ctx.name);
+        schedule.show();
         schedule
+    }
+
+    /// Tell `/topology` of the turns.
+    fn show(&self) {
+        let written = |ms: i64| match &self.at {
+            Some(at) => at.calendar.rfc3339(ms),
+            None => iso8601_utc(ms.max(0) as u64 / 1000),
+        };
+        let next = match &self.at {
+            Some(at) => at.queue.front().copied().unwrap_or(at.next),
+            None => i64::try_from(self.next).unwrap_or(i64::MAX),
+        };
+        let last = self.last.map(|ms| written(i64::try_from(ms).unwrap_or(i64::MAX)));
+        health::turns(&self.ctx.name, Some(health::Turns { next: written(next), last }));
     }
 
     /// `, next 2027-01-04 06:00 +01:00` for a calendar, nothing for an interval.
@@ -408,6 +441,7 @@ impl<'a> Schedule<'a> {
         }
         if let Some(due) = step.keep {
             self.keep(due.max(0) as u64);
+            self.show();
         }
     }
 
@@ -448,6 +482,8 @@ impl<'a> Schedule<'a> {
             Some(at) => at.done(due as i64),
             None => self.next = after(due, now_ms(), self.interval),
         }
+        self.last = Some(due);
+        self.show();
         self.keep(due);
     }
 
@@ -464,7 +500,9 @@ impl<'a> Schedule<'a> {
         let kept = self.bucket()?.get(&key)?;
         let record: Option<Value> = kept.and_then(|bytes| serde_json::from_slice(&bytes).ok());
         let (of, whose) = self.whose();
-        Ok(record.filter(|r| r[of] == whose.as_str()).and_then(|r| r["due"].as_u64()))
+        let record = record.filter(|r| r[of] == whose.as_str());
+        self.last = record.as_ref().and_then(|r| r["turn"].as_u64());
+        Ok(record.and_then(|r| r["due"].as_u64()))
     }
 
     /// What a record must be of to be this schedule's: the manifest of an
@@ -480,7 +518,7 @@ impl<'a> Schedule<'a> {
     fn keep(&mut self, due: u64) {
         let key = self.key.clone();
         let (of, whose) = self.whose();
-        let record = json!({"due": due, of: whose}).to_string();
+        let record = json!({"due": due, of: whose, "turn": self.last}).to_string();
         match self.bucket().and_then(|bucket| bucket.put(&key, record)) {
             Ok(_) if std::mem::take(&mut self.said) => eprintln!("[{}] the schedule is kept again", self.ctx.name),
             Ok(_) => {}

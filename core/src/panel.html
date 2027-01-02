@@ -1254,11 +1254,18 @@ function unitState(st) {
   const h = st.health;
   // a unit whose oldest message has waited more than ten minutes is behind; one that holds says its hold
   const behind = !st.hold && Date.now() - Date.parse(st.waits_since) > 600000 ? st.waits_since : null;
-  if (h === 'ok') return /^(running|serving)/.test(s) ? {cls: 'ok', label: 'Running', behind} : {cls: 'off', label: said, again: st.rebuilding, behind};
+  if (h === 'ok') return /^(running|serving)/.test(s) ? {cls: 'ok', label: 'Running', behind, turns: st.turns} : {cls: 'off', label: said, again: st.rebuilding, behind};
   const by = st.held_by ? `, held by ${st.held_by}` : '';
   const label = h === 'failing' ? 'Failing' : h === 'waiting' ? 'Waiting' : h === 'standby' ? 'Standing by' + by : said;
   return {cls: h === 'standby' || h === 'disabled' ? 'off' : 'bad', label, health: h, error: st.last_error,
-          wait: st.waiting, hold: st.hold, name: st.name, behind};
+          wait: st.waiting, hold: st.hold, name: st.name, behind, turns: st.turns};
+}
+// The next turn of a unit that takes turns: by the reader's clock, and, for a
+// calendar (whose instants carry their zone's offset), as the zone writes it.
+function turnsLine(turns) {
+  if (!turns) return '';
+  const at = Date.parse(turns.next), there = turns.next.endsWith('Z') ? '' : ` (${turns.next.slice(0, 10)} ${turns.next.slice(11, 16)} ${turns.next.slice(19)} in the calendar's zone)`;
+  return `<p class="turns">Next turn ${at <= Date.now() ? 'is due now' : when(at / 1000) + esc(there)}.</p>`;
 }
 const stateOf = file => unitState(unitStatus(file));
 const stateHtml = st => `<span class="state ${st.cls}"><span class="dot"></span>${esc(st.label)}</span>`;
@@ -2638,6 +2645,7 @@ async function pageConnector(view, r, hooks) {
   let html = `<div class="head"><h1>${esc(c.name)}</h1>${headState(st)}<span class="tag">${esc(driverWord(c))}</span>
     <div class="actions"><button class="btn" type="button" data-act="open-code">${icon('code')}Open the code</button></div></div>
     <p class="lede">It uses the driver <code>${esc(c.driver)}</code>${dir ? ` and ${dir}` : ''}.${ties}${evs.length ? ` Latest event ${when(Math.max(...evs.map(e => e.ts || 0)))}.` : ''}</p>`;
+  html += turnsLine(st.turns);
   html += unitWhy(st);
   html += valuesSections(ctx, {});
   if (!Object.keys(ctx.entries).length) html += `<section class="section"><h2>Settings</h2><p>It has no setting.</p></section>`;

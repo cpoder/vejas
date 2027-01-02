@@ -402,6 +402,15 @@ impl Calendar {
         )
     }
 
+    /// An instant in RFC 3339, with the offset of the zone then.
+    pub(super) fn rfc3339(&self, ms: i64) -> String {
+        let shown = self.shown(ms);
+        match shown.split(' ').collect::<Vec<_>>()[..] {
+            [date, time, offset] => format!("{date}T{time}:00{offset}"),
+            _ => shown,
+        }
+    }
+
     /// The day of an instant in the zone: `2027-01-04`.
     pub(super) fn date(&self, ms: i64) -> String {
         self.local_date(ms).to_string()

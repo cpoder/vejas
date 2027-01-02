@@ -307,6 +307,18 @@ mod tests {
         assert_eq!(check_edit(&cron("0 25 * * *"), &cron("0 7 * * *"), "CRON"), Ok(()));
     }
 
+    #[test]
+    fn a_check_says_the_next_five_turns_of_a_calendar() {
+        let mut answer = serde_json::json!({"ok": true});
+        let src = "driver \"timer\"\nSUBJECT = \"vx.a\"\nCRON = \"0 6 * * *\"\nTIMEZONE = \"UTC\"\n";
+        crate::connectors::say_turns(&mut answer, src);
+        let turns = answer["next_turns"].as_array().unwrap();
+        assert!(turns.len() == 5 && turns.iter().all(|t| t.as_str().unwrap().ends_with(" 06:00 +00:00")), "{answer}");
+        let mut answer = serde_json::json!({"ok": true});
+        crate::connectors::say_turns(&mut answer, "driver \"timer\"\nSUBJECT = \"vx.a\"\n");
+        assert!(answer.get("next_turns").is_none());
+    }
+
     fn repository() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
     }
