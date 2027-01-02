@@ -1,7 +1,7 @@
 //! A detect unit whose alerts wait for room on the bus, run whole against a
 //! server of its own.
 
-use crate::flows::room_tests::{until, Kit, Run};
+use crate::flows::room_tests::{out_takes, starts_again_once_one_is_stored, until, Kit, Run};
 
 use super::*;
 
@@ -126,6 +126,20 @@ fn the_message_of_a_waiting_alert_is_given_to_nobody() {
     assert_eq!((given, &info["num_redelivered"]), (0, &serde_json::json!(0)), "{info}");
     kit.free();
     until(30, "stored", || alerts(&kit) == ids(1..=1));
+    unit.stop();
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn a_detect_unit_asks_again_at_once_after_a_try_that_stored_something() {
+    let kit = Kit::start();
+    let unit = detect(&kit, "again", BIG);
+    orders(&kit, "again", 1..=2);
+    kit.js.publish("vx.fill.x", "x").unwrap();
+    out_takes(&kit, 1);
+    let mut unit = unit.start();
+    unit.held();
+    starts_again_once_one_is_stored(&kit, &unit, || alerts(&kit).len());
     unit.stop();
 }
 

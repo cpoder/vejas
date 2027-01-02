@@ -171,7 +171,7 @@ impl Failure {
     /// `why`. None: it does not hold on this failure.
     pub fn down(&self, why: &str) -> Option<Down> {
         let pace = self.hold.clone().filter(|_| self.holds())?;
-        Some(Down { service: self.service.clone(), why: why.to_string(), status: self.status, after: None, pace })
+        Some(Down { service: self.service.clone(), why: why.to_string(), status: self.status, after: None, pace, went_on: false })
     }
 
     /// A declaration whose settings could not be resolved. A secret store

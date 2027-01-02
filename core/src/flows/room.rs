@@ -167,8 +167,8 @@ impl Unstored {
     }
 
     fn down(&self) -> Down {
-        let pace = Pace::of(&vejas_connector::Config(serde_json::Map::new()), None);
-        Down { service: THE_BUS.to_string(), why: self.why(), status: None, after: None, pace }
+        let pace = Pace::of_the_bus();
+        Down { service: THE_BUS.to_string(), why: self.why(), status: None, after: None, pace, went_on: false }
     }
 }
 
@@ -225,6 +225,8 @@ impl Again for Resending<'_, '_> {
     fn again(&mut self, at: Try) -> Result<Over<()>, Down> {
         let _busy = self.hand.busy();
         self.tries += 1;
+        // an emit was stored in this try
+        let mut went_on = false;
         while let Some(first) = self.unstored.front_mut() {
             let mut refused = None;
             while let Some((n, emit)) = first.emits.front() {
@@ -241,7 +243,7 @@ impl Again for Resending<'_, '_> {
                         payload: emit.payload.clone(),
                     }),
                     // whether it is stored is not known: sent again, under its id
-                    Ok(Err(e)) => return Err(Down { why: format!("publish {}: {e}", emit.subject), ..first.down() }),
+                    Ok(Err(e)) => return Err(Down { why: format!("publish {}: {e}", emit.subject), went_on, ..first.down() }),
                     Ok(Ok(answered)) => {
                         if !answered.duplicates.is_empty() {
                             first.duplicates.push(first.run.emits.start + n);
@@ -252,12 +254,13 @@ impl Again for Resending<'_, '_> {
                 match answer {
                     None => {
                         first.emits.pop_front();
+                        went_on = true;
                     }
                     Some(r) if r.of_the_bus => {
                         if let Some((_, emit)) = first.emits.front_mut() {
                             *emit = r;
                         }
-                        return Err(first.down());
+                        return Err(Down { went_on, ..first.down() });
                     }
                     Some(r) => {
                         refused = Some(r);

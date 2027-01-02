@@ -296,6 +296,42 @@ fn from_nine_tenths_of_its_limit_the_stream_is_for_what_flows_send() {
     assert_eq!(posted(&kit.js, "/ingest/in.a", "{}").0, 202);
 }
 
+/// `OUT`, with room for `most` messages, or with no limit on their number.
+pub(crate) fn out_takes(kit: &Kit, most: i64) {
+    let subjects = r#"["vx.out.>","vx.fill.>"]"#;
+    let stream = format!(r#"{{"name":"OUT","storage":"file","subjects":{subjects},"discard":"new","max_bytes":200000,"max_msgs":{most}}}"#);
+    kit.api("STREAM.UPDATE.OUT", stream);
+}
+
+/// Wait until a probe or two failed far apart, give `OUT` room for one message
+/// more, and see that the next probe then comes after the first delay.
+pub(crate) fn starts_again_once_one_is_stored(kit: &Kit, unit: &Run, stored: impl Fn() -> usize) {
+    until(20, "the probes are 5 s apart", || unit.hold().is_some_and(|h| h["probes"].as_u64() >= Some(3)));
+    out_takes(kit, 2);
+    until(10, "one is stored", || stored() == 1);
+    std::thread::sleep(Duration::from_millis(300));
+    let next = unit.held()["next_probe_at"].as_u64().unwrap();
+    assert!(next <= now_secs() + 2, "the next probe in {} s", next - now_secs());
+    out_takes(kit, -1);
+    until(20, "the other is stored", || stored() == 2);
+}
+
+/// A try that had an emit stored before the stream refused the next goes on
+/// from the first delay.
+#[test]
+#[ignore = "starts a nats-server"]
+fn a_flow_asks_again_at_once_after_a_try_that_stored_something() {
+    let kit = Kit::start();
+    kit.js.publish("vx.fill.x", "x").unwrap();
+    out_takes(&kit, 1);
+    let unit = kit.flow("again", "emit \"vx.out.a\", {n: n}\nemit \"vx.out.b\", {n: n}");
+    kit.publish("vx.s.again", 1, "");
+    let mut unit = unit.start();
+    unit.held();
+    starts_again_once_one_is_stored(&kit, &unit, || kit.out().len());
+    unit.stop();
+}
+
 const ONE_EMIT: &str = r#"emit f"vx.out.{n}", {n: n}"#;
 
 /// A backlog longer than two rounds waits for room: each message runs once,

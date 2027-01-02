@@ -1079,7 +1079,7 @@ struct Tries<'m, M> {
 
 impl<M> Tries<'_, M> {
     fn down(&self, why: String, status: Option<u16>, after: Option<Duration>) -> Down {
-        Down { service: self.service.to_string(), why, status, after, pace: self.pace.clone() }
+        Down { service: self.service.to_string(), why, status, after, pace: self.pace.clone(), went_on: false }
     }
 }
 
