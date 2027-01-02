@@ -2,7 +2,7 @@
 //! zone of `TIMEZONE`, and the instants that they name. Every function takes
 //! its instants: none reads the clock.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use jiff::civil::{Date, DateTime};
 use jiff::tz::{AmbiguousOffset, TimeZone};
@@ -351,6 +351,46 @@ impl Calendar {
     /// Every instant after `after` and up to `until`, the oldest first, each
     /// once.
     pub(super) fn between(&self, after: i64, until: i64, mut each: impl FnMut(i64)) {
+        self.walk(after, until, |at| {
+            each(at);
+            true
+        });
+    }
+
+    /// How many instants are after `after` and up to `until`, counted no further
+    /// than one past `most`.
+    pub(super) fn count(&self, after: i64, until: i64, most: usize) -> usize {
+        let mut count = 0;
+        self.walk(after, until, |_| {
+            count += 1;
+            count <= most
+        });
+        count
+    }
+
+    /// The latest instants after `after` and up to `until`, `most` of them at
+    /// most, the oldest first. Looked for from `until` backwards, over a span
+    /// that grows until it holds enough.
+    pub(super) fn latest(&self, after: i64, until: i64, most: usize) -> VecDeque<i64> {
+        let mut span = DAY_MS;
+        loop {
+            let from = after.max(until.saturating_sub(span));
+            let mut latest = VecDeque::new();
+            self.between(from, until, |at| {
+                latest.push_back(at);
+                if latest.len() > most {
+                    latest.pop_front();
+                }
+            });
+            if latest.len() == most || from == after {
+                return latest;
+            }
+            span = span.saturating_mul(4);
+        }
+    }
+
+    /// [`Calendar::between`], until `each` says to stop.
+    fn walk(&self, after: i64, until: i64, mut each: impl FnMut(i64) -> bool) {
         let mut date = self.local_date(after).checked_sub(NEAR_DAYS.days()).unwrap_or(Date::MIN);
         let end = self.local_date(until).checked_add(NEAR_DAYS.days()).unwrap_or(Date::MAX);
         let mut pending = BTreeSet::new();
@@ -364,15 +404,17 @@ impl Calendar {
                     break;
                 }
                 pending.pop_first();
-                if at > after && at <= until {
-                    each(at);
+                if at > after && at <= until && !each(at) {
+                    return;
                 }
             }
             let Ok(next) = date.tomorrow() else { break };
             date = next;
         }
         for at in pending.into_iter().filter(|&at| at > after && at <= until) {
-            each(at);
+            if !each(at) {
+                return;
+            }
         }
     }
 

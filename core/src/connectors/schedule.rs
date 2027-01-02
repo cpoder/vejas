@@ -187,6 +187,11 @@ pub(super) fn written<'a>(
 
 /// The most ticks that are taken for what was missed.
 const MOST_MISSED: usize = 1_000;
+/// The most turns that a line counts: a record of years ago is not walked turn
+/// by turn.
+const MOST_COUNTED: usize = 10_000;
+/// A turn is on time when it is this much past at most.
+const ON_TIME_MS: i64 = 60_000;
 const DAY_MS: i64 = 86_400_000;
 /// When a poll's turn of a calendar that is not over is taken again: after a
 /// minute, then twice as long each time, half an hour at most.
@@ -237,23 +242,15 @@ impl At {
         self.next = self.calendar.next_after(last);
     }
 
-    /// How many instants are after `self.last` and up to `until`, the first and
-    /// the last of them, each given to `each`.
-    fn past(&self, until: i64, mut each: impl FnMut(i64)) -> (usize, i64, i64) {
-        let (mut count, mut first, mut end) = (0, 0, 0);
-        self.calendar.between(self.last, until, |at| {
-            if count == 0 {
-                first = at;
-            }
-            (count, end) = (count + 1, at);
-            each(at);
-        });
-        (count, first, end)
-    }
-
-    fn turns(&self, count: usize, first: i64, end: i64) -> String {
-        let turns = if count == 1 { "turn" } else { "turns" };
-        format!("{} {turns}, from {} to {}", grouped(count), self.calendar.shown(first), self.calendar.shown(end))
+    /// The turns from the next one up to `end`, as a line says them.
+    fn turns(&self, end: i64) -> String {
+        let count = self.calendar.count(self.last, end, MOST_COUNTED);
+        let counted = if count > MOST_COUNTED {
+            format!("more than {} turns", grouped(MOST_COUNTED))
+        } else {
+            format!("{} {}", grouped(count), if count == 1 { "turn" } else { "turns" })
+        };
+        format!("{counted}, from {} to {}", self.calendar.shown(self.next), self.calendar.shown(end))
     }
 
     /// What is done when the last turn and the clock are more than a day
@@ -263,6 +260,11 @@ impl At {
         let (from, why) = match self.aside {
             Some(aside) if aside <= limit => {
                 self.aside = None;
+                // none is missing: the clock came there by itself, turn after
+                // turn, and what was left aside was the wrong one
+                if self.next > now.saturating_sub(ON_TIME_MS) {
+                    return Some(Step { due: None, keep: Some(self.last), say: None });
+                }
                 let why = format!(
                     "the turn of {}, which was left aside, is less than a day ahead of the clock, which says {}: it holds again",
                     self.calendar.shown(aside),
@@ -313,44 +315,31 @@ impl At {
             Missed::Once | Missed::Last => {
                 let due = self.calendar.last_until(now, self.last).unwrap_or(self.next);
                 if self.missed == Missed::Last && due > self.next {
-                    let (count, first, end) = self.past(now, |_| {});
-                    step.say =
-                        Some(format!("missed {}: one tick is sent, that of the last", self.turns(count, first, end)));
+                    step.say = Some(format!("missed {}: one tick is sent, that of the last", self.turns(due)));
                 }
                 step.due = Some(due);
             }
             Missed::All => {
-                let mut queue = VecDeque::new();
-                let mut left = Vec::new();
-                let (count, ..) = self.past(now, |at| {
-                    queue.push_back(at);
-                    if queue.len() > MOST_MISSED {
-                        let gone = queue.pop_front().unwrap_or_default();
-                        match left.as_mut_slice() {
-                            [_, end] => *end = gone,
-                            _ => left = vec![gone, gone],
-                        }
-                    }
-                });
-                if let [first, end] = left[..] {
+                self.queue = self.calendar.latest(self.last, now, MOST_MISSED);
+                if let Some(&first) = self.queue.front().filter(|&&first| first > self.next) {
+                    let end = self.calendar.last_until(first - 1, self.last).unwrap_or(self.next);
                     step.say = Some(format!(
                         "left out {}: {} ticks at most are sent for what was missed, the latest",
-                        self.turns(count - MOST_MISSED, first, end),
+                        self.turns(end),
                         grouped(MOST_MISSED)
                     ));
                 }
-                self.queue = queue;
                 step.due = self.queue.front().copied().or(Some(self.next));
             }
             Missed::None => {
                 // a turn that is a minute past at most is on time
-                let old = now.saturating_sub(60_001);
+                let old = now.saturating_sub(ON_TIME_MS + 1);
                 if self.next > old {
                     step.due = Some(self.next);
                     return step;
                 }
-                let (count, first, end) = self.past(old, |_| {});
-                step.say = Some(format!("passed over {} (MISSED \"none\")", self.turns(count, first, end)));
+                let end = self.calendar.last_until(old, self.last).unwrap_or(self.next);
+                step.say = Some(format!("passed over {} (MISSED \"none\")", self.turns(end)));
                 step.keep = Some(end);
                 self.from(end);
             }
@@ -363,25 +352,21 @@ impl At {
             self.queue.pop_front();
         }
         self.again = None;
-        self.aside = None;
         self.from(due);
     }
 
-    /// The turn of `due` is not over at `now`: it is taken again, and this says
-    /// when.
-    fn again(&mut self, due: i64, now: i64) -> String {
+    /// The turn of `due` is not over at `now`: it is taken again. The line that
+    /// says when, unless the calendar's next time comes first.
+    fn again(&mut self, due: i64, now: i64) -> Option<String> {
         let before = self.again.as_ref().filter(|again| again.due == due);
         let pause = before.map_or(FIRST_AGAIN_MS, |again| (again.pause * 2).min(MOST_AGAIN_MS));
         let when = now.saturating_add(pause);
         self.again = Some(Again { due, when, pause });
-        let next = self.calendar.next_after(due);
-        let then = if when < next {
+        (when < self.calendar.next_after(due)).then(|| {
             let shown = self.calendar.shown(when);
-            format!("it is taken again at {}", shown.get(11..16).unwrap_or(&shown))
-        } else {
-            format!("the turn of {} takes its place", self.calendar.shown(next))
-        };
-        format!("the turn of {} is not over: {then}", self.calendar.shown(due))
+            let time = shown.get(11..16).unwrap_or(&shown);
+            format!("the turn of {} is not over: it is taken again at {time}", self.calendar.shown(due))
+        })
     }
 
     /// When something is next to be done.
@@ -585,9 +570,10 @@ impl<'a> Schedule<'a> {
         let failed = left.is_some() || health::errors(&self.ctx.name) != self.errors;
         match &mut self.at {
             Some(at) if failed => {
-                let line = at.again(due as i64, now_ms() as i64);
-                let left = left.map_or(String::new(), |left| format!("; {left}"));
-                eprintln!("[{}] {line}{left}", self.ctx.name);
+                if let Some(line) = at.again(due as i64, now_ms() as i64) {
+                    let left = left.map_or(String::new(), |left| format!("; {left}"));
+                    eprintln!("[{}] {line}{left}", self.ctx.name);
+                }
                 health::turn_ended(&self.ctx.name, self.errors);
                 self.unasked = None;
                 self.last = Some(due);

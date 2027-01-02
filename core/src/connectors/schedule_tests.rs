@@ -145,12 +145,70 @@ fn what_was_left_aside_holds_again_once_the_clock_is_right() {
     assert_eq!((step.keep, turns.aside), (Some(at(done)), None));
 }
 
+/// A machine with no battery for its clock starts in 1970, takes turns there,
+/// and is then set right.
 #[test]
-fn a_turn_that_is_over_ends_what_was_left_aside() {
-    let mut turns = daily(Missed::All, "2027-01-04T05:00:00Z");
-    taken(&mut turns, "2026-01-04T04:00:00Z");
-    assert_eq!(taken(&mut turns, "2026-01-04T05:00:00Z").0, [at("2026-01-04T05:00:00Z")]);
-    assert_eq!(turns.aside, None);
+fn turns_of_a_wrong_clock_do_not_lose_what_was_left_aside() {
+    let done = "2027-01-04T05:00:00Z";
+    let minute = |missed| At::new(Calendar::read("* * * * *", "UTC").unwrap(), missed, at(done));
+    for missed in [Missed::Once, Missed::Last, Missed::All, Missed::None] {
+        let mut turns = minute(missed);
+        taken(&mut turns, "1970-01-01T00:00:00Z");
+        assert!(!taken(&mut turns, "1970-01-01T00:05:00Z").0.is_empty(), "{missed:?}");
+        assert_eq!(turns.aside, Some(at(done)), "{missed:?}");
+        let (due, said) = taken(&mut turns, "2027-01-04T05:00:30Z");
+        assert_eq!((due, said.len(), turns.aside), (vec![], 1, None), "{missed:?}: {said:?}");
+        assert_eq!(taken(&mut turns, "2027-01-04T05:01:00Z"), (vec![at("2027-01-04T05:01:00Z")], vec![]), "{missed:?}");
+    }
+    // set right an hour after the record: what is missing is counted from the record
+    let mut turns = minute(Missed::All);
+    taken(&mut turns, "1970-01-01T00:00:00Z");
+    taken(&mut turns, "1970-01-01T00:05:00Z");
+    assert_eq!(taken(&mut turns, "2027-01-04T06:00:30Z").0.len(), 60);
+    let mut turns = minute(Missed::Last);
+    taken(&mut turns, "1970-01-01T00:00:00Z");
+    taken(&mut turns, "1970-01-01T00:05:00Z");
+    let (due, said) = taken(&mut turns, "2027-01-04T06:00:30Z");
+    assert_eq!((due, said.len()), (vec![at("2027-01-04T06:00:00Z")], 2));
+    assert!(said[1].starts_with("missed 60 turns, from 2027-01-04 05:01 +00:00"), "{said:?}");
+}
+
+#[test]
+fn a_record_a_year_ahead_that_was_the_wrong_one_is_dropped_when_the_clock_reaches_it() {
+    for missed in [Missed::Once, Missed::Last, Missed::All, Missed::None] {
+        let mut turns = daily(missed, "2028-01-02T05:00:00Z");
+        assert_eq!(taken(&mut turns, "2027-01-01T05:00:00Z").1.len(), 1);
+        // the calendar's own times: 06:00 in Paris is not one hour of UTC all year
+        let mut days = 0;
+        while turns.next <= at("2028-01-05T05:00:00Z") {
+            let day = turns.next;
+            let shown = turns.calendar.rfc3339(day);
+            assert_eq!(taken(&mut turns, &shown), (vec![day], vec![]), "{missed:?} {shown}");
+            days += 1;
+        }
+        assert_eq!(days, 369, "{missed:?}");
+        assert_eq!(turns.aside, None);
+    }
+}
+
+/// A record of years ago is not walked turn by turn.
+#[test]
+fn what_was_missed_since_1970_is_counted_no_further_than_ten_thousand() {
+    for (missed, ticks, line) in [
+        (Missed::Last, 1, "missed more than 10,000 turns, from 1970-01-01 00:01 +00:00 to 2027-01-04 05:00 +00:00"),
+        (Missed::All, 1_000, "left out more than 10,000 turns, from 1970-01-01 00:01 +00:00 to 2027-01-03 12:20 +00:00"),
+        (Missed::None, 1, "passed over more than 10,000 turns, from 1970-01-01 00:01 +00:00 to 2027-01-04 04:58 +00:00"),
+    ] {
+        let mut turns = At::new(Calendar::read("* * * * *", "UTC").unwrap(), missed, 0);
+        let started = std::time::Instant::now();
+        let step = turns.step(at("2027-01-04T05:00:00Z"));
+        let took = started.elapsed();
+        println!("{missed:?}: {took:?}");
+        assert!(step.say.as_deref().is_some_and(|said| said.starts_with(line)), "{:?}", step.say);
+        let queued = if missed == Missed::All { turns.queue.len() } else { usize::from(step.due.or(step.keep).is_some()) };
+        assert_eq!(queued, ticks);
+        assert!(took.as_millis() < 1_000, "{missed:?}: {took:?}");
+    }
 }
 
 /// The daily turn of the 2nd, which fails until `through`: when it is taken.
@@ -159,7 +217,7 @@ fn failing(turns: &mut At, tries: usize) -> (Vec<String>, Vec<String>) {
     let (mut now, mut taken, mut said) = (due, Vec::new(), Vec::new());
     assert_eq!(turns.step(now).due, Some(due));
     for _ in 0..tries {
-        said.push(turns.again(due, now));
+        said.extend(turns.again(due, now));
         let when = turns.coming();
         assert_eq!(turns.step(when - 1), Step::default());
         now = when;
@@ -180,7 +238,10 @@ fn a_turn_that_is_not_over_is_taken_again_after_longer_and_longer() {
     turns.done(january(&[2])[0]);
     assert_eq!((turns.coming(), turns.next), (january(&[3])[0], january(&[3])[0]));
     assert_eq!(turns.step(january(&[3])[0] - 1), Step::default());
-    assert_eq!(turns.again(january(&[3])[0], january(&[3])[0]), "the turn of 2027-01-03 06:00 +01:00 is not over: it is taken again at 06:01");
+    assert_eq!(
+        turns.again(january(&[3])[0], january(&[3])[0]).as_deref(),
+        Some("the turn of 2027-01-03 06:00 +01:00 is not over: it is taken again at 06:01")
+    );
 }
 
 #[test]
@@ -188,10 +249,8 @@ fn the_calendars_next_time_takes_the_place_of_a_turn_that_is_not_over() {
     let mut turns = daily(Missed::Once, FIRST);
     let (due, next) = (january(&[2])[0], january(&[3])[0]);
     assert_eq!(turns.step(due).due, Some(due));
-    assert_eq!(
-        turns.again(due, next - 1),
-        "the turn of 2027-01-02 06:00 +01:00 is not over: the turn of 2027-01-03 06:00 +01:00 takes its place"
-    );
+    // nothing is said of it: the calendar's time comes first
+    assert_eq!(turns.again(due, next - 1), None);
     assert_eq!(turns.coming(), next);
     assert_eq!(turns.step(next), Step { due: Some(next), keep: None, say: None });
     // which is taken again after a minute, as any first try
