@@ -920,7 +920,7 @@ fn source_mode(
     let (key, former) = lease_keys(&source.queue, &source.unit, url);
     loop {
         let asked = Instant::now();
-        let held = match lease::stand_by_after(js, &key, &former, "vejas-amqp", alive) {
+        let held = match lease::stand_by_after(js, &key, &former, "vejas-amqp", alive, |_| {}) {
             Some(lease::Singleton::Leased(held)) => Some(held),
             Some(lease::Singleton::Unleased) => None,
             None => {

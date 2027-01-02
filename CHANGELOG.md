@@ -365,6 +365,14 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `503 not ready: the bus has no leader`, once the JetStream API has given no
   good answer for 10 s. Without `$JS.API.INFO` in a NATS user's list of
   permissions, `/readyz` does not see that a machine is cut from the others.
+- **A holder reads the date of its lease itself**, so that it stops at its
+  deadline also while its log takes no line.
+- **A stand-by whose take of a lease the bus refuses says it** (a full store, a
+  limit on the bucket, no leader): a line once it has lasted the lease's time,
+  and the unit is `failing` in `/topology` and the metrics until the key is
+  written again.
+- **A source that started without its lease takes it once the bus answers**,
+  when no cluster is declared, and stops if another instance holds the key.
 - **A message counts as stored once its stream has given it a sequence.** An
   answer "duplicate" with no sequence, which a cluster can give while the first
   copy is being stored, is read as "duplicate message id is in process"
