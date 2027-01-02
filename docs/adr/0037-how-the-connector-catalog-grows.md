@@ -183,3 +183,20 @@ Answered on 2026-11-26: the founder kept the recommendation on all three.
    ADR-0036, or ship first as an MCP tool and a guide that any agent follows?
    **Answer:** the MCP tool and the guide come first. The agent of ADR-0036
    uses them when it is built.
+
+## Amendment (02/01/2027): the 20 MB are held by CI
+
+The runtime had passed its budget without a measure: 25.9 MB in 0.9.0, 26.2 in
+0.10.0, 30.9 before this change. It is now built for size (`opt-level = "s"`,
+one codegen unit): **19.3 MB**. Most of what left was code of the runtime's own
+crate, copied where it is called.
+
+What it costs was measured against the same source at level 3, on a backlog of
+small orders, a heavy flow, a sequence, 400 correlations open at once and a
+closure: 12 to 13 % more instructions a message, and 18 to 25 % less memory.
+Reading and writing a CSV of 9,000 rows takes 31 % more instructions, an XML
+document 19 %. Level 3 for the engine and the JSON reader alone gives back two
+points of the twelve for 1.4 MB, and passes the budget.
+
+CI fails past 20,000,000 bytes. What is added then ships as a program of its own,
+as decided above, or an amendment moves the line.

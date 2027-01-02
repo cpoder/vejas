@@ -116,9 +116,13 @@ lz4_flex = { version = "0.14", default-features = false, features = ["std", "fra
 name = "vejas-runtime"
 path = "src/main.rs"
 
+# For size: the runtime keeps within 20 MB, and the job `test` of CI looks
+# (ADR-0037). At level 3 it is 28 MB, and a message takes 11 % fewer instructions.
 [profile.release]
 strip = true
 lto = true
+codegen-units = 1
+opt-level = "s"
 
 # tiny_http 0.12.0, the last release, patched in the repo: its body drain
 # allocated the whole declared Content-Length at once and it read with no

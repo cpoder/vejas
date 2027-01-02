@@ -16,3 +16,13 @@ mod types;
 mod values;
 #[cfg(test)]
 mod values_tests;
+
+use crate::connectors::manifest::Rule;
+use crate::connectors::{trust, Config};
+
+/// `CA` and what goes with it, which `TLS = false` leaves unread.
+fn tls_refused(config: &Config) -> Result<(), String> {
+    trust::refused(config, config.switch("TLS"), "TLS: with TLS = false")
+}
+
+pub(super) const RULES: &[Rule] = &[Rule { reads: &["TLS", "CA", "CLIENT_CERT", "CLIENT_KEY"], of: tls_refused }];

@@ -27,7 +27,7 @@ The line of the start says the calendar and the next turn, as the clocks of the
 zone show it:
 
 ```text
-[connector:orders_timer] timer "0 6 * * MON-FRI" (Europe/Paris) -> vejas.orders.daily, next 2027-01-04 06:00 +01:00
+[connector:orders_timer] timer "0 6 * * MON-FRI" (Europe/Paris) -> vx.orders.daily, next 2027-01-04 06:00 +01:00
 ```
 
 At that time the timer sends a tick. `ts` is the instant when it was due, and
@@ -97,6 +97,10 @@ place. The log says when, and a restart meanwhile takes it at once:
 [connector:orders] the turn of 2027-01-04 06:00 +01:00 is not over: it is taken again at 06:01
 ```
 
+A turn of `oauth-poll` that is taken again reads only the pages that could not be
+read: what was published is not asked for again. After a restart the turn begins
+again with all of them.
+
 An `exec-source` is not run again, as its command may have done a part of its
 work. A timer has nothing to take again.
 
@@ -113,7 +117,7 @@ To do the day again for real, publish that message on the subject of the timer,
 with the [nats CLI](https://github.com/nats-io/natscli):
 
 ```
-nats pub vejas.orders.daily '{"date": "2027-01-04"}'
+nats pub vx.orders.daily '{"date": "2027-01-04"}'
 ```
 
 ## A file that comes late

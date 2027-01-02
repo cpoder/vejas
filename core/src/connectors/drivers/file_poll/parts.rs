@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use vejas_connector::envelope::Envelope;
 
 use super::{Found, Poll, Take, Taken};
-use crate::connectors::folder::{self, because, Piece, Way};
+use crate::connectors::folder::{self, because, Piece, Seen, Way};
 use crate::connectors::records::{self, Cut, Part, Rules};
 use crate::connectors::schedule::{publish_waiting, Through};
 use crate::connectors::Config;
@@ -179,17 +179,32 @@ impl Poll<'_> {
         Ok(())
     }
 
+    /// Whether nothing of the file but its last change is another than `seen`
+    /// says: its rights, or its times put back. It may hold what it held.
+    pub(super) fn rights_alone(&self, name: &OsStr, seen: &Seen) -> io::Result<bool> {
+        let there = self.settings.folder.look(folder::At::top(name))?;
+        Ok(there.is_some_and(|there| there.same(seen) && there.changed != seen.changed))
+    }
+
+    /// What ends a turn in which the file of the take changed once more.
+    fn again_later(name: &OsStr) -> String {
+        format!("{name:?} changed again while it was published, and only its rights or its times: it goes on at the next turn. The other files wait until it can")
+    }
+
     /// Go on with a take whose record says how many of its parts the bus has.
     /// `read` is the digest of the whole file.
-    pub(super) fn go_on(&mut self, found: Found, at: At, read: String) -> Result<(), String> {
+    pub(super) fn go_on(&mut self, mut found: Found, at: At, read: String) -> Result<(), String> {
         let name = found.file.name.clone();
         self.parted = Some(at.part);
         let failed = |e: io::Error| format!("{name:?}: {e}. The other files wait until it can");
-        match self.settings.folder.look(folder::At::top(&name)).map_err(failed)? {
-            Some(seen) if seen.untouched(&found.file.seen) => {}
+        // With another last change and nothing else, it is read as it is now,
+        // and the digest says whether it holds what it held. The ids of the
+        // parts stay those of the first look.
+        let now = match self.settings.folder.look(folder::At::top(&name)).map_err(failed)? {
+            Some(seen) if seen.same(&found.file.seen) => seen,
             Some(_) => return self.lost_in(&name, "another one"),
             None => return self.lost_in(&name, "gone"),
-        }
+        };
         let Some(split) = self.settings.split else {
             self.log(format!(
                 "{name:?} was published up to part {}, and SPLIT is set no more: the file is taken from its beginning, as a whole",
@@ -209,16 +224,20 @@ impl Poll<'_> {
             None
         };
         let mut whole = None;
-        let why = match self.publish_parts(&found, split, from.map(|(at, _)| (at, read)), &mut whole).map_err(failed)? {
+        let from = from.map(|(at, _)| (at, read));
+        let why = match self.publish_parts(&found, now, split, from, &mut whole).map_err(failed)? {
             Taken::Stored | Taken::Before => None,
             Taken::Cannot(why) => {
                 let why = self.with_parts(why);
                 self.failed(format!("{name:?} goes to {:?}: {why}", self.settings.failed));
                 Some(why)
             }
+            Taken::Changed if self.rights_alone(&name, &now).map_err(failed)? => return Err(Self::again_later(&name)),
             Taken::Changed => return self.lost_in(&name, "another one"),
             Taken::Stopped => return Ok(()),
         };
+        // what is put away is the file as it is now
+        found.file.seen = now;
         let take = Take { found, why, read: whole };
         if self.mark(&take) {
             self.put_away(&take, true)?;
@@ -228,10 +247,12 @@ impl Poll<'_> {
 
     /// Publish a file in parts, from its first one, or after the one of
     /// `from`, whose digest of the whole file the first reading has to find
-    /// again. `whole` is that digest, once it is known.
+    /// again. `whole` is that digest, once it is known. The file is read as it
+    /// was seen `now`; what its parts say and their ids are of `found`.
     pub(super) fn publish_parts(
         &mut self,
         found: &Found,
+        now: Seen,
         split: Split,
         from: Option<(At, String)>,
         whole: &mut Option<String>,
@@ -244,7 +265,7 @@ impl Poll<'_> {
         let envelope = Envelope { id: Some(file.id(&self.ctx.place, "")), ..Envelope::default() };
         let rules = split.rules(folder::part_frame(name, file.seen), self.js.room(&envelope));
 
-        let survey = match self.survey(found, split, rules)? {
+        let survey = match self.survey(found, now, split, rules)? {
             Ok(survey) => survey,
             Err(taken) => return Ok(taken),
         };
@@ -265,7 +286,7 @@ impl Poll<'_> {
         let (mut held, mut base) = (Vec::new(), start);
         for (nth, first) in survey.windows.iter().enumerate().skip((start / split.window) as usize) {
             let begins = nth as u64 * split.window;
-            let Some(window) = self.window(found, split, begins)? else { return Ok(Taken::Changed) };
+            let Some(window) = self.window(found, now, split, begins)? else { return Ok(Taken::Changed) };
             if short(&window) != *first {
                 return Ok(Taken::Changed);
             }
@@ -300,20 +321,20 @@ impl Poll<'_> {
     }
 
     /// The window of the file that begins at `begins`. None: the file is
-    /// another one by now.
-    fn window(&self, found: &Found, split: Split, begins: u64) -> io::Result<Option<Vec<u8>>> {
+    /// another one by now than was seen `now`.
+    fn window(&self, found: &Found, now: Seen, split: Split, begins: u64) -> io::Result<Option<Vec<u8>>> {
         let Found { file, .. } = found;
         let window = self
             .settings
             .folder
-            .read_range(&file.name, &file.seen, begins, split.window)
+            .read_range(&file.name, &now, begins, split.window)
             .map_err(|e| because("it cannot be read", e))?;
         let has = split.window.min(file.seen.size.saturating_sub(begins));
         Ok(window.filter(|window| window.len() as u64 == has))
     }
 
     /// The first reading. Its refusals are what the take comes to.
-    fn survey(&self, found: &Found, split: Split, rules: Rules) -> io::Result<Result<Survey, Taken>> {
+    fn survey(&self, found: &Found, now: Seen, split: Split, rules: Rules) -> io::Result<Result<Survey, Taken>> {
         let mut cut = match Cut::new(rules) {
             Ok(cut) => cut,
             Err(why) => return Ok(Err(Taken::Cannot(why))),
@@ -323,7 +344,7 @@ impl Poll<'_> {
             if !self.ctx.alive() {
                 return Ok(Err(Taken::Stopped));
             }
-            let Some(window) = self.window(found, split, from)? else { return Ok(Err(Taken::Changed)) };
+            let Some(window) = self.window(found, now, split, from)? else { return Ok(Err(Taken::Changed)) };
             whole.update(&window);
             windows.push(short(&window));
             let mut rest = &window[..];

@@ -24,6 +24,7 @@ mod slack_out;
 pub(super) mod sql;
 mod timer;
 
+use crate::connectors::manifest::Rule;
 use crate::connectors::Driver;
 use vejas_connector::settings::Setting;
 use exec::{ExecSink, ExecSource, ExecStreamSource};
@@ -68,6 +69,26 @@ pub fn driver_for(name: &str) -> Option<Box<dyn Driver>> {
         #[cfg(test)]
         "late-shared" => Some(Box::new(super::places::tests::Late { alone: false })),
         _ => None,
+    }
+}
+
+/// What each driver refuses from its settings alone: the `run` of each calls the
+/// same functions, on the values that it goes on with.
+pub(super) fn rules_of(driver: &str) -> &'static [&'static [Rule]] {
+    use crate::connectors::sftp;
+    match driver {
+        "file-poll" => &[sftp::RULES, file_poll::RULES],
+        "file-out" => &[sftp::RULES, file_out::RULES],
+        "http-in" => &[http_in::RULES],
+        "http-poll" => &[http_poll::RULES],
+        "http-out" => &[http_out::RULES],
+        "oauth-poll" => &[oauth_poll::RULES],
+        "exec-sink" => &[exec::SINK_RULES],
+        "mqtt-in" | "mqtt-out" => &[mqtt::RULES],
+        "kafka-in" => &[kafka::CONNECTION_RULES, kafka::IN_RULES],
+        "kafka-out" => &[kafka::CONNECTION_RULES, kafka::OUT_RULES],
+        "sql-rpc" | "sql-out" | "sql-poll" => &[sql::RULES],
+        _ => &[],
     }
 }
 

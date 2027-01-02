@@ -32,6 +32,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   minutes to be taken is said, with the reason. See the guide "Files in a
   folder". A text larger than a message of the bus is published in parts
   with `SPLIT`, in order, each a run of its records with the header before them.
+  `file-out` refuses a part of such a file, and writes a file in one part. A
+  change of rights or of times alone does not end a take in parts.
 - **Files on an SFTP server**: `URL = "sftp://files.example.com/in"` in
   `file-poll` and `file-out`, with a password or a key, and always with the key
   of the server, which the connector test shows. It goes through the system's
@@ -43,6 +45,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   that were missed. A poll's turn that fails is taken again within the hour.
   `GET /topology` and the panel say the next turn. See the guide "Work at given
   times".
+  A turn of `oauth-poll` that is taken again reads only the pages that could not
+  be read.
 - **A PostgreSQL database from a flow** (ADR-0055). A service that declares
   `driver "sql-rpc"` runs the statements written in it, in one transaction, and
   a flow calls it with `invoke`: each `{name}` is bound as a value, and
@@ -249,6 +253,13 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Changed
 
+- **The program is smaller: 19.3 MB**, 26.2 in 0.10.0, and the runtime takes about a
+  fifth less memory. It is built for size, and CI holds the 20 MB of ADR-0037. A
+  message costs it 12 to 13 % more instructions.
+- **The check refuses what a start refuses.** `vejas-runtime check`, the panel and
+  the tools refuse what a connector refuses from its settings alone, as `READY`
+  beside `SETTLE_SECS`, or a `CA` with `TLS = false`, where the file writes the
+  values out. A value that is computed, or a secret, is left to the start.
 - **A constant named `EVENT` is the shape of what a flow takes**: a file that
   gives that name another use does not load. Give the constant another name
   ([upgrading](https://vejas.dev/docs/guides/upgrading.html)).
@@ -303,6 +314,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `Set-Cookie`, `Cookie` or `X-Session-Id`, in an object or in a list of
   `{name, value}` pairs, is masked in what is shown, recorded and told to an
   agent. A flow reads it as before.
+- **The runtime learns the other servers of a cluster while it is connected.**
+  Beside its connection to the bus it opens a second one and closes it at once,
+  once a minute, and every ten minutes after ten looks with nothing new. The
+  servers that the greeting names are then tried as the ones of `NATS_URL` are.
+  While the connection is down, the log and `/topology` give what refuses it,
+  such as a certificate that has ended.
 
 ### Fixed
 
@@ -310,6 +327,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   takes the leader's answer to what it asks the bus, which comes beside the
   other (error 10008), for the reads of its buckets, objects and streams too.
   A request that changes something is sent once.
+- **A watch of a shared unit's keys that gives nothing is opened again**: when
+  an instance does not see its own member key for a lease's length, it says so
+  and watches anew. The parts it holds stay with it.
 - **A unit that the bus gives nothing** is seen, said and healed. In a cluster,
   a server that has stopped following the stream could go on leading a unit's
   consumer, which then said that it had nothing to give. The looks at what

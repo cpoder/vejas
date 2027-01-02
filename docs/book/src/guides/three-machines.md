@@ -127,7 +127,10 @@ docker compose up -d
 docker compose run --rm cluster status
 ```
 
-Go on to the next one once `status` ends with 0. Read [Upgrade](upgrading.md)
+Go on to the next one once `status` ends with 0. With
+`VEJAS_TLS_CLIENT_CA_FILE` set, `status` has no certificate of a client to show
+the runtimes: it says so and ends with 1, and each `/readyz` is asked by hand,
+with a client's certificate. Read [Upgrade](upgrading.md)
 before you change the version.
 
 ## How much it keeps

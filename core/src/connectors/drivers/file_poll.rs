@@ -1,6 +1,7 @@
 //! file-poll: takes the files of a folder, publishes each once, and puts it
 //! away.
 
+use crate::connectors::manifest::Rule;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -121,6 +122,35 @@ impl Ready {
         ready
     }
 }
+
+/// `READY` and `SETTLE_SECS`, which say when a file is whole: one of the two.
+fn whole_when(config: &Config) -> Result<(Option<Ready>, Option<u64>), String> {
+    let ready = config.str("READY").filter(|ready| !ready.is_empty()).map(|ready| Ready::of(&ready)).transpose()?;
+    let settle = config.whole("SETTLE_SECS").ok();
+    if ready.is_some() && settle.is_some() {
+        return Err("READY says when a file is whole, and SETTLE_SECS has no effect then: write one of the two".into());
+    }
+    Ok((ready, settle))
+}
+
+fn pattern_of(config: &Config) -> Result<String, String> {
+    let pattern = config.need("PATTERN")?;
+    if pattern.is_empty() || pattern.contains('/') {
+        return Err(format!("PATTERN is what the names of the files look like, as \"*.csv\", with no folder in it: {pattern:?} takes none"));
+    }
+    Ok(pattern)
+}
+
+pub(super) const RULES: &[Rule] = &[
+    Rule { reads: &["AFTER", "FAILED"], of: |config| folders(&config.need("AFTER")?, &config.need("FAILED")?).map(drop) },
+    Rule { reads: &["READY", "SETTLE_SECS"], of: |config| whole_when(config).map(drop) },
+    Rule { reads: &["PATTERN"], of: |config| pattern_of(config).map(drop) },
+    Rule { reads: &["BODY", "CHARSET"], of: |config| Way::of(config).map(drop) },
+    Rule {
+        reads: &["SPLIT", "HEADER", "QUOTES", "SEPARATOR", "BODY", "CHARSET"],
+        of: |config| Split::of(config, Way::of(config)?).map(drop),
+    },
+];
 
 /// A folder of this one that files are moved to.
 fn inner(setting: &str, name: &str) -> Result<String, String> {
@@ -270,15 +300,8 @@ impl Settings {
     fn of(config: &Config, running: &Arc<AtomicBool>, own: String) -> Result<Settings, String> {
         let (folder, path) = folder::of(config, running)?;
         let (after, failed) = folders(&config.need("AFTER")?, &config.need("FAILED")?)?;
-        let ready = config.str("READY").filter(|ready| !ready.is_empty()).map(|ready| Ready::of(&ready)).transpose()?;
-        let settle = config.whole("SETTLE_SECS").ok();
-        if ready.is_some() && settle.is_some() {
-            return Err("READY says when a file is whole, and SETTLE_SECS has no effect then: write one of the two".into());
-        }
-        let pattern = config.need("PATTERN")?;
-        if pattern.is_empty() || pattern.contains('/') {
-            return Err(format!("PATTERN is what the names of the files look like, as \"*.csv\", with no folder in it: {pattern:?} takes none"));
-        }
+        let (ready, settle) = whole_when(config)?;
+        let pattern = pattern_of(config)?;
         let way = Way::of(config)?;
         Ok(Settings {
             split: Split::of(config, way)?,
@@ -901,7 +924,7 @@ impl<'a> Poll<'a> {
         let mut read = None;
         self.parted = None;
         let published = self.settings.movable(&found).and_then(|()| match self.settings.split {
-            Some(split) => self.publish_parts(&found, split, None, &mut read),
+            Some(split) => self.publish_parts(&found, found.file.seen, split, None, &mut read),
             None => self.publish(&found.file, &mut read),
         });
         let why = match published {
@@ -917,6 +940,12 @@ impl<'a> Poll<'a> {
                 let why = self.with_parts(why);
                 self.failed(format!("{name:?} goes to {:?}: {why}", self.settings.failed));
                 Some(why)
+            }
+            // its last change alone is another: the take goes on as after a
+            // stop, from its record
+            Ok(Taken::Changed) if self.parted.is_some() && self.rights_alone(name, &found.file.seen).map_err(|e| format!("{name:?}: {e}. The other files wait until it can"))? => {
+                self.finish()?;
+                return Ok(self.ctx.alive());
             }
             // parts of it are on the bus: it is another file from here on
             Ok(Taken::Changed) if self.parted.is_some() => {
