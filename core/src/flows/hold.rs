@@ -406,6 +406,10 @@ pub(crate) mod tests {
 
     use super::*;
 
+    /// Held by a test that sets `NATS_URL` for a unit it runs, for as long as
+    /// the unit may read it.
+    pub(crate) static NATS_URL_SET: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// A `nats-server` of the test's own, on a port that it chooses, with the
     /// stream `T` of `vx.>` and one message in it.
     pub(crate) struct Server {
@@ -507,6 +511,7 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "starts a nats-server"]
     fn a_message_kept_after_one_that_was_lost_is_the_flows() {
+        let _env = NATS_URL_SET.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         std::env::set_var("VEJAS_ACK_WAIT_SECS", "1");
         let mut server = Server::start();
         let msg = server.message("keeping");

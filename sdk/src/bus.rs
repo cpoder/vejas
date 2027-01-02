@@ -1244,8 +1244,8 @@ impl Batch {
             // the subjects of this batch already looked up: a batch has few
             let mut known: Vec<(Subject, bool)> = Vec::new();
             let mut plain = false;
-            // the subjects whose publish no one answered
-            let mut no_one: Vec<Subject> = Vec::new();
+            // the publishes no one answered, by their place in the batch
+            let mut no_one: Vec<(usize, Subject)> = Vec::new();
             for (index, (subject, headers, payload)) in held.drain(..).enumerate() {
                 let stored = match known.iter().find(|(s, _)| *s == subject) {
                     Some((_, stored)) => *stored,
@@ -1298,9 +1298,11 @@ impl Batch {
                 if let (true, Some((_, why))) = (every, unheard.first()) {
                     return Err(why.clone());
                 }
+                // by their place: another publish on the subject may have an
+                // answer of its own
                 for refused in &mut answered.refused {
-                    if let Some((_, why)) = unheard.iter().find(|(subject, _)| **subject == *refused.subject) {
-                        (refused.error, refused.of_the_bus) = (why.clone(), true);
+                    if let Ok(at) = unheard.binary_search_by_key(&refused.index, |(index, _)| *index) {
+                        (refused.error, refused.of_the_bus) = (unheard[at].1.clone(), true);
                     }
                 }
             }
@@ -1336,26 +1338,27 @@ fn taker<'a>(streams: Option<&'a [Stream]>, root: &str, subject: &str) -> Option
     }
 }
 
-/// Of the publishes no one answered, on these subjects, those whose stream is
-/// there, or may be, with why none of its servers answers: each is refused for
+/// Of the publishes no one answered, each by its place in the batch and its
+/// subject, those whose stream is there, or may be, by their place, with why
+/// none of its servers answers: each is refused for
 /// the state of the bus ([`Refused::of_the_bus`]). The others are refused as
 /// no stream stores them: the server has not the stream known to take them, or
 /// that stream does not take them. Each stream is asked once, until `by` and for
 /// a second at most.
 async fn unheard(
     client: &async_nats::Client,
-    subjects: &[Subject],
+    publishes: &[(usize, Subject)],
     streams: Option<&[Stream]>,
     root: &str,
     by: tokio::time::Instant,
-) -> Vec<(Subject, String)> {
+) -> Vec<(usize, String)> {
     // each stream asked, with what it takes: None when there is no such stream,
     // an error when nothing says it
     let mut asked: Vec<(&str, Result<Option<Vec<String>>, ()>)> = Vec::new();
     let mut unheard = Vec::new();
     // a server that is there says so at once: the publish waits for no more
     let by = by.min(tokio::time::Instant::now() + Duration::from_secs(1));
-    for subject in subjects {
+    for (index, subject) in publishes {
         let Some(stream) = taker(streams, root, subject) else { continue };
         if !asked.iter().any(|(name, _)| *name == stream) {
             let ask = client.request(format!("$JS.API.STREAM.INFO.{stream}"), Bytes::new());
@@ -1377,7 +1380,7 @@ async fn unheard(
             Err(()) => true,
         };
         if takes_it {
-            unheard.push((subject.clone(), format!("{stream} takes {subject}, and none of its servers answers for it now")));
+            unheard.push((*index, format!("{stream} takes {subject}, and none of its servers answers for it now")));
         }
     }
     unheard
@@ -1390,13 +1393,13 @@ fn subjects_of(config: &Value) -> Vec<String> {
 }
 
 /// Await the answers of the publishes sent so far, for `within` at most, and
-/// note which ones the stream refused, which it took for a duplicate, and the
-/// subjects of those no one answered.
+/// note which ones the stream refused, which it took for a duplicate, and
+/// which ones no one answered.
 /// Awaited, an answer gives its permit back.
 async fn heard(
     answers: &mut Vec<(usize, Subject, Bytes, jetstream::context::PublishAckFuture)>,
     answered: &mut Answered,
-    no_one: &mut Vec<Subject>,
+    no_one: &mut Vec<(usize, Subject)>,
     within: Duration,
     stored_only: bool,
 ) -> Result<(), String> {
@@ -1407,8 +1410,8 @@ async fn heard(
                 Ok(_) => {}
                 Err(error) => {
                     let unanswered = error.kind() == jetstream::context::PublishErrorKind::StreamNotFound;
-                    if unanswered && !no_one.contains(&subject) {
-                        no_one.push(subject.clone());
+                    if unanswered {
+                        no_one.push((index, subject.clone()));
                     }
                     // None: counted as read, which a source does not take
                     // for stored
@@ -8480,6 +8483,51 @@ pub(crate) mod live {
         assert_eq!(confirmed(bus.batch_of_a_source(), &["u.one"]).unwrap(), ["u.one no stream stores this subject false"]);
         assert!(confirmed(bus.batch_stored("s"), &["u.one"]).unwrap().is_empty());
         assert!(cluster.asked().is_empty());
+    }
+
+    /// A client of the server that takes one publish on `subject`, answers it
+    /// with `said`, and is gone from the subject.
+    fn answers_once(server: &Server, subject: &str, said: Value) {
+        use std::io::{BufRead, BufReader, Write};
+        let mut to = std::net::TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+        to.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let mut from = BufReader::new(to.try_clone().unwrap());
+        let hello = "CONNECT {\"verbose\":false,\"headers\":true}\r\n";
+        to.write_all(format!("{hello}SUB {subject} 1\r\nUNSUB 1 1\r\nPING\r\n").as_bytes()).unwrap();
+        let mut line = String::new();
+        while line.trim_end() != "PONG" {
+            line.clear();
+            from.read_line(&mut line).unwrap();
+        }
+        let said = said.to_string();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            while !line.contains("MSG ") {
+                line.clear();
+                if from.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+            }
+            // MSG or HMSG: the subject, the subscription, then the reply
+            let reply = line.split_whitespace().nth(3).unwrap().to_string();
+            to.write_all(format!("PUB {reply} {}\r\n{said}\r\n", said.len()).as_bytes()).unwrap();
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn no_leader_a_refusal_keeps_what_it_says_beside_a_publish_no_one_answers() {
+        let server = Server::without_jetstream();
+        let cluster = Cluster::on(&server, json!({"total": 1, "streams": [stream("S", "s.>")]}));
+        cluster.says(Some(stream("S", "s.>")));
+        let bus = connect_own(&server.url()).unwrap();
+        bus.read_streams();
+        let too_large = json!({"error": {"code": 400, "err_code": 10054, "description": "message size exceeds maximum allowed"}});
+        answers_once(&server, "s.one", too_large);
+        let refused = confirmed(bus.batch_stored("s"), &["s.one", "s.one"]).unwrap();
+        assert!(refused[0].starts_with("s.one message size exceeds maximum allowed"), "{refused:?}");
+        assert!(refused[0].ends_with(" true"), "{refused:?}");
+        assert_eq!(refused[1], "s.one S takes s.one, and none of its servers answers for it now false, the bus");
     }
 
     #[test]

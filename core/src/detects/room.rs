@@ -23,7 +23,7 @@ pub(crate) struct About {
 /// Where a unit's alerts wait for the bus: the unit, and the messages whose
 /// runs raised them, which stay in hand until they are stored.
 pub(crate) struct Waiter<'a> {
-    pub(crate) unit: &'a Attempt<'a>,
+    pub(super) unit: &'a Attempt<'a>,
     pub(crate) messages: &'a [&'a bus::Message],
 }
 

@@ -109,11 +109,11 @@ pub(crate) fn wait(
     }
     let ours = || (holder.alive)() && hand.ours();
     let first = &unstored[0];
-    let (down, on) = (first.down(), held_on(&first.run.msg, &first.run.hop.context()));
+    let down = first.down();
     let began = Instant::now();
     let behind = in_hand.is_some() as u64 + rest.len() as u64;
     let unstored = VecDeque::from(unstored);
-    let mut resending = Resending { nc, batch, unstored, settled, unit, guard, owed, hand: &hand, on, behind, began, tries: 1 };
+    let mut resending = Resending { nc, batch, unstored, settled, unit, guard, owed, hand: &hand, behind, began, tries: 1 };
     let ended = holds::hold(&Holder { alive: &ours, ..*holder }, down, &mut resending);
     let left = resending.unstored;
     for Unstored { run, .. } in &left {
@@ -183,7 +183,6 @@ struct Resending<'a, 'u> {
     guard: &'a mut MessageGuard,
     owed: &'a mut Waiting,
     hand: &'a InHand,
-    on: On,
     /// What the flow has in hand behind them.
     behind: u64,
     began: Instant,
@@ -285,8 +284,12 @@ impl Again for Resending<'_, '_> {
         Some(())
     }
 
+    /// The first message that waits.
     fn on(&self) -> On {
-        self.on.clone()
+        match self.unstored.front() {
+            Some(Unstored { run, .. }) => held_on(&run.msg, &run.hop.context()),
+            None => On { subject: String::new(), stream_seq: None, trace: trace::Hop::begin(None).context() },
+        }
     }
 
     fn held(&mut self, hold: &Held) {
