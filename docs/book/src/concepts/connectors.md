@@ -114,6 +114,9 @@ An answer takes 8 MiB at most, or what the bus takes if that is more; a
 token endpoint's takes 64 KiB. An `oauth-poll` unit reads `failing` until a turn
 of the endpoint, or of the `EXPAND`, that left something out leaves nothing out.
 A next link that begins with `/` is read under `BASE_URL`, its path included.
+`Retry-After` is not looked at: a 429 is a failure of the turn, and the next
+turn, or the next try of a calendar's turn, comes at its own time. An API that answers 200 with an error in its body is
+published as any page: the flow looks at it.
 
 ## While its system is down, a sink holds
 
