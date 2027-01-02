@@ -916,7 +916,9 @@ fn written(url: &str) -> Result<Vec<ServerAddr>, String> {
 /// connection closes once nothing holds the bus, nor anything read through
 /// it: a connection opened again for a fresh look at the server replaces it.
 pub fn connect_own(url: &str) -> Result<Bus, String> {
-    open(url, None)
+    let bus = open(url, None)?;
+    look::tell_too(url, &bus.0.link);
+    Ok(bus)
 }
 
 fn open(url: &str, shared_as: Option<String>) -> Result<Bus, String> {

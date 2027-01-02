@@ -6,7 +6,8 @@
 //! beside the shared connection of a URL, a second one is opened now and then
 //! and closed at once: the servers its greeting names are added to those that
 //! are tried, and what refuses it is the reason given while the shared one is
-//! down.
+//! down. A connection that nothing shares (`connect_own`) is told these servers
+//! too.
 //!
 //! This is a task of the bus's own runtime and no thread more: a try may take
 //! some seconds for each server, which a task waits out while nothing of a unit
@@ -14,6 +15,7 @@
 //! runtime's threads that look now and then.
 
 use super::*;
+use std::sync::Weak;
 
 /// How often the task sees whether a look is due.
 const TICK: Duration = Duration::from_secs(5);
@@ -26,8 +28,8 @@ const EVERY: Duration = Duration::from_secs(60);
 const RARELY: Duration = Duration::from_secs(600);
 const NOTHING_NEW: u32 = 10;
 
-/// How long the shared connection is given to take its new list: one that has
-/// just gone down takes it when it is back.
+/// How long a connection is given to take its new list: one that has just gone
+/// down takes it when it is back.
 const HANDED: Duration = Duration::from_secs(5);
 
 /// The servers that greetings named, by the URL that did not name them.
@@ -36,6 +38,22 @@ static LEARNED: Mutex<Vec<(String, ServerAddr)>> = Mutex::new(Vec::new());
 pub(super) fn learned(url: &str) -> Vec<ServerAddr> {
     let all = LEARNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     all.iter().filter(|(of, _)| of == url).map(|(_, server)| server.clone()).collect()
+}
+
+/// The connections that nothing shares, by their URL.
+static APART: Mutex<Vec<(String, Weak<Link>)>> = Mutex::new(Vec::new());
+
+/// Tell this connection too what the looks of `url` learn, for as long as
+/// something holds it.
+pub(super) fn tell_too(url: &str, link: &Arc<Link>) {
+    let mut all = APART.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    all.retain(|(_, link)| link.strong_count() > 0);
+    all.push((url.to_string(), Arc::downgrade(link)));
+}
+
+fn apart(url: &str) -> Vec<Arc<Link>> {
+    let all = APART.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    all.iter().filter(|(of, _)| of == url).filter_map(|(_, link)| link.upgrade()).collect()
 }
 
 /// Whether `servers` has the server at the host and port of `one`.
@@ -103,8 +121,8 @@ async fn dial(configured: &[ServerAddr], servers: Vec<ServerAddr>) -> Result<Cli
 }
 
 /// With the shared connection up: add the servers that a greeting names and
-/// that are not known, to its list and to what a new connection is opened
-/// with. Whether there was one. A server that does not take this connection,
+/// that are not known, to its list, to those of the connections apart and to
+/// what a new connection is opened with. Whether there was one. A server that does not take this connection,
 /// for its number of connections for one, says nothing of the shared one.
 async fn look(url: &str, link: &Link) -> bool {
     let Ok(configured) = written(url) else { return false };
@@ -134,24 +152,34 @@ async fn look(url: &str, link: &Link) -> bool {
             }
         }
     }
+    found |= hand(link, &named).await;
+    for link in apart(url) {
+        found |= hand(&link, &named).await;
+    }
+    found
+}
+
+/// Add to the servers that `link` goes to those of `named` that it does not
+/// have. Whether there was one.
+async fn hand(link: &Link, named: &[ServerAddr]) -> bool {
     // a connection that is down takes no new list before it is up again
     if !link.up() {
-        return found;
+        return false;
     }
-    let Ok(Ok(pool)) = timeout(HANDED, link.client.server_pool()).await else { return found };
+    let Ok(Ok(pool)) = timeout(HANDED, link.client.server_pool()).await else { return false };
     let mut list: Vec<ServerAddr> = pool.into_iter().map(|server| server.addr).collect();
     let before = list.len();
     for server in named {
-        if !listed(&list, &server) {
-            list.push(server);
+        if !listed(&list, server) {
+            list.push(server.clone());
         }
     }
-    if list.len() > before {
-        // it replaces the list alone: the connection that is up stays
-        let _ = timeout(HANDED, link.client.set_server_pool(list.as_slice())).await;
-        found = true;
+    if list.len() == before {
+        return false;
     }
-    found
+    // it replaces the list alone: the connection that is up stays
+    let _ = timeout(HANDED, link.client.set_server_pool(list.as_slice())).await;
+    true
 }
 
 /// With the shared connection down: why each server does not take one, and
@@ -283,6 +311,24 @@ mod tests {
         first.stop();
         assert!(until(|| link.up() && other.connections().0 > other.connections().1), "{:?}", both());
         assert!(!wait(look(&url, &link)), "learned twice");
+    }
+
+    #[test]
+    fn a_connection_apart_goes_to_a_server_named_later_too() {
+        let (first, other) = (Greeter::start(), Greeter::start());
+        let url = format!("nats://{}", first.at());
+        let (shared, own) = (connect(&url).unwrap(), connect_own(&url).unwrap());
+        let ended = connect_own(&url).unwrap();
+        let links = [shared.0.link.clone(), own.0.link.clone()];
+        drop(ended);
+        assert_eq!(apart(&url).len(), 1, "one that nothing holds is told nothing");
+        for greeter in [&first, &other] {
+            *greeter.others.lock().unwrap() = vec![first.at(), other.at()];
+        }
+        assert!(wait(look(&url, &links[0])));
+        first.stop();
+        let open = || other.connections().0 - other.connections().1;
+        assert!(until(|| links.iter().all(|link| link.up()) && open() == 2), "{:?}", other.connections());
     }
 
     #[test]
