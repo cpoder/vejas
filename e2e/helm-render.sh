@@ -53,6 +53,7 @@ refused "additional properties 'replica' not allowed" --set replica=2
 refused "additional properties 'server' not allowed" --set bus.server=x
 refused "set bus.copies to 1" --set bus.copies=3
 refused "value must be one of 1, 3, 5" --set bus.copies=2
+refused "does not match pattern" --set environment=environments/prod
 refused "takes no user or password" --set 'bus.servers={nats://u:p@nats:4222}'
 refused "takes the place of the ConfigMaps" --set workspace.fromImage=/workspace
 refused "needs Vejas 0.11.0 or later" --set image.tag=v0.10.0

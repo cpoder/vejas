@@ -4,6 +4,7 @@ workspace: {fromImage: /workspace}
 bus:
   servers: [nats://nats:4222]
   secret: ""
+environment: prod
 resources: {limits: {memory: 500M}}
 env:
   - {name: VEJAS_DRAIN_SECS, value: "10"}

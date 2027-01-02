@@ -85,6 +85,8 @@ spec:
               value: json
             - name: VEJAS_RUNS_MAX_BYTES
               value: "250000000"
+            - name: VEJAS_ENVIRONMENT
+              value: prod
             - name: VEJAS_INSTANCE
               valueFrom:
                 fieldRef:
