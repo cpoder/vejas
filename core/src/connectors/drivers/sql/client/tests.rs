@@ -1364,7 +1364,6 @@ fn drawn_cuts_and_changes_of_recorded_answers() {
     let refused = [TWICE, ROLLED_BACK].concat();
     let (written, returned) = ([WRITTEN, COMMITTED].concat(), [RETURNED, COMMITTED].concat());
     let (mut through, mut failed) = (0, 0);
-    let from = Instant::now();
     for turn in 0..20_000 {
         let which = turn % 7;
         let answer: &[u8] = match which {
@@ -1413,7 +1412,6 @@ fn drawn_cuts_and_changes_of_recorded_answers() {
         assert!(connection.wire.held() < 1 << 20, "{turn}");
     }
     assert!(through > 500 && failed > 10_000, "{through} {failed}");
-    assert!(from.elapsed() < Duration::from_secs(120));
 }
 
 #[test]

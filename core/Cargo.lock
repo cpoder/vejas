@@ -1606,7 +1606,7 @@ checksum = "b6c140620e7ffbb22c2dee59cafe6084a59b5ffc27a8859a5f0d494b5d52b6be"
 [[package]]
 name = "varpulis-core"
 version = "0.12.0"
-source = "git+https://github.com/varpulis/varpulis?rev=38961a92e1000aa812c41b5321726093f6ccfd6f#38961a92e1000aa812c41b5321726093f6ccfd6f"
+source = "git+https://github.com/varpulis/varpulis?rev=98c7784fe389d35df7e0d864f0afdcaf0d59a40d#98c7784fe389d35df7e0d864f0afdcaf0d59a40d"
 dependencies = [
  "chrono",
  "indexmap",
@@ -1624,7 +1624,7 @@ dependencies = [
 [[package]]
 name = "varpulis-engine"
 version = "0.12.0"
-source = "git+https://github.com/varpulis/varpulis?rev=38961a92e1000aa812c41b5321726093f6ccfd6f#38961a92e1000aa812c41b5321726093f6ccfd6f"
+source = "git+https://github.com/varpulis/varpulis?rev=98c7784fe389d35df7e0d864f0afdcaf0d59a40d#98c7784fe389d35df7e0d864f0afdcaf0d59a40d"
 dependencies = [
  "chrono",
  "serde_json",
@@ -1637,7 +1637,7 @@ dependencies = [
 [[package]]
 name = "varpulis-hamlet"
 version = "0.12.0"
-source = "git+https://github.com/varpulis/varpulis?rev=38961a92e1000aa812c41b5321726093f6ccfd6f#38961a92e1000aa812c41b5321726093f6ccfd6f"
+source = "git+https://github.com/varpulis/varpulis?rev=98c7784fe389d35df7e0d864f0afdcaf0d59a40d#98c7784fe389d35df7e0d864f0afdcaf0d59a40d"
 dependencies = [
  "rustc-hash",
  "smallvec",
@@ -1648,7 +1648,7 @@ dependencies = [
 [[package]]
 name = "varpulis-parser"
 version = "0.12.0"
-source = "git+https://github.com/varpulis/varpulis?rev=38961a92e1000aa812c41b5321726093f6ccfd6f#38961a92e1000aa812c41b5321726093f6ccfd6f"
+source = "git+https://github.com/varpulis/varpulis?rev=98c7784fe389d35df7e0d864f0afdcaf0d59a40d#98c7784fe389d35df7e0d864f0afdcaf0d59a40d"
 dependencies = [
  "logos",
  "miette",
@@ -1661,7 +1661,7 @@ dependencies = [
 [[package]]
 name = "varpulis-runtime"
 version = "0.12.0"
-source = "git+https://github.com/varpulis/varpulis?rev=38961a92e1000aa812c41b5321726093f6ccfd6f#38961a92e1000aa812c41b5321726093f6ccfd6f"
+source = "git+https://github.com/varpulis/varpulis?rev=98c7784fe389d35df7e0d864f0afdcaf0d59a40d#98c7784fe389d35df7e0d864f0afdcaf0d59a40d"
 dependencies = [
  "chrono",
  "hashlink",
@@ -1686,7 +1686,7 @@ dependencies = [
 [[package]]
 name = "varpulis-sase"
 version = "0.12.0"
-source = "git+https://github.com/varpulis/varpulis?rev=38961a92e1000aa812c41b5321726093f6ccfd6f#38961a92e1000aa812c41b5321726093f6ccfd6f"
+source = "git+https://github.com/varpulis/varpulis?rev=98c7784fe389d35df7e0d864f0afdcaf0d59a40d#98c7784fe389d35df7e0d864f0afdcaf0d59a40d"
 dependencies = [
  "chrono",
  "rustc-hash",
@@ -1697,12 +1697,12 @@ dependencies = [
 [[package]]
 name = "varpulis-simd"
 version = "0.12.0"
-source = "git+https://github.com/varpulis/varpulis?rev=38961a92e1000aa812c41b5321726093f6ccfd6f#38961a92e1000aa812c41b5321726093f6ccfd6f"
+source = "git+https://github.com/varpulis/varpulis?rev=98c7784fe389d35df7e0d864f0afdcaf0d59a40d#98c7784fe389d35df7e0d864f0afdcaf0d59a40d"
 
 [[package]]
 name = "varpulis-zdd"
 version = "0.12.0"
-source = "git+https://github.com/varpulis/varpulis?rev=38961a92e1000aa812c41b5321726093f6ccfd6f#38961a92e1000aa812c41b5321726093f6ccfd6f"
+source = "git+https://github.com/varpulis/varpulis?rev=98c7784fe389d35df7e0d864f0afdcaf0d59a40d#98c7784fe389d35df7e0d864f0afdcaf0d59a40d"
 dependencies = [
  "rustc-hash",
 ]
