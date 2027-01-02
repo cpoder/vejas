@@ -269,6 +269,8 @@ struct Listing {
     waiting: Vec<(OsString, Why)>,
     /// What stands under names of the unit's own.
     strays: Vec<OsString>,
+    /// What has a name that the pattern takes and is no file, by name.
+    others: Vec<(OsString, Entry)>,
 }
 
 /// Why a turn leaves a file that the pattern takes where it is.
@@ -365,19 +367,28 @@ impl Settings {
     /// oldest written first, then by name. Beside them, what has names of the
     /// unit's own.
     fn listed(&self) -> Result<(Vec<Found>, Vec<OsString>), String> {
-        self.looked().map(|(files, strays, _)| (files, strays))
+        self.looked().map(|listing| (listing.whole, listing.strays))
     }
 
-    /// The same, with the files that a ready file announces and that are not
-    /// there: those the pattern takes, or whose ready file it takes, as the
-    /// name of a file of a partner can have the form of a ready file.
-    fn looked(&self) -> Result<(Vec<Found>, Vec<OsString>, Vec<(OsString, Why)>), String> {
+    /// What the folder has, no file being asked yet whether it is whole: in
+    /// `waiting`, the files that a ready file announces and that are not there,
+    /// those the pattern takes, or whose ready file it takes, as the name of a
+    /// file of a partner can have the form of a ready file.
+    fn looked(&self) -> Result<Listing, String> {
         let wanted = |name: &OsStr| {
             let said = name.to_string_lossy();
             self.takes(&said) || self.is_ready(&said) || self.is_own(name)
         };
         let listed = self.folder.list(&wanted).map_err(|e| self.unread(e).to_string())?;
-        let listed: HashMap<OsString, Seen> = listed.into_iter().filter(|(_, seen)| seen.entry == Entry::File).collect();
+        let (listed, not_files): (HashMap<OsString, Seen>, HashMap<OsString, Seen>) =
+            listed.into_iter().partition(|(_, seen)| seen.entry == Entry::File);
+        let folder_of_its_own = |name: &OsStr| name == self.failed.as_str() || self.after.as_deref().is_some_and(|after| name == after);
+        let mut others: Vec<(OsString, Entry)> = not_files
+            .into_iter()
+            .filter(|(name, _)| self.takes(&name.to_string_lossy()) && !folder_of_its_own(name))
+            .map(|(name, seen)| (name, seen.entry))
+            .collect();
+        others.sort_by(|a, b| a.0.cmp(&b.0));
         let strays = listed.keys().filter(|name| self.is_own(name)).cloned().collect();
         let file = |name: OsString| listed.get(&name).map(|seen| Listed { name, seen: *seen });
         let mut files: Vec<Found> = listed
@@ -402,14 +413,14 @@ impl Settings {
             })
             .collect();
         absent.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok((files, strays, absent))
+        Ok(Listing { whole: files, waiting: absent, strays, others })
     }
 
     /// What there is for a turn. Whole are the files with a ready file, or
     /// those that did not change for `SETTLE_SECS`, which `wait` lets pass
     /// (false: the unit is to stop).
     fn whole_files(&self, wait: impl FnOnce(Duration) -> bool) -> Result<Listing, String> {
-        let (mut files, mut strays, mut waiting) = self.looked()?;
+        let Listing { whole: mut files, mut waiting, mut strays, others } = self.looked()?;
         let mut keep = |files: &mut Vec<Found>, why: Why, whole: &dyn Fn(&Found) -> bool| {
             files.retain(|found| {
                 let whole = whole(found);
@@ -429,7 +440,7 @@ impl Settings {
             (files, strays) = self.listed()?;
             keep(&mut files, Why::Changes, &|Found { file, .. }| before.get(&file.name).is_some_and(|seen| seen.same(&file.seen)));
         }
-        Ok(Listing { whole: files, waiting, strays })
+        Ok(Listing { whole: files, waiting, strays, others })
     }
 
     /// Count a turn for the files that wait, `waits` being what was counted
@@ -840,6 +851,9 @@ struct Poll<'a> {
     parted: Option<u64>,
     /// The files that wait in the turn under way.
     waiting: Vec<(OsString, Why)>,
+    /// What the last listing had of names that the pattern takes and that are
+    /// no files.
+    left: Vec<(OsString, Entry)>,
     /// What was counted of them, which a restart begins anew.
     waits: HashMap<OsString, Wait>,
     /// How many turns ended on a file, as the folder was away by then.
@@ -862,6 +876,7 @@ impl<'a> Poll<'a> {
             over: false,
             parted: None,
             waiting: Vec::new(),
+            left: Vec::new(),
             waits: HashMap::new(),
             ended: HashMap::new(),
         })
@@ -1211,7 +1226,7 @@ impl<'a> Poll<'a> {
     fn take_all(&mut self) -> Result<bool, String> {
         self.settings.cannot_move().map_err(|e| e.to_string())?;
         let ctx = self.ctx;
-        let Listing { mut whole, waiting, strays } = loop {
+        let Listing { mut whole, waiting, strays, others } = loop {
             (self.wrote, self.replaced) = (false, false);
             self.finish()?;
             if !ctx.alive() || self.replaced {
@@ -1229,6 +1244,9 @@ impl<'a> Poll<'a> {
             }
         };
         self.waiting = waiting;
+        if let Some(line) = newly_left(&mut self.left, others) {
+            self.log(line);
+        }
         self.settings.give_back(&strays, &|why| self.failed(why), &|line| self.log(line)).map_err(|e| self.settings.unread(e).to_string())?;
         self.ended.retain(|name, _| whole.iter().any(|found| found.file.name == *name));
         whole.sort_by_key(|found| self.ended.get(&found.file.name).is_some_and(|turns| *turns >= ENDED_TURNS));
@@ -1248,6 +1266,40 @@ impl<'a> Poll<'a> {
     }
 }
 
+/// The line to say of what the pattern takes and is no file, when `now` is not
+/// what was `said` last: five names at most.
+fn newly_left(said: &mut Vec<(OsString, Entry)>, now: Vec<(OsString, Entry)>) -> Option<String> {
+    if *said == now {
+        return None;
+    }
+    *said = now;
+    if said.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = said
+        .iter()
+        .take(5)
+        .map(|(name, entry)| {
+            let kind = match entry {
+                Entry::Folder => "a folder",
+                Entry::Link => "a link",
+                Entry::Pipe => "a pipe",
+                // no file is listed here
+                Entry::File | Entry::Other => "a socket or a device",
+            };
+            format!("{name:?} ({kind})")
+        })
+        .collect();
+    let mut names = names.join(", ");
+    if said.len() > 5 {
+        names = format!("{names} and {} more", said.len() - 5);
+    }
+    Some(match said.len() {
+        1 => format!("1 name that PATTERN takes is not a file, and is left: {names}"),
+        n => format!("{n} names that PATTERN takes are not files, and are left: {names}"),
+    })
+}
+
 /// What is said of the files that a turn leaves: three names at most.
 fn files_left(names: &[String]) -> String {
     let (files, wait) = if names.len() == 1 { ("file", "is not whole and waits") } else { ("files", "are not whole and wait") };
@@ -1261,11 +1313,16 @@ fn files_left(names: &[String]) -> String {
 impl Settings {
     /// What the test of the connector says of the folder.
     fn tested(&self) -> Result<String, String> {
-        let (files, _) = self.listed()?;
+        let Listing { whole: files, others, .. } = self.looked()?;
         let first: Vec<String> = files.iter().take(3).map(|found| format!("{:?}", found.file.name)).collect();
         let mut said = format!("{} files of the folder match {:?}", files.len(), self.pattern);
         if !first.is_empty() {
             said = format!("{said}: {}", first.join(", "));
+        }
+        match others.len() {
+            0 => {}
+            1 => said = format!("{said} · 1 name that it takes is not a file"),
+            n => said = format!("{said} · {n} names that it takes are not files"),
         }
         writable(self.folder.as_ref())?;
         self.cannot_move().map_err(|e| e.to_string())?;
@@ -1357,6 +1414,7 @@ pub(super) mod tests {
         what_was_set_aside_late_has_its_name_back,
         a_folder_says_once_whether_it_gives_new_times,
         the_test_says_what_the_pattern_takes_and_that_the_folder_can_be_written,
+        what_the_pattern_takes_and_is_no_file_is_said,
     );
     on_each_kind!(live on_kinds_with_a_bus:
         a_file_is_published_once_and_again_when_someone_puts_it_back,
@@ -2032,7 +2090,47 @@ pub(super) mod tests {
         assert_eq!(folder.names().len(), 5, "its own file is removed");
     }
 
-    /// What a unit told its host: the subject of each hop, and its error.
+    fn what_the_pattern_takes_and_is_no_file_is_said(on: Kind) {
+        let folder = Temp::on(on);
+        folder.write("a.txt", "a");
+        for made in ["old", "done", "failed", ".kept"] {
+            std::fs::create_dir(folder.0.join(made)).unwrap();
+        }
+        std::os::unix::fs::symlink("/vejas-nowhere", folder.0.join("a.pdf")).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(folder.0.join("p")).status().unwrap().success());
+        let all = settings(&folder, json!({"SETTLE_SECS": 0}));
+        let others = |settings: &Settings| settings.whole_files(|_| panic!("no wait")).unwrap().others;
+        let found = others(&all);
+        // the unit's own folders are none of them
+        let expected = [("a.pdf", Entry::Link), ("old", Entry::Folder), ("p", Entry::Pipe)].map(|(name, is)| (OsString::from(name), is));
+        assert_eq!(found, expected);
+        let mut said = Vec::new();
+        assert_eq!(
+            newly_left(&mut said, found.clone()).unwrap(),
+            "3 names that PATTERN takes are not files, and are left: \"a.pdf\" (a link), \"old\" (a folder), \"p\" (a pipe)"
+        );
+        assert_eq!(newly_left(&mut said, found), None, "once");
+        std::fs::remove_file(folder.0.join("p")).unwrap();
+        std::fs::remove_dir(folder.0.join("old")).unwrap();
+        assert_eq!(
+            newly_left(&mut said, others(&all)).unwrap(),
+            "1 name that PATTERN takes is not a file, and is left: \"a.pdf\" (a link)"
+        );
+        // one that went and comes back is said again
+        std::fs::remove_file(folder.0.join("a.pdf")).unwrap();
+        assert_eq!(newly_left(&mut said, others(&all)), None);
+        for made in 1..=6 {
+            std::fs::create_dir(folder.0.join(format!("d{made}"))).unwrap();
+        }
+        let line = newly_left(&mut said, others(&all)).unwrap();
+        assert!(line.starts_with("6 names ") && line.ends_with("\"d5\" (a folder) and 1 more"), "{line}");
+        let ctx = ctx("nats://127.0.0.1:1", config("file-poll", &folder, json!({"PATTERN": "d*"})), Arc::new(Hops::default()));
+        let said = FilePoll.probe(&ctx).unwrap();
+        // `done` is the unit's own
+        assert_eq!(said, "0 files of the folder match \"d*\" · 6 names that it takes are not files · the folder can be written");
+    }
+
+
     #[derive(Default)]
     pub(crate) struct Hops(pub Mutex<Vec<(String, Option<String>)>>);
 

@@ -206,7 +206,7 @@ impl Out {
                 }
                 Err(e) => Err(failed(name, &e)),
             },
-            Entry::Other => Err(another()),
+            Entry::Link | Entry::Pipe | Entry::Other => Err(another()),
         }
     }
 

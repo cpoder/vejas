@@ -8,7 +8,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -113,7 +113,9 @@ impl<'a> At<'a> {
 pub(super) enum Entry {
     File,
     Folder,
-    /// A link, a pipe, a socket, a device.
+    Link,
+    Pipe,
+    /// A socket, a device.
     Other,
 }
 
@@ -153,6 +155,10 @@ impl Seen {
             Entry::File
         } else if metadata.is_dir() {
             Entry::Folder
+        } else if metadata.is_symlink() {
+            Entry::Link
+        } else if metadata.file_type().is_fifo() {
+            Entry::Pipe
         } else {
             Entry::Other
         };
@@ -973,13 +979,13 @@ pub(super) mod tests {
         std::os::unix::fs::symlink(outside.0.join("kept"), temp.0.join("in/link")).unwrap();
         std::os::unix::fs::symlink(&outside.0, temp.0.join("in/done")).unwrap();
         let link = folder.look(At::top("link")).unwrap().unwrap();
-        assert_eq!(link.entry, Entry::Other);
+        assert_eq!(link.entry, Entry::Link);
         for seen in [a, link, Local(outside.0.clone()).look(At::top("kept")).unwrap().unwrap()] {
             let read = folder.read(OsStr::new("link"), &seen);
             assert!(!matches!(read, Ok(Some(_))), "{read:?}");
         }
         assert!(folder.write_own(OsStr::new("link"), b"x").is_err() && folder.write_own(OsStr::new("a"), b"x").is_err());
-        assert_eq!((temp.read("in/a").unwrap(), folder.look(At::top("link")).unwrap().unwrap().entry), (b"a".to_vec(), Entry::Other));
+        assert_eq!((temp.read("in/a").unwrap(), folder.look(At::top("link")).unwrap().unwrap().entry), (b"a".to_vec(), Entry::Link));
         let done = At(Some(OsStr::new("done")), OsStr::new("a"));
         assert!(folder.make_folder(OsStr::new("done")).is_err());
         assert!(folder.rename(At::top("a"), done).is_err());

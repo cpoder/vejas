@@ -75,6 +75,14 @@ the time it was last written in `modified`, and its content in `body`.
   begins with a dot. The files are those of the folder itself: a pattern that is
   empty or holds a `/` is refused. Letters count: `*.csv` does not take
   `ORDERS.CSV`.
+- A link, a pipe or a folder whose name the pattern takes is no file: it is left
+  where it is, and a link is not followed. The folders of `AFTER` and `FAILED`
+  are left aside. The log says such names when they appear or change, and the
+  connector's test counts them:
+
+  ```text
+  2 names that PATTERN takes are not files, and are left: "a.pdf" (a link), "old" (a folder)
+  ```
 - `INTERVAL_SECS` is the time between two turns, 60 seconds unless set.
 - The oldest file goes first, by the time it was last written.
 - A file goes whole in one message, so the message has to fit on the bus: about
