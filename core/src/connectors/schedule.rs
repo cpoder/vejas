@@ -1,6 +1,8 @@
 //! The schedule of a unit that takes turns, a poll or a timer: kept on the
-//! bus, so that a restart, or another instance, goes on where it was.
+//! bus, so that a restart, or another instance, goes on where it was. Its beat
+//! is an interval or a calendar.
 
+use std::collections::{BTreeSet, VecDeque};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -8,8 +10,10 @@ use serde_json::{json, Value};
 use vejas_connector::envelope::Envelope;
 use vejas_connector::offsets::open_offset_store;
 use vejas_connector::publish_answered;
+use vejas_connector::settings::{setting, Kind as Takes, Setting, YEAR_SECS};
 
 use crate::bus;
+use crate::connectors::calendar::Calendar;
 use crate::connectors::drivers::key_token;
 use crate::connectors::Ctx;
 use crate::health;
@@ -59,6 +63,268 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
+/// `INTERVAL_SECS` of a unit that takes turns, in seconds: no default in the
+/// table, so that `CRON` can tell that it is not written.
+pub(super) const fn interval(about: &'static str) -> Setting {
+    setting("INTERVAL_SECS", Takes::Whole { least: 1, most: YEAR_SECS, default: None }, about)
+}
+
+/// The settings of a calendar, in the table of every unit that takes turns.
+pub(super) const CRON: Setting = setting(
+    "CRON",
+    Takes::Text { default: None },
+    "the turns at the times of a calendar, five fields: minute, hour, day, month, day of the week; not with INTERVAL_SECS",
+);
+pub(super) const TIMEZONE: Setting =
+    setting("TIMEZONE", Takes::Text { default: None }, "the zone of CRON, as \"Europe/Paris\": needed with it");
+/// The timer's alone.
+pub(super) const MISSED: Setting = setting(
+    "MISSED",
+    Takes::Text { default: None },
+    "what is done with turns of CRON that were missed: \"last\" (when unset), \"all\" or \"none\"",
+);
+
+/// What is done with the turns of a calendar that are past.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Missed {
+    /// A poll: one turn now, however many were missed.
+    Once,
+    /// A timer's `"last"`: one tick, and a line when more than one was missed.
+    Last,
+    All,
+    None,
+}
+
+/// When the turns of a unit come.
+#[derive(Clone, Debug)]
+pub(super) enum Beat {
+    /// Every so many seconds, counted from the first start.
+    Every(u64),
+    At(Box<Calendar>, Missed),
+}
+
+impl From<u64> for Beat {
+    fn from(secs: u64) -> Beat {
+        Beat::Every(secs)
+    }
+}
+
+impl Beat {
+    /// As the line of a start says it.
+    pub(super) fn words(&self) -> String {
+        match self {
+            Beat::Every(secs) => format!("every {secs}s"),
+            Beat::At(calendar, _) => calendar.words(),
+        }
+    }
+}
+
+fn missed(text: &str) -> Result<Missed, String> {
+    match text {
+        "last" => Ok(Missed::Last),
+        "all" => Ok(Missed::All),
+        "none" => Ok(Missed::None),
+        _ => Err(format!("MISSED \"{text}\" is none of the three: write \"last\", \"all\" or \"none\"")),
+    }
+}
+
+/// What stands against the settings of a beat, by the names that are written.
+fn together(written: impl Fn(&str) -> bool) -> Result<(), String> {
+    if !written("CRON") {
+        return match ["TIMEZONE", "MISSED"].into_iter().find(|name| written(name)) {
+            Some(name) => Err(format!("{name} is read with CRON alone: write CRON, or take {name} out")),
+            None => Ok(()),
+        };
+    }
+    if written("INTERVAL_SECS") {
+        return Err("CRON and INTERVAL_SECS are both written: write one of the two".to_string());
+    }
+    if !written("TIMEZONE") {
+        return Err("CRON is written without TIMEZONE, and there is no default zone: write one, as \
+                    `TIMEZONE = \"Europe/Paris\"`"
+            .to_string());
+    }
+    Ok(())
+}
+
+/// The beat of a unit, from its settings: `CRON`, or `INTERVAL_SECS` and what
+/// it is when unset. `missed_as` is what a calendar does without `MISSED`.
+pub(super) fn beat(ctx: &Ctx, unset_secs: u64, missed_as: Missed) -> Result<Beat, String> {
+    let config = &ctx.config;
+    together(|name| config.0.contains_key(name))?;
+    let Some(cron) = config.str("CRON") else {
+        return Ok(Beat::Every(config.whole("INTERVAL_SECS").unwrap_or(unset_secs)));
+    };
+    let calendar = Calendar::read(&cron, &config.need("TIMEZONE")?)?;
+    let missed = config.str("MISSED").map(|text| missed(&text)).transpose()?;
+    Ok(Beat::At(Box::new(calendar), missed.unwrap_or(missed_as)))
+}
+
+/// [`beat`]'s refusals, on a file that is written: `set`, the names that it
+/// sets, and `literal`, the values that it writes out. With `only` one name,
+/// its value alone is looked at.
+pub(super) fn written<'a>(
+    set: &BTreeSet<String>,
+    literal: impl Fn(&str) -> Option<&'a Value>,
+    only: Option<&str>,
+) -> Result<(), String> {
+    if only.is_none() {
+        together(|name| set.contains(name) && literal(name) != Some(&Value::Null))?;
+    }
+    let text = |name: &str| literal(name).and_then(Value::as_str).filter(|_| only.is_none_or(|one| one == name));
+    let zone = literal("TIMEZONE").and_then(Value::as_str);
+    if let Some(cron) = text("CRON") {
+        // a zone that is computed, or refused below, does not hide the fields
+        let zone = zone.filter(|zone| crate::vjs::times::zone(zone).is_ok()).unwrap_or("UTC");
+        Calendar::read(cron, zone)?;
+    }
+    if let Some(zone) = text("TIMEZONE") {
+        Calendar::read("0 0 * * *", zone)?;
+    }
+    text("MISSED").map_or(Ok(()), |text| missed(text).map(|_| ()))
+}
+
+/// The most ticks that are taken for what was missed.
+const MOST_MISSED: usize = 1_000;
+const DAY_MS: i64 = 86_400_000;
+
+/// The turns of a calendar: what is due, from the instants alone.
+struct At {
+    calendar: Calendar,
+    missed: Missed,
+    /// When the last turn was due.
+    last: i64,
+    /// The first instant of the calendar after `last`.
+    next: i64,
+    /// What `"all"` has left to take.
+    queue: VecDeque<i64>,
+}
+
+/// What a look at the clock finds.
+#[derive(Default, PartialEq, Debug)]
+struct Step {
+    /// A turn to take now: when it was due.
+    due: Option<i64>,
+    /// To be kept as the last turn's time.
+    keep: Option<i64>,
+    say: Option<String>,
+}
+
+impl At {
+    fn new(calendar: Calendar, missed: Missed, last: i64) -> At {
+        let next = calendar.next_after(last);
+        At { calendar, missed, last, next, queue: VecDeque::new() }
+    }
+
+    fn from(&mut self, last: i64) {
+        self.last = last;
+        self.next = self.calendar.next_after(last);
+    }
+
+    /// How many instants are after `self.last` and up to `until`, the first and
+    /// the last of them, each given to `each`.
+    fn past(&self, until: i64, mut each: impl FnMut(i64)) -> (usize, i64, i64) {
+        let (mut count, mut first, mut end) = (0, 0, 0);
+        self.calendar.between(self.last, until, |at| {
+            if count == 0 {
+                first = at;
+            }
+            (count, end) = (count + 1, at);
+            each(at);
+        });
+        (count, first, end)
+    }
+
+    fn turns(&self, count: usize, first: i64, end: i64) -> String {
+        let turns = if count == 1 { "turn" } else { "turns" };
+        format!("{} {turns}, from {} to {}", grouped(count), self.calendar.shown(first), self.calendar.shown(end))
+    }
+
+    fn step(&mut self, now: i64) -> Step {
+        let mut step = Step::default();
+        if self.last > now.saturating_add(DAY_MS) {
+            let was = self.calendar.shown(self.last);
+            self.queue.clear();
+            self.from(now);
+            step.keep = Some(now);
+            step.say = Some(format!(
+                "the last turn is kept as of {was}, more than a day ahead of the clock: it is left aside, and the next turn is {}",
+                self.calendar.shown(self.next)
+            ));
+            return step;
+        }
+        if let Some(&due) = self.queue.front() {
+            step.due = Some(due);
+            return step;
+        }
+        if now < self.next {
+            return step;
+        }
+        match self.missed {
+            Missed::Once | Missed::Last => {
+                let due = self.calendar.last_until(now, self.last).unwrap_or(self.next);
+                if self.missed == Missed::Last && due > self.next {
+                    let (count, first, end) = self.past(now, |_| {});
+                    step.say =
+                        Some(format!("missed {}: one tick is sent, that of the last", self.turns(count, first, end)));
+                }
+                step.due = Some(due);
+            }
+            Missed::All => {
+                let mut queue = VecDeque::new();
+                let mut left = Vec::new();
+                let (count, ..) = self.past(now, |at| {
+                    queue.push_back(at);
+                    if queue.len() > MOST_MISSED {
+                        let gone = queue.pop_front().unwrap_or_default();
+                        match left.as_mut_slice() {
+                            [_, end] => *end = gone,
+                            _ => left = vec![gone, gone],
+                        }
+                    }
+                });
+                if let [first, end] = left[..] {
+                    step.say = Some(format!(
+                        "left out {}: {} ticks at most are sent for what was missed, the latest",
+                        self.turns(count - MOST_MISSED, first, end),
+                        grouped(MOST_MISSED)
+                    ));
+                }
+                self.queue = queue;
+                step.due = self.queue.front().copied().or(Some(self.next));
+            }
+            Missed::None => {
+                // a turn that is a minute past at most is on time
+                let old = now.saturating_sub(60_001);
+                if self.next > old {
+                    step.due = Some(self.next);
+                    return step;
+                }
+                let (count, first, end) = self.past(old, |_| {});
+                step.say = Some(format!("passed over {} (MISSED \"none\")", self.turns(count, first, end)));
+                step.keep = Some(end);
+                self.from(end);
+            }
+        }
+        step
+    }
+
+    fn done(&mut self, due: i64) {
+        if self.queue.front() == Some(&due) {
+            self.queue.pop_front();
+        }
+        self.from(due);
+    }
+
+    /// When the next turn is, as the line of a start says it.
+    fn ahead(&self, now: i64) -> String {
+        if self.next <= now && self.missed != Missed::None {
+            return "now, one was missed".to_string();
+        }
+        self.calendar.shown(self.calendar.next_after(now.max(self.last)))
+    }
+}
+
 pub(super) struct Schedule<'a> {
     ctx: &'a Ctx,
     js: &'a bus::JetStream,
@@ -71,6 +337,8 @@ pub(super) struct Schedule<'a> {
     interval: u64,
     /// When the next turn is due.
     next: u64,
+    /// The turns of a calendar: `interval` and `next` are then unused.
+    at: Option<Box<At>>,
     /// The bus not answering is said once.
     said: bool,
     /// The unit's failures as the turn started.
@@ -78,7 +346,12 @@ pub(super) struct Schedule<'a> {
 }
 
 impl<'a> Schedule<'a> {
-    pub(super) fn open(ctx: &'a Ctx, js: &'a bus::JetStream, interval_secs: u64, first: First) -> Schedule<'a> {
+    pub(super) fn open(ctx: &'a Ctx, js: &'a bus::JetStream, beat: impl Into<Beat>, first: First) -> Schedule<'a> {
+        let (interval_secs, at) = match beat.into() {
+            Beat::Every(secs) => (secs, None),
+            // it waits for the calendar, a poll too
+            Beat::At(calendar, missed) => (1, Some(Box::new(At::new(*calendar, missed, 0)))),
+        };
         let mut schedule = Schedule {
             ctx,
             js,
@@ -87,6 +360,7 @@ impl<'a> Schedule<'a> {
             manifest: ctx.host.manifest().to_string(),
             interval: interval_secs.max(1).saturating_mul(1000),
             next: 0,
+            at,
             said: false,
             errors: 0,
         };
@@ -101,14 +375,40 @@ impl<'a> Schedule<'a> {
             schedule.unanswered(&why);
             None
         });
-        schedule.next = when(last, now, schedule.interval, first);
-        // a unit that waits for its first turn counts it from its first start,
-        // however often it is started again before it
-        if unkept && first == First::AfterAnInterval {
-            schedule.keep(now);
+        if let Some(at) = &mut schedule.at {
+            at.from(last.map_or(now as i64, |last| i64::try_from(last).unwrap_or(i64::MAX)));
+            // a clock that was wrong is said before the line of the start
+            let step = if at.last > (now as i64).saturating_add(DAY_MS) { at.step(now as i64) } else { Step::default() };
+            schedule.take(&step);
+            // the first start is the calendar's last time, so that a unit that
+            // is started again before its first turn loses none
+            if unkept {
+                schedule.keep(now);
+            }
+        } else {
+            schedule.next = when(last, now, schedule.interval, first);
+            // a unit that waits for its first turn counts it from its first
+            // start, however often it is started again before it
+            if unkept && first == First::AfterAnInterval {
+                schedule.keep(now);
+            }
         }
         ctx.host.works(&ctx.name);
         schedule
+    }
+
+    /// `, next 2027-01-04 06:00 +01:00` for a calendar, nothing for an interval.
+    pub(super) fn ahead(&self) -> String {
+        self.at.as_ref().map_or(String::new(), |at| format!(", next {}", at.ahead(now_ms() as i64)))
+    }
+
+    fn take(&mut self, step: &Step) {
+        if let Some(line) = &step.say {
+            eprintln!("[{}] {line}", self.ctx.name);
+        }
+        if let Some(due) = step.keep {
+            self.keep(due.max(0) as u64);
+        }
     }
 
     /// Wait for the next turn: when it was due, or None when the unit is to
@@ -116,6 +416,20 @@ impl<'a> Schedule<'a> {
     pub(super) fn wait(&mut self) -> Option<u64> {
         while self.ctx.alive() {
             let now = now_ms();
+            if let Some(at) = &mut self.at {
+                let step = at.step(now as i64);
+                let pause = (at.next.saturating_sub(now as i64).max(1) as u64).min(LOOK_MS);
+                self.take(&step);
+                if let Some(due) = step.due {
+                    self.errors = health::errors(&self.ctx.name);
+                    return Some(due.max(0) as u64);
+                }
+                // what was passed over leaves a turn that may be due already
+                if step.keep.is_none() {
+                    thread::sleep(Duration::from_millis(pause));
+                }
+                continue;
+            }
             // a clock that was set back does not put the turn off
             self.next = self.next.min(now.saturating_add(self.interval));
             if now >= self.next {
@@ -130,7 +444,10 @@ impl<'a> Schedule<'a> {
     /// The turn of `due` went through.
     pub(super) fn done(&mut self, due: u64) {
         health::turn_ended(&self.ctx.name, self.errors);
-        self.next = after(due, now_ms(), self.interval);
+        match &mut self.at {
+            Some(at) => at.done(due as i64),
+            None => self.next = after(due, now_ms(), self.interval),
+        }
         self.keep(due);
     }
 
@@ -146,12 +463,24 @@ impl<'a> Schedule<'a> {
         let key = self.key.clone();
         let kept = self.bucket()?.get(&key)?;
         let record: Option<Value> = kept.and_then(|bytes| serde_json::from_slice(&bytes).ok());
-        Ok(record.filter(|r| r["manifest"] == self.manifest.as_str()).and_then(|r| r["due"].as_u64()))
+        let (of, whose) = self.whose();
+        Ok(record.filter(|r| r[of] == whose.as_str()).and_then(|r| r["due"].as_u64()))
+    }
+
+    /// What a record must be of to be this schedule's: the manifest of an
+    /// interval, which any edit changes, or the calendar, which only its own
+    /// two settings do.
+    fn whose(&self) -> (&'static str, String) {
+        match &self.at {
+            Some(at) => ("calendar", at.calendar.text()),
+            None => ("manifest", self.manifest.clone()),
+        }
     }
 
     fn keep(&mut self, due: u64) {
         let key = self.key.clone();
-        let record = json!({"due": due, "manifest": self.manifest}).to_string();
+        let (of, whose) = self.whose();
+        let record = json!({"due": due, of: whose}).to_string();
         match self.bucket().and_then(|bucket| bucket.put(&key, record)) {
             Ok(_) if std::mem::take(&mut self.said) => eprintln!("[{}] the schedule is kept again", self.ctx.name),
             Ok(_) => {}
@@ -363,3 +692,7 @@ mod tests {
         assert_eq!([0, 999, 1_000, 1_048_576].map(grouped), ["0", "999", "1,000", "1,048,576"]);
     }
 }
+
+#[cfg(test)]
+#[path = "schedule_tests.rs"]
+mod calendar_tests;
