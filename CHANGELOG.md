@@ -288,6 +288,24 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Fixed
 
+- **A cluster where one server answers that it knows no leader**: the runtime
+  takes the leader's answer to what it asks the bus, which comes beside the
+  other (error 10008), for the reads of its buckets, objects and streams too.
+  A request that changes something is sent once.
+- **A unit that the bus gives nothing** is seen, said and healed. In a cluster,
+  a server that has stopped following the stream could go on leading a unit's
+  consumer, which then said that it had nothing to give. The looks at what
+  waits ask the stream too, say which unit and which server, on the log, on
+  `<root>.dlq.events` (`starved`) and in the unit's health, and ask for another
+  leader.
+- **A watch of the published versions that hears nothing** is opened again. In
+  a cluster, the server that carried it could stop following the bucket, and a
+  version published meanwhile did not reach the instance, and an instance that
+  started then could go without its versions, so that no flow ran on it.
+- **`/readyz` on a machine that is cut from the others** of its cluster answers
+  `503 not ready: the bus has no leader`, once the JetStream API has given no
+  good answer for 10 s. Without `$JS.API.INFO` in a NATS user's list of
+  permissions, `/readyz` does not see that a machine is cut from the others.
 - **A source whose file is renamed goes on where it stopped**: the offsets and
   shares of `kafka-in`, the schedule of a timer or a poll, the lease and the
   MQTT session follow the file (ADR-0047). `GET /topology` gives each

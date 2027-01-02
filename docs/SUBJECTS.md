@@ -292,7 +292,8 @@ keeps: the buckets `<stream>_LEASES`, `<stream>_OFFSETS`,
 `<stream>_AUDIT` on `<root>audit.>` and `<stream>_TRACES` on `<root>trace.>`.
 A NATS user with a list of permissions needs, for the runs of a flow's message,
 `$KV.<stream>_RUNS.>` and `$JS.API.*` on `KV_<stream>_RUNS`: without them
-deliveries are counted.
+deliveries are counted. In a cluster it needs `$JS.API.INFO` too: without it,
+`/readyz` does not see that a machine is cut from the others.
 A `VEJAS_` stream of records that already holds a deployment's subjects stays
 the one it uses.
 
@@ -315,6 +316,11 @@ anything else. They carry metadata the runtime wrote itself.
   letters, limit}`. Two are the stream's: `{transition: "stream_filling", ts,
   bytes, limit}` and `{transition: "stream_full", ts, bytes, limit}`, for a
   stream that refuses what comes past its limit in bytes.
+  The looks at what waits add `{transition: "starved", ts, unit, consumer,
+  server, since}`: in a cluster, the bus gives a consumer nothing though the
+  stream holds a message for it, stored at `since`, and another leader than
+  `server` is asked for. Said at once and every five minutes while it lasts,
+  with one message id, which makes the copies of several instances one.
 - `vx.flow.events`: a flow or a sink holds its message while a system is down, and
   goes on (ADR-0040). `{transition, ts, unit, service, subject, stream_seq,
   since, held_secs, probes, status, trace_id}`, `transition` one of `held`,
