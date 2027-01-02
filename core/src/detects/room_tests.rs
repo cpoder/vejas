@@ -108,6 +108,27 @@ fn a_unit_without_state_stores_no_second_alert() {
     unit.stop();
 }
 
+/// The message of an alert that waits stays in the unit's hand: past its ack
+/// wait, the bus gives it to nobody who asks.
+#[test]
+#[ignore = "starts a nats-server"]
+fn the_message_of_a_waiting_alert_is_given_to_nobody() {
+    let kit = Kit::start();
+    let unit = detect(&kit, "kept", BIG);
+    orders(&kit, "kept", 1..=1);
+    kit.fill();
+    let mut unit = unit.start();
+    unit.held();
+    std::thread::sleep(Duration::from_secs(5));
+    let asks = kit.js.pull_durable("VEJAS", "detect_kept", None).unwrap();
+    let given = asks.round().unwrap().count();
+    let info = kit.consumer("detect:kept");
+    assert_eq!((given, &info["num_redelivered"]), (0, &serde_json::json!(0)), "{info}");
+    kit.free();
+    until(30, "stored", || alerts(&kit) == ids(1..=1));
+    unit.stop();
+}
+
 /// A stop during the wait: each alert that waited is a letter, and the unit
 /// that starts again raises none of them; those behind are raised.
 #[test]

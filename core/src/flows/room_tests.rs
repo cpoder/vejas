@@ -287,6 +287,10 @@ fn a_stop_during_the_wait_counts_no_run_and_keeps_the_order() {
         }
     }
     assert_eq!((kit.letters(), unit.ran()), (0, 0));
+    // the marks of the messages that came again count no run of them
+    let bucket = &vejas_connector::names::here().runs;
+    let marks = kit.stored(&format!("KV_{bucket}"), &format!("$KV.{bucket}.>"));
+    assert!(!marks.is_empty() && marks.iter().all(|(_, runs)| *runs == 0), "{marks:?}");
     kit.free();
     unit.go();
     until(60, "all stored", || kit.out().len() == 100);
