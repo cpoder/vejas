@@ -27,6 +27,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -107,6 +108,27 @@ fn runtime() -> &'static Runtime {
             .build()
             .expect("the bus runtime")
     })
+}
+
+/// The lines that wait for a log that takes none, at most: past it a line is
+/// dropped.
+const LINES_WAITING: usize = 1024;
+
+/// Write a line that a task of the island says, on a thread of its own, each
+/// in its order: a log that takes no line would hold the only worker, and
+/// every connection with it.
+fn aside(line: String) {
+    static LINES: OnceLock<SyncSender<String>> = OnceLock::new();
+    let lines = LINES.get_or_init(|| {
+        let (lines, waiting) = sync_channel::<String>(LINES_WAITING);
+        let write = move || waiting.iter().for_each(|line| eprintln!("{line}"));
+        // without the thread, who says a line writes it
+        let _ = std::thread::Builder::new().name("bus-log".into()).spawn(write);
+        lines
+    });
+    if let Err(TrySendError::Disconnected(line)) = lines.try_send(line) {
+        eprintln!("{line}");
+    }
 }
 
 /// Park this OS thread on a future of the island. Never call it from a task of
@@ -555,7 +577,7 @@ impl Link {
                     };
                     match event {
                         Event::Connected | Event::Closed => {}
-                        Event::Disconnected => eprintln!("[bus] disconnected, reconnecting"),
+                        Event::Disconnected => aside("[bus] disconnected, reconnecting".into()),
                         other => {
                             let said = match named {
                                 Some(why) => Event::ClientError(ClientError::Other(why)).to_string(),
@@ -578,7 +600,7 @@ impl Link {
                                 }
                             }
                             if !said_before {
-                                eprintln!("[bus] {said}");
+                                aside(format!("[bus] {said}"));
                             }
                         }
                     }
@@ -1172,7 +1194,7 @@ impl Bus {
             Ok(Listed { mut streams, missing }) => {
                 static LOOKED: AtomicBool = AtomicBool::new(false);
                 if let Some(line) = fewer_copies(&LOOKED, crate::names::here(), &streams, self.replicas()) {
-                    eprintln!("{line}");
+                    aside(line);
                 }
                 for stream in made {
                     if !streams.iter().any(|s| s.name == stream.name) {
@@ -1191,10 +1213,10 @@ impl Bus {
                         let subjects = vec![format!("{}.>", here.root)];
                         streams.push(Stream { name, subjects, answers: true, replicas: self.replicas() });
                     } else if !seen.left_out.contains(&name) {
-                        eprintln!(
+                        aside(format!(
                             "[vejas] the bus has a stream without a leader, {name}: its subjects are not known until it has one, \
                              and an emit on one of them does not wait to be stored"
-                        );
+                        ));
                         seen.left_out.push(name);
                     }
                 }
@@ -1207,7 +1229,7 @@ impl Bus {
                     Some(_) => "what was read before stands",
                     None => "an emit under the subject root is taken for stored",
                 };
-                eprintln!("[vejas] the streams could not be listed ({e}): {standing}");
+                aside(format!("[vejas] the streams could not be listed ({e}): {standing}"));
             }
             Err(_) => {}
         }
@@ -6710,6 +6732,31 @@ pub(crate) mod live {
     use super::*;
     use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
+
+    /// A log that takes no line holds neither an answer of the bus nor another
+    /// connection: what a connection that lost its server says waits apart.
+    #[test]
+    #[ignore]
+    fn a_log_that_takes_no_line_does_not_hold_the_bus() {
+        let (stops, stays) = (Server::start(), Server::start());
+        let _lost = connect(&stops.url()).unwrap();
+        let js = connect(&stays.url()).unwrap().jetstream();
+        js.add_stream(&StreamConfig::bus("T", "vx")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let log = crate::said::taking_no_line();
+        drop(stops);
+        std::thread::spawn(move || {
+            let answered = (0..20).take_while(|_| {
+                std::thread::sleep(Duration::from_millis(20));
+                js.stream_state("T").is_ok()
+            });
+            let _ = tx.send(answered.count());
+        });
+        let answered = rx.recv_timeout(Duration::from_secs(5));
+        // let go first: the other tests of this process write on it too
+        drop(log);
+        assert_eq!(answered, Ok(20));
+    }
 
     /// A handle that is told to ends its wait at once, for a publication and
     /// for a request of the API; one that is not told waits.

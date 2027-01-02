@@ -350,10 +350,16 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Fixed
 
+- **A whole quotient keeps all its digits**: `1234567890123456780 / 10` is
+  `123456789012345678`. `round` gives a number back as it is at a place past its
+  digits.
 - **A cluster where one server answers that it knows no leader** (error
   10008), as one with no room left may: what the runtime only reads of its
   buckets, objects and streams is asked again, of this server and of the
-  others. A request that changes something is sent once.
+  others, those that the servers name at that moment. A request that changes
+  something is sent once.
+- **What the connection to the bus has to say is written apart**: a log that
+  takes no line for a while, as a full pipe, holds no message.
 - **A watch of a shared unit's keys that gives nothing is opened again**: when
   an instance does not see its own member key for a lease's length, it says so
   and watches anew. The parts it holds stay with it.
@@ -371,7 +377,7 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   consumer, which then said that it had nothing to give. The looks at what
   waits ask the stream too, say which unit and which server, on the log, on
   `<root>.dlq.events` (`starved`) and in the unit's health, and ask for another
-  leader.
+  leader, for it and for the other consumers that this server leads.
 - **A watch of the published versions that hears nothing** is opened again. In
   a cluster, the server that carried it could stop following the bucket, and a
   version published meanwhile did not reach the instance, and an instance that

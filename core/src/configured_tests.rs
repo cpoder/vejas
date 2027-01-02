@@ -215,6 +215,26 @@ fn a_model_that_the_environment_gives_is_read() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// The names of a table of values have no order: what gives the columns of a
+/// text is written in the flow, where a kind or the options may come from it.
+#[test]
+fn the_names_of_a_text_are_written_in_the_flow() {
+    let values = r#"{"row": {"to": "string", "from": "string"}, "kind": "number", "how": {"separator": ";", "header": false}}"#;
+    let root = project("columns", &[("environments/default.json", values)]);
+    let load = |head: &str, call: &str| vjs::parse(&format!("source \"vx.a\"\n{head}\nx = {call}\n")).err();
+    under(&table(&root, None, &[]), || {
+        let none = "config() gives the names of the model in no order: write them in the flow";
+        let said = load("ROW = config(\"row\")", "read_csv(text, ROW)");
+        assert_eq!(said.unwrap(), format!("line 3: read_csv: {none}"));
+        let said = load("ROW = {order: config(\"row\")}", "write_xml(doc, ROW)");
+        assert_eq!(said.unwrap(), format!("line 3: write_xml: {none}"));
+        let some = "ROW = {to: \"string\", sum: config(\"kind\")}\nHOW = config(\"how\")";
+        assert_eq!(load(some, "read_csv(text, ROW, HOW)"), None);
+        assert_eq!(load("ROW = config(\"row\")", "check(doc, ROW)"), None);
+    });
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn an_edit_in_place_leaves_what_the_environment_gives() {
     let root = two("edit");
