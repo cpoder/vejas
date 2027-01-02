@@ -318,8 +318,11 @@ pub fn decimal(name: &str) -> Option<f64> {
 fn near(set: impl Iterator<Item = String>) -> Vec<(String, &'static str)> {
     let known = || NUMBERS.iter().map(|v| v.name).chain(TEXTS.iter().copied());
     set.filter(|name| name.starts_with("VEJAS_"))
-        // a secret's path, a value's name and a test's hook are names of their own
-        .filter(|name| !["VEJAS_SECRET_", "VEJAS_CONFIG_", "VEJAS_TEST_"].iter().any(|own| name.starts_with(own)))
+        // a secret's path, a value's name and a test's hook are names of their own;
+        // each prefix is tested where it is written: the image's check refuses a
+        // runtime that stores that of the tests' hooks
+        .filter(|name| !name.starts_with("VEJAS_SECRET_") && !name.starts_with("VEJAS_CONFIG_"))
+        .filter(|name| !name.starts_with("VEJAS_TEST_"))
         .filter(|name| known().all(|k| k != name))
         .filter_map(|name| {
             let (apart, meant) = known().map(|k| (letters_apart(&name, k), k)).min_by_key(|(apart, _)| *apart)?;
