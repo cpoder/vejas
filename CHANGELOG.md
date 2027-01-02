@@ -426,6 +426,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **The start refuses a `VEJAS_SUBJECT_ROOT` that cannot begin a subject**
   (white space, `*`, `>`, an empty token, a `$` at its beginning) and says why.
   A root of several tokens, such as `acme.prod`, is taken.
+- **Over `amqps://` the whole of a message leaves at once**, whatever its size
+  and the room of the socket: the end of a large one waits for no other word
+  between the bridge and the broker.
 - **The MQ and RabbitMQ bridges refuse their own numbers at the start**:
   `VEJAS_AMQP_WAIT_SECS`, `VEJAS_MQ_WAIT_SECS` and, for RabbitMQ,
   `VEJAS_STOP_SECS` take what the page of the variables says, and any other
