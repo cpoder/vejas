@@ -187,7 +187,41 @@ struct Walk<'a> {
     max_pages: u64,
 }
 
+/// The turn in hand. It is kept in memory: after a restart the turn begins
+/// with all the routes.
+#[derive(Default)]
+struct InHand {
+    due: u64,
+    stands: Vec<Stand>,
+}
+
+/// Where a route stands in the turn in hand.
+#[derive(Clone)]
+enum Stand {
+    Unbegun,
+    /// The page at `url` could not be read, `pages` having been before it;
+    /// `left` is why something of those was left out.
+    Unread { url: String, pages: u64, left: Option<String> },
+    /// No try of this turn reads it again.
+    Through,
+}
+
 impl Walk<'_> {
+    /// Take the turn of `due`, or take it again: a route that is through is
+    /// not asked again, and one with a page that could not be read goes on
+    /// there. None: the unit is to stop. True: each route is through.
+    fn turn(&self, tc: &mut TokenCache, routes: &[Route], hand: &mut InHand, due: u64) -> Option<bool> {
+        if hand.due != due || hand.stands.len() != routes.len() {
+            *hand = InHand { due, stands: vec![Stand::Unbegun; routes.len()] };
+        }
+        for (route, stand) in routes.iter().zip(&mut hand.stands) {
+            if !matches!(stand, Stand::Through) {
+                *stand = self.route(tc, route, stand)?;
+            }
+        }
+        Some(hand.stands.iter().all(|stand| matches!(stand, Stand::Through)))
+    }
+
     /// Say a failure of the unit: `left` keeps it as what the turn leaves out.
     fn leave(&self, left: &mut Option<String>, why: String) {
         eprintln!("[{}] {why}", self.ctx.name);
@@ -195,28 +229,27 @@ impl Walk<'_> {
         *left = Some(why);
     }
 
-    /// Read a route's pages and publish each. What a turn of it leaves out is
-    /// a trouble of the unit until a turn of it leaves nothing out. False when
-    /// the unit is to stop before the route is through.
-    fn route(&self, tc: &mut TokenCache, route: &Route) -> bool {
-        let mut left = None;
-        if !self.pages(tc, route, &mut left) {
-            return false;
-        }
+    /// Read a route's pages from where it stands and publish each. What a turn
+    /// of it leaves out is a trouble of the unit until a turn of it leaves
+    /// nothing out. None when the unit is to stop before the route is done.
+    fn route(&self, tc: &mut TokenCache, route: &Route, from: &Stand) -> Option<Stand> {
+        let (url, pages, mut left) = match from {
+            Stand::Unread { url, pages, left } => (url.clone(), *pages, left.clone()),
+            _ => (join_url(&self.base, route.path), 0, None),
+        };
+        let stand = self.pages(tc, route, url, pages, &mut left)?;
         // two routes may have one name: paths that differ in their query
         let key = format!("route {} {}", route.name, route.path);
         self.ctx.host.trouble(&self.ctx.name, &key, left.as_deref());
-        true
+        Some(stand)
     }
 
     /// [`Walk::route`], `left` being given why something was left out.
-    fn pages(&self, tc: &mut TokenCache, route: &Route, left: &mut Option<String>) -> bool {
+    fn pages(&self, tc: &mut TokenCache, route: &Route, mut url: String, mut pages: u64, left: &mut Option<String>) -> Option<Stand> {
         let skipped = if route.expand.is_some() { "expand skipped this tick" } else { "endpoint skipped this tick" };
-        let mut url = join_url(&self.base, route.path);
-        let mut pages = 0;
         loop {
             if !self.ctx.alive() {
-                return false;
+                return None;
             }
             let read = match authed_get(tc, &url, route.path, false) {
                 Ok((code, body)) if (200..300).contains(&code) => answered_json(&url, &body).map(|(_, page)| page),
@@ -226,8 +259,9 @@ impl Walk<'_> {
             let mut page = match read {
                 Ok(page) => page,
                 Err(e) => {
+                    let before = left.clone();
                     self.leave(left, format!("{}: {e} — {skipped}", route.name));
-                    return true;
+                    return Some(Stand::Unread { url, pages, left: before });
                 }
             };
             if let Some(spec) = route.expand {
@@ -235,7 +269,7 @@ impl Walk<'_> {
                     let missing = expand(self.ctx, tc, spec, &self.base, &url, items);
                     // a page cut short by a stop is not published
                     if !self.ctx.alive() {
-                        return false;
+                        return None;
                     }
                     if let Some(missing) = missing {
                         self.leave(left, missing);
@@ -252,19 +286,19 @@ impl Walk<'_> {
             match publish_page(self.ctx, self.js, &self.subject, &route.name, &bytes) {
                 Through::Stored(_) => {}
                 Through::Refused(why) => *left = Some(why),
-                Through::Stopped(_) => return false,
+                Through::Stopped(_) => return None,
             }
             pages += 1;
             match next {
                 Ok(Some(_)) if pages >= self.max_pages => {
                     self.leave(left, format!("{}: MAX_PAGES ({}) reached, a next page is not read", route.name, self.max_pages));
-                    return true;
+                    return Some(Stand::Through);
                 }
                 Ok(Some(next)) => url = next,
-                Ok(None) => return true,
+                Ok(None) => return Some(Stand::Through),
                 Err(e) => {
                     self.leave(left, format!("{}: {e} — {skipped}", route.name));
-                    return true;
+                    return Some(Stand::Through);
                 }
             }
         }
@@ -428,6 +462,7 @@ impl Driver for OAuthPoll {
             schedule.ahead()
         );
         let walk = Walk { ctx, js: &js, subject, base, next_field, max_pages };
+        let mut hand = InHand::default();
         while let Some(due) = schedule.wait() {
             // a broken token config never comes back on its own: validate it
             // once per tick, and fail the run (supervised backoff) if not
@@ -435,10 +470,12 @@ impl Driver for OAuthPoll {
                 ctx.failed(&walk.subject, e.clone());
                 e
             })?;
-            if !routes.iter().all(|route| walk.route(&mut tc, route)) {
-                break;
+            let Some(through) = walk.turn(&mut tc, &routes, &mut hand, due) else { break };
+            if through {
+                schedule.done(due);
+            } else {
+                schedule.polled(due, None);
             }
-            schedule.polled(due, None);
         }
         Ok(())
     }
@@ -447,10 +484,11 @@ impl Driver for OAuthPoll {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connectors::drivers::file_poll::tests::{ctx, Hops, Server};
     use serde_json::json;
     use serde_json::Map;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::thread;
 
     /// A token endpoint that numbers its tokens, `prefix` first, and an API
@@ -554,6 +592,104 @@ mod tests {
         assert_eq!(authed_get(&mut tc, &format!("{base}/det/2"), "/det/{id}", true).unwrap().0, 401);
         assert_eq!(authed_get(&mut tc, &format!("{base}/det/4"), "/det/{id}", true).unwrap().0, 401);
         assert_eq!(fetched.load(Ordering::SeqCst), 4);
+    }
+
+    /// An API that counts what it is asked: `/retired` is not there, `/p3`,
+    /// the third page of `/pages`, fails the first time.
+    fn counted() -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (seen, here) = (Arc::clone(&asked), base.clone());
+        thread::spawn(move || {
+            // how often the third page was asked: the test empties `asked`
+            let mut third = 0;
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let Ok(read) = stream.try_clone() else { return };
+                let mut reader = BufReader::new(read);
+                let (mut first, mut length) = (String::new(), 0);
+                let _ = reader.read_line(&mut first);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap_or(0);
+                    }
+                }
+                let _ = reader.read_exact(&mut vec![0; length]);
+                let path = first.split(' ').nth(1).unwrap_or_default().to_string();
+                let (code, answer) = if first.starts_with("POST") {
+                    (200, r#"{"access_token":"Rt7-oauth-counted","expires_in":3600}"#.to_string())
+                } else {
+                    seen.lock().unwrap().push(path.clone());
+                    third += u32::from(path == "/p3");
+                    let next = |page: &str| format!(r#"{{"value":[],"@odata.nextLink":"{here}{page}"}}"#);
+                    match path.as_str() {
+                        "/retired" => (404, "{}".to_string()),
+                        "/pages" => (200, next("/p2")),
+                        "/p2" => (200, next("/p3")),
+                        "/p3" if third == 1 => (500, "{}".to_string()),
+                        _ => (200, r#"{"value":[]}"#.to_string()),
+                    }
+                };
+                let head = format!("HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", answer.len());
+                let _ = stream.write_all(format!("{head}{answer}").as_bytes());
+            }
+        });
+        (base, asked)
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_turn_taken_again_reads_only_what_no_try_could_read() {
+        let server = Server::start();
+        let (base, asked) = counted();
+        let given = json!({"TOKEN_URL": format!("{base}/token"), "CLIENT_ID": "c", "CLIENT_SECRET": "s", "BASE_URL": base, "SUBJECT": "in"});
+        let table = crate::connectors::driver_for("oauth-poll").unwrap().settings();
+        let config = vejas_connector::settings::read("oauth-poll", table, given.as_object().unwrap().clone(), &Default::default()).unwrap();
+        let ctx = ctx(&server.url, config.clone(), Arc::new(Hops::default()));
+        let js = ctx.jetstream().unwrap();
+        let mut tc = TokenCache {
+            config,
+            holder: "test:oauth-in-hand".into(),
+            token_url: format!("{base}/token"),
+            client_id: "c".into(),
+            client_secret: "s".into(),
+            scope: String::new(),
+            bound: ANSWER_MAX,
+            cached: None,
+            refused: HashSet::new(),
+            items_refused: HashSet::new(),
+        };
+        let walk = Walk { ctx: &ctx, js: &js, subject: "vx.in".into(), base: base.clone(), next_field: "@odata.nextLink".into(), max_pages: 10 };
+        let routes: Vec<Route> =
+            ["/orders", "/retired", "/pages"].iter().map(|path| Route { path, name: path.to_string(), expand: None }).collect();
+        let taken = || {
+            let all = std::mem::take(&mut *asked.lock().unwrap());
+            all.join(" ")
+        };
+        let mut hand = InHand::default();
+        assert_eq!(walk.turn(&mut tc, &routes, &mut hand, 100), Some(false));
+        assert_eq!(taken(), "/orders /retired /pages /p2 /p3");
+        assert_eq!(server.js.stream_state("VEJAS").unwrap().messages, 3);
+        // the same turn: the page that could not be read, and those after it
+        assert_eq!(walk.turn(&mut tc, &routes, &mut hand, 100), Some(false));
+        assert_eq!(taken(), "/retired /p3");
+        assert_eq!(server.js.stream_state("VEJAS").unwrap().messages, 4);
+        assert_eq!(walk.turn(&mut tc, &routes, &mut hand, 100), Some(false));
+        assert_eq!(taken(), "/retired");
+        // another turn begins with all the routes
+        assert_eq!(walk.turn(&mut tc, &routes, &mut hand, 200), Some(false));
+        assert_eq!(taken(), "/orders /retired /pages /p2 /p3");
+        // a turn with nothing unread is through, however many pages were left
+        let walk = Walk { max_pages: 1, ..walk };
+        let routes = [Route { path: "/pages", name: "/pages".into(), expand: None }];
+        assert_eq!(walk.turn(&mut tc, &routes, &mut hand, 300), Some(true));
+        assert_eq!(taken(), "/pages");
     }
 
     #[test]
