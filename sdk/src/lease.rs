@@ -567,9 +567,11 @@ impl Lease {
 
     /// True once the lease is lost: another instance holds it, or it aged
     /// out while this one stalled. The unit stops, and stands by again with
-    /// [`stand_by`].
+    /// [`stand_by`]. It looks at the date of the last renewal itself, so that
+    /// the answer does not hang on the lease's thread, which a log that takes
+    /// no line can hold.
     pub fn lost(&self) -> bool {
-        self.share.inner.lost.load(Ordering::SeqCst)
+        self.share.inner.is_lost()
     }
 
     /// Its unit runs on when the lease is lost, and stands by for it again
@@ -595,7 +597,7 @@ impl Lease {
     /// after it.
     pub fn watcher(&self) -> impl Fn() -> bool + Send + 'static {
         let inner = self.share.inner.clone();
-        move || inner.lost.load(Ordering::SeqCst) && !inner.stop.load(Ordering::SeqCst)
+        move || !inner.stop.load(Ordering::SeqCst) && inner.is_lost()
     }
 }
 
@@ -716,7 +718,10 @@ impl Share {
     /// What the owner runs: the parts held and not given up. The owner asks
     /// it often, and stops and releases what leaves it: a part given up stays
     /// renewed for a TTL, time for its owner to commit, and then ages out.
+    /// A part past its deadline is not among them, whether or not the thread
+    /// has seen it.
     pub fn running(&self) -> Vec<Held> {
+        self.inner.look();
         self.inner
             .state()
             .held
@@ -749,10 +754,7 @@ impl Share {
         loop {
             // Past its deadline, after a stall, a part is lost before any
             // write: another instance may hold its key now (`Inner::renewed`).
-            let overdue = inner.overdue(Instant::now());
-            if !overdue.is_empty() {
-                inner.state().unsaid.extend(overdue);
-            }
+            inner.look();
             let (state, revision) = inner.claim(inner.state(), held);
             drop(state);
             let Some(revision) = revision else { return false };
@@ -1000,8 +1002,11 @@ struct State {
     /// By part, the revision its key held when a take was refused, and since
     /// when this instance has seen that one.
     refused_at: BTreeMap<u32, (u64, Instant)>,
-    /// Parts a fence found lost, for the thread to say.
+    /// Parts that a fence or a look found lost, for the thread to say.
     unsaid: Vec<Lost>,
+    /// The lines of renewals that came back late: no line is written while
+    /// this state is locked, since a log that takes none would hold the lock.
+    late: Vec<String>,
     /// The member key was written.
     member: bool,
     /// When the last write of it that the bus took was sent.
@@ -1044,7 +1049,7 @@ struct Inner {
     refused: AtomicBool,
     #[cfg(test)]
     paused: AtomicBool,
-    /// Tests: the lines that said a lease was lost, or taken over.
+    /// Tests: the lines that said a lease was lost, taken over or renewed late.
     #[cfg(test)]
     said: Mutex<Vec<String>>,
 }
@@ -1390,6 +1395,7 @@ impl Inner {
         let (mut acquired, mut late, mut slow) = (Vec::new(), Vec::new(), Vec::new());
         let mut lost = std::mem::take(&mut self.state().unsaid);
         if back.is_empty() {
+            self.say_late();
             return lost;
         }
         {
@@ -1461,6 +1467,7 @@ impl Inner {
             }
         }
         self.idle.notify_all();
+        self.say_late();
         for (key, above, stood) in acquired {
             if let Some(stood) = stood {
                 let line = format!(
@@ -1494,25 +1501,50 @@ impl Inner {
         lost
     }
 
+    /// Write the lines of the late renewals, once the state is free.
+    fn say_late(&self) {
+        let lines = std::mem::take(&mut self.state().late);
+        for line in lines {
+            eprintln!("{line}");
+            #[cfg(test)]
+            self.said.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(line);
+        }
+    }
+
+    /// Whether a unit of one part lost its lease, as of now.
+    fn is_lost(&self) -> bool {
+        self.look();
+        self.lost.load(Ordering::SeqCst)
+    }
+
+    /// Count lost what is past its deadline now, for whoever asks: a lock and
+    /// a comparison. The thread says it.
+    fn look(&self) {
+        let mut state = self.state();
+        let overdue = self.overdue_in(&mut state, Instant::now());
+        state.unsaid.extend(overdue);
+    }
+
     /// The parts whose last renewal that came back is older than the
     /// deadline: lost, whatever is still on the bus for them. A write that
     /// renews one late comes back to a part not held, and its key is deleted.
     fn overdue(&self, now: Instant) -> Vec<Lost> {
+        self.overdue_in(&mut self.state(), now)
+    }
+
+    fn overdue_in(&self, state: &mut State, now: Instant) -> Vec<Lost> {
         let deadline = self.deadline();
         let mut lost = Vec::new();
-        {
-            let mut state = self.state();
-            let late: Vec<u32> = state
-                .held
-                .iter()
-                .filter(|(_, part)| now.duration_since(part.renewed) >= deadline)
-                .map(|(&index, _)| index)
-                .collect();
-            for index in late {
-                if let Some(part) = state.held.remove(&index) {
-                    let error = part.failed.map(|(_, error)| error);
-                    lost.push(Lost { index, after: now.duration_since(part.renewed), error });
-                }
+        let late: Vec<u32> = state
+            .held
+            .iter()
+            .filter(|(_, part)| now.duration_since(part.renewed) >= deadline)
+            .map(|(&index, _)| index)
+            .collect();
+        for index in late {
+            if let Some(part) = state.held.remove(&index) {
+                let error = part.failed.map(|(_, error)| error);
+                lost.push(Lost { index, after: now.duration_since(part.renewed), error });
             }
         }
         if !lost.is_empty() {
@@ -1596,13 +1628,13 @@ impl Inner {
                 // the longest the key may have gone unwritten
                 let gap = last.elapsed();
                 if gap > self.ttl / 2 {
-                    eprintln!(
+                    state.late.push(format!(
                         "[{}] lease renewed late: {}: the renewal came back {:.1} s after the one before it went out, with a TTL of {:.0} s",
                         self.who,
                         self.keys.part(index),
                         gap.as_secs_f64(),
                         self.ttl.as_secs_f64()
-                    );
+                    ));
                 }
                 Renewed::Held
             }
@@ -2416,6 +2448,62 @@ mod tests {
         assert!(!a.fence(), "past its deadline: lost");
         assert!(a.lost());
         a.share.pause(false);
+    }
+
+    /// A holder whose thread stands, as one that waits on a log that nobody
+    /// reads, counts its lease lost all the same once its deadline is past:
+    /// whoever asks reads the date of the last renewal.
+    #[test]
+    #[ignore]
+    fn a_holder_whose_thread_stands_loses_its_lease_at_its_deadline() {
+        let server = Server::start();
+        let bucket = bucket(&server, 2);
+        let asked = acquire_as(&bucket, "unit_p", "test", "A", || true).expect("A holds it");
+        let watched = acquire_as(&bucket, "unit_q", "test", "A", || true).expect("A holds it");
+        let watcher = watched.watcher();
+        let share = Share::join_as(&bucket, "topic", "test", "A");
+        share.set_parts(1);
+        until("the part is taken", Duration::from_secs(10), || !share.running().is_empty());
+        let held = share.running()[0];
+        for share in [&asked.share, &watched.share, &share] {
+            share.pause(true);
+        }
+        // past the deadline (1.6 s), within the TTL (2 s)
+        thread::sleep(Duration::from_millis(1800));
+        assert!(asked.lost(), "the holder that asks");
+        assert!(watcher(), "the watcher");
+        assert!(share.running().is_empty(), "the part is run no more");
+        assert!(!share.renew(held), "the owner that commits is refused");
+    }
+
+    /// A renewal that comes back late is said once the lease's state is free:
+    /// a log that takes no line holds nobody who asks about the lease.
+    #[test]
+    #[ignore]
+    fn no_line_is_written_while_the_leases_state_is_held() {
+        let server = Server::start();
+        let bucket = bucket(&server, 10);
+        let a = acquire_as(&bucket, "unit_w", "test", "A", || true).expect("A holds it");
+        a.share.pause(true);
+        thread::sleep(Duration::from_millis(300));
+        // the write before this one went out more than half a TTL ago
+        a.share.inner.state().held.get_mut(&0).expect("held").renewed -= Duration::from_secs(6);
+        thread::scope(|scope| {
+            // a log that takes no line, let go as soon as the answer is there:
+            // the other tests of this process write on it too
+            let log = std::io::stderr().lock();
+            let fence = scope.spawn(|| a.fence());
+            let free = (0..100).any(|_| {
+                thread::sleep(Duration::from_millis(10));
+                fence.is_finished() && a.share.inner.state.try_lock().is_ok()
+            });
+            drop(log);
+            assert!(free, "the fence waits for the log, or the state is held while a line waits to be written");
+            assert!(fence.join().expect("the fence"), "the lease holds");
+        });
+        until("the late renewal is said", Duration::from_secs(2), || {
+            a.share.inner.said.lock().unwrap().iter().any(|line| line.contains("lease renewed late"))
+        });
     }
 
     /// What a renewal that came back does to a part, on the state alone: an
