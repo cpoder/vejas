@@ -47,3 +47,8 @@ Layers, a common file under the environment's, were left out for the reason
 above; what is the same everywhere is a constant of the file that uses it.
 Values as variables alone were left out: tables and lists do not fit them, and
 nothing would say which are expected.
+
+## Amendment, 2027-01-02: actions (ADR-0045)
+
+An approval is bound to the values that the tool's files read with `config`,
+as well as to their texts, and a run reads the values that were checked.

@@ -1,7 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,13 +9,16 @@ use super::*;
 use crate::tool_run::{check_tool, Tool};
 use crate::vjs::tool_tests::{workspace, Stand};
 
-/// The memory of a flow, held here: the keys that are marked, and how many of
-/// the next writes it refuses.
+/// The memory of a flow, held here: the keys that are marked, how many of the
+/// next writes it refuses, and whether it does not answer.
 #[derive(Default)]
-pub(super) struct Keys(pub(super) Mutex<HashSet<String>>, AtomicUsize);
+pub(super) struct Keys(pub(super) Mutex<HashSet<String>>, AtomicUsize, AtomicBool);
 
 impl vjs::Memory for Keys {
     fn seen(&self, key: &str) -> Result<bool, String> {
+        if self.2.load(Ordering::SeqCst) {
+            return Err("the bucket is away".into());
+        }
         Ok(self.0.lock().unwrap().contains(key))
     }
 }
@@ -523,7 +526,7 @@ fn files_changed_since_the_preview_run_nothing() {
     let outcome = system.perform(&asked);
     assert_eq!((came(&outcome), &outcome.trace_id), (("failed", Some((Went::NotSent, None))), &None));
     assert_eq!(outcome.not_remembered, vec!["close".to_string()]);
-    assert_eq!(outcome.error.as_deref(), Some("the files have changed since this was asked: nothing was made"));
+    assert_eq!(outcome.error.as_deref(), Some("the files of the tool, or a value of its environment, changed since this was asked: nothing was made"));
     assert_eq!(outcome.not_sent, vec!["vx.closed".to_string()]);
     assert_eq!((system.asked("POST"), system.world.published.lock().unwrap().len()), (0, 0));
 }
@@ -1140,4 +1143,35 @@ fn what_a_database_came_to_is_told_without_a_status() {
     ] {
         assert_eq!(went(gave), (json!(want), Value::Null, error), "{want}");
     }
+}
+
+#[test]
+fn a_key_remembered_since_the_card_was_made_stops_the_action() {
+    const ONCE: &str = "if seen(event.id):\n  respond 200, {already: true}\nelse:\n  remember event.id for \"7d\"\n\
+                        emit \"vx.noted\", {note: event.note}\n  invoke close(id: event.id)\nend";
+    let system = System::new("action-remembered", ONCE);
+    let first = system.waits(json!({"id": "A-1", "note": "x"}));
+    let second = system.waits(json!({"id": "A-1", "note": "y"}));
+    assert_eq!(system.perform(&first).error, None);
+    let outcome = system.perform(&second);
+    let why = "\"A-1\" was remembered since the card was made: nothing was made";
+    assert_eq!(outcome.error.as_deref(), Some(why));
+    assert_eq!(system.asked("POST"), 1);
+
+    // a memory that does not answer
+    let third = system.waits(json!({"id": "B-1", "note": "x"}));
+    system.world.keys.2.store(true, Ordering::SeqCst);
+    let why = system.perform(&third).error.unwrap();
+    assert!(why.starts_with("seen(): ") && why.ends_with(": nothing was made"), "{why}");
+    assert_eq!(system.asked("POST"), 1);
+}
+
+#[test]
+fn a_key_that_the_card_found_remembered_is_taken_as_it_was() {
+    let system = System::new("action-found", "x = seen(event.id)\nemit \"vx.found\", {was: x}\ninvoke close(id: event.id)");
+    system.world.keys.0.lock().unwrap().insert("A-1".into());
+    let asked = system.waits(json!({"id": "A-1"}));
+    system.world.keys.0.lock().unwrap().clear();
+    assert_eq!(system.perform(&asked).error, None);
+    assert_eq!(system.asked("POST"), 1);
 }

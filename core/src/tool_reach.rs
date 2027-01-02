@@ -9,20 +9,25 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use crate::configured::{self, Table};
 use crate::units::pkg_of_path;
 use crate::vjs::{self, Block, Expr, Program, Stmt};
 
 /// The files a tool was checked on, each read once, by their paths from the
-/// root.
+/// root, and the values of the environment they were read with.
 #[derive(Debug, Default)]
 pub(crate) struct Snapshot {
     files: BTreeMap<PathBuf, Arc<str>>,
     /// What was looked for and was not there: a package without a manifest.
     absent: BTreeSet<PathBuf>,
+    /// The environment of the check: `config` is read from it, at the check
+    /// and at each run on these files.
+    table: Option<Arc<Table>>,
 }
 
 impl Snapshot {
-    /// SHA-256 over each path and its content, in the order of the paths.
+    /// SHA-256 over each path and its content, in the order of the paths, then
+    /// over each name the files read with `config` and its value.
     #[cfg_attr(not(test), allow(dead_code))] // an approval is bound to it
     pub(crate) fn sha(&self) -> String {
         let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
@@ -31,7 +36,28 @@ impl Snapshot {
             hash.update(format!("\0{}\0", text.len()).as_bytes());
             hash.update(text.as_bytes());
         }
+        if let Some(table) = &self.table {
+            let names: BTreeSet<String> = self.files.values().flat_map(|text| configured::names_read(text)).collect();
+            for name in names {
+                match table.value(&name) {
+                    Ok((value, _)) => {
+                        let value = configured::in_order(&value).to_string();
+                        hash.update(format!("{name}\0{}\0{value}", value.len()).as_bytes());
+                    }
+                    Err(_) => hash.update(format!("{name}\0none\0").as_bytes()),
+                }
+            }
+        }
         hash.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// `run` with the values of the environment these files were checked on,
+    /// on the calling thread alone.
+    pub(crate) fn under<T>(&self, run: impl FnOnce() -> T) -> T {
+        match &self.table {
+            Some(table) => configured::under(table, run),
+            None => run(),
+        }
     }
 
     /// Each file checked with the SHA-256 of its text, in the order of the
@@ -96,7 +122,7 @@ pub(crate) enum Reach {
 /// holds them all.
 pub(crate) fn reach(root: &Path, path: &Path, src: &str) -> (Snapshot, Reach) {
     let file = path.strip_prefix(root).unwrap_or(path);
-    let mut snapshot = Snapshot::default();
+    let mut snapshot = Snapshot { table: Some(configured::current()), ..Snapshot::default() };
     snapshot.files.insert(file.to_path_buf(), src.into());
     let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(root, path));
     engine.files = Files::Gathering(snapshot);

@@ -286,12 +286,14 @@ the rest: what the agent gave, each read and each file, whole, behind the same
 masks and the same credentials as the queue.
 
 **How long it waits.** `VEJAS_ACTION_TTL_SECS`, 15 minutes by default. Past it
-the action expires, audited and announced. It expires too when the files of its
-tool changed since the call, as soon as it is listed or approved: the agent asks
-again. With several instances (`VEJAS_CLUSTER=1`), an instance whose files of the
-tool are not those of the call does not expire it: it refuses a yes (409) and
-makes nothing, and the action stays in the queue until its time is over, or
-until an instance that holds those files takes a yes.
+the action expires, audited and announced. It expires too when the code of its
+tool, or a value of its environment that it reads with
+[`config`](two-machines.md), changed since the call, as soon as it is
+listed or approved: the agent asks again. With several instances
+(`VEJAS_CLUSTER=1`), an instance whose files or values are not those of the call
+does not expire it: it refuses a yes (409) and makes nothing, and the action
+stays in the queue until its time is over, or until an instance that holds them
+takes a yes.
 
 **What is recorded.** The audit takes the approval, with the call, the messages
 and the marks, before anything runs (`proposal-running`), then the outcome

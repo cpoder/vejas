@@ -2,13 +2,15 @@
 //! one answers.
 
 use std::fs;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use serde_json::json;
 
 use super::*;
+use crate::configured::{self, Table};
 use crate::vjs::tool_tests::{workspace, Stand};
 
 /// A project with the tool `t` of `src`, and a service `get` on `stand`.
@@ -278,4 +280,23 @@ fn a_tool_that_reads_gets_when_its_call_came() {
     let (text, is_error) = answered(root, json!({}));
     let at = serde_json::from_str::<Value>(&text).unwrap()["at"].as_str().unwrap().to_string();
     assert!(!is_error && before <= at && at <= now(), "{before} {at}");
+}
+
+#[test]
+fn a_run_reads_the_values_its_tool_was_judged_on() {
+    let (first, then) = (Stand::ok("{}"), Stand::ok("{}"));
+    let get = "driver \"http-rpc\"\nMETHOD = \"GET\"\nREADS = true\nURL = config(\"get/url\")\n";
+    let tool = "tool \"t\"\ninvoke get()\n";
+    let root = workspace("run-env", &[("services/get.vjs", get), ("flows/t.vjs", tool)]);
+    let table = |stand: &Stand| {
+        fs::create_dir_all(root.join("environments")).unwrap();
+        fs::write(root.join("environments/default.json"), json!({"get": {"url": stand.url}}).to_string()).unwrap();
+        Arc::new(Table::of(&root, None, BTreeMap::new()))
+    };
+    let (one, two) = (table(&first), table(&then));
+    let judged = configured::under(&one, || reading(&root));
+    let answer = configured::under(&two, || judged.run(&root, &json!({}), None));
+    assert!(!answer.is_error, "{}", answer.text);
+    assert_eq!((first.calls(), then.calls()), (1, 0));
+    let _ = fs::remove_dir_all(&root);
 }

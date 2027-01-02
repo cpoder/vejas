@@ -97,7 +97,8 @@ else.**
    and answers `{"action", "status": "pending", "expires_at", "preview",
    "read_it_with": "vejas_proposals"}`. `preview` is the card as text, and
    `expires_at` is in seconds since the epoch. The same tool with the same
-   arguments, while that action waits, answers that action and reads nothing.
+   arguments, while that action waits or runs, answers that action and reads
+   nothing. Its `status` says which, and one that runs has no `expires_at`.
 3. A person reads the card, in the panel's **To review** page or in
    `GET /proposals`, and approves or rejects it with the approval token. The
    page shows what approving does and the time left, then keeps on the card
@@ -131,6 +132,13 @@ call is on the card, and is sent when the approved run ends well. A tool that
 [catches](composition.md) the failure of its call ends well: its messages
 leave, though the action is `failed` or `unknown`. What a `try` sent and
 remembered before its `catch` ran is dropped, and the action is not `done`.
+
+A `seen` that the card found new is asked again when the approved action runs.
+When a run has remembered the key since, or the memory does not answer, the
+action is `failed` and makes nothing. A yes on the card is taken as it was. Two
+actions that hold one key and are approved at the same moment can both act:
+when the system takes an idempotency key, send the key with the call itself, in
+its URL or its body.
 
 An action is refused, and nothing is kept:
 

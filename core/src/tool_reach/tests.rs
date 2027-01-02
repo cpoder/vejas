@@ -1,8 +1,10 @@
+use std::collections::BTreeMap;
 use std::fs;
 
 use serde_json::json;
 
 use super::*;
+use crate::configured::{self, Table};
 
 const READS: &str = "driver \"http-rpc\"\nMETHOD = \"GET\"\nREADS = true\nURL = \"http://h/{id}\"\n";
 
@@ -296,4 +298,23 @@ fn a_verdict_shows_in_check_in_the_list_of_tools_and_in_the_topology() {
             "tool flow_send: acts: flows/send.vjs:2: calls post, which does not declare READS = true",
         ]
     );
+}
+
+#[test]
+fn the_hash_moves_with_a_value_of_the_environment_that_a_file_reads() {
+    let s = "driver \"http-rpc\"\nURL = config(\"erp/url\")\n";
+    let root = workspace("env", &[("services/s.vjs", s)]);
+    let sha = |values: &str| {
+        write(&root, "environments/default.json", values);
+        let table = Arc::new(Table::of(&root, None, BTreeMap::new()));
+        configured::under(&table, || reached(&root, "invoke s()").0.sha())
+    };
+    let before = sha(r#"{"erp": {"url": "http://a", "other": 1}}"#);
+    assert_ne!(sha(r#"{"erp": {"url": "http://b", "other": 1}}"#), before, "another value");
+    assert_ne!(sha(r#"{"erp": {"other": 1}}"#), before, "no value");
+    assert_eq!(sha(r#"{"erp": {"url": "http://a", "other": 2}}"#), before, "a value that no file reads");
+    // the keys of a value count in their order, whatever order the file has
+    let of_both = sha(r#"{"erp": {"url": {"a": 1, "b": 2}}}"#);
+    assert_eq!(sha(r#"{"erp": {"url": {"b": 2, "a": 1}}}"#), of_both);
+    let _ = fs::remove_dir_all(&root);
 }
