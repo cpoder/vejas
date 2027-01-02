@@ -42,6 +42,9 @@ rustls-pki-types = { version = "1", features = ["std"] }
 # already (regex and aho-corasick through async-nats and varpulis, serde under
 # serde_json), so no new binary weight.
 regex = "1"
+# The places of a pattern that a flow searches with, counted before it is
+# searched; in the tree already, under regex.
+regex-syntax = "0.8"
 aho-corasick = "1"
 serde = "1"
 # Signed webhooks on http-in (ADR-0037): HMAC-SHA256 and its constant-time
@@ -79,9 +82,10 @@ bytes = "1"
 # under tiny_http, tokio and ring, so no new binary weight.
 libc = "0.2"
 # killpg and waitid for the exec drivers' process groups, and the limit on
-# open files the runtime raises at start, without an unsafe block of our own.
+# open files the runtime raises at start, and the time a thread has worked
+# (`rewrite`), without an unsafe block of our own.
 # In the tree already, under ctrlc, with these features.
-nix = { version = "0.31", default-features = false, features = ["signal", "resource", "fs", "poll", "user"] }
+nix = { version = "0.31", default-features = false, features = ["signal", "resource", "fs", "poll", "user", "time"] }
 # What the HTTP server (the vendored tiny_http) reports goes to the runtime's
 # log through it. In the tree already.
 log = "0.4"

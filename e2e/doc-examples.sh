@@ -98,10 +98,16 @@ for block in re.findall(r"^```(?:vjs)?\n(# (?:flow|connector|service): .*?)^```"
     open(f"{sys.argv[2]}/{kind}s/{name}.vjs", "w", encoding="utf-8").write(block)
 PY
 cat > "$S/erp.py" <<'PY'
-import http.server, sys
+import hmac, http.server, sys
 class H(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/signed":
+            # the partner of "Signing a request": the signature of what came
+            want = hmac.new(b"k3y-of-the-example", body, "sha256").hexdigest()
+            got = self.headers.get("X-Signature", "")
+            open(sys.argv[2], "w").write("checked" if hmac.compare_digest(got, want) else f"refused {got!r} for {body!r}")
+            return self.answer(b"", "text/plain")
         open(sys.argv[1], "wb").write(self.headers["Content-Type"].encode() + b"|" + body)
         self.answer(b"", "text/plain")
     def do_GET(self):
@@ -112,7 +118,7 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 http.server.ThreadingHTTPServer(("127.0.0.1", 8790), H).serve_forever()
 PY
-python3 "$S/erp.py" "$S/posted" & SYS=$!
+python3 "$S/erp.py" "$S/posted" "$S/signed" & SYS=$!
 
 nats-server -js -sd "$S" -a 127.0.0.1 -p 4270 > /dev/null 2>&1 &
 NP=$!
@@ -282,7 +288,8 @@ curl -sf http://127.0.0.1:8740/dlq | python3 -c 'import json,sys; json.load(sys.
 say "guides/governed-mode — refusal, propose, 401, approve (fresh runtime)"
 kill $RT 2>/dev/null; wait $RT 2>/dev/null
 NATS_URL=nats://127.0.0.1:4270 VEJAS_ROOT="$R" VEJAS_REQUIRE_APPROVAL=1 VEJAS_TOKEN=operatoronly \
-  VEJAS_APPROVAL_TOKEN=humansonly VEJAS_AGENT_TOKEN=agentonly VEJAS_HTTP_ADDR=127.0.0.1:8742 "$BIN" > "$S/rt2.log" 2>&1 &
+  VEJAS_APPROVAL_TOKEN=humansonly VEJAS_AGENT_TOKEN=agentonly VEJAS_HTTP_ADDR=127.0.0.1:8742 \
+  VEJAS_SECRET_PARTNER_SIGNING_KEY=k3y-of-the-example "$BIN" > "$S/rt2.log" 2>&1 &
 RT=$!
 until curl -sf -o /dev/null http://127.0.0.1:8742/healthz; do sleep 0.1; done
 sleep 1
@@ -343,15 +350,17 @@ say "guides/files-and-documents — each example does what the page shows"
 NATS_URL=nats://127.0.0.1:4270 timeout 60 python3 - docs/book/src/guides/files-and-documents.md "$BIN" "$S" <<'PY' \
   && ok "the flows on the page print what it shows" \
   || ko "an example differs from what it prints" "guides/files-and-documents.md"
-import re, subprocess, sys
+import os, re, subprocess, sys
 page, binary, at = sys.argv[1], sys.argv[2], sys.argv[3]
 book = open(page, encoding="utf-8").read()
 shown = re.findall(r"^```json\n(.*?)^```\n\n```vjs\n(.*?)^```\n\n```text\n(.*?)^```", book, re.M | re.S)
-wrong = 0 if len(shown) == 6 == book.count("```vjs\n") else 1
+# seven flows that print, and the manifest of a sink
+wrong = 0 if len(shown) == 7 and book.count("```vjs\n") == 8 else 1
+key = dict(os.environ, VEJAS_SECRET_PARTNER_SIGNING_KEY="k3y-of-the-example")
 for event, flow, printed in shown:
     for name, text in (("shown.vjs", flow), ("shown.json", event)):
         open(f"{at}/{name}", "w", encoding="utf-8").write(text)
-    run = subprocess.run([binary, "vjs-run", f"{at}/shown.vjs", f"{at}/shown.json"], capture_output=True, encoding="utf-8", timeout=20)
+    run = subprocess.run([binary, "vjs-run", f"{at}/shown.vjs", f"{at}/shown.json"], capture_output=True, encoding="utf-8", timeout=20, env=key)
     if run.stdout != printed:
         print(flow.splitlines()[0], "printed", run.stdout or run.stderr)
         wrong = 1
@@ -369,6 +378,13 @@ curl -s -D "$S/head" -o "$S/csv" -H 'Authorization: Bearer operatoronly' http://
 { matches -i '^content-type: text/csv; charset=utf-8' < "$S/head" && printf 'id;customer\r\n7;Éléonore\r\n' | cmp -s - "$S/csv"; } \
   && ok "the api flow answers the CSV made from the Latin-1 XML" \
   || ko "the CSV answered: $(cat "$S/head" "$S/csv")" "guides/files-and-documents.md"
+for _ in $(seq 40); do
+  nats -s nats://127.0.0.1:4270 pub vx.shop.signed '{"id":"A-1","total":12.5}' > /dev/null 2>&1
+  sleep 0.5; [ -s "$S/signed" ] && break
+done
+[ "$(cat "$S/signed" 2>/dev/null)" = "checked" ] \
+  && ok "the partner finds the signature of the body it received" \
+  || ko "the signed request: $(cat "$S/signed" 2>/dev/null)" "guides/files-and-documents.md"
 
 [ $fail -eq 0 ] && echo "ALL DOCUMENTED CONTRACTS HOLD" || echo "DOC/CODE DIVERGENCE — fix the docs or the code WITH the change"
 exit $fail
