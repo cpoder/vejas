@@ -214,16 +214,17 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   outcome is `done`, `failed` or `unknown`, and says what became of the call
   (`accepted`, `refused`, `unclear`, `no answer`, `not sent`) and which messages
   and marks got there. A status that the service does not take is `refused` when
-  it is a 4xx; else it is `unclear`, and the action `unknown`. `GET /proposals/{id}` gives whole what a card may cut while the
-  action waits or runs; an ended action keeps its card, and nothing it read.
-  An action expires after `VEJAS_ACTION_TTL_SECS` (900), and when the code
-  of its tool or a value of its environment that it reads changed since the
-  call; what runs reads the values that were checked. It fails, and makes
-  nothing, when a key that `seen` found new for the card was remembered since. `vejas_proposals` takes an `id`.
-  Without the token the run is shown, with a `note`. In a cluster, upgrade
-  every instance before an agent asks. In the panel's **To review** page, an
-  action's card says what approving does and the time left, and once decided
-  what became of it.
+  it is a 4xx; else it is `unclear`, and the action `unknown`.
+  `GET /proposals/{id}` gives whole what a card may cut while the action waits
+  or runs; an ended action keeps its card, and nothing it read. An action
+  expires after `VEJAS_ACTION_TTL_SECS` (900), and when the code of its tool
+  or a value of its environment that it reads changed since the call; what
+  runs reads the values that were checked. It fails, and makes nothing, when a
+  key that `seen` found new for the card was remembered since.
+  `vejas_proposals` takes an `id`. Without the token the run is shown, with a
+  `note`. In a cluster, upgrade every instance before an agent asks. In the
+  panel's **To review** page, an action's card says what approving does and
+  the time left, and once decided what became of it.
 - **Tokens of an identity provider on the API's routes.** In the file of
   clients, `@tokens` names a provider (`issuer`, `audience`, `keys`) and a client
   says with `token` which claims are its own. An `RS256` or `ES256` token of the

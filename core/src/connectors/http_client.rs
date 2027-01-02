@@ -1736,7 +1736,6 @@ pub(crate) mod tests {
         assert_eq!(within(4095), Err(over(4095)));
     }
 
-
     #[test]
     fn a_status_outside_2xx_is_given_whatever_came_of_its_body() {
         let cut = |status: u16| {
@@ -1747,5 +1746,4 @@ pub(crate) mod tests {
         assert_eq!(cut(502), Ok((502, b"half".to_vec())));
         assert!(cut(200).is_err());
     }
-
 }

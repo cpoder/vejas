@@ -903,5 +903,4 @@ mod tests {
             assert_eq!(read(json.as_bytes(), Some("text/plain")).0, serde_json::from_str::<Value>(json).unwrap(), "{json}");
         }
     }
-
 }
