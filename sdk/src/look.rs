@@ -116,7 +116,7 @@ pub(super) fn look_after(url: String, link: Arc<Link>) {
 /// opened with: `configured`, the servers of the URL, name the credentials.
 /// Dropping the client closes it. It tries each server once: one whose server
 /// goes as it is closed would else try for ever.
-async fn dial(configured: &[ServerAddr], servers: Vec<ServerAddr>) -> Result<Client, String> {
+pub(super) async fn dial(configured: &[ServerAddr], servers: Vec<ServerAddr>) -> Result<Client, String> {
     options(configured).max_reconnects(servers.len()).connect(servers).await.map_err(|e| e.to_string())
 }
 

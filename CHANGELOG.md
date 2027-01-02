@@ -343,10 +343,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Fixed
 
-- **A cluster where one server answers that it knows no leader**: the runtime
-  takes the leader's answer to what it asks the bus, which comes beside the
-  other (error 10008), for the reads of its buckets, objects and streams too.
-  A request that changes something is sent once.
+- **A cluster where one server answers that it knows no leader** (error
+  10008): what the runtime only reads of its buckets, objects and streams is
+  asked again, of this server and of the others. A request that changes
+  something is sent once. A machine whose server of the bus has no room left
+  does not make its flows wait for what they remember: what that server cannot
+  say is asked of the others.
 - **A watch of a shared unit's keys that gives nothing is opened again**: when
   an instance does not see its own member key for a lease's length, it says so
   and watches anew. The parts it holds stay with it.
