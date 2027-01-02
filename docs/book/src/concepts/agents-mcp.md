@@ -173,7 +173,8 @@ system answered, the `error`, and `went`:
 | `went` | What happened | The action is |
 |---|---|---|
 | `accepted` | The system answered a status that the service takes: one of its `ANSWERS`, or else a 2xx. | `done` when every message and mark of the card got there and the tool answered under 400, else `failed` |
-| `refused` | The system answered another status. | `failed`, also when a `catch` took the failure |
+| `refused` | The system answered a 4xx that the service does not take, or a database refused. The call was not made. | `failed`, also when a `catch` took the failure |
+| `unclear` | The system answered another status that the service does not take: a 500, a gateway's 502 or 504, a redirect, a 2xx that `ANSWERS` does not list. It does not say whether the call was made: look at the system. | `unknown`, also when a `catch` took the failure |
 | `no answer` | The request left and no answer came: a timeout, a connection cut, an answer that is not HTTP or is over 8 MiB. Whether the call was made is not known: look at the system. | `unknown` |
 | `not sent` | No request left: the run did not get to the call, or no request could be made of it (a name not resolved, a refused connection, TLS, a proxy, the certificates). The call was not made. | `failed` |
 

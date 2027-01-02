@@ -7,7 +7,7 @@
 //! in a thread of its own, which no request waits for unless its token names a
 //! key that is not there.
 
-use crate::connectors::trust;
+use crate::connectors::{asking_gzip, decoded, trust};
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -337,14 +337,16 @@ impl Tokens {
                     .redirects(0)
                     .tls_config(trust::default_tls())
                     .build();
-                let answer = agent.get(url.as_str()).call().map_err(|e| match e {
+                let answer = asking_gzip(agent.get(url.as_str())).call().map_err(|e| match e {
                     ureq::Error::Status(code, _) => format!("it answers {code}"),
                     ureq::Error::Transport(t) => unreached(&t),
                 })?;
                 if answer.status() != 200 {
                     return Err(format!("it answers {}, and 200 alone is taken", answer.status()));
                 }
-                bounded(answer.into_reader())
+                let coding = answer.all("content-encoding").join(", ");
+                let body = decoded(answer.into_reader(), &coding);
+                bounded(body.map_err(|e| format!("it cannot be read to its end ({})", e.kind()))?)
             }
             Source::File(path) => {
                 let cannot = |e: std::io::Error| format!("the file cannot be read: {e}");

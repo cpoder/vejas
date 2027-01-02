@@ -431,11 +431,12 @@ sent=$(grep -cx 'DELETE /drop/1' "$S/calls")
 [ "$(record "$ID8" outcome call went)" = "no answer" ] && status_is "$ID8" unknown && ok "and its outcome is unknown" \
   || ko "$(record "$ID8")"
 
-echo "── a refusal that the tool catches"
+echo "── a 500 that the tool catches"
 ID9=$(act flow_caught '{}' | get action)
 code=$(approve "$ID9" "$(record "$ID9" change sha256)")
-[ "$code" = 200 ] && [ "$(posted fail-1)" = 1 ] && [ "$(record "$ID9" outcome call status)" = 500 ] && status_is "$ID9" failed \
-  && ok "the action reads failed, with the 500 of the system" || ko "$code: $(record "$ID9")"
+[ "$code" = 200 ] && [ "$(posted fail-1)" = 1 ] && [ "$(record "$ID9" outcome call status)" = 500 ] \
+  && [ "$(record "$ID9" outcome call went)" = "unclear" ] && status_is "$ID9" unknown \
+  && ok "the action reads unknown, with the 500 of the system" || ko "$code: $(record "$ID9")"
 stop
 
 echo "── an expired action is announced at its time, and never runs"

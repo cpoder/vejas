@@ -31,6 +31,8 @@ pub(crate) mod drivers;
 mod folder;
 mod host;
 mod http_client;
+#[cfg(test)]
+pub(crate) use http_client::tests::served;
 pub(crate) mod kept;
 pub(crate) mod manifest;
 pub(crate) mod trust;
@@ -58,7 +60,7 @@ pub use drivers::{catalog, driver_for, kafka_check_instance};
 pub(crate) use drivers::{parts_of_sql, HttpOutHeaders};
 pub use host::host;
 pub use http_client::{http_request, SINK_TIMEOUT_MS};
-pub(crate) use http_client::{authorized, host_of, url_authorization};
+pub(crate) use http_client::{asking_gzip, authorized, decoded, host_of, url_authorization};
 pub(crate) use process::RUNTIME_CREDENTIALS;
 pub(crate) use sftp::{answer_ssh, OURS};
 pub use process::{output_within, started_with_open_files, stop_commands, with_started_limits, without_runtime_credentials};

@@ -214,17 +214,19 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   sends and remembers, and the queue and the audit say what was done. The same
   call made again while its action waits or runs answers that action. The
   outcome is `done`, `failed` or `unknown`, and says what became of the call
-  (`accepted`, `refused`, `no answer`, `not sent`) and which messages and marks
-  got there. `GET /proposals/{id}` gives whole what a card may cut while the
-  action waits or runs; an ended action keeps its card, and nothing it read.
-  An action expires after `VEJAS_ACTION_TTL_SECS` (900), and when the code
-  of its tool or a value of its environment that it reads changed since the
-  call; what runs reads the values that were checked. It fails, and makes
-  nothing, when a key that `seen` found new for the card was remembered since. `vejas_proposals` takes an `id`.
-  Without the token the run is shown, with a `note`. In a cluster, upgrade
-  every instance before an agent asks. In the panel's **To review** page, an
-  action's card says what approving does and the time left, and once decided
-  what became of it.
+  (`accepted`, `refused`, `unclear`, `no answer`, `not sent`) and which
+  messages and marks got there. A status that the service does not take is
+  `refused` when it is a 4xx; else it is `unclear`, and the action `unknown`.
+  `GET /proposals/{id}` gives whole what a card may cut while the action waits
+  or runs; an ended action keeps its card, and nothing it read. An action
+  expires after `VEJAS_ACTION_TTL_SECS` (900), and when the code of its tool or
+  a value of its environment that it reads changed since the call; what runs
+  reads the values that were checked. It fails, and makes nothing, when a key
+  that `seen` found new for the card was remembered since. `vejas_proposals`
+  takes an `id`. Without the token the run is shown, with a `note`. In a
+  cluster, upgrade every instance before an agent asks. In the panel's **To
+  review** page, an action's card says what approving does and the time left,
+  and once decided what became of it.
 - **Tokens of an identity provider on the API's routes.** In the file of
   clients, `@tokens` names a provider (`issuer`, `audience`, `keys`) and a client
   says with `token` which claims are its own. An `RS256` or `ES256` token of the
@@ -297,6 +299,14 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   whatever it says. JSON in UTF-8 is read as before. A flow that calls a system
   whose type names one charset and that sends another has to read the bytes again
   ([upgrading](https://vejas.dev/docs/guides/upgrading.html)).
+- **An answer in gzip is decompressed by the runtime itself**: one with no byte,
+  a 204 or the answer to a `HEAD` among them, is an empty body whatever its
+  `Content-Encoding` says.
+- **A status that a service does not take refuses the call, whatever comes of the
+  answer's body**: one cut short or over its bound changes nothing there.
+- **A byte order mark of UTF-8 is none of an answer's `body`**, and a body that
+  is one whole number too long to keep all its digits, under a type that is not
+  JSON, is its text.
 - **The API's description lists the statuses that a flow answers**: those its
   `respond`s write, with their usual reasons, and `default` where one is
   computed. `API_RESPONSE` types the lowest of the 2xx, else what is computed.

@@ -99,6 +99,7 @@ impl System {
             let n = asked.fetch_add(1, Ordering::SeqCst);
             let body = match () {
                 _ if head.contains("fail") => return Some((500, "{}".into())),
+                _ if head.starts_with("POST") && head.contains("gate") => return Some((504, "{}".into())),
                 _ if head.contains("deny") => return Some((500, "password=Rk83hush".into())),
                 _ if head.contains("cred") => json!({"password": "Tn19hush"}),
                 _ if head.contains("long") => json!({"list": vec![0; 2000]}),
@@ -452,7 +453,7 @@ fn a_call_that_failed_in_a_try_is_made_and_the_messages_of_the_try_do_not_leave(
     let system = System::new("action-caught", src);
     let asked = system.waits(json!({}));
     let outcome = system.perform(&asked);
-    assert_eq!(came(&outcome), ("failed", Some((Went::Refused, Some(500)))));
+    assert_eq!(came(&outcome), ("unknown", Some((Went::Unclear, Some(500)))));
     assert_eq!(outcome.answered, Some((502, r#"{"why":"refused"}"#.to_string())));
     assert_eq!((outcome.sent, outcome.not_sent), (vec!["vx.before".to_string()], vec!["vx.closed".to_string()]));
     assert!(outcome.remembered.is_empty() && system.world.keys.0.lock().unwrap().is_empty());
@@ -464,7 +465,7 @@ fn a_call_that_fails_is_not_tried_again_and_nothing_leaves() {
     let system = System::new("action-fails", "emit \"vx.a\", {a: 1}\nremember \"k\" for \"1d\"\ninvoke close(id: \"fail\")");
     let asked = system.waits(json!({}));
     let outcome = system.perform(&asked);
-    assert_eq!(came(&outcome), ("failed", Some((Went::Refused, Some(500)))));
+    assert_eq!(came(&outcome), ("unknown", Some((Went::Unclear, Some(500)))));
     assert!(outcome.answered.is_none() && outcome.not_remembered == ["k"]);
     assert!(outcome.error.as_deref().is_some_and(|e| e.contains("500") && !e.contains("nothing was made")), "{:?}", outcome.error);
     assert_eq!((outcome.sent.len(), outcome.not_sent), (0, vec!["vx.a".to_string()]));
@@ -740,7 +741,14 @@ fn what_the_call_came_to_is_in_the_outcome_caught_or_not() {
         (on("act"), "done", "accepted", json!(200), ""),
         (at(&lacks.url) + "ANSWERS = [200, 404]", "done", "accepted", json!(404), ""),
         (at(&lacks.url), "failed", "refused", json!(404), "close: HTTP 404"),
-        (at(&fails.url), "failed", "refused", json!(500), "close: HTTP 500"),
+        (at(&status(400).url), "failed", "refused", json!(400), "close: HTTP 400"),
+        (at(&status(499).url), "failed", "refused", json!(499), "close: HTTP 499"),
+        // whether the call was made, none of these says
+        (at(&fails.url), "unknown", "unclear", json!(500), "close: HTTP 500"),
+        (at(&status(502).url), "unknown", "unclear", json!(502), "close: HTTP 502"),
+        (at(&status(504).url), "unknown", "unclear", json!(504), "close: HTTP 504"),
+        (at(&status(302).url), "unknown", "unclear", json!(302), "close: HTTP 302"),
+        (at(&status(202).url) + "ANSWERS = [200]", "unknown", "unclear", json!(202), "close: HTTP 202"),
         (at(&mute.url) + "TIMEOUT_MS = 300", "unknown", "no answer", Value::Null, "close: timeout after 300 ms"),
         (on("drop"), "unknown", "no answer", Value::Null, "close: network: "),
         (on("half"), "unknown", "no answer", Value::Null, "close: network: "),
@@ -786,10 +794,10 @@ fn an_outcome_is_done_when_all_that_the_card_lists_is() {
                remember \"closed\" for \"1d\"\n    invoke close(id: event.id)\n    x = 1 / event.zero\ncatch e:\n    x = e\nend\n\
                respond 200, {fine: true}";
     let system = System::new("action-all", src);
-    // refused; and accepted, the run failing after it in the same `try`
-    for (args, went) in [(json!({"id": "fail", "zero": 1}), "refused"), (json!({"id": 1, "zero": 0}), "accepted")] {
+    // not taken; and accepted, the run failing after it in the same `try`
+    for (args, status, went) in [(json!({"id": "fail", "zero": 1}), "unknown", "unclear"), (json!({"id": 1, "zero": 0}), "failed", "accepted")] {
         let outcome = system.perform(&*system.waits(args)).json();
-        assert_eq!((&outcome["status"], &outcome["call"]["went"]), (&json!("failed"), &json!(went)), "{outcome}");
+        assert_eq!((&outcome["status"], &outcome["call"]["went"]), (&json!(status), &json!(went)), "{outcome}");
         assert_eq!((&outcome["sent"], &outcome["not_sent"]), (&json!(["vx.before"]), &json!(["vx.closed"])), "{outcome}");
         assert_eq!((&outcome["remembered"], &outcome["not_remembered"]), (&json!(["before"]), &json!(["closed"])), "{outcome}");
         assert_eq!(outcome["error"], "a catch of the run dropped what its try sent and remembered", "{outcome}");
@@ -1014,7 +1022,7 @@ fn record(system: &System) -> String {
 fn a_run_that_failed_marks_nothing() {
     let system = System::new("action-unmarked", "remember \"k\" for \"1d\"\ninvoke close(id: \"fail\")");
     let outcome = system.perform(&*system.waits(json!({})));
-    assert!(outcome.status() == "failed" && outcome.remembered.is_empty());
+    assert!(outcome.status() == "unknown" && outcome.remembered.is_empty());
     assert!(system.world.keys.0.lock().unwrap().is_empty());
 }
 

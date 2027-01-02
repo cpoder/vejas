@@ -1140,6 +1140,10 @@ function outcomeSays(p) {
       main.push(sentence(`${s} ${call.status ? `answered ${call.status}` : 'refused it'}${error ? `: ${error}` : ''}`));
     }
     else if (call.went === 'no answer') main.push(`${s} gave no answer: whether it was done is not known. Look there before you ask again.`);
+    else if (call.went === 'unclear') {
+      const error = bare(call.error);
+      main.push(sentence(`${s} answered ${call.status}${error ? `: ${error}` : ''}`), 'Whether it was done is not known. Look there before you ask again.');
+    }
     else if (call.went === 'not sent') {
       why = call.error || o.error;
       const error = bare(why);
