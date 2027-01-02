@@ -40,6 +40,9 @@ const SAY_EVERY: Duration = Duration::from_secs(60);
 /// A partition that has not been read for this long is said by the unit, in
 /// `last_error`.
 const NOT_READ_AFTER: Duration = Duration::from_secs(10);
+/// A partition whose commits have failed for this long is said by the unit,
+/// in `last_error`.
+const NOT_COMMITTED_AFTER: Duration = Duration::from_secs(60);
 
 // ───────────────────────── the rules ─────────────────────────
 
@@ -154,6 +157,9 @@ pub(super) struct Health {
     unread: Mutex<Option<(Instant, String)>>,
     /// Where the task is: the offset after what a stream stored.
     next: Mutex<Option<i64>>,
+    /// Since when its commits fail, as an instant and in seconds after the
+    /// epoch, and the latest words why.
+    uncommitted: Mutex<Option<(Instant, u64, String)>>,
 }
 
 impl Health {
@@ -184,6 +190,26 @@ impl Health {
         unread.as_ref().filter(|(since, _)| now.duration_since(*since) >= NOT_READ_AFTER).map(|(_, why)| why.clone())
     }
 
+    /// A commit failed at `now`, `stamp` seconds after the epoch: `why`.
+    fn commit_failed(&self, now: Instant, stamp: u64, why: &str) {
+        let mut uncommitted = self.uncommitted.lock().unwrap_or_else(PoisonError::into_inner);
+        let (since, stamp) = uncommitted.as_ref().map_or((now, stamp), |(since, stamp, _)| (*since, *stamp));
+        *uncommitted = Some((since, stamp, why.to_string()));
+    }
+
+    /// A commit was written.
+    fn committed(&self) {
+        *self.uncommitted.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Since when its commits fail and why, once that has lasted
+    /// `NOT_COMMITTED_AFTER` at `now`.
+    fn uncommitted(&self, now: Instant) -> Option<String> {
+        let uncommitted = self.uncommitted.lock().unwrap_or_else(PoisonError::into_inner);
+        let lasted = uncommitted.as_ref().filter(|(since, ..)| now.duration_since(*since) >= NOT_COMMITTED_AFTER);
+        lasted.map(|(_, stamp, why)| format!("since {}: {why}", vejas_connector::clock::iso8601_utc(*stamp)))
+    }
+
     fn set(&self, failing: bool) {
         self.share.store(if failing { 2 } else { 1 }, Ordering::Relaxed);
     }
@@ -202,14 +228,29 @@ impl Health {
 /// those not read, with its words, and how many more. None when all are
 /// read, or have not been for less than `NOT_READ_AFTER`.
 pub(super) fn not_read<'a>(parts: impl Iterator<Item = (u32, &'a Health)>, now: Instant) -> Option<String> {
-    let mut unread: Vec<(u32, String)> = parts.filter_map(|(part, health)| Some((part, health.unread(now)?))).collect();
-    unread.sort_unstable_by_key(|(part, _)| *part);
-    let (part, why) = unread.first()?;
-    let more = match unread.len() - 1 {
+    the_lowest(parts, |health| health.unread(now), |part, why| format!("partition {part} is not read: {why}"))
+}
+
+/// The same of those whose commits have failed for `NOT_COMMITTED_AFTER`.
+pub(super) fn not_committed<'a>(parts: impl Iterator<Item = (u32, &'a Health)>, now: Instant) -> Option<String> {
+    the_lowest(parts, |health| health.uncommitted(now), |part, why| format!("the offset of partition {part} is not committed {why}"))
+}
+
+/// The line of the lowest partition that `of` has words for, and how many
+/// more have some.
+fn the_lowest<'a>(
+    parts: impl Iterator<Item = (u32, &'a Health)>,
+    of: impl Fn(&Health) -> Option<String>,
+    line: impl Fn(u32, &str) -> String,
+) -> Option<String> {
+    let mut found: Vec<(u32, String)> = parts.filter_map(|(part, health)| Some((part, of(health)?))).collect();
+    found.sort_unstable_by_key(|(part, _)| *part);
+    let (part, why) = found.first()?;
+    let more = match found.len() - 1 {
         0 => String::new(),
         n => format!(" (and {n} more)"),
     };
-    Some(format!("partition {part} is not read: {why}{more}"))
+    Some(format!("{}{more}", line(*part, why)))
 }
 
 /// How a partition's task ended.
@@ -285,9 +326,13 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, was: Option<i64>, mut stop:
         task.health.at(next);
         if commits.due(next, Instant::now()) {
             match task.commit(next).await {
-                Fenced::Committed => commits.tried(Instant::now(), Some(next)),
+                Fenced::Committed => {
+                    task.health.committed();
+                    commits.tried(Instant::now(), Some(next));
+                }
                 Fenced::Lost => return Exit::Lost,
                 Fenced::Failed(e) => {
+                    task.health.commit_failed(Instant::now(), vejas_connector::clock::epoch_secs(), &e);
                     commits.tried(Instant::now(), None);
                     task.say(&format!("the commit of offset {next} failed: {e}"));
                 }
@@ -725,6 +770,33 @@ mod tests {
         assert_eq!(said(at(12)), Some("partition 1 is not read: no connection".into()));
         parts[1].was_read();
         assert_eq!(said(at(60)), None);
+    }
+
+    #[test]
+    fn commits_that_fail_for_60_s_are_said_until_one_is_written() {
+        // 2027-01-02T19:05:00Z
+        const STAMP: u64 = 1_798_916_700;
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let parts = [Health::default(), Health::default(), Health::default()];
+        let said = |now| not_committed(parts.iter().enumerate().rev().map(|(n, h)| (n as u32, h)), now);
+        let one = |why: &str| Some(format!("the offset of partition 1 is not committed since 2027-01-02T19:05:00Z: {why}"));
+        parts[1].commit_failed(at(0), STAMP, "no answer");
+        assert_eq!(said(at(59)), None);
+        assert_eq!(said(at(60)), one("no answer"));
+        // the latest words, since the first failure
+        parts[1].commit_failed(at(61), STAMP + 61, "not allowed");
+        assert_eq!(said(at(61)), one("not allowed"));
+        parts[2].commit_failed(at(3), STAMP + 3, "not allowed");
+        assert_eq!(said(at(62)), one("not allowed"), "partition 2 has not failed for 60 s");
+        assert_eq!(said(at(63)), one("not allowed").map(|said| said + " (and 1 more)"));
+        parts[1].committed();
+        assert_eq!(said(at(63)), Some("the offset of partition 2 is not committed since 2027-01-02T19:05:03Z: not allowed".into()));
+        parts[2].committed();
+        assert_eq!(said(at(200)), None);
+        // it fails again: 60 s from there
+        parts[1].commit_failed(at(200), STAMP + 200, "no answer");
+        assert_eq!(said(at(259)), None);
     }
 
     #[test]

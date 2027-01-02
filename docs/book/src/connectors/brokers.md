@@ -235,6 +235,13 @@ Operational notes that matter:
   client's words (and `(and 2 more)` with three such partitions), its status
   still `running`, since the others are read; it is cleared once they are
   read again.
+- **A `kafka-in` offset that cannot be committed**, as when the bus does not
+  take the write, is said in the log. After 60 s of it the unit's `last_error`
+  in `/topology` says `the offset of partition 1 is not committed since` with
+  the time, and the bus's words (and `(and 2 more)` with three such
+  partitions). The records go on meanwhile, since the stream takes them, and
+  the next start of the unit reads again from the last committed offset. It is
+  cleared once the commits are written again.
 - **A `kafka-in` partition that stopped** (ADR-0044, amendment B). The
   runtime's own Kafka source reads past a batch it cannot read, with a dead
   letter. One case stops the partition: a batch whose header claims offsets

@@ -462,6 +462,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   says when the broker has no session for it.
 - **A `kafka-in` partition held at a record** sends that record again at each
   try, and not the ones behind it that the stream has stored.
+- **A `kafka-in` offset that cannot be committed is said**: after 60 s of it,
+  the unit's `last_error` names the partition, since when, and the bus's words,
+  until the commits are written again.
 - **A `kafka-in` unit on a bus that came back empty** goes on where it was under
   `START=latest`, whoever made the buckets again, and says the event
   `offsets_lost`: it knows what it kept on the bus by the record of its first
