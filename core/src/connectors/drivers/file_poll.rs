@@ -745,14 +745,10 @@ impl Listed {
         digest(&said)
     }
 
-    /// The id of its message, whose content has the digest `read`. Where
-    /// nothing says when a file last changed, the content is part of the id:
-    /// two files of one name, one size and one time are two messages.
+    /// The id of its message, whose content has the digest `read`: a folder may
+    /// give two files of one name one size and one time, to the second.
     fn id(&self, place: &str, read: &str) -> String {
-        let of = match self.seen.changed {
-            0 => digest(format!("{}\0{read}", self.digest()).as_bytes()),
-            _ => self.digest(),
-        };
+        let of = digest(format!("{}\0{read}", self.digest()).as_bytes());
         format!("file:{place}:{of}")
     }
 
@@ -1999,7 +1995,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_id_says_the_name_the_time_the_size_and_the_last_change() {
+    fn the_id_says_the_name_the_time_the_size_the_last_change_and_the_content() {
         let file = |name: &str, modified, size, changed| Listed { name: name.into(), seen: Seen { entry: Entry::File, size, modified, changed, ino: 5 } };
         let id = |file: Listed| file.id("connector:in", "its content");
         let one = id(file("a\nb é", 1, 2, 3));
@@ -2008,10 +2004,12 @@ pub(super) mod tests {
         for other in [file("a", 1, 2, 3), file("a\nb é", 3, 2, 3), file("a\nb é", 1, 3, 3), file("a\nb é", 1, 2, 4)] {
             assert_ne!(one, id(other));
         }
-        // the content counts where nothing says when the file last changed
-        for (changed, counts) in [(0, true), (3, false)] {
+        // two files of one name, time, size and last change, whether or not the
+        // folder says the last one, are two messages when their content is not
+        // the same
+        for changed in [0, 3] {
             let [one, other] = ["1", "2"].map(|read| file("a", 1, 2, changed).id("connector:in", read));
-            assert_eq!((one != other, one.len()), (counts, other.len()));
+            assert!(one != other && one.len() == other.len(), "{one} {other}");
         }
         // and a name is kept as it is, one that is not UTF-8 too
         for name in [OsStr::new("a\nb é"), OsStr::from_bytes(b"caf\xe9")] {
