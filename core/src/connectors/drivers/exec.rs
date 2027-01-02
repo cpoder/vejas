@@ -1618,7 +1618,6 @@ mod tests {
         assert!(at("2 lines that it had printed") < at("letter: publish to vx.rows"), "{said:?}");
     }
 
-
     /// An `exec-stream-source` running `cmd` against `server`, and what stops it.
     fn streaming(server: &Server, cmd: &str, recorded: &Arc<Recorded>) -> (thread::JoinHandle<()>, Arc<std::sync::atomic::AtomicBool>) {
         let mut ctx = ctx(serde_json::json!({"CMD": cmd, "SUBJECT": "rows", "RESTART_SECS": 5,
