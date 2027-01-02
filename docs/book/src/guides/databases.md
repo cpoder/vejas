@@ -470,6 +470,9 @@ somewhere else, such as `pg_notify`, a lock of the session
 (`pg_advisory_lock`) or a call to another server. Do not write `READS = true`
 on a statement that calls one.
 
+A service that only reads can also [keep its answers for a
+while](../concepts/composition.md#an-answer-that-is-kept) (`CACHE_SECS`).
+
 An instance opens at most `CONNECTIONS_MAX` connections for each service (4
 unless set). Calls past that wait, inside their time limit. An idle connection
 is closed after 60 seconds, or as soon as its server says that it has no room

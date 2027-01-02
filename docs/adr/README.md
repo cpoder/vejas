@@ -71,6 +71,7 @@ the old one.
 | [0059](0059-rows-are-taken-by-a-source-in-the-transaction-that-publishes-them.md) | Rows are taken by a source in the transaction that publishes them | Proposed |
 | [0060](0060-turns-at-the-times-of-a-calendar.md) | Turns at the times of a calendar | Proposed |
 | [0061](0061-a-flow-says-the-shape-of-what-it-takes.md) | A flow says the shape of what it takes | Accepted |
+| [0062](0062-a-service-that-only-reads-keeps-its-answers.md) | A service that only reads keeps its answers for a while | Accepted |
 
 ## Template
 

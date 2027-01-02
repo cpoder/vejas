@@ -20,6 +20,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Added
 
+- **A service that only reads can keep its answers for a while**:
+  `CACHE_SECS = 600` beside `READS = true`, in `http-rpc` and `sql-rpc`. Calls
+  that ask the same in that time are answered without calling the system. The
+  trace of a run, `/metrics` (`vejas_service_answers_total`,
+  `vejas_service_kept_bytes`), `/topology` and the panel say it. See "An answer
+  that is kept" in the book.
 - **Sort, patterns, digests and ids in a flow.** `sort(list, path, "down")`,
   `matches`, `capture` and `rewrite` with a pattern written in the file,
   `hash`, `hmac` and `uuid`. A search of a long text with a long pattern is

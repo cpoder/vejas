@@ -166,6 +166,47 @@ as it is.
   never sees them.
 
 
+### An answer that is kept
+
+Some questions are asked again and again, and their answer holds for a while:
+the rate of a currency or the label of a product, asked for each line of each
+order. A service that only reads can keep what its system answered:
+
+```
+driver "http-rpc"
+URL = "https://rates.example.com/latest/{currency}"
+METHOD = "GET"
+READS = true
+CACHE_SECS = 600
+```
+
+For ten minutes, `invoke rate(currency: "CHF")` gets the answer of the first
+call without another one, in every flow that calls the service. `CACHE_SECS` is
+1 to 604800 seconds (seven days), counted from when the answer arrived. It is a
+setting of `http-rpc` and of `sql-rpc`, and needs `READS = true`: without that
+line the file is refused. Where `READS = true` does not hold (a `METHOD` of
+`POST`), nothing is kept, and the load says why.
+
+- A good answer is kept whole: `status`, `body` and `headers`, or the rows of a
+  database. A failure is not kept: the next one to ask calls.
+- The answer is that of one request. Another argument, another setting (the
+  `URL`, a header, the `SQL`) or a secret with a new value asks for another
+  one.
+- Those who ask for the same at the same time make one call. The others wait
+  for it, `TIMEOUT_MS` of the service at most, and get its failure if it fails.
+- A reload (`POST /reload`) empties what is kept, and nothing is kept over a
+  restart.
+- A preview and an approved action ask the system each time, and keep nothing:
+  what a person approves rests on what the system says then.
+- Each instance keeps its own answers, in its memory.
+- An instance keeps at most 20,000 answers and 64 MiB of them, for all its
+  services together. The one unused for longest goes first. An answer over
+  1 MiB is given and not kept.
+
+A run's trace says which of its calls were answered so, and how old the answer
+was. [`/metrics`](../guides/observability.md#every-family) counts both kinds,
+and the panel says it on the page of the service.
+
 ### A service that is a database
 
 A declaration with `driver "sql-rpc"` is a statement on a PostgreSQL database,
