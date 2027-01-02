@@ -13,6 +13,8 @@ use std::io;
 use std::sync::Arc;
 use std::time::Instant;
 
+use super::transaction::GRACE;
+
 use crate::connectors::http_client::ANSWER_MAX;
 use crate::connectors::trust;
 use scram::Scram;
@@ -672,31 +674,44 @@ impl Connection {
     }
 
     /// The types of a statement's parameters and its columns. Nothing is run.
+    ///
+    /// To read a statement that writes, the server waits for the lock of its
+    /// table: it is asked in a transaction that is then undone, with a limit
+    /// under which the server ends that wait by itself.
     pub(crate) fn describe(&mut self, statement: &str, until: Instant) -> Result<Described, Error> {
         self.ready(until)?;
-        let described = self.ask_description(statement);
+        // what is left less the server's word, as for a statement that is run,
+        // and never 0, which is no limit
+        let left = until.saturating_duration_since(Instant::now());
+        let stop = (left - GRACE.min(left / 5)).as_nanos().div_ceil(1_000_000).max(1);
+        let described = self.ask_description(statement, stop as u64);
         self.close_if_broken();
         described
     }
 
-    fn ask_description(&mut self, statement: &str) -> Result<Described, Error> {
+    fn ask_description(&mut self, statement: &str, stop_ms: u64) -> Result<Described, Error> {
         if statement.contains('\0') {
             return Err(local(Kind::Fixed, "a statement holds a zero byte"));
         }
         let mut out = Vec::new();
+        self::statement(&mut out, "begin read only", &[], OWN);
+        self::statement(&mut out, &format!("set local statement_timeout = {stop_ms}"), &[], OWN);
         parse(&mut out, statement);
         describe(&mut out);
         sync(&mut out);
         self.broken = true;
         let answer = self.wire.send(&out).and_then(|()| self.description());
+        // whatever came, from a server that still answers
+        if matches!(answer, Ok((_, None | Some((_, Some(_)))))) {
+            self.rollback();
+        }
         match answer {
             Ok((described, refused)) => match (described, refused) {
-                (_, Some((said, state))) => {
-                    self.broken = state != Some(b'I') || said.fatal;
+                (_, Some((said, _))) => {
+                    self.broken |= said.fatal;
                     Err(said.error(false))
                 }
                 (Some((described, garbled)), None) => {
-                    self.broken = false;
                     if garbled {
                         return Err(local(Kind::Down, "a column's name is not UTF-8"));
                     }
@@ -708,13 +723,18 @@ impl Connection {
         }
     }
 
-    /// The answers to Parse, Describe of the statement and Sync.
+    /// The answers to the two statements that open the transaction, to Parse,
+    /// Describe of the statement and Sync.
     #[allow(clippy::type_complexity)]
     fn description(&mut self) -> io::Result<(Option<(Described, bool)>, Option<(Said, Option<u8>)>)> {
         let (mut parsed, mut parameters, mut described) = (false, None, None);
+        // of the two statements before: how many are done
+        let mut own = 0;
         loop {
             let (kind, body) = self.wire.message()?;
             match kind {
+                b'1' | b'2' if own < 2 => {}
+                b'C' if own < 2 => own += 1,
                 b'1' if !parsed => parsed = true,
                 b't' if parsed && parameters.is_none() => parameters = Some(parameters_of(&body)?),
                 b'T' | b'n' if parameters.is_some() && described.is_none() => {
@@ -726,7 +746,7 @@ impl Connection {
                     let state = if said.fatal { None } else { self.state().ok() };
                     return Ok((None, Some((said, state))));
                 }
-                b'Z' if described.is_some() && body == b"I" => {
+                b'Z' if described.is_some() && body == b"T" => {
                     let described = parameters.zip(described).map(|(parameters, (columns, garbled))| {
                         (Described { parameters, columns }, garbled)
                     });

@@ -9,6 +9,7 @@ use std::collections::HashSet;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use serde_json::value::RawValue;
 use serde_json::{Number, Value};
 
 use crate::vjs::numbers::{integer, num};
@@ -115,7 +116,7 @@ pub fn bound_as(oid: u32, value: &Value, name: &str) -> Result<Option<String>, S
         return Ok(Some(value.to_string()));
     }
     let text = match (element(oid), value) {
-        (Some(of), Value::Array(items)) => array(of, items, name, 1)?,
+        (Some(of), Value::Array(items)) => array(of, items, None, name, 1)?,
         (_, Value::Array(_)) => return Err(structured(oid, "a list", name)),
         (_, Value::Object(_)) => return Err(structured(oid, "a document", name)),
         // the flow holds bytes as their base64, as a row gives them
@@ -141,9 +142,11 @@ pub fn bound_as(oid: u32, value: &Value, name: &str) -> Result<Option<String>, S
 /// [`bound_as`], for a value of a message. `own` is the text that the message
 /// has for it: what a number that is no integer and a document are given as,
 /// since a double may round the one, and the other may differ when it is
-/// written again. The numbers of a list that goes to an array are the value's,
-/// as a flow reads them.
+/// written again. So it is for each element of a list that goes to an array.
 pub fn bound_of(oid: u32, value: &Value, name: &str, own: impl FnOnce() -> Option<String>) -> Result<Option<String>, String> {
+    if let (Some(of), Value::Array(items)) = (element(oid), value) {
+        return array(of, items, own().as_deref(), name, 1).map(Some);
+    }
     let bound = bound_as(oid, value, name)?;
     let whole = match value {
         Value::Null => return Ok(bound),
@@ -336,13 +339,19 @@ fn dated(oid: u32, text: &str, name: &str) -> Result<String, String> {
     }
 }
 
-/// A list as an array's text, each element quoted.
-fn array(of: u32, items: &[Value], name: &str, depth: usize) -> Result<String, String> {
+/// A list as an array's text, each element quoted. `own` is the text that the
+/// message has for the list, if there is one: it is read beside the values,
+/// one level after the other.
+fn array(of: u32, items: &[Value], own: Option<&str>, name: &str, depth: usize) -> Result<String, String> {
+    // where the two readings have not the same shape, the value's is taken
+    let written = own.and_then(|own| serde_json::from_str::<Vec<&RawValue>>(own).ok());
+    let written = written.filter(|written| written.len() == items.len());
     let mut out = String::from("{");
     for (i, item) in items.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
+        let own = written.as_ref().map(|written| written[i].get());
         match item {
             Value::Null => out.push_str("NULL"),
             // in an array of json, a list is an element and no dimension
@@ -354,11 +363,11 @@ fn array(of: u32, items: &[Value], name: &str, depth: usize) -> Result<String, S
                 if depth == DEPTH {
                     return Err(format!("{{{name}}} has lists deeper than the {DEPTH} dimensions of an array"));
                 }
-                out.push_str(&array(of, inner, name, depth + 1)?);
+                out.push_str(&array(of, inner, own, name, depth + 1)?);
             }
             item => {
                 // not null, checked above: there is a text
-                let text = bound_as(of, item, name)?.unwrap_or_default();
+                let text = bound_of(of, item, name, || own.map(str::to_owned))?.unwrap_or_default();
                 out.push('"');
                 for c in text.chars() {
                     if matches!(c, '"' | '\\') {

@@ -6,7 +6,9 @@
 //! is undone whole. What is before the message that the server refused is then
 //! written without it; when nobody knows which one it was, the first is
 //! written alone. So each failure that the sink tells is the one of its
-//! message, and no message pays for another.
+//! message, and no message pays for another. A list with a statement that may
+//! leave something for the rest of its transaction, as a call may, has one
+//! message in each.
 //!
 //! With `ONCE`, the name of each message goes in a table of the same
 //! transaction. One whose name is there is written already, by a transaction

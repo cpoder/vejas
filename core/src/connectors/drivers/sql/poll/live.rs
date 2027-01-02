@@ -486,7 +486,7 @@ fn a_statement_that_takes_nothing_is_refused() {
     let mut poll = started(&locks);
     for _ in 0..3 {
         poll.turn();
-        shows_the_forms(bench.said.failed(), "SQL gives the rows of the take before again, and writes nothing");
+        shows_the_forms(bench.said.failed(), "SQL gives rows of this turn again, and writes nothing");
         assert_eq!(bench.kinds(), ["a", "b"]);
         poll = started(&locks);
     }
@@ -545,6 +545,64 @@ fn rows_that_stay_are_published_once_a_turn() {
         assert!(poll.again && distinct(bench.ids()) == bench.messages().len());
     }
     bench.db.sql(&format!("drop role {role}"));
+}
+
+/// An `update` that leaves out no row that it has marked goes round its table:
+/// the turn ends where rows that it has given come back, those of its first
+/// take or others.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_turn_ends_where_its_table_begins_again() {
+    for (name, rows, order) in [("round", 250, ""), ("round_large", 5_000, ""), ("round_ordered", 250, "order by sent_at nulls first")] {
+        let mut bench = Bench::new(name);
+        bench.db.sql("alter table $s.outbox add column sent_at timestamptz");
+        bench.db.sql(&format!("insert into $s.outbox (kind) select 'k' || n from generate_series(1, {rows}) n"));
+        let sql = format!(
+            "update $s.outbox set sent_at = now() where id in (select id from $s.outbox {order} limit 100 for update skip locked) returning id, kind"
+        );
+        let ctx = bench.ctx(json!({"SQL": sql}));
+        // a turn that goes on for ever is cut
+        let running = ctx.running.clone();
+        *bench.said.then.lock().unwrap() = Some((20_000, Box::new(move || running.store(false, Ordering::SeqCst))));
+        let mut poll = started(&ctx);
+        poll.turn();
+        let messages = bench.messages().len();
+        // with no order the rows are taken as they lie, and it is not always
+        // those of the first take that come back first
+        let most = if order.is_empty() { 3 * rows + 150 } else { 300 };
+        assert!((200..=most).contains(&messages), "{name}: {messages}");
+        assert!(poll.again && bench.said.failed().is_empty(), "{name}");
+    }
+}
+
+/// A row that is changed while its turn goes on is a new state of it: it
+/// leaves again, and the turn goes on to its end.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_row_that_changes_during_a_turn_leaves_again_in_it() {
+    let mut bench = Bench::new("changes");
+    bench.db.sql("alter table $s.outbox add column sent_at timestamptz");
+    bench.db.sql("insert into $s.outbox (kind) select 'k' || n from generate_series(1, 250) n");
+    let sql = "update $s.outbox set sent_at = now() where id in \
+        (select id from $s.outbox where sent_at is null order by id limit 100 for update skip locked) returning id, kind";
+    let ctx = bench.ctx(json!({"SQL": sql}));
+    let other = Db::new("poll_changes_other");
+    let change = format!(
+        "update {0}.outbox set kind = 'changed', sent_at = null where id = 1; insert into {0}.outbox (kind) values ('late')",
+        bench.db.schema
+    );
+    let change: Vec<String> = change.split(';').map(str::to_string).collect();
+    let other = Mutex::new((other, change));
+    *bench.said.then.lock().unwrap() = Some((150, Box::new(move || {
+        let (db, change) = &mut *other.lock().unwrap();
+        change.iter().for_each(|one| drop(db.sql(one)));
+    })));
+    let mut poll = started(&ctx);
+    poll.turn();
+    let kinds = bench.kinds();
+    assert_eq!(kinds.len(), 252);
+    assert!(kinds[250..].contains(&"changed".to_string()) && kinds[250..].contains(&"late".to_string()), "{:?}", &kinds[250..]);
+    assert!(!poll.again && bench.said.failed().is_empty());
 }
 
 #[test]

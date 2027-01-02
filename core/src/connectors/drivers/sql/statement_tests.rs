@@ -313,6 +313,35 @@ fn a_number_and_a_document_of_a_message_are_bound_as_it_writes_them() {
     assert_eq!(bound("v", numeric, r#"{"v": {"n": 0.5}}"#), Err(why.into()));
 }
 
+/// A number of a list keeps its digits, as a number alone does: lists in
+/// lists too, for each type of element.
+#[test]
+fn a_number_of_a_list_of_a_message_is_bound_as_it_writes_it() {
+    let bound = |oid: u32, body: &str| {
+        let s = Statement::read("select {o.l}", true).unwrap();
+        let document: Map<String, Value> = serde_json::from_str(body).unwrap();
+        let values = s.values(&document, None).unwrap();
+        s.bind(&[oid], &values, body.as_bytes()).map(|mut bound| bound.remove(0))
+    };
+    let (numerics, texts, int8s, int4s, float8s, jsonbs) = (1231, 1009, 1016, 1007, 1022, 3807);
+    let long = "12345678901234567.89";
+    let wide = "1234567890123456789012";
+    for (oid, written, given) in [
+        (numerics, format!("[{long}, -1.50, 1E-2, 7, null]"), format!(r#"{{"{long}","-1.50","1E-2","7",NULL}}"#)),
+        (numerics, format!("[[{long}], [0.10]]"), format!(r#"{{{{"{long}"}},{{"0.10"}}}}"#)),
+        (texts, format!(r#"[1.50, "1.50", {wide}, true]"#), format!(r#"{{"1.50","1.50","{wide}","true"}}"#)),
+        // 2^63-1 as it is, and a longer one whole: the server refuses it, and nothing rounds it
+        (int8s, format!("[9223372036854775807, {wide}]"), format!(r#"{{"9223372036854775807","{wide}"}}"#)),
+        (int8s, "[9007199254740993.0, -15e2]".into(), r#"{"9007199254740993","-1500"}"#.into()),
+        (int4s, "[[2.0], [null]]".into(), r#"{{"2"},{NULL}}"#.into()),
+        (float8s, "[0.10, 1e300]".into(), r#"{"0.10","1e300"}"#.into()),
+        (jsonbs, format!(r#"[{long}, {{"n": {long}}}]"#), format!(r#"{{"{long}","{{\"n\": {long}}}"}}"#)),
+    ] {
+        let body = format!(r#"{{"o": {{"l": {written}}}}}"#);
+        assert_eq!(bound(oid, &body), Ok(Some(given)), "{oid} {written}");
+    }
+}
+
 /// A generator that gives the same draws at each run.
 struct Draws(u64);
 

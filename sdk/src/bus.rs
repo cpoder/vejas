@@ -128,6 +128,29 @@ async fn sent<T, E: std::fmt::Display>(
     }
 }
 
+/// How long a message has for its connection to be up and for its stream to
+/// answer: the library's own wait for a request.
+const ANSWER_WAIT: Duration = Duration::from_secs(5);
+
+/// How often a connection that is down is looked at while a message waits for it.
+const UP_EVERY: Duration = Duration::from_millis(20);
+
+/// Run `publish`, which hands a message to `client` and awaits the stream's
+/// answer, once the connection is up, both within `ANSWER_WAIT`. None: the time
+/// ran out. Nothing is handed to a connection that is known to be down: the
+/// library would keep the message and send it when the connection is back,
+/// after its caller has been told that it was not stored. A message handed over
+/// just before the connection is known to be down can still leave later.
+async fn once_up<F: Future>(client: &async_nats::Client, publish: F) -> Option<F::Output> {
+    let handed = async {
+        while client.connection_state() != State::Connected {
+            tokio::time::sleep(UP_EVERY).await;
+        }
+        publish.await
+    };
+    timeout(ANSWER_WAIT, handed).await.ok()
+}
+
 // ───────────────────────── the JetStream API ─────────────────────────
 //
 // In a cluster, a server that knows no leader of a stream or a consumer answers
@@ -1738,7 +1761,7 @@ async fn heard(
 ) -> Result<(), String> {
     let waiting = async {
         for (index, subject, payload, answer) in answers.drain(..) {
-            match answer.await {
+            match answer.await.and_then(taken) {
                 Ok(ack) if ack.duplicate => answered.duplicates.push(index),
                 Ok(_) => {}
                 Err(error) => {
@@ -1778,6 +1801,22 @@ impl Said {
     fn no_stream() -> Said {
         Said { error: NO_STREAM.into(), lasting: false, of_the_bus: false }
     }
+}
+
+/// What the answer that gives a publish a place in its stream says. A stored
+/// message has a sequence of 1 at least: "duplicate" with 0 is from a server
+/// that knows the id of a message that it has not stored yet. It is read as the
+/// error 10158, which newer servers answer then.
+fn taken(ack: jetstream::publish::PublishAck) -> Result<jetstream::publish::PublishAck, jetstream::context::PublishError> {
+    use jetstream::context::{PublishError, PublishErrorKind};
+    if !(ack.duplicate && ack.sequence == 0) {
+        return Ok(ack);
+    }
+    let in_process = json!({"code": 409, "err_code": 10158, "description": "duplicate message id is in process"});
+    Err(match serde_json::from_value::<jetstream::Error>(in_process) {
+        Ok(said) => PublishError::with_source(PublishErrorKind::Other, said),
+        Err(e) => PublishError::with_source(PublishErrorKind::Other, e),
+    })
 }
 
 /// What the stream's error answer to one publish says: the reason it refused
@@ -3881,16 +3920,18 @@ impl JetStream {
         bytes: Bytes,
     ) -> Result<Stored, jetstream::context::PublishError> {
         use jetstream::context::{PublishError, PublishErrorKind};
-        wait(self.answered(async {
+        let publish = async {
             let js = &self.shared().js;
             let ack = match headers {
                 Some(headers) => js.publish_with_headers(subject.to_string(), headers, bytes).await,
                 None => js.publish(subject.to_string(), bytes).await,
             };
-            let ack = ack?.await?;
+            let ack = taken(ack?.await?)?;
             Ok(Stored { sequence: ack.sequence, duplicate: ack.duplicate })
-        }))
-        .unwrap_or_else(|| Err(PublishError::new(PublishErrorKind::TimedOut)))
+        };
+        wait(self.answered(once_up(&self.shared().link.client, publish)))
+            .flatten()
+            .unwrap_or_else(|| Err(PublishError::new(PublishErrorKind::TimedOut)))
     }
 
     /// Create a stream, or leave it as it is: one that exists is never changed,
@@ -4946,7 +4987,18 @@ impl Kv {
     }
 
     fn put_bytes(&self, key: &str, value: Bytes) -> Result<u64, String> {
-        wait(self.store.put(key, value)).map_err(|e| e.to_string())
+        self.handed_over(self.store.put(key, value))
+    }
+
+    /// A write that no revision guards, handed over only while the connection
+    /// is up ([`once_up`]): one that left late would go over what was written
+    /// since. The compare-and-sets need no such wait, a late one is refused.
+    fn handed_over<T, E: std::fmt::Display>(&self, write: impl Future<Output = Result<T, E>>) -> Result<T, String> {
+        use jetstream::context::{PublishError, PublishErrorKind};
+        match wait(once_up(&self.js.client(), write)) {
+            Some(written) => written.map_err(|e| e.to_string()),
+            None => Err(PublishError::new(PublishErrorKind::TimedOut).to_string()),
+        }
     }
 
     /// [`Kv::put`], with `headers` on the same write, which
@@ -4958,7 +5010,7 @@ impl Kv {
         }
         let payload = Bytes::copy_from_slice(value.as_ref());
         let written = async { self.js.publish_with_headers(self.write_subject(key), sent, payload).await?.await };
-        wait(written).map(|ack| ack.sequence).map_err(|e| e.to_string())
+        self.handed_over(written).map(|ack| ack.sequence)
     }
 
     /// The value of the key's last write, with its header `name` when it
@@ -5025,7 +5077,7 @@ impl Kv {
     }
 
     pub fn delete(&self, key: &str) -> Result<(), String> {
-        wait(self.store.delete(key)).map_err(|e| e.to_string())
+        self.handed_over(self.store.delete(key))
     }
 
     /// Compare-and-delete: fails unless `revision` is still the key's latest,
@@ -7267,6 +7319,49 @@ pub(crate) mod live {
         assert!(connect(&url).is_ok());
     }
 
+    /// What is published, put or deleted while the connection is down never
+    /// reaches the bus; what is published during a short cut waits for it.
+    #[test]
+    #[ignore]
+    fn nothing_is_handed_to_a_connection_that_is_down() {
+        let mut server = Server::start();
+        let bus = connect(&server.url()).unwrap();
+        let js = bus.jetstream();
+        js.add_stream(&StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        let kv = js.put_key_value(&KvConfig { bucket: "B".into(), ..Default::default() }).unwrap();
+        let revision = kv.put("kept", "v").unwrap();
+        assert_eq!(js.publish("t.a", "before").unwrap(), 1);
+        server.stop();
+        until("the bus to notice", || !bus.0.link.up());
+        let (js, kv) = (&js, &kv);
+        std::thread::scope(|scope| {
+            let published: Vec<_> = (0..3).map(|_| scope.spawn(|| js.publish("t.a", "down").unwrap_err())).collect();
+            let written = [
+                scope.spawn(|| kv.put("put", "v").unwrap_err()),
+                scope.spawn(|| kv.put_with("put_with", "v", &[("h", "x")]).unwrap_err()),
+                scope.spawn(|| kv.delete("kept").unwrap_err()),
+            ];
+            for refused in published.into_iter().chain(written) {
+                let why = refused.join().unwrap();
+                assert!(why.contains("timed out"), "{why}");
+            }
+        });
+        server.start_again();
+        until("the bus to reconnect", || bus.0.link.up());
+        // behind whatever the client still held
+        assert_eq!(js.publish("t.a", "after").unwrap(), 2);
+        assert_eq!(kv.put("after", "v").unwrap(), revision + 1);
+
+        server.stop();
+        until("the bus to notice", || !bus.0.link.up());
+        std::thread::scope(|scope| {
+            let published = scope.spawn(|| js.publish("t.a", "during a short cut"));
+            std::thread::sleep(Duration::from_secs(1));
+            server.start_again();
+            assert_eq!(published.join().unwrap(), Ok(3));
+        });
+    }
+
     #[test]
     #[ignore]
     fn an_envelope_travels_and_its_id_drops_a_duplicate() {
@@ -9250,6 +9345,39 @@ pub(crate) mod live {
             let reply = line.split_whitespace().nth(3).unwrap().to_string();
             to.write_all(format!("PUB {reply} {}\r\n{said}\r\n", said.len()).as_bytes()).unwrap();
         });
+    }
+
+    /// A message that is stored has a sequence of 1 at least: "duplicate" with
+    /// none is a message that is still being stored, for a publish alone as for
+    /// one of a batch.
+    #[test]
+    #[ignore]
+    fn a_duplicate_with_no_sequence_is_not_stored_yet() {
+        let server = Server::without_jetstream();
+        let bus = connect_own(&server.url()).unwrap();
+        let js = bus.jetstream();
+        let duplicate = |sequence: u64| json!({"stream": "VEJAS", "seq": sequence, "duplicate": true});
+        let envelope = Envelope { id: Some("1".into()), ..Envelope::default() };
+        let in_process = "duplicate message id is in process (code 409, error code 10158)";
+
+        answers_once(&server, "s.one", duplicate(0));
+        let refused = js.publish_carrying("s.one", "x", &envelope).unwrap_err();
+        assert_eq!((refused.error.as_str(), refused.lasting), (in_process, false));
+        answers_once(&server, "s.one", duplicate(7));
+        assert_eq!(js.publish_carrying("s.one", "x", &envelope), Ok(Stored { sequence: 7, duplicate: true }));
+
+        let sent = || {
+            let mut batch = bus.batch_stored("s");
+            batch.publish("s.one", "x").unwrap();
+            batch.confirm_answered().unwrap()
+        };
+        answers_once(&server, "s.one", duplicate(0));
+        let answered = sent();
+        let said: Vec<_> = answered.refused.iter().map(|r| (r.error.as_str(), r.lasting, r.of_the_bus)).collect();
+        assert_eq!((said, answered.duplicates), (vec![(in_process, false, true)], vec![]));
+        answers_once(&server, "s.one", duplicate(7));
+        let answered = sent();
+        assert_eq!((answered.refused.len(), answered.duplicates), (0, vec![0]));
     }
 
     #[test]

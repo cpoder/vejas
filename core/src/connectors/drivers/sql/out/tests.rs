@@ -149,6 +149,7 @@ fn serve(base: &Mutex<Base>, socket: &mut TcpStream) {
         }
         match kind {
             b'P' => {
+                run = false;
                 statement = text(body[1..].split(|&b| b == 0).next().unwrap());
                 let reads = if statement.contains("nowhere") { "42P01" } else { base.lock().unwrap().reads };
                 if !reads.is_empty() && statement.contains("into ") {
@@ -175,8 +176,13 @@ fn serve(base: &Mutex<Base>, socket: &mut TcpStream) {
                     match statement.as_str() {
                         "begin" => state = b'T',
                         // it is in one pipeline with its commit
-                        "begin read only" => read_only = true,
-                        "commit" if std::mem::take(&mut read_only) => {}
+                        "begin read only" => (read_only, state) = (true, b'T'),
+                        "commit" if std::mem::take(&mut read_only) => state = b'I',
+                        // a description, which is no transaction of a message
+                        "rollback" if std::mem::take(&mut read_only) => {
+                            base.lock().unwrap().begun -= 1;
+                            state = b'I';
+                        }
                         "rollback" => {
                             (names, at_commit) = Default::default();
                             end(&mut ids, "undone");
@@ -990,6 +996,25 @@ fn a_message_sees_nothing_of_what_another_one_sets() {
         (json!(["create temp table if not exists x (id int) on commit drop", "insert into x values ({id})", WRITE]), true),
         (json!(["set local role writer", "set constraints all deferred", WRITE]), false),
         (json!([WRITE, "insert into u values ({id})"]), false),
+        // the work of a call is in a function, which cannot be seen here
+        (json!(["select load_order({id})"]), true),
+        (json!([WRITE, "/* then */ SELECT load_order({id})"]), true),
+        (json!(["call load_order({id})"]), true),
+        (json!(["do $$ begin perform load_order(); end $$", WRITE]), true),
+        (json!(["values (load_order({id}))"]), true),
+        (json!(["table orders_of_today"]), true),
+        (json!(["with o as (select {id} as id) select load_order(id) from o"]), true),
+        // one that writes calls what it calls with the others
+        (json!(["insert into u select load_order({id})"]), false),
+        (json!(["insert into u values (load_order({id}))"]), false),
+        (json!(["update u set n = (select count_of({id}))"]), false),
+        (json!(["delete from u where id in (select of_order({id}))"]), false),
+        (json!(["with o as (select {id} as id) insert into u select id from o"]), false),
+        (json!(["with o as (select {id} as id) Update u set n = 1 from o"]), false),
+        (json!(["with o as (select {id} as id) delete from u using o"]), false),
+        (json!(["with o as (select {id} as id) merge into u using o on u.id = o.id when matched then delete"]), false),
+        // a word of its own, not a part of a name
+        (json!(["with o as (select {id} as updated_at) select load_order(updated_at) from o"]), true),
     ]
     .into_iter()
     .enumerate()

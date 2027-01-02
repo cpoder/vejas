@@ -168,9 +168,11 @@ fn a_statement_that_gives_rows_is_run_to_its_end() {
     let sql = "select nextval('$s.made'), nextval('$s.made') * 0 as nextval, repeat('x', 1000) from generate_series(1, {n}::int)";
     let ctx = unit(&db, "rows", json!(sql), json!({}));
     let sink = Sink::of(&ctx).unwrap();
-    let done = write(&sink, &[r#"{"n": 50000}"#, r#"{"n": 0}"#, r#"{"n": 7}"#]).unwrap();
-    let said = |one: &str| Some(one.to_string());
-    assert_eq!(done, Passed { first: said("50000 rows"), behind: vec![said("0 rows"), said("7 rows")], already: false });
+    // a `select` has a transaction for each message
+    for (n, said) in [(50000, "50000 rows"), (0, "0 rows"), (7, "7 rows")] {
+        let done = write(&sink, &[&format!(r#"{{"n": {n}}}"#), r#"{"n": 1}"#]).unwrap();
+        assert_eq!(done, Passed { first: Some(said.to_string()), behind: vec![], already: false });
+    }
     assert_eq!(column(db.sql("select last_value from $s.made")), ["100014"]);
 }
 
@@ -215,6 +217,47 @@ fn a_number_and_a_document_are_held_as_the_message_writes_them() {
     assert!(letters.len() == 1 && letters[0].1.starts_with("Postgres 22P02"), "a number that a double would round to a whole one: {letters:?}");
     let held = db.sql("select total, net, lines, raw, whole, said from $s.sums");
     assert_eq!(held, [[total, net, lines, raw, "9007199254740993", "1.50"].map(|one| Some(one.to_string()))]);
+}
+
+/// A number of a list is held as a number alone is.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_number_of_a_list_is_held_as_the_message_writes_it() {
+    let mut db = Db::new("out_lists");
+    db.sql("create table $s.held (how text, n numeric, s text)");
+    let sql = "insert into $s.held select 'list', n, t from unnest({n}::numeric[], {n}::text[]) u(n, t)";
+    let ctx = unit(&db, "lists", json!(sql), json!({}));
+    let (a, b) = ("12345678901234567.89", "1234567890123456789012");
+    assert_eq!(all(&Sink::of(&ctx).unwrap(), &[&format!(r#"{{"n": [{a}, {b}]}}"#)]), []);
+    let alone = "insert into $s.held values ('alone', {a}::numeric, {a}::numeric::text), ('alone', {b}::numeric, {b}::numeric::text)";
+    let ctx = unit(&db, "alone", json!(alone), json!({}));
+    assert_eq!(all(&Sink::of(&ctx).unwrap(), &[&format!(r#"{{"a": {a}, "b": {b}}}"#)]), []);
+    let ctx = unit(&db, "whole", json!("insert into $s.held select 'int8', n from unnest({n}::int8[]) n"), json!({}));
+    let letters = all(&Sink::of(&ctx).unwrap(), &[&format!(r#"{{"n": [9223372036854775807, {b}]}}"#)]);
+    assert!(letters.len() == 1 && letters[0].1.starts_with("Postgres 22003"), "the server refuses the longer one: {letters:?}");
+    let held = db.sql("select how, n, s from $s.held order by how, n");
+    let row = |how: &str, n: &str| [how, n, n].map(|one| Some(one.to_string()));
+    assert_eq!(held, [row("alone", a), row("alone", b), row("list", a), row("list", b)]);
+}
+
+/// A table that a function makes for its transaction holds the rows of one
+/// message: messages that wait are each called in a transaction of their own.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn what_a_called_function_makes_for_its_transaction_is_of_one_message() {
+    let mut db = Db::new("out_calls");
+    db.sql("create table $s.order_lines (id text, line int)");
+    db.sql(
+        "create function $s.load_order(jsonb) returns void language plpgsql as $f$ begin \
+         create temp table if not exists l (line int) on commit drop; \
+         insert into l select line from jsonb_to_recordset($1 -> 'lines') as x(line int); \
+         insert into $s.order_lines select $1 ->> 'id', l.line from l; end $f$",
+    );
+    let ctx = unit(&db, "calls", json!("select $s.load_order({@body}::jsonb)"), json!({}));
+    let bodies = ["a", "b", "c"].map(|id| format!(r#"{{"id": "{id}", "lines": [{{"line": 1}}, {{"line": 2}}]}}"#));
+    assert_eq!(all(&Sink::of(&ctx).unwrap(), &bodies.each_ref().map(String::as_str)), []);
+    let held = db.sql("select id || ' ' || count(*) from $s.order_lines group by id order by id");
+    assert_eq!(column(held), ["a 2", "b 2", "c 2"]);
 }
 
 /// A procedure says no number of rows.
@@ -467,7 +510,7 @@ fn with_once_the_table_is_asked_before_a_message_is_accused() {
         let ctx = unit(&db, &format!("accused_{id}"), json!("insert into $s.t values ({id}, 'a')"), at.clone());
         // each try is that of another run
         let tries = |id: usize| write(&Sink::of(&ctx).unwrap(), &[&json!({"id": id}).to_string()]);
-        proxy.ways.lock().unwrap().extend([commit, Way::Closed, Way::Before("statement_timeout")]);
+        proxy.ways.lock().unwrap().extend([commit, Way::Closed, Way::Before("idle_in_transaction")]);
         let answer = tries(id);
         assert!(matches!(&answer, Err(Failed::Down { why, .. }) if why.contains("; whether the message is written is not known: ")), "{answer:?}");
         let answer = tries(id);

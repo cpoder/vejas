@@ -185,6 +185,35 @@ impl Drop for Db {
     }
 }
 
+/// To describe a statement that writes, the server waits for the lock of its
+/// table. Its own limit ends that wait, and no process is left behind.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_description_that_waits_for_a_lock_is_ended_by_the_server() {
+    let mut db = Db::new("locked");
+    let (at, s) = (server(), db.s.clone());
+    let mut holder = open(&at, &format!("{s}_holder"));
+    let lock = format!("lock table {s}.t in share mode");
+    let described = holder.describe(&lock, soon()).unwrap();
+    holder.begin(60_000, &[Work { described, ..w(&lock) }], soon()).unwrap().expect("locked");
+    let name = format!("{s}_asks");
+    let writes = [format!("insert into {s}.t values ($1, $2)"), format!("update {s}.t set v = $1")];
+    for statement in &writes {
+        let mut c = open(&at, &name);
+        let error = c.describe(statement, within(2_000)).expect_err("the table is locked");
+        assert_eq!((error.code.as_deref(), error.kind), (Some("57014"), Kind::Down), "{error}");
+        assert!(c.at_rest(), "the session serves again");
+        drop(c);
+        gone(&mut db.c, &name);
+    }
+    assert!(holder.undo(soon()));
+    let mut c = open(&at, &name);
+    for statement in &writes {
+        c.describe(statement, within(2_000)).unwrap();
+    }
+    assert_eq!(db.count(), 0);
+}
+
 #[test]
 #[ignore = "needs VEJAS_TEST_POSTGRES"]
 fn a_statement_is_described_and_not_run() {

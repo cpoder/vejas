@@ -23,7 +23,7 @@ use vejas_connector::{bus, trace, trace_preview, HopEvent};
 use super::client::{self, Column, Ended, Opened, Place};
 use super::pool::{self, Key, Session, Slot};
 use super::statement::Statement;
-use super::take::{which, Kept, Record, Which, OWED_MAX};
+use super::take::{which, Kept, Record, Round, Which, OWED_MAX};
 use super::transaction::{self, Asked, Database, Given, Time, DATABASE, TIMEOUT_MS};
 use crate::connectors::schedule::{self, First, Schedule};
 use crate::connectors::{trust, Ctx, Driver};
@@ -304,7 +304,9 @@ struct Poll<'a> {
     /// The primary keys of the tables that the statement gives columns of, as
     /// this turn has asked for them.
     keys: HashMap<u32, Vec<u16>>,
-    /// That a take gives the rows of the one before was said.
+    /// What this turn has published and committed.
+    given: Round,
+    /// That a take gives rows again was said.
     again: bool,
     /// Why the last turn failed, which is said once.
     why: Option<String>,
@@ -324,6 +326,7 @@ impl<'a> Poll<'a> {
             record: Record::default(),
             unsure: false,
             keys: HashMap::new(),
+            given: Round::default(),
             again: false,
             why: None,
             source,
@@ -353,10 +356,12 @@ impl<'a> Poll<'a> {
         }
     }
 
-    /// One take after the other, until one gives no row or fails.
+    /// One take after the other, until one gives no row, gives rows again or
+    /// fails.
     fn turn(&mut self) {
         let ctx = self.source.ctx;
         self.keys.clear();
+        self.given = Round::default();
         while ctx.alive() {
             match self.take() {
                 Ok(more) => {
@@ -481,7 +486,9 @@ impl<'a> Poll<'a> {
                 return Err(format!("{which} is {size} bytes, and a message of the bus takes {room}: nothing is taken before it is shorter, or out of the table").into());
             }
         }
-        let again = self.record.same_rows(&next) && self.comes_again(session, messages.len(), time)?;
+        // those of the take before, or some that this turn has given
+        let back = self.record.same_rows(&next) || self.given.has_one_of(&next);
+        let again = back && self.comes_again(session, messages.len(), time)?;
         // on the bus before any row of it is
         let (record, gone) = next.written(self.room())?;
         self.kept.write(&record, time.rest()).map_err(|why| format!("the bus does not keep what the take is: {why}"))?;
@@ -499,6 +506,7 @@ impl<'a> Poll<'a> {
             }
             return Err(format!("its rows are published, and not committed: {}", error.why).into());
         }
+        self.given.add(&self.record);
         Ok(!again)
     }
 
@@ -537,14 +545,15 @@ impl<'a> Poll<'a> {
         Ok(())
     }
 
-    /// A take gives `rows` rows, equal to those of the one before, which was
-    /// committed: whether they are the same ones, which stay where they are. An
-    /// error when its statement only reads them, or locks them.
+    /// A take gives `rows` rows, some or all of which are equal to rows of a
+    /// take that was committed: whether these are the same ones, which stay
+    /// where they are. An error when its statement only reads them, or locks
+    /// them.
     fn comes_again(&mut self, session: &mut Session, rows: usize, time: Time) -> Result<bool, String> {
         let wrote = session.connection.ask(WROTE, time.end).map_err(|error| error.why)?;
         if let [Some(wrote), Some(deleted), Some(counts)] = &wrote[..] {
             if wrote == "0" && counts == "on" {
-                return Err(format!("SQL gives the rows of the take before again, and writes nothing: {FORMS}"));
+                return Err(format!("SQL gives rows of this turn again, and writes nothing: {FORMS}"));
             }
             // equal ones, each of which is taken once
             if deleted.parse().is_ok_and(|deleted: usize| deleted >= rows) {
@@ -552,7 +561,7 @@ impl<'a> Poll<'a> {
             }
         }
         if !std::mem::replace(&mut self.again, true) {
-            self.say("SQL gives the rows of the take before again: they are published once a turn. An `update` has a `where` that leaves out what it has marked");
+            self.say("SQL gives rows of this turn again: the turn ends here. An `update` leaves out what it has marked by its `where`, and gives a column that tells its rows apart, as their key");
         }
         Ok(true)
     }

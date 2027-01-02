@@ -266,7 +266,11 @@ written alone. A statement can see it: `now()` is the same time for all of them
 A list in which a statement sets something for the transaction (`set_config`,
 or a `set local` that does not come first) or makes a table writes each message
 in a transaction of its own, which is slower. So does a list that sets the
-isolation level.
+isolation level. So does a list with a statement that calls, as
+`select load_order(…)` or `call load_order(…)` does: the statement does not
+show what the function does in the transaction. Such a statement starts with
+`select`, `call`, `do`, `values` or `table`, or with `with` and has no
+`insert`, `update`, `delete` or `merge`.
 
 ## The role and the connection
 
@@ -296,8 +300,9 @@ runs none.
   it.
 - A role with `synchronous_commit = off` may lose an answered commit in a crash.
 - A row that a policy of row security refuses holds the connector.
-- What a function sets for the transaction (`set_config` inside it) is seen by
-  the messages written after it in the same transaction.
+- What a function that an `insert` or an `update` calls sets or makes for the
+  transaction (`set_config`, a temporary table `on commit drop`) is seen by the
+  messages written after it in the same transaction.
 - `ONCE` keeps the name of the connector. After a rename, a message written and
   not yet acknowledged is written again.
 - The id of a flow's `emit` is made from the place of the message that the flow
