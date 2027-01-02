@@ -3,7 +3,7 @@
 //! hop per record. It runs in `spawn_blocking`, under a permit of the
 //! decodes semaphore: the bus waits on a runtime of its own.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use bytes::Bytes;
 use rskafka::client::error::BatchRefusal;
@@ -100,8 +100,8 @@ pub(super) enum Outcome {
 /// them twice.
 const LETTERS_KEPT: usize = 64;
 
-/// What a partition keeps from one fetch to the next of the batches it could
-/// not read (rule 4).
+/// What a partition keeps from one fetch to the next: of the batches it could
+/// not read (rule 4), and of the records stored behind the one it holds at.
 #[derive(Debug, Default)]
 pub(super) struct Skips {
     /// The batches dead-lettered, by the first offset their header gives and
@@ -110,9 +110,28 @@ pub(super) struct Skips {
     /// The next fetch asks for the frame cap: the last one ended at a batch
     /// it could not read, with nothing it could read after it.
     pub at_cap: bool,
+    /// The offsets behind the record held at that the stream has: they are not
+    /// sent again, and get their hop when their turn comes. All are in one
+    /// chunk behind that record.
+    stored: BTreeMap<i64, Stored>,
+}
+
+/// How the stream took a record that is behind the one held at.
+#[derive(Clone, Copy, Debug)]
+struct Stored {
+    /// It dropped it as a copy of one it holds.
+    copy: bool,
+    /// It fitted the bus only without its headers.
+    bare: bool,
 }
 
 impl Skips {
+    /// The partition reads from `next`, which is not where the fetches led:
+    /// what was stored behind a held record is of no use there.
+    pub fn moved(&mut self) {
+        self.stored.clear();
+    }
+
     fn lettered(&self, batch: &RefusedBatch) -> bool {
         self.lettered.contains(&(batch.first_offset, batch.size))
     }
@@ -163,8 +182,19 @@ struct Entry {
     mapped: Mapped,
     hop: trace::Hop,
     start: u128,
-    /// Its place in the chunk's batch, or why it could not be held.
-    held: Result<usize, String>,
+    sent: Sent,
+    /// Sent without its headers.
+    bare: bool,
+}
+
+/// What this fetch did with a record.
+enum Sent {
+    /// Its place in the chunk's batch.
+    At(usize),
+    /// Why it could not be held.
+    Unsendable(String),
+    /// Nothing: the stream has it from an earlier fetch.
+    Before(Stored),
 }
 
 enum Verdict {
@@ -203,7 +233,7 @@ impl Fetch<'_> {
                 }
                 Fetched::Refused(batch) => {
                     // what came before it is settled first
-                    if let Some(held) = self.settle(&mut chunk, out, tally) {
+                    if let Some(held) = self.settle(&mut chunk, out, tally, skips) {
                         return held;
                     }
                     (bytes, index) = (0, 0);
@@ -222,31 +252,42 @@ impl Fetch<'_> {
             let hop = trace::Hop::begin(mapped.incoming.take());
             bytes += mapped.payload.len() + mapped.envelope.key.as_ref().map_or(0, String::len)
                 + mapped.envelope.headers.iter().map(|(n, v)| n.len() + v.len()).sum::<usize>();
-            let mut held = out.hold(mapped.payload.clone(), &hop.context(), &mapped.envelope);
-            // the headers give way to the value, as the trace does
-            if held.is_err() && !mapped.envelope.headers.is_empty() {
-                let bare = Envelope { headers: Vec::new(), ..mapped.envelope.clone() };
-                if out.hold(mapped.payload.clone(), &hop.context(), &bare).is_ok() {
-                    mapped.without_headers();
-                    held = Ok(());
+            let mut bare = false;
+            let sent = match skips.stored.get(&mapped.offset) {
+                Some(&stored) => {
+                    if stored.bare {
+                        mapped.without_headers();
+                    }
+                    Sent::Before(stored)
                 }
-            }
-            let held = match held {
-                Ok(()) => {
-                    index += 1;
-                    Ok(index - 1)
+                None => {
+                    let mut held = out.hold(mapped.payload.clone(), &hop.context(), &mapped.envelope);
+                    // the headers give way to the value, as the trace does
+                    if held.is_err() && !mapped.envelope.headers.is_empty() {
+                        let without = Envelope { headers: Vec::new(), ..mapped.envelope.clone() };
+                        if out.hold(mapped.payload.clone(), &hop.context(), &without).is_ok() {
+                            mapped.without_headers();
+                            (held, bare) = (Ok(()), true);
+                        }
+                    }
+                    match held {
+                        Ok(()) => {
+                            index += 1;
+                            Sent::At(index - 1)
+                        }
+                        Err(e) => Sent::Unsendable(e),
+                    }
                 }
-                Err(e) => Err(e),
             };
-            chunk.push(Entry { mapped, hop, start, held });
+            chunk.push(Entry { mapped, hop, start, sent, bare });
             if chunk.len() >= CHUNK_RECORDS || bytes >= CHUNK_BYTES {
-                if let Some(held) = self.settle(&mut chunk, out, tally) {
+                if let Some(held) = self.settle(&mut chunk, out, tally, skips) {
                     return held;
                 }
                 (bytes, index) = (0, 0);
             }
         }
-        if let Some(held) = self.settle(&mut chunk, out, tally) {
+        if let Some(held) = self.settle(&mut chunk, out, tally, skips) {
             return held;
         }
         // batches that all lie before the cursor, below the high watermark:
@@ -475,7 +516,7 @@ impl Fetch<'_> {
     /// a dead letter for each the bus refused for good. At the first refusal
     /// that may clear the partition holds: what follows is published again
     /// from there, and the stream drops what it stored of it.
-    fn settle(&self, chunk: &mut Vec<Entry>, out: &mut dyn Out, tally: &mut Tally) -> Option<Outcome> {
+    fn settle(&self, chunk: &mut Vec<Entry>, out: &mut dyn Out, tally: &mut Tally, skips: &mut Skips) -> Option<Outcome> {
         if chunk.is_empty() {
             return None;
         }
@@ -489,9 +530,11 @@ impl Fetch<'_> {
         };
         let mut held_at: Option<(i64, String)> = None;
         for entry in chunk.drain(..) {
-            let verdict = match &entry.held {
-                Err(e) => Verdict::Refused(e.clone()),
-                Ok(index) => match answered.refused.iter().position(|r| r.index == *index) {
+            let verdict = match &entry.sent {
+                Sent::Unsendable(e) => Verdict::Refused(e.clone()),
+                Sent::Before(stored) if stored.copy => Verdict::Duplicate,
+                Sent::Before(_) => Verdict::Stored,
+                Sent::At(index) => match answered.refused.iter().position(|r| r.index == *index) {
                     Some(at) => {
                         let refused = answered.refused.swap_remove(at);
                         if refused.lasting {
@@ -505,12 +548,20 @@ impl Fetch<'_> {
                 },
             };
             if held_at.is_some() {
-                // published after the one held: stored out of its order, and
-                // dropped as a copy when the partition sends it again
-                if matches!(verdict, Verdict::Stored) {
-                    tally.out_of_order += 1;
+                // published after the one held: one that the stream has is
+                // stored out of its order, and is kept in mind, not to be
+                // sent again
+                let copy = matches!(verdict, Verdict::Duplicate);
+                if matches!(entry.sent, Sent::At(_)) && matches!(verdict, Verdict::Stored | Verdict::Duplicate) {
+                    if !copy {
+                        tally.out_of_order += 1;
+                    }
+                    skips.stored.insert(entry.mapped.offset, Stored { copy, bare: entry.bare });
                 }
                 continue;
+            }
+            if !matches!(verdict, Verdict::Held(_)) {
+                skips.stored.remove(&entry.mapped.offset);
             }
             match verdict {
                 Verdict::Stored => self.hop(&entry, None, false),
@@ -890,6 +941,47 @@ pub(super) mod tests {
         let outcome = fetch(&hops).run(raw(12, 15, five()), &mut again, &mut tally, &mut Skips::default());
         assert_eq!(outcome, Outcome::Done { next: 15 });
         assert_eq!((again.stored.len(), tally.duplicates, tally.out_of_order), (1, 2, 0));
+    }
+
+    // Tried again from the record it holds at, a partition sends that record
+    // and not the ones behind it that the stream has: each is sent once,
+    // counted out of order once, and gets its hop in its turn.
+    #[test]
+    fn what_is_stored_behind_a_held_record_is_not_sent_again() {
+        let hops = Hops::default();
+        let mut out = Fake { refuse: vec![(11, false), (13, false)], copies: vec![14], ..Fake::default() };
+        let (mut tally, mut skips) = (Tally::default(), Skips::default());
+        let mut from = 10;
+        let mut sent = |out: &mut Fake, tally: &mut Tally| {
+            let sent_before = out.stored.len();
+            let outcome = fetch(&hops).run(raw(from, 15, five()), out, tally, &mut skips);
+            let offsets: Vec<i64> = out.stored[sent_before..].iter().map(|(_, e)| offset_of(e)).collect();
+            if let Outcome::Held { next, .. } = outcome {
+                from = next;
+            }
+            (outcome, offsets)
+        };
+        let (outcome, stored) = sent(&mut out, &mut tally);
+        assert!(matches!(outcome, Outcome::Held { next: 11, .. }), "{outcome:?}");
+        assert_eq!(stored, [10, 12]);
+        let (outcome, stored) = sent(&mut out, &mut tally);
+        assert!(matches!(outcome, Outcome::Held { next: 11, .. }), "{outcome:?}");
+        assert_eq!(stored, [] as [i64; 0]);
+        // 11 is taken, 13 is not yet
+        out.refuse.remove(0);
+        let (outcome, stored) = sent(&mut out, &mut tally);
+        assert!(matches!(outcome, Outcome::Held { next: 13, .. }), "{outcome:?}");
+        assert_eq!(stored, [11]);
+        out.refuse.clear();
+        let (outcome, stored) = sent(&mut out, &mut tally);
+        assert_eq!(outcome, Outcome::Done { next: 15 });
+        assert_eq!(stored, [13]);
+        assert_eq!((tally.out_of_order, tally.duplicates), (1, 1));
+        // one hop for each record stored, in order; the others say what held
+        let said = hops.0.lock().unwrap();
+        let stored: Vec<&str> = said.iter().filter(|hop| hop.0.is_none()).filter_map(|hop| hop.1.as_deref()).collect();
+        assert_eq!(stored.len(), 5, "{stored:?}");
+        assert!(stored.iter().zip(10..).all(|(said, offset)| said.ends_with(&format!("@{offset}"))), "{stored:?}");
     }
 
     #[test]

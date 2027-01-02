@@ -344,10 +344,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Fixed
 
-- **A cluster where one server answers that it knows no leader**: the runtime
-  takes the leader's answer to what it asks the bus, which comes beside the
-  other (error 10008), for the reads of its buckets, objects and streams too.
-  A request that changes something is sent once.
+- **A cluster where one server answers that it knows no leader** (error
+  10008), as one with no room left may: what the runtime only reads of its
+  buckets, objects and streams is asked again, of this server and of the
+  others. A request that changes something is sent once.
 - **A watch of a shared unit's keys that gives nothing is opened again**: when
   an instance does not see its own member key for a lease's length, it says so
   and watches anew. The parts it holds stay with it.
@@ -445,6 +445,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   time too, when the bus made it wait.
 - `kafka-in` says where it starts at a first start on a topic, and `mqtt-in`
   says when the broker has no session for it.
+- **A `kafka-in` partition held at a record** sends that record again at each
+  try, and not the ones behind it that the stream has stored.
+- **A `kafka-in` unit on a bus that came back empty** goes on where it was under
+  `START=latest`, whoever made the buckets again, and says the event
+  `offsets_lost`: it knows what it kept on the bus by the record of its first
+  start, which it looks at every 30 s.
 - A run of a rule whose alerts the bus did not confirm counts in
   `vejas_events_processed_total{result="error"}`, and `GET /drivers` and the
   tool `vejas_drivers` list `http-rpc`.
@@ -456,6 +462,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **The start refuses a `VEJAS_SUBJECT_ROOT` that cannot begin a subject**
   (white space, `*`, `>`, an empty token, a `$` at its beginning) and says why.
   A root of several tokens, such as `acme.prod`, is taken.
+- **Over `amqps://` the whole of a message leaves at once**, whatever its size
+  and the room of the socket: the end of a large one waits for no other word
+  between the bridge and the broker.
 - **The MQ and RabbitMQ bridges refuse their own numbers at the start**:
   `VEJAS_AMQP_WAIT_SECS`, `VEJAS_MQ_WAIT_SECS` and, for RabbitMQ,
   `VEJAS_STOP_SECS` take what the page of the variables says, and any other
