@@ -223,7 +223,7 @@ fn credentials_written(prog: &vjs::Program) -> Vec<vjs::WrittenText> {
 /// Letters and `_`, two digits at most at the end, 32 characters at most: a
 /// word of a configuration (`oauth2`, `userPassword`), which is no reason to
 /// refuse a file.
-fn plain_word(text: &str) -> bool {
+pub(crate) fn plain_word(text: &str) -> bool {
     let word = text.trim_end_matches(|c: char| c.is_ascii_digit());
     text.len() <= 32
         && !word.is_empty()
