@@ -100,6 +100,18 @@ fn a_catch_takes_what_a_text_holds_wrong() {
 }
 
 #[test]
+fn a_name_is_quoted_as_it_is_and_what_cannot_be_seen_is_escaped() {
+    let src = "x = read_csv(event.text, {\"Prix d'achat\": \"number\"})";
+    let said = x(src, json!({"text": "a\n1\n"})).unwrap_err();
+    assert!(said.contains("`Prix d'achat`"), "{said}");
+    let quoted = super::super::texts::quoted;
+    assert_eq!(quoted("l'\"a\\b\""), "`l'\"a\\b\"`");
+    assert_eq!(quoted("\u{feff}a\tb\n\u{202e}\u{0}"), "`\\u{feff}a\\tb\\n\\u{202e}\\0`");
+    // the characters of an escape that the name itself holds stay as they are
+    assert_eq!(quoted("\\'\\n"), "`\\'\\n`");
+}
+
+#[test]
 fn a_secret_is_not_quoted() {
     let said = x("x = read_csv(event.password)", json!({"password": "hunter;2"})).unwrap_err();
     assert!(!said.contains("hunter"), "{said}");
