@@ -1686,7 +1686,7 @@ pub fn flow_shape(prog: &Program, src: &str, services: &[(String, Vec<String>)])
     }
     let mut sends = Vec::new();
     collect_sends(&prog.stmts, &surface, None, &mut sends);
-    json!({
+    let mut out = json!({
         "reads": reads.list,
         "steps": steps,
         "sends": sends,
@@ -1695,7 +1695,13 @@ pub fn flow_shape(prog: &Program, src: &str, services: &[(String, Vec<String>)])
         "docs": prog.surface.iter()
             .filter_map(|e| literal_doc(src, e.value_span.0).map(|d| (e.name.clone(), Value::String(d))))
             .collect::<serde_json::Map<String, Value>>(),
-    })
+    });
+    // the shape it takes (`EVENT`), a line a name
+    if let Some(model) = &prog.event {
+        let line = |l: shape::Line| json!({"name": l.name, "kind": l.kind, "optional": l.optional});
+        out["takes"] = Value::Array(shape::lines(model).into_iter().map(line).collect());
+    }
+    out
 }
 
 // ───────────────────────────── parser ─────────────────────────────

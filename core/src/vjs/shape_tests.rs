@@ -2,7 +2,7 @@
 
 use serde_json::{json, Value};
 
-use super::{check, schema, Dialect, Unfit};
+use super::{check, lines, schema, Dialect, Unfit};
 use crate::vjs::model::{self, Of};
 use crate::vjs::{self, Expr};
 
@@ -219,4 +219,12 @@ fn check_gives_the_value_as_it_is_or_a_failure_that_a_catch_takes() {
     let (ran, mut engine) = run(src, json!({"order": {}}));
     assert_eq!(ran.err().unwrap(), "line 2: check: id: missing; lines: missing");
     assert!(engine.take_failure().is_none() && engine.take_unfit().is_none());
+}
+
+/// What the panel shows of a shape.
+#[test]
+fn the_names_of_a_shape_are_a_line_each() {
+    let model = model_of(&json!({"a?": {"b": "day"}, "l": [{"q?": "integer"}], "t": ["string"]}));
+    let said: Vec<String> = lines(&model).iter().map(|l| format!("{} {} {}", l.name, l.kind, l.optional)).collect();
+    assert_eq!(said, ["a document true", "a.b day false", "l list false", "l[].q integer true", "t list false", "t[] text false"]);
 }

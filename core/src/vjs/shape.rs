@@ -313,6 +313,61 @@ pub(crate) fn schema(model: &Model, dialect: Dialect) -> Value {
     }
 }
 
+/// A name of a shape as a person reads it: its path, what is there, and
+/// whether it may be missing.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct Line {
+    pub(crate) name: String,
+    pub(crate) kind: &'static str,
+    pub(crate) optional: bool,
+}
+
+/// The names of a shape, a line each, in the order the flow writes them; those
+/// inside a document or a list after it (`lines[].sku`).
+pub(crate) fn lines(model: &Model) -> Vec<Line> {
+    fn under(model: &Model, path: &str, optional: bool, out: &mut Vec<Line>) {
+        let kind = match model {
+            Model::Optional(model) => return under(model, path, true, out),
+            Model::Kind(Kind::Text) => "text",
+            Model::Kind(Kind::Number) => "number",
+            Model::Kind(Kind::Integer) => "integer",
+            Model::Kind(Kind::Boolean) => "true or false",
+            Model::Kind(Kind::Instant) => "instant",
+            Model::Kind(Kind::Day) => "day",
+            Model::Kind(Kind::Any) | Model::Held(_) => "any value",
+            Model::Doc(_) => "document",
+            Model::List(_) => "list",
+        };
+        if !path.is_empty() {
+            out.push(Line { name: path.to_string(), kind, optional });
+        }
+        match model {
+            Model::Doc(parts) => {
+                for (name, part) in parts {
+                    let dot = if path.is_empty() { "" } else { "." };
+                    under(part, &format!("{path}{dot}{}", written(name)), false, out);
+                }
+            }
+            // a list of values says the kind of its items on a line of its own
+            Model::List(item) => {
+                let inside = format!("{path}[]");
+                match item.as_ref() {
+                    Model::Doc(parts) => {
+                        for (name, part) in parts {
+                            under(part, &format!("{inside}.{}", written(name)), false, out);
+                        }
+                    }
+                    item => under(item, &inside, false, out),
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    under(model, "", false, &mut out);
+    out
+}
+
 #[cfg(test)]
 #[path = "shape_tests.rs"]
 mod shape_tests;
