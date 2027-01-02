@@ -1,8 +1,8 @@
 //! oauth-poll: the OAuth2 client-credentials REST poller.
 
 use crate::connectors::manifest::Rule;
-use std::collections::HashSet;
-use std::time::Instant;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use vejas_connector::clock::iso8601_utc;
@@ -30,6 +30,9 @@ use super::client_credentials;
 
 pub(super) struct OAuthPoll;
 
+/// How long a route that refused a token fetched for it is not given another.
+const REFUSED_FOR: Duration = Duration::from_secs(600);
+
 /// Client-credentials token cache: refreshed before it runs out, and on a 401
 /// of a route that has not refused a token fetched for it (`authed_get`).
 struct TokenCache {
@@ -47,13 +50,14 @@ struct TokenCache {
     /// endpoint said it runs out.
     cached: Option<(String, Instant)>,
     /// The routes, an endpoint or an EXPAND's list, that answered 401 to a
-    /// token fetched for their 401: the client may not read them (a scope, a
-    /// consent), which another token does not change.
-    refused: HashSet<String>,
-    /// The same for an EXPAND's details, by their template, while the token
-    /// in use lives: they answer by item, so an item read says nothing of the
-    /// next one, and only another token is taken for a change.
-    items_refused: HashSet<String>,
+    /// token fetched for their 401, and until when they are given no other:
+    /// the client may not read them (a scope, a consent), which another token
+    /// does not change, or the system refused every token for a while.
+    refused: HashMap<String, Instant>,
+    /// The same for an EXPAND's details, by their template: they answer by
+    /// item, so an item read says nothing of the next one. A token that has
+    /// run out ends these notes.
+    items_refused: HashMap<String, Instant>,
 }
 
 impl TokenCache {
@@ -61,24 +65,27 @@ impl TokenCache {
         if let Some((token, _)) = self.cached.as_ref().filter(|(_, deadline)| Instant::now() < *deadline) {
             return Ok(token.clone());
         }
+        // not for a token drawn for a 401: two templates would draw in turn
+        if self.cached.is_some() {
+            self.items_refused.clear();
+        }
         let agent = poll_agent(&self.config)?;
         let (token, life) = client_credentials::token(&agent, &self.holder, &self.token_url, &self.client_id, &self.client_secret, &self.scope)?;
         self.cached = Some((token.clone(), Instant::now() + life));
-        self.items_refused.clear();
         Ok(token)
     }
 
-    fn refusals(&mut self, item: bool) -> &mut HashSet<String> {
+    fn refusals(&mut self, item: bool) -> &mut HashMap<String, Instant> {
         if item { &mut self.items_refused } else { &mut self.refused }
     }
 }
 
 /// GET with the cached bearer. On a 401, one retry with another token, as a
 /// revoked one must be replaced, unless `route` refused one fetched for it
-/// already: one token per route and per tick would hammer the token
-/// endpoint, each one more value for the masks. A route that answers
-/// otherwise is taken for refused no more. An `item`'s detail answers for
-/// its item alone: its route stays refused while the token lives, and a
+/// less than [`REFUSED_FOR`] ago: one token per route and per turn would
+/// hammer the token endpoint, each one more value for the masks. A route that
+/// answers otherwise is taken for refused no more. An `item`'s detail answers
+/// for its item alone: an item read does not end the note of its route, and a
 /// token revoked meanwhile is replaced at the next list.
 fn authed_get(tc: &mut TokenCache, url: &str, route: &str, item: bool) -> Result<(u16, Vec<u8>), String> {
     let bound = tc.bound;
@@ -91,13 +98,13 @@ fn authed_get(tc: &mut TokenCache, url: &str, route: &str, item: bool) -> Result
         }
         return Ok(answer);
     }
-    if tc.refusals(item).contains(route) {
+    if tc.refusals(item).get(route).is_some_and(|until| Instant::now() < *until) {
         return Ok(answer);
     }
     tc.cached = None;
     let answer = get(&tc.bearer()?)?;
     if answer.0 == 401 {
-        tc.refusals(item).insert(route.to_string());
+        tc.refusals(item).insert(route.to_string(), Instant::now() + REFUSED_FOR);
     }
     Ok(answer)
 }
@@ -503,8 +510,8 @@ impl Driver for OAuthPoll {
             scope,
             bound: ANSWER_MAX.max(js.max_payload() as u64),
             cached: None,
-            refused: HashSet::new(),
-            items_refused: HashSet::new(),
+            refused: HashMap::new(),
+            items_refused: HashMap::new(),
         };
         let mut routes: Vec<Route> =
             endpoints.iter().map(|ep| Route { path: ep, name: path_shown(ep).into_owned(), expand: None }).collect();
@@ -646,8 +653,8 @@ mod tests {
             scope: String::new(),
             bound: ANSWER_MAX,
             cached: None,
-            refused: HashSet::new(),
-            items_refused: HashSet::new(),
+            refused: HashMap::new(),
+            items_refused: HashMap::new(),
         }
     }
 
@@ -796,12 +803,12 @@ mod tests {
         let (base, fetched) = token_server("Rt7-oauth-mixed-", |_, token| if token.ends_with("-0002") { 401 } else { 200 });
         let mut tc = cache("test:oauth-401-mixed", &base);
         let refused = |tc: &mut TokenCache| authed_get(tc, &format!("{base}/api"), "/never", false).map(|answer| answer.0);
-        tc.refused.insert("/never".into());
+        tc.refused.insert("/never".into(), Instant::now() + REFUSED_FOR);
         assert_eq!(refused(&mut tc).unwrap(), 200, "token 1 is good");
         assert_eq!(fetched.load(Ordering::SeqCst), 1);
         assert!(tc.refused.is_empty(), "a route that answers otherwise is refused no more");
         tc.cached = None;
-        tc.refused.insert("/never".into());
+        tc.refused.insert("/never".into(), Instant::now() + REFUSED_FOR);
         // token 2 is revoked: /never keeps it, /other replaces it
         assert_eq!(refused(&mut tc).unwrap(), 401);
         assert_eq!(authed_get(&mut tc, &format!("{base}/api"), "/other", false).unwrap().0, 200);
@@ -818,10 +825,38 @@ mod tests {
         }
         assert_eq!(fetched.load(Ordering::SeqCst), 2, "the token, and one more for the first 401");
         // another token, as one runs out: their 401 draws one more
-        tc.cached = None;
+        tc.cached.as_mut().unwrap().1 = Instant::now();
         assert_eq!(authed_get(&mut tc, &format!("{base}/det/2"), "/det/{id}", true).unwrap().0, 401);
         assert_eq!(authed_get(&mut tc, &format!("{base}/det/4"), "/det/{id}", true).unwrap().0, 401);
         assert_eq!(fetched.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn a_route_that_refused_a_token_is_given_another_ten_minutes_later() {
+        let (base, fetched) = token_server("Rt7-oauth-lapse-", |_, token| if token.ends_with("-0003") { 200 } else { 401 });
+        let mut tc = cache("test:oauth-401-lapse", &base);
+        let get = |tc: &mut TokenCache| authed_get(tc, &format!("{base}/api"), "/api", false).unwrap().0;
+        let before = Instant::now();
+        assert_eq!([get(&mut tc), get(&mut tc), get(&mut tc)], [401; 3]);
+        assert_eq!(fetched.load(Ordering::SeqCst), 2);
+        let until = tc.refused["/api"];
+        assert!(until >= before + Duration::from_secs(600) && until <= Instant::now() + Duration::from_secs(600));
+        // the ten minutes are over
+        tc.refused.insert("/api".into(), Instant::now());
+        assert_eq!([get(&mut tc), get(&mut tc)], [200; 2]);
+        assert_eq!(fetched.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn two_expands_that_refuse_details_draw_a_token_each() {
+        let (base, fetched) = token_server("Rt7-oauth-two-expands-", |_, _| 401);
+        let mut tc = cache("test:oauth-401-two-expands", &base);
+        for n in 0..4 {
+            for route in ["/a/{id}", "/b/{id}"] {
+                assert_eq!(authed_get(&mut tc, &format!("{base}/det/{n}"), route, true).unwrap().0, 401);
+            }
+        }
+        assert_eq!(fetched.load(Ordering::SeqCst), 3, "the token, and one more for each");
     }
 
     /// An API that counts what it is asked: `/retired` is not there, `/p3`,
@@ -892,8 +927,8 @@ mod tests {
             scope: String::new(),
             bound: ANSWER_MAX,
             cached: None,
-            refused: HashSet::new(),
-            items_refused: HashSet::new(),
+            refused: HashMap::new(),
+            items_refused: HashMap::new(),
         };
         let walk = Walk { ctx: &ctx, js: &js, subject: "vx.in".into(), base: base.clone(), next_field: "@odata.nextLink".into(), max_pages: 10 };
         let routes: Vec<Route> =

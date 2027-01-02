@@ -421,6 +421,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   link that names such a page is not followed, and the unit says so.
 - **A turn of `oauth-poll` at a calendar's time keeps what it has read while no
   token comes.** The try fails and the turn is taken again.
+- **`oauth-poll` asks for another token ten minutes after an endpoint refused
+  a new one**, instead of waiting for the token in use to run out.
 - `kafka-in` says where it starts at a first start on a topic, and `mqtt-in`
   says when the broker has no session for it.
 - A run of a rule whose alerts the bus did not confirm counts in
