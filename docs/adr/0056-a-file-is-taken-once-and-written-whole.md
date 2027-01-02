@@ -243,3 +243,16 @@ has to give the same file. The content of a part is in its id: a part sent again
 is dropped by the bus, and one with other bounds is another message. A file that
 is gone or changed in the middle leaves its published parts on the bus, and the
 connector says it: nothing can take them back.
+
+## Amendment (2027-01-02): a take is written by the one that holds the folder
+
+An instance can be held past its lease and wake in the middle of a turn. The
+record is therefore written, and removed, over the one that this instance read
+or wrote, and over no other. Before a turn publishes a file or gives a name
+back, it writes over the record that it read, and so does a start that ends a
+take. An instance whose write is refused, or that has something to say of a
+file and finds the record written since, leaves the rest of its turn.
+
+A server says no time of last change. After a stop, a file that has the name,
+the size and the second of the one in the record is read, and is put away only
+if it holds what was read then.

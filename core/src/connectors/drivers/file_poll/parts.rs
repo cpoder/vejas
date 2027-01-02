@@ -165,6 +165,9 @@ impl Poll<'_> {
     /// The file of which parts are on the bus is there no more: the rest of it
     /// is never published.
     pub(super) fn lost(&mut self, name: &OsStr, now: &str) {
+        if !self.still_mine() {
+            return;
+        }
         let n = self.parted.take().unwrap_or(0);
         self.failed(format!("{name:?} was published up to part {n}, and the file is {now} now: the rest of it is not published"));
         self.over = true;
@@ -228,6 +231,9 @@ impl Poll<'_> {
         let why = match self.publish_parts(&found, now, split, from, &mut whole).map_err(failed)? {
             Taken::Stored | Taken::Before => None,
             Taken::Cannot(why) => {
+                if !self.still_mine() {
+                    return Ok(());
+                }
                 let why = self.with_parts(why);
                 self.failed(format!("{name:?} goes to {:?}: {why}", self.settings.failed));
                 Some(why)
