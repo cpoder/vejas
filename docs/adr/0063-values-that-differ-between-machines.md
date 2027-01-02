@@ -12,8 +12,14 @@ differ, and editing the files on each machine makes two projects.
 
 A constant takes a value of its machine with `config("erp/url")`, read from
 `environments/<name>.json` under the root. `VEJAS_ENVIRONMENT` names the file,
-`default` when unset. `VEJAS_CONFIG_ERP_URL` gives one value before the file,
-for a platform that gives an address.
+`default` when unset. The variables of the process are laid over the file's
+document, for a platform that gives an address: `VEJAS_CONFIG_ERP_URL` gives
+`erp/url`, `VEJAS_CONFIG_ERP` the document `erp`. `config("erp").url` and
+`config("erp/url")` agree, and the variable with the more precise name wins. A
+list is one value. A variable of another kind than what it is laid over refuses
+what it would change. An empty or blank variable is none. A variable under a
+name that the document has not is read by that name alone, and a document read
+whole has nothing of it. The log names a variable that no file reads.
 
 **One environment is one file, with nothing under it.** No value of another
 file stands behind the chosen one: a production that lacks a name would call
@@ -28,7 +34,8 @@ committed and shown.
 
 **A name without a value refuses the file that reads it**, at its line, and
 `check` reads the project under each environment. A file that cannot be read as
-meant at a reload leaves the values that run.
+meant at a reload leaves the values that run, as does a `default.json` that
+was read and is no longer there.
 
 **An environment's file is changed where the project is deployed.** No proposal
 takes it, and a cluster does not write it: each machine has its own.

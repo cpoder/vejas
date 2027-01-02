@@ -80,7 +80,9 @@ is('a table of values alone', typed({a: 'x'}, undefined), [['a', true, []]]);
 const originHtml = new Function(oneLine0(/^const esc = .*$/m) + '\n' + /^function originHtml[\s\S]*?\n}$/m.exec(page)[0] + '\nreturn originHtml;')();
 const origins = (from, path) => originHtml(from, path).replace(/<\/span><span>/g, '|').replace(/<[^>]*>/g, '');
 is('a value says its name and its file', origins([prod('', 'erp/url')], ''), 'erp/url, environments/prod.json');
-is('a variable in place of the file', origins([{at: '', name: 'erp/url', variable: 'VEJAS_CONFIG_ERP_URL'}], ''), 'erp/url, VEJAS_CONFIG_ERP_URL');
+is('a variable in place of the file', origins([{at: '', name: 'erp/url', variables: ['VEJAS_CONFIG_ERP_URL']}], ''), 'erp/url, VEJAS_CONFIG_ERP_URL');
+is('a file and two variables', origins([{at: '', name: 'erp', file: 'environments/prod.json', variables: ['VEJAS_CONFIG_ERP_PAGE', 'VEJAS_CONFIG_ERP_URL']}], ''),
+  'erp, environments/prod.json, VEJAS_CONFIG_ERP_PAGE and VEJAS_CONFIG_ERP_URL');
 is('a part says its place', origins([prod('n.1', 'erp/port')], 'n'), '1: erp/port, environments/prod.json');
 is('a long table says how many more', origins([1, 2, 3, 4, 5].map(i => prod('k' + i, 'v' + i)), '').split('|').at(-1), 'and 2 more');
 
