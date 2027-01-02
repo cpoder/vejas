@@ -60,9 +60,11 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   is down or refuses the login. See the guide "A database from a flow".
 - **Values that differ between machines** (ADR-0063): `URL =
   config("erp/url")` reads `environments/<name>.json`, `VEJAS_ENVIRONMENT`
-  naming the file, and `VEJAS_CONFIG_ERP_URL` before it. A reload starts again
-  the units whose values changed, `check` reads the project under each
-  environment, and the panel shows each value with its name and its file. The
+  naming the file, with the variables of the process laid over it:
+  `VEJAS_CONFIG_ERP_URL` gives `erp/url`, also in `config("erp")`. A reload
+  starts again the units whose values changed, `check` reads the project under
+  each environment, and the panel shows each value with its name, its file and
+  its variables. The
   Helm chart takes `environment`. See
   [A test machine and production](docs/book/src/guides/two-machines.md).
 - **A service that only reads can keep its answers for a while**:

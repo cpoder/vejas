@@ -96,20 +96,21 @@ pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
 }
 
 /// Which values of the environment the constant of a card holds: `from`, one
-/// for each, with the place inside the constant and what gives it. A card
-/// with none has no `from`.
+/// for each, with the place inside the constant and what it is made of, the
+/// `file`, the `variables` or both. A card with none has no `from`.
 fn say_from(entry: &mut Value, prog: &vjs::Program, constant: &str) {
     let from: Vec<Value> = prog
         .configured
         .iter()
         .filter(|given| given.constant == constant)
         .map(|given| {
-            let (key, by) = match &given.from {
-                crate::configured::Origin::File(file) => ("file", file),
-                crate::configured::Origin::Variable(variable) => ("variable", variable),
-            };
             let mut from = json!({"at": given.at.join("."), "name": given.name});
-            from[key] = json!(by);
+            if let Some(file) = &given.from.file {
+                from["file"] = json!(file);
+            }
+            if !given.from.variables.is_empty() {
+                from["variables"] = json!(given.from.variables);
+            }
             from
         })
         .collect();

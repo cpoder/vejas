@@ -150,7 +150,7 @@ start prod
 send orders 9; came '"id":9,"status":200' || ko "no answer for 9"
 says "it is the address called" /given "$(last_call)"
 says "shown with the variable's name" \
-  "\"$VEJAS_CONFIG_ERP_URL\" [{\"at\": \"\", \"name\": \"erp/url\", \"variable\": \"VEJAS_CONFIG_ERP_URL\"}]" "$(from URL)"
+  "\"$VEJAS_CONFIG_ERP_URL\" [{\"at\": \"\", \"name\": \"erp/url\", \"variables\": [\"VEJAS_CONFIG_ERP_URL\"]}]" "$(from URL)"
 stop
 unset VEJAS_CONFIG_ERP_URL
 
