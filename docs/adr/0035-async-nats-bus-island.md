@@ -244,9 +244,10 @@ stream's size limit, headers over the stream's, or a sealed stream, is a refusal
 no later try changes (`Refused::lasting`, by the server's error code): the run's
 message is a dead letter at its first delivery, and an `api` flow answers 500,
 not 503. A full stream, account or disk may clear, and is no such refusal: it is
-waited for since the amendment of ADR-0015 of 2027-01-02. No answer in time fails the batch as the barrier did. The other emits keep the barrier. A
-service that answers on a stream's subject before the stream does counts as
-read, as before; nothing in the repo does that.
+waited for since the amendment of ADR-0015 of 2027-01-02. No answer in time fails
+the batch as the barrier did. The other emits keep the barrier. A service that
+answers on a stream's subject before the stream does counts as read, as before;
+nothing in the repo does that.
 
 The JetStream context lends a permit to each publish that waits for an answer,
 5 000 by default, and takes it back when the answer is awaited. A batch that
