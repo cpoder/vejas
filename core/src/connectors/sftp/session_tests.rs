@@ -187,7 +187,7 @@ fn a_server_is_asked_for_what_it_says_it_takes() {
     let other = Said(vec![2]).u32(3).string("posix-rename@openssh.com").string("2").string("fsync@openssh.com").string("1");
     let other = other.packet();
     let session = start(served(move |_, _, _| Ok(other.clone())), 5000).unwrap();
-    assert_eq!((session.posix_rename, session.fsync), (false, true));
+    assert_eq!((session.posix_rename, session.fsync, session.statvfs), (false, true, false));
 }
 
 /// What the login needed is gone as soon as the server has answered, and when

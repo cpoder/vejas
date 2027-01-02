@@ -185,8 +185,8 @@ fn a_file_that_became_another_one_is_not_read() {
     }
 }
 
-/// The requests that a server without an answer `refused` to one kind has of
-/// `does`, with the first path of each, and how it ends.
+/// The requests that a server which refuses those of one kind has of `does`,
+/// with the first path of each, and how it ends.
 fn requests(extensions: &'static [&'static str], refused: u8, does: fn(&Sftp) -> io::Result<()>) -> (Vec<(u8, String)>, io::Result<()>) {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let seen = asked.clone();
@@ -213,7 +213,7 @@ fn asked(requests: &[(u8, &str)]) -> Vec<(u8, String)> {
 /// that is passed may be said by the last one.
 #[test]
 fn a_file_is_written_when_every_answer_says_so() {
-    const WRITTEN: [(u8, &str); 5] = [(13, "/in/x"), (3, "/in/x"), (6, "f"), (200, "fsync@openssh.com"), (4, "f")];
+    const WRITTEN: [(u8, &str); 4] = [(3, "/in/x"), (6, "f"), (200, "fsync@openssh.com"), (4, "f")];
     let write = |folder: &Sftp| folder.write_own(OsStr::new("x"), b"abc");
     let (requests_, done) = requests(ALL, 0, write);
     assert_eq!((requests_, done.is_ok()), (asked(&WRITTEN), true));
@@ -225,7 +225,43 @@ fn a_file_is_written_when_every_answer_says_so() {
     }
     // a server that cannot be asked for its disk is not asked
     let (requests_, done) = requests(&[], 0, write);
-    assert_eq!((requests_, done.is_ok()), (asked(&[&WRITTEN[..3], &WRITTEN[4..]].concat()), true));
+    assert_eq!((requests_, done.is_ok()), (asked(&[&WRITTEN[..2], &WRITTEN[3..]].concat()), true));
+}
+
+/// "Failure" is all that OpenSSH's server says of a full disk, and of most
+/// else: the disk is asked then.
+#[test]
+fn a_disk_that_is_full_is_told_from_another_refusal() {
+    const ROOM: &[&str] = &["statvfs@openssh.com"];
+    let write = |extensions: &'static [&'static str], refused: u8, code: u32, blocks: Option<u64>| {
+        let (folder, _) = folder("/in", 5000, move |_| {
+            greeted(extensions, move |kind, id, mut fields| {
+                Ok(match (kind, blocks) {
+                    (200, None) => Said::status(id, 8, "Operation unsupported"),
+                    (200, Some(blocks)) => {
+                        assert_eq!((fields.text(), fields.text()), ("statvfs@openssh.com".into(), "/in".into()));
+                        [1024, 1024, 9999, 9999, blocks, 9, 9, 9, 1, 0, 255].into_iter().fold(Said::new(201, id), Said::u64)
+                    }
+                    _ if kind == refused => Said::status(id, code, ""),
+                    _ => answer(kind, id, &mut fields),
+                }
+                .packet())
+            })
+        });
+        why(folder.write_own(OsStr::new("x"), &[1; 5 << 10]))
+    };
+    let says = "the server answers \"Failure\" and does not say why";
+    // as it is opened, written and closed
+    for refused in [3, 6, 4] {
+        let full = (ErrorKind::StorageFull, format!("{says}: its disk has room for 1029120 bytes"));
+        assert_eq!(write(ROOM, refused, 4, Some(1005)), full, "{refused}");
+        // there is room, the server does not say, or cannot be asked
+        for (extensions, blocks) in [(ROOM, Some(9000)), (ROOM, None), (&[][..], None)] {
+            assert_eq!(write(extensions, refused, 4, blocks), (ErrorKind::Other, says.into()), "{refused} {blocks:?}");
+        }
+        // it has said why
+        assert_eq!(write(ROOM, refused, 3, Some(0)).0, ErrorKind::PermissionDenied, "{refused}");
+    }
 }
 
 /// The protocol's own rename fails on a name that is taken, or replaces what
@@ -236,8 +272,19 @@ fn a_rename_replaces_or_not_as_it_is_asked() {
     let new = |folder: &Sftp| folder.rename_new(At::top("a"), At::top("b"));
     let (requests_, done) = requests(ALL, 0, replace);
     assert_eq!((requests_, done.is_ok()), (asked(&[(200, "posix-rename@openssh.com")]), true));
+    // it replaces what it can: where it does not, the one that is there stays
+    let (requests_, done) = requests(ALL, 200, replace);
+    assert_eq!((requests_, done.is_ok()), (asked(&[(200, "posix-rename@openssh.com")]), false));
+    // one that replaces nothing of itself: the name is freed once that is known
     let (requests_, done) = requests(&[], 0, replace);
-    assert_eq!((requests_, done.is_ok()), (asked(&[(13, "/in/b"), (18, "/in/a")]), true));
+    assert_eq!((requests_, done.is_ok()), (asked(&[(18, "/in/a")]), true));
+    let (requests_, done) = requests(&[], 18, replace);
+    assert_eq!((requests_, done.is_ok()), (asked(&[(18, "/in/a"), (13, "/in/b"), (18, "/in/a")]), false));
+    // a name that is ours alone is asked for once
+    for (extensions, asked_) in [(ALL, (200, "posix-rename@openssh.com")), (&[], (18, "/in/a"))] {
+        let (requests_, done) = requests(extensions, 0, |folder| folder.rename_and_look(At::top("a"), At::top("b")).map(drop));
+        assert_eq!((requests_, done.is_ok()), (asked(&[asked_, (7, "/in/b")]), true));
+    }
     for extensions in [ALL, &[]] {
         let (requests_, done) = requests(extensions, 0, new);
         assert_eq!((requests_, why(done).0), (asked(&[(7, "/in/b")]), ErrorKind::AlreadyExists));
@@ -370,8 +417,8 @@ fn what_need_not_wait_is_asked_at_once() {
         (&[2], |folder| folder.rename_and_look(At::top("x"), At::top("a")).unwrap().is_some()),
         // the folder it goes to and the name it takes, then the rename
         (&[2, 1], |folder| folder.rename_new(At::top("a"), At(Some(OsStr::new("done")), OsStr::new("x"))).is_ok()),
-        // what a stop left and the open, then what it writes, the disk and its close
-        (&[2, 3], |folder| folder.write_own(OsStr::new("x"), b"abc").is_ok()),
+        // the open, then what it writes, the disk and its close
+        (&[1, 3], |folder| folder.write_own(OsStr::new("x"), b"abc").is_ok()),
         (&[1], |folder| folder.rename(At::top("x"), At::top("a")).is_ok()),
     ];
     for (nth, (exchanges, does)) in operations.into_iter().enumerate() {

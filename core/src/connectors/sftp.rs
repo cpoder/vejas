@@ -39,6 +39,8 @@ const AT_ONCE: usize = 32;
 /// it has: a server could go on for ever.
 const LISTED_BYTES: usize = 64 << 20;
 const LISTED: usize = 10_000_000;
+/// The room that a disk is to have beside a file, or it is said to be full.
+const SPARE: u64 = 1 << 20;
 
 /// How a session is opened: what speaks the protocol, started, and what it
 /// needs until the server's first answer.
@@ -226,15 +228,24 @@ impl Session {
         asked.into_iter().try_for_each(|id| self.done(id))
     }
 
-    /// Asks for another name, which replaces what has it. Where the server
-    /// has no operation for it, the name is without a file for a moment.
+    /// Asks for another name. What has it is replaced, or else the server
+    /// refuses: where it has no operation for it, that is its own choice.
     fn ask_rename(&mut self, from: &[u8], to: &[u8]) -> io::Result<u32> {
-        if self.posix_rename {
-            return self.ask(Ask::PosixRename(from, to));
+        self.ask(if self.posix_rename { Ask::PosixRename(from, to) } else { Ask::Rename(from, to) })
+    }
+
+    /// Why a file of so many `bytes` was `refused` in this folder: a server has
+    /// one answer for a disk that is full and for most of what else can be.
+    fn full(&mut self, folder: &[u8], bytes: usize, refused: io::Error) -> io::Error {
+        if self.is_over() || refused.kind() != io::ErrorKind::Other {
+            return refused;
         }
-        let id = self.ask(Ask::Remove(to))?;
-        nothing_there(self.done(id))?;
-        self.ask(Ask::Rename(from, to))
+        match self.room(folder) {
+            Ok(Some(room)) if room < bytes as u64 + SPARE => {
+                io::Error::new(io::ErrorKind::StorageFull, format!("{refused}: its disk has room for {room} bytes"))
+            }
+            _ => refused,
+        }
     }
 }
 
@@ -367,17 +378,17 @@ impl Folder for Sftp {
     fn write_own(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
         self.with(|session, root| {
             let path = path_of(root, name)?;
-            // when one is there and stays, the open says so
-            session.ask(Ask::Remove(&path))?;
             let id = session.ask(Ask::Open(&path, wire::WRITE_NEW))?;
-            let handle = session.handle(id)?;
-            let written = session.write(&handle, bytes);
-            if written.is_err() {
-                // a part of the file is of no use, and takes room on a full disk
-                session.let_go(&handle);
-                let _ = session.ask(Ask::Remove(&path)).and_then(|id| session.done(id));
-            }
-            written
+            let written = session.handle(id).and_then(|handle| {
+                let written = session.write(&handle, bytes);
+                if written.is_err() {
+                    // a part of the file is of no use, and takes room on a full disk
+                    session.let_go(&handle);
+                    let _ = session.ask(Ask::Remove(&path)).and_then(|id| session.done(id));
+                }
+                written
+            });
+            written.map_err(|e| session.full(root, bytes.len(), e))
         })
     }
 
@@ -386,6 +397,19 @@ impl Folder for Sftp {
             let (from, to) = (session.place(root, from)?, session.place(root, to)?);
             session.reach(&from)?;
             session.reach(&to)?;
+            let id = session.ask_rename(&from.path, &to.path)?;
+            let refused = match session.done(id) {
+                Err(e) if !session.posix_rename && !session.is_over() && e.kind() != io::ErrorKind::NotFound => e,
+                done => return done,
+            };
+            // the one that has the name goes first, and only here: done late, a
+            // request to remove it would take the next one
+            let id = session.ask(Ask::Remove(&to.path))?;
+            match session.done(id) {
+                Err(e) if session.is_over() => return Err(e),
+                Err(_) => return Err(refused),
+                Ok(()) => {}
+            }
             let id = session.ask_rename(&from.path, &to.path)?;
             session.done(id)
         })

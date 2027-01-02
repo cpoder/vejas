@@ -441,12 +441,31 @@ fn the_keys_that_a_server_shows_are_said_to_be_compared() {
 fn the_program_that_ssh_asks_answers_with_the_line_or_not_at_all() {
     let folder = Temp::new();
     let answers = |holds: Option<&str>| {
-        let (path, mut said) = (folder.0.join("line"), Vec::new());
+        let (path, mut said, mut errors) = (folder.0.join("line"), Vec::new(), Vec::new());
         holds.map_or_else(|| std::fs::remove_file(&path), |text| std::fs::write(&path, text)).unwrap();
-        password_at(&path, &mut said).map(|()| String::from_utf8(said).unwrap()).map_err(|e| e.kind())
+        let answered = password_at(&path, "(partner@files) Code:\n ", &mut said, &mut errors);
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (answered.map(|()| text(said)).map_err(|e| e.kind()), text(errors))
     };
-    assert_eq!(answers(Some("o'k %h $HOME \\ é\n")).unwrap(), "o'k %h $HOME \\ é\n");
+    assert_eq!(answers(Some("o'k %h $HOME \\ é\n")), (Ok("o'k %h $HOME \\ é\n".into()), String::new()));
     // what was read already is gone: an empty answer would be tried as a password
-    assert_eq!(answers(Some("")), Err(ErrorKind::UnexpectedEof));
-    assert_eq!(answers(None), Err(ErrorKind::NotFound));
+    let again = "Permission denied (the password was given, and something is asked again: \"(partner@files) Code:\")\n";
+    assert_eq!(answers(Some("")), (Err(ErrorKind::UnexpectedEof), again.into()));
+    assert_eq!(answers(None), (Err(ErrorKind::NotFound), String::new()));
+}
+
+/// Each refusal counts where a server closes its door after some of them.
+#[test]
+fn a_second_question_ends_the_login() {
+    let folder = stand_in("echo > $d/tried");
+    let asks = "#!/bin/sh\nif [ \"$1\" = one ]; then cat \"$VEJAS_ASKPASS\"; else printf '%s' \"$AGAIN\" >&2; sleep 1; echo >&2; exec sleep 60; fi\n";
+    let again = "Permission denied (the password was given, and something is asked again: \"Code:\")";
+    script(&folder.0.join("asks"), &asks.replace("\"$AGAIN\"", &format!("'{again}'")));
+    let begun = Instant::now();
+    let why = session(&folder, json!({}), ENOUGH).map(drop).unwrap_err();
+    assert_eq!((why.kind(), why.to_string()), (ErrorKind::NotConnected, format!("the server refuses the login: {again}")));
+    assert!(begun.elapsed() < Duration::from_secs(10), "{:?}", begun.elapsed());
+    assert!(is_gone(&folder));
+    assert_eq!(wrote(&folder, "first"), format!("{PASSWORD}\n"));
+    assert!(!folder.0.join("tried").exists(), "nothing is tried after it");
 }

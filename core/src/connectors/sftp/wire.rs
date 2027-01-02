@@ -15,6 +15,8 @@ pub(super) const VERSION: u32 = 3;
 pub(super) const POSIX_RENAME: &str = "posix-rename@openssh.com";
 pub(super) const FSYNC: &str = "fsync@openssh.com";
 pub(super) const LIMITS: &str = "limits@openssh.com";
+/// Its version is 2, and that of the others is 1.
+pub(super) const STATVFS: &str = "statvfs@openssh.com";
 
 /// How a file is opened.
 pub(super) const READ: u32 = 0x01;
@@ -40,6 +42,8 @@ pub(super) enum Ask<'a> {
     PosixRename(&'a [u8], &'a [u8]),
     Fsync(&'a [u8]),
     Limits,
+    /// How much room the disk of a path has ([`STATVFS`]).
+    Room(&'a [u8]),
 }
 
 /// A packet: the length of what follows it, its kind, and its fields.
@@ -105,6 +109,7 @@ impl Ask<'_> {
             Ask::PosixRename(from, to) => extended(POSIX_RENAME).string(from).string(to),
             Ask::Fsync(handle) => extended(FSYNC).string(handle),
             Ask::Limits => extended(LIMITS),
+            Ask::Room(path) => extended(STATVFS).string(path),
         }
         .done()
     }
@@ -151,11 +156,15 @@ impl Status {
     /// Why it was not done: what the server says, of the kind that its code
     /// stands for.
     pub(super) fn error(self) -> io::Error {
+        let says = |words: &str| self.code == Status::FAILURE && self.said.to_ascii_lowercase().contains(words);
         let (kind, known) = match self.code {
             Status::NO_SUCH_FILE => (io::ErrorKind::NotFound, "No such file"),
             Status::PERMISSION_DENIED => (io::ErrorKind::PermissionDenied, "Permission denied"),
             Status::BAD_MESSAGE => (io::ErrorKind::InvalidInput, "Bad message"),
             Status::UNSUPPORTED => (io::ErrorKind::Unsupported, "Operation unsupported"),
+            // the system's own words, where the server gives them
+            _ if says("no space left") => (io::ErrorKind::StorageFull, ""),
+            _ if says("quota exceeded") => (io::ErrorKind::QuotaExceeded, ""),
             Status::FAILURE => (io::ErrorKind::Other, "Failure"),
             _ => (io::ErrorKind::Other, ""),
         };
@@ -293,4 +302,17 @@ pub(super) fn limits(reply: &[u8]) -> Option<(u64, u64)> {
     let mut left = Left(reply);
     let _packet = left.u64()?;
     Some((left.u64()?, left.u64()?))
+}
+
+/// The bytes that a disk takes yet from the one who asks, by the answer to
+/// [`Ask::Room`]: none where it takes no new file.
+pub(super) fn room(reply: &[u8]) -> Option<u64> {
+    let mut left = Left(reply);
+    let mut said = [0; 11];
+    for field in &mut said {
+        *field = left.u64()?;
+    }
+    // as statvfs(3) has them; a file system that counts no files says 0 of them
+    let [_, block, _, _, blocks, files, _, files_left, ..] = said;
+    Some(if files > 0 && files_left == 0 { 0 } else { block.saturating_mul(blocks) })
 }

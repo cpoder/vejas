@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,7 +20,7 @@ use serde_json::Value;
 use vejas_connector::clock::iso8601_utc;
 use vejas_connector::settings::{setting, Kind, Setting};
 
-use super::{body, sftp, Config};
+use super::{body, sftp, Config, Ctx};
 use crate::vjs::charsets::{decode, encode, Charset};
 
 pub(super) const URL: Setting = Setting {
@@ -186,11 +186,11 @@ pub(super) trait Folder: Send + Sync {
         Ok(false)
     }
     /// A new file of it with `bytes`, on the disk when this returns. The name
-    /// is one of ours: what a stop left under it is removed.
+    /// is one of ours, that none had before ([`once`]).
     fn write_own(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()>;
     /// Give a file another name. What had that name is replaced.
     fn rename(&self, from: At, to: At) -> io::Result<()>;
-    /// The same, then look at what has that name.
+    /// Give a file a name that nothing has, then look at what has it.
     fn rename_and_look(&self, from: At, to: At) -> io::Result<Option<Seen>> {
         self.rename(from, to)?;
         self.look(to)
@@ -339,8 +339,6 @@ impl Folder for Local {
 
     fn write_own(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
         let path = self.path(At::top(name))?;
-        // when it is there and stays, the next line says so
-        let _ = fs::remove_file(&path);
         let mut file = fs::OpenOptions::new().write(true).create_new(true).custom_flags(libc::O_NOFOLLOW).open(&path)?;
         let written = file.write_all(bytes).and_then(|()| file.sync_all());
         if written.is_err() {
@@ -415,6 +413,28 @@ fn other_file_system(folder: &Path, inner: &fs::Metadata) -> io::Result<bool> {
 /// themselves. None is ever taken.
 pub(super) const OWN: &str = ".vejas-";
 
+/// The most bytes of a name.
+pub(super) const NAME_MAX: usize = 255;
+
+/// What the names begin with that one unit gives: other units may use the
+/// folder, and other runtimes.
+pub(super) fn own(ctx: &Ctx) -> String {
+    format!("{OWN}{}-", &digest(format!("{}\0{}", ctx.subj_root, ctx.place).as_bytes())[..8])
+}
+
+/// A number for a name that no name had before, in this process or in one that
+/// ran before it: the microseconds since 1970, or the one after the last.
+///
+/// A server may do what a session asked of it long after that session was given
+/// up. With a name that is used once, such a request meets nothing that
+/// another one put there.
+pub(super) fn once() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_micros() as u64);
+    let next = |last: u64| now.max(last + 1);
+    LAST.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| Some(next(last))).map_or(now, next)
+}
+
 /// The first 32 hex digits of the sha256 of `bytes`.
 pub(super) fn digest(bytes: &[u8]) -> String {
     let hash = ring::digest::digest(&ring::digest::SHA256, bytes);
@@ -423,8 +443,7 @@ pub(super) fn digest(bytes: &[u8]) -> String {
 
 /// Whether a file can be made in the folder, by making one and removing it.
 pub(super) fn writable(folder: &dyn Folder) -> Result<(), String> {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let name = OsString::from(format!("{OWN}{}-{nanos}", std::process::id()));
+    let name = OsString::from(format!("{OWN}{}-{:x}", std::process::id(), once()));
     folder
         .write_own(&name, b"")
         .and_then(|()| folder.remove(At::top(&name)))
@@ -537,6 +556,9 @@ pub(super) mod tests {
         OpenSsh,
         /// Through a server that does the least that the protocol asks.
         Other,
+        /// Through one that copies a file to rename it, which has another time
+        /// then. Few tests are played on it.
+        Copies,
     }
 
     impl Kind {
@@ -545,6 +567,7 @@ pub(super) mod tests {
                 Kind::Here => "file",
                 Kind::OpenSsh => "sftp-server",
                 Kind::Other => "other-server",
+                Kind::Copies => "copying-server",
             };
             format!("{scheme}://{path}")
         }
@@ -830,8 +853,8 @@ pub(super) mod tests {
             let read = folder.read(OsStr::new("link"), &seen);
             assert!(!matches!(read, Ok(Some(_))), "{read:?}");
         }
-        folder.write_own(OsStr::new("link"), b"x").unwrap();
-        assert_eq!(folder.look(At::top("link")).unwrap().unwrap().entry, Entry::File);
+        assert!(folder.write_own(OsStr::new("link"), b"x").is_err() && folder.write_own(OsStr::new("a"), b"x").is_err());
+        assert_eq!((temp.read("in/a").unwrap(), folder.look(At::top("link")).unwrap().unwrap().entry), (b"a".to_vec(), Entry::Other));
         let done = At(Some(OsStr::new("done")), OsStr::new("a"));
         assert!(folder.make_folder(OsStr::new("done")).is_err());
         assert!(folder.rename(At::top("a"), done).is_err());

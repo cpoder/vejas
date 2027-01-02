@@ -77,6 +77,12 @@ pub(in crate::connectors) trait Login: Send {
     fn why(&self, said: &[u8]) -> String {
         wire::shown_end(said)
     }
+
+    /// Whether what it said so far is that there will be none, though it goes
+    /// on.
+    fn is_refused(&self, _said: &[u8]) -> bool {
+        false
+    }
 }
 
 impl Login for () {}
@@ -116,6 +122,8 @@ pub(super) struct Session {
     pub home: Option<OsString>,
     pub posix_rename: bool,
     pub fsync: bool,
+    /// It says how much room its disk has.
+    pub statvfs: bool,
     /// The most bytes of one read, and of one write.
     pub read_most: u32,
     pub write_most: usize,
@@ -147,6 +155,7 @@ impl Session {
             home: None,
             posix_rename: false,
             fsync: false,
+            statvfs: false,
             read_most: PART,
             write_most: PART as usize,
         };
@@ -160,9 +169,10 @@ impl Session {
             let why = format!("the server speaks version {version} of SFTP, and version {} is what is asked of it", wire::VERSION);
             return Err(session.end(lost(why)));
         }
-        let has = |name: &str| extensions.iter().any(|(extension, version)| extension == name && version == "1");
-        (session.posix_rename, session.fsync) = (has(wire::POSIX_RENAME), has(wire::FSYNC));
-        let limits = has(wire::LIMITS).then(|| session.ask(Ask::Limits)).transpose()?;
+        let has = |name: &str, known: &str| extensions.iter().any(|(extension, version)| extension == name && version == known);
+        (session.posix_rename, session.fsync) = (has(wire::POSIX_RENAME, "1"), has(wire::FSYNC, "1"));
+        session.statvfs = has(wire::STATVFS, "2");
+        let limits = has(wire::LIMITS, "1").then(|| session.ask(Ask::Limits)).transpose()?;
         let home = home.then(|| session.ask(Ask::Realpath(b"."))).transpose()?;
         if let Some(id) = limits {
             session.limits(id)?;
@@ -186,6 +196,20 @@ impl Session {
         let within = |most: u64| if most == 0 { PART } else { most.clamp(64, u64::from(PART)) as u32 };
         (self.read_most, self.write_most) = (within(read), within(write) as usize);
         Ok(())
+    }
+
+    /// The bytes that the disk of a path takes yet. None: the server does not
+    /// say.
+    pub(super) fn room(&mut self, path: &[u8]) -> io::Result<Option<u64>> {
+        if !self.statvfs {
+            return Ok(None);
+        }
+        let id = self.ask(Ask::Room(path))?;
+        match self.answer(id)? {
+            Answer::Reply(reply) => Ok(wire::room(&reply)),
+            Answer::Status(_) => Ok(None),
+            other => Err(self.odd(&other)),
+        }
     }
 
     /// The end of the session, and why.
@@ -357,6 +381,10 @@ impl Session {
                 return Ok(packet);
             }
             self.hear(until, false)?;
+            if let Some(login) = self.login.as_ref().filter(|login| login.is_refused(&self.said)) {
+                let why = login.why(&self.said);
+                return Err(self.end(lost(why)));
+            }
         }
     }
 

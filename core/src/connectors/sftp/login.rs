@@ -379,7 +379,7 @@ impl Login for Held {
         if text.contains("Host key verification failed") {
             return another_key(&text).unwrap_or(words);
         }
-        if !text.contains(": Permission denied (") {
+        if !text.contains(": Permission denied (") && !text.contains(AGAIN) {
             return words;
         }
         // the password or the key may have been changed where it is kept
@@ -388,6 +388,11 @@ impl Login for Held {
         let asked = self.passphrase.as_ref().is_some_and(|mut pipe| matches!(pipe.read(&mut [0]), Ok(0)));
         let too = if asked { " Check KEY_PASSWORD too: it was asked for, and ssh does not say when it opens no key" } else { "" };
         format!("the server refuses the login: {words}{too}")
+    }
+
+    fn is_refused(&self, said: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(said);
+        text.split_once(AGAIN).is_some_and(|(_, asks)| asks.contains('\n'))
     }
 }
 
@@ -461,18 +466,36 @@ const ASKED: &str = "VEJAS_ASKPASS";
 /// place since, which answers `ssh` as this one does.
 pub(crate) static OURS: LazyLock<Option<PathBuf>> = LazyLock::new(|| std::env::current_exe().ok());
 
+/// What this program says on its errors when `ssh` asks it again: the server
+/// did not take the password, or wants more than that.
+const AGAIN: &str = "Permission denied (the password was given, and something is asked again: ";
+/// How long it waits then, for the runtime to end the login.
+const TO_BE_ENDED: Duration = Duration::from_secs(10);
+
 /// Writes the password that `ssh` asks this program for, when it does: its
 /// variable says where the password is. The exit status of the process then.
+///
+/// `ssh` takes the end of this program without an answer for an empty
+/// password, and the server counts one more that is wrong. So a second
+/// question has no end.
 pub(crate) fn answer_ssh(to: &mut impl Write) -> Option<i32> {
     let path = std::env::var_os(ASKED)?;
-    Some(if password_at(&PathBuf::from(path), to).is_ok() { 0 } else { 1 })
+    let asks = std::env::args_os().nth(1).unwrap_or_default();
+    let answered = password_at(&PathBuf::from(path), &asks.to_string_lossy(), to, &mut io::stderr());
+    if answered.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::UnexpectedEof) {
+        std::thread::sleep(TO_BE_ENDED);
+    }
+    Some(if answered.is_ok() { 0 } else { 1 })
 }
 
-pub(super) fn password_at(path: &PathBuf, to: &mut impl Write) -> io::Result<()> {
+/// Writes the password that `path` holds, which is read once. `asks` is the
+/// question, and a second one is said on the `errors`.
+pub(super) fn password_at(path: &PathBuf, asks: &str, to: &mut impl Write, errors: &mut impl Write) -> io::Result<()> {
     let mut line = Vec::new();
     File::open(path)?.take(PASSWORD_MAX as u64 + 1).read_to_end(&mut line)?;
-    // no password: an answer without one would be tried
     if line.is_empty() {
+        let asks: String = asks.trim().chars().take(200).collect();
+        errors.write_all(format!("{AGAIN}{asks:?})\n").as_bytes())?;
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     to.write_all(&line)?;

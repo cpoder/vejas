@@ -1,6 +1,6 @@
 use std::io::ErrorKind;
 
-use super::wire::{answer, greeting, limits, shown, Answer, Ask, Attributes, Status, LONGEST};
+use super::wire::{answer, greeting, limits, room, shown, Answer, Ask, Attributes, Status, LONGEST};
 
 /// A packet of hex digits, spaces left out.
 fn hex(digits: &str) -> Vec<u8> {
@@ -63,6 +63,7 @@ fn a_request_is_written_as_the_protocol_says() {
         (Ask::Mkdir(b"/a"), "0000000f 0e 00000007 00000002 2f61 00000000"),
         (Ask::Rename(b"/a", b"/b"), "00000011 12 00000007 00000002 2f61 00000002 2f62"),
         (Ask::Limits, "0000001b c8 00000007 00000012 6c696d697473406f70656e7373682e636f6d"),
+        (Ask::Room(b"/a"), "00000022 c8 00000007 00000013 73746174766673406f70656e7373682e636f6d 00000002 2f61"),
         (Ask::PosixRename(b"/a", b"/b"), "0000002d c8 00000007 00000018 706f7369782d72656e616d65406f70656e7373682e636f6d 00000002 2f61 00000002 2f62"),
     ] {
         assert_eq!(ask.packet(7), hex(packet), "{packet}");
@@ -107,6 +108,26 @@ fn a_server_says_its_version_and_its_extensions() {
     assert_eq!(limits(&[0; 23]), None);
 }
 
+/// As `statvfs` of the C library names the eleven numbers.
+#[test]
+fn a_disk_says_how_much_it_takes_yet() {
+    let said = |bavail: u64, files: u64, favail: u64| {
+        let (bsize, frsize, blocks, bfree) = (1 << 20, 4096, 1000, 900);
+        [bsize, frsize, blocks, bfree, bavail, files, 77, favail, 5, 0, 255].into_iter().fold(Said(vec![]), Said::u64).0
+    };
+    for (bavail, files, favail, room_) in [
+        (3, 100, 70, 3 * 4096),
+        (0, 100, 70, 0),
+        // no new file, and a file system that counts none
+        (3, 100, 0, 0),
+        (3, 0, 0, 3 * 4096),
+        (u64::MAX, 100, 70, u64::MAX),
+    ] {
+        assert_eq!(room(&said(bavail, files, favail)), Some(room_), "{bavail} {files} {favail}");
+    }
+    assert_eq!(room(&said(3, 100, 70)[..87]), None);
+}
+
 #[test]
 fn a_refusal_is_of_its_kind_and_in_the_servers_words() {
     for (code, said, kind, why) in [
@@ -115,7 +136,9 @@ fn a_refusal_is_of_its_kind_and_in_the_servers_words() {
         (3, "Permission denied", ErrorKind::PermissionDenied, "Permission denied"),
         (4, "Failure", ErrorKind::Other, "the server answers \"Failure\" and does not say why"),
         (4, "", ErrorKind::Other, "the server answers \"Failure\" and does not say why"),
-        (4, "quota exceeded", ErrorKind::Other, "quota exceeded"),
+        (4, "Disk quota exceeded", ErrorKind::QuotaExceeded, "Disk quota exceeded"),
+        (4, "write: No space left on device", ErrorKind::StorageFull, "write: No space left on device"),
+        (3, "No space left for guests", ErrorKind::PermissionDenied, "No space left for guests"),
         (5, "Bad message", ErrorKind::InvalidInput, "Bad message"),
         (8, "", ErrorKind::Unsupported, "Operation unsupported"),
         (1, "End of file", ErrorKind::Other, "End of file"),

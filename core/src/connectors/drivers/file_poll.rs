@@ -6,7 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -17,7 +17,8 @@ use vejas_connector::settings::{joined, needed, setting, text, whole, Kind, Sett
 use crate::bus;
 use crate::connectors::drivers::key_token;
 use crate::connectors::folder::{
-    self, because, digest, is_away, on_another_file_system, one_name, writable, At, Entry, Folder, Seen, Way, OWN,
+    self, because, digest, is_away, nothing_there, on_another_file_system, once, one_name, writable, At, Entry, Folder, Seen, Way,
+    NAME_MAX, OWN,
 };
 use crate::connectors::schedule::{publish_waiting, First, Schedule, Through};
 use crate::connectors::{sftp, Config, Ctx, Driver};
@@ -29,6 +30,10 @@ const SETTLE_SECS: u64 = 10;
 /// A file is said to wait once it has for this long and for this many turns.
 const WAITS: Duration = Duration::from_secs(600);
 const WAITS_TURNS: u32 = 3;
+/// How many turns end on one file before the others go first.
+const ENDED_TURNS: u32 = 3;
+/// What ends the name of a file that only says how the folder renames one.
+const TRY: &str = ".try";
 
 pub(super) struct FilePoll;
 static FILE_POLL: LazyLock<Vec<Setting>> = LazyLock::new(|| {
@@ -131,6 +136,91 @@ fn folders(after: &str, failed: &str) -> Result<(Option<String>, String), String
     Ok((after, inner("FAILED", failed)?))
 }
 
+/// What a file is in its take.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum What {
+    File,
+    Ready,
+}
+
+impl What {
+    /// What a name of the connector's own says of it.
+    fn word(self) -> &'static str {
+        match self {
+            What::File => "gone",
+            What::Ready => "ready",
+        }
+    }
+}
+
+/// The most bytes of a name of ours: an encrypted folder takes no longer one.
+const ASIDE_MAX: usize = 143;
+
+/// A name for a file while it is put away: what `own` begins, a number that is
+/// used once, what it is, and the name that it has. That one is cut, and a `~`
+/// says so, when the whole is too long.
+fn aside(own: &str, what: What, name: &OsStr) -> OsString {
+    let begins = |cut: &str| format!("{own}{:x}.{}{cut}.", once(), what.word()).into_bytes();
+    let (mut aside, name) = (begins(""), name.as_bytes());
+    if aside.len() + name.len() > ASIDE_MAX {
+        aside = begins("~");
+    }
+    aside.extend(cut(name, ASIDE_MAX - aside.len()));
+    OsString::from_vec(aside)
+}
+
+/// What [`aside`] made a name of: what stands under it, the name that it had,
+/// and whether that is the whole of it.
+fn was(aside: &OsStr) -> Option<(What, &OsStr, bool)> {
+    // it begins with a dot
+    let mut parts = aside.as_bytes().splitn(4, |byte| *byte == b'.').skip(2);
+    let (word, name) = (parts.next()?, parts.next()?);
+    let (word, whole) = word.strip_suffix(b"~").map_or((word, true), |word| (word, false));
+    let what = [What::File, What::Ready].into_iter().find(|what| what.word().as_bytes() == word)?;
+    Some((what, OsStr::from_bytes(name), whole))
+}
+
+/// The first bytes of a name, `most` of them at most and no part of a
+/// character.
+fn cut(name: &[u8], most: usize) -> &[u8] {
+    let Some(next) = name.get(most) else { return name };
+    // the first byte of a character is one of the four before the next one
+    let begins = |at: &usize| name[*at] & 0xC0 != 0x80;
+    let inside = next & 0xC0 == 0x80;
+    let kept = if inside { (most.saturating_sub(3)..most).rev().find(begins).unwrap_or(most) } else { most };
+    &name[..kept]
+}
+
+/// A file of a take, to be set aside.
+struct Aside<'a> {
+    file: &'a Listed,
+    what: What,
+    /// The digest of what was read of it, when it was.
+    read: Option<&'a str>,
+    /// A stop or a failure came since it was listed.
+    again: bool,
+}
+
+impl Aside<'_> {
+    /// Whether this name is one that [`aside`] gives it.
+    fn is_named(&self, aside: &OsStr) -> bool {
+        was(aside).is_some_and(|(what, name, whole)| {
+            what == self.what && if whole { name == self.file.name } else { self.file.name.as_bytes().starts_with(name.as_bytes()) }
+        })
+    }
+}
+
+/// What a turn finds in the folder.
+#[derive(Default)]
+struct Listing {
+    /// The files that are whole.
+    whole: Vec<Found>,
+    /// Those that wait, and why.
+    waiting: Vec<(OsString, Why)>,
+    /// What stands under names of the unit's own.
+    strays: Vec<OsString>,
+}
+
 /// Why a turn leaves a file that the pattern takes where it is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Why {
@@ -149,6 +239,11 @@ struct Settings {
     folder: Box<dyn Folder>,
     /// The folder's path, as it is said and kept.
     path: String,
+    /// What the names begin with that the unit gives.
+    own: String,
+    /// Whether the folder gives a file another time as it is renamed, once it
+    /// was asked.
+    renews: OnceLock<bool>,
     way: Way,
     pattern: String,
     ready: Option<Ready>,
@@ -159,7 +254,7 @@ struct Settings {
 }
 
 impl Settings {
-    fn of(config: &Config, running: &Arc<AtomicBool>) -> Result<Settings, String> {
+    fn of(config: &Config, running: &Arc<AtomicBool>, own: String) -> Result<Settings, String> {
         let (folder, path) = folder::of(config, running)?;
         let (after, failed) = folders(&config.need("AFTER")?, &config.need("FAILED")?)?;
         let ready = config.str("READY").filter(|ready| !ready.is_empty()).map(|ready| Ready::of(&ready)).transpose()?;
@@ -174,6 +269,8 @@ impl Settings {
         Ok(Settings {
             folder,
             path,
+            own,
+            renews: OnceLock::new(),
             way: Way::of(config)?,
             pattern,
             ready,
@@ -209,15 +306,22 @@ impl Settings {
         matches(&self.pattern, name) && !self.is_ready(name) && !name.starts_with(OWN)
     }
 
+    /// Whether the unit gave this name.
+    fn is_own(&self, name: &OsStr) -> bool {
+        name.as_bytes().starts_with(self.own.as_bytes())
+    }
+
     /// The regular files the pattern takes, each with its ready file, the
-    /// oldest written first, then by name.
-    fn files(&self) -> Result<Vec<Found>, String> {
+    /// oldest written first, then by name. Beside them, what has names of the
+    /// unit's own.
+    fn listed(&self) -> Result<(Vec<Found>, Vec<OsString>), String> {
         let wanted = |name: &OsStr| {
-            let name = name.to_string_lossy();
-            self.takes(&name) || self.is_ready(&name)
+            let said = name.to_string_lossy();
+            self.takes(&said) || self.is_ready(&said) || self.is_own(name)
         };
         let listed = self.folder.list(&wanted).map_err(|e| self.unread(e).to_string())?;
         let listed: HashMap<OsString, Seen> = listed.into_iter().filter(|(_, seen)| seen.entry == Entry::File).collect();
+        let strays = listed.keys().filter(|name| self.is_own(name)).cloned().collect();
         let file = |name: OsString| listed.get(&name).map(|seen| Listed { name, seen: *seen });
         let mut files: Vec<Found> = listed
             .keys()
@@ -228,14 +332,14 @@ impl Settings {
             })
             .collect();
         files.sort_by(|a, b| (a.file.seen.modified, &a.file.name).cmp(&(b.file.seen.modified, &b.file.name)));
-        Ok(files)
+        Ok((files, strays))
     }
 
-    /// The files that are whole: those with a ready file, or those that did
-    /// not change for `SETTLE_SECS`, which `wait` lets pass (false: the unit
-    /// is to stop). Beside them, the files that wait, and why.
-    fn whole_files(&self, wait: impl FnOnce(Duration) -> bool) -> Result<(Vec<Found>, Vec<(OsString, Why)>), String> {
-        let mut files = self.files()?;
+    /// What there is for a turn. Whole are the files with a ready file, or
+    /// those that did not change for `SETTLE_SECS`, which `wait` lets pass
+    /// (false: the unit is to stop).
+    fn whole_files(&self, wait: impl FnOnce(Duration) -> bool) -> Result<Listing, String> {
+        let (mut files, mut strays) = self.listed()?;
         let mut waiting = Vec::new();
         let mut keep = |files: &mut Vec<Found>, why: Why, whole: &dyn Fn(&Found) -> bool| {
             files.retain(|found| {
@@ -250,13 +354,13 @@ impl Settings {
             keep(&mut files, Why::NoReady, &|found| found.ready.is_some());
         } else if !self.settle.is_zero() && !files.is_empty() {
             if !wait(self.settle) {
-                return Ok(Default::default());
+                return Ok(Listing::default());
             }
             let before: HashMap<OsString, Seen> = files.into_iter().map(|Found { file, .. }| (file.name, file.seen)).collect();
-            files = self.files()?;
+            (files, strays) = self.listed()?;
             keep(&mut files, Why::Changes, &|Found { file, .. }| before.get(&file.name).is_some_and(|seen| seen.same(&file.seen)));
         }
-        Ok((files, waiting))
+        Ok(Listing { whole: files, waiting, strays })
     }
 
     /// Count a turn for the files that wait, `waits` being what was counted
@@ -323,76 +427,159 @@ impl Settings {
 
     /// Put away the file of a take, its ready file first. What has one of the
     /// two names and is not what was listed is for a later turn: it came
-    /// since. Done again after a stop, it ends what was begun (`again`).
+    /// since. Done again after a stop or a failure, it ends what was begun
+    /// (`again`).
     fn put_away(&self, take: &Take, again: bool, say: &dyn Fn(String)) -> Result<(), String> {
         let Take { found: Found { file, ready }, why, read } = take;
         if let Some(ready) = ready {
-            let own = file.aside("ready");
-            let removed = match self.set_aside(ready, &own, |_| Ok(!again)) {
-                Ok(false) => Ok(()),
-                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
+            let ready = Aside { file: ready, what: What::Ready, read: None, again };
+            let removed = self.set_aside(&ready).and_then(|aside| match aside {
                 // the one that was listed, or one that a newer one followed
-                _ => self.folder.remove(At::top(&own)),
-            };
+                Some((aside, _)) => self.folder.remove(At::top(&aside)),
+                None => Ok(()),
+            });
             removed.map_err(|e| format!("its ready file cannot be removed: {e}"))?;
         }
-        let own = file.aside("gone");
-        // whether a file holds what was read of this one
-        let holds = |now: Listed| match read {
-            Some(read) => Ok(self.read(&now)?.is_some_and(|bytes| digest(&bytes) == *read)),
-            None => Ok(false),
-        };
-        let into = match self.set_aside(file, &own, holds) {
-            Ok(true) => self.goes_to(why.as_deref()),
-            Ok(false) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+        let its = Aside { file, what: What::File, read: read.as_deref(), again };
+        let (aside, into) = match self.set_aside(&its) {
+            Ok(Some((aside, true))) => (aside, self.goes_to(why.as_deref())),
+            Ok(Some((aside, false))) => {
                 say(format!(
                     "{:?} was written again while it was put away, and then once more: the first of these two goes to {:?}",
                     file.name, self.failed
                 ));
-                Some(self.failed.as_str())
+                (aside, Some(self.failed.as_str()))
             }
+            Ok(None) => return Ok(()),
             Err(e) => return Err(format!("it cannot be put away: {e}")),
         };
         let put = match into {
-            Some(into) => self.move_into(&own, &file.name, into),
-            None => self.folder.remove(At::top(&own)).map_err(|e| format!("it cannot be removed: {e}")),
+            Some(into) => self.move_into(&aside, &file.name, into),
+            None => self.folder.remove(At::top(&aside)).map_err(|e| format!("it cannot be removed: {e}")),
         };
-        put.map_err(|why| format!("{why}; it is {own:?} until then"))
+        put.map_err(|why| format!("{why}; it is {aside:?} until then"))
     }
 
-    /// Take the name from a file that was listed: it stands under `aside`
-    /// then. False: it is in the folder no more. What took its place before
-    /// the rename has its name back, and when that is taken again the error is
-    /// `AlreadyExists`. `is_it` is asked of a file where what the folder says
-    /// of it leaves a doubt.
-    fn set_aside(&self, file: &Listed, aside: &OsStr, is_it: impl Fn(Listed) -> io::Result<bool>) -> io::Result<bool> {
-        type Compared = fn(&Seen, &Seen) -> bool;
-        let ours = |name: &OsStr, seen: Option<Seen>, sure: Compared, may_be: Compared| -> io::Result<bool> {
-            Ok(match seen {
-                Some(seen) if sure(&seen, &file.seen) => true,
-                Some(seen) if may_be(&seen, &file.seen) => is_it(Listed { name: name.into(), seen })?,
-                _ => false,
-            })
-        };
-        let (name, own) = (At::top(&file.name), At::top(aside));
-        // a stop may have left one there
-        let [mut set_aside, there] = self.folder.looks([own, name])?;
-        if set_aside.is_none() {
+    /// Take the name from a file that was listed: the name under which it
+    /// stands then, and true. None: it is in the folder no more. What took its
+    /// place before the rename has its name back; when that is taken again,
+    /// it is what the first name says, and false.
+    ///
+    /// Each try gives a name that none gave before it. A server may do what a
+    /// session asked of it long after that session was given up: its rename
+    /// takes whatever has the file's name by then, and not to where this one
+    /// puts the file.
+    fn set_aside(&self, it: &Aside) -> io::Result<Option<(OsString, bool)>> {
+        let (name, file) = (At::top(&it.file.name), &it.file.seen);
+        let there = match self.folder.look(name)? {
+            Some(seen) if seen.untouched(file) => true,
             // with another last change it has other rights, or it was written
-            // again in place and given its time back
-            if !ours(&file.name, there, Seen::untouched, Seen::same)? {
-                // a folder that is away has no file, and says nothing of it
-                return self.folder.list(&|_| false).map(|_| false);
+            // again in place and given its time back; after a stop, somebody
+            // may have put it back
+            Some(seen) if seen.same(file) && !it.again => self.holds(name.1, &seen, it.read)?,
+            _ => false,
+        };
+        if there {
+            let aside = aside(&self.own, it.what, name.1);
+            match nothing_there(self.folder.rename_and_look(name, At::top(&aside)))?.flatten() {
+                Some(seen) if seen.same(file) || self.is_it(it, &aside, &seen)? => return Ok(Some((aside, true))),
+                Some(_) => {
+                    return match self.folder.rename_new(At::top(&aside), name) {
+                        Ok(()) => Ok(None),
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Some((aside, false))),
+                        Err(e) => Err(e),
+                    }
+                }
+                None => {}
             }
-            set_aside = self.folder.rename_and_look(name, own)?;
         }
-        // the rename is a change, and where a file is numbered by its name it
-        // gives another number
-        if ours(aside, set_aside, Seen::same, Seen::alike)? {
-            return Ok(true);
+        // an earlier request may have set it aside, and only now: its names are
+        // listed after the look. And a folder that is away has no file, and
+        // says nothing of it
+        for (aside, seen) in self.folder.list(&|name| self.is_own(name) && it.is_named(name))? {
+            if self.is_it(it, &aside, &seen)? {
+                return Ok(Some((aside, true)));
+            }
         }
-        self.folder.rename_new(own, name).map(|()| false)
+        Ok(None)
+    }
+
+    /// Whether `it` is what stands `aside`, by what was read of it: a rename
+    /// gives another number where a file is numbered by its name, and another
+    /// time where it is copied.
+    fn is_it(&self, it: &Aside, aside: &OsStr, seen: &Seen) -> io::Result<bool> {
+        let file = &it.file.seen;
+        Ok((seen.entry, seen.size) == (file.entry, file.size)
+            && self.holds(aside, seen, it.read)?
+            && (seen.alike(file) || self.renews()?))
+    }
+
+    /// Whether a file holds what was `read`. Of one that was not read, as it is
+    /// too large, its size says all that matters.
+    fn holds(&self, name: &OsStr, seen: &Seen, read: Option<&str>) -> io::Result<bool> {
+        let Some(read) = read else { return Ok(true) };
+        Ok(self.folder.read(name, seen)?.is_some_and(|bytes| digest(&bytes) == read))
+    }
+
+    /// Whether the folder gives a file another time as it is renamed, as a
+    /// server does that copies it. It is asked once, with a file of ours; one
+    /// that takes none is not known to.
+    fn renews(&self) -> io::Result<bool> {
+        if let Some(renews) = self.renews.get() {
+            return Ok(*renews);
+        }
+        let [one, other] = [(); 2].map(|()| OsString::from(format!("{}{:x}{TRY}", self.own, once())));
+        match self.folder.write_own(&one, b"vejas") {
+            Err(e) if !is_away(&e) => return Ok(false),
+            written => written?,
+        }
+        let before = self.folder.look(At::top(&one))?;
+        // a server says whole seconds
+        let fine = before.is_some_and(|seen| seen.changed != 0);
+        std::thread::sleep(Duration::from_millis(if fine { 50 } else { 1100 }));
+        let after = self.folder.rename_and_look(At::top(&one), At::top(&other))?;
+        self.folder.remove(At::top(&other))?;
+        let renews = matches!((before, after), (Some(before), Some(after)) if before.modified != after.modified);
+        Ok(*self.renews.get_or_init(|| renews))
+    }
+
+    /// Give their names back to the files that stand under names of the unit
+    /// while none is being put away: a request of a session that was given up
+    /// came late, and took what had the name by then. `say` has what a person
+    /// is to know, and `log` what is over.
+    fn give_back(&self, strays: &[OsString], say: &dyn Fn(String), log: &dyn Fn(String)) -> io::Result<()> {
+        const LEFT: &str = "was set aside and left there, as when a server does late what a lost session asked";
+        for aside in strays {
+            let own = At::top(aside);
+            let failed = |name: &OsStr| self.move_into(aside, name, &self.failed).map_err(io::Error::other);
+            let done = match was(aside) {
+                None if aside.as_bytes().ends_with(TRY.as_bytes()) => self.folder.remove(own),
+                None => continue,
+                Some((_, name, false)) => {
+                    say(format!("a file whose name begins with {name:?} {LEFT}, and the rest of its name is not known: it goes to {:?}", self.failed));
+                    failed(name)
+                }
+                Some((what, name, true)) => match self.folder.rename_new(own, At::top(name)) {
+                    Ok(()) => {
+                        log(format!("{name:?} {LEFT}: it has its name back"));
+                        Ok(())
+                    }
+                    Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
+                    // the newer one speaks for what has the file's name
+                    Err(_) if what == What::Ready => self.folder.remove(own),
+                    Err(_) => {
+                        say(format!("{name:?} {LEFT}, and was written again since: the first of the two goes to {:?}", self.failed));
+                        failed(name)
+                    }
+                },
+            };
+            match done {
+                Err(e) if is_away(&e) => return Err(e),
+                Err(e) if e.kind() != io::ErrorKind::NotFound => say(format!("{aside:?} {LEFT}, and cannot have its name back: {e}")),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// Move `own` into a folder of this one, under `name`, or, when that is
@@ -428,15 +615,9 @@ impl Settings {
 /// `<name>.<time>`, the name cut when the two pass what a name may be.
 fn stamped(name: &OsStr, time: u128) -> OsString {
     let time = format!(".{time}");
-    let mut bytes = name.as_bytes().to_vec();
-    let mut kept = bytes.len().min(255 - time.len());
-    // not inside a character
-    while kept > 0 && kept < bytes.len() && bytes[kept] & 0xC0 == 0x80 {
-        kept -= 1;
-    }
-    bytes.truncate(kept);
-    bytes.extend(time.into_bytes());
-    OsString::from_vec(bytes)
+    let mut stamped = cut(name.as_bytes(), NAME_MAX - time.len()).to_vec();
+    stamped.extend(time.into_bytes());
+    OsString::from_vec(stamped)
 }
 
 /// A regular file, as a listing of its folder said it.
@@ -454,11 +635,6 @@ impl Listed {
         let mut said = self.name.as_bytes().to_vec();
         said.extend(format!("\0{modified}\0{size}\0{changed}").into_bytes());
         digest(&said)
-    }
-
-    /// The name it has, or its ready file, once it is set aside.
-    fn aside(&self, what: &str) -> OsString {
-        format!("{OWN}{}.{what}", &self.digest()[..16]).into()
     }
 
     /// The id of its message, whose content has the digest `read`. Where
@@ -500,8 +676,7 @@ struct Found {
 struct Take {
     found: Found,
     why: Option<String>,
-    /// The digest of what was read of it. None: it was not read, or a stop
-    /// came since.
+    /// The digest of what was read of it, when it was.
     read: Option<String>,
 }
 
@@ -535,6 +710,8 @@ struct Poll<'a> {
     waiting: Vec<(OsString, Why)>,
     /// What was counted of them, which a restart begins anew.
     waits: HashMap<OsString, Wait>,
+    /// How many turns ended on a file, as the folder was away by then.
+    ended: HashMap<OsString, u32>,
 }
 
 impl<'a> Poll<'a> {
@@ -542,18 +719,23 @@ impl<'a> Poll<'a> {
         Ok(Poll {
             ctx,
             js: ctx.jetstream()?,
-            settings: Settings::of(&ctx.config, &ctx.running)?,
+            settings: Settings::of(&ctx.config, &ctx.running, folder::own(ctx))?,
             subject: ctx.subject(&ctx.config.need("SUBJECT")?)?,
             kept: None,
             key: format!("file.{}", key_token(&ctx.place)),
             over: false,
             waiting: Vec::new(),
             waits: HashMap::new(),
+            ended: HashMap::new(),
         })
     }
 
+    fn log(&self, line: String) {
+        eprintln!("[{}] {line}", self.ctx.name);
+    }
+
     fn failed(&self, why: String) {
-        eprintln!("[{}] {why}", self.ctx.name);
+        self.log(why.clone());
         self.ctx.failed(&self.subject, why);
     }
 
@@ -606,6 +788,7 @@ impl<'a> Poll<'a> {
         record["folder"] = self.settings.path.as_str().into();
         record["ready"] = take.found.ready.as_ref().map(Listed::kept).into();
         record["why"] = take.why.as_deref().into();
+        record["read"] = take.read.as_deref().into();
         let (key, record) = (self.key.clone(), record.to_string());
         self.over = false;
         let (mut pause, mut waits) = (Duration::from_millis(500), false);
@@ -648,16 +831,20 @@ impl<'a> Poll<'a> {
         if !self.settings.folder.is_at(former).map_err(|e| self.settings.unread(e).to_string())? {
             self.failed(format!(
                 "{name:?} of the folder {former:?} was taken, and whether it was put away is not known: the unit reads {} now. \
-                 If it was not, it is {:?} in the former folder, or still {name:?}",
+                 If it was not, it is still {name:?} in the former folder, or has a name there that begins with {:?}",
                 self.settings.path,
-                file.aside("gone"),
+                self.settings.own,
                 name = file.name
             ));
             self.over = true;
             return Ok(());
         }
         let found = Found { file, ready: Listed::of(&record["ready"]) };
-        self.put_away(&Take { found, why: record["why"].as_str().map(String::from), read: None }, true)
+        let text = |field: &str| record[field].as_str().map(String::from);
+        let take = Take { found, why: text("why"), read: text("read") };
+        self.put_away(&take, true)?;
+        self.log(format!("{:?} was taken before, and is put away now", take.found.file.name));
+        Ok(())
     }
 
     /// Take one file. An error ends the turn; Ok(false) when the unit is to
@@ -684,7 +871,12 @@ impl<'a> Poll<'a> {
             }
             Ok(Taken::Stopped) => return Ok(false),
             // the others would say the same, each in its turn
-            Err(e) if is_away(&e) => return Err(format!("{name:?}: {e}")),
+            Err(e) if is_away(&e) => {
+                let turns = self.ended.entry(name.clone()).or_default();
+                *turns = turns.saturating_add(1);
+                let last = if *turns < ENDED_TURNS { "" } else { ". Several turns ended on this file: the others go first until it is taken" };
+                return Err(format!("{name:?}: {e}{last}"));
+            }
             Err(e) => {
                 // this one alone: the others may be taken
                 self.failed(format!("{name:?}: {e}"));
@@ -697,6 +889,24 @@ impl<'a> Poll<'a> {
         }
         self.put_away(&take, false)?;
         Ok(true)
+    }
+
+    /// Look at the folder once before the turns: an error is one of the
+    /// manifest. A folder that is away may come back: its turns say so, and
+    /// the first one waits for `pause`, as a server may count the logins that
+    /// it refuses. False when the unit is to stop.
+    fn starts(&self, pause: Duration) -> Result<bool, String> {
+        match self.settings.cannot_move() {
+            Ok(()) => {
+                self.settings.folder.rest();
+                Ok(true)
+            }
+            Err(e) if is_away(&e) => {
+                self.failed(e.to_string());
+                Ok(self.ctx.pause(pause))
+            }
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     /// One turn. False when the unit is to stop.
@@ -726,8 +936,11 @@ impl<'a> Poll<'a> {
         self.settings.cannot_move().map_err(|e| e.to_string())?;
         self.finish()?;
         let ctx = self.ctx;
-        let (whole, waiting) = self.settings.whole_files(|settle| ctx.pause(settle))?;
+        let Listing { mut whole, waiting, strays } = self.settings.whole_files(|settle| ctx.pause(settle))?;
         self.waiting = waiting;
+        self.settings.give_back(&strays, &|why| self.failed(why), &|line| self.log(line)).map_err(|e| self.settings.unread(e).to_string())?;
+        self.ended.retain(|name, _| whole.iter().any(|found| found.file.name == *name));
+        whole.sort_by_key(|found| self.ended.get(&found.file.name).is_some_and(|turns| *turns >= ENDED_TURNS));
         for found in whole {
             if !self.ctx.alive() || !self.take(found)? {
                 return Ok(false);
@@ -756,8 +969,8 @@ impl Driver for FilePoll {
     }
     fn probe(&self, ctx: &Ctx) -> Result<String, String> {
         sftp::compared(&ctx.config)?;
-        let settings = Settings::of(&ctx.config, &ctx.running)?;
-        let files = settings.files()?;
+        let settings = Settings::of(&ctx.config, &ctx.running, folder::own(ctx))?;
+        let (files, _) = settings.listed()?;
         let first: Vec<String> = files.iter().take(3).map(|found| format!("{:?}", found.file.name)).collect();
         let mut said = format!("{} files of the folder match {:?}", files.len(), settings.pattern);
         if !first.is_empty() {
@@ -770,11 +983,9 @@ impl Driver for FilePoll {
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let interval = ctx.config.whole("INTERVAL_SECS")?;
         let mut poll = Poll::open(ctx)?;
-        match poll.settings.cannot_move() {
-            // one that is away may come back: its turns say so
-            Err(e) if !is_away(&e) => return Err(e.to_string()),
-            _ => poll.settings.folder.rest(),
-        };
+        if !poll.starts(Duration::from_secs(interval.min(60)))? {
+            return Ok(());
+        }
         let Settings { path, pattern, .. } = &poll.settings;
         eprintln!("[{}] taking {pattern:?} of {path} every {interval}s -> {}", ctx.name, poll.subject);
         let js = poll.js.clone();
@@ -815,6 +1026,8 @@ pub(super) mod tests {
         a_ready_file_that_came_since_is_that_of_the_next_file,
         a_file_that_is_another_one_is_not_touched,
         a_folder_that_is_away_says_nothing_of_its_files,
+        what_was_set_aside_late_has_its_name_back,
+        a_folder_says_once_whether_it_gives_new_times,
         the_test_says_what_the_pattern_takes_and_that_the_folder_can_be_written,
     );
     on_each_kind!(live on_kinds_with_a_bus:
@@ -827,12 +1040,31 @@ pub(super) mod tests {
         a_take_of_another_folder_is_told_once,
         a_take_is_ended_in_its_folder_however_the_url_writes_it,
         a_file_waits_in_the_folder_while_the_bus_is_away,
+        a_rename_done_late_at_any_step_loses_no_file,
+        what_a_take_did_not_read_is_not_put_away_for_it,
         a_file_that_waits_is_said_among_the_errors_of_its_unit,
         a_file_that_cannot_be_published_goes_to_failed,
     );
 
+    /// What the names begin with that the unit of these tests gives.
+    const OURS: &str = ".vejas-0123abcd-";
+
+    fn checked(folder: &Temp, more: Value) -> Result<Settings, String> {
+        Settings::of(&config("file-poll", folder, more), &runs(), OURS.into())
+    }
+
     fn settings(folder: &Temp, more: Value) -> Settings {
-        Settings::of(&config("file-poll", folder, more), &runs()).unwrap()
+        let settings = checked(folder, more).unwrap();
+        if folder.1 == Kind::Copies {
+            settings.renews.set(true).unwrap();
+        }
+        settings
+    }
+
+    impl Settings {
+        fn files(&self) -> Result<Vec<Found>, String> {
+            self.listed().map(|(files, _)| files)
+        }
     }
 
     /// A manifest's settings, read against the driver's table.
@@ -883,7 +1115,7 @@ pub(super) mod tests {
         std::os::unix::fs::symlink(outside.0.join("secret"), folder.0.join("link")).unwrap();
         assert_eq!(names(&settings(&folder, json!({})).files().unwrap()), ["b", "c", "a", "d.txt"]);
         assert_eq!(names(&settings(&folder, json!({"PATTERN": "*.txt"})).files().unwrap()), ["d.txt"]);
-        let gone = Settings::of(&config("file-poll", &folder, json!({"URL": on.url("/vejas-no-such-folder")})), &runs()).unwrap();
+        let gone = settings(&folder, json!({"URL": on.url("/vejas-no-such-folder")}));
         assert!(gone.files().map(drop).unwrap_err().contains("/vejas-no-such-folder cannot be read"));
         // the files the two drivers make for themselves are nobody's
         folder.write(".vejas-0123456789abcdef.part", "half");
@@ -893,7 +1125,7 @@ pub(super) mod tests {
     #[test]
     fn a_setting_that_takes_nothing_or_does_nothing_is_refused() {
         let folder = Temp::new();
-        let refused = |more: Value| Settings::of(&config("file-poll", &folder, more), &runs()).err().unwrap_or_default();
+        let refused = |more: Value| checked(&folder, more).err().unwrap_or_default();
         for pattern in ["", "sub/*.csv", "/"] {
             let says = format!("PATTERN is what the names of the files look like, as \"*.csv\", with no folder in it: {pattern:?} takes none");
             assert_eq!(refused(json!({"PATTERN": pattern})), says);
@@ -930,7 +1162,7 @@ pub(super) mod tests {
         folder.write("done-writing", "1");
         folder.write("still-writing", "1");
         let settle = settings(&folder, json!({"SETTLE_SECS": 5}));
-        let (files, mut waiting) = settle
+        let Listing { whole: files, mut waiting, .. } = settle
             .whole_files(|waited| {
                 assert_eq!(waited, Duration::from_secs(5));
                 let mut file = std::fs::OpenOptions::new().append(true).open(folder.0.join("still-writing")).unwrap();
@@ -944,18 +1176,18 @@ pub(super) mod tests {
         waiting.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(waiting, [("late".into(), Why::Changes), ("still-writing".into(), Why::Changes)]);
         // the time alone says that it was written to
-        let (files, _) = settle.whole_files(|_| { written_at(&folder, "done-writing", 7); true }).unwrap();
+        let files = settle.whole_files(|_| { written_at(&folder, "done-writing", 7); true }).unwrap().whole;
         assert!(!names(&files).contains(&"done-writing"), "{:?}", names(&files));
         // another file of the same size and the same time has its own wait,
         // where a file has a number
-        let (files, _) = settle.whole_files(|_| { folder.again("late", "2", false); true }).unwrap();
+        let files = settle.whole_files(|_| { folder.again("late", "2", false); true }).unwrap().whole;
         let mut whole = names(&files);
         whole.sort();
         assert_eq!(whole, if on == Kind::Here { &["done-writing", "still-writing"][..] } else { &["done-writing", "late", "still-writing"] });
-        let (files, waiting) = settle.whole_files(|_| false).unwrap();
-        assert!(files.is_empty() && waiting.is_empty());
+        let none = settle.whole_files(|_| false).unwrap();
+        assert!(none.whole.is_empty() && none.waiting.is_empty());
         let at_once = settings(&folder, json!({"SETTLE_SECS": 0}));
-        assert_eq!(at_once.whole_files(|_| panic!("no wait")).unwrap().0.len(), 3);
+        assert_eq!(at_once.whole_files(|_| panic!("no wait")).unwrap().whole.len(), 3);
     }
 
     fn a_ready_file_says_that_its_file_is_whole(on: Kind) {
@@ -965,7 +1197,7 @@ pub(super) mod tests {
         }
         let ready = settings(&folder, json!({"READY": "{name}.done", "PATTERN": "*"}));
         // a name of that form is never a file, whatever else is there
-        let (files, waiting) = ready.whole_files(|_| panic!("no wait")).unwrap();
+        let Listing { whole: files, waiting, .. } = ready.whole_files(|_| panic!("no wait")).unwrap();
         assert_eq!(names(&files), ["a"]);
         assert_eq!(waiting, [("b".into(), Why::NoReady)]);
         assert_eq!(files[0].ready.as_ref().unwrap().name, "a.done");
@@ -1076,7 +1308,7 @@ pub(super) mod tests {
             ("AFTER", "a/b"), ("AFTER", ".."), ("FAILED", "/tmp"), ("FAILED", ""),
             ("AFTER", "keep"), ("FAILED", "delete"), ("AFTER", "failed"),
         ] {
-            let why = Settings::of(&config("file-poll", &folder, json!({ setting: value })), &runs()).map(drop).unwrap_err();
+            let why = checked(&folder, json!({ setting: value })).map(drop).unwrap_err();
             assert!(why.starts_with(setting), "{why}");
         }
     }
@@ -1094,7 +1326,7 @@ pub(super) mod tests {
     fn recorded(take: &Take) -> Take {
         let read = |listed: &Listed| Listed::of(&listed.kept()).unwrap();
         let Found { file, ready } = &take.found;
-        Take { found: Found { file: read(file), ready: ready.as_ref().map(read) }, why: take.why.clone(), read: None }
+        Take { found: Found { file: read(file), ready: ready.as_ref().map(read) }, why: take.why.clone(), read: take.read.clone() }
     }
 
     /// What a partner does between two steps of a put-away, each once: before
@@ -1102,8 +1334,9 @@ pub(super) mod tests {
     type Partner = (&'static str, &'static str, fn(&Temp));
 
     /// Play one put-away of `a` with what `partner` does, stopped before its
-    /// operation number `stop`, then ended by the next turn: whether the stop
-    /// came, the partner's acts that did, and all that was said.
+    /// operation number `stop`, then ended by the next turn, which gives back
+    /// what it finds set aside: whether the stop came, the partner's acts that
+    /// did, and all that was said.
     fn played(folder: &Arc<Temp>, more: &Value, partner: &[Partner], stop: usize) -> (bool, Vec<bool>, Vec<String>) {
         let acts: Arc<Vec<(Partner, AtomicBool)>> = Arc::new(partner.iter().map(|act| (*act, AtomicBool::new(false))).collect());
         let operations = Arc::new(AtomicUsize::new(0));
@@ -1114,7 +1347,7 @@ pub(super) mod tests {
             if done.fetch_add(1, Ordering::SeqCst) >= stop {
                 return Err(io::Error::other("the unit is killed here"));
             }
-            let is_own = name.to_str().unwrap().strip_prefix(OWN).and_then(|own| own.split_once('.')).map(|(_, what)| what);
+            let is_own = was(name).map(|(what, ..)| what.word());
             for ((before, on, act), came) in theirs.iter() {
                 if *before == operation && Some(*on) == is_own.or(name.to_str()) && !came.swap(true, Ordering::SeqCst) {
                     act(&meddled);
@@ -1126,8 +1359,12 @@ pub(super) mod tests {
         let (ended, mut said) = end(&at_work, &take, false);
         let stopped = operations.load(Ordering::SeqCst) > stop;
         assert_eq!(ended.is_err(), stopped, "{ended:?}");
-        let (ended, again) = end(&settings(folder, more.clone()), &recorded(&take), true);
+        let next = settings(folder, more.clone());
+        let (ended, again) = end(&next, &recorded(&take), true);
         ended.unwrap();
+        said.extend(again);
+        let (given, again, _) = given_back(&next);
+        given.unwrap();
         said.extend(again);
         (stopped, acts.iter().map(|(_, came)| came.load(Ordering::SeqCst)).collect(), said)
     }
@@ -1136,8 +1373,10 @@ pub(super) mod tests {
     fn stopped_everywhere(on: Kind, more: Value, partner: &[Partner], check: impl Fn(&Temp, &[bool], &[String])) {
         for stop in 0.. {
             let folder = Arc::new(Temp::on(on));
-            folder.write("a", "1");
-            folder.write("a.ok", "1");
+            for name in ["a", "a.ok"] {
+                folder.write(name, "1");
+                written_at(&folder, name, 1);
+            }
             let (stopped, came, said) = played(&folder, &more, partner, stop);
             check(&folder, &came, &said);
             if !stopped {
@@ -1179,7 +1418,8 @@ pub(super) mod tests {
                 };
                 assert_eq!(folder.all(), left);
                 assert_eq!(said.is_empty(), came != [true, true], "{said:?}");
-                assert!(said.iter().all(|why| why.contains("\"a\" was written again") && why.contains("\"failed\"")), "{said:?}");
+                let told = |why: &String| ["\"a\" was ", " written again ", "the first of the", "two goes to \"failed\""].iter().all(|part| why.contains(part));
+                assert!(said.iter().all(told), "{said:?}");
             });
         }
     }
@@ -1255,8 +1495,9 @@ pub(super) mod tests {
             (RIGHTS, one(), false, "done/a=1"),
             (SAME_OVER, one(), false, "done/a=1"),
             (OTHER_OVER, one(), false, "a=2"),
-            // nothing was read of it, or a stop came since
-            (RIGHTS, None, false, "a=1"),
+            // too large to be read, its size and its time say what it is,
+            // and after a stop somebody may have put it back
+            (RIGHTS, None, false, "done/a=1"),
             (RIGHTS, None, true, "a=1"),
         ] {
             let folder = Temp::new();
@@ -1283,6 +1524,125 @@ pub(super) mod tests {
             assert_eq!((stopped, came, said), (false, vec![true], vec![]));
             assert_eq!(folder.all(), [left]);
         }
+    }
+
+    /// Some servers copy a file to rename it: what was read says which it is.
+    #[test]
+    fn a_file_that_has_a_new_time_with_its_new_name_is_put_away() {
+        a_file_is_moved_or_removed_and_takes_no_name_that_is_there(Kind::Copies);
+        a_put_away_that_is_stopped_is_ended_by_the_next_turn(Kind::Copies);
+        a_file_that_takes_the_name_while_the_former_is_put_away_stays(Kind::Copies);
+    }
+
+    fn a_folder_says_once_whether_it_gives_new_times(on: Kind) {
+        for (on, renews) in [(on, false), (Kind::Copies, true)] {
+            let folder = Temp::on(on);
+            let (mut at_work, asked) = (checked(&folder, json!({})).unwrap(), Arc::new(AtomicUsize::new(0)));
+            let count = asked.clone();
+            at_work.folder = Box::new(Meddled(folder.made(), move |_: &str, _: &OsStr| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }));
+            assert_eq!(at_work.renews().unwrap(), renews, "{on:?}");
+            let times = asked.load(Ordering::SeqCst);
+            assert_eq!(at_work.renews().unwrap(), renews, "{on:?}");
+            assert_eq!((asked.load(Ordering::SeqCst), folder.names()), (times, vec![]));
+            // one that is away is asked again, and one that takes no file is not known to
+            let refuses = |kind: io::ErrorKind| {
+                let mut at_work = checked(&folder, json!({})).unwrap();
+                at_work.folder = Box::new(Meddled(folder.made(), move |operation: &str, _: &OsStr| {
+                    if operation == "write_own" { Err(kind.into()) } else { Ok(()) }
+                }));
+                at_work.renews().map_err(|e| e.kind())
+            };
+            assert_eq!(refuses(io::ErrorKind::ConnectionAborted), Err(io::ErrorKind::ConnectionAborted));
+            assert_eq!(refuses(io::ErrorKind::PermissionDenied), Ok(false));
+        }
+    }
+
+    #[test]
+    fn a_name_aside_says_what_has_it() {
+        for name in ["a", "a.b c.gone.x", ".hidden", "ready.", "é\n"] {
+            for what in [What::File, What::Ready] {
+                let given = aside(OURS, what, OsStr::new(name));
+                assert!(given.to_str().unwrap().starts_with(OURS) && one_name(&given), "{given:?}");
+                assert_eq!(was(&given), Some((what, OsStr::new(name), true)), "{given:?}");
+                assert_ne!(given, aside(OURS, what, OsStr::new(name)), "it is given once");
+            }
+        }
+        // a name that is too long with the rest is cut, where a character ends
+        let room = ASIDE_MAX - aside(OURS, What::File, OsStr::new("")).len();
+        let most = "a".repeat(room);
+        let longest = aside(OURS, What::File, OsStr::new(&most));
+        assert_eq!((longest.len(), was(&longest)), (ASIDE_MAX, Some((What::File, OsStr::new(&most), true))));
+        let seen = Seen { entry: Entry::File, size: 1, modified: 1, changed: 0, ino: 0 };
+        for long in [format!("{most}a"), "é".repeat(127) + "a", format!("a{}", "é".repeat(127))] {
+            let given = aside(OURS, What::File, OsStr::new(&long));
+            let Some((What::File, begins, false)) = was(&given) else { panic!("{given:?}") };
+            assert!((ASIDE_MAX - 1..=ASIDE_MAX).contains(&given.len()) && long.starts_with(begins.to_str().unwrap()), "{given:?}");
+            let file = Listed { name: long.into(), seen };
+            let is = |what| Aside { file: &file, what, read: None, again: true }.is_named(&given);
+            assert!(is(What::File) && !is(What::Ready));
+        }
+        let file = Listed { name: "ab".into(), seen };
+        let is = |name: &str| Aside { file: &file, what: What::File, read: None, again: true }.is_named(&aside(OURS, What::File, OsStr::new(name)));
+        assert!(is("ab") && !is("a") && !is("abc"));
+        for other in ["", "a", ".vejas-0123abcd-5-1f.part", ".vejas-0123abcd-1f.try", ".vejas-0123abcd-1f.gone", ".vejas-0123abcd-1f.other.a"] {
+            assert_eq!(was(OsStr::new(other)), None, "{other}");
+        }
+    }
+
+    /// Give what is set aside its name back, and all that is said, then all
+    /// that is only logged.
+    fn given_back(at_work: &Settings) -> (io::Result<()>, Vec<String>, Vec<String>) {
+        let (said, logged) = (std::cell::RefCell::new(Vec::new()), std::cell::RefCell::new(Vec::new()));
+        let mut strays = at_work.listed().unwrap().1;
+        strays.sort();
+        let done = at_work.give_back(&strays, &|why| said.borrow_mut().push(why), &|line| logged.borrow_mut().push(line));
+        (done, said.into_inner(), logged.into_inner())
+    }
+
+    fn what_was_set_aside_late_has_its_name_back(on: Kind) {
+        let folder = Temp::on(on);
+        let mut at_work = settings(&folder, json!({"READY": "{name}.ok"}));
+        let long = "n".repeat(250);
+        // in this order, as each one has a later number
+        let late = [(What::File, "back"), (What::File, "taken"), (What::File, &long), (What::Ready, "back.ok"), (What::Ready, "newer.ok")];
+        for (what, name) in late {
+            folder.write(aside(OURS, what, OsStr::new(name)).to_str().unwrap(), "late");
+        }
+        for name in ["taken", "newer.ok"] {
+            folder.write(name, "since");
+        }
+        folder.write(".vejas-0123abcd-1f.try", "vejas");
+        // those of another unit, and what this one does not know
+        let theirs = [".vejas-0123abcd-1f.other", ".vejas-0123abce-1f.gone.a"];
+        for name in theirs {
+            folder.write(name, "theirs");
+        }
+        // nothing is asked of a folder that went away, and nothing said of its files
+        at_work.folder = Box::new(Meddled(folder.made(), |operation: &str, _: &OsStr| {
+            if operation == "list" { Ok(()) } else { Err(io::ErrorKind::TimedOut.into()) }
+        }));
+        let (done, said, logged) = given_back(&at_work);
+        assert_eq!((done.map_err(|e| e.kind()), said, logged), (Err(io::ErrorKind::TimedOut), vec![], vec![]));
+        at_work.folder = folder.made();
+        let (done, said, logged) = given_back(&at_work);
+        done.unwrap();
+        let left = "was set aside and left there, as when a server does late what a lost session asked";
+        assert_eq!(logged, [format!("\"back\" {left}: it has its name back"), format!("\"back.ok\" {left}: it has its name back")]);
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert_eq!(said[0], format!("\"taken\" {left}, and was written again since: the first of the two goes to \"failed\""));
+        assert!(said[1].starts_with("a file whose name begins with \"nnnn") && said[1].ends_with("its name is not known: it goes to \"failed\""), "{said:?}");
+        let mut all = folder.all();
+        let cut = all.iter().position(|name| name.starts_with("failed/nnnn")).map(|at| all.remove(at)).unwrap();
+        assert!(long.starts_with(cut["failed/".len()..].strip_suffix("=late").unwrap()), "{cut}");
+        let kept = theirs.map(|name| format!("{name}=theirs"));
+        let back = ["back=late", "back.ok=late", "failed/taken=late", "newer.ok=since", "taken=since"];
+        assert_eq!(all, [&kept[..], &back.map(String::from)[..]].concat());
+        // and that is over
+        let (done, said, logged) = given_back(&at_work);
+        assert!(done.is_ok() && said.is_empty() && logged.is_empty());
     }
 
     fn a_folder_that_is_away_says_nothing_of_its_files(on: Kind) {
@@ -1534,6 +1894,61 @@ pub(super) mod tests {
         }
     }
 
+    /// Two of them, so that neither holds the other in front.
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn files_of_which_the_server_says_nothing_let_the_others_go_first() {
+        let (server, folder) = (Server::start(), Temp::new());
+        for (at, name) in ["a", "b", "c", "d"].into_iter().enumerate() {
+            folder.write(name, name);
+            written_at(&folder, name, at as u64);
+        }
+        let (ctx, hops) = source(&server, &folder, json!({}));
+        let mut poll = Poll::open(&ctx).unwrap();
+        let silent = Arc::new(AtomicBool::new(true));
+        let is = silent.clone();
+        poll.settings.folder = Box::new(Meddled(folder.made(), move |operation: &str, name: &OsStr| {
+            if operation == "read" && (name == "a" || name == "b") && is.load(Ordering::SeqCst) { Err(io::ErrorKind::TimedOut.into()) } else { Ok(()) }
+        }));
+        for _ in 0..7 {
+            assert!(poll.turn());
+        }
+        assert_eq!(bodies(&server), ["c", "d"]);
+        let last = ". Several turns ended on this file: the others go first until it is taken";
+        let errors: Vec<(char, bool)> = hops.errors().iter().map(|why| (why.chars().nth(1).unwrap(), why.ends_with(last))).collect();
+        assert_eq!(errors, [('a', false), ('a', false), ('a', true), ('b', false), ('b', false), ('b', true), ('a', true)], "{:?}", hops.errors());
+        silent.store(false, Ordering::SeqCst);
+        assert!(poll.turn() && poll.turn());
+        assert_eq!((bodies(&server), poll.ended.len(), hops.errors().len()), (["c", "d", "a", "b"].map(Value::from).to_vec(), 0, 7));
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn the_first_turn_does_not_follow_a_refused_login_at_once() {
+        let (server, folder) = (Server::start(), Temp::new());
+        for (answers, started, said) in [
+            (Some(io::ErrorKind::NotConnected), Ok(true), 1),
+            (Some(io::ErrorKind::PermissionDenied), Err(()), 0),
+            (None, Ok(true), 0),
+        ] {
+            let (ctx, hops) = source(&server, &folder, json!({}));
+            let mut poll = Poll::open(&ctx).unwrap();
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let seen = asked.clone();
+            poll.settings.folder = Box::new(Meddled(folder.made(), move |operation: &str, _: &OsStr| {
+                seen.lock().unwrap().push(operation.to_string());
+                answers.filter(|_| operation == "apart").map_or(Ok(()), |kind| Err(kind.into()))
+            }));
+            let (pause, at) = (Duration::from_millis(600), Instant::now());
+            assert_eq!(poll.starts(pause).map_err(drop), started, "{answers:?}");
+            assert_eq!((at.elapsed() >= pause, hops.errors().len()), (said == 1, said), "{answers:?}");
+            // and the folder is let go until then
+            assert_eq!(asked.lock().unwrap().last().unwrap(), if answers.is_none() { "rest" } else { "apart" });
+            ctx.running.store(false, Ordering::SeqCst);
+            assert!(poll.starts(Duration::from_secs(60)) != Ok(true) || said == 0);
+        }
+    }
+
     /// The next start takes what it left.
     #[test]
     #[ignore = "starts a nats-server"]
@@ -1643,7 +2058,7 @@ pub(super) mod tests {
             server.stop();
             std::thread::scope(|scope| {
                 let turn = scope.spawn(|| {
-                    let found = poll.settings.whole_files(|_| true).unwrap().0.remove(0);
+                    let found = poll.settings.whole_files(|_| true).unwrap().whole.remove(0);
                     poll.take(found).unwrap()
                 });
                 std::thread::sleep(Duration::from_millis(300));
@@ -1712,7 +2127,8 @@ pub(super) mod tests {
         let mut poll = Poll::open(&ctx).unwrap();
         poll.settings.folder = no_folder_made(&former);
         assert!(poll.turn());
-        let [gone] = &former.names()[..] else { panic!("{:?}", former.names()) };
+        let own = poll.settings.own.clone();
+        assert!(former.names().len() == 1 && former.names()[0].starts_with(&own), "{:?}", former.names());
         let (ctx, hops) = source(&server, &folder, json!({}));
         let mut poll = Poll::open(&ctx).unwrap();
         assert!(poll.turn());
@@ -1721,7 +2137,7 @@ pub(super) mod tests {
         let (was, is) = (name(&former), name(&folder));
         let told = format!(
             "\"a\" of the folder \"{was}\" was taken, and whether it was put away is not known: the unit reads {is} now. \
-             If it was not, it is {gone:?} in the former folder, or still \"a\""
+             If it was not, it is still \"a\" in the former folder, or has a name there that begins with {own:?}"
         );
         assert_eq!(hops.errors(), [told]);
         assert_eq!((bodies(&server), folder.all()), (vec!["a".into(), "other".into()], vec!["done/a=other".to_string()]));
@@ -1776,6 +2192,69 @@ pub(super) mod tests {
             folder.names() == ["done"]
         }));
         assert_eq!(server.published().len(), 1);
+    }
+
+    /// The session is lost as it sets the first file aside, and the server does
+    /// what it asked only later, just before one of the operations that
+    /// follow: another file has the name by then.
+    fn a_rename_done_late_at_any_step_loses_no_file(on: Kind) {
+        let server = Server::start();
+        for late in 0.. {
+            let folder = Arc::new(Temp::on(on));
+            folder.write("a", "1");
+            written_at(&folder, "a", 1);
+            let (mut ctx, hops) = source(&server, &folder, json!({}));
+            ctx.place = format!("connector:files-{late}");
+            let before = server.published().len();
+            let mut poll = Poll::open(&ctx).unwrap();
+            let asked = aside(&poll.settings.own, What::File, OsStr::new("a"));
+            let (theirs, came) = (folder.clone(), Arc::new(AtomicBool::new(false)));
+            let (lost, next, operations, done) = (AtomicBool::new(false), AtomicBool::new(false), AtomicUsize::new(0), came.clone());
+            poll.settings.folder = Box::new(Meddled(folder.made(), move |operation: &str, _: &OsStr| {
+                if operation == "rename" && !lost.swap(true, Ordering::SeqCst) {
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                }
+                if theirs.read("done/a").is_some() && !next.swap(true, Ordering::SeqCst) {
+                    theirs.put("a", "2");
+                }
+                if next.load(Ordering::SeqCst) && operations.fetch_add(1, Ordering::SeqCst) == late {
+                    done.store(std::fs::rename(theirs.0.join("a"), theirs.0.join(&asked)).is_ok(), Ordering::SeqCst);
+                }
+                Ok(())
+            }));
+            for _ in 0..5 {
+                assert!(poll.turn());
+            }
+            assert_eq!(bodies(&server)[before..], ["1", "2"], "{late}: {:?}", hops.errors());
+            let all = folder.all();
+            assert!(all.len() == 2 && all[0] == "done/a=1" && all[1].starts_with("done/a.") && all[1].ends_with("=2"), "{late}: {all:?}");
+            // it is said that the session was lost, and nothing else
+            assert_eq!((hops.errors().len(), record(&mut poll)), (1, None), "{late}: {:?}", hops.errors());
+            if !came.load(Ordering::SeqCst) {
+                // the list, whether its owner moves it, the read, the look, the rename
+                assert_eq!(late, 5);
+                return;
+            }
+        }
+    }
+
+    /// What a take set aside may be the file that came after its own, which
+    /// has the same size and the same time.
+    fn what_a_take_did_not_read_is_not_put_away_for_it(on: Kind) {
+        let (server, folder) = (Server::start(), Temp::on(on));
+        folder.write("a", "1");
+        let (ctx, hops) = source(&server, &folder, json!({}));
+        let mut poll = Poll::open(&ctx).unwrap();
+        let (found, mut read) = (poll.settings.files().unwrap().remove(0), None);
+        assert_eq!(poll.publish(&found.file, &mut read).unwrap(), Taken::Stored);
+        assert!(poll.mark(&Take { found, why: None, read }));
+        folder.again("a", "2", false);
+        std::fs::rename(folder.0.join("a"), folder.0.join(aside(&poll.settings.own, What::File, OsStr::new("a")))).unwrap();
+        drop(poll);
+        let mut poll = Poll::open(&ctx).unwrap();
+        assert!(poll.turn() && poll.turn());
+        assert_eq!((bodies(&server), folder.all()), (vec!["1".into(), "2".into()], vec!["done/a=2".to_string()]));
+        assert_eq!(hops.errors(), Vec::<String>::new());
     }
 
     fn a_file_that_waits_is_said_among_the_errors_of_its_unit(on: Kind) {

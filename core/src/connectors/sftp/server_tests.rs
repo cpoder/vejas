@@ -10,7 +10,7 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 
@@ -62,9 +62,11 @@ pub(super) fn greeted(extensions: &'static [&'static str], mut answers: impl FnM
     served(move |kind, id, fields| if kind == 1 { Ok(version(extensions)) } else { answers(kind, id, fields) })
 }
 
-/// The first answer of a server with these extensions.
+/// The first answer of a server with these extensions, each in the version
+/// that OpenSSH has of it.
 pub(super) fn version(extensions: &[&str]) -> Vec<u8> {
-    extensions.iter().fold(Said(vec![2]).u32(3), |said, name| said.string(name).string("1")).packet()
+    let of = |name: &str| if name == "statvfs@openssh.com" { "2" } else { "1" };
+    extensions.iter().fold(Said(vec![2]).u32(3), |said, name| said.string(name).string(of(name))).packet()
 }
 
 /// The fields of a request, taken one after the other.
@@ -98,6 +100,8 @@ impl Fields<'_> {
 struct Other {
     files: Vec<Option<File>>,
     lists: Vec<Vec<String>>,
+    /// A file is written again as it is renamed.
+    copies: bool,
 }
 
 impl Other {
@@ -165,17 +169,23 @@ impl Other {
             13 => done(fs::remove_file(of.text())),
             14 => done(fs::create_dir(of.text())),
             16 => fs::canonicalize(of.text()).map(|path| Said::new(104, id).u32(1).string(path.to_str().unwrap()).string("").u32(0)),
-            18 => done(fs::rename(of.text(), of.text())),
+            18 => {
+                let (from, to) = (of.text(), of.text());
+                done(fs::rename(from, &to).and_then(|()| match File::options().write(true).open(to) {
+                    Ok(file) if self.copies => file.set_modified(SystemTime::now()),
+                    _ => Ok(()),
+                }))
+            }
             _ => Ok(Said::new(101, id).u32(8)),
         }
         .unwrap_or_else(refused)
         .packet()
     }
 
-    fn start() -> Program {
+    fn start(self) -> Program {
         let (mut requests, input) = io::pipe().unwrap();
         let (output, says) = io::pipe().unwrap();
-        std::thread::spawn(move || Other::default().serve(&mut requests, says));
+        std::thread::spawn(move || self.serve(&mut requests, says));
         Program { input: input.into(), output: output.into(), errors: None, child: None }
     }
 
@@ -200,13 +210,16 @@ impl Other {
 
 const OPENSSH: &str = "sftp-server://";
 const OTHER: &str = "other-server://";
+const COPIES: &str = "copying-server://";
 
 /// The folder of a test's URL.
 pub(in crate::connectors) fn folder(url: &str, running: &Arc<AtomicBool>) -> Option<Sftp> {
     let (server, opens): (&str, Box<Opens>) = if url.starts_with(OPENSSH) {
         (OPENSSH, Box::new(|| Ok((Program::start(&mut openssh())?, Box::new(())))))
     } else if url.starts_with(OTHER) {
-        (OTHER, Box::new(|| Ok((Other::start(), Box::new(())))))
+        (OTHER, Box::new(|| Ok((Other::default().start(), Box::new(())))))
+    } else if url.starts_with(COPIES) {
+        (COPIES, Box::new(|| Ok((Other { copies: true, ..Other::default() }.start(), Box::new(())))))
     } else {
         return None;
     };
