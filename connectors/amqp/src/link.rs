@@ -371,6 +371,35 @@ impl Broker for Link {
     fn lose(&mut self) {
         self.close(Duration::ZERO);
     }
+
+    fn there(&mut self, within: Duration, stop: &dyn Fn() -> bool) -> Result<bool, String> {
+        let Some(on) = self.publishing.take() else { return Ok(true) };
+        // `basic.qos` changes nothing for a channel that publishes, and no
+        // second channel is needed: `channel_max` may be 1. The channel goes
+        // into the thread that asks, and is dropped there if it is not given
+        // back: its drop waits for the broker.
+        let asked = bounded(within, stop, move || {
+            let answer = on.channel.qos(0, 0, false);
+            Ok((on, answer))
+        });
+        match asked {
+            Ok(Some((mut on, answer))) => {
+                if let Err(e) = answer {
+                    on.broke = Some(broke(e));
+                }
+                self.publishing = Some(on);
+                Ok(true)
+            }
+            Ok(None) => {
+                self.lose();
+                Ok(false)
+            }
+            Err(_) => {
+                self.lose();
+                Err(format!("no answer from the broker within {}s", within.as_secs()))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
