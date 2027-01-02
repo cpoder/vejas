@@ -1250,6 +1250,7 @@ impl<'a> Emitting<'a> {
     /// What the record shows of the run's emits.
     fn options(&self, ctx: &mut vjs::Ctx) -> Option<record::EmitOptions> {
         Some(record::EmitOptions {
+            unit: None,
             ids: self.ids.clone(),
             numbers: Vec::new(),
             hashes: self.hashes.take(),

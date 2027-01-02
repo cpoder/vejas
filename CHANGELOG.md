@@ -454,6 +454,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - A run of a rule whose alerts the bus did not confirm counts in
   `vejas_events_processed_total{result="error"}`, and `GET /drivers` and the
   tool `vejas_drivers` list `http-rpc`.
+- The dead letter of an alert carries the alert's id: a message that is read
+  again writes no second letter.
+- A detect rule that takes over asks again, while it runs, for the removal of
+  a former holder's consumer that got no answer.
 - A reload takes a file whose text changed, whatever its time.
 - **An `api` flow's first requests find the stream made.** In a project with
   no unit that makes it, the first request does, and those that come meanwhile

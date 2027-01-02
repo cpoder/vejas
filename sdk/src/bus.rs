@@ -4623,6 +4623,15 @@ impl JetStream {
             .map(|_| ())
     }
 
+    /// [`JetStream::delete_consumer`] of one that may be gone: ok once the
+    /// server says that it holds none of this name.
+    pub fn remove_consumer(&self, stream: &str, consumer: &str) -> Result<(), String> {
+        match self.api_coded(format!("CONSUMER.DELETE.{stream}.{consumer}"), Bytes::new()) {
+            Ok(_) | Err((Some(CONSUMER_NOT_FOUND | STREAM_NOT_FOUND), _)) => Ok(()),
+            Err((_, what)) => Err(what),
+        }
+    }
+
     /// The subjects a durable consumer takes from its stream; none means all.
     pub fn consumer_filters(&self, stream: &str, consumer: &str) -> Result<Vec<String>, String> {
         let info = self.api(format!("CONSUMER.INFO.{stream}.{consumer}"), Bytes::new())?;
