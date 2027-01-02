@@ -147,7 +147,7 @@ jobs:
           COUNT: ${{ inputs.count }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            first=$((1 + RUNNER * 3)) many=3      # the same dozen on each head
+            first=$((1 + RUNNER * 25)) many=25    # a hundred, for this head only
           else
             # the date gives the seeds, a thousand for a night: YYMMDD000 and on
             start=${FIRST:-$(date -u +%y%m%d)000}
