@@ -276,7 +276,13 @@ impl Engine {
         self.holds().went.part("seen", &[piece(key)]);
         match self.calls {
             Calls::Acts { acted: false, .. } => match self.holds().tape.pop_front() {
-                Some(Taken::Seen { held, .. }) => Ok(held),
+                Some(Taken::Seen { held: true, .. }) => Ok(true),
+                // a no is asked again: a run may have remembered the key since
+                Some(Taken::Seen { held: false, .. }) => match self.remembered(key) {
+                    Ok(false) => Ok(false),
+                    Ok(true) => Err(self.meter.end(format!("\"{key}\" was remembered since the card was made: nothing was made"))),
+                    Err(why) => Err(self.meter.end(why)),
+                },
                 _ => Err(self.meter.end(DIFFERS.to_string())),
             },
             Calls::Previews { .. } => {

@@ -27,6 +27,7 @@ on_each_kind!(live on_kinds:
     a_file_like_a_former_one_but_for_its_end_has_all_its_parts,
     a_failure_between_two_parts_leaves_the_other_files_for_later,
     a_folder_that_goes_away_between_two_parts_is_gone_on_with,
+    a_file_removed_while_its_parts_go_out_is_said_to_be_gone,
 );
 
 /// The settings of a unit that cuts into parts of `most` records.
@@ -211,7 +212,7 @@ fn a_stop_at_any_step_leaves_each_part_once(on: Kind) {
 
 fn a_file_changed_or_removed_in_the_middle_is_not_gone_on_with(on: Kind) {
     let server = Server::start();
-    let lost = |now: &str| format!("\"a\" was published up to part 1, and the file is {now} now: the rest of it is not published");
+    let lost = |now: &str| format!("\"a\" was published up to at least part 1, and the file is {now} now: the rest of it is not published");
     for (case, now) in [("removed", "gone"), ("changed", "another one")] {
         empty(&server);
         let folder = Temp::on(on);
@@ -248,7 +249,8 @@ fn a_file_changed_or_removed_in_the_middle_is_not_gone_on_with(on: Kind) {
     });
     let mut poll = open(&ctx, 4);
     assert!(poll.turn());
-    assert_eq!(hops.hops.errors(), [lost("another one")]);
+    // this turn counted the part as it published it
+    assert_eq!(hops.hops.errors(), ["\"a\" was published up to part 1, and the file is another one now: the rest of it is not published"]);
     assert_eq!((record(&mut poll), folder.names()), (None, vec!["a".to_string()]));
     assert_eq!(parts(&server), expected(9, 2)[..1]);
     assert!(poll.turn());
@@ -367,7 +369,7 @@ fn the_manifest_edited_in_the_middle(on: Kind) {
     ctx.place = "connector:elsewhere".into();
     assert!(open(&ctx, 16).turn());
     let errors = hops.errors();
-    assert!(errors.len() == 1 && errors[0].ends_with(". The bus has 1 part of it"), "{errors:?}");
+    assert!(errors.len() == 1 && errors[0].ends_with(". The bus has at least 1 part of it"), "{errors:?}");
     assert_eq!(folder.names(), ["a"]);
     // no SPLIT: the file is taken as a whole
     let folder = begun("none");
@@ -392,7 +394,7 @@ fn a_file_written_again_with_its_size_and_time_while_the_unit_is_down_is_another
     ctx.place = place.into();
     let mut poll = open(&ctx, 16);
     assert!(poll.turn());
-    assert_eq!(hops.errors(), ["\"a\" was published up to part 1, and the file is another one now: the rest of it is not published"]);
+    assert_eq!(hops.errors(), ["\"a\" was published up to at least part 1, and the file is another one now: the rest of it is not published"]);
     assert_eq!(parts(&server).iter().filter(|(.., text)| text.contains('p')).count(), 3);
     assert_eq!(done(&folder), ["a"]);
 }
@@ -440,6 +442,29 @@ fn a_failure_between_two_parts_leaves_the_other_files_for_later(on: Kind) {
     assert!(poll.turn());
     assert_eq!(parts(&server).len(), 11);
     assert_eq!(done(&folder), ["a", "b"]);
+}
+
+/// The number of parts is the one that the turn counted as it published them.
+fn a_file_removed_while_its_parts_go_out_is_said_to_be_gone(on: Kind) {
+    let server = Server::start();
+    let folder = Arc::new(Temp::on(on));
+    folder.write("a", orders(20));
+    let (mut ctx, hops) = source(&server, &folder, cut(2));
+    ctx.place = "connector:removed".into();
+    let mut poll = open(&ctx, 16);
+    let (windows, reads, file) = (orders(20).len().div_ceil(16), AtomicUsize::new(0), folder.0.join("a"));
+    poll.settings.folder = Box::new(Meddled(folder.made(), move |operation: &str, _: &OsStr| {
+        if operation == "read" && reads.fetch_add(1, Ordering::SeqCst) == windows + 4 {
+            std::fs::remove_file(&file).unwrap();
+        }
+        Ok(())
+    }));
+    assert!(poll.turn());
+    let first = parts(&server).len();
+    assert!(first > 0 && first < 10, "{first}");
+    let line = format!("\"a\" was published up to part {first}, and the file is gone now: the rest of it is not published");
+    assert_eq!(hops.errors(), [line]);
+    assert_eq!(record(&mut poll), None);
 }
 
 /// A folder that is away has no file: that says nothing of the file.

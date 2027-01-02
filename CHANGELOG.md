@@ -30,7 +30,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   or removes it; `driver "file-out"` writes a file from a message, which a
   reader of the folder never sees half written. A file that has waited ten
   minutes to be taken is said, with the reason, and so is a ready file whose
-  file is not there. While the folder takes nothing, `file-out` holds its
+  file is not there. A name that the pattern takes and is no file, as a link or
+  a folder, is said and counted by the connector's test. While the folder takes
+  nothing, `file-out` holds its
   messages. See the guide "Files in a folder". A text larger than a message of the bus is published in parts
   with `SPLIT`, in order, each a run of its records with the header before them.
   `file-out` refuses a part of such a file, and writes a file in one part. A
@@ -207,12 +209,16 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `VEJAS_APPROVAL_TOKEN` set, a call over `/mcp` runs the tool up to the call
   that acts and answers an action, with the card a person reads: the call, the
   messages and the marks, and what was read. Approved once, it makes the call,
-  sends and remembers, and the queue and the audit say what was done. The
+  sends and remembers, and the queue and the audit say what was done. The same
+  call made again while its action waits or runs answers that action. The
   outcome is `done`, `failed` or `unknown`, and says what became of the call
   (`accepted`, `refused`, `no answer`, `not sent`) and which messages and marks
   got there. `GET /proposals/{id}` gives whole what a card may cut while the
   action waits or runs; an ended action keeps its card, and nothing it read.
-  An action expires after `VEJAS_ACTION_TTL_SECS` (900). `vejas_proposals` takes an `id`.
+  An action expires after `VEJAS_ACTION_TTL_SECS` (900), and when the code
+  of its tool or a value of its environment that it reads changed since the
+  call; what runs reads the values that were checked. It fails, and makes
+  nothing, when a key that `seen` found new for the card was remembered since. `vejas_proposals` takes an `id`.
   Without the token the run is shown, with a `note`. In a cluster, upgrade
   every instance before an agent asks. In the panel's **To review** page, an
   action's card says what approving does and the time left, and once decided
@@ -457,6 +463,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - A run of a rule whose alerts the bus did not confirm counts in
   `vejas_events_processed_total{result="error"}`, and `GET /drivers` and the
   tool `vejas_drivers` list `http-rpc`.
+- The dead letter of an alert carries the alert's id: a message that is read
+  again writes no second letter.
+- A detect rule that takes over asks again, while it runs, for the removal of
+  a former holder's consumer that got no answer.
 - A reload takes a file whose text changed, whatever its time.
 - **An `api` flow's first requests find the stream made.** In a project with
   no unit that makes it, the first request does, and those that come meanwhile
@@ -468,6 +478,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **Over `amqps://` the whole of a message leaves at once**, whatever its size
   and the room of the socket: the end of a large one waits for no other word
   between the bridge and the broker.
+- **An AMQP sink asks a broker that confirms nothing whether it is there**,
+  each 30 s. While the broker answers, the sink holds, sends nothing again and
+  can be released; with no answer within 10 s, it opens the connection again.
+- **The AMQP bridge gets through to a broker behind a name of several
+  addresses**, each of which has its share of the 10 s, 3 s at least, **and sees a connection
+  that is cut without a word** when heartbeats are off.
 - **The MQ and RabbitMQ bridges refuse their own numbers at the start**:
   `VEJAS_AMQP_WAIT_SECS`, `VEJAS_MQ_WAIT_SECS` and, for RabbitMQ,
   `VEJAS_STOP_SECS` take what the page of the variables says, and any other

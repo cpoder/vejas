@@ -600,3 +600,10 @@ what its card lists, once, and nothing else.**
   card.
 
 The page of an action is built.
+
+## Amendment, 2027-01-02: what has changed since the card
+
+Point 6: a `seen` that the preview found new is asked of the memory again, and
+a key remembered since ends the run with nothing made. The same call while its
+action waits or runs is that action. An approval is also bound to the values of
+the environment that the tool's files read (ADR-0063).

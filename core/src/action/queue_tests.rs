@@ -1,8 +1,11 @@
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::Arc;
 
 use super::super::action_tests::{Fake, System, CLOSE};
 use super::*;
+use crate::configured::{self, Table};
 use crate::flows::hold::tests::Server;
 use crate::proposals::Entry;
 use crate::vjs::tool_tests::Stand;
@@ -887,4 +890,26 @@ fn a_pending_action_expires_when_it_is_listed_or_swept() {
     assert_eq!(listed(&bench.bounds, &id)["status"], "expired");
     bench.ended(&id, "expired");
     assert_eq!(bench.record(&id)["reason"], CHANGED);
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn an_action_approved_under_other_values_expires_and_its_service_is_not_called() {
+    let bench = Bench::new("queue-env");
+    let root = &bench.system.root;
+    let service = "driver \"http-rpc\"\nMETHOD = \"POST\"\nURL = config(\"close/url\")\n";
+    std::fs::write(root.join("services/close.vjs"), service).unwrap();
+    let table = |path: &str| {
+        std::fs::create_dir_all(root.join("environments")).unwrap();
+        let values = json!({"close": {"url": format!("{}/{path}/{{id}}", bench.system.stand.url)}});
+        std::fs::write(root.join("environments/default.json"), values.to_string()).unwrap();
+        Arc::new(Table::of(root, None, BTreeMap::new()))
+    };
+    let (one, two) = (table("one"), table("two"));
+    let id = configured::under(&one, || bench.asked());
+    let (code, why) = configured::under(&two, || bench.approve(&id)).unwrap_err();
+    assert_eq!((code, why.as_str()), (422, CHANGED));
+    assert!(why.contains("value of its environment"), "{why}");
+    bench.ended(&id, "expired");
+    assert_eq!(bench.made(), 0);
 }

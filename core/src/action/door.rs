@@ -62,16 +62,21 @@ impl Door for Live {
     }
 }
 
-/// The first of `listed` that is this call, still pending after `look`: one
-/// asked on other files than those here is not.
+/// The first of `listed` that is this call, still pending or running after
+/// `look`: one asked on other files than those here is not.
 fn waiting_among(listed: Vec<Stored>, name: &str, args: &Value, mut look: impl FnMut(Stored) -> Value) -> Option<Value> {
     listed
         .into_iter()
-        .filter(|stored| stored.kind() == "action" && stored.status() == "pending")
+        .filter(|stored| stored.kind() == "action" && open(&stored.record))
         .filter(|stored| stored.record["tool"] == name && stored.record["raw"]["input"] == *args)
         .map(|stored| look(stored))
         // a listing gives a reason to the one it cannot judge here
-        .find(|record| record["status"] == "pending" && record["reason"].is_null())
+        .find(|record| open(record) && record["reason"].is_null())
+}
+
+/// Whether an action is still to end: it waits, or it runs.
+fn open(record: &Value) -> bool {
+    matches!(record["status"].as_str(), Some("pending" | "running"))
 }
 
 /// The description of the tool of `file` as the tools' list gives it.
@@ -147,17 +152,21 @@ fn call_in(
     }
 }
 
-/// What a call that waits answers.
+/// What a call that waits, or whose action runs, answers.
 fn asked_answer(record: &Value) -> Value {
     let shown = queue::shown(record.clone(), &proposals::bounds());
     let tool = record["tool"].as_str().unwrap_or_default();
-    let answer = json!({
+    let mut answer = json!({
         "action": shown["id"],
         "status": shown["status"],
         "expires_at": shown["expires_at"],
         "preview": card(&record["shown"]).text("action", tool),
         "read_it_with": "vejas_proposals",
     });
+    // one that runs waits for nothing
+    if let (None, Some(answer)) = (shown.get("expires_at"), answer.as_object_mut()) {
+        answer.remove("expires_at");
+    }
     json!({"content": [{"type": "text", "text": answer.to_string()}]})
 }
 

@@ -131,7 +131,10 @@ comes first in the list.
 
 Delivery is at least once. A message is acknowledged after its transaction is
 committed, so one whose commit is not answered, or whose runtime stops before
-the acknowledgement, is written again. The upsert of `orders` can run twice. A
+the acknowledgement, is written again. Without `ONCE`, a message whose commit
+is not answered is written once more at each try, as each try is a transaction
+of its own: a server that keeps commits waiting, as for a standby that is away,
+may commit all of them later. The upsert of `orders` can run more than once. A
 statement that only adds a row cannot: a payment, or a line of `order_log`.
 
 `ONCE` names a table that keeps the name of each message that is written. Make
