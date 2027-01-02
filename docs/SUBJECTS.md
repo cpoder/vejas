@@ -312,6 +312,11 @@ anything else. They carry metadata the runtime wrote itself.
   payload or the error text. Two more are the queue's own: `{transition:
   "filling", ts, letters, limit}` and `{transition: "dropped", ts, count,
   letters, limit}`.
+  The looks at what waits add `{transition: "starved", ts, unit, consumer,
+  server, since}`: in a cluster, the bus gives a consumer nothing though the
+  stream holds a message for it, stored at `since`, and another leader than
+  `server` is asked for. Said at once and every five minutes while it lasts,
+  with one message id, which makes the copies of several instances one.
 - `vx.flow.events`: a flow or a sink holds its message while a system is down, and
   goes on (ADR-0040). `{transition, ts, unit, service, subject, stream_seq,
   since, held_secs, probes, status, trace_id}`, `transition` one of `held`,

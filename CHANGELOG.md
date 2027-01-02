@@ -257,6 +257,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   takes the leader's answer to what it asks the bus, which comes beside the
   other (error 10008), for the reads of its buckets, objects and streams too.
   A request that changes something is sent once.
+- **A unit that the bus gives nothing** is seen, said and healed. In a cluster,
+  a server that has stopped following the stream could go on leading a unit's
+  consumer, which then said that it had nothing to give. The looks at what
+  waits ask the stream too, say which unit and which server, on the log, on
+  `<root>.dlq.events` (`starved`) and in the unit's health, and ask for another
+  leader.
 - **A source whose file is renamed goes on where it stopped**: the offsets and
   shares of `kafka-in`, the schedule of a timer or a poll, the lease and the
   MQTT session follow the file (ADR-0047). `GET /topology` gives each

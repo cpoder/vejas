@@ -170,6 +170,30 @@ message waits, once that is more than ten minutes. In `/metrics`:
 With no limit on the stream, a look comes every 30 s: one listing of the
 consumers, and one question for each unit that waits.
 
+## A consumer that the bus gives nothing
+
+In a cluster, the server that leads a consumer can stop following the stream,
+one that has reached its storage limit for instance, and go on leading it: the
+consumer says that it has nothing to give, and it is given nothing. So, for
+each consumer of a unit that has more than one copy and nothing to give, a look
+also asks the stream whether it holds a message after those that the consumer
+was given. A message that the stream held at the look before and that was not
+given at two looks in a row, 5 s apart, is said, and another leader is asked
+for: the stream's leader, which holds all that is stored, or a copy that is up
+to date.
+
+```text
+[vejas] flow:orders: the bus gives its consumer flow_orders, which m2 leads, nothing, though a message has waited for it since 2026-12-18T08:01:00Z: m1 is asked to lead it
+```
+
+Until the consumer is given a message, or the stream has none for it, the
+unit's health says so, `waits_since` and
+`vejas_unit_oldest_waiting_seconds` count from that message, and the request is
+made again every five minutes. A user of the bus who may not make it is told
+the command to run: `nats consumer cluster step-down <stream> <consumer>`. The
+[event](dlq-replay.md#being-told) on `vx.dlq.events` is `starved`. Then look at
+the server that led the consumer.
+
 ## What waits near the stream's limits
 
 A limit of the stream, `VEJAS_STREAM_MAX_AGE_SECS`, a number of messages or of

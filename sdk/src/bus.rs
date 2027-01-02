@@ -3793,6 +3793,29 @@ impl JetStream {
         }
     }
 
+    /// The server that leads `stream`, and those of its other copies that are
+    /// up to date, by name: none of either for a server on its own.
+    pub fn stream_copies(&self, stream: &str) -> Result<(Option<String>, Vec<String>), String> {
+        let info = self.api(format!("STREAM.INFO.{stream}"), Bytes::new())?;
+        let current = info["cluster"]["replicas"].as_array().into_iter().flatten();
+        let current = current.filter(|copy| copy["current"] == true && copy["offline"] != true);
+        let mut current: Vec<String> = current.filter_map(|copy| copy["name"].as_str().map(str::to_string)).collect();
+        current.sort();
+        Ok((info["cluster"]["leader"].as_str().map(str::to_string), current))
+    }
+
+    /// Ask for another leader of a consumer, `preferred`. Ok when the bus takes
+    /// it, and when that server leads the consumer already. The error says
+    /// whether the bus answered: a user who may not ask gets no answer.
+    pub fn consumer_step_down(&self, stream: &str, consumer: &str, preferred: &str) -> Result<(), (bool, String)> {
+        let asked = json!({"placement": {"preferred": preferred}}).to_string();
+        match self.api_coded(format!("CONSUMER.LEADER.STEPDOWN.{stream}.{consumer}"), asked.into()) {
+            Ok(_) => Ok(()),
+            Err((_, why)) if why.contains("already leader") => Ok(()),
+            Err((code, why)) => Err((code.is_some(), why)),
+        }
+    }
+
     /// The subjects a stream holds, None when there is no such stream.
     pub(crate) fn stream_subjects_if_any(&self, stream: &str) -> Result<Option<Vec<String>>, String> {
         match self.api_coded(format!("STREAM.INFO.{stream}"), Bytes::new()) {
