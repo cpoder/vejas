@@ -60,15 +60,21 @@ back, or keep failing, counts its lease lost a fifth of the TTL before its key
 could age out, 8 s after the last renewal that was stored at the default TTL,
 error or not: cut off from the bus, it is told to stop before another instance
 can take the unit. What an `exec` command prints after that is not published.
+What it had already handed to the network may still reach the bus once the link
+is back, after what the new holder published. A message whose id the bus holds
+is dropped. A former state of a record that an API gives, or of a file that was
+replaced, has an id of its own and can so come after the newer one. These
+sources give no `Vejas-Time`: only a time that the record itself holds says which
+is newer. The [`sql-poll`](rows-of-a-table.md#once) source orders the two itself,
+for rows whose statement returns their primary key.
 A machine that is paused whole for longer than the TTL (a snapshot of a virtual
 machine with its memory, a laptop that sleeps) does not know that time went by:
 as it goes on, it can run its units beside their new holders for up to a third
 of the TTL, until its next renewal is refused. What both publish carries the
 same id where the source gives one (a tick, a file, a row, a Kafka record).
-A renewal goes out
-once the one before it is back, so on a bus that answers every write late,
-each answer must come back within about 0.4 TTL, 4 s at the default. Past
-that an instance loses its lease though its writes land, and the unit moves:
+A renewal goes out once the one before it is back, so on a bus that answers
+every write late, each answer must come back within about 0.4 TTL, 4 s at the
+default. Past that an instance loses its lease though its writes land, and the unit moves:
 raise the TTL on such a bus. A TTL under 4 s leaves too short a margin, and
 the log says so once. The bucket's TTL is read as an instance starts: to change
 it, stop every instance, edit the bucket

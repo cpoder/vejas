@@ -189,6 +189,138 @@ fn a_row_that_changed_back_has_another_id() {
     }
 }
 
+/// Of rows whose text has their key, as a row that a statement gives has.
+fn of_keys(record: &Record, now: u64, rows: &[(&str, &str)]) -> Record {
+    let texts: Vec<(&str, String)> = rows.iter().map(|(key, text)| (*key, format!("{key} {text}"))).collect();
+    with_keys(record, now, &texts.iter().map(|(key, text)| (*key, text.as_str())).collect::<Vec<_>>())
+}
+
+/// The former ids of the row that has this key.
+fn formers(record: &Record, key: &str) -> Vec<String> {
+    record.former(PLACE).remove(&which([Some(key)].into_iter())).unwrap_or_default()
+}
+
+#[test]
+fn a_row_that_changed_has_the_ids_of_its_former_states_the_oldest_first() {
+    let one = of_keys(&Record::default(), 1, &[("1", "a"), ("2", "a")]);
+    let had = ids(&one);
+    assert!(formers(&one, "1").is_empty());
+    let two = of_keys(&undone(one), 2, &[("1", "b"), ("2", "a")]);
+    assert_eq!((formers(&two, "1"), formers(&two, "2")), (had[..1].to_vec(), vec![]));
+    let also = ids(&two);
+    assert_ne!(also[0], had[0]);
+    // undone again, and changed again
+    let three = of_keys(&undone(two), 3, &[("1", "c")]);
+    assert_eq!(formers(&three, "1"), [had[0].clone(), also[0].clone()]);
+    // and back: its first state is over, and is another message
+    let four = of_keys(&undone(three.clone()), 4, &[("1", "a")]);
+    assert_eq!(formers(&four, "1"), [had[0].clone(), also[0].clone(), ids(&three)[0].clone()]);
+    assert!(!had.contains(&ids(&four)[0]));
+    // a row without its key has no former state that anybody could tell
+    assert!(after(&undone(first(&["a"])), 5, &["b"]).former(PLACE).is_empty());
+}
+
+/// Two rows of one key: what one of them said and neither says now is over, for
+/// both of them.
+#[test]
+fn rows_of_one_key_have_their_former_ids_together() {
+    let one = of_keys(&Record::default(), 1, &[("5", "bolt"), ("5", "nut")]);
+    let had = ids(&one);
+    let two = of_keys(&undone(one), 2, &[("5", "nail"), ("5", "nut")]);
+    assert_eq!((formers(&two, "5"), ids(&two)[1].clone()), (had[..1].to_vec(), had[1].clone()));
+}
+
+#[test]
+fn a_take_that_was_committed_keeps_of_its_keys_their_own_ids_alone() {
+    let one = undone(of_keys(&Record::default(), 1, &[("1", "a"), ("2", "a")]));
+    // committed: "1" is published under its former id, or after it
+    let two = of_keys(&one, 2, &[("1", "b"), ("2", "a")]);
+    assert_eq!(formers(&two, "1").len(), 1);
+    let own = ids(&two)[..1].to_vec();
+    let three = of_keys(&two, 3, &[("1", "c")]);
+    assert_eq!((formers(&three, "1"), formers(&three, "2")), (own.clone(), vec![]));
+    // and so where the next take gives no row
+    let settled = two.settled();
+    assert_eq!((formers(&settled, "1"), formers(&settled, "2"), settled.owes()), (own, vec![], false));
+    // a take that gives no row again ends nothing more
+    assert!(two.settles(&settled) && !settled.settles(&settled.settled()));
+}
+
+/// A row that a committed take published may have done so under a former id,
+/// and what it was given itself may still be on its way.
+#[test]
+fn a_key_that_had_former_ids_keeps_those_of_the_rows_that_were_committed() {
+    // lines of one order: one changes, and the other does not
+    let one = of_keys(&Record::default(), 1, &[("5", "nut"), ("5", "bolt")]);
+    let had = ids(&one);
+    let two = of_keys(&undone(one), 2, &[("5", "nut"), ("5", "nail")]);
+    assert_eq!(formers(&two, "5"), had[1..]);
+    let three = of_keys(&two, 3, &[("5", "nut"), ("5", "screw")]);
+    assert_eq!(formers(&three, "5"), ids(&two));
+    // one row, undone as "a" and as "b", and committed as "b"
+    let one = of_keys(&Record::default(), 1, &[("1", "a")]);
+    let two = undone(of_keys(&undone(one), 2, &[("1", "b")]));
+    let three = of_keys(&two, 3, &[("1", "b"), ("2", "a")]);
+    let own = ids(&three)[..1].to_vec();
+    assert_eq!(formers(&three.settled(), "1"), own);
+    let four = of_keys(&three, 4, &[("1", "c")]);
+    assert_eq!((formers(&four, "1"), formers(&four, "2")), (own, vec![]));
+}
+
+#[test]
+fn what_was_owed_is_former_once_a_take_gave_no_row() {
+    let one = of_keys(&Record::default(), 1, &[("1", "a")]);
+    let had = ids(&one);
+    let none = undone(one).settled();
+    assert_eq!((formers(&none, "1"), none.owes()), (had.clone(), false));
+    // kept as it is written
+    assert_eq!(Record::read(&none.clone().written(1 << 20).unwrap().0).unwrap(), none);
+    let two = of_keys(&none, 2, &[("1", "b")]);
+    assert_eq!(formers(&two, "1"), had);
+    // the first text again is another message, and goes the same way
+    let three = of_keys(&undone(two.clone()), 3, &[("1", "a")]);
+    assert_eq!(formers(&three, "1"), [had[0].clone(), ids(&two)[0].clone()]);
+    assert_ne!(ids(&three), had);
+}
+
+#[test]
+fn former_ids_end_with_what_is_owed() {
+    let one = undone(of_keys(&Record::default(), 1_000, &[("1", "a")]));
+    let two = of_keys(&one, 2_000, &[("2", "a")]);
+    let two = undone(of_keys(&two, 2_001, &[("1", "b")]));
+    let three = of_keys(&two, 3_000, &[("2", "b")]);
+    assert_eq!(formers(&three.settled(), "1").len(), 2);
+    let late = of_keys(&three.settled(), 3_000 + OWED_FOR + 1, &[("1", "c")]);
+    assert!(late.former(PLACE).is_empty(), "{:?}", late.former(PLACE));
+}
+
+#[test]
+fn former_ids_give_way_before_what_is_owed() {
+    let keys: Vec<String> = (0..10).map(|n| n.to_string()).collect();
+    let rows = |text: &'static str| keys.iter().map(|key| (key.as_str(), text)).collect::<Vec<_>>();
+    let one = undone(of_keys(&Record::default(), 1, &rows("a")));
+    let had = ids(&of_keys(&Record::default(), 1, &rows("a")));
+    // 3 rows come changed, and 7 are owed as they were
+    let mut two = of_keys(&one, 2, &rows("b")[..3]);
+    let owed = two.owed.clone();
+    assert_eq!(owed.len(), 7);
+    let room = REST + 3 * ROW + 7 * ROW + 2 * PAST;
+    let (written, gone) = two.written(room).unwrap();
+    assert!(written.len() <= room, "{} bytes in {room}", written.len());
+    assert_eq!((gone, &two.owed, formers(&two, "0").len(), formers(&two, "2")), (1, &owed, 0, had[2..3].to_vec()));
+    // then what is owed, and no former id stays beside it
+    let (_, gone) = two.written(REST + 3 * ROW + 6 * ROW).unwrap();
+    assert_eq!((gone, two.owed.len(), two.former(PLACE).len()), (3, 6, 0));
+    // never more of them than of rows that are owed
+    let texts: Vec<(String, String)> = (0..OWED_MAX).map(|n| (n.to_string(), "a".to_string())).collect();
+    let texts: Vec<(&str, &str)> = texts.iter().map(|(key, text)| (key.as_str(), text.as_str())).collect();
+    let changed: Vec<(&str, &str)> = texts.iter().map(|(key, _)| (*key, "b")).collect();
+    let two = undone(of_keys(&undone(of_keys(&Record::default(), 1, &texts)), 2, &changed));
+    let mut three = of_keys(&two, 3, &changed.iter().map(|(key, _)| (*key, "c")).collect::<Vec<_>>());
+    let (_, gone) = three.written(1 << 22).unwrap();
+    assert_eq!((gone, three.former(PLACE).values().map(Vec::len).sum::<usize>()), (OWED_MAX, OWED_MAX));
+}
+
 /// The lines of an order that a statement gives with the order's key alone.
 /// What one of them still says is owed, and they may come in two takes.
 #[test]
@@ -263,11 +395,11 @@ fn a_record_is_read_as_it_was_written_and_has_a_place_on_the_bus() {
         // in less room, what is owed gives way, the oldest first
         let rows = record.rows.len();
         let room = REST + (rows + 5) * ROW;
-        let owed = record.owed.clone();
+        let (owed, past) = (record.owed.clone(), record.past.len());
         let (written, gone) = record.written(room).unwrap();
         assert!(written.len() <= room, "{} bytes in {room}", written.len());
         let read = Record::read(&written).unwrap();
-        assert_eq!((read.rows.len(), &read.owed[..], gone), (rows, &owed[owed.len().saturating_sub(5)..], owed.len().saturating_sub(5)));
+        assert_eq!((read.rows.len(), &read.owed[..], gone), (rows, &owed[owed.len().saturating_sub(5)..], owed.len().saturating_sub(5) + past));
         if rows > 0 {
             let why = record.written(REST + rows * ROW - 1).unwrap_err();
             assert!(why.contains(&format!("{rows} rows")) && why.ends_with("put a smaller limit"), "{why}");
