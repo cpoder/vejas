@@ -6,7 +6,7 @@
 
 README.md, beside this file, says what is drawn, what is judged and how a seed is played again.
 """
-import collections, http.client, http.server, json, os, random, re, shutil, signal, subprocess, sys, threading, time, zlib
+import calendar, collections, http.client, http.server, json, os, random, re, shutil, signal, subprocess, sys, threading, time, zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bus import PORT as BUS_PORT, Bus, Late, Record
@@ -840,7 +840,7 @@ class Life:
         inputs, outputs, letters = self.table()
         self.nowhere(wrong_lines, info)
         self.taken_and_stored(inputs, wrong_lines)
-        self.once(inputs, outputs, wrong_lines)
+        self.once(inputs, outputs, wrong_lines, info)
         self.letters_due(inputs, outputs, letters, wrong_lines, info)
         self.calls_apart(wrong_lines)
         self.last_round(wrong_lines)
@@ -877,14 +877,39 @@ class Life:
         if unstored:
             wrong_lines.append(f'TAKEN, NOT STORED: {len(unstored)} {unstored[:5]}')
 
-    def once(self, inputs, outputs, wrong_lines):
-        """No output is stored more often than its input."""
+    def once(self, inputs, outputs, wrong_lines, info):
+        """No output is stored more often than its input, within the stream's duplicate window."""
         twice = collections.defaultdict(list)
         for (subject, name), count in self.wanted(inputs).items():
             if outputs[subject][name] > count:
-                twice[subject].append(f'{name}({count}->{outputs[subject][name]})')
+                line = f'{name}({count}->{outputs[subject][name]})'
+                if count == 1 and self.past_the_window(subject, name):
+                    info.setdefault('stored again past the duplicate window', []).append(f'{subject} {line}')
+                else:
+                    twice[subject].append(line)
         for subject, names in twice.items():
             wrong_lines.append(f'TWICE {subject}: {len(names)} {names[:5]}')
+
+    def past_the_window(self, subject, name):
+        """True when each copy was stored more than the duplicate window after the one before it.
+
+        That window cannot be longer than the stream's maximum age, so a life with an age limit has one of a few
+        seconds. The two minutes of the other lives are never excused.
+        """
+        stream = 'OPS' if subject.startswith('ops.') else 'VEJAS'
+        window = self.age(stream)
+        if not window:
+            return False
+        times = []
+        for stored_subject, data, _headers, stored_at in list(self.records[stream].messages.values()):
+            if stored_subject != 'vx.' + subject:
+                continue
+            body = json.loads(data)
+            if (body if 'id' in body else body.get('data', body)).get('id') == name:
+                times.append(calendar.timegm(time.strptime(stored_at[:19], '%Y-%m-%dT%H:%M:%S'))
+                             + float('0' + stored_at[19:].rstrip('Z')))
+        times.sort()
+        return len(times) > 1 and all(after - before > window for before, after in zip(times, times[1:]))
 
     def letters_due(self, inputs, outputs, letters, wrong_lines, info):
         """Only `bad` leaves letters, but for those that the book announces; and done or a letter, not both."""

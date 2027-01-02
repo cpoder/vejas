@@ -53,7 +53,7 @@ A life is red when one of these lines is given. The page is the one of
 |---|---|---|
 | `NOWHERE` | each stored input has all its outputs or a letter; with an age limit, what the log says the stream let go of is allowed | `concepts/bus.md` (delivery), `guides/dlq-replay.md` (when the stream lets go first) |
 | `TAKEN, NOT STORED` | what a sender was told is taken is in a stream | `reference/http-api.md` (`/ingest`) |
-| `TWICE` | no output is stored more often than its input, copies coming within the duplicate window | `concepts/detects.md` (each alert once), `guides/dlq-replay.md` |
+| `TWICE` | no output is stored more often than its input. Only noted: a copy stored once the duplicate window has passed, which an age limit of 20 s makes that short | `concepts/detects.md` (each alert once), `guides/dlq-replay.md` |
 | `LETTER` | only the failing flow leaves letters. Allowed: alerts that wait when their rule stops, a message a person released, what the age limit took | `guides/dlq-replay.md` |
 | `DONE AND A LETTER` | a message is not both done and in a letter | `concepts/bus.md` |
 | `CALLED TWICE AT ONCE` | no call for a message begins while another is under way: what is in hand is kept in progress | `concepts/bus.md` |
