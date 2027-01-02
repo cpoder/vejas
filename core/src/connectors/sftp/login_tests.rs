@@ -2,9 +2,9 @@
 //! reads when there is no session. A script stands for `ssh`.
 
 use std::fs;
-use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -210,9 +210,15 @@ if [ -n "$SSH_ASKPASS" ]; then "$SSH_ASKPASS" one > $d/first; "$SSH_ASKPASS" two
     folder
 }
 
+/// A program at `at`, written by a shell: a child that another test starts
+/// while this process writes a file holds it open for a moment, and the system
+/// starts no program that is open to be written.
 fn script(at: &Path, text: &str) {
-    fs::write(at, text).unwrap();
-    fs::set_permissions(at, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut shell = Command::new("/bin/sh");
+    shell.args(["-c", "cat > \"$0\" && chmod 700 \"$0\""]).arg(at).stdin(Stdio::piped());
+    let mut shell = shell.spawn().unwrap();
+    shell.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+    assert!(shell.wait().unwrap().success(), "{} is written", at.display());
 }
 
 /// The first answer of a server of the protocol, then nothing until its input
