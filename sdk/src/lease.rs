@@ -101,6 +101,11 @@ fn bucket_name() -> &'static str {
 /// retry, which ADR-0020 keeps at one second, without a knob.
 const RETRY: Duration = Duration::from_secs(1);
 
+/// How often a unit that runs without its lease asks again for a bucket that
+/// its user of the bus has no right to: each try is a line of the log, and the
+/// server's permissions seldom change.
+const ASKS_A_REFUSED_ONE_AGAIN: Duration = Duration::from_secs(3600);
+
 /// How soon the thread of a unit notices that it has to stop.
 const TICK: Duration = Duration::from_millis(200);
 
@@ -442,7 +447,8 @@ fn stand_by_as(
 /// revision of the key moved twice between looks: a take of our own, seen
 /// before it is known here, moves it once. `alive` is asked after each answer of the bus, before
 /// anything is written. The lease says of a later loss that its unit runs on
-/// ([`Lease::goes_on`]).
+/// ([`Lease::goes_on`]). A bucket that the server refuses to this user is asked
+/// for again once an hour.
 pub fn again(js: &bus::JetStream, key: &str, who: &str, alive: impl Fn() -> bool) -> Option<Lease> {
     again_as(js, key, who, instance_id(), alive)
 }
@@ -451,8 +457,11 @@ fn again_as(js: &bus::JetStream, key: &str, who: &str, id: &str, alive: impl Fn(
     // the key as last seen under our id: its revision, and how often it moved
     let own = Cell::new(None::<(u64, u8)>);
     while alive() {
+        let asked = Instant::now();
+        let opened = Bucket::open(js, who);
+        let refused = opened.is_err() && js.refuses_to_open(bucket_name(), asked);
         // one whose time the bus did not say is opened again
-        if let Some(bucket) = Bucket::open(js, who).ok().filter(|bucket| bucket.made.is_some()) {
+        if let Some(bucket) = opened.ok().filter(|bucket| bucket.made.is_some()) {
             let looked = Cell::new(None::<Instant>);
             let another = Cell::new(false);
             // whether this instance still stands by for the key
@@ -493,7 +502,10 @@ fn again_as(js: &bus::JetStream, key: &str, who: &str, id: &str, alive: impl Fn(
                 return None;
             }
         }
-        thread::sleep(RETRY);
+        let again = Instant::now() + if refused { ASKS_A_REFUSED_ONE_AGAIN } else { RETRY };
+        while alive() && Instant::now() < again {
+            thread::sleep(TICK);
+        }
     }
     None
 }
@@ -2676,6 +2688,50 @@ mod tests {
             assert_eq!(holder(&bucket, key).as_deref(), Some(if other { "A" } else { "B" }));
             stop.store(true, Ordering::SeqCst);
         }
+    }
+
+    /// A bucket that the server refuses to this user, or refuses to let it
+    /// make, is asked for once, and not again at each second.
+    #[test]
+    #[ignore]
+    fn a_bucket_that_the_user_may_not_open_is_not_asked_for_again_and_again() {
+        let config = std::env::temp_dir().join(format!("vejas-lease-may-not-{}.conf", std::process::id()));
+        let stream = format!("KV_{}", bucket_name());
+        let user = |name: &str, verbs: &[&str]| {
+            let deny: Vec<String> = verbs.iter().map(|verb| format!("\"$JS.API.STREAM.{verb}.{stream}\"")).collect();
+            format!("{{ user: {name}, password: {name}, permissions: {{ publish: {{ deny: [{}] }} }} }}", deny.join(", "))
+        };
+        let users = [user("b", &["INFO", "CREATE"]), user("c", &["CREATE"])].join(", ");
+        std::fs::write(&config, format!("authorization {{ users: [ {users} ] }}\n")).unwrap();
+        let server = Server::start_with(&["-c", config.to_str().unwrap()]);
+        // each request that is refused waits for its answer: one at a time
+        let refusals = |user: &str| {
+            let js = bus::connect_own(&format!("nats://{user}:{user}@127.0.0.1:{}", server.port())).unwrap().jetstream();
+            let over = AtomicBool::new(false);
+            thread::scope(|scope| {
+                let run = scope.spawn(|| again_as(&js, "unit_r", "test", "B", || !over.load(Ordering::SeqCst)).is_none());
+                let (mut since, mut refused) = (Instant::now(), 0);
+                let mut watched = Instant::now() + Duration::from_secs(60);
+                while Instant::now() < watched {
+                    if js.refuses_to_open(bucket_name(), since) {
+                        if refused == 0 {
+                            watched = Instant::now() + Duration::from_secs(14);
+                        }
+                        (since, refused) = (Instant::now(), refused + 1);
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                over.store(true, Ordering::SeqCst);
+                assert!(run.join().unwrap(), "no lease is taken");
+                refused
+            })
+        };
+        let (both, making) = thread::scope(|scope| {
+            let both = scope.spawn(|| refusals("b"));
+            (both.join(), refusals("c"))
+        });
+        let _ = std::fs::remove_file(config);
+        assert_eq!((both.unwrap(), making), (2, 1));
     }
 
     /// The same for the key of an older release that the bus does not give.

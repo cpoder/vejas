@@ -559,12 +559,12 @@ impl Link {
                                 Some(why) => Event::ClientError(ClientError::Other(why)).to_string(),
                                 None => other.to_string(),
                             };
-                            // one of each, and only those `listed_if_allowed`
-                            // and `refuses` ask about, the pulls, and the acks: each look
-                            // asks for these on a subject of its own, and their
-                            // refusals are one, said once
+                            // one of each, and only those that `listed_if_allowed`,
+                            // `refuses` and `refuses_to_open` ask about, the pulls, and
+                            // the acks: each look asks for these on a subject of its
+                            // own, and their refusals are one, said once
                             let acks = said.to_ascii_lowercase().contains("violation for subscription to \"$js.ack.");
-                            let kept = ["CONSUMER.NAMES.", "CONSUMER.LIST.", "CONSUMER.MSG.NEXT.", "STREAM.INFO.KV_", ".GET.KV_", "\"$KV."];
+                            let kept = ["CONSUMER.NAMES.", "CONSUMER.LIST.", "CONSUMER.MSG.NEXT.", "STREAM.INFO.KV_", "STREAM.CREATE.KV_", ".GET.KV_", "\"$KV."];
                             let kept = kept.iter().any(|verb| said.contains(verb));
                             let mut said_before = false;
                             if acks || kept {
@@ -4712,6 +4712,15 @@ impl JetStream {
         ];
         let link = &self.shared().link;
         asks.iter().filter_map(|subject| link.refusal(subject)).find(|(_, at)| *at >= since).map(|(said, _)| said)
+    }
+
+    /// Whether the server said since `since` that this user may not open
+    /// `bucket`, or make it.
+    pub fn refuses_to_open(&self, bucket: &str, since: Instant) -> bool {
+        ["INFO", "CREATE"].iter().any(|verb| {
+            let refusal = self.shared().link.refusal(&format!("$JS.API.STREAM.{verb}.KV_{bucket}"));
+            refusal.is_some_and(|(_, at)| at >= since)
+        })
     }
 
     /// Open a bucket that exists, as it is: an error when there is none. It
