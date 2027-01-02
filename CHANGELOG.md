@@ -344,10 +344,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Fixed
 
-- **A cluster where one server answers that it knows no leader**: the runtime
-  takes the leader's answer to what it asks the bus, which comes beside the
-  other (error 10008), for the reads of its buckets, objects and streams too.
-  A request that changes something is sent once.
+- **A cluster where one server answers that it knows no leader** (error
+  10008), as one with no room left may: what the runtime only reads of its
+  buckets, objects and streams is asked again, of this server and of the
+  others. A request that changes something is sent once.
 - **A watch of a shared unit's keys that gives nothing is opened again**: when
   an instance does not see its own member key for a lease's length, it says so
   and watches anew. The parts it holds stay with it.
@@ -422,11 +422,42 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **A replay waits for a unit that was just loaded** to say which subjects it
   reads, five seconds at most for the whole request. Past that the letter
   stays, and the answer says to replay it again in a moment.
+- **`oauth-poll` finds a next page inside the answer.** `NEXT_LINK_FIELD` may
+  give the way to it, as in `paging.next` or `_links.next.href`. A field that
+  holds something else than a link is a failure of the endpoint, and the
+  connector test says whether the first page names a next one.
+- **An endpoint of `oauth-poll` ends at a page that its turn has read.** A next
+  link that leads back to one, the same answer under the same address, ends the
+  endpoint, and the unit says so.
+- **A turn of `oauth-poll` at a calendar's time keeps what it has read while no
+  token comes.** The try fails and the turn is taken again.
+- **`oauth-poll` asks for another token ten minutes after an endpoint refused
+  a new one**, however long the token in use lives.
+- **An `EXPAND` of `oauth-poll` does not wait for every detail of a system
+  that does not answer.** After three in a row, the page is not published and is
+  asked again. No detail is asked for once the page is over what the bus takes,
+  and an answer without the list in `list_field` is said.
+- **The `body` of an envelope of `oauth-poll` and `http-poll` is the JSON as the
+  API wrote it**: a long number keeps its digits. The spacing of an
+  indented answer counts in what the bus takes. A page of an `EXPAND` is
+  written anew.
+- **A page of `http-poll` that the bus stored ends its turn**, at a calendar's
+  time too, when the bus made it wait.
 - `kafka-in` says where it starts at a first start on a topic, and `mqtt-in`
   says when the broker has no session for it.
+- **A `kafka-in` partition held at a record** sends that record again at each
+  try, and not the ones behind it that the stream has stored.
+- **A `kafka-in` unit on a bus that came back empty** goes on where it was under
+  `START=latest`, whoever made the buckets again, and says the event
+  `offsets_lost`: it knows what it kept on the bus by the record of its first
+  start, which it looks at every 30 s.
 - A run of a rule whose alerts the bus did not confirm counts in
   `vejas_events_processed_total{result="error"}`, and `GET /drivers` and the
   tool `vejas_drivers` list `http-rpc`.
+- The dead letter of an alert carries the alert's id: a message that is read
+  again writes no second letter.
+- A detect rule that takes over asks again, while it runs, for the removal of
+  a former holder's consumer that got no answer.
 - A reload takes a file whose text changed, whatever its time.
 - **An `api` flow's first requests find the stream made.** In a project with
   no unit that makes it, the first request does, and those that come meanwhile

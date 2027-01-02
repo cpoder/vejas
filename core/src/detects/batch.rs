@@ -133,7 +133,7 @@ pub(super) fn feed(
                         (held, stray)
                     }
                     Err(error) => {
-                        park_run(&js, &handle.spec.name, &emits, &subj_root, &stem, &error, &version, &carried)?;
+                        park_run(&js, &handle.spec.name, &emits, &subj_root, &stem, &error, &version, &carried, ids.as_mut())?;
                         (Default::default(), vec![error])
                     }
                 };
@@ -565,10 +565,10 @@ fn settle(
     let about = |index: usize| {
         if let Some(a) = alerted.iter().find(|a| a.emits.contains(&index)) {
             let message = Some((a.msg.subject.clone(), a.msg.delivery().map(|d| d.stream_seq)));
-            return Some(About { trace: a.hop.context(), id: a.held.id(index - a.emits.start, name), message });
+            return Some(About { trace: a.hop.context(), id: a.held.id(index - a.emits.start), message });
         }
         let silence = silences.iter().find(|s| s.emits.contains(&index))?;
-        Some(About { trace: silence.hop.context(), id: silence.held.id(index - silence.emits.start, name), message: None })
+        Some(About { trace: silence.hop.context(), id: silence.held.id(index - silence.emits.start), message: None })
     };
     // their messages stay in hand while alerts wait for the bus
     let in_hand: Vec<&bus::Message> = alerted.iter().map(|a| &a.msg).chain(&to_ack).collect();
@@ -606,7 +606,7 @@ fn settle(
             let span = hop_span(&a.hop, &handle.spec.name, &code_file, &a.msg, &version, None, a.start_nanos);
             let span = own_time(span, a.secs, true).attr("vejas.emits", stored);
             let span = if copies.is_empty() { span } else { span.attr("vejas.emit.duplicates", copies.len() as i64) };
-            let options = a.held.options(copies);
+            let options = a.held.options(&handle.spec.name, copies);
             let extras = record::Extras::new().emits(a.held.subjects.clone()).input(&a.msg.data).options(options);
             match &said {
                 None => record::end(span, extras),

@@ -92,7 +92,7 @@
 {"rows":null,"model":"{a: \"string\"}","options":"{header: false}","text":""}
 {"rows":[{"a":"x","b":1}],"model":"{z: \"string\", b: \"number\", a: \"string\"}","text":"z,b,a\r\n,1,x\r\n"}
 {"rows":[{"a":"x,y","b":"say \"no\"","c":"one\ntwo","d":" front","e":"back ","f":"in the middle","g":"\r"}],"model":"{a: \"string\", b: \"string\", c: \"string\", d: \"string\", e: \"string\", f: \"string\", g: \"string\"}","text":"a,b,c,d,e,f,g\r\n\"x,y\",\"say \"\"no\"\"\",\"one\ntwo\",\" front\",\"back \",in the middle,\"\r\"\r\n"}
-{"rows":[{"n":12.5,"i":3,"b":true,"s":7},{"n":null,"b":false,"s":false},{"n":"1.50","i":"-7","b":"TRUE","s":""},{"n":0.1,"i":2.0,"b":"","s":"=1+1"}],"model":"{n: \"number\", i: \"integer\", b: \"boolean\", s: \"string\"}","text":"n,i,b,s\r\n12.5,3,true,7\r\n,,false,false\r\n1.50,-7,TRUE,\r\n0.1,2.0,,=1+1\r\n"}
+{"rows":[{"n":12.5,"i":3,"b":true,"s":7},{"n":null,"b":false,"s":false},{"n":"1.50","i":"-7","b":"TRUE","s":""},{"n":0.1,"i":2.0,"b":"","s":"=1+1"}],"model":"{n: \"number\", i: \"integer\", b: \"boolean\", s: \"string\"}","text":"n,i,b,s\r\n12.5,3,true,7\r\n,,false,false\r\n1.50,-7,TRUE,\r\n0.1,2,,=1+1\r\n"}
 {"rows":[{"a":null},{"a":""},{}],"model":"{a: \"string\"}","text":"a\r\n\"\"\r\n\"\"\r\n\"\"\r\n"}
 {"rows":[{}],"model":"{\"\": \"string\"}","text":"\"\"\r\n\"\"\r\n"}
 {"rows":[{}],"model":"{a: \"string\", b: \"string\"}","text":"a,b\r\n,\r\n"}
@@ -109,6 +109,8 @@
 {"rows":[{"a":"12,50"}],"model":"{a: \"number\"}","error":"row 1, column `a`: \"12,50\" is not a number"}
 {"rows":[{"a":true}],"model":"{a: \"number\"}","error":"row 1, column `a`: true is not a number"}
 {"rows":[{"a":1.5}],"model":"{a: \"integer\"}","error":"row 1, column `a`: 1.5 is not a whole number"}
+{"rows":[{"a":1e16}],"model":"{a: \"integer\"}","error":"row 1, column `a`: 1e+16 is not a whole number"}
+{"rows":[{"a":-3.0},{"a":8999999999999999.0},{"a":18446744073709551615}],"model":"{a: \"integer\"}","text":"a\r\n-3\r\n8999999999999999\r\n18446744073709551615\r\n"}
 {"rows":[{"a":1}],"model":"{a: \"boolean\"}","error":"row 1, column `a`: 1 is not true or false"}
 {"load":"x = write_csv(event.rows, {a: \"int\"})","error":"write_csv: the model: a: `int` is no kind: write `integer`"}
 {"load":"x = write_csv(event.rows, event.model)","error":"write_csv: a model is written in the flow:"}

@@ -53,6 +53,9 @@ use crate::window::Window;
 #[path = "look.rs"]
 mod look;
 
+#[path = "others.rs"]
+mod others;
+
 // ───────────────────────── the runtime ─────────────────────────
 
 /// Worker threads of the island. One connection is one task, and the worker runs
@@ -154,14 +157,11 @@ async fn once_up<F: Future>(client: &async_nats::Client, publish: F) -> Option<F
 // ───────────────────────── the JetStream API ─────────────────────────
 //
 // In a cluster, a server that knows no leader of a stream or a consumer answers
-// `10008` to what is asked of it, beside the answer of the leader, and the first
-// answer is the one a request takes. So a `10008` is not the last word: the
-// answer of another server is listened for a moment longer. What says for good
-// that there is no leader says it again, and that is then the answer. What only
-// reads is asked again; what changes something is sent once. A publish is left
-// as it is: only a leader answers one.
-
-/// How long another answer is listened for after a `10008`.
+// `10008` to what is asked of it, and the bus delivers one answer to a question
+// of its API, the first: the leader's is then not heard. So what only reads is
+// asked again, of this server and of the others ([`others`]). What changes
+// something is sent once. A publish is left as it is: only a leader answers one.
+/// How long another answer is looked for after a `10008`.
 const ANOTHER_ANSWER_WITHIN: Duration = Duration::from_secs(1);
 
 /// How long the first answer to a request that changes something is waited for:
@@ -169,9 +169,10 @@ const ANOTHER_ANSWER_WITHIN: Duration = Duration::from_secs(1);
 const CHANGE_ANSWER_WITHIN: Duration = Duration::from_secs(10);
 
 /// A request of the JetStream API: the first answer, unless it is a `10008`,
-/// and then the first one that is not, within [`ANOTHER_ANSWER_WITHIN`]. The
-/// `10008` when no other came.
-async fn ask(client: &async_nats::Client, subject: String, body: Bytes) -> Result<async_nats::Message, async_nats::RequestError> {
+/// and then the first one that is not, asked of every server within
+/// [`ANOTHER_ANSWER_WITHIN`]. The `10008` when no other came.
+async fn ask(link: &Link, subject: String, body: Bytes) -> Result<async_nats::Message, async_nats::RequestError> {
+    let client = &link.client;
     if !only_reads(&subject) {
         return ask_once(client, subject, body).await;
     }
@@ -179,8 +180,7 @@ async fn ask(client: &async_nats::Client, subject: String, body: Bytes) -> Resul
     if !not_available(&first.payload) {
         return Ok(first);
     }
-    let Ok(mut answers) = sent_to_an_inbox(client, subject, body).await else { return Ok(first) };
-    Ok(a_good_one(&mut answers).await.unwrap_or(first))
+    Ok(others::asked(link, subject, body).await.unwrap_or(first))
 }
 
 /// A request that can be made twice and changes nothing.
@@ -260,8 +260,8 @@ struct Raw {
 
 /// `STREAM.MSG.GET` of `stream` with `asked`: the message, None when the stream
 /// holds none such.
-async fn raw_message(client: &async_nats::Client, stream: &str, asked: Value) -> Result<Option<Raw>, String> {
-    let reply = ask(client, format!("$JS.API.STREAM.MSG.GET.{stream}"), asked.to_string().into()).await;
+async fn raw_message(link: &Link, stream: &str, asked: Value) -> Result<Option<Raw>, String> {
+    let reply = ask(link, format!("$JS.API.STREAM.MSG.GET.{stream}"), asked.to_string().into()).await;
     match answer_of(&reply.map_err(|e| e.to_string())?.payload) {
         Ok(answer) => raw_of(&answer["message"]).map(Some),
         Err((Some(MESSAGE_NOT_FOUND), _)) => Ok(None),
@@ -345,7 +345,7 @@ fn is_value(headers: &HeaderMap) -> bool {
 /// leader, by [`ask`]. A bucket that lets any copy answer (`allow_direct`,
 /// which the runtime's own do not) is read by the client, as no server without
 /// a leader answers that.
-async fn last_write(client: &async_nats::Client, store: &kv::Store, key: &str) -> Result<Option<Written>, String> {
+async fn last_write(link: &Link, store: &kv::Store, key: &str) -> Result<Option<Written>, String> {
     let stream = &store.stream.cached_info().config;
     if stream.allow_direct {
         return Ok(store.entry(key).await.map_err(|e| e.to_string())?.map(Written::of));
@@ -356,7 +356,7 @@ async fn last_write(client: &async_nats::Client, store: &kv::Store, key: &str) -
         return Err(kv::EntryError::new(kv::EntryErrorKind::InvalidKey).to_string());
     }
     let asked = json!({"last_by_subj": format!("{}{key}", store.prefix)});
-    let write = raw_message(client, &stream.name, asked).await?;
+    let write = raw_message(link, &stream.name, asked).await?;
     Ok(write.map(|write| Written {
         put: is_value(&write.headers),
         value: write.payload,
@@ -376,6 +376,8 @@ async fn last_write(client: &async_nats::Client, store: &kv::Store, key: &str) -
 
 /// One NATS connection, and the way to prove the server has read it.
 struct Link {
+    /// The URL it was opened from, which names the other servers.
+    url: String,
     client: Client,
     stats: Arc<Statistics>,
     /// An inbox only this connection listens to. What the link waits for on
@@ -527,7 +529,7 @@ impl Link {
 
     /// `shared_as` names the server list of the connection that every unit
     /// shares, whose state [`away_since`] gives.
-    async fn open(servers: Vec<ServerAddr>, shared_as: Option<String>) -> Result<Arc<Link>, String> {
+    async fn open(url: String, servers: Vec<ServerAddr>, shared_as: Option<String>) -> Result<Arc<Link>, String> {
         let refusals: Arc<Refusals> = Arc::default();
         let heard_refused = refusals.clone();
         let client = options(&servers)
@@ -605,6 +607,7 @@ impl Link {
             }
         });
         Ok(Arc::new(Link {
+            url,
             stats: client.statistics(),
             client,
             inbox,
@@ -962,8 +965,9 @@ pub fn connect_own(url: &str) -> Result<Bus, String> {
 
 fn open(url: &str, shared_as: Option<String>) -> Result<Bus, String> {
     let servers = servers_of(url)?;
+    let url = url.to_string();
     wait(async move {
-        let link = Link::open(servers, shared_as).await?;
+        let link = Link::open(url, servers, shared_as).await?;
         let js = jetstream::ContextBuilder::new()
             .max_ack_inflight(ACKS_IN_FLIGHT)
             .build(link.client.clone());
@@ -1010,7 +1014,7 @@ impl Bus {
     /// `within`, and with no error. A server that is cut from the others of its
     /// cluster, and a cluster with no leader, give no such answer.
     pub fn jetstream_answers_within(&self, within: Duration) -> bool {
-        let asked = ask(&self.0.link.client, "$JS.API.INFO".into(), Bytes::new());
+        let asked = self.0.link.client.request("$JS.API.INFO", Bytes::new());
         wait_for(within, asked).is_some_and(|reply| reply.is_ok_and(|reply| answer_of(&reply.payload).is_ok()))
     }
 
@@ -1229,12 +1233,11 @@ impl Bus {
 
     /// The account's streams, every page of the server's list.
     async fn list_streams(&self) -> Result<Listed, String> {
-        let client = &self.0.link.client;
         let mut streams = Vec::new();
         let mut missing = Vec::new();
         let mut offset = 0;
         loop {
-            let ask = ask(client, "$JS.API.STREAM.LIST".to_string(), json!({"offset": offset}).to_string().into());
+            let ask = ask(&self.0.link, "$JS.API.STREAM.LIST".to_string(), json!({"offset": offset}).to_string().into());
             let reply = match timeout(SEND_WAIT, ask).await {
                 Ok(reply) => reply.map_err(|e| e.to_string())?,
                 Err(_) => return Err("timed out".into()),
@@ -1645,7 +1648,7 @@ impl Batch {
                     // a source's batch read none before it left
                     None => (format!("{}.>", crate::names::here().root), bus.streams_seen()),
                 };
-                let unheard = unheard(&link.client, &no_one, streams.as_deref(), &root, by).await;
+                let unheard = unheard(link, &no_one, streams.as_deref(), &root, by).await;
                 // a source tries its whole batch again
                 if let (true, Some((_, why))) = (stored_only, unheard.first()) {
                     return Err(why.clone());
@@ -1702,7 +1705,7 @@ fn taker<'a>(streams: Option<&'a [Stream]>, root: &str, subject: &str) -> Option
 /// that stream does not take them. Each stream is asked once, until `by` and for
 /// a second at most.
 async fn unheard(
-    client: &async_nats::Client,
+    link: &Link,
     publishes: &[(usize, Subject)],
     streams: Option<&[Stream]>,
     root: &str,
@@ -1717,7 +1720,7 @@ async fn unheard(
     for (index, subject) in publishes {
         let Some(stream) = taker(streams, root, subject) else { continue };
         if !asked.iter().any(|(name, _)| *name == stream) {
-            let ask = ask(client, format!("$JS.API.STREAM.INFO.{stream}"), Bytes::new());
+            let ask = ask(link, format!("$JS.API.STREAM.INFO.{stream}"), Bytes::new());
             let takes = match tokio::time::timeout_at(by, ask).await {
                 Ok(Ok(reply)) => match answer_of(&reply.payload) {
                     Ok(info) => Ok(Some(subjects_of(&info["config"]))),
@@ -2995,7 +2998,7 @@ impl Puller {
     /// holds it no longer than a pull waits from now on.
     fn unanswered(&self) {
         let ask = format!("$JS.API.CONSUMER.INFO.{}.{}", self.stream, self.consumer);
-        let Some(Ok(reply)) = wait_for(PULL_WAIT, crate::bus::ask(&self.link.client, ask, Bytes::new())) else {
+        let Some(Ok(reply)) = wait_for(PULL_WAIT, crate::bus::ask(&self.link, ask, Bytes::new())) else {
             return;
         };
         if let Err((Some(CONSUMER_NOT_FOUND | STREAM_NOT_FOUND), what)) = answer_of(&reply.payload) {
@@ -3806,8 +3809,8 @@ impl JetStream {
 
     /// The same, with the server's error code when it gave one (`err_code`).
     fn api_coded(&self, verb: String, body: Bytes) -> Result<Value, (Option<u64>, String)> {
-        let client = &self.shared().link.client;
-        let reply = wait(self.answered(ask(client, format!("$JS.API.{verb}"), body)))
+        let link = &self.shared().link;
+        let reply = wait(self.answered(ask(link, format!("$JS.API.{verb}"), body)))
             .ok_or((None, "timed out".into()))?
             .map_err(|e| (None, e.to_string()))?;
         answer_of(&reply.payload)
@@ -4220,7 +4223,7 @@ impl JetStream {
 
     /// The message at a stream sequence.
     pub fn get_message(&self, stream: &str, sequence: u64) -> Result<StoredMessage, String> {
-        let read = raw_message(&self.shared().link.client, stream, json!({"seq": sequence}));
+        let read = raw_message(&self.shared().link, stream, json!({"seq": sequence}));
         let message = wait(read)?.ok_or("no message found")?;
         Ok(StoredMessage { sequence: message.sequence, subject: message.subject, data: message.payload })
     }
@@ -4517,7 +4520,7 @@ impl JetStream {
             // a refused request gets no answer: the refusal is heard on the
             // connection, and ends the wait
             let reply = wait(async {
-                let request = ask(&link.client, subject.clone(), body.into());
+                let request = ask(link, subject.clone(), body.into());
                 tokio::pin!(request);
                 loop {
                     match timeout(Duration::from_millis(10), &mut request).await {
@@ -4549,7 +4552,7 @@ impl JetStream {
     /// does not say so `within` that long.
     pub fn pending_within(&self, stream: &str, consumer: &str, within: Duration) -> Option<u64> {
         let ask = format!("$JS.API.CONSUMER.INFO.{stream}.{consumer}");
-        let reply = wait_for(within, crate::bus::ask(&self.shared().link.client, ask, Bytes::new()))?.ok()?;
+        let reply = wait_for(within, crate::bus::ask(&self.shared().link, ask, Bytes::new()))?.ok()?;
         answer_of(&reply.payload).ok()?["num_pending"].as_u64()
     }
 
@@ -4562,7 +4565,7 @@ impl JetStream {
         let stands = || link.up() && link.epoch() == on;
         while alive() && stands() {
             // any answer says it, an error too
-            if wait_for(PULL_WAIT, crate::bus::ask(&link.client, ask.clone(), Bytes::new())).is_some() {
+            if wait_for(PULL_WAIT, crate::bus::ask(&link, ask.clone(), Bytes::new())).is_some() {
                 return stands();
             }
         }
@@ -4618,6 +4621,15 @@ impl JetStream {
     pub fn delete_consumer(&self, stream: &str, consumer: &str) -> Result<(), String> {
         self.api(format!("CONSUMER.DELETE.{stream}.{consumer}"), Bytes::new())
             .map(|_| ())
+    }
+
+    /// [`JetStream::delete_consumer`] of one that may be gone: ok once the
+    /// server says that it holds none of this name.
+    pub fn remove_consumer(&self, stream: &str, consumer: &str) -> Result<(), String> {
+        match self.api_coded(format!("CONSUMER.DELETE.{stream}.{consumer}"), Bytes::new()) {
+            Ok(_) | Err((Some(CONSUMER_NOT_FOUND | STREAM_NOT_FOUND), _)) => Ok(()),
+            Err((_, what)) => Err(what),
+        }
     }
 
     /// The subjects a durable consumer takes from its stream; none means all.
@@ -4752,7 +4764,7 @@ impl JetStream {
     /// longer answers. All within `within`.
     pub fn number(&self, kept: &mut Option<Kv>, config: &KvConfig, key: &str, change: Number, within: Duration) -> Result<u64, String> {
         let shared = self.shared();
-        let (js, client) = (&shared.js, &shared.link.client);
+        let (js, link) = (&shared.js, &shared.link);
         let replicas = self.0.replicas();
         let both = async {
             let mut again = false;
@@ -4765,7 +4777,7 @@ impl JetStream {
                             Err(_) => {
                                 let made = kv_stream(config);
                                 let ask = format!("$JS.API.STREAM.CREATE.{}", made.name);
-                                let reply = crate::bus::ask(client, ask, create_body(&made, replicas).to_string().into()).await;
+                                let reply = crate::bus::ask(link, ask, create_body(&made, replicas).to_string().into()).await;
                                 let refused = reply
                                     .map_err(|e| e.to_string())
                                     .and_then(|r| {
@@ -4779,11 +4791,11 @@ impl JetStream {
                                 opened.map_err(|e| refused.err().unwrap_or_else(|| e.to_string()))?
                             }
                         };
-                        *kept = Some(Kv { store: store.clone(), js: js.clone() });
+                        *kept = Some(Kv { store: store.clone(), js: js.clone(), link: link.clone() });
                         store
                     }
                 };
-                match change_number(client, &store, key, change).await {
+                match change_number(link, &store, key, change).await {
                     Ok(held) => return Ok(held),
                     Err(e) if again => return Err(e),
                     Err(_) => (*kept, again) = (None, true),
@@ -4835,7 +4847,7 @@ impl JetStream {
     /// makes nothing, so a probe reads a bucket without making it.
     pub fn open_key_value(&self, bucket: &str) -> Result<Kv, String> {
         let store = wait(self.shared().js.get_key_value(bucket.to_string())).map_err(|e| e.to_string())?;
-        Ok(Kv { store, js: self.shared().js.clone() })
+        Ok(Kv { store, js: self.shared().js.clone(), link: self.shared().link.clone() })
     }
 
     /// Open an object bucket, creating it if it is not there.
@@ -4858,12 +4870,12 @@ pub enum Number {
     Set(u64),
 }
 
-async fn change_number(client: &async_nats::Client, store: &kv::Store, key: &str, change: Number) -> Result<u64, String> {
+async fn change_number(link: &Link, store: &kv::Store, key: &str, change: Number) -> Result<u64, String> {
     let most = match change {
         Number::Set(to) => return store.put(key, to.to_string().into()).await.map(|_| 0).map_err(|e| e.to_string()),
         Number::Up { most } => most,
     };
-    let last = last_write(client, store, key).await?;
+    let last = last_write(link, store, key).await?;
     // a deleted key holds none, and its marker's revision is written over
     let (held, revision) = match &last {
         Some(entry) if entry.put => {
@@ -5001,6 +5013,8 @@ pub struct Kv {
     /// The context the bucket was opened on: a write with headers of its own
     /// goes out on it ([`Kv::write_with`]).
     js: jetstream::Context,
+    /// The connection that this context is on: what is asked goes by it.
+    link: Arc<Link>,
 }
 
 impl Kv {
@@ -5012,7 +5026,7 @@ impl Kv {
     /// was read ([`Kv::update`], [`Kv::delete_if`]), and when the server
     /// stored that revision. A deleted key holds none.
     pub fn entry(&self, key: &str) -> Result<Option<KvEntry>, String> {
-        Ok(wait(last_write(&self.js.client(), &self.store, key))?.and_then(KvEntry::of))
+        Ok(wait(last_write(&self.link, &self.store, key))?.and_then(KvEntry::of))
     }
 
     /// What each of `keys` holds, in their order, as [`Kv::entry`] reads one:
@@ -5020,8 +5034,8 @@ impl Kv {
     pub fn entries(&self, keys: &[String]) -> Result<Vec<Option<KvEntry>>, String> {
         /// How many keys the server is asked at a time.
         const AT_ONCE: usize = 32;
-        let client = self.js.client();
-        let asked = futures_util::stream::iter(keys.iter().map(|key| last_write(&client, &self.store, key)));
+        let link = &self.link;
+        let asked = futures_util::stream::iter(keys.iter().map(|key| last_write(link, &self.store, key)));
         let read = asked.buffered(AT_ONCE).map_ok(|write| write.and_then(KvEntry::of));
         wait(read.try_collect())
     }
@@ -5032,7 +5046,7 @@ impl Kv {
     /// last write is its marker. None when nothing was written under the key,
     /// or the bucket keeps none of its writes.
     pub fn last(&self, key: &str) -> Result<Option<KvRevision>, String> {
-        Ok(wait(last_write(&self.js.client(), &self.store, key))?.map(KvRevision::of))
+        Ok(wait(last_write(&self.link, &self.store, key))?.map(KvRevision::of))
     }
 
     /// The writes of a key the bucket keeps, oldest first, its delete markers
@@ -5083,7 +5097,7 @@ impl Kv {
     pub fn written_after(&self, revision: u64) -> Result<Option<u64>, String> {
         let stream = &self.store.stream.cached_info().config.name;
         let asked = json!({"seq": revision.saturating_add(1), "next_by_subj": format!("{}>", self.store.prefix)});
-        Ok(wait(raw_message(&self.js.client(), stream, asked))?.map(|message| message.sequence))
+        Ok(wait(raw_message(&self.link, stream, asked))?.map(|message| message.sequence))
     }
 
     /// Whether the bucket holds no write at all, asked now.
@@ -5095,7 +5109,7 @@ impl Kv {
     /// bucket was opened.
     fn info_now(&self) -> Result<Value, String> {
         let asked = format!("$JS.API.STREAM.INFO.{}", self.store.stream.cached_info().config.name);
-        let reply = wait(ask(&self.js.client(), asked, Bytes::new())).map_err(|e| e.to_string())?;
+        let reply = wait(ask(&self.link, asked, Bytes::new())).map_err(|e| e.to_string())?;
         answer_of(&reply.payload).map_err(|(_, what)| what)
     }
 
@@ -5137,7 +5151,7 @@ impl Kv {
     pub fn last_with(&self, key: &str, name: &str) -> Result<Option<(Bytes, Option<String>)>, String> {
         let stream = &self.store.stream.cached_info().config.name;
         let asked = json!({"last_by_subj": format!("{}{key}", self.store.prefix)});
-        let write = wait(raw_message(&self.js.client(), stream, asked))?;
+        let write = wait(raw_message(&self.link, stream, asked))?;
         Ok(write.filter(|write| write.headers.get("KV-Operation").is_none()).map(|write| {
             let header = write.headers.get(name).map(|value| value.as_str().to_string());
             (write.payload, header)
@@ -5157,13 +5171,13 @@ impl Kv {
     }
 
     fn create_bytes(&self, key: &str, value: Bytes) -> Result<u64, String> {
-        wait(create(&self.js.client(), &self.store, key, value)).0.map_err(|e| e.error)
+        wait(create(&self.link, &self.store, key, value)).0.map_err(|e| e.error)
     }
 
     /// [`Kv::create`], saying whether the bus answered when the key was not
     /// written ([`KvUnwritten`]).
     pub fn create_answered(&self, key: &str, value: impl AsRef<[u8]>) -> Result<u64, KvUnwritten> {
-        wait(create(&self.js.client(), &self.store, key, Bytes::copy_from_slice(value.as_ref()))).0
+        wait(create(&self.link, &self.store, key, Bytes::copy_from_slice(value.as_ref()))).0
     }
 
     /// Compare-and-set: fails unless `revision` is still the key's latest.
@@ -5241,7 +5255,7 @@ impl Kv {
     pub fn header_after(&self, key: &str, revision: u64, name: &str) -> Result<Option<(u64, Option<String>)>, String> {
         let stream = &self.store.stream.cached_info().config.name;
         let asked = json!({"seq": revision + 1, "next_by_subj": format!("{}{key}", self.store.prefix)});
-        let write = wait(raw_message(&self.js.client(), stream, asked))?;
+        let write = wait(raw_message(&self.link, stream, asked))?;
         Ok(write.map(|write| (write.sequence, write.headers.get(name).map(|value| value.as_str().to_string()))))
     }
 
@@ -5255,12 +5269,12 @@ impl Kv {
     /// takes three steps, and that time is the last one's. `then` runs on the
     /// bus's runtime and must not block: hand the outcome to a channel.
     pub fn send(&self, value: &[u8], write: KvWrite, then: impl FnOnce(Result<u64, String>, Instant) + Send + 'static) {
-        let (client, store, value) = (self.js.client(), self.store.clone(), Bytes::copy_from_slice(value));
+        let (link, store, value) = (self.link.clone(), self.store.clone(), Bytes::copy_from_slice(value));
         runtime().spawn(async move {
             let sent = Instant::now();
             let (outcome, sent) = match write {
                 KvWrite::Create(key) => {
-                    let (outcome, sent) = create(&client, &store, &key, value).await;
+                    let (outcome, sent) = create(&link, &store, &key, value).await;
                     (outcome.map_err(|e| e.error), sent)
                 }
                 KvWrite::Update(key, revision) => (store.update(key, value, revision).await.map_err(|e| e.to_string()), sent),
@@ -5412,7 +5426,7 @@ fn publish_answered(error: &jetstream::context::PublishError) -> bool {
 /// stored, the value read since or before it, and when the entry cannot be
 /// read, nothing is known of the first.
 async fn create(
-    client: &async_nats::Client,
+    link: &Link,
     store: &kv::Store,
     key: &str,
     value: Bytes,
@@ -5422,7 +5436,7 @@ async fn create(
         Ok(revision) => return (Ok(revision), sent),
         Err(e) => e,
     };
-    let outcome = match last_write(client, store, key).await {
+    let outcome = match last_write(link, store, key).await {
         Ok(Some(entry)) if !entry.put => {
             let sent = Instant::now();
             let stored = store.update(key, value, entry.revision).await;
@@ -5817,8 +5831,7 @@ impl Objects {
             return Err("an object has a name".into());
         }
         let asked = json!({"last_by_subj": format!("$O.{}.M.{}", self.bucket, base64_url(name.as_bytes()))});
-        let client = &self.js.shared().link.client;
-        let Some(held) = wait(raw_message(client, &format!("OBJ_{}", self.bucket), asked))? else { return Ok(None) };
+        let Some(held) = wait(raw_message(&self.js.shared().link, &format!("OBJ_{}", self.bucket), asked))? else { return Ok(None) };
         serde_json::from_slice(&held.payload).map(Some).map_err(|e| format!("its description cannot be read: {e}"))
     }
 
@@ -6759,8 +6772,13 @@ pub(crate) mod live {
 
         /// A server with no JetStream, where a test answers for it
         /// ([`Cluster`]).
-        fn without_jetstream() -> Server {
+        pub(crate) fn without_jetstream() -> Server {
             Server::start_with(&[NO_JETSTREAM])
+        }
+
+        /// The same, started with `more`.
+        pub(crate) fn without_jetstream_and(more: &[&str]) -> Server {
+            Server::start_with(&[&[NO_JETSTREAM], more].concat())
         }
 
         pub(crate) fn start_with(args: &[&str]) -> Server {
@@ -6792,7 +6810,7 @@ pub(crate) mod live {
         fn spawn(port: Option<u16>, store: &PathBuf, args: &[&str]) -> (Child, u16) {
             use std::io::BufRead;
             let args = match args {
-                [NO_JETSTREAM] => Vec::new(),
+                [NO_JETSTREAM, more @ ..] => more.to_vec(),
                 more => [&["-js"], more].concat(),
             };
             let mut child = Command::new("nats-server")
@@ -9171,40 +9189,51 @@ pub(crate) mod live {
     #[test]
     #[ignore = "starts a nats-server"]
     fn a_server_without_a_leader_does_not_have_the_last_word() {
-        // the description of a bucket, as a server gives it
         let real = Server::start();
-        let bus = connect(&real.url()).unwrap();
-        bus.jetstream().key_value(&KvConfig { bucket: "b".into(), history: 5, ..Default::default() }).unwrap();
-        let described = bus.request("$JS.API.STREAM.INFO.KV_b", "", Duration::from_secs(2)).unwrap();
-        let described: Value = serde_json::from_slice(&described.data).unwrap();
+        let bucket = KvConfig { bucket: "b".into(), history: 5, ..Default::default() };
+        let kv = connect(&real.url()).unwrap().jetstream().key_value(&bucket).unwrap();
+        let revision = kv.put("k", "5").unwrap();
 
         let server = Server::without_jetstream();
-        let stored = json!({"message": {"subject": "$KV.b.k", "seq": 7, "data": "NQ==", "time": "2027-01-02T03:04:05.5Z"}});
-        two_answers(&server, move |subject| match subject.strip_prefix("$JS.API.")? {
-            "STREAM.INFO.KV_b" => Some(described.clone()),
-            "STREAM.MSG.GET.KV_b" => Some(stored.clone()),
-            _ => None,
+        let none = connect_own(&server.url()).unwrap();
+        let mut asks = none.subscribe("$JS.API.>").unwrap();
+        none.read_by_the_server().unwrap();
+        // what the client's own opening of a bucket asks, the stream's leader
+        // answers before a server says that it knows none: played on demand
+        let described = connect(&real.url()).unwrap().request("$JS.API.STREAM.INFO.KV_b", "", Duration::from_secs(2)).unwrap();
+        let described: Value = serde_json::from_slice(&described.data).unwrap();
+        let opening = Arc::new(AtomicBool::new(false));
+        let opens = opening.clone();
+        std::thread::spawn(move || {
+            let said = json!({"error": {"code": 503, "err_code": NOT_AVAILABLE,
+                "description": "JetStream system temporarily unavailable"}});
+            while let Ok(ask) = asks.next_timeout(Duration::from_secs(60)) {
+                let leader = opens.load(Ordering::SeqCst) && ask.subject == "$JS.API.STREAM.INFO.KV_b";
+                ask.respond(if leader { &described } else { &said }.to_string()).unwrap();
+            }
         });
-        let js = connect(&server.url()).unwrap().jetstream();
-        assert_eq!(js.next_message("KV_b", "$KV.b.>", 1).unwrap().expect("held").sequence, 7);
-        assert_eq!(js.get_message("KV_b", 7).unwrap().data.as_ref(), b"5");
+        // each read goes to the server that knows no leader first
+        let url = format!("{},{}", server.url(), real.url());
+        let js = loop {
+            let bus = connect_own(&url).unwrap();
+            if bus.0.link.client.server_info().port == server.port() {
+                break bus.jetstream();
+            }
+        };
+        assert_eq!(js.next_message("KV_b", "$KV.b.>", 1).unwrap().expect("held").sequence, revision);
+        assert_eq!(js.get_message("KV_b", revision).unwrap().data.as_ref(), b"5");
         assert!(js.stream_state("KV_b").is_ok());
         assert_eq!(js.stream_subjects_if_any("KV_b").unwrap().unwrap(), ["$KV.b.>"]);
+        opening.store(true, Ordering::SeqCst);
         let kv = js.open_key_value("b").unwrap();
+        opening.store(false, Ordering::SeqCst);
         assert_eq!(kv.get("k").unwrap().unwrap().as_ref(), b"5");
-        assert_eq!(kv.entry("k").unwrap().unwrap().revision, 7);
-        assert_eq!(kv.entries(&["k".into()]).unwrap()[0].as_ref().unwrap().revision, 7);
-        assert_eq!(kv.last("k").unwrap().unwrap().revision, 7);
+        assert_eq!(kv.entry("k").unwrap().unwrap().revision, revision);
+        assert_eq!(kv.entries(&["k".into()]).unwrap()[0].as_ref().unwrap().revision, revision);
+        assert_eq!(kv.last("k").unwrap().unwrap().revision, revision);
         assert_eq!(kv.last_with("k", "None").unwrap().unwrap().0.as_ref(), b"5");
-        assert_eq!(kv.header_after("k", 0, "None").unwrap(), Some((7, None)));
+        assert_eq!(kv.header_after("k", 0, "None").unwrap(), Some((revision, None)));
         assert!(kv.size().is_ok() && kv.made().is_ok() && kv.empty().is_ok());
-
-        // nobody else answers: the word stands, and it is no "no such message"
-        let asked = Instant::now();
-        let alone = js.next_message("OTHER", "x", 1).unwrap_err();
-        assert!(alone.contains("temporarily unavailable"), "{alone}");
-        let waited = asked.elapsed();
-        assert!(waited >= ANOTHER_ANSWER_WITHIN && waited < 3 * ANOTHER_ANSWER_WITHIN, "{waited:?}");
     }
 
     #[test]
@@ -9232,14 +9261,19 @@ pub(crate) mod live {
         assert!(answers(&Server::start()));
         assert!(!answers(&Server::without_jetstream()), "nobody answers");
 
-        // a server that knows no leader answers first, the leader after it
+        // readiness is of the server that the connection is on: another
+        // server's word is not asked for
         let beside = Server::without_jetstream();
-        two_answers(&beside, |subject| (subject == "$JS.API.INFO").then(|| json!({"streams": 1})));
-        assert!(answers(&beside));
-
-        let alone = Server::without_jetstream();
-        two_answers(&alone, |_| None);
-        assert!(!answers(&alone), "the 10008 alone");
+        two_answers(&beside, |_| None);
+        let real = Server::start();
+        let url = format!("{},{}", beside.url(), real.url());
+        let bus = loop {
+            let bus = connect_own(&url).unwrap();
+            if bus.0.link.client.server_info().port == beside.port() {
+                break bus;
+            }
+        };
+        assert!(!bus.jetstream_answers_within(3 * within));
 
         // an answer that is an error is not a good one
         let refused = Server::without_jetstream();
@@ -9295,9 +9329,9 @@ pub(crate) mod live {
         kv.delete("deleted").unwrap();
         kv.put("purged", b"p").unwrap();
         wait(kv.store.purge("purged")).unwrap();
-        let client = kv.js.client();
+        let link = kv.link.clone();
         for key in ["value", "empty", "headed", "deleted", "purged", "never", "a.b=c/d_e-f"] {
-            let ours = wait(last_write(&client, &kv.store, key)).unwrap();
+            let ours = wait(last_write(&link, &kv.store, key)).unwrap();
             let theirs = wait(kv.store.entry(key)).unwrap().map(Written::of);
             let read = |w: Written| (w.value, w.revision, w.put, w.nanos);
             assert_eq!(ours.map(read), theirs.map(read), "{key}");
@@ -9307,7 +9341,7 @@ pub(crate) mod live {
             assert_eq!(kv.entry(key).unwrap_err(), theirs, "{key}");
         }
         // the headers, against the client's own reading of them
-        let ours = wait(raw_message(&client, "KV_c", json!({"last_by_subj": "$KV.c.headed"}))).unwrap().unwrap();
+        let ours = wait(raw_message(&link, "KV_c", json!({"last_by_subj": "$KV.c.headed"}))).unwrap().unwrap();
         let theirs = wait(kv.store.stream.get_last_raw_message_by_subject("$KV.c.headed")).unwrap();
         assert_eq!(ours.headers, theirs.headers);
         assert_eq!((ours.sequence, ours.payload), (theirs.sequence, theirs.payload));
@@ -9496,19 +9530,20 @@ pub(crate) mod live {
         let emits = ["s.one", "s.two", "s.one"];
         // no answer, "temporarily unavailable", and an answer: it is there
         for info in [None, Some(error(10008)), Some(stream("S", "s.>"))] {
-            // a `10008` is asked once more
-            let once: &[&str] = match &info {
-                Some(said) if said["error"]["err_code"] == NOT_AVAILABLE => &["INFO.S", "INFO.S"],
-                _ => &["INFO.S"],
+            // a `10008` is asked again for as long as there is time
+            let unavailable = info.as_ref().is_some_and(|said| said["error"]["err_code"] == NOT_AVAILABLE);
+            let once = |asked: Vec<String>| {
+                let times = if unavailable { 2..=6 } else { 1..=1 };
+                assert!(times.contains(&asked.len()) && asked.iter().all(|what| what == "INFO.S"), "{asked:?}");
             };
             cluster.says(info);
             let began = Instant::now();
             assert_eq!(confirmed(bus.batch_stored("s"), &emits), unheard);
             assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
-            assert_eq!(cluster.asked(), once);
+            once(cluster.asked());
             let of_a_source = Err("S takes s.one, and none of its servers answers for it now".to_string());
             assert_eq!(confirmed(bus.batch_of_a_source(), &emits), of_a_source);
-            assert_eq!(cluster.asked(), once);
+            once(cluster.asked());
         }
         // the server has no such stream, or it does not take the subject
         for info in [error(STREAM_NOT_FOUND), stream("S", "other.>")] {
