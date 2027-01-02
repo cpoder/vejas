@@ -151,7 +151,8 @@ fn a_stop_at_any_step_leaves_each_part_once(on: Kind) {
         ctx.place = place;
         let mut poll = open(&ctx, 16);
         let kept = record(&mut poll);
-        assert_eq!(kept.map(|kept| kept["at"]["part"].clone()), (nth > 1).then(|| json!(nth - 1)));
+        // before the first record of a part, the turn's claim alone
+        assert_eq!(kept.and_then(|kept| kept["at"]["part"].as_u64()), (nth > 1).then(|| nth as u64 - 1));
         assert!(poll.turn());
         // the part that was sent again has the id of the first, and is dropped
         assert_eq!(parts(&server), expected(records, most), "{nth}");
