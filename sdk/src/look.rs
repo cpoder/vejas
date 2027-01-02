@@ -20,6 +20,10 @@ use std::sync::Weak;
 /// How often the task sees whether a look is due.
 const TICK: Duration = Duration::from_secs(5);
 
+/// How long after the shared connection opened the first look is due: it may
+/// have opened as its server started, before that one had its routes.
+const FIRST: Duration = Duration::from_secs(10);
+
 /// How long lies between two looks.
 const EVERY: Duration = Duration::from_secs(60);
 
@@ -63,8 +67,10 @@ fn listed<'a>(servers: impl IntoIterator<Item = &'a ServerAddr>, one: &ServerAdd
 
 /// When the next look is due.
 struct Pace {
-    /// The last look with the shared connection up.
+    /// The last look with the shared connection up, or when it opened.
     up: Instant,
+    /// There was one.
+    looked: bool,
     /// The last one of the present outage.
     down: Option<Instant>,
     nothing_new: u32,
@@ -72,7 +78,7 @@ struct Pace {
 
 impl Pace {
     fn from(now: Instant) -> Pace {
-        Pace { up: now, down: None, nothing_new: 0 }
+        Pace { up: now, looked: false, down: None, nothing_new: 0 }
     }
 
     fn due(&mut self, up: bool, now: Instant) -> bool {
@@ -80,13 +86,17 @@ impl Pace {
             return self.down.is_none_or(|at| now.duration_since(at) >= EVERY);
         }
         self.down = None;
-        let between = if self.nothing_new < NOTHING_NEW { EVERY } else { RARELY };
+        let between = match self.nothing_new {
+            _ if !self.looked => FIRST,
+            ..NOTHING_NEW => EVERY,
+            _ => RARELY,
+        };
         now.duration_since(self.up) >= between
     }
 
     /// A look with the connection up ended, and had something to learn or not.
     fn looked(&mut self, now: Instant, learned: bool) {
-        self.up = now;
+        (self.up, self.looked) = (now, true);
         self.nothing_new = if learned { 0 } else { self.nothing_new.saturating_add(1) };
     }
 }
@@ -207,7 +217,7 @@ async fn look_down(url: &str) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::net::{Shutdown, TcpListener, TcpStream};
@@ -215,16 +225,16 @@ mod tests {
 
     /// As much of a server as a connection asks for: a greeting that names
     /// `others`, and a pong for each ping.
-    struct Greeter {
+    pub struct Greeter {
         port: u16,
-        others: Arc<Mutex<Vec<String>>>,
+        pub others: Arc<Mutex<Vec<String>>>,
         taken: Arc<Mutex<Vec<TcpStream>>>,
         closed: Arc<AtomicUsize>,
         gone: Arc<AtomicBool>,
     }
 
     impl Greeter {
-        fn start() -> Greeter {
+        pub fn start() -> Greeter {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let greeter = Greeter {
@@ -263,12 +273,12 @@ mod tests {
             greeter
         }
 
-        fn at(&self) -> String {
+        pub fn at(&self) -> String {
             format!("127.0.0.1:{}", self.port)
         }
 
         /// The connections taken so far, and those of them that ended.
-        fn connections(&self) -> (usize, usize) {
+        pub fn connections(&self) -> (usize, usize) {
             (self.taken.lock().unwrap().len(), self.closed.load(Ordering::Relaxed))
         }
 
@@ -365,11 +375,13 @@ mod tests {
     }
 
     #[test]
-    fn a_look_is_due_each_minute_and_after_ten_with_nothing_new_each_ten() {
+    fn a_look_is_due_soon_then_each_minute_and_after_ten_with_nothing_new_each_ten() {
         let start = Instant::now();
         let mut pace = Pace::from(start);
-        let mut now = start;
-        for _ in 0..NOTHING_NEW {
+        assert!(!pace.due(true, start + FIRST - TICK) && pace.due(true, start + FIRST));
+        let mut now = start + FIRST;
+        pace.looked(now, false);
+        for _ in 1..NOTHING_NEW {
             assert!(!pace.due(true, now + EVERY - TICK));
             now += EVERY;
             assert!(pace.due(true, now));

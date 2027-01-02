@@ -318,11 +318,14 @@ ok "m2 is past its limit: $full bytes; webhooks go on"
 until_ok 60 moved "$ASKED" m1 || ko "m1 does not lead $ASKED: $(leader_of "$ASKED")"
 sleep 5
 for n in 1 2 3; do
-  good=0
+  good=0 bad=
   for _ in $(seq 20); do
-    case $(asked $n) in '200 '*false*) good=$((good + 1));; *) ;; esac
+    at=$(date +%T.%3N) answer=$(asked $n)
+    case $answer in '200 '*false*) good=$((good + 1));; *) bad+=$'\n'"      $at to $(date +%T.%3N): $answer";; esac
   done
-  [ $good = 20 ] || ko "m$n answers $good of 20 requests that read what a flow remembers: $(asked $n)"
+  [ $good = 20 ] || ko "m$n answers $good of 20 requests that read what a flow remembers:$bad
+      $ASKED is led by $(leader_of "$ASKED")
+$(grep -i 'seen\|remember\|available\|lead\|bus\]' "$S/m$n.runtime.log" | tail -n 30)"
 done
 ok "each machine answers 20 of 20 requests that read what a flow remembers"
 

@@ -2,8 +2,9 @@
 //! cluster: each answers by itself, or a test answers for it.
 
 use super::super::live::Server;
+use super::super::look::tests::Greeter;
 use super::super::*;
-use super::KEPT_FOR;
+use super::{AGAIN_AFTER, KEPT_FOR};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::sync::atomic::AtomicUsize;
@@ -247,4 +248,39 @@ fn a_server_that_took_no_connection_is_left_out_for_a_while() {
         assert_eq!(read(&bus).unwrap(), b"5");
     }
     assert!(asked.elapsed() < 2 * ANOTHER_ANSWER_WITHIN, "{:?}", asked.elapsed());
+}
+
+/// A link that opened as its server started: the greeting of that time names
+/// no other server, and the one of now names it.
+#[test]
+fn the_servers_are_those_that_a_greeting_names_now() {
+    let opened = |link: &Link| -> Vec<String> {
+        let all = wait(super::connections(link));
+        all.iter().map(|client| format!("127.0.0.1:{}", client.server_info().server_id)).collect()
+    };
+    let named = |greeters: [&Greeter; 2]| {
+        for greeter in greeters {
+            *greeter.others.lock().unwrap() = greeters.map(Greeter::at).to_vec();
+        }
+    };
+    let (first, other) = (Greeter::start(), Greeter::start());
+    let bus = connect_own(&format!("nats://{}", first.at())).unwrap();
+    named([&first, &other]);
+    assert_eq!(opened(&bus.0.link), [other.at()]);
+    assert_eq!(opened(&bus.0.link), [other.at()]);
+    // one to ask, which its greeting says is the link's own server
+    assert_eq!((first.connections().0, other.connections().0), (2, 1));
+
+    // named after the first question only
+    let (first, other) = (Greeter::start(), Greeter::start());
+    let bus = connect_own(&format!("nats://{}", first.at())).unwrap();
+    assert_eq!(opened(&bus.0.link), [""; 0]);
+    named([&first, &other]);
+    assert_eq!(opened(&bus.0.link), [""; 0], "asked again at once");
+    // the questions that come meanwhile keep what is known
+    let end = Instant::now() + 4 * AGAIN_AFTER;
+    while opened(&bus.0.link) != [other.at()] {
+        assert!(Instant::now() < end, "named now, and not found");
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
