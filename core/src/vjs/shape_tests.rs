@@ -1,4 +1,4 @@
-//! The shape that a flow takes, and its reasons (ADR-0056).
+//! The shape that a flow takes, and its reasons (ADR-0060).
 
 use serde_json::{json, Value};
 

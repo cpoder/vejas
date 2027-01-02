@@ -88,7 +88,7 @@ pub(crate) struct ApiRoute {
     pkg: String,
     summary: String,
     op_id: String,
-    /// The schemas of its body and of its answer: from `EVENT` (ADR-0056) or
+    /// The schemas of its body and of its answer: from `EVENT` (ADR-0060) or
     /// `API_REQUEST`, and from `API_RESPONSE`.
     req_schema: Option<Value>,
     resp_schema: Option<Value>,

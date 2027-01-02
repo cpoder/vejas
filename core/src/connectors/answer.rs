@@ -204,7 +204,7 @@ impl Failure {
     /// the flow's memory, did not answer. A later delivery may get it, at the
     /// pace a message comes back when nothing says otherwise, up to the last
     /// delivery the runtime makes (ADR-0039).
-    /// What a flow does not take (`EVENT`, ADR-0056): no later delivery
+    /// What a flow does not take (`EVENT`, ADR-0060): no later delivery
     /// changes it, and no service failed.
     pub(crate) fn unfit(error: String) -> Self {
         let mut failure = Failure::unanswered(error);

@@ -741,7 +741,7 @@ pub struct Program {
     /// When set, this file is a connector instance manifest: `driver "http-in"`
     /// plus UPPERCASE literal config. It is run by a native driver, not as a flow.
     pub driver: Option<String>,
-    /// The shape of what it takes, `EVENT` (ADR-0056): checked at the head of
+    /// The shape of what it takes, `EVENT` (ADR-0060): checked at the head of
     /// each run, before the first statement.
     pub(crate) event: Option<Arc<model::Model>>,
     /// The shape that `API_RESPONSE` writes, for OpenAPI alone.

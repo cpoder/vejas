@@ -1,5 +1,5 @@
 #!/bin/bash
-# A flow says the shape of what it takes (`EVENT`, ADR-0056). A message of
+# A flow says the shape of what it takes (`EVENT`, ADR-0060). A message of
 # another shape is a dead letter at its first delivery, whose error holds every
 # reason and no value; its replay is checked by the model as it is then. An api
 # request is answered 400 with the reasons, a tool's call is a failed call, and
