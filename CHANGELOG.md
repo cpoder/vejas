@@ -79,7 +79,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `driver "sql-poll"` runs one statement that takes rows out of their table and
   returns them (`delete … returning`, or an `update` that marks them), publishes
   each one, and commits once the bus has them all. A row whose take is undone
-  comes again under the same id. `KEY_FIELD` and `TIME_FIELD` give the key and
+  comes again under the same id; one that changed since is offered under its
+  former ids first, so that a message that comes late is dropped. `KEY_FIELD` and `TIME_FIELD` give the key and
   the time of the messages. See the guide "Rows of a table into messages".
 - **A Helm chart** (ADR-0057), in `deploy/helm/vejas`. It runs instances of the
   runtime on a Kubernetes cluster, against a NATS server installed on its own:
@@ -373,6 +374,14 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `503 not ready: the bus has no leader`, once the JetStream API has given no
   good answer for 10 s. Without `$JS.API.INFO` in a NATS user's list of
   permissions, `/readyz` does not see that a machine is cut from the others.
+- **A holder reads the date of its lease itself**, so that it stops at its
+  deadline also while its log takes no line.
+- **A stand-by whose take of a lease the bus refuses says it** (a full store, a
+  limit on the bucket, no leader): a line once it has lasted the lease's time,
+  and the unit is `failing` in `/topology` and the metrics until the key is
+  written again.
+- **A source that started without its lease takes it once the bus answers**,
+  when no cluster is declared, and stops if another instance holds the key.
 - **A message counts as stored once its stream has given it a sequence.** An
   answer "duplicate" with no sequence, which a cluster can give while the first
   copy is being stored, is read as "duplicate message id is in process"

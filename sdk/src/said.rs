@@ -203,6 +203,12 @@ fn masked_apart(said: String, trace: Option<String>) -> Option<String> {
     told.recv_timeout(MASKED_WITHIN).ok()
 }
 
+/// A log that takes no line until this is let go, for a test.
+#[cfg(test)]
+pub(crate) fn taking_no_line() -> std::io::StderrLock<'static> {
+    std::io::stderr().lock()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

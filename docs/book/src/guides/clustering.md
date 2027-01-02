@@ -60,12 +60,26 @@ back, or keep failing, counts its lease lost a fifth of the TTL before its key
 could age out, 8 s after the last renewal that was stored at the default TTL,
 error or not: cut off from the bus, it is told to stop before another instance
 can take the unit. What an `exec` command prints after that is not published.
-A renewal goes out
-once the one before it is back, so on a bus that answers every write late,
-each answer must come back within about 0.4 TTL, 4 s at the default. Past
-that an instance loses its lease though its writes land, and the unit moves:
+What it had already handed to the network may still reach the bus once the link
+is back, after what the new holder published. A message whose id the bus holds
+is dropped. A former state of a record that an API gives, or of a file that was
+replaced, has an id of its own and can so come after the newer one. These
+sources give no `Vejas-Time`: only a time that the record itself holds says which
+is newer. The [`sql-poll`](rows-of-a-table.md#once) source orders the two itself,
+for rows whose statement returns their primary key.
+A machine that is paused whole for longer than the TTL (a snapshot of a virtual
+machine with its memory, a laptop that sleeps) does not know that time went by:
+as it goes on, it can run its units beside their new holders for up to a third
+of the TTL, until its next renewal is refused. What both publish carries the
+same id where the source gives one (a tick, a file, a row, a Kafka record).
+A renewal goes out once the one before it is back, so on a bus that answers
+every write late, each answer must come back within about 0.4 TTL, 4 s at the
+default. Past that an instance loses its lease though its writes land, and the unit moves:
 raise the TTL on such a bus. A TTL under 4 s leaves too short a margin, and
-the log says so once.
+the log says so once. The bucket's TTL is read as an instance starts: to change
+it, stop every instance, edit the bucket
+(`nats kv edit <stream>_LEASES --ttl 30s`), and start them again. Restarted one
+after the other, some would take over after the former TTL.
 
 Without `VEJAS_CLUSTER`, a singleton source runs on through an outage of the
 bus. It takes its lease again once the bus answers, and stops and stands by
@@ -107,10 +121,13 @@ cannot be opened (the bus is connected but does not answer, say), the
 instance stands by, tries again every second, and says so once:
 `the bucket <stream>_LEASES cannot be opened (…); in a cluster a singleton
 never runs without its lease`. Without `VEJAS_CLUSTER`, a single instance
-runs the unit without a lease, as it always has, and the log says `running
-unleased`. The IBM MQ and AMQP connectors follow the same rule, and after a
-lost lease they stand by again rather than exit. When the bucket is deleted
-while no instance holds a unit's key, the instance that stands by says
+runs the unit without a lease. A source says `running without it, and taking it
+once the bus answers`: it then takes the key when it is free, and stops if
+another instance holds it. It asks for the bucket each second, and once an hour
+where its user of the bus has no right to it. A detect unit and the two bridges
+say `running unleased` and take no lease until they start again. After a lost
+lease the two bridges stand by again rather than exit. When the bucket is
+deleted while no instance holds a unit's key, the instance that stands by says
 `the bucket <stream>_LEASES is gone, so no instance can take the lease: it is
 made again`, makes it again, and takes the key.
 

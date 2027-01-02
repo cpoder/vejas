@@ -441,7 +441,11 @@ fn note_up(url: &str) {
 /// longer than that: another reason is newer.
 fn note_down(url: &str, why: Option<&str>) {
     let mut all = AWAY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let why = why.map(str::to_string);
+    // `X: nats: X` says `X` twice
+    let why = why.map(|why| match why.split_once(": nats: ") {
+        Some((reason, again)) if reason == again => reason.to_string(),
+        _ => why.to_string(),
+    });
     match all.iter_mut().find(|away| away.url == url) {
         Some(away) => {
             if let (Some(why), Some(named)) = (&why, &away.named) {
@@ -555,12 +559,12 @@ impl Link {
                                 Some(why) => Event::ClientError(ClientError::Other(why)).to_string(),
                                 None => other.to_string(),
                             };
-                            // one of each, and only those `listed_if_allowed`
-                            // and `refuses` ask about, the pulls, and the acks: each look
-                            // asks for these on a subject of its own, and their
-                            // refusals are one, said once
+                            // one of each, and only those that `listed_if_allowed`,
+                            // `refuses` and `refuses_to_open` ask about, the pulls, and
+                            // the acks: each look asks for these on a subject of its
+                            // own, and their refusals are one, said once
                             let acks = said.to_ascii_lowercase().contains("violation for subscription to \"$js.ack.");
-                            let kept = ["CONSUMER.NAMES.", "CONSUMER.LIST.", "CONSUMER.MSG.NEXT.", "STREAM.INFO.KV_", ".GET.KV_", "\"$KV."];
+                            let kept = ["CONSUMER.NAMES.", "CONSUMER.LIST.", "CONSUMER.MSG.NEXT.", "STREAM.INFO.KV_", "STREAM.CREATE.KV_", ".GET.KV_", "\"$KV."];
                             let kept = kept.iter().any(|verb| said.contains(verb));
                             let mut said_before = false;
                             if acks || kept {
@@ -4818,6 +4822,15 @@ impl JetStream {
         asks.iter().filter_map(|subject| link.refusal(subject)).find(|(_, at)| *at >= since).map(|(said, _)| said)
     }
 
+    /// Whether the server said since `since` that this user may not open
+    /// `bucket`, or make it.
+    pub fn refuses_to_open(&self, bucket: &str, since: Instant) -> bool {
+        ["INFO", "CREATE"].iter().any(|verb| {
+            let refusal = self.shared().link.refusal(&format!("$JS.API.STREAM.{verb}.KV_{bucket}"));
+            refusal.is_some_and(|(_, at)| at >= since)
+        })
+    }
+
     /// Open a bucket that exists, as it is: an error when there is none. It
     /// makes nothing, so a probe reads a bucket without making it.
     pub fn open_key_value(&self, bucket: &str) -> Result<Kv, String> {
@@ -6531,6 +6544,9 @@ mod tests {
         note_down(url, Some("IO error"));
         assert_eq!(away_because(url).as_deref(), Some("IO error: Connection refused (os error 111)"));
         note_down(url, Some("authorization violation"));
+        assert_eq!(away_because(url).as_deref(), Some("authorization violation"));
+        // the same reason said twice is not a longer one
+        note_down(url, Some("authorization violation: nats: authorization violation"));
         assert_eq!(away_because(url).as_deref(), Some("authorization violation"));
         note_down(url, Some("IO error"));
         assert_eq!((away_since(url), away_because(url).as_deref()), (since, Some("IO error")));
