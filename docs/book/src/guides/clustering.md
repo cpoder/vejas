@@ -28,6 +28,10 @@ deployments on one bus each have their own of both
 | Detect units without state (a filter, a threshold) | **All N run** on a shared durable | Competing consumers, as for flows |
 | Detect units with state (`->`, windows, joins, timers) | **Exactly one runs**, under a lease | N instances would each see part of the events and lose matches |
 
+A [folder of files](files.md) is one that all the instances mount: on a folder of
+each machine's own, `file-out` spreads its files over the machines, and
+`file-poll` looks at the one of the machine that has its turn.
+
 A singleton source takes a **lease** in a JetStream KV bucket
 (`<stream>_LEASES`) before it runs:
 

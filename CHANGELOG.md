@@ -29,8 +29,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   that comes into a folder once, as `{name, size, modified, body}`, then moves
   or removes it; `driver "file-out"` writes a file from a message, which a
   reader of the folder never sees half written. A file that has waited ten
-  minutes to be taken is said, with the reason. See the guide "Files in a
-  folder". A text larger than a message of the bus is published in parts
+  minutes to be taken is said, with the reason, and so is a ready file whose
+  file is not there. While the folder takes nothing, `file-out` holds its
+  messages. See the guide "Files in a folder". A text larger than a message of the bus is published in parts
   with `SPLIT`, in order, each a run of its records with the header before them.
   `file-out` refuses a part of such a file, and writes a file in one part. A
   change of rights or of times alone does not end a take in parts.

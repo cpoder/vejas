@@ -1172,9 +1172,15 @@ impl<M: Messages> Again for Tries<'_, M> {
         Err(self.down(why, status, None))
     }
 
+    /// Done once the letter is written. It is not when the unit stops or the
+    /// message is the sink's no more: the hold ends then as its next wait
+    /// does, and the message comes again from the bus.
     fn release(&mut self, _last: &Down) -> Option<()> {
-        self.messages.letter(0, Because::Released, self.probes);
-        Some(())
+        if self.messages.letter(0, Because::Released, self.probes) {
+            return Some(());
+        }
+        eprintln!("{} the letter of the released message is not written: the message comes again from the bus", self.holder.says);
+        None
     }
 
     fn on(&self) -> On {
@@ -2484,6 +2490,8 @@ mod tests {
         stopped: AtomicBool,
         /// How long the system takes to answer, by the test's clock.
         slow: Duration,
+        /// The letters that are not written yet when asked for.
+        no_letter: AtomicU64,
     }
 
     impl Host for Seen {
@@ -2583,6 +2591,9 @@ mod tests {
             self.seen.became.lock().unwrap().push((self.hand.remove(at), SENT.into()));
         }
         fn letter(&mut self, at: usize, because: Because, _: u64) -> bool {
+            if self.seen.no_letter.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                return false;
+            }
             self.seen.became.lock().unwrap().push((self.hand.remove(at), format!("{because:?}")));
             true
         }
@@ -2870,6 +2881,18 @@ mod tests {
         assert_eq!(seen.became(), became(&[(1, "Released"), (2, SENT)]));
         assert_eq!(seen.holds(), (1, true));
         assert!(seen.acts.release.took(seen.asked.load(Ordering::SeqCst)), "the act is confirmed");
+    }
+
+    // A release is done once the letter is written, not before.
+    #[test]
+    fn a_release_whose_letter_is_not_written_is_asked_again() {
+        let seen = Seen::that(|seen, held| seen.asked.store(seen.acts.release.of(held.generation).unwrap(), Ordering::SeqCst));
+        seen.no_letter.store(1, Ordering::SeqCst);
+        // the system answers any later try: none is to be made of the first one
+        seen.deliver(&a_minute_apart(), &[1, 2], &[], &|_, n| if n == 1 { Err(Failed::down("HTTP 503")) } else { Ok(None) });
+        assert_eq!(seen.became(), became(&[(1, "Released"), (2, SENT)]));
+        assert_eq!(seen.calls(), [1, 2]);
+        assert_eq!(seen.holds(), (1, true));
     }
 
     #[test]

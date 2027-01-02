@@ -11,6 +11,7 @@ use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
+use vejas_connector::clock::iso8601_utc;
 use vejas_connector::envelope::Envelope;
 use vejas_connector::offsets::open_offset_store;
 use vejas_connector::settings::{joined, needed, setting, text, Kind, Setting, YEAR_SECS};
@@ -114,6 +115,12 @@ impl Ready {
     /// Whether `name` is that of a ready file.
     fn is_one(&self, name: &str) -> bool {
         name.len() > self.0.len() + self.1.len() && name.starts_with(&self.0) && name.ends_with(&self.1)
+    }
+
+    /// The name of the file that the ready file `name` announces.
+    fn announces<'n>(&self, name: &'n OsStr) -> Option<&'n OsStr> {
+        let file = name.as_bytes().strip_prefix(self.0.as_bytes())?.strip_suffix(self.1.as_bytes())?;
+        (!file.is_empty()).then(|| OsStr::from_bytes(file))
     }
 
     /// The name of the ready file of `name`.
@@ -269,6 +276,9 @@ struct Listing {
 enum Why {
     NoReady,
     Changes,
+    /// A ready file announces it, written at this time in seconds since 1970,
+    /// and it is not there.
+    Absent(u64),
 }
 
 /// Since when a file waits, and for how many turns.
@@ -355,6 +365,13 @@ impl Settings {
     /// oldest written first, then by name. Beside them, what has names of the
     /// unit's own.
     fn listed(&self) -> Result<(Vec<Found>, Vec<OsString>), String> {
+        self.looked().map(|(files, strays, _)| (files, strays))
+    }
+
+    /// The same, with the files that a ready file announces and that are not
+    /// there: those the pattern takes, or whose ready file it takes, as the
+    /// name of a file of a partner can have the form of a ready file.
+    fn looked(&self) -> Result<(Vec<Found>, Vec<OsString>, Vec<(OsString, Why)>), String> {
         let wanted = |name: &OsStr| {
             let said = name.to_string_lossy();
             self.takes(&said) || self.is_ready(&said) || self.is_own(name)
@@ -372,15 +389,27 @@ impl Settings {
             })
             .collect();
         files.sort_by(|a, b| (a.file.seen.modified, &a.file.name).cmp(&(b.file.seen.modified, &b.file.name)));
-        Ok((files, strays))
+        let takes = |name: &OsStr| matches(&self.pattern, &name.to_string_lossy());
+        let mut absent: Vec<(OsString, Why)> = listed
+            .iter()
+            .filter_map(|(ready, seen)| {
+                let file = self.ready.as_ref()?.announces(ready)?;
+                let asked = (takes(file) || takes(ready)) && !self.is_own(ready) && !file.as_bytes().starts_with(OWN.as_bytes());
+                // one that the pattern leaves is not listed: it is looked at
+                let there = || listed.contains_key(file) || matches!(self.folder.look(At::top(file)), Ok(Some(_)) | Err(_));
+                let since = u64::try_from(seen.modified / 1_000_000_000).unwrap_or(0);
+                (asked && !there()).then(|| (file.to_os_string(), Why::Absent(since)))
+            })
+            .collect();
+        absent.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok((files, strays, absent))
     }
 
     /// What there is for a turn. Whole are the files with a ready file, or
     /// those that did not change for `SETTLE_SECS`, which `wait` lets pass
     /// (false: the unit is to stop).
     fn whole_files(&self, wait: impl FnOnce(Duration) -> bool) -> Result<Listing, String> {
-        let (mut files, mut strays) = self.listed()?;
-        let mut waiting = Vec::new();
+        let (mut files, mut strays, mut waiting) = self.looked()?;
         let mut keep = |files: &mut Vec<Found>, why: Why, whole: &dyn Fn(&Found) -> bool| {
             files.retain(|found| {
                 let whole = whole(found);
@@ -420,8 +449,24 @@ impl Settings {
             waits.insert(name.clone(), wait);
         }
         let line = |why: Why| {
-            let files: Vec<_> = due.iter().filter(|(_, its, _)| *its == why).collect();
+            // the time of a ready file is each file's own
+            let files: Vec<_> = due.iter().filter(|(_, its, _)| std::mem::discriminant(its) == std::mem::discriminant(&why)).collect();
             let first = files.first()?.0;
+            if let Why::Absent(_) = why {
+                let ready = self.ready.as_ref()?;
+                let announced: Vec<String> = files
+                    .iter()
+                    .filter_map(|(name, why, _)| match why {
+                        Why::Absent(since) => Some(format!("{name:?} is announced by {:?} since {}", ready.of_file(name), iso8601_utc(*since))),
+                        _ => None,
+                    })
+                    .take(2)
+                    .collect();
+                return Some(match files[..] {
+                    [_] => format!("{}, and is not there", announced.join(", ")),
+                    _ => format!("{} files are announced and are not there, as {}", files.len(), announced.join(", ")),
+                });
+            }
             let why = match &self.ready {
                 Some(ready) if why == Why::NoReady => format!("its ready file {:?} is not there", ready.of_file(first)),
                 _ => "it changes each time it is looked at".into(),
@@ -436,7 +481,7 @@ impl Settings {
                 }
             })
         };
-        [Why::NoReady, Why::Changes].into_iter().filter_map(line).collect()
+        [Why::NoReady, Why::Changes, Why::Absent(0)].into_iter().filter_map(line).collect()
     }
 
     /// Whether the file and its ready file can be put away, for what the folder
@@ -1259,7 +1304,10 @@ impl Driver for FilePoll {
             if !poll.turn() {
                 break;
             }
-            let names: Vec<String> = poll.waiting.iter().map(|(name, _)| format!("{name:?}")).collect();
+            // a file that is not there is nothing that a turn left: it holds no
+            // calendar back
+            let left = poll.waiting.iter().filter(|(_, why)| !matches!(why, Why::Absent(_)));
+            let names: Vec<String> = left.map(|(name, _)| format!("{name:?}")).collect();
             schedule.polled(due, (!names.is_empty()).then(|| files_left(&names)));
         }
         Ok(())
@@ -1471,9 +1519,11 @@ pub(super) mod tests {
         }
         let ready = settings(&folder, json!({"READY": "{name}.done", "PATTERN": "*"}));
         // a name of that form is never a file, whatever else is there
-        let Listing { whole: files, waiting, .. } = ready.whole_files(|_| panic!("no wait")).unwrap();
+        written_at(&folder, "c.done", 60);
+        let Listing { whole: files, mut waiting, .. } = ready.whole_files(|_| panic!("no wait")).unwrap();
         assert_eq!(names(&files), ["a"]);
-        assert_eq!(waiting, [("b".into(), Why::NoReady)]);
+        waiting.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(waiting, [("b".into(), Why::NoReady), ("c".into(), Why::Absent(60))]);
         assert_eq!(files[0].ready.as_ref().unwrap().name, "a.done");
         assert!(Ready::of("ok-{name}").is_ok());
         for written in ["{name}", "done", "{name}.{name}", "x/{name}"] {
@@ -2673,5 +2723,49 @@ pub(super) mod tests {
         assert!(Poll::open(&ctx).unwrap().turn());
         assert!(hops.errors()[0].starts_with("\"a.json\" goes to \"failed\": BODY is \"json\""), "{:?}", hops.errors());
         assert_eq!(server.published().len(), 2);
+    }
+
+    // The partner that sends no file after its ready file, and the file whose
+    // own name has the form of a ready file.
+    #[test]
+    fn a_ready_file_without_its_file_is_said() {
+        let folder = Temp::new();
+        let settings = settings(&folder, json!({"READY": "ready_{name}", "PATTERN": "*.csv"}));
+        // `to_ship.csv` announces nothing here: `ready_to_ship.csv` is a file of
+        // the partner's, which has its own ready file
+        for name in ["ready_to_ship.csv", "ready_ready_to_ship.csv", "ready_gone.csv", "ready_else.txt", "b.csv", "ready_c.csv", "c.csv"] {
+            folder.write(name, "x");
+        }
+        written_at(&folder, "ready_to_ship.csv", 0);
+        written_at(&folder, "ready_gone.csv", 86_400);
+        let waiting = settings.whole_files(|_| panic!("no wait")).unwrap().waiting;
+        let (mut waits, start) = (HashMap::new(), Instant::now());
+        for _ in 0..2 {
+            assert!(settings.overdue(&mut waits, &waiting, start).is_empty());
+        }
+        let later = start + Duration::from_secs(600);
+        assert_eq!(
+            settings.overdue(&mut waits, &waiting, later),
+            [
+                "\"b.csv\" has waited for 10 minutes: its ready file \"ready_b.csv\" is not there",
+                "2 files are announced and are not there, as \"gone.csv\" is announced by \"ready_gone.csv\" since 1970-01-02T00:00:00Z, \
+                 \"to_ship.csv\" is announced by \"ready_to_ship.csv\" since 1970-01-01T00:00:00Z",
+            ]
+        );
+        assert!(settings.overdue(&mut waits, &waiting, later).is_empty(), "once for each name");
+        // one alone, and one that the pattern leaves is there all the same
+        std::fs::remove_file(folder.0.join("ready_gone.csv")).unwrap();
+        folder.write("kept.txt", "x");
+        folder.write("ready_kept.txt", "x");
+        let waiting = settings.whole_files(|_| panic!("no wait")).unwrap().waiting;
+        let absent: Vec<_> = waiting.iter().filter(|(_, why)| matches!(why, Why::Absent(_))).collect();
+        assert_eq!(absent, [&("to_ship.csv".into(), Why::Absent(0))]);
+        let mut waits = HashMap::new();
+        for at in [start, start] {
+            settings.overdue(&mut waits, &waiting, at);
+        }
+        let lines = settings.overdue(&mut waits, &waiting, later);
+        let one = "\"to_ship.csv\" is announced by \"ready_to_ship.csv\" since 1970-01-01T00:00:00Z, and is not there";
+        assert!(lines.iter().any(|line| line == one), "{lines:?}");
     }
 }
