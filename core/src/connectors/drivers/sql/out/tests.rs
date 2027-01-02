@@ -611,11 +611,11 @@ fn after_a_transaction_that_its_time_ends_the_next_ones_hold_fewer_messages() {
 #[test]
 fn a_statement_that_the_server_ends_in_time_is_the_failure_of_its_message() {
     let stand = Stand::new();
-    let ctx = stand.ctx("locked", json!(WRITE), json!({"TIMEOUT_MS": 500}));
+    let ctx = stand.ctx("locked", json!(WRITE), json!({"TIMEOUT_MS": 2_000}));
     let sink = Sink::of(&ctx).unwrap();
     assert_eq!(passed(given(&sink, 1, &["", "takes 60000", ""])), 1);
     assert_eq!(stand.tried(), [("1 2".into(), "undone"), at_once("1")]);
-    let why = "timeout after 500 ms: Postgres 57014: refused by the test";
+    let why = "timeout after 2000 ms: Postgres 57014: refused by the test";
     assert_eq!(given(&sink, 2, &["takes 60000", ""]), Err(Failed::answered(why)));
 }
 
