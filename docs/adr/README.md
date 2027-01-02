@@ -69,6 +69,7 @@ the old one.
 | [0057](0057-helm-chart.md) | A Helm chart: instances against a bus of its own release, files from ConfigMaps or an image | Accepted |
 | [0058](0058-messages-are-written-in-a-database-by-a-sink.md) | Messages are written in a database by a sink | Proposed |
 | [0059](0059-rows-are-taken-by-a-source-in-the-transaction-that-publishes-them.md) | Rows are taken by a source in the transaction that publishes them | Proposed |
+| [0061](0061-a-flow-says-the-shape-of-what-it-takes.md) | A flow says the shape of what it takes | Accepted |
 
 ## Template
 

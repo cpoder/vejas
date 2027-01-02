@@ -217,8 +217,19 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   passed after a try that failed, or after a hold, has the error of the last
   try that failed in `vejas.hold.last_error`, beside `vejas.hold.tries`.
 
+- **A flow says the shape of what it takes** (ADR-0061). `EVENT = {id:
+  "string", qty: "integer", note?: "string"}` is checked before the first
+  statement: a message of another shape is a dead letter at once, an `api`
+  request gets 400 and a tool a failed call, each with every reason.
+  `check(value, MODEL)` does the same for any value. The tool's `inputSchema`
+  and the API's description come from it. See
+  [what a flow takes](https://vejas.dev/docs/concepts/flows.html#what-a-flow-takes).
+
 ### Changed
 
+- **A constant named `EVENT` is the shape of what a flow takes**: a file that
+  gives that name another use does not load. Give the constant another name
+  ([upgrading](https://vejas.dev/docs/guides/upgrading.html)).
 - **A service's answer is read by the charset that its `Content-Type` names**,
   where that is one of the encodings of `decode`, and no longer as UTF-8
   whatever it says. JSON in UTF-8 is read as before. A flow that calls a system

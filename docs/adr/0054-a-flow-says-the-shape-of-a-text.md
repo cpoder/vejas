@@ -89,6 +89,10 @@ lacks is refused. The model of an XML is a tree: `"@name"` is an attribute,
 address of a namespace, so that a name counts by its address and not by the
 prefix that the sender chose.
 
+The shape of what a flow takes (ADR-0061) is the same literal with three
+additions, `name?:` and the kinds `instant`, `day` and `any`, which the model
+of a CSV or of an XML refuses.
+
 ## Consequences
 
 - A wrong encoding or a file that changed its columns is a failed run with its

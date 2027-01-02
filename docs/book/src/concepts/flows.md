@@ -32,6 +32,45 @@ access (`requester?.email`), array projection/filtering
 `invoke` to compose services (`services/<name>.vjs`, cross-package with
 EXPORTS), `secret("path/key")` for credentials — never a literal.
 
+## What a flow takes
+
+`EVENT` says the shape of the document that a flow takes: a message of its
+`source`, the body of an `api` request, or the arguments of a `tool`.
+
+```
+# flow: order_in
+source "vx.orders.in"
+EVENT = {id: "string", qty: "integer", note?: "string", lines: [{sku: "string"}]}
+
+emit "vx.orders.checked", {id: id, qty: qty}
+```
+
+Each name has its kind: `"string"`, `"number"`, `"integer"`, `"boolean"`,
+`"instant"` (a text that `time` reads), `"day"` (a text that `day` reads) or
+`"any"`. A document and a list (`[item]`) hold their own. A name has to be
+there and not null, unless it is written `name?:`, or `"name?":`. A name that
+the model does not have passes, and stays in the document.
+
+The check is made before the first statement. It gives every reason at once,
+20 at most and then how many more, and no value:
+
+```
+what came is not what this flow takes: qty: a text, and an integer is expected; lines: missing
+```
+
+A message of another shape is a dead letter at its first delivery, and its
+replay is checked by the model as it is then. A flow that reads `unreadable`
+still gets what is not JSON, unchecked. A preview, `vejas_run_flow`, a canary,
+a time travel and a golden case check the same. The masks of the log apply to
+the reasons too: in a letter and in the log, what follows a name such as
+`password:` is hidden.
+
+`check(value, MODEL)` does the same for any value, such as the answer of a
+system before it is used: `o = check(invoke get_order(id: id), ORDER)`. It
+gives the value as it is, or fails with the reasons, which a `catch` takes. A
+service written in VejasScript that has an `EVENT` checks its arguments the
+same way: the `invoke` fails, and a `catch` takes it.
+
 ## Lifecycle
 
 The supervisor runs the files of `VEJAS_ROOT`: it reads them at its start and
