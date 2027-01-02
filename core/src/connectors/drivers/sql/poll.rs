@@ -8,7 +8,7 @@
 //! the rows of any other are back in the table or gone from it, those of a
 //! session that was lost too, and of an instance that was replaced.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,7 @@ use vejas_connector::{bus, trace, trace_preview, HopEvent};
 use super::client::{self, Column, Ended, Opened, Place};
 use super::pool::{self, Key, Session, Slot};
 use super::statement::Statement;
-use super::take::{which, Kept, Record, Which, OWED_MAX};
+use super::take::{which, Kept, Record, Round, Which, OWED_MAX};
 use super::transaction::{self, Asked, Database, Given, Time, DATABASE, TIMEOUT_MS};
 use crate::connectors::schedule::{self, First, Schedule};
 use crate::connectors::{trust, Ctx, Driver};
@@ -304,9 +304,8 @@ struct Poll<'a> {
     /// The primary keys of the tables that the statement gives columns of, as
     /// this turn has asked for them.
     keys: HashMap<u32, Vec<u16>>,
-    /// The texts of the rows of the first take of this turn that was
-    /// committed, by which a table that begins again is seen.
-    first: HashSet<[u8; 16]>,
+    /// What this turn has published and committed.
+    given: Round,
     /// That a take gives rows again was said.
     again: bool,
     /// Why the last turn failed, which is said once.
@@ -327,7 +326,7 @@ impl<'a> Poll<'a> {
             record: Record::default(),
             unsure: false,
             keys: HashMap::new(),
-            first: HashSet::new(),
+            given: Round::default(),
             again: false,
             why: None,
             source,
@@ -362,7 +361,7 @@ impl<'a> Poll<'a> {
     fn turn(&mut self) {
         let ctx = self.source.ctx;
         self.keys.clear();
-        self.first.clear();
+        self.given = Round::default();
         while ctx.alive() {
             match self.take() {
                 Ok(more) => {
@@ -487,8 +486,8 @@ impl<'a> Poll<'a> {
                 return Err(format!("{which} is {size} bytes, and a message of the bus takes {room}: nothing is taken before it is shorter, or out of the table").into());
             }
         }
-        // those of the take before, or some of the first of this turn
-        let back = self.record.same_rows(&next) || next.holds_one_of(&self.first);
+        // those of the take before, or some that this turn has given
+        let back = self.record.same_rows(&next) || self.given.has_one_of(&next);
         let again = back && self.comes_again(session, messages.len(), time)?;
         // on the bus before any row of it is
         let (record, gone) = next.written(self.room())?;
@@ -507,9 +506,7 @@ impl<'a> Poll<'a> {
             }
             return Err(format!("its rows are published, and not committed: {}", error.why).into());
         }
-        if self.first.is_empty() {
-            self.first = self.record.digests();
-        }
+        self.given.add(&self.record);
         Ok(!again)
     }
 

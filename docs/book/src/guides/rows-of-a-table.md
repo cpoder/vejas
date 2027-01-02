@@ -303,15 +303,14 @@ The connector test describes the statement and does not run it.
   another id. So it has with a column that gives another value at each try, such
   as `clock_timestamp()`.
 - Two equal rows are two messages.
-- An `update` with no `where` that leaves out what it marked ends its turn where
-  a row of the first take comes again, and the log says so: the next turn is
-  after the interval. A table that is larger than a take leaves whole, once a
-  round, where the statement takes the oldest mark first
-  (`order by sent_at nulls first`). Without that order PostgreSQL gives the rows
-  as they lie, and the first ones may not come back: so put that order.
+- An `update` with no `where` that leaves out what it marked gives the same rows
+  again and again. Its turn ends soon after the first ones that come again, the
+  log says so, and the next turn is after the interval. Such a statement may
+  give some rows many times and others never, since PostgreSQL gives them as
+  they lie: the `where` is what makes each row leave once.
 - So give each row of an `update` something of its own among its columns, as
-  its key: a row that is equal to one of the first take of its turn ends the
-  turn like a row that comes again.
+  its key: a row that is equal to one that its turn has given can end the turn
+  like a row that comes again.
 - PostgreSQL 13 or later.
 - A `delete` on a foreign table is refused as a statement that writes nothing.
 - With `synchronous_commit = off`, a server that crashes may give rows again.

@@ -548,29 +548,30 @@ fn rows_that_stay_are_published_once_a_turn() {
 }
 
 /// An `update` that leaves out no row that it has marked goes round its table:
-/// the turn ends where a row of its first take comes back.
+/// the turn ends where rows that it has given come back, those of its first
+/// take or others.
 #[test]
 #[ignore = "needs VEJAS_TEST_POSTGRES"]
 fn a_turn_ends_where_its_table_begins_again() {
-    for (name, order) in [("round", ""), ("round_ordered", "order by sent_at nulls first")] {
+    for (name, rows, order) in [("round", 250, ""), ("round_large", 5_000, ""), ("round_ordered", 250, "order by sent_at nulls first")] {
         let mut bench = Bench::new(name);
         bench.db.sql("alter table $s.outbox add column sent_at timestamptz");
-        bench.db.sql("insert into $s.outbox (kind) select 'k' || n from generate_series(1, 250) n");
+        bench.db.sql(&format!("insert into $s.outbox (kind) select 'k' || n from generate_series(1, {rows}) n"));
         let sql = format!(
             "update $s.outbox set sent_at = now() where id in (select id from $s.outbox {order} limit 100 for update skip locked) returning id, kind"
         );
         let ctx = bench.ctx(json!({"SQL": sql}));
         // a turn that goes on for ever is cut
         let running = ctx.running.clone();
-        *bench.said.then.lock().unwrap() = Some((1000, Box::new(move || running.store(false, Ordering::SeqCst))));
+        *bench.said.then.lock().unwrap() = Some((20_000, Box::new(move || running.store(false, Ordering::SeqCst))));
         let mut poll = started(&ctx);
         poll.turn();
         let messages = bench.messages().len();
-        // with no order the rows are taken as they lie, and the first ones may
-        // come back some takes later
-        let most = if order.is_empty() { 900 } else { 300 };
-        assert!((200..=most).contains(&messages), "{order}: {messages}");
-        assert!(poll.again && bench.said.failed().is_empty(), "{order}");
+        // with no order the rows are taken as they lie, and it is not always
+        // those of the first take that come back first
+        let most = if order.is_empty() { 3 * rows + 150 } else { 300 };
+        assert!((200..=most).contains(&messages), "{name}: {messages}");
+        assert!(poll.again && bench.said.failed().is_empty(), "{name}");
     }
 }
 

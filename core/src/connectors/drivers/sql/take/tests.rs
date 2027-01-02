@@ -66,6 +66,32 @@ fn a_row_that_comes_again_has_the_id_that_it_had() {
     assert_eq!(distinct(ids(&two).into_iter().chain(ids(&three))), 5);
 }
 
+/// Rows that come again for ever are met, however long it is before the first
+/// one that does, and however many takes their round has.
+#[test]
+fn a_turn_whose_rows_come_again_is_seen_whatever_their_round() {
+    let texts = |take: u64| [format!("{take}a"), format!("{take}b")];
+    let take = |texts: &[String]| first(&texts.iter().map(String::as_str).collect::<Vec<_>>());
+    for before in 0..40 {
+        for round in 1..40 {
+            let (mut given, mut takes) = (Round::default(), 0);
+            loop {
+                // one row of two is of the round, and the other is always new
+                let [again, _] = texts(if takes < before { takes } else { before + (takes - before) % round });
+                let next = take(&[again, format!("new {takes}")]);
+                if given.has_one_of(&next) {
+                    break;
+                }
+                given.add(&next);
+                takes += 1;
+                assert!(takes <= 2 * before.max(round) + round, "{round} takes after {before}: {takes}");
+            }
+            // and not before its time
+            assert!(takes >= before + round, "{round} takes after {before}: {takes}");
+        }
+    }
+}
+
 #[test]
 fn of_two_equal_rows_that_are_owed_each_has_an_id_of_its_own() {
     let had = ids(&first(&["x", "x"]));
