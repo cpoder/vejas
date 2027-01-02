@@ -527,7 +527,7 @@ fn the_length_of_a_part_is_that_of_its_message() {
 #[test]
 fn what_says_how_to_cut_is_refused_where_nothing_is_cut() {
     let folder = Temp::new();
-    let refused = |more: Value| Settings::of(&config("file-poll", &folder, more), &runs(), ".vejas-x-".into()).err().unwrap_or_default();
+    let refused = |more: Value| Settings::of(&config("file-poll", &folder, more), &runs(), "connector:files", ".vejas-x-".into()).err().unwrap_or_default();
     for (name, value) in [("HEADER", json!(true)), ("QUOTES", json!(true)), ("SEPARATOR", json!(","))] {
         assert_eq!(refused(json!({ name: value })), format!("{name} says how SPLIT cuts a file, and there is no SPLIT"));
     }
@@ -614,7 +614,7 @@ fn a_file_larger_than_a_window_is_known_by_its_content() {
     let folder = Temp::new();
     let bytes: Vec<u8> = (0..(parts::WINDOW * 2 + 17)).map(|n| (n % 251) as u8).collect();
     folder.write("a", &bytes);
-    let settings = Settings::of(&config("file-poll", &folder, cut(1)), &runs(), ".vejas-x-".into()).unwrap();
+    let settings = Settings::of(&config("file-poll", &folder, cut(1)), &runs(), "connector:files", ".vejas-x-".into()).unwrap();
     let seen = settings.folder.look(folder::At::top("a")).unwrap().unwrap();
     assert!(settings.holds(OsStr::new("a"), &seen, Some(&folder::digest(&bytes))).unwrap());
     let mut other = bytes.clone();

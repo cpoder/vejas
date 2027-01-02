@@ -180,6 +180,42 @@ message waits, once that is more than ten minutes. In `/metrics`:
 With no limit on the stream, a look comes every 30 s: one listing of the
 consumers, and one question for each unit that waits.
 
+## A folder that does not answer
+
+A folder of this machine can stop answering, as a network share whose server is
+gone: what is asked of it does not return, and fails neither. The runtime times
+each operation of `file-poll` and `file-out` on such a folder. One that began
+`VEJAS_BEHIND_SECS` ago or longer, and has not returned, is said once, by a
+line, with the time at which it began:
+
+```text
+[vejas] connector:orders_in: the folder /mnt/in has not answered since 2027-01-02T11:05:10Z
+```
+
+While it lasts, `last_error` of the unit has the same words, and its `health` is
+`failing`, or `waiting` after a change of its file. The
+event on [`vx.dlq.events`](dlq-replay.md#being-told) is
+`{"transition": "silent", "unit": …, "ts": …, "since": …, "folder": "/mnt/in"}`;
+with the bus away, it is published once the bus is back. The unit goes on by
+itself when the folder answers, and a line says so:
+
+```text
+[vejas] connector:orders_in: the folder /mnt/in answers again
+```
+
+The runtime looks every 30 s at the latest, so a `VEJAS_BEHIND_SECS` shorter
+than that may be said later than it. Nothing can end an operation that waits on
+such a folder: a change of the unit's file does not free its thread, and the new
+run waits for the former one.
+
+The [test of the connector](../concepts/connectors.md) waits 30 s for the
+folder, then answers `the folder /mnt/in has not answered within 30 s`. While
+that test still waits, the next one of the unit answers `the folder /mnt/in has
+not answered a test that began at 2027-01-02T11:05:10Z`.
+
+A folder on an SFTP server has time limits of its own
+([when the server is away](files.md#when-the-server-is-away)).
+
 ## A consumer that the bus gives nothing
 
 In a cluster, the server that leads a consumer can stop following the stream,

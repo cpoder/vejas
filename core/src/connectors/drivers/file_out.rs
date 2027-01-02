@@ -15,7 +15,7 @@ use vejas_connector::settings::{needed, setting, Kind, Setting};
 use vejas_connector::Failed;
 
 use crate::connectors::folder::{self, is_away, once, read_event, writable, At, Entry, Folder, Way, NAME_MAX};
-use crate::connectors::{sftp, Config, Ctx, Driver};
+use crate::connectors::{sftp, silent, Config, Ctx, Driver};
 
 pub(super) struct FileOut;
 static FILE_OUT: LazyLock<Vec<Setting>> = LazyLock::new(|| {
@@ -167,9 +167,9 @@ struct Out {
 }
 
 impl Out {
-    fn of(config: &Config, running: &Arc<AtomicBool>, own: String) -> Result<Out, String> {
+    fn of(config: &Config, running: &Arc<AtomicBool>, unit: &str, own: String) -> Result<Out, String> {
         Ok(Out {
-            folder: folder::of(config, running)?.0,
+            folder: folder::of(config, running, unit)?.0,
             way: Way::of(config)?,
             keeps: config.need("EXISTS")? == "refuse",
             own,
@@ -284,6 +284,18 @@ impl Out {
     }
 }
 
+/// What the test of the connector says of the folder.
+fn tested(folder: &dyn Folder) -> Result<String, String> {
+    writable(folder)?;
+    let hidden = folder.list(&|_| false).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
+    Ok(if hidden {
+        "the folder can be written · it cannot be listed: after a power cut, the name of a file just written can be missing"
+    } else {
+        "the folder can be written"
+    }
+    .into())
+}
+
 impl Driver for FileOut {
     fn kind(&self) -> &'static str {
         "sink"
@@ -296,19 +308,16 @@ impl Driver for FileOut {
     }
     fn probe(&self, ctx: &Ctx) -> Result<String, String> {
         sftp::compared(&ctx.config)?;
-        let folder = Out::of(&ctx.config, &ctx.running, folder::own(ctx))?.folder;
-        writable(folder.as_ref())?;
-        let hidden = folder.list(&|_| false).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
-        Ok(if hidden {
-            "the folder can be written · it cannot be listed: after a power cut, the name of a file just written can be missing"
-        } else {
-            "the folder can be written"
+        let folder = Out::of(&ctx.config, &ctx.running, &ctx.name, folder::own(ctx))?.folder;
+        if !folder::of_this_machine(&ctx.config) {
+            return tested(folder.as_ref());
         }
-        .into())
+        let path = folder::path_of(&ctx.config.need("URL")?)?.display().to_string();
+        silent::answered(&ctx.name, &path, silent::TEST_BOUND, move || tested(folder.as_ref()))
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let subject = ctx.filter(&ctx.config.need("SUBJECT")?)?;
-        let out = Out::of(&ctx.config, &ctx.running, folder::own(ctx))?;
+        let out = Out::of(&ctx.config, &ctx.running, &ctx.name, folder::own(ctx))?;
         let sends = ctx.sends(self.carries(), self.carries())?;
         std::thread::scope(|scope| {
             // the loop below says nothing while it waits for a message: a
@@ -361,7 +370,7 @@ mod tests {
     const OWN: &str = ".vejas-0123abcd-";
 
     fn out(folder: &Temp, more: Value) -> Out {
-        Out::of(&config("file-out", folder, more), &runs(), OWN.into()).unwrap()
+        Out::of(&config("file-out", folder, more), &runs(), "connector:files", OWN.into()).unwrap()
     }
 
     /// The parts in a folder.
