@@ -42,6 +42,9 @@ rustls-pki-types = { version = "1", features = ["std"] }
 # already (regex and aho-corasick through async-nats and varpulis, serde under
 # serde_json), so no new binary weight.
 regex = "1"
+# The places of a pattern that a flow searches with, counted before it is
+# searched; in the tree already, under regex.
+regex-syntax = "0.8"
 aho-corasick = "1"
 serde = "1"
 # Signed webhooks on http-in (ADR-0037): HMAC-SHA256 and its constant-time

@@ -8,11 +8,11 @@ use std::sync::{Arc, OnceLock};
 use serde_json::Value;
 
 use super::model::Kind;
-use super::{csv, model, walk, xml, Expr, Node, Stmt};
+use super::{csv, model, patterns, walk, xml, Expr, Node, Stmt};
 use crate::budget::Meter;
 
-/// What a call's model says, read once as the flow loads. The parser makes
-/// the place, `check` fills it.
+/// What a call's model or pattern says, read once as the flow loads. The
+/// parser makes the place, `check` here or `patterns::check` fills it.
 pub(crate) type Shape = Arc<OnceLock<Shaped>>;
 
 #[derive(Debug)]
@@ -21,6 +21,8 @@ pub enum Shaped {
     Xml(xml::Xml),
     /// The model of a `check`.
     Check(model::Model),
+    /// The pattern of `matches`, `capture` and `rewrite`.
+    Pattern(patterns::Pattern),
 }
 
 /// The characters of a name that an error quotes, and the names it lists.

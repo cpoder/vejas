@@ -44,6 +44,7 @@ mod csv;
 pub(crate) mod model;
 pub(crate) mod numbers;
 mod texts;
+mod patterns;
 pub(crate) mod shape;
 pub(crate) mod times;
 mod written;
@@ -54,6 +55,8 @@ mod acting_tests;
 mod dated_tests;
 #[cfg(test)]
 mod received_tests;
+#[cfg(test)]
+mod patterns_tests;
 pub(crate) mod tape;
 #[cfg(test)]
 pub(crate) mod tool_tests;
@@ -2076,6 +2079,7 @@ impl<'a> Parser<'a> {
             .collect();
         dated::check(&stmts, &set_once)?;
         charsets::check(&stmts, &set_once)?;
+        patterns::check(&stmts, &set_once)?;
         // a model is read from the literal its constant was written with,
         // which keeps the order of its keys
         let event_at = written.get("EVENT").and_then(|&i| self.toks.get(i)).map_or(0, |t| t.pos);
@@ -2744,7 +2748,7 @@ impl<'a> Parser<'a> {
                     if let Some(why) = arity_refusal(&name, args.len()) {
                         return Err(self.err_on(at, &why));
                     }
-                    if texts::shaped(&name) && args.len() > 1 {
+                    if (texts::shaped(&name) || patterns::NAMES.contains(&name.as_str())) && args.len() > 1 {
                         let model = args.remove(1);
                         args.insert(1, Expr::Shaped(Default::default(), Box::new(model)));
                     }
@@ -5944,6 +5948,8 @@ fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, Stri
                 dated::call(name, args, &vals).map_err(|why| at.say(why))?
             } else if charsets::NAMES.contains(&name.as_str()) {
                 charsets::call(name, args, &vals, at, &mut engine.meter)?
+            } else if patterns::NAMES.contains(&name.as_str()) {
+                patterns::call(name, args, &vals, at, &mut engine.meter)?
             } else if name == "check" {
                 shaped_as(args, &vals, at, engine)?
             } else if csv::NAMES.contains(&name.as_str()) {
@@ -6271,7 +6277,7 @@ fn unfit(name: &str, args: &[Expr], values: &[&Value]) -> Option<String> {
     let text = |v: &Value| v.is_null() || v.is_string();
     let (at, wanted) = values.iter().enumerate().find_map(|(i, v)| {
         let (fits, wanted) = match name {
-            "upper" | "lower" | "trim" | "replace" | "split" => (text(v), "a text"),
+            "upper" | "lower" | "trim" | "replace" | "split" | "matches" | "capture" | "rewrite" => (text(v), "a text"),
             "join" if i == 0 => (v.is_null() || v.is_array(), "a list"),
             "join" => (text(v), "a text"),
             "len" => (!(v.is_number() || v.is_boolean()), "a text, a list or a document"),
@@ -6688,9 +6694,9 @@ fn shaped_as(args: &[Expr], values: &[&Value], at: &At, engine: &mut Engine) -> 
 
 /// The arguments each function takes: its name, the fewest, the most. `seen`,
 /// `secret` and `received` are read in `eval`, those of `dated::NAMES`, of
-/// `charsets::NAMES`, of `csv::NAMES` and of `xml::NAMES` there, the others in
-/// `builtin`.
-const ARITY: [(&str, usize, usize); 29] = [
+/// `charsets::NAMES`, of `patterns::NAMES`, of `csv::NAMES` and of
+/// `xml::NAMES` there, the others in `builtin`.
+const ARITY: [(&str, usize, usize); 32] = [
     ("upper", 1, 1),
     ("lower", 1, 1),
     ("trim", 1, 1),
@@ -6720,6 +6726,9 @@ const ARITY: [(&str, usize, usize); 29] = [
     ("read_xml", 2, 2),
     ("write_xml", 2, 2),
     ("check", 2, 2),
+    ("matches", 2, 2),
+    ("capture", 2, 2),
+    ("rewrite", 3, 3),
 ];
 
 /// Why a call of `name` with `given` arguments does not load.
@@ -7116,10 +7125,12 @@ mod tests {
         for (name, least, most) in ARITY {
             for n in 0..=most + 1 {
                 // `x` is no model, and a call that takes one is refused for that
-                let loads = call(name, n).err().is_none_or(|why| why.contains("a model is written in the flow"));
+                let loads = call(name, n)
+                    .err()
+                    .is_none_or(|why| why.contains("a model is written in the flow") || why.contains("a pattern is written in the flow"));
                 assert_eq!(loads, (least..=most).contains(&n), "{name} with {n}");
             }
-            if !["seen", "secret", "received"].contains(&name) && !dated::NAMES.contains(&name) && !charsets::NAMES.contains(&name) && !texts::shaped(name) {
+            if !["seen", "secret", "received"].contains(&name) && !dated::NAMES.contains(&name) && !charsets::NAMES.contains(&name) && !texts::shaped(name) && !patterns::NAMES.contains(&name) {
                 let mut meter = crate::budget::Meter::start(u64::MAX);
                 assert!(builtin(name, &vec![&NULL; most], &mut meter).is_ok(), "{name}");
             }
