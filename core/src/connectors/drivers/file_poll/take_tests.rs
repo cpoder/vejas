@@ -251,3 +251,46 @@ fn a_turn_writes_the_record_only_when_there_is_something_to_take() {
     assert!(Poll::open(&ctx).unwrap().turn());
     assert_eq!((server.published().len(), done(&folder), record(&mut poll)), (1, vec!["a".to_string()], None), "{:?}", hops.errors());
 }
+
+/// A folder of which nothing can be asked, as on a server that refuses the
+/// login.
+fn refused(folder: &Temp) -> Box<dyn Folder> {
+    Box::new(Meddled(folder.made(), |_: &str, _: &OsStr| Err(std::io::ErrorKind::PermissionDenied.into())))
+}
+
+/// A turn that has written nothing says what it finds, whatever the turn
+/// before it wrote.
+#[test]
+#[ignore = "starts a nats-server"]
+fn a_folder_that_fails_after_a_turn_that_took_a_file_is_said() {
+    let (server, folder) = (Server::start(), Temp::new());
+    folder.write("a", "a");
+    let (ctx, hops) = source(&server, &folder, json!({}));
+    let mut poll = Poll::open(&ctx).unwrap();
+    assert!(poll.turn());
+    poll.settings.folder = refused(&folder);
+    assert!(poll.turn());
+    assert!(poll.turn());
+    assert_eq!((server.published().len(), hops.errors().len()), (1, 2), "{:?}", hops.errors());
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn a_holder_that_was_replaced_says_what_fails_in_its_next_turn() {
+    let (server, folder) = (Server::start(), Temp::new());
+    folder.write("a", "a");
+    let ((first, hops), (second, _)) = (source(&server, &folder, json!({})), source(&server, &folder, json!({})));
+    let mut one = Poll::open(&first).unwrap();
+    let at_one = held(&mut one, &folder, &[("rename_new", ".a")]);
+    std::thread::scope(|scope| {
+        let former = scope.spawn(|| one.turn());
+        at_one.comes();
+        assert!(Poll::open(&second).unwrap().turn());
+        at_one.goes();
+        assert!(former.join().unwrap());
+    });
+    assert_eq!(hops.errors(), Vec::<String>::new());
+    one.settings.folder = refused(&folder);
+    assert!(one.turn());
+    assert_eq!(hops.errors().len(), 1, "{:?}", hops.errors());
+}

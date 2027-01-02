@@ -995,13 +995,14 @@ impl<'a> Poll<'a> {
     fn forget(&mut self) {
         let (key, expected) = (self.key.clone(), self.revision);
         let Err(why) = self.store().and_then(|kept| kept.delete_answered(&key, expected).map_err(|unwritten| unwritten.error)) else {
-            self.over = false;
+            // what the key holds now is this instance's own doing
+            (self.over, self.wrote) = (false, false);
             return;
         };
         match self.store().and_then(|kept| kept.last(&key)) {
             // its answer alone was lost
-            Ok(None) => self.over = false,
-            Ok(Some(last)) if last.value.is_none() => self.over = false,
+            Ok(None) => (self.over, self.wrote) = (false, false),
+            Ok(Some(last)) if last.value.is_none() => (self.over, self.wrote) = (false, false),
             Ok(Some(last)) if last.revision != expected => self.leave(),
             _ => self.failed(format!("that every file taken is put away cannot be written: {why}")),
         }
@@ -1146,6 +1147,8 @@ impl<'a> Poll<'a> {
 
     /// One turn. False when the unit is to stop.
     fn turn(&mut self) -> bool {
+        // what the turn before wrote, or lost, says nothing of this one
+        (self.wrote, self.replaced) = (false, false);
         let goes_on = self.take_all().unwrap_or_else(|why| {
             if !self.still_mine() {
             } else if self.ctx.alive() {
