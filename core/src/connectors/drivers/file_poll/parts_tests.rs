@@ -25,6 +25,7 @@ on_each_kind!(live on_kinds:
     a_file_written_again_with_its_size_and_time_while_the_unit_is_down_is_another_one,
     a_file_like_a_former_one_but_for_its_end_has_all_its_parts,
     a_failure_between_two_parts_leaves_the_other_files_for_later,
+    a_folder_that_goes_away_between_two_parts_is_gone_on_with,
 );
 
 /// The settings of a unit that cuts into parts of `most` records.
@@ -393,6 +394,35 @@ fn a_failure_between_two_parts_leaves_the_other_files_for_later(on: Kind) {
     assert!(poll.turn());
     assert_eq!(parts(&server).len(), 11);
     assert_eq!(done(&folder), ["a", "b"]);
+}
+
+/// A folder that is away has no file: that says nothing of the file.
+fn a_folder_that_goes_away_between_two_parts_is_gone_on_with(on: Kind) {
+    let server = Server::start();
+    let folder = Arc::new(Temp::on(on));
+    folder.write("a", orders(20));
+    let (mut ctx, hops) = source(&server, &folder, cut(2));
+    ctx.place = "connector:away".into();
+    let mut poll = open(&ctx, 16);
+    let (here, away) = (folder.0.clone(), folder.0.with_extension("away"));
+    let (windows, reads, to) = (orders(20).len().div_ceil(16), AtomicUsize::new(0), away.clone());
+    poll.settings.folder = Box::new(Meddled(folder.made(), move |operation: &str, _: &OsStr| {
+        if operation == "read" && reads.fetch_add(1, Ordering::SeqCst) == windows + 4 {
+            std::fs::rename(&here, &to).unwrap();
+        }
+        Ok(())
+    }));
+    poll.turn();
+    let first = parts(&server).len();
+    assert!(first > 0 && first < 10, "{first}");
+    let errors = hops.errors();
+    assert!(errors.iter().all(|line| !line.contains("another one") && !line.contains("is gone now")), "{errors:?}");
+    assert_eq!(record(&mut poll).map(|record| record["at"]["part"].as_u64()), Some(Some(first as u64)));
+    std::fs::rename(&away, &folder.0).unwrap();
+    poll.settings.folder = folder.made();
+    assert!(poll.turn());
+    assert_eq!(parts(&server), expected(20, 2));
+    assert_eq!((record(&mut poll), done(&folder)), (None, vec!["a".to_string()]));
 }
 
 fn a_file_that_cannot_be_cut_publishes_nothing(on: Kind) {

@@ -170,6 +170,15 @@ impl Poll<'_> {
         self.over = true;
     }
 
+    /// [`Poll::lost`], once the folder shows that it is there: one that is away
+    /// has no file, and says nothing of it.
+    pub(super) fn lost_in(&mut self, name: &OsStr, now: &str) -> Result<(), String> {
+        let there = self.settings.folder.list(&|_| false);
+        there.map_err(|e| format!("{name:?}: {e}. The other files wait until it can"))?;
+        self.lost(name, now);
+        Ok(())
+    }
+
     /// Go on with a take whose record says how many of its parts the bus has.
     /// `read` is the digest of the whole file.
     pub(super) fn go_on(&mut self, found: Found, at: At, read: String) -> Result<(), String> {
@@ -178,16 +187,8 @@ impl Poll<'_> {
         let failed = |e: io::Error| format!("{name:?}: {e}. The other files wait until it can");
         match self.settings.folder.look(folder::At::top(&name)).map_err(failed)? {
             Some(seen) if seen.untouched(&found.file.seen) => {}
-            Some(_) => {
-                self.lost(&name, "another one");
-                return Ok(());
-            }
-            None => {
-                // a folder that is away has no file, and says nothing of it
-                self.settings.folder.list(&|_| false).map_err(failed)?;
-                self.lost(&name, "gone");
-                return Ok(());
-            }
+            Some(_) => return self.lost_in(&name, "another one"),
+            None => return self.lost_in(&name, "gone"),
         }
         let Some(split) = self.settings.split else {
             self.log(format!(
@@ -215,10 +216,7 @@ impl Poll<'_> {
                 self.failed(format!("{name:?} goes to {:?}: {why}", self.settings.failed));
                 Some(why)
             }
-            Taken::Changed => {
-                self.lost(&name, "another one");
-                return Ok(());
-            }
+            Taken::Changed => return self.lost_in(&name, "another one"),
             Taken::Stopped => return Ok(()),
         };
         let take = Take { found, why, read: whole };

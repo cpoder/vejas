@@ -918,7 +918,7 @@ impl<'a> Poll<'a> {
             }
             // parts of it are on the bus: it is another file from here on
             Ok(Taken::Changed) if self.parted.is_some() => {
-                self.lost(name, "another one");
+                self.lost_in(name, "another one")?;
                 return Ok(true);
             }
             Ok(Taken::Changed) => {
