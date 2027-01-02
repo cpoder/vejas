@@ -461,6 +461,8 @@ pub struct MqMessage {
     /// GMT: `YYYYMMDD` and `HHMMSSTH`.
     pub put_date: String,
     pub put_time: String,
+    /// How many units of work got it and gave it back.
+    pub backout_count: i32,
 }
 
 /// A message as a sink puts it.
@@ -681,6 +683,7 @@ impl Broker for MqiQueue {
                 user: text_of(&md.UserIdentifier),
                 put_date: text_of(&md.PutDate),
                 put_time: text_of(&md.PutTime),
+                backout_count: md.BackoutCount,
             })),
             Outcome::Larger(len) => Ok(Got::Larger(len)),
             // the unit of work gives it back, and it is read again whole

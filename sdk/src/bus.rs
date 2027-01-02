@@ -24,7 +24,7 @@
 
 use crate::names;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
@@ -2716,6 +2716,8 @@ pub struct Puller {
     /// The last request, and the number of the last one known to be over.
     asked: Cell<Asked>,
     ended: Cell<u64>,
+    /// The requests that may still bring something, the oldest first.
+    open: RefCell<VecDeque<Open>>,
     link: Arc<Link>,
     /// The stream and name of an ephemeral consumer, deleted with this handle.
     owned: Option<(String, String)>,
@@ -2738,6 +2740,21 @@ pub struct Puller {
     /// puller was bound to it.
     under_way: bool,
 }
+
+/// A request that may still bring something: the server serves the requests of
+/// a consumer in their order, and says a request over unless it has brought all
+/// it asked for.
+struct Open {
+    number: u64,
+    /// The messages it may still bring.
+    left: usize,
+    /// The connection it went out on.
+    epoch: u64,
+}
+
+/// How many requests are remembered as open at most: one that no server
+/// answered stays until newer ones push it out.
+const OPEN_KEPT: usize = 8;
 
 /// A pull request, as its puller knows it.
 #[derive(Clone, Copy)]
@@ -2972,6 +2989,14 @@ impl Puller {
             let request = self.link.client.publish_with_reply(self.next.clone(), answers, body);
             wait(sent(request))?;
         }
+        if let Some(epoch) = on {
+            let mut open = self.open.borrow_mut();
+            open.retain(|request| request.epoch == epoch);
+            open.push_back(Open { number, left: batch, epoch });
+            if open.len() > OPEN_KEPT {
+                open.pop_front();
+            }
+        }
         self.asked.set(Asked {
             number,
             at,
@@ -3033,13 +3058,44 @@ impl Puller {
     fn receive(&self, deadline: Instant) -> Option<async_nats::Message> {
         let mut sub = self.sub.borrow_mut();
         let on = self.link.epoch();
-        match sub.next().now_or_never() {
+        let next = match sub.next().now_or_never() {
             Some(next) => next,
             None => {
                 self.emptied.set(on);
                 wait_for(deadline - Instant::now(), sub.next()).flatten()
             }
+        };
+        if let Some(message) = &next {
+            self.count(message);
         }
+        next
+    }
+
+    /// Note what `message` says of the open requests: a message is of the
+    /// oldest one, a word of the server is on the one that it was answered to.
+    fn count(&self, message: &async_nats::Message) {
+        let mut open = self.open.borrow_mut();
+        match classify(message) {
+            Pulled::Message => {
+                if let Some(oldest) = open.front_mut() {
+                    oldest.left -= 1;
+                    if oldest.left == 0 {
+                        open.pop_front();
+                    }
+                }
+            }
+            Pulled::Over | Pulled::Larger | Pulled::NoOne => {
+                let said = number_of(&message.subject);
+                open.retain(|request| Some(request.number) != said);
+            }
+            Pulled::Gone(_) => {}
+        }
+    }
+
+    /// Whether a request may still bring something. Those of an earlier
+    /// connection go as the next request is sent.
+    fn owes(&self) -> bool {
+        !self.open.borrow().is_empty()
     }
 }
 
@@ -3086,23 +3142,18 @@ pub struct Round<'a> {
 
 impl Round<'_> {
     /// End this round, and the one asked for ahead of its end, if any: the
-    /// messages still to come of both, in the order of the stream, for a
-    /// caller that gives them back to the bus and keeps one in hand. It takes
-    /// until the server says that the last request is over, three quarters of
-    /// a second at most, after which no request of the puller's waits at the
-    /// server: one that waits there would take the messages given
-    /// back, into an inbox nobody reads meanwhile. A round whose request has
-    /// brought all it asked for, with none behind it, has no rest.
-    pub fn rest(&mut self, ahead: Option<Round>) -> Vec<Message> {
+    /// messages still to come, in the order of the stream, for a caller that
+    /// gives them back to the bus and keeps one in hand. It takes until each
+    /// request of the puller is over, by the server's word on it or because it
+    /// brought all it asked for, three quarters of a second at most. No request
+    /// waits at the server after it: one that waits there would take the
+    /// messages given back, into an inbox nobody reads meanwhile. With no
+    /// request open it takes only what has arrived.
+    pub fn rest(&mut self, _ahead: Option<Round>) -> Vec<Message> {
         let mut rest = Vec::new();
-        let last = self.puller.asked.get();
-        // one asked for alone went out beside others, which may still bring some
-        if ahead.is_none() && last.left == 0 && !last.alone {
-            return rest;
-        }
         self.taken = self.batch;
         let (puller, over) = (self.puller, Instant::now() + PULL_WAIT);
-        while let Some(message) = puller.receive(over) {
+        while let Some(message) = puller.receive(if puller.owes() { over } else { Instant::now() }) {
             match classify(&message) {
                 Pulled::Message => {
                     puller.follow(&message);
@@ -3115,12 +3166,10 @@ impl Round<'_> {
                     *puller.fault.borrow_mut() = Some(why);
                     break;
                 }
-                // the last request is over: the ones before it are too, and
-                // nothing comes behind the server's word
-                Pulled::Over | Pulled::Larger if number_of(&message.subject) == Some(puller.asked.get().number) => break,
                 Pulled::NoOne | Pulled::Over | Pulled::Larger => {}
             }
         }
+        puller.open.borrow_mut().clear();
         puller.ended.set(puller.asked.get().number);
         rest.sort_by_key(|msg| msg.delivery().map(|d| d.stream_seq));
         rest
@@ -4752,6 +4801,7 @@ impl JetStream {
             cut: Cell::new(false),
             asked: Cell::new(Asked { number: 0, at: Moment::now(), left: 0, alone: false, epoch: 0, over: Instant::now() }),
             ended: Cell::new(0),
+            open: RefCell::default(),
             link: shared.link.clone(),
             owned,
             pending: 0,
@@ -7945,6 +7995,229 @@ pub(crate) mod live {
         kept.iter().for_each(|msg| msg.ack().unwrap());
         js.publish("t.in", "6").unwrap();
         assert_eq!(puller.round().unwrap().next().as_ref().map(of), Some(("6".into(), 1)));
+    }
+
+    /// A flow's two requests over 40 messages, in a burst smaller than a
+    /// round: the round in hand and the one behind give back all 40.
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_stop_gives_back_all_of_a_burst_smaller_than_a_round() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        for n in 1..=40 {
+            js.publish("t.in", n.to_string()).unwrap();
+        }
+        let (filter, ack_wait) = (["t.in".to_string()], Duration::from_secs(60));
+        let mut short = Vec::new();
+        for go in 0..100 {
+            let name = format!("d{go}");
+            js.create_pull_consumer("T", &name, &filter, ack_wait, None).unwrap();
+            let puller = js.pull_durable("T", &name, None).unwrap();
+            let mut round = puller.round().unwrap();
+            let ahead = puller.ahead().unwrap();
+            let first = round.next().is_some() as usize;
+            let got = first + round.rest(Some(ahead)).len();
+            if got != 40 {
+                short.push((go, got));
+            }
+            js.delete_consumer("T", &name).unwrap();
+        }
+        assert!(short.is_empty(), "{} of 100 were short: {:?}", short.len(), &short[..short.len().min(8)]);
+    }
+
+    /// A server played by the test, for one client and consumer `d` of stream
+    /// `T`: the messages and the words on its pulls go out in the order that
+    /// the test chooses.
+    #[derive(Clone)]
+    struct Played {
+        /// The client's connection, once it has come, and the subscriptions it
+        /// made with their numbers.
+        to: Arc<Mutex<Option<std::net::TcpStream>>>,
+        subs: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    impl Played {
+        fn send(&self, frame: &str) {
+            use std::io::Write;
+            self.to.lock().unwrap().as_mut().expect("a client").write_all(frame.as_bytes()).unwrap();
+        }
+
+        /// The number of the subscription that takes `subject`.
+        fn sid(&self, subject: &str) -> String {
+            let takes = |pattern: &str| match pattern.strip_suffix('*') {
+                Some(head) => subject.starts_with(head),
+                None => pattern == subject,
+            };
+            let subs = self.subs.lock().unwrap();
+            subs.iter().find(|(pattern, _)| takes(pattern)).expect("a subscription").1.clone()
+        }
+
+        /// Answer what one client says, and hand the reply subject of each of
+        /// its pull requests to `asked`.
+        fn serve(self, listener: std::net::TcpListener, asked: std::sync::mpsc::Sender<String>) {
+            use std::io::{BufRead, BufReader, Read};
+            let to = listener.accept().unwrap().0;
+            let mut from = BufReader::new(to.try_clone().unwrap());
+            *self.to.lock().unwrap() = Some(to);
+            let info = "{\"server_id\":\"t\",\"version\":\"2.11.10\",\"proto\":1,\"headers\":true,\"max_payload\":1048576}";
+            self.send(&format!("INFO {info}\r\n"));
+            let mut line = String::new();
+            while from.read_line(&mut line).unwrap_or(0) > 0 {
+                let words: Vec<&str> = line.split_whitespace().collect();
+                match words[..] {
+                    ["PING"] => self.send("PONG\r\n"),
+                    ["SUB", subject, .., sid] => self.subs.lock().unwrap().push((subject.into(), sid.into())),
+                    ["PUB" | "HPUB", subject, .., length] => {
+                        let mut body = vec![0; length.parse::<usize>().unwrap() + 2];
+                        from.read_exact(&mut body).unwrap();
+                        // with a reply subject, when it has one
+                        let reply = if words.len() > 3 { words[2] } else { "" };
+                        match subject {
+                            "$JS.API.CONSUMER.INFO.T.d" => {
+                                let info = "{\"config\":{}}";
+                                self.send(&format!("MSG {reply} {} {}\r\n{info}\r\n", self.sid(reply), info.len()));
+                            }
+                            "$JS.API.CONSUMER.MSG.NEXT.T.d" => drop(asked.send(reply.to_string())),
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+                line.clear();
+            }
+        }
+    }
+
+    struct Pulls {
+        server: Played,
+        asked: std::sync::mpsc::Receiver<String>,
+    }
+
+    impl Pulls {
+        /// A puller of `d` on a server that the test plays.
+        fn played() -> (Bus, Pulls, Puller) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("nats://{}", listener.local_addr().unwrap());
+            let (requests, asked) = std::sync::mpsc::channel();
+            let server = Played { to: Arc::default(), subs: Arc::default() };
+            let serving = server.clone();
+            std::thread::spawn(move || serving.serve(listener, requests));
+            let bus = connect_own(&url).unwrap();
+            let puller = bus.jetstream().pull_durable("T", "d", None).unwrap();
+            (bus, Pulls { server, asked }, puller)
+        }
+
+        /// The subject that the next request is answered on.
+        fn request(&self) -> String {
+            self.asked.recv_timeout(Duration::from_secs(10)).expect("a pull request")
+        }
+
+        /// The messages `which` of the stream, brought by the request `on`.
+        fn brings(&self, on: &str, which: std::ops::RangeInclusive<u64>) {
+            for n in which {
+                let (body, ack) = (n.to_string(), format!("$JS.ACK.T.d.1.{n}.{n}.0.0"));
+                self.server.send(&format!("MSG {on} {} {ack} {}\r\n{body}\r\n", self.server.sid(on), body.len()));
+            }
+        }
+
+        /// The server's word that the request `on` is over.
+        fn ends(&self, on: &str, word: &str) {
+            let head = format!("NATS/1.0 {word}\r\n\r\n");
+            self.server.send(&format!("HMSG {on} {} {1} {1}\r\n{head}\r\n", self.server.sid(on), head.len()));
+        }
+    }
+
+    const PENDING: &str = "408 Requests Pending";
+    const NO_MORE: &str = "404 No Messages";
+
+    fn bodies(messages: &[Message]) -> Vec<u64> {
+        messages.iter().map(|m| String::from_utf8_lossy(&m.data).parse().unwrap()).collect()
+    }
+
+    /// The server refuses the request asked ahead while it is still bringing
+    /// the messages of the first: the rest goes on until the first is over.
+    #[test]
+    fn the_word_on_the_request_ahead_does_not_end_the_one_before_it() {
+        let (_bus, pulls, puller) = Pulls::played();
+        let mut round = puller.round().unwrap();
+        let ahead = puller.ahead().unwrap();
+        let (n, behind) = (pulls.request(), pulls.request());
+        pulls.brings(&n, 1..=1);
+        pulls.ends(&behind, PENDING);
+        pulls.brings(&n, 2..=40);
+        pulls.ends(&n, NO_MORE);
+        assert_eq!(bodies(&[round.next().unwrap()]), [1]);
+        assert_eq!(bodies(&round.rest(Some(ahead))), (2..=40).collect::<Vec<_>>());
+    }
+
+    /// A request that has brought all it asked for is over with no word from
+    /// the server, and the rest does not wait for one.
+    #[test]
+    fn a_rest_ends_as_a_request_has_brought_all_it_asked_for() {
+        let rested = |_| {
+            let (_bus, pulls, puller) = Pulls::played();
+            let mut round = puller.round().unwrap();
+            let ahead = puller.ahead().unwrap();
+            let (n, behind) = (pulls.request(), pulls.request());
+            pulls.brings(&n, 1..=1);
+            pulls.ends(&behind, PENDING);
+            pulls.brings(&n, 2..=64);
+            assert_eq!(bodies(&[round.next().unwrap()]), [1]);
+            let began = Instant::now();
+            assert_eq!(round.rest(Some(ahead)).len(), 63);
+            began.elapsed()
+        };
+        // one that waits takes three quarters of a second each time; a slow
+        // machine has five tries to be quicker once
+        let quickest = (0..5).map(rested).min().unwrap();
+        assert!(quickest < Duration::from_millis(600), "{quickest:?}");
+    }
+
+    /// The request ahead still waits as the first is over: the rest goes on
+    /// until its word, and has what it brings.
+    #[test]
+    fn a_rest_waits_for_the_request_ahead() {
+        let (_bus, pulls, puller) = Pulls::played();
+        let mut round = puller.round().unwrap();
+        let ahead = puller.ahead().unwrap();
+        let (n, behind) = (pulls.request(), pulls.request());
+        pulls.brings(&n, 1..=3);
+        pulls.ends(&n, NO_MORE);
+        assert_eq!(bodies(&[round.next().unwrap()]), [1]);
+        let later = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            pulls.brings(&behind, 4..=4);
+            pulls.ends(&behind, NO_MORE);
+        });
+        assert_eq!(bodies(&round.rest(Some(ahead))), [2, 3, 4]);
+        later.join().unwrap();
+    }
+
+    /// A round that ended on the word of the request ahead leaves its own
+    /// request bringing: a rest asked for in a later round waits for it too.
+    #[test]
+    fn a_rest_waits_for_a_request_of_an_earlier_round() {
+        let (_bus, pulls, puller) = Pulls::played();
+        let mut first = puller.round().unwrap();
+        let mut second = puller.ahead().unwrap();
+        let (one, two) = (pulls.request(), pulls.request());
+        pulls.brings(&one, 1..=1);
+        pulls.ends(&two, PENDING);
+        pulls.brings(&one, 2..=30);
+        assert_eq!(first.by_ref().count(), 1);
+        let mut third = puller.ahead().unwrap();
+        assert_eq!(second.by_ref().count(), 0);
+        let three = pulls.request();
+        assert_eq!(bodies(&[third.next().unwrap()]), [2]);
+        let later = std::thread::spawn(move || {
+            pulls.ends(&three, PENDING);
+            std::thread::sleep(Duration::from_millis(50));
+            pulls.brings(&one, 31..=40);
+            pulls.ends(&one, NO_MORE);
+        });
+        assert_eq!(bodies(&third.rest(None)), (3..=40).collect::<Vec<_>>());
+        later.join().unwrap();
     }
 
     /// A consumer deleted while no pull waits on it is said to no one, and the

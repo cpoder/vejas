@@ -493,11 +493,16 @@ fn the_consumer_of_a_former_holder_is_removed_while_the_unit_runs() {
     let (url, swallowed) = swallows_one_removal(&std::env::var("NATS_URL").unwrap(), &old);
     std::env::set_var("NATS_URL", url);
     unit.go();
+    let restarts = || unit.handle.state.lock().unwrap().restarts;
+    until(60, "the removal is asked", || swallowed.load(Ordering::SeqCst) == 1);
+    // not from the start: a server of an earlier test may have had the port of
+    // this one, and its connection takes a second or two to find this one there
+    let before = restarts();
     // the removal has no answer, and the start goes on
-    until(60, "the unit runs", || swallowed.load(Ordering::SeqCst) == 1 && unit.handle.state.lock().unwrap().status == "running");
+    until(60, "the unit runs", || unit.handle.state.lock().unwrap().status == "running");
     assert!(consumers().contains(&old));
     until(60, "the former consumer is gone", || !consumers().contains(&old));
-    assert_eq!(unit.handle.state.lock().unwrap().restarts, 0);
+    assert_eq!(restarts(), before);
     unit.stop();
     std::env::remove_var("VEJAS_SNAPSHOT_SECS");
 }

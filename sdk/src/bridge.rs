@@ -7,8 +7,9 @@
 //! ([`secrets_of`]).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::hold::Held;
 use crate::hop::{HopEvent, Host};
@@ -184,6 +185,43 @@ fn fitted<B: Stores + ?Sized>(bus: &B, len: usize, carried: &Envelope) -> (Envel
     (Envelope::default(), Some(Gave::AllButBody))
 }
 
+/// An id for a message in hand that has none, which every try of it carries,
+/// so that the stream stores it once: `of`, the nanosecond at which this
+/// process drew its first, and a count. No other delivery of any process has
+/// it.
+pub fn drawn_id(of: &str) -> String {
+    static START: OnceLock<u128> = OnceLock::new();
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let start = START.get_or_init(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_nanos()));
+    // a header takes no line break
+    let of = of.replace(['\r', '\n'], " ");
+    format!("{of}:{start}-{}", COUNT.fetch_add(1, Ordering::Relaxed))
+}
+
+/// [`store_fitted`], and with the id `drawn` for this message by its source. A
+/// drawn id takes the place of nothing that the source's message carries: where
+/// the bus or the stream has no room for it, the message goes without.
+pub fn store_drawn<B: Stores + ?Sized>(
+    bus: &B,
+    subject: &str,
+    body: &[u8],
+    carried: &Envelope,
+    drawn: Option<&str>,
+) -> Result<(bus::Stored, Option<Gave>), bus::Refusal> {
+    let len = body.len();
+    if let Some(id) = drawn {
+        let (mut envelope, gave) = fitted(bus, len, carried);
+        envelope.id = Some(id.to_string());
+        if bus.fits(len, &envelope) {
+            match bus.store(subject, body, &envelope) {
+                Err(refused) if refused.lasting => {}
+                stored => return stored.map(|stored| (stored, gave)),
+            }
+        }
+    }
+    store_fitted(bus, subject, body, carried)
+}
+
 /// The passwords of `urls`, as written and decoded. `bus`, for `NATS_URL`: a
 /// list of URLs set apart by commas, where a user without a password is a
 /// token. Longest first, so that none is left in part.
@@ -243,6 +281,51 @@ mod tests {
         assert!(ctx.alive() && ctx.config.0.is_empty());
         assert_eq!(ctx.durable(), "connector_out");
         assert_eq!(Ctx { durable_as: Some("vejas_amqp".into()), ..ctx }.durable(), "vejas_amqp");
+    }
+
+    /// A bus that takes `limit` bytes, headers and id included, and a stream
+    /// that takes `stream` of them.
+    struct Limits {
+        limit: usize,
+        stream: usize,
+        stored: std::cell::RefCell<Vec<Envelope>>,
+    }
+    fn taken(len: usize, envelope: &Envelope) -> usize {
+        let headers: usize = envelope.headers.iter().map(|(name, value)| name.len() + value.len()).sum();
+        len + headers + envelope.id.as_ref().map_or(0, String::len)
+    }
+    impl Stores for Limits {
+        fn max_payload(&self) -> usize {
+            self.limit
+        }
+        fn fits(&self, len: usize, envelope: &Envelope) -> bool {
+            taken(len, envelope) <= self.limit
+        }
+        fn store(&self, _subject: &str, body: &[u8], envelope: &Envelope) -> Result<bus::Stored, bus::Refusal> {
+            if taken(body.len(), envelope) > self.stream {
+                return Err(bus::Refusal { error: "too large".into(), lasting: true });
+            }
+            self.stored.borrow_mut().push(envelope.clone());
+            Ok(bus::Stored { sequence: 1, duplicate: false })
+        }
+    }
+
+    #[test]
+    fn a_drawn_id_takes_the_place_of_nothing_that_the_message_carries() {
+        let carried = Envelope { headers: vec![("h".into(), "v".repeat(9))], ..Envelope::default() };
+        let stored = |limit, stream| {
+            let bus = Limits { limit, stream, stored: Default::default() };
+            let (_, gave) = store_drawn(&bus, "s", &[0; 50], &carried, Some("drawn")).unwrap();
+            let kept = bus.stored.take().pop().unwrap();
+            (kept.headers.len(), kept.id, gave)
+        };
+        // room for all, then none for the id beside the headers: on the bus,
+        // and by the stream's own limit
+        assert_eq!(stored(100, 100), (1, Some("drawn".to_string()), None));
+        assert_eq!(stored(62, 100), (1, None, None));
+        assert_eq!(stored(100, 62), (1, None, None));
+        // no room for the headers: the id goes with what is left
+        assert_eq!(stored(58, 100), (0, Some("drawn".to_string()), Some(Gave::Headers)));
     }
 
     #[test]

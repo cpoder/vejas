@@ -48,7 +48,7 @@ macro_rules! eprintln {
 // The bus, from the connector crate (ADR-0038): one sync API over `async-nats`
 // on one small tokio runtime, and no NATS type anywhere else (ADR-0035).
 use vejas_connector::envelope::{self, Carries, Envelope, Sends};
-use vejas_connector::{bus, lease, names, secrets_of, store_fitted, Ctx, Gave, Stores, RUNNING};
+use vejas_connector::{bus, drawn_id, lease, names, secrets_of, store_drawn, Ctx, Gave, Stores, RUNNING};
 mod mqi;
 mod sink;
 
@@ -56,6 +56,7 @@ use mqi::{Broker, Got, MqError, MqMessage, Mqi, MqiQueue};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::raw::c_int;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -326,6 +327,37 @@ struct Tally {
     unconverted: HashSet<(String, i32)>,
     gave: Option<Gave>,
     duplicates: u64,
+    /// The message tried and not committed.
+    held: Option<Held>,
+}
+
+/// A message that went back to its queue, to be read again.
+struct Held {
+    msg_id: [u8; 24],
+    put: (String, String),
+    /// A digest of its body.
+    body: u64,
+    /// The id drawn for it, when it has none of its own.
+    drawn: Option<String>,
+}
+
+impl Held {
+    /// What is held of `msg` as a get gives it: what `held` was of it, when it
+    /// is that message read again, else anew. And whether it is read again.
+    fn of(held: Option<Held>, msg: &MqMessage, source: &Source, own: bool) -> (Held, bool) {
+        let put = (msg.put_date.clone(), msg.put_time.clone());
+        let mut body = DefaultHasher::new();
+        msg.body.hash(&mut body);
+        let body = body.finish();
+        let same = |held: &Held| held.msg_id == msg.msg_id && held.put == put && held.body == body;
+        match held.filter(|held| msg.backout_count > 0 && same(held)) {
+            Some(held) => (held, true),
+            None => {
+                let drawn = (!own).then(|| drawn_id(&format!("mq:{}:{}", source.unit, source.queue)));
+                (Held { msg_id: msg.msg_id, put, body, drawn }, false)
+            }
+        }
+    }
 }
 
 /// Get under syncpoint, publish to the bus awaiting the JetStream pub-ack, then —
@@ -373,13 +405,24 @@ fn run_source(
                 msg.ccsid, msg.format, source.queue
             );
         }
-        match store_fitted(bus, &source.subject, &msg.body, &envelope_of(&msg, source)) {
+        let envelope = envelope_of(&msg, source);
+        let (held, again) = Held::of(tally.held.take(), &msg, source, envelope.id.is_some());
+        let stored = store_drawn(bus, &source.subject, &msg.body, &envelope, held.drawn.as_deref());
+        let drawn = held.drawn.is_some();
+        tally.held = Some(held);
+        match stored {
             Ok((stored, gave)) => {
                 if let Some(gave) = gave.filter(|gave| tally.gave != Some(*gave)) {
                     tally.gave = Some(gave);
                     eprintln!("[vejas-mq] {}", gave.line(&source.queue));
                 }
-                if stored.duplicate {
+                // a drawn id is this message's alone: the stream holds a try of it
+                if stored.duplicate && !drawn && again {
+                    eprintln!(
+                        "[vejas-mq] the stream holds the id of a message from {} already, from a try before this one or from a copy: it is not stored again",
+                        source.queue
+                    );
+                } else if stored.duplicate && !drawn {
                     tally.duplicates += 1;
                     eprintln!(
                         "[vejas-mq] a copy of a message from {} is not stored: the stream holds its id already ({} so far)",
@@ -389,6 +432,8 @@ fn run_source(
                 // JetStream pub-ack received (message is durable on the bus) →
                 // safe to remove it from MQ.
                 broker.commit()?;
+                // what is read next is another message
+                tally.held = None;
                 fails = 0;
             }
             Err(refused) if refused.lasting => {
@@ -762,7 +807,8 @@ mod tests {
             Ok(())
         }
         fn backout(&mut self) -> Result<(), mqi::MqError> {
-            if let Some(m) = self.in_flight.take() {
+            if let Some(mut m) = self.in_flight.take() {
+                m.backout_count += 1;
                 self.committed.push_front(m); // got message returns to the queue
             }
             Ok(())
@@ -850,6 +896,10 @@ mod tests {
         stream_max: usize,
         renewals: Cell<usize>,
         stored: RefCell<Vec<Vec<u8>>>,
+        /// The id of each try it stored.
+        ids: RefCell<Vec<Option<String>>>,
+        /// How many of the next tries it stores and answers nothing to.
+        unanswered: Cell<usize>,
         events: RefCell<Vec<(String, Value)>>,
     }
     impl FakeBus {
@@ -860,6 +910,8 @@ mod tests {
                 stream_max: usize::MAX,
                 renewals: Cell::new(0),
                 stored: RefCell::default(),
+                ids: RefCell::default(),
+                unanswered: Cell::new(0),
                 events: RefCell::default(),
             }
         }
@@ -874,12 +926,18 @@ mod tests {
         fn fits(&self, len: usize, _: &Envelope) -> bool {
             len <= self.max.get()
         }
-        fn store(&self, _subject: &str, body: &[u8], _: &Envelope) -> Result<bus::Stored, bus::Refusal> {
+        fn store(&self, _subject: &str, body: &[u8], envelope: &Envelope) -> Result<bus::Stored, bus::Refusal> {
             if body.len() > self.max.get().min(self.server.get()).min(self.stream_max) {
                 return Err(bus::Refusal { error: "message size exceeds maximum allowed".into(), lasting: true });
             }
+            let duplicate = envelope.id.is_some() && self.ids.borrow().contains(&envelope.id);
             self.stored.borrow_mut().push(body.to_vec());
-            Ok(bus::Stored { sequence: self.stored.borrow().len() as u64, duplicate: false })
+            self.ids.borrow_mut().push(envelope.id.clone());
+            if self.unanswered.get() > 0 {
+                self.unanswered.set(self.unanswered.get() - 1);
+                return Err(bus::Refusal { error: "no answer in time".into(), lasting: false });
+            }
+            Ok(bus::Stored { sequence: self.stored.borrow().len() as u64, duplicate })
         }
     }
     impl SourceBus for FakeBus {
@@ -912,6 +970,81 @@ mod tests {
             b.committed.push_back(MqMessage { body: m.clone(), ..MqMessage::default() });
         }
         b
+    }
+
+    /// The ids of the tries that a source makes of `messages`, of which the
+    /// first `unanswered` are stored and not answered.
+    fn ids_of(messages: &[MqMessage], unanswered: usize) -> Vec<Option<String>> {
+        let mut broker = FakeBroker::default();
+        broker.committed.extend(messages.iter().cloned());
+        let drained = broker.drained.clone();
+        let bus = FakeBus::taking(1000);
+        bus.unanswered.set(unanswered);
+        let source = settings("vx.mq.in", 100);
+        run_source(&mut broker, &bus, &source, &mut Tally::default(), || !drained.get(), || false, &mut |_| ()).expect("source");
+        bus.ids.take()
+    }
+
+    /// A try that got no answer may be stored: the message read again has the
+    /// id of that try, and every other message one of its own, whatever its
+    /// MsgId.
+    #[test]
+    fn every_try_of_a_message_in_hand_has_one_id_and_the_next_message_another() {
+        let one = MqMessage { body: b"m1".to_vec(), msg_id: [7; 24], ..MqMessage::default() };
+        let two = MqMessage { body: b"m2".to_vec(), msg_id: [8; 24], ..MqMessage::default() };
+        let ids = ids_of(&[one.clone(), two], 2);
+        assert_eq!(ids.len(), 4);
+        let first = ids[0].clone().expect("an id");
+        assert!(first.starts_with("mq:connector:vx.mq.in:DEV.QUEUE.1:"), "{first}");
+        assert_eq!(ids[1..3], [Some(first.clone()), Some(first.clone())]);
+        assert!(ids[3].as_ref().is_some_and(|next| *next != first), "{ids:?}");
+        // one MsgId for two messages, each of which was backed out before
+        let again = MqMessage { body: b"m3".to_vec(), backout_count: 1, ..one.clone() };
+        let ids = ids_of(&[one.clone(), again], 0);
+        assert_ne!(ids[0], ids[1], "the second is not the first read again");
+        // and with a MsgId alike, but never backed out
+        let ids = ids_of(&[one.clone(), one], 0);
+        assert_ne!(ids[0], ids[1]);
+    }
+
+    #[test]
+    fn a_message_is_held_to_be_the_one_read_again_when_it_is_that_one() {
+        let first = MqMessage { body: b"m1".to_vec(), msg_id: [7; 24], put_time: "10".into(), ..MqMessage::default() };
+        let read = |msg: &MqMessage| {
+            let source = settings("vx.mq.in", 100);
+            let (held, _) = Held::of(None, &first, &source, false);
+            let drawn = held.drawn.clone();
+            let (held, again) = Held::of(Some(held), msg, &source, false);
+            (again, held.drawn == drawn)
+        };
+        let back = MqMessage { backout_count: 1, ..first.clone() };
+        assert_eq!(read(&back), (true, true));
+        assert_eq!(read(&first), (false, false), "never backed out");
+        for other in [
+            MqMessage { msg_id: [8; 24], ..back.clone() },
+            MqMessage { put_time: "11".into(), ..back.clone() },
+            MqMessage { body: b"m2".to_vec(), ..back.clone() },
+        ] {
+            assert_eq!(read(&other), (false, false), "{other:?}");
+        }
+    }
+
+    /// With the MsgId as the id, a try that the stream had taken is no copy
+    /// that the broker gave.
+    #[test]
+    fn a_try_that_the_stream_had_taken_is_not_counted_as_a_copy() {
+        let one = MqMessage { body: b"m1".to_vec(), msg_id: [7; 24], ..MqMessage::default() };
+        let mut broker = FakeBroker::default();
+        broker.committed.extend([one.clone(), one]);
+        let drained = broker.drained.clone();
+        let bus = FakeBus::taking(1000);
+        bus.unanswered.set(1);
+        let mut source = settings("vx.mq.in", 100);
+        source.dedupe = true;
+        let mut tally = Tally::default();
+        run_source(&mut broker, &bus, &source, &mut tally, || !drained.get(), || false, &mut |_| ()).expect("source");
+        // three tries; the last is the broker's second message of that MsgId
+        assert_eq!((bus.ids.borrow().len(), tally.duplicates), (3, 1));
     }
 
     /// A message longer than the buffer stays on the queue, and the next get
