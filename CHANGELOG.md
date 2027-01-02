@@ -79,7 +79,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `driver "sql-poll"` runs one statement that takes rows out of their table and
   returns them (`delete … returning`, or an `update` that marks them), publishes
   each one, and commits once the bus has them all. A row whose take is undone
-  comes again under the same id. `KEY_FIELD` and `TIME_FIELD` give the key and
+  comes again under the same id; one that changed since is offered under its
+  former ids first, so that a message that comes late is dropped. `KEY_FIELD` and `TIME_FIELD` give the key and
   the time of the messages. See the guide "Rows of a table into messages".
 - **A Helm chart** (ADR-0057), in `deploy/helm/vejas`. It runs instances of the
   runtime on a Kubernetes cluster, against a NATS server installed on its own:

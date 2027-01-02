@@ -708,14 +708,14 @@ fn a_bus_that_does_not_answer_is_waited_for_as_long_as_a_take_lasts() {
     signals(&bench.bus, "-STOP")();
     let row = poll.source.message(&[Column { name: "id".into(), oid: 20, of: (0, 0) }], vec![Some("1".into())], &[], &[]);
     let began = Instant::now();
-    let why = poll.publish_each(&[row], poll.source.time()).unwrap_err();
+    let why = poll.publish_each(&[row], 0..1, false, false, poll.source.time()).unwrap_err();
     assert!(why.starts_with("the bus has not confirmed its rows"), "{why}");
     let lasted = began.elapsed();
     // by itself, a publish waits for five seconds
     assert!(lasted > Duration::from_secs(1) && lasted < Duration::from_secs(4), "{lasted:?}");
     // and the bus is not blamed for what came before
     let row = poll.source.message(&[Column { name: "id".into(), oid: 20, of: (0, 0) }], vec![Some("1".into())], &[], &[]);
-    let why = poll.publish_each(&[row], Time { stop: Instant::now(), ..poll.source.time() }).unwrap_err();
+    let why = poll.publish_each(&[row], 0..1, false, false, Time { stop: Instant::now(), ..poll.source.time() }).unwrap_err();
     assert!(why.starts_with("TIMEOUT_MS has passed before") && !why.contains("the bus"), "{why}");
 }
 
@@ -770,6 +770,185 @@ fn a_row_that_changed_back_is_another_message() {
         take(false);
         assert_eq!((bench.kinds(), distinct(bench.ids())), (["a", "x", "b", "a"].map(String::from).into(), 4), "{undone}");
     }
+}
+
+/// Takes the orders that are to be sent, in the order of their ids.
+const MARK: &str = "with taken as (update $s.orders set sent_at = now() where sent_at is null returning id, kind) \
+    select * from taken order by id";
+
+/// A table of orders, each of the kind "a", and the unit that marks them.
+fn orders(name: &str, rows: usize) -> (Bench, Proxy, Ctx) {
+    let proxy = Proxy::new();
+    let mut bench = Bench::new(name);
+    bench.port = proxy.port;
+    bench.db.sql("create table $s.orders (id int primary key, kind text, sent_at timestamptz)");
+    bench.db.sql(&format!("insert into $s.orders select n, 'a' from generate_series(1, {rows}) n"));
+    let ctx = bench.ctx(json!({"SQL": MARK, "ROWS_MAX": rows}));
+    (bench, proxy, ctx)
+}
+
+/// The ids that the record has for the rows of the take that was not
+/// committed, in their order.
+fn had(bench: &Bench, poll: &Poll) -> Vec<String> {
+    poll.record.rows.iter().chain(&poll.record.owed).map(|row| row.id(&bench.place())).collect()
+}
+
+/// Messages that were on their way come to the bus: each is the order of a
+/// number and a kind, under an id. How many the bus drops.
+fn late(poll: &Poll, messages: impl IntoIterator<Item = (String, usize, &'static str)>) -> usize {
+    let mut batch = poll.bus.batch_of_a_source();
+    for (id, order, kind) in messages {
+        let payload = Bytes::from(json!({"id": order, "kind": kind}).to_string());
+        let envelope = Envelope { id: Some(id), ..Envelope::default() };
+        batch.publish_with(&poll.subject, payload, &trace::Hop::begin(None).context(), &envelope).unwrap();
+    }
+    let answered = batch.confirm_answered().unwrap();
+    assert!(answered.refused.is_empty());
+    answered.duplicates.len()
+}
+
+/// A take is undone before the bus has any of its rows, the row changes, and
+/// what was sent of it comes once the next take has published it.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_message_that_comes_late_is_dropped_for_the_next_state_of_its_row() {
+    let (mut bench, _proxy, ctx) = orders("late", 1);
+    let mut poll = started(&ctx);
+    bench.stores_at_most(10);
+    assert!(poll.take().is_err());
+    let had = had(&bench, &poll);
+    bench.stores_at_most(-1);
+    bench.db.sql("update $s.orders set kind = 'b'");
+    assert!(poll.take().is_ok());
+    assert_eq!(late(&poll, [(had[0].clone(), 1, "a")]), 1);
+    assert_eq!((bench.kinds(), bench.ids(), bench.said.published.load(Ordering::SeqCst)), (vec!["b".to_string()], had, 1));
+}
+
+/// The same, and the bus has the former state: the last one follows it under an
+/// id of its own.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn the_next_state_of_a_row_follows_a_former_one_that_the_bus_has() {
+    let (mut bench, proxy, ctx) = orders("follows", 1);
+    proxy.ways.lock().unwrap().push_back(Way::Before(COMMIT));
+    let mut poll = started(&ctx);
+    assert!(poll.take().is_err());
+    let had = had(&bench, &poll);
+    bench.db.sql("update $s.orders set kind = 'b'");
+    assert!(poll.take().is_ok());
+    assert_eq!(late(&poll, [(had[0].clone(), 1, "a")]), 1);
+    assert_eq!((bench.kinds(), distinct(bench.ids()), bench.said.published.load(Ordering::SeqCst)), (["a", "b"].map(String::from).into(), 2, 2));
+}
+
+/// Two takes are undone, with or without their rows on the bus, and the row
+/// changes between them, and before the third one or not.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn the_last_state_of_a_row_comes_last_after_two_takes_that_were_undone() {
+    for (stored, third) in [(false, "c"), (false, "b"), (true, "c"), (true, "b")] {
+        let (mut bench, proxy, ctx) = orders("twice", 1);
+        if stored {
+            proxy.ways.lock().unwrap().extend([Way::Before(COMMIT), Way::Before(COMMIT)]);
+        } else {
+            bench.stores_at_most(10);
+        }
+        let mut poll = started(&ctx);
+        assert!(poll.take().is_err());
+        let first = had(&bench, &poll)[0].clone();
+        bench.db.sql("update $s.orders set kind = 'b'");
+        assert!(poll.take().is_err());
+        let second = had(&bench, &poll)[0].clone();
+        bench.stores_at_most(-1);
+        bench.db.sql(&format!("update $s.orders set kind = '{third}'"));
+        assert!(poll.take().is_ok(), "{stored} {third}");
+        // what has left: nothing under the second id before the bus had the
+        // first one
+        let mut sent = vec![(first.clone(), 1, "a"), (first, 1, "b")];
+        if stored {
+            sent = vec![sent.swap_remove(0), (second, 1, "b")];
+        }
+        late(&poll, sent);
+        assert_eq!(bench.kinds().last().unwrap(), third, "{stored} {third}: {:?}", bench.kinds());
+    }
+}
+
+/// A row is published by a committed take under the id of its former state,
+/// and changes again: what may be on its way under the id that the take had
+/// given it is dropped.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn the_id_that_a_committed_row_was_given_is_a_former_one() {
+    let (mut bench, _proxy, ctx) = orders("own", 1);
+    let mut poll = started(&ctx);
+    bench.stores_at_most(10);
+    assert!(poll.take().is_err());
+    bench.db.sql("update $s.orders set kind = 'b'");
+    assert!(poll.take().is_err());
+    bench.stores_at_most(-1);
+    assert!(poll.take().is_ok());
+    let own = had(&bench, &poll)[0].clone();
+    bench.db.sql("update $s.orders set kind = 'c', sent_at = null");
+    assert!(poll.take().is_ok());
+    assert_eq!(late(&poll, [(own, 1, "b")]), 1);
+    assert_eq!(bench.kinds(), ["b", "c"]);
+}
+
+/// A take that gives no row ends what is owed, and not what a message that is
+/// on its way may still do.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_row_that_left_its_table_for_a_while_keeps_its_former_ids() {
+    let (mut bench, _proxy, ctx) = orders("while", 1);
+    let mut poll = started(&ctx);
+    bench.stores_at_most(10);
+    assert!(poll.take().is_err());
+    let had = had(&bench, &poll);
+    bench.stores_at_most(-1);
+    bench.db.sql("update $s.orders set sent_at = now()");
+    assert!(poll.take().is_ok() && !poll.record.owes());
+    bench.db.sql("update $s.orders set kind = 'b', sent_at = null");
+    // as the bus keeps it
+    let mut poll = started(&ctx);
+    assert!(poll.take().is_ok());
+    assert_eq!(late(&poll, [(had[0].clone(), 1, "a")]), 1);
+    assert_eq!(bench.kinds(), ["b"]);
+}
+
+/// More rows than leave at once, some of which change after a take that was
+/// undone. Of their former states, some have come before the next take, and
+/// the others come after it.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn of_many_rows_each_has_its_last_state_last() {
+    let (mut bench, _proxy, ctx) = orders("many", 2_500);
+    let mut poll = started(&ctx);
+    bench.stores_at_most(10);
+    assert!(poll.take().is_err());
+    let had = had(&bench, &poll);
+    assert_eq!(had.len(), 2_500);
+    bench.stores_at_most(-1);
+    // 1,200 of them: every second one of the first 2,400
+    bench.db.sql("update $s.orders set kind = 'b' where id % 2 = 0 and id <= 2400");
+    let former = |orders: std::ops::Range<usize>| orders.map(|n| (had[2 * n + 1].clone(), 2 * n + 2, "a")).collect::<Vec<_>>();
+    assert_eq!(late(&poll, former(0..600)), 0);
+    assert!(poll.take().is_ok());
+    assert_eq!(late(&poll, former(600..1_200)), 600);
+    let (mut last, mut unchanged) = (std::collections::BTreeMap::new(), Vec::new());
+    for (_, row) in bench.messages() {
+        let (id, kind) = (row["id"].as_u64().unwrap(), row["kind"].as_str().unwrap().to_string());
+        if id % 2 == 1 || id > 2400 {
+            unchanged.push(id);
+        }
+        last.insert(id, kind);
+    }
+    for id in 1..=2_500u64 {
+        let kind = if id % 2 == 0 && id <= 2400 { "b" } else { "a" };
+        assert_eq!(last.get(&id).map(String::as_str), Some(kind), "order {id}");
+    }
+    assert!(unchanged.len() == 1_300 && unchanged.is_sorted());
+    // a hop for each row that the bus has of the take, and none for an id that
+    // it had
+    assert_eq!(bench.said.published.load(Ordering::SeqCst), 2_500);
 }
 
 /// What tells a row from the others is the primary key of each table that has
