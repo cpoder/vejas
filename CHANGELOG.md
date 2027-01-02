@@ -351,6 +351,15 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **A watch of a shared unit's keys that gives nothing is opened again**: when
   an instance does not see its own member key for a lease's length, it says so
   and watches anew. The parts it holds stay with it.
+- **A start in a cluster waits for the whole list of the consumers.** A
+  consumer that elects its leader does not answer the list for some seconds. A
+  start or a replay that decides on that consumer asks again for ten seconds,
+  then fails with `the consumers of <stream> cannot be listed whole: <name> does
+  not answer` and is tried again. `POST /units/start` answers 503 with that
+  line, and the looks at what waits keep what they knew of the consumer.
+- **A rule of timers alone that is edited to read a subject is new on the
+  bus**: it reads what is published from that load on, says on its log how many
+  older messages are there, and `POST /units/start` gives them.
 - **A unit that the bus gives nothing** is seen, said and healed. In a cluster,
   a server that has stopped following the stream could go on leading a unit's
   consumer, which then said that it had nothing to give. The looks at what

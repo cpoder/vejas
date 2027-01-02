@@ -133,7 +133,8 @@ fn former(config: &Value) -> Former {
 /// Read the former names that the consumers of `stream` say: another instance
 /// may have seen since that one is over.
 pub fn learn_names(js: &JetStream, stream: &str) -> Result<(), String> {
-    for info in js.consumers_if_allowed(stream)?.unwrap_or_default() {
+    let ours = |name: &str| ["flow", "detect", "connector"].iter().any(|kind| of_kind(name, kind));
+    for info in js.consumers_if_allowed(stream, &ours, &|| true)?.unwrap_or_default() {
         let config = &info["config"];
         if let Some(unit) = named(config) {
             add_former(was().entry(unit.to_string()).or_default(), unit, former(config));
@@ -530,6 +531,12 @@ struct Left {
     there: There,
 }
 
+/// Whether the consumer `name` is one of the units of a kind: `flow_orders`
+/// and `flow-orders-…` are flows'.
+fn of_kind(name: &str, kind: &str) -> bool {
+    name.strip_prefix(kind).is_some_and(|rest| rest.starts_with(['_', '-']))
+}
+
 /// The consumers of `stream` of the same kind as `durable` that are another
 /// unit's, by unit. None where the files are not known, or where this user may
 /// not list the consumers.
@@ -537,15 +544,15 @@ fn others(js: &JetStream, stream: &str, unit: &str, durable: &str) -> Result<Opt
     if GIVEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none() {
         return Ok(None);
     }
-    let Some(consumers) = js.consumers_if_allowed(stream)? else {
+    let kind = durable.split('_').next().unwrap_or(durable);
+    let Some(consumers) = js.consumers_if_allowed(stream, &|name| of_kind(name, kind), &|| true)? else {
         say_refused(unit, stream, "LIST", "it goes on from no unit that was renamed");
         return Ok(None);
     };
     let mut all: BTreeMap<String, Vec<Left>> = BTreeMap::new();
-    let kind = durable.split('_').next().unwrap_or(durable);
     for info in &consumers {
         let Some(name) = info["name"].as_str() else { continue };
-        if !name.strip_prefix(kind).is_some_and(|rest| rest.starts_with(['_', '-'])) {
+        if !of_kind(name, kind) {
             continue;
         }
         let metadata = &info["config"]["metadata"];
@@ -701,7 +708,11 @@ fn drop_left(js: &JetStream, stream: &str, unit: &str, durable: &str, names: &mu
     if names.is_empty() || load.text.is_empty() || left_to_another().get(unit) == Some(&load.at) {
         return;
     }
-    let Ok(Some(all)) = no_longer_given(js, stream, unit, durable) else { return };
+    let all = match no_longer_given(js, stream, unit, durable) {
+        Ok(Some(all)) => all,
+        Ok(None) => return,
+        Err(e) => return eprintln!("[vejas] {unit}: what its former names left stays as it is: {e}"),
+    };
     let mut over: BTreeSet<String> = names.iter().filter(|(_, until)| until.is_none()).map(|(name, _)| name.clone()).collect();
     for (of, mut left) in all.into_iter().filter(|(of, _)| names.contains_key(of)) {
         let its_text = |c: &Left| c.text == load.text;
@@ -752,7 +763,11 @@ fn is_behind(js: &JetStream, stream: &str, unit: &str, name: &str, there: &There
 /// Each has its place before it looks for the other, so one of them finds both.
 fn two_units(js: &JetStream, stream: &str, unit: &str, durable: &str, own: &BTreeSet<String>, names: &Former) {
     let placed: BTreeSet<String> = placed().keys().map(|(unit, _)| unit.clone()).collect();
-    let Ok(Some(all)) = others(js, stream, unit, durable) else { return };
+    let all = match others(js, stream, unit, durable) {
+        Ok(Some(all)) => all,
+        Ok(None) => return,
+        Err(e) => return eprintln!("[vejas] {unit}: which units went on from which stays as it is said: {e}"),
+    };
     let mut over: Vec<(String, There)> = Vec::new();
     for name in own {
         let Ok(Some(info)) = js.consumer_info_if_any(stream, name) else { continue };
@@ -1400,6 +1415,8 @@ fn say_left(js: &JetStream, stream: &str, unit: &str, durable: &str, wanted: &[S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
     use serde_json::json;
 
     /// As `left`: nothing left, and no message was ever asked of it.
@@ -2564,6 +2581,50 @@ mod tests {
         js.delete_consumer("T", "flow_was").unwrap();
         js.update_consumer("T", "flow_was", &config).unwrap_err();
         assert!(js.consumer_info_if_any("T", "flow_was").unwrap().is_none());
+    }
+
+    #[test]
+    #[ignore]
+    fn consumer_of_a_renamed_unit_goes_on_once_the_list_is_whole() {
+        let _one = ONE_INSTANCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // the list of the consumers is answered by the test
+        let conf = std::env::temp_dir().join(format!("vejas-durable-lacks-{}.conf", std::process::id()));
+        std::fs::write(&conf, "mappings = { \"$JS.API.CONSUMER.LIST.T\": \"played.list.T\" }\n").unwrap();
+        let server = bus::live::Server::start_with(&["-c", conf.to_str().unwrap()]);
+        let _ = std::fs::remove_file(&conf);
+        let js = bus::connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&bus::StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        let (url, lacks) = (server.url(), Arc::new(AtomicU64::new(2)));
+        let lacking = lacks.clone();
+        let nc = bus::connect_own(&url).unwrap();
+        let mut asks = nc.subscribe("played.list.T").unwrap();
+        std::thread::spawn(move || {
+            let js = bus::connect(&url).unwrap().jetstream();
+            while let Ok(ask) = asks.next_timeout(Duration::from_secs(60)) {
+                let names = js.consumer_names("T").unwrap().unwrap();
+                let missing = lacking.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
+                let mut said = json!({"total": names.len(), "offset": 0, "limit": 256, "consumers": []});
+                match missing {
+                    true => said["missing"] = json!(names),
+                    false => said["consumers"] = names.iter().map(|name| js.consumer_info("T", name).unwrap()).collect(),
+                }
+                ask.respond(said.to_string()).unwrap();
+            }
+        });
+        let reads = |unit: &str| {
+            units_given(BTreeSet::from([unit.to_string()]));
+            let load = Load::of(Instant::now(), "source t.a");
+            shared(&js, "T", unit, &unit.replace(':', "_"), &texts(&["t.a"]), Duration::ZERO, None, &|| Ok(None), &load).unwrap().remove(0)
+        };
+        lacks.store(0, Ordering::SeqCst);
+        reads("flow:was");
+        (0..5).for_each(|_| js.publish("t.a", "x".to_string()).map(|_| ()).unwrap());
+        let puller = js.pull_durable("T", "flow_was", None).unwrap();
+        puller.round_within(2, Duration::from_secs(1)).unwrap().for_each(|message| message.ack().unwrap());
+        std::thread::sleep(Duration::from_millis(100));
+        lacks.store(2, Ordering::SeqCst);
+        let is = reads("flow:is");
+        assert_eq!(js.consumer_info("T", &is).unwrap()["num_pending"], json!(3));
     }
 
     #[test]
