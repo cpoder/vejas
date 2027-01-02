@@ -187,9 +187,13 @@ impl Bench {
     }
 
     fn asked(&self) -> String {
+        self.asked_for("T1")
+    }
+
+    fn asked_for(&self, ticket: &str) -> String {
         // the marks of the run before are forgotten: each call asks anew
         self.system.world.keys.0.lock().unwrap().clear();
-        let asked = self.system.waits(json!({"ticket": "T1"}));
+        let asked = self.system.waits(json!({"ticket": ticket}));
         submit_at(self, &self.bounds, &asked, "mcp").unwrap();
         asked.id.clone()
     }
@@ -461,6 +465,19 @@ fn each_step_of_an_approval_can_refuse_and_then_nothing_is_made() {
     // the status
     let (_, why) = bench.approve(&id).unwrap_err();
     assert_eq!((why.as_str(), bench.made()), ("proposal already \"rejected\"", 0));
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn an_action_answered_by_a_gateway_ends_as_unknown() {
+    let bench = Bench::new("queue-gateway");
+    let id = bench.asked_for("gate");
+    let answer = bench.approve(&id).unwrap();
+    assert_eq!((&answer["ok"], &answer["proposal"]["status"], bench.made()), (&json!(false), &json!("unknown"), 1), "{answer}");
+    let call = &answer["proposal"]["outcome"]["call"];
+    assert_eq!((&call["went"], &call["status"]), (&json!("unclear"), &json!(504)), "{answer}");
+    bench.ended(&id, "unknown");
+    assert_eq!(bench.audit_kinds(), ["proposal-running", "proposal-unknown"]);
 }
 
 #[test]

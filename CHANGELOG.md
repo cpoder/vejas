@@ -212,8 +212,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   sends and remembers, and the queue and the audit say what was done. The same
   call made again while its action waits or runs answers that action. The
   outcome is `done`, `failed` or `unknown`, and says what became of the call
-  (`accepted`, `refused`, `no answer`, `not sent`) and which messages and marks
-  got there. `GET /proposals/{id}` gives whole what a card may cut while the
+  (`accepted`, `refused`, `unclear`, `no answer`, `not sent`) and which messages
+  and marks got there. A status that the service does not take is `refused` when
+  it is a 4xx; else it is `unclear`, and the action `unknown`. `GET /proposals/{id}` gives whole what a card may cut while the
   action waits or runs; an ended action keeps its card, and nothing it read.
   An action expires after `VEJAS_ACTION_TTL_SECS` (900), and when the code
   of its tool or a value of its environment that it reads changed since the
