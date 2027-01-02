@@ -54,7 +54,7 @@ READS = true
 CACHE_SECS = $1
 V
 }
-service 5
+service 600
 for flow in orders invoices; do
   cat > "$R/flows/$flow.vjs" <<V
 # flow: $flow
@@ -131,36 +131,42 @@ SAID=$(curl -s -m 5 "$H/topology" | python3 -I -c '
 import json, sys
 for s in json.load(sys.stdin)["services"]:
     print(s.get("reads"), s.get("keeps_secs"), s.get("from_system"), s.get("from_kept"))')
-[ "$SAID" = "True 5 1 19" ] && ok "/topology: kept 5 s, 1 from the system, 19 from what is kept" || ko "/topology says: $SAID"
+[ "$SAID" = "True 600 1 19" ] && ok "/topology: kept 600 s, 1 from the system, 19 from what is kept" || ko "/topology says: $SAID"
 
 echo "── the age that passes"
-sleep 5.5
-send orders
-gave $SENT 2 && ok "the answer of a second call" || ko "the answer is still the former one"
-is "past its age" 2
-
-echo "── /reload"
-service 600
+service 2
 # a flow reads its services again after a second, and an edit of the file asks
-# another question by itself: both flows read it before what follows
+# another question by itself
 sleep 1.5
 send orders
-gave $SENT 3 || ko "the edited service did not call"
+gave $SENT 2 || ko "the edited service did not call"
+sleep 2.5
+send orders
+gave $SENT 3 && ok "the answer of another call" || ko "the answer is still the former one"
+is "past its age" 3
+
+echo "── /reload"
+# not 600 again: the answer to that question is still kept
+service 900
+# both flows read it before what follows
+sleep 1.5
+send orders
+gave $SENT 4 || ko "the edited service did not call"
 send invoices
-gave $SENT 3 && ok "what the call gave is kept" || ko "the answer was not kept"
+gave $SENT 4 && ok "what the call gave is kept" || ko "the answer was not kept"
 reload
 send orders
-gave $SENT 4 && ok "after /reload, a call" || ko "no call after /reload"
-is "a reload" 4
+gave $SENT 5 && ok "after /reload, a call" || ko "no call after /reload"
+is "a reload" 5
 
 echo "── a secret set again"
 send invoices
-gave $SENT 4 || ko "the answer was not kept before the secret moved"
+gave $SENT 5 || ko "the answer was not kept before the secret moved"
 secret second-key || ko "the secret is not set again"
 sleep 1.5
 send orders
-gave $SENT 5 && ok "a call with the new secret" || ko "no call after the secret was set again"
-is "a renewed secret" 5
+gave $SENT 6 && ok "a call with the new secret" || ko "no call after the secret was set again"
+is "a renewed secret" 6
 tail -n 1 "$S/calls" | matches -x -F '/rates/CHF second-key' && ok "it showed the new secret" || ko "the last call did not show the new secret"
 grep -q -F -e first-key -e second-key "$S/rt.log" && ko "the log holds a secret" || ok "the log holds no secret"
 
