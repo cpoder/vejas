@@ -199,23 +199,42 @@ the server that led the consumer.
 
 ## A stream that fills
 
-A stream with a limit in bytes that refuses what comes past it
-(`VEJAS_STREAM_MAX_BYTES`, `discard: new`) loses nothing, and takes nothing once
-it is full. From 80 % of the limit on, the runtime says it once, and again after
-the stream has been under 70 %:
+A stream with a limit in bytes or in messages that refuses what comes past it
+(`VEJAS_STREAM_MAX_BYTES`, `discard: new`) lets go of nothing to stay under it,
+and takes nothing once it is full. From 80 % of the nearer limit on, the runtime
+says it once, and again after the stream has been under 70 %:
 
 ```text
-[vejas] stream VEJAS is filling: it holds 24 GB of the 30 GB it may. Full, it refuses what comes and loses nothing. Set an age limit (VEJAS_STREAM_MAX_AGE_SECS), purge what is not needed, or raise VEJAS_STREAM_MAX_BYTES
+[vejas] stream VEJAS is filling: it holds 24 GB of the 30 GB it may. From 90 % on, webhooks get 503 and sources wait. Set an age limit (VEJAS_STREAM_MAX_AGE_SECS), purge what is not needed, or raise VEJAS_STREAM_MAX_BYTES
 ```
 
-From 99 % on it says that the stream is full: a message is refused where it does
-not fit, so a stream that refuses stands a little under its limit. A unit whose
-emit is refused
+From 90 % on the stream is full for sources, and what is left is for what flows
+send:
+
+```text
+[vejas] stream VEJAS is full: it holds 27 GB of the 30 GB it may, and keeps the rest for what flows send. Webhooks get 503 and sources wait. Set an age limit (VEJAS_STREAM_MAX_AGE_SECS), purge what is not needed, or raise VEJAS_STREAM_MAX_BYTES
+```
+
+Meanwhile the runtime publishes nothing that a source brings to its stream: a
+webhook gets 503, an `api` flow that emits on a request too, and timers, polls,
+MQTT, Kafka, files and SQL try again later, with `the stream VEJAS is full for
+sources: what is left of it is for what flows send`. The emits of flows, rules
+and approved actions, dead letters, replays and events pass. A program that
+publishes on the bus by itself, the IBM MQ and AMQP connectors included, is not
+held back. Sources go on once the stream is under 90 %.
+
+The runtime looks every 30 s at most. While the stream fills it looks sooner, in
+half the time that it would take to reach 90 % at that pace, and from 85 % on
+every 5 s at most. A fast source can take the stream past 90 % between two looks.
+A unit whose emit the stream refuses
 [holds on the bus](../concepts/composition.md#an-emit-the-bus-has-no-room-for)
-until there is room. Both are also
-events on `vx.dlq.events` (`stream_filling`, `stream_full`). These are messages of
-the stream too: one that does not fit is not published, and the log says so.
-`vejas_stream_bytes` and `vejas_stream_max_bytes` are the figures.
+until there is room.
+
+Both lines are also events on `vx.dlq.events` (`stream_filling`,
+`stream_full`), with `messages` and `max_msgs` when the limit in messages is the
+nearer one. These are messages of the stream too: one that does not fit is not
+published, and the log says so. `vejas_stream_bytes` and
+`vejas_stream_max_bytes` are the figures in bytes.
 
 ## What waits near the stream's limits
 

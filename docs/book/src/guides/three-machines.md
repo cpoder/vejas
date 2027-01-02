@@ -139,12 +139,31 @@ Two limits are written when the cluster is made, the same on the three machines:
 - the stream of the messages holds less (`VEJAS_STREAM_MAX_BYTES` in
   `vejas.env`): the rest is for the other streams.
 
-When the stream is full it refuses what comes: a webhook gets 503, sources wait,
-and a flow or a detect unit
-[holds on the bus](../concepts/composition.md#an-emit-the-bus-has-no-room-for)
-until what it emits is stored. Nothing is lost. The runtime says it from 80 % on.
+The last tenth of that stream is for what flows send. The runtime looks at how
+full it is every 30 s, and sooner while it fills:
+
+- from 80 % of the limit on, it says that the stream is filling, in a line and an
+  event;
+- from 90 % on, sources wait: a webhook gets 503, and timers, polls, MQTT, Kafka,
+  files and SQL try again later. Flows, rules, approved actions and dead letters
+  go on;
+- at the limit, the stream refuses every message. A flow or a detect unit then
+  [holds on the bus](../concepts/composition.md#an-emit-the-bus-has-no-room-for)
+  until what it emits is stored.
+
+The stream lets go of nothing to stay under this limit. A fast source can take it
+past nine tenths before the next look. A program that publishes on the bus by
+itself is not held back: it is refused when the message does not fit. The IBM MQ
+and AMQP connectors are such programs.
+
 Set an age limit (`VEJAS_STREAM_MAX_AGE_SECS`) so that old messages make room by
-themselves.
+themselves. It lets go of a message whether a flow has run it or not, and the log
+says how many each unit lost
+([what waits near the stream's limits](observability.md#what-waits-near-the-streams-limits)).
+
+What a server's store holds beside this stream is for the other streams: the
+record of the traces, the dead letters, the published versions. A raised
+`VEJAS_TRACES_MAX_BYTES` takes of that room: raise `--store` with it, as below.
 
 A server that is past its own limit takes nothing more, and `status` says it.
 

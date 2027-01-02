@@ -79,11 +79,6 @@ impl Part {
     fn full(self) -> bool {
         self.percent >= FULL
     }
-
-    /// The next look is to come soon.
-    fn near(self) -> bool {
-        self.percent >= NEAR
-    }
 }
 
 /// The time to the next look that a stream asks for, which held the fraction

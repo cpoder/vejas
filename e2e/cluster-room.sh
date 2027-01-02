@@ -1,8 +1,8 @@
 #!/bin/bash
 # The room of a cluster (ADR-0046): each server keeps at most what `cluster
 # init --store` wrote, and the stream of the messages less than that. Messages
-# of 100 kB fill the stream until it refuses: a webhook gets 503, the other
-# streams go on, `status` ends with 0, and once the limits are raised as the
+# of 100 kB fill the stream until it refuses: the runtime says that it is full, a
+# webhook gets 503 even when it would fit, the other streams go on, `status` ends with 0, and once the limits are raised as the
 # guide says, every message that was taken has come out, each once. Then a
 # server is given less than it holds: `status` names it and what to do, and
 # what it lacked comes once that is done.
@@ -113,6 +113,8 @@ answer=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:
 [ "$answer" = 503 ] && ok "a webhook that does not fit gets 503" || ko "a webhook to the full stream got $answer"
 said_full(){ cat "$S"/m?.runtime.log | matches -F "stream VEJAS is full"; }
 until_ok 45 said_full && ok "$(grep -h -m1 -o 'stream VEJAS is full: .* it may' "$S"/m?.runtime.log | head -1)" || ko "no line says that the stream is full"
+answer=$(sends 901)
+[ "$answer" = 503 ] && ok "a small webhook gets 503 too: sources wait" || ko "a small webhook got $answer"
 api "http://127.0.0.2:$HTTP/metrics" | matches -x "vejas_stream_max_bytes 1000000000" && ok "the metrics have the limit" || ko "no vejas_stream_max_bytes"
 [ "$(code -X POST "http://127.0.0.2:$HTTP/surface/set" -d '{"file": "flows/copy.vjs", "name": "TIMES", "value": 2}')" = 200 ] \
   && ok "a version is published" || ko "surface/set: $(cat "$S/answer")"

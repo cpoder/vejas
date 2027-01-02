@@ -23,7 +23,8 @@ fn a_stream_that_fills_is_said_once_until_it_went_under_70() {
 fn sources_wait_from_nine_tenths_of_the_nearer_limit_on() {
     let waits = |fill: &bus::Fill| {
         let part = Part::of(fill);
-        (part.full(), part.near())
+        let soon = pause(part.held, part.held, Duration::from_secs(5)).is_some();
+        (part.full(), soon)
     };
     let parts = [84, 85, 89, 90, 91].map(|part| waits(&fill(part * 10, Some(1_000), true)));
     assert_eq!(parts, [(false, false), (false, true), (false, true), (true, true), (true, true)], "in bytes");
