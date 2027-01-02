@@ -284,6 +284,14 @@ runs none.
 
 ## What to know
 
+- A statement that finds no row is no failure: the message is done, and its
+  trace says `0 rows`. Where that has to be seen, the statement keeps it itself,
+  in the same transaction. With a table `orders_missed (id text, total numeric)`
+  that the role may insert into, this one changes an order, or keeps the message
+  of an order that is not there:
+
+  `with changed as (update orders set total = {total} where id = {id} returning id) insert into orders_missed (id, total) select {id}, {total} where not exists (select from changed)`
+
 - The table of `ONCE` must not be `unlogged`: a crash of the server would empty
   it.
 - A role with `synchronous_commit = off` may lose an answered commit in a crash.
