@@ -557,7 +557,7 @@ Neither asks for a signature.
 | `BASE_URL` | a text | needed | what the endpoints are under |
 | `ENDPOINTS` | a list of texts |  | the paths it GETs; ENDPOINTS, EXPAND or both |
 | `EXPAND` | any value |  | [{name, list, detail, key, as, list_field?}]: each item of the list answer's array (list_field, "value" when unset) is given the answer of its detail call, {key} filled in the detail path |
-| `NEXT_LINK_FIELD` | a text | `@odata.nextLink` | the field that links to the next page |
+| `NEXT_LINK_FIELD` | a text | `@odata.nextLink` | the field that links to the next page, or the way to it through the answer, as in paging.next |
 | `MAX_PAGES` | a whole number, 1 to 1000000 | `10` | the most pages of one endpoint in a turn |
 | `SUBJECT` | a text | needed | where it publishes each page |
 | `INTERVAL_SECS` | a whole number, 1 to 31536000 |  | the seconds between two turns (300 when unset); not with CRON |

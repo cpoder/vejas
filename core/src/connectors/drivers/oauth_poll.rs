@@ -378,7 +378,11 @@ static OAUTH_POLL: &[Setting] = &[
         "[{name, list, detail, key, as, list_field?}]: each item of the list answer's array (list_field, \
          \"value\" when unset) is given the answer of its detail call, {key} filled in the detail path",
     ),
-    setting("NEXT_LINK_FIELD", Kind::Text { default: Some("@odata.nextLink") }, "the field that links to the next page"),
+    setting(
+        "NEXT_LINK_FIELD",
+        Kind::Text { default: Some("@odata.nextLink") },
+        "the field that links to the next page, or the way to it through the answer, as in paging.next",
+    ),
     whole("MAX_PAGES", 1, 1_000_000, 10, "the most pages of one endpoint in a turn"),
     needed("SUBJECT", "where it publishes each page"),
     schedule::interval("the seconds between two turns (300 when unset); not with CRON"),
@@ -420,12 +424,23 @@ impl Driver for OAuthPoll {
         let headers = [("Authorization".to_string(), format!("Bearer {tok}"))];
         match http_request_within(&agent, "GET", &url, &headers, None, ANSWER_MAX) {
             Ok((code, body)) if (200..300).contains(&code) => {
-                let items = serde_json::from_slice::<Value>(&body)
-                    .ok()
-                    .and_then(|v| v["value"].as_array().map(|a| a.len()));
-                Ok(match items {
-                    Some(n) => format!("token OK · GET {} OK ({n} items)", path_shown(&ep)),
-                    None => format!("token OK · GET {} OK ({} bytes)", path_shown(&ep), body.len()),
+                let page = serde_json::from_slice::<Value>(&body).ok();
+                // the next page is looked for as a turn looks for it: a wrong
+                // name is seen before the first one
+                let next = match &page {
+                    Some(page) => {
+                        let field = ctx.config.need("NEXT_LINK_FIELD")?;
+                        match next_url(&base, &url, page, &field) {
+                            Ok(Some(_)) => format!(", its next page is named in \"{field}\""),
+                            Ok(None) => format!(", no next page in \"{field}\""),
+                            Err(e) => return Err(format!("token OK, but GET {}: {e}", path_shown(&ep))),
+                        }
+                    }
+                    None => String::new(),
+                };
+                Ok(match page.as_ref().and_then(|v| v["value"].as_array()) {
+                    Some(items) => format!("token OK · GET {} OK ({} items){next}", path_shown(&ep), items.len()),
+                    None => format!("token OK · GET {} OK ({} bytes){next}", path_shown(&ep), body.len()),
                 })
             }
             Ok((code, _)) => Err(humanize(&format!(
@@ -549,9 +564,56 @@ mod tests {
         (base, fetched)
     }
 
-    #[test]
-    fn a_401_draws_another_token_once_a_token() {
-        let cache = |holder: &str, base: &str| TokenCache {
+    /// An API that answers what `api` says to each path, and gives a token to
+    /// who asks for one unless `api` says otherwise: the base URL, and the
+    /// paths that were asked with a GET.
+    fn served(api: impl Fn(&str, &str) -> Option<(u16, String)> + Send + 'static) -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (seen, here) = (Arc::clone(&asked), base.clone());
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let Ok(read) = stream.try_clone() else { return };
+                let mut reader = BufReader::new(read);
+                let (mut first, mut length) = (String::new(), 0);
+                let _ = reader.read_line(&mut first);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap_or(0);
+                    }
+                }
+                let _ = reader.read_exact(&mut vec![0; length]);
+                let path = first.split(' ').nth(1).unwrap_or_default().to_string();
+                let post = first.starts_with("POST");
+                if !post {
+                    seen.lock().unwrap().push(path.clone());
+                }
+                let token = || (200, r#"{"access_token":"Rt7-oauth-served","expires_in":3600}"#.to_string());
+                let (code, answer) = api(&path, &here).unwrap_or_else(|| if post { token() } else { (404, "{}".to_string()) });
+                let head = format!("HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", answer.len());
+                let _ = stream.write_all(format!("{head}{answer}").as_bytes());
+            }
+        });
+        (base, asked)
+    }
+
+    /// The manifest of a unit that polls `base`, with `more` settings.
+    fn manifest(base: &str, more: Value) -> Config {
+        let mut given = json!({"TOKEN_URL": format!("{base}/token"), "CLIENT_ID": "c", "CLIENT_SECRET": "s", "BASE_URL": base, "SUBJECT": "in"});
+        given.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let table = crate::connectors::driver_for("oauth-poll").unwrap().settings();
+        vejas_connector::settings::read("oauth-poll", table, given.as_object().unwrap().clone(), &Default::default()).unwrap()
+    }
+
+    fn cache(holder: &str, base: &str) -> TokenCache {
+        TokenCache {
             config: Default::default(),
             holder: holder.into(),
             token_url: format!("{base}/token"),
@@ -562,7 +624,62 @@ mod tests {
             cached: None,
             refused: HashSet::new(),
             items_refused: HashSet::new(),
+        }
+    }
+
+    /// A unit on `server` that reads `routes` of `base` in one turn: how many
+    /// messages it published, and what it told its host.
+    fn one_turn(server: &Server, base: &str, next_field: &str, routes: &[Route]) -> (u64, Vec<String>) {
+        let hops = Arc::new(Hops::default());
+        let ctx = ctx(&server.url, manifest(base, json!({})), Arc::clone(&hops));
+        let js = ctx.jetstream().unwrap();
+        let walk = Walk { ctx: &ctx, js: &js, subject: "vx.in".into(), base: base.into(), next_field: next_field.into(), max_pages: 10 };
+        let before = server.js.stream_state("VEJAS").unwrap().messages;
+        walk.turn(&mut cache("test:oauth-one-turn", base), routes, &mut InHand::default(), 100).unwrap();
+        (server.js.stream_state("VEJAS").unwrap().messages - before, hops.errors())
+    }
+
+    fn route(path: &str) -> Route<'_> {
+        Route { path, name: path.to_string(), expand: None }
+    }
+
+    #[test]
+    fn the_test_of_the_connector_says_where_the_next_page_is_named() {
+        let (base, _) = served(|path, _| match path {
+            "/orders" => Some((200, r#"{"value":[1],"paging":{"next":"/p2"}}"#.to_string())),
+            "/wrong" => Some((200, r#"{"next":{"href":"/p2"}}"#.to_string())),
+            _ => None,
+        });
+        let probe = |path: &str, field: &str| {
+            let config = manifest(&base, json!({"ENDPOINTS": [path], "NEXT_LINK_FIELD": field}));
+            OAuthPoll.probe(&ctx("nats://127.0.0.1:1", config, Arc::new(Hops::default())))
         };
+        assert_eq!(probe("/orders", "paging.next").unwrap(), "token OK · GET /orders OK (1 items), its next page is named in \"paging.next\"");
+        assert_eq!(probe("/orders", "@odata.nextLink").unwrap(), "token OK · GET /orders OK (1 items), no next page in \"@odata.nextLink\"");
+        let refused = probe("/wrong", "next").unwrap_err();
+        assert!(refused.contains("and a link is a text: name the field inside it, as in next.href"), "{refused}");
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_next_page_is_found_inside_the_answer() {
+        let server = Server::start();
+        let (base, asked) = served(|path, _| match path {
+            "/orders" => Some((200, r#"{"paging":{"next":"/p2"}}"#.to_string())),
+            "/p2" => Some((200, r#"{"paging":{"next":{"href":"/p3"}}}"#.to_string())),
+            _ => None,
+        });
+        let (published, errors) = one_turn(&server, &base, "paging.next", &[route("/orders")]);
+        assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), ["/orders", "/p2"]);
+        assert_eq!(published, 2, "the pages before it are published");
+        assert_eq!(
+            errors,
+            ["/orders: the next page is {\"href\":\"/p3\"} in \"paging.next\", and a link is a text: name the field inside it, as in paging.next.href — endpoint skipped this tick"]
+        );
+    }
+
+    #[test]
+    fn a_401_draws_another_token_once_a_token() {
         // a route the client may not read: one more token, not one a call
         let (base, fetched) = token_server("Rt7-oauth-loop-", |_, _| 401);
         let mut tc = cache("test:oauth-401-loop", &base);

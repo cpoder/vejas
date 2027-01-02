@@ -413,6 +413,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **A replay waits for a unit that was just loaded** to say which subjects it
   reads, five seconds at most for the whole request. Past that the letter
   stays, and the answer says to replay it again in a moment.
+- **`oauth-poll` finds a next page inside the answer.** `NEXT_LINK_FIELD` may
+  give the way to it, as in `paging.next` or `_links.next.href`. A field that
+  holds something else than a link is a failure of the endpoint, and the
+  connector test says whether the first page names a next one.
 - `kafka-in` says where it starts at a first start on a topic, and `mqtt-in`
   says when the broker has no session for it.
 - A run of a rule whose alerts the bus did not confirm counts in

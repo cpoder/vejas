@@ -887,12 +887,27 @@ pub(super) fn link_url(base: &str, page: &str, link: &str, what: &str) -> Result
 }
 
 /// The next page URL out of the body of the page at `page`, if any (see
-/// [`link_url`]).
+/// [`link_url`]). `field` is the name of a field of the body or, where the
+/// body has none of that very name, the way to one, its names joined by dots.
+/// Absent, `null`, `false` and an empty text are the last page.
 pub(super) fn next_url(base: &str, page: &str, body: &serde_json::Value, field: &str) -> Result<Option<String>, String> {
-    let Some(next) = body.get(field).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
-        return Ok(None);
+    use serde_json::Value;
+    let found = body.get(field).or_else(|| field.split('.').try_fold(body, |at, name| at.get(name)));
+    let other = match found {
+        None | Some(Value::Null | Value::Bool(false)) => return Ok(None),
+        Some(Value::String(next)) if next.is_empty() => return Ok(None),
+        Some(Value::String(next)) => return link_url(base, page, next, "the next page").map(Some),
+        Some(other) => other,
     };
-    link_url(base, page, next, "the next page").map(Some)
+    // the text a person would name: `href` if it is there
+    let text = |name: &str| other.get(name).is_some_and(Value::is_string);
+    let inside = text("href")
+        .then_some("href")
+        .or_else(|| other.as_object()?.keys().map(String::as_str).find(|name| text(name)))
+        .map(|name| format!(": name the field inside it, as in {field}.{name}"))
+        .unwrap_or_default();
+    let shown = excerpt(page, other.to_string().as_bytes(), 80, &[]);
+    Err(format!("the next page is {shown} in \"{field}\", and a link is a text{inside}"))
 }
 
 /// An id as one segment of a path, percent-encoded, so that a `/` or a `?` of
@@ -906,6 +921,40 @@ pub(super) fn path_segment(id: &str) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_next_page_is_named_by_a_field_or_by_the_way_to_it() {
+        let page = "https://api.x/v1/users";
+        let next = |body: serde_json::Value, field: &str| next_url("https://api.x/v1", page, &body, field);
+        let p2 = Ok(Some("https://api.x/v1/p2".to_string()));
+        assert_eq!(next(json!({"paging": {"next": "/p2"}}), "paging.next"), p2);
+        assert_eq!(next(json!({"_links": {"next": {"href": "/p2"}}}), "_links.next.href"), p2);
+        // a field of that very name goes before the way to one
+        assert_eq!(next(json!({"a.b": "/p2", "a": {"b": "/other"}}), "a.b"), p2);
+        assert_eq!(next(json!({"a.b": null, "a": {"b": "/other"}}), "a.b"), Ok(None));
+        for none in [json!({}), json!({"paging": null}), json!({"paging": {}}), json!({"paging": 7})] {
+            assert_eq!(next(none.clone(), "paging.next"), Ok(None), "{none}");
+        }
+        for none in [json!(null), json!(false), json!("")] {
+            assert_eq!(next(json!({"next": none}), "next"), Ok(None), "{none}");
+        }
+        assert_eq!(
+            next(json!({"next": {"rel": "next", "href": "/p2"}}), "next").unwrap_err(),
+            r#"the next page is {"href":"/p2","rel":"next"} in "next", and a link is a text: name the field inside it, as in next.href"#
+        );
+        assert_eq!(
+            next(json!({"next": {"url": "/p2"}}), "next").unwrap_err(),
+            r#"the next page is {"url":"/p2"} in "next", and a link is a text: name the field inside it, as in next.url"#
+        );
+        for other in [json!(2), json!(true), json!(["/p2"]), json!({"page": 2})] {
+            assert_eq!(
+                next(json!({"next": other}), "next").unwrap_err(),
+                format!(r#"the next page is {other} in "next", and a link is a text"#)
+            );
+        }
+        let long = next(json!({"next": {"href": "/p".repeat(100)}}), "next").unwrap_err();
+        assert!(long.len() < 220 && long.contains("/p/p") && long.contains('…'), "{long}");
+    }
 
     #[test]
     fn url_join_and_next_link() {
