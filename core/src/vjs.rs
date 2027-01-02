@@ -44,7 +44,7 @@ mod csv;
 mod model;
 pub(crate) mod numbers;
 mod texts;
-mod times;
+pub(crate) mod times;
 mod written;
 mod xml;
 #[cfg(test)]

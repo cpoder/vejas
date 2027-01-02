@@ -27,7 +27,7 @@ use crate::bus;
 use crate::health;
 use crate::connectors::drivers::lines::{self, Line};
 use crate::connectors::process::{input, last_of, shell, Group, KEPT};
-use crate::connectors::schedule::{publish_waiting, First, Schedule, Through};
+use crate::connectors::schedule::{self, publish_waiting, First, Missed, Schedule, Through};
 use crate::connectors::{emit_to_dlq, Ctx, Died, Driver};
 use crate::units::{self, stop_wait, Owing};
 
@@ -687,7 +687,9 @@ const ENV: Setting = setting("ENV", Kind::Fields, "handed to CMD's environment, 
 static EXEC_SOURCE: &[Setting] = &[
     needed("CMD", "the command, one JSON object a line on its standard output"),
     needed("SUBJECT", "where each line is published"),
-    whole("INTERVAL_SECS", 1, YEAR_SECS, 10, "the seconds between two runs"),
+    schedule::interval("the seconds between two runs (10 when unset); not with CRON"),
+    schedule::CRON,
+    schedule::TIMEZONE,
     whole("TIMEOUT_SECS", 1, YEAR_SECS, 3600, "a run that has not ended by then is killed, its whole group"),
     ENV,
 ];
@@ -734,7 +736,7 @@ impl Driver for ExecSource {
         "source:exec"
     }
     fn about(&self) -> &'static str {
-        "Runs CMD every INTERVAL_SECS; each JSON line it prints is published to SUBJECT as it comes. Any language, no NATS client."
+        "Runs CMD every INTERVAL_SECS, or at the times of CRON; each JSON line it prints is published to SUBJECT as it comes. Any language, no NATS client."
     }
     fn settings(&self) -> &'static [Setting] {
         EXEC_SOURCE
@@ -742,14 +744,15 @@ impl Driver for ExecSource {
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let cmd = ctx.config.need("CMD")?;
         let subject = ctx.subject(&ctx.config.need("SUBJECT")?)?;
-        let interval = ctx.config.whole("INTERVAL_SECS")?;
+        let beat = schedule::beat(ctx, 10, Missed::Once)?;
         let within = Duration::from_secs(ctx.config.whole("TIMEOUT_SECS")?);
         let env = ctx.config.fields("ENV");
         let js = ending(ctx, &ctx.jetstream()?);
-        eprintln!("[{}] exec-source: {} every {interval}s -> {subject}", ctx.name, named(&cmd));
         let most = longest_line(&js);
         let mut skipped = Skipped::default();
-        let mut schedule = Schedule::open(ctx, &js, interval, First::AtOnce);
+        let words = beat.words();
+        let mut schedule = Schedule::open(ctx, &js, beat, First::AtOnce);
+        eprintln!("[{}] exec-source: {} {words} -> {subject}{}", ctx.name, named(&cmd), schedule.ahead());
         while let Some(due) = schedule.wait() {
             // a stop of the process waits for what this run has to say
             let _owing = Owing::new(&ctx.name);

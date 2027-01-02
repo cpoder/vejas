@@ -368,6 +368,7 @@ pub(crate) fn write_file(
     if !warnings.is_empty() {
         answer["warnings"] = json!(warnings);
     }
+    crate::connectors::say_turns(&mut answer, text);
     say_whether_it_runs(registry, root, path, &mut answer);
     Ok(answer)
 }

@@ -66,6 +66,7 @@ pub(crate) fn warned(mut answer: Value, root: &Path, file: &str, src: &str) -> V
             answer["warnings"] = json!(warnings);
         }
     }
+    crate::connectors::say_turns(&mut answer, src);
     answer
 }
 
