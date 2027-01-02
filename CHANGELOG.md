@@ -300,6 +300,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `Content-Encoding` says.
 - **A status that a service does not take refuses the call, whatever comes of the
   answer's body**: one cut short or over its bound changes nothing there.
+- **A byte order mark of UTF-8 is none of an answer's `body`**, and a body that
+  is one whole number too long to keep all its digits, under a type that is not
+  JSON, is its text.
 - **The API's description lists the statuses that a flow answers**: those its
   `respond`s write, with their usual reasons, and `default` where one is
   computed. `API_RESPONSE` types the lowest of the 2xx, else what is computed.
