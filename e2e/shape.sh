@@ -107,7 +107,7 @@ r = json.load(sys.stdin)["result"]
 print(r["content"][0]["text"])
 if r.get("isError"): print("error")'; }
 letters(){ curl -s -m 5 "$H/dlq"; }
-dead(){ letters | grep -q "$1"; }
+dead(){ letters | matches "$1"; }
 
 echo "-- a message"
 pub vx.sh.in '{"id":"a1","qty":2,"lines":[{"sku":"x"}],"more":true}'
@@ -177,7 +177,7 @@ STRICT=$(sed 's/note?: "string"/note: "string"/' "$R/flows/order.vjs" | python3 
 got=$(mcp vejas_time_travel "{\"file\":\"flows/order.vjs\",\"candidate\":$STRICT}")
 echo "$got" | matches -F 'note: missing' && echo "$got" | matches -F 'lines[1].sku: missing' && ok "time travel, both sides" || ko "$got"
 mcp vejas_canary_start "{\"file\":\"flows/order.vjs\",\"candidate\":$STRICT}" > "$S/canary"
-seen(){ pub vx.sh.in '{"id":"c","qty":1,"lines":[]}'; mcp vejas_canary_status '{"file":"flows/order.vjs"}' | grep -q 'note: missing'; }
+seen(){ pub vx.sh.in '{"id":"c","qty":1,"lines":[]}'; mcp vejas_canary_status '{"file":"flows/order.vjs"}' | matches 'note: missing'; }
 wait_for 30 seen && ok "a canary" || ko "$(cat "$S/canary") $(mcp vejas_canary_status '{"file":"flows/order.vjs"}')"
 mcp vejas_canary_stop '{"file":"flows/order.vjs"}' > /dev/null
 

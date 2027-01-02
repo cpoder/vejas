@@ -149,7 +149,7 @@ BODY=$(curl -s -w ' %{http_code}' -X POST -d '{"total":"12"}' http://127.0.0.1:8
 say "concepts/flows — what a flow takes"
 nats -s nats://127.0.0.1:4270 pub vx.orders.in '{"id":"a","qty":"2"}' > /dev/null 2>&1
 WHY='what came is not what this flow takes: qty: a text, and an integer is expected; lines: missing'
-for _ in $(seq 100); do curl -s http://127.0.0.1:8740/dlq | grep -q 'what came' && break; sleep 0.1; done
+for _ in $(seq 100); do curl -s http://127.0.0.1:8740/dlq | matches 'what came' && break; sleep 0.1; done
 curl -s http://127.0.0.1:8740/dlq | matches -F "$WHY" \
   && ok "a message of another shape is a dead letter with the sentence of the page" \
   || ko "dead letter of a shape ($(curl -s http://127.0.0.1:8740/dlq))" "concepts/flows.md"
