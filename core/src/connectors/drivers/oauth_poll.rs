@@ -11,7 +11,7 @@ use vejas_connector::settings::{needed, setting, text, whole, Kind, Setting};
 use crate::bus;
 use crate::connectors::trust;
 use crate::connectors::http_client::{
-    answered_json, host_of, http_request_within, poll_agent, poll_starts, probe_agent, join_url, link_url, next_url, path_segment, path_shown,
+    answered_json, host_of, http_request_within, poll_agent, poll_starts, probe_agent, join_url, link_url, next_url, path_segment, path_shown, over,
     refused, ANSWER_MAX,
 };
 use crate::connectors::schedule::{self, publish_page, First, Missed, Schedule, Through};
@@ -124,24 +124,43 @@ fn id_text(id: Option<&Value>) -> Option<String> {
 }
 
 /// The detail of one item of a list, or why it has none.
-fn detail_of(tc: &mut TokenCache, spec: &Expand, base: &str, page: &str, item: &Value) -> Result<Value, String> {
-    let id = id_text(item.get(&spec.key)).ok_or_else(|| format!("an item with no id under \"{}\"", spec.key))?;
+/// How many details in a row may get no answer before their page is given up:
+/// each one takes its time limit, and the turn waits.
+const SILENT_DETAILS: u32 = 3;
+
+/// Why an item has no detail.
+enum NoDetail {
+    /// The request got no answer: a time limit, a connection that fails.
+    Silent(String),
+    Other(String),
+}
+
+/// The detail of one item of a list page.
+fn detail_of(tc: &mut TokenCache, spec: &Expand, base: &str, page: &str, item: &Value) -> Result<Value, NoDetail> {
+    use NoDetail::{Other, Silent};
+    let id = id_text(item.get(&spec.key)).ok_or_else(|| Other(format!("an item with no id under \"{}\"", spec.key)))?;
     // a detail that is the item's field alone is its link, followed on the
     // list page's origin only; an id in a path is one segment of it
     let url = if spec.detail == format!("{{{}}}", spec.key) {
-        link_url(base, page, &id, "its detail")?
+        link_url(base, page, &id, "its detail").map_err(Other)?
     } else {
-        let segment = path_segment(&id).ok_or("an id that names no segment of a path")?;
+        let segment = path_segment(&id).ok_or_else(|| Other("an id that names no segment of a path".to_string()))?;
         join_url(base, &fill_template(&spec.detail, &spec.key, &segment))
     };
-    match authed_get(tc, &url, &spec.detail, true)? {
-        (code, body) if (200..300).contains(&code) => answered_json(&url, &body).map(|(_, detail)| detail),
-        (code, body) => Err(refused(code, &url, &body, 200, &[])),
+    let bound = tc.bound;
+    // an answer past the bound is an answer
+    let silent = |why: String| if why == over(bound) { Other(why) } else { Silent(why) };
+    match authed_get(tc, &url, &spec.detail, true).map_err(silent)? {
+        (code, body) if (200..300).contains(&code) => answered_json(&url, &body).map(|(_, detail)| detail).map_err(Other),
+        (code, body) => Err(Other(refused(code, &url, &body, 200, &[]))),
     }
 }
 
 /// Give each item of `items` its detail, `null` where there is none. What is
-/// missing is said once for the page; None when nothing is.
+/// missing is said once for the page; None when nothing is. No other detail is
+/// asked for once the page, `size` bytes before them, is over `most`: the bus
+/// refuses it. Err when [`SILENT_DETAILS`] in a row got no answer: the page is
+/// not published.
 fn expand(
     ctx: &Ctx,
     tc: &mut TokenCache,
@@ -149,11 +168,13 @@ fn expand(
     base: &str,
     page: &str,
     items: &mut [Value],
-) -> Option<String> {
-    let (mut missing, mut last) = (0, String::new());
+    mut size: usize,
+    most: usize,
+) -> Result<Option<String>, String> {
+    let (mut missing, mut had, mut silent, mut last) = (0, 0, 0, String::new());
     let of = items.len();
     for item in items {
-        if !ctx.alive() {
+        if !ctx.alive() || size > most {
             break;
         }
         // a bare id (CrowdStrike queries → [ids]) becomes {key: id}, so that
@@ -163,16 +184,34 @@ fn expand(
             o.insert(spec.key.clone(), item.take());
             *item = Value::Object(o);
         }
-        let detail = detail_of(tc, spec, base, page, item).unwrap_or_else(|why| {
-            missing += 1;
-            last = why;
-            Value::Null
-        });
+        let detail = match detail_of(tc, spec, base, page, item) {
+            Ok(detail) => {
+                had += 1;
+                silent = 0;
+                detail
+            }
+            Err(why) => {
+                missing += 1;
+                (silent, last) = match why {
+                    NoDetail::Silent(why) => (silent + 1, why),
+                    NoDetail::Other(why) => (0, why),
+                };
+                if silent == SILENT_DETAILS {
+                    return Err(format!(
+                        "{}: {SILENT_DETAILS} details in a row got no answer, {} of {of} details are missing, the last one: {last}",
+                        spec.name,
+                        of - had
+                    ));
+                }
+                Value::Null
+            }
+        };
+        size += serde_json::to_vec(&detail).map_or(0, |bytes| bytes.len());
         if let Some(o) = item.as_object_mut() {
             o.insert(spec.as_field.clone(), detail);
         }
     }
-    (missing > 0).then(|| format!("{}: {missing} of {of} details are missing, the last one: {last}", spec.name))
+    Ok((missing > 0).then(|| format!("{}: {missing} of {of} details are missing, the last one: {last}", spec.name)))
 }
 
 /// What one turn asks: an endpoint, or the list of an EXPAND.
@@ -296,15 +335,26 @@ impl Walk<'_> {
                 }
             };
             if let Some(spec) = route.expand {
+                let size = serde_json::to_vec(&page).map_or(0, |bytes| bytes.len());
                 if let Some(items) = page.get_mut(&spec.list_field).and_then(|v| v.as_array_mut()) {
-                    let missing = expand(self.ctx, tc, spec, &self.base, &url, items);
+                    let expanded = expand(self.ctx, tc, spec, &self.base, &url, items, size, self.js.max_payload());
                     // a page cut short by a stop is not published
                     if !self.ctx.alive() {
                         return None;
                     }
-                    if let Some(missing) = missing {
-                        self.leave(left, missing);
+                    match expanded {
+                        Ok(Some(missing)) => self.leave(left, missing),
+                        Ok(None) => {}
+                        Err(why) => {
+                            let before = left.clone();
+                            self.leave(left, format!("{why} — {skipped}"));
+                            return Some(Stand::Unread { url, read, left: before });
+                        }
                     }
+                } else {
+                    let (list, field) = (path_shown(route.path), &spec.list_field);
+                    let why = format!("the answer of {list} has no list in \"{field}\": no detail was asked for");
+                    self.leave(left, format!("{}: {why}", route.name));
                 }
             }
             let next = next_url(&self.base, &url, &page, &self.next_field);
@@ -628,6 +678,10 @@ mod tests {
                 }
                 let token = || (200, r#"{"access_token":"Rt7-oauth-served","expires_in":3600}"#.to_string());
                 let (code, answer) = api(&path, &here).unwrap_or_else(|| if post { token() } else { (404, "{}".to_string()) });
+                // 0: the connection is closed with no answer
+                if code == 0 {
+                    continue;
+                }
                 let head = format!("HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", answer.len());
                 let _ = stream.write_all(format!("{head}{answer}").as_bytes());
             }
@@ -781,6 +835,77 @@ mod tests {
         down.store(true, Ordering::SeqCst);
         tc.cached = None;
         assert!(walk.attempt(&mut tc, &routes, &mut hand, 200).is_err());
+    }
+
+    fn expands(name: &str) -> Expand {
+        Expand {
+            name: name.into(),
+            list: format!("/{name}"),
+            detail: format!("/{name}/{{id}}"),
+            key: "id".into(),
+            as_field: "detail".into(),
+            list_field: "value".into(),
+        }
+    }
+
+    fn expanded(spec: &Expand) -> Route<'_> {
+        Route { path: &spec.list, name: spec.name.clone(), expand: Some(spec) }
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn details_that_get_no_answer_end_the_page() {
+        let server = Server::start();
+        let (base, asked) = served(|path, _| match path {
+            "/token" => None,
+            "/some" | "/none" | "/failing" => Some((200, r#"{"value":[1,2,3,4,5,6]}"#.to_string())),
+            "/some/3" | "/some/6" => Some((200, "{}".to_string())),
+            p if p.starts_with("/failing/") => Some((500, "{}".to_string())),
+            _ => Some((0, String::new())),
+        });
+        let taken = || std::mem::take(&mut *asked.lock().unwrap()).len();
+        // one that answers, or a status, ends the row
+        let (some, failing, none) = (expands("some"), expands("failing"), expands("none"));
+        let (published, errors) = one_turn(&server, &base, "next", &[expanded(&some), expanded(&failing)]);
+        assert_eq!((published, taken()), (2, 14));
+        assert!(errors[0].starts_with("some: 4 of 6 details are missing, the last one: http: "), "{errors:?}");
+        // three in a row: the page is not published, and is asked again
+        let (published, errors) = one_turn(&server, &base, "next", &[expanded(&none)]);
+        assert_eq!((published, taken()), (0, 8));
+        let said = "none: 3 details in a row got no answer, 6 of 6 details are missing, the last one: http: ";
+        assert!(errors.len() == 2 && errors[1].starts_with(said) && errors[1].ends_with(" — expand skipped this tick"), "{errors:?}");
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn details_are_asked_while_their_page_fits_the_bus() {
+        let server = Server::start();
+        let (base, asked) = served(|path, _| match path {
+            "/token" => None,
+            "/big" => Some((200, r#"{"value":[1,2,3,4,5,6,7,8]}"#.to_string())),
+            _ => Some((200, format!(r#""{}""#, "x".repeat(20_000)))),
+        });
+        let big = expands("big");
+        let (published, errors) = one_turn(&server, &base, "next", &[expanded(&big)]);
+        // the server of the test takes 64 KiB: the fourth detail is too much
+        assert_eq!((published, asked.lock().unwrap().len()), (0, 5), "{errors:?}");
+        assert!(errors.len() == 1 && errors[0].contains("more than the bus takes"), "{errors:?}");
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn an_expand_whose_list_is_not_there_is_said() {
+        let server = Server::start();
+        let (base, asked) = served(|path, _| match path {
+            "/orders" => Some((200, r#"{"data":[1,2]}"#.to_string())),
+            "/other" => Some((200, r#"{"value":"busy"}"#.to_string())),
+            _ => None,
+        });
+        let (orders, other) = (expands("orders"), expands("other"));
+        let (published, errors) = one_turn(&server, &base, "next", &[expanded(&orders), expanded(&other)]);
+        assert_eq!((published, asked.lock().unwrap().len()), (2, 2));
+        let said = |name: &str| format!("{name}: the answer of /{name} has no list in \"value\": no detail was asked for");
+        assert_eq!(errors, [said("orders"), said("other")]);
     }
 
     #[test]

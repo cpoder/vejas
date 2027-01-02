@@ -446,7 +446,7 @@ pub(super) fn http_request_within(
 }
 
 /// What a request says of an answer past its bound.
-fn over(bound: u64) -> String {
+pub(super) fn over(bound: u64) -> String {
     match bound >> 20 {
         0 => format!("its answer is over {} KiB", bound >> 10),
         mib => format!("its answer is over {mib} MiB"),

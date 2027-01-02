@@ -103,7 +103,11 @@ bus refuses for good, over the stream's size limit or on a sealed stream, is a
 failure of the unit, and the schedule goes on. A poll shows what it leaves out as a failure of the unit and a line on
 the log: a page over what the bus takes (the next ones follow), a next page
 past `MAX_PAGES`, the missing details of an `EXPAND`, an answer that is not
-JSON. An answer takes 8 MiB at most, or what the bus takes if that is more; a
+JSON. A page of an `EXPAND` whose details get no answer three times in a row (a
+time limit, a connection that fails) is not published: it is asked again as a
+page that cannot be read. Its details are asked for while the page fits a
+message of the bus, and an answer with no list in `list_field` goes out as it
+is, with a line that says so. An answer takes 8 MiB at most, or what the bus takes if that is more; a
 token endpoint's takes 64 KiB. An `oauth-poll` unit reads `failing` until a turn
 of the endpoint, or of the `EXPAND`, that left something out leaves nothing out.
 A next link that begins with `/` is read under `BASE_URL`, its path included.
