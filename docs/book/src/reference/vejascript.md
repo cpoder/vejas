@@ -52,7 +52,7 @@ Dates, amounts and pieces of text. There is no clock: a time is what the flow wa
   Patterns: yyyy yy MM M MMM dd d DDD EEE HH H hh h (with a) mm m ss s S XXX XX; 'T' between quotes stands for itself. A zone is an IANA name, "UTC" or "+01:00", from the database in the program. A wrong literal pattern, zone, duration or unit does not load (`mm` is the minutes, `MM` the month).
   sort(list, "customer.name", "down") <- items in order, by themselves (sort(list)) or by what they hold at a path; `up` unless `down`; two numbers or two texts compare as `<` does, `"Z"` before `"a"`; an item with nothing there fails the run; equal items keep their order
   matches(text, "^INV-[0-9]+$")       <- true when the pattern is found anywhere: `^` and `$` say the whole. A pattern is a text in the call or an UPPERCASE constant, the regex crate's syntax (no look-around, no back reference), `\` written `\\`
-  capture(text, "(?<n>[0-9]+)")       <- the named groups of the first match, null when none; a group that took no part is null
+  capture(text, "(?<n>[0-9]+)")       <- the named groups of the first match, null when none; a group that took no part is null; a pattern that names no group does not load
   rewrite(text, "\\s+", " ")          <- each match replaced; `$name` is a named group, `$$` a dollar
   hash(text, "sha256")                <- the digest in hex: sha256 sha512, and sha1 md5 for who asks (they protect nothing); hmac(text, secret("p/k"), "sha256") the same with a key
     a last document: {from: "base64"} when the value is the base64 of bytes, {key: "base64"} when the key is (hmac), {to: "base64"} for the digest

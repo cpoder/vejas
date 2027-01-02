@@ -95,6 +95,9 @@ const WRITTEN: &str =
 const NO_NAME: &str =
     "the pattern has a group with no name, which `capture` cannot give: write (?<name>…), or (?:…) for a group that only groups";
 
+const NO_GROUP: &str =
+    "the pattern names no group, and capture gives the groups that it names: write (?<name>…) around what it takes, or ask matches whether it is there";
+
 const DOLLAR: &str = "in the replacement, `$name` or `${name}` is a named group and `$$` is a dollar";
 
 /// Reads the pattern of each call, as the file loads, and refuses what is
@@ -131,6 +134,9 @@ fn look(name: &str, args: &[Expr], constants: &HashMap<&str, &Value>) -> Result<
     let compiled = compile(source).map_err(|why| format!("{held}the pattern {}: {why}", quoted(source)))?;
     if name == "capture" && compiled.regex.capture_names().skip(1).any(|group| group.is_none()) {
         return Err(format!("{held}{NO_NAME}"));
+    }
+    if name == "capture" && compiled.regex.capture_names().flatten().next().is_none() {
+        return Err(format!("{held}{NO_GROUP}"));
     }
     if name == "rewrite" {
         if let Some(Value::String(with)) = args.get(2).and_then(|with| written(with, constants)) {

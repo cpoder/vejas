@@ -21,9 +21,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 ### Added
 
 - **Sort, patterns, digests and ids in a flow.** `sort(list, path, "down")`,
-  `matches`, `capture` and `rewrite` with a pattern written in the file,
-  `hash`, `hmac` and `uuid`. A search of a long text with a long pattern is
-  refused. See the language reference and "Signing a request" in the guide
+  `matches`, `capture` and `rewrite` with a pattern written in the file
+  (`capture` takes one that names a group), `hash`, `hmac` and `uuid`. A
+  search of a long text with a long pattern is refused. See the language reference and "Signing a request" in the guide
   "Texts that are not JSON".
 - **Files in a folder** (ADR-0056). `driver "file-poll"` publishes each file
   that comes into a folder once, as `{name, size, modified, body}`, then moves
