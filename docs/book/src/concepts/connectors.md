@@ -107,7 +107,10 @@ JSON. A page of an `EXPAND` whose details get no answer three times in a row (a
 time limit, a connection that fails) is not published: it is asked again as a
 page that cannot be read. Its details are asked for while the page fits a
 message of the bus, and an answer with no list in `list_field` goes out as it
-is, with a line that says so. An answer takes 8 MiB at most, or what the bus takes if that is more; a
+is, with a line that says so. The `body` of an envelope is the JSON as the API
+wrote it, its spacing and the digits of its numbers included. A page of an
+`EXPAND` is written anew, and there a number of more than 17 digits is rounded.
+An answer takes 8 MiB at most, or what the bus takes if that is more; a
 token endpoint's takes 64 KiB. An `oauth-poll` unit reads `failing` until a turn
 of the endpoint, or of the `EXPAND`, that left something out leaves nothing out.
 A next link that begins with `/` is read under `BASE_URL`, its path included.

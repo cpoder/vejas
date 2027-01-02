@@ -1,5 +1,6 @@
 //! The HTTP client (ureq and rustls, in the binary).
 
+use vejas_connector::clock::iso8601_utc;
 use std::time::Duration;
 
 use serde_json::{Map, Value};
@@ -469,6 +470,22 @@ pub(super) fn answered_json<'a>(url: &str, body: &'a [u8]) -> Result<(&'a [u8], 
         Err(_) if text.is_empty() => Err("not JSON: an empty answer".to_string()),
         Err(_) => Err(format!("not JSON: {}", excerpt(url, text, 160, &[]))),
     }
+}
+
+/// The message of a polled page, `{body, endpoint, fetched_at}`, `body` being
+/// the JSON text as it is: a number keeps its digits.
+pub(super) fn enveloped(endpoint: &str, body: &[u8]) -> Vec<u8> {
+    #[derive(serde::Serialize)]
+    struct Enveloped<'a> {
+        body: &'a serde_json::value::RawValue,
+        endpoint: &'a str,
+        fetched_at: String,
+    }
+    serde_json::from_slice(body)
+        .and_then(|body| {
+            serde_json::to_vec(&Enveloped { body, endpoint, fetched_at: iso8601_utc(crate::now_secs()) })
+        })
+        .unwrap_or_default()
 }
 
 /// How much of an answer outside 2xx is read: its start is all an error shows.

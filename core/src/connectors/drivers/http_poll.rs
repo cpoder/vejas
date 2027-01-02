@@ -1,10 +1,9 @@
 //! http-poll: GETs a URL every INTERVAL_SECS and publishes the body.
 
 use crate::connectors::manifest::Rule;
-use vejas_connector::clock::iso8601_utc;
 use vejas_connector::settings::{needed, setting, Kind, Setting};
 
-use crate::connectors::http_client::{answered_json, host_of, http_get, poll_agent, poll_starts, probe_agent, url_shown, ANSWER_MAX};
+use crate::connectors::http_client::{answered_json, host_of, http_get, poll_agent, poll_starts, probe_agent, url_shown, ANSWER_MAX, enveloped};
 use crate::connectors::trust;
 use crate::connectors::schedule::{self, publish_page, First, Missed, Schedule, Through};
 use crate::connectors::{Ctx, Driver, humanize};
@@ -69,18 +68,13 @@ impl Driver for HttpPoll {
         while let Some(due) = schedule.wait() {
             let answer = poll_agent(&ctx.config).and_then(|agent| http_get(&agent, &url, &headers, bound));
             match answer.as_ref().map_err(String::clone).and_then(|raw| answered_json(&url, raw)) {
-                Ok((raw, parsed)) => {
+                Ok((raw, _)) => {
                     // ENVELOPE=true: {endpoint, fetched_at, body} (stateless
                     // flow gets collected_at); else the raw body (compat)
-                    let enveloped;
+                    let page;
                     let bytes = if envelope {
-                        enveloped = serde_json::to_vec(&serde_json::json!({
-                            "endpoint": endpoint,
-                            "fetched_at": iso8601_utc(crate::now_secs()),
-                            "body": parsed,
-                        }))
-                        .unwrap_or_default();
-                        &enveloped[..]
+                        page = enveloped(&endpoint, raw);
+                        &page[..]
                     } else {
                         raw
                     };

@@ -427,6 +427,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   that does not answer.** After three in a row, the page is not published and is
   asked again. No detail is asked for once the page is over what the bus takes,
   and an answer without the list in `list_field` is said.
+- **The `body` of an envelope of `oauth-poll` and `http-poll` is the JSON as the
+  API wrote it**: a long number keeps its digits. An indented answer makes a
+  longer message than before. A page of an `EXPAND` is written anew.
 - `kafka-in` says where it starts at a first start on a topic, and `mqtt-in`
   says when the broker has no session for it.
 - A run of a rule whose alerts the bus did not confirm counts in

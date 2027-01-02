@@ -5,13 +5,12 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use vejas_connector::clock::iso8601_utc;
 use vejas_connector::settings::{needed, setting, text, whole, Kind, Setting};
 
 use crate::bus;
 use crate::connectors::trust;
 use crate::connectors::http_client::{
-    answered_json, host_of, http_request_within, poll_agent, poll_starts, probe_agent, join_url, link_url, next_url, path_segment, path_shown, over,
+    answered_json, host_of, http_request_within, poll_agent, poll_starts, probe_agent, join_url, link_url, next_url, path_segment, path_shown, over, enveloped,
     refused, ANSWER_MAX,
 };
 use crate::connectors::schedule::{self, publish_page, First, Missed, Schedule, Through};
@@ -322,12 +321,14 @@ impl Walk<'_> {
                 return None;
             }
             let answer = match authed_get(tc, &url, route.path, false) {
-                Ok((code, body)) if (200..300).contains(&code) => answered_json(&url, &body).map(|(_, page)| page),
+                Ok((code, body)) if (200..300).contains(&code) => {
+                    answered_json(&url, &body).map(|(text, page)| (text.to_vec(), page))
+                }
                 Ok((code, body)) => Err(refused(code, &url, &body, 200, &[])),
                 Err(e) => Err(e),
             };
-            let mut page = match answer {
-                Ok(page) => page,
+            let (text, mut page) = match answer {
+                Ok(answer) => answer,
                 Err(e) => {
                     let before = left.clone();
                     self.leave(left, format!("{}: {e} — {skipped}", route.name));
@@ -358,12 +359,10 @@ impl Walk<'_> {
                 }
             }
             let next = next_url(&self.base, &url, &page, &self.next_field);
-            let envelope = serde_json::json!({
-                "endpoint": route.name,
-                "fetched_at": iso8601_utc(crate::now_secs()),
-                "body": page,
-            });
-            let bytes = serde_json::to_vec(&envelope).unwrap_or_default();
+            // a page that was given its details is written anew, any other one
+            // goes as the API wrote it
+            let made = route.expand.map(|_| serde_json::to_vec(&page).unwrap_or_default());
+            let bytes = enveloped(&route.name, made.as_deref().unwrap_or(&text));
             match publish_page(self.ctx, self.js, &self.subject, &route.name, &bytes) {
                 Through::Stored(_) => {}
                 Through::Refused(why) => *left = Some(why),
@@ -906,6 +905,19 @@ mod tests {
         assert_eq!((published, asked.lock().unwrap().len()), (2, 2));
         let said = |name: &str| format!("{name}: the answer of /{name} has no list in \"value\": no detail was asked for");
         assert_eq!(errors, [said("orders"), said("other")]);
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_page_goes_out_as_the_api_wrote_it() {
+        let server = Server::start();
+        let body = r#"{"id": 12345678901234567890123, "total": 12345678901234567.89}"#;
+        let (base, _) = served(move |path, _| (path == "/orders").then(|| (200, format!("\u{feff}{body}\n"))));
+        let (published, errors) = one_turn(&server, &base, "next", &[route("/orders")]);
+        assert_eq!((published, errors), (1, vec![]));
+        let message = String::from_utf8(server.js.get_message("VEJAS", 1).unwrap().data.to_vec()).unwrap();
+        let opening = format!(r#"{{"body":{body},"endpoint":"/orders","fetched_at":""#);
+        assert!(message.starts_with(&opening), "{message}");
     }
 
     #[test]
