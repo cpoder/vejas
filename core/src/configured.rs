@@ -50,7 +50,12 @@ pub(crate) struct Table {
     others: BTreeMap<String, Map<String, Value>>,
     /// The names of the files that are there.
     there: Vec<String>,
+    /// The project has the folder.
+    folder: bool,
     variables: BTreeMap<String, String>,
+    /// A missing name is said without the file: the caller says which
+    /// environments miss it.
+    brief: bool,
 }
 
 /// The name of an environment: a file's name.
@@ -82,7 +87,7 @@ fn at<'a>(document: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
 }
 
 /// `a`, `a and b`, `a, b and c`.
-fn listed(names: &[String]) -> String {
+pub(crate) fn listed(names: &[String]) -> String {
     match names {
         [all @ .., last] if !all.is_empty() => format!("{} and {last}", all.join(", ")),
         _ => names.concat(),
@@ -181,6 +186,7 @@ impl Table {
     /// choice is none.
     pub(crate) fn of(root: &Path, set: Option<&str>, variables: BTreeMap<String, String>) -> Table {
         let set = set.filter(|set| !set.is_empty());
+        let folder = root.join(FOLDER).is_dir();
         let name = set.unwrap_or("default").to_string();
         let mut there: Vec<String> = std::fs::read_dir(root.join(FOLDER))
             .into_iter()
@@ -202,7 +208,7 @@ impl Table {
                 "VEJAS_ENVIRONMENT is the name of a file of {FOLDER}/: letters, digits, `_` and `-`"
             )))
         };
-        Table { name, chosen: set.is_some(), document, others, there, variables }
+        Table { name, chosen: set.is_some(), document, others, there, folder, variables, brief: false }
     }
 
     /// This table with `text` as its environment's file: why the file is
@@ -211,6 +217,34 @@ impl Table {
         let mut table = self.clone();
         table.document = Ok(read_document(&file_of(name), text)?);
         Ok(table)
+    }
+
+    /// This table, saying of a name without a value that it has none and no
+    /// more.
+    pub(crate) fn briefly(mut self) -> Table {
+        self.brief = true;
+        self
+    }
+
+    /// The names of the values that the file gives, each by the names of the
+    /// documents that lead to it. A list is one value, `null` and an empty
+    /// document are none.
+    pub(crate) fn given_names(&self) -> Vec<String> {
+        fn names(above: &str, document: &Map<String, Value>, out: &mut Vec<String>) {
+            for (key, value) in document {
+                let name = if above.is_empty() { key.clone() } else { format!("{above}/{key}") };
+                match value {
+                    Value::Object(below) => names(&name, below, out),
+                    Value::Null => {}
+                    _ => out.push(name),
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if let Ok(document) = &self.document {
+            names("", document, &mut out);
+        }
+        out
     }
 
     pub(crate) fn name(&self) -> &str {
@@ -257,6 +291,9 @@ impl Table {
         }
         if self.document.is_err() {
             return Err(format!("{asked} has no value: {file} is not there"));
+        }
+        if self.brief {
+            return Err(format!("{asked} has no value"));
         }
         let give: Vec<String> = self
             .others
@@ -320,26 +357,52 @@ impl Table {
     /// What the log of a start says, None for a project that has neither the
     /// folder nor the variable.
     pub(crate) fn said_at_start(&self) -> Option<String> {
-        if !self.chosen && self.there.is_empty() && self.document == Err(Unread::Absent) {
+        if !self.spoken_of() {
             return None;
-        }
-        fn values(value: &Value) -> usize {
-            match value {
-                Value::Object(table) => table.values().map(values).sum(),
-                Value::Null => 0,
-                _ => 1,
-            }
         }
         let said = match (self.unreadable(), &self.document) {
             (Some(why), _) => why,
-            (None, Ok(document)) => {
-                let n: usize = document.values().map(values).sum();
+            (None, Ok(_)) => {
+                let n = self.given_names().len();
                 let s = if n == 1 { "" } else { "s" };
                 format!("{n} value{s}, {}", file_of(&self.name))
             }
             (None, Err(_)) => format!("{} is not there", file_of(&self.name)),
         };
         Some(format!("environment {}: {said}", self.name))
+    }
+
+    /// Whether the project has the folder or the process names an environment:
+    /// else nothing is said of one.
+    fn spoken_of(&self) -> bool {
+        self.chosen || self.folder
+    }
+
+    /// The first eight characters of a SHA-256 of what the table gives: the
+    /// file's document with its keys in order, then the variables by name.
+    fn digest(&self) -> String {
+        fn in_order(value: &Value) -> Value {
+            match value {
+                Value::Object(document) => {
+                    let mut keys: Vec<&String> = document.keys().collect();
+                    keys.sort_unstable();
+                    Value::Object(keys.into_iter().map(|key| (key.clone(), in_order(&document[key]))).collect())
+                }
+                Value::Array(items) => Value::Array(items.iter().map(in_order).collect()),
+                value => value.clone(),
+            }
+        }
+        let document = in_order(&Value::Object(self.document.clone().unwrap_or_default()));
+        let given = serde_json::to_vec(&(document, &self.variables)).unwrap_or_default();
+        let sum = ring::digest::digest(&ring::digest::SHA256, &given);
+        sum.as_ref().iter().take(4).map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// How many values there are: those of the file, and those that a
+    /// variable gives under a name that the file has not.
+    fn count(&self) -> usize {
+        let named: HashSet<String> = self.given_names().iter().map(|name| variable_of(name)).collect();
+        named.len() + self.variables.keys().filter(|variable| !named.contains(*variable)).count()
     }
 
     /// The table that runs after `read` was read over `self`, with why it was
@@ -429,6 +492,29 @@ pub(crate) fn reload(root: &Path) {
 /// Why the last reload did not take the environment as meant.
 pub(crate) fn refused() -> Option<String> {
     REFUSED.read().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// What `/topology` and `/metrics` say of the environment that runs: its
+/// name and what it gives, never a value.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Said {
+    pub(crate) name: String,
+    pub(crate) file: String,
+    pub(crate) names: usize,
+    pub(crate) digest: String,
+    /// Why the last reading was not taken.
+    pub(crate) error: Option<String>,
+}
+
+/// None for a project that has neither the folder nor the variable.
+pub(crate) fn said() -> Option<Said> {
+    let table = current();
+    let error = given().map_or_else(refused, |_| None).or_else(|| table.unreadable());
+    if !table.spoken_of() && error.is_none() {
+        return None;
+    }
+    let file = file_of(&table.name);
+    Some(Said { name: table.name.clone(), file, names: table.count(), digest: table.digest(), error })
 }
 
 /// The names that a script reads with `config`, each once: what its unit

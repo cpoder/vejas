@@ -701,8 +701,9 @@ fn holder_of(path: &Path) -> Option<PathBuf> {
     let scripts = path
         .ancestors()
         .skip(1)
-        .find(|dir| matches!(dir.file_name().and_then(|n| n.to_str()), Some("flows" | "services")));
-    scripts.and_then(Path::parent).map(|holder| match holder.parent() {
+        .find(|dir| matches!(dir.file_name().and_then(|n| n.to_str()), Some("flows" | "services" | "connectors")));
+    let manifest = || path.parent().filter(|_| path.file_name().is_some_and(|name| name == "package.vjs"));
+    scripts.and_then(Path::parent).or_else(manifest).map(|holder| match holder.parent() {
         Some(packages) if packages.file_name().is_some_and(|n| n == "packages") => {
             packages.parent().unwrap_or(holder).to_path_buf()
         }

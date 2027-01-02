@@ -7,6 +7,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -14,7 +15,7 @@ use vejas_connector::settings::letters_apart;
 use crate::api::now_millis;
 use crate::canary::envelope_given;
 use crate::detects::check_detect;
-use crate::files::checked_script;
+use crate::configured::{self, Table};
 use crate::units::{clean_root, pkg_of_path, project_of, vejas_root};
 use crate::{machines, secrets, vjs, workspace};
 
@@ -274,7 +275,7 @@ fn check(files: &[PathBuf], verdict: fn(&Path, &str) -> Result<Vec<String>, Stri
 /// The verdict on a script, and its warnings: that of every door that writes
 /// one (`files::checked`), in the project the script is in.
 fn check_script(file: &Path, src: &str) -> Result<Vec<String>, String> {
-    checked_script(&project_of(file), file, src)
+    workspace::checked_in_each(&project_of(file), file, src)
 }
 
 /// The text of a file, or why it cannot be read, with its name.
@@ -297,9 +298,20 @@ fn model(file: &Path, charset: Option<&str>) -> Result<i32, String> {
     Ok(0)
 }
 
+/// What `run` does with the values of the project that `flow` is in, as a
+/// runtime of this process reads them: `VEJAS_ENVIRONMENT` chooses the file,
+/// and a variable wins over it.
+fn with_values_of<T>(flow: &Path, run: impl FnOnce() -> T) -> T {
+    configured::under(&Arc::new(Table::read(&project_of(flow))), run)
+}
+
 /// Run a flow on an input, live but for its emits and its answer, which are
 /// printed.
 fn vjs_run(flow: &Path, input: &Path, received: Option<&str>) -> Result<i32, String> {
+    with_values_of(flow, || vjs_run_here(flow, input, received))
+}
+
+fn vjs_run_here(flow: &Path, input: &Path, received: Option<&str>) -> Result<i32, String> {
     let came = match received {
         Some(text) => vjs::instant_of(text).map_err(|why| format!("the instant {text:?}: {why}"))?,
         None => now_millis(),
@@ -394,7 +406,7 @@ pub(crate) fn run_case(case: &Path) -> Result<(), String> {
     };
     // a run that asked for it, which the case did not say
     let mut unsaid = false;
-    let run = fs::read_to_string(flow).map_err(|e| e.to_string()).and_then(|src| vjs::parse(&src)).and_then(|prog| {
+    let mut run = || fs::read_to_string(flow).map_err(|e| e.to_string()).and_then(|src| vjs::parse(&src)).and_then(|prog| {
         let mut engine = vjs::Engine::shadow(vejas_root(), pkg_of_path(&project_of(Path::new(flow)), Path::new(flow)));
         engine.arrived(received);
         let given = envelope_given(&prog, case.get("envelope"), true);
@@ -404,6 +416,7 @@ pub(crate) fn run_case(case: &Path) -> Result<(), String> {
         unsaid = received.is_none() && engine.asked_received();
         ran
     });
+    let run = with_values_of(Path::new(flow), &mut run);
     if unsaid {
         return Err("the flow reads `received()`: say when its message arrived, \"received\": \"2027-01-01T00:39:12.123Z\"".into());
     }
