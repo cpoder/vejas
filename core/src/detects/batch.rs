@@ -561,10 +561,18 @@ fn settle(
     let Attempt { handle, nc, js, version, code_file, .. } = *unit;
     let processed_at = Instant::now();
     // Publish before ack, one round-trip per batch (ADR-0002).
-    let confirmed = confirm_alerts(outbox, &js, &handle.spec.name, &version, |index| {
-        let by_message = alerted.iter().find(|a| a.emits.contains(&index)).map(|a| a.hop.context());
-        by_message.or_else(|| silences.iter().find(|s| s.emits.contains(&index)).map(|s| s.hop.context()))
-    });
+    let name = &handle.spec.name;
+    let about = |index: usize| {
+        if let Some(a) = alerted.iter().find(|a| a.emits.contains(&index)) {
+            let message = Some((a.msg.subject.clone(), a.msg.delivery().map(|d| d.stream_seq)));
+            return Some(About { trace: a.hop.context(), id: a.held.id(index - a.emits.start, name), message });
+        }
+        let silence = silences.iter().find(|s| s.emits.contains(&index))?;
+        Some(About { trace: silence.hop.context(), id: silence.held.id(index - silence.emits.start, name), message: None })
+    };
+    // their messages stay in hand while alerts wait for the bus
+    let in_hand: Vec<&bus::Message> = alerted.iter().map(|a| &a.msg).chain(&to_ack).collect();
+    let confirmed = confirm_alerts(outbox, &js, name, &version, about, Some(&Waiter { unit, messages: &in_hand }));
     for silence in silences {
         silence.settled(unit, confirmed.as_ref());
     }

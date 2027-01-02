@@ -11,6 +11,7 @@ mod letters;
 mod position;
 mod reader;
 mod rebuild;
+mod room;
 mod silence;
 mod start;
 mod turn;
@@ -21,6 +22,7 @@ use letters::*;
 use position::*;
 use reader::*;
 use rebuild::*;
+pub(crate) use room::*;
 use silence::*;
 use start::*;
 use turn::*;
@@ -134,6 +136,12 @@ pub(crate) struct Stray {
 }
 
 impl Held {
+    /// The id of the alert at `n`, when they have ids.
+    fn id(&self, n: usize, unit: &str) -> Option<String> {
+        let (number, hash) = self.numbers.get(n).zip(self.hashes.get(n))?;
+        Some(record::emit_id(self.ids.as_deref()?, *number, unit, *hash))
+    }
+
     /// What the trace record says of the alerts' ids, with the places of the
     /// `copies` the stream dropped. None when they have none.
     fn options(&mut self, copies: Vec<usize>) -> Option<record::EmitOptions> {
@@ -285,27 +293,45 @@ fn alert_letter(
 /// ids they had (ADR-0043): the stream drops those it stored within its
 /// duplicate window (at least once past it, ADR-0031). One whose program keeps
 /// state without a store starts empty, as after any crash.
+///
+/// Alerts the stream refuses for the state of the bus, full or with no
+/// leader, are sent again until it stores them ([`Waiter::wait`]): the unit
+/// holds meanwhile, and their messages are acked only then. `about` tells
+/// what sends one again as it was; with no `waiter`, they are letters too.
 pub(crate) fn confirm_alerts(
     outbox: &mut bus::Batch,
     js: &bus::JetStream,
     unit: &str,
     version: &str,
-    trace_of: impl Fn(usize) -> Option<trace::Context>,
+    about: impl Fn(usize) -> Option<About>,
+    waiter: Option<&Waiter>,
 ) -> Result<Confirmed, String> {
     let answered = outbox
         .confirm_answered()
         .map_err(|e| format!("flush before ack failed: {e} (the unit starts again)"))?;
     let mut parked = Vec::with_capacity(answered.refused.len());
+    let mut waiting = Vec::new();
     for r in answered.refused {
+        let about = about(r.index);
+        if let (true, Some(_), Some(about)) = (r.of_the_bus, waiter, &about) {
+            waiting.push((About { trace: about.trace.clone(), id: about.id.clone(), message: about.message.clone() }, r));
+            continue;
+        }
         let error = format!("publish {}: {}", r.subject, r.error);
-        alert_letter(js, unit, version, &r.subject, &r.payload, &error, trace_of(r.index).as_ref(), None)?;
+        alert_letter(js, unit, version, &r.subject, &r.payload, &error, about.as_ref().map(|a| &a.trace), None)?;
         eprintln!("[vejas] {unit}: {error}: the alert is a dead letter");
         parked.push((r.index, error));
     }
     if !answered.duplicates.is_empty() {
         metrics::inc_emit_duplicates(unit, answered.duplicates.len() as u64);
     }
-    Ok(Confirmed { parked, duplicates: answered.duplicates })
+    let mut duplicates = answered.duplicates;
+    if let (false, Some(waiter)) = (waiting.is_empty(), waiter) {
+        let waited = waiter.wait(outbox, waiting)?;
+        duplicates.extend(waited.duplicates);
+        parked.extend(waited.parked);
+    }
+    Ok(Confirmed { parked, duplicates })
 }
 
 /// The alerts of a confirmed batch that the stream did not store now, by their
@@ -393,7 +419,10 @@ impl Unprompted {
     fn publish(self, outbox: &mut bus::Batch, unit: &Attempt) -> Result<(), String> {
         let Attempt { handle, js, version, .. } = *unit;
         // No message to deliver again stands behind them: see `confirm_alerts`.
-        let confirmed = confirm_alerts(outbox, js, &handle.spec.name, version, |_| Some(self.hop.context()));
+        let about = |index: usize| {
+            Some(About { trace: self.hop.context(), id: self.held.id(index - self.emits.start, &handle.spec.name), message: None })
+        };
+        let confirmed = confirm_alerts(outbox, js, &handle.spec.name, version, about, Some(&Waiter { unit, messages: &[] }));
         self.settled(unit, confirmed.as_ref());
         confirmed.map(|_| ())
     }
@@ -1167,7 +1196,7 @@ mod tests {
                 let why = subject::own("vx", to).unwrap_err();
                 assert_eq!(said, &format!("publish {why}"), "{to:?}");
             }
-            confirm_alerts(&mut outbox, &server.js, "detect:routed", "v1", |_| None).unwrap();
+            confirm_alerts(&mut outbox, &server.js, "detect:routed", "v1", |_| None, None).unwrap();
         }
         let (mut stored, mut from) = (Vec::new(), 1);
         while let Some(message) = server.js.next_message("T", "vx.out.>", from).unwrap() {
