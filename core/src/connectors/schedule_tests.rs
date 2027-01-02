@@ -428,14 +428,22 @@ fn silent_at_the_start(kept: Option<u64>) -> (Option<u64>, u64, Value) {
     signal("-STOP");
     let started = now_ms();
     let running = std::sync::Arc::clone(&ctx.running);
+    let opened = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let start_is_over = std::sync::Arc::clone(&opened);
     let bus = thread::spawn(move || {
-        thread::sleep(START_WAIT + Duration::from_secs(12));
+        while !start_is_over.load(std::sync::atomic::Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(100));
+        }
+        // silent long enough for what is asked after the start to fail too: a
+        // request waits 10 s
+        thread::sleep(Duration::from_secs(25));
         signal("-CONT");
         // a wait that has no turn to give ends with the unit
         thread::sleep(Duration::from_secs(20));
         running.store(false, std::sync::atomic::Ordering::SeqCst);
     });
     let mut schedule = Schedule::open(&ctx, &server.js, yearly(), First::AtOnce);
+    opened.store(true, std::sync::atomic::Ordering::SeqCst);
     let due = schedule.wait();
     bus.join().unwrap();
     (due, started, record(&server))
