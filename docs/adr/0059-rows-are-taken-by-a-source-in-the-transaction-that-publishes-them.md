@@ -45,6 +45,16 @@ limits of ADR-0055. There is no cursor.**
    Where the statement does not return the whole of a key, an id is kept until a
    take finds nothing, and for two minutes at most once takes go through again.
 
+   **The next state of a row is offered under its former ids first.** A message
+   that was sent in a take that was undone may still be on its way, and reach the
+   bus after a later state of its row. The id of a state that is over is kept as
+   a former one of its key, for as long as what is owed. A take offers a row
+   under them, the oldest first, and under its own id once the bus has answered
+   that it holds each of them: where it stored the row, the former message is
+   dropped when it comes. A row that was published under a former id has not
+   answered for its own one, so a committed take leaves, for a key that had
+   former ids, the own ids of its rows.
+
 4. **One take of a unit at a time, by a lock that the server holds**
    (`pg_advisory_xact_lock`, until the end of the transaction, whatever becomes
    of the session). So the former take has ended when the next one begins, and
@@ -59,7 +69,13 @@ limits of ADR-0055. There is no cursor.**
   comes twice under two ids in four cases: the server loses a transaction, in a
   crash, a change of server or a restored backup; somebody else holds a row
   locked when the id of its undone take is let go; `SQL` is changed while rows
-  are owed; more than 10,000 of them are owed.
+  are owed; more than 10,000 of them are owed. One more: a row that changed
+  after an undone take comes twice when the take that publishes it is undone
+  too.
+- A row without the whole key of its table can have a former state come after
+  its last one.
+- The rows that have former ids leave before the others of their take, and each
+  round of them waits for the answer of the bus.
 - Without the key of its table, a row that is changed and changed back after a
   take that was undone can have its last state dropped as a copy.
 - The rows are locked while they are published.

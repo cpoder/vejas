@@ -181,14 +181,24 @@ by a cut connection or a killed runtime. They come again with the same ids,
 which the bus (for its duplicate window), the
 [`ONCE`](messages-to-a-database.md#each-message-once) of a sink and a flow that
 does `remember envelope.id` know. A row that was changed meanwhile is another
-message.
+message, and it comes after the former one.
+
+What was sent of the former one may still be on its way. So the connector
+offers the new state under the former ids of the row first. The bus stores one
+message of an id: when the former one comes late, within the duplicate window,
+it is dropped. Where the former one had come, the new state follows it under an
+id of its own. After such a take, the rows that were changed may come before the
+others.
 
 **Return the primary key of the table, as it is**, as the two statements above
 do with `id`. A row can be changed after such a take, published as it is then,
 and changed back. By its key, the connector knows that this is another message.
 Without the whole key (an expression in its place, a view, a table that has
 none), the row keeps the id of its first message until a take finds nothing
-more, or for two minutes, and the bus can drop its last state as a copy.
+more, or for two minutes, and the bus can drop its last state as a copy. A
+former state that was still on its way can also come after the last one: compare
+the time in the upsert, as
+[Messages into a database](messages-to-a-database.md) does.
 
 A row can come twice, under two ids, in these cases:
 
@@ -198,7 +208,10 @@ A row can come twice, under two ids, in these cases:
 - after a take that was undone, somebody else holds the row locked until the
   takes find nothing more, or for two minutes;
 - `SQL` was changed while rows of a take that was undone were still to come;
-- more than 10,000 rows of such takes are still to come. The log says it.
+- a row was changed after a take that was undone, and the next take is undone
+  too;
+- more than 10,000 rows of such takes are still to come, or have changed since.
+  The log says it, and a former state of such a row may then come last.
 
 ## When something is wrong
 
