@@ -7,8 +7,53 @@ use std::collections::BTreeSet;
 use serde_json::{Map, Value};
 use vejas_connector::settings::{self, Setting};
 
-use super::{answer, body, driver_for, schedule, Config};
+use super::{answer, body, driver_for, drivers, schedule, Config};
 use crate::vjs::{self, is_upper_name, Engine, Program};
+
+/// What a driver refuses from its settings alone, whatever the systems that it
+/// calls say: the start asks it of the values, and the check of what the file
+/// writes out.
+pub(crate) struct Rule {
+    /// The settings that `of` reads: it is given no other one.
+    pub reads: &'static [&'static str],
+    pub of: fn(&Config) -> Result<(), String>,
+}
+
+impl Rule {
+    fn of_the_start(&self, config: &Config) -> Result<(), String> {
+        let read = config.0.iter().filter(|(name, _)| self.reads.contains(&name.as_str()));
+        (self.of)(&Config(read.map(|(name, value)| (name.clone(), value.clone())).collect()))
+    }
+
+    /// Asked when each setting that it reads is written out or not written, and
+    /// then stands at its default: a computed one, or a secret, is left to the
+    /// start. What is absent and needed, or of another kind than the table says,
+    /// is said elsewhere.
+    fn of_the_file<'a>(
+        &self,
+        driver: &str,
+        table: &[Setting],
+        literal: impl Fn(&str) -> Option<&'a Value>,
+        is_set: impl Fn(&str) -> bool,
+    ) -> Result<(), String> {
+        let mut given = Map::new();
+        for &name in self.reads {
+            match literal(name) {
+                Some(value) => drop(given.insert(name.into(), value.clone())),
+                None if is_set(name) => return Ok(()),
+                None => {}
+            }
+        }
+        let read: Vec<Setting> = table.iter().filter(|s| self.reads.contains(&s.name)).copied().collect();
+        if read.iter().any(|s| s.needed && given.get(s.name).is_none_or(Value::is_null)) {
+            return Ok(());
+        }
+        match settings::read(driver, &read, given, &BTreeSet::new()) {
+            Ok(config) => (self.of)(&config),
+            Err(_) => Ok(()),
+        }
+    }
+}
 
 /// Run the manifest with `engine` and read what it sets. The outer error is
 /// the run's (a secret that is not there), the inner one the table's.
@@ -37,6 +82,9 @@ pub(crate) fn of_run(prog: &Program, driver: &str, table: &[Setting], vars: Map<
     }
     if of_a_request(table) {
         body::says_its_type(&config)?;
+    }
+    for rule in drivers::rules_of(driver).iter().copied().flatten() {
+        rule.of_the_start(&config)?;
     }
     Ok(config)
 }
@@ -105,8 +153,9 @@ fn check_of(prog: &Program, only: Option<&str>) -> Result<(), String> {
     // a BODY that the file writes goes with what its HEADERS say
     let way = literals.iter().find(|(name, _)| *name == "BODY").and_then(|(_, value)| value.as_str());
     let way = way.filter(|_| only.is_none_or(|one| one == "BODY") && of_a_request(table));
+    let all = literals;
     let literals: Vec<(&str, &Value)> =
-        literals.into_iter().filter(|(name, _)| only.is_none_or(|one| one == *name)).collect();
+        all.iter().copied().filter(|(name, _)| only.is_none_or(|one| one == *name)).collect();
     for (name, value) in &literals {
         answer::written(driver, name, value)?;
     }
@@ -115,10 +164,16 @@ fn check_of(prog: &Program, only: Option<&str>) -> Result<(), String> {
         let literal = |name: &str| literals.iter().find(|(n, _)| *n == name).map(|(_, v)| *v);
         schedule::written(&set, literal, only)?;
     }
-    match way.zip(prog.fields_of("HEADERS")) {
-        Some((way, headers)) => body::refused(&way.to_ascii_lowercase(), &headers),
-        None => Ok(()),
+    if let Some((way, headers)) = way.zip(prog.fields_of("HEADERS")) {
+        body::refused(&way.to_ascii_lowercase(), &headers)?;
     }
+    for rule in drivers::rules_of(driver).iter().copied().flatten() {
+        if only.is_none_or(|one| rule.reads.contains(&one)) {
+            let literal = |name: &str| all.iter().find(|(n, _)| *n == name).map(|(_, v)| *v);
+            rule.of_the_file(driver, table, literal, |name| prog.sets(name) > 0)?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether the `BODY` of this table is a request's, whose `HEADERS` say its
@@ -326,6 +381,147 @@ mod tests {
         assert!(answer.get("next_turns").is_none());
     }
 
+    /// A manifest that each driver takes, less what it is tried with.
+    fn sound(driver: &str) -> Vec<(&'static str, &'static str)> {
+        let subject = ("SUBJECT", "\"vx.a\"");
+        let body = ("BODY", "\"text\"");
+        let folder = ("URL", "\"file:///data/in\"");
+        let database = [("URL", "\"postgres://localhost/db\""), ("SQL", "\"select 1 as n\""), ("USERNAME", "\"u\""), ("PASSWORD", "\"p\"")];
+        match driver {
+            "file-poll" => vec![folder, subject, body, ("AFTER", "\"done\"")],
+            "file-out" => vec![folder, subject, body],
+            "http-in" => vec![],
+            "http-poll" | "http-out" => vec![("URL", "\"http://a\""), subject],
+            "oauth-poll" => vec![
+                ("TOKEN_URL", "\"http://a/token\""),
+                ("BASE_URL", "\"http://a\""),
+                ("CLIENT_ID", "\"id\""),
+                ("CLIENT_SECRET", "\"s\""),
+                ("ENDPOINTS", "[\"/x\"]"),
+                subject,
+            ],
+            "exec-sink" => vec![("CMD", "\"cat\""), subject],
+            "mqtt-in" | "mqtt-out" => vec![("BROKER", "\"localhost:1883\""), ("TOPIC", "\"a\""), subject],
+            "kafka-in" | "kafka-out" => vec![("BROKERS", "\"localhost:9092\""), ("TOPIC", "\"a\""), subject],
+            "sql-rpc" => database.to_vec(),
+            "sql-out" | "sql-poll" => [&database[..], &[subject]].concat(),
+            other => panic!("no manifest for {other}"),
+        }
+    }
+
+    type Lines = &'static [(&'static str, &'static str)];
+
+    /// For each rule of each driver: what is written, the name whose value is
+    /// computed in the second manifest, and the start of the refusal.
+    fn refused() -> Vec<(&'static [&'static str], Lines, &'static str, &'static str)> {
+        const BOTH: &[&str] = &["file-poll", "file-out"];
+        const POLL: &[&str] = &["file-poll"];
+        const OUT: &[&str] = &["file-out"];
+        const HTTP: &[&str] = &["http-poll", "http-out"];
+        const OAUTH: &[&str] = &["oauth-poll"];
+        const MQTT: &[&str] = &["mqtt-in", "mqtt-out"];
+        const KAFKA: &[&str] = &["kafka-in", "kafka-out"];
+        const IN: &[&str] = &["kafka-in"];
+        const SINK: &[&str] = &["kafka-out"];
+        const SQL: &[&str] = &["sql-rpc", "sql-out", "sql-poll"];
+        const EXEC: &[&str] = &["exec-sink"];
+        const SERVER: (&str, &str) = ("URL", "\"sftp://files.example.com/in\"");
+        const USER: (&str, &str) = ("USERNAME", "\"u\"");
+        const PASSWORD: (&str, &str) = ("PASSWORD", "\"p\"");
+        const HOST_KEY: (&str, &str) = ("HOST_KEY", "\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f\"");
+        const CA: (&str, &str) = ("CA", "\"ca.pem\"");
+        const NO_TLS: (&str, &str) = ("TLS", "false");
+        const PLAIN: (&str, &str) = ("SECURITY", "\"PLAINTEXT\"");
+        vec![
+            (BOTH, &[("URL", "\"ftp://a/in\"")], "URL", "URL is a folder of this machine"),
+            (BOTH, &[("URL", "\"file:///in?x\"")], "URL", "URL takes no query"),
+            (BOTH, &[("URL", "\"sftp://\"")], "URL", "URL names no server"),
+            (BOTH, &[("USERNAME", "\"u\"")], "USERNAME", "USERNAME goes with sftp://"),
+            (BOTH, &[SERVER, PASSWORD, HOST_KEY], "URL", "USERNAME is needed"),
+            (BOTH, &[SERVER, USER, HOST_KEY], "URL", "PASSWORD or KEY is needed"),
+            (BOTH, &[SERVER, USER, PASSWORD], "URL", "HOST_KEY is needed"),
+            (POLL, &[("AFTER", "\"keep\"")], "AFTER", "AFTER moves a published file"),
+            (POLL, &[("READY", "\"{name}.ok\""), ("SETTLE_SECS", "3")], "SETTLE_SECS", "READY says when a file is whole"),
+            (POLL, &[("READY", "\"ok\"")], "READY", "READY is a file name"),
+            (POLL, &[("PATTERN", "\"a/b\"")], "PATTERN", "PATTERN is what the names"),
+            (POLL, &[("BODY", "\"text\""), ("CHARSET", "\"none-such\"")], "CHARSET", "CHARSET \"none-such\" is no encoding"),
+            (POLL, &[("BODY", "\"text\""), ("SPLIT", "10")], "SPLIT", "HEADER is needed with SPLIT"),
+            (POLL, &[("HEADER", "true")], "HEADER", "HEADER says how SPLIT cuts"),
+            (OUT, &[("BODY", "\"json\""), ("CHARSET", "\"utf-8\"")], "BODY", "CHARSET goes with BODY = \"text\""),
+            (&["http-in"], &[("SIGNATURE", "\"github\"")], "SIGNATURE", "SIGNATURE \"github\" needs SIGNING_SECRET"),
+            (HTTP, &[CA], "URL", "CA goes with https://"),
+            (OAUTH, &[CA], "BASE_URL", "CA goes with https://"),
+            (OAUTH, &[("ENDPOINTS", "[]")], "ENDPOINTS", "ENDPOINTS or EXPAND required"),
+            (OAUTH, &[("EXPAND", "[{name: \"a\"}]")], "EXPAND", "every EXPAND entry needs"),
+            (EXEC, &[("ENV", "{VEJAS_KEY: \"k\"}")], "ENV", "ENV sets VEJAS_KEY"),
+            (EXEC, &[("CMD", "\"cat\\u0000\"")], "CMD", "CMD holds a NUL byte"),
+            (MQTT, &[NO_TLS, CA], "TLS", "CA goes with TLS = true"),
+            (SQL, &[NO_TLS, CA], "TLS", "CA goes with TLS: with TLS = false"),
+            (KAFKA, &[("BROKERS", "\"b1\"")], "BROKERS", "BROKERS: \"b1\" is no host:port"),
+            (KAFKA, &[PLAIN, CA], "SECURITY", "CA goes with SECURITY = SSL"),
+            (KAFKA, &[PLAIN, ("USERNAME", "\"u\"")], "SECURITY", "USERNAME goes with SECURITY = SASL_PLAINTEXT"),
+            (KAFKA, &[("TOPIC", "\"a b\"")], "TOPIC", "TOPIC \"a b\" is no Kafka topic name"),
+            (IN, &[("SUBJECT", "\"vx.*\"")], "SUBJECT", "SUBJECT \"vx.*\" is no subject to publish to"),
+            (IN, &[("TIME_FIELD", "\"\"")], "TIME_FIELD", "TIME_FIELD names"),
+            (SINK, &[("SUBJECT", "\"a..b\"")], "SUBJECT", "SUBJECT \"a..b\" is no subject to consume"),
+            (SINK, &[("WHEN_DOWN", "\"dead-letter\"")], "WHEN_DOWN", "kafka-out holds its batch"),
+        ]
+    }
+
+    fn manifest(driver: &str, written: Lines, computed: Option<&str>) -> String {
+        let mut lines = sound(driver);
+        lines.retain(|(name, _)| written.iter().all(|(other, _)| other != name));
+        lines.extend(written);
+        let line = |(name, value): &(&str, &str)| match computed == Some(*name) {
+            true => format!("if 1 == 1:\n  {name} = {value}\nend\n"),
+            false => format!("{name} = {value}\n"),
+        };
+        format!("driver \"{driver}\"\n{}", lines.iter().map(line).collect::<String>())
+    }
+
+    fn at_start(driver: &str, src: &str) -> Result<Config, String> {
+        let prog = vjs::parse(src).unwrap_or_else(|why| panic!("{src}: {why}"));
+        let mut engine = Engine::live(repository(), "default".into());
+        read(&prog, driver, table(driver), &mut engine).unwrap()
+    }
+
+    /// What the start refuses from a driver's settings, the check refuses in
+    /// the same words, where the file writes them out.
+    #[test]
+    fn the_check_refuses_what_the_start_refuses() {
+        let mut reached = BTreeSet::new();
+        for (drivers, written, computed, refusal) in refused() {
+            for driver in drivers {
+                let (file, left) = (manifest(driver, written, None), manifest(driver, written, Some(computed)));
+                let start = at_start(driver, &file).err().unwrap_or_else(|| panic!("the start takes {file}"));
+                assert!(start.starts_with(refusal), "{file}: {start}");
+                assert_eq!(check_source(&file), Err(start.clone()), "{file}");
+                assert_eq!(check_source(&left), Ok(()), "{left}");
+                assert_eq!(at_start(driver, &left).err(), Some(start), "{left}");
+                reached.insert((*driver, refusal));
+            }
+        }
+        // each rule of each driver is one of the rows
+        for driver in DRIVERS.into_iter().chain(["sql-rpc"]) {
+            for (nth, rule) in drivers::rules_of(driver).iter().copied().flatten().enumerate() {
+                let refuses = refused().iter().any(|(drivers, written, _, refusal)| {
+                    let prog = vjs::parse(&manifest(driver, written, None));
+                    drivers.contains(&driver)
+                        && prog.is_ok_and(|prog| {
+                            let mut engine = Engine::live(repository(), "default".into());
+                            let vars = vjs::run(&prog, &Value::Object(Map::new()), &mut engine).unwrap().vars;
+                            let given = vars.into_iter().filter(|(name, _)| is_upper_name(name)).collect();
+                            let own = BTreeSet::new();
+                            let config = settings::read(driver, table(driver), given, &own).unwrap();
+                            rule.of_the_start(&config).is_err_and(|why| why.starts_with(refusal))
+                        })
+                });
+                assert!(refuses, "no row for the rule {nth} of {driver}, which reads {:?}", rule.reads);
+            }
+        }
+        assert!(reached.len() >= 40, "{reached:?}");
+    }
+
     fn repository() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
     }
@@ -379,6 +575,8 @@ mod tests {
                 if !manifest.lines().any(|line| line.starts_with("driver \"")) {
                     continue;
                 }
+                // the place of a page where the reader writes the server's key
+                let manifest = &manifest.replace("ssh-ed25519 AAAA\u{2026}", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f");
                 match vjs::parse(manifest) {
                     Ok(prog) => check(&prog).unwrap_or_else(|why| panic!("{name}: {why}")),
                     // a page's sketch, or a template before it is rendered

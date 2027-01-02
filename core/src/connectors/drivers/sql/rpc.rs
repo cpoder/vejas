@@ -97,7 +97,7 @@ fn declared(config: &Config) -> Result<(Database, Vec<Statement>, bool), String>
     let url = config.str("URL").ok_or("its declaration has no URL")?;
     let database = database(&url)?;
     let (statements, list) = statements(&config.value("SQL").ok_or("its declaration has no SQL")?)?;
-    trust::refused(config, config.switch("TLS"), "TLS: with TLS = false")?;
+    super::tls_refused(config)?;
     Ok((database, statements, list))
 }
 

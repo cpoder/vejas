@@ -8,6 +8,7 @@
 //! reaches argv, the environment or a log line, and the OAUTHBEARER token is
 //! masked in the trace record as the stores' values are.
 
+use crate::connectors::manifest::Rule;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -78,36 +79,78 @@ pub(super) const CONNECTION: &[Setting] = &[
 
 const SASL_ONLY: [&str; 7] = ["SASL_MECHANISM", "USERNAME", "PASSWORD", "TOKEN_URL", "CLIENT_ID", "CLIENT_SECRET", "SCOPE"];
 
+fn brokers_of(config: &Config) -> Result<Vec<String>, String> {
+    let brokers = config.need("BROKERS")?;
+    let brokers: Vec<String> = brokers.split(',').map(|b| b.trim().to_string()).filter(|b| !b.is_empty()).collect();
+    if brokers.is_empty() {
+        return Err("BROKERS names no broker".into());
+    }
+    for broker in &brokers {
+        let port = broker.rsplit_once(':').map(|(_, port)| port.parse::<u16>());
+        if !matches!(port, Some(Ok(port)) if port > 0) {
+            return Err(format!("BROKERS: {broker:?} is no host:port"));
+        }
+    }
+    Ok(brokers)
+}
+
+fn security_of(config: &Config) -> Result<Security, String> {
+    Ok(match config.need("SECURITY")?.as_str() {
+        "PLAINTEXT" => Security::Plaintext,
+        "SSL" => Security::Ssl,
+        "SASL_PLAINTEXT" => Security::SaslPlaintext,
+        _ => Security::SaslSsl,
+    })
+}
+
+fn given(config: &Config, names: &[&'static str]) -> Option<&'static str> {
+    names.iter().copied().find(|n| config.value(n).is_some())
+}
+
+/// What only a connection over TLS reads, given without one.
+fn tls_unread(config: &Config, security: Security) -> Result<(), String> {
+    match given(config, &trust::TLS_ONLY).filter(|_| !security.tls()) {
+        Some(name) => Err(format!("{name} goes with SECURITY = SSL or SASL_SSL: over {security:?} nothing would read it")),
+        None => Ok(()),
+    }
+}
+
+/// What only a login reads, given without one.
+fn sasl_unread(config: &Config, security: Security) -> Result<(), String> {
+    match given(config, &SASL_ONLY).filter(|_| !security.sasl()) {
+        Some(name) => Err(format!("{name} goes with SECURITY = SASL_PLAINTEXT or SASL_SSL: over {security:?} nothing would send it")),
+        None => Ok(()),
+    }
+}
+
+/// What the settings of a cluster and of its login are refused for. No file is
+/// read: that of `CA` is the start's.
+pub(in crate::connectors::drivers) const RULES: &[Rule] = &[
+    Rule { reads: &["BROKERS"], of: |config| brokers_of(config).map(drop) },
+    Rule {
+        reads: &["SECURITY", "CA", "CLIENT_CERT", "CLIENT_KEY"],
+        of: |config| {
+            let security = security_of(config)?;
+            tls_unread(config, security)?;
+            if security.tls() { trust::refused(config, true, "") } else { Ok(()) }
+        },
+    },
+    Rule {
+        reads: &["SECURITY", "SASL_MECHANISM", "USERNAME", "PASSWORD", "TOKEN_URL", "CLIENT_ID", "CLIENT_SECRET", "SCOPE"],
+        of: |config| {
+            let security = security_of(config)?;
+            sasl_unread(config, security)?;
+            if security.sasl() { sasl(config).map(drop) } else { Ok(()) }
+        },
+    },
+];
+
 impl Connection {
     pub fn read(config: &Config) -> Result<Connection, String> {
-        let brokers = config.need("BROKERS")?;
-        let brokers: Vec<String> = brokers.split(',').map(|b| b.trim().to_string()).filter(|b| !b.is_empty()).collect();
-        if brokers.is_empty() {
-            return Err("BROKERS names no broker".into());
-        }
-        for broker in &brokers {
-            let port = broker.rsplit_once(':').map(|(_, port)| port.parse::<u16>());
-            if !matches!(port, Some(Ok(port)) if port > 0) {
-                return Err(format!("BROKERS: {broker:?} is no host:port"));
-            }
-        }
-        let security = match config.need("SECURITY")?.as_str() {
-            "PLAINTEXT" => Security::Plaintext,
-            "SSL" => Security::Ssl,
-            "SASL_PLAINTEXT" => Security::SaslPlaintext,
-            _ => Security::SaslSsl,
-        };
-        let given = |names: &[&'static str]| names.iter().copied().filter(|n| config.value(n).is_some()).collect::<Vec<_>>();
-        if !security.tls() {
-            if let Some(name) = given(&trust::TLS_ONLY).first() {
-                return Err(format!("{name} goes with SECURITY = SSL or SASL_SSL: over {security:?} nothing would read it"));
-            }
-        }
-        if !security.sasl() {
-            if let Some(name) = given(&SASL_ONLY).first() {
-                return Err(format!("{name} goes with SECURITY = SASL_PLAINTEXT or SASL_SSL: over {security:?} nothing would send it"));
-            }
-        }
+        let brokers = brokers_of(config)?;
+        let security = security_of(config)?;
+        tls_unread(config, security)?;
+        sasl_unread(config, security)?;
         let sasl = if security.sasl() { Some(sasl(config)?) } else { None };
         let tls = if security.tls() { Some(trust::tls(config)?) } else { None };
         Ok(Connection { brokers, security, sasl, tls })

@@ -1,5 +1,6 @@
 //! http-poll: GETs a URL every INTERVAL_SECS and publishes the body.
 
+use crate::connectors::manifest::Rule;
 use vejas_connector::clock::iso8601_utc;
 use vejas_connector::settings::{needed, setting, Kind, Setting};
 
@@ -25,6 +26,11 @@ static HTTP_POLL: &[Setting] = &[
         "publish {endpoint, fetched_at, body} and not the body alone: the language has no clock",
     ),
 ];
+
+pub(super) const RULES: &[Rule] = &[Rule {
+    reads: &["URL", "CA", "CLIENT_CERT", "CLIENT_KEY"],
+    of: |config| trust::refused_of(config, &[&config.need("URL")?]),
+}];
 
 impl Driver for HttpPoll {
     fn kind(&self) -> &'static str {

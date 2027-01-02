@@ -1,5 +1,6 @@
 //! oauth-poll: the OAuth2 client-credentials REST poller.
 
+use crate::connectors::manifest::Rule;
 use std::collections::HashSet;
 use std::time::Instant;
 
@@ -319,6 +320,24 @@ struct Expand {
     list_field: String,
 }
 
+/// `ENDPOINTS` and `EXPAND`, of which one is needed.
+fn asked(config: &Config) -> Result<(Vec<String>, Vec<Expand>), String> {
+    let endpoints = config.texts("ENDPOINTS").unwrap_or_default();
+    let expands = parse_expands(config)?;
+    if endpoints.is_empty() && expands.is_empty() {
+        return Err("ENDPOINTS or EXPAND required".into());
+    }
+    Ok((endpoints, expands))
+}
+
+pub(super) const RULES: &[Rule] = &[
+    Rule { reads: &["ENDPOINTS", "EXPAND"], of: |config| asked(config).map(drop) },
+    Rule {
+        reads: &["TOKEN_URL", "BASE_URL", "CA", "CLIENT_CERT", "CLIENT_KEY"],
+        of: |config| trust::refused_of(config, &[&config.need("TOKEN_URL")?, &config.need("BASE_URL")?]),
+    },
+];
+
 fn parse_expands(cfg: &Config) -> Result<Vec<Expand>, String> {
     let Some(raw) = cfg.value("EXPAND") else { return Ok(Vec::new()) };
     let entries = raw
@@ -422,11 +441,7 @@ impl Driver for OAuthPoll {
         let client_secret = ctx.config.need("CLIENT_SECRET")?;
         let scope = ctx.config.str("SCOPE").unwrap_or_default(); // optional: omitted from the token form when empty
         let base = ctx.config.need("BASE_URL")?;
-        let endpoints = ctx.config.texts("ENDPOINTS").unwrap_or_default();
-        let expands = parse_expands(&ctx.config)?;
-        if endpoints.is_empty() && expands.is_empty() {
-            return Err("ENDPOINTS or EXPAND required".into());
-        }
+        let (endpoints, expands) = asked(&ctx.config)?;
         trust::refused_of(&ctx.config, &[&token_url, &base])?;
         poll_starts(&ctx.config)?;
         let subject = ctx.subject(&ctx.config.need("SUBJECT")?)?;

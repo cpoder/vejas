@@ -148,7 +148,7 @@ impl Source<'_> {
         let config = &ctx.config;
         let database = transaction::database(&config.need("URL")?)?;
         let statement = statement(&config.need("SQL")?)?;
-        trust::refused(config, config.switch("TLS"), "TLS: with TLS = false")?;
+        super::tls_refused(config)?;
         let (key_field, time_field) = (config.str("KEY_FIELD"), config.str("TIME_FIELD"));
         Ok(Source { ctx, database, alone: alone(&ctx.subj_root, &ctx.place), statement, key_field, time_field, key: transaction::key(config, &ctx.name) })
     }

@@ -27,7 +27,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::sync::{Mutex, PoisonError, TryLockError};
 
 use super::folder::{because, is_away, no_folder, nothing_there, one_name, At, Entry, Folder, Seen};
-pub(super) use login::{compared, folder, refused, SCHEME, SETTINGS};
+pub(super) use login::{compared, folder, refused, RULES, SCHEME, SETTINGS};
 pub(crate) use login::{answer_ssh, OURS};
 use session::{Login, Session};
 pub(super) use session::{Pace, Program};

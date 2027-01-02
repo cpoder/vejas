@@ -1,5 +1,6 @@
 //! file-out: writes one file for each message of a subject.
 
+use crate::connectors::manifest::Rule;
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::io;
@@ -127,6 +128,8 @@ fn let_go(folder: &dyn Folder, idle: Duration, messages: Receiver<()>) {
         }
     }
 }
+
+pub(super) const RULES: &[Rule] = &[Rule { reads: &["BODY", "CHARSET"], of: |config| Way::of(config).map(drop) }];
 
 struct Out {
     folder: Box<dyn Folder>,

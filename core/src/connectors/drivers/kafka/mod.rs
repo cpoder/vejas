@@ -101,6 +101,7 @@ mod partition;
 mod probe;
 mod publish;
 
+use crate::connectors::manifest::Rule;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -278,6 +279,31 @@ fn topic_of(config: &crate::connectors::Config) -> Result<String, String> {
     Ok(topic)
 }
 
+/// SUBJECT, which a record is published to.
+fn subject_of(config: &crate::connectors::Config) -> Result<String, String> {
+    let subject = config.need("SUBJECT")?;
+    if subject.is_empty() || subject.contains([' ', '\t', '\r', '\n', '*', '>']) || subject.split('.').any(str::is_empty) {
+        return Err(format!("SUBJECT {subject:?} is no subject to publish to"));
+    }
+    Ok(subject)
+}
+
+fn time_field_of(config: &crate::connectors::Config) -> Result<Option<String>, String> {
+    match config.str("TIME_FIELD") {
+        Some(field) if field.is_empty() => Err("TIME_FIELD names a top-level field of the records' JSON values".into()),
+        field => Ok(field),
+    }
+}
+
+pub(super) use connection::RULES as CONNECTION_RULES;
+pub(super) use out::RULES as OUT_RULES;
+
+pub(super) const IN_RULES: &[Rule] = &[
+    Rule { reads: &["TOPIC"], of: |config| topic_of(config).map(drop) },
+    Rule { reads: &["SUBJECT"], of: |config| subject_of(config).map(drop) },
+    Rule { reads: &["TIME_FIELD"], of: |config| time_field_of(config).map(drop) },
+];
+
 /// A unit's manifest, checked.
 pub(super) struct Settings {
     pub topic: String,
@@ -292,15 +318,9 @@ impl Settings {
     fn read(ctx: &Ctx) -> Result<Settings, String> {
         let config = &ctx.config;
         let topic = topic_of(config)?;
-        let subject = config.need("SUBJECT")?;
-        if subject.is_empty() || subject.contains([' ', '\t', '\r', '\n', '*', '>']) || subject.split('.').any(str::is_empty) {
-            return Err(format!("SUBJECT {subject:?} is no subject to publish to"));
-        }
+        let subject = subject_of(config)?;
         let start_latest = config.str("START").as_deref() == Some("latest");
-        let time_field = config.str("TIME_FIELD");
-        if time_field.as_deref() == Some("") {
-            return Err("TIME_FIELD names a top-level field of the records' JSON values".into());
-        }
+        let time_field = time_field_of(config)?;
         let fetch_max_bytes = config.whole("FETCH_MAX_BYTES")?;
         Ok(Settings {
             topic,

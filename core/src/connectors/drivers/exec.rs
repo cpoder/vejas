@@ -1,6 +1,7 @@
 //! The exec drivers: exec-source, exec-sink and exec-stream-source (`exec-rpc`
 //! is in `exec_rpc`).
 
+use crate::connectors::manifest::Rule;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -806,6 +807,32 @@ impl Driver for ExecSource {
     }
 }
 
+/// The sink sets these from each message: one that the manifest set would
+/// stand or not by whether the message has that part. And no command starts
+/// with a NUL byte, whatever the state of its system: the sink would hold.
+fn env_refused(env: &[(String, String)]) -> Result<(), String> {
+    if let Some((taken, _)) = env.iter().find(|(var, _)| CARRIED_VARS.contains(&var.as_str())) {
+        return Err(format!("ENV sets {taken}, which the sink sets from what a message carries: give it another name"));
+    }
+    // a value may be a secret: it is never printed
+    match env.iter().find(|(_, value)| value.contains('\0')) {
+        Some((var, _)) => Err(format!("ENV sets {var} to a value that holds a NUL byte")),
+        None => Ok(()),
+    }
+}
+
+fn cmd_refused(cmd: &str) -> Result<(), String> {
+    match cmd.contains('\0') {
+        true => Err("CMD holds a NUL byte".into()),
+        false => Ok(()),
+    }
+}
+
+pub(super) const SINK_RULES: &[Rule] = &[
+    Rule { reads: &["ENV"], of: |config| env_refused(&config.fields("ENV")) },
+    Rule { reads: &["CMD"], of: |config| cmd_refused(&config.need("CMD")?) },
+];
+
 pub(super) struct ExecSink;
 impl Driver for ExecSink {
     fn kind(&self) -> &'static str {
@@ -832,19 +859,8 @@ impl Driver for ExecSink {
         let subject = ctx.filter(&ctx.config.need("SUBJECT")?)?;
         let name = ctx.name.clone();
         let env = ctx.config.fields("ENV");
-        // the sink sets these from each message: one the manifest set would
-        // stand or not by whether the message has that part
-        if let Some((taken, _)) = env.iter().find(|(var, _)| CARRIED_VARS.contains(&var.as_str())) {
-            return Err(format!("ENV sets {taken}, which the sink sets from what a message carries: give it another name"));
-        }
-        // no command starts with one, whatever the state of its system: the
-        // sink would hold. The value may be a secret: it is never printed
-        if cmd.contains('\0') {
-            return Err("CMD holds a NUL byte".into());
-        }
-        if let Some((var, _)) = env.iter().find(|(_, value)| value.contains('\0')) {
-            return Err(format!("ENV sets {var} to a value that holds a NUL byte"));
-        }
+        env_refused(&env)?;
+        cmd_refused(&cmd)?;
         let sends = ctx.sends(self.carries(), self.carries_by_default())?;
         let within = Duration::from_millis(ctx.config.whole("TIMEOUT_MS").unwrap_or(TIMEOUT_MS));
         let stream = ctx.stream.clone();
