@@ -13,7 +13,7 @@ use vejas_connector::bus::{Bus, Subscription};
 
 use crate::ready::VERSIONS_UNREAD;
 
-use super::asking::{self, Folder};
+use super::asking::{self, Door, Folder};
 use super::exchange::{Happened, Inviter};
 use super::files::{self, counted};
 use super::folder::{image, CONTAINERS_FILE, SERVER_FILE};
@@ -273,13 +273,13 @@ impl Serving<'_> {
     /// missing: one that has only this to wait for is enough then.
     fn starts(&mut self, address: IpAddr, folder: &Folder) -> Result<(), String> {
         let name = self.name;
-        if folder.tls {
-            println!("{name}: its runtime answers over TLS, which this command does not speak: ask its /readyz yourself");
+        if folder.door == Door::ClientCertificates {
+            println!("{name}: its runtime asks for a client certificate, which this command does not have: ask its /readyz yourself");
             return Ok(());
         }
         let (at, mut waits) = (SocketAddr::new(address, folder.cluster.ports.http), false);
         self.until(
-            || match asking::runtime(at) {
+            || match asking::runtime(at, folder.door) {
                 Runtime::Ready => Ok(()),
                 Runtime::NotReady(why) if why == VERSIONS_UNREAD && asking::look(folder).is_ok_and(|seen| seen.lacks()) => {
                     waits = true;

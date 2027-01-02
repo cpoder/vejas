@@ -35,7 +35,8 @@ services:
     # short of memory, the machine ends the runtime before the bus
     oom_score_adj: 500
     healthcheck:
-      # the image has no curl; an IPv6 address loses its brackets
+      # the image has no curl; an IPv6 address loses its brackets. A server that
+      # speaks TLS answers 400 to a request in clear, and is alive
       test:
         - CMD
         - bash
@@ -44,7 +45,7 @@ services:
           a=$${VEJAS_HTTP_ADDR%:*}; a=$${a#[};
           exec 3<>"/dev/tcp/$${a%]}/$${VEJAS_HTTP_ADDR##*:}"
           && printf 'GET /healthz HTTP/1.0\r\nHost:localhost\r\n\r\n' >&3
-          && head -n1 <&3 | grep -q ' 200 '
+          && head -n1 <&3 | grep -Eq ' (200|400) '
       interval: 10s
       timeout: 5s
       retries: 3

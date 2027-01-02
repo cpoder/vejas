@@ -190,7 +190,7 @@ fn what_ends_by_itself_is_waited_for() {
     three.machines[2].runtime = Runtime::Silent;
     assert!(three.settles());
     for machine in &mut three.machines {
-        machine.runtime = Runtime::OverTls;
+        machine.runtime = Runtime::AsksCertificate;
     }
     assert!(!three.well() && !three.settles());
     three.led = false;

@@ -5,10 +5,14 @@
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{ring, verify_tls12_signature, verify_tls13_signature, CryptoProvider};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use serde_json::{json, Value};
 use vejas_connector::bus::{self, Bus, Message};
 
@@ -41,8 +45,28 @@ pub(crate) struct Folder {
     /// The names of those that it dials.
     dialled: Vec<String>,
     copies: u64,
-    /// The runtimes answer over TLS.
-    pub(crate) tls: bool,
+    /// How the runtimes answer.
+    pub(crate) door: Door,
+}
+
+/// How the listener of a runtime takes a request, as the settings say.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Door {
+    Clear,
+    Tls,
+    /// TLS, from who presents a client certificate: these commands have none.
+    ClientCertificates,
+}
+
+impl Door {
+    fn of(settings: &str) -> Door {
+        let set = |name: &str| settings.lines().any(|line| line.trim().strip_prefix(name).is_some_and(|rest| rest.starts_with('=')));
+        match (set("VEJAS_TLS_CERT_FILE"), set("VEJAS_TLS_CLIENT_CA_FILE")) {
+            (true, true) => Door::ClientCertificates,
+            (true, false) => Door::Tls,
+            (false, _) => Door::Clear,
+        }
+    }
 }
 
 /// The cluster of the folder `dir` as it is now, printed. Gives the status the
@@ -65,7 +89,7 @@ pub(crate) fn status_after(dir: &Path, most: Duration) -> Result<i32, String> {
                 return Ok(1);
             }
         };
-        ready(&mut seen, folder.cluster.ports.http, folder.tls);
+        ready(&mut seen, folder.cluster.ports.http, folder.door);
         if seen.settles() && since.elapsed() < most {
             thread::sleep(Duration::from_millis(500));
             continue;
@@ -98,8 +122,8 @@ pub(crate) fn read(dir: &Path) -> Result<Folder, String> {
             servers.push(address);
         }
     }
-    let tls = settings.lines().any(|line| line.trim().starts_with("VEJAS_TLS_CERT_FILE="));
-    Ok(Folder { cluster, me, servers, dialled: dialled_names(&server), copies: copies_asked(&settings), tls })
+    let door = Door::of(&settings);
+    Ok(Folder { cluster, me, servers, dialled: dialled_names(&server), copies: copies_asked(&settings), door })
 }
 
 /// A connection as `user` to the first of `servers` that takes one.
@@ -268,27 +292,81 @@ fn names(bus: &Bus, subject: &str, of: &str) -> Option<Vec<String>> {
 }
 
 /// Ask each runtime whose address is known, all at once.
-fn ready(seen: &mut Seen, port: u16, tls: bool) {
+fn ready(seen: &mut Seen, port: u16, door: Door) {
     thread::scope(|scope| {
         for machine in &mut seen.machines {
             let Some(address) = machine.address else { continue };
-            if tls {
-                machine.runtime = Runtime::OverTls;
-                continue;
-            }
-            scope.spawn(move || machine.runtime = runtime(SocketAddr::new(address, port)));
+            scope.spawn(move || machine.runtime = runtime(SocketAddr::new(address, port), door));
         }
     });
 }
 
 /// What `GET /readyz` at `at` gives.
-pub(crate) fn runtime(at: SocketAddr) -> Runtime {
-    let agent = ureq::AgentBuilder::new().timeout(READY_WITHIN).redirects(0).build();
-    match agent.get(&format!("http://{at}/readyz")).call() {
+pub(crate) fn runtime(at: SocketAddr, door: Door) -> Runtime {
+    let agent = ureq::AgentBuilder::new().timeout(READY_WITHIN).redirects(0);
+    let (agent, scheme) = match door {
+        Door::Clear => (agent, "http"),
+        Door::Tls => (agent.tls_config(unverified()), "https"),
+        Door::ClientCertificates => return Runtime::AsksCertificate,
+    };
+    match agent.build().get(&format!("{scheme}://{at}/readyz")).call() {
         Ok(answer) if answer.status() == 200 => Runtime::Ready,
         Ok(answer) => Runtime::NotReady(format!("it answers {}", answer.status())),
         Err(ureq::Error::Status(code, answer)) => Runtime::NotReady(why(code, &answer.into_string().unwrap_or_default())),
         Err(ureq::Error::Transport(_)) => Runtime::Silent,
+    }
+}
+
+/// TLS that takes whatever certificate it is shown. The certificate of a
+/// runtime is for the name that its callers use, the balancer's, and a machine
+/// is asked here by its address, so the name would not match. Nothing secret is
+/// sent: `/readyz` takes no token.
+fn unverified() -> Arc<ClientConfig> {
+    let ring = Arc::new(ring::default_provider());
+    let config = ClientConfig::builder_with_provider(ring.clone())
+        .with_safe_default_protocol_versions()
+        .expect("ring has the default protocol versions")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyCertificate(ring)))
+        .with_no_client_auth();
+    Arc::new(config)
+}
+
+#[derive(Debug)]
+struct AnyCertificate(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for AnyCertificate {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signed: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, cert, signed, &self.0.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signed: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, signed, &self.0.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
     }
 }
 
