@@ -116,3 +116,4 @@
 {"load":"x = write_csv(event.rows, event.model)","error":"write_csv: a model is written in the flow:"}
 {"load":"x = write_csv(event.rows, {a: [\"string\"]})","error":"write_csv: a model of a CSV holds no document nor list"}
 {"load":"x = write_csv(event.rows)","error":"`write_csv` takes 2 or 3 arguments, and has 1"}
+{"rows":[{"p":0.0000025},{"p":-1.5e-7},{"p":1e21},{"p":3.0}],"model":"{p: \"number\"}","text":"p\r\n0.0000025\r\n-0.00000015\r\n1000000000000000000000\r\n3.0\r\n"}

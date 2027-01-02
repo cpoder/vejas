@@ -43,6 +43,11 @@ pub fn whole(n: &Number) -> Option<i64> {
     })
 }
 
+/// Whether `n` is an integer with all its digits, written with a point or not.
+pub fn is_integer(n: &Number) -> bool {
+    !n.is_f64() || num(float(n)).is_i64()
+}
+
 /// The integer that a text of digits writes, a sign before them or not, when a
 /// number keeps them all.
 pub fn integer(text: &str) -> Option<Number> {
@@ -139,10 +144,12 @@ pub fn compute(op: &BinOp, a: &Number, b: &Number) -> Value {
         _ => {
             // the two whole numbers of the quotient, and their one division
             let (a, b, _) = aligned(a, b)?;
-            (a.unsigned_abs() < EXACT && b.unsigned_abs() < EXACT).then(|| {
+            if a.unsigned_abs() < EXACT && b.unsigned_abs() < EXACT {
                 let q = a as f64 / b as f64;
-                if q.fract() == 0.0 { Value::from(q as i64) } else { num(q) }
-            })
+                return Some(if q.fract() == 0.0 { Value::from(q as i64) } else { num(q) });
+            }
+            // a whole quotient keeps its digits
+            (a % b == 0).then(|| of_decimal(a / b, 0))
         }
     });
     exact.unwrap_or_else(|| {
@@ -161,7 +168,12 @@ pub fn compute(op: &BinOp, a: &Number, b: &Number) -> Value {
 pub fn round(x: &Number, places: i32) -> Value {
     let Some((m, k)) = decimal(x) else {
         let ten = 10f64.powi(places);
-        return num((float(x) * ten).round() / ten);
+        if ten == 0.0 {
+            return Value::from(0);
+        }
+        let moved = (float(x) * ten).round();
+        // a float has no digit past that place
+        return num(if moved.abs() >= EXACT as f64 { float(x) } else { moved / ten });
     };
     let dropped = i64::from(k) - i64::from(places);
     if dropped <= 0 {
@@ -247,6 +259,9 @@ mod tests {
             (Div, json!(1), json!(8), json!(0.125)),
             (Div, json!(9007199254740991u64), json!(1), json!(9007199254740991u64)),
             (Div, json!(1), json!(0.0), json!(null)),
+            // a whole quotient keeps its digits
+            (Div, json!(1234567890123456780u64), json!(10), json!(123456789012345678u64)),
+            (Div, json!(-1234567890123456780i64), json!(10), json!(-123456789012345678i64)),
             // a float of 16 or 17 digits computes in binary
             (Add, json!(1.0 / 3.0), json!(0.1), json!(1.0 / 3.0 + 0.1)),
             (Mul, json!(1e300), json!(1e300), json!(null)),
@@ -260,6 +275,13 @@ mod tests {
             (json!(-2.5), 0, json!(-3)),
             (json!(1.5), 400, json!(1.5)),
             (json!(1.5), -400, json!(0)),
+            // a float of 16 digits or more, and a place past them
+            (json!(375.91499999999996), 2, json!(375.92)),
+            (json!(1.0 / 3.0), 2, json!(0.33)),
+            (json!(1.0 / 3.0), 20, json!(1.0 / 3.0)),
+            (json!(1.0 / 3.0), 309, json!(1.0 / 3.0)),
+            (json!(1.0 / 3.0), -400, json!(0)),
+            (json!(123456789012345.67), 2, json!(123456789012345.67)),
             (json!(1250), -2, json!(1300)),
             (json!(50), -2, json!(100)),
             (json!(1234567890123456789u64), 0, json!(1234567890123456789u64)),

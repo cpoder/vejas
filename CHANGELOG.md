@@ -344,6 +344,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Fixed
 
+- **A whole quotient keeps all its digits**: `1234567890123456780 / 10` is
+  `123456789012345678`. `round` gives a number back as it is at a place past its
+  digits.
 - **A cluster where one server answers that it knows no leader** (error
   10008), as one with no room left may: what the runtime only reads of its
   buckets, objects and streams is asked again, of this server and of the

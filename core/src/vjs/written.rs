@@ -1,9 +1,9 @@
 //! A number written by a pattern: `#,##0.00`, `000000` (ADR-0053). The digits
-//! are the number's own, those it is written with, and they are rounded half
-//! away from zero, as `round` does.
+//! are those of the number that `round` gives of it.
 
-use serde_json::Number;
+use serde_json::{Number, Value};
 
+use super::numbers;
 use super::times::PATTERN_MAX;
 
 /// A pattern of a number, read and looked at.
@@ -63,9 +63,13 @@ impl Digits {
         Ok(Digits { least, decimals: (zeros, zeros + more), grouped })
     }
 
-    /// `n` written by the pattern: at most some 500 characters.
+    /// `n` rounded as `round` does, then written by the pattern: at most some
+    /// 500 characters.
     pub fn write(&self, n: &Number) -> String {
-        let text = every_digit(n);
+        let text = match numbers::round(n, self.decimals.1 as i32) {
+            Value::Number(rounded) => every_digit(&rounded),
+            _ => every_digit(n),
+        };
         let (negative, text) = match text.strip_prefix('-') {
             Some(text) => (true, text),
             None => (false, text.as_str()),
@@ -154,6 +158,12 @@ mod tests {
             (json!(1.005), "0.00", "1.01"),
             (json!(0.015), "0.00", "0.02"),
             (json!(0.014999), "0.00", "0.01"),
+            // what sums of amounts come to in binary: as `round` gives them
+            (json!(375.91499999999996), "0.00", "375.92"),
+            (json!(0.11499999999999999), "0.00", "0.12"),
+            (json!(0.11499999999999999), "0.00##", "0.115"),
+            (json!(5331299782347.975), "#,##0.00", "5,331,299,782,347.97"),
+            (json!(1.0 / 3.0), "0.################", "0.3333333333333333"),
             (json!(9.999), "0.00", "10.00"),
             (json!(-9.999), "0.00", "-10.00"),
             (json!(999999.5), "#,##0", "1,000,000"),
