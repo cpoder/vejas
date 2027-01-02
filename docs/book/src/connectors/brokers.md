@@ -198,7 +198,7 @@ Operational notes that matter:
   again. It then goes on where it was under `START=latest`, and reads the
   topic again from its earliest record under `START=earliest`; either is the
   event `offsets_lost`. Several instances may each read a few records again:
-  where a partition that another instance holds was is known as of the last
+  each knows the place of a partition that another one holds from its last
   look, 30 s old at most. A unit that starts afterwards takes a first start,
   and so does one that is stopped or reloaded before it saw the loss.
 - **A record that the stream refuses for a while**, as a full one does, holds

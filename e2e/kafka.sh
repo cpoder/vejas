@@ -103,7 +103,7 @@ fi
 TTL=6
 S=$(mktemp -d)
 declare -A PID PORT
-NP=""; NP2=""; NP3=""; NP4=""; NP4=""; MOCK=""; FEED=""; WATCH=""; TXN=""
+NP=""; NP2=""; NP3=""; NP4=""; MOCK=""; FEED=""; WATCH=""; TXN=""
 # KEEP=<dir>: the runtimes' logs are copied there at the end
 trap '{ kill -9 ${PID[*]} $FEED; kill $NP $NP2 $NP3 $NP4 $MOCK $WATCH $TXN; pkill -f "kcat .* -t $P-kc"; wait; } 2>/dev/null; [ -n "${KEEP:-}" ] && mkdir -p "$KEEP" && cp "$S"/*.log "$KEEP"/; rm -rf "$S"' EXIT
 FAILED=0
