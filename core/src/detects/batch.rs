@@ -133,7 +133,7 @@ pub(super) fn feed(
                         (held, stray)
                     }
                     Err(error) => {
-                        park_run(&js, &handle.spec.name, &emits, &subj_root, &stem, &error, &version, &carried)?;
+                        park_run(&js, &handle.spec.name, &emits, &subj_root, &stem, &error, &version, &carried, ids.as_mut())?;
                         (Default::default(), vec![error])
                     }
                 };

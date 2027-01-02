@@ -177,24 +177,25 @@ pub(crate) fn hold_alerts(
     mut ids: Option<&mut AlertIds>,
 ) -> Result<Held, String> {
     let first = outbox.held();
+    // what the numbers were before, for the letters of a run that does not
+    // leave (`park_run`); empty for a message's, which allocates nothing
+    let before = ids.as_ref().map(|ids| ids.alike.clone());
     let mut all = Held { subjects: Vec::with_capacity(emits.len()), ..Default::default() };
     if let Some(ids) = &ids {
         all.ids = Some(ids.message.clone());
         all.unit = ids.unit.to_string();
     }
     for emit in emits {
-        let subject = emit_subject(emit, subj_root, stem);
-        let payload = emit.to_payload();
-        let named = ids.as_mut().map(|ids| ids.next(&subject, &payload));
+        let Named { subject, payload, id } = Named::of(emit, subj_root, stem, &mut ids);
         // a topic the program writes is judged at load (`under_the_root`)
         if emit.sink.as_ref().is_some_and(|sink| sink.dynamic_topic) {
             if let Err(why) = subject::own(subj_root, &subject) {
                 let error = format!("publish {why}");
-                all.stray.push(Stray { subject, payload, id: named.map(|(id, ..)| id), error });
+                all.stray.push(Stray { subject, payload, id: id.map(|(id, ..)| id), error });
                 continue;
             }
         }
-        let held = match named {
+        let held = match id {
             None => outbox.publish_traced(&subject, payload, carried),
             Some((id, number, hash)) => {
                 all.numbers.push(number);
@@ -205,6 +206,9 @@ pub(crate) fn hold_alerts(
         };
         if let Err(e) = held {
             outbox.rollback(first);
+            if let (Some(ids), Some(before)) = (ids, before) {
+                ids.alike = before;
+            }
             return Err(format!("publish {subject}: {e}"));
         }
         all.subjects.push(subject);
@@ -212,8 +216,26 @@ pub(crate) fn hold_alerts(
     Ok(all)
 }
 
+/// One alert of a run as it is sent: where to, its payload whole, and its id
+/// with the id's number and hash, when it has one.
+struct Named {
+    subject: String,
+    payload: Vec<u8>,
+    id: Option<(String, usize, u64)>,
+}
+
+impl Named {
+    fn of(emit: &varpulis_engine::Emit, subj_root: &str, stem: &str, ids: &mut Option<&mut AlertIds>) -> Named {
+        let subject = emit_subject(emit, subj_root, stem);
+        let payload = emit.to_payload();
+        let id = ids.as_mut().map(|ids| ids.next(&subject, &payload));
+        Named { subject, payload, id }
+    }
+}
+
 /// The alerts of a run that the batch would not hold: none left, and each is a
-/// dead letter, the one too large cut to fit (see `confirm_alerts`).
+/// dead letter under its id, the one too large cut to fit (see
+/// `confirm_alerts`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn park_run(
     js: &bus::JetStream,
@@ -224,10 +246,12 @@ pub(crate) fn park_run(
     error: &str,
     version: &str,
     carried: &trace::Context,
+    mut ids: Option<&mut AlertIds>,
 ) -> Result<(), String> {
     for emit in emits {
-        let subject = emit_subject(emit, subj_root, stem);
-        alert_letter(js, unit, version, &subject, &emit.to_payload(), error, Some(carried), None)?;
+        let Named { subject, payload, id } = Named::of(emit, subj_root, stem, &mut ids);
+        let id = id.as_ref().map(|(id, ..)| id.as_str());
+        alert_letter(js, unit, version, &subject, &payload, error, Some(carried), id)?;
     }
     eprintln!("[vejas] {unit}: {error}: none of the run's {} alerts left, each is a dead letter", emits.len());
     Ok(())
@@ -327,7 +351,8 @@ pub(crate) fn confirm_alerts(
             continue;
         }
         let error = format!("publish {}: {}", r.subject, r.error);
-        alert_letter(js, unit, version, &r.subject, &r.payload, &error, about.as_ref().map(|a| &a.trace), None)?;
+        let (trace, id) = (about.as_ref().map(|a| &a.trace), about.as_ref().and_then(|a| a.id.as_deref()));
+        alert_letter(js, unit, version, &r.subject, &r.payload, &error, trace, id)?;
         eprintln!("[vejas] {unit}: {error}: the alert is a dead letter");
         parked.push((r.index, error));
     }
@@ -402,7 +427,7 @@ impl Unprompted {
         outbox: &mut bus::Batch,
         unit: &Attempt,
         emits: &[varpulis_engine::Emit],
-        ids: Option<&mut AlertIds>,
+        mut ids: Option<&mut AlertIds>,
         timer: bool,
     ) -> Result<Unprompted, String> {
         let Attempt { handle, js, subj_root, stem, version, .. } = *unit;
@@ -410,13 +435,13 @@ impl Unprompted {
         let carried = hop.context();
         let (start_nanos, began) = (metrics::now_nanos(), Instant::now());
         let first = outbox.held();
-        let (held, parked) = match hold_alerts(outbox, emits, subj_root, stem, &carried, ids) {
+        let (held, parked) = match hold_alerts(outbox, emits, subj_root, stem, &carried, ids.as_deref_mut()) {
             Ok(mut held) => {
                 let stray = park_stray(js, &handle.spec.name, &mut held, version, &carried)?;
                 (held, stray.into_iter().next())
             }
             Err(error) => {
-                park_run(js, &handle.spec.name, emits, subj_root, stem, &error, version, &carried)?;
+                park_run(js, &handle.spec.name, emits, subj_root, stem, &error, version, &carried, ids)?;
                 (Held::default(), Some(error))
             }
         };

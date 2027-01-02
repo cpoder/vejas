@@ -380,3 +380,55 @@ stream Few = Order
     );
     std::env::remove_var("VEJAS_IDLE_CLOSE_SECS");
 }
+
+/// Two alerts alike for an order over 100 that follows two small ones, five
+/// times the size of its id.
+const TWINS: &str = r#"
+stream Twins = Order where total < 100.0 as a
+    -> Order where total > 100.0 as b
+    .within(1h)
+    .emit(a: b.id, b: b.id, c: b.id, d: b.id, e: b.id)
+    .to(Bus, topic: "vx.out.big")
+"#;
+
+/// A message read twice, whose two alerts alike are refused for themselves
+/// both times: one dead letter for each of the two. `refuse` makes the refusal,
+/// `id` is the order's.
+fn letters_of_a_message_read_twice(name: &str, id: &str, refuse: impl Fn(&Kit)) {
+    let kit = Kit::start();
+    let mut unit = detect(&kit, name, &TWINS).start();
+    until(30, "it reads", || kit.api("STREAM.INFO.VEJAS", String::new())["state"]["consumer_count"].as_u64() >= Some(1));
+    unit.stop();
+    no_more_snapshots(&kit);
+    refuse(&kit);
+    unit.go();
+    for (id, total) in [("first", 1), ("second", 2), (id, 150)] {
+        let order = format!(r#"{{"id":"{id}","total":{total}.0}}"#);
+        kit.js.publish(&format!("vx.s.{name}"), order).unwrap();
+    }
+    until(30, "two letters", || kit.letters() == 2);
+    let mut sent = kit.nc.subscribe(&format!("{}.>", crate::flows::room_tests::letters_stream().1)).unwrap();
+    kit.nc.read_by_the_server().unwrap();
+    let leases = format!("KV_{}", vejas_connector::names::here().leases);
+    kit.api(&format!("STREAM.PURGE.{leases}"), String::new());
+    assert!(sent.next_timeout(Duration::from_secs(60)).is_ok(), "no letter was written again");
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(kit.letters(), 2);
+    unit.stop();
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn an_alert_the_stream_refuses_for_good_has_one_letter() {
+    letters_of_a_message_read_twice("refused", "o1", |kit| {
+        let mut config = kit.api("STREAM.INFO.OUT", String::new())["config"].clone();
+        config["max_msg_size"] = 16.into();
+        kit.api("STREAM.UPDATE.OUT", config.to_string());
+    });
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn an_alert_over_the_limit_of_a_message_has_one_letter() {
+    letters_of_a_message_read_twice("large", &"x".repeat(250_000), |_| {});
+}
