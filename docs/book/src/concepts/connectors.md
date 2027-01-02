@@ -32,7 +32,8 @@ flows ([the certified catalog](../connectors/catalog.md)).
 `timer`, `http-poll`, `oauth-poll`, `exec-source`,
 [`file-poll`](../guides/files.md) and
 [`sql-poll`](../guides/rows-of-a-table.md) take turns, one every
-`INTERVAL_SECS`.
+`INTERVAL_SECS`, or [at the times of a calendar](#at-the-times-of-a-calendar)
+(`CRON`).
 The schedule is kept on the bus, in `<stream>_OFFSETS` under
 `schedule.<place>`, so it holds over a restart, and for the instance that takes
 over in a cluster. The place is the name of the file that the unit was made for:
@@ -48,12 +49,53 @@ the schedule holds over a new name too.
   endpoint of a poll has been asked, whatever it answered, the command of
   an `exec-source` has ended, `file-poll` has gone through its folder or
   failed to, or `sql-poll` has taken until nothing was left or a take failed.
+  With `CRON`, a poll that failed is taken again, as
+  [below](#at-the-times-of-a-calendar).
   A run that ends
   before that, a token endpoint that refuses for one, takes the turn again.
 - A clock set back puts the next turn one interval away at most.
 - When `<stream>_OFFSETS` does not answer, a start waits for it, 30 s at most,
   as for a bus that starts beside the runtime. Past that, and while the unit
   runs, the turns go on and the log says so once.
+
+### At the times of a calendar
+
+`CRON`, with `TIMEZONE`, stands instead of `INTERVAL_SECS`; a guide shows it
+[at work](../guides/calendar.md). Its five fields are the minute, the hour, the
+day of the month, the month and the day of the week.
+
+- A field takes `*`, a number, a range (`1-5`), a step (`*/15`, `8-18/2`) and a
+  list of these (`1,15,20-25`). Months and weekdays have their English names too
+  (`JAN`, `MON-FRI`), and 0 and 7 are both Sunday.
+- `L` in the day of the month is its last day. `MON#1` to `MON#5` in the day of
+  the week are the first to the fifth Monday of the month.
+- The day of the month and the day of the week are not both other than `*`, and
+  there are no seconds and no `@daily`. What is refused says what to write.
+- `TIMEZONE` is a zone's name, as `Europe/Paris`, `UTC` or an offset. There is
+  no default one.
+- A time that the clocks skip is read as if they had not moved yet. One that
+  they show twice is the first of the two, and both when the hour field begins by
+  `*`.
+- The first turn waits for the calendar's next time, a poll's too. An edit of
+  anything but `CRON` and `TIMEZONE` keeps the schedule.
+- A turn that is past when the unit looks (it did not run, or the turn before
+  took long) goes at once: one, however many there were. A timer's `MISSED`
+  says `"all"` (each tick, 1,000 at most) or `"none"` instead of `"last"`.
+- A poll's turn in which something failed, or that left a file that is not
+  whole, is taken again after one minute, then after twice as long each time,
+  30 minutes at most, until one goes through or the calendar's next time comes.
+  The record does not move meanwhile, so a restart takes it at once. An
+  `exec-source` is not run again.
+- A record more than a day ahead of the clock is left aside, and the log says
+  both times. It is kept, and holds again once the clock is set right: less than
+  a day before it, with more than a day of turns missing since the last one.
+- When the bus does not answer at a start, the record is asked for again until it
+  does or a turn is over.
+
+A file is refused for its calendar when it is loaded, and when it is written
+through `vejas_write_flow`, `vejas_propose` or the panel. `vejas_write_flow` and
+`vejas_propose` answer with the next five turns (`next_turns`). `GET /topology`
+says the `turns` of each unit that takes them, and the panel shows the next one.
 
 A tick or a page that the bus does not confirm is tried again, 0.5 s to 30 s
 apart, and the unit's `last_error` says so until it is through. One that the
@@ -480,8 +522,11 @@ Neither asks for a signature.
 | Setting | Value | Unless set | What it does |
 |---|---|---|---|
 | `SUBJECT` | a text | needed | where it emits |
-| `INTERVAL_SECS` | a whole number, 1 to 31536000 | `60` | the seconds between two ticks |
-| `PAYLOAD` | any value |  | what a tick carries; an object gains a ts field when it has none |
+| `INTERVAL_SECS` | a whole number, 1 to 31536000 |  | the seconds between two ticks (60 when unset); not with CRON |
+| `CRON` | a text |  | the turns at the times of a calendar, five fields: minute, hour, day, month, day of the week; not with INTERVAL_SECS |
+| `TIMEZONE` | a text |  | the zone of CRON, as "Europe/Paris": needed with it |
+| `MISSED` | a text |  | what is done with turns of CRON that were missed: "last" (when unset), "all" or "none" |
+| `PAYLOAD` | any value |  | what a tick carries; an object gains a ts field when it has none, and a date field with CRON |
 
 ### `http-poll`
 
@@ -492,7 +537,9 @@ Neither asks for a signature.
 | `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
 | `URL` | a text | needed | what it GETs |
 | `SUBJECT` | a text | needed | where it publishes the body |
-| `INTERVAL_SECS` | a whole number, 1 to 31536000 | `60` | the seconds between two turns |
+| `INTERVAL_SECS` | a whole number, 1 to 31536000 |  | the seconds between two turns (60 when unset); not with CRON |
+| `CRON` | a text |  | the turns at the times of a calendar, five fields: minute, hour, day, month, day of the week; not with INTERVAL_SECS |
+| `TIMEZONE` | a text |  | the zone of CRON, as "Europe/Paris": needed with it |
 | `HEADERS` | a map of texts, numbers and booleans |  | the headers of the request |
 | `ENVELOPE` | true or false | `false` | publish {endpoint, fetched_at, body} and not the body alone: the language has no clock |
 
@@ -513,7 +560,9 @@ Neither asks for a signature.
 | `NEXT_LINK_FIELD` | a text | `@odata.nextLink` | the field that links to the next page |
 | `MAX_PAGES` | a whole number, 1 to 1000000 | `10` | the most pages of one endpoint in a turn |
 | `SUBJECT` | a text | needed | where it publishes each page |
-| `INTERVAL_SECS` | a whole number, 1 to 31536000 | `300` | the seconds between two turns |
+| `INTERVAL_SECS` | a whole number, 1 to 31536000 |  | the seconds between two turns (300 when unset); not with CRON |
+| `CRON` | a text |  | the turns at the times of a calendar, five fields: minute, hour, day, month, day of the week; not with INTERVAL_SECS |
+| `TIMEZONE` | a text |  | the zone of CRON, as "Europe/Paris": needed with it |
 
 ### `slack-out`
 
@@ -558,7 +607,9 @@ Neither asks for a signature.
 |---|---|---|---|
 | `CMD` | a text | needed | the command, one JSON object a line on its standard output |
 | `SUBJECT` | a text | needed | where each line is published |
-| `INTERVAL_SECS` | a whole number, 1 to 31536000 | `10` | the seconds between two runs |
+| `INTERVAL_SECS` | a whole number, 1 to 31536000 |  | the seconds between two runs (10 when unset); not with CRON |
+| `CRON` | a text |  | the turns at the times of a calendar, five fields: minute, hour, day, month, day of the week; not with INTERVAL_SECS |
+| `TIMEZONE` | a text |  | the zone of CRON, as "Europe/Paris": needed with it |
 | `TIMEOUT_SECS` | a whole number, 1 to 31536000 | `3600` | a run that has not ended by then is killed, its whole group |
 | `ENV` | a map of texts, numbers and booleans |  | handed to CMD's environment, never to its arguments |
 
@@ -767,7 +818,9 @@ Neither asks for a signature.
 | `TLS` | true or false | `true` | false: everything goes in clear, for a server on this machine or a private network |
 | `SQL` | a text | needed | the statement that takes rows and gives them: delete ... returning, or update ... returning of those that a mark says are to be sent |
 | `SUBJECT` | a text | needed | where each row is published |
-| `INTERVAL_SECS` | a whole number, 1 to 31536000 | `60` | the seconds between two turns; a turn takes until nothing is left |
+| `INTERVAL_SECS` | a whole number, 1 to 31536000 |  | the seconds between two turns; a turn takes until nothing is left (60 when unset); not with CRON |
+| `CRON` | a text |  | the turns at the times of a calendar, five fields: minute, hour, day, month, day of the week; not with INTERVAL_SECS |
+| `TIMEZONE` | a text |  | the zone of CRON, as "Europe/Paris": needed with it |
 | `KEY_FIELD` | a text |  | a column that gives the key of the messages |
 | `TIME_FIELD` | a text |  | a column that gives their time |
 | `ROWS_MAX` | a whole number, 1 to 10000 | `1000` | the most rows that one take may give |
@@ -785,7 +838,9 @@ Neither asks for a signature.
 | `BODY` | text, json or base64 | needed | what `body` holds of the file: its text, its JSON document, or the base64 of its bytes |
 | `CHARSET` | a text |  | the encoding of the file with BODY = "text", as decode() and encode() name it; utf-8 when unset |
 | `PATTERN` | a text | `*` | the names it takes, with `*` and `?`; a name that begins with a dot only by a pattern that does |
-| `INTERVAL_SECS` | a whole number, 1 to 31536000 | `60` | the seconds between two turns |
+| `INTERVAL_SECS` | a whole number, 1 to 31536000 |  | the seconds between two turns (60 when unset); not with CRON |
+| `CRON` | a text |  | the turns at the times of a calendar, five fields: minute, hour, day, month, day of the week; not with INTERVAL_SECS |
+| `TIMEZONE` | a text |  | the zone of CRON, as "Europe/Paris": needed with it |
 | `SETTLE_SECS` | a whole number, 0 to 31536000 |  | a file is taken once its size and its time have not changed for that long (10 when unset); 0: files come whole; not with READY |
 | `READY` | a text |  | the name of the file that says one is whole, as "{name}.done": no wait then, and it is removed with its file |
 | `AFTER` | a text | needed | what becomes of a file once published: "done", or the name of another folder inside this one, it is moved there; "delete" |
@@ -820,4 +875,3 @@ Neither asks for a signature.
 | `ATTEMPTS` | a whole number, 1 to 1000000 | `3` | the tries in hand, the first one included, before the unit says that it holds |
 | `DELAY_MS` | a whole number, 1 to 86400000 | `1000` | the wait between two tries in hand, and before the first probe |
 | `PROBE_MAX_MS` | a whole number, 1 to 86400000 | `60000` | the longest wait between two probes (an hour at most is waited) |
-

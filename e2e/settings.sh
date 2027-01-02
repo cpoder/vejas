@@ -40,6 +40,8 @@ manifest header http-out 'SUBJECT = "a.out"
 URL = "http://127.0.0.1:1/x"
 HEADERS = {"X-N": ["a"]}'
 manifest missing timer 'INTERVAL_SECS = 5'
+manifest nozone timer 'SUBJECT = "a.cron"
+CRON = "0 6 * * *"'
 manifest good timer 'SUBJECT = "a.good"
 INTERVAL_SECS = "3600"
 PREFIX = "a"
@@ -96,10 +98,11 @@ says(){ # name, what its line begins with
   ko "$1 reads '$got', not '$2'"
 }
 
-echo "── five manifests are refused, each with its reason, and one starts"
+echo "── six manifests are refused, each with its reason, and one starts"
 says mistyped "failed | INTERVAL_SEC is no setting of http-poll; did you mean INTERVAL_SECS?"
 says kind "failed | TLS is true or false, not a text"
 says bounds "failed | INTERVAL_SECS is a whole number, 1 to 31536000, not -1"
+says nozone 'failed | CRON is written without TIMEZONE, and there is no default zone: write one, as `TIMEZONE = "Europe/Paris"`'
 says header 'failed | HEADERS is a map of texts, numbers and booleans, not a map whose "X-N" is a list'
 says missing "failed | SUBJECT is needed: where it emits"
 says good "running"

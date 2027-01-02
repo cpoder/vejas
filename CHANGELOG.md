@@ -31,6 +31,13 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `file-poll` and `file-out`, with a password or a key, and always with the key
   of the server, which the connector test shows. It goes through the system's
   `ssh`, which the image now has. See the guide's section "On an SFTP server".
+- **Turns at the times of a calendar** (ADR-0060). `timer`, `http-poll`,
+  `oauth-poll`, `exec-source`, `file-poll` and `sql-poll` take `CRON`, five
+  fields, with `TIMEZONE`, instead of `INTERVAL_SECS`. A timer's tick then has
+  the `date` of its turn in the zone, and `MISSED` says what is done with turns
+  that were missed. A poll's turn that fails is taken again within the hour.
+  `GET /topology` and the panel say the next turn. See the guide "Work at given
+  times".
 - **A PostgreSQL database from a flow** (ADR-0055). A service that declares
   `driver "sql-rpc"` runs the statements written in it, in one transaction, and
   a flow calls it with `invoke`: each `{name}` is bound as a value, and
@@ -240,6 +247,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   A client generated from the description sees these statuses.
 - **The log says that a flow does not start** (`flow:x: does not start: line 3:
   …`), apart from what it says of a run that failed.
+- **On a narrow screen the panel shows the page first.** The bar at the top holds
+  the name, the line of health, `Map`, `To review` and a button `Units` that
+  opens the lists of flows, rules and connectors and the other pages.
+- **A yes whose answer did not come is not offered again at once.** When the
+  request of an approval gets no answer, the card of the panel says so and shows
+  neither `Approve…` nor `Reject` until the queue has been read again.
 - **The proposal queue is listed in a few round trips to the bus**, however
   many records it has. A record that the bus does not give fails the listing,
   with the reason.

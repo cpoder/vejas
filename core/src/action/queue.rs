@@ -67,7 +67,8 @@ fn audited_as(record: &Value) -> String {
         "proposal-expiring" | "proposal-expired" => text("proposal"),
         _ => text("write").or(text("proposal")),
     };
-    format!("{}:{kind}", of.unwrap_or_default())
+    let again = if record["again"] == true { ":again" } else { "" };
+    format!("{}:{kind}{again}", of.unwrap_or_default())
 }
 
 struct Live<'a> {
@@ -236,7 +237,31 @@ fn unknown(desk: &impl Desk, bounds: &Bounds, listed: &Stored) {
     let fields = [("reason".to_string(), proposals::note(&reason))].into_iter().collect();
     match proposals::transition_as(desk.records(), &stored, "unknown", fields, &write) {
         Ok(ended) => desk.announce("unknown", &ended.record),
+        // its run recorded the end while the audit took `unknown`
+        Err(Unmoved::Moved(e, Some(now))) => {
+            eprintln!("[vejas] {e}");
+            audit_the_end_again(desk, &now.record);
+        }
         Err(e) => eprintln!("[vejas] {e}"),
+    }
+}
+
+/// The last word of the audit is the action's end: an end that a run recorded,
+/// and that an `unknown` of the sweep followed in the audit, is written again,
+/// as the run wrote it. `again` gives it an id of its own, without which the
+/// audit would take it for the record that it holds.
+fn audit_the_end_again(desk: &impl Desk, ended: &Value) {
+    // no outcome: no run recorded this end
+    if ended["outcome"].is_null() {
+        return;
+    }
+    let status = ended["status"].as_str().unwrap_or_default();
+    let record = json!({
+        "ts": now_secs(), "actor": ended["decided_by"], "kind": format!("proposal-{status}"), "proposal": ended["id"],
+        "write": ended["write_id"], "tool": ended["tool"], "outcome": ended["outcome"], "again": true,
+    });
+    if let Err(e) = desk.audit(&record) {
+        eprintln!("[vejas] proposal {}: the audit refused the record of its end ({e})", ended["id"]);
     }
 }
 

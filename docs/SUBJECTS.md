@@ -22,9 +22,10 @@ hot-addable). No Python, and no subprocess outside the exec drivers, whose job
 is to run one. Drivers today:
 
 - **http-in** (source:webhook) — `POST /ingest/<suffix>` → `vx.<suffix>`. Config: PORT, MAX_CONNECTIONS.
-- **timer** (source:interval) — emits PAYLOAD on SUBJECT every INTERVAL_SECS
+- **timer** (source:interval) — emits PAYLOAD on SUBJECT every INTERVAL_SECS, or at the times of CRON in TIMEZONE
   (an object payload gains a `ts` field, ISO 8601 UTC, the time the tick was
-  due, when absent). It keeps its [schedule](book/src/concepts/connectors.md#the-schedule-of-a-poll-and-of-a-timer)
+  due, when absent, and with CRON a `date`, that day in TIMEZONE, `2027-01-04`;
+  MISSED says what is done with ticks that were missed, ADR-0060). It keeps its [schedule](book/src/concepts/connectors.md#the-schedule-of-a-poll-and-of-a-timer)
   over a restart. A tick has the id `timer:<place>:<due, in milliseconds>`,
   which the stream drops a copy by; the place is the name of the file that the
   timer was made for ([ADR-0047](adr/0047-where-a-unit-starts.md)), its unit's

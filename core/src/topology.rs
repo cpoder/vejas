@@ -132,6 +132,9 @@ fn say_health(entry: &mut Value, unit: health::View) {
     entry["last_error_at"] = json!(unit.last_error_at);
     entry["last_ok_at"] = json!(unit.last_ok_at);
     entry["last_error"] = json!(unit.last_error);
+    if let Some(turns) = unit.turns {
+        entry["turns"] = json!(turns);
+    }
 }
 
 /// `version`, the one that runs, and `waits`, one made from another file

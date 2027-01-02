@@ -464,6 +464,8 @@ jobs:
         run: e2e/doc-examples.sh
       - name: A poll and a timer keep their schedule over a restart
         run: e2e/polls-keep-schedule.sh
+      - name: Turns come at the times of a calendar (e2e/calendar.sh)
+        run: e2e/calendar.sh
       - name: A flow sees its message as it came (ADR-0039)
         run: e2e/message-as-sent.sh
       - name: Two versions of a unit each read their own subjects, and lose none (ADR-0020)
