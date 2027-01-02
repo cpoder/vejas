@@ -111,7 +111,7 @@ Operational notes that matter:
   `heartbeat`, `connection_timeout` and `channel_max`; another one stops the
   start. Opening a connection has 10 s, closing it 5 s, and no line of the
   bridge shows a password. Each address of the host's name has its share of
-  the 10 s, and one that says nothing or fails its opening leaves its place to
+  the 10 s, 3 s at least, and one that says nothing or fails its opening leaves its place to
   the next.
 - **A connection cut without a word**, by a firewall or a balancer that
   forgets it, is seen after two heartbeats. With `heartbeat=0`, or a broker

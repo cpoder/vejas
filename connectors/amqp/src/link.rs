@@ -21,6 +21,9 @@ use crate::tls;
 const OPEN_WAIT: Duration = Duration::from_secs(10);
 /// What is kept of it to say what each address of a name did.
 const NAMED: Duration = Duration::from_millis(500);
+/// The least an address has: its TCP connection, TLS handshake and login are
+/// several exchanges with a broker that may be far.
+const LEAST: Duration = Duration::from_secs(3);
 /// How long a connection is quiet before the system probes it.
 const KEEPALIVE: Duration = Duration::from_secs(60);
 /// Closing a connection.
@@ -133,7 +136,7 @@ impl Address {
     }
 
     /// A connection to the first of `addresses` that gives one, `within` in
-    /// all: each has its share of what is left, for its TCP connection and
+    /// all: each has its [`share`] of what is left, for its TCP connection and
     /// its opening.
     fn connect_to(&self, addresses: &[SocketAddr], within: Duration) -> Result<Connection, String> {
         let until = Instant::now() + within;
@@ -141,7 +144,7 @@ impl Address {
         let mut failed = Vec::new();
         for (at, address) in addresses.iter().enumerate() {
             let began = Instant::now();
-            let share = until.saturating_duration_since(began) / (addresses.len() - at) as u32;
+            let share = share(until.saturating_duration_since(began), addresses.len() - at);
             if share.is_zero() {
                 break;
             }
@@ -174,6 +177,13 @@ impl Address {
             false => Err(failed.join("; ")),
         }
     }
+}
+
+/// What an address has of the time `left` with `to_come` addresses still to
+/// try, itself included: an equal share, and [`LEAST`] at least as far as
+/// there is that much.
+fn share(left: Duration, to_come: usize) -> Duration {
+    (left / to_come.max(1) as u32).max(LEAST.min(left))
 }
 
 /// What an opening that failed says. amiquip says `InvalidCredentials` of any
@@ -546,7 +556,7 @@ mod tests {
     fn a_silent_address_takes_its_share_and_the_next_one_is_tried() {
         let (first, asked_first) = listener(silent);
         let (second, asked_second) = listener(answering);
-        let opened = read("amqp://broker").unwrap().connect_to(&[first, second], Duration::from_secs(2));
+        let opened = read("amqp://broker").unwrap().connect_to(&[first, second], 2 * LEAST);
         assert!(opened.is_ok(), "{:?}", opened.err());
         assert_eq!((asked_first.try_recv(), asked_second.try_recv()), (Ok(()), Ok(())));
     }
@@ -555,7 +565,7 @@ mod tests {
     fn an_error_names_each_address_that_was_tried() {
         let (first, _took) = listener(silent);
         let (second, _took_too) = listener(drop);
-        let why = read("amqp://broker").unwrap().connect_to(&[first, second], Duration::from_secs(2)).err().unwrap();
+        let why = read("amqp://broker").unwrap().connect_to(&[first, second], 2 * LEAST).err().unwrap();
         let named: Vec<&str> = why.split("; ").collect();
         assert!(named.len() == 2 && named[0].starts_with(&format!("{first}: ")) && named[1].starts_with(&format!("{second}: ")), "{why}");
         // alone, an address is not named before its error
@@ -582,5 +592,13 @@ mod tests {
         });
         let why = read("amqp://broker").unwrap().connect_to(&[address], Duration::from_secs(2)).err().unwrap();
         assert_eq!(why, "the broker ended the connection at the login: it refuses the user or the password, or it stopped");
+    }
+
+    #[test]
+    fn an_address_has_an_equal_share_and_three_seconds_at_least() {
+        let ms = Duration::from_millis;
+        assert_eq!(share(ms(9500), 2), ms(4750));
+        assert_eq!(share(ms(9500), 8), ms(3000));
+        assert_eq!(share(ms(500), 5), ms(500));
     }
 }
