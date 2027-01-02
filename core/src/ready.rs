@@ -33,7 +33,7 @@ const LEADER_ANSWERS_WITHIN: Duration = Duration::from_secs(1);
 /// and this long with no good answer is said.
 const LEADERLESS_AFTER: Duration = Duration::from_secs(10);
 /// Questions further apart than this say nothing of the time between them.
-const FORGOTTEN_AFTER: Duration = Duration::from_secs(30);
+const FORGOTTEN_AFTER: Duration = Duration::from_secs(600);
 
 static LOADED: AtomicBool = AtomicBool::new(false);
 static STOP: Stop = Stop(AtomicBool::new(false));
@@ -121,15 +121,18 @@ struct Asked {
     last: Option<Instant>,
     /// The first of the questions, asked in a row, that got no good answer.
     bad_since: Option<Instant>,
+    /// One got a good answer since the process started. Before that, a bus
+    /// that gives none may be one whose user may not ask.
+    answered: bool,
 }
 
 impl Leader {
     const fn new() -> Leader {
-        Leader { asked: Mutex::new(Asked { last: None, bad_since: None }), gone: AtomicBool::new(false) }
+        Leader { asked: Mutex::new(Asked { last: None, bad_since: None, answered: false }), gone: AtomicBool::new(false) }
     }
 
-    /// False once the questions have had no good answer for
-    /// [`LEADERLESS_AFTER`].
+    /// False once the questions, after one that had a good answer, have had
+    /// none for [`LEADERLESS_AFTER`].
     fn there(&self, now: Instant, question: impl FnOnce() -> bool) -> bool {
         let mut asked = match self.asked.try_lock() {
             Ok(asked) => asked,
@@ -142,9 +145,12 @@ impl Leader {
                 asked.bad_since = None;
             }
             asked.last = Some(now);
-            asked.bad_since = match question() {
+            let good = question();
+            asked.answered |= good;
+            asked.bad_since = match good {
                 true => None,
-                false => asked.bad_since.or(Some(now)),
+                false if asked.answered => asked.bad_since.or(Some(now)),
+                false => None,
             };
             let gone = asked.bad_since.is_some_and(|since| now.saturating_duration_since(since) >= LEADERLESS_AFTER);
             self.gone.store(gone, Ordering::SeqCst);

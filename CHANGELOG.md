@@ -265,11 +265,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   leader.
 - **A watch of the published versions that hears nothing** is opened again. In
   a cluster, the server that carried it could stop following the bucket, and a
-  version published meanwhile did not reach the instance.
+  version published meanwhile did not reach the instance, and an instance that
+  started then could go without its versions, so that no flow ran on it.
 - **`/readyz` on a machine that is cut from the others** of its cluster answers
   `503 not ready: the bus has no leader`, once the JetStream API has given no
-  good answer for 10 s. A NATS user with a list of permissions needs
-  `$JS.API.INFO`.
+  good answer for 10 s. Without `$JS.API.INFO` in a NATS user's list of
+  permissions, `/readyz` does not see that a machine is cut from the others.
 - **A source whose file is renamed goes on where it stopped**: the offsets and
   shares of `kafka-in`, the schedule of a timer or a poll, the lease and the
   MQTT session follow the file (ADR-0047). `GET /topology` gives each

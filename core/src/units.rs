@@ -1515,6 +1515,7 @@ pub(crate) fn watch_versions(url: &str, registry: Registry, root: PathBuf) {
         }
         hearing.opened();
         let mut looked = Instant::now();
+        let mut given_at = looked;
         while RUNNING.load(Ordering::SeqCst) {
             if looked.elapsed() >= Duration::from_secs(1) {
                 looked = Instant::now();
@@ -1524,15 +1525,17 @@ pub(crate) fn watch_versions(url: &str, registry: Registry, root: PathBuf) {
                     if now != made {
                         break;
                     }
-                    if filling.is_none() {
-                        if let Heard::Deaf { say } = hearing.look(last, |given| store.written_after(given)) {
-                            if say {
-                                eprintln!(
-                                    "[vejas] versions: the watch of the published versions gives nothing of a write that the bus holds; it is opened again"
-                                );
-                            }
-                            break;
+                    let heard = match filling {
+                        None => hearing.look(last, |given| store.written_after(given)),
+                        Some(_) => hearing.filling(given_at, looked, || store.empty()),
+                    };
+                    if let Heard::Deaf { say } = heard {
+                        if say {
+                            eprintln!(
+                                "[vejas] versions: the watch of the published versions gives nothing of a write that the bus holds; it is opened again"
+                            );
                         }
+                        break;
                     }
                 }
                 evict_waiting(&registry, &root, &js, &store, &mut waiting);
@@ -1552,6 +1555,7 @@ pub(crate) fn watch_versions(url: &str, registry: Registry, root: PathBuf) {
             };
             if let Some(change) = &change {
                 hearing.gave(change.revision);
+                given_at = Instant::now();
                 let held = versions::held(change.put.then_some(change.value.as_slice()), change.revision);
                 match &mut filling {
                     Some(entries) => {

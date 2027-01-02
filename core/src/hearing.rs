@@ -1,7 +1,14 @@
 //! Whether a watch of a bucket still hears it. The server that carries a watch
 //! can stop following the bucket's stream and go on saying that the watch is
 //! there: its heartbeats come, and nothing else. What the watch gave is held
-//! against what the bucket holds.
+//! against what the bucket holds. A watch that opens there may as well give
+//! none of what the bucket holds.
+
+use std::time::{Duration, Instant};
+
+/// How long a watch that is filling may give nothing of a bucket that is not
+/// empty.
+const SILENT_FOR: Duration = Duration::from_secs(10);
 
 /// What one look says.
 #[derive(Debug, PartialEq)]
@@ -10,7 +17,8 @@ pub(crate) enum Heard {
     Well,
     /// The bucket held, a second ago, a write that the watch has not given.
     Suspect,
-    /// So it was at two looks in a row: the watch is to be opened again. `say`
+    /// So it was at two looks in a row, or the watch fills with nothing: it is
+    /// to be opened again. `say`
     /// for the first time since a watch gave something new.
     Deaf { say: bool },
 }
@@ -44,6 +52,17 @@ impl Hearing {
             self.suspect = None;
             self.said = false;
         }
+    }
+
+    /// A look at a watch that has not given all the bucket held as it opened:
+    /// `last_given` is when it last gave something, or when it was opened, and
+    /// `empty` asks whether the bucket holds no write at all. It is asked only
+    /// after [`SILENT_FOR`] of nothing, and an error changes nothing.
+    pub(crate) fn filling(&mut self, last_given: Instant, now: Instant, empty: impl FnOnce() -> Result<bool, String>) -> Heard {
+        if now.saturating_duration_since(last_given) < SILENT_FOR || empty() != Ok(false) {
+            return Heard::Well;
+        }
+        Heard::Deaf { say: !std::mem::replace(&mut self.said, true) }
     }
 
     /// One look, a second after the one before: `last` is the bucket's last

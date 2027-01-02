@@ -24,40 +24,58 @@ fn there(leader: &Leader, start: Instant, second: u64, good: bool) -> bool {
 #[test]
 fn ten_seconds_without_a_good_answer_are_said() {
     let (leader, start) = (Leader::new(), Instant::now());
-    // a start counts from its first question
-    for second in [0, 2, 4, 6, 8] {
+    assert!(there(&leader, start, 0, true));
+    for second in [2, 4, 6, 8, 10] {
         assert!(there(&leader, start, second, false), "{second}");
     }
-    assert!(!there(&leader, start, 10, false));
     assert!(!there(&leader, start, 12, false));
-    assert!(there(&leader, start, 14, true), "one good answer ends it");
+    assert!(!there(&leader, start, 14, false));
+    assert!(there(&leader, start, 16, true), "one good answer ends it");
     // an election: a few seconds, and the ten count again from its first
-    for second in [16, 18, 20, 22, 24] {
+    for second in [18, 20, 22, 24, 26] {
         assert!(there(&leader, start, second, false), "{second}");
     }
-    assert!(!there(&leader, start, 26, false));
+    assert!(!there(&leader, start, 28, false));
+}
+
+#[test]
+fn a_bus_that_never_gave_a_good_answer_is_not_judged() {
+    let (leader, start) = (Leader::new(), Instant::now());
+    for second in (0..120).step_by(2) {
+        assert!(there(&leader, start, second, false), "{second}");
+    }
 }
 
 #[test]
 fn it_is_asked_every_two_seconds_at_most() {
     let (leader, start) = (Leader::new(), Instant::now());
+    assert!(there(&leader, start, 8, true));
     assert!(there(&leader, start, 10, false));
     let early = start + Duration::from_millis(11_900);
     assert!(leader.there(early, || panic!("asked again within its time")));
     assert!(there(&leader, start, 12, false));
-    // as far apart as a balancer may ask
     assert!(!there(&leader, start, 22, false));
     assert!(!leader.there(start + Duration::from_millis(23_000), || panic!("asked again within its time")));
 }
 
 #[test]
+fn a_balancer_that_asks_every_five_minutes_hears_it_at_the_second_question() {
+    let (leader, start) = (Leader::new(), Instant::now());
+    assert!(there(&leader, start, 0, true));
+    assert!(there(&leader, start, 300, false));
+    assert!(!there(&leader, start, 600, false));
+}
+
+#[test]
 fn a_long_silence_of_the_askers_starts_over() {
     let (leader, start) = (Leader::new(), Instant::now());
-    assert!(there(&leader, start, 0, false));
-    // nobody asked for a minute, and the answers may have been good meanwhile
-    assert!(there(&leader, start, 60, false));
-    assert!(there(&leader, start, 68, false));
-    assert!(!there(&leader, start, 70, false));
+    assert!(there(&leader, start, 0, true));
+    assert!(there(&leader, start, 2, false));
+    // nobody asked for eleven minutes, and the answers may have been good
+    // meanwhile
+    assert!(there(&leader, start, 662, false));
+    assert!(there(&leader, start, 670, false));
+    assert!(!there(&leader, start, 672, false));
 }
 
 #[test]

@@ -97,6 +97,29 @@ fn an_error_changes_nothing() {
     assert_eq!(look(&mut hearing, 2, &[2]).0, Heard::Deaf { say: true });
 }
 
+#[test]
+fn a_watch_that_fills_with_nothing_is_opened_again() {
+    use std::time::{Duration, Instant};
+
+    let (mut hearing, start) = (Hearing::default(), Instant::now());
+    let at = |second| start + Duration::from_secs(second);
+    let not_asked = || -> Result<bool, String> { panic!("asked of a watch that gives") };
+    // slow, something every 9 s
+    for given in (0..90).step_by(9) {
+        for second in given..given + 9 {
+            assert_eq!(hearing.filling(at(given), at(second), not_asked), Heard::Well, "{second}");
+        }
+    }
+    for _ in 0..3 {
+        assert_eq!(hearing.filling(at(0), at(10), || Ok(true)), Heard::Well, "an empty bucket");
+        assert_eq!(hearing.filling(at(0), at(10), || Err("no answer".into())), Heard::Well);
+    }
+    assert_eq!(hearing.filling(at(0), at(10), || Ok(false)), Heard::Deaf { say: true });
+    // opened again, and as silent: said once
+    hearing.opened();
+    assert_eq!(hearing.filling(at(11), at(21), || Ok(false)), Heard::Deaf { say: false });
+}
+
 /// Every consumer of the bucket's stream paused: the watch gets its heartbeats
 /// and no write, as from a server that no longer follows the stream. A version
 /// published meanwhile is heard by the watch that is opened again.

@@ -8635,6 +8635,11 @@ pub(crate) mod live {
         let alone = Server::without_jetstream();
         two_answers(&alone, |_| None);
         assert!(!answers(&alone), "the 10008 alone");
+
+        // an answer that is an error is not a good one
+        let refused = Server::without_jetstream();
+        two_answers(&refused, |_| Some(json!({"error": {"code": 503, "err_code": 10039, "description": "not enabled"}})));
+        assert!(!answers(&refused));
     }
 
     #[test]
