@@ -88,7 +88,7 @@ day of the month, the month and the day of the week.
   `exec-source` is not run again.
 - A record more than a day ahead of the clock is left aside, and the log says
   both times. It is kept, and holds again once the clock is set right: less than
-  a day before it, with turns missing since the last one.
+  a day before it, with more than a day of turns missing since the last one.
 - When the bus does not answer at a start, the record is asked for again until it
   does or a turn is over.
 

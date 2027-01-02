@@ -190,7 +190,7 @@ const MOST_MISSED: usize = 1_000;
 /// The most turns that a line counts: a record of years ago is not walked turn
 /// by turn.
 const MOST_COUNTED: usize = 10_000;
-/// A turn is on time when it is this much past at most.
+/// With `"none"`, a turn is on time when it is this much past at most.
 const ON_TIME_MS: i64 = 60_000;
 const DAY_MS: i64 = 86_400_000;
 /// When a poll's turn of a calendar that is not over is taken again: after a
@@ -260,9 +260,10 @@ impl At {
         let (from, why) = match self.aside {
             Some(aside) if aside <= limit => {
                 self.aside = None;
-                // none is missing: the clock came there by itself, turn after
-                // turn, and what was left aside was the wrong one
-                if self.next > now.saturating_sub(ON_TIME_MS) {
+                // the clock was set when more than one turn is due and more than
+                // a day has passed since the last: a turn that is only late
+                // is not that, and what was left aside was the wrong one
+                if self.calendar.next_after(self.next) > now || self.last > now.saturating_sub(DAY_MS) {
                     return Some(Step { due: None, keep: Some(self.last), say: None });
                 }
                 let why = format!(

@@ -191,6 +191,38 @@ fn a_record_a_year_ahead_that_was_the_wrong_one_is_dropped_when_the_clock_reache
     }
 }
 
+/// A turn that is only late is not a clock that was set: the record that was
+/// wrong is dropped all the same.
+#[test]
+fn a_late_turn_does_not_bring_back_a_record_that_was_the_wrong_one() {
+    let wrong = "2028-01-02T05:00:00Z";
+    for missed in [Missed::Once, Missed::Last, Missed::All, Missed::None] {
+        // a turn every minute, three minutes each, through the day before the record
+        let mut turns = At::new(Calendar::read("* * * * *", "UTC").unwrap(), missed, at("2027-12-31T23:00:00Z"));
+        turns.aside = Some(at(wrong));
+        let mut now = at("2027-12-31T23:02:00Z");
+        while now <= at("2028-01-01T06:00:00Z") {
+            for _ in 0..3 {
+                let step = turns.step(now);
+                assert!(!step.say.is_some_and(|said| said.contains("left aside")), "{missed:?}");
+                assert!(turns.last <= now, "{missed:?}: {}", turns.calendar.rfc3339(turns.last));
+                if let Some(due) = step.due {
+                    turns.done(due);
+                    break;
+                }
+            }
+            now += 180_000;
+        }
+        assert_eq!(turns.aside, None, "{missed:?}");
+        // a weekly turn, two minutes late as the day before the record begins
+        let weekly = Calendar::read("0 6 * * MON", "UTC").unwrap();
+        let mut turns = At::new(weekly, missed, at("2027-12-27T06:00:00Z"));
+        turns.aside = Some(at("2028-01-04T06:02:00Z"));
+        let step = turns.step(at("2028-01-03T06:02:00Z"));
+        assert_eq!((step.keep, step.say, turns.aside), (Some(at("2027-12-27T06:00:00Z")), None, None), "{missed:?}");
+    }
+}
+
 /// A record of years ago is not walked turn by turn.
 #[test]
 fn what_was_missed_since_1970_is_counted_no_further_than_ten_thousand() {
