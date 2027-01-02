@@ -272,6 +272,27 @@ PROBE_MAX_MS = 60000
   bus gives it again.
 - An `api` flow is never held: it answers at once, 502 or 504, or its catch
   runs. A run that is shown makes no call.
+## An emit the bus has no room for
+
+A flow or a detect unit also holds when the stream of one of its emits has no
+room for it now: full and discarding new messages, no storage or resources
+left, no leader, or no server that answers for it. The run is done, so what
+waits is the emit: it is sent again, the same bytes under the same id, until
+the stream stores it. The emits of the run that are stored are not sent again.
+
+- The hold shows as any other, with `the bus` in place of a service, and its
+  `last_error` says what the stream answered. It probes after a second, then
+  twice as long each time, up to 60 s. `POST /hold/probe` sends at once.
+- The messages whose emits wait stay in progress, and none behind them goes
+  first. The runs of the same batch whose emits are all stored are acked
+  before the wait.
+- `POST /hold/release` makes a dead letter of each message whose emits wait,
+  and the flow goes on. A detect unit has no release.
+- A stop or a reload gives a flow's messages back to the bus, first to last,
+  and they run again, with none of their runs counted. A detect unit's alerts
+  that still wait become dead letters, which a replay publishes.
+- An `api` flow does not wait: it answers 503, and its caller sends again.
+
 ## `invoke` — merge, or capture
 
 A flow calls a service with named arguments, two ways:

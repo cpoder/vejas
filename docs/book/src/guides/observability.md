@@ -76,7 +76,8 @@ Units:
 - `vejas_emits_published_total{unit}`: messages the unit published to the bus.
 - `vejas_emit_duplicates_total{flow}`: those the stream dropped as copies, for a rule too (`flow="detect:…"`).
 - `vejas_dead_letters_total{unit}`: messages it dead-lettered.
-- `vejas_flow_held{unit,service}`: 1 while it holds its message.
+- `vejas_flow_held{unit,service}`: 1 while it holds its message; `service="the bus"`
+  while it waits for a stream to store what it emits.
 - `vejas_hold_probes_total{unit}`: probes made while it held.
 - `vejas_breaker_trips_total{unit}`: times it stopped after dead letters in a row.
 - `vejas_flow_panics_total{unit}`: panics a flow caught.

@@ -624,3 +624,6 @@ jobs:
         run: e2e/cluster-join.sh
       - name: An emit the stream has no room for is waited for, one it never takes fails its run
         run: e2e/emit-stored.sh
+      - name: An emit the bus has no room for is waited for, over reloads and stops (ADR-0040)
+        timeout-minutes: 5
+        run: e2e/no-room.sh

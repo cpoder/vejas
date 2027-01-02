@@ -334,3 +334,23 @@ said again after 70 %) and `dropped` (a full queue whose first sequence moved).
 - **Drop straight to an external store (file/S3)** — rejected for v1: JetStream
   is already the one dependency (ADR-0002) and gives durability, consumers, and
   replay for free; an external sink is a future option, not a need.
+
+## Amendment (2027-01-02): an emit the bus has no room for is waited for
+
+A run whose emit the stream refused failed as a run that errs. That is right
+when the refusal is about the message. When it is about the bus (a stream
+full that discards new messages, no storage or resources left, no leader), a
+later run changes nothing until the bus has room: every message waiting would
+run five times, call its systems five times and become a dead letter.
+
+So a refusal that says how the bus is (`Refused::of_the_bus`, from the
+server's error code) fails no run. The run is done and its emits are kept: the
+unit holds on the bus (ADR-0040), sends the refused publishes again as they
+were, and acks the message once they are stored. A refusal about the message or
+about one subject stays as above. A person can release a flow's hold, which
+makes dead letters of the messages that wait. A stop gives a flow's messages
+back without counting a run, and makes dead letters of a detect unit's alerts,
+since its engine has taken their messages in.
+
+A message larger than its stream's `max_bytes` is refused as a full stream
+refuses, and waits until it is released or the limit is raised.

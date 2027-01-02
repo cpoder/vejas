@@ -227,6 +227,13 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `respond`s write, with their usual reasons, and `default` where one is
   computed. `API_RESPONSE` types the lowest of the 2xx, else what is computed.
   A client generated from the description sees these statuses.
+- **A unit waits when the bus has no room for what it emits.** A stream that is
+  full and discards new messages, a server with no storage left or a stream with
+  no leader no longer fails the run: a flow or a detect unit holds on `the bus`,
+  sends the same emit again until it is stored, and acks its message then. The
+  run is not run again. Alerts on dead letters no longer tell that the bus is
+  full: watch holds (`vejas_flow_held{service="the bus"}`). A refusal about the
+  emit itself, or about one subject of its stream, is handled as before.
 - **The log says that a flow does not start** (`flow:x: does not start: line 3:
   …`), apart from what it says of a run that failed.
 - **The proposal queue is listed in a few round trips to the bus**, however

@@ -23,10 +23,17 @@ A sink's message is a dead letter when its system refuses it for what it is
 (a 400), when the system answers it an error and takes the message after it,
 or when a person releases it.
 
-An emit the stream refuses to store (a stream full that discards new
-messages, a full disk, no leader in a cluster) fails its run the same way. A
-refusal no delivery changes, a message over the stream's own size limit or
-over the server's `max_payload`, is a dead letter at the first delivery.
+An emit the bus has no room for now (a stream full that discards new
+messages, no storage left, no leader in a cluster) makes no dead letter: the
+unit [waits for the bus](../concepts/composition.md#an-emit-the-bus-has-no-room-for)
+and sends it again. So an alert on dead letters does not tell that the bus is
+full; an alert on holds does (`vejas_flow_held{service="the bus"}`). A refusal
+about the emit itself, or about one subject of its stream, fails its run like
+an error. One that no delivery changes, a message over the stream's own
+`max_msg_size` or over the server's `max_payload`, is a dead letter at the
+first delivery. A message larger than its stream's `max_bytes` is not told
+apart from a full stream: it waits until somebody releases it or raises the
+limit.
 
 Some emits get no answer at all, as on a subject that the runtime's bus user
 may not publish on. Their message comes back, runs alone from then on, and at
@@ -112,8 +119,10 @@ again; an emit sent again as it was carries the same id, and the stream
 drops it within its duplicate window (ADR-0043).
 
 A detect unit's engine has taken a message in once it ran: delivered again,
-it would count twice. So its message is acked, and an alert a stream refuses
-is a dead letter of its own, marked `"emit": true`, whose subject is where the
+it would count twice. So an alert the bus has no room for now is sent again
+until it is stored, and the message is acked then. An alert still waiting when
+the unit stops, and an alert a stream refuses for what it is, is a dead letter
+of its own, marked `"emit": true`, whose subject is where the
 alert was going. When an alert is too large for the server, none of that
 run's alerts leave, and each is a dead letter. A payload too large for a
 letter is cut to fit, and the letter says so (`"cut": true`): it can be read,
