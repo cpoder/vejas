@@ -458,6 +458,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **A timer by interval whose start gets no answer from the bus asks for its
   record again,** until the bus gives it or a tick is sent: a tick that fell due
   while nothing ran then goes.
+- **A unit whose `CRON` or `TIMEZONE` is another than the one of its last turn
+  says so on the log** at its start: the turns missed since are not looked at.
 - `kafka-in` says where it starts at a first start on a topic, and `mqtt-in`
   says when the broker has no session for it.
 - **A `kafka-in` partition held at a record** sends that record again at each

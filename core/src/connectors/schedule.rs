@@ -403,6 +403,14 @@ pub(super) fn next_five(cron: &str, zone: &str, now: i64) -> Vec<String> {
     turns.take(5).take_while(|&ms| ms != NEVER).map(|ms| calendar.shown(ms)).collect()
 }
 
+/// What is said of the record of another calendar than `calendar`, when it
+/// keeps a turn.
+fn replaced(record: &Value, calendar: &str) -> Option<String> {
+    record["calendar"].as_str().filter(|&other| other != calendar)?;
+    let turn = iso8601_utc(record["turn"].as_u64()? / 1000);
+    Some(format!("the last turn, of {turn}, was taken with another calendar: the turns missed since are not looked at"))
+}
+
 pub(super) struct Schedule<'a> {
     ctx: &'a Ctx,
     js: &'a bus::JetStream,
@@ -426,6 +434,9 @@ pub(super) struct Schedule<'a> {
     /// The bus did not answer the start of a unit whose first turn is not at
     /// once: when the unit started, and when the record is asked for again.
     unasked: Option<(u64, Instant)>,
+    /// What was said of a calendar that replaces another one.
+    #[cfg(test)]
+    heard: Vec<String>,
 }
 
 impl<'a> Schedule<'a> {
@@ -448,6 +459,8 @@ impl<'a> Schedule<'a> {
             said: false,
             errors: 0,
             unasked: None,
+            #[cfg(test)]
+            heard: Vec::new(),
         };
         let started = now_ms();
         let until = Instant::now() + START_WAIT;
@@ -613,6 +626,11 @@ impl<'a> Schedule<'a> {
         let kept = self.bucket()?.get(&key)?;
         let record: Option<Value> = kept.and_then(|bytes| serde_json::from_slice(&bytes).ok());
         let (of, whose) = self.whose();
+        if let Some(line) = record.as_ref().filter(|_| self.at.is_some()).and_then(|r| replaced(r, &whose)) {
+            eprintln!("[{}] {line}", self.ctx.name);
+            #[cfg(test)]
+            self.heard.push(line);
+        }
         let record = record.filter(|r| r[of] == whose.as_str());
         if let Some(at) = &mut self.at {
             at.aside = record.as_ref().and_then(|r| r["aside"].as_i64());

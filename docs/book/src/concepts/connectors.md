@@ -79,7 +79,9 @@ day of the month, the month and the day of the week.
   they show twice is the first of the two, and both when the hour field begins by
   `*`.
 - The first turn waits for the calendar's next time, a poll's too. An edit of
-  anything but `CRON` and `TIMEZONE` keeps the schedule.
+  anything but `CRON` and `TIMEZONE` keeps the schedule; an edit of one of the
+  two starts it from now, and the log says of the last turn taken that those
+  missed since are not looked at.
 - A turn that is past when the unit looks (it did not run, or the turn before
   took long) goes at once: one, however many there were. A timer's `MISSED`
   says `"all"` (each tick, 1,000 at most) or `"none"` instead of `"last"`.

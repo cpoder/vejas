@@ -418,11 +418,12 @@ fn what_is_left_aside_is_in_the_record() {
 /// says then holds, and "no record" is kept as of the start.
 fn silent_at_the_start(kept: Option<u64>) -> (Option<u64>, u64, Value) {
     let record = kept.map(|due| json!({"due": due, "calendar": "0 0 1 1 * UTC"}));
-    silent(record, yearly(), First::AtOnce)
+    let (due, started, record, _) = silent(record, yearly(), First::AtOnce);
+    (due, started, record)
 }
 
 /// The same for a unit of this beat, and the record that the bus has.
-fn silent(kept: Option<Value>, beat: Beat, first: First) -> (Option<u64>, u64, Value) {
+fn silent(kept: Option<Value>, beat: Beat, first: First) -> (Option<u64>, u64, Value, Vec<String>) {
     let server = Server::start();
     let ctx = unit();
     open_offset_store(&server.js).unwrap();
@@ -452,7 +453,7 @@ fn silent(kept: Option<Value>, beat: Beat, first: First) -> (Option<u64>, u64, V
     opened.store(true, std::sync::atomic::Ordering::SeqCst);
     let due = schedule.wait();
     bus.join().unwrap();
-    (due, started, record(&server))
+    (due, started, record(&server), schedule.heard.clone())
 }
 
 #[test]
@@ -479,7 +480,7 @@ const HOUR_MS: u64 = 3_600_000;
 fn a_timer_takes_the_beat_of_a_record_that_a_silent_bus_gives_late() {
     let old = now_ms() - 2 * HOUR_MS - HOUR_MS / 2;
     let record = json!({"due": old, "manifest": unit().host.manifest().to_string()});
-    let (due, started, _) = silent(Some(record), Beat::from(3600), First::AfterAnInterval);
+    let (due, started, ..) = silent(Some(record), Beat::from(3600), First::AfterAnInterval);
     // the tick that fell due while nothing ran, on the beat of the record
     assert_eq!(due, Some(old + 2 * HOUR_MS), "started at {started}");
 }
@@ -487,7 +488,7 @@ fn a_timer_takes_the_beat_of_a_record_that_a_silent_bus_gives_late() {
 #[test]
 #[ignore = "starts a nats-server"]
 fn a_timer_with_no_record_is_kept_as_of_the_start() {
-    let (due, started, record) = silent(None, Beat::from(3600), First::AfterAnInterval);
+    let (due, started, record, _) = silent(None, Beat::from(3600), First::AfterAnInterval);
     assert_eq!(due, None);
     let kept = record["due"].as_u64().unwrap();
     assert!(kept >= started && kept < started + 1_000, "{record}");
@@ -511,4 +512,45 @@ fn a_turn_ends_the_question_for_the_record() {
     thread::sleep(Duration::from_secs(2));
     schedule.ask_again();
     assert_eq!((schedule.next, schedule.last), (next, Some(due)));
+}
+
+/// 2027-01-02T11:02:00Z
+const TURN_MS: u64 = 1_798_887_720_000;
+const REPLACED: &str =
+    "the last turn, of 2027-01-02T11:02:00Z, was taken with another calendar: the turns missed since are not looked at";
+
+#[test]
+fn the_record_of_another_calendar_is_said_by_its_turn() {
+    let ours = "0 0 1 1 * UTC";
+    let said = |record: Value| replaced(&record, ours);
+    assert_eq!(said(json!({"due": 1, "calendar": "0 6 * * * UTC", "turn": TURN_MS})).as_deref(), Some(REPLACED));
+    // no turn was taken with it, it is this calendar's, or it is an interval's
+    assert_eq!(said(json!({"due": 1, "calendar": "0 6 * * * UTC", "turn": null})), None);
+    assert_eq!(said(json!({"due": 1, "calendar": ours, "turn": TURN_MS})), None);
+    assert_eq!(said(json!({"due": 1, "manifest": "m", "turn": TURN_MS})), None);
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn a_calendar_that_replaces_another_says_so_once() {
+    let server = Server::start();
+    let ctx = unit();
+    put(&server, json!({"due": TURN_MS, "calendar": "0 6 * * * UTC", "turn": TURN_MS}));
+    let mut schedule = Schedule::open(&ctx, &server.js, yearly(), First::AtOnce);
+    let running = std::sync::Arc::clone(&ctx.running);
+    let stop = thread::spawn(move || {
+        thread::sleep(Duration::from_secs(2));
+        running.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+    assert_eq!(schedule.wait(), None);
+    stop.join().unwrap();
+    assert_eq!(schedule.heard, [REPLACED]);
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn a_calendar_that_replaces_another_says_so_when_a_silent_bus_gives_the_record() {
+    let record = json!({"due": TURN_MS, "calendar": "0 6 * * * UTC", "turn": TURN_MS});
+    let (.., heard) = silent(Some(record), yearly(), First::AtOnce);
+    assert_eq!(heard, [REPLACED]);
 }
