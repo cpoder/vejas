@@ -37,7 +37,8 @@
 //! member is alive, and that instance marks it,
 //! `u.failing.<p>.<instance>`, for three TTLs: its cool-down, during which it
 //! does not take the part again. An instance that is alone keeps such a part
-//! and tries on, without a mark. It then deletes the mark, and every
+//! and tries on, without a mark. A mark is deleted by its instance when the
+//! cool-down ends, and every
 //! instance ignores a mark older than three TTLs, so that one left behind
 //! counts for nobody. Another instance may take a marked part above its share
 //! when no live member without a mark on it is below its share (ADR-0044
