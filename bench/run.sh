@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 
 SECS="${1:-30}"
 CONC="${2:-32}"
-BIN="core/target/release/vejas-runtime"
+BIN="${BIN:-core/target/release/vejas-runtime}"
 NATS_PORT=4223
 STORE=$(mktemp -d)
 trap 'kill $NATS_PID $RUNTIME_PID $SINK_PID 2>/dev/null || true; rm -rf "$STORE"' EXIT

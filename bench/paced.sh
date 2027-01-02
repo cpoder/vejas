@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.."
 
 RATE="${1:-20}"
 SECS="${2:-15}"
-BIN="core/target/release/vejas-runtime"
+BIN="${BIN:-core/target/release/vejas-runtime}"
 STORE=$(mktemp -d)
 trap 'kill $NATS_PID $RUNTIME_PID $SINK_PID 2>/dev/null || true; rm -rf "$STORE"' EXIT
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
