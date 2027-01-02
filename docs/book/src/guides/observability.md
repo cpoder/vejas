@@ -59,6 +59,7 @@ The runtime:
 - `vejas_up`: 1 while the runtime serves.
 - `vejas_units{kind}`: supervised units, by kind.
 - `vejas_bus_connected`: 0 while the connection to the bus is down.
+- `vejas_environment_info{name,digest}`: 1, for a project with an `environments/` folder or a runtime with `VEJAS_ENVIRONMENT`: the environment, and eight characters that two machines with the same values share.
 - `vejas_runs_held_bytes`: what the runs hold together.
 - `vejas_runs_refused_total`: runs refused for what the runs hold together.
 - `vejas_stream_bytes`: what the runtime's stream holds.

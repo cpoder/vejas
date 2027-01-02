@@ -635,6 +635,11 @@ pub(crate) fn require_approval() -> bool {
 pub(crate) const APPROVAL_REQUIRED: &str = "approval required: submit a proposal (the vejas_propose tool) — \
      a human approves it, see ADR-0024";
 
+/// What a governed door that writes or proposes says of an environment's
+/// file: no proposal takes one.
+pub(crate) const ENVIRONMENT_CHANGES: &str =
+    "an environment's file is changed where the project is deployed, and read at the next reload";
+
 pub(crate) fn approval_gate() -> Result<(), String> {
     if require_approval() {
         Err(APPROVAL_REQUIRED.into())
@@ -727,7 +732,8 @@ pub(crate) const AGENT_DOOR: &[(&str, AgentDoor)] = &[
             "a change to a flow's file that exists, or outside a cluster a service's, is \
              proposed whole (vejas_propose, kind version) and a human approves it. No proposal \
              writes a new file, a connector's manifest or a fixture: a human changes it in the \
-             repository and deploys it.",
+             repository and deploys it. An environment's file is changed where the project is \
+             deployed, and read at the next reload.",
         ),
     ),
     (

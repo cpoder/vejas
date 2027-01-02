@@ -157,7 +157,7 @@ fn one_threads_table_is_not_another_s() {
                 })
             })
         });
-        seen.map(|thread| thread.join().unwrap());
+        seen.into_iter().for_each(|thread| thread.join().unwrap());
     });
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -317,4 +317,152 @@ fn the_file_of_an_environment_is_written_by_the_doors() {
     stop(&registry);
     std::fs::remove_dir_all(&root).unwrap();
     std::fs::remove_dir_all(&bare).unwrap();
+}
+
+#[test]
+fn what_is_said_of_an_environment_is_its_name_a_count_and_a_digest() {
+    let flow = "URL = config(\"erp/url\")\nHEADERS = {\"X-Site\": config(\"erp/site\"), \"n\": [config(\"erp/port\")]}\nPLAIN = \"p\"\napi \"GET /a\"\nrespond 200, {u: URL, h: HEADERS, p: PLAIN}\n";
+    let connector = "driver \"nats-pub\"\nSUBJECT = config(\"erp/site\")\n";
+    let values = r#"{"erp": {"url": "https://test", "site": "s1", "port": 1}}"#;
+    let root = project("seen", &[("flows/a.vjs", flow), ("connectors/c.vjs", connector), ("environments/default.json", values)]);
+    let site = variable_of("erp/site");
+    let runs = table(&root, None, &[(&site, "s2")]);
+    under(&runs, || {
+        let surface = crate::topology::surface_json(&root).unwrap();
+        let from = |file: &str, name: &str| {
+            let cards = surface.as_array().unwrap().iter();
+            let mut cards = cards.filter(|card| card["file"].as_str().unwrap().ends_with(file) && card["name"] == name);
+            cards.next().unwrap_or_else(|| panic!("{file} {name}")).get("from").cloned()
+        };
+        let file = "environments/default.json";
+        assert_eq!(from("a.vjs", "URL"), Some(serde_json::json!([{"at": "", "name": "erp/url", "file": file}])));
+        assert_eq!(
+            from("a.vjs", "HEADERS"),
+            Some(serde_json::json!([
+                {"at": "X-Site", "name": "erp/site", "variable": site},
+                {"at": "n.0", "name": "erp/port", "file": file},
+            ]))
+        );
+        assert_eq!(from("a.vjs", "PLAIN"), None);
+        assert_eq!(from("c.vjs", "SUBJECT"), Some(serde_json::json!([{"at": "", "name": "erp/site", "variable": site}])));
+
+        let said = said().expect("a project with the folder");
+        let topology = crate::topology::topology_json(&crate::Registry::default(), &root);
+        assert_eq!(
+            topology["environment"],
+            serde_json::json!({"name": "default", "file": file, "names": 3, "digest": said.digest})
+        );
+        let line = format!("vejas_environment_info{{name=\"default\",digest=\"{}\"}} 1\n", said.digest);
+        assert!(crate::metrics::render(&[]).contains(&line), "{line}");
+        // no value of a file or of a variable
+        let told = topology["environment"].to_string() + &line;
+        assert!(!told.contains("https://test") && !told.contains("s2"), "{told}");
+    });
+    // a file that does not read is said; a variable under a name the file has not is counted
+    under(&table(&root, Some("prod"), &[("VEJAS_CONFIG_OTHER", "o")]), || {
+        let environment = crate::topology::topology_json(&crate::Registry::default(), &root)["environment"].clone();
+        assert_eq!(environment["names"], 1);
+        assert!(environment["error"].as_str().unwrap().starts_with("environments/prod.json is not there"));
+    });
+    let bare = project("unseen", &[]);
+    under(&table(&bare, None, &[]), || {
+        assert_eq!(said(), None);
+        let topology = crate::topology::topology_json(&crate::Registry::default(), &bare);
+        assert_eq!(topology.get("environment"), None);
+        assert!(!crate::metrics::render(&[]).contains("vejas_environment_info"));
+    });
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::remove_dir_all(&bare).unwrap();
+}
+
+#[test]
+fn two_machines_with_the_same_values_have_the_same_digest() {
+    let root = project(
+        "digest",
+        &[
+            ("environments/default.json", r#"{"b": "x", "a": {"d": [2], "c": 1}}"#),
+            ("environments/other.json", "{\n \"a\": {\"c\": 1, \"d\": [2]},\n \"b\": \"x\"\n}"),
+            ("environments/changed.json", r#"{"b": "x", "a": {"d": [3], "c": 1}}"#),
+        ],
+    );
+    let digest = |name: &str, given: &[(&str, &str)]| table(&root, Some(name), given).digest();
+    let variable = [("VEJAS_CONFIG_E", "y")];
+    // SHA-256 of [{"a":{"c":1,"d":[2]},"b":"x"},{"VEJAS_CONFIG_E":"y"}]
+    assert_eq!(digest("default", &variable), "6b260237");
+    assert_eq!(digest("other", &variable), "6b260237");
+    assert_ne!(digest("changed", &variable), "6b260237");
+    assert_ne!(digest("default", &[]), "6b260237");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_governed_door_says_where_an_environment_s_file_changes() {
+    let root = project("governed", &[("environments/prod.json", "{}")]);
+    let way_out = crate::access::ENVIRONMENT_CHANGES;
+    for clustered in [false, true] {
+        let refused = crate::decide::proposal_file(&root, "environments/prod.json", clustered).unwrap_err();
+        assert_eq!(refused, format!("environments/prod.json: {way_out}"));
+    }
+    let refused = crate::access::governed_refusal("vejas_write_flow", false).unwrap();
+    assert!(refused.contains(&way_out[1..]), "{refused}");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// What only a process of its own can show: the table of the process, and a
+/// cluster. This test starts itself again for it, with `CHILD` set.
+#[test]
+fn a_process_says_what_it_reads_again_and_writes_no_file_in_a_cluster() {
+    const CHILD: &str = "VEJAS_TEST_ENVIRONMENT_CHILD";
+    let test = "configured::tests::a_process_says_what_it_reads_again_and_writes_no_file_in_a_cluster";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, "1")
+            .env("VEJAS_CLUSTER", "1")
+            .env_remove("VEJAS_ENVIRONMENT")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+        return;
+    }
+    let flow = "N = config(\"n\")\napi \"GET /a\"\nrespond 200, {n: N}\n";
+    let root = project("process", &[("flows/a.vjs", flow), ("environments/default.json", r#"{"n": 1}"#)]);
+    let registry = crate::Registry::default();
+    // a cluster runs no flow before it has read the table of the versions: an
+    // empty one, on this thread
+    crate::versions::kept::write(|table| *table = Some(Default::default()));
+    // what is parsed of a file is kept once the file has settled
+    let path = root.join("flows/a.vjs");
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+    let value = || crate::versions::running(&root, &path).unwrap().prog.as_ref().unwrap().surface[0].value.clone();
+
+    let write = |text: &str| std::fs::write(root.join("environments/default.json"), text).unwrap();
+    let reload = || crate::units::reload_answer(&registry, &root);
+    let environment = |answer: serde_json::Value| answer.get("environment").cloned();
+    assert_eq!(environment(reload()), None);
+    assert_eq!(value(), 1);
+    write(r#"{"n": 2}"#);
+    assert_eq!(value(), 1, "nothing is read again before a reload");
+    assert_eq!(environment(reload()), None);
+    assert_eq!(value(), 2);
+
+    write("{");
+    let refused = environment(reload()).expect("said");
+    assert!(refused["error"].as_str().unwrap().starts_with("environments/default.json: invalid JSON"), "{refused}");
+    assert_eq!(value(), 2, "the values that ran are kept");
+    assert_eq!(said().unwrap().error.as_deref(), refused["error"].as_str());
+    write(r#"{"n": 3}"#);
+    assert_eq!(environment(reload()), None);
+    assert_eq!(said().unwrap().error, None);
+
+    // as that of a manifest
+    for file in ["environments/default.json", "connectors/c.vjs"] {
+        let args = serde_json::json!({"path": file, "content": "{}"});
+        let refused = crate::mcp::mcp_call(&root, &registry, "vejas_write_flow", &args, None, None).unwrap_err();
+        assert!(refused.starts_with("clustered: this instance will not mutate its local files"), "{refused}");
+    }
+    stop(&registry);
+    std::fs::remove_dir_all(&root).unwrap();
 }
