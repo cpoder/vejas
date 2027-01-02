@@ -818,8 +818,7 @@ pub fn render(gauges: &[Gauge]) -> String {
     out
 }
 
-/// The services that keep their answers (`CACHE_SECS`), those asked since the
-/// start, and what the table of all of them holds.
+/// The environment that gives the values of `config`, when the project has one.
 fn render_environment(out: &mut String, said: Option<crate::configured::Said>) {
     let Some(said) = said else { return };
     out.push_str("# HELP vejas_environment_info The environment that gives the values of config: its name, and a digest of what it gives.\n");
@@ -827,6 +826,8 @@ fn render_environment(out: &mut String, said: Option<crate::configured::Said>) {
     out.push_str(&format!("vejas_environment_info{{name=\"{}\",digest=\"{}\"}} 1\n", esc(&said.name), said.digest));
 }
 
+/// The services that keep their answers (`CACHE_SECS`), those asked since the
+/// start, and what the table of all of them holds.
 fn render_kept(out: &mut String, services: &[(std::sync::Arc<str>, crate::connectors::kept::Counts)]) {
     use std::fmt::Write as _;
     out.push_str("# HELP vejas_service_answers_total Answers of a service that keeps them (CACHE_SECS), by where each came from: its system, or what is kept.\n");
