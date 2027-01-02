@@ -342,3 +342,15 @@ fn a_reason_about_a_name_that_the_masks_know_holds_no_value() {
         assert!(!format!("{why}{letter}{log}{answer}").contains("7421"));
     }
 }
+
+/// A run that is shown takes recorded messages, whose secrets are masked: the
+/// mask fits there, and in a run that is made it is a text like another.
+#[test]
+fn a_run_that_is_shown_takes_what_a_record_masked() {
+    let prog = vjs::parse("EVENT = {id: \"integer\", o: \"any\"}\nx = check(o, {n: \"integer\"})\n").unwrap();
+    let event = json!({"id": crate::record::MASKED, "o": {"n": crate::record::MASKED}});
+    let mut shown = vjs::Engine::shadow(std::env::temp_dir(), String::new());
+    assert!(vjs::run(&prog, &event, &mut shown).is_ok());
+    let mut live = vjs::Engine::live(std::env::temp_dir(), String::new());
+    assert!(vjs::run(&prog, &event, &mut live).is_err());
+}
