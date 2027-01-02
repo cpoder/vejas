@@ -14,10 +14,10 @@ use super::pool::{self, Session};
 use super::statement::Statement;
 use super::transaction::{self, database, describe_each, key, open, place, typed, Asked, Database, Given, Time, DATABASE, TIMEOUT_MS};
 pub(crate) use super::transaction::refuses_the_login;
+use crate::connectors::answer::CACHE_SECS;
 use crate::connectors::{trust, Config};
 
 const ROWS_MAX: u64 = 1_000;
-use crate::connectors::answer::CACHE_SECS;
 const CONNECTIONS_MAX: u64 = 4;
 
 /// What a service of `sql-rpc` declares.
