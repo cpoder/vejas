@@ -783,6 +783,7 @@ pub(crate) fn run_api_flow(
         let options = match &result {
             Ok(ctx) if !ctx.options.is_empty() => {
                 Some(record::EmitOptions {
+                    unit: None,
                     ids: None,
                     numbers: Vec::new(),
                     hashes: Vec::new(),

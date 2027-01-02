@@ -123,6 +123,8 @@ impl<'a> AlertIds<'a> {
 pub(crate) struct Held {
     subjects: Vec<String>,
     ids: Option<String>,
+    /// The unit that the ids name: its place (ADR-0047).
+    unit: String,
     numbers: Vec<usize>,
     hashes: Vec<u64>,
     stray: Vec<Stray>,
@@ -139,17 +141,19 @@ pub(crate) struct Stray {
 
 impl Held {
     /// The id of the alert at `n`, when they have ids.
-    fn id(&self, n: usize, unit: &str) -> Option<String> {
+    fn id(&self, n: usize) -> Option<String> {
         let (number, hash) = self.numbers.get(n).zip(self.hashes.get(n))?;
-        Some(record::emit_id(self.ids.as_deref()?, *number, unit, *hash))
+        Some(record::emit_id(self.ids.as_deref()?, *number, &self.unit, *hash))
     }
 
     /// What the trace record says of the alerts' ids, with the places of the
     /// `copies` the stream dropped. None when they have none.
-    fn options(&mut self, copies: Vec<usize>) -> Option<record::EmitOptions> {
+    /// `name` is the unit's own, as its span says it.
+    fn options(&mut self, name: &str, copies: Vec<usize>) -> Option<record::EmitOptions> {
         let ids = self.ids.take()?;
         Some(record::EmitOptions {
             ids: Some(ids),
+            unit: (self.unit != name).then(|| std::mem::take(&mut self.unit)),
             numbers: std::mem::take(&mut self.numbers),
             hashes: std::mem::take(&mut self.hashes),
             duplicates: copies,
@@ -173,8 +177,11 @@ pub(crate) fn hold_alerts(
     mut ids: Option<&mut AlertIds>,
 ) -> Result<Held, String> {
     let first = outbox.held();
-    let names = ids.as_ref().map(|ids| ids.message.clone());
-    let mut all = Held { subjects: Vec::with_capacity(emits.len()), ids: names, ..Default::default() };
+    let mut all = Held { subjects: Vec::with_capacity(emits.len()), ..Default::default() };
+    if let Some(ids) = &ids {
+        all.ids = Some(ids.message.clone());
+        all.unit = ids.unit.to_string();
+    }
     for emit in emits {
         let subject = emit_subject(emit, subj_root, stem);
         let payload = emit.to_payload();
@@ -422,7 +429,7 @@ impl Unprompted {
         let Attempt { handle, js, version, .. } = *unit;
         // No message to deliver again stands behind them: see `confirm_alerts`.
         let about = |index: usize| {
-            Some(About { trace: self.hop.context(), id: self.held.id(index - self.emits.start, &handle.spec.name), message: None })
+            Some(About { trace: self.hop.context(), id: self.held.id(index - self.emits.start), message: None })
         };
         let confirmed = confirm_alerts(outbox, js, &handle.spec.name, version, about, Some(&Waiter { unit, messages: &[] }));
         self.settled(unit, confirmed.as_ref());
@@ -463,7 +470,7 @@ impl Unprompted {
         let span = if self.timer { span.attr("vejas.timer", true) } else { span };
         let span = if copies.is_empty() { span } else { span.attr("vejas.emit.duplicates", copies.len() as i64) };
         let span = if dead { span.attr("vejas.dlq", true) } else { span };
-        let options = self.held.options(copies);
+        let options = self.held.options(name, copies);
         record::end(
             match lost {
                 Some(e) => span.failed(e),
@@ -1222,6 +1229,16 @@ mod tests {
         assert_eq!(stored, ["vx.out.a.b", "vx.out.last"], "one copy of each");
         let letters = vejas_connector::names::stream_of(&server.js, vejas_connector::names::Record::Letters).unwrap();
         assert_eq!(server.js.stream_state(letters).unwrap().messages, strays.len() as u64);
+    }
+
+    /// The record of a run names the unit of its ids only where it is not the
+    /// unit's own name.
+    #[test]
+    fn the_record_is_told_the_place_of_a_renamed_unit() {
+        let held = || Held { ids: Some("VEJAS:7".into()), unit: "detect:was".into(), numbers: vec![0], hashes: vec![5], ..Default::default() };
+        assert_eq!(held().id(0).as_deref(), Some("VEJAS:7:0:detect:was:0000000000000005"));
+        let said = |name: &str| held().options(name, Vec::new()).unwrap().unit;
+        assert_eq!((said("detect:now").as_deref(), said("detect:was")), (Some("detect:was"), None));
     }
 }
 

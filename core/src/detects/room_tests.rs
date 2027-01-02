@@ -280,3 +280,103 @@ stream Few = Order
     unit.stop();
     std::env::remove_var("VEJAS_IDLE_CLOSE_SECS");
 }
+
+/// The `Nats-Msg-Id` of each alert `OUT` holds, in its order.
+fn msg_ids(kit: &Kit) -> Vec<String> {
+    use base64::Engine as _;
+    let (mut all, mut from) = (Vec::new(), 1);
+    while let Some(held) = kit.js.next_message("OUT", "vx.out.>", from).unwrap() {
+        from = held.sequence + 1;
+        let headers = base64::engine::general_purpose::STANDARD.decode(held.headers.unwrap_or_default()).unwrap();
+        let id = String::from_utf8_lossy(&headers).lines().find_map(|l| l.strip_prefix("Nats-Msg-Id: ").map(String::from));
+        all.push(id.unwrap_or_default());
+    }
+    all
+}
+
+/// A rule loaded as `was` and renamed `now`: its file, as the last load gave
+/// it, under either name.
+fn load(kit: &Kit, name: &str) -> Run {
+    let path = kit.root.join("detects").join(format!("{name}.vpl"));
+    let text = crate::connectors::places::digest(&fs::read_to_string(&path).unwrap());
+    let unit = format!("detect:{name}");
+    crate::connectors::places::FILES.given([(unit.clone(), text)].into(), Default::default());
+    kit.unit(&unit, path, Kind::Detect)
+}
+
+/// The snapshots stay as they are: their stream takes nothing more.
+fn no_more_snapshots(kit: &Kit) {
+    let all = kit.api("STREAM.NAMES", String::new());
+    let name = all["streams"].as_array().unwrap().iter().filter_map(Value::as_str).find(|name| name.starts_with("OBJ_")).unwrap();
+    let mut config = kit.api(&format!("STREAM.INFO.{name}"), String::new())["config"].clone();
+    config["sealed"] = true.into();
+    kit.api(&format!("STREAM.UPDATE.{name}"), config.to_string());
+}
+
+/// An alert of a renamed rule is sent again, once there is room, under the id
+/// it had: a run that starts again from the snapshot before raises it under
+/// that id too, and the stream holds one copy. `first` raises one alert under
+/// the former name, `then` publishes what raises the second.
+fn a_renamed_rule_keeps_its_ids(was: &str, rules: &str, first: impl Fn(&Kit), then: impl Fn(&Kit), said: &str) {
+    let kit = Kit::start();
+    detect(&kit, was, rules);
+    let mut unit = load(&kit, was).start();
+    first(&kit);
+    until(30, "stored under the former name", || msg_ids(&kit).len() == 1);
+    unit.stop();
+    no_more_snapshots(&kit);
+    let now = format!("{was}-renamed");
+    let files = kit.root.join("detects");
+    fs::rename(files.join(format!("{was}.vpl")), files.join(format!("{now}.vpl"))).unwrap();
+    then(&kit);
+    kit.fill();
+    let mut unit = load(&kit, &now).start();
+    unit.held();
+    kit.free();
+    until(60, "the alert that waited is stored", || msg_ids(&kit).len() == 2);
+    let stored = msg_ids(&kit);
+    let place = format!(":0:detect:{was}:");
+    assert!(stored.iter().all(|id| id.contains(&place)) && stored[1].starts_with(&format!("{said}{place}")), "{stored:?}");
+    // the lease is taken away: the run starts again from the snapshot before
+    let mut sent = kit.nc.subscribe("vx.out.>").unwrap();
+    kit.nc.read_by_the_server().unwrap();
+    let leases = format!("KV_{}", vejas_connector::names::here().leases);
+    kit.api(&format!("STREAM.PURGE.{leases}"), String::new());
+    assert!(sent.next_timeout(Duration::from_secs(60)).is_ok(), "no alert was raised again");
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(msg_ids(&kit), stored);
+    unit.stop();
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn an_alert_of_a_renamed_rule_sent_again_has_the_id_it_had() {
+    a_renamed_rule_keeps_its_ids(
+        "placed",
+        &format!("{BIG}{COUNTED}"),
+        |kit| orders(kit, "placed", 1..=1),
+        |kit| orders(kit, "placed", 2..=2),
+        "VEJAS:2",
+    );
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn an_alert_of_a_renamed_rule_that_silence_raised_keeps_its_id_too() {
+    let few = r#"
+stream Few = Order
+    .window(2s)
+    .aggregate(id: last(id), n: count())
+    .emit(id: id, n: n)
+    .to(Bus, topic: "vx.out.few")
+"#;
+    std::env::set_var("VEJAS_IDLE_CLOSE_SECS", "2");
+    a_renamed_rule_keeps_its_ids(
+        "quiet",
+        few,
+        |kit| orders(kit, "quiet", 1..=1),
+        |kit| orders(kit, "quiet", 2..=2),
+        "VEJAS:2:t",
+    );
+    std::env::remove_var("VEJAS_IDLE_CLOSE_SECS");
+}
