@@ -151,6 +151,10 @@ there, and the connector says it:
 "stock.csv" was published up to part 2, and the file is another one now: the rest of it is not published
 ```
 
+A change of its rights or of its times alone, as a `chmod` or a backup tool
+makes, is not another file: it is read again, and when it holds what it held
+the parts go on after the last one.
+
 The new file is then taken as any other. One case has no such line: the runtime
 was killed as the bus stored the first part, and the file was removed or renamed
 before it started again.
@@ -165,8 +169,14 @@ others: a part that fails is delivered again after those behind it. A part that
 the bus refuses for good sends the file to `failed`, and the line says how many
 parts are on the bus.
 
-`file-out` writes one file for each message, so a large file is not copied from
-one folder to another in this way.
+`file-out` writes one file for each message. A part of a file that `SPLIT` cut is
+no file: its message is a [dead letter](dlq-replay.md), and only a file in one
+part is written. A flow that writes each part emits `{name, body}` with a name
+of its own.
+
+```text
+this is part 2 of a file that SPLIT cut, and a file with this name would hold that part alone: a flow that writes each part emits {name, body} with a name of its own
+```
 
 ## When a file is whole
 
@@ -251,8 +261,9 @@ One stop makes a file published a second time: the one that comes after the
 bus has the message and before it is written down. The second message has the
 same id as the first, and the bus drops it while it remembers the id, three
 minutes on the stream that the runtime makes, with the default ack wait. A
-`chmod` or a `chown` made on the file while the runtime is stopped in the middle
-of a take sends it again too, as a new message.
+`chmod` or a `chown` made on a file that is published as one message, while the
+runtime is stopped in the middle of its take, sends it again too, as a new
+message.
 
 Where a second time matters, the flow remembers what it has done
 ([`seen`](../concepts/flows.md)):
@@ -305,7 +316,8 @@ With the two orders above, `/data/out` then holds `order-A-1.json` and
 `BODY` and `CHARSET` say how `body` is written: a text, a JSON document, or the
 bytes of a base64. A message of `file-poll` is a message that `file-out` writes,
 so a copy of the files of one folder into another needs no flow: give both the
-same `SUBJECT` and the same `BODY`.
+same `SUBJECT` and the same `BODY`. `SPLIT` does not go with it, as `file-out`
+writes no part of a file.
 
 A file is written under a name that begins with `.vejas-`, then renamed. A
 reader of the folder sees the whole file or none. Have it leave out the names
@@ -322,6 +334,10 @@ the message is done, and with another content the message is a
 ```text
 "note.txt" is there with another content, and EXISTS is "refuse"
 ```
+
+Several messages with one name leave the file of the one that is written last,
+which after a stop of the runtime may be an older one. A file that holds a state
+needs a name of its own each time, or the date of the state in its name.
 
 A file that is there and that the runtime may not read, to compare it, is a dead
 letter too.
@@ -358,10 +374,13 @@ can then get it twice.
 
 ## The folder
 
+- One unit reads a folder. Two units that read one folder may both publish a
+  file.
 - The user that the runtime runs as reads, writes and renames in it. Where it
-  cannot move a file, the file is published once and stays, and nothing else is
-  taken until it can: `"r.csv" is published, and it cannot be put away:
-  Permission denied (os error 13). The other files wait until it can`.
+  cannot move a file, the file is published once and waits under a hidden name,
+  and nothing else is taken until it can: `"r.csv" is published, and it cannot be
+  moved to "done": Permission denied (os error 13); it is
+  ".vejas-….gone.r.csv" until then. The other files wait until it can`.
 - In a folder with the sticky bit, as `/tmp`, a file of another user can be
   moved by its owner alone. `file-poll` does not take it, says so at each turn,
   and takes the others. Have the folder belong to the user of the runtime, or
