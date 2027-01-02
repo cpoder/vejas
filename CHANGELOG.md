@@ -53,6 +53,13 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `e.code` says in a `catch` what the server refused. `READS = true` makes the
   transaction read only. A flow on the bus keeps its message while the database
   is down or refuses the login. See the guide "A database from a flow".
+- **Values that differ between machines** (ADR-0063): `URL =
+  config("erp/url")` reads `environments/<name>.json`, `VEJAS_ENVIRONMENT`
+  naming the file, and `VEJAS_CONFIG_ERP_URL` before it. A reload starts again
+  the units whose values changed, `check` reads the project under each
+  environment, and the panel shows each value with its name and its file. The
+  Helm chart takes `environment`. See
+  [A test machine and production](docs/book/src/guides/two-machines.md).
 - **A service that only reads can keep its answers for a while**:
   `CACHE_SECS = 600` beside `READS = true`, in `http-rpc` and `sql-rpc`. Calls
   that ask the same in that time are answered without calling the system. The

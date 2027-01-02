@@ -206,6 +206,13 @@ neither the cap nor the room kept for decisions, so it can fill the
 bucket and leave the newer instances unable to record a decision. It also
 decides without a compare-and-set, and its events carry the whole record.
 
+## Values of each machine
+
+Each machine has its own [file of the environment](two-machines.md), and none
+is written through the cluster. Compare `vejas_environment_info{name,digest}`
+in the `/metrics` of the machines: one digest means that they give the same
+values.
+
 ## Changing meaning across the cluster
 
 In cluster mode a local file write is **refused** (`409`) — a split where

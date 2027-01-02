@@ -181,6 +181,11 @@ helm upgrade vejas deploy/helm/vejas -f values.yaml --wait
 
 For a private registry, name its Secret in `image.pullSecrets`.
 
+`environment: prod` in the values sets `VEJAS_ENVIRONMENT`. The files of
+[`environments/`](two-machines.md) come with your image (add
+`COPY environments/ /workspace/environments/`): the ConfigMaps hold the four
+folders of units only.
+
 ## Secrets
 
 A flow reads `secret("shop/key")`. Give it as a variable of a Secret of your

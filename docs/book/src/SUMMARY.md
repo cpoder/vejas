@@ -27,6 +27,7 @@
 - [Change safely: versions, time-travel, canary](guides/change-safely.md)
 - [Governed mode: proposals & approvals](guides/governed-mode.md)
 - [Cluster & zero-downtime](guides/clustering.md)
+- [A test machine and production](guides/two-machines.md)
 - [Three machines](guides/three-machines.md)
 - [Kubernetes](guides/kubernetes.md)
 - [Upgrade](guides/upgrading.md)

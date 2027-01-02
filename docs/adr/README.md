@@ -72,6 +72,7 @@ the old one.
 | [0060](0060-turns-at-the-times-of-a-calendar.md) | Turns at the times of a calendar | Proposed |
 | [0061](0061-a-flow-says-the-shape-of-what-it-takes.md) | A flow says the shape of what it takes | Accepted |
 | [0062](0062-a-service-that-only-reads-keeps-its-answers.md) | A service that only reads keeps its answers for a while | Accepted |
+| [0063](0063-values-that-differ-between-machines.md) | Values that differ between machines come from one file an environment | Accepted |
 
 ## Template
 
