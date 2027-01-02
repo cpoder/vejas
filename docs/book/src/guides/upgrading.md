@@ -119,7 +119,7 @@ These rules load, and give other results than with 0.8.0.
   `vx.detect.<package>.<unit>.<stream>`. To keep the old subject, write it in
   `.to()`.
 
-The [engine's CHANGELOG](https://github.com/varpulis/varpulis/blob/38961a92e1000aa812c41b5321726093f6ccfd6f/CHANGELOG.md)
+The [engine's CHANGELOG](https://github.com/varpulis/varpulis/blob/98c7784fe389d35df7e0d864f0afdcaf0d59a40d/CHANGELOG.md)
 has every change of the rules.
 
 ## Flows and connectors
@@ -288,9 +288,10 @@ refused: keep the trace record on to make them.
 The engine of the detect units moves to the code of Varpulis 0.13. No rule has to
 change, and a unit goes on from the snapshot 0.10.0 wrote. A rule with an `and`
 between steps now counts an event that comes late, as a sequence of plain steps
-does ([Sources that lag](../concepts/detects.md#sources-that-lag-sources-that-catch-up)).
-On late events, such a rule can raise alerts that 0.10.0 did not, and leave out
-some that it did.
+does ([Sources that lag](../concepts/detects.md#sources-that-lag-sources-that-catch-up)),
+and a closure (`all`) ends at the time of the step after it, whichever of the two
+is read first. On late events, such rules can raise alerts that 0.10.0 did not,
+and leave out some that it did.
 
 Going back to 0.10.0: rules without an `and` between steps go on from their
 snapshot. For a rule that has one, remove its snapshot before 0.10.0 starts: it

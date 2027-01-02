@@ -295,10 +295,10 @@ event has its own time, and what becomes of it depends on the rule.
 
 The engine lists the forms for which this holds, and those for which an `and`
 keeps nothing
-([Timeout Handling](https://github.com/varpulis/varpulis/blob/38961a92e1000aa812c41b5321726093f6ccfd6f/docs/guides/sase-patterns.md#timeout-handling)).
+([Timeout Handling](https://github.com/varpulis/varpulis/blob/98c7784fe389d35df7e0d864f0afdcaf0d59a40d/docs/guides/sase-patterns.md#timeout-handling)).
 
 Where one event completes many matches,
-[`.latest()`](https://github.com/varpulis/varpulis/blob/38961a92e1000aa812c41b5321726093f6ccfd6f/docs/guides/sase-patterns.md#latest-one-match-per-event) gives one: the match that began
+[`.latest()`](https://github.com/varpulis/varpulis/blob/98c7784fe389d35df7e0d864f0afdcaf0d59a40d/docs/guides/sase-patterns.md#latest-one-match-per-event) gives one: the match that began
 last. This rule reads two logs. It gives one alert for a remote logon, then an
 archive made with a password and a file wiped on the same host, however many
 logons came before:
@@ -330,10 +330,12 @@ the other log had given. With `out_of_order: 1h` it keeps an hour of it, so a
 logon that comes after the silence still finds the archive and the file wiped.
 `e2e/detect/late-log.sh` plays this rule with the line and without.
 
-Two more words say which events a step takes:
-[`each`](https://github.com/varpulis/varpulis/blob/38961a92e1000aa812c41b5321726093f6ccfd6f/docs/guides/sase-patterns.md#every-event-that-follows-each), as in `A -> each B`, goes on with
-every B that follows, and [`strict`](https://github.com/varpulis/varpulis/blob/38961a92e1000aa812c41b5321726093f6ccfd6f/docs/guides/sase-patterns.md#the-very-next-event-strict), as in
-`A -> strict B`, with the event that comes right after, or not at all.
+Three more words say which events a step takes:
+[`each`](https://github.com/varpulis/varpulis/blob/98c7784fe389d35df7e0d864f0afdcaf0d59a40d/docs/guides/sase-patterns.md#every-event-that-follows-each), as in `A -> each B`, goes on with
+every B that follows; [`strict`](https://github.com/varpulis/varpulis/blob/98c7784fe389d35df7e0d864f0afdcaf0d59a40d/docs/guides/sase-patterns.md#the-very-next-event-strict), as in
+`A -> strict B`, with the event that comes right after, or not at all; and
+[`until`](https://github.com/varpulis/varpulis/blob/98c7784fe389d35df7e0d864f0afdcaf0d59a40d/docs/guides/sase-patterns.md#until-an-event-until), as in `A -> all B until C -> D`, takes no B
+once a C has come.
 
 A rule that can be written as a sequence of plain steps needs nothing more. A
 rule that counts says how far behind its events may come:
@@ -1213,7 +1215,9 @@ as `vejas_detect_losses_total{unit, kind}` and under `losses` in
   event stamped before one that left. A sequence that came late and waits past
   its deadline, for an absence or for the end of a closure, also counts here
   when it ends to make room at the maximum of open ones: its alert is given
-  though an event still to come could forbid it.
+  though an event still to come could forbid it. So does one whose closure
+  holds more than the 20 events it lists when the event that ends it comes
+  late: which of the others came after that one is not known.
 - `events_by_one_name`: Windows events that name no type and that the engine
   could name in two ways, after their log or after their `EventID`, so that
   some streams do not see them. A unit names each event by its `event_type`,
@@ -1290,7 +1294,7 @@ What a join holds is part of the unit's state: its snapshot keeps it across a
 restart. It holds 1 000 events of one key at most for each source, and the
 earliest leave first, counted in `join_events_evicted`. `left_join`,
 `right_join` and `full_join` also give an event that found no match, once none
-can come ([the engine's reference](https://github.com/varpulis/varpulis/blob/38961a92e1000aa812c41b5321726093f6ccfd6f/docs/reference/joins.md#outer-joins)).
+can come ([the engine's reference](https://github.com/varpulis/varpulis/blob/98c7784fe389d35df7e0d864f0afdcaf0d59a40d/docs/reference/joins.md#outer-joins)).
 
 Write a sequence instead when the order of the two events matters, or when
 each `A` that waits must give its own result.
