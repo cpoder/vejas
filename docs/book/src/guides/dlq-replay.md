@@ -330,6 +330,13 @@ on the same subject, before and after:
 `behind` comes with or without a limit on the stream
 ([a unit that is behind](observability.md#a-unit-that-is-behind)).
 
+A [folder that does not answer](observability.md#a-folder-that-does-not-answer)
+is said there too:
+
+```json
+{"transition": "silent", "ts": 1798888520, "unit": "connector:orders_in", "since": "2027-01-02T11:05:10Z", "folder": "/mnt/in"}
+```
+
 [`dlq_webhook.vjs.example`](https://github.com/cpoder/vejas/blob/master/docs/examples/dlq_webhook.vjs.example)
 posts the event to a URL: a chat channel, or a runner that starts your agent
 with its own credential, `VEJAS_AGENT_TOKEN`, alone. Do not start an agent from an `exec-*` connector:

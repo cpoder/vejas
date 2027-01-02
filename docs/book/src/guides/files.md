@@ -410,6 +410,10 @@ can then get it twice.
 - While the folder is away, each turn of `file-poll` fails, and the next one
   tries again: `the folder /data/in cannot be read: No such file or directory
   (os error 2)`.
+- A folder can also stop answering, as a share whose server is gone, with no
+  error. The runtime
+  [says it](observability.md#a-folder-that-does-not-answer), and the connector
+  test has an end.
 - `URL` is `file://` followed by the path as it is written: no host, no `%`
   escapes.
 
