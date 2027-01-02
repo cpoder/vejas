@@ -551,7 +551,7 @@ fn a_variable_of_another_kind_refuses_what_it_would_change_and_no_more() {
     }
     // the kind is that of the document that is being read
     let table = erp(&[("erp", r#"{"url": 1}"#), ("erp/url", "u")]);
-    assert_eq!(why(&table, "erp/url"), refused("VEJAS_CONFIG_ERP_URL", "a number", "VEJAS_CONFIG_ERP", "erp/url"));
+    assert_eq!(why(&table, "erp/url"), refused(&variable_of("erp/url"), "a number", "VEJAS_CONFIG_ERP", "erp/url"));
 }
 
 /// Draws in a fixed order.
@@ -674,7 +674,7 @@ fn a_value_says_what_it_is_made_of() {
     let table = erp(&[("erp", r#"{"url": "d"}"#)]);
     assert_eq!(table.value("erp").unwrap().1.places(), ["VEJAS_CONFIG_ERP"]);
     let table = erp(&[("erp", r#"{"url": "d"}"#), ("erp/url", "u")]);
-    assert_eq!(table.value("erp").unwrap().1.places(), ["VEJAS_CONFIG_ERP_URL"]);
+    assert_eq!(table.value("erp").unwrap().1.places(), [variable_of("erp/url")]);
     // an edit of the constant is made where it is written
     under(&Arc::new(erp(&[("erp/url", "u")])), || {
         let src = "ERP = config(\"erp\")\n";
@@ -767,7 +767,7 @@ fn a_variable_that_no_file_reads_is_named() {
     assert_eq!(unread(&table, &["erp/url"]), line("VEJAS_CONFIG_ERP_AUTH and VEJAS_CONFIG_ERP_PORT"));
     assert_eq!(unread(&table, &["erp"]), line("VEJAS_CONFIG_ERP_AUTH"));
     // nor above a name, where the file has no document
-    assert_eq!(unread(&erp(&[("erp/url", "u")]), &["erp/url/x"]), line("VEJAS_CONFIG_ERP_URL"));
+    assert_eq!(unread(&erp(&[("erp/url", "u")]), &["erp/url/x"]), line(&variable_of("erp/url")));
     assert_eq!(unread(&erp(&[]), &[]), None);
 }
 
