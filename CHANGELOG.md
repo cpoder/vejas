@@ -430,6 +430,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **The `body` of an envelope of `oauth-poll` and `http-poll` is the JSON as the
   API wrote it**: a long number keeps its digits. An indented answer makes a
   longer message than before. A page of an `EXPAND` is written anew.
+- **A page of `http-poll` that the bus stored ends its turn**, at a calendar's
+  time too, when the bus made it wait.
 - `kafka-in` says where it starts at a first start on a topic, and `mqtt-in`
   says when the broker has no session for it.
 - A run of a rule whose alerts the bus did not confirm counts in
