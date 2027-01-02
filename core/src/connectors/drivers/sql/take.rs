@@ -178,6 +178,16 @@ impl Record {
         self.rows.len() == next.rows.len() && sorted(&self.rows) == sorted(&next.rows)
     }
 
+    /// The texts of its rows, as they are known.
+    pub(super) fn digests(&self) -> HashSet<[u8; 16]> {
+        self.rows.iter().map(|row| row.digest).collect()
+    }
+
+    /// Whether one of its rows has one of these texts.
+    pub(super) fn holds_one_of(&self, digests: &HashSet<[u8; 16]>) -> bool {
+        self.rows.iter().any(|row| digests.contains(&row.digest))
+    }
+
     /// As the bus keeps it, in `room` bytes, and how many of the oldest rows
     /// that are owed are let go for that. An error when its own rows are more
     /// than that.
