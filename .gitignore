@@ -16,3 +16,4 @@ docs/book/book/
 # the vendored rskafka (ADR-0044) keeps its lockfile, made from core's, for
 # its CI job (scripts/vendored-lock.py)
 /third_party/rskafka/target/
+lives-results/
