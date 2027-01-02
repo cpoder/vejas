@@ -893,6 +893,7 @@ fn a_pending_action_expires_when_it_is_listed_or_swept() {
 }
 
 #[test]
+#[ignore = "starts a nats-server"]
 fn an_action_approved_under_other_values_expires_and_its_service_is_not_called() {
     let bench = Bench::new("queue-env");
     let root = &bench.system.root;
