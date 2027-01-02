@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 use vejas_connector::envelope::Envelope;
 use vejas_connector::offsets::open_offset_store;
-use vejas_connector::settings::{joined, needed, setting, text, whole, Kind, Setting, YEAR_SECS};
+use vejas_connector::settings::{joined, needed, setting, text, Kind, Setting, YEAR_SECS};
 
 use crate::bus;
 use crate::connectors::drivers::key_token;
@@ -20,7 +20,7 @@ use crate::connectors::folder::{
     self, because, digest, is_away, nothing_there, on_another_file_system, once, one_name, writable, At, Entry, Folder, Seen, Way,
     NAME_MAX, OWN,
 };
-use crate::connectors::schedule::{publish_waiting, First, Schedule, Through};
+use crate::connectors::schedule::{self, publish_waiting, Beat, First, Missed, Schedule, Through};
 use crate::connectors::{sftp, Config, Ctx, Driver};
 
 /// The folder that `AFTER = "delete"` does not move to.
@@ -43,7 +43,9 @@ static FILE_POLL: LazyLock<Vec<Setting>> = LazyLock::new(|| {
         folder::BODY,
         folder::CHARSET,
         setting("PATTERN", Kind::Text { default: Some("*") }, "the names it takes, with `*` and `?`; a name that begins with a dot only by a pattern that does"),
-        whole("INTERVAL_SECS", 1, YEAR_SECS, 60, "the seconds between two turns"),
+        schedule::interval("the seconds between two turns (60 when unset); not with CRON"),
+        schedule::CRON,
+        schedule::TIMEZONE,
         setting("SETTLE_SECS", Kind::Whole { least: 0, most: YEAR_SECS, default: None }, "a file is taken once its size and its time have not changed for that long (10 when unset); 0: files come whole; not with READY"),
         text("READY", "the name of the file that says one is whole, as \"{name}.done\": no wait then, and it is removed with its file"),
         needed("AFTER", "what becomes of a file once published: \"done\", or the name of another folder inside this one, it is moved there; \"delete\""),
@@ -962,7 +964,7 @@ impl Driver for FilePoll {
         "source:poll"
     }
     fn about(&self) -> &'static str {
-        "Takes the files of a folder every INTERVAL_SECS, publishes each once as {name, size, modified, body}, and moves or removes it. A file is taken once it is whole; one that cannot be published goes to the FAILED folder; a link is not followed."
+        "Takes the files of a folder every INTERVAL_SECS, or at the times of CRON, publishes each once as {name, size, modified, body}, and moves or removes it. A file is taken once it is whole; one that cannot be published goes to the FAILED folder; a link is not followed."
     }
     fn settings(&self) -> &'static [Setting] {
         &FILE_POLL
@@ -981,15 +983,20 @@ impl Driver for FilePoll {
         Ok(format!("{said} · the folder can be written"))
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
-        let interval = ctx.config.whole("INTERVAL_SECS")?;
+        let beat = schedule::beat(ctx, 60, Missed::Once)?;
+        let soon = match beat {
+            Beat::Every(secs) => secs.min(60),
+            Beat::At(..) => 60,
+        };
         let mut poll = Poll::open(ctx)?;
-        if !poll.starts(Duration::from_secs(interval.min(60)))? {
+        if !poll.starts(Duration::from_secs(soon))? {
             return Ok(());
         }
         let Settings { path, pattern, .. } = &poll.settings;
-        eprintln!("[{}] taking {pattern:?} of {path} every {interval}s -> {}", ctx.name, poll.subject);
         let js = poll.js.clone();
-        let mut schedule = Schedule::open(ctx, &js, interval, First::AtOnce);
+        let words = beat.words();
+        let mut schedule = Schedule::open(ctx, &js, beat, First::AtOnce);
+        eprintln!("[{}] taking {pattern:?} of {path} {words} -> {}{}", ctx.name, poll.subject, schedule.ahead());
         while let Some(due) = schedule.wait() {
             if !poll.turn() {
                 break;

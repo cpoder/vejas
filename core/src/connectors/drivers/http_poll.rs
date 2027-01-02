@@ -1,11 +1,11 @@
 //! http-poll: GETs a URL every INTERVAL_SECS and publishes the body.
 
 use vejas_connector::clock::iso8601_utc;
-use vejas_connector::settings::{needed, setting, whole, Kind, Setting, YEAR_SECS};
+use vejas_connector::settings::{needed, setting, Kind, Setting};
 
 use crate::connectors::http_client::{answered_json, host_of, http_get, poll_agent, poll_starts, probe_agent, url_shown, ANSWER_MAX};
 use crate::connectors::trust;
-use crate::connectors::schedule::{publish_page, First, Schedule, Through};
+use crate::connectors::schedule::{self, publish_page, First, Missed, Schedule, Through};
 use crate::connectors::{Ctx, Driver, humanize};
 
 pub(super) struct HttpPoll;
@@ -15,7 +15,9 @@ static HTTP_POLL: &[Setting] = &[
     trust::CLIENT_KEY,
     needed("URL", "what it GETs"),
     needed("SUBJECT", "where it publishes the body"),
-    whole("INTERVAL_SECS", 1, YEAR_SECS, 60, "the seconds between two turns"),
+    schedule::interval("the seconds between two turns (60 when unset); not with CRON"),
+    schedule::CRON,
+    schedule::TIMEZONE,
     setting("HEADERS", Kind::Fields, "the headers of the request"),
     setting(
         "ENVELOPE",
@@ -29,7 +31,7 @@ impl Driver for HttpPoll {
         "source:poll"
     }
     fn about(&self) -> &'static str {
-        "GETs a URL every INTERVAL_SECS and publishes the JSON body. The schedule is kept on the bus; a redirect is not followed; an answer that is not JSON or is too large is a failure of that turn."
+        "GETs a URL every INTERVAL_SECS, or at the times of CRON, and publishes the JSON body. The schedule is kept on the bus; a redirect is not followed; an answer that is not JSON or is too large is a failure of that turn."
     }
     fn settings(&self) -> &'static [Setting] {
         HTTP_POLL
@@ -46,7 +48,7 @@ impl Driver for HttpPoll {
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let url = ctx.config.need("URL")?;
         let subject = ctx.subject(&ctx.config.need("SUBJECT")?)?;
-        let interval = ctx.config.whole("INTERVAL_SECS")?;
+        let beat = schedule::beat(ctx, 60, Missed::Once)?;
         let headers = ctx.config.fields("HEADERS");
         let envelope = ctx.config.switch("ENVELOPE");
         trust::refused_of(&ctx.config, &[&url])?;
@@ -54,9 +56,10 @@ impl Driver for HttpPoll {
         let js = ctx.jetstream()?;
         let bound = ANSWER_MAX.max(js.max_payload() as u64);
         // the host only: a credential may ride in the URL's query or path
-        eprintln!("[{}] polling {} every {interval}s -> {subject}", ctx.name, host_of(&url));
         let endpoint = url_shown(&url);
-        let mut schedule = Schedule::open(ctx, &js, interval, First::AtOnce);
+        let words = beat.words();
+        let mut schedule = Schedule::open(ctx, &js, beat, First::AtOnce);
+        eprintln!("[{}] polling {} {words} -> {subject}{}", ctx.name, host_of(&url), schedule.ahead());
         while let Some(due) = schedule.wait() {
             let answer = poll_agent(&ctx.config).and_then(|agent| http_get(&agent, &url, &headers, bound));
             match answer.as_ref().map_err(String::clone).and_then(|raw| answered_json(&url, raw)) {

@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use serde_json::{Map, Value};
 use vejas_connector::settings::{self, Setting};
 
-use super::{answer, body, driver_for, Config};
+use super::{answer, body, driver_for, schedule, Config};
 use crate::vjs::{self, is_upper_name, Engine, Program};
 
 /// Run the manifest with `engine` and read what it sets. The outer error is
@@ -105,7 +105,11 @@ fn check_of(prog: &Program, only: Option<&str>) -> Result<(), String> {
     for (name, value) in &literals {
         answer::written(driver, name, value)?;
     }
-    settings::check_written(driver, table, &set, literals, &own)?;
+    settings::check_written(driver, table, &set, literals.iter().copied(), &own)?;
+    if table.iter().any(|setting| setting.name == schedule::CRON.name) {
+        let literal = |name: &str| literals.iter().find(|(n, _)| *n == name).map(|(_, v)| *v);
+        schedule::written(&set, literal, only)?;
+    }
     match way.zip(prog.fields_of("HEADERS")) {
         Some((way, headers)) => body::refused(&way.to_ascii_lowercase(), &headers),
         None => Ok(()),
@@ -274,6 +278,33 @@ mod tests {
             assert_eq!(check_source(&file(fine)), Ok(()), "{fine}");
             assert_eq!(started(&file(fine)), Ok(()), "{fine}");
         }
+    }
+
+    #[test]
+    fn a_calendar_is_looked_at_when_the_file_is_written() {
+        let file = |driver: &str, more: &str| format!("driver \"{driver}\"\nURL = \"http://a\"\nSUBJECT = \"vx.a\"\n{more}\n");
+        let timer = |more: &str| check_source(&format!("driver \"timer\"\nSUBJECT = \"vx.a\"\n{more}\n"));
+        assert_eq!(timer("CRON = \"0 6 * * MON-FRI\"\nTIMEZONE = \"Europe/Paris\"\nMISSED = \"all\""), Ok(()));
+        assert!(timer("CRON = \"0 6 * * *\"").unwrap_err().starts_with("CRON is written without TIMEZONE"));
+        assert!(timer("CRON = \"0 6 * *\"\nTIMEZONE = \"UTC\"").unwrap_err().starts_with("CRON \"0 6 * *\": 4 fields"));
+        // what is computed is looked at when the unit starts
+        assert_eq!(timer("CRON = secret(\"WHEN\")\nTIMEZONE = \"UTC\""), Ok(()));
+        // each driver that takes turns, and no other, has the settings
+        let turns: Vec<&str> = DRIVERS.into_iter().filter(|d| table(d).iter().any(|s| s.name == "INTERVAL_SECS")).collect();
+        for driver in DRIVERS {
+            let has = |name: &str| table(driver).iter().any(|s| s.name == name);
+            assert_eq!((has("CRON"), has("TIMEZONE")), (turns.contains(&driver), turns.contains(&driver)), "{driver}");
+            assert_eq!(has("MISSED"), driver == "timer", "{driver}");
+        }
+        assert_eq!(turns.len(), 6);
+        assert_eq!(
+            check_source(&file("http-poll", "CRON = \"0 6 * * *\"\nTIMEZONE = \"UTC\"\nINTERVAL_SECS = 5")),
+            Err("CRON and INTERVAL_SECS are both written: write one of the two".into())
+        );
+        // one value that is edited, in a file that stands and in one that does not
+        let cron = |value: &str| format!("driver \"timer\"\nSUBJECT = \"vx.a\"\nCRON = \"{value}\"\nTIMEZONE = \"UTC\"\n");
+        assert!(check_edit(&cron("0 6 * * *"), &cron("0 25 * * *"), "CRON").unwrap_err().contains("25 is no hour"));
+        assert_eq!(check_edit(&cron("0 25 * * *"), &cron("0 7 * * *"), "CRON"), Ok(()));
     }
 
     fn repository() -> PathBuf {

@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 use vejas_connector::clock::iso8601_utc;
-use vejas_connector::settings::{needed, setting, text, whole, Kind, Setting, YEAR_SECS};
+use vejas_connector::settings::{needed, setting, text, whole, Kind, Setting};
 
 use crate::bus;
 use crate::connectors::trust;
@@ -13,7 +13,7 @@ use crate::connectors::http_client::{
     answered_json, host_of, http_request_within, poll_agent, poll_starts, probe_agent, join_url, link_url, next_url, path_segment, path_shown,
     refused, ANSWER_MAX,
 };
-use crate::connectors::schedule::{publish_page, First, Schedule, Through};
+use crate::connectors::schedule::{self, publish_page, First, Missed, Schedule, Through};
 use crate::connectors::{Config, Ctx, Driver, humanize};
 
 use super::client_credentials;
@@ -328,7 +328,9 @@ static OAUTH_POLL: &[Setting] = &[
     setting("NEXT_LINK_FIELD", Kind::Text { default: Some("@odata.nextLink") }, "the field that links to the next page"),
     whole("MAX_PAGES", 1, 1_000_000, 10, "the most pages of one endpoint in a turn"),
     needed("SUBJECT", "where it publishes each page"),
-    whole("INTERVAL_SECS", 1, YEAR_SECS, 300, "the seconds between two turns"),
+    schedule::interval("the seconds between two turns (300 when unset); not with CRON"),
+    schedule::CRON,
+    schedule::TIMEZONE,
 ];
 
 impl Driver for OAuthPoll {
@@ -394,17 +396,10 @@ impl Driver for OAuthPoll {
         trust::refused_of(&ctx.config, &[&token_url, &base])?;
         poll_starts(&ctx.config)?;
         let subject = ctx.subject(&ctx.config.need("SUBJECT")?)?;
-        let interval = ctx.config.whole("INTERVAL_SECS")?;
+        let beat = schedule::beat(ctx, 300, Missed::Once)?;
         let max_pages = ctx.config.whole("MAX_PAGES")?;
         let next_field = ctx.config.need("NEXT_LINK_FIELD")?;
         let js = ctx.jetstream()?;
-        eprintln!(
-            "[{}] oauth-poll {} endpoint(s) + {} expand(s) on {} every {interval}s -> {subject}",
-            ctx.name,
-            endpoints.len(),
-            expands.len(),
-            host_of(&base)
-        );
         let mut tc = TokenCache {
             config: ctx.config.clone(),
             holder: ctx.name.clone(),
@@ -422,8 +417,17 @@ impl Driver for OAuthPoll {
         // client-side $expand: list page fetched, every item enriched with its
         // detail call, ONE envelope per page — flows stay stateless
         routes.extend(expands.iter().map(|spec| Route { path: &spec.list, name: spec.name.clone(), expand: Some(spec) }));
+        let words = beat.words();
+        let mut schedule = Schedule::open(ctx, &js, beat, First::AtOnce);
+        eprintln!(
+            "[{}] oauth-poll {} endpoint(s) + {} expand(s) on {} {words} -> {subject}{}",
+            ctx.name,
+            endpoints.len(),
+            expands.len(),
+            host_of(&base),
+            schedule.ahead()
+        );
         let walk = Walk { ctx, js: &js, subject, base, next_field, max_pages };
-        let mut schedule = Schedule::open(ctx, &js, interval, First::AtOnce);
         while let Some(due) = schedule.wait() {
             // a broken token config never comes back on its own: validate it
             // once per tick, and fail the run (supervised backoff) if not

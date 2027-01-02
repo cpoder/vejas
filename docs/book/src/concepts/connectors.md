@@ -480,8 +480,11 @@ Neither asks for a signature.
 | Setting | Value | Unless set | What it does |
 |---|---|---|---|
 | `SUBJECT` | a text | needed | where it emits |
-| `INTERVAL_SECS` | a whole number, 1 to 31536000 | `60` | the seconds between two ticks |
-| `PAYLOAD` | any value |  | what a tick carries; an object gains a ts field when it has none |
+| `INTERVAL_SECS` | a whole number, 1 to 31536000 |  | the seconds between two ticks (60 when unset); not with CRON |
+| `CRON` | a text |  | the turns at the times of a calendar, five fields: minute, hour, day, month, day of the week; not with INTERVAL_SECS |
+| `TIMEZONE` | a text |  | the zone of CRON, as "Europe/Paris": needed with it |
+| `MISSED` | a text |  | what is done with turns of CRON that were missed: "last" (when unset), "all" or "none" |
+| `PAYLOAD` | any value |  | what a tick carries; an object gains a ts field when it has none, and a date field with CRON |
 
 ### `http-poll`
 
@@ -492,7 +495,9 @@ Neither asks for a signature.
 | `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
 | `URL` | a text | needed | what it GETs |
 | `SUBJECT` | a text | needed | where it publishes the body |
-| `INTERVAL_SECS` | a whole number, 1 to 31536000 | `60` | the seconds between two turns |
+| `INTERVAL_SECS` | a whole number, 1 to 31536000 |  | the seconds between two turns (60 when unset); not with CRON |
+| `CRON` | a text |  | the turns at the times of a calendar, five fields: minute, hour, day, month, day of the week; not with INTERVAL_SECS |
+| `TIMEZONE` | a text |  | the zone of CRON, as "Europe/Paris": needed with it |
 | `HEADERS` | a map of texts, numbers and booleans |  | the headers of the request |
 | `ENVELOPE` | true or false | `false` | publish {endpoint, fetched_at, body} and not the body alone: the language has no clock |
 
@@ -513,7 +518,9 @@ Neither asks for a signature.
 | `NEXT_LINK_FIELD` | a text | `@odata.nextLink` | the field that links to the next page |
 | `MAX_PAGES` | a whole number, 1 to 1000000 | `10` | the most pages of one endpoint in a turn |
 | `SUBJECT` | a text | needed | where it publishes each page |
-| `INTERVAL_SECS` | a whole number, 1 to 31536000 | `300` | the seconds between two turns |
+| `INTERVAL_SECS` | a whole number, 1 to 31536000 |  | the seconds between two turns (300 when unset); not with CRON |
+| `CRON` | a text |  | the turns at the times of a calendar, five fields: minute, hour, day, month, day of the week; not with INTERVAL_SECS |
+| `TIMEZONE` | a text |  | the zone of CRON, as "Europe/Paris": needed with it |
 
 ### `slack-out`
 
@@ -558,7 +565,9 @@ Neither asks for a signature.
 |---|---|---|---|
 | `CMD` | a text | needed | the command, one JSON object a line on its standard output |
 | `SUBJECT` | a text | needed | where each line is published |
-| `INTERVAL_SECS` | a whole number, 1 to 31536000 | `10` | the seconds between two runs |
+| `INTERVAL_SECS` | a whole number, 1 to 31536000 |  | the seconds between two runs (10 when unset); not with CRON |
+| `CRON` | a text |  | the turns at the times of a calendar, five fields: minute, hour, day, month, day of the week; not with INTERVAL_SECS |
+| `TIMEZONE` | a text |  | the zone of CRON, as "Europe/Paris": needed with it |
 | `TIMEOUT_SECS` | a whole number, 1 to 31536000 | `3600` | a run that has not ended by then is killed, its whole group |
 | `ENV` | a map of texts, numbers and booleans |  | handed to CMD's environment, never to its arguments |
 
@@ -767,7 +776,9 @@ Neither asks for a signature.
 | `TLS` | true or false | `true` | false: everything goes in clear, for a server on this machine or a private network |
 | `SQL` | a text | needed | the statement that takes rows and gives them: delete ... returning, or update ... returning of those that a mark says are to be sent |
 | `SUBJECT` | a text | needed | where each row is published |
-| `INTERVAL_SECS` | a whole number, 1 to 31536000 | `60` | the seconds between two turns; a turn takes until nothing is left |
+| `INTERVAL_SECS` | a whole number, 1 to 31536000 |  | the seconds between two turns; a turn takes until nothing is left (60 when unset); not with CRON |
+| `CRON` | a text |  | the turns at the times of a calendar, five fields: minute, hour, day, month, day of the week; not with INTERVAL_SECS |
+| `TIMEZONE` | a text |  | the zone of CRON, as "Europe/Paris": needed with it |
 | `KEY_FIELD` | a text |  | a column that gives the key of the messages |
 | `TIME_FIELD` | a text |  | a column that gives their time |
 | `ROWS_MAX` | a whole number, 1 to 10000 | `1000` | the most rows that one take may give |
@@ -785,7 +796,9 @@ Neither asks for a signature.
 | `BODY` | text, json or base64 | needed | what `body` holds of the file: its text, its JSON document, or the base64 of its bytes |
 | `CHARSET` | a text |  | the encoding of the file with BODY = "text", as decode() and encode() name it; utf-8 when unset |
 | `PATTERN` | a text | `*` | the names it takes, with `*` and `?`; a name that begins with a dot only by a pattern that does |
-| `INTERVAL_SECS` | a whole number, 1 to 31536000 | `60` | the seconds between two turns |
+| `INTERVAL_SECS` | a whole number, 1 to 31536000 |  | the seconds between two turns (60 when unset); not with CRON |
+| `CRON` | a text |  | the turns at the times of a calendar, five fields: minute, hour, day, month, day of the week; not with INTERVAL_SECS |
+| `TIMEZONE` | a text |  | the zone of CRON, as "Europe/Paris": needed with it |
 | `SETTLE_SECS` | a whole number, 0 to 31536000 |  | a file is taken once its size and its time have not changed for that long (10 when unset); 0: files come whole; not with READY |
 | `READY` | a text |  | the name of the file that says one is whole, as "{name}.done": no wait then, and it is removed with its file |
 | `AFTER` | a text | needed | what becomes of a file once published: "done", or the name of another folder inside this one, it is moved there; "delete" |
@@ -816,4 +829,3 @@ Neither asks for a signature.
 | `ATTEMPTS` | a whole number, 1 to 1000000 | `3` | the tries in hand, the first one included, before the unit says that it holds |
 | `DELAY_MS` | a whole number, 1 to 86400000 | `1000` | the wait between two tries in hand, and before the first probe |
 | `PROBE_MAX_MS` | a whole number, 1 to 86400000 | `60000` | the longest wait between two probes (an hour at most is waited) |
-
