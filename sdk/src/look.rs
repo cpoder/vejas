@@ -120,6 +120,17 @@ pub(super) async fn dial(configured: &[ServerAddr], servers: Vec<ServerAddr>) ->
     options(configured).max_reconnects(servers.len()).connect(servers).await.map_err(|e| e.to_string())
 }
 
+/// The addresses that a greeting names, under the scheme of the URL, whose
+/// servers `configured` are: `tls://` stays asked for.
+pub(super) fn named(configured: &[ServerAddr], urls: &[String]) -> Vec<ServerAddr> {
+    // what a greeting names is no address of a WebSocket
+    if configured.iter().any(ServerAddr::is_websocket) {
+        return Vec::new();
+    }
+    let Some(scheme) = configured.first().map(ServerAddr::scheme) else { return Vec::new() };
+    urls.iter().filter_map(|at| format!("{scheme}://{at}").parse().ok()).collect()
+}
+
 /// With the shared connection up: add the servers that a greeting names and
 /// that are not known, to its list, to those of the connections apart and to
 /// what a new connection is opened with. Whether there was one. A server that
@@ -127,18 +138,11 @@ pub(super) async fn dial(configured: &[ServerAddr], servers: Vec<ServerAddr>) ->
 /// nothing of the shared one.
 async fn look(url: &str, link: &Link) -> bool {
     let Ok(configured) = written(url) else { return false };
-    // what a greeting names is no address of a WebSocket
-    if configured.iter().any(ServerAddr::is_websocket) {
-        return false;
-    }
-    let Some(first) = configured.first() else { return false };
     let Ok(known) = servers_of(url) else { return false };
     let Ok(client) = dial(&configured, known.clone()).await else { return false };
     let named = client.server_info().connect_urls;
     drop(client);
-    // under the scheme of the URL: `tls://` stays asked for
-    let scheme = first.scheme();
-    let named: Vec<ServerAddr> = named.iter().filter_map(|at| format!("{scheme}://{at}").parse().ok()).collect();
+    let named = self::named(&configured, &named);
     if named.is_empty() {
         return false;
     }

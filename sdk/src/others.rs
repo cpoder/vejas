@@ -83,7 +83,9 @@ async fn until_good(client: &Client, subject: &str, body: &Bytes) -> async_nats:
 /// that are missing are opened, all at once. A server that does not take one is
 /// left out for [`AGAIN_AFTER`].
 async fn connections(link: &Link) -> Vec<Client> {
-    let (Ok(configured), Ok(known)) = (written(&link.url), servers_of(&link.url)) else { return Vec::new() };
+    let (Ok(configured), Ok(mut known)) = (written(&link.url), servers_of(&link.url)) else { return Vec::new() };
+    // those that the link's own greeting names: no look may have been due yet
+    known.extend(look::named(&configured, &link.client.server_info().connect_urls));
     let kept = kept_for(&link.url);
     let mut servers = kept.lock().await;
     for address in known {
