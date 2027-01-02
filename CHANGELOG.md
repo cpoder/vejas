@@ -417,6 +417,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   give the way to it, as in `paging.next` or `_links.next.href`. A field that
   holds something else than a link is a failure of the endpoint, and the
   connector test says whether the first page names a next one.
+- **An endpoint of `oauth-poll` ends at a page that its turn has read.** A next
+  link that names such a page is not followed, and the unit says so.
 - `kafka-in` says where it starts at a first start on a topic, and `mqtt-in`
   says when the broker has no session for it.
 - A run of a rule whose alerts the bus did not confirm counts in

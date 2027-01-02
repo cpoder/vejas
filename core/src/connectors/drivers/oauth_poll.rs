@@ -200,9 +200,9 @@ struct InHand {
 #[derive(Clone)]
 enum Stand {
     Unbegun,
-    /// The page at `url` could not be read, `pages` having been before it;
-    /// `left` is why something of those was left out.
-    Unread { url: String, pages: u64, left: Option<String> },
+    /// The page at `url` could not be read; `read` are the addresses of those
+    /// before it, and `left` is why something of them was left out.
+    Unread { url: String, read: HashSet<String>, left: Option<String> },
     /// No try of this turn reads it again.
     Through,
 }
@@ -234,11 +234,11 @@ impl Walk<'_> {
     /// of it leaves out is a trouble of the unit until a turn of it leaves
     /// nothing out. None when the unit is to stop before the route is done.
     fn route(&self, tc: &mut TokenCache, route: &Route, from: &Stand) -> Option<Stand> {
-        let (url, pages, mut left) = match from {
-            Stand::Unread { url, pages, left } => (url.clone(), *pages, left.clone()),
-            _ => (join_url(&self.base, route.path), 0, None),
+        let (url, read, mut left) = match from {
+            Stand::Unread { url, read, left } => (url.clone(), read.clone(), left.clone()),
+            _ => (join_url(&self.base, route.path), HashSet::new(), None),
         };
-        let stand = self.pages(tc, route, url, pages, &mut left)?;
+        let stand = self.pages(tc, route, url, read, &mut left)?;
         // two routes may have one name: paths that differ in their query
         let key = format!("route {} {}", route.name, route.path);
         self.ctx.host.trouble(&self.ctx.name, &key, left.as_deref());
@@ -246,23 +246,30 @@ impl Walk<'_> {
     }
 
     /// [`Walk::route`], `left` being given why something was left out.
-    fn pages(&self, tc: &mut TokenCache, route: &Route, mut url: String, mut pages: u64, left: &mut Option<String>) -> Option<Stand> {
+    fn pages(
+        &self,
+        tc: &mut TokenCache,
+        route: &Route,
+        mut url: String,
+        mut read: HashSet<String>,
+        left: &mut Option<String>,
+    ) -> Option<Stand> {
         let skipped = if route.expand.is_some() { "expand skipped this tick" } else { "endpoint skipped this tick" };
         loop {
             if !self.ctx.alive() {
                 return None;
             }
-            let read = match authed_get(tc, &url, route.path, false) {
+            let answer = match authed_get(tc, &url, route.path, false) {
                 Ok((code, body)) if (200..300).contains(&code) => answered_json(&url, &body).map(|(_, page)| page),
                 Ok((code, body)) => Err(refused(code, &url, &body, 200, &[])),
                 Err(e) => Err(e),
             };
-            let mut page = match read {
+            let mut page = match answer {
                 Ok(page) => page,
                 Err(e) => {
                     let before = left.clone();
                     self.leave(left, format!("{}: {e} — {skipped}", route.name));
-                    return Some(Stand::Unread { url, pages, left: before });
+                    return Some(Stand::Unread { url, read, left: before });
                 }
             };
             if let Some(spec) = route.expand {
@@ -289,9 +296,16 @@ impl Walk<'_> {
                 Through::Refused(why) => *left = Some(why),
                 Through::Stopped(_) => return None,
             }
-            pages += 1;
+            read.insert(url.clone());
             match next {
-                Ok(Some(_)) if pages >= self.max_pages => {
+                // a next link that leads back would be followed to MAX_PAGES
+                Ok(Some(next)) if read.contains(&next) => {
+                    let page = read.len();
+                    let why = format!("page {page} names as its next one a page that this turn has read, which is not read again");
+                    self.leave(left, format!("{}: {why}", route.name));
+                    return Some(Stand::Through);
+                }
+                Ok(Some(_)) if read.len() as u64 >= self.max_pages => {
                     self.leave(left, format!("{}: MAX_PAGES ({}) reached, a next page is not read", route.name, self.max_pages));
                     return Some(Stand::Through);
                 }
@@ -635,7 +649,11 @@ mod tests {
         let js = ctx.jetstream().unwrap();
         let walk = Walk { ctx: &ctx, js: &js, subject: "vx.in".into(), base: base.into(), next_field: next_field.into(), max_pages: 10 };
         let before = server.js.stream_state("VEJAS").unwrap().messages;
-        walk.turn(&mut cache("test:oauth-one-turn", base), routes, &mut InHand::default(), 100).unwrap();
+        let (mut tc, mut hand) = (cache("test:oauth-one-turn", base), InHand::default());
+        // the turn, and again for what a first try could not read
+        if !walk.turn(&mut tc, routes, &mut hand, 100).unwrap() {
+            walk.turn(&mut tc, routes, &mut hand, 100).unwrap();
+        }
         (server.js.stream_state("VEJAS").unwrap().messages - before, hops.errors())
     }
 
@@ -676,6 +694,36 @@ mod tests {
             errors,
             ["/orders: the next page is {\"href\":\"/p3\"} in \"paging.next\", and a link is a text: name the field inside it, as in paging.next.href — endpoint skipped this tick"]
         );
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_route_ends_at_a_page_that_the_turn_has_read() {
+        let server = Server::start();
+        let tries = AtomicU32::new(0);
+        let (base, asked) = served(move |path, here| {
+            let next = |page: &str| Some((200, format!(r#"{{"next":"{here}{page}"}}"#)));
+            match path {
+                // the page before the one that a second try reads is kept too
+                "/x" => next("/y"),
+                "/y" if tries.fetch_add(1, Ordering::SeqCst) == 0 => Some((500, "{}".to_string())),
+                "/y" => next("/x"),
+                "/self" => next("/self"),
+                "/a" => next("/b"),
+                "/b" => next("/a"),
+                _ => None,
+            }
+        });
+        let said = |path: &str, page: u32| {
+            format!("{path}: page {page} names as its next one a page that this turn has read, which is not read again")
+        };
+        let (published, errors) = one_turn(&server, &base, "next", &[route("/self"), route("/a")]);
+        assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), ["/self", "/a", "/b"]);
+        assert_eq!(published, 3);
+        assert_eq!(errors, [said("/self", 1), said("/a", 2)]);
+        let (published, errors) = one_turn(&server, &base, "next", &[route("/x")]);
+        assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), ["/x", "/y", "/y"]);
+        assert_eq!((published, errors.last()), (2, Some(&said("/x", 2))));
     }
 
     #[test]
