@@ -74,6 +74,8 @@ limits of ADR-0055. There is no cursor.**
   too.
 - A row without the whole key of its table can have a former state come after
   its last one.
+- A statement that makes several rows of one key (the items of an array) can,
+  after such a take, give one of them twice, or a former one last.
 - The rows that have former ids leave before the others of their take, and each
   round of them waits for the answer of the bus.
 - Without the key of its table, a row that is changed and changed back after a

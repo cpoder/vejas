@@ -210,6 +210,8 @@ A row can come twice, under two ids, in these cases:
 - `SQL` was changed while rows of a take that was undone were still to come;
 - a row was changed after a take that was undone, and the next take is undone
   too;
+- `SQL` makes several rows of one key, as of the items of an array, after a take
+  that was undone, and a former one of them can then also come last;
 - more than 10,000 rows of such takes are still to come, or have changed since.
   The log says it, and a former state of such a row may then come last.
 
