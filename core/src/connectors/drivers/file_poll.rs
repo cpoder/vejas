@@ -959,6 +959,17 @@ impl<'a> Poll<'a> {
     }
 }
 
+/// The line about the files that a turn of a calendar leaves: three names at
+/// most. `ahead` is `, next ...`.
+fn left_to_the_next(names: &[String], ahead: &str) -> String {
+    let (files, wait) = if names.len() == 1 { ("file", "is not whole and waits") } else { ("files", "are not whole and wait") };
+    let more = match names.len() {
+        0..=3 => String::new(),
+        n => format!(" and {} more", n - 3),
+    };
+    format!("{} {files} {wait} for the next turn{ahead}: {}{more}", names.len(), names[..names.len().min(3)].join(", "))
+}
+
 impl Driver for FilePoll {
     fn kind(&self) -> &'static str {
         "source:poll"
@@ -995,6 +1006,7 @@ impl Driver for FilePoll {
         let Settings { path, pattern, .. } = &poll.settings;
         let js = poll.js.clone();
         let words = beat.words();
+        let at_times = matches!(beat, Beat::At(..));
         let mut schedule = Schedule::open(ctx, &js, beat, First::AtOnce);
         eprintln!("[{}] taking {pattern:?} of {path} {words} -> {}{}", ctx.name, poll.subject, schedule.ahead());
         while let Some(due) = schedule.wait() {
@@ -1002,6 +1014,11 @@ impl Driver for FilePoll {
                 break;
             }
             schedule.done(due);
+            // a file that is not whole at a turn of a calendar may wait until tomorrow
+            if at_times && !poll.waiting.is_empty() {
+                let names: Vec<String> = poll.waiting.iter().map(|(name, _)| format!("{name:?}")).collect();
+                eprintln!("[{}] {}", ctx.name, left_to_the_next(&names, &schedule.ahead()));
+            }
         }
         Ok(())
     }
@@ -1018,6 +1035,16 @@ pub(super) mod tests {
     use vejas_connector::{Host, HopEvent};
 
     use super::*;
+
+    #[test]
+    fn what_a_turn_of_a_calendar_leaves_is_named_three_at_most() {
+        let names: Vec<String> = ["a", "b", "c", "d", "e"].iter().map(|n| format!("{n:?}")).collect();
+        assert_eq!(
+            left_to_the_next(&names[..1], ", next 2027-01-04 06:00 +01:00"),
+            "1 file is not whole and waits for the next turn, next 2027-01-04 06:00 +01:00: \"a\""
+        );
+        assert_eq!(left_to_the_next(&names, ""), "5 files are not whole and wait for the next turn: \"a\", \"b\", \"c\" and 2 more");
+    }
     use crate::connectors::folder::tests::{changed, on_each_kind, runs, Kind, Meddled, Temp, OTHER_OVER, RIGHTS, SAME_OVER};
     use crate::flows::hold::tests::{nats_server, nats_server_at};
 
