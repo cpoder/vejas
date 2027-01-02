@@ -436,6 +436,9 @@ route writes are in [its description](expose-an-api.md).
 
 An error of a run also begins with the line of the flow, such as `line 7: `. The
 line that `read_xml` and `read_csv` name is the line of the text that they read.
+An error quotes a value only where it reads as an amount or a date, and not
+always then. Otherwise it says its length, as
+`a text of 3 characters is not a number`.
 
 For an XML there is no XSD, no XPath and no XSLT. The order between elements of
 different names is not kept: each name has its key in the model.

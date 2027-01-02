@@ -32,6 +32,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   minutes to be taken is said, with the reason. See the guide "Files in a
   folder". A text larger than a message of the bus is published in parts
   with `SPLIT`, in order, each a run of its records with the header before them.
+  `file-out` refuses a part of such a file, and writes a file in one part. A
+  change of rights or of times alone does not end a take in parts.
 - **Files on an SFTP server**: `URL = "sftp://files.example.com/in"` in
   `file-poll` and `file-out`, with a password or a key, and always with the key
   of the server, which the connector test shows. It goes through the system's
@@ -43,6 +45,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   that were missed. A poll's turn that fails is taken again within the hour.
   `GET /topology` and the panel say the next turn. See the guide "Work at given
   times".
+  A turn of `oauth-poll` that is taken again reads only the pages that could not
+  be read.
 - **A PostgreSQL database from a flow** (ADR-0055). A service that declares
   `driver "sql-rpc"` runs the statements written in it, in one transaction, and
   a flow calls it with `invoke`: each `{name}` is bound as a value, and
@@ -249,6 +253,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Changed
 
+- **The check refuses what a start refuses.** `vejas-runtime check`, the panel and
+  the tools refuse what a connector refuses from its settings alone, as `READY`
+  beside `SETTLE_SECS`, or a `CA` with `TLS = false`, where the file writes the
+  values out. A value that is computed, or a secret, is left to the start.
 - **A constant named `EVENT` is the shape of what a flow takes**: a file that
   gives that name another use does not load. Give the constant another name
   ([upgrading](https://vejas.dev/docs/guides/upgrading.html)).

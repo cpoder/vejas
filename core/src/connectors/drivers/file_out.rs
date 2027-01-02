@@ -1,5 +1,6 @@
 //! file-out: writes one file for each message of a subject.
 
+use crate::connectors::manifest::Rule;
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::io;
@@ -127,6 +128,8 @@ fn let_go(folder: &dyn Folder, idle: Duration, messages: Receiver<()>) {
         }
     }
 }
+
+pub(super) const RULES: &[Rule] = &[Rule { reads: &["BODY", "CHARSET"], of: |config| Way::of(config).map(drop) }];
 
 struct Out {
     folder: Box<dyn Folder>,
@@ -344,6 +347,28 @@ mod tests {
         match result {
             Err(Failed::Lasting(why)) => why,
             other => panic!("a dead letter was expected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_part_of_a_file_that_was_cut_is_no_file() {
+        let folder = Temp::new();
+        let out = out(&folder, json!({}));
+        for (part, last) in [(1, false), (2, false), (2, true), (7, true)] {
+            let message = json!({"name": "orders.csv", "size": 9, "part": part, "last": last, "body": "x"}).to_string();
+            let why = out.file_of(message.as_bytes()).unwrap_err();
+            assert_eq!(
+                why,
+                format!("this is part {part} of a file that SPLIT cut, and a file with this name would hold that part alone: a flow that writes each part emits {{name, body}} with a name of its own"),
+            );
+        }
+        // a file in one part is the whole file; a message of another making may
+        // have fields of these names
+        for more in [json!({"part": 1, "last": true}), json!({"part": 2}), json!({"last": false}), json!({"part": "A-7", "last": false}), json!({"part": 2, "last": "no"})] {
+            let mut message = more.as_object().unwrap().clone();
+            message.extend([("name".to_string(), json!("a")), ("body".to_string(), json!("x"))]);
+            let message = Value::Object(message).to_string();
+            assert_eq!(out.file_of(message.as_bytes()).unwrap(), ("a".to_string(), b"x".to_vec()), "{message}");
         }
     }
 

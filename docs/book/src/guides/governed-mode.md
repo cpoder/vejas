@@ -256,7 +256,8 @@ in governed mode or not. **An approved action does what its card lists, once,
 and nothing else.**
 
 **Who approves.** A person with the approval token, in the panel's **To
-review** page or with `POST /proposals/{id}/approve|reject`, naming the card
+review** page or with `POST /proposals/{id}/approve|reject`, with the token in
+the header `X-Approval-Token`, naming the card
 they read: `{"diff_sha256": "<hex>"}`, the SHA-256 the queue gives in
 `change.sha256`. An agent's credential cannot approve.
 

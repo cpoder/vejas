@@ -213,6 +213,10 @@ const OTHER: &str = "other-server://";
 const COPIES: &str = "copying-server://";
 
 /// The folder of a test's URL.
+pub(in crate::connectors) fn is_one(url: &str) -> bool {
+    [OPENSSH, OTHER, COPIES].iter().any(|scheme| url.starts_with(scheme))
+}
+
 pub(in crate::connectors) fn folder(url: &str, running: &Arc<AtomicBool>) -> Option<Sftp> {
     let (server, opens): (&str, Box<Opens>) = if url.starts_with(OPENSSH) {
         (OPENSSH, Box::new(|| Ok((Program::start(&mut openssh())?, Box::new(())))))

@@ -1,6 +1,7 @@
 //! http-in: the webhook source. POST /ingest/<suffix> publishes the body on
 //! vx.<suffix>, signed or not (ADR-0037).
 
+use crate::connectors::manifest::Rule;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
@@ -40,6 +41,11 @@ static HTTP_IN: LazyLock<Vec<Setting>> = LazyLock::new(|| {
     ];
     joined(&[&own, SIGNATURE])
 });
+
+pub(super) const RULES: &[Rule] = &[Rule {
+    reads: &["SIGNATURE", "SIGNING_SECRET", "SIGNATURE_HEADER", "SIGNATURE_ENCODING", "SIGNATURE_PREFIX", "SIGNATURE_TOLERANCE_SECS"],
+    of: |config| crate::signature::Verifier::from_config(config).map(drop),
+}];
 
 impl Driver for HttpIn {
     fn kind(&self) -> &'static str {
