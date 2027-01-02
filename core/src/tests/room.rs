@@ -11,7 +11,7 @@ fn said(looks: &mut Looks, parts: &[u64]) -> Vec<Option<Event>> {
 
 #[test]
 fn a_stream_that_fills_is_said_once_until_it_went_under_70() {
-    let mut looks = Looks { filling: false, full: false };
+    let mut looks = Looks { filling: false, full: false, last: None };
     assert_eq!(said(&mut looks, &[75, 80, 85, 79, 81]), [None, Some(Event::Filling), None, None, None]);
     assert_eq!(said(&mut looks, &[89, 90, 85, 99]), [None, Some(Event::Full), None, None]);
     assert_eq!(said(&mut looks, &[79, 90]), [None, Some(Event::Full)]);
@@ -45,8 +45,33 @@ fn sources_wait_from_nine_tenths_of_the_nearer_limit_on() {
 }
 
 #[test]
+fn a_stream_that_fills_is_looked_at_in_half_the_time_that_it_has_left() {
+    let secs = |s: u64| Some(Duration::from_secs(s));
+    let five = Duration::from_secs(5);
+    assert_eq!(pause(0.4, 0.5, five), secs(10), "40 % left at 10 % in 5 s");
+    assert_eq!(pause(0.79, 0.89, five), secs(1), "a second at least");
+    assert_eq!(pause(0.87, 0.88, Duration::from_secs(600)), Some(STREAM_LOOK_AGAIN), "near");
+    assert_eq!(pause(0.95, 0.92, five), Some(STREAM_LOOK_AGAIN), "near, and shrinking");
+    assert_eq!(pause(0.6, 0.5, five), None, "it shrinks");
+    assert_eq!(pause(0.5, 0.5, five), None, "it does not grow");
+    assert_eq!(pause(0.199, 0.2, Duration::from_secs(30)), Some(STREAM_LOOK_EVERY), "half a minute at most");
+    // from one look to the next, each with its own limit, in fractions of it
+    let mut looks = Looks { filling: false, full: false, last: None };
+    let at = Instant::now();
+    let mut pace = |bytes: u64, max: u64, secs: u64| {
+        looks.pace(Part::of(&fill(bytes, Some(max), true)), at + Duration::from_secs(secs))
+    };
+    assert_eq!(pace(400, 1_000, 0), None, "the first look");
+    assert_eq!(pace(1_000, 2_000, 5), secs(10), "half of the limit of this look");
+    assert_eq!(pace(1_000, 4_000, 10), None, "a limit raised: less of it is held");
+    // 30 GB that gain 150 MB, half a percent, in 5 s
+    assert_eq!(pace(23_850_000_000, 30_000_000_000, 15), secs(1), "a limit lowered: 55 % more of it in 5 s");
+    assert_eq!(pace(24_000_000_000, 30_000_000_000, 20), secs(30), "0.5 % in 5 s, 10 % left: half of 100 s");
+}
+
+#[test]
 fn a_stream_that_is_never_full_is_not_said() {
-    let mut looks = Looks { filling: false, full: false };
+    let mut looks = Looks { filling: false, full: false, last: None };
     assert_eq!(looks.look(&fill(999, Some(1_000), false)), None, "it drops its oldest");
     assert_eq!(looks.look(&fill(999, None, true)), None, "no limit");
     assert_eq!(looks.look(&fill(999, Some(1_000), true)), Some(Event::Full));
@@ -82,7 +107,7 @@ fn the_looks_at_a_real_stream_say_what_it_passes() {
     let server = crate::flows::hold::tests::Server::start();
     let js = server.js.clone();
     js.put_stream_limits(&bus::StreamConfig::bus("T", "vx").holding(2_000_000), false, true).unwrap();
-    let mut looks = Looks { filling: false, full: false };
+    let mut looks = Looks { filling: false, full: false, last: None };
     // each message of 10 kB is about half a hundredth of the limit
     let mut to = |percent: u64| {
         let fill = |js: &bus::JetStream| js.stream_fill("T").unwrap().unwrap();

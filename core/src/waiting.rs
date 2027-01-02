@@ -12,7 +12,7 @@ use vejas_connector::durable::is_of_subject;
 use vejas_connector::environment;
 use vejas_connector::names;
 
-const LOOK_EVERY: Duration = Duration::from_secs(30);
+pub(crate) const STREAM_LOOK_EVERY: Duration = Duration::from_secs(30);
 /// How often at most a unit's loss is said while it goes on.
 const SAY_EVERY: Duration = Duration::from_secs(600);
 /// How long no look sees a loss before it is over.
@@ -104,7 +104,7 @@ struct Unfed {
 const ASK_AGAIN_AFTER: Duration = Duration::from_secs(300);
 /// The time to the next look while a consumer may be starved, or has just been
 /// found so.
-const LOOK_AGAIN: Duration = Duration::from_secs(5);
+pub(crate) const STREAM_LOOK_AGAIN: Duration = Duration::from_secs(5);
 /// For how long after it was asked for a leader the looks stay that close.
 const CLOSE_LOOKS: Duration = Duration::from_secs(60);
 
@@ -299,7 +299,7 @@ impl Looks {
         ToAsk { before: self.last_seq, starved: starved.collect(), nothing_to: self.nothing_to.clone() }
     }
 
-    /// Whether the next look comes [`LOOK_AGAIN`] after this one.
+    /// Whether the next look comes [`STREAM_LOOK_AGAIN`] after this one.
     fn looks_closely(&self, at: Instant) -> bool {
         self.unfed.values().any(|unfed| {
             !unfed.starved || unfed.asked.is_none_or(|asked| at.saturating_duration_since(asked) < CLOSE_LOOKS)
@@ -768,12 +768,12 @@ fn reach(js: &bus::JetStream, stream: &str, state: &bus::StreamState, pause: Dur
 }
 
 /// The time between two looks: a tenth of what the stream keeps when that is
-/// less than [`LOOK_EVERY`], one second at least. It keeps the age limit, and,
+/// less than [`STREAM_LOOK_EVERY`], one second at least. It keeps the age limit, and,
 /// with a limit in messages or bytes, what came since its first message was
 /// stored, `held`.
 fn every(max_age: Duration, held: Option<Duration>) -> Duration {
     let kept = Some(max_age).filter(|age| !age.is_zero()).into_iter().chain(held).min();
-    kept.map_or(LOOK_EVERY, |kept| (kept / 10).clamp(Duration::from_secs(1), LOOK_EVERY))
+    kept.map_or(STREAM_LOOK_EVERY, |kept| (kept / 10).clamp(Duration::from_secs(1), STREAM_LOOK_EVERY))
 }
 
 /// Whether a tenth of what the stream holds came since the last look: with a
@@ -804,7 +804,7 @@ impl Watch {
         // a bus that does not answer leaves what was seen last
         let Some(js) = &self.js else { return };
         let Ok(Some(fill)) = js.stream_fill(stream) else { return };
-        let near_full = room::look(js, stream, &fill);
+        let next_for_room = room::look(js, stream, &fill);
         let state = fill.state;
         let now = i64::try_from(vejas_connector::span::now_nanos()).unwrap_or(i64::MAX);
         // a stream that refuses at its limit in messages or bytes lets go of
@@ -817,8 +817,8 @@ impl Watch {
             reach(js, stream, &state, planned);
         }
         self.pause = every(state.max_age, held.map(|first| Duration::from_nanos(now.saturating_sub(first).max(0) as u64)));
-        if near_full {
-            self.pause = self.pause.min(LOOK_AGAIN);
+        if let Some(next) = next_for_room {
+            self.pause = self.pause.min(next);
         }
         self.looked = None;
         copies::note_while(limited);
@@ -856,7 +856,7 @@ impl Watch {
             health::trouble(&unfed.unit, &starved_key(consumer), Some(&text));
         }
         if looks.looks_closely(Instant::now()) {
-            self.pause = self.pause.min(LOOK_AGAIN);
+            self.pause = self.pause.min(STREAM_LOOK_AGAIN);
         }
         drop(seen);
         for event in events {
@@ -881,7 +881,7 @@ impl Watch {
     }
 }
 
-/// The thread: a look at once, then every [`every`] ([`LOOK_EVERY`] with no
+/// The thread: a look at once, then every [`every`] ([`STREAM_LOOK_EVERY`] with no
 /// limit), and, with a limit in
 /// messages or bytes, after a [`burst`]. A last one as the runtime stops.
 pub(crate) fn watch_what_waits(registry: &Registry) {

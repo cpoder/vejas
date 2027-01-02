@@ -249,7 +249,8 @@ fn from_nine_tenths_of_its_limit_the_stream_is_for_what_flows_send() {
     }
     let (status, _) = posted(&kit.js, "/ingest/in.a", "{}");
     assert_eq!(status, 202, "nothing holds it before a look");
-    assert!(look(), "the next look comes soon");
+    let soon = || look().is_some_and(|next| next <= crate::waiting::STREAM_LOOK_AGAIN);
+    assert!(soon(), "the next look comes soon");
     let (status, said) = posted(&kit.js, "/ingest/in.a", "{}");
     assert_eq!(status, 503, "{said}");
     assert!(said["error"].as_str().unwrap().contains("the stream VEJAS is full for sources: what is left of it is for what flows send"), "{said}");
@@ -282,16 +283,16 @@ fn from_nine_tenths_of_its_limit_the_stream_is_for_what_flows_send() {
         kit.js.delete_message("VEJAS", pads.pop().unwrap(), bus::Erase::AsItIs).unwrap();
     }
     assert_eq!(posted(&kit.js, "/ingest/in.a", "{}").0, 503, "the look has not come");
-    assert!(look());
+    assert!(soon(), "85 % or more is held");
     assert_eq!(posted(&kit.js, "/ingest/in.a", "{}").0, 202);
     // closed again, and the limit goes
     while fill().bytes < 920_000 {
         kit.js.publish("vx.s.pad", vec![b'x'; 10_000]).unwrap();
     }
-    assert!(look());
+    assert!(soon());
     assert_eq!(posted(&kit.js, "/ingest/in.a", "{}").0, 503);
     limited(&kit, -1);
-    assert!(!look());
+    assert_eq!(look(), None);
     assert_eq!(posted(&kit.js, "/ingest/in.a", "{}").0, 202);
 }
 

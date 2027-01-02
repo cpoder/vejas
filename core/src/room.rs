@@ -7,6 +7,7 @@
 //! its limit: that one is never full.
 
 use super::*;
+use crate::waiting::{STREAM_LOOK_AGAIN, STREAM_LOOK_EVERY};
 use vejas_connector::names;
 
 /// A stream is filling from this share of its limit on, and is said to be
@@ -18,10 +19,12 @@ const FULL: u64 = 90;
 /// From this share on the next look comes soon, so that sources neither pass
 /// [`FULL`] by much nor wait long once the stream went under it.
 const NEAR: u64 = 85;
+/// The shortest time to the next look that a stream which fills asks for.
+const SOONEST: Duration = Duration::from_secs(1);
 
 /// What the last look saw.
 static SEEN: Mutex<Option<bus::Fill>> = Mutex::new(None);
-static LOOKS: Mutex<Looks> = Mutex::new(Looks { filling: false, full: false });
+static LOOKS: Mutex<Looks> = Mutex::new(Looks { filling: false, full: false, last: None });
 
 /// A size as a person reads it, in powers of ten.
 pub(crate) fn size(bytes: u64) -> String {
@@ -35,10 +38,13 @@ pub(crate) fn size(bytes: u64) -> String {
     }
 }
 
-/// What was said, so that each thing is said once.
+/// What was said, so that each thing is said once, and what gives the pace at
+/// which the stream fills.
 struct Looks {
     filling: bool,
     full: bool,
+    /// When the last look was, and what part of its limit the stream held then.
+    last: Option<(Instant, f64)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -51,6 +57,9 @@ enum Event {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Part {
     percent: u64,
+    /// The same share as a fraction of the limit, for the pace: a large stream
+    /// grows by less than one percent between two looks.
+    held: f64,
     /// The nearer limit is the one in messages.
     in_messages: bool,
 }
@@ -58,10 +67,12 @@ struct Part {
 impl Part {
     fn of(fill: &bus::Fill) -> Part {
         let of = |held: u64, max: Option<u64>| {
-            max.filter(|&max| max > 0 && fill.refuses_new).map_or(0, |max| held.saturating_mul(100) / max)
+            let max = max.filter(|&max| max > 0 && fill.refuses_new);
+            max.map_or((0, 0.0), |max| (held.saturating_mul(100) / max, held as f64 / max as f64))
         };
         let (bytes, messages) = (of(fill.bytes, fill.max_bytes), of(fill.state.messages, fill.max_msgs));
-        Part { percent: bytes.max(messages), in_messages: messages > bytes }
+        let (percent, held) = if messages.1 > bytes.1 { messages } else { bytes };
+        Part { percent, held, in_messages: messages.1 > bytes.1 }
     }
 
     /// Sources wait.
@@ -75,7 +86,27 @@ impl Part {
     }
 }
 
+/// The time to the next look that a stream asks for, which held the fraction
+/// `before` of its limit one look ago, `between` that long, and holds `held`
+/// now. One that fills is looked at again in half the time that it needs to
+/// reach [`FULL`] at that pace, [`SOONEST`] at least and [`STREAM_LOOK_EVERY`] at
+/// most; from [`NEAR`] on, [`STREAM_LOOK_AGAIN`] at most. None: it asks for nothing.
+fn pause(before: f64, held: f64, between: Duration) -> Option<Duration> {
+    let (full, near) = (FULL as f64 / 100.0, NEAR as f64 / 100.0);
+    let paced = (held > before && held < full).then(|| {
+        let half = between.as_secs_f64() * (full - held) / (held - before) / 2.0;
+        Duration::from_secs_f64(half.max(SOONEST.as_secs_f64()).min(STREAM_LOOK_EVERY.as_secs_f64()))
+    });
+    paced.into_iter().chain((held >= near).then_some(STREAM_LOOK_AGAIN)).min()
+}
+
 impl Looks {
+    /// [`pause`] from the look before this one, made at `at`, to this one.
+    fn pace(&mut self, part: Part, at: Instant) -> Option<Duration> {
+        let (then, before) = self.last.replace((at, part.held)).unwrap_or((at, part.held));
+        pause(before, part.held, at.saturating_duration_since(then))
+    }
+
     fn look(&mut self, fill: &bus::Fill) -> Option<Event> {
         let part = Part::of(fill).percent;
         self.filling &= part >= FILLED_NO_MORE;
@@ -109,13 +140,16 @@ fn line(stream: &str, fill: &bus::Fill, event: &Event) -> String {
 }
 
 /// Take in what the stream holds now: make sources wait or go on, and say what
-/// there is to say. True while the next look is to come soon.
-pub(crate) fn look(js: &bus::JetStream, stream: &str, fill: &bus::Fill) -> bool {
+/// there is to say. The longest that the next look may wait, where the stream's
+/// fill says one.
+pub(crate) fn look(js: &bus::JetStream, stream: &str, fill: &bus::Fill) -> Option<Duration> {
     *SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(*fill);
     let part = Part::of(fill);
     js.keep_for_flows(part.full());
-    let near = part.near();
-    let Some(event) = LOOKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).look(fill) else { return near };
+    let mut looks = LOOKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (next, event) = (looks.pace(part, Instant::now()), looks.look(fill));
+    drop(looks);
+    let Some(event) = event else { return next };
     eprintln!("{}", line(stream, fill, &event));
     let transition = match event {
         Event::Filling => "stream_filling",
@@ -133,7 +167,7 @@ pub(crate) fn look(js: &bus::JetStream, stream: &str, fill: &bus::Fill) -> bool 
     if let Err(refused) = js.publish_carrying(&subject, serde_json::to_vec(&said).unwrap_or_default(), &envelope) {
         eprintln!("[vejas] the {transition} event not published: {}", refused.error);
     }
-    near
+    next
 }
 
 /// The stream's lines of `/metrics`.
