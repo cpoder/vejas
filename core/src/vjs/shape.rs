@@ -18,6 +18,8 @@ const NAME_QUOTED: usize = 60;
 /// How many letters apart a name that the model lacks is taken for one that
 /// is missing.
 const NEAR: usize = 2;
+/// The names of a document among which the one that is missing is looked for.
+const NAMES_COMPARED: usize = 1_000;
 /// What one value looked at counts for, in the bytes of a walk.
 const LOOKED: usize = 8;
 
@@ -123,7 +125,7 @@ impl<'a> Looking<'a> {
         match (kind, value) {
             (Kind::Any, value) => !value.is_null(),
             (Kind::Text, Value::String(_)) | (Kind::Number, Value::Number(_)) | (Kind::Boolean, Value::Bool(_)) => true,
-            (Kind::Integer, Value::Number(n)) => numbers::whole(n).is_some(),
+            (Kind::Integer, Value::Number(n)) => numbers::is_integer(n),
             // what `time(x)` and `day(x)` take of a text
             (Kind::Instant, Value::String(text)) => times::instant(text).is_ok(),
             (Kind::Day, Value::String(text)) => times::day(text).is_ok(),
@@ -159,7 +161,7 @@ impl<'a> Looking<'a> {
             return None;
         }
         let mut best: Option<(usize, &str)> = None;
-        for name in doc.keys() {
+        for name in doc.keys().take(NAMES_COMPARED) {
             self.walked = self.walked.saturating_add(LOOKED);
             // a letter takes four bytes at most
             if name.len() > (letters.len() + NEAR) * 4 || parts.iter().any(|(known, _)| known == name) {
@@ -249,7 +251,10 @@ fn wrong(value: &Value, expected: &str) -> String {
     let there = match value {
         Value::Null => "null",
         Value::Bool(_) => "true or false",
-        Value::Number(_) if expected == "an integer" => "a number with a decimal part",
+        Value::Number(n) if expected == "an integer" => match numbers::whole(n) {
+            Some(_) => "a number of more digits than are kept",
+            None => "a number with a decimal part",
+        },
         Value::Number(_) => "a number",
         Value::String(_) if expected.starts_with("an instant") || expected.starts_with("a day") => "a text that is none",
         Value::String(_) => "a text",

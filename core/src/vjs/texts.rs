@@ -36,6 +36,15 @@ pub(super) const WRITTEN: &str =
 /// sentence of the refusal.
 pub(super) type Literal<'a> = dyn FnMut(&Expr, &str) -> Result<Expr, String> + 'a;
 
+/// What a constant set once was written with.
+pub(super) struct Constant {
+    pub expr: Expr,
+    /// It writes a `name?:`.
+    pub optional: bool,
+    /// `config` gives it a document of several names, which have no order.
+    pub unordered: bool,
+}
+
 /// Whether a call of `name` takes a model, as its second argument.
 pub(super) fn shaped(name: &str) -> bool {
     name == "check" || csv::NAMES.contains(&name) || xml::NAMES.contains(&name)
@@ -43,9 +52,8 @@ pub(super) fn shaped(name: &str) -> bool {
 
 /// Reads the model and the options of each call, from the literal in the call
 /// or from the one its constant was written with (`written`, None for a name
-/// that is no constant set once), and refuses what is wrong in them. `written`
-/// says too whether its constant writes a `name?:`.
-pub(super) fn check(stmts: &[Stmt], written: &mut dyn FnMut(&str) -> Option<(Expr, bool)>) -> Result<(), String> {
+/// that is no constant set once), and refuses what is wrong in them.
+pub(super) fn check(stmts: &[Stmt], written: &mut dyn FnMut(&str) -> Option<Constant>) -> Result<(), String> {
     let mut refused = None;
     walk(stmts, &mut |node| {
         let Node::Expr(Expr::Call(name, args, at)) = node else { return };
@@ -57,13 +65,16 @@ pub(super) fn check(stmts: &[Stmt], written: &mut dyn FnMut(&str) -> Option<(Exp
         // in a model of a text, a name has no "may be missing": `name?:` is
         // refused there, and `"name?":` is a name, as it was
         let mut optional = !checks && at.writes_optional();
+        // the columns of a text come in the order of the model's names
+        let unordered =
+            !checks && matches!(&**model, Expr::Var(constant) if written(constant).is_some_and(|it| it.unordered));
         let mut literal = |expr: &Expr, what: &str| match expr {
             Expr::Doc(_) => Ok(expr.clone()),
             Expr::Array(_) if checks => Ok(expr.clone()),
             Expr::Var(constant) => {
-                let (expr, writes) = written(constant).ok_or_else(|| what.to_string())?;
-                optional |= !checks && writes;
-                match expr {
+                let constant = written(constant).ok_or_else(|| what.to_string())?;
+                optional |= !checks && constant.optional;
+                match constant.expr {
                     // a list is a model of `check` alone
                     Expr::Array(_) if !checks => Err(what.to_string()),
                     expr => Ok(expr),
@@ -82,6 +93,7 @@ pub(super) fn check(stmts: &[Stmt], written: &mut dyn FnMut(&str) -> Option<(Exp
         };
         let read = match read {
             _ if optional => Err("`name?:` says that a name may be missing, which only EVENT and check() read".into()),
+            _ if unordered => Err("config() gives the names of the model in no order: write them in the flow".into()),
             read => read,
         };
         match read {
@@ -166,6 +178,11 @@ pub(super) fn field_of<'v>(value: &'v Value, kind: Kind, meter: &mut Meter) -> R
                 true => Some(Cow::Owned(meter.json_text(&whole)?)),
                 false => None,
             }
+        }
+        Value::Number(number) if kind == Kind::Number && number.is_f64() => {
+            let text = meter.json_text(value)?;
+            // every digit, where JSON writes an exponent
+            Some(Cow::Owned(if text.contains('e') { super::written::every_digit(number) } else { text }))
         }
         Value::Number(_) if kind != Kind::Boolean => Some(Cow::Owned(meter.json_text(value)?)),
         _ => None,

@@ -769,6 +769,8 @@ struct Config {
     /// A constant is read again as an expression, which its model is read
     /// from: a `config` there is its value.
     again: bool,
+    /// One of those values holds a document of several names, as it was read.
+    unordered: bool,
 }
 
 pub struct Program {
@@ -2135,14 +2137,15 @@ impl<'a> Parser<'a> {
             set_once.get(name).filter(|value| value.is_object() || value.is_array())?;
             let end = self.i;
             self.i = *written.get(name)?;
-            self.config.again = true;
+            (self.config.again, self.config.unordered) = (true, false);
             let kept = self.config.read.len();
             let read = self.expr_deep(0).ok();
             self.config.read.truncate(kept);
             self.config.again = false;
             let optional = self.toks.get(*written.get(name)?..self.i)?.iter().any(|t| t.tok == Tok::Q);
             self.i = end;
-            read.map(|(expr, _)| (expr, optional))
+            let unordered = self.config.unordered;
+            read.map(|(expr, _)| texts::Constant { expr, optional, unordered })
         };
         texts::check(&stmts, &mut literal)?;
         // a connector's constants are its settings: it takes no message
@@ -2156,7 +2159,7 @@ impl<'a> Parser<'a> {
                     return Err(no_shape("the shape of what the flow takes is a literal, `EVENT = {…}`, written once"));
                 }
                 let at = event_at;
-                let read = literal("EVENT").map(|(expr, _)| model::read(&expr, model::Of::Shape));
+                let read = literal("EVENT").map(|it| model::read(&it.expr, model::Of::Shape));
                 let model = match read {
                     Some(Ok(model)) => model,
                     // a text or a number: no model was meant there
@@ -2185,7 +2188,7 @@ impl<'a> Parser<'a> {
             // in the same notation, and for OpenAPI alone: what is none in it
             // is read as before
             if api.is_some() {
-                let read = literal("API_RESPONSE").and_then(|(expr, _)| model::read(&expr, model::Of::Shape).ok());
+                let read = literal("API_RESPONSE").and_then(|it| model::read(&it.expr, model::Of::Shape).ok());
                 response = read.map(Arc::new);
             }
         }
@@ -2815,7 +2818,9 @@ impl<'a> Parser<'a> {
                 if !self.config.again {
                     return Err(self.err_before(CONFIG_PLACE));
                 }
-                (written_as(self.configured_value()?), 1)
+                let value = self.configured_value()?;
+                self.config.unordered |= names_several(&value);
+                (written_as(value), 1)
             }
             Tok::Ident(name) => {
                 if *self.peek() == Tok::LParen {
@@ -7157,6 +7162,16 @@ fn written_as(value: Value) -> Expr {
         Value::Object(table) => Expr::Doc(table.into_iter().map(|(key, value)| (key, written_as(value))).collect()),
         Value::Array(items) => Expr::Array(items.into_iter().map(written_as).collect()),
         value => Expr::Lit(value),
+    }
+}
+
+/// Whether `value` holds a document of more than one name, whose order a table
+/// of the environment does not keep.
+fn names_several(value: &Value) -> bool {
+    match value {
+        Value::Object(table) => table.len() > 1 || table.values().any(names_several),
+        Value::Array(items) => items.iter().any(names_several),
+        _ => false,
     }
 }
 

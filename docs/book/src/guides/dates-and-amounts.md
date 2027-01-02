@@ -330,6 +330,9 @@ emit "vx.erp.prices", {price: price, total: total}
 emit vx.erp.prices {"price":1234.5,"total":"1499,90"}
 ```
 
+It reads a price without a mark between the thousands. Where a sender writes
+`1.234,50`, take the points out first: `num(replace(replace(price, ".", ""), ",", "."))`.
+
 ### A text that is no date
 
 The message goes to a subject of its own, with the reason.
