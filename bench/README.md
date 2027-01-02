@@ -23,7 +23,10 @@ true end-to-end latency on arrival. The run reports cold start (spawn →
 runtime RSS and binary size — as JSON, from `bench/run.sh`. A dedicated
 `nats-server` on its own port and throwaway store keeps the measure clean.
 
-## Current numbers (dev machine, 8 cores, WSL2 — pre-optimization)
+## The numbers of September 2026 (dev machine, 8 cores, WSL2)
+
+The [benchmarks page](../docs/book/src/reference/benchmarks.md) has the present
+ones.
 
 All five ceilings fell (#4+#3 `5cffb7b`, #2 `b34d9f3`, #1 `75fad83`,
 #5 `d5c45d7`…`5bf3a7c`):

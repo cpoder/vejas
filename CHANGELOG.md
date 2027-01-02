@@ -253,6 +253,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Changed
 
+- **The program is smaller: 19.3 MB**, 26.2 in 0.10.0, and the runtime takes about a
+  fifth less memory. It is built for size, and CI holds the 20 MB of ADR-0037. A
+  message costs it 12 to 13 % more instructions.
 - **The check refuses what a start refuses.** `vejas-runtime check`, the panel and
   the tools refuse what a connector refuses from its settings alone, as `READY`
   beside `SETTLE_SECS`, or a `CA` with `TLS = false`, where the file writes the
