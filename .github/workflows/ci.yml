@@ -171,6 +171,33 @@ jobs:
         if: failure()
         run: docker logs "$PG_CONTAINER" 2>&1 | tail -200
 
+  # The folders of an SFTP server (ADR-0056): the guide's own connectors against
+  # two servers of OpenSSH that the script builds from Debian's images, one
+  # opened by a password and one by a key, through servers and sessions that
+  # are killed. What one session does is also in the live tests of the job
+  # `test`.
+  sftp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the runtime
+        run: cargo build --manifest-path core/Cargo.toml --locked
+
+      # the server as the connector-crate job installs it; the CLI as the
+      # admission job does
+      - name: Install NATS (server + CLI)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scripts/nats-server.sh
+          gh release download -R nats-io/natscli -p '*linux-amd64.zip' -O nc.zip
+          unzip -q nc.zip && sudo mv nats-*-linux-amd64/nats /usr/local/bin/
+
+      - name: Files on an SFTP server are taken and written as the guide says (e2e/sftp.sh)
+        run: e2e/sftp.sh
+
   test:
     runs-on: ubuntu-latest
     steps:
@@ -182,6 +209,10 @@ jobs:
       # the server docker-compose.yml runs, pinned and checked by its SHA-256
       - name: Install NATS (server)
         run: scripts/nats-server.sh
+
+      # the server of the tests of a folder that is reached through SFTP
+      - name: Install OpenSSH's sftp-server
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends openssh-sftp-server
 
       # all but those of a database, which the job sql plays, and two that a
       # release build is for: what one shows is played below, the other prints
@@ -300,6 +331,9 @@ jobs:
         run: docker run --rm --network none vejas:ci vejas-runtime check
       - name: The protected deployment of examples/protected holds, on this image
         run: VEJAS_IMAGE=vejas:ci e2e/protected.sh
+      - name: This image reaches an SFTP server as it runs there (e2e/sftp.sh)
+        timeout-minutes: 10
+        run: VEJAS_IMAGE=vejas:ci e2e/sftp.sh
       - name: The commands of the guide "Three machines" hold, on this image (ADR-0046)
         timeout-minutes: 10
         run: VEJAS_IMAGE=vejas:ci e2e/three-machines.sh

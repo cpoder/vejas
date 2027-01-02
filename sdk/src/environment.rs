@@ -161,6 +161,7 @@ pub const TEXTS: &[&str] = &[
     "VEJAS_API_TITLE",
     "VEJAS_API_VERSION",
     "VEJAS_APPROVAL_TOKEN",
+    "VEJAS_ASKPASS",
     "VEJAS_BUNDLE",
     "VEJAS_CLUSTER",
     "VEJAS_CONTROL_ROOT",

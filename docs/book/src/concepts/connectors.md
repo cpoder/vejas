@@ -756,7 +756,7 @@ Neither asks for a signature.
 
 | Setting | Value | Unless set | What it does |
 |---|---|---|---|
-| `URL` | a text | needed | the folder: file:///data/in |
+| `URL` | a text | needed | the folder: file:///data/in, or sftp://host/in on a server |
 | `SUBJECT` | a text | needed | where it publishes each file |
 | `BODY` | text, json or base64 | needed | what `body` holds of the file: its text, its JSON document, or the base64 of its bytes |
 | `CHARSET` | a text |  | the encoding of the file with BODY = "text", as decode() and encode() name it; utf-8 when unset |
@@ -766,16 +766,28 @@ Neither asks for a signature.
 | `READY` | a text |  | the name of the file that says one is whole, as "{name}.done": no wait then, and it is removed with its file |
 | `AFTER` | a text | needed | what becomes of a file once published: "done", or the name of another folder inside this one, it is moved there; "delete" |
 | `FAILED` | a text | `failed` | the folder inside this one for a file that cannot be published |
+| `USERNAME` | a text |  | with sftp://, the user that logs in |
+| `PASSWORD` | a text |  | with sftp://, their password, given with secret(); or else KEY |
+| `KEY` | a text |  | with sftp://, their private key, its text given with secret(); or else PASSWORD |
+| `KEY_PASSWORD` | a text |  | the passphrase of KEY when it has one, given with secret() |
+| `HOST_KEY` | a text |  | with sftp://, the server's public key, as "ssh-ed25519 AAAA…"; several with commas between them. The connector test without it says which keys the server shows |
+| `TIMEOUT_MS` | a whole number, 1 to 86400000 |  | with sftp://, how long the server may take to answer (30000 when unset) |
 
 ### `file-out`
 
 | Setting | Value | Unless set | What it does |
 |---|---|---|---|
-| `URL` | a text | needed | the folder: file:///data/in |
+| `URL` | a text | needed | the folder: file:///data/in, or sftp://host/in on a server |
 | `SUBJECT` | a text | needed | what it consumes |
 | `BODY` | text, json or base64 | needed | what `body` holds of the file: its text, its JSON document, or the base64 of its bytes |
 | `CHARSET` | a text |  | the encoding of the file with BODY = "text", as decode() and encode() name it; utf-8 when unset |
 | `EXISTS` | replace or refuse | `replace` | what becomes of a file of the same name; "refuse": one with another content is a dead letter, with the same one the message is done |
+| `USERNAME` | a text |  | with sftp://, the user that logs in |
+| `PASSWORD` | a text |  | with sftp://, their password, given with secret(); or else KEY |
+| `KEY` | a text |  | with sftp://, their private key, its text given with secret(); or else PASSWORD |
+| `KEY_PASSWORD` | a text |  | the passphrase of KEY when it has one, given with secret() |
+| `HOST_KEY` | a text |  | with sftp://, the server's public key, as "ssh-ed25519 AAAA…"; several with commas between them. The connector test without it says which keys the server shows |
+| `TIMEOUT_MS` | a whole number, 1 to 86400000 |  | with sftp://, how long the server may take to answer (30000 when unset) |
 | `WHEN_DOWN` | hold or dead-letter | `hold` | what becomes of a message while the system is down |
 | `ATTEMPTS` | a whole number, 1 to 1000000 | `3` | the tries in hand, the first one included, before the unit says that it holds |
 | `DELAY_MS` | a whole number, 1 to 86400000 | `1000` | the wait between two tries in hand, and before the first probe |

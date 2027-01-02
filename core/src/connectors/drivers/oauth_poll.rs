@@ -250,7 +250,7 @@ impl Walk<'_> {
             });
             let bytes = serde_json::to_vec(&envelope).unwrap_or_default();
             match publish_page(self.ctx, self.js, &self.subject, &route.name, &bytes) {
-                Through::Stored => {}
+                Through::Stored(_) => {}
                 Through::Refused(why) => *left = Some(why),
                 Through::Stopped(_) => return false,
             }

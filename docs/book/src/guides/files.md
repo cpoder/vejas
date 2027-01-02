@@ -1,7 +1,8 @@
 # Files in a folder
 
 Two [connectors](../concepts/connectors.md) work on a folder of the machine
-that the runtime runs on:
+that the runtime runs on, or of [a server that is reached by
+SFTP](#on-an-sftp-server):
 
 - `file-poll` takes the files that come into it, publishes each on a subject and
   puts it away;
@@ -219,7 +220,8 @@ same `SUBJECT` and the same `BODY`.
 
 A file is written under a name that begins with `.vejas-`, then renamed. A
 reader of the folder sees the whole file or none. Have it leave out the names
-that begin with a dot.
+that begin with a dot. What a stop leaves under such a name is removed as later
+files are written, once it is ten minutes old.
 
 ### A name that is there
 
@@ -278,7 +280,10 @@ can then get it twice.
 - `file-out` has to write in its folder and to enter it, and does without
   listing it, as in a drop box with the rights `0733`. The connector test then
   says what that costs: `the folder can be written · it cannot be listed: after a
-  power cut, the name of a file just written can be missing`.
+  power cut, the name of a file just written can be missing`. What a stop leaves
+  there, `.vejas-….part`, stays.
+- The names that begin with `.vejas-` are the runtime's own, for a file that is
+  being written or put away. Leave them: it goes on with them after a stop.
 - `done` and `failed` are folders on the same file system as the one that is
   read. A link in their place is not followed.
 - In a container, mount the folder as a volume and give it to the user of the
@@ -291,6 +296,184 @@ can then get it twice.
   (os error 2)`.
 - `URL` is `file://` followed by the path as it is written: no host, no `%`
   escapes.
+
+## On an SFTP server
+
+A partner leaves its files on a server, `files.example.com`, where the user
+`partner` logs in. The same two connectors take and write them there:
+
+```
+# connector: partner_in
+driver "file-poll"
+URL = "sftp://files.example.com/in"
+USERNAME = "partner"
+PASSWORD = secret("partner/password")
+HOST_KEY = "ssh-ed25519 AAAA…"
+SUBJECT = "vx.partner.file"
+BODY = "text"
+AFTER = "done"
+```
+
+What this page says of a folder holds on a server too: when a file is whole,
+once and when twice, what becomes of a file, how one is written. These settings
+go with `sftp://`, and are refused with `file://`:
+
+| Setting | What it says |
+|---|---|
+| `URL` | `sftp://host/folder`, or `sftp://host:port/folder` when the port is not 22. The folder is given from the root of the server, and from the folder of the login with `sftp://host/~/folder` |
+| `USERNAME` | the user that logs in |
+| `PASSWORD` | its password, or else `KEY` |
+| `KEY` | the text of its private key, as `ssh-keygen` makes it |
+| `KEY_PASSWORD` | the passphrase of that key, when it has one |
+| `HOST_KEY` | the public key of the server, or several with commas between them |
+| `TIMEOUT_MS` | how long the server may take for the login, then for each answer: 30 seconds unless set |
+
+The passwords and the key are given with
+[`secret()`](../concepts/secrets.md). No part of them is an argument or a
+variable of a program, nor a file in a folder, and the log does not show them.
+
+### The key of the server
+
+`HOST_KEY` is how the runtime knows that it speaks to the partner's server and
+to no other. To find it, test the connector without it. The answer has each key
+that the server shows, and its SHA256:
+
+```text
+POST /connectors/test {"file": "connectors/partner_in.vjs"}
+200 {"detail":"HOST_KEY is needed. files.example.com shows the keys below. Ask the server's owner for the SHA256 of theirs: where one is the same, write that key as HOST_KEY · ssh-ed25519 AAAA… is SHA256:… · ssh-rsa AAAA… is SHA256:…","ok":false}
+```
+
+Ask the partner for the SHA256 of its key by another way, such as the telephone. It
+reads it on the server:
+
+```bash
+ssh-keygen -l -f /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+Where the two are the same, write the key as `HOST_KEY`, its type and its text.
+A server that shows another key is never logged in to:
+
+```text
+the server's key is not that of HOST_KEY: it shows SHA256:m3dtb7Cm9tnr5+Rg/Dfer5L9eSET00FMAsfxquafxIQ. The login was not tried
+```
+
+When a partner says that its key will change, write both with a comma between
+them, and take the former one away later.
+
+### To log in with a key
+
+Make a key for this connector alone. The file `partner_key` is the private one,
+and the partner puts `partner_key.pub` on its server:
+
+```bash
+ssh-keygen -t ed25519 -f partner_key
+```
+
+Store the text of `partner_key` and the passphrase that you gave it in the
+[secret store](../concepts/secrets.md), then remove the file. This connector
+writes files with them:
+
+```
+# connector: partner_out
+driver "file-out"
+URL = "sftp://files.example.com:2222/~/out"
+USERNAME = "partner"
+KEY = secret("partner/key")
+KEY_PASSWORD = secret("partner/passphrase")
+HOST_KEY = "ssh-ed25519 AAAA…"
+SUBJECT = "vx.partner.out"
+BODY = "text"
+```
+
+### What the machine needs
+
+The runtime logs in with the program `ssh` of the machine, of OpenSSH 8.4 or
+later. Its image has it. Elsewhere it is a package, `openssh-client` on Debian
+and Ubuntu. Nothing of the machine's own configuration of `ssh` is read, nor of
+its user's.
+
+`ssh` runs only for a user that `/etc/passwd` names. The image names the user
+10001, as which the [protected deployment](protected-deployment.md) and the
+[Helm chart](kubernetes.md) run it. For another user of a container the
+connector says `No user exists for uid 12345`: add the line.
+
+### When the server is away
+
+`file-poll` opens a session at each turn and closes it at the end. `file-out`
+keeps one while messages come, and closes it after a minute without any. A
+session that is lost in the middle of a turn ends it, and the next turn goes on
+from there. A file on which three turns have ended lets the others go first,
+and the log says so. `file-out` [holds its
+messages](../concepts/composition.md#while-a-system-is-down-the-hold) until it
+can log in again. A session that is lost in the middle of a write is an error
+of that message, which is tried again. When its last try is lost so and the
+message after it passes, it is a [dead letter](dlq-replay.md), and nothing is
+wrong with it: replay it.
+
+A server that was slow or hung can do a thing long after the session that asked
+for it was lost. No file is harmed by that. One that was set aside so has its
+name back at the next turn, and the log says it:
+
+```text
+"orders-17.csv" was set aside and left there, as when a server does late what a lost session asked: it has its name back
+```
+
+A login that the server refuses is tried again too. Once its password or its key
+is another one in the [secret store](../concepts/secrets.md), the connector
+starts again with that one. Some servers lock a user after a few refusals, and
+each try is one: remove the connector until you have the right secret.
+
+What is said then is what `ssh` or the server says:
+
+| The connector says | What it means |
+|---|---|
+| `ssh is not installed on this machine: it comes with the package openssh-client` | see above |
+| `ssh: Could not resolve hostname files.example.com: Name or service not known` | no such name |
+| `ssh: connect to host files.example.com port 22: Connection refused` | nothing listens on that port |
+| `ssh: connect to host files.example.com port 22: Connection timed out`, `Connection timed out during banner exchange`, or `the server gives no answer within 30s` | the server, or something on the way to it, does not answer |
+| `the server refuses the login: partner@files.example.com: Permission denied (publickey,password).` | the user, its password or its key. What the server takes stands between the parentheses |
+| `No such file` | the folder of `URL` is not there for this user |
+
+### How many files
+
+One session does one file at a time, so the distance to the server counts more
+than the line. Measured with an answer that takes 50 ms to come, on a busy
+machine with eight cores:
+
+| Files a minute | taken | written |
+|---|---|---|
+| of 1 KB | 159 | 267 |
+| of 900 KB | 111 | 206 |
+
+With a server on the same machine, 7,900 files of 1 KB were taken in a minute,
+and 4,800 written.
+
+### What differs from a folder of the machine
+
+- A server says the time of a file in whole seconds, and nothing else that tells
+  a file from another one of the same name. A file that is written again during
+  its own take, with the same size in the same second, counts as the one that
+  was published.
+- A file that is put back as it was, with its time, is no new message while the
+  bus remembers the first one, three minutes with the default ack wait. It is
+  put away again, and the log says `it is not published twice`. To send it again
+  sooner, give it another time, as `touch` does.
+- A file that replaces another one, in `file-out`, does it in one step on a
+  server of OpenSSH. Another server may have no such operation and refuse a name
+  that is taken. The former file is removed first there, and the name is without
+  a file for a moment. Where the session is lost just then, and the server
+  removes the file late, the new one can go with it: on such a server, give each
+  file a name of its own.
+- A server has one answer for a disk that is full and for most of what else can
+  be. `file-out` then asks how much room there is, which a server of OpenSSH
+  says, and holds its messages while there is too little. Where the server does
+  not say it, a file that is too large for the room is a dead letter once a
+  smaller one passes.
+- The folders `done` and `failed` are on the same disk of the server as the one
+  that is read. Where they are not, the first file is published, cannot be moved
+  and is said, and nothing else is taken.
+
+It is played with the servers of OpenSSH 9.2 and 10.0.
 
 ## Trying a declaration
 
@@ -313,5 +496,7 @@ Every setting of the two connectors is listed under
 - Leave the files where they are: a file is moved or removed.
 - Walk subfolders.
 - Follow links.
-- Reach a server by SFTP or FTP: the folder is one of the machine.
+- Open several sessions to a server at once, go through another server to reach
+  it, or log in with a one-time code.
+- Reach a server by FTP or FTPS.
 - Append to a file.

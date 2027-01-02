@@ -540,7 +540,7 @@ fn kept(
 ) -> Kept {
     let envelope = Envelope::default();
     let why = match publish_waiting(ctx, js, subject, record, &envelope, Duration::from_secs(1), true) {
-        Through::Stored => return Kept::Yes,
+        Through::Stored(_) => return Kept::Yes,
         Through::Refused(error) if told => {
             return Kept::No(format!(
                 "the bus takes this record of {} bytes at no later try: publish to {subject}: {error}",
