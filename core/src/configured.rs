@@ -498,8 +498,15 @@ impl Table {
     }
 
     /// The table that runs after `read` was read over `self`, with why it was
-    /// not taken: one that cannot be read as meant leaves a readable one.
+    /// not taken: one that cannot be read as meant leaves a readable one, and
+    /// so does a file that was read and is no longer there.
     fn then(self: &Arc<Table>, read: Table) -> (Arc<Table>, Option<String>) {
+        let gone = self.document.is_ok() && !read.chosen && read.document == Err(Unread::Absent);
+        if gone {
+            let file = file_of(&self.name);
+            let why = format!("{file} is no longer there: the values that it gave still run");
+            return (self.clone(), Some(why));
+        }
         match read.unreadable() {
             Some(why) if self.unreadable().is_none() => (self.clone(), Some(why)),
             why => (Arc::new(read), why),

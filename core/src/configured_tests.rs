@@ -716,3 +716,23 @@ fn an_approval_is_bound_to_the_variables_below_a_document() {
     assert_eq!(sha(&[]), sha(&[(&url, "https://test")]));
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn a_default_json_that_is_no_longer_there_leaves_the_values_that_run() {
+    let root = two("gone");
+    let former = table(&root, None, &[]);
+    std::fs::remove_file(root.join("environments/default.json")).unwrap();
+    let (runs, said) = former.then(Table::of(&root, None, variables(&[])));
+    assert_eq!(runs.value("erp/url").map(|got| got.0), Ok("https://test".into()));
+    let gone = "environments/default.json is no longer there: the values that it gave still run";
+    assert_eq!(said.as_deref(), Some(gone));
+    // the folder and all
+    std::fs::remove_dir_all(root.join("environments")).unwrap();
+    let (runs, said) = former.then(Table::of(&root, None, variables(&[])));
+    assert!(Arc::ptr_eq(&runs, &former) && said.as_deref() == Some(gone));
+    // a start without the file starts without it, and a reload says nothing
+    let started = table(&root, None, &[]);
+    let (runs, said) = started.then(Table::of(&root, None, variables(&[])));
+    assert_eq!((runs.value("erp/url").is_err(), said), (true, None));
+    std::fs::remove_dir_all(&root).unwrap();
+}
