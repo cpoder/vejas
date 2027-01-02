@@ -223,7 +223,9 @@ impl Command {
             // The embedded engine's own verdict (ADR-0031, point 8): the
             // refusal a running detect unit would give, and its warnings.
             Command::VplCheck(files) => return check(&files, |_, src| check_detect(src)),
-            Command::VjsRun { flow, input, received } => return ended(vjs_run(&flow, &input, received.as_deref())),
+            Command::VjsRun { flow, input, received } => {
+                return ended(with_values_of(&flow, || vjs_run(&flow, &input, received.as_deref())))
+            }
             Command::VjsTest(dir) => return ended(vjs_test(&dir)),
             Command::Model { file, charset } => return ended(model(&file, charset.as_deref())),
             Command::Check(root) => return workspace::check(&root),
@@ -308,10 +310,6 @@ fn with_values_of<T>(flow: &Path, run: impl FnOnce() -> T) -> T {
 /// Run a flow on an input, live but for its emits and its answer, which are
 /// printed.
 fn vjs_run(flow: &Path, input: &Path, received: Option<&str>) -> Result<i32, String> {
-    with_values_of(flow, || vjs_run_here(flow, input, received))
-}
-
-fn vjs_run_here(flow: &Path, input: &Path, received: Option<&str>) -> Result<i32, String> {
     let came = match received {
         Some(text) => vjs::instant_of(text).map_err(|why| format!("the instant {text:?}: {why}"))?,
         None => now_millis(),

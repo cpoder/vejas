@@ -115,7 +115,7 @@ fn every_place_that_runs_a_flow_says_when_what_it_runs_arrived() {
         ("tool_reach.rs", "reach", false),
         ("topology.rs", "shape_json", false),
         ("units.rs", "supervise_connector", false),
-        ("workspace.rs", "read", false),
+        ("workspace.rs", "read_under", false),
         ("vjs.rs", "run_settings", false),
         ("vjs/sample.rs", "read_with", false),
     ];

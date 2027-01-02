@@ -959,7 +959,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
         (tiny_http::Method::Post, "/file/set") => {
             if let Err(e) = approval_gate() {
                 // no proposal takes an environment's file: say who does
-                let body = body_of!(request);
+                let body = read_body(&mut request).unwrap_or_default();
                 let file = body["path"].as_str().unwrap_or_default();
                 let environment = crate::files::environment_of(std::path::Path::new(file)).is_some();
                 let e = if environment { crate::access::ENVIRONMENT_CHANGES.into() } else { e };

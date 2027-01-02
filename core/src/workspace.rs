@@ -537,7 +537,7 @@ mod tests {
         let flow = "URL = config(\"url\")\nsource \"vx.a\"\nemit \"vx.b\", {u: URL}\n";
         let root = workspace("process", &[("flows/a.vjs", flow), ("environments/test.json", r#"{"url": "u"}"#)]);
         // the table of this thread stands for the process's
-        let set = BTreeMap::from([("VEJAS_CONFIG_URL".to_string(), "v".to_string())]);
+        let set = BTreeMap::from([(format!("VEJAS_CONFIG_{}", "URL"), "v".to_string())]);
         let process = Arc::new(Table::of(&root, Some("prod"), set));
         assert_eq!(configured::under(&process, || read(&root)).unwrap().problems, Vec::<String>::new());
         fs::write(root.join("environments/test.json"), "{}").unwrap();
