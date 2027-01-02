@@ -30,6 +30,11 @@ pub(crate) fn of_run(prog: &Program, driver: &str, table: &[Setting], vars: Map<
     let given: Map<String, Value> = vars.into_iter().filter(|(name, _)| is_upper_name(name)).collect();
     let own = own_names(prog, driver, |name| given.get(name));
     let config = settings::read(driver, table, given, &own)?;
+    // what stands against the settings of a calendar is refused at the load too
+    if table.iter().any(|setting| setting.name == schedule::CRON.name) {
+        let set = config.0.keys().cloned().collect();
+        schedule::written(&set, |name| config.0.get(name), None)?;
+    }
     if of_a_request(table) {
         body::says_its_type(&config)?;
     }
