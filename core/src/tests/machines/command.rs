@@ -13,6 +13,7 @@ fn init(address: &str) -> Init {
         name: "vejas".into(),
         dir: ".".into(),
         ports: Ports { bus: 4222, routes: 6222, http: 8686 },
+        store: None,
         public: false,
     }
 }
@@ -123,16 +124,17 @@ m1, the first machine of the cluster vejas, is in this folder:
 
 The panel: http://10.0.0.1:8686/, with the token VEJAS_TOKEN of vejas.env
 Nothing runs before the three machines are there: each stream has a copy on each.
+Each server of the bus keeps 40 GB at most (--store): the other machines need as much disk free.
 
 Next, in that folder:
 
   docker compose up -d
 ";
-    assert_eq!(init("10.0.0.1").said(false), expected);
+    assert_eq!(init("10.0.0.1").said(false, 40_000_000_000), expected);
     let own = "your flows, connectors, services, packages and detects";
-    assert_eq!(init("10.0.0.1").said(true), expected.replace(own, "yours, as it was"));
+    assert_eq!(init("10.0.0.1").said(true, 40_000_000_000), expected.replace(own, "yours, as it was"));
     let trial = "\n\n127.0.0.2 is reached from this machine alone: this is a trial.\n\nThe panel";
-    assert_eq!(init("127.0.0.2").said(false), expected.replace("10.0.0.1", "127.0.0.2").replacen("\n\nThe panel", trial, 1));
+    assert_eq!(init("127.0.0.2").said(false, 40_000_000_000), expected.replace("10.0.0.1", "127.0.0.2").replacen("\n\nThe panel", trial, 1));
 }
 
 /// Three ports that nobody has now.
@@ -159,7 +161,7 @@ fn init_writes_the_folder_of_a_machine() {
     let secrets = [vejas.clone(), sys.clone(), route.clone(), join.clone(), set("VEJAS_TOKEN"), set("VEJAS_READ_TOKEN")];
     assert_eq!(secrets.each_ref().map(|secret| secret.len()), [43, 43, 43, 22, 43, 43]);
     assert_eq!(std::collections::HashSet::from(secrets.clone()).len(), 6, "each its own");
-    assert!(secrets.iter().all(|secret| !first.said(false).contains(secret.as_str())));
+    assert!(secrets.iter().all(|secret| !first.said(false, 40_000_000_000).contains(secret.as_str())));
     assert!(text("machine/machine.env").contains(&format!("NATS_URL=nats://vejas:{vejas}@127.0.0.1:{}\n", first.ports.bus)));
     assert!(text("machine/nats.conf").contains(&format!("password: \"{join}\"")));
     let owner = std::os::unix::fs::MetadataExt::uid(&fs::metadata(&first.dir).unwrap());
@@ -261,4 +263,40 @@ fn join_takes_an_invitation_and_never_quotes_it() {
     assert!(!shown.contains(&word[..12]), "{shown}");
     let above = crate::command_line::parse(&[OsString::from(&word)]).err().unwrap();
     assert_eq!(above, "an invitation is no command of vejas-runtime");
+}
+
+#[test]
+fn a_size_of_a_store_is_read_or_refused_with_what_to_write() {
+    let store = |size: &str| match asks(&["init", "10.0.0.1", "--store", size]) {
+        Ok(Asked::Init(init)) => Ok(init.store.unwrap()),
+        Ok(other) => panic!("{other:?}"),
+        Err(why) => Err(why),
+    };
+    assert_eq!(["2GB", "40GB", "2500MB", "2TB", "3gb"].map(store), [
+        Ok(2_000_000_000),
+        Ok(40_000_000_000),
+        Ok(2_500_000_000),
+        Ok(2_000_000_000_000),
+        Ok(3_000_000_000)
+    ]);
+    for size in ["40", "40G", "40GiB", "1.5GB", "-2GB", "+2GB", "GB", "2 GB", "99999999999TB", "2000000000"] {
+        let why = format!("`--store {size}`: a size is a whole number of MB, GB or TB, in powers of ten, as 40GB");
+        assert_eq!(store(size), Err(why));
+    }
+    for size in ["500MB", "1999MB", "0GB", "1GB"] {
+        let why = format!("`--store {size}`: a server of a cluster keeps 2 GB at least: give `--store 2GB` or more");
+        assert_eq!(store(size), Err(why));
+    }
+}
+
+#[test]
+fn without_a_size_a_server_keeps_half_of_the_free_disk() {
+    assert_eq!(half_of_free(41_900_000_000, "d"), Ok(20_000_000_000));
+    assert_eq!(half_of_free(4_000_000_000, "d"), Ok(2_000_000_000));
+    assert_eq!(
+        half_of_free(3_999_999_999, "d"),
+        Err("the disk of d has 3.9 GB free, and a server of the cluster keeps half of that, 2 GB at least: make room on \
+             it, choose another folder with --dir, or give --store 2GB"
+            .into())
+    );
 }

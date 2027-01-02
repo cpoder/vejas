@@ -593,9 +593,12 @@ impl Watch {
         // a bus that does not answer leaves what was seen last
         let Some(js) = &self.js else { return };
         let Ok(Some(fill)) = js.stream_fill(stream) else { return };
+        room::look(js, stream, &fill);
         let state = fill.state;
         let now = i64::try_from(vejas_connector::span::now_nanos()).unwrap_or(i64::MAX);
-        let counted = fill.max_msgs.is_some() || fill.max_bytes.is_some();
+        // a stream that refuses at its limit in messages or bytes lets go of
+        // nothing by it
+        let counted = (fill.max_msgs.is_some() || fill.max_bytes.is_some()) && !fill.refuses_new;
         let held = state.first_stored.filter(|_| counted);
         let limited = counted || !state.max_age.is_zero();
         let planned = self.pause;

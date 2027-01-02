@@ -4,6 +4,7 @@ fn cluster() -> Cluster {
     Cluster {
         name: "vejas".into(),
         ports: Ports { bus: 4222, routes: 6222, http: 8686 },
+        store: 40_000_000_000,
         passwords: Passwords {
             vejas: "pass-vejas".into(),
             sys: "pass-sys".into(),
@@ -40,6 +41,9 @@ client_advertise: "10.0.0.1:4222"
 # what it keeps: the streams, their messages, the state of the units
 jetstream {
   store_dir: "data"
+  # What this server keeps at most, in bytes, the same on every machine. It can be raised
+  # while the server runs, not lowered: docker compose kill -s HUP nats
+  max_file_store: 40000000000
 }
 
 cluster {
@@ -227,7 +231,8 @@ fn what_the_machines_share() {
     "bus": 4222,
     "http": 8686,
     "routes": 6222
-  }
+  },
+  "store": 40000000000
 }
 "#;
     assert_eq!(text(&files, "cluster.json"), expected);
@@ -237,6 +242,7 @@ fn what_the_machines_share() {
         "VEJAS_CLUSTER=1",
         "VEJAS_REPLICAS=3",
         "VEJAS_ROOT=workspace",
+        "VEJAS_STREAM_MAX_BYTES=30000000000",
         "VEJAS_TOKEN=token-to-write",
         "VEJAS_READ_TOKEN=token-to-read",
         "VEJAS_DRAIN_SECS=3",
@@ -336,4 +342,32 @@ fn a_machine_keeps_the_images_that_came_and_has_its_own_owner() {
     let own = containers((1, 2));
     assert_eq!(owned(&own, (7, 8)), containers((7, 8)));
     assert_eq!((image(came), image(&own), image("")), ("registry.lan/vejas:1", VEJAS_IMAGE, VEJAS_IMAGE));
+}
+
+#[test]
+fn the_stream_is_below_what_each_server_keeps() {
+    let stores = [2_000_000_000, 4_000_000_000, 40_000_000_000];
+    assert_eq!(stores.map(stream_room), [1_000_000_000, 3_000_000_000, 30_000_000_000]);
+    // the streams with a limit of their own keep their room beside it, at the smallest
+    assert!(SMALLEST_STORE - stream_room(SMALLEST_STORE) > (256 + 128) << 20);
+}
+
+#[test]
+fn what_a_cluster_keeps_is_read_from_its_file() {
+    let (cluster, text) = (cluster(), cluster().json());
+    assert_eq!(Cluster::read(&text).map(|read| read.store), Ok(cluster.store));
+    for other in ["\"store\": 1999999999", "\"store\": \"40GB\"", "\"stored\": 40000000000"] {
+        let why = Cluster::read(&text.replace("\"store\": 40000000000", other)).err();
+        assert_eq!(why.as_deref(), Some("its `store` is not a number of bytes, 2000000000 at least"), "{other}");
+    }
+}
+
+/// A machine that joins is given the same limit as the first one.
+#[test]
+fn every_server_has_the_limit_written() {
+    let m1 = machine("m1", "10.0.0.1");
+    let files = [own(&m1, &[]), own(&machine("m2", "10.0.0.2"), std::slice::from_ref(&m1))];
+    for files in files {
+        assert!(text(&files, "machine/nats.conf").contains("\n  max_file_store: 40000000000\n}"));
+    }
 }

@@ -111,6 +111,7 @@ configuration of its NATS server, and what that server keeps.
 | `--bus-port <port>` | The port of the bus, 4222 by default. Each port is the same on the three machines. |
 | `--route-port <port>` | The port that the bus's servers speak to each other on, 6222 by default. |
 | `--http-port <port>` | The port of the runtime, 8686 by default. |
+| `--store <size>` | What each server of the bus keeps at most, `500MB`, `40GB` or `2TB`, in powers of ten: a whole number, 2 GB at least. Half of what is free on the disk of the folder by default, in whole GB. The other machines are given the same. |
 | `--clear-on-a-public-network` | Takes an address that is not of a private network. The machines speak to each other in clear, their passwords too. |
 | `invite` | Invites a new machine: prints the line to run on it, gives it the files, and ends once it is in the cluster and its runtime is ready, or has only to wait for another machine. |
 | `--in-place-of <name>` | The new machine takes the place of this one, which is lost and is then forgotten. |
@@ -142,6 +143,11 @@ machine/machine.env  its address and its name, for its runtime
 machine/data/        what its server keeps
 ```
 
+`cluster.json` keeps what each server keeps at most (`store`, in bytes).
+`machine/nats.conf` has it as `max_file_store`, and `vejas.env` gives the
+stream a limit below it (`VEJAS_STREAM_MAX_BYTES`): the store less a quarter,
+or less 1 GB when a quarter is smaller.
+
 `cluster.json`, `vejas.env` and what is in `machine/` hold passwords: they are
 made for their owner alone to read.
 
@@ -169,7 +175,8 @@ m2: its runtime runs, and waits for another machine
 - `cluster join` **writes nothing before it has everything**, its three ports are
   free, and it reaches each of the other machines. It refuses a folder that has a
   `workspace/` or one of the files. It says so when the clocks of the two machines
-  are more than 2 seconds apart.
+  are more than 2 seconds apart. When its disk has less free than a server keeps
+  at most, it says so and goes on.
 - **When `join` is stopped, or fails once it has its name**, make another
   invitation: the first one answers no other run. A machine that is refused for
   its address can ask again with `--address`, and the same invitation.
@@ -191,6 +198,13 @@ a stream has copies, three at least, and their copies current. When another mach
 is gone too, that number is not asked, since no new machine can come before one of
 the two is forgotten. When the machine that was forgotten has the highest number,
 the next new machine is given its name.
+
+**A server past what it may keep** takes nothing more, not even a purge. `status`
+names the machine, what its bus holds and what it may, counts the machine as a
+lost one, and ends with 1. What to do, on that machine: raise `max_file_store` in
+`machine/nats.conf`, then `docker compose kill -s HUP nats`. With two of three in
+that state, nothing is taken and nothing goes out: the same, on each. From 80 %
+on, a line gives the figures, and `status` ends as it would without it.
 
 **While a machine is gone**, `status` says whether another one can stop, or whether
 some streams would then wait: their three copies are not made again on the others

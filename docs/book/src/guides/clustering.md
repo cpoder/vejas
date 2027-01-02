@@ -350,7 +350,14 @@ By hand, in order:
    a bucket, and the answer is `y`. Wait until `nats stream info` shows the
    three replicas of each one current, then two minutes more, before you stop
    a server.
-4. What a lost server costs. Units go on after about 10 s when one server is
+4. Give each server a `max_file_store`, the same on the three, and the streams
+   limits below it (`VEJAS_STREAM_MAX_BYTES` for that of the messages). A server
+   that is past its limit follows no stream any more, not even a purge
+   ([nats-server 9047](https://github.com/nats-io/nats-server/issues/9047)). A
+   limit that is written can be raised while the server runs, not lowered. A
+   stream with a limit in bytes keeps that room on its server, whether it is full
+   or not: leave room for the other streams.
+5. What a lost server costs. Units go on after about 10 s when one server is
    lost. It takes about half a minute when that server is the one a runtime was
    connected to and its machine vanished without closing the connection. With
    two servers lost nothing goes on until one of them is back. A message whose

@@ -45,6 +45,7 @@ directory is a complete system.
 | `VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS` | half of `VEJAS_HTTP_MAX_CONNECTIONS` | Connections one client address holds at once, an IPv6 address counted by its /64. Past it a new connection closes as it is accepted. The address also holds a quarter of `VEJAS_HTTP_MAX_INFLIGHT` requests in flight, one at least and no more than this setting; past it: 429. A request on `VEJAS_TOKEN`, the approval token or `VEJAS_AGENT_TOKEN` is not counted in that share. `0`: no share of either. Behind a reverse proxy every request comes from the proxy's address: set `0` there and let the proxy bound its clients. |
 | `VEJAS_PUBLIC` | *(unset)* | `1`: the public mode (ADR-0041). The console's reads only, 404 for every write, `/mcp`, the `api` flows and the secrets, whatever the credential; no agent, no control channel; capped reads. See [A public demo](../guides/public-demo.md). |
 | `VEJAS_STREAM_MAX_AGE_SECS` | *(unset)* | How long the stream keeps a message, in seconds, read or not. Unset or `0`: for ever. Applied to an existing stream at start. What has waited longer than this for a unit, one held or switched off, is gone: set it above the longest stop that you accept. [The runtime says it](../guides/observability.md#what-waits-near-the-streams-limits). |
+| `VEJAS_STREAM_MAX_BYTES` | *(unset)* | How many bytes the stream holds at most. Full, it refuses what comes and lets go of nothing: it is set with `discard: new`. `0`: no limit. Applied to an existing stream at start, whatever it holds. Unset, the stream is not touched. [The runtime says it](../guides/observability.md#a-stream-that-fills) before it is full. |
 | `VEJAS_REPLICAS` | `1` | How many copies every stream, bucket and object store that is made has: 1, 3 or 5, on a cluster of that many NATS servers at least ([a bus of three servers](../guides/clustering.md#a-bus-of-three-servers)). Set it on every instance and on the standalone bridges. One that exists keeps the copies it has, and the runtime names at its start those with fewer. |
 | `VEJAS_IDLE_CLOSE_SECS` | `60` | The grace of detect units, in seconds by the bus's clock. Once an event type has sent nothing for that long, what waits for it closes: an absence after its deadline, a window after its end. `0`: silence closes nothing. See [Detect units](../concepts/detects.md#the-contract). |
 | `VEJAS_EMIT_IDS` | `on` | `off`: the emits of bus flows, and the alerts that a message or silence raises in a detect unit, carry no id (`Nats-Msg-Id`, ADR-0043), and a redelivery or a restart stores them again. On, the server holds each id for the stream's duplicate window: about 250 to 300 bytes an id (measured: 100 000 ids of 60 characters, 25 MB of the server's memory), so 3 minutes of 1 000 emits a second are some 50 MB. The stream that the runtime makes has a window of six times `VEJAS_ACK_WAIT_SECS`, two minutes at least (3 minutes with the default 30 s). A stream that exists keeps its own, 2 minutes when it was made with no other: `nats stream edit VEJAS --dupe-window=3m` raises it, and the runtime keeps that setting. Keep the window at least six times the ack wait, as a message that runs five times does so over more than four of them, and longer than a restart takes: a message that runs again after the window has passed stores its emits again. An outage longer than the window, of the runtime or of the bus, replays without dedupe. |
@@ -61,6 +62,7 @@ empty one, is the value unless set. Any other one ends the runtime at its
 start, before anything runs, with the variable's name and what it takes; the
 MQ and AMQP bridges do the same for those they read (`VEJAS_ACK_WAIT_SECS`,
 `VEJAS_DLQ_EVENT_SECS`, `VEJAS_LEASE_TTL_SECS`, `VEJAS_STREAM_MAX_AGE_SECS`,
+`VEJAS_STREAM_MAX_BYTES`,
 `OTEL_TRACES_SAMPLER_ARG`, and each its own `VEJAS_AMQP_WAIT_SECS` and
 `VEJAS_STOP_SECS`, or `VEJAS_MQ_WAIT_SECS`). `VEJAS_AGENT_INFLIGHT` is also at most
 `VEJAS_HTTP_MAX_INFLIGHT`, and `VEJAS_KAFKA_DECODE_BYTES` a power of two. A
@@ -81,6 +83,7 @@ for. It stops nothing.
 | `VEJAS_DLQ_EVENT_SECS` | a whole number of seconds from 0 to 31536000 | 60 |
 | `VEJAS_LEASE_TTL_SECS` | a whole number of seconds from 1 to 31536000 | 10 |
 | `VEJAS_STREAM_MAX_AGE_SECS` | a whole number of seconds from 0 to 3153600000 | for ever |
+| `VEJAS_STREAM_MAX_BYTES` | a whole number of bytes from 0 to 9223372036854775807 | no limit |
 | `OTEL_TRACES_SAMPLER_ARG` | a fraction from 0 to 1 | 1 |
 | `VEJAS_REPLICAS` | 1, 3 or 5 | 1 |
 | `VEJAS_STATUS_SECS` | a whole number of seconds from 1 to 31536000 | 60 |

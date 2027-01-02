@@ -43,6 +43,20 @@ pub(crate) const EMPTY: [&str; 6] = [
 /// How many machines a cluster has at least.
 pub(crate) const MACHINES: usize = 3;
 
+/// The least that a server of a cluster keeps, in bytes (`max_file_store`).
+pub(crate) const SMALLEST_STORE: u64 = 2_000_000_000;
+/// The least of it that is left beside the runtime's stream: the streams that
+/// have a limit of their own keep 403 MB of it (256 MiB of traces, 128 MiB of
+/// proposals), and the others, the dead letters and the audit trail among them,
+/// have what is left.
+const BESIDE_THE_STREAM: u64 = 1_000_000_000;
+
+/// How much the runtime's stream holds at most where each server keeps
+/// `store` bytes: what its servers keep, less a quarter for the other streams.
+pub(crate) fn stream_room(store: u64) -> u64 {
+    store.saturating_sub((store / 4).max(BESIDE_THE_STREAM))
+}
+
 /// The bus's image, on the version that `scripts/nats-server.sh` installs.
 const NATS_IMAGE: &str = "nats:2.14.11-alpine";
 /// The runtime's image, of this program's own version.
@@ -79,6 +93,8 @@ pub(crate) struct Cluster {
     pub(crate) name: String,
     pub(crate) ports: Ports,
     pub(crate) passwords: Passwords,
+    /// How many bytes each of its servers keeps at most.
+    pub(crate) store: u64,
     /// Its machines may have addresses that the internet reaches.
     pub(crate) public: bool,
 }
@@ -139,6 +155,10 @@ impl Cluster {
                 route: password("route")?,
                 join: password("join")?,
             },
+            store: all["store"]
+                .as_u64()
+                .filter(|store| *store >= SMALLEST_STORE)
+                .ok_or("its `store` is not a number of bytes, 2000000000 at least")?,
             public: all[PUBLIC] == true,
         })
     }
@@ -149,12 +169,12 @@ impl Cluster {
         vec![
             File { path: COMPOSE_FILE, mode: PLAIN, text: COMPOSE.into() },
             File { path: CLUSTER_FILE, mode: SECRET, text: self.json() },
-            File { path: SETTINGS_FILE, mode: SECRET, text: settings(write, read) },
+            File { path: SETTINGS_FILE, mode: SECRET, text: settings(write, read, stream_room(self.store)) },
         ]
     }
 
     fn json(&self) -> String {
-        let Cluster { name, ports, passwords, public } = self;
+        let Cluster { name, ports, passwords, store, public } = self;
         let all = json!({
             "//": [
                 "What the machines of this cluster share. Whoever has its passwords is in: keep the file to yourself.",
@@ -168,7 +188,8 @@ impl Cluster {
                 "vejas": passwords.vejas
             },
             "ports": {"bus": ports.bus, "http": ports.http, "routes": ports.routes},
-            (PUBLIC): public
+            (PUBLIC): public,
+            "store": store
         });
         format!("{all:#}\n")
     }
@@ -227,6 +248,9 @@ client_advertise: "{bus}"
 # what it keeps: the streams, their messages, the state of the units
 jetstream {{
   store_dir: "data"
+  # What this server keeps at most, in bytes, the same on every machine. It can be raised
+  # while the server runs, not lowered: docker compose kill -s HUP nats
+  max_file_store: {store}
 }}
 
 cluster {{
@@ -263,6 +287,7 @@ system_account: SYS
 "#,
             me = machine.name,
             cluster = self.name,
+            store = self.store,
             dials = self.routes(machine, before, servers),
         )
     }
@@ -354,13 +379,16 @@ fn address_in(url: &str) -> Option<IpAddr> {
 
 /// The settings of the runtimes. A shell reads the file too, for a machine
 /// without containers: no value has a character that means something there.
-fn settings(write: &str, read: &str) -> String {
+fn settings(write: &str, read: &str, stream: u64) -> String {
     format!(
         r#"# The settings of the runtime, the same on every machine. Add yours: docs/book/src/reference/env-vars.md lists them.
 # Written by `vejas-runtime cluster`. A change goes to each machine, then: docker compose up -d
 VEJAS_CLUSTER=1
 VEJAS_REPLICAS=3
 VEJAS_ROOT=workspace
+# the most the stream of the messages holds, in bytes, below what each server keeps
+# (max_file_store in machine/nats.conf). Full, it refuses what comes and loses nothing
+VEJAS_STREAM_MAX_BYTES={stream}
 
 # the panel and the API: the first token opens everything, the second the reads
 VEJAS_TOKEN={write}

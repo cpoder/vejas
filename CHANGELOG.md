@@ -116,6 +116,16 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   (`dd/mm/yyyy`) does not load, the zone database is the one built into the
   program, and a flow still has no clock. See
   [Dates and amounts](https://vejas.dev/docs/guides/dates-and-amounts.html).
+- **The room of a cluster is written.** `cluster init --store <size>` says how
+  much each server of the bus keeps at most (`max_file_store`, half of the free
+  disk by default), `join` gives the new machine the same, and the stream of the
+  messages has a limit below it. `cluster status` says when a server is near that
+  limit, and names one that is past it, with what to do.
+  [How much it keeps](https://vejas.dev/docs/guides/three-machines.html#how-much-it-keeps)
+- **`VEJAS_STREAM_MAX_BYTES`** bounds the runtime's stream: full, it refuses what
+  comes and lets go of nothing. A line and an event say it from 80 % on and when
+  it is full, and `vejas_stream_bytes` and `vejas_stream_max_bytes` are its
+  figures.
 - **A cluster of three machines, made by commands.** `vejas-runtime cluster
   init` writes the folder of the first machine, `cluster invite` and `cluster
   join` bring each of the others with the passwords, the settings and the
