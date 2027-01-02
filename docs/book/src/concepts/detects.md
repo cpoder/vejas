@@ -579,7 +579,9 @@ subject the rule reads, the rule put back starts after what that one read,
 without what it held before. When a message was left to that version, the rule
 starts right before the first of them. A unit of
 timers alone reads no stream: the last snapshot of its own version decides,
-and its schedule goes on from there.
+and its schedule goes on from there. Edited to read a subject, it is new on the
+bus and starts with the events published from that load on. A rule that had read
+a subject before it was made of timers alone goes on from what it had read.
 
 The program is its file without comment lines and blank lines: add or change a
 comment and the state is kept. A rule with state also keeps it when its file is

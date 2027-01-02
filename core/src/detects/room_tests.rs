@@ -60,6 +60,53 @@ fn sorted(mut all: Vec<String>) -> Vec<String> {
     all
 }
 
+/// A rule of timers alone read no stream: edited to read a subject, it starts
+/// at its load. Made one of timers again and then back, it goes on from where
+/// it had read.
+#[test]
+#[ignore = "starts a nats-server"]
+fn a_rule_of_timers_that_takes_up_a_subject_starts_at_its_load() {
+    let kit = Kit::start();
+    fs::create_dir_all(kit.root.join("detects")).unwrap();
+    let beats = || {
+        let path = kit.root.join("detects/edited.vpl");
+        let rule = "stream Beat = timer(1s)\n    .emit(id: \"beat\")\n    .to(Bus, topic: \"vx.out.beat\")\n";
+        fs::write(&path, format!("{HEAD}\n{rule}")).unwrap();
+        kit.unit("detect:edited", path, Kind::Detect)
+    };
+    let raised = || {
+        let all = kit.stored("OUT", "vx.out.big");
+        sorted(all.iter().map(|(_, v)| v["id"].as_str().unwrap_or_default().to_string()).collect())
+    };
+    let beaten = || kit.stored("OUT", "vx.out.beat").len();
+    let run_timers = || {
+        let before = beaten();
+        let mut unit = beats().start();
+        until(20, "a beat", || beaten() > before + 1);
+        unit.stop();
+    };
+    // with a state, as the rule of timers has
+    let reading = format!("{BIG}{COUNTED}");
+    run_timers();
+    orders(&kit, "edited", 1..=5);
+    std::thread::sleep(Duration::from_millis(200));
+    let mut unit = detect(&kit, "edited", &reading).start();
+    until(20, "it runs", || unit.handle.state.lock().unwrap().status == "running");
+    orders(&kit, "edited", 6..=6);
+    until(20, "the sixth", || !raised().is_empty());
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(raised(), ids(6..=6));
+    unit.stop();
+
+    run_timers();
+    orders(&kit, "edited", 7..=7);
+    let mut unit = detect(&kit, "edited", &reading).start();
+    until(20, "the seventh", || raised().len() >= 2);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(raised(), ids(6..=7), "what it had not read, and nothing it had");
+    unit.stop();
+}
+
 /// Room after some seconds, longer than an ack wait: each alert once, and
 /// none again once the unit starts anew.
 #[test]
