@@ -739,8 +739,9 @@ fn steps(ctx: &Ctx, rt: &tokio::runtime::Runtime, unit: &Arc<Unit>, mut parts: u
     // what the run keeps of what its unit keeps on the bus
     let kept: Arc<Kept> = Arc::default();
     rt.spawn(watch_topic(unit.clone(), kept.clone(), seen.clone(), fatal.clone(), stopped));
-    // what the unit says of the partitions it cannot read
-    let mut said = None;
+    // what the unit says of the partitions it cannot read, and of those whose
+    // offset it cannot commit
+    let (mut said, mut said_commits) = (None, None);
     let ran = loop {
         if !ctx.alive() {
             break Ok(());
@@ -803,11 +804,17 @@ fn steps(ctx: &Ctx, rt: &tokio::runtime::Runtime, unit: &Arc<Unit>, mut parts: u
             }
         }
         // of the partitions whose lease it keeps
-        let kept = tasks.iter().filter(|(_, task)| running.contains(&task.held));
-        let unread = partition::not_read(kept.map(|(part, task)| (*part, &*task.health)), Instant::now());
+        let kept = || tasks.iter().filter(|(_, task)| running.contains(&task.held)).map(|(part, task)| (*part, &*task.health));
+        let now = Instant::now();
+        let unread = partition::not_read(kept(), now);
         if unread != said {
             unit.host.trouble(&unit.name, "partitions", unread.as_deref());
             said = unread;
+        }
+        let uncommitted = partition::not_committed(kept(), now);
+        if uncommitted != said_commits {
+            unit.host.trouble(&unit.name, "commits", uncommitted.as_deref());
+            said_commits = uncommitted;
         }
         let holders = unit.share.holders();
         metrics::kafka(&unit.name, |k| {
@@ -820,6 +827,9 @@ fn steps(ctx: &Ctx, rt: &tokio::runtime::Runtime, unit: &Arc<Unit>, mut parts: u
     };
     if said.is_some() {
         unit.host.trouble(&unit.name, "partitions", None);
+    }
+    if said_commits.is_some() {
+        unit.host.trouble(&unit.name, "commits", None);
     }
     // stop: every task, each committed behind its fence
     let _ = metadata_stop.send(true);

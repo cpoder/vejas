@@ -315,7 +315,7 @@ made cannot be told, and nothing runs it again: look at the system it acts on.
 A store of the bus put back from a copy made before a yes is the exception, for
 any action: it brings the card back, and a second yes runs the action again, with
 the same `envelope.id` ([what the bus keeps](../concepts/bus.md#what-the-bus-keeps)).
-It has three causes:
+It has four causes:
 
 - The runtime stopped during the action, which stays `running` until the claim's
   life is past: ten minutes, or half `VEJAS_PROPOSALS_MAX_AGE_SECS` when that is
@@ -323,6 +323,8 @@ It has three causes:
 - The run lasts longer than that. When it ends, its outcome replaces `unknown`,
   in the queue, in the audit and on `vx.proposals.events`.
 - The system gave no answer to the call.
+- The system answered a status that the service does not take and that is not
+  a 4xx, as a gateway's 502 or 504 is.
 
 **Outside governed mode** an approval guards against a mistake, and not against
 the agent: there its `/mcp` also writes files, those of a tool among them.

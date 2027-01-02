@@ -21,10 +21,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 ### Added
 
 - **Sort, patterns, digests and ids in a flow.** `sort(list, path, "down")`,
-  `matches`, `capture` and `rewrite` with a pattern written in the file,
-  `hash`, `hmac` and `uuid`. A search of a long text with a long pattern is
-  refused. See the language reference and "Signing a request" in the guide
-  "Texts that are not JSON".
+  `matches`, `capture` and `rewrite` with a pattern written in the file
+  (`capture` takes one that names a group), `hash`, `hmac` and `uuid`. A
+  search of a long text with a long pattern is refused. See the language
+  reference and "Signing a request" in the guide "Texts that are not JSON".
 - **Files in a folder** (ADR-0056). `driver "file-poll"` publishes each file
   that comes into a folder once, as `{name, size, modified, body}`, then moves
   or removes it; `driver "file-out"` writes a file from a message, which a
@@ -58,12 +58,14 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `e.code` says in a `catch` what the server refused. `READS = true` makes the
   transaction read only. A flow on the bus keeps its message while the database
   is down or refuses the login. See the guide "A database from a flow".
-- **Values that differ between machines** (ADR-0063): `URL =
-  config("erp/url")` reads `environments/<name>.json`, `VEJAS_ENVIRONMENT`
-  naming the file, and `VEJAS_CONFIG_ERP_URL` before it. A reload starts again
-  the units whose values changed, `check` reads the project under each
-  environment, and the panel shows each value with its name and its file. The
-  Helm chart takes `environment`. See
+- **Values that differ between machines** (ADR-0063): `URL = config("erp/url")`
+  reads `environments/<name>.json`, `VEJAS_ENVIRONMENT` naming the file, with
+  the variables of the process laid over it: `VEJAS_CONFIG_ERP_URL` gives
+  `erp/url`, also in `config("erp")`. An empty variable is none, and the log
+  names one that no file reads. A reload starts again the units whose values
+  changed, `check` reads the project under each environment, and the panel
+  shows each value with its name, its file and its variables. The Helm chart
+  takes `environment`. See
   [A test machine and production](docs/book/src/guides/two-machines.md).
 - **A service that only reads can keep its answers for a while**:
   `CACHE_SECS = 600` beside `READS = true`, in `http-rpc` and `sql-rpc`. Calls
@@ -212,17 +214,19 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   sends and remembers, and the queue and the audit say what was done. The same
   call made again while its action waits or runs answers that action. The
   outcome is `done`, `failed` or `unknown`, and says what became of the call
-  (`accepted`, `refused`, `no answer`, `not sent`) and which messages and marks
-  got there. `GET /proposals/{id}` gives whole what a card may cut while the
-  action waits or runs; an ended action keeps its card, and nothing it read.
-  An action expires after `VEJAS_ACTION_TTL_SECS` (900), and when the code
-  of its tool or a value of its environment that it reads changed since the
-  call; what runs reads the values that were checked. It fails, and makes
-  nothing, when a key that `seen` found new for the card was remembered since. `vejas_proposals` takes an `id`.
-  Without the token the run is shown, with a `note`. In a cluster, upgrade
-  every instance before an agent asks. In the panel's **To review** page, an
-  action's card says what approving does and the time left, and once decided
-  what became of it.
+  (`accepted`, `refused`, `unclear`, `no answer`, `not sent`) and which
+  messages and marks got there. A status that the service does not take is
+  `refused` when it is a 4xx; else it is `unclear`, and the action `unknown`.
+  `GET /proposals/{id}` gives whole what a card may cut while the action waits
+  or runs; an ended action keeps its card, and nothing it read. An action
+  expires after `VEJAS_ACTION_TTL_SECS` (900), and when the code of its tool or
+  a value of its environment that it reads changed since the call; what runs
+  reads the values that were checked. It fails, and makes nothing, when a key
+  that `seen` found new for the card was remembered since. `vejas_proposals`
+  takes an `id`. Without the token the run is shown, with a `note`. In a
+  cluster, upgrade every instance before an agent asks. In the panel's **To
+  review** page, an action's card says what approving does and the time left,
+  and once decided what became of it.
 - **Tokens of an identity provider on the API's routes.** In the file of
   clients, `@tokens` names a provider (`issuer`, `audience`, `keys`) and a client
   says with `token` which claims are its own. An `RS256` or `ES256` token of the
@@ -295,6 +299,14 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   whatever it says. JSON in UTF-8 is read as before. A flow that calls a system
   whose type names one charset and that sends another has to read the bytes again
   ([upgrading](https://vejas.dev/docs/guides/upgrading.html)).
+- **An answer in gzip is decompressed by the runtime itself**: one with no byte,
+  a 204 or the answer to a `HEAD` among them, is an empty body whatever its
+  `Content-Encoding` says.
+- **A status that a service does not take refuses the call, whatever comes of the
+  answer's body**: one cut short or over its bound changes nothing there.
+- **A byte order mark of UTF-8 is none of an answer's `body`**, and a body that
+  is one whole number too long to keep all its digits, under a type that is not
+  JSON, is its text.
 - **The API's description lists the statuses that a flow answers**: those its
   `respond`s write, with their usual reasons, and `default` where one is
   computed. `API_RESPONSE` types the lowest of the 2xx, else what is computed.
@@ -363,6 +375,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **A watch of a shared unit's keys that gives nothing is opened again**: when
   an instance does not see its own member key for a lease's length, it says so
   and watches anew. The parts it holds stay with it.
+- **A part whose work keeps failing stays with an instance that is alone**,
+  such as a partition of `kafka-in` whose fetches fail: it is tried on there,
+  and given up once another instance is there to try it.
 - **A start in a cluster waits for the whole list of the consumers.** A
   consumer that elects its leader does not answer the list for some seconds. A
   start or a replay that decides on that consumer asks again for ten seconds,
@@ -455,10 +470,18 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   written anew.
 - **A page of `http-poll` that the bus stored ends its turn**, at a calendar's
   time too, when the bus made it wait.
+- **A timer by interval whose start gets no answer from the bus asks for its
+  record again,** until the bus gives it or a tick is sent: a tick that fell due
+  while nothing ran then goes.
+- **A unit whose `CRON` or `TIMEZONE` is another than the one of its last turn
+  says so on the log** at its start: the turns missed since are not looked at.
 - `kafka-in` says where it starts at a first start on a topic, and `mqtt-in`
   says when the broker has no session for it.
 - **A `kafka-in` partition held at a record** sends that record again at each
   try, and not the ones behind it that the stream has stored.
+- **A `kafka-in` offset that cannot be committed is said**: after 60 s of it,
+  the unit's `last_error` names the partition, since when, and the bus's words,
+  until the commits are written again.
 - **A `kafka-in` unit on a bus that came back empty** goes on where it was under
   `START=latest`, whoever made the buckets again, and says the event
   `offsets_lost`: it knows what it kept on the bus by the record of its first
@@ -479,6 +502,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   when the dedupe setting is off, so a flow's `envelope.id` is no longer null
   for these messages. Where the broker's own id is the id on the bus, a try
   that the stream had already taken is not counted as a copy.
+- **A record of an `exec-source` or an `exec-stream-source` has an id on the
+  bus,** the same at every try to store it. A flow reads it in `envelope.id`,
+  and a sink that reads the source's subject sends it on.
 - **An `api` flow's first requests find the stream made.** In a project with
   no unit that makes it, the first request does, and those that come meanwhile
   wait for it. As long as the stream cannot be made, a request whose flow

@@ -137,7 +137,7 @@ fn probe(config: &Config, timeout_ms: u64, own_tls: bool, up: fn(u16) -> bool) -
     Ok(Some(Arc::new(move || {
         let agent = if own_tls { call_agent_of(&config) } else { Ok(call_agent().clone()) };
         let agent = agent.map_err(|e| shown(format!("HEALTH_URL: {e}")))?;
-        match http_call(&agent, "GET", &url, &headers, None, timeout, None).map_err(|no| no.why) {
+        match http_call(&agent, "GET", &url, &headers, None, timeout, None, &|_| true).map_err(|no| no.why) {
             Ok(answer) if up(answer.status) => Ok(()),
             Ok(answer) => Err(format!("HEALTH_URL answered {}", answer.status)),
             Err(NoAnswer::TimedOut) => Err(format!("HEALTH_URL: timeout after {} ms", timeout.as_millis())),
@@ -413,7 +413,8 @@ fn http_rpc(
     let timeout = config.whole("TIMEOUT_MS").unwrap_or(TIMEOUT_MS);
     // files that cannot be read: a later delivery may find them written
     let agent = agent_of(config).map_err(|error| Why { retry: true, ..Why::fixed(error) })?;
-    let answer = http_call(&agent, &method, &url, &headers, body.as_deref(), Duration::from_millis(timeout), trace)
+    let takes = |status: u16| config.lists("ANSWERS", status).unwrap_or((200..300).contains(&status));
+    let answer = http_call(&agent, &method, &url, &headers, body.as_deref(), Duration::from_millis(timeout), trace, &takes)
         .map_err(|Unanswered { connected, why }| {
             let why = match why {
                 NoAnswer::TimedOut => Why { retry: true, timed_out: true, ..Why::fixed(format!("timeout after {timeout} ms")) },
@@ -423,7 +424,7 @@ fn http_rpc(
             Why { left: connected, ..why }
         })?;
     let status = answer.status;
-    if !config.lists("ANSWERS", status).unwrap_or((200..300).contains(&status)) {
+    if !takes(status) {
         return Err(Why {
             error: format!("HTTP {status}{}", refusal(&url, &answer.body)),
             retry: config.lists("RETRY_ON", status).unwrap_or(retried(status)),
@@ -575,27 +576,44 @@ fn text(value: &Value) -> String {
 /// (RFC 8259). Else as the text, or the JSON, that the `charset` of
 /// `content_type` says, where `decode` knows it. Where the bytes are read as
 /// neither and are not UTF-8, the text has U+FFFD for what does not fit, and
-/// their base64 comes with it (ADR-0054).
+/// their base64 comes with it (ADR-0054). A byte order mark of UTF-8 at the
+/// head is none of the body.
 fn read(body: &[u8], content_type: Option<&str>) -> (Value, Option<Value>) {
-    if let Ok(value) = serde_json::from_slice(body) {
+    let came = body;
+    let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
+    let json_type = content_type.is_some_and(is_json);
+    // under another type, a number that would lose digits is a text
+    let json = |text: &[u8]| (json_type || !long_number(text)).then(|| serde_json::from_slice(text).ok()).flatten();
+    if let Some(value) = json(body) {
         return (value, None);
     }
     if let Some(charset) = content_type.and_then(charset_of) {
         // bytes that the charset does not have are read as without one
         if let Ok(Ok(text)) = charsets::decode(body, charset, &mut |_| Ok(())) {
-            return (serde_json::from_str(&text).unwrap_or(Value::String(text)), None);
+            return (json(text.as_bytes()).unwrap_or(Value::String(text)), None);
         }
     }
     match std::str::from_utf8(body) {
         Ok(text) => (Value::String(text.to_string()), None),
         Err(_) => {
             let text = String::from_utf8_lossy(body).into_owned();
-            let bytes = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, body);
+            let bytes = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, came);
             // a credential that the system gives back is masked in both
             crate::secrets::derived(&text, &bytes);
             (Value::String(text), Some(Value::String(bytes)))
         }
     }
+}
+
+/// A whole number and nothing else, too long for an `i64` and a `u64`: read as
+/// JSON, it would not keep all its digits.
+fn long_number(text: &[u8]) -> bool {
+    // the blanks that JSON leaves out, such as the end of the line
+    let text = text.trim_ascii();
+    let digits = text.strip_prefix(b"-").unwrap_or(text);
+    !digits.is_empty()
+        && digits.iter().all(u8::is_ascii_digit)
+        && std::str::from_utf8(text).is_ok_and(|t| t.parse::<i64>().is_err() && t.parse::<u64>().is_err())
 }
 
 /// The encoding that a `Content-Type` names in its `charset`, when it is one
@@ -831,5 +849,60 @@ mod tests {
         assert_eq!(refusal("http://h/x", b"{\"error\":\"gone\"}"), ": {\"error\":\"gone\"}");
         let url = "http://h/x?key=LIT-K3Y-1234&page=1";
         assert_eq!(refusal(url, b"no key LIT-K3Y-1234 here"), ": no key <masked> here");
+    }
+
+    /// What a service gets of a system that answers `answer`, byte for byte.
+    fn answered(answer: Vec<u8>) -> Result<Map<String, Value>, Failure> {
+        let (url, _) = crate::connectors::served(answer);
+        call("s", "http-rpc", &config(json!({"URL": url})), &Map::new(), None)
+    }
+
+    #[test]
+    fn a_status_that_is_not_taken_refuses_whatever_came_of_its_body() {
+        // a body cut short, one that is not the gzip it says, and one over its bound
+        let cut = b"HTTP/1.1 504 X\r\nContent-Length: 100\r\nConnection: close\r\n\r\ngateway".to_vec();
+        let no_gzip = b"HTTP/1.1 504 X\r\nContent-Encoding: gzip\r\nContent-Length: 7\r\nConnection: close\r\n\r\ngateway".to_vec();
+        let mut long = b"HTTP/1.1 504 X\r\nConnection: close\r\n\r\ngateway".to_vec();
+        long.resize(long.len() + (9 << 20), b' ');
+        for (answer, error) in [(cut, "s: HTTP 504: gateway"), (no_gzip, "s: HTTP 504"), (long, "s: HTTP 504: gateway")] {
+            let failure = answered(answer).unwrap_err();
+            assert_eq!((failure.status, failure.retry), (Some(504), true), "{}", failure.error);
+            assert!(failure.error.starts_with(error), "{}", failure.error);
+        }
+        // under a status that it takes, such a body is no answer
+        let failure = answered(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhalf".to_vec()).unwrap_err();
+        assert_eq!((failure.status, failure.left, failure.retry), (None, true, true), "{}", failure.error);
+        let mut long = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        long.resize(long.len() + (9 << 20), b' ');
+        let failure = answered(long).unwrap_err();
+        assert_eq!((failure.status, failure.error.as_str()), (None, "s: its answer is over 8 MiB"));
+    }
+
+    #[test]
+    fn the_mark_at_the_head_of_a_body_is_none_of_it() {
+        let marked = |body: &str| [b"\xef\xbb\xbf", body.as_bytes()].concat();
+        for content_type in [None, Some("application/json"), Some("text/plain"), Some("text/csv; charset=utf-8"), Some("text/x; charset=klingon")] {
+            assert_eq!(read(&marked("{\"a\": 1}"), content_type), (json!({"a": 1}), None), "{content_type:?}");
+            assert_eq!(read(&marked("a;b"), content_type), (json!("a;b"), None), "{content_type:?}");
+        }
+        assert_eq!(read(&marked("a"), Some("text/plain; charset=iso-8859-1")), (json!("a"), None));
+    }
+
+    #[test]
+    fn a_whole_number_too_long_to_hold_is_its_text_where_the_type_is_not_json() {
+        for long in ["12345678901234567890123", "18446744073709551616", "-9223372036854775809", " 12345678901234567890123\r\n"] {
+            for content_type in [None, Some("text/plain"), Some("text/plain; charset=iso-8859-1")] {
+                assert_eq!(read(long.as_bytes(), content_type), (json!(long), None), "{long} {content_type:?}");
+            }
+            for content_type in ["application/json", "application/problem+json; charset=utf-8"] {
+                assert!(read(long.as_bytes(), Some(content_type)).0.is_number(), "{long} {content_type}");
+            }
+        }
+        let utf_16: Vec<u8> = "12345678901234567890123".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(read(&utf_16, Some("text/plain; charset=utf-16le")).0, json!("12345678901234567890123"));
+        // all else that reads as JSON is read as JSON
+        for json in ["18446744073709551615", "-9223372036854775808", "-0", "1.5", "1e30", "123456789012345678901.5", "[12345678901234567890123]"] {
+            assert_eq!(read(json.as_bytes(), Some("text/plain")).0, serde_json::from_str::<Value>(json).unwrap(), "{json}");
+        }
     }
 }

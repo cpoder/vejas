@@ -210,7 +210,10 @@ async fn look_down(url: &str) {
         match dial(&configured, vec![server]).await {
             // one takes it: the shared connection will be there
             Ok(_) => return note_named(url, None),
-            Err(error) => why = Some(if several { format!("{error} ({at})") } else { error }),
+            Err(error) => {
+                let error = said_once(&error);
+                why = Some(if several { format!("{error} ({at})") } else { error.to_string() });
+            }
         }
     }
     note_named(url, why);
@@ -372,6 +375,40 @@ pub(super) mod tests {
         // a look that ends after the connection is back says nothing
         wait(look_down(two));
         assert_eq!((away_since(two), away_because(two)), (None, None));
+    }
+
+    /// A server that takes no user.
+    fn refusing() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let _ = stream.write_all(b"INFO {\"server_id\":\"no\",\"version\":\"2.14.11\",\"max_payload\":1048576,\"auth_required\":true}\r\n");
+                let mut heard = BufReader::new(stream.try_clone().unwrap());
+                let _ = heard.read_line(&mut String::new());
+                let _ = stream.write_all(b"-ERR 'Authorization Violation'\r\n");
+                // closed once its client has: what it sent is read until then
+                let _ = std::io::copy(&mut heard, &mut std::io::sink());
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn a_server_that_takes_no_user_says_so_once() {
+        let port = refusing();
+        let one = format!("nats://127.0.0.1:{port}");
+        note_down(&one, None);
+        wait(look_down(&one));
+        assert_eq!(away_because(&one).as_deref(), Some("authorization violation"));
+        note_up(&one);
+
+        let two = format!("nats://127.0.0.1:1,nats://127.0.0.1:{port}");
+        note_down(&two, None);
+        wait(look_down(&two));
+        assert_eq!(away_because(&two), Some(format!("authorization violation (127.0.0.1:{port})")));
+        note_up(&two);
     }
 
     #[test]

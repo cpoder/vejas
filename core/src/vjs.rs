@@ -7147,10 +7147,7 @@ impl Program {
         // the one holds the other
         let touches = |c: &&Configured| c.constant == name && c.at.iter().zip(&edited).all(|(a, b)| a == b);
         let Some(c) = self.configured.iter().find(touches) else { return Ok(()) };
-        let place = match &c.from {
-            crate::configured::Origin::File(file) => file,
-            crate::configured::Origin::Variable(variable) => variable,
-        };
+        let place = crate::configured::listed(&c.from.places());
         let constant = std::iter::once(name).chain(c.at.iter().map(String::as_str)).collect::<Vec<_>>().join(".");
         Err(format!("{constant} comes from config(\"{}\"): change it in {place}", c.name))
     }

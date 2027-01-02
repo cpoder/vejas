@@ -24,7 +24,11 @@ ctrlc = { version = "3.4", features = ["termination"] }
 vejas-connector = { path = "../sdk" }
 # Pooled, blocking HTTP(S) client for the http-out/http-poll/oauth-poll drivers
 # (replaces one curl process per request). Pure-Rust TLS (rustls), self-contained.
-ureq = "2"
+# Without its `gzip`: the program decompresses an answer itself, so that a
+# body with no byte is an empty one whatever its head says.
+ureq = { version = "2", default-features = false, features = ["tls"] }
+# the gzip of an HTTP answer; in the tree already, under rskafka
+flate2 = "1"
 # already in the tree through ureq: parses a URL to name its host and its parts
 url = "2"
 # Already in the tree via ureq (rustls 0.23 + webpki-roots 0.26) — made direct so

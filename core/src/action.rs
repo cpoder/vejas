@@ -569,8 +569,12 @@ pub(crate) fn card(shown: &Value) -> Change {
 pub(crate) enum Went {
     /// The system answered, with a status that the service takes.
     Accepted,
-    /// The system answered another status.
+    /// The system answered a 4xx that the service does not take, or a database
+    /// refused: the call was not made.
     Refused,
+    /// The system answered another status that the service does not take, which
+    /// does not say whether the call was made.
+    Unclear,
     /// The request left and no answer came: whether the call was made is not
     /// known.
     NoAnswer,
@@ -596,7 +600,10 @@ impl Called {
             Some(Ok(status)) => (Went::Accepted, *status, None),
             Some(Err(failure)) => {
                 let went = match failure.status {
-                    Some(_) => Went::Refused,
+                    // a 4xx alone says no: a gateway's 502 may follow a call
+                    // that was made
+                    Some(400..=499) => Went::Refused,
+                    Some(_) => Went::Unclear,
                     // a database answers a refusal with its code
                     None if failure.code.is_some() && !failure.left => Went::Refused,
                     None if failure.left => Went::NoAnswer,
@@ -612,6 +619,7 @@ impl Called {
         let went = match self.went {
             Went::Accepted => "accepted",
             Went::Refused => "refused",
+            Went::Unclear => "unclear",
             Went::NoAnswer => "no answer",
             Went::NotSent => "not sent",
         };
@@ -658,7 +666,7 @@ impl Outcome {
         let made = self.not_sent.is_empty() && self.unconfirmed.is_empty() && self.not_remembered.is_empty();
         let fine = self.answered.as_ref().is_some_and(|(status, _)| *status < 400);
         match self.call.as_ref().map(|call| call.went) {
-            Some(Went::NoAnswer) => "unknown",
+            Some(Went::NoAnswer | Went::Unclear) => "unknown",
             None | Some(Went::Accepted) if made && fine => "done",
             _ => "failed",
         }

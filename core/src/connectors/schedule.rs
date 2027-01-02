@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use vejas_connector::clock::iso8601_utc;
+use vejas_connector::drawn_id;
 use vejas_connector::envelope::Envelope;
 use vejas_connector::offsets::open_offset_store;
 use vejas_connector::publish_answered;
@@ -402,6 +403,14 @@ pub(super) fn next_five(cron: &str, zone: &str, now: i64) -> Vec<String> {
     turns.take(5).take_while(|&ms| ms != NEVER).map(|ms| calendar.shown(ms)).collect()
 }
 
+/// What is said of the record of another calendar than `calendar`, when it
+/// keeps a turn.
+fn replaced(record: &Value, calendar: &str) -> Option<String> {
+    record["calendar"].as_str().filter(|&other| other != calendar)?;
+    let turn = iso8601_utc(record["turn"].as_u64()? / 1000);
+    Some(format!("the last turn, of {turn}, was taken with another calendar: the turns missed since are not looked at"))
+}
+
 pub(super) struct Schedule<'a> {
     ctx: &'a Ctx,
     js: &'a bus::JetStream,
@@ -422,9 +431,12 @@ pub(super) struct Schedule<'a> {
     said: bool,
     /// The unit's failures as the turn started.
     errors: u64,
-    /// The bus did not answer a calendar's start: when the unit started, and
-    /// when the record is asked for again.
+    /// The bus did not answer the start of a unit whose first turn is not at
+    /// once: when the unit started, and when the record is asked for again.
     unasked: Option<(u64, Instant)>,
+    /// What was said of a calendar that replaces another one.
+    #[cfg(test)]
+    heard: Vec<String>,
 }
 
 impl<'a> Schedule<'a> {
@@ -447,6 +459,8 @@ impl<'a> Schedule<'a> {
             said: false,
             errors: 0,
             unasked: None,
+            #[cfg(test)]
+            heard: Vec::new(),
         };
         let started = now_ms();
         let until = Instant::now() + START_WAIT;
@@ -458,7 +472,7 @@ impl<'a> Schedule<'a> {
         let unkept = matches!(kept, Ok(None));
         let last = kept.unwrap_or_else(|why| {
             schedule.unanswered(&why);
-            if schedule.at.is_some() {
+            if schedule.at.is_some() || first == First::AfterAnInterval {
                 schedule.unasked = Some((started, Instant::now()));
             }
             None
@@ -528,6 +542,8 @@ impl<'a> Schedule<'a> {
         self.unasked = None;
         match (record, &mut self.at) {
             (Some(last), Some(at)) => at.from(i64::try_from(last).unwrap_or(i64::MAX)),
+            // an interval that asks waits for its first turn
+            (Some(last), None) => self.next = when(Some(last), now_ms(), self.interval, First::AfterAnInterval),
             _ => self.keep(started),
         }
         self.show();
@@ -610,6 +626,11 @@ impl<'a> Schedule<'a> {
         let kept = self.bucket()?.get(&key)?;
         let record: Option<Value> = kept.and_then(|bytes| serde_json::from_slice(&bytes).ok());
         let (of, whose) = self.whose();
+        if let Some(line) = record.as_ref().filter(|_| self.at.is_some()).and_then(|r| replaced(r, &whose)) {
+            eprintln!("[{}] {line}", self.ctx.name);
+            #[cfg(test)]
+            self.heard.push(line);
+        }
         let record = record.filter(|r| r[of] == whose.as_str());
         if let Some(at) = &mut self.at {
             at.aside = record.as_ref().and_then(|r| r["aside"].as_i64());
@@ -727,8 +748,7 @@ fn refused(ctx: &Ctx, subject: &str, why: String) -> Through {
 pub(super) fn publish_page(ctx: &Ctx, js: &bus::JetStream, subject: &str, label: &str, bytes: &[u8]) -> Through {
     // an id of its own, so that a try the bus took without saying so is not
     // stored twice
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let envelope = Envelope { id: Some(format!("poll:{}:{nanos}", ctx.place)), ..Envelope::default() };
+    let envelope = Envelope { id: Some(drawn_id(&format!("poll:{}", ctx.place))), ..Envelope::default() };
     if !js.fits(bytes.len(), &envelope) {
         let why = format!(
             "{label}: a page of {} bytes, more than the bus takes ({} at most): ask for smaller pages",

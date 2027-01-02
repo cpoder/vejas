@@ -86,7 +86,9 @@ as it is.
   when the declaration writes its `URL` as a literal. So does a preview.
 - The answer is `{status, body, headers}`, with the arguments the flow
   passed, as a service of code gives them back. `body` is parsed when it is
-  JSON and is text otherwise; header names are in lower case.
+  JSON and is text otherwise, without the byte order mark that UTF-8 may have
+  at its head; a body that is one whole number too long to keep all its digits,
+  under a type that is not JSON, is its text. Header names are in lower case.
 - Where the answer's `Content-Type` names a `charset` that `decode` knows
   (`text/xml; charset=ISO-8859-1`), `body` is the text that it says. An answer
   whose bytes are not UTF-8, with no such charset, also has `base64`, the
@@ -190,6 +192,8 @@ line the file is refused. Where `READS = true` does not hold (a `METHOD` of
 - A good answer is kept whole: `status`, `body` and `headers`, or the rows of a
   database. What is an answer is what `ANSWERS` says: a 404 listed there is kept
   too. A failure is not kept: the next one to ask calls.
+- An answer is given until its time is over, a token among them, also when
+  another system refuses it before; `POST /reload` empties what is kept.
 - The answer is that of one request. Another argument, another setting (the
   `URL`, a header, the `SQL`) or a secret with a new value asks for another
   one.

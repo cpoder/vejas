@@ -663,3 +663,18 @@ fn a_reading_that_is_asked_for_says_its_failure_again() {
     assert!(said_at(5) > second);
     assert!(tokens.state().failing.as_ref().unwrap().1.contains("the file cannot be read"));
 }
+
+#[test]
+fn a_set_of_keys_that_comes_in_gzip_is_read() {
+    use std::io::Write as _;
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gzip.write_all(set(&["k1"]).as_bytes()).unwrap();
+    let body = gzip.finish().unwrap();
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Encoding: GZIP\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    let (url, heads) = crate::connectors::served([head.into_bytes(), body].concat());
+    let tokens = tokens(Source::of(&format!("{url}keys")).unwrap(), |_| {});
+    tokens.read_now();
+    ended(&tokens, 1);
+    assert!(taken(tokens.judge(&token("k1"))));
+    assert!(heads.lock().unwrap()[0].to_ascii_lowercase().contains("accept-encoding: gzip"));
+}

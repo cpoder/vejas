@@ -465,11 +465,7 @@ fn note_up(url: &str) {
 /// longer than that: another reason is newer.
 fn note_down(url: &str, why: Option<&str>) {
     let mut all = AWAY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    // `X: nats: X` says `X` twice
-    let why = why.map(|why| match why.split_once(": nats: ") {
-        Some((reason, again)) if reason == again => reason.to_string(),
-        _ => why.to_string(),
-    });
+    let why = why.map(|why| said_once(why).to_string());
     match all.iter_mut().find(|away| away.url == url) {
         Some(away) => {
             if let (Some(why), Some(named)) = (&why, &away.named) {
@@ -483,6 +479,14 @@ fn note_down(url: &str, why: Option<&str>) {
             let since = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
             all.push(Away { url: url.to_string(), since, why, named: None });
         }
+    }
+}
+
+/// The client's reason, which may be `X: nats: X`, said once.
+fn said_once(why: &str) -> &str {
+    match why.split_once(": nats: ") {
+        Some((reason, again)) if reason == again => reason,
+        _ => why,
     }
 }
 

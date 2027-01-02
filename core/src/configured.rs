@@ -1,13 +1,16 @@
 //! The values that the environment of a machine gives to the constants of its
 //! files: `config("erp/url")`. An environment is one file,
 //! `environments/<name>.json` under the root, `VEJAS_ENVIRONMENT` naming it
-//! (`default` when unset), with nothing under it. A variable of the process,
-//! `VEJAS_CONFIG_ERP_URL`, is read before the file.
+//! (`default` when unset), with nothing under it. The variables of the process
+//! are laid over the file's document: `VEJAS_CONFIG_ERP` gives the document
+//! `erp`, `VEJAS_CONFIG_ERP_URL` the value `erp/url`, and of two the one with
+//! the more precise name wins.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
@@ -21,13 +24,40 @@ const VARIABLE: &str = "VEJAS_CONFIG_";
 /// How deep a document nests, at most.
 const DEPTH: usize = 64;
 
-/// Where a value comes from.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Origin {
-    /// The environment's file, by its path from the root.
-    File(String),
-    /// A variable of the process, by its name.
-    Variable(String),
+/// What a value is made of.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Origin {
+    /// The environment's file, by its path from the root, when something of
+    /// the value is its own.
+    pub(crate) file: Option<String>,
+    /// The variables of the process that gave a part of it, by name.
+    pub(crate) variables: Vec<String>,
+}
+
+impl Origin {
+    /// Where the value is changed: the file, then the variables.
+    pub(crate) fn places(&self) -> Vec<String> {
+        self.file.iter().chain(&self.variables).cloned().collect()
+    }
+}
+
+/// The parts that a value is made of, as it is put together.
+#[derive(Default)]
+struct Made {
+    file: bool,
+    variables: BTreeSet<String>,
+}
+
+impl Made {
+    /// A part that `variable` gives, or the file where there is none.
+    fn of(&mut self, variable: Option<&str>) {
+        match variable {
+            Some(variable) => {
+                self.variables.insert(variable.to_string());
+            }
+            None => self.file = true,
+        }
+    }
 }
 
 /// Why the chosen file gives nothing.
@@ -196,8 +226,9 @@ impl Table {
     }
 
     /// [`Table::read`], with the choice and the variables given. An empty
-    /// choice is none.
-    pub(crate) fn of(root: &Path, set: Option<&str>, variables: BTreeMap<String, String>) -> Table {
+    /// choice is none, and so is an empty or blank variable.
+    pub(crate) fn of(root: &Path, set: Option<&str>, mut variables: BTreeMap<String, String>) -> Table {
+        variables.retain(|_, value| vejas_connector::environment::given(Some(value.as_str())).is_some());
         let set = set.filter(|set| !set.is_empty());
         let folder = root.join(FOLDER).is_dir();
         let name = set.unwrap_or("default").to_string();
@@ -289,18 +320,47 @@ impl Table {
             return Err(format!("{asked}: a name is letters, digits, `_` and `-`, separated by `/`"));
         }
         let file = file_of(&self.name);
-        let held = match &self.document {
-            Ok(document) => at(document, name),
+        let document = match &self.document {
+            Ok(document) => Some(document),
             Err(Unread::Absent) if !self.chosen => None,
             Err(Unread::Absent) => return Err(self.not_there()),
             Err(Unread::Broken(why)) => return Err(format!("{asked} has no value: {why}")),
         };
-        let variable = variable_of(name);
-        if let Some(text) = self.variables.get(&variable) {
-            return self.of_variable(name, variable, text, held);
+        // down from the root to the name: where a variable gives what is met
+        // on the way, it takes the place of what the file holds
+        let mut held: Option<Cow<Value>> = None;
+        // the variable that gave what is held, None for the file
+        let mut by: Option<String> = None;
+        let ends = name.match_indices('/').map(|(end, _)| end).chain([name.len()]);
+        for (depth, (end, part)) in ends.zip(name.split('/')).enumerate() {
+            held = match held {
+                None if depth == 0 => document.and_then(|document| document.get(part)).map(Cow::Borrowed),
+                None => None,
+                Some(Cow::Borrowed(value)) => value.as_object().and_then(|value| value.get(part)).map(Cow::Borrowed),
+                Some(Cow::Owned(mut value)) => {
+                    value.as_object_mut().and_then(|value| value.remove(part)).map(Cow::Owned)
+                }
+            };
+            let above = &name[..end];
+            let variable = variable_of(above);
+            let Some(text) = self.variables.get(&variable) else { continue };
+            // above the name asked, a variable gives a document or nothing
+            if end < name.len() && !held.as_deref().is_some_and(Value::is_object) {
+                continue;
+            }
+            let from = by.as_deref().unwrap_or(&file);
+            held = Some(Cow::Owned(self.of_variable(above, &variable, text, held.as_deref(), from)?));
+            by = Some(variable);
         }
-        if let Some(value) = held {
-            return Ok((value.clone(), Origin::File(file)));
+        if let Some(value) = held.filter(|value| !value.is_null()) {
+            let mut value = value.into_owned();
+            let mut made = Made::default();
+            self.lay(name, &mut value, by.as_deref(), &mut made)?;
+            let file = made.file.then_some(file);
+            return Ok((value, Origin { file, variables: made.variables.into_iter().collect() }));
+        }
+        if let Some(variable) = by {
+            return Err(format!("{asked} has no value in {variable}"));
         }
         if self.document.is_err() {
             return Err(format!("{asked} has no value: {file} is not there"));
@@ -322,15 +382,47 @@ impl Table {
         Err(format!("{asked} has no value in {file}{give}"))
     }
 
-    /// What a variable gives: its text, or where the file has another kind
-    /// under the name, the JSON of that kind.
+    /// The variables of the names inside `value`, the value of `name` that
+    /// `by` gave, each over what is held there, and what it is then made of.
+    /// A list is one value.
+    fn lay(&self, name: &str, value: &mut Value, by: Option<&str>, made: &mut Made) -> Result<(), String> {
+        let document = match value {
+            Value::Object(document) if !document.is_empty() => document,
+            _ => {
+                made.of(by);
+                return Ok(());
+            }
+        };
+        for (key, value) in document {
+            // a key that is no name is asked by no `config`
+            if !is_name(key) {
+                made.of(by);
+                continue;
+            }
+            let name = format!("{name}/{key}");
+            let variable = variable_of(&name);
+            match self.variables.get(&variable) {
+                Some(text) => {
+                    let from = by.map_or_else(|| file_of(&self.name), String::from);
+                    *value = self.of_variable(&name, &variable, text, Some(value), &from)?;
+                    self.lay(&name, value, Some(&variable), made)?;
+                }
+                None => self.lay(&name, value, by, made)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// What a variable gives under `name`: its text, or where `from` holds
+    /// another kind there, the JSON of that kind.
     fn of_variable(
         &self,
         name: &str,
-        variable: String,
+        variable: &str,
         text: &str,
         held: Option<&Value>,
-    ) -> Result<(Value, Origin), String> {
+        from: &str,
+    ) -> Result<Value, String> {
         let kind = match held {
             Some(Value::Number(_)) => Some("a number"),
             Some(Value::Bool(_)) => Some("true or false"),
@@ -338,33 +430,82 @@ impl Table {
             Some(Value::Object(_)) => Some("a document"),
             _ => None,
         };
-        let value = match kind {
-            None => {
-                let key = name.rsplit('/').next().unwrap_or(name);
-                if credential(key, text) {
-                    return Err(refused_credential(&format!("{variable}:"), name));
-                }
-                Value::String(text.to_string())
+        let key = name.rsplit('/').next().unwrap_or(name);
+        let Some(kind) = kind else {
+            if credential(key, text) {
+                return Err(refused_credential(&format!("{variable}:"), name));
             }
-            Some(kind) => {
-                let refused = || format!("{variable} is not {kind}, which {} has under {name}", file_of(&self.name));
-                let key = name.rsplit('/').next().unwrap_or(name);
-                let value = read_value(&variable, name, key, text, 0).map_err(|why| {
-                    // what a variable holds is never said: why a credential
-                    // is refused holds none of it
-                    if why.contains("reads as a credential") {
-                        why
-                    } else {
-                        refused()
-                    }
-                })?;
-                if std::mem::discriminant(&value) != std::mem::discriminant(held.unwrap_or(&Value::Null)) {
-                    return Err(refused());
-                }
-                value
-            }
+            return Ok(Value::String(text.to_string()));
         };
-        Ok((value, Origin::Variable(variable)))
+        let refused = || format!("{variable} is not {kind}, which {from} has under {name}");
+        let value = read_value(variable, name, key, text, 0).map_err(|why| {
+            // what a variable holds is never said: why a credential is
+            // refused holds none of it
+            if why.contains("reads as a credential") {
+                why
+            } else {
+                refused()
+            }
+        })?;
+        if std::mem::discriminant(&value) != std::mem::discriminant(held.unwrap_or(&Value::Null)) {
+            return Err(refused());
+        }
+        Ok(value)
+    }
+
+    /// The variables that a `config` of `name` reads: those of the documents
+    /// above it that give what is met on the way, its own, and those of the
+    /// names inside it.
+    fn read_by(&self, name: &str, out: &mut BTreeSet<String>) {
+        let mut held = self.document.as_ref().ok().map(|document| Value::Object(document.clone()));
+        let ends = name.match_indices('/').map(|(end, _)| end).chain([name.len()]);
+        for (end, part) in ends.zip(name.split('/')) {
+            held = held.and_then(|mut value| value.as_object_mut()?.remove(part));
+            if end == name.len() || held.as_ref().is_some_and(Value::is_object) {
+                self.take(&name[..end], &mut held, out);
+            }
+        }
+        if let Some(value) = &mut held {
+            self.read_below(name, value, out);
+        }
+    }
+
+    /// Where `name` has a variable: it is read, and what it gives takes the
+    /// place of what is held, if it reads.
+    fn take(&self, name: &str, held: &mut Option<Value>, out: &mut BTreeSet<String>) {
+        let variable = variable_of(name);
+        let Some(text) = self.variables.get(&variable) else { return };
+        if let Ok(value) = self.of_variable(name, &variable, text, held.as_ref(), "") {
+            *held = Some(value);
+        }
+        out.insert(variable);
+    }
+
+    /// The variables of the names inside `value`, the value of `name`.
+    fn read_below(&self, name: &str, value: &mut Value, out: &mut BTreeSet<String>) {
+        for (key, value) in value.as_object_mut().into_iter().flatten().filter(|(key, _)| is_name(key)) {
+            let name = format!("{name}/{key}");
+            let mut held = Some(value.take());
+            self.take(&name, &mut held, out);
+            if let Some(mut held) = held {
+                self.read_below(&name, &mut held, out);
+            }
+        }
+    }
+
+    /// What the log says of the variables that no `config` of `names` reads,
+    /// by their names alone. None where each is read, and for a table that
+    /// cannot be read as meant.
+    fn unread(&self, names: &BTreeSet<String>) -> Option<String> {
+        if self.unreadable().is_some() {
+            return None;
+        }
+        let mut read = BTreeSet::new();
+        for name in names.iter().filter(|name| is_value_name(name)) {
+            self.read_by(name, &mut read);
+        }
+        let unread: Vec<String> = self.variables.keys().filter(|variable| !read.contains(*variable)).cloned().collect();
+        (!unread.is_empty()).then(|| format!("environment {}: no file reads {}", self.name, listed(&unread)))
     }
 
     /// What the log of a start says, None for a project that has neither the
@@ -401,15 +542,27 @@ impl Table {
     }
 
     /// How many values there are: those of the file, and those that a
-    /// variable gives under a name that the file has not.
+    /// variable gives under a name that the file has not, neither as a value
+    /// nor as a document of values.
     fn count(&self) -> usize {
-        let named: HashSet<String> = self.given_names().iter().map(|name| variable_of(name)).collect();
-        named.len() + self.variables.keys().filter(|variable| !named.contains(*variable)).count()
+        let names = self.given_names();
+        let values: HashSet<String> = names.iter().map(|name| variable_of(name)).collect();
+        let documents = names.iter().flat_map(|name| name.match_indices('/').map(|(end, _)| variable_of(&name[..end])));
+        let documents: HashSet<String> = documents.collect();
+        let new = |variable: &&String| !values.contains(*variable) && !documents.contains(*variable);
+        values.len() + self.variables.keys().filter(new).count()
     }
 
     /// The table that runs after `read` was read over `self`, with why it was
-    /// not taken: one that cannot be read as meant leaves a readable one.
+    /// not taken: one that cannot be read as meant leaves a readable one, and
+    /// so does a file that was read and is no longer there.
     fn then(self: &Arc<Table>, read: Table) -> (Arc<Table>, Option<String>) {
+        let gone = self.document.is_ok() && !read.chosen && read.document == Err(Unread::Absent);
+        if gone {
+            let file = file_of(&self.name);
+            let why = format!("{file} is no longer there: the values that it gave still run");
+            return (self.clone(), Some(why));
+        }
         match read.unreadable() {
             Some(why) if self.unreadable().is_none() => (self.clone(), Some(why)),
             why => (Arc::new(read), why),
@@ -489,6 +642,26 @@ pub(crate) fn reload(root: &Path) {
     }
     *running = Some(table);
     *REFUSED.write().unwrap_or_else(PoisonError::into_inner) = refused;
+}
+
+/// What the log last said of the variables that no file reads.
+static UNREAD: Mutex<Option<String>> = Mutex::new(None);
+
+/// Say which variables no file of `root` reads, at the start, and at a reload
+/// when what there is to say has changed.
+pub(crate) fn say_unread(root: &Path) {
+    let table = current();
+    let line = match table.variables.is_empty() {
+        true => None,
+        false => table.unread(&crate::units::names_loaded(root)),
+    };
+    let mut said = UNREAD.lock().unwrap_or_else(PoisonError::into_inner);
+    if *said != line {
+        if let Some(line) = &line {
+            eprintln!("[vejas] {line}");
+        }
+        *said = line;
+    }
 }
 
 /// Why the last reload did not take the environment as meant.

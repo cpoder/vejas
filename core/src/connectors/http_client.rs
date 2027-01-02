@@ -420,6 +420,7 @@ pub(super) fn http_request_within(
     for (k, v) in headers {
         req = req.set(k, v);
     }
+    req = asking_gzip(req);
     let resp = match body {
         Some(b) => req.send_bytes(b),
         None => req.call(),
@@ -435,11 +436,12 @@ pub(super) fn http_request_within(
     // of an answer outside 2xx, only its start is ever shown
     let ok = (200..300).contains(&code);
     let most = if ok { bound.saturating_add(1) } else { ERROR_BODY_MOST };
-    response
-        .into_reader()
-        .take(most)
-        .read_to_end(&mut buf)
-        .map_err(|e| e.to_string())?;
+    let coding = response.all("content-encoding").join(", ");
+    let read = decoded(response.into_reader(), &coding).and_then(|body| body.take(most).read_to_end(&mut buf));
+    // outside 2xx the status says it all, whatever came of the body
+    if ok {
+        read.map_err(|e| e.to_string())?;
+    }
     if ok && buf.len() as u64 > bound {
         return Err(over(bound));
     }
@@ -555,6 +557,7 @@ fn ask(
     for (k, v) in traced(headers, trace) {
         req = req.set(&k, &v);
     }
+    req = asking_gzip(req);
     let sent = match body {
         Some(b) => req.send_bytes(b),
         None => req.call(),
@@ -592,22 +595,59 @@ fn ask(
         }
     }
     let unread = |e: std::io::Error| if timed_out(&e) { NoAnswer::TimedOut } else { NoAnswer::Network(e.to_string()) };
+    let mut coding = response.all("content-encoding").join(", ");
     let mut stream = response.into_reader();
     // An interim answer may come before the one that counts (RFC 9110, 15.2):
     // ureq takes the first for the answer, and what follows for its body.
     while matches!(status, 100 | 102..=199) {
         (status, names, stream) = next_answer(stream).map_err(|e| Unanswered { connected: true, why: unread(e) })?;
+        coding = names.get("content-encoding").and_then(Value::as_str).unwrap_or_default().to_string();
+    }
+    // they are of the body as it came, not as it is given
+    if gzipped(&coding) {
+        names.remove("content-encoding");
+        names.remove("content-length");
     }
     // the credential may have been changed where it is kept
     if matches!(status, 401 | 403 | 407) {
         crate::secrets::soon();
     }
     let mut body = Vec::new();
-    let cut = stream.take(reads(status).1).read_to_end(&mut body).err().map(unread);
+    let read = decoded(stream, &coding).and_then(|stream| stream.take(reads(status).1).read_to_end(&mut body));
+    let cut = read.err().map(unread);
     Ok((Answer { status, headers: names, body }, cut))
 }
 
 type Stream = Box<dyn std::io::Read + Send + Sync>;
+
+/// `req` saying that an answer may come in gzip, unless its headers say what
+/// it takes, or ask for a range of the bytes.
+pub(crate) fn asking_gzip(req: ureq::Request) -> ureq::Request {
+    match req.header("accept-encoding").or(req.header("range")) {
+        Some(_) => req,
+        None => req.set("Accept-Encoding", "gzip"),
+    }
+}
+
+/// Whether a `Content-Encoding` says that the body is in gzip.
+fn gzipped(coding: &str) -> bool {
+    coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip")
+}
+
+/// The body of an answer as it is read, by its `Content-Encoding`: in gzip it
+/// is decompressed, all its members; any other coding stays as it is. A body
+/// with no byte is empty, whatever its coding says.
+pub(crate) fn decoded(stream: Stream, coding: &str) -> std::io::Result<Box<dyn std::io::Read>> {
+    use std::io::BufRead as _;
+    if !gzipped(coding) {
+        return Ok(Box::new(stream));
+    }
+    let mut stream = std::io::BufReader::new(stream);
+    if stream.fill_buf()?.is_empty() {
+        return Ok(Box::new(stream));
+    }
+    Ok(Box::new(flate2::bufread::MultiGzDecoder::new(stream)))
+}
 
 /// The most of an answer's head that is read, as ureq has it.
 const HEAD_MOST: u64 = 100 * 1024;
@@ -692,7 +732,8 @@ impl<R: std::io::BufRead> std::io::Read for Body<R> {
 
 /// One call of a service that answers: any method, a timeout of its own, the
 /// run's trace carried on. Every status is an answer here; the service decides
-/// which ones it takes.
+/// which ones it takes (`takes`). Of another, the answer stands with as much of
+/// its body as came, cut short or over its bound.
 pub(crate) fn http_call(
     agent: &ureq::Agent,
     method: &str,
@@ -701,11 +742,12 @@ pub(crate) fn http_call(
     body: Option<&[u8]>,
     timeout: Duration,
     trace: Option<&trace::Context>,
+    takes: &dyn Fn(u16) -> bool,
 ) -> Result<Answer, Unanswered> {
     let req = agent.request(method, url).timeout(timeout);
     let (answer, cut) = ask(req, url, headers, body, trace, |_| (true, ANSWER_MAX + 1))?;
     let too_long = (answer.body.len() as u64 > ANSWER_MAX).then(|| NoAnswer::Broken(over(ANSWER_MAX)));
-    match cut.or(too_long) {
+    match cut.or(too_long).filter(|_| takes(answer.status)) {
         Some(why) => Err(Unanswered { connected: true, why }),
         None => Ok(answer),
     }
@@ -935,7 +977,7 @@ pub(super) fn path_segment(id: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -1035,7 +1077,7 @@ mod tests {
         // nobody listens there: the connection is refused
         let port = 1;
         let url = format!("http://svc:pw-SECRET-1@127.0.0.1:{port}/orders/1?api_key=SECRET-2");
-        let Err(Unanswered { connected: false, why: NoAnswer::Network(e) }) = http_call(call_agent(), "GET", &url, &[], None, Duration::from_secs(2), None) else {
+        let Err(Unanswered { connected: false, why: NoAnswer::Network(e) }) = http_call(call_agent(), "GET", &url, &[], None, Duration::from_secs(2), None, &|_| true) else {
             panic!("the connection was not refused")
         };
         assert!(e.starts_with(&format!("127.0.0.1:{port}: Connection Failed: ")), "{e}");
@@ -1044,7 +1086,7 @@ mod tests {
         assert!(e.starts_with("http: 127.0.0.1:") && !e.contains("SECRET"), "{e}");
         // a header that cannot be sent is not quoted, value included
         let headers = [("Authorization".to_string(), "Bearer SECRET-3\n".to_string())];
-        let Err(Unanswered { connected: false, why: NoAnswer::Broken(e) }) = http_call(call_agent(), "GET", &url, &headers, None, Duration::from_secs(2), None) else {
+        let Err(Unanswered { connected: false, why: NoAnswer::Broken(e) }) = http_call(call_agent(), "GET", &url, &headers, None, Duration::from_secs(2), None, &|_| true) else {
             panic!("the header was sent")
         };
         assert!(e.contains("Bad Header") && !e.contains("SECRET"), "{e}");
@@ -1217,7 +1259,7 @@ mod tests {
         let at = echoing();
         let got = |url: &str, headers: &[(String, String)]| {
             let (_, body) = http_request("GET", url, headers, None).unwrap();
-            let answer = http_call(call_agent(), "GET", url, headers, None, Duration::from_secs(5), None).ok().unwrap();
+            let answer = http_call(call_agent(), "GET", url, headers, None, Duration::from_secs(5), None, &|_| true).ok().unwrap();
             assert_eq!(body, answer.body);
             String::from_utf8(body).unwrap()
         };
@@ -1437,7 +1479,7 @@ mod tests {
         let Err(Failed::Down { why, status, after }) = post(&system(&[&busy]), &[], json!({})) else { panic!("down") };
         assert_eq!((why.as_str(), status, after), ("HTTP 503: wait", Some(503), Some(Duration::from_secs(7))));
         // a flow's call reads the same answer, and one cut is none
-        let call = |answer: &str| http_call(call_agent(), "GET", &system(&[answer]), &[], None, Duration::from_secs(5), None);
+        let call = |answer: &str| http_call(call_agent(), "GET", &system(&[answer]), &[], None, Duration::from_secs(5), None, &|_| true);
         let whole = call(&format!("{interim}HTTP/1.1 200 OK\r\nX-A: 1\r\nX-A: 2\r\nContent-Length: 2\r\n\r\nok")).ok().unwrap();
         assert_eq!((whole.status, whole.headers["x-a"].as_str(), whole.body.as_slice()), (200, Some("1, 2"), &b"ok"[..]));
         for cut in ["Content-Length: 9\r\n\r\nok", "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n", ""] {
@@ -1550,5 +1592,158 @@ mod tests {
         assert_eq!(at("Wed, 21 Oct 2015 07:28:00 GMT"), Some(80));
         assert_eq!(at("Wed, 21 Oct 2015 07:00:00 GMT"), Some(0), "past: now");
         assert_eq!((at("soon"), at("-3"), at("Wed, 21 Foo 2015 07:28:00 GMT")), (None, None, None));
+    }
+
+    /// A system that answers each request with `answer`, byte for byte, and
+    /// then closes: its URL, and the heads it was sent.
+    pub(crate) fn served(answer: Vec<u8>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let heads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = heads.clone();
+        std::thread::spawn(move || {
+            for mut conn in listener.incoming().flatten() {
+                let mut head = Vec::new();
+                let mut byte = [0];
+                while !head.ends_with(b"\r\n\r\n") && conn.read(&mut byte).is_ok_and(|n| n == 1) {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                // a body left unread would reset the connection
+                let length = head.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok());
+                let _ = std::io::copy(&mut (&mut conn).take(length.unwrap_or(0)), &mut std::io::sink());
+                kept.lock().unwrap().push(head);
+                let _ = conn.write_all(&answer);
+            }
+        });
+        (url, heads)
+    }
+
+    fn gzip(text: &str) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(text.as_bytes()).unwrap();
+        gzip.finish().unwrap()
+    }
+
+    /// `head`, its lines ended, then the length of `body` and it.
+    fn answering(head: &str, body: &[u8]) -> Vec<u8> {
+        let length = format!("Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        [head.as_bytes(), length.as_bytes(), body].concat()
+    }
+
+    /// What `method` gets of a system that answers `answer`, by a call and by
+    /// a request, which read the same body.
+    fn got(method: &str, answer: Vec<u8>) -> Result<(u16, Map<String, Value>, String), String> {
+        let (url, _) = served(answer);
+        let call = http_call(call_agent(), method, &url, &[], None, Duration::from_secs(5), None, &|_| true);
+        let request = http_request(method, &url, &[], None);
+        match (call, request) {
+            (Ok(call), Ok((status, body))) => {
+                assert_eq!((call.status, &call.body), (status, &body), "{method}");
+                Ok((status, call.headers, String::from_utf8_lossy(&body).into_owned()))
+            }
+            (Err(call), Err(request)) => match call.why {
+                NoAnswer::Network(why) => Err(why),
+                _ => Err(request),
+            },
+            (call, request) => panic!("{method}: {} and {request:?}", call.is_ok()),
+        }
+    }
+
+    const GZIPPED: &str = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n";
+
+    #[test]
+    fn a_body_with_no_byte_is_empty_whatever_its_coding_says() {
+        let rows = [
+            ("POST", 204, "HTTP/1.1 204 No Content\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n".to_string()),
+            ("GET", 200, format!("{GZIPPED}Content-Length: 0\r\nConnection: close\r\n\r\n")),
+            ("HEAD", 200, format!("{GZIPPED}Content-Length: 1234\r\nConnection: close\r\n\r\n")),
+        ];
+        for (method, status, answer) in rows {
+            let (came, headers, body) = got(method, answer.into_bytes()).unwrap_or_else(|why| panic!("{method} {status}: {why}"));
+            assert_eq!((came, body.as_str()), (status, ""), "{method}");
+            assert!(!headers.contains_key("content-encoding") && !headers.contains_key("content-length"), "{method}: {headers:?}");
+        }
+    }
+
+    #[test]
+    fn a_body_in_gzip_is_read_whatever_the_capitals_and_the_members() {
+        let two = [gzip("one,"), gzip("two")].concat();
+        for coding in ["gzip", "GZip", "x-gzip", "X-GZIP"] {
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Encoding: {coding}\r\n");
+            let (_, headers, body) = got("GET", answering(&head, &two)).unwrap();
+            assert_eq!(body, "one,two", "{coding}");
+            assert!(!headers.contains_key("content-encoding") && !headers.contains_key("content-length"), "{coding}: {headers:?}");
+        }
+    }
+
+    #[test]
+    fn a_body_in_gzip_after_an_interim_answer_is_read() {
+        let mut answer = b"HTTP/1.1 100 Continue\r\n\r\n".to_vec();
+        answer.extend(answering(GZIPPED, &gzip("after")));
+        let (url, _) = served(answer);
+        let call = http_call(call_agent(), "POST", &url, &[], None, Duration::from_secs(5), None, &|_| true).ok().unwrap();
+        assert_eq!((call.status, String::from_utf8_lossy(&call.body).as_ref()), (200, "after"));
+        assert!(!call.headers.contains_key("content-encoding") && !call.headers.contains_key("content-length"), "{:?}", call.headers);
+    }
+
+    #[test]
+    fn a_body_in_gzip_that_is_cut_or_is_none_is_an_error() {
+        let whole = gzip(&"a body ".repeat(100));
+        // cut in its compressed bytes, whole as HTTP has it
+        assert!(got("GET", answering(GZIPPED, &whole[..whole.len() / 2])).is_err());
+        // and cut as HTTP has it
+        let mut short = answering(GZIPPED, &whole);
+        short.truncate(short.len() - 10);
+        assert!(got("GET", short).is_err());
+        assert!(got("GET", answering(GZIPPED, b"plain text")).is_err());
+    }
+
+    #[test]
+    fn a_coding_that_is_not_gzip_stays_with_its_header() {
+        let (_, headers, body) = got("GET", answering("HTTP/1.1 200 OK\r\nContent-Encoding: br\r\n", b"as it is")).unwrap();
+        assert_eq!((body.as_str(), &headers["content-encoding"], &headers["content-length"]), ("as it is", &json!("br"), &json!("8")));
+    }
+
+    #[test]
+    fn a_request_asks_for_gzip_unless_it_says_what_it_takes() {
+        let asked = |headers: &[(String, String)]| {
+            let (url, heads) = served(answering("HTTP/1.1 200 OK\r\n", b""));
+            let _ = http_call(call_agent(), "GET", &url, headers, None, Duration::from_secs(5), None, &|_| true);
+            let _ = http_request("GET", &url, headers, None);
+            let heads = heads.lock().unwrap();
+            let lines = |head: &String| {
+                let coding = |line: &&str| line.to_ascii_lowercase().starts_with("accept-encoding:");
+                head.lines().filter(coding).map(str::to_ascii_lowercase).collect::<Vec<_>>().join("|")
+            };
+            assert_eq!(heads.len(), 2);
+            assert_eq!(lines(&heads[0]), lines(&heads[1]));
+            lines(&heads[0])
+        };
+        let own = |name: &str, value: &str| vec![(name.to_string(), value.to_string())];
+        assert_eq!(asked(&[]), "accept-encoding: gzip");
+        assert_eq!(asked(&own("accept-encoding", "identity")), "accept-encoding: identity");
+        assert_eq!(asked(&own("Range", "bytes=0-9")), "");
+    }
+
+    #[test]
+    fn the_bound_of_a_body_counts_it_as_it_reads() {
+        let (url, _) = served(answering(GZIPPED, &gzip(&"x".repeat(4096))));
+        let within = |bound| http_request_within(http_agent(), "GET", &url, &[], None, bound).map(|(_, body)| body.len());
+        assert_eq!(within(4096), Ok(4096));
+        assert_eq!(within(4095), Err(over(4095)));
+    }
+
+    #[test]
+    fn a_status_outside_2xx_is_given_whatever_came_of_its_body() {
+        let cut = |status: u16| {
+            let answer = format!("HTTP/1.1 {status} X\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhalf");
+            let (url, _) = served(answer.into_bytes());
+            http_request("GET", &url, &[], None)
+        };
+        assert_eq!(cut(502), Ok((502, b"half".to_vec())));
+        assert!(cut(200).is_err());
     }
 }

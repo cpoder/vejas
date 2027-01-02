@@ -191,7 +191,8 @@ The copy lives in `third_party/rskafka`, and the runtime takes it through
   between the two commits an offset whose records it did publish: a duplicate
   is possible, a gap is not.
 - **A partition whose fetches keep failing** is released after three TTLs, so
-  another instance can try it.
+  another instance can try it. An instance that is alone keeps it (amendment
+  of 2027-01-02).
 - **A new partition.** Each instance reads the topic's metadata every 30 s. A
   partition the unit has no offset for starts at its earliest offset. Only at
   the unit's first start does `START` decide (`earliest` or `latest`), since a
@@ -283,6 +284,14 @@ The copy lives in `third_party/rskafka`, and the runtime takes it through
 - **In a cluster (`VEJAS_CLUSTER=1`), a singleton never runs without its
   lease.** When the bucket cannot be opened, it stands by and tries again
   every second. It runs unleased only where no cluster is declared.
+
+**Amendment (2027-01-02), an instance that is alone keeps a failing part:**
+
+- **While no other member of the unit is alive**, a part whose work keeps
+  failing stays with its instance, which tries on and writes no mark. As soon
+  as another member is there, what has failed for three TTLs is given up and
+  marked, before the excess over the share is looked at, so that no healthy
+  part moves in its place.
 
 ### 3. At least once, with duplicates dropped within the stream's window
 
