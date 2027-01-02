@@ -284,11 +284,12 @@ impl History<'_> {
             assert!(landed.iter().any(|r| r["write_id"] == *write && r["status"] == transition.as_str()), "{told}");
             assert!(said[..n].iter().all(|(_, other)| other["write_id"] != *write), "{told}: {transition} twice");
         }
-        // the audit holds each record once, whatever was sent
+        // the audit holds each record once, whatever was sent; an end that an
+        // `unknown` may have followed is there a second time, marked `again`
         let audited = self.audited.borrow();
         for (n, (_, record)) in audited.iter().enumerate() {
             // the sweep's, which names no write, is one for the action
-            let same = |other: &Value| other["kind"] == record["kind"] && other["write"] == record["write"];
+            let same = |other: &Value| ["kind", "write", "again"].iter().all(|field| other[*field] == record[*field]);
             assert!(audited[..n].iter().all(|(_, other)| !same(other)), "{told}: {} twice", record["kind"]);
         }
         let held = |kind: &str, write: &Value| audited.iter().any(|(_, r)| r["kind"] == kind && r["write"] == *write);

@@ -472,6 +472,11 @@ fn recorded(desk: &impl Desk, claimed: &Stored, decided_by: &str, outcome: &Outc
     });
     match moved {
         Ok(ended) => {
+            // it went over the sweep's `unknown`, which may have followed the
+            // record of this end in the audit
+            if read.revision != claimed.revision {
+                audit_the_end_again(desk, &ended.record);
+            }
             desk.announce(status, &ended.record);
             json!({"ok": ok, "proposal": ended.record})
         }
