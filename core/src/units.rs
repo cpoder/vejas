@@ -1272,8 +1272,9 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
             // With no cluster declared the driver runs on while the lease is
             // taken again; `running` is cleared once another instance holds it.
             // In a cluster it never runs without the lease; with no bucket and
-            // no cluster declared it runs unleased, and the lease module says so.
-            // what a lost lease is taken again with
+            // no cluster declared it starts unleased, the lease module says so,
+            // and the lease is taken like a lost one.
+            // what a lease not held is taken with
             let mut standing = None;
             let held = if cluster::is_singleton(driver.kind()) {
                 let js = bus::connect(&url)?.jetstream();
@@ -1283,7 +1284,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                 let alive = move || RUNNING.load(Ordering::SeqCst) && !h3.stop.load(Ordering::SeqCst);
                 let name = handle.spec.name.clone();
                 let hear = |why: Option<&str>| health::trouble(&name, "lease", why);
-                match lease::stand_by(&js, &key, "vejas", alive, hear) {
+                match lease::stand_by_source(&js, &key, "vejas", alive, hear) {
                     Some(lease::Singleton::Leased(held)) => {
                         set_state(&handle, |st| st.status = format!("running ({}, leader)", driver.kind()));
                         if !cluster::clustered() {
@@ -1294,6 +1295,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                     }
                     Some(lease::Singleton::Unleased) => {
                         set_state(&handle, |st| st.status = format!("running ({})", driver.kind()));
+                        standing = Some((js, key));
                         None
                     }
                     None => return Ok(()), // asked to stop while standing by
@@ -1306,7 +1308,12 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
             // so it doesn't outlive its attempt. It makes no call to the bus: a
             // thread of its own takes a lost lease again, so that a stop is
             // obeyed however long the bus takes to answer.
-            let lost = held.as_ref().map(|held| held.watcher());
+            // a run that started without its lease has none from the start
+            let lost: Option<Box<dyn Fn() -> bool + Send>> = match &held {
+                Some(held) => Some(Box::new(held.watcher())),
+                None if standing.is_some() => Some(Box::new(|| true)),
+                None => None,
+            };
             // the lease, which its thread may replace; dropped, and so
             // released, once the driver has returned
             let held = Arc::new(Mutex::new(held));
@@ -1336,7 +1343,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                             };
                             // a lease that comes after the driver returned is dropped
                             let Some(slot) = slot.upgrade() else { break };
-                            lost = next.watcher();
+                            lost = Box::new(next.watcher());
                             let made = next.made();
                             let before = std::mem::replace(
                                 &mut *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner),

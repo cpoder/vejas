@@ -367,6 +367,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   limit on the bucket, no leader): a line once it has lasted the lease's time,
   and the unit is `failing` in `/topology` and the metrics until the key is
   written again.
+- **A source that started without its lease takes it once the bus answers**,
+  when no cluster is declared, and stops if another instance holds the key.
 - **A source whose file is renamed goes on where it stopped**: the offsets and
   shares of `kafka-in`, the schedule of a timer or a poll, the lease and the
   MQTT session follow the file (ADR-0047). `GET /topology` gives each

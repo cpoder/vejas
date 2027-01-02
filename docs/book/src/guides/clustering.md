@@ -107,8 +107,10 @@ cannot be opened (the bus is connected but does not answer, say), the
 instance stands by, tries again every second, and says so once:
 `the bucket <stream>_LEASES cannot be opened (…); in a cluster a singleton
 never runs without its lease`. Without `VEJAS_CLUSTER`, a single instance
-runs the unit without a lease, as it always has, and the log says `running
-unleased`. The IBM MQ and AMQP connectors follow the same rule, and after a
+runs the unit without a lease. A source says `running without it, and taking it
+once the bus answers`: it then takes the key when it is free, and stops if
+another instance holds it. A detect unit and the two bridges say `running
+unleased` and take no lease until they start again. The IBM MQ and AMQP connectors follow the same rule, and after a
 lost lease they stand by again rather than exit. When the bucket is deleted
 while no instance holds a unit's key, the instance that stands by says
 `the bucket <stream>_LEASES is gone, so no instance can take the lease: it is

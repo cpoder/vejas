@@ -326,8 +326,24 @@ pub fn stand_by(
     alive: impl Fn() -> bool,
     hear: impl Fn(Option<&str>),
 ) -> Option<Singleton> {
-    stand_by_as(js, key, None, who, instance_id(), clustered(), alive, &hear)
+    stand_by_as(js, key, None, who, instance_id(), clustered(), alive, &hear, UNLEASED)
 }
+
+/// [`stand_by`] for a caller that stands by for the lease again ([`again`])
+/// when it is told to run unleased: the log says so.
+pub fn stand_by_source(
+    js: &bus::JetStream,
+    key: &str,
+    who: &str,
+    alive: impl Fn() -> bool,
+    hear: impl Fn(Option<&str>),
+) -> Option<Singleton> {
+    let then = "running without it, and taking it once the bus answers";
+    stand_by_as(js, key, None, who, instance_id(), clustered(), alive, &hear, then)
+}
+
+/// What the log says of a unit that runs with no lease and takes none later.
+const UNLEASED: &str = "running unleased";
 
 /// [`stand_by`], once no instance holds `former`, the key the same work was
 /// under before: a holder of it is an older release at that work, and two
@@ -340,7 +356,7 @@ pub fn stand_by_after(
     alive: impl Fn() -> bool,
     hear: impl Fn(Option<&str>),
 ) -> Option<Singleton> {
-    stand_by_as(js, key, Some(former), who, instance_id(), clustered(), alive, &hear)
+    stand_by_as(js, key, Some(former), who, instance_id(), clustered(), alive, &hear, UNLEASED)
 }
 
 fn stand_by_as(
@@ -352,12 +368,13 @@ fn stand_by_as(
     clustered: bool,
     alive: impl Fn() -> bool,
     hear: &dyn Fn(Option<&str>),
+    then: &str,
 ) -> Option<Singleton> {
     let mut said = false;
     // since when the former key cannot be read, and whether that was said
     let (mut unread, mut told) = (None::<Instant>, false);
     loop {
-        let bucket = open_for(js, key, who, clustered, &alive)?;
+        let bucket = open_for(js, key, who, clustered, &alive, then)?;
         let bucket = match bucket {
             Some(bucket) => bucket,
             None => return Some(Singleton::Unleased),
@@ -484,7 +501,14 @@ fn again_as(js: &bus::JetStream, key: &str, who: &str, id: &str, alive: impl Fn(
 /// Open the bucket for the singleton `key`: Some(None) when there is none
 /// and no cluster is declared, so that the singleton runs unleased; None if
 /// `alive` goes false first.
-fn open_for(js: &bus::JetStream, key: &str, who: &str, clustered: bool, alive: impl Fn() -> bool) -> Option<Option<Bucket>> {
+fn open_for(
+    js: &bus::JetStream,
+    key: &str,
+    who: &str,
+    clustered: bool,
+    alive: impl Fn() -> bool,
+    then: &str,
+) -> Option<Option<Bucket>> {
     let name = bucket_name();
     // from the first try: on a frozen server that one alone takes 20 s
     let first_try = Instant::now();
@@ -512,7 +536,7 @@ fn open_for(js: &bus::JetStream, key: &str, who: &str, clustered: bool, alive: i
             }
             Err(e) => {
                 eprintln!(
-                    "[{who}] no JetStream KV for the lease {key} ({e}): running unleased (single instance; VEJAS_CLUSTER is not set)"
+                    "[{who}] no JetStream KV for the lease {key} ({e}): {then} (single instance; VEJAS_CLUSTER is not set)"
                 );
                 return Some(None);
             }
@@ -2510,11 +2534,11 @@ mod tests {
         let old = acquire_as(&bucket, &former, "test", "old", || true).expect("the older one holds it");
         let js = bus::connect(&server.url()).unwrap().jetstream();
         let until = Instant::now() + Duration::from_millis(2500);
-        let new = stand_by_as(&js, &key, Some(&former), "test", "new", true, || Instant::now() < until, &|_| {});
+        let new = stand_by_as(&js, &key, Some(&former), "test", "new", true, || Instant::now() < until, &|_| {}, UNLEASED);
         assert!(new.is_none() && holder(&bucket, &key).is_none(), "the new one took nothing");
         drop(old);
         let until = Instant::now() + Duration::from_secs(10);
-        let new = stand_by_as(&js, &key, Some(&former), "test", "new", true, || Instant::now() < until, &|_| {});
+        let new = stand_by_as(&js, &key, Some(&former), "test", "new", true, || Instant::now() < until, &|_| {}, UNLEASED);
         assert!(matches!(new, Some(Singleton::Leased(_))), "the new one holds its own key");
         assert_eq!(holder(&bucket, &key).as_deref(), Some("new"));
         assert!(holder(&bucket, &former).is_none(), "the former key is not taken again");
@@ -2621,7 +2645,7 @@ mod tests {
                 let _ = tell.send(why.map(str::to_string));
             };
             // held until the test is over
-            let held = stand_by_as(&js, key, former, "test", "B", true, alive, &hear);
+            let held = stand_by_as(&js, key, former, "test", "B", true, alive, &hear, UNLEASED);
             while alive() {
                 thread::sleep(TICK);
             }
@@ -2764,7 +2788,7 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_secs(10)).expect("the wait ends"), "it ends on the bucket gone");
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            let _ = tx.send(matches!(stand_by_as(&js, "unit_g", None, "test", "B", true, || true, &|_| {}), Some(Singleton::Leased(_))));
+            let _ = tx.send(matches!(stand_by_as(&js, "unit_g", None, "test", "B", true, || true, &|_| {}, UNLEASED), Some(Singleton::Leased(_))));
         });
         assert!(rx.recv_timeout(Duration::from_secs(10)).expect("a stand-by ends"), "the lease is taken in the bucket made again");
     }
@@ -3503,11 +3527,11 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let clustered = {
             let (js, stop) = (js.clone(), stop.clone());
-            thread::spawn(move || stand_by_as(&js, "solo", None, "test", "B", true, || !stop.load(Ordering::SeqCst), &|_| {}))
+            thread::spawn(move || stand_by_as(&js, "solo", None, "test", "B", true, || !stop.load(Ordering::SeqCst), &|_| {}, UNLEASED))
         };
         let alone = {
             let js = js.clone();
-            thread::spawn(move || stand_by_as(&js, "solo_alone", None, "test", "C", false, || true, &|_| {}))
+            thread::spawn(move || stand_by_as(&js, "solo_alone", None, "test", "C", false, || true, &|_| {}, UNLEASED))
         };
         let alone = alone.join().unwrap();
         assert!(matches!(alone, Some(Singleton::Unleased)), "alone, a failed open runs unleased");
