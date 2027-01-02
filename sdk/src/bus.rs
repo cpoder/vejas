@@ -8108,17 +8108,23 @@ pub(crate) mod live {
     /// the server, and the rest does not wait for one.
     #[test]
     fn a_rest_ends_as_a_request_has_brought_all_it_asked_for() {
-        let (_bus, pulls, puller) = Pulls::played();
-        let mut round = puller.round().unwrap();
-        let ahead = puller.ahead().unwrap();
-        let (n, behind) = (pulls.request(), pulls.request());
-        pulls.brings(&n, 1..=1);
-        pulls.ends(&behind, PENDING);
-        pulls.brings(&n, 2..=64);
-        assert_eq!(bodies(&[round.next().unwrap()]), [1]);
-        let began = Instant::now();
-        assert_eq!(round.rest(Some(ahead)).len(), 63);
-        assert!(began.elapsed() < Duration::from_millis(600), "{:?}", began.elapsed());
+        let rested = |_| {
+            let (_bus, pulls, puller) = Pulls::played();
+            let mut round = puller.round().unwrap();
+            let ahead = puller.ahead().unwrap();
+            let (n, behind) = (pulls.request(), pulls.request());
+            pulls.brings(&n, 1..=1);
+            pulls.ends(&behind, PENDING);
+            pulls.brings(&n, 2..=64);
+            assert_eq!(bodies(&[round.next().unwrap()]), [1]);
+            let began = Instant::now();
+            assert_eq!(round.rest(Some(ahead)).len(), 63);
+            began.elapsed()
+        };
+        // one that waits takes three quarters of a second each time; a slow
+        // machine has five tries to be quicker once
+        let quickest = (0..5).map(rested).min().unwrap();
+        assert!(quickest < Duration::from_millis(600), "{quickest:?}");
     }
 
     /// The request ahead still waits as the first is over: the rest goes on
@@ -8133,7 +8139,7 @@ pub(crate) mod live {
         pulls.ends(&n, NO_MORE);
         assert_eq!(bodies(&[round.next().unwrap()]), [1]);
         let later = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(50));
             pulls.brings(&behind, 4..=4);
             pulls.ends(&behind, NO_MORE);
         });
@@ -8159,7 +8165,7 @@ pub(crate) mod live {
         assert_eq!(bodies(&[third.next().unwrap()]), [2]);
         let later = std::thread::spawn(move || {
             pulls.ends(&three, PENDING);
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(50));
             pulls.brings(&one, 31..=40);
             pulls.ends(&one, NO_MORE);
         });

@@ -56,6 +56,7 @@ use mqi::{Broker, Got, MqError, MqMessage, Mqi, MqiQueue};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::raw::c_int;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -334,7 +335,8 @@ struct Tally {
 struct Held {
     msg_id: [u8; 24],
     put: (String, String),
-    len: usize,
+    /// A digest of its body.
+    body: u64,
     /// The id drawn for it, when it has none of its own.
     drawn: Option<String>,
 }
@@ -344,12 +346,15 @@ impl Held {
     /// is that message read again, else anew. And whether it is read again.
     fn of(held: Option<Held>, msg: &MqMessage, source: &Source, own: bool) -> (Held, bool) {
         let put = (msg.put_date.clone(), msg.put_time.clone());
-        let same = |held: &Held| held.msg_id == msg.msg_id && held.put == put && held.len == msg.body.len();
+        let mut body = DefaultHasher::new();
+        msg.body.hash(&mut body);
+        let body = body.finish();
+        let same = |held: &Held| held.msg_id == msg.msg_id && held.put == put && held.body == body;
         match held.filter(|held| msg.backout_count > 0 && same(held)) {
             Some(held) => (held, true),
             None => {
                 let drawn = (!own).then(|| drawn_id(&format!("mq:{}:{}", source.unit, source.queue)));
-                (Held { msg_id: msg.msg_id, put, len: msg.body.len(), drawn }, false)
+                (Held { msg_id: msg.msg_id, put, body, drawn }, false)
             }
         }
     }
@@ -1018,7 +1023,7 @@ mod tests {
         for other in [
             MqMessage { msg_id: [8; 24], ..back.clone() },
             MqMessage { put_time: "11".into(), ..back.clone() },
-            MqMessage { body: b"m22".to_vec(), ..back.clone() },
+            MqMessage { body: b"m2".to_vec(), ..back.clone() },
         ] {
             assert_eq!(read(&other), (false, false), "{other:?}");
         }
