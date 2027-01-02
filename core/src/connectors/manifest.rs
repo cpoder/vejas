@@ -142,10 +142,10 @@ mod tests {
 
     use super::*;
 
-    const DRIVERS: [&str; 19] = [
+    const DRIVERS: [&str; 20] = [
         "http-in", "timer", "http-poll", "oauth-poll", "slack-out", "http-out", "exec-source", "exec-sink",
         "exec-stream-source", "exec-rpc", "mqtt-in", "mqtt-out", "kafka-in", "kafka-out", "http-rpc",
-        "sql-rpc", "sql-out", "file-poll", "file-out",
+        "sql-rpc", "sql-out", "sql-poll", "file-poll", "file-out",
     ];
 
     fn table(driver: &str) -> &'static [Setting] {
@@ -180,7 +180,8 @@ mod tests {
             (include_str!("answer.rs"), &["http-rpc"]),
             (include_str!("drivers/sql/rpc.rs"), &["sql-rpc"]),
             (include_str!("drivers/sql/out.rs"), &["sql-out"]),
-            (include_str!("drivers/sql/transaction.rs"), &["sql-rpc", "sql-out"]),
+            (include_str!("drivers/sql/poll.rs"), &["sql-poll"]),
+            (include_str!("drivers/sql/transaction.rs"), &["sql-rpc", "sql-out", "sql-poll"]),
             (include_str!("drivers/file_poll.rs"), &["file-poll"]),
             (include_str!("drivers/file_out.rs"), &["file-out"]),
             (include_str!("folder.rs"), &["file-poll", "file-out"]),

@@ -103,12 +103,13 @@ jobs:
         run: docker logs "$(cat "$RUNNER_TEMP/kafka/container")" 2>&1 | tail -200
 
   # A flow calls a PostgreSQL database (`driver "sql-rpc"`, ADR-0055): the
-  # live tests of the client and of the service against a real server, then
-  # the guide and a server that stops (e2e/sql.sh), on the oldest and the
-  # latest line of the official image that are tried. The client's tests of TLS
-  # and of the ways to log in are left out: they need a server started with
-  # the test certificates and its own pg_hba.conf, also published on
-  # 127.0.0.2 (core/src/connectors/drivers/sql/client/live.rs).
+  # live tests of the client, of the service, of the sink and of the source
+  # against a real server, then the guide and a server that stops
+  # (e2e/sql.sh), on the oldest and the latest line of the official image that
+  # are tried. The client's tests of TLS and of the ways to log in are left
+  # out: they need a server started with the test certificates and its own
+  # pg_hba.conf, also published on 127.0.0.2
+  # (core/src/connectors/drivers/sql/client/live.rs).
   sql:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -137,7 +138,17 @@ jobs:
           done
           exit 1
 
-      - name: The live tests of the client, of the service and of the sink
+      # the server as the connector-crate job installs it; the CLI as the
+      # admission job does
+      - name: Install NATS (server + CLI)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scripts/nats-server.sh
+          gh release download -R nats-io/natscli -p '*linux-amd64.zip' -O nc.zip
+          unzip -q nc.zip && sudo mv nats-*-linux-amd64/nats /usr/local/bin/
+
+      - name: The live tests of the client, of the service, of the sink and of the source
         run: |
           VEJAS_TEST_POSTGRES="postgres://$PGUSER:$PGPASSWORD@$PGHOST:$PGPORT/postgres" \
             cargo test --manifest-path core/Cargo.toml --locked connectors::drivers::sql -- --ignored --skip ::tls:: --skip ::stopped::
@@ -151,21 +162,14 @@ jobs:
       - name: Build the runtime
         run: cargo build --manifest-path core/Cargo.toml --locked
 
-      # the server as the connector-crate job installs it; the CLI as the
-      # admission job does
-      - name: Install NATS (server + CLI)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          scripts/nats-server.sh
-          gh release download -R nats-io/natscli -p '*linux-amd64.zip' -O nc.zip
-          unzip -q nc.zip && sudo mv nats-*-linux-amd64/nats /usr/local/bin/
-
       - name: A flow calls a database as the guide says, through a server that stops (e2e/sql.sh)
         run: e2e/sql.sh
 
       - name: A connector writes messages in a database as the guide says, through stops and kills (e2e/sql-out.sh)
         run: e2e/sql-out.sh
+
+      - name: A connector takes rows as the guide says, through stops and kills (e2e/sql-poll.sh)
+        run: e2e/sql-poll.sh
 
       - name: The server's log
         if: failure()

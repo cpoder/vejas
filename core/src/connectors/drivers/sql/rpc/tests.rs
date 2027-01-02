@@ -534,7 +534,7 @@ fn the_time_ends_each_wait() {
 /// A `call` says none.
 #[test]
 fn where_the_server_says_no_number_the_rows_that_came_are_counted() {
-    let columns = vec![client::Column { name: "n".into(), oid: 23 }];
+    let columns = vec![client::Column { name: "n".into(), oid: 23, of: (0, 0) }];
     let done = Done { columns, rows: vec![vec![Some("5".into())]], count: None, more: false };
     assert_eq!(documents(done), json!({"rows": [{"n": 5}], "count": 1}));
 }

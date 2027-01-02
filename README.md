@@ -114,7 +114,9 @@ drawing the route.
   OAuth2 REST poller that stands in for much of a SaaS catalog), `mqtt-in`,
   `mqtt-out`, `slack-out`, `http-out`, `file-poll` and `file-out` (the
   [files of a folder](docs/book/src/guides/files.md), on the machine or on an
-  SFTP server), plus the exec bridges
+  SFTP server), `sql-out` and `sql-poll` ([messages into a PostgreSQL
+  database](docs/book/src/guides/messages-to-a-database.md), [rows of a table
+  into messages](docs/book/src/guides/rows-of-a-table.md)), plus the exec bridges
   (`exec-source`/`exec-sink`/`exec-stream-source`/`exec-rpc`), which wrap a
   program in **any language** over stdio, isolated by process. That is how the
   **SAP connector** ships:

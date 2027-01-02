@@ -66,6 +66,7 @@ pub(crate) fn written(driver: &str, name: &str, value: &Value) -> Result<(), Str
     match driver {
         "sql-rpc" => sql::written(name, value),
         "sql-out" => crate::connectors::drivers::sql::out::written(name, value),
+        "sql-poll" => crate::connectors::drivers::sql::poll::written(name, value),
         _ => Ok(()),
     }
 }

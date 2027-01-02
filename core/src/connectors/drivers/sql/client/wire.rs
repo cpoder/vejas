@@ -328,6 +328,23 @@ impl Wire {
         }
     }
 
+    /// The next message, when one has come or has begun to. None when nothing
+    /// has: it is not waited for. An error when the connection has ended.
+    pub(super) fn heard(&mut self) -> io::Result<Option<(u8, Vec<u8>)>> {
+        if self.at == self.got.len() {
+            self.socket.set_nonblocking(true)?;
+            let read = self.take_in();
+            self.socket.set_nonblocking(false)?;
+            if self.at == self.got.len() {
+                return match read {
+                    Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => Ok(None),
+                    read => Err(read.err().unwrap_or_else(closed)),
+                };
+            }
+        }
+        self.message().map(Some)
+    }
+
     /// Whether nothing waits to be read: no byte, and no end.
     pub(super) fn quiet(&mut self) -> bool {
         if self.at < self.got.len() || self.socket.set_nonblocking(true).is_err() {

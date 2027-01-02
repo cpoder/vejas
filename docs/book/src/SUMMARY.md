@@ -39,6 +39,7 @@
 - [Texts that are not JSON](guides/files-and-documents.md)
 - [A database from a flow](guides/databases.md)
 - [Messages into a database](guides/messages-to-a-database.md)
+- [Rows of a table into messages](guides/rows-of-a-table.md)
 - [Files in a folder](guides/files.md)
 
 # Connectors
