@@ -83,7 +83,9 @@ IBM MQ and AMQP sources within their get's wait, 3 s by default
 lease may so finish one call while another instance runs the unit: one more
 poll, published if the bus takes it, or two readers on a queue for one get,
 which can change the order of its messages and duplicates none, since a
-source publishes a message before it takes it off the queue. An AMQP source
+source publishes a message before it takes it off the queue. A
+[`file-poll`](files.md#once-and-when-twice) that sees another instance at work
+on its folder leaves its turn, and a file that both published has one id. An AMQP source
 has taken up to 64 messages, which the broker gives back once its connection
 ends: frozen for longer than its lease, it holds them until it runs again,
 and they come after later ones that the next holder read. These are the
