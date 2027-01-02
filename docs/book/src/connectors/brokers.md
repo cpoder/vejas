@@ -68,8 +68,12 @@ Operational notes that matter:
 - **Key, headers, time** (ADR-0042, ADR-0043): AMQP maps them both ways
   (application headers, the `timestamp` property in seconds, `message_id` as
   the emit id; the key as routing key with `VEJAS_AMQP_KEY_ROUTES=1`, which
-  needs `VEJAS_AMQP_EXCHANGE`). The source puts no id on the bus unless
-  `VEJAS_AMQP_DEDUPE_MESSAGE_ID=1` asks for `amqp:<unit>:<queue>:<message_id>`,
+  needs `VEJAS_AMQP_EXCHANGE`). The source gives each delivery an id of its
+  own on the bus, `amqp:<unit>:<queue>:<digits>`, the same at every try to
+  store it, so that the stream holds it once; a delivery that the broker makes
+  again has another. `VEJAS_AMQP_DEDUPE_MESSAGE_ID=1` asks for
+  `amqp:<unit>:<queue>:<message_id>` instead. A sink that reads the source's
+  subject sends the id as `message_id`,
   and a sink sends on the headers it let in only when a flow sets them. A
   value past AMQP's 255 bytes never closes the connection, and both ends open
   theirs again after a loss. The IBM MQ bridge maps a message's descriptor,
@@ -328,10 +332,15 @@ folders of its own, `MQDEAD` on a dead-letter queue) stays there, and
 **What a message says beside its body** goes as headers of the source's own:
 `mq-message-id` and `mq-correlation-id` (48 hexadecimal digits, left out when
 all zeros), `mq-reply-to-queue` (`QUEUE` or `QUEUE@QMGR`) and `mq-user`. The
-put's date and time are the message's time. With
+put's date and time are the message's time.
+
+**The id on the bus** is one that the source draws for the message,
+`mq:<unit>:<queue>:<digits>`: every try to store it has the same, also when it
+went back to the queue and was read again, so that the stream holds it once.
+Two messages that share a message id have one each. With
 `VEJAS_MQ_DEDUPE_MESSAGE_ID=1` the message id is the id on the bus, as
-`mq:<unit>:<queue>:<hex>`; off by default, so that two messages that share a
-message id are both stored.
+`mq:<unit>:<queue>:<hex>`, and the stream holds one message per message id
+within its duplicate window.
 
 **The sink** runs on the loop of the other sinks. It puts up to 64 messages or
 1 MiB in one unit of work, each persistent, commits them once, and then acks

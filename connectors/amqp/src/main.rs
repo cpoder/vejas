@@ -101,7 +101,7 @@ use vejas_connector::envelope::{self, Carries, Envelope, Sends};
 use vejas_connector::environment;
 use vejas_connector::lease;
 use vejas_connector::names;
-use vejas_connector::{secrets_of, store_fitted, Ctx, Gave, Stores, Taken, RUNNING};
+use vejas_connector::{drawn_id, secrets_of, store_drawn, Ctx, Gave, Stores, Taken, RUNNING};
 mod link;
 mod sink;
 mod tls;
@@ -618,7 +618,10 @@ fn run_source(
     let mut pause = FIRST_PAUSE;
     while alive() {
         let Some(msg) = src.recv(source.wait).map_err(Stop::Lost)? else { continue };
-        while let Some(why) = hand_over(src, bus, source, &msg, tally)? {
+        let drawn = msg.envelope.id.is_none().then(|| drawn_id(&format!("amqp:{}:{}", source.unit, source.queue)));
+        let mut again = false;
+        while let Some(why) = hand_over(src, bus, source, &msg, drawn.as_deref(), again, tally)? {
+            again = true;
             eprintln!(
                 "[vejas-amqp] a message from {} is not stored: {why}; it stays in hand, nothing behind it goes before it, and it is tried again in {:.1}s",
                 source.queue,
@@ -635,18 +638,27 @@ fn run_source(
     Ok(())
 }
 
-/// Store `msg` and ack it, or write its dead letter and give it back for good.
-/// Some says why neither could be done for now.
+/// Store `msg`, under the id `drawn` for it when it has none, and ack it, or
+/// write its dead letter and give it back for good. Some says why neither could
+/// be done for now; `again` says that it was tried before.
 fn hand_over(
     src: &mut dyn AmqpSource,
     bus: &dyn SourceBus,
     source: &SourceSettings,
     msg: &InMsg,
+    drawn: Option<&str>,
+    again: bool,
     tally: &mut Tally,
 ) -> Result<Option<String>, Stop> {
-    let refused = match store(bus, source, msg, tally) {
+    let refused = match store(bus, source, msg, drawn, tally) {
         Ok(stored) => {
-            if stored.duplicate {
+            // a drawn id is this message's alone: the stream holds a try of it
+            if stored.duplicate && drawn.is_none() && again {
+                eprintln!(
+                    "[vejas-amqp] the stream holds {} already, from a try before this one or from a copy: it is not stored again",
+                    msg.envelope.id.as_deref().unwrap_or("?")
+                );
+            } else if stored.duplicate && drawn.is_none() {
                 tally.duplicates += 1;
                 eprintln!(
                     "[vejas-amqp] a copy of {} is not stored: the stream holds that id already ({} duplicate{} so far)",
@@ -689,17 +701,18 @@ fn hand_over(
 }
 
 /// Store a message on the bus, with what of its envelope fits
-/// ([`store_fitted`]). The log says once what gave way.
+/// ([`store_drawn`]). The log says once what gave way.
 fn store(
     bus: &dyn SourceBus,
     source: &SourceSettings,
     msg: &InMsg,
+    drawn: Option<&str>,
     tally: &mut Tally,
 ) -> Result<bus::Stored, bus::Refusal> {
     for name in &msg.left {
         tally.leave(name, &source.queue);
     }
-    let (stored, gave) = store_fitted(bus, &source.subject, &msg.body, &msg.envelope)?;
+    let (stored, gave) = store_drawn(bus, &source.subject, &msg.body, &msg.envelope, drawn)?;
     if let Some(gave) = gave {
         tally.say(Note::Gave(gave), &source.queue);
     }
@@ -1173,6 +1186,8 @@ mod tests {
         stored: RefCell<Vec<(Vec<u8>, Envelope)>>,
         parked: RefCell<Vec<String>>,
         letters_fail: bool,
+        /// How many of the next tries it stores and answers nothing to.
+        unanswered: Cell<usize>,
     }
     impl FakeBus {
         fn taking(limit: usize) -> FakeBus {
@@ -1182,6 +1197,7 @@ mod tests {
                 stored: RefCell::default(),
                 parked: RefCell::default(),
                 letters_fail: false,
+                unanswered: Cell::new(0),
             }
         }
         fn answering(self, answers: Vec<Result<bus::Stored, bus::Refusal>>) -> FakeBus {
@@ -1203,6 +1219,11 @@ mod tests {
             len + beside(envelope) <= self.limit
         }
         fn store(&self, _subject: &str, body: &[u8], envelope: &Envelope) -> Result<bus::Stored, bus::Refusal> {
+            if self.unanswered.get() > 0 {
+                self.unanswered.set(self.unanswered.get() - 1);
+                self.stored.borrow_mut().push((body.to_vec(), envelope.clone()));
+                return refused("no answer in time", false);
+            }
             let answer = self.answers.borrow_mut().pop_front().unwrap_or_else(|| stored(1));
             if answer.is_ok() {
                 self.stored.borrow_mut().push((body.to_vec(), envelope.clone()));
@@ -1243,6 +1264,35 @@ mod tests {
         let mut pauses = Vec::new();
         run_source(src, bus, &source, tally, &alive, &mut |pause| pauses.push(pause)).unwrap();
         pauses
+    }
+
+    /// A try that got no answer may be stored: the next ones of the message in
+    /// hand have its id, and another message has another.
+    #[test]
+    fn every_try_of_a_message_in_hand_has_one_id_and_the_next_message_another() {
+        let mut src = FakeSource::with(&["m1", "m2"]);
+        let bus = FakeBus::taking(1000);
+        bus.unanswered.set(2);
+        run(&mut src, &bus, 8, &mut Tally::default());
+        let ids: Vec<_> = bus.stored.borrow().iter().map(|(_, envelope)| envelope.id.clone()).collect();
+        assert_eq!(ids.len(), 4);
+        let first = ids[0].clone().expect("an id");
+        assert!(first.starts_with("amqp:connector:vx.in:orders:"), "{first}");
+        assert_eq!(ids[1..3], [Some(first.clone()), Some(first.clone())]);
+        assert!(ids[3].as_ref().is_some_and(|next| *next != first), "{ids:?}");
+    }
+
+    /// A try that the stream had taken is no copy that the broker gave.
+    #[test]
+    fn a_try_that_the_stream_had_taken_is_not_counted_as_a_copy() {
+        let mut src = FakeSource::with(&["m1", "m2"]);
+        src.envelope.id = Some("amqp:connector:vx.in:orders:own".into());
+        let held = |sequence| Ok(bus::Stored { sequence, duplicate: true });
+        let bus = FakeBus::taking(1000).answering(vec![refused("no answer in time", false), held(1), held(1)]);
+        let mut tally = Tally::default();
+        run(&mut src, &bus, 8, &mut tally);
+        // the second message, at its first try, is a copy that the broker gave
+        assert_eq!((tally.duplicates, tally.done), (1, 2));
     }
 
     #[test]
@@ -1294,7 +1344,10 @@ mod tests {
             ]
         );
         assert_eq!(tally.dead, 1);
-        assert_eq!(*bus.stored.borrow(), vec![(b"small".to_vec(), Envelope::default())], "the next one is stored");
+        let stored = bus.stored.borrow();
+        assert_eq!(stored.len(), 1, "the next one is stored");
+        assert_eq!((&stored[0].0[..], stored[0].1.id.is_some()), (&b"small"[..], true));
+        assert_eq!(Envelope { id: None, ..stored[0].1.clone() }, Envelope::default());
     }
 
     #[test]
@@ -1304,9 +1357,12 @@ mod tests {
             Envelope { headers: vec![("eventType".into(), "e".into())], implicit: true, ..Envelope::default() };
         // a stream's own size limit takes m1 without its headers; a sealed
         // stream takes nothing of m2
+        // each is asked with its drawn id, then without it, then alone
         let bus = FakeBus::taking(1000).answering(vec![
             refused("message size exceeds maximum allowed", true),
+            refused("message size exceeds maximum allowed", true),
             stored(1),
+            refused("stream is sealed", true),
             refused("stream is sealed", true),
             refused("stream is sealed", true),
         ]);
