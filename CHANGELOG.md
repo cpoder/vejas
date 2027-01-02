@@ -263,6 +263,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   waits ask the stream too, say which unit and which server, on the log, on
   `<root>.dlq.events` (`starved`) and in the unit's health, and ask for another
   leader.
+- **A watch of the published versions that hears nothing** is opened again. In
+  a cluster, the server that carried it could stop following the bucket, and a
+  version published meanwhile did not reach the instance.
 - **A source whose file is renamed goes on where it stopped**: the offsets and
   shares of `kafka-in`, the schedule of a timer or a poll, the lease and the
   MQTT session follow the file (ADR-0047). `GET /topology` gives each

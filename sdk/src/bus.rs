@@ -4665,10 +4665,25 @@ impl Kv {
     /// bucket deleted and made again counts its revisions from 1, and this
     /// tells it from the former.
     pub fn made(&self) -> Result<i128, String> {
+        Ok(self.made_and_last()?.0)
+    }
+
+    /// [`Kv::made`], and the last sequence of the bucket's stream, from one
+    /// answer of the server.
+    pub fn made_and_last(&self) -> Result<(i128, u64), String> {
         let info = self.info_now()?;
+        let last = info["state"]["last_seq"].as_u64().ok_or("the server does not say how far the bucket goes")?;
         let made = info["created"].as_str().and_then(utc).ok_or("the server does not say when the bucket was made")?;
         let since = made.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-        Ok(since.as_nanos() as i128)
+        Ok((since.as_nanos() as i128, last))
+    }
+
+    /// The revision of the first write that the bucket holds after
+    /// `revision`, asked of its stream now: None when it holds none there.
+    pub fn written_after(&self, revision: u64) -> Result<Option<u64>, String> {
+        let stream = &self.store.stream.cached_info().config.name;
+        let asked = json!({"seq": revision.saturating_add(1), "next_by_subj": format!("{}>", self.store.prefix)});
+        Ok(wait(raw_message(&self.js.client(), stream, asked))?.map(|message| message.sequence))
     }
 
     /// Whether the bucket holds no write at all, asked now.

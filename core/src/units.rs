@@ -1484,13 +1484,19 @@ pub(crate) fn evict_before_a_value(registry: &Registry, root: &Path, path: &Path
 /// reads the bucket itself as it starts, so a missed event self-heals. While
 /// the bus is away the table stays as it was, and the watch that comes back
 /// fills it again. The watch is opened again too when the bucket was deleted
-/// and made again, which it does not see by itself for a while, or ever.
+/// and made again, which it does not see by itself for a while, or ever, and
+/// when it hears nothing of a write that the bucket holds ([`Hearing`]).
 pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
-    let url = vejas_connector::bus_url!();
+    watch_versions(&vejas_connector::bus_url!(), registry, root);
+}
+
+/// [`version_watch`] of the bus at `url`.
+pub(crate) fn watch_versions(url: &str, registry: Registry, root: PathBuf) {
     let mut former = None;
+    let mut hearing = Hearing::default();
     let mut waiting = versions::Waiting::default();
     while RUNNING.load(Ordering::SeqCst) {
-        let js = bus::connect(&url).ok().map(|bus| bus.jetstream());
+        let js = bus::connect(url).ok().map(|bus| bus.jetstream());
         let Some((js, store)) = js.and_then(|js| versions::open_store(&js).ok().map(|store| (js, store))) else {
             thread::sleep(Duration::from_secs(2));
             continue;
@@ -1503,14 +1509,31 @@ pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
         let mut filling = Some(versions::Entries::new());
         // a bucket made again holds nothing of what a flow read in the former
         let mut made_again = former.replace(made).is_some_and(|former| former != made);
+        if made_again {
+            // it counts its revisions from 1 again
+            hearing = Hearing::default();
+        }
+        hearing.opened();
         let mut looked = Instant::now();
         while RUNNING.load(Ordering::SeqCst) {
             if looked.elapsed() >= Duration::from_secs(1) {
                 looked = Instant::now();
                 // another bucket under the name: not an answer that failed,
                 // which the watch itself ends on
-                if store.made().is_ok_and(|now| now != made) {
-                    break;
+                if let Ok((now, last)) = store.made_and_last() {
+                    if now != made {
+                        break;
+                    }
+                    if filling.is_none() {
+                        if let Heard::Deaf { say } = hearing.look(last, |given| store.written_after(given)) {
+                            if say {
+                                eprintln!(
+                                    "[vejas] versions: the watch of the published versions gives nothing of a write that the bus holds; it is opened again"
+                                );
+                            }
+                            break;
+                        }
+                    }
                 }
                 evict_waiting(&registry, &root, &js, &store, &mut waiting);
             }
@@ -1528,6 +1551,7 @@ pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
                 None => filling.is_some() && store.empty() == Ok(true),
             };
             if let Some(change) = &change {
+                hearing.gave(change.revision);
                 let held = versions::held(change.put.then_some(change.value.as_slice()), change.revision);
                 match &mut filling {
                     Some(entries) => {
