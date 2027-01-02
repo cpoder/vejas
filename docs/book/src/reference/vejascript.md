@@ -13,7 +13,7 @@ VejasScript in 20 lines:
   ALERT_LEVELS = ["P1", "P2"]        <- UPPERCASE literal lists/scalars are editable constants
   x = priority                       <- the incoming event's top-level fields are variables; `event` is the whole document
   code = SEVERITY_CODES[priority] ?? "P3"
-  email = lower(requester?.email)    <- builtins: upper lower trim len str num split join replace round abs base64 decode encode, and those on dates below; ?. is null-safe
+  email = lower(requester?.email)    <- builtins: upper lower trim len str num split join replace round abs base64 decode encode, and those below; ?. is null-safe
   ids = orders[].id                  <- array projection
   big = orders[total > 100]          <- filtering: a name here is the item's field
   out = out + [{sku: l.sku}]         <- array concatenation builds lists inside a for
@@ -49,6 +49,14 @@ Dates, amounts and pieces of text. There is no clock: a time is what the flow wa
   between(a, b, "hours")              <- from a to b, two instants or two days, below 0 when b is before
   slice(text, from, to)               <- the characters from `from` (the first is 0) up to, not including, `to`; below 0 counts from the end
   Patterns: yyyy yy MM M MMM dd d DDD EEE HH H hh h (with a) mm m ss s S XXX XX; 'T' between quotes stands for itself. A zone is an IANA name, "UTC" or "+01:00", from the database in the program. A wrong literal pattern, zone, duration or unit does not load (`mm` is the minutes, `MM` the month).
+  sort(list, "customer.name", "down") <- items in order, by themselves (sort(list)) or by what they hold at a path; `up` unless `down`; two numbers or two texts compare as `<` does; equal items keep their order
+  matches(text, "^INV-[0-9]+$")       <- true when the pattern is found anywhere: `^` and `$` say the whole. A pattern is a text in the call or an UPPERCASE constant, the regex crate's syntax (no look-around, no back reference), `\` written `\\`
+  capture(text, "(?<n>[0-9]+)")       <- the named groups of the first match, null when none; a group that took no part is null
+  rewrite(text, "\\s+", " ")          <- each match replaced; `$name` is a named group, `$$` a dollar
+  hash(text, "sha256")                <- the digest in hex: sha256 sha512, and sha1 md5 for who asks (they protect nothing); hmac(text, secret("p/k"), "sha256") the same with a key
+    a last document: {from: "base64"} when the value is the base64 of bytes, {key: "base64"} when the key is (hmac), {to: "base64"} for the digest
+  uuid(text)                          <- UUID version 5 of the text in the namespace of URLs: the same text gives the same one; there is no random one
+  null as first value gives null. A search of a long text with a long pattern is refused: it could take more than a second. A shown run gives a secret's name for its value, so its hmac differs
   check(value, ORDER)                 <- the value as it is when it has the shape of the model, else a failure with every reason, which a catch takes
 
 Exposing a flow (instead of, or besides, `source`):
