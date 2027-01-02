@@ -59,6 +59,14 @@ fn it_is_asked_every_two_seconds_at_most() {
 }
 
 #[test]
+fn one_server_is_asked_for_no_leader() {
+    assert!(led(false, &Leader::new(), || panic!("asked outside a cluster")));
+    let asked = std::cell::Cell::new(false);
+    assert!(led(true, &Leader::new(), || !asked.replace(true)));
+    assert!(asked.get());
+}
+
+#[test]
 fn a_balancer_that_asks_every_five_minutes_hears_it_at_the_second_question() {
     let (leader, start) = (Leader::new(), Instant::now());
     assert!(there(&leader, start, 0, true));

@@ -1183,24 +1183,45 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
     }
 }
 
-/// Bring the runtime's stream to the age `VEJAS_STREAM_MAX_AGE_SECS` sets,
-/// once NATS answers. Only that limit changes on a stream that exists: its
-/// other limits stay as they were set.
+/// Bring the runtime's stream to the limits that `VEJAS_STREAM_MAX_AGE_SECS`
+/// and `VEJAS_STREAM_MAX_BYTES` set, once NATS answers. Only those change on
+/// a stream that exists: its other limits stay as they were set.
 pub(crate) fn stream_retention() {
     let url = vejas_connector::bus_url!();
     let here = names::here();
     let (name, config) = (&here.stream, bus::StreamConfig::bus(&here.stream, &here.root));
+    let (age, bytes) = (bus::bus_max_age().is_some(), bus::bus_max_bytes().is_some());
+    let mut refused = String::new();
     while RUNNING.load(Ordering::SeqCst) {
-        match bus::connect(&url).and_then(|nc| nc.jetstream().put_stream_age(&config)) {
-            Ok(()) => {
-                eprintln!(
-                    "[vejas] stream {name} keeps messages {}",
-                    match config.max_age.as_secs() {
-                        0 => "with no age limit".to_string(),
-                        s => format!("{s} s at most"),
-                    }
-                );
+        match bus::connect(&url).map(|nc| nc.jetstream().put_stream_limits(&config, age, bytes)) {
+            Ok(Ok(())) => {
+                if age {
+                    eprintln!(
+                        "[vejas] stream {name} keeps messages {}",
+                        match config.max_age.as_secs() {
+                            0 => "with no age limit".to_string(),
+                            s => format!("{s} s at most"),
+                        }
+                    );
+                }
+                if bytes {
+                    eprintln!(
+                        "[vejas] stream {name} holds {}",
+                        match config.max_bytes {
+                            0 => "with no limit in bytes".to_string(),
+                            n => format!("{n} bytes at most, and then refuses what comes"),
+                        }
+                    );
+                }
                 break;
+            }
+            // what the server refuses is said once, and asked again
+            Ok(Err(why)) => {
+                if refused != why {
+                    eprintln!("[vejas] stream {name} is not brought to its limits yet: {why}");
+                    refused = why;
+                }
+                thread::sleep(Duration::from_secs(1));
             }
             Err(_) => thread::sleep(Duration::from_secs(1)),
         }

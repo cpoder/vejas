@@ -30,6 +30,8 @@ pub enum Kind {
     Whole { least: u64, most: u64, default: Option<u64> },
     /// true or false, or the text of one.
     Switch { default: bool },
+    /// The same with no default: a driver can tell whether it was written.
+    Flag,
     /// A list of texts.
     Texts,
     /// A list of HTTP statuses, or one alone.
@@ -186,8 +188,8 @@ impl Setting {
             (Kind::Whole { least, most, .. }, _) => {
                 crate::number(&value).filter(|n| (least..=most).contains(n)).map(Value::from)
             }
-            (Kind::Switch { .. }, Value::Bool(_)) => return Ok(value),
-            (Kind::Switch { .. }, Value::String(text)) => text.trim().to_ascii_lowercase().parse::<bool>().ok().map(Value::from),
+            (Kind::Switch { .. } | Kind::Flag, Value::Bool(_)) => return Ok(value),
+            (Kind::Switch { .. } | Kind::Flag, Value::String(text)) => text.trim().to_ascii_lowercase().parse::<bool>().ok().map(Value::from),
             (Kind::Texts, Value::Array(list)) => match list.iter().find(|one| !one.is_string()) {
                 Some(other) => return Err(self.refused(&format!("a list that holds {}", self.named(other)))),
                 None => return Ok(value),
@@ -243,7 +245,7 @@ impl Setting {
                 _ => among.concat(),
             },
             Kind::Whole { least, most, .. } => format!("a whole number, {least} to {most}"),
-            Kind::Switch { .. } => "true or false".into(),
+            Kind::Switch { .. } | Kind::Flag => "true or false".into(),
             Kind::Texts => "a list of texts".into(),
             Kind::Statuses => format!("a list of statuses, {} to {}", STATUSES.start(), STATUSES.end()),
             Kind::Fields => "a map of texts, numbers and booleans".into(),

@@ -123,7 +123,8 @@ ten minutes later: another instance of the unit may be writing it until then.
 - FTP and other servers than those of the amendment below. The two connectors
   go to their folder through one small set of operations, which a server can
   implement.
-- Appending to a file, and a file larger than a message of the bus.
+- Appending to a file, and writing one from several messages. A file larger than
+  a message of the bus is read in parts: see the amendment of 2027-01-02.
 
 ## Amendment (2027-01-01): a folder on an SFTP server
 
@@ -227,3 +228,18 @@ its agent neither: what a connector does is in its manifest.
 Left out: several sessions at once, a jump host, compression, a login with a
 second question, as a one-time code is, and the algorithms that OpenSSH no
 longer offers by itself.
+
+## Amendment (2027-01-02): a file larger than a message
+
+With `SPLIT`, a text is published as several messages, each a run of its records,
+with the header before them where the file has one. The cut is made on bytes, by
+what `read_csv` reads as a record. The file is read twice by windows of 4 MiB,
+so the memory holds no more than a window and a part. The first reading
+publishes nothing and refuses what cannot be cut. The second one publishes a
+window only once its digest is the one of the first, since over SFTP a file
+written again can look the same. After each part that the bus has confirmed, the
+take says how far it is, and after a stop the first reading is made again and
+has to give the same file. The content of a part is in its id: a part sent again
+is dropped by the bus, and one with other bounds is another message. A file that
+is gone or changed in the middle leaves its published parts on the bus, and the
+connector says it: nothing can take them back.

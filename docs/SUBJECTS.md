@@ -312,7 +312,9 @@ anything else. They carry metadata the runtime wrote itself.
   `VEJAS_DLQ_EVENT_SECS`, with `count` for the letters it stands for. Never the
   payload or the error text. Two more are the queue's own: `{transition:
   "filling", ts, letters, limit}` and `{transition: "dropped", ts, count,
-  letters, limit}`.
+  letters, limit}`. Two are the stream's: `{transition: "stream_filling", ts,
+  bytes, limit}` and `{transition: "stream_full", ts, bytes, limit}`, for a
+  stream that refuses what comes past its limit in bytes.
   The looks at what waits add `{transition: "starved", ts, unit, consumer,
   server, since}`: in a cluster, the bus gives a consumer nothing though the
   stream holds a message for it, stored at `since`, and another leader than

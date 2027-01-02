@@ -56,7 +56,7 @@ pub(crate) fn stop_asked(drain: Duration) {
 /// Why this instance takes no request now; None when it does.
 pub(crate) fn not_ready() -> Option<&'static str> {
     let versions = versions::answers().is_ok();
-    let leader = || !cluster::clustered() || LEADER.there(Instant::now(), bus_has_a_leader);
+    let leader = || led(cluster::clustered(), &LEADER, bus_has_a_leader);
     why(STOP.0.load(Ordering::SeqCst), LOADED.load(Ordering::SeqCst), bus_connected(), bus_answers, versions, leader)
 }
 
@@ -85,6 +85,11 @@ fn why(
     } else {
         None
     }
+}
+
+/// Whether the bus has a leader, asked in a cluster alone: one server is its own.
+fn led(clustered: bool, leader: &Leader, question: impl FnOnce() -> bool) -> bool {
+    !clustered || leader.there(Instant::now(), question)
 }
 
 /// The process's connection, once a unit or a loop of the runtime has opened
