@@ -536,8 +536,38 @@ fn time_shown(nanos: i64) -> String {
 
 /// The event of one file, as `file-poll` publishes it.
 pub(super) fn event(name: &str, seen: Seen, body: &RawValue) -> Vec<u8> {
+    message(name, seen, None, body.get())
+}
+
+/// Which part of its file an event holds, where `file-poll` cuts files.
+#[derive(Clone, Copy)]
+pub(super) struct Piece {
+    /// From 1.
+    pub part: u64,
+    pub last: bool,
+    /// The number of its first record in the file.
+    pub first_record: u64,
+}
+
+/// The event of one part of a file.
+pub(super) fn part_event(name: &str, seen: Seen, piece: Piece, body: &RawValue) -> Vec<u8> {
+    message(name, seen, Some(piece), body.get())
+}
+
+/// The bytes of a part's event beside the digits of its number and of that of
+/// its first record, and beside what its text takes between the quotes, with
+/// `last` false.
+pub(super) fn part_frame(name: &str, seen: Seen) -> usize {
+    let none = Piece { part: 0, last: false, first_record: 0 };
+    message(name, seen, Some(none), "\"\"").len() - 2
+}
+
+fn message(name: &str, seen: Seen, piece: Option<Piece>, body: &str) -> Vec<u8> {
     let (name, modified) = (Value::from(name), Value::from(time_shown(seen.modified)));
-    format!(r#"{{"name":{name},"size":{},"modified":{modified},"body":{body}}}"#, seen.size).into_bytes()
+    let piece = piece.map_or_else(String::new, |Piece { part, last, first_record }| {
+        format!(r#""part":{part},"last":{last},"first_record":{first_record},"#)
+    });
+    format!(r#"{{"name":{name},"size":{},"modified":{modified},{piece}"body":{body}}}"#, seen.size).into_bytes()
 }
 
 /// The name and the body of an event, as `file-out` reads it; the rest of it

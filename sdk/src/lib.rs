@@ -118,6 +118,10 @@ impl Config {
     pub fn switch(&self, key: &str) -> bool {
         self.0.get(key).and_then(Value::as_bool).unwrap_or(false)
     }
+    /// true or false as the manifest wrote it, or None when it did not.
+    pub fn flag(&self, key: &str) -> Option<bool> {
+        self.0.get(key).and_then(Value::as_bool)
+    }
     /// A list of texts, or None when the manifest has none: an empty list is one.
     pub fn texts(&self, key: &str) -> Option<Vec<String>> {
         let list = self.0.get(key)?.as_array()?;
