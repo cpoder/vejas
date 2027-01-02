@@ -438,7 +438,7 @@ impl Driver for OAuthPoll {
             if !routes.iter().all(|route| walk.route(&mut tc, route)) {
                 break;
             }
-            schedule.done(due);
+            schedule.polled(due, None);
         }
         Ok(())
     }

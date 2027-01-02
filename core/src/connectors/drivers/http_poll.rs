@@ -87,7 +87,7 @@ impl Driver for HttpPoll {
                     ctx.failed(&subject, e);
                 }
             }
-            schedule.done(due);
+            schedule.polled(due, None);
         }
         Ok(())
     }

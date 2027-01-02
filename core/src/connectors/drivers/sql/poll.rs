@@ -98,7 +98,7 @@ impl Driver for SqlPoll {
         while let Some(due) = schedule.wait() {
             poll.turn();
             if ctx.alive() {
-                schedule.done(due);
+                schedule.polled(due, None);
             }
         }
         Ok(())

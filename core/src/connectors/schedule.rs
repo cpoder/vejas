@@ -188,6 +188,17 @@ pub(super) fn written<'a>(
 /// The most ticks that are taken for what was missed.
 const MOST_MISSED: usize = 1_000;
 const DAY_MS: i64 = 86_400_000;
+/// When a poll's turn of a calendar that is not over is taken again: after a
+/// minute, then twice as long each time, half an hour at most.
+const FIRST_AGAIN_MS: i64 = 60_000;
+const MOST_AGAIN_MS: i64 = 1_800_000;
+
+/// A turn that is to be taken again.
+struct Again {
+    due: i64,
+    when: i64,
+    pause: i64,
+}
 
 /// The turns of a calendar: what is due, from the instants alone.
 struct At {
@@ -199,6 +210,10 @@ struct At {
     next: i64,
     /// What `"all"` has left to take.
     queue: VecDeque<i64>,
+    again: Option<Again>,
+    /// A last turn that was more than a day ahead of the clock, until a turn is
+    /// over: it holds again if the clock was the one that was wrong.
+    aside: Option<i64>,
 }
 
 /// What a look at the clock finds.
@@ -214,7 +229,7 @@ struct Step {
 impl At {
     fn new(calendar: Calendar, missed: Missed, last: i64) -> At {
         let next = calendar.next_after(last);
-        At { calendar, missed, last, next, queue: VecDeque::new() }
+        At { calendar, missed, last, next, queue: VecDeque::new(), again: None, aside: None }
     }
 
     fn from(&mut self, last: i64) {
@@ -241,18 +256,51 @@ impl At {
         format!("{} {turns}, from {} to {}", grouped(count), self.calendar.shown(first), self.calendar.shown(end))
     }
 
+    /// What is done when the last turn and the clock are more than a day
+    /// apart, and when they are no longer.
+    fn clock(&mut self, now: i64) -> Option<Step> {
+        let limit = now.saturating_add(DAY_MS);
+        let (from, why) = match self.aside {
+            Some(aside) if aside <= limit => {
+                self.aside = None;
+                let why = format!(
+                    "the turn of {}, which was left aside, is less than a day ahead of the clock, which says {}: it holds again",
+                    self.calendar.shown(aside),
+                    self.calendar.shown(now)
+                );
+                (aside, why)
+            }
+            _ if self.last > limit => {
+                let why = format!(
+                    "the last turn is kept as of {}, more than a day ahead of the clock, which says {}: it is left aside",
+                    self.calendar.shown(self.last),
+                    self.calendar.shown(now)
+                );
+                self.aside = self.aside.max(Some(self.last));
+                (now, why)
+            }
+            _ => return None,
+        };
+        self.queue.clear();
+        self.again = None;
+        self.from(from);
+        let say = Some(format!("{why}, and the next turn is {}", self.calendar.shown(self.next)));
+        Some(Step { due: None, keep: Some(from), say })
+    }
+
     fn step(&mut self, now: i64) -> Step {
-        let mut step = Step::default();
-        if self.last > now.saturating_add(DAY_MS) {
-            let was = self.calendar.shown(self.last);
-            self.queue.clear();
-            self.from(now);
-            step.keep = Some(now);
-            step.say = Some(format!(
-                "the last turn is kept as of {was}, more than a day ahead of the clock: it is left aside, and the next turn is {}",
-                self.calendar.shown(self.next)
-            ));
+        if let Some(step) = self.clock(now) {
             return step;
+        }
+        let mut step = Step::default();
+        if let Some(&Again { due, when, .. }) = self.again.as_ref() {
+            if now < self.calendar.next_after(due) {
+                step.due = (now >= when).then_some(due);
+                return step;
+            }
+            // the calendar's next time takes its place
+            self.again = None;
+            self.from(due);
         }
         if let Some(&due) = self.queue.front() {
             step.due = Some(due);
@@ -314,7 +362,35 @@ impl At {
         if self.queue.front() == Some(&due) {
             self.queue.pop_front();
         }
+        self.again = None;
+        self.aside = None;
         self.from(due);
+    }
+
+    /// The turn of `due` is not over at `now`: it is taken again, and this says
+    /// when.
+    fn again(&mut self, due: i64, now: i64) -> String {
+        let before = self.again.as_ref().filter(|again| again.due == due);
+        let pause = before.map_or(FIRST_AGAIN_MS, |again| (again.pause * 2).min(MOST_AGAIN_MS));
+        let when = now.saturating_add(pause);
+        self.again = Some(Again { due, when, pause });
+        let next = self.calendar.next_after(due);
+        let then = if when < next {
+            let shown = self.calendar.shown(when);
+            format!("it is taken again at {}", shown.get(11..16).unwrap_or(&shown))
+        } else {
+            format!("the turn of {} takes its place", self.calendar.shown(next))
+        };
+        format!("the turn of {} is not over: {then}", self.calendar.shown(due))
+    }
+
+    /// When something is next to be done.
+    fn coming(&self) -> i64 {
+        match (self.queue.front(), &self.again) {
+            (Some(&due), _) => due,
+            (None, Some(again)) => again.when.min(self.calendar.next_after(again.due)),
+            (None, None) => self.next,
+        }
     }
 
     /// When the next turn is, as the line of a start says it.
@@ -360,6 +436,9 @@ pub(super) struct Schedule<'a> {
     said: bool,
     /// The unit's failures as the turn started.
     errors: u64,
+    /// The bus did not answer a calendar's start: when the unit started, and
+    /// when the record is asked for again.
+    unasked: Option<(u64, Instant)>,
 }
 
 impl<'a> Schedule<'a> {
@@ -381,7 +460,9 @@ impl<'a> Schedule<'a> {
             last: None,
             said: false,
             errors: 0,
+            unasked: None,
         };
+        let started = now_ms();
         let until = Instant::now() + START_WAIT;
         let mut kept = schedule.kept();
         while kept.is_err() && Instant::now() < until && ctx.pause(Duration::from_secs(1)) {
@@ -391,17 +472,20 @@ impl<'a> Schedule<'a> {
         let unkept = matches!(kept, Ok(None));
         let last = kept.unwrap_or_else(|why| {
             schedule.unanswered(&why);
+            if schedule.at.is_some() {
+                schedule.unasked = Some((started, Instant::now()));
+            }
             None
         });
         if let Some(at) = &mut schedule.at {
-            at.from(last.map_or(now as i64, |last| i64::try_from(last).unwrap_or(i64::MAX)));
+            at.from(last.map_or(started as i64, |last| i64::try_from(last).unwrap_or(i64::MAX)));
             // a clock that was wrong is said before the line of the start
-            let step = if at.last > (now as i64).saturating_add(DAY_MS) { at.step(now as i64) } else { Step::default() };
+            let step = at.clock(now as i64).unwrap_or_default();
             schedule.take(&step);
             // the first start is the calendar's last time, so that a unit that
             // is started again before its first turn loses none
             if unkept {
-                schedule.keep(now);
+                schedule.keep(started);
             }
         } else {
             schedule.next = when(last, now, schedule.interval, first);
@@ -423,7 +507,7 @@ impl<'a> Schedule<'a> {
             None => iso8601_utc(ms.max(0) as u64 / 1000),
         };
         let next = match &self.at {
-            Some(at) => at.queue.front().copied().unwrap_or(at.next),
+            Some(at) => at.coming(),
             None => i64::try_from(self.next).unwrap_or(i64::MAX),
         };
         let last = self.last.map(|ms| written(i64::try_from(ms).unwrap_or(i64::MAX)));
@@ -445,14 +529,33 @@ impl<'a> Schedule<'a> {
         }
     }
 
+    /// Ask again for the record that a silent bus did not give at the start.
+    fn ask_again(&mut self) {
+        let Some((started, then)) = self.unasked else { return };
+        if Instant::now() < then {
+            return;
+        }
+        let Ok(record) = self.kept() else {
+            self.unasked = Some((started, Instant::now() + Duration::from_secs(1)));
+            return;
+        };
+        self.unasked = None;
+        match (record, &mut self.at) {
+            (Some(last), Some(at)) => at.from(i64::try_from(last).unwrap_or(i64::MAX)),
+            _ => self.keep(started),
+        }
+        self.show();
+    }
+
     /// Wait for the next turn: when it was due, or None when the unit is to
     /// stop.
     pub(super) fn wait(&mut self) -> Option<u64> {
         while self.ctx.alive() {
+            self.ask_again();
             let now = now_ms();
             if let Some(at) = &mut self.at {
                 let step = at.step(now as i64);
-                let pause = (at.next.saturating_sub(now as i64).max(1) as u64).min(LOOK_MS);
+                let pause = (at.coming().saturating_sub(now as i64).max(1) as u64).min(LOOK_MS);
                 self.take(&step);
                 if let Some(due) = step.due {
                     self.errors = health::errors(&self.ctx.name);
@@ -475,8 +578,28 @@ impl<'a> Schedule<'a> {
         None
     }
 
-    /// The turn of `due` went through.
+    /// A poll's turn of `due` is over, `left` saying what it left for later.
+    /// With a calendar, one that left something, or in which something failed,
+    /// is taken again, and the record stays where it is.
+    pub(super) fn polled(&mut self, due: u64, left: Option<String>) {
+        let failed = left.is_some() || health::errors(&self.ctx.name) != self.errors;
+        match &mut self.at {
+            Some(at) if failed => {
+                let line = at.again(due as i64, now_ms() as i64);
+                let left = left.map_or(String::new(), |left| format!("; {left}"));
+                eprintln!("[{}] {line}{left}", self.ctx.name);
+                health::turn_ended(&self.ctx.name, self.errors);
+                self.unasked = None;
+                self.last = Some(due);
+                self.show();
+            }
+            _ => self.done(due),
+        }
+    }
+
+    /// The turn of `due` is done with, whatever came of it.
     pub(super) fn done(&mut self, due: u64) {
+        self.unasked = None;
         health::turn_ended(&self.ctx.name, self.errors);
         match &mut self.at {
             Some(at) => at.done(due as i64),
@@ -501,6 +624,9 @@ impl<'a> Schedule<'a> {
         let record: Option<Value> = kept.and_then(|bytes| serde_json::from_slice(&bytes).ok());
         let (of, whose) = self.whose();
         let record = record.filter(|r| r[of] == whose.as_str());
+        if let Some(at) = &mut self.at {
+            at.aside = record.as_ref().and_then(|r| r["aside"].as_i64());
+        }
         self.last = record.as_ref().and_then(|r| r["turn"].as_u64());
         Ok(record.and_then(|r| r["due"].as_u64()))
     }
@@ -518,7 +644,11 @@ impl<'a> Schedule<'a> {
     fn keep(&mut self, due: u64) {
         let key = self.key.clone();
         let (of, whose) = self.whose();
-        let record = json!({"due": due, of: whose, "turn": self.last}).to_string();
+        let mut record = json!({"due": due, of: whose, "turn": self.last});
+        if let Some(aside) = self.at.as_ref().and_then(|at| at.aside) {
+            record["aside"] = aside.into();
+        }
+        let record = record.to_string();
         match self.bucket().and_then(|bucket| bucket.put(&key, record)) {
             Ok(_) if std::mem::take(&mut self.said) => eprintln!("[{}] the schedule is kept again", self.ctx.name),
             Ok(_) => {}
