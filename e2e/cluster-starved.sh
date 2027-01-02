@@ -320,8 +320,8 @@ sleep 5
 for n in 1 2 3; do
   good=0 bad=
   for _ in $(seq 20); do
-    at=$(date +%T.%3N) answer=$(asked $n)
-    case $answer in '200 '*false*) good=$((good + 1));; *) bad+=$'\n'"      $at to $(date +%T.%3N): $answer";; esac
+    at=$(date +%T) began=$(now_ms) answer=$(asked $n)
+    case $answer in '200 '*false*) good=$((good + 1));; *) bad+=$'\n'"      $at, in $(( $(now_ms) - began )) ms: $answer";; esac
   done
   [ $good = 20 ] || ko "m$n answers $good of 20 requests that read what a flow remembers:$bad
       $ASKED is led by $(leader_of "$ASKED")
