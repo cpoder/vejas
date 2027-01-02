@@ -752,6 +752,7 @@ Neither asks for a signature.
 | `URL` | a text | needed | the URL, each {name} an argument of the call or a setting |
 | `HEADERS` | a map of texts, numbers and booleans |  | the headers of the request: credentials go here, with secret() |
 | `READS` | true or false | `false` | true: the call changes nothing at its system; METHOD is then GET or HEAD |
+| `CACHE_SECS` | a whole number, 1 to 604800 |  | how long an answer is kept and given again without a call; it goes with READS = true |
 | `TIMEOUT_MS` | a whole number, 1 to 86400000 | `10000` | how long a call waits for its answer |
 | `ANSWERS` | a list of statuses, 100 to 599 |  | the statuses that are an answer; 200 to 299 when unset |
 | `RETRY_ON` | a list of statuses, 100 to 599 |  | the statuses a later delivery may pass, in place of 401, 407, 429 and 500 and over |
@@ -775,6 +776,7 @@ Neither asks for a signature.
 | `TLS` | true or false | `true` | false: everything goes in clear, for a server on this machine or a private network |
 | `SQL` | any value | needed | a statement, or a list of statements run in one transaction; {name} is a value of the call |
 | `READS` | true or false | `false` | true: the transaction is read only, and a tool that only reads may call the service |
+| `CACHE_SECS` | a whole number, 1 to 604800 |  | how long an answer is kept and given again without a call; it goes with READS = true |
 | `ROWS_MAX` | a whole number, 1 to 100000 | `1000` | the most rows that a statement may give |
 | `TIMEOUT_MS` | a whole number, 1 to 86400000 | `10000` | how long a call takes at most |
 | `CONNECTIONS_MAX` | a whole number, 1 to 100 | `4` | the most connections open at once on an instance |

@@ -419,6 +419,9 @@ pub(crate) fn invoke_span(unit: &str, invoked: vjs::InvokeSpan) -> metrics::Span
         .attr("code.file.path", invoked.file);
     span.name = format!("invoke {}", invoked.service);
     span.end_nanos = invoked.end_nanos;
+    if let Some(age_ms) = invoked.kept_ms {
+        span = span.attr("vejas.kept_ms", metrics::Attr::Int(i64::try_from(age_ms).unwrap_or(i64::MAX)));
+    }
     match invoked.error {
         Some(e) => span.failed(e),
         None => span,
@@ -443,6 +446,25 @@ mod tests {
         let lost = own_time(span(), 0.02, false);
         assert_eq!(lost.end_nanos, 1_020_000_000);
         assert!(lost.attrs.iter().all(|(key, _)| *key != "vejas.confirmed_after_ms"));
+    }
+
+    #[test]
+    fn the_span_of_an_invoke_says_how_old_a_kept_answer_was() {
+        let said = |kept_ms| {
+            let invoked = vjs::InvokeSpan {
+                hop: trace::Hop::begin(None),
+                service: "default:rate".into(),
+                file: "services/rate.vjs".into(),
+                start_nanos: 1,
+                end_nanos: 2,
+                error: None,
+                kept_ms,
+            };
+            let span = invoke_span("flow:t", invoked);
+            span.attrs.into_iter().find(|(key, _)| *key == "vejas.kept_ms").map(|(_, value)| value)
+        };
+        assert!(said(None).is_none());
+        assert!(matches!(said(Some(3200)), Some(metrics::Attr::Int(3200))));
     }
 
     #[test]

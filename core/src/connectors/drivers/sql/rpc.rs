@@ -14,6 +14,7 @@ use super::pool::{self, Session};
 use super::statement::Statement;
 use super::transaction::{self, database, describe_each, key, open, place, typed, Asked, Database, Given, Time, DATABASE, TIMEOUT_MS};
 pub(crate) use super::transaction::refuses_the_login;
+use crate::connectors::answer::CACHE_SECS;
 use crate::connectors::{trust, Config};
 
 const ROWS_MAX: u64 = 1_000;
@@ -24,6 +25,7 @@ pub(crate) static SQL_RPC: LazyLock<Vec<Setting>> = LazyLock::new(|| {
     let own = [
         Setting { name: "SQL", kind: Kind::Any, needed: true, about: "a statement, or a list of statements run in one transaction; {name} is a value of the call" },
         setting("READS", Kind::Switch { default: false }, "true: the transaction is read only, and a tool that only reads may call the service"),
+        CACHE_SECS,
         whole("ROWS_MAX", 1, 100_000, ROWS_MAX, "the most rows that a statement may give"),
         whole("TIMEOUT_MS", 1, DAY_MS, TIMEOUT_MS, "how long a call takes at most"),
         whole("CONNECTIONS_MAX", 1, 100, CONNECTIONS_MAX, "the most connections open at once on an instance"),

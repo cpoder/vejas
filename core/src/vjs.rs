@@ -56,6 +56,8 @@ mod acting_tests;
 #[cfg(test)]
 mod dated_tests;
 #[cfg(test)]
+mod kept_tests;
+#[cfg(test)]
 mod received_tests;
 #[cfg(test)]
 mod patterns_tests;
@@ -3750,6 +3752,9 @@ pub struct Engine {
     open_args: Vec<String>,
     /// Whether a run of this engine has called a system.
     called: bool,
+    /// The age of the answer that the invoke in hand was given without a call,
+    /// for its span.
+    kept_ms: Option<u64>,
     /// The delivery of the message the run takes, when a later one may
     /// follow: a message on the bus. None for a request, which has none.
     delivery: Option<i64>,
@@ -3972,6 +3977,9 @@ struct Declared {
     settings: Vec<String>,
     /// Whether the declaration holds `READS = true`.
     reads: bool,
+    /// How long an answer is kept, its `CACHE_SECS`: only where `READS = true`
+    /// holds.
+    keeps: Option<std::time::Duration>,
     /// What says which arguments it takes, its `URL` or its `SQL`, when the
     /// declaration writes it as a literal.
     takes: Option<Value>,
@@ -4088,6 +4096,9 @@ pub enum What {
     Respond(u32, u16),
     /// An invoked service started, at this version of its source.
     Enter(Arc<str>),
+    /// An invoked service that gave an answer it kept (`CACHE_SECS`), this old
+    /// in milliseconds, and made no call.
+    Kept(Arc<str>, u64),
     /// The statement on this line failed, and a `catch` took the failure.
     Caught(u32),
 }
@@ -4108,6 +4119,15 @@ impl Steps {
     pub(crate) fn entered(&mut self, name: &Arc<str>, version: &Arc<str>) {
         if self.services.len() < SERVICES_MAX && !self.services.iter().any(|(n, _)| n == name) {
             self.services.push((name.clone(), version.clone()));
+        }
+    }
+
+    /// The service that started at the `k`th step answered from what it keeps.
+    fn answered_kept(&mut self, k: u64, age_ms: u64) {
+        if let Some(step) = self.get_mut(k) {
+            if let What::Enter(version) = &step.what {
+                step.what = What::Kept(version.clone(), age_ms);
+            }
         }
     }
 
@@ -4224,6 +4244,9 @@ pub struct InvokeSpan {
     pub start_nanos: u128,
     pub end_nanos: u128,
     pub error: Option<String>,
+    /// The age of the answer that the service gave without a call, from what it
+    /// keeps (`CACHE_SECS`); None when it made one.
+    pub kept_ms: Option<u64>,
 }
 
 impl Engine {
@@ -4286,6 +4309,7 @@ impl Engine {
             unrecorded: None,
             open_args: Vec::new(),
             called: false,
+            kept_ms: None,
             delivery: None,
             received: None,
             asked_received: false,
@@ -4370,7 +4394,7 @@ impl Engine {
     fn answer(
         &mut self,
         name: &str,
-        resolved: &str,
+        resolved: &Arc<str>,
         declared: &Declared,
         args: &Map<String, Value>,
         hop: Option<&crate::trace::Hop>,
@@ -4410,23 +4434,41 @@ impl Engine {
             }
             self.calls = Calls::Reads { left: self.one_call_less(left, name)? };
         }
-        let answer = self.reach(name, declared, args, hop, false);
+        let answer = self.reach(name, resolved, declared, args, hop, false);
         self.taken(answer)
     }
-    /// The call, made: the one that acts by `answer::act`.
+    /// The call, made: the one that acts by `answer::act`. A run that is made,
+    /// and that of a tool that only reads, take the answer that a declaration
+    /// keeps instead of a call (`kept`); a preview and an approved action ask
+    /// the system, and neither read nor keep.
     fn reach(
         &mut self,
         name: &str,
+        resolved: &Arc<str>,
         declared: &Declared,
         args: &Map<String, Value>,
         hop: Option<&crate::trace::Hop>,
         acts: bool,
     ) -> Result<Map<String, Value>, crate::connectors::answer::Failure> {
         use crate::connectors::answer::{act, call};
-        self.called = true;
         let trace = hop.map(|hop| hop.context()).or_else(|| self.carried.clone());
         let made = if acts { act } else { call };
-        made(name, &declared.driver, &declared.config, args, trace.as_ref())
+        let made = || made(name, &declared.driver, &declared.config, args, trace.as_ref());
+        let read = !acts && matches!(self.calls, Calls::Made | Calls::Reads { .. });
+        let Some(keeps) = declared.keeps.filter(|_| read) else {
+            self.called = true;
+            return made();
+        };
+        let mut called = false;
+        let given = crate::connectors::kept::table().answer(resolved, name, &declared.driver, &declared.config, keeps, args, || {
+            called = true;
+            made()
+        });
+        // a failure was waited for as a call is, whoever made it
+        self.called |= called || given.is_err();
+        let given = given?;
+        self.kept_ms = given.kept.map(|age| u64::try_from(age.as_millis()).unwrap_or(u64::MAX));
+        Ok(Arc::unwrap_or_clone(given.answer))
     }
     /// What a call gave, its failure kept for what takes the run's error.
     fn taken(
@@ -4945,10 +4987,17 @@ impl Engine {
                         }
                     }
                 };
+                let reads = matches!(reads_claim(&prog), Some(Ok(())));
+                let config = crate::connectors::Config(config);
+                // asked only where it is written: an absent one costs nothing
+                let keeps = (reads && config.0.contains_key("CACHE_SECS"))
+                    .then(|| config.whole("CACHE_SECS").ok().map(std::time::Duration::from_secs))
+                    .flatten();
                 Some(Declared {
-                    reads: matches!(reads_claim(&prog), Some(Ok(()))),
+                    reads,
+                    keeps,
                     driver: Arc::from(driver.as_str()),
-                    config: crate::connectors::Config(config),
+                    config,
                     settings,
                     takes,
                 })
@@ -5564,8 +5613,8 @@ fn run_service(name: &str, args: Map<String, Value>, engine: &mut Engine, caller
     let saved_service = engine.steps.as_mut().map(|steps| {
         let version = service.version();
         steps.entered(&service.name, &version);
-        steps.push(Step { service: Some(service.name.clone()), what: What::Enter(version) });
-        engine.in_service.replace(service.name.clone())
+        let entered = steps.push(Step { service: Some(service.name.clone()), what: What::Enter(version) });
+        (entered, engine.in_service.replace(service.name.clone()))
     });
     // A span for this invoke, under whatever is running it (ADR-0034).
     let span = engine.trace.as_mut().map(|t| {
@@ -5601,9 +5650,13 @@ fn run_service(name: &str, args: Map<String, Value>, engine: &mut Engine, caller
             .and_then(|()| exec_block(&service.stmts, &mut ctx, engine))
         }
     };
+    let kept_ms = engine.kept_ms.take();
     engine.caller_pkg = saved_pkg;
-    if let Some(saved) = saved_service {
+    if let Some((entered, saved)) = saved_service {
         engine.in_service = saved;
+        if let (Some(age_ms), Some(steps)) = (kept_ms, engine.steps.as_mut()) {
+            steps.answered_kept(entered, age_ms);
+        }
     }
     engine.depth -= 1;
     if let (Some((hop, start_nanos)), Some((service, file))) = (span, names) {
@@ -5619,6 +5672,7 @@ fn run_service(name: &str, args: Map<String, Value>, engine: &mut Engine, caller
             start_nanos,
             end_nanos: crate::metrics::now_nanos(),
             error: result.as_ref().err().filter(|_| !stopped).cloned(),
+            kept_ms,
         });
     }
     if result.is_err() && engine.stopped() {
@@ -8882,6 +8936,7 @@ HEADERS = {Authorization: f"Bearer {secret("orders/token")}"}
                 What::Emit(l, subject) => format!("{at}{l}>{subject}"),
                 What::Respond(l, status) => format!("{at}{l}<{status}"),
                 What::Enter(_) => format!("enter {}", st.service.as_deref().unwrap_or("?")),
+                What::Kept(..) => format!("kept {}", st.service.as_deref().unwrap_or("?")),
                 What::Caught(l) => format!("{at}{l} caught"),
             }
         };

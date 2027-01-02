@@ -27,6 +27,13 @@ pub const DRIVERS: &[&str] = &["http-rpc", "sql-rpc"];
 /// A service's `TIMEOUT_MS`, when it has none.
 const TIMEOUT_MS: u64 = 10_000;
 
+/// `CACHE_SECS`, of both drivers that a service declares ([`super::kept`]).
+pub(crate) const CACHE_SECS: Setting = setting(
+    "CACHE_SECS",
+    Kind::Whole { least: 1, most: 604_800, default: None },
+    "how long an answer is kept and given again without a call; it goes with READS = true",
+);
+
 /// What a service of `http-rpc` declares, beside the settings that its URL and
 /// its headers name.
 pub(crate) static HTTP_RPC: LazyLock<Vec<Setting>> = LazyLock::new(|| {
@@ -35,6 +42,7 @@ pub(crate) static HTTP_RPC: LazyLock<Vec<Setting>> = LazyLock::new(|| {
         needed("URL", "the URL, each {name} an argument of the call or a setting"),
         setting("HEADERS", Kind::Fields, "the headers of the request: credentials go here, with secret()"),
         setting("READS", Kind::Switch { default: false }, "true: the call changes nothing at its system; METHOD is then GET or HEAD"),
+        CACHE_SECS,
         whole("TIMEOUT_MS", 1, DAY_MS, TIMEOUT_MS, "how long a call waits for its answer"),
         setting("ANSWERS", Kind::Statuses, "the statuses that are an answer; 200 to 299 when unset"),
         setting("RETRY_ON", Kind::Statuses, "the statuses a later delivery may pass, in place of 401, 407, 429 and 500 and over"),
@@ -233,6 +241,20 @@ impl Failure {
     }
 }
 
+impl Failure {
+    /// This failure of a call, for a flow that calls the service `name` and
+    /// waited for the call of another.
+    pub(crate) fn named(mut self, name: &str) -> Self {
+        if self.service != name {
+            if let Some(rest) = self.error.strip_prefix(&self.service).and_then(|rest| rest.strip_prefix(": ")) {
+                self.error = shown(format!("{name}: {rest}"));
+            }
+            self.service = name.to_string();
+        }
+        self
+    }
+}
+
 /// An error as it leaves a call: masked as the record masks one (ADR-0017).
 /// A value a secret store handed out, or a credential-named pair a system
 /// echoed in its answer, then reaches no log, span, answer or dead letter.
@@ -304,22 +326,36 @@ fn called(
         }),
         other => Err(Why::fixed(format!("no driver {other:?} answers a call; a service declares {}", DRIVERS.join(" or ")))),
     };
-    answered.map_err(|why| {
-        let pace = Pace::of(config, None);
-        Failure {
-            error: shown(format!("{name}: {}", why.error)),
-            service: name.to_string(),
-            status: why.status,
-            code: why.code,
-            left: why.left,
-            retry: why.retry,
-            timed_out: why.timed_out,
-            attempts: pace.attempts,
-            delay: pace.delay,
-            // the `CA` and pair of sql-rpc are its database's
-            hold: held(config, driver == "http-rpc"),
-        }
-    })
+    answered.map_err(|why| failed(name, driver, config, why))
+}
+
+/// The failure of a call of `name`, at the pace its declaration sets.
+fn failed(name: &str, driver: &str, config: &Config, why: Why) -> Failure {
+    let pace = Pace::of(config, None);
+    Failure {
+        error: shown(format!("{name}: {}", why.error)),
+        service: name.to_string(),
+        status: why.status,
+        code: why.code,
+        left: why.left,
+        retry: why.retry,
+        timed_out: why.timed_out,
+        attempts: pace.attempts,
+        delay: pace.delay,
+        // the `CA` and pair of sql-rpc are its database's
+        hold: held(config, driver == "http-rpc"),
+    }
+}
+
+/// How long a call of this declaration is waited for: its `TIMEOUT_MS`.
+pub(crate) fn timeout(config: &Config) -> Duration {
+    Duration::from_millis(config.whole("TIMEOUT_MS").unwrap_or(TIMEOUT_MS))
+}
+
+/// The failure of a flow that waited for the call of another and got nothing
+/// from it: a later delivery may.
+pub(crate) fn unmade(name: &str, driver: &str, config: &Config, why: String, timed_out: bool) -> Failure {
+    failed(name, driver, config, Why { retry: true, timed_out, ..Why::fixed(why) })
 }
 
 /// The URL of a call with `args`, unless the declaration or they say that no
