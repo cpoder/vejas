@@ -502,6 +502,16 @@ impl Way {
         })
     }
 
+    /// The most bytes that a file can have for its `body` to fit in `room`
+    /// bytes: two of UTF-16 may make one of the message.
+    pub(super) fn most_bytes(self, room: usize) -> u64 {
+        let room = room as u64;
+        match self {
+            Way::Text(Charset::Utf16 | Charset::Utf16Le | Charset::Utf16Be) => room.saturating_mul(2),
+            _ => room,
+        }
+    }
+
     /// `body`, of the bytes of a file. A JSON document stays as it is written:
     /// its numbers, and the order of its keys.
     pub(super) fn body_of(self, bytes: &[u8]) -> Result<Box<RawValue>, String> {

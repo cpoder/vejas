@@ -897,7 +897,7 @@ impl<'a> Poll<'a> {
             Taken::Cannot(why) if parts::can_cut(self.settings.way) => Taken::Cannot(format!("{why}; SPLIT publishes such a file in parts")),
             other => other,
         };
-        if file.seen.size > room as u64 {
+        if file.seen.size > self.settings.way.most_bytes(room) {
             return Ok(too_large(file.seen.size));
         }
         let Some(bytes) = self.settings.read(file).map_err(|e| because("it cannot be read", e))? else {
@@ -2732,6 +2732,44 @@ pub(super) mod tests {
         assert!(Poll::open(&ctx).unwrap().turn());
         assert!(hops.errors()[0].starts_with("\"a.json\" goes to \"failed\": BODY is \"json\""), "{:?}", hops.errors());
         assert_eq!(server.published().len(), 2);
+    }
+
+    /// A character of UTF-16 takes two bytes of the file, and may take one of
+    /// the message.
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_text_in_utf16_is_measured_once_it_is_decoded() {
+        let server = Server::start();
+        // a message of this bus takes 64 KiB at most
+        let utf16 = |letter: char, count: usize| -> Vec<u8> {
+            std::iter::once('\u{feff}').chain(std::iter::repeat_n(letter, count)).flat_map(|c| (c as u16).to_le_bytes()).collect()
+        };
+        for (charset, starts) in [("utf-16", 0), ("utf-16le", 0), ("utf-16be", 2)] {
+            let folder = Temp::new();
+            let mut fits = utf16('a', 40_000);
+            let (mut over, mut far_over) = (utf16('é', 40_000), utf16('a', 70_000));
+            // the other order of the two bytes
+            for bytes in [&mut fits, &mut over, &mut far_over] {
+                bytes.chunks_exact_mut(2).for_each(|pair| pair.rotate_left(starts / 2));
+            }
+            for (at, (name, bytes)) in [("fits", fits), ("over", over), ("too-far", far_over)].into_iter().enumerate() {
+                folder.write(name, bytes);
+                written_at(&folder, name, at as u64);
+            }
+            let (mut ctx, hops) = source(&server, &folder, json!({"CHARSET": charset}));
+            ctx.place = format!("connector:{charset}");
+            let before = server.published().len();
+            assert!(Poll::open(&ctx).unwrap().turn());
+            let published = bodies(&server)[before..].to_vec();
+            assert!(published == [Value::from("a".repeat(40_000))], "{charset}: {} {:?}", published.len(), hops.errors());
+            let errors = hops.errors();
+            let bytes = |line: &str| line.split("takes: ").nth(1)?.split(' ').next()?.parse::<usize>().ok();
+            assert_eq!(errors.len(), 2, "{charset}: {errors:?}");
+            // the size that the message has
+            assert!(bytes(&errors[0]).is_some_and(|n| (80_000..80_200).contains(&n)), "{charset}: {errors:?}");
+            // more than twice the room: its message cannot fit, and it is not read
+            assert_eq!(bytes(&errors[1]), Some(140_002), "{charset}: {errors:?}");
+        }
     }
 
     // The partner that sends no file after its ready file, and the file whose
