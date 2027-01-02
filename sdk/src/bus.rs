@@ -926,6 +926,14 @@ impl Bus {
         wait_for(within, self.0.link.barrier()).is_some_and(|heard| heard.is_ok())
     }
 
+    /// Whether the JetStream API answers a question about the account within
+    /// `within`, and with no error. A server that is cut from the others of its
+    /// cluster, and a cluster with no leader, give no such answer.
+    pub fn jetstream_answers_within(&self, within: Duration) -> bool {
+        let asked = ask(&self.0.link.client, "$JS.API.INFO".into(), Bytes::new());
+        wait_for(within, asked).is_some_and(|reply| reply.is_ok_and(|reply| answer_of(&reply.payload).is_ok()))
+    }
+
     /// Publish one message now, with no promise: for what stands for nothing to
     /// ack. An error means it was never handed to the connection.
     pub fn publish(&self, subject: &str, payload: impl Into<Bytes>) -> Result<(), String> {
@@ -8609,6 +8617,24 @@ pub(crate) mod live {
         // what a second request would reach in, were one sent
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(*asked.lock().unwrap(), ["$JS.API.STREAM.PURGE.S"]);
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn the_api_answers_or_does_not() {
+        let within = Duration::from_secs(1);
+        let answers = |server: &Server| connect(&server.url()).unwrap().jetstream_answers_within(within);
+        assert!(answers(&Server::start()));
+        assert!(!answers(&Server::without_jetstream()), "nobody answers");
+
+        // a server that knows no leader answers first, the leader after it
+        let beside = Server::without_jetstream();
+        two_answers(&beside, |subject| (subject == "$JS.API.INFO").then(|| json!({"streams": 1})));
+        assert!(answers(&beside));
+
+        let alone = Server::without_jetstream();
+        two_answers(&alone, |_| None);
+        assert!(!answers(&alone), "the 10008 alone");
     }
 
     #[test]

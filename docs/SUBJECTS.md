@@ -291,7 +291,8 @@ keeps: the buckets `<stream>_LEASES`, `<stream>_OFFSETS`,
 `<stream>_AUDIT` on `<root>audit.>` and `<stream>_TRACES` on `<root>trace.>`.
 A NATS user with a list of permissions needs, for the runs of a flow's message,
 `$KV.<stream>_RUNS.>` and `$JS.API.*` on `KV_<stream>_RUNS`: without them
-deliveries are counted.
+deliveries are counted. In a cluster it needs `$JS.API.INFO` too: without it
+`/readyz` answers 503.
 A `VEJAS_` stream of records that already holds a deployment's subjects stays
 the one it uses.
 

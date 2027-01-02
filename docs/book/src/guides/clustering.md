@@ -250,15 +250,21 @@ it does not say that the instance can take a request.
 | `503 not ready: the bus is not reached` | its connection to the bus is down |
 | `503 not ready: the bus does not answer` | the server it is connected to gives nothing back within a second: a server that is frozen, a machine that is gone |
 | `503 not ready: the published versions are not read yet` | in a cluster, after a start: no flow runs on this instance, and its `/api` routes take no request, before it has read them from the bus |
+| `503 not ready: the bus has no leader` | in a cluster: the JetStream API has given no good answer for 10 s, as on a machine that is cut from the others. An election of a few seconds changes nothing |
 
 An `http-in` gives the same answers in JSON: `{"ok":true}`, or
 `{"error":"not ready: stopping"}`. The bus is asked once a second at most,
-whatever asks `/readyz`. A read token does not close it.
+whatever asks `/readyz`. A read token does not close it. In a cluster
+(`VEJAS_CLUSTER`), `/readyz` also asks the JetStream API for the account's
+information (`$JS.API.INFO`), every two seconds at most and only while somebody
+asks `/readyz`, with one second to answer. A NATS user with a list of
+permissions needs that subject.
 
 `/readyz` speaks of this instance alone. What all the instances share is not in
 it: a stream that elects its leader, a full disk, a store that refuses. A
 balancer whose instances all answered `503` would refuse at once what a wait of
-two seconds serves. For the deployment, look at `/metrics`
+two seconds serves. A cluster that has had no leader for 10 s is the exception:
+every instance says it. For the deployment, look at `/metrics`
 (`vejas_bus_connected` among them) and `/topology`.
 
 On [a bus of three servers](#a-bus-of-three-servers), an instance whose server
