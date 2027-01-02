@@ -579,7 +579,9 @@ subject the rule reads, the rule put back starts after what that one read,
 without what it held before. When a message was left to that version, the rule
 starts right before the first of them. A unit of
 timers alone reads no stream: the last snapshot of its own version decides,
-and its schedule goes on from there.
+and its schedule goes on from there. Edited to read a subject, it is new on the
+bus and starts with the events published from that load on. A rule that had read
+a subject before it was made of timers alone goes on from what it had read.
 
 The program is its file without comment lines and blank lines: add or change a
 comment and the state is kept. A rule with state also keeps it when its file is
@@ -924,7 +926,11 @@ deployment's buckets):
   stream at each start. A stateless unit reads its durable alone without it,
   and says so on its log. It also needs what [every unit that shares a
   durable](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#durable-consumers)
-  needs.
+  needs. In a cluster, a consumer that elects its leader does not answer for
+  some seconds, and the list comes without it. While a consumer of the unit is
+  missing, the start asks again for ten seconds, then fails with `the consumers
+  of <stream> cannot be listed whole: <name> does not answer` and is tried
+  again.
 - `$JS.API.STREAM.INFO.<stream>`: the unit asks where the stream starts and
   ends, and which stream it is, at each start and once its connection was
   replaced.
