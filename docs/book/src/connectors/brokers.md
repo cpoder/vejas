@@ -201,6 +201,11 @@ Operational notes that matter:
   where a partition that another instance holds was is known as of the last
   look, 30 s old at most. A unit that starts afterwards takes a first start,
   and so does one that is stopped or reloaded before it saw the loss.
+- **A record that the stream refuses for a while**, as a full one does, holds
+  its partition, which tries again from that record. The records behind it
+  that the stream has stored are not sent again meanwhile. After a restart or
+  a hand-over of the partition they are sent once more, and the stream drops
+  them as copies within its duplicate window.
 - **A record that fits the bus only without its headers** goes without them,
   and its hop names each.
 - **A `kafka-in` partition that cannot be read**, for want of a leader for

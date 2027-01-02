@@ -313,7 +313,12 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, was: Option<i64>, mut stop:
                 }
                 if matches!(e, KafkaError::ServerError { protocol_error: ProtocolError::OffsetOutOfRange, .. }) {
                     match task.out_of_range(&client, next, &mut stop).await {
-                        Ok(Some(at)) => next = at,
+                        Ok(Some(at)) => {
+                            if at != next {
+                                skips.moved();
+                            }
+                            next = at;
+                        }
                         Ok(None) => return Exit::Stopped { next: Some(next), committed: commits.committed },
                         Err(exit) => return exit,
                     }
