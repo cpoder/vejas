@@ -164,20 +164,28 @@ impl Session {
         Ok(listed)
     }
 
-    /// What the file `handle` holds, when it is the one that was `seen` at
-    /// `path`. Its parts are asked several at once, and taken in their order.
-    fn whole(&mut self, handle: &[u8], path: &[u8], seen: &Seen) -> io::Result<Option<Vec<u8>>> {
+    /// `length` bytes from byte `from` of the file `handle`, or those that it
+    /// has there, when it is the one that was `seen` at `path`. Their parts
+    /// are asked several at once, and taken in their order.
+    fn range(&mut self, handle: &[u8], path: &[u8], seen: &Seen, from: u64, length: u64) -> io::Result<Option<Vec<u8>>> {
         let name = OsStr::from_bytes(path);
         let untouched = |now: Option<Seen>| now.is_some_and(|now| now.untouched(seen));
         let (mut opened, mut after) = (Some(self.ask(Ask::Fstat(handle))?), None);
-        let (mut asked, mut next, mut bytes) = (VecDeque::new(), Some(0), Vec::new());
+        let from = from.min(seen.size);
+        let end = from + length.min(seen.size - from);
+        // what reaches the end of the file also asks whether it ends there
+        let to_the_end = end == seen.size;
+        let next = (from < end || to_the_end).then_some(from);
+        let (mut asked, mut next, mut bytes) = (VecDeque::new(), next, Vec::new());
         loop {
             while let (true, Some(at)) = (asked.len() < AT_ONCE, next) {
-                let left = seen.size - at;
+                let left = end - at;
                 let most = left.clamp(1, u64::from(self.read_most)) as u32;
                 asked.push_back((self.ask(Ask::Read { handle, at, most })?, at, most));
-                // the last part begins where the file ends, and has nothing
-                next = (left > 0).then(|| at + u64::from(most));
+                // at the file's end, the last part begins where it ends, and
+                // has nothing
+                let after_it = at + u64::from(most);
+                next = (left > 0 && (after_it < end || to_the_end)).then_some(after_it);
             }
             if next.is_none() && after.is_none() {
                 after = Some(self.ask(Ask::Lstat(path))?);
@@ -190,7 +198,7 @@ impl Session {
             }
             let Some((id, at, most)) = asked.pop_front() else { break };
             match self.data(id)? {
-                Some(part) if at < seen.size => {
+                Some(part) if at < end => {
                     bytes.extend_from_slice(&part);
                     let came = part.len() as u32;
                     if came < most {
@@ -358,7 +366,7 @@ impl Folder for Sftp {
         })
     }
 
-    fn read(&self, name: &OsStr, seen: &Seen) -> io::Result<Option<Vec<u8>>> {
+    fn read_range(&self, name: &OsStr, seen: &Seen, from: u64, length: u64) -> io::Result<Option<Vec<u8>>> {
         self.with(|session, root| {
             let path = path_of(root, name)?;
             // looked at before it is opened: an open follows a link, and one of
@@ -369,9 +377,9 @@ impl Folder for Sftp {
             }
             let id = session.ask(Ask::Open(&path, wire::READ))?;
             let Some(handle) = nothing_there(session.handle(id))? else { return Ok(None) };
-            let whole = session.whole(&handle, &path, seen);
+            let range = session.range(&handle, &path, seen, from, length);
             session.let_go(&handle);
-            whole
+            range
         })
     }
 
