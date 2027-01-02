@@ -122,8 +122,9 @@ Each order then gives `ready`, or `late` an hour after it:
 vx.shop.late {"event_type":"Late","timestamp":"2027-01-01T20:12:31.776Z","order_id":"A-2","total":40.0}
 ```
 
-- When nothing else comes on these subjects, `late` comes one
-  [`VEJAS_IDLE_CLOSE_SECS`](../reference/env-vars.md) after the hour.
+- When nothing else comes on these subjects, the hour runs from when the bus
+  stored the order, and `late` comes one
+  [`VEJAS_IDLE_CLOSE_SECS`](../reference/env-vars.md) after its end.
 - Type the number of an order in the panel's [**Trace**
   card](observability.md#the-trace-record--one-event-hop-by-hop) to see the
   messages that came for it.
@@ -141,8 +142,8 @@ vx.shop.late {"event_type":"Late","timestamp":"2027-01-01T20:12:31.776Z","order_
 | `B` has not come in time after `A` | [`A as a -> NOT B`](../concepts/detects.md#the-contract) |
 
 To wait for as many lines as the order says, write `Order as o -> all Line as
-l` and `.where(count(l) == o.lines)`, where the order comes first and has 20
-lines at most. Past that, have its sender put the lines in the order.
+l` and `.where(count(l) == o.lines)`, with a `.within()`. The order comes first
+and has 20 lines at most. Past that, have its sender put the lines in the order.
 
 ## What waits
 

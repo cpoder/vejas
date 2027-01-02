@@ -8735,6 +8735,9 @@ HEADERS = {Authorization: f"Bearer {secret("orders/token")}"}
         for src in [
             "emit f\"orders.{x}\", {}",
             "emit f\"orders.out\", {}",
+            "emit f\"vx.a b.{x}\", {}",
+            "emit f\"vx..{x}\", {}",
+            "emit f\"vx.*.{x}\", {}",
             "OUT = \"orders.out\"\nemit OUT, {}",
             "for x in items:\n    if x:\n        emit \"vx.*\", {}\n    end\nend",
             "source \"orders.>\"",
