@@ -451,7 +451,7 @@ impl<'a> Poll<'a> {
 
     fn let_go(&self, gone: usize) {
         if gone > 0 {
-            self.say(&format!("{gone} rows of takes that were undone are past those whose ids are kept: they may come twice under two ids"));
+            self.say(&format!("{gone} ids of rows of takes that were undone are past those that are kept: such a row may come twice under two ids, and a former state of it may come after its last one"));
         }
     }
 
@@ -534,14 +534,15 @@ impl<'a> Poll<'a> {
     /// A take gave no row. All that was in the table was seen, and nothing is
     /// owed any more.
     fn nothing(&mut self, time: Time) -> Result<(), String> {
-        // an equal row that comes later is another one
-        self.record.rows.clear();
-        if self.record.owes() {
-            let mut settled = self.record.settled();
-            let (record, _) = settled.written(self.room())?;
+        let mut settled = self.record.settled();
+        if self.record.settles(&settled) {
+            let (record, gone) = settled.written(self.room())?;
             self.kept.write(&record, time.rest()).map_err(|why| format!("the bus does not keep that nothing is left: {why}"))?;
+            self.let_go(gone);
             self.record = settled;
         }
+        // an equal row that comes later is another one
+        self.record.rows.clear();
         Ok(())
     }
 

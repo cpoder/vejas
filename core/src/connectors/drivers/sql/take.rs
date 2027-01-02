@@ -12,6 +12,10 @@
 //! changes back, its message is no copy of the first one. What tells it from
 //! the others is the key of its table, where the statement gives it.
 //!
+//! A message that was sent in a take that was undone may still be on its way.
+//! So the id of a state that is over is kept as a former one of its row, under
+//! which its next state is offered: the bus stores one message of an id.
+//!
 //! Nothing here asks the database.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -24,8 +28,8 @@ use vejas_connector::offsets::open_offset_store;
 use crate::bus;
 use crate::connectors::drivers::key_token;
 
-/// The most rows that are kept of takes that were undone. With as many of the
-/// take itself, the record is under a message of the bus (1 MiB).
+/// The most rows that are kept of takes that were undone, and the most former
+/// ids.
 pub(super) const OWED_MAX: usize = 10_000;
 /// How long rows are owed once takes go through again, in microseconds. One
 /// that has not come by then has changed, or has gone. The day its text comes
@@ -35,6 +39,8 @@ const OWED_FOR: u64 = 120_000_000;
 /// The bytes of a row in the record: its digest, its id, and what tells it
 /// from the others.
 const ROW: usize = 40;
+/// The bytes of a former id: what tells its row, and the id.
+const PAST: usize = 24;
 /// More than what the record writes before its rows.
 const REST: usize = 128;
 /// No clock gives a later time.
@@ -67,9 +73,18 @@ pub(super) struct Row {
 impl Row {
     /// The id of its message, of the unit whose place is `place`.
     pub(super) fn id(&self, place: &str) -> String {
-        let hex: String = self.id.iter().map(|byte| format!("{byte:02x}")).collect();
-        format!("sql:{place}:{hex}")
+        named(place, &self.id)
     }
+}
+
+fn named(place: &str, id: &[u8; 16]) -> String {
+    let hex: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("sql:{place}:{hex}")
+}
+
+/// What tells these rows from the others, for those where something does.
+fn whose(rows: &[Row]) -> HashSet<Which> {
+    rows.iter().map(|row| row.which).filter(|which| *which != Which::default()).collect()
 }
 
 /// A take, as it is written before any of its rows is published.
@@ -85,6 +100,10 @@ pub(super) struct Record {
     /// Those of takes before it that were undone, and that came again neither
     /// in a take that was committed nor in this one. The oldest come first.
     owed: Vec<Row>,
+    /// The ids of the states of rows that are over, and what tells their rows
+    /// from the others: of each row that no take has committed since. The
+    /// oldest come first.
+    past: Vec<(Which, [u8; 16])>,
     /// The mark of the first take after the last one that was undone. 0: none
     /// was made yet.
     since: u64,
@@ -134,10 +153,12 @@ impl Record {
     /// message.
     ///
     /// A row that comes with another text is owed no more as it was, whatever
-    /// becomes of this take: a later state of it is published. Several rows
+    /// becomes of this take: a later state of it is published, and the id that
+    /// it had is a former one. Several rows
     /// can have one key, as the lines of an order that a statement joins: what
     /// one of them still says is owed. Those that are still owed after
-    /// [`OWED_FOR`] are let go.
+    /// [`OWED_FOR`] are let go, and the former ids with them. Those of the rows
+    /// of a take that was committed are over.
     pub(super) fn next<'a>(&self, now: u64, number: Option<u64>, rows: impl Iterator<Item = (&'a [u8], Which)>) -> Record {
         let mark = now.max(self.mark + 1);
         let mut owed: HashMap<[u8; 16], VecDeque<usize>> = HashMap::new();
@@ -164,11 +185,19 @@ impl Record {
         let rows: Vec<Row> = rows.collect();
         let since = if self.since == 0 { mark } else { self.since };
         let texts: HashSet<[u8; 16]> = rows.iter().map(|row| row.digest).collect();
-        let whose: HashSet<Which> = rows.iter().map(|row| row.which).filter(|which| *which != Which::default()).collect();
-        let changed = |row: &Row| whose.contains(&row.which) && !texts.contains(&row.digest);
-        let stays = mark - since <= OWED_FOR;
-        let owed = self.owed.iter().zip(came).filter(|(row, came)| stays && !came && !changed(row)).map(|(row, _)| *row).collect();
-        Record { mark, number, rows, owed, since }
+        let (of_these, committed) = (whose(&rows), whose(&self.rows));
+        let changed = |row: &Row| of_these.contains(&row.which) && !texts.contains(&row.digest);
+        let (mut owed, mut past) = (Vec::new(), Vec::new());
+        if mark - since <= OWED_FOR {
+            past = self.past.iter().filter(|(which, _)| !committed.contains(which)).copied().collect();
+            for (row, _) in self.owed.iter().zip(came).filter(|(_, came)| !came) {
+                match changed(row) {
+                    true => past.push((row.which, row.id)),
+                    false => owed.push(*row),
+                }
+            }
+        }
+        Record { mark, number, rows, owed, past, since }
     }
 
     /// It was undone: its rows are still in the table, and are owed. How many
@@ -185,15 +214,34 @@ impl Record {
         gone
     }
 
+    /// The former ids of each row that has some, of the unit whose place is
+    /// `place`: the oldest first.
+    pub(super) fn former(&self, place: &str) -> HashMap<Which, Vec<String>> {
+        let mut former: HashMap<Which, Vec<String>> = HashMap::new();
+        for (which, id) in &self.past {
+            former.entry(*which).or_default().push(named(place, id));
+        }
+        former
+    }
+
     /// Whether a row that comes again is known by the id that it had.
     pub(super) fn owes(&self) -> bool {
         !self.owed.is_empty()
     }
 
     /// What is written once a take has given no row: all that was in the table
-    /// was seen, and nothing is owed.
+    /// was seen, and nothing is owed. What was owed may still be on its way,
+    /// and ends when it would have.
     pub(super) fn settled(&self) -> Record {
-        Record { mark: self.mark, ..Record::default() }
+        let committed = whose(&self.rows);
+        let mut past: Vec<_> = self.past.iter().filter(|(which, _)| !committed.contains(which)).copied().collect();
+        past.extend(self.owed.iter().filter(|row| row.which != Which::default()).map(|row| (row.which, row.id)));
+        Record { mark: self.mark, past, since: self.since, ..Record::default() }
+    }
+
+    /// Whether [`Record::settled`] ends something of it.
+    pub(super) fn settles(&self, settled: &Record) -> bool {
+        self.owes() || self.past.len() != settled.past.len()
     }
 
     /// Whether `next` has the rows of this take, in any order.
@@ -206,9 +254,9 @@ impl Record {
         self.rows.len() == next.rows.len() && sorted(&self.rows) == sorted(&next.rows)
     }
 
-    /// As the bus keeps it, in `room` bytes, and how many of the oldest rows
-    /// that are owed are let go for that. An error when its own rows are more
-    /// than that.
+    /// As the bus keeps it, in `room` bytes, and how many of the oldest ids are
+    /// let go for that, former ones before those of rows that are owed. An
+    /// error when its own rows are more than that.
     ///
     /// A line says what it is, and how many of each there are. Their bytes
     /// follow.
@@ -217,11 +265,18 @@ impl Record {
         let Some(left) = room.checked_sub(bytes) else {
             return Err(format!("the record of a take of {} rows is {bytes} bytes, and the bus takes {room}: put a smaller limit", self.rows.len()));
         };
-        let gone = self.owes_at_most(left / ROW);
-        let line = json!({"mark": self.mark, "number": self.number, "since": self.since, "rows": self.rows.len(), "owed": self.owed.len()});
+        let mut gone = self.owes_at_most(left / ROW);
+        let most = ((left - self.owed.len() * ROW) / PAST).min(OWED_MAX);
+        let over = self.past.len().saturating_sub(most);
+        self.past.drain(..over);
+        gone += over;
+        let line = json!({"mark": self.mark, "number": self.number, "since": self.since, "rows": self.rows.len(), "owed": self.owed.len(), "past": self.past.len()});
         let mut written = format!("{line}\n").into_bytes();
         for row in self.rows.iter().chain(&self.owed) {
             written.extend([&row.digest[..], &row.id, &row.which].concat());
+        }
+        for (which, id) in &self.past {
+            written.extend([&which[..], id].concat());
         }
         Ok((written, gone))
     }
@@ -231,10 +286,13 @@ impl Record {
         let end = bytes.iter().position(|byte| *byte == b'\n').ok_or("it has no first line")?;
         let record: Value = serde_json::from_slice(&bytes[..end]).map_err(|_| "its first line is no JSON")?;
         let count = |name: &str| record[name].as_u64().filter(|count| *count <= OWED_MAX as u64).ok_or(format!("its {name} are not counted"));
-        let (taken, owed, packed) = (count("rows")? as usize, count("owed")? as usize, &bytes[end + 1..]);
-        if packed.len() != (taken + owed) * ROW {
+        let (taken, owed, past) = (count("rows")? as usize, count("owed")? as usize, count("past")? as usize);
+        let packed = &bytes[end + 1..];
+        if packed.len() != (taken + owed) * ROW + past * PAST {
             return Err("its rows are not as many as it says".into());
         }
+        let (packed, former) = packed.split_at((taken + owed) * ROW);
+        let past = former.chunks_exact(PAST).map(|one| (std::array::from_fn(|at| one[at]), half(&one[8..]))).collect();
         let row = |row: &[u8]| Row { digest: half(row), id: half(&row[16..]), which: std::array::from_fn(|at| row[32 + at]) };
         let mut rows: Vec<Row> = packed.chunks_exact(ROW).map(row).collect();
         let owed = rows.split_off(taken);
@@ -245,7 +303,7 @@ impl Record {
             Value::Null => None,
             number => Some(number.as_u64().ok_or("its number is none")?),
         };
-        Ok(Record { mark, number, rows, owed, since: time("since")?.min(mark) })
+        Ok(Record { mark, number, rows, owed, past, since: time("since")?.min(mark) })
     }
 }
 
