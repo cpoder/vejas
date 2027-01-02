@@ -56,7 +56,6 @@ pub(crate) struct Given {
 
 /// What a service that keeps its answers was asked since the start, and what
 /// it holds now.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Counts {
     /// Calls made.
@@ -156,7 +155,6 @@ impl Table {
     }
 
     /// A service each, for those that keep their answers.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn counts(&self) -> Vec<(Arc<str>, Counts)> {
         self.held().services.iter().map(|(service, counts)| (service.clone(), *counts)).collect()
     }

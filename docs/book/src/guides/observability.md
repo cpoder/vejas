@@ -111,6 +111,12 @@ Rules (`detect` units):
 - `vejas_requests_refused_total{unit,status}`: requests refused, by the status answered.
 - `vejas_signature_failures_total{unit,reason}`: requests refused for their signature.
 
+Services that [keep their answers](../concepts/composition.md#an-answer-that-is-kept),
+once one was asked; each instance counts its own:
+
+- `vejas_service_answers_total{service,from}`: answers of the service `package:service`, those that a call asked of its system (`from="system"`, failed calls too) and those given without one (`from="kept"`).
+- `vejas_service_kept_bytes`: what the kept answers of all services take; 0 when none is kept.
+
 The dead-letter queue, looked at every 30 s:
 
 - `vejas_dead_letter_queue_letters`: letters it holds.

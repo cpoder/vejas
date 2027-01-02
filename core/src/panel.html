@@ -956,7 +956,7 @@ function howLong(secs) {
   return unit[1] === 'day' ? plural(n, 'day') : `${n} ${unit[1]}`;
 }
 // A step whose service answered from what it keeps (`CACHE_SECS`).
-const keptStep = ageMs => `no call: an answer kept for ${howLong(Math.floor(ageMs / 1000))}`;
+const keptStep = ageMs => `no call: a kept answer, ${howLong(Math.floor(ageMs / 1000))} old`;
 // (end of kept answers)
 // Evidence is the whole point of the queue: show it, below the change and as the
 // agent's own words, and if there is none say so plainly (approving blind is a
