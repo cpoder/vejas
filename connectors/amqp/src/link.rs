@@ -2,7 +2,7 @@
 //! on, on amiquip. Every wait here is bounded, and looks at whether the bridge
 //! is to stop.
 
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,6 +18,8 @@ use crate::tls;
 
 /// Opening a connection or a channel, the handshake included.
 const OPEN_WAIT: Duration = Duration::from_secs(10);
+/// What is kept of it to say what each address of a name did.
+const NAMED: Duration = Duration::from_millis(500);
 /// Closing a connection.
 pub const CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// How often a wait looks at whether to stop.
@@ -102,9 +104,10 @@ impl Address {
         })
     }
 
-    fn options(&self) -> ConnectionOptions<Auth> {
+    /// `left` is what the opening of this connection has at most.
+    fn options(&self, left: Duration) -> ConnectionOptions<Auth> {
         let auth = Auth::Plain { username: self.user.clone(), password: self.password.clone() };
-        let within = self.connection_timeout.map_or(OPEN_WAIT, |given| given.min(OPEN_WAIT));
+        let within = self.connection_timeout.map_or(left, |given| given.min(left));
         let mut options = ConnectionOptions::default().auth(auth).virtual_host(self.vhost.clone()).connection_timeout(Some(within));
         if let Some(seconds) = self.heartbeat {
             options = options.heartbeat(seconds);
@@ -118,38 +121,60 @@ impl Address {
     /// A connection, each address of the host tried in turn. Blocking: see
     /// [`bounded`].
     fn connect(&self) -> Result<Connection, String> {
-        let until = Instant::now() + OPEN_WAIT;
         let addresses = (self.host.as_str(), self.port).to_socket_addrs().map_err(|e| format!("cannot resolve {}: {e}", self.host))?;
-        let mut failed = format!("{} has no address", self.host);
-        for address in addresses {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+        let addresses: Vec<SocketAddr> = addresses.collect();
+        // with several, ended before [`bounded`] gives up, so that the error
+        // says what each one did
+        let within = if addresses.len() > 1 { OPEN_WAIT - NAMED } else { OPEN_WAIT };
+        self.connect_to(&addresses, within)
+    }
+
+    /// A connection to the first of `addresses` that gives one, `within` in
+    /// all: each has its share of what is left, for its TCP connection and
+    /// its opening.
+    fn connect_to(&self, addresses: &[SocketAddr], within: Duration) -> Result<Connection, String> {
+        let until = Instant::now() + within;
+        let one = addresses.len() == 1;
+        let mut failed = Vec::new();
+        for (at, address) in addresses.iter().enumerate() {
+            let began = Instant::now();
+            let share = until.saturating_duration_since(began) / (addresses.len() - at) as u32;
+            if share.is_zero() {
                 break;
             }
-            let socket = TcpStream::connect_timeout(&address, left)
-                .and_then(|socket| {
-                    socket.set_nonblocking(true)?;
-                    socket.set_nodelay(true)?;
-                    mio::net::TcpStream::from_stream(socket)
-                });
+            let socket = TcpStream::connect_timeout(address, share).and_then(|socket| {
+                socket.set_nonblocking(true)?;
+                socket.set_nodelay(true)?;
+                mio::net::TcpStream::from_stream(socket)
+            });
             let socket = match socket {
                 Ok(socket) => socket,
+                Err(e) if one => return Err(format!("tcp connect to {address}: {e}")),
                 Err(e) => {
-                    failed = format!("tcp connect to {address}: {e}");
+                    failed.push(format!("{address}: tcp connect: {e}"));
                     continue;
                 }
             };
+            let options = self.options(share.saturating_sub(began.elapsed()).max(Duration::from_millis(1)));
             let tuning = ConnectionTuning { buffered_writes_high_water: BUFFERED, ..ConnectionTuning::default() };
             let opened = match self.tls {
                 true => {
+                    // what is wrong here is wrong whatever the address
                     let stream = tls::wrap(socket, &self.server_name, self.ca.as_deref())?;
-                    Connection::insecure_open_stream(stream, self.options(), tuning)
+                    Connection::insecure_open_stream(stream, options, tuning)
                 }
-                false => Connection::insecure_open_stream(socket, self.options(), tuning),
+                false => Connection::insecure_open_stream(socket, options, tuning),
             };
-            return opened.map_err(|e| e.to_string());
+            match opened {
+                Ok(connection) => return Ok(connection),
+                Err(e) if one => return Err(e.to_string()),
+                Err(e) => failed.push(format!("{address}: {e}")),
+            }
         }
-        Err(failed)
+        match failed.is_empty() {
+            true => Err(format!("{} has no address", self.host)),
+            false => Err(failed.join("; ")),
+        }
     }
 }
 
@@ -445,5 +470,78 @@ mod tests {
         assert!(slow().unwrap_err().starts_with("no answer"));
         assert_eq!(bounded(OPEN_WAIT, &|| true, || Ok(thread::sleep(Duration::from_secs(2)))), Ok(None));
         assert_eq!(bounded(OPEN_WAIT, &|| false, || Ok(1)), Ok(Some(1)));
+    }
+
+    /// A listener on a port of its own, and what `serve` does with the first
+    /// connection it takes. The other end says when it was taken.
+    fn listener(serve: impl FnOnce(std::net::TcpStream) + Send + 'static) -> (SocketAddr, mpsc::Receiver<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (taken, took) = mpsc::channel();
+        thread::spawn(move || {
+            if let Ok((socket, _)) = listener.accept() {
+                let _ = taken.send(());
+                serve(socket);
+            }
+        });
+        (address, took)
+    }
+
+    /// Takes the connection and says nothing, until the other end leaves.
+    fn silent(mut socket: std::net::TcpStream) {
+        let _ = std::io::copy(&mut socket, &mut std::io::sink());
+    }
+
+    /// Answers the opening of an AMQP connection, and no more.
+    fn answering(mut socket: std::net::TcpStream) {
+        use std::io::{Read, Write};
+        let frame = |class: u16, method: u16, arguments: &[u8]| {
+            let mut frame = vec![1, 0, 0];
+            frame.extend((arguments.len() as u32 + 4).to_be_bytes());
+            frame.extend(class.to_be_bytes());
+            frame.extend(method.to_be_bytes());
+            frame.extend(arguments);
+            frame.push(0xce);
+            frame
+        };
+        fn next(socket: &mut std::net::TcpStream) {
+            let mut head = [0; 7];
+            socket.read_exact(&mut head).unwrap();
+            let size = u32::from_be_bytes([head[3], head[4], head[5], head[6]]);
+            socket.read_exact(&mut vec![0; size as usize + 1]).unwrap();
+        }
+        socket.read_exact(&mut [0; 8]).unwrap();
+        // start: version 0.9, no property, "PLAIN", "en_US"
+        socket.write_all(&frame(10, 10, b"\x00\x09\0\0\0\0\0\0\0\x05PLAIN\0\0\0\x05en_US")).unwrap();
+        next(&mut socket);
+        // tune: no most channels, frames of 128 KiB, no heartbeat
+        socket.write_all(&frame(10, 30, &[0, 0, 0, 2, 0, 0, 0, 0])).unwrap();
+        next(&mut socket);
+        next(&mut socket);
+        socket.write_all(&frame(10, 41, &[0])).unwrap();
+        // the close, whose answer is the end of the socket
+        next(&mut socket);
+    }
+
+    #[test]
+    fn a_silent_address_takes_its_share_and_the_next_one_is_tried() {
+        let (first, asked_first) = listener(silent);
+        let (second, asked_second) = listener(answering);
+        let opened = read("amqp://broker").unwrap().connect_to(&[first, second], Duration::from_secs(2));
+        assert!(opened.is_ok(), "{:?}", opened.err());
+        assert_eq!((asked_first.try_recv(), asked_second.try_recv()), (Ok(()), Ok(())));
+    }
+
+    #[test]
+    fn an_error_names_each_address_that_was_tried() {
+        let (first, _took) = listener(silent);
+        let (second, _took_too) = listener(drop);
+        let why = read("amqp://broker").unwrap().connect_to(&[first, second], Duration::from_secs(2)).err().unwrap();
+        let named: Vec<&str> = why.split("; ").collect();
+        assert!(named.len() == 2 && named[0].starts_with(&format!("{first}: ")) && named[1].starts_with(&format!("{second}: ")), "{why}");
+        // alone, an address is not named before its error
+        let (alone, _took) = listener(drop);
+        let why = read("amqp://broker").unwrap().connect_to(&[alone], Duration::from_secs(2)).err().unwrap();
+        assert!(!why.contains(&alone.to_string()), "{why}");
     }
 }
