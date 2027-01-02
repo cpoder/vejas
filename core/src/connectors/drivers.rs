@@ -5,7 +5,7 @@ mod exec;
 mod exec_rpc;
 mod file_out;
 mod file_poll;
-mod http_in;
+pub(crate) mod http_in;
 mod http_out;
 /// What an http-out sink sends of the headers a flow set (ADR-0043, point 3).
 pub(crate) use http_out::Taken as HttpOutHeaders;

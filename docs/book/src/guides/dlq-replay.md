@@ -150,6 +150,16 @@ while the stream still holds it. What is kept goes with its messages: a unit
 whose file is renamed takes it to its new name, and what a removed unit left is
 kept for a minute, for the unit if it comes back.
 
+A message whose run is done, and whose emits
+[waited for the bus](../concepts/composition.md#an-emit-the-bus-has-no-room-for),
+says so: `its run is done, and its emits waited for the bus: the stream let go of
+it before its next run`, and `its alert waited` for a rule without state. The run
+may have called a service: look there before you replay the letter.
+
+A stream lets go of messages with an age limit, or with a limit in messages or
+bytes that drops the oldest. On a stream with neither, what a purge takes away
+leaves no letter.
+
 The runtime keeps 16 MiB of payloads and headers at most. Past that, a message
 that the stream lets go of is counted in a line of the log, with no letter. At a
 stop, what is still kept is a line of the log with its count: the bus gives

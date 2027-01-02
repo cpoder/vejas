@@ -917,6 +917,12 @@ mod tests {
         assert_eq!(error_of(Kind::Flow, Some("boom"), false), "boom: the stream let go of it before its next run");
         assert_eq!(error_of(Kind::Sink, Some("503"), false), "503: the stream let go of it before its next delivery");
         assert_eq!(error_of(Kind::Rule, None, false), "the stream let go of it before it was run");
+        // what a message is given whose run is done, and whose emits waited
+        let waited = "its run is done, and its emits waited for the bus";
+        assert_eq!(
+            error_of(Kind::Flow, Some(waited), false),
+            "its run is done, and its emits waited for the bus: the stream let go of it before its next run"
+        );
         assert_eq!(error_of(Kind::Sink, None, true), "the stream let go of it before it was sent, another instance may have run it");
     }
 

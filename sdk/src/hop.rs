@@ -165,7 +165,11 @@ pub fn publish_answered(
 ) -> (trace::Hop, Result<bus::Stored, bus::Refusal>) {
     let hop = trace::Hop::begin(incoming);
     let start_nanos = now_nanos();
-    let published = js.publish_answered(subject, bytes, &hop.context(), envelope);
+    // what a source lets in waits while the room left is for what flows send
+    let published = match js.bus().kept_from_sources(subject) {
+        Some(error) => Err(bus::Refusal { error, lasting: false }),
+        None => js.publish_answered(subject, bytes, &hop.context(), envelope),
+    };
     let error = published.as_ref().err().map(|refusal| format!("publish: {}", refusal.error));
     let span = host.wants(hop.sampled, error.is_some()).then(|| {
         let mut span = Span::hop(&hop, kind, unit, start_nanos).messaging("send", subject);

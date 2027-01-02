@@ -1,7 +1,7 @@
 //! A detect unit whose alerts wait for room on the bus, run whole against a
 //! server of its own.
 
-use crate::flows::room_tests::{until, Kit, Run};
+use crate::flows::room_tests::{out_takes, take_out_away_and_back, starts_again_once_one_is_stored, until, Kit, Run};
 
 use super::*;
 
@@ -126,6 +126,35 @@ fn the_message_of_a_waiting_alert_is_given_to_nobody() {
     assert_eq!((given, &info["num_redelivered"]), (0, &serde_json::json!(0)), "{info}");
     kit.free();
     until(30, "stored", || alerts(&kit) == ids(1..=1));
+    unit.stop();
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn a_detect_unit_asks_again_at_once_after_a_try_that_stored_something() {
+    let kit = Kit::start();
+    let unit = detect(&kit, "again", BIG);
+    orders(&kit, "again", 1..=2);
+    kit.js.publish("vx.fill.x", "x").unwrap();
+    out_takes(&kit, 1);
+    let mut unit = unit.start();
+    unit.held();
+    starts_again_once_one_is_stored(&kit, &unit, || alerts(&kit).len());
+    unit.stop();
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn an_alert_sent_again_waits_for_a_stream_that_was_removed() {
+    let kit = Kit::start();
+    let unit = detect(&kit, "gone", BIG);
+    orders(&kit, "gone", 1..=3);
+    kit.fill();
+    let mut unit = unit.start();
+    unit.held();
+    take_out_away_and_back(&kit, &unit);
+    until(30, "all stored", || alerts(&kit).len() >= 3 && unit.hold().is_none());
+    assert_eq!((alerts(&kit), kit.letters()), (ids(1..=3), 0));
     unit.stop();
 }
 
