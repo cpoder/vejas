@@ -223,6 +223,22 @@ impl Walk<'_> {
         Some(hand.stands.iter().all(|stand| matches!(stand, Stand::Through)))
     }
 
+    /// A try of the turn of `due`: a token first, then its routes. A broken
+    /// token configuration never comes back on its own, so a token that does
+    /// not come ends the run, which is supervised. A turn that is in hand is
+    /// not ended so: another run would publish its pages again.
+    fn attempt(&self, tc: &mut TokenCache, routes: &[Route], hand: &mut InHand, due: u64) -> Result<Option<bool>, String> {
+        if let Err(e) = tc.bearer() {
+            self.ctx.failed(&self.subject, e.clone());
+            if hand.due != due {
+                return Err(e);
+            }
+            eprintln!("[{}] {e}", self.ctx.name);
+            return Ok(Some(false));
+        }
+        Ok(self.turn(tc, routes, hand, due))
+    }
+
     /// Say a failure of the unit: `left` keeps it as what the turn leaves out.
     fn leave(&self, left: &mut Option<String>, why: String) {
         eprintln!("[{}] {why}", self.ctx.name);
@@ -508,13 +524,7 @@ impl Driver for OAuthPoll {
         let walk = Walk { ctx, js: &js, subject, base, next_field, max_pages };
         let mut hand = InHand::default();
         while let Some(due) = schedule.wait() {
-            // a broken token config never comes back on its own: validate it
-            // once per tick, and fail the run (supervised backoff) if not
-            tc.bearer().map_err(|e| {
-                ctx.failed(&walk.subject, e.clone());
-                e
-            })?;
-            let Some(through) = walk.turn(&mut tc, &routes, &mut hand, due) else { break };
+            let Some(through) = walk.attempt(&mut tc, &routes, &mut hand, due)? else { break };
             if through {
                 schedule.done(due);
             } else {
@@ -531,7 +541,7 @@ mod tests {
     use crate::connectors::drivers::file_poll::tests::{ctx, Hops, Server};
     use serde_json::json;
     use serde_json::Map;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
 
@@ -724,6 +734,46 @@ mod tests {
         let (published, errors) = one_turn(&server, &base, "next", &[route("/x")]);
         assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), ["/x", "/y", "/y"]);
         assert_eq!((published, errors.last()), (2, Some(&said("/x", 2))));
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_turn_in_hand_outlives_a_token_that_does_not_come() {
+        let server = Server::start();
+        let (down, tries) = (Arc::new(AtomicBool::new(false)), AtomicU32::new(0));
+        let off = Arc::clone(&down);
+        let (base, asked) = served(move |path, _| match path {
+            "/token" => off.load(Ordering::SeqCst).then(|| (503, "{}".to_string())),
+            "/b" if tries.fetch_add(1, Ordering::SeqCst) == 0 => Some((500, "{}".to_string())),
+            _ => Some((200, "{}".to_string())),
+        });
+        let hops = Arc::new(Hops::default());
+        let ctx = ctx(&server.url, manifest(&base, json!({})), Arc::clone(&hops));
+        let js = ctx.jetstream().unwrap();
+        let walk = Walk { ctx: &ctx, js: &js, subject: "vx.in".into(), base: base.clone(), next_field: "next".into(), max_pages: 10 };
+        let routes = [route("/a"), route("/b")];
+        let published = || server.js.stream_state("VEJAS").unwrap().messages;
+        let (mut tc, mut hand) = (cache("test:oauth-no-token", &base), InHand::default());
+        // nothing in hand: the run ends, to be supervised
+        down.store(true, Ordering::SeqCst);
+        assert!(walk.attempt(&mut tc, &routes, &mut hand, 100).is_err());
+        down.store(false, Ordering::SeqCst);
+        assert_eq!(walk.attempt(&mut tc, &routes, &mut hand, 100), Ok(Some(false)));
+        assert_eq!(published(), 1);
+        // the token runs out between two tries, and no other comes
+        down.store(true, Ordering::SeqCst);
+        tc.cached = None;
+        assert_eq!(walk.attempt(&mut tc, &routes, &mut hand, 100), Ok(Some(false)));
+        assert!(hops.errors().last().unwrap().contains("503"), "{:?}", hops.errors());
+        down.store(false, Ordering::SeqCst);
+        asked.lock().unwrap().clear();
+        assert_eq!(walk.attempt(&mut tc, &routes, &mut hand, 100), Ok(Some(true)));
+        assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), ["/b"]);
+        assert_eq!(published(), 2);
+        // a turn that has published nothing yet holds nothing
+        down.store(true, Ordering::SeqCst);
+        tc.cached = None;
+        assert!(walk.attempt(&mut tc, &routes, &mut hand, 200).is_err());
     }
 
     #[test]

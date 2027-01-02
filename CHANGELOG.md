@@ -419,6 +419,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   connector test says whether the first page names a next one.
 - **An endpoint of `oauth-poll` ends at a page that its turn has read.** A next
   link that names such a page is not followed, and the unit says so.
+- **A turn of `oauth-poll` at a calendar's time keeps what it has read while no
+  token comes.** The try fails and the turn is taken again.
 - `kafka-in` says where it starts at a first start on a topic, and `mqtt-in`
   says when the broker has no session for it.
 - A run of a rule whose alerts the bus did not confirm counts in
