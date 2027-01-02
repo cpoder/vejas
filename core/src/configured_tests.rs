@@ -444,10 +444,14 @@ fn a_process_says_what_it_reads_again_and_writes_no_file_in_a_cluster() {
             .env(CHILD, "1")
             .env("VEJAS_CLUSTER", "1")
             .env_remove("VEJAS_ENVIRONMENT")
+            .env("VEJAS_CONFIG_ERP_ULR", "not-to-be-said")
             .output()
             .unwrap();
         let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success() && said.contains("1 passed"), "{said}");
+        let unread = "[vejas] environment default: no file reads VEJAS_CONFIG_ERP_ULR\n";
+        assert_eq!(said.matches(unread).count(), 1, "{said}");
+        assert!(!said.contains("not-to-be-said"), "{said}");
         return;
     }
     let flow = "N = config(\"n\")\napi \"GET /a\"\nrespond 200, {n: N}\n";
@@ -747,4 +751,43 @@ fn a_blank_variable_is_no_value() {
     // the file can give an empty text
     let bare = Table::of(Path::new("/nonexistent"), None, variables(&[("VEJAS_CONFIG_A", " ")]));
     assert_eq!(got(&bare.with_text("default", r#"{"a": ""}"#).unwrap(), "a"), "");
+}
+
+#[test]
+fn a_variable_that_no_file_reads_is_named() {
+    let table = erp(&[("erp/ulr", "secret-to-nobody"), ("erp/url", "u"), ("erp/auth/kind", "k"), ("erp/new", "n")]);
+    let unread = |table: &Table, names: &[&str]| table.unread(&names.iter().map(|name| name.to_string()).collect());
+    let line = |names: &str| Some(format!("environment default: no file reads {names}"));
+    // a document read whole reads what it holds, and no name that it has not
+    assert_eq!(unread(&table, &["erp"]), line("VEJAS_CONFIG_ERP_NEW and VEJAS_CONFIG_ERP_ULR"));
+    assert_eq!(unread(&table, &["erp/new", "erp/auth"]), line("VEJAS_CONFIG_ERP_ULR and VEJAS_CONFIG_ERP_URL"));
+    assert_eq!(unread(&table, &["erp", "erp/new", "erp/ulr"]), None);
+    // the variable of a document above a name that is read
+    let table = erp(&[("erp", r#"{"url": "d", "port": 1}"#), ("erp/port", "2"), ("erp/auth", "{}")]);
+    assert_eq!(unread(&table, &["erp/url"]), line("VEJAS_CONFIG_ERP_AUTH and VEJAS_CONFIG_ERP_PORT"));
+    assert_eq!(unread(&table, &["erp"]), line("VEJAS_CONFIG_ERP_AUTH"));
+    // nor above a name, where the file has no document
+    assert_eq!(unread(&erp(&[("erp/url", "u")]), &["erp/url/x"]), line("VEJAS_CONFIG_ERP_URL"));
+    assert_eq!(unread(&erp(&[]), &[]), None);
+}
+
+/// The names are those of the files that the runtime loads.
+#[test]
+fn the_files_that_are_loaded_read_their_variables() {
+    let read = |name: &str| format!("C = config(\"{name}\")\n");
+    let files = [
+        ("flows/a.vjs", read("a")),
+        ("services/s.vjs", read("s")),
+        ("connectors/c.vjs", read("c")),
+        ("packages/p/flows/f.vjs", read("p")),
+        ("packages/p/services/s.vjs", read("ps")),
+        ("packages/off/package.vjs", "ENABLED = false\n".to_string()),
+        ("packages/off/flows/f.vjs", read("off")),
+        ("flows/_kept.vjs", read("kept")),
+    ];
+    let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (*path, text.as_str())).collect();
+    let root = project("loaded", &files);
+    let names: Vec<String> = crate::units::names_loaded(&root).into_iter().collect();
+    assert_eq!(names, ["a", "c", "p", "ps", "s"]);
+    std::fs::remove_dir_all(&root).unwrap();
 }

@@ -427,6 +427,7 @@ fn main() {
     if let Some(said) = configured::current().said_at_start() {
         eprintln!("[vejas] {said}");
     }
+    configured::say_unread(&root);
 
     // flows AND declared connector instances start here (reload supervises both)
     let (total, started, _) = reload_units(&registry, &root);

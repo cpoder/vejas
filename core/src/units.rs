@@ -396,6 +396,26 @@ fn digest_of(path: &Path) -> u64 {
     digest.finish()
 }
 
+/// The names that the files of `root` that are loaded read with `config`:
+/// flows, services and connectors, of the root and of the packages that are
+/// enabled.
+pub(crate) fn names_loaded(root: &Path) -> std::collections::BTreeSet<String> {
+    let disabled: Vec<PathBuf> = packages_not_running(root)
+        .into_iter()
+        .filter(|(_, state)| *state == Ok(false))
+        .map(|(dir, _)| dir)
+        .collect();
+    let scripts = crate::topology::vjs_files(root).into_iter().chain(crate::topology::connector_files(root));
+    let loaded = scripts.map(|(path, _)| path).filter(|path| {
+        // a flow or a connector whose name begins with `_` is not run
+        let service = path.parent().and_then(Path::file_name).is_some_and(|dir| dir == "services");
+        let hidden = path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with('_'));
+        (service || !hidden) && !disabled.iter().any(|dir| path.starts_with(dir))
+    });
+    let texts = loaded.filter_map(|path| fs::read_to_string(path).ok());
+    texts.flat_map(|src| configured::names_read(&src)).collect()
+}
+
 /// Whether what a unit's program holds of the environment is no longer what
 /// `table` gives.
 fn values_changed(handle: &Handle, table: &configured::Table) -> bool {
@@ -2000,6 +2020,7 @@ fn reload_with_clients(registry: &Registry, root: &Path) -> (Counts, Option<Valu
     let counts = RELOADS.reload(|| {
         // before the files are scanned
         configured::reload(root);
+        configured::say_unread(root);
         reload_now(registry, root)
     });
     if api_clients.is_some() {

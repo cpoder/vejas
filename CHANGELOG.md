@@ -61,10 +61,11 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **Values that differ between machines** (ADR-0063): `URL =
   config("erp/url")` reads `environments/<name>.json`, `VEJAS_ENVIRONMENT`
   naming the file, with the variables of the process laid over it:
-  `VEJAS_CONFIG_ERP_URL` gives `erp/url`, also in `config("erp")`. A reload
-  starts again the units whose values changed, `check` reads the project under
-  each environment, and the panel shows each value with its name, its file and
-  its variables. The
+  `VEJAS_CONFIG_ERP_URL` gives `erp/url`, also in `config("erp")`. An empty
+  variable is none, and the log names one that no file reads. A reload starts
+  again the units whose values changed, `check` reads the project under each
+  environment, and the panel shows each value with its name, its file and its
+  variables. The
   Helm chart takes `environment`. See
   [A test machine and production](docs/book/src/guides/two-machines.md).
 - **A service that only reads can keep its answers for a while**:

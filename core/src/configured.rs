@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
@@ -453,6 +453,61 @@ impl Table {
         Ok(value)
     }
 
+    /// The variables that a `config` of `name` reads: those of the documents
+    /// above it that give what is met on the way, its own, and those of the
+    /// names inside it.
+    fn read_by(&self, name: &str, out: &mut BTreeSet<String>) {
+        let mut held = self.document.as_ref().ok().map(|document| Value::Object(document.clone()));
+        let ends = name.match_indices('/').map(|(end, _)| end).chain([name.len()]);
+        for (end, part) in ends.zip(name.split('/')) {
+            held = held.and_then(|mut value| value.as_object_mut()?.remove(part));
+            if end == name.len() || held.as_ref().is_some_and(Value::is_object) {
+                self.take(&name[..end], &mut held, out);
+            }
+        }
+        if let Some(value) = &mut held {
+            self.read_below(name, value, out);
+        }
+    }
+
+    /// Where `name` has a variable: it is read, and what it gives takes the
+    /// place of what is held, if it reads.
+    fn take(&self, name: &str, held: &mut Option<Value>, out: &mut BTreeSet<String>) {
+        let variable = variable_of(name);
+        let Some(text) = self.variables.get(&variable) else { return };
+        if let Ok(value) = self.of_variable(name, &variable, text, held.as_ref(), "") {
+            *held = Some(value);
+        }
+        out.insert(variable);
+    }
+
+    /// The variables of the names inside `value`, the value of `name`.
+    fn read_below(&self, name: &str, value: &mut Value, out: &mut BTreeSet<String>) {
+        for (key, value) in value.as_object_mut().into_iter().flatten().filter(|(key, _)| is_name(key)) {
+            let name = format!("{name}/{key}");
+            let mut held = Some(value.take());
+            self.take(&name, &mut held, out);
+            if let Some(mut held) = held {
+                self.read_below(&name, &mut held, out);
+            }
+        }
+    }
+
+    /// What the log says of the variables that no `config` of `names` reads,
+    /// by their names alone. None where each is read, and for a table that
+    /// cannot be read as meant.
+    fn unread(&self, names: &BTreeSet<String>) -> Option<String> {
+        if self.unreadable().is_some() {
+            return None;
+        }
+        let mut read = BTreeSet::new();
+        for name in names.iter().filter(|name| is_value_name(name)) {
+            self.read_by(name, &mut read);
+        }
+        let unread: Vec<String> = self.variables.keys().filter(|variable| !read.contains(*variable)).cloned().collect();
+        (!unread.is_empty()).then(|| format!("environment {}: no file reads {}", self.name, listed(&unread)))
+    }
+
     /// What the log of a start says, None for a project that has neither the
     /// folder nor the variable.
     pub(crate) fn said_at_start(&self) -> Option<String> {
@@ -587,6 +642,26 @@ pub(crate) fn reload(root: &Path) {
     }
     *running = Some(table);
     *REFUSED.write().unwrap_or_else(PoisonError::into_inner) = refused;
+}
+
+/// What the log last said of the variables that no file reads.
+static UNREAD: Mutex<Option<String>> = Mutex::new(None);
+
+/// Say which variables no file of `root` reads, at the start, and at a reload
+/// when what there is to say has changed.
+pub(crate) fn say_unread(root: &Path) {
+    let table = current();
+    let line = match table.variables.is_empty() {
+        true => None,
+        false => table.unread(&crate::units::names_loaded(root)),
+    };
+    let mut said = UNREAD.lock().unwrap_or_else(PoisonError::into_inner);
+    if *said != line {
+        if let Some(line) = &line {
+            eprintln!("[vejas] {line}");
+        }
+        *said = line;
+    }
 }
 
 /// Why the last reload did not take the environment as meant.
