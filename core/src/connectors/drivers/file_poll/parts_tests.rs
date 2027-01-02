@@ -8,7 +8,7 @@ use serde_json::value::to_raw_value;
 use serde_json::{json, Value};
 use vejas_connector::{Host, HopEvent};
 
-use super::tests::{comes, config, done, record, source, Hops, Server};
+use super::tests::{comes, config, done, record, source, written_at, Hops, Server};
 use super::*;
 use crate::connectors::folder::tests::{on_each_kind, runs, Kind, Meddled, Temp};
 use crate::connectors::folder::Piece;
@@ -22,6 +22,9 @@ on_each_kind!(live on_kinds:
     a_file_written_again_between_the_two_readings_is_not_mixed,
     the_manifest_edited_in_the_middle,
     a_file_that_cannot_be_cut_publishes_nothing,
+    a_file_written_again_with_its_size_and_time_while_the_unit_is_down_is_another_one,
+    a_file_like_a_former_one_but_for_its_end_has_all_its_parts,
+    a_failure_between_two_parts_leaves_the_other_files_for_later,
 );
 
 /// The settings of a unit that cuts into parts of `most` records.
@@ -308,8 +311,8 @@ fn the_manifest_edited_in_the_middle(on: Kind) {
     assert_eq!(all, [(1, false, 1, 2), (2, false, 3, 2), (2, false, 3, 3), (3, true, 6, 2)]);
     // what says where a record ends: from the first part again
     let folder = begun("quotes");
-    let all = go_on(&folder, "quotes", json!({"SPLIT": 2, "HEADER": true, "QUOTES": false}));
-    assert_eq!(all, [(1, false, 1, 2), (2, false, 3, 2), (3, false, 5, 2), (4, true, 7, 1)]);
+    let all = go_on(&folder, "quotes", json!({"SPLIT": 3, "HEADER": true, "QUOTES": false}));
+    assert_eq!(all, [(1, false, 1, 2), (2, false, 3, 2), (1, false, 1, 3), (2, false, 4, 3), (3, true, 7, 1)]);
     // another folder: how much of the file is published is said
     let folder = begun("elsewhere");
     let other = Temp::on(on);
@@ -328,6 +331,68 @@ fn the_manifest_edited_in_the_middle(on: Kind) {
     let whole = server.published().pop().unwrap();
     assert_eq!((whole["body"].as_str(), &whole["part"]), (Some(orders(7).as_str()), &Value::Null));
     assert_eq!((hops.errors(), record(&mut poll), done(&folder)), (vec![], None, vec!["a".to_string()]));
+}
+
+/// Over SFTP the digest of the whole file is what tells the two apart.
+fn a_file_written_again_with_its_size_and_time_while_the_unit_is_down_is_another_one(on: Kind) {
+    let server = Server::start();
+    let folder = Temp::on(on);
+    folder.write("a", orders(6));
+    let place = "connector:same-size";
+    killed_after(&server, &folder, &cut(2), place, 2);
+    folder.again("a", orders(6).replace('o', "p"), true);
+    let (mut ctx, hops) = source(&server, &folder, cut(2));
+    ctx.place = place.into();
+    let mut poll = open(&ctx, 16);
+    assert!(poll.turn());
+    assert_eq!(hops.errors(), ["\"a\" was published up to part 1, and the file is another one now: the rest of it is not published"]);
+    assert_eq!(parts(&server).iter().filter(|(.., text)| text.contains('p')).count(), 3);
+    assert_eq!(done(&folder), ["a"]);
+}
+
+/// Two files of one name, size and time, with the same first parts: each part
+/// of the second one is a message of its own.
+fn a_file_like_a_former_one_but_for_its_end_has_all_its_parts(on: Kind) {
+    let server = Server::start();
+    let folder = Temp::on(on);
+    folder.write("a", orders(7));
+    let time = std::fs::metadata(folder.0.join("a")).unwrap().modified().unwrap();
+    let (mut ctx, _) = source(&server, &folder, cut(2));
+    ctx.place = "connector:twins".into();
+    let mut poll = open(&ctx, 16);
+    assert!(poll.turn());
+    folder.write("a", orders(7).replace("o7,7", "o7,8"));
+    std::fs::File::options().write(true).open(folder.0.join("a")).unwrap().set_modified(time).unwrap();
+    assert!(poll.turn());
+    assert_eq!(parts(&server).len(), 8);
+}
+
+fn a_failure_between_two_parts_leaves_the_other_files_for_later(on: Kind) {
+    let server = Server::start();
+    let folder = Temp::on(on);
+    folder.write("a", orders(20));
+    written_at(&folder, "a", 1_000);
+    folder.write("b", orders(1));
+    let (mut ctx, hops) = source(&server, &folder, cut(2));
+    ctx.place = "connector:failing".into();
+    let mut poll = open(&ctx, 16);
+    let (windows, reads) = (orders(20).len().div_ceil(16), AtomicUsize::new(0));
+    poll.settings.folder = Box::new(Meddled(folder.made(), move |operation: &str, name: &OsStr| {
+        if operation == "read" && name == "a" && reads.fetch_add(1, Ordering::SeqCst) == windows + 4 {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "not now"));
+        }
+        Ok(())
+    }));
+    assert!(poll.turn());
+    let errors = hops.errors();
+    assert!(errors.len() == 1 && errors[0].ends_with("The other files wait until it can"), "{errors:?}");
+    let first = parts(&server).len();
+    assert!(first > 0 && first < 10, "{first}");
+    assert_eq!(record(&mut poll).map(|record| record["at"]["part"].as_u64()), Some(Some(first as u64)));
+    poll.settings.folder = folder.made();
+    assert!(poll.turn());
+    assert_eq!(parts(&server).len(), 11);
+    assert_eq!(done(&folder), ["a", "b"]);
 }
 
 fn a_file_that_cannot_be_cut_publishes_nothing(on: Kind) {
