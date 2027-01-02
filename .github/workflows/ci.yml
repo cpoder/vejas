@@ -619,11 +619,26 @@ jobs:
         run: e2e/flow-runs.sh
       - name: A flow owns its failures and its duplicates (ADR-0039)
         run: e2e/flow-owns-failures.sh
+      - name: An emit the stream does not store fails its run
+        run: e2e/emit-stored.sh
+
+  # what the three machines of a cluster do together
+  cluster:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/runtime
       - name: The commands alone make a cluster of three machines, and put another in the place of a lost one (ADR-0046)
         timeout-minutes: 6
         run: e2e/cluster-join.sh
       - name: The servers of a cluster keep what is written, and the stream less than that (ADR-0046)
         timeout-minutes: 6
         run: e2e/cluster-room.sh
-      - name: An emit the stream does not store fails its run
-        run: e2e/emit-stored.sh
+      # the next one puts each machine in a network namespace of its own, which
+      # Ubuntu's AppArmor keeps from a user unless told otherwise
+      - name: A user may make a user namespace
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: A server past its storage limit starves no unit (e2e/cluster-starved.sh)
+        timeout-minutes: 10
+        run: e2e/cluster-starved.sh
