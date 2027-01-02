@@ -32,7 +32,7 @@
 {"text": "\u00e9\ta\tb\r\n\r\n\u00e9\n\t\"\"\t\r\n\r\n  \t\" \"\t\r\n\ta\t\"\"\r\n\r\n\"\"\t\"bb \n\t\"x\t;\r\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 3 has 1 field, and line 1 has 3"}
 {"text": "\"\u00e9\ufeff\n a;\n\u00e9\ufeff\t", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: a quote is opened and never closed"}
 {"text": "|x y |x yb , ", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "|x y |x yb ", "c1": " "}]}
-{"text": "\t\u00e9\t\t;\u00e9| 1\"", "error": "the first line is one column, `\\t\u00e9\\t\\t;\u00e9| 1\\\"`: read_csv(text, {\u2026}, {separator: \";\"})"}
+{"text": "\t\u00e9\t\t;\u00e9| 1\"", "error": "the first line is one column, `\\t\u00e9\\t\\t;\u00e9| 1\"`: read_csv(text, {\u2026}, {separator: \";\"})"}
 {"text": "c,x y,b\r\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "error": "line 1 has 3 fields, and the model has 2 columns"}
 {"text": "\ufeffa;c\r\n\"1;\r\na\";\r\n\r\n\"\";\"; \"\" \"\r\n;\u00e9ab\r\n;\"\u00e91\r\n\u00e9\"\r\n\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "value": [{"a": "1;\r\na"}, {"a": ""}, {"a": ""}, {"a": ""}]}
 {"text": "\u00e9;a;\u00e9\r\n\u00e9,;\r\n;\u00e9; \"\"\r\n\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 2 has 2 fields, and line 1 has 3"}
@@ -93,7 +93,7 @@
 {"text": "x y,\r\n;b,;\r\n;,\"\u00e9 \"\r\n1,\r\n", "value": [{"": ";", "x y": ";b"}, {"": "\u00e9 ", "x y": ";"}, {"": "", "x y": "1"}]}
 {"text": ",", "error": "line 1: the column `` comes twice"}
 {"text": "a\u00e9b\ufeff \r,,x y", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
-{"text": ";;\"\n\n\u00e9x y1\n\ufeff\t\ufeff\"", "error": "the first line is one column, `;;\\\"`: read_csv(text, {\u2026}, {separator: \";\"})"}
+{"text": ";;\"\n\n\u00e9x y1\n\ufeff\t\ufeff\"", "error": "the first line is one column, `;;\"`: read_csv(text, {\u2026}, {separator: \";\"})"}
 {"text": "\ufeff,x y\n\"ba\",;1\n\"\",\n", "model": "{c0: \"string\", c1: \"string\"}", "options": "{header: false}", "value": [{"c0": "", "c1": "x y"}, {"c0": "ba", "c1": ";1"}, {"c0": "", "c1": ""}]}
 {"text": "\ufeffa,|\n,\"\",b,\"\"\n,\n", "error": "line 2 has 4 fields, and line 1 has 2"}
 {"text": "b\tb\tb\r\n\"b,\"\t;;\u00e9\t\r\n\"\"\t\"\r\n\u00e9a\n\"\t;bb\r\n\"\"\t\t\"\"\r\n\" \tb \t\"\r\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: the column `b` comes twice"}
@@ -135,8 +135,8 @@
 {"text": "\u00e9;a;\r\n\"\u00e9a\";;\r\n\"a\";\"\";\";\"x\r\n;;b\r\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 3: a text follows a closing quote (a quote in a field is written twice)"}
 {"text": "1b1\r\r\u00e9x ya\"", "error": "line 1: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
 {"text": "1\n\ufeffx y", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: there is no column `a`: the first line has `1`"}
-{"text": "\t\u00e9\"", "error": "the first line is one column, `\\t\u00e9\\\"`: read_csv(text, {\u2026}, {separator: \"\\t\"})"}
-{"text": "|\"\u00e9aa \ufeff|1\u00e9x y\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: there is no column `a`: the first line has `|\\\"\u00e9aa \\u{feff}|1\u00e9x y`"}
+{"text": "\t\u00e9\"", "error": "the first line is one column, `\\t\u00e9\"`: read_csv(text, {\u2026}, {separator: \"\\t\"})"}
+{"text": "|\"\u00e9aa \ufeff|1\u00e9x y\n", "model": "{a: \"string\"}", "options": "{separator: \";\"}", "error": "line 1: there is no column `a`: the first line has `|\"\u00e9aa \\u{feff}|1\u00e9x y`"}
 {"text": "\n;\"\u00e9 \r\t\n\ufeff\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 2: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}
 {"text": "\"b\t\u00e9\n\"\"\t\"\"\n", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: a quote is opened and never closed"}
 {"text": "1\tb ,\ufeff\r 1x ya", "model": "{b: \"string\", a: \"string\"}", "options": "{separator: \"\\t\"}", "error": "line 1: a carriage return stands alone: a line ends with \\n or \\r\\n (replace(text, \"\\r\", \"\\n\") makes it so)"}

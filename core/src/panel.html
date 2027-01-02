@@ -335,6 +335,7 @@
      the agent's evidence, and only then the decision (ADR-0024). */
   .prop { padding: 14px 18px; }
   .prop .acts { margin-top: 14px; }
+  .prop > .unsure { margin-top: 14px; }
   /* what was decided or handled since the page was drawn: greyed where it
      stands, said in a place kept for it, so that nothing moves */
   .dl, .prop { position: relative; }
@@ -511,12 +512,27 @@
   #toast.show { opacity: 1; transform: none; }
   #toast.err { background: var(--err); color: #fff; }
 
+  .rail .units-btn { display: none; }
   @media (max-width: 860px) {
     body { grid-template-columns: 1fr; background: var(--ground); }
-    .rail { position: static; height: auto; flex-direction: row; flex-wrap: wrap; gap: 6px 18px; }
-    .rail .health { flex-basis: 100%; }
+    .rail { position: static; height: auto; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 4px 18px;
+            padding: 8px 12px 6px; }
+    /* the line of health beside the name, on its own line once it has more to say */
+    .rail .health { flex: 1 1 60%; min-width: 0; }
+    .rail.open .health, .rail .health:has([data-key="bus-away"]) { flex-basis: 100%; }
+    /* the page comes before the lists: a bar, and `Units` that opens them */
+    .rail .watch { display: contents; }
+    .rail .watch h2 { display: none; }
+    .rail .units-btn { display: flex; align-items: center; gap: 6px; padding: 7px 10px; border-radius: 8px; cursor: pointer;
+                       background: none; border: 1px solid var(--rail-hi); color: var(--rail-ink); font-size: 14.5px; }
+    .rail .units-btn[aria-expanded="true"] { background: var(--rail-hi); }
+    .rail .units-btn svg { width: 14px; height: 14px; }
+    .rail .units-btn[aria-expanded="true"] svg { transform: rotate(90deg); }
+    .rail [data-key="review"] { margin-left: auto; }
+    .rail .in-units { order: 1; flex-basis: 100%; }
+    .rail:not(.open) .in-units, .rail:not(.open) .health .broken:not([data-key="bus-away"]) { display: none; }
     #silent { position: fixed; left: 8px; right: 8px; margin: 0; }
-    main { padding: 20px 16px 56px; }
+    main { padding: 12px 16px 56px; }
     .row { grid-template-columns: 70px 20px minmax(0, 1fr); }
     .row .carried { grid-column: 3 / -1; }
   }
@@ -569,21 +585,22 @@
   </a>
   <div class="health" id="rail-status"></div>
   <div><a class="item" href="#/" data-key="map"><svg class="i" aria-hidden="true"><use href="#i-map"/></svg><span class="t">Map</span></a></div>
-  <div>
+  <button class="units-btn" type="button" id="units-btn" data-act="units" aria-expanded="false" aria-controls="units-flows rail-rules-sec units-setup">Units<svg class="i" aria-hidden="true"><use href="#i-chev"/></svg></button>
+  <div class="in-units" id="units-flows">
     <h2>Flows</h2>
     <div id="rail-flows"></div>
     <a class="item add" href="#/new" data-key="new"><svg class="i" aria-hidden="true"><use href="#i-plus"/></svg><span class="t">New flow</span></a>
   </div>
-  <div id="rail-rules-sec" hidden>
+  <div class="in-units" id="rail-rules-sec" hidden>
     <h2>Rules</h2>
     <div id="rail-rules"></div>
   </div>
-  <div>
+  <div class="watch">
     <h2>Watch</h2>
-    <a class="item" href="#/activity" data-key="activity"><svg class="i" aria-hidden="true"><use href="#i-pulse"/></svg><span class="t">Activity</span></a>
+    <a class="item in-units" href="#/activity" data-key="activity"><svg class="i" aria-hidden="true"><use href="#i-pulse"/></svg><span class="t">Activity</span></a>
     <a class="item" href="#/review" data-key="review"><svg class="i" aria-hidden="true"><use href="#i-inbox"/></svg><span class="t">To review</span><span class="pill" id="review-count" hidden></span></a>
   </div>
-  <div>
+  <div class="in-units" id="units-setup">
     <h2>Setup</h2>
     <a class="item" href="#/connectors" data-key="connectors"><svg class="i" aria-hidden="true"><use href="#i-plug"/></svg><span class="t">Connectors</span><span class="meta" id="n-connectors"></span></a>
     <a class="item" href="#/services" data-key="services"><svg class="i" aria-hidden="true"><use href="#i-svc"/></svg><span class="t">Services</span><span class="meta" id="n-services"></span></a>
@@ -941,6 +958,10 @@ function evidenceBlock(p) {
 // a confirmation bound to the change shown: the SHA-256 of its text as this
 // page read it, which the runtime checks against the change approving makes
 // (ADR-0024).
+// A yes whose request got no answer: what became of it is not known until a
+// list of proposals read after that. By id, the reads begun by then.
+const UNSURE = new Map();
+const NO_ANSWER = 'The answer to your yes did not come. Whether it was taken shows here as soon as the runtime answers.';
 function proposalCard(p, now) {
   if (p.kind === 'action') return actionCard(p, typeof now === 'number' ? now : Date.now());
   const pl = p.payload || {};
@@ -957,7 +978,8 @@ function proposalCard(p, now) {
       <div>${what}</div>
       <div class="muted">Proposal <code>${esc(p.id)}</code> by <code>${esc(p.author || '?')}</code>, ${ago(p.created_at)} ago${lines ? ` · ${plural(count('+'), 'line')} added, ${count('-')} removed` : ''}</div>
       ${p.reason ? `<p class="noev">${icon('alert')}${esc(p.reason)}</p>` : ''}${change}${evidenceBlock(p)}
-      <div class="acts"><button class="btn small primary" type="button" data-act="approve-ask" data-id="${esc(p.id)}" data-sha="${esc(sha)}" data-file="${esc(pl.file || '')}" data-kind="${esc(p.kind)}" data-added="${count('+')}" data-removed="${count('-')}"${intact ? '' : ' disabled'}>Approve…</button><button class="btn small quiet" type="button" data-act="decide" data-id="${esc(p.id)}" data-do="reject">Reject</button></div></div>`;
+      <p class="act-warn unsure" role="status"${UNSURE.has(p.id) ? '' : ' hidden'}>${NO_ANSWER}</p>
+      <div class="acts"${UNSURE.has(p.id) ? ' hidden' : ''}><button class="btn small primary" type="button" data-act="approve-ask" data-id="${esc(p.id)}" data-sha="${esc(sha)}" data-file="${esc(pl.file || '')}" data-kind="${esc(p.kind)}" data-added="${count('+')}" data-removed="${count('-')}"${intact ? '' : ' disabled'}>Approve…</button><button class="btn small quiet" type="button" data-act="decide" data-id="${esc(p.id)}" data-do="reject">Reject</button></div></div>`;
 }
 // The card of an action (ADR-0045): its lines as the runtime wrote them, those
 // of what approving does first, then those of what its preview went by.
@@ -1119,6 +1141,7 @@ function nextEntry(held, now) {
 // of it.
 function actionEnd(p, state, sha, intact) {
   const by = `Proposal <code>${esc(p.id)}</code> by <code>${esc(p.author || '?')}</code>, ${ago(p.created_at)} ago`;
+  if (state === 'pending' && UNSURE.has(p.id)) return `<p class="act-warn" role="status">${NO_ANSWER}</p><p class="muted">${by}</p>`;
   if (state === 'pending') {
     return `<div class="acts"><button class="btn small primary" type="button" data-act="approve-ask" data-id="${esc(p.id)}" data-sha="${esc(sha)}" data-file="${esc(p.tool || '')}" data-kind="action"${intact ? '' : ' disabled'}>Approve…</button><button class="btn small quiet" type="button" data-act="decide" data-id="${esc(p.id)}" data-do="reject">Reject</button><span class="muted act-by">${by}</span></div>`;
   }
@@ -1129,19 +1152,22 @@ function actionEnd(p, state, sha, intact) {
 const isOver = state => state !== 'pending' && state !== 'running';
 // What heads the card's lines: what approving does, what was approved, or what
 // was asked for and never approved.
-const actionLead = state => state === 'pending' ? 'If you approve, it'
+const actionLead = (state, unsure) => unsure ? 'If your yes was taken, it'
+  : state === 'pending' ? 'If you approve, it'
   : ['running', 'done', 'failed', 'unknown'].includes(state) ? 'What was approved' : 'What it asked for';
 function actionCard(p, now) {
   const lines = p.change && Array.isArray(p.change.lines) ? p.change.lines : null;
   const sha = lines ? sha256Hex(reviewText(p)) : '';
   const intact = !!lines && sha === p.change.sha256;
-  const state = actionState(p, now);
-  const left = state === 'pending' && p.expires_at ? timeLeft(p.expires_at, now) : null;
+  // with no answer to a yes, its time says nothing of it: it is not counted
+  const unsure = p.status === 'pending' && UNSURE.has(p.id);
+  const state = unsure ? 'pending' : actionState(p, now);
+  const left = !unsure && state === 'pending' && p.expires_at ? timeLeft(p.expires_at, now) : null;
   const {effects, facts} = cardParts(lines || []);
   const body = !lines ? `<p class="noev">${icon('alert')}This action holds no card to show. It cannot be approved: reject it.</p>`
     : !intact ? `<p class="noev">${icon('alert')}The card shown here does not match the one the runtime holds. Reload the page before deciding.</p>`
-    : `<div class="act-lead">${actionLead(state)}</div>${effects.map(e => effectHtml(e)).join('')}${wentHtml(p, facts, new Date(now).toISOString().slice(0, 10))}`;
-  return `<div class="it prop act${isOver(state) ? ' over' : ''}" data-key="p-${esc(p.id)}" data-id="${esc(p.id)}" data-state="${esc(state)}" data-sha="${esc(sha)}" data-intact="${intact ? 1 : ''}">
+    : `<div class="act-lead">${actionLead(state, unsure)}</div>${effects.map(e => effectHtml(e)).join('')}${wentHtml(p, facts, new Date(now).toISOString().slice(0, 10))}`;
+  return `<div class="it prop act${isOver(state) ? ' over' : ''}" data-key="p-${esc(p.id)}" data-id="${esc(p.id)}" data-state="${esc(state)}" data-sha="${esc(sha)}" data-intact="${intact ? 1 : ''}"${unsure ? ' data-unsure="1"' : ''}>
       <span class="gone-as">${state === 'pending' || state === 'running' ? '' : esc(state)}</span>
       <div class="act-top"><code class="act-tool">${changedHtml(p.tool || '?')}</code><span class="act-left num${left && left.soon ? ' soon' : ''}">${left ? left.text : ''}</span></div>
       <div class="act-body">${p.about ? `<p class="act-about" title="${esc(p.about)}"><span class="unseen">The tool's description, in its own words: </span>${rawHtml(p.about)}</p>` : ''}${p.status === 'pending' && p.reason ? `<p class="noev">${icon('alert')}${esc(p.reason)}</p>` : ''}${body}</div>
@@ -1254,11 +1280,18 @@ function unitState(st) {
   const h = st.health;
   // a unit whose oldest message has waited more than ten minutes is behind; one that holds says its hold
   const behind = !st.hold && Date.now() - Date.parse(st.waits_since) > 600000 ? st.waits_since : null;
-  if (h === 'ok') return /^(running|serving)/.test(s) ? {cls: 'ok', label: 'Running', behind} : {cls: 'off', label: said, again: st.rebuilding, behind};
+  if (h === 'ok') return /^(running|serving)/.test(s) ? {cls: 'ok', label: 'Running', behind, turns: st.turns} : {cls: 'off', label: said, again: st.rebuilding, behind};
   const by = st.held_by ? `, held by ${st.held_by}` : '';
   const label = h === 'failing' ? 'Failing' : h === 'waiting' ? 'Waiting' : h === 'standby' ? 'Standing by' + by : said;
   return {cls: h === 'standby' || h === 'disabled' ? 'off' : 'bad', label, health: h, error: st.last_error,
-          wait: st.waiting, hold: st.hold, name: st.name, behind};
+          wait: st.waiting, hold: st.hold, name: st.name, behind, turns: st.turns};
+}
+// The next turn of a unit that takes turns: by the reader's clock, and, for a
+// calendar (whose instants carry their zone's offset), as the zone writes it.
+function turnsLine(turns) {
+  if (!turns) return '';
+  const at = Date.parse(turns.next), there = turns.next.endsWith('Z') ? '' : ` (${turns.next.slice(0, 10)} ${turns.next.slice(11, 16)} ${turns.next.slice(19)} in the calendar's zone)`;
+  return `<p class="turns">Next turn ${at <= Date.now() ? 'is due now' : when(at / 1000) + esc(there)}.</p>`;
 }
 const stateOf = file => unitState(unitStatus(file));
 const stateHtml = st => `<span class="state ${st.cls}"><span class="dot"></span>${esc(st.label)}</span>`;
@@ -1486,6 +1519,17 @@ function renderRail() {
   if (rail.offsetHeight !== height) DRAWN_AT = Date.now();
   markRail();
 }
+// On a narrow screen the lists stay closed until `Units` opens them, and close
+// again on a choice. What is under the bar moves: a click just after does not act.
+function showUnits(open) {
+  const rail = $('.rail'), button = $('#units-btn');
+  if (rail.classList.contains('open') === open) return;
+  const lost = !open && document.activeElement?.closest('.rail .in-units, .rail .health .broken');
+  rail.classList.toggle('open', open);
+  button.setAttribute('aria-expanded', String(open));
+  if (lost) button.focus();
+  DRAWN_AT = Date.now();
+}
 function markRail() {
   const key = R.page === 'flow' || R.page === 'rule' ? R.page + '/' + R.arg : R.page === 'connector' ? 'connectors' : R.page === 'service' ? 'services' : R.page;
   for (const a of $$('.rail .item')) {
@@ -1555,6 +1599,7 @@ async function render(opts = {}) {
 }
 // a page is drawn from what the files say now
 window.addEventListener('hashchange', async () => {
+  showUnits(false);
   R = parseRoute();
   markRail();
   if (!silent()) try { await loadCore(); } catch {}
@@ -2639,6 +2684,7 @@ async function pageConnector(view, r, hooks) {
   let html = `<div class="head"><h1>${esc(c.name)}</h1>${headState(st)}<span class="tag">${esc(driverWord(c))}</span>
     <div class="actions"><button class="btn" type="button" data-act="open-code">${icon('code')}Open the code</button></div></div>
     <p class="lede">It uses the driver <code>${esc(c.driver)}</code>${dir ? ` and ${dir}` : ''}.${ties}${evs.length ? ` Latest event ${when(Math.max(...evs.map(e => e.ts || 0)))}.` : ''}</p>`;
+  html += turnsLine(st.turns);
   html += unitWhy(st);
   html += valuesSections(ctx, {});
   if (!Object.keys(ctx.entries).length) html += `<section class="section"><h2>Settings</h2><p>It has no setting.</p></section>`;
@@ -2975,6 +3021,7 @@ let REVIEW = null;
 // The actions whose approval is out, those seen as failed or unknown on the
 // page, and what `Show all of it` read, by id.
 const BUSY = new Set(), READ_ACTS = new Set(), ACT_FULL = new Map();
+let LIST_READS = 0;  // the reads of the queue begun
 // The runtime's clock, as the last answer of the queue gave it.
 const serverNow = () => Date.now() + (S.skew || 0);
 // Whether an action ended badly within the last day.
@@ -3217,13 +3264,23 @@ function paintActions(body) {
   if (!REVIEW) return;
   const now = serverNow();
   let waiting = 0;
+  for (const card of $$('.prop:not(.act)', body)) {
+    // a change's buttons, or what is said in their place
+    const unsure = UNSURE.has(card.dataset.key.slice(2)), acts = $('.acts', card), said = $('.unsure', card);
+    if (acts && said && acts.hidden !== unsure) {
+      acts.hidden = unsure;
+      said.hidden = !unsure;
+      DRAWN_AT = Date.now();
+    }
+  }
   for (const card of $$('.act', body)) {
     const p = REVIEW.acts.get(card.dataset.id);
     if (!p) continue;
     if (badAction(p)) READ_ACTS.add(p.id);
-    const state = actionState(p, now, BUSY.has(p.id));
+    const unsure = p.status === 'pending' && !BUSY.has(p.id) && UNSURE.has(p.id);
+    const state = unsure ? 'pending' : actionState(p, now, BUSY.has(p.id));
     if (state === 'pending') waiting++;
-    const left = state === 'pending' && p.expires_at ? timeLeft(p.expires_at, now) : null;
+    const left = !unsure && state === 'pending' && p.expires_at ? timeLeft(p.expires_at, now) : null;
     const time = $('.act-left', card), text = left ? left.text : '';
     if (time.textContent !== text) time.textContent = text;
     time.classList.toggle('soon', !!(left && left.soon));
@@ -3236,18 +3293,19 @@ function paintActions(body) {
       }
     }
     // the same state, said the same, is left alone
-    const key = `${state} ${p.status} ${p.decided_by || ''} ${JSON.stringify(p.outcome || (state === 'pending' ? '' : p.reason) || '')}`;
+    const key = `${unsure ? 'unsure ' : ''}${state} ${p.status} ${p.decided_by || ''} ${JSON.stringify(p.outcome || (state === 'pending' ? '' : p.reason) || '')}`;
     if (card.dataset.said === key) continue;
-    const was = card.dataset.state;
+    const was = card.dataset.state, lost = !!card.dataset.unsure;
     card.dataset.said = key;
-    if (was === state && state === 'pending') continue;
+    card.dataset.unsure = unsure ? '1' : '';
+    if (was === state && state === 'pending' && lost === unsure) continue;
     card.dataset.state = state;
     card.classList.toggle('over', isOver(state));
     const lead = $('.act-lead', card);
-    if (lead) lead.textContent = actionLead(state);
+    if (lead) lead.textContent = actionLead(state, unsure);
     $('.gone-as', card).textContent = isOver(state) ? state : '';
     $('.act-end', card).innerHTML = actionEnd(p, state, card.dataset.sha, !!card.dataset.intact);
-    if (was !== state) {
+    if (was !== state || lost !== unsure) {
       // the card's height changed: a click just after does not act
       DRAWN_AT = Date.now();
       const said = $('#act-said');
@@ -3397,15 +3455,25 @@ async function decideProposal(id, action, sha) {
   const held = REVIEW && REVIEW.acts.get(id);
   if (held && action === 'approve') { BUSY.add(id); paintActions($('#review-body')); }
   try {
-    const res = await fetch('/proposals/' + enc(id) + '/' + action, {method: 'POST',
-      headers: {'X-Approval-Token': approvalToken, 'Content-Type': 'application/json'},
-      body: JSON.stringify(action === 'approve' ? {diff_sha256: sha} : {})});
+    // a yes that gets no answer, from the network and not as a status, may
+    // have been taken or not
+    const unanswered = () => { UNSURE.set(id, LIST_READS); paintActions($('#review-body')); };
+    let res;
+    try {
+      res = await fetch('/proposals/' + enc(id) + '/' + action, {method: 'POST',
+        headers: {'X-Approval-Token': approvalToken, 'Content-Type': 'application/json'},
+        body: JSON.stringify(action === 'approve' ? {diff_sha256: sha} : {})});
+    } catch (e) {
+      if (action !== 'approve') throw e;
+      return unanswered();
+    }
     if (res.status === 401) forgetApproval(true);
     if (!res.ok) throw new Error(said(await res.text()));
     if (action !== 'approve') toast('Rejected.');
     if (held) {
-      const answer = await res.json().catch(() => ({}));
-      const p = actionAnswer(REVIEW.acts.get(id), answer, action);
+      const answer = await res.json().catch(() => null);
+      if (!answer && action === 'approve') return unanswered();
+      const p = actionAnswer(REVIEW.acts.get(id), answer || {}, action);
       REVIEW.acts.set(id, p);
       REVIEW.proposals.set(id, p.status);
       BUSY.delete(id);
@@ -3413,13 +3481,14 @@ async function decideProposal(id, action, sha) {
       if (action === 'approve') { await loadCore(); toast(await approvedSays({...answer, proposal: p}), p.status !== 'done'); }
       return;
     }
+    const answer = action === 'approve' ? await res.json().catch(() => null) : {};
+    if (!answer) return unanswered();
     // greyed where it stands: the list does not move
     const status = action === 'approve' ? 'approved' : 'rejected';
     if (REVIEW) REVIEW.proposals.set(id, status);
     const body = $('#review-body');
     if (body) markGone($$('.prop', body).find(c => c.dataset.key === 'p-' + id), status);
     if (action === 'approve') {
-      const answer = await res.json().catch(() => ({}));
       await loadCore();
       toast(await approvedSays(answer));
     }
@@ -3529,6 +3598,7 @@ const PAGES = {map: pageMap, flow: pageFlow, rule: pageRule, service: pageServic
 
 /* ---------- one listener for every action ---------- */
 const ACTIONS = {
+  'units': () => showUnits(!$('.rail').classList.contains('open')),
   'open-code': () => openCode(),
   'edit-sample': () => toggleSample(),
   'trace': b => toggleTrace(b),
@@ -3554,6 +3624,7 @@ const ACTIONS = {
 document.addEventListener('click', ev => {
   const val = ev.target.closest('.val');
   if (val && !PUBLIC) { ev.preventDefault(); toggleEditor(val); return; }
+  if (ev.target.closest('.rail a')) showUnits(false);
   const b = ev.target.closest('[data-act]');
   if (b && ACTIONS[b.dataset.act]) { ev.preventDefault(); ACTIONS[b.dataset.act](b, ev); }
 });
@@ -3599,6 +3670,7 @@ const queueHeaders = () => ({...(approvalToken ? {'X-Approval-Token': approvalTo
   ...(writeToken ? {Authorization: `Bearer ${writeToken}`} : {})});
 async function pollReview() {
   let opened = false;
+  const asked = ++LIST_READS;
   try {
     const [d, q] = await Promise.all([read('/dlq'), PUBLIC ? null : read('/proposals', {headers: queueHeaders()})]);
     const locked = !!q && q.status === 401 && !readsRefused(q);
@@ -3615,7 +3687,11 @@ async function pollReview() {
       opened = QUEUE_LOCKED && !locked || !!S.dlqHeld && !held;
       S.dlqHeld = held;
       if (letters) Object.assign(S, {dlq: letters.dead_letters || [], letters: letters.letters || 0});
-      if (!locked) S.proposals = (p && p.proposals) || [];
+      if (!locked) {
+        S.proposals = (p && p.proposals) || [];
+        // read after a yes that got no answer: the list says what became of it
+        for (const [id, before] of UNSURE) if (asked > before) UNSURE.delete(id);
+      }
       QUEUE_LOCKED = locked;
       REVIEW_READ = true;
     }

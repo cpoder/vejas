@@ -31,6 +31,13 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `file-poll` and `file-out`, with a password or a key, and always with the key
   of the server, which the connector test shows. It goes through the system's
   `ssh`, which the image now has. See the guide's section "On an SFTP server".
+- **Turns at the times of a calendar** (ADR-0060). `timer`, `http-poll`,
+  `oauth-poll`, `exec-source`, `file-poll` and `sql-poll` take `CRON`, five
+  fields, with `TIMEZONE`, instead of `INTERVAL_SECS`. A timer's tick then has
+  the `date` of its turn in the zone, and `MISSED` says what is done with turns
+  that were missed. A poll's turn that fails is taken again within the hour.
+  `GET /topology` and the panel say the next turn. See the guide "Work at given
+  times".
 - **A PostgreSQL database from a flow** (ADR-0055). A service that declares
   `driver "sql-rpc"` runs the statements written in it, in one transaction, and
   a flow calls it with `invoke`: each `{name}` is bound as a value, and
@@ -247,6 +254,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   emit itself, or about one subject of its stream, is handled as before.
 - **The log says that a flow does not start** (`flow:x: does not start: line 3:
   …`), apart from what it says of a run that failed.
+- **On a narrow screen the panel shows the page first.** The bar at the top holds
+  the name, the line of health, `Map`, `To review` and a button `Units` that
+  opens the lists of flows, rules and connectors and the other pages.
+- **A yes whose answer did not come is not offered again at once.** When the
+  request of an approval gets no answer, the card of the panel says so and shows
+  neither `Approve…` nor `Reject` until the queue has been read again.
 - **The proposal queue is listed in a few round trips to the bus**, however
   many records it has. A record that the bus does not give fails the listing,
   with the reason.
@@ -271,6 +284,24 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Fixed
 
+- **A cluster where one server answers that it knows no leader**: the runtime
+  takes the leader's answer to what it asks the bus, which comes beside the
+  other (error 10008), for the reads of its buckets, objects and streams too.
+  A request that changes something is sent once.
+- **A unit that the bus gives nothing** is seen, said and healed. In a cluster,
+  a server that has stopped following the stream could go on leading a unit's
+  consumer, which then said that it had nothing to give. The looks at what
+  waits ask the stream too, say which unit and which server, on the log, on
+  `<root>.dlq.events` (`starved`) and in the unit's health, and ask for another
+  leader.
+- **A watch of the published versions that hears nothing** is opened again. In
+  a cluster, the server that carried it could stop following the bucket, and a
+  version published meanwhile did not reach the instance, and an instance that
+  started then could go without its versions, so that no flow ran on it.
+- **`/readyz` on a machine that is cut from the others** of its cluster answers
+  `503 not ready: the bus has no leader`, once the JetStream API has given no
+  good answer for 10 s. Without `$JS.API.INFO` in a NATS user's list of
+  permissions, `/readyz` does not see that a machine is cut from the others.
 - **A source whose file is renamed goes on where it stopped**: the offsets and
   shares of `kafka-in`, the schedule of a timer or a poll, the lease and the
   MQTT session follow the file (ADR-0047). `GET /topology` gives each

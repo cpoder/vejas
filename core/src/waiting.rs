@@ -67,7 +67,46 @@ struct Consumer {
     waiting: u64,
     /// Its unit holds a message for a system that is down.
     held: bool,
+    /// The server that leads it, where it has more than one copy.
+    leader: Option<String>,
+    /// What the stream has for it after what it was given, where it was asked.
+    ahead: Ahead,
 }
+
+/// The first message of a consumer's subjects after all that it was given, as
+/// the stream says it: a consumer can say that it has nothing to give, from a
+/// copy of the stream that does not move.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Ahead {
+    #[default]
+    NotAsked,
+    /// Asked and not answered: what was known stands.
+    Unknown,
+    Nothing,
+    Holds { seq: u64, stored: i64 },
+}
+
+/// A consumer that has nothing to give while the stream has a message for it.
+struct Unfed {
+    unit: String,
+    made: String,
+    given: u64,
+    /// When the first message that waits was stored.
+    stored: i64,
+    leader: String,
+    /// Seen at one look: a second one says that it is not given.
+    starved: bool,
+    /// When another leader was last asked for.
+    asked: Option<Instant>,
+}
+
+/// How long after another leader was asked for it is asked for again.
+const ASK_AGAIN_AFTER: Duration = Duration::from_secs(300);
+/// The time to the next look while a consumer may be starved, or has just been
+/// found so.
+const LOOK_AGAIN: Duration = Duration::from_secs(5);
+/// For how long after it was asked for a leader the looks stay that close.
+const CLOSE_LOOKS: Duration = Duration::from_secs(60);
 
 /// What a look keeps of a consumer that messages wait for.
 struct Waited {
@@ -168,6 +207,13 @@ struct Looks {
     created: Option<i64>,
     /// The consumers that messages waited for, as the last look read them.
     undelivered: BTreeMap<String, Waited>,
+    /// The stream's last sequence at the last look.
+    last_seq: Option<u64>,
+    /// By consumer, what it was when the stream had nothing for it, and up to
+    /// which sequence: the next look asks from there.
+    nothing_to: BTreeMap<String, (String, u64)>,
+    /// By consumer, those that are not given what the stream has for them.
+    unfed: BTreeMap<String, Unfed>,
     units: BTreeMap<String, Unit>,
 }
 
@@ -177,9 +223,89 @@ enum Event {
     Behind { unit: String, since: i64, messages: u64 },
     LetGo { unit: String, loss: Loss },
     Unseen { from: i64, to: i64, messages: u64 },
+    Starved { unit: String, consumer: String, leader: String, since: i64 },
+    Fed { unit: String, consumer: String },
 }
 
 impl Looks {
+    /// What each consumer has after what it was given says whether the bus
+    /// gives it its messages. A message that the stream held at the look before
+    /// and that a consumer with nothing to give was not given, at this look and
+    /// at the one before, on the same sequence: it is starved. Judged by
+    /// sequences, whatever the time between two looks.
+    fn feeds(&mut self, last_seq: u64, read: &[Consumer], at: Instant) -> Vec<Event> {
+        let before = self.last_seq.replace(last_seq);
+        let mut was = std::mem::take(&mut self.unfed);
+        let mut events = Vec::new();
+        for consumer in read {
+            let mut known = was.remove(&consumer.name);
+            // one made again under the name is another consumer
+            if let Some(former) = known.take_if(|known| known.made != consumer.made).filter(|former| former.starved) {
+                events.push(Event::Fed { unit: former.unit, consumer: consumer.name.clone() });
+            }
+            match consumer.ahead {
+                Ahead::Nothing => {
+                    self.nothing_to.insert(consumer.name.clone(), (consumer.made.clone(), last_seq.max(consumer.given)));
+                }
+                Ahead::Holds { .. } => {
+                    self.nothing_to.remove(&consumer.name);
+                }
+                _ => {}
+            }
+            let fed = |known: &Unfed| consumer.given > known.given || consumer.ahead == Ahead::Nothing;
+            let now = match known {
+                Some(known) if known.starved && fed(&known) => {
+                    events.push(Event::Fed { unit: known.unit, consumer: consumer.name.clone() });
+                    None
+                }
+                Some(mut known) if known.starved => {
+                    known.leader = consumer.leader.clone().unwrap_or(known.leader);
+                    Some(known)
+                }
+                known if consumer.ahead == Ahead::Unknown => known,
+                known => match (consumer.ahead, &consumer.leader) {
+                    (Ahead::Holds { seq, stored }, Some(leader))
+                        if consumer.pending == 0 && before.is_some_and(|before| seq <= before) =>
+                    {
+                        let starved = known.is_some_and(|known| known.given == consumer.given);
+                        let (unit, made, given) = (consumer.unit.clone(), consumer.made.clone(), consumer.given);
+                        Some(Unfed { unit, made, given, stored, leader: leader.clone(), starved, asked: None })
+                    }
+                    _ => None,
+                },
+            };
+            if let Some(mut unfed) = now {
+                if unfed.starved && unfed.asked.is_none_or(|asked| at.saturating_duration_since(asked) >= ASK_AGAIN_AFTER) {
+                    unfed.asked = Some(at);
+                    let (unit, consumer) = (unfed.unit.clone(), consumer.name.clone());
+                    events.push(Event::Starved { unit, consumer, leader: unfed.leader.clone(), since: unfed.stored });
+                }
+                self.unfed.insert(consumer.name.clone(), unfed);
+            }
+        }
+        // a consumer that is gone is no longer waited for
+        for (consumer, gone) in was {
+            if gone.starved {
+                events.push(Event::Fed { unit: gone.unit, consumer });
+            }
+        }
+        self.nothing_to.retain(|name, _| read.iter().any(|consumer| &consumer.name == name));
+        events
+    }
+
+    /// What the next look asks of the stream for its consumers.
+    fn to_ask(&self) -> ToAsk {
+        let starved = self.unfed.iter().filter(|(_, unfed)| unfed.starved).map(|(name, _)| name.clone());
+        ToAsk { before: self.last_seq, starved: starved.collect(), nothing_to: self.nothing_to.clone() }
+    }
+
+    /// Whether the next look comes [`LOOK_AGAIN`] after this one.
+    fn looks_closely(&self, at: Instant) -> bool {
+        self.unfed.values().any(|unfed| {
+            !unfed.starved || unfed.asked.is_none_or(|asked| at.saturating_duration_since(asked) < CLOSE_LOOKS)
+        })
+    }
+
     /// The stream answers, `pause` being the time planned since it last did.
     /// What came and went in a longer silence was seen by no look, and whose it
     /// was cannot be known: the stream forgets a subject with its messages.
@@ -219,6 +345,7 @@ impl Looks {
         // the sequences of a stream made again say nothing of this one
         if self.created != stream.created {
             self.undelivered.clear();
+            (self.last_seq, self.nothing_to) = (None, BTreeMap::new());
             self.created = stream.created;
         }
         let before = std::mem::take(&mut self.undelivered);
@@ -266,6 +393,7 @@ impl Looks {
             unit.saw = Some(at);
         }
         self.units.retain(|name, unit| unit.looks_that_saw > 0 || read.iter().any(|c| &c.unit == name));
+        let fed = self.feeds(stream.last_seq, read, at);
         let half = i64::try_from(stream.max_age.as_nanos() / 2).unwrap_or(i64::MAX);
         let mut events = Vec::new();
         for (name, unit) in &mut self.units {
@@ -297,6 +425,14 @@ impl Looks {
                 unit.said = None;
             }
         }
+        // after what is said of a unit that is behind: a starved one is said of
+        // itself, and its oldest message waits all the same
+        for unfed in self.unfed.values().filter(|unfed| unfed.starved) {
+            if let Some(unit) = self.units.get_mut(&unfed.unit) {
+                unit.since = unit.since.into_iter().chain([unfed.stored]).min();
+            }
+        }
+        events.extend(fed);
         events
     }
 
@@ -404,6 +540,15 @@ impl Beside for Asking<'_> {
     }
 }
 
+/// What a look is to ask of the stream for the consumers, from the look before.
+#[derive(Default)]
+struct ToAsk {
+    /// The stream's last sequence then.
+    before: Option<u64>,
+    starved: HashSet<String>,
+    nothing_to: BTreeMap<String, (String, u64)>,
+}
+
 /// The durable consumers of `stream`, with what waits for each, what came
 /// after for those that are `due`, and what the last look heard of what it
 /// `asked`.
@@ -413,6 +558,7 @@ fn read(
     registry: &Registry,
     asked: &mut Asked,
     due: &Due,
+    to_ask: &ToAsk,
     limited: bool,
 ) -> Result<(Vec<Consumer>, Asked), String> {
     let all = js.consumers(stream)?;
@@ -485,11 +631,60 @@ fn read(
         let first_given = asked.get_mut(name).and_then(bus::Subscription::acked);
         let number = count(&info["delivered"]["consumer_seq"]);
         let copies = copies::taken(name, &made, number);
+        // a consumer with one copy is on the server that has its stream's
+        let copied = info["cluster"]["replicas"].as_array().is_some_and(|others| !others.is_empty());
+        let leader = info["cluster"]["leader"].as_str().filter(|_| copied).map(str::to_string);
+        let idle = pending == 0 && to_ask.before.is_some_and(|before| given < before);
+        let mut ahead = Ahead::NotAsked;
+        if leader.is_some() && (idle || to_ask.starved.contains(name)) {
+            // nothing was there up to where the last looks asked
+            let clear = to_ask.nothing_to.get(name).filter(|(was, _)| *was == made).map_or(0, |&(_, to)| to);
+            ahead = match first_after(given.max(clear)) {
+                Ok(Some((seq, stored))) => Ahead::Holds { seq, stored },
+                Ok(None) => Ahead::Nothing,
+                Err(_) => Ahead::Unknown,
+            };
+        }
         let name = name.to_string();
         let held = health::held(&unit);
-        read.push(Consumer { name, unit, given, since, undelivered, made, first_given, pending, number, filters: own, copies, came_after, last, waiting, held });
+        read.push(Consumer { name, unit, given, since, undelivered, made, first_given, pending, number, filters: own, copies, came_after, last, waiting, held, leader, ahead });
     }
     Ok((read, asks))
+}
+
+/// The key of a starved consumer's trouble, in its unit's health.
+fn starved_key(consumer: &str) -> String {
+    format!("starved:{consumer}")
+}
+
+/// The server that is asked to lead a consumer in the place of `led`: the
+/// stream's leader, which holds all that is stored, or, when that one leads the
+/// consumer already, the first of the stream's copies that are up to date.
+fn preferred(led: &str, stream_leader: Option<String>, current: Vec<String>) -> Option<String> {
+    stream_leader.into_iter().chain(current).find(|server| server != led)
+}
+
+/// Ask for another leader of `consumer`, which `led` leads: what was asked, in
+/// the words of the line. Several instances that ask prefer the same server.
+fn ask_another_leader(js: &bus::JetStream, stream: &str, consumer: &str, led: &str) -> String {
+    let by_hand = format!("ask for another leader with: nats consumer cluster step-down {stream} {consumer}");
+    // one that has another leader by now is looked at again first
+    match js.consumer_info(stream, consumer) {
+        Ok(info) if info["cluster"]["leader"].as_str() != Some(led) => return "another server leads it by now".into(),
+        _ => {}
+    }
+    let copies = match js.stream_copies(stream) {
+        Ok(copies) => copies,
+        Err(why) => return format!("the stream's copies cannot be asked ({why}); {by_hand}"),
+    };
+    let Some(other) = preferred(led, copies.0, copies.1) else {
+        return format!("no other copy of the stream is up to date; {by_hand}");
+    };
+    match js.consumer_step_down(stream, consumer, &other) {
+        Ok(()) => format!("{other} is asked to lead it"),
+        Err((true, why)) => format!("the bus refuses that {other} leads it ({why}); {by_hand}"),
+        Err((false, why)) => format!("no answer to the request for {other} to lead it ({why}); {by_hand}"),
+    }
 }
 
 /// Say an event: a line, and the event on `<root>.dlq.events`.
@@ -532,6 +727,22 @@ fn say(js: &bus::JetStream, stream: &str, state: &bus::StreamState, event: Event
             said["to"] = iso(to).into();
             said["messages"] = messages.into();
             ("let_go", Some(unit), from)
+        }
+        Event::Starved { unit, consumer, leader, since } => {
+            let asked = ask_another_leader(js, stream, &consumer, &leader);
+            eprintln!(
+                "[vejas] {unit}: the bus gives its consumer {consumer}, which {leader} leads, nothing, though a message has waited for it since {}: {asked}",
+                iso(since)
+            );
+            said["consumer"] = consumer.into();
+            said["server"] = leader.into();
+            said["since"] = iso(since).into();
+            ("starved", Some(unit), since)
+        }
+        Event::Fed { unit, consumer } => {
+            health::trouble(&unit, &starved_key(&consumer), None);
+            eprintln!("[vejas] {unit}: its consumer {consumer} no longer waits for the bus to give it its messages");
+            return;
         }
     };
     let of = unit.as_deref().unwrap_or_default();
@@ -610,12 +821,15 @@ impl Watch {
         copies::note_while(limited);
         // what was seen under a limit says nothing without one
         if seen().as_ref().is_some_and(|looks| looks.limited != limited) {
-            *seen() = None;
+            for (consumer, unfed) in seen().take().map(|looks| looks.unfed).unwrap_or_default() {
+                health::trouble(&unfed.unit, &starved_key(&consumer), None);
+            }
             self.asked.clear();
         }
         // not under the lock while the bus answers
         let due = seen().as_ref().filter(|_| limited).map(|looks| looks.gone_past(&state)).unwrap_or_default();
-        let Ok((consumers, asks)) = read(js, stream, registry, &mut self.asked, &due, limited) else { return };
+        let to_ask = seen().as_ref().map(Looks::to_ask).unwrap_or_default();
+        let Ok((consumers, asks)) = read(js, stream, registry, &mut self.asked, &due, &to_ask, limited) else { return };
         // read again: past all that waited for what was read
         let after = if limited { js.stream_fill(stream).ok().flatten().map(|fill| fill.state) } else { None };
         if let Some(after) = &after {
@@ -632,6 +846,15 @@ impl Watch {
         let looks = seen.get_or_insert_with(Looks::default);
         (looks.limited, looks.behind_after) = (limited, self.behind_after);
         let events = looks.look(&state, after, &consumers, now, Instant::now());
+        // said again at each look: a run of the unit that starts clears it
+        for (consumer, unfed) in looks.unfed.iter().filter(|(_, unfed)| unfed.starved) {
+            let since = iso(unfed.stored);
+            let text = format!("the bus gives its consumer {consumer}, led by {}, nothing: a message waits since {since}", unfed.leader);
+            health::trouble(&unfed.unit, &starved_key(consumer), Some(&text));
+        }
+        if looks.looks_closely(Instant::now()) {
+            self.pause = self.pause.min(LOOK_AGAIN);
+        }
         drop(seen);
         for event in events {
             say(js, stream, &state, event);
@@ -776,7 +999,8 @@ mod tests {
         let (pending, number) = (0, 0);
         let (filters, copies, came_after, last) = (Vec::new(), Vec::new(), None, None);
         let (waiting, held) = (0, false);
-        [Consumer { name: "flow_a".into(), unit: "flow:a".into(), given, since, undelivered, made, first_given, pending, number, filters, copies, came_after, last, waiting, held }]
+        let (leader, ahead) = (None, Ahead::NotAsked);
+        [Consumer { name: "flow_a".into(), unit: "flow:a".into(), given, since, undelivered, made, first_given, pending, number, filters, copies, came_after, last, waiting, held, leader, ahead }]
     }
 
     /// The event of a loss, its times in seconds.
@@ -1170,6 +1394,116 @@ mod tests {
         assert_eq!(reached(901, 900, 99, 30, 87), None, "the pause was long");
         assert_eq!(reached(951, 950, 99, 30, 148), unseen(87, 148, 50), "an empty stream");
         assert_eq!(looks.unseen, 150);
+    }
+
+    /// A consumer of three copies, led by m2, with nothing to give, that was
+    /// given up to `given`, and what the stream has for it after that.
+    fn idle(given: u64, ahead: Ahead) -> [Consumer; 1] {
+        let mut read = consumer(given, None);
+        (read[0].leader, read[0].ahead) = (Some("m2".into()), ahead);
+        read
+    }
+
+    /// The first message after what was given, stored at `seq` seconds.
+    fn holds(seq: u64) -> Ahead {
+        Ahead::Holds { seq, stored: seq as i64 * S }
+    }
+
+    /// A look, `secs` after `at`, at a stream whose last sequence is `last_seq`:
+    /// what it says of a consumer that is not given its messages.
+    fn fed_at(looks: &mut Looks, last_seq: u64, read: &[Consumer], at: Instant, secs: u64) -> Vec<Event> {
+        let state = bus::StreamState { last_seq, ..stream(1, Some(0), 0) };
+        let said = look(looks, &state, read, 1000 * S, at + Duration::from_secs(secs));
+        said.into_iter().filter(|event| matches!(event, Event::Starved { .. } | Event::Fed { .. })).collect()
+    }
+
+    fn starved(since: i64) -> Event {
+        Event::Starved { unit: "flow:a".into(), consumer: "flow_a".into(), leader: "m2".into(), since: since * S }
+    }
+
+    fn fed() -> Event {
+        Event::Fed { unit: "flow:a".into(), consumer: "flow_a".into() }
+    }
+
+    #[test]
+    fn a_consumer_that_is_not_given_what_the_look_before_saw_is_starved() {
+        let (mut looks, at) = (Looks::default(), Instant::now());
+        assert_eq!(fed_at(&mut looks, 10, &idle(8, holds(9)), at, 0), [], "the first look: nothing before");
+        assert!(!looks.looks_closely(at));
+        assert_eq!(fed_at(&mut looks, 12, &idle(8, holds(9)), at, 30), [], "suspect");
+        assert!(looks.looks_closely(at));
+        assert_eq!(looks.units["flow:a"].since, None, "not said at one look");
+        assert_eq!(fed_at(&mut looks, 14, &idle(8, holds(9)), at, 35), [starved(9)]);
+        assert_eq!(looks.units["flow:a"].since, Some(9 * S), "its oldest waits");
+        assert!(looks.to_ask().starved.contains("flow_a"));
+        assert!(looks.looks_closely(at + Duration::from_secs(60)) && !looks.looks_closely(at + Duration::from_secs(96)));
+        assert_eq!(fed_at(&mut looks, 14, &idle(8, holds(9)), at, 40), [], "not asked at every look");
+        assert_eq!(fed_at(&mut looks, 14, &idle(8, holds(9)), at, 334), []);
+        assert_eq!(fed_at(&mut looks, 14, &idle(8, holds(9)), at, 335), [starved(9)], "again after five minutes");
+        // it can say that it has something to give and give nothing
+        let mut pending = idle(8, holds(9));
+        pending[0].pending = 3;
+        assert_eq!(fed_at(&mut looks, 14, &pending, at, 340), []);
+        assert_eq!(fed_at(&mut looks, 14, &idle(9, holds(10)), at, 345), [fed()], "given a message: over");
+        assert_eq!(looks.units["flow:a"].since, None);
+    }
+
+    #[test]
+    fn what_came_after_the_look_before_starves_nobody() {
+        let (mut looks, at) = (Looks::default(), Instant::now());
+        // each look finds the message that came since the one before
+        for (secs, last_seq) in [(0, 10), (30, 20), (60, 30), (90, 40)] {
+            assert_eq!(fed_at(&mut looks, last_seq, &idle(last_seq - 10, holds(last_seq - 2)), at, secs), []);
+            assert!(!looks.looks_closely(at), "{last_seq}");
+        }
+        // what a limit let go of is not there to be given
+        let (mut looks, at) = (Looks::default(), Instant::now());
+        assert_eq!(fed_at(&mut looks, 10, &idle(8, holds(9)), at, 0), []);
+        assert_eq!(fed_at(&mut looks, 10, &idle(8, holds(9)), at, 30), []);
+        assert_eq!(fed_at(&mut looks, 10, &idle(8, Ahead::Nothing), at, 35), []);
+        assert_eq!(looks.to_ask().nothing_to["flow_a"].1, 10, "the next look asks from there");
+        assert_eq!(fed_at(&mut looks, 11, &idle(8, holds(11)), at, 65), []);
+        assert!(!looks.to_ask().nothing_to.contains_key("flow_a"));
+    }
+
+    #[test]
+    fn an_error_changes_nothing_and_a_message_given_ends_the_doubt() {
+        let (mut looks, at) = (Looks::default(), Instant::now());
+        assert_eq!(fed_at(&mut looks, 10, &idle(8, holds(9)), at, 0), []);
+        assert_eq!(fed_at(&mut looks, 10, &idle(8, holds(9)), at, 30), [], "suspect");
+        assert_eq!(fed_at(&mut looks, 10, &idle(8, Ahead::Unknown), at, 35), []);
+        assert_eq!(fed_at(&mut looks, 10, &idle(8, holds(9)), at, 40), [starved(9)], "as before the error");
+        assert_eq!(fed_at(&mut looks, 10, &idle(8, Ahead::Unknown), at, 45), []);
+        assert_eq!(fed_at(&mut looks, 10, &idle(8, Ahead::Nothing), at, 50), [fed()], "the stream has none for it");
+        // given something between the two looks: a doubt again, not starved
+        assert_eq!(fed_at(&mut looks, 20, &idle(8, holds(9)), at, 60), [], "suspect");
+        assert_eq!(fed_at(&mut looks, 20, &idle(11, holds(12)), at, 65), []);
+        assert_eq!(fed_at(&mut looks, 20, &idle(11, holds(12)), at, 70), [starved(12)]);
+        // gone, or made again under its name: over
+        let mut again = idle(11, holds(12));
+        again[0].made = "again".into();
+        assert_eq!(fed_at(&mut looks, 20, &again, at, 75), [fed()]);
+        assert_eq!(fed_at(&mut looks, 20, &again, at, 80), [starved(12)]);
+        assert_eq!(fed_at(&mut looks, 20, &[], at, 85), [fed()]);
+    }
+
+    #[test]
+    fn a_consumer_with_one_copy_is_not_starved() {
+        let (mut looks, at) = (Looks::default(), Instant::now());
+        let mut alone = idle(8, holds(9));
+        alone[0].leader = None;
+        for secs in [0, 30, 35, 40] {
+            assert_eq!(fed_at(&mut looks, 20, &alone, at, secs), []);
+        }
+        assert!(looks.unfed.is_empty());
+    }
+
+    #[test]
+    fn another_leader_is_the_streams_or_a_copy_that_is_up_to_date() {
+        let copies = || vec!["m1".to_string(), "m3".to_string()];
+        assert_eq!(preferred("m2", Some("m3".into()), copies()).as_deref(), Some("m3"));
+        assert_eq!(preferred("m3", Some("m3".into()), vec!["m1".into(), "m2".into()]).as_deref(), Some("m1"));
+        assert_eq!(preferred("m3", Some("m3".into()), Vec::new()), None);
     }
 
     #[test]

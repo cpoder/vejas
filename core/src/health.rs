@@ -73,6 +73,7 @@ struct Unit {
     attempt: Option<Attempt>,
     /// Since when the run that goes on has run.
     runs: Option<Instant>,
+    turns: Option<Turns>,
 }
 
 impl Unit {
@@ -93,6 +94,20 @@ fn with<R>(name: &str, change: impl FnOnce(&mut Unit) -> R) -> R {
         return change(unit);
     }
     change(units.entry(name.to_string()).or_default())
+}
+
+/// When the next turn of a unit that takes turns is, and when the last one
+/// was, as `/topology` gives them: RFC 3339.
+#[derive(Clone, serde::Serialize)]
+pub(crate) struct Turns {
+    pub(crate) next: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) last: Option<String>,
+}
+
+/// None once the unit takes no turns.
+pub(crate) fn turns(name: &str, turns: Option<Turns>) {
+    with(name, |unit| unit.turns = turns)
 }
 
 /// One event of a unit, or one turn of a source: a failure adds to the row, a
@@ -257,6 +272,7 @@ pub(crate) struct View {
     /// trouble, else the run that failed, else the last event's error when
     /// that event failed.
     pub(crate) last_error: Option<String>,
+    pub(crate) turns: Option<Turns>,
 }
 
 pub(crate) fn view(name: &str, status: &str, supervision: &Supervision) -> View {
@@ -309,6 +325,7 @@ pub(crate) fn view_at(name: &str, status: &str, supervision: &Supervision, away:
             last_error_at: said.and_then(|(_, at)| at).or(unit.last_error_at),
             last_ok_at: unit.last_ok_at,
             last_error: said.map(|(why, _)| why.to_string()),
+            turns: unit.turns.clone(),
         }
     })
 }

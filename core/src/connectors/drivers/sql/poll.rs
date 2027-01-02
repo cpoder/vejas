@@ -16,7 +16,7 @@ use bytes::Bytes;
 use ring::digest::{digest, SHA256};
 use serde_json::Value;
 use vejas_connector::envelope::{self, Envelope, MAX_BYTES};
-use vejas_connector::settings::{joined, needed, text, whole, Setting, DAY_MS, YEAR_SECS};
+use vejas_connector::settings::{joined, needed, text, whole, Setting, DAY_MS};
 use vejas_connector::span::{now_nanos, Kind, Span};
 use vejas_connector::{bus, trace, trace_preview, HopEvent};
 
@@ -25,7 +25,7 @@ use super::pool::{self, Key, Session, Slot};
 use super::statement::Statement;
 use super::take::{which, Kept, Record, Which, OWED_MAX};
 use super::transaction::{self, Asked, Database, Given, Time, DATABASE, TIMEOUT_MS};
-use crate::connectors::schedule::{First, Schedule};
+use crate::connectors::schedule::{self, First, Schedule};
 use crate::connectors::{trust, Ctx, Driver};
 
 /// `ROWS_MAX`, when a manifest has none.
@@ -35,7 +35,9 @@ static SQL_POLL: LazyLock<Vec<Setting>> = LazyLock::new(|| {
     let own = [
         needed("SQL", "the statement that takes rows and gives them: delete ... returning, or update ... returning of those that a mark says are to be sent"),
         needed("SUBJECT", "where each row is published"),
-        whole("INTERVAL_SECS", 1, YEAR_SECS, 60, "the seconds between two turns; a turn takes until nothing is left"),
+        schedule::interval("the seconds between two turns; a turn takes until nothing is left (60 when unset); not with CRON"),
+        schedule::CRON,
+        schedule::TIMEZONE,
         text("KEY_FIELD", "a column that gives the key of the messages"),
         text("TIME_FIELD", "a column that gives their time"),
         whole("ROWS_MAX", 1, OWED_MAX as u64, ROWS_MAX, "the most rows that one take may give"),
@@ -86,16 +88,17 @@ impl Driver for SqlPoll {
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let mut poll = Poll::of(ctx)?;
-        let interval = ctx.config.whole("INTERVAL_SECS")?;
+        let beat = schedule::beat(ctx, 60, schedule::Missed::Once)?;
         // what is missing there is said at the start
         let reached = poll.start()?;
-        eprintln!("[{}] sql-poll every {interval}s: {reached} -> {}", ctx.name, poll.subject);
         let js = poll.js.clone();
-        let mut schedule = Schedule::open(ctx, &js, interval, First::AtOnce);
+        let words = beat.words();
+        let mut schedule = Schedule::open(ctx, &js, beat, First::AtOnce);
+        eprintln!("[{}] sql-poll {words}: {reached} -> {}{}", ctx.name, poll.subject, schedule.ahead());
         while let Some(due) = schedule.wait() {
             poll.turn();
             if ctx.alive() {
-                schedule.done(due);
+                schedule.polled(due, None);
             }
         }
         Ok(())

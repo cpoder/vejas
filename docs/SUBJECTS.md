@@ -22,9 +22,10 @@ hot-addable). No Python, and no subprocess outside the exec drivers, whose job
 is to run one. Drivers today:
 
 - **http-in** (source:webhook) — `POST /ingest/<suffix>` → `vx.<suffix>`. Config: PORT, MAX_CONNECTIONS.
-- **timer** (source:interval) — emits PAYLOAD on SUBJECT every INTERVAL_SECS
+- **timer** (source:interval) — emits PAYLOAD on SUBJECT every INTERVAL_SECS, or at the times of CRON in TIMEZONE
   (an object payload gains a `ts` field, ISO 8601 UTC, the time the tick was
-  due, when absent). It keeps its [schedule](book/src/concepts/connectors.md#the-schedule-of-a-poll-and-of-a-timer)
+  due, when absent, and with CRON a `date`, that day in TIMEZONE, `2027-01-04`;
+  MISSED says what is done with ticks that were missed, ADR-0060). It keeps its [schedule](book/src/concepts/connectors.md#the-schedule-of-a-poll-and-of-a-timer)
   over a restart. A tick has the id `timer:<place>:<due, in milliseconds>`,
   which the stream drops a copy by; the place is the name of the file that the
   timer was made for ([ADR-0047](adr/0047-where-a-unit-starts.md)), its unit's
@@ -291,7 +292,8 @@ keeps: the buckets `<stream>_LEASES`, `<stream>_OFFSETS`,
 `<stream>_AUDIT` on `<root>audit.>` and `<stream>_TRACES` on `<root>trace.>`.
 A NATS user with a list of permissions needs, for the runs of a flow's message,
 `$KV.<stream>_RUNS.>` and `$JS.API.*` on `KV_<stream>_RUNS`: without them
-deliveries are counted.
+deliveries are counted. In a cluster it needs `$JS.API.INFO` too: without it,
+`/readyz` does not see that a machine is cut from the others.
 A `VEJAS_` stream of records that already holds a deployment's subjects stays
 the one it uses.
 
@@ -314,6 +316,11 @@ anything else. They carry metadata the runtime wrote itself.
   letters, limit}`. Two are the stream's: `{transition: "stream_filling", ts,
   bytes, limit}` and `{transition: "stream_full", ts, bytes, limit}`, for a
   stream that refuses what comes past its limit in bytes.
+  The looks at what waits add `{transition: "starved", ts, unit, consumer,
+  server, since}`: in a cluster, the bus gives a consumer nothing though the
+  stream holds a message for it, stored at `since`, and another leader than
+  `server` is asked for. Said at once and every five minutes while it lasts,
+  with one message id, which makes the copies of several instances one.
 - `vx.flow.events`: a flow or a sink holds its message while a system is down, and
   goes on (ADR-0040). `{transition, ts, unit, service, subject, stream_seq,
   since, held_secs, probes, status, trace_id}`, `transition` one of `held`,
