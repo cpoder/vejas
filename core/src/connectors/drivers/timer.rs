@@ -1,11 +1,11 @@
-//! timer: emits a payload on a subject every INTERVAL_SECS.
+//! timer: emits a payload on a subject every INTERVAL_SECS, or at the times of CRON.
 
 use serde_json::{Map, Value};
 use vejas_connector::clock::iso8601_utc;
 use vejas_connector::envelope::Envelope;
-use vejas_connector::settings::{needed, setting, whole, Kind, Setting, YEAR_SECS};
+use vejas_connector::settings::{needed, setting, Kind, Setting};
 
-use crate::connectors::schedule::{publish_through, First, Schedule, Through};
+use crate::connectors::schedule::{self, publish_through, Beat, First, Missed, Schedule, Through};
 use crate::connectors::{Ctx, Driver};
 
 /// A timer event carries its tick timestamp: an object payload without a `ts`
@@ -26,8 +26,11 @@ fn stamp_ts(payload: &Value, secs: u64) -> Value {
 pub(super) struct Timer;
 static TIMER: &[Setting] = &[
     needed("SUBJECT", "where it emits"),
-    whole("INTERVAL_SECS", 1, YEAR_SECS, 60, "the seconds between two ticks"),
-    setting("PAYLOAD", Kind::Any, "what a tick carries; an object gains a ts field when it has none"),
+    schedule::interval("the seconds between two ticks (60 when unset); not with CRON"),
+    schedule::CRON,
+    schedule::TIMEZONE,
+    schedule::MISSED,
+    setting("PAYLOAD", Kind::Any, "what a tick carries; an object gains a ts field when it has none, and a date field with CRON"),
 ];
 
 impl Driver for Timer {
@@ -35,20 +38,29 @@ impl Driver for Timer {
         "source:interval"
     }
     fn about(&self) -> &'static str {
-        "Emits PAYLOAD on SUBJECT every INTERVAL_SECS. The schedule is kept on the bus, so a restart goes on with the same beat: a tick that fell due meanwhile is sent at once, one however many were missed."
+        "Emits PAYLOAD on SUBJECT every INTERVAL_SECS, or at the times of CRON in TIMEZONE. The schedule is kept on the bus: a restart goes on with it, and a tick that fell due meanwhile is sent at once, one however many were missed (MISSED says otherwise for CRON)."
     }
     fn settings(&self) -> &'static [Setting] {
         TIMER
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let subject = ctx.subject(&ctx.config.need("SUBJECT")?)?;
-        let interval = ctx.config.whole("INTERVAL_SECS")?;
+        let beat = schedule::beat(ctx, 60, Missed::Last)?;
         let payload = ctx.config.value("PAYLOAD").unwrap_or(Value::Object(Map::new()));
         let js = ctx.jetstream()?;
-        eprintln!("[{}] timer every {interval}s -> {subject}", ctx.name);
-        let mut schedule = Schedule::open(ctx, &js, interval, First::AfterAnInterval);
+        let words = beat.words();
+        let calendar = match &beat {
+            Beat::At(calendar, _) => Some(calendar.clone()),
+            Beat::Every(_) => None,
+        };
+        let mut schedule = Schedule::open(ctx, &js, beat, First::AfterAnInterval);
+        eprintln!("[{}] timer {words} -> {subject}{}", ctx.name, schedule.ahead());
         while let Some(due) = schedule.wait() {
-            let bytes = serde_json::to_vec(&stamp_ts(&payload, due / 1000)).unwrap_or_default();
+            let mut tick = stamp_ts(&payload, due / 1000);
+            if let (Some(calendar), Value::Object(o)) = (&calendar, &mut tick) {
+                o.entry("date").or_insert_with(|| calendar.date(due as i64).into());
+            }
+            let bytes = serde_json::to_vec(&tick).unwrap_or_default();
             // the same tick sent twice is one message of the stream
             let envelope = Envelope { id: Some(format!("timer:{}:{due}", ctx.place)), ..Envelope::default() };
             if !js.fits(bytes.len(), &envelope) {

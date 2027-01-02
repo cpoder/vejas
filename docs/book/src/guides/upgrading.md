@@ -318,3 +318,8 @@ action makes the call and sends the messages. A client that wants to see what a
 run would emit calls `vejas_run_flow`. In a cluster, upgrade every instance
 before an agent asks: an instance of an earlier release expires an action that
 it lists.
+
+### The time of a dead letter's message
+
+A dead letter made by 0.10.1 or before keeps its message's time to the second, so
+[`received()`](dates-and-amounts.md) in its replay has no fraction.

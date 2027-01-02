@@ -105,7 +105,10 @@ else.**
    ([what the card shows](../guides/governed-mode.md#actions-a-tool-that-acts)).
 4. Approved, the action runs on the arguments and on what the preview read. It
    makes its call, once, then sends its messages and writes its `remember`
-   marks. Nothing runs it a second time. Both runs read the action's id in
+   marks. Nothing runs it a second time, unless a store of the bus is put back
+   from a copy made before the yes: the card comes back, and a second yes runs it
+   again, with the same id ([what the bus keeps](bus.md#what-the-bus-keeps)).
+   Both runs read the action's id in
    `envelope.id`, and in `envelope.time` when it was asked: sent in the URL or
    the body, as in `invoke close(id: event.ticket, body: {request: envelope.id})`,
    the id is an idempotency key, by which the system knows a request that it

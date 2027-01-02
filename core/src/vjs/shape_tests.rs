@@ -336,7 +336,10 @@ fn a_reason_about_a_name_that_the_masks_know_holds_no_value() {
         let log = crate::record::shown().error(&why);
         let answer = crate::api::not_taken(Some(&unfit));
         for said in [&why, &letter, &log] {
-            assert_eq!(said, "what came is not what this flow takes: password: <masked>");
+            // the mask stands for the rest of the line; how it is written is the
+            // masks' affair, which other tests of this program add secrets to
+            assert!(said.starts_with("what came is not what this flow takes: password: "), "{said}");
+            assert!(!said.contains("expected") && !said.contains("api_key"), "{said}");
         }
         assert!(answer.contains(r#""at":"password""#) && answer.contains(reason), "{answer}");
         assert!(!format!("{why}{letter}{log}{answer}").contains("7421"));

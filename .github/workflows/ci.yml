@@ -464,6 +464,8 @@ jobs:
         run: e2e/doc-examples.sh
       - name: A poll and a timer keep their schedule over a restart
         run: e2e/polls-keep-schedule.sh
+      - name: Turns come at the times of a calendar (e2e/calendar.sh)
+        run: e2e/calendar.sh
       - name: A flow sees its message as it came (ADR-0039)
         run: e2e/message-as-sent.sh
       - name: Two versions of a unit each read their own subjects, and lose none (ADR-0020)
@@ -624,5 +626,8 @@ jobs:
       - name: The commands alone make a cluster of three machines, and put another in the place of a lost one (ADR-0046)
         timeout-minutes: 6
         run: e2e/cluster-join.sh
+      - name: The servers of a cluster keep what is written, and the stream less than that (ADR-0046)
+        timeout-minutes: 6
+        run: e2e/cluster-room.sh
       - name: An emit the stream does not store fails its run
         run: e2e/emit-stored.sh

@@ -151,11 +151,14 @@ there, and the connector says it:
 "stock.csv" was published up to part 2, and the file is another one now: the rest of it is not published
 ```
 
-The new file is then taken as any other. If `SPLIT` is taken out of the
-declaration in the middle of a file, the file is taken again as a whole. If
-`SPLIT` changes, the parts that follow have the new bounds. If `HEADER`,
-`QUOTES`, `SEPARATOR` or `CHARSET` changes, the parts are published again from
-the first.
+The new file is then taken as any other. One case has no such line: the runtime
+was killed as the bus stored the first part, and the file was removed or renamed
+before it started again.
+
+If `SPLIT` is taken out of the declaration in the middle of a file, the file is
+taken again as a whole. If `SPLIT` changes, the parts that follow have the new
+bounds, and if `SUBJECT` changes they go to the new one. If `HEADER`, `QUOTES`,
+`SEPARATOR` or `CHARSET` changes, the parts are published again from the first.
 
 `last` says that the file has no more parts, not that the flow is done with the
 others: a part that fails is delivered again after those behind it. A part that

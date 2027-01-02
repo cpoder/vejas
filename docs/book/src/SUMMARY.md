@@ -36,6 +36,7 @@
 - [Golden-traffic curation](guides/golden-traffic.md)
 - [Wait for several messages](guides/wait-for-several.md)
 - [Dates and amounts](guides/dates-and-amounts.md)
+- [Work at given times](guides/calendar.md)
 - [Texts that are not JSON](guides/files-and-documents.md)
 - [A database from a flow](guides/databases.md)
 - [Messages into a database](guides/messages-to-a-database.md)

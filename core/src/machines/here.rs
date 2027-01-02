@@ -20,6 +20,15 @@ pub(crate) fn random<const N: usize>() -> Result<[u8; N], String> {
     Ok(bytes)
 }
 
+/// What is free, in bytes, on the disk that `dir` is on or will be on.
+pub(crate) fn free(dir: &Path) -> Result<u64, String> {
+    let there = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let there = there.ancestors().find(|folder| folder.exists()).unwrap_or(Path::new("/"));
+    let disk = nix::sys::statvfs::statvfs(there).map_err(|e| format!("how much is free on the disk of {} cannot be read: {e}", shown(dir)))?;
+    #[allow(clippy::unnecessary_cast, reason = "the two are narrower on some systems")]
+    Ok((disk.blocks_available() as u64).saturating_mul(disk.fragment_size() as u64))
+}
+
 /// Whether `address` can be that of a machine: the wildcard and the groups are
 /// refused.
 pub(crate) fn of_one_machine(address: IpAddr) -> Result<(), String> {

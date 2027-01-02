@@ -72,6 +72,7 @@ pub const NUMBERS: &[Variable] = &[
     whole("VEJAS_DLQ_EVENT_SECS", "seconds", 60, 0, YEAR_SECS, Kit),
     whole("VEJAS_LEASE_TTL_SECS", "seconds", 10, 1, YEAR_SECS, Kit),
     unless_set(whole("VEJAS_STREAM_MAX_AGE_SECS", "seconds", 0, 0, KEPT_SECS, Kit), "for ever"),
+    unless_set(whole("VEJAS_STREAM_MAX_BYTES", "bytes", 0, 0, ANY, Kit), "no limit"),
     fraction("OTEL_TRACES_SAMPLER_ARG", "fraction", "1", 0.0, 1.0, Kit),
     // an even number of copies stops as soon as the odd one below it does
     one_of(whole("VEJAS_REPLICAS", "copies", 1, 1, 5, Kit), &[1, 3, 5]),

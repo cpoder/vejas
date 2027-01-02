@@ -99,6 +99,9 @@ struct Bench {
     /// The kind before whose record another instance sweeps, once, the claim
     /// being past its life.
     swept_before: Cell<&'static str>,
+    /// The run of this claim records its outcome while the audit takes the
+    /// sweep's `proposal-unknown`.
+    ends_during: RefCell<Option<(Stored, Outcome)>>,
     secret_unread: Cell<bool>,
 }
 
@@ -124,6 +127,12 @@ impl Desk for Bench {
         if record["kind"] == self.swept_before.get() {
             self.swept_before.set("");
             self.sweep_after_the_claim(record["proposal"].as_str().unwrap());
+        }
+        if record["kind"] == "proposal-unknown" {
+            let ends = self.ends_during.borrow_mut().take();
+            if let Some((claimed, outcome)) = ends {
+                recorded(self, &claimed, "ana", &outcome);
+            }
         }
         to_audit(&self.server.js, record)?;
         if record["kind"] == self.dies_at.get() {
@@ -161,6 +170,7 @@ impl Bench {
             dies_at: Cell::new(""),
             unheard: Cell::new(("", 0)),
             swept_before: Cell::new(""),
+            ends_during: RefCell::new(None),
             secret_unread: Cell::new(false),
         }
     }
@@ -744,6 +754,33 @@ fn a_record_sent_under_an_id_goes_through_the_masks() {
     connectors::to_audit_as(&bench.server.js, "proposals", &record, "w:proposal-failed").unwrap();
     let kept = bench.audited("proposal-failed").to_string();
     assert!(kept.contains("password=") && !kept.contains("Rk83hush"), "{kept}");
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn an_action_that_ends_while_the_sweep_audits_it_keeps_the_last_word() {
+    let bench = Bench::new("queue-ends-during");
+    let id = bench.asked();
+    bench.records.faults.borrow_mut().push(("running", Fault::DiesAfter));
+    assert!(catch_unwind(AssertUnwindSafe(|| bench.approve(&id))).is_err());
+    let claimed = bench.stored(&id);
+    let outcome = Outcome::unrun(&claimed.record["shown"], "not run");
+    let status = outcome.status();
+    bench.ends_during.replace(Some((claimed, outcome)));
+    let mut events = bench.server.nc.subscribe("vx.proposals.events").unwrap();
+    bench.sweep_after_the_claim(&id);
+    bench.ended(&id, status);
+    assert_eq!(said(&mut events), [status]);
+    let end = format!("proposal-{status}");
+    assert_eq!(bench.audit_kinds(), ["proposal-running", end.as_str(), "proposal-unknown", end.as_str()]);
+    let (record, audit) = (bench.record(&id), bench.audit_records());
+    for field in ["actor", "proposal", "write", "tool", "outcome"] {
+        assert_eq!(audit[3][field], audit[1][field], "{field}");
+    }
+    assert_eq!((&audit[3]["write"], &audit[3]["outcome"]), (&record["write_id"], &record["outcome"]));
+    // another instance that saw the same says it once
+    to_audit(&bench.server.js, &audit[3]).unwrap();
+    assert_eq!(bench.audit_records().len(), 4);
 }
 
 #[test]

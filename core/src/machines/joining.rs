@@ -15,6 +15,7 @@ use super::files::Files;
 use super::folder::{Cluster, Machine, Ports, CLUSTER_FILE, CONTAINERS_FILE, SHARED, WORKSPACE_FOLDER};
 use super::here::{self, shown, New};
 use super::invitation::Invitation;
+use crate::room::size;
 
 /// How long an answer is waited for before the question is sent again.
 const EACH: Duration = Duration::from_secs(5);
@@ -98,6 +99,9 @@ impl Join {
         write().map_err(|why| format!("{why}. {AGAIN}"))?;
         new.in_place().map_err(|why| format!("{why}. {AGAIN}"))?;
         print!("{}", self.said(&me, &files.counted()));
+        if let Some(line) = here::free(&self.dir).ok().and_then(|free| short_of(free, cluster.store)) {
+            println!("\n{line}");
+        }
         if !joiner.written(&first) {
             println!("\n{UNHEARD}");
         }
@@ -116,6 +120,18 @@ impl Join {
             shown(&self.dir)
         )
     }
+}
+
+/// What is said of a disk that has less free than a server may keep.
+fn short_of(free: u64, store: u64) -> Option<String> {
+    (free < store).then(|| {
+        format!(
+            "The disk of this machine has {} free, less than the {} that a server keeps at most: this one keeps what it \
+             can, and once its disk is full the cluster counts on the others.",
+            size(free),
+            size(store)
+        )
+    })
 }
 
 /// The way to the machine that invites: a request on its bus.

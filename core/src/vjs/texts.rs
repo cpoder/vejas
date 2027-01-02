@@ -92,13 +92,27 @@ pub(super) fn check(stmts: &[Stmt], written: &mut dyn FnMut(&str) -> Option<(Exp
     refused.map_or(Ok(()), Err)
 }
 
-/// A name as an error quotes it: its first characters.
+/// A name as an error quotes it: its first characters, as they are, but what a
+/// reader could not see, control characters and a BOM among it, escaped.
 pub(super) fn quoted(name: &str) -> String {
     let mut head: String = name.chars().take(NAME_QUOTED).collect();
     if head.len() < name.len() {
         head.push('…');
     }
-    format!("`{}`", head.escape_debug())
+    // `escape_debug` also escapes the quotes and the backslash, which are
+    // seen: each is taken out of its escape, so that the name can be copied
+    let mut seen = String::new();
+    let mut escaped = head.escape_debug().peekable();
+    while let Some(c) = escaped.next() {
+        match (c, escaped.peek()) {
+            ('\\', Some(next @ ('\'' | '"' | '\\'))) => {
+                seen.push(*next);
+                escaped.next();
+            }
+            _ => seen.push(c),
+        }
+    }
+    format!("`{seen}`")
 }
 
 /// What a text that is not empty is as a number, a whole one or a boolean.

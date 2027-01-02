@@ -1258,3 +1258,65 @@ fn a_name_is_not_refused_before_every_machine_has_said_what_it_keeps() {
     let wait = "a machine has not said what it keeps: ask again in a few seconds";
     assert_eq!(lost(&all.to_string()).place(Some("m3"), true).unwrap_err(), wait);
 }
+
+/// The cluster of three with, on each server, what it holds of the 2 GB that it
+/// may: the figures and the fields of a real `JSZ`.
+fn holding(held: [u64; 3]) -> Seen {
+    let mut all: Value = serde_json::from_str(state!("three")).unwrap();
+    for kept in all["kept"].as_array_mut().unwrap() {
+        let machine = ["m1", "m2", "m3"].iter().position(|name| kept["server"]["name"] == *name).unwrap();
+        kept["data"]["storage"] = json!(held[machine]);
+        kept["data"]["config"] = json!({"max_storage": 2_000_000_000_u64});
+    }
+    seen(&all.to_string(), Some(FOUR))
+}
+
+const LOW: u64 = 999_992_831;
+const PAST: u64 = 2_100_219_178;
+
+fn remedy(on: &str, held: u64) -> String {
+    format!("\n{on}: raise `max_file_store` in machine/nats.conf above {held}, then `docker compose kill -s HUP nats`.\n")
+}
+
+#[test]
+fn a_server_that_is_past_what_it_may_keep_counts_as_a_lost_machine() {
+    let one = holding([LOW, PAST, LOW]);
+    let said = one.said();
+    assert_eq!(
+        sentence(&one),
+        "m2 has no room left: its bus holds 2.1 GB of the 2 GB that it may. It takes nothing more: none of the others may stop."
+    );
+    assert!(said.ends_with(&remedy("On m2", PAST)), "{said}");
+    assert!(!said.contains("Wait before"), "{said}");
+    assert!(!one.well() && !one.settles(), "there is nothing to wait for");
+
+    let two = holding([PAST, PAST, LOW]);
+    let said = two.said();
+    assert_eq!(
+        sentence(&two),
+        "m1 and m2 have no room left: that of m1 holds 2.1 GB of the 2 GB that it may and that of m2 holds 2.1 GB of the \
+         2 GB that it may. Nothing is taken and nothing goes out, and a purge is refused."
+    );
+    assert!(said.contains(&remedy("Here", PAST)) && said.contains(&remedy("On m2", PAST)), "{said}");
+    assert!(!said.contains("streams with") && !two.well(), "{said}");
+
+    let three = holding([PAST, PAST, PAST]);
+    let said = three.said();
+    assert!(sentence(&three).starts_with("m1, m2 and m3 have no room left: "), "{said}");
+    assert!(sentence(&three).ends_with("Nothing is taken and nothing goes out, and a purge is refused."), "{said}");
+    assert_eq!(said.matches("docker compose kill -s HUP nats").count(), 3, "{said}");
+    assert!(!three.well());
+}
+
+#[test]
+fn a_server_near_what_it_may_keep_is_said_and_all_is_well() {
+    let near = holding([LOW, 1_700_000_000, LOW]);
+    let said = near.said();
+    assert_eq!(sentence(&near), "3 machines, all up. 4 streams with three copies, all current.");
+    assert!(said.ends_with("\nThe bus of m2 holds 1.7 GB of the 2 GB that it may: past that it takes nothing more.\n"), "{said}");
+    assert!(near.well(), "{said}");
+    // under 80 %, and without the figures, nothing is said of it
+    for seen in [holding([1_599_999_999, LOW, LOW]), seen(state!("three"), Some(FOUR))] {
+        assert!(!seen.said().contains("holds") && seen.well(), "{}", seen.said());
+    }
+}

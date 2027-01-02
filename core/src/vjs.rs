@@ -45,7 +45,7 @@ pub(crate) mod model;
 pub(crate) mod numbers;
 mod texts;
 pub(crate) mod shape;
-mod times;
+pub(crate) mod times;
 mod written;
 mod xml;
 #[cfg(test)]
