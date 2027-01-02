@@ -38,8 +38,8 @@ can keep an old time.
 1. The file is read, no link followed, and looked at again. A file that changed
    meanwhile is left for a later turn.
 2. It is published, and the bus answers. The id of the message is made of the
-   unit's place and of the file's name, size, time of last write and time of
-   last change.
+   unit's place, of the file's name, size, time of last write and time of
+   last change, and of the digest of what was read.
 3. The take is written on the bus, among the places of the sources: the file
    and the ready file, as they were listed.
 4. The file is put away: the ready file first, then the file.
@@ -52,6 +52,11 @@ holds, and ends it before it takes another file.
 sources keep their place, so another instance that takes the unit over reads
 it. In the folder it would be one more file that the writer of the folder sees,
 and can change or remove.
+
+**The id holds the content.** A folder may keep its times to the second, as
+some file systems do, and two files of one name and one size written in one
+second then differ by what they hold alone. A file read again after a stop
+holds the same, so it has the same id.
 
 **The id holds the time of the last change.** A file that a person moves back
 into the folder has the same name, size and time of last write, and it is
@@ -144,9 +149,8 @@ of the image, where it takes 3.1 MB.
 Everything above holds on a server, but for what it cannot say:
 
 - **Times are whole seconds, and a file has neither a number nor a time of its
-  last change.** So the digest of the content goes into the id of the message:
-  two files of one name, one size and one second are two messages when they
-  differ. A file that somebody puts back as it was has the id of its first
+  last change.** Of what the id holds, the content alone tells two files of one
+  name, one size and one second apart. A file that somebody puts back as it was has the id of its first
   message, and is no second one while the bus remembers it. A file that is
   written again during its own take, with the same size in the same second,
   counts as the one that was published.

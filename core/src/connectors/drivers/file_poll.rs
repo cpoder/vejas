@@ -2,7 +2,8 @@
 //! away.
 
 use crate::connectors::manifest::Rule;
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -269,6 +270,8 @@ struct Listing {
     waiting: Vec<(OsString, Why)>,
     /// What stands under names of the unit's own.
     strays: Vec<OsString>,
+    /// What has a name that the pattern takes and is no file, by name.
+    others: Vec<(OsString, Entry)>,
 }
 
 /// Why a turn leaves a file that the pattern takes where it is.
@@ -365,19 +368,35 @@ impl Settings {
     /// oldest written first, then by name. Beside them, what has names of the
     /// unit's own.
     fn listed(&self) -> Result<(Vec<Found>, Vec<OsString>), String> {
-        self.looked().map(|(files, strays, _)| (files, strays))
+        self.looked().map(|listing| (listing.whole, listing.strays))
     }
 
-    /// The same, with the files that a ready file announces and that are not
-    /// there: those the pattern takes, or whose ready file it takes, as the
-    /// name of a file of a partner can have the form of a ready file.
-    fn looked(&self) -> Result<(Vec<Found>, Vec<OsString>, Vec<(OsString, Why)>), String> {
+    /// What the folder has, no file being asked yet whether it is whole: in
+    /// `waiting`, the files that a ready file announces and that are not there,
+    /// those the pattern takes, or whose ready file it takes, as the name of a
+    /// file of a partner can have the form of a ready file.
+    fn looked(&self) -> Result<Listing, String> {
+        // with READY, each name of the folder, whatever it is and whether the
+        // listing takes it: none of the announced ones is then looked at
+        let names = RefCell::new(HashSet::new());
         let wanted = |name: &OsStr| {
+            if self.ready.is_some() {
+                names.borrow_mut().insert(name.to_os_string());
+            }
             let said = name.to_string_lossy();
             self.takes(&said) || self.is_ready(&said) || self.is_own(name)
         };
         let listed = self.folder.list(&wanted).map_err(|e| self.unread(e).to_string())?;
-        let listed: HashMap<OsString, Seen> = listed.into_iter().filter(|(_, seen)| seen.entry == Entry::File).collect();
+        let names = names.into_inner();
+        let (listed, not_files): (HashMap<OsString, Seen>, HashMap<OsString, Seen>) =
+            listed.into_iter().partition(|(_, seen)| seen.entry == Entry::File);
+        let folder_of_its_own = |name: &OsStr| name == self.failed.as_str() || self.after.as_deref().is_some_and(|after| name == after);
+        let mut others: Vec<(OsString, Entry)> = not_files
+            .into_iter()
+            .filter(|(name, _)| self.takes(&name.to_string_lossy()) && !folder_of_its_own(name))
+            .map(|(name, seen)| (name, seen.entry))
+            .collect();
+        others.sort_by(|a, b| a.0.cmp(&b.0));
         let strays = listed.keys().filter(|name| self.is_own(name)).cloned().collect();
         let file = |name: OsString| listed.get(&name).map(|seen| Listed { name, seen: *seen });
         let mut files: Vec<Found> = listed
@@ -395,21 +414,21 @@ impl Settings {
             .filter_map(|(ready, seen)| {
                 let file = self.ready.as_ref()?.announces(ready)?;
                 let asked = (takes(file) || takes(ready)) && !self.is_own(ready) && !file.as_bytes().starts_with(OWN.as_bytes());
-                // one that the pattern leaves is not listed: it is looked at
-                let there = || listed.contains_key(file) || matches!(self.folder.look(At::top(file)), Ok(Some(_)) | Err(_));
+                // `.` and `..` are in every folder and in no listing
+                let there = || !one_name(file) || names.contains(file);
                 let since = u64::try_from(seen.modified / 1_000_000_000).unwrap_or(0);
                 (asked && !there()).then(|| (file.to_os_string(), Why::Absent(since)))
             })
             .collect();
         absent.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok((files, strays, absent))
+        Ok(Listing { whole: files, waiting: absent, strays, others })
     }
 
     /// What there is for a turn. Whole are the files with a ready file, or
     /// those that did not change for `SETTLE_SECS`, which `wait` lets pass
     /// (false: the unit is to stop).
     fn whole_files(&self, wait: impl FnOnce(Duration) -> bool) -> Result<Listing, String> {
-        let (mut files, mut strays, mut waiting) = self.looked()?;
+        let Listing { whole: mut files, mut waiting, mut strays, others } = self.looked()?;
         let mut keep = |files: &mut Vec<Found>, why: Why, whole: &dyn Fn(&Found) -> bool| {
             files.retain(|found| {
                 let whole = whole(found);
@@ -429,7 +448,7 @@ impl Settings {
             (files, strays) = self.listed()?;
             keep(&mut files, Why::Changes, &|Found { file, .. }| before.get(&file.name).is_some_and(|seen| seen.same(&file.seen)));
         }
-        Ok(Listing { whole: files, waiting, strays })
+        Ok(Listing { whole: files, waiting, strays, others })
     }
 
     /// Count a turn for the files that wait, `waits` being what was counted
@@ -745,14 +764,10 @@ impl Listed {
         digest(&said)
     }
 
-    /// The id of its message, whose content has the digest `read`. Where
-    /// nothing says when a file last changed, the content is part of the id:
-    /// two files of one name, one size and one time are two messages.
+    /// The id of its message, whose content has the digest `read`: a folder may
+    /// give two files of one name one size and one time, to the second.
     fn id(&self, place: &str, read: &str) -> String {
-        let of = match self.seen.changed {
-            0 => digest(format!("{}\0{read}", self.digest()).as_bytes()),
-            _ => self.digest(),
-        };
+        let of = digest(format!("{}\0{read}", self.digest()).as_bytes());
         format!("file:{place}:{of}")
     }
 
@@ -842,8 +857,13 @@ struct Poll<'a> {
     over: bool,
     /// The parts of the take under way that the key says are on the bus.
     parted: Option<u64>,
+    /// `parted` is what the record of an earlier turn said.
+    recorded: bool,
     /// The files that wait in the turn under way.
     waiting: Vec<(OsString, Why)>,
+    /// What the last listing had of names that the pattern takes and that are
+    /// no files.
+    left: Vec<(OsString, Entry)>,
     /// What was counted of them, which a restart begins anew.
     waits: HashMap<OsString, Wait>,
     /// How many turns ended on a file, as the folder was away by then.
@@ -865,7 +885,9 @@ impl<'a> Poll<'a> {
             replaced: false,
             over: false,
             parted: None,
+            recorded: false,
             waiting: Vec::new(),
+            left: Vec::new(),
             waits: HashMap::new(),
             ended: HashMap::new(),
         })
@@ -901,7 +923,7 @@ impl<'a> Poll<'a> {
             Taken::Cannot(why) if parts::can_cut(self.settings.way) => Taken::Cannot(format!("{why}; SPLIT publishes such a file in parts")),
             other => other,
         };
-        if file.seen.size > room as u64 {
+        if file.seen.size > self.settings.way.most_bytes(room) {
             return Ok(too_large(file.seen.size));
         }
         let Some(bytes) = self.settings.read(file).map_err(|e| because("it cannot be read", e))? else {
@@ -1082,7 +1104,7 @@ impl<'a> Poll<'a> {
         let former = record["folder"].as_str().unwrap_or_default();
         let at = Stored::of(&record["at"]);
         if !self.settings.folder.is_at(former).map_err(|e| self.settings.unread(e).to_string())? {
-            let published = at.as_ref().map_or_else(String::new, |at| format!(". The bus has {} of it", parts::published(at.part)));
+            let published = at.as_ref().map_or_else(String::new, |at| format!(". The bus has at least {} of it", parts::published(at.part)));
             self.failed(format!(
                 "{name:?} of the folder {former:?} was taken, and whether it was put away is not known: the unit reads {} now. \
                  If it was not, it is still {name:?} in the former folder, or has a name there that begins with {:?}{published}",
@@ -1141,7 +1163,7 @@ impl<'a> Poll<'a> {
             }
             // parts of it are on the bus: it is another file from here on
             Ok(Taken::Changed) if self.parted.is_some() => {
-                self.lost_in(name, "another one")?;
+                self.lost_in(name)?;
                 return Ok(!self.replaced);
             }
             Ok(Taken::Changed) => {
@@ -1192,8 +1214,11 @@ impl<'a> Poll<'a> {
 
     /// One turn. False when the unit is to stop.
     fn turn(&mut self) -> bool {
-        // what the turn before wrote, or lost, says nothing of this one
-        (self.wrote, self.replaced) = (false, false);
+        // what the turn before wrote, lost, listed or had to remove says
+        // nothing of this one: a take that it left is put away again, and the
+        // record removed then
+        (self.wrote, self.replaced, self.over) = (false, false, false);
+        self.waiting.clear();
         let goes_on = self.take_all().unwrap_or_else(|why| {
             if !self.still_mine() {
             } else if self.ctx.alive() {
@@ -1215,7 +1240,7 @@ impl<'a> Poll<'a> {
     fn take_all(&mut self) -> Result<bool, String> {
         self.settings.cannot_move().map_err(|e| e.to_string())?;
         let ctx = self.ctx;
-        let Listing { mut whole, waiting, strays } = loop {
+        let Listing { mut whole, waiting, strays, others } = loop {
             (self.wrote, self.replaced) = (false, false);
             self.finish()?;
             if !ctx.alive() || self.replaced {
@@ -1233,6 +1258,9 @@ impl<'a> Poll<'a> {
             }
         };
         self.waiting = waiting;
+        if let Some(line) = newly_left(&mut self.left, others) {
+            self.log(line);
+        }
         self.settings.give_back(&strays, &|why| self.failed(why), &|line| self.log(line)).map_err(|e| self.settings.unread(e).to_string())?;
         self.ended.retain(|name, _| whole.iter().any(|found| found.file.name == *name));
         whole.sort_by_key(|found| self.ended.get(&found.file.name).is_some_and(|turns| *turns >= ENDED_TURNS));
@@ -1252,6 +1280,40 @@ impl<'a> Poll<'a> {
     }
 }
 
+/// The line to say of what the pattern takes and is no file, when `now` is not
+/// what was `said` last: five names at most.
+fn newly_left(said: &mut Vec<(OsString, Entry)>, now: Vec<(OsString, Entry)>) -> Option<String> {
+    if *said == now {
+        return None;
+    }
+    *said = now;
+    if said.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = said
+        .iter()
+        .take(5)
+        .map(|(name, entry)| {
+            let kind = match entry {
+                Entry::Folder => "a folder",
+                Entry::Link => "a link",
+                Entry::Pipe => "a pipe",
+                // no file is listed here
+                Entry::File | Entry::Other => "a socket or a device",
+            };
+            format!("{name:?} ({kind})")
+        })
+        .collect();
+    let mut names = names.join(", ");
+    if said.len() > 5 {
+        names = format!("{names} and {} more", said.len() - 5);
+    }
+    Some(match said.len() {
+        1 => format!("1 name that PATTERN takes is not a file, and is left: {names}"),
+        n => format!("{n} names that PATTERN takes are not files, and are left: {names}"),
+    })
+}
+
 /// What is said of the files that a turn leaves: three names at most.
 fn files_left(names: &[String]) -> String {
     let (files, wait) = if names.len() == 1 { ("file", "is not whole and waits") } else { ("files", "are not whole and wait") };
@@ -1265,11 +1327,16 @@ fn files_left(names: &[String]) -> String {
 impl Settings {
     /// What the test of the connector says of the folder.
     fn tested(&self) -> Result<String, String> {
-        let (files, _) = self.listed()?;
+        let Listing { whole: files, others, .. } = self.looked()?;
         let first: Vec<String> = files.iter().take(3).map(|found| format!("{:?}", found.file.name)).collect();
         let mut said = format!("{} files of the folder match {:?}", files.len(), self.pattern);
         if !first.is_empty() {
             said = format!("{said}: {}", first.join(", "));
+        }
+        match others.len() {
+            0 => {}
+            1 => said = format!("{said} · 1 name that it takes is not a file"),
+            n => said = format!("{said} · {n} names that it takes are not files"),
         }
         writable(self.folder.as_ref())?;
         self.cannot_move().map_err(|e| e.to_string())?;
@@ -1361,6 +1428,7 @@ pub(super) mod tests {
         what_was_set_aside_late_has_its_name_back,
         a_folder_says_once_whether_it_gives_new_times,
         the_test_says_what_the_pattern_takes_and_that_the_folder_can_be_written,
+        what_the_pattern_takes_and_is_no_file_is_said,
     );
     on_each_kind!(live on_kinds_with_a_bus:
         a_file_is_published_once_and_again_when_someone_puts_it_back,
@@ -1999,7 +2067,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_id_says_the_name_the_time_the_size_and_the_last_change() {
+    fn the_id_says_the_name_the_time_the_size_the_last_change_and_the_content() {
         let file = |name: &str, modified, size, changed| Listed { name: name.into(), seen: Seen { entry: Entry::File, size, modified, changed, ino: 5 } };
         let id = |file: Listed| file.id("connector:in", "its content");
         let one = id(file("a\nb é", 1, 2, 3));
@@ -2008,10 +2076,12 @@ pub(super) mod tests {
         for other in [file("a", 1, 2, 3), file("a\nb é", 3, 2, 3), file("a\nb é", 1, 3, 3), file("a\nb é", 1, 2, 4)] {
             assert_ne!(one, id(other));
         }
-        // the content counts where nothing says when the file last changed
-        for (changed, counts) in [(0, true), (3, false)] {
+        // two files of one name, time, size and last change, whether or not the
+        // folder says the last one, are two messages when their content is not
+        // the same
+        for changed in [0, 3] {
             let [one, other] = ["1", "2"].map(|read| file("a", 1, 2, changed).id("connector:in", read));
-            assert_eq!((one != other, one.len()), (counts, other.len()));
+            assert!(one != other && one.len() == other.len(), "{one} {other}");
         }
         // and a name is kept as it is, one that is not UTF-8 too
         for name in [OsStr::new("a\nb é"), OsStr::from_bytes(b"caf\xe9")] {
@@ -2034,7 +2104,47 @@ pub(super) mod tests {
         assert_eq!(folder.names().len(), 5, "its own file is removed");
     }
 
-    /// What a unit told its host: the subject of each hop, and its error.
+    fn what_the_pattern_takes_and_is_no_file_is_said(on: Kind) {
+        let folder = Temp::on(on);
+        folder.write("a.txt", "a");
+        for made in ["old", "done", "failed", ".kept"] {
+            std::fs::create_dir(folder.0.join(made)).unwrap();
+        }
+        std::os::unix::fs::symlink("/vejas-nowhere", folder.0.join("a.pdf")).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(folder.0.join("p")).status().unwrap().success());
+        let all = settings(&folder, json!({"SETTLE_SECS": 0}));
+        let others = |settings: &Settings| settings.whole_files(|_| panic!("no wait")).unwrap().others;
+        let found = others(&all);
+        // the unit's own folders are none of them
+        let expected = [("a.pdf", Entry::Link), ("old", Entry::Folder), ("p", Entry::Pipe)].map(|(name, is)| (OsString::from(name), is));
+        assert_eq!(found, expected);
+        let mut said = Vec::new();
+        assert_eq!(
+            newly_left(&mut said, found.clone()).unwrap(),
+            "3 names that PATTERN takes are not files, and are left: \"a.pdf\" (a link), \"old\" (a folder), \"p\" (a pipe)"
+        );
+        assert_eq!(newly_left(&mut said, found), None, "once");
+        std::fs::remove_file(folder.0.join("p")).unwrap();
+        std::fs::remove_dir(folder.0.join("old")).unwrap();
+        assert_eq!(
+            newly_left(&mut said, others(&all)).unwrap(),
+            "1 name that PATTERN takes is not a file, and is left: \"a.pdf\" (a link)"
+        );
+        // one that went and comes back is said again
+        std::fs::remove_file(folder.0.join("a.pdf")).unwrap();
+        assert_eq!(newly_left(&mut said, others(&all)), None);
+        for made in 1..=6 {
+            std::fs::create_dir(folder.0.join(format!("d{made}"))).unwrap();
+        }
+        let line = newly_left(&mut said, others(&all)).unwrap();
+        assert!(line.starts_with("6 names ") && line.ends_with("\"d5\" (a folder) and 1 more"), "{line}");
+        let ctx = ctx("nats://127.0.0.1:1", config("file-poll", &folder, json!({"PATTERN": "d*"})), Arc::new(Hops::default()));
+        let said = FilePoll.probe(&ctx).unwrap();
+        // `done` is the unit's own
+        assert_eq!(said, "0 files of the folder match \"d*\" · 6 names that it takes are not files · the folder can be written");
+    }
+
+
     #[derive(Default)]
     pub(crate) struct Hops(pub Mutex<Vec<(String, Option<String>)>>);
 
@@ -2734,6 +2844,107 @@ pub(super) mod tests {
         assert!(Poll::open(&ctx).unwrap().turn());
         assert!(hops.errors()[0].starts_with("\"a.json\" goes to \"failed\": BODY is \"json\""), "{:?}", hops.errors());
         assert_eq!(server.published().len(), 2);
+    }
+
+    /// A character of UTF-16 takes two bytes of the file, and may take one of
+    /// the message.
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_text_in_utf16_is_measured_once_it_is_decoded() {
+        let server = Server::start();
+        // a message of this bus takes 64 KiB at most
+        let utf16 = |letter: char, count: usize| -> Vec<u8> {
+            std::iter::once('\u{feff}').chain(std::iter::repeat_n(letter, count)).flat_map(|c| (c as u16).to_le_bytes()).collect()
+        };
+        for (charset, starts) in [("utf-16", 0), ("utf-16le", 0), ("utf-16be", 2)] {
+            let folder = Temp::new();
+            let mut fits = utf16('a', 40_000);
+            let (mut over, mut far_over) = (utf16('é', 40_000), utf16('a', 70_000));
+            // the other order of the two bytes
+            for bytes in [&mut fits, &mut over, &mut far_over] {
+                bytes.chunks_exact_mut(2).for_each(|pair| pair.rotate_left(starts / 2));
+            }
+            for (at, (name, bytes)) in [("fits", fits), ("over", over), ("too-far", far_over)].into_iter().enumerate() {
+                folder.write(name, bytes);
+                written_at(&folder, name, at as u64);
+            }
+            let (mut ctx, hops) = source(&server, &folder, json!({"CHARSET": charset}));
+            ctx.place = format!("connector:{charset}");
+            let before = server.published().len();
+            assert!(Poll::open(&ctx).unwrap().turn());
+            let published = bodies(&server)[before..].to_vec();
+            assert!(published == [Value::from("a".repeat(40_000))], "{charset}: {} {:?}", published.len(), hops.errors());
+            let errors = hops.errors();
+            let bytes = |line: &str| line.split("takes: ").nth(1)?.split(' ').next()?.parse::<usize>().ok();
+            assert_eq!(errors.len(), 2, "{charset}: {errors:?}");
+            // the size that the message has
+            assert!(bytes(&errors[0]).is_some_and(|n| (80_000..80_200).contains(&n)), "{charset}: {errors:?}");
+            // more than twice the room: its message cannot fit, and it is not read
+            assert_eq!(bytes(&errors[1]), Some(140_002), "{charset}: {errors:?}");
+        }
+    }
+
+    /// The listing says of each announced file whether it is there, those that
+    /// the pattern leaves and what is no file too: none is looked at by itself.
+    #[test]
+    fn announced_files_are_not_looked_at_one_by_one() {
+        let folder = Temp::new();
+        for name in ["a", "b", "c", "d", "e"] {
+            folder.write(&format!("{name}.csv.ok.csv"), "");
+        }
+        // one that is whole, one of a file that the pattern leaves, one of a link
+        for name in ["whole.csv", "whole.csv.ok.csv", "kept.txt", "kept.txt.ok.csv", "link.csv.ok.csv"] {
+            folder.write(name, "x");
+        }
+        std::os::unix::fs::symlink("/vejas-nowhere", folder.0.join("link.csv")).unwrap();
+        let mut settings = settings(&folder, json!({"READY": "{name}.ok.csv", "PATTERN": "*.csv"}));
+        let looks = Arc::new(AtomicUsize::new(0));
+        let counted = looks.clone();
+        settings.folder = Box::new(Meddled(folder.made(), move |operation: &str, _: &OsStr| {
+            if operation == "look" {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }));
+        let waiting = settings.whole_files(|_| panic!("no wait")).unwrap().waiting;
+        let absent: Vec<&str> = waiting.iter().filter(|(_, why)| matches!(why, Why::Absent(_))).map(|(name, _)| name.to_str().unwrap()).collect();
+        assert_eq!(absent, ["a.csv", "b.csv", "c.csv", "d.csv", "e.csv"]);
+        assert_eq!(looks.load(Ordering::SeqCst), 0);
+    }
+
+    /// What waits is what this turn listed: a turn that cannot list the folder
+    /// names none.
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_turn_that_does_not_list_the_folder_has_no_file_that_waits() {
+        let (server, folder) = (Server::start(), Temp::new());
+        folder.write("a", "a");
+        let (ctx, hops) = source(&server, &folder, json!({"READY": "{name}.ok"}));
+        let mut poll = Poll::open(&ctx).unwrap();
+        assert!(poll.turn());
+        assert_eq!(poll.waiting, [("a".into(), Why::NoReady)]);
+        let away = folder.0.with_extension("away");
+        std::fs::rename(&folder.0, &away).unwrap();
+        assert!(poll.turn());
+        std::fs::rename(&away, &folder.0).unwrap();
+        assert_eq!(poll.waiting, [], "{:?}", hops.errors());
+    }
+
+    /// A turn removes a record that it has put away itself, and no other: one
+    /// whose removal failed is not owed by the turns that follow.
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_turn_leaves_the_claim_of_another_instance() {
+        let (server, folder) = (Server::start(), Temp::new());
+        let (ctx, hops) = source(&server, &folder, json!({}));
+        let [mut first, mut next] = [(); 2].map(|()| Poll::open(&ctx).unwrap());
+        // a record that `first` could not remove, as after a bus that failed
+        assert!(first.claim() == Written::Done);
+        next.finish().unwrap();
+        assert!(next.claim() == Written::Done);
+        let claim = record(&mut next);
+        assert!(first.turn());
+        assert_eq!(record(&mut next), claim, "{:?}", hops.errors());
     }
 
     // The partner that sends no file after its ready file, and the file whose
