@@ -1,0 +1,229 @@
+name: lives
+
+# Random lives of a cluster whose bus is in trouble (e2e/lives/README.md): each
+# night on master, by hand with a seed and a count, and a dozen on a change of
+# the kit.
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+    inputs:
+      first:
+        description: "first seed (empty: from the date)"
+        required: false
+      count:
+        description: "how many lives, over four runners (empty: as many as 45 minutes hold)"
+        required: false
+  pull_request:
+    paths:
+      - "e2e/lives/**"
+      - ".github/workflows/lives.yml"
+
+permissions:
+  contents: read
+  actions: read
+
+# one night at a time; a new head of a pull request replaces the former one
+concurrency:
+  group: lives-${{ github.event_name == 'pull_request' && github.ref || 'night' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # the runtime that ci built: on master that of its last green run, elsewhere
+  # that of the same commit; where there is none, it is built here
+  runtime:
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.take.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 5
+      - name: Take the runtime that ci built
+        id: take
+        timeout-minutes: 25
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          ON_MASTER: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/master' }}
+        run: |
+          take() { gh run download "$1" -R "$GITHUB_REPOSITORY" -n vejas-runtime -D bin; }
+          commit=$SHA
+          if [ "$ON_MASTER" = true ]; then
+            # pushes only: a pull request's branch may be named master too
+            read -r run green < <(gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml --branch master --event push \
+              --status success --limit 1 --json databaseId,headSha --jq '.[] | "\(.databaseId) \(.headSha)"') || true
+            if [ -n "${run:-}" ] && take "$run"; then commit=$green; fi
+          else
+            # ci runs beside this workflow: wait for its build, twenty minutes at most
+            for try in $(seq 40); do
+              run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SHA" --jq '.workflow_runs[0].id // empty')
+              if [ -n "$run" ]; then
+                take "$run" && break
+                [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq .status)" = completed ] && break
+              elif [ "$try" -ge 6 ]; then
+                break
+              fi
+              sleep 30
+            done
+          fi
+          if [ -f bin/vejas-runtime ]; then echo "found=yes" >> "$GITHUB_OUTPUT"; fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - name: Build it where ci left none
+        if: steps.take.outputs.found != 'yes'
+        timeout-minutes: 30
+        run: |
+          cargo build --release --manifest-path core/Cargo.toml
+          mkdir -p bin && cp core/target/release/vejas-runtime bin/
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 5
+        with:
+          name: lives-runtime
+          path: bin/vejas-runtime
+          retention-days: 1
+          overwrite: true
+
+  # a judge that sees nothing would call every life green: each wrong done on
+  # purpose must come out red
+  judge:
+    needs: runtime
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 5
+      - uses: actions/download-artifact@v4
+        timeout-minutes: 5
+        with:
+          name: lives-runtime
+          path: ${{ runner.temp }}/bin
+      - name: NATS, and namespaces without root
+        timeout-minutes: 5
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/vejas-runtime"
+          scripts/nats-server.sh "$RUNNER_TEMP/bin"
+          # where AppArmor keeps a user namespace from its network, let it
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: An input leaves its stream
+        timeout-minutes: 18
+        run: |
+          NATSD="$RUNNER_TEMP/bin/nats-server" python3 e2e/lives/lives.py "$RUNNER_TEMP/bin/vejas-runtime" 1 1 \
+            wrong=drop draws=fill=OPS/purge@1+20 out="$RUNNER_TEMP/drop"
+      - name: An output is stored twice
+        timeout-minutes: 18
+        run: |
+          NATSD="$RUNNER_TEMP/bin/nats-server" python3 e2e/lives/lives.py "$RUNNER_TEMP/bin/vejas-runtime" 1 1 \
+            wrong=double draws= out="$RUNNER_TEMP/double"
+      - name: A rule has no holder
+        timeout-minutes: 18
+        run: |
+          NATSD="$RUNNER_TEMP/bin/nats-server" python3 e2e/lives/lives.py "$RUNNER_TEMP/bin/vejas-runtime" 1 1 \
+            wrong=holder draws= out="$RUNNER_TEMP/holder"
+
+  lives:
+    needs: [runtime, judge]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 5
+      - uses: actions/download-artifact@v4
+        timeout-minutes: 5
+        with:
+          name: lives-runtime
+          path: ${{ runner.temp }}/bin
+      - name: NATS, and namespaces without root
+        timeout-minutes: 5
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/vejas-runtime"
+          scripts/nats-server.sh "$RUNNER_TEMP/bin"
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: The lives, two at once, for 45 minutes at most
+        timeout-minutes: 65
+        env:
+          RUNNER: ${{ matrix.runner }}
+          FIRST: ${{ inputs.first }}
+          COUNT: ${{ inputs.count }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            first=$((1 + RUNNER * 3)) many=3      # the same dozen on each head
+          else
+            # the date gives the seeds, a thousand for a night: YYMMDD000 and on
+            start=${FIRST:-$(date -u +%y%m%d)000}
+            if [ -n "$COUNT" ]; then many=$(((COUNT + 3) / 4)); else many=250; fi
+            first=$((10#$start + RUNNER * many))
+            if [ -n "$COUNT" ]; then
+              left=$((COUNT - RUNNER * many))
+              many=$((left < 0 ? 0 : left < many ? left : many))
+            fi
+          fi
+          [ "$many" -gt 0 ] || exit 0
+          echo "seeds $first to $((first + many - 1))"
+          NATSD="$RUNNER_TEMP/bin/nats-server" python3 e2e/lives/lives.py "$RUNNER_TEMP/bin/vejas-runtime" \
+            "$first" "$many" jobs=2 minutes=45 out="$RUNNER_TEMP/lives"
+      - name: Pack the folders of the lives that are red or without a verdict
+        if: always()
+        timeout-minutes: 5
+        env:
+          RUNNER: ${{ matrix.runner }}
+        run: |
+          cd "$RUNNER_TEMP"
+          [ -d lives ] || exit 0
+          cp lives/summary.json "summary-$RUNNER.json" || true
+          # the folder of a green life is removed as it ends
+          if [ -n "$(find lives -mindepth 1 -maxdepth 1 -type d)" ]; then tar czf "folders-$RUNNER.tar.gz" lives; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        timeout-minutes: 5
+        with:
+          name: lives-summary-${{ matrix.runner }}
+          path: ${{ runner.temp }}/summary-${{ matrix.runner }}.json
+          if-no-files-found: ignore
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        timeout-minutes: 10
+        with:
+          name: lives-folders-${{ matrix.runner }}
+          path: ${{ runner.temp }}/folders-${{ matrix.runner }}.tar.gz
+          if-no-files-found: ignore
+          retention-days: 14
+          overwrite: true
+
+  summary:
+    needs: [runtime, lives]
+    if: always() && needs.lives.result != 'skipped'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        timeout-minutes: 5
+        with:
+          pattern: lives-summary-*
+          path: summaries
+          merge-multiple: true
+      - name: Say what became of the lives
+        timeout-minutes: 5
+        env:
+          COMMIT: ${{ needs.runtime.outputs.commit }}
+        run: |
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import glob, json, os
+          parts = [json.load(open(name)) for name in sorted(glob.glob('summaries/summary-*.json'))]
+          total = lambda key: sum((part[key] for part in parts), type(parts[0][key])()) if parts else 0
+          seconds = sorted(total('seconds') or [])
+          print(f"runtime of commit {os.environ['COMMIT']}")
+          print()
+          print('| lives | green | red | without a verdict |')
+          print('|---|---|---|---|')
+          print(f"| {total('lives')} | {total('green')} | {len(total('red') or [])} | {len(total('void') or [])} |")
+          print()
+          if total('red'):
+              print('red seeds:', ' '.join(map(str, total('red'))))
+          if total('void'):
+              print('seeds without a verdict:', ' '.join(map(str, total('void'))))
+          if seconds:
+              print(f'a life takes {seconds[len(seconds) // 2]} s (median), {seconds[-1]} s at most')
+          if len(parts) < 4:
+              print(f'{4 - len(parts)} runner(s) left no summary')
+          PY
