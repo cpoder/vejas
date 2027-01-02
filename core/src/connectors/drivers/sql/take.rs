@@ -101,7 +101,7 @@ pub(super) struct Record {
     pub(super) rows: Vec<Row>,
     /// Those of takes before it that were undone, and that came again neither
     /// in a take that was committed nor in this one. The oldest come first.
-    owed: Vec<Row>,
+    pub(super) owed: Vec<Row>,
     /// The former ids of rows, each with what tells its row from the others:
     /// those of states that are over, and once a take was committed, for a row
     /// that had some, the id that the take gave it alone. The oldest come
