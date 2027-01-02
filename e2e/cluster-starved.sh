@@ -318,11 +318,14 @@ ok "m2 is past its limit: $full bytes; webhooks go on"
 until_ok 60 moved "$ASKED" m1 || ko "m1 does not lead $ASKED: $(leader_of "$ASKED")"
 sleep 5
 for n in 1 2 3; do
-  good=0
+  good=0 bad=
   for _ in $(seq 20); do
-    case $(asked $n) in '200 '*false*) good=$((good + 1));; *) ;; esac
+    at=$(date +%T) began=$(now_ms) answer=$(asked $n)
+    case $answer in '200 '*false*) good=$((good + 1));; *) bad+=$'\n'"      $at, in $(( $(now_ms) - began )) ms: $answer";; esac
   done
-  [ $good = 20 ] || ko "m$n answers $good of 20 requests that read what a flow remembers: $(asked $n)"
+  [ $good = 20 ] || ko "m$n answers $good of 20 requests that read what a flow remembers:$bad
+      $ASKED is led by $(leader_of "$ASKED")
+$(grep -i 'seen\|remember\|available\|lead\|bus\]' "$S/m$n.runtime.log" | tail -n 30)"
 done
 ok "each machine answers 20 of 20 requests that read what a flow remembers"
 
@@ -385,6 +388,9 @@ LETTERS=$(letters) || ko "the dead letters cannot be counted"
 LINE=$(cat "$S"/m?.runtime.log | grep -E 'the bus gives its consumer [^ ]+, which m2 leads, nothing' | head -1)
 [ -n "$LINE" ] && ok "a runtime said: $LINE" || ko "no runtime says that the bus gives a consumer of m2 nothing"
 grep -q 'led by m2, nothing' "$S/said" && ok "/topology said it: $(grep -m1 'led by m2' "$S/said")" || ko "/topology never said it"
+# what it led beside a consumer that it starved was led elsewhere at that look
+none_left(){ local all elsewhere; all=$(consumers names) && elsewhere=$(consumers elsewhere) && [ -n "$all" ] && [ "$all" = "$elsewhere" ]; }
+until_ok 30 none_left && ok "m2 leads no consumer of the stream any more" || ko "m2 still leads some: all $(consumers names | xargs), elsewhere $(consumers elsewhere | xargs)"
 quiet(){ [ ! -s "$S/now" ]; }
 until_ok 90 quiet && ok "and says it no more" || ko "/topology says still: $(head -3 "$S/now")"
 

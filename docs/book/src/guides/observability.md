@@ -226,7 +226,8 @@ also asks the stream whether it holds a message after those that the consumer
 was given. A message that the stream held at the look before and that was not
 given at two looks in a row, 5 s apart, is said, and another leader is asked
 for: the stream's leader, which holds all that is stored, or a copy that is up
-to date.
+to date. It is asked at the same look for the other consumers of the stream that
+the server leads, with one line for all of them.
 
 ```text
 [vejas] flow:orders: the bus gives its consumer flow_orders, which m2 leads, nothing, though a message has waited for it since 2026-12-18T08:01:00Z: m1 is asked to lead it

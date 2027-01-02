@@ -88,13 +88,40 @@ async fn connections(link: &Link) -> Vec<Client> {
     known.extend(look::named(&configured, &link.client.server_info().connect_urls));
     let kept = kept_for(&link.url);
     let mut servers = kept.lock().await;
-    for address in known {
+    let own = link.client.server_info().server_id;
+    // That greeting may be older than the routes of the server it came from: a
+    // link that opened as its server started. What is opened now is greeted
+    // now, the link's own server too, and the servers named then are opened.
+    let named = open(&mut servers, &configured, known, &own).await;
+    open(&mut servers, &configured, named, &own).await;
+    let mut taken = vec![own.clone()];
+    let mut others = Vec::new();
+    for other in servers.iter() {
+        if let (Some(id), Some(client)) = (other.up(), &other.client) {
+            if !taken.contains(&id) {
+                taken.push(id);
+                others.push(client.clone());
+            }
+        }
+    }
+    if others.is_empty() {
+        // it may name one a moment later
+        for server in servers.iter_mut().filter(|server| server.id.as_ref() == Some(&own)) {
+            (server.id, server.tried) = (None, Some(Instant::now()));
+        }
+    }
+    others
+}
+
+/// `named` added to `servers`, and a connection opened to each that is due one.
+/// The servers that their greetings name.
+async fn open(servers: &mut Vec<Other>, configured: &[ServerAddr], named: Vec<ServerAddr>, own: &str) -> Vec<ServerAddr> {
+    for address in named {
         if !servers.iter().any(|other| (other.address.host(), other.address.port()) == (address.host(), address.port())) {
             servers.push(Other { address, id: None, client: None, tried: None });
         }
     }
-    let own = link.client.server_info().server_id;
-    let mut held = vec![own.clone()];
+    let mut held = vec![own.to_string()];
     for other in servers.iter_mut() {
         match other.up() {
             Some(id) => held.push(id),
@@ -110,15 +137,18 @@ async fn connections(link: &Link) -> Vec<Client> {
         })
         .collect();
     let dials = due.iter().map(|&at| {
-        timeout(OPENED_WITHIN, look::dial(&configured, vec![servers[at].address.clone()]))
+        timeout(OPENED_WITHIN, look::dial(configured, vec![servers[at].address.clone()]))
     });
     let dials: Vec<_> = dials.collect();
+    let mut named = Vec::new();
     for (at, dialed) in due.into_iter().zip(join_all(dials).await) {
         let Ok(Ok(client)) = dialed else {
             servers[at].tried = Some(Instant::now());
             continue;
         };
-        let id = client.server_info().server_id;
+        let greeting = client.server_info();
+        named.extend(look::named(configured, &greeting.connect_urls));
+        let id = greeting.server_id;
         servers[at].id = Some(id.clone());
         // the link's own server, or one that has a connection: dropped
         if !held.contains(&id) {
@@ -126,17 +156,7 @@ async fn connections(link: &Link) -> Vec<Client> {
             servers[at].client = Some(client);
         }
     }
-    let mut taken = vec![own];
-    let mut others = Vec::new();
-    for other in servers.iter() {
-        if let (Some(id), Some(client)) = (other.up(), &other.client) {
-            if !taken.contains(&id) {
-                taken.push(id);
-                others.push(client.clone());
-            }
-        }
-    }
-    others
+    named
 }
 
 /// The connections of `url`, used now. The first use starts the task that
