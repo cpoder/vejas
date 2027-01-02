@@ -7,7 +7,7 @@ use super::*;
 /// A `nats-server` with `VEJAS` for the sources and the letters, and `OUT`,
 /// which takes `vx.out.>` and refuses what it has no room for.
 /// The letters' stream, and the root of their subjects.
-fn letters_stream() -> (String, String) {
+pub(crate) fn letters_stream() -> (String, String) {
     let names = vejas_connector::names::here();
     (format!("{}_DLQ", names.stream), names.dlq_root.clone())
 }
@@ -18,25 +18,25 @@ fn letters_of(most: u32) -> String {
     format!(r#"{{"name":"{stream}","storage":"file","subjects":["{root}.>"],"discard":"new","max_msgs":{most}}}"#)
 }
 
-struct Kit {
+pub(crate) struct Kit {
     child: std::process::Child,
     store: PathBuf,
     port: u16,
-    nc: bus::Bus,
-    js: bus::JetStream,
+    pub(crate) nc: bus::Bus,
+    pub(crate) js: bus::JetStream,
     registry: Registry,
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     _url: std::sync::MutexGuard<'static, ()>,
 }
 
 /// A unit of the kit, and the thread that supervises it while it runs.
-struct Run {
-    handle: Arc<Handle>,
+pub(crate) struct Run {
+    pub(crate) handle: Arc<Handle>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Kit {
-    fn start() -> Kit {
+    pub(crate) fn start() -> Kit {
         let url = NATS_URL_SET.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         std::env::set_var("VEJAS_ACK_WAIT_SECS", "2");
         static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -56,11 +56,11 @@ impl Kit {
         kit
     }
 
-    fn stream(&self, name: &str, more: &str) {
+    pub(crate) fn stream(&self, name: &str, more: &str) {
         self.api(&format!("STREAM.CREATE.{name}"), format!(r#"{{"name":"{name}","storage":"file",{more}}}"#));
     }
 
-    fn api(&self, what: &str, body: String) -> Value {
+    pub(crate) fn api(&self, what: &str, body: String) -> Value {
         let answer = self.nc.request(&format!("$JS.API.{what}"), body, Duration::from_secs(5)).unwrap_or_else(|e| panic!("{what}: {e}"));
         let answer: Value = serde_json::from_slice(&answer.data).unwrap();
         assert!(answer.get("error").is_none(), "{what}: {answer}");
@@ -68,13 +68,13 @@ impl Kit {
     }
 
     /// Fill `OUT` until it takes not one byte more.
-    fn fill(&self) {
+    pub(crate) fn fill(&self) {
         for size in [4000, 500, 100, 1] {
             while self.js.publish("vx.fill.x", vec![b'x'; size]).is_ok() {}
         }
     }
 
-    fn free(&self) {
+    pub(crate) fn free(&self) {
         self.js.purge_subjects("OUT", "vx.fill.>", None).unwrap();
     }
 
@@ -83,7 +83,7 @@ impl Kit {
     }
 
     /// The subjects and payloads a stream holds on `filter`, first to last.
-    fn stored(&self, stream: &str, filter: &str) -> Vec<(String, Value)> {
+    pub(crate) fn stored(&self, stream: &str, filter: &str) -> Vec<(String, Value)> {
         use base64::Engine as _;
         let (mut all, mut from) = (Vec::new(), 1);
         while let Some(held) = self.js.next_message(stream, filter, from).unwrap() {
@@ -99,12 +99,12 @@ impl Kit {
         self.stored("OUT", "vx.out.>").iter().map(|(_, v)| v["n"].as_u64().unwrap()).collect()
     }
 
-    fn letters(&self) -> usize {
+    pub(crate) fn letters(&self) -> usize {
         let (stream, root) = letters_stream();
         self.stored(&stream, &format!("{root}.>")).len()
     }
 
-    fn consumer(&self, unit: &str) -> Value {
+    pub(crate) fn consumer(&self, unit: &str) -> Value {
         self.api(&format!("CONSUMER.INFO.VEJAS.{}", unit.replace([':', '.'], "_")), String::new())
     }
 
@@ -112,11 +112,11 @@ impl Kit {
     fn flow(&self, name: &str, body: &str) -> Run {
         let path = self.root.join("flows").join(format!("{name}.vjs"));
         fs::write(&path, format!("# flow: {name}\nsource \"vx.s.{name}\"\n{body}\n")).unwrap();
-        self.unit(&format!("flow:{name}"), path)
+        self.unit(&format!("flow:{name}"), path, Kind::Flow)
     }
 
-    fn unit(&self, unit: &str, path: PathBuf) -> Run {
-        let spec = Spec { name: unit.into(), path, pkg: "default".into(), kind: Kind::Flow, mtime: 0, digest: 0 };
+    pub(crate) fn unit(&self, unit: &str, path: PathBuf, kind: Kind) -> Run {
+        let spec = Spec { name: unit.into(), path, pkg: "default".into(), kind, mtime: 0, digest: 0 };
         let handle = Arc::new(Handle {
             spec,
             state: Mutex::new(ProcState {
@@ -143,7 +143,7 @@ impl Kit {
         Run { handle, thread: None }
     }
 
-    fn act(&self, run: &Run, release: bool) {
+    pub(crate) fn act(&self, run: &Run, release: bool) {
         access::hold_act(&self.registry, Some(&run.handle.spec.name), release, "test").unwrap();
     }
 
@@ -168,32 +168,35 @@ impl Drop for Kit {
 }
 
 impl Run {
-    fn start(mut self) -> Run {
+    pub(crate) fn start(mut self) -> Run {
         self.go();
         self
     }
 
-    fn go(&mut self) {
+    pub(crate) fn go(&mut self) {
         let handle = self.handle.clone();
         let root = handle.spec.path.parent().and_then(Path::parent).unwrap().to_path_buf();
         handle.stop.store(false, Ordering::SeqCst);
-        self.thread = Some(std::thread::spawn(move || supervise_vjs(handle, root)));
+        self.thread = Some(std::thread::spawn(move || match handle.spec.kind {
+            Kind::Detect => supervise_detect(handle, root),
+            _ => supervise_vjs(handle, root),
+        }));
     }
 
     /// Stop the unit, and wait for its supervisor to end.
-    fn stop(&mut self) {
+    pub(crate) fn stop(&mut self) {
         self.handle.stop.store(true, Ordering::SeqCst);
         let thread = self.thread.take().unwrap();
         until(20, "the unit stops", || thread.is_finished());
         thread.join().unwrap();
     }
 
-    fn hold(&self) -> Option<Value> {
+    pub(crate) fn hold(&self) -> Option<Value> {
         self.handle.state.lock().unwrap().hold.clone()
     }
 
     /// Wait until the unit says it holds on the bus.
-    fn held(&self) -> Value {
+    pub(crate) fn held(&self) -> Value {
         let mut held = None;
         until(20, "the unit holds", || {
             held = self.hold();
@@ -205,14 +208,14 @@ impl Run {
     }
 
     /// The runs of the unit recorded as succeeded.
-    fn ran(&self) -> usize {
+    pub(crate) fn ran(&self) -> usize {
         let counted = format!("vejas_events_processed_total{{unit=\"{}\",result=\"ok\"}} ", self.handle.spec.name);
         metrics::render(&[]).lines().find_map(|l| l.strip_prefix(&counted)).map_or(0, |n| n.parse().unwrap())
     }
 }
 
 #[track_caller]
-fn until(secs: u64, what: &str, mut done: impl FnMut() -> bool) {
+pub(crate) fn until(secs: u64, what: &str, mut done: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(secs);
     while !done() {
         assert!(Instant::now() < end, "not within {secs} s: {what}");
@@ -466,7 +469,7 @@ fn a_second_instance_is_given_none_of_what_waits() {
     let mut first = unit.start();
     first.held();
     let given = kit.consumer("flow:pair")["delivered"]["consumer_seq"].as_u64().unwrap();
-    let mut second = kit.unit("flow:pair", path).start();
+    let mut second = kit.unit("flow:pair", path, Kind::Flow).start();
     std::thread::sleep(Duration::from_secs(8));
     let info = kit.consumer("flow:pair");
     assert_eq!(info["num_redelivered"], 0, "{info}");

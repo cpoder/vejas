@@ -5,7 +5,7 @@ use super::*;
 pub(crate) mod hold;
 mod room;
 #[cfg(test)]
-mod room_tests;
+pub(crate) mod room_tests;
 mod runs;
 mod settle;
 mod waiting;

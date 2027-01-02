@@ -12,6 +12,8 @@ mod position;
 mod reader;
 mod rebuild;
 mod room;
+#[cfg(test)]
+mod room_tests;
 mod silence;
 mod start;
 mod turn;
