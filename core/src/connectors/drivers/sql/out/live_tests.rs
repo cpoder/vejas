@@ -217,6 +217,27 @@ fn a_number_and_a_document_are_held_as_the_message_writes_them() {
     assert_eq!(held, [[total, net, lines, raw, "9007199254740993", "1.50"].map(|one| Some(one.to_string()))]);
 }
 
+/// A number of a list is held as a number alone is.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_number_of_a_list_is_held_as_the_message_writes_it() {
+    let mut db = Db::new("out_lists");
+    db.sql("create table $s.held (how text, n numeric, s text)");
+    let sql = "insert into $s.held select 'list', n, t from unnest({n}::numeric[], {n}::text[]) u(n, t)";
+    let ctx = unit(&db, "lists", json!(sql), json!({}));
+    let (a, b) = ("12345678901234567.89", "1234567890123456789012");
+    assert_eq!(all(&Sink::of(&ctx).unwrap(), &[&format!(r#"{{"n": [{a}, {b}]}}"#)]), []);
+    let alone = "insert into $s.held values ('alone', {a}::numeric, {a}::numeric::text), ('alone', {b}::numeric, {b}::numeric::text)";
+    let ctx = unit(&db, "alone", json!(alone), json!({}));
+    assert_eq!(all(&Sink::of(&ctx).unwrap(), &[&format!(r#"{{"a": {a}, "b": {b}}}"#)]), []);
+    let ctx = unit(&db, "whole", json!("insert into $s.held select 'int8', n from unnest({n}::int8[]) n"), json!({}));
+    let letters = all(&Sink::of(&ctx).unwrap(), &[&format!(r#"{{"n": [9223372036854775807, {b}]}}"#)]);
+    assert!(letters.len() == 1 && letters[0].1.starts_with("Postgres 22003"), "the server refuses the longer one: {letters:?}");
+    let held = db.sql("select how, n, s from $s.held order by how, n");
+    let row = |how: &str, n: &str| [how, n, n].map(|one| Some(one.to_string()));
+    assert_eq!(held, [row("alone", a), row("alone", b), row("list", a), row("list", b)]);
+}
+
 /// A procedure says no number of rows.
 #[test]
 #[ignore = "needs VEJAS_TEST_POSTGRES"]
