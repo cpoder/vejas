@@ -2,7 +2,8 @@
 //! on, on amiquip. Every wait here is bounded, and looks at whether the bridge
 //! is to stop.
 
-use std::net::{TcpStream, ToSocketAddrs};
+use std::io;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,6 +19,13 @@ use crate::tls;
 
 /// Opening a connection or a channel, the handshake included.
 const OPEN_WAIT: Duration = Duration::from_secs(10);
+/// What is kept of it to say what each address of a name did.
+const NAMED: Duration = Duration::from_millis(500);
+/// The least an address has: its TCP connection, TLS handshake and login are
+/// several exchanges with a broker that may be far.
+const LEAST: Duration = Duration::from_secs(3);
+/// How long a connection is quiet before the system probes it.
+const KEEPALIVE: Duration = Duration::from_secs(60);
 /// Closing a connection.
 pub const CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// How often a wait looks at whether to stop.
@@ -102,9 +110,10 @@ impl Address {
         })
     }
 
-    fn options(&self) -> ConnectionOptions<Auth> {
+    /// `left` is what the opening of this connection has at most.
+    fn options(&self, left: Duration) -> ConnectionOptions<Auth> {
         let auth = Auth::Plain { username: self.user.clone(), password: self.password.clone() };
-        let within = self.connection_timeout.map_or(OPEN_WAIT, |given| given.min(OPEN_WAIT));
+        let within = self.connection_timeout.map_or(left, |given| given.min(left));
         let mut options = ConnectionOptions::default().auth(auth).virtual_host(self.vhost.clone()).connection_timeout(Some(within));
         if let Some(seconds) = self.heartbeat {
             options = options.heartbeat(seconds);
@@ -118,39 +127,84 @@ impl Address {
     /// A connection, each address of the host tried in turn. Blocking: see
     /// [`bounded`].
     fn connect(&self) -> Result<Connection, String> {
-        let until = Instant::now() + OPEN_WAIT;
         let addresses = (self.host.as_str(), self.port).to_socket_addrs().map_err(|e| format!("cannot resolve {}: {e}", self.host))?;
-        let mut failed = format!("{} has no address", self.host);
-        for address in addresses {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+        let addresses: Vec<SocketAddr> = addresses.collect();
+        // with several, ended before [`bounded`] gives up, so that the error
+        // says what each one did
+        let within = if addresses.len() > 1 { OPEN_WAIT - NAMED } else { OPEN_WAIT };
+        self.connect_to(&addresses, within)
+    }
+
+    /// A connection to the first of `addresses` that gives one, `within` in
+    /// all: each has its [`share`] of what is left, for its TCP connection and
+    /// its opening.
+    fn connect_to(&self, addresses: &[SocketAddr], within: Duration) -> Result<Connection, String> {
+        let until = Instant::now() + within;
+        let one = addresses.len() == 1;
+        let mut failed = Vec::new();
+        for (at, address) in addresses.iter().enumerate() {
+            let began = Instant::now();
+            let share = share(until.saturating_duration_since(began), addresses.len() - at);
+            if share.is_zero() {
                 break;
             }
-            let socket = TcpStream::connect_timeout(&address, left)
-                .and_then(|socket| {
-                    socket.set_nonblocking(true)?;
-                    socket.set_nodelay(true)?;
-                    mio::net::TcpStream::from_stream(socket)
-                });
-            let socket = match socket {
+            let socket = match socket(address, share) {
                 Ok(socket) => socket,
+                Err(e) if one => return Err(format!("tcp connect to {address}: {e}")),
                 Err(e) => {
-                    failed = format!("tcp connect to {address}: {e}");
+                    failed.push(format!("{address}: tcp connect: {e}"));
                     continue;
                 }
             };
+            let options = self.options(share.saturating_sub(began.elapsed()).max(Duration::from_millis(1)));
             let tuning = ConnectionTuning { buffered_writes_high_water: BUFFERED, ..ConnectionTuning::default() };
             let opened = match self.tls {
                 true => {
+                    // what is wrong here is wrong whatever the address
                     let stream = tls::wrap(socket, &self.server_name, self.ca.as_deref())?;
-                    Connection::insecure_open_stream(stream, self.options(), tuning)
+                    Connection::insecure_open_stream(stream, options, tuning)
                 }
-                false => Connection::insecure_open_stream(socket, self.options(), tuning),
+                false => Connection::insecure_open_stream(socket, options, tuning),
             };
-            return opened.map_err(|e| e.to_string());
+            match opened {
+                Ok(connection) => return Ok(connection),
+                Err(e) if one => return Err(unopened(e)),
+                Err(e) => failed.push(format!("{address}: {}", unopened(e))),
+            }
         }
-        Err(failed)
+        match failed.is_empty() {
+            true => Err(format!("{} has no address", self.host)),
+            false => Err(failed.join("; ")),
+        }
     }
+}
+
+/// What an address has of the time `left` with `to_come` addresses still to
+/// try, itself included: an equal share, and [`LEAST`] at least as far as
+/// there is that much.
+fn share(left: Duration, to_come: usize) -> Duration {
+    (left / to_come.max(1) as u32).max(LEAST.min(left))
+}
+
+/// What an opening that failed says. amiquip says `InvalidCredentials` of any
+/// end of the link while it logs in.
+fn unopened(e: amiquip::Error) -> String {
+    match e {
+        amiquip::Error::InvalidCredentials => "the broker ended the connection at the login: it refuses the user or the password, or it stopped".into(),
+        e => e.to_string(),
+    }
+}
+
+/// A TCP connection to `address`, as amiquip takes it. The system probes one
+/// that is quiet for [`KEEPALIVE`], so that a cut that nobody announces is
+/// seen without heartbeats too.
+fn socket(address: &SocketAddr, within: Duration) -> io::Result<mio::net::TcpStream> {
+    let socket = TcpStream::connect_timeout(address, within)?;
+    socket.set_nonblocking(true)?;
+    socket.set_nodelay(true)?;
+    let socket = mio::net::TcpStream::from_stream(socket)?;
+    socket.set_keepalive(Some(KEEPALIVE))?;
+    Ok(socket)
 }
 
 /// Run `work` in a thread of its own, for `bound` at most: Ok(None) when
@@ -371,6 +425,39 @@ impl Broker for Link {
     fn lose(&mut self) {
         self.close(Duration::ZERO);
     }
+
+    fn there(&mut self, within: Duration, stop: &dyn Fn() -> bool) -> Result<bool, String> {
+        let (Some(mut open), Some(on)) = (self.open.take(), self.publishing.take()) else {
+            self.lose();
+            return Ok(true);
+        };
+        // Asked on a channel of its own: the one that is published on may wait,
+        // at the broker, for the queue that does not confirm, and answers
+        // nothing until then. Where one channel is all there may be
+        // (`channel_max`), that one is asked; `basic.qos` changes nothing for
+        // what it publishes. Both go into the thread that asks and are dropped
+        // there if they are not given back: their drop waits for the broker.
+        let asked = bounded(within, stop, move || {
+            let answer = match open.connection.open_channel(None) {
+                Ok(another) => another.close(),
+                Err(amiquip::Error::ExhaustedChannelIds) => on.channel.qos(0, 0, false),
+                Err(e) => Err(e),
+            };
+            // the channel first, for the drop
+            Ok((on, open, answer))
+        });
+        match asked {
+            Ok(Some((mut on, open, answer))) => {
+                if let Err(e) = answer {
+                    on.broke = Some(Broke::Lost(format!("the connection is lost: {e}")));
+                }
+                (self.open, self.publishing) = (Some(open), Some(on));
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(_) => Err(format!("no answer from the broker within {}s", within.as_secs())),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -416,5 +503,106 @@ mod tests {
         assert!(slow().unwrap_err().starts_with("no answer"));
         assert_eq!(bounded(OPEN_WAIT, &|| true, || Ok(thread::sleep(Duration::from_secs(2)))), Ok(None));
         assert_eq!(bounded(OPEN_WAIT, &|| false, || Ok(1)), Ok(Some(1)));
+    }
+
+    /// A listener on a port of its own, and what `serve` does with the first
+    /// connection it takes. The other end says when it was taken.
+    fn listener(serve: impl FnOnce(std::net::TcpStream) + Send + 'static) -> (SocketAddr, mpsc::Receiver<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (taken, took) = mpsc::channel();
+        thread::spawn(move || {
+            if let Ok((socket, _)) = listener.accept() {
+                let _ = taken.send(());
+                serve(socket);
+            }
+        });
+        (address, took)
+    }
+
+    /// Takes the connection and says nothing, until the other end leaves.
+    fn silent(mut socket: std::net::TcpStream) {
+        let _ = std::io::copy(&mut socket, &mut std::io::sink());
+    }
+
+    /// Answers the opening of an AMQP connection, and no more.
+    fn answering(mut socket: std::net::TcpStream) {
+        use std::io::{Read, Write};
+        let frame = |class: u16, method: u16, arguments: &[u8]| {
+            let mut frame = vec![1, 0, 0];
+            frame.extend((arguments.len() as u32 + 4).to_be_bytes());
+            frame.extend(class.to_be_bytes());
+            frame.extend(method.to_be_bytes());
+            frame.extend(arguments);
+            frame.push(0xce);
+            frame
+        };
+        fn next(socket: &mut std::net::TcpStream) {
+            let mut head = [0; 7];
+            socket.read_exact(&mut head).unwrap();
+            let size = u32::from_be_bytes([head[3], head[4], head[5], head[6]]);
+            socket.read_exact(&mut vec![0; size as usize + 1]).unwrap();
+        }
+        socket.read_exact(&mut [0; 8]).unwrap();
+        // start: version 0.9, no property, "PLAIN", "en_US"
+        socket.write_all(&frame(10, 10, b"\x00\x09\0\0\0\0\0\0\0\x05PLAIN\0\0\0\x05en_US")).unwrap();
+        next(&mut socket);
+        // tune: no most channels, frames of 128 KiB, no heartbeat
+        socket.write_all(&frame(10, 30, &[0, 0, 0, 2, 0, 0, 0, 0])).unwrap();
+        next(&mut socket);
+        next(&mut socket);
+        socket.write_all(&frame(10, 41, &[0])).unwrap();
+        // the close, whose answer is the end of the socket
+        next(&mut socket);
+    }
+
+    #[test]
+    fn a_silent_address_takes_its_share_and_the_next_one_is_tried() {
+        let (first, asked_first) = listener(silent);
+        let (second, asked_second) = listener(answering);
+        let opened = read("amqp://broker").unwrap().connect_to(&[first, second], 2 * LEAST);
+        assert!(opened.is_ok(), "{:?}", opened.err());
+        assert_eq!((asked_first.try_recv(), asked_second.try_recv()), (Ok(()), Ok(())));
+    }
+
+    #[test]
+    fn an_error_names_each_address_that_was_tried() {
+        let (first, _took) = listener(silent);
+        let (second, _took_too) = listener(drop);
+        let why = read("amqp://broker").unwrap().connect_to(&[first, second], 2 * LEAST).err().unwrap();
+        let named: Vec<&str> = why.split("; ").collect();
+        assert!(named.len() == 2 && named[0].starts_with(&format!("{first}: ")) && named[1].starts_with(&format!("{second}: ")), "{why}");
+        // alone, an address is not named before its error
+        let (alone, _took) = listener(drop);
+        let why = read("amqp://broker").unwrap().connect_to(&[alone], Duration::from_secs(2)).err().unwrap();
+        assert!(!why.contains(&alone.to_string()), "{why}");
+    }
+
+    #[test]
+    fn a_connected_socket_is_probed_after_a_minute_of_quiet() {
+        let (address, _took) = listener(silent);
+        assert_eq!(socket(&address, OPEN_WAIT).unwrap().keepalive().unwrap(), Some(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn a_link_that_ends_at_the_login_is_not_said_to_be_the_password_alone() {
+        use std::io::{Read, Write};
+        // its `connection.start`, then the end once the login came
+        let (address, _took) = listener(|mut socket| {
+            socket.read_exact(&mut [0; 8]).unwrap();
+            let start = b"\x01\0\0\0\0\0\x1c\0\x0a\0\x0a\x00\x09\0\0\0\0\0\0\0\x05PLAIN\0\0\0\x05en_US\xce";
+            socket.write_all(start).unwrap();
+            let _ = socket.read(&mut [0; 512]);
+        });
+        let why = read("amqp://broker").unwrap().connect_to(&[address], Duration::from_secs(2)).err().unwrap();
+        assert_eq!(why, "the broker ended the connection at the login: it refuses the user or the password, or it stopped");
+    }
+
+    #[test]
+    fn an_address_has_an_equal_share_and_three_seconds_at_least() {
+        let ms = Duration::from_millis;
+        assert_eq!(share(ms(9500), 2), ms(4750));
+        assert_eq!(share(ms(9500), 8), ms(3000));
+        assert_eq!(share(ms(500), 5), ms(500));
     }
 }

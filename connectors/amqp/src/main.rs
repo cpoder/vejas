@@ -1040,16 +1040,11 @@ fn keep_open(
                 link::close(Some(channel), connection, left_to_stop(link::CLOSE_WAIT));
             }
         };
-        let why = match ended {
-            Ok(()) => {
+        let why = match after(ended, started) {
+            Ok(Some(why)) => why,
+            over => {
                 close(open);
-                return Ok(());
-            }
-            Err(Stop::Open(e)) if !*started => return Err(e),
-            Err(Stop::Open(e)) => e,
-            Err(Stop::Lost(e)) => {
-                *started = true;
-                e
+                return over.map(drop);
             }
         };
         if began.elapsed() >= STEADY {
@@ -1061,6 +1056,24 @@ fn keep_open(
         pause = (pause * 2).min(MAX_PAUSE);
     }
     Ok(())
+}
+
+/// What follows an opening and its session: why to open again, None when the
+/// session is over, or what ends the bridge. A session that ran, however it
+/// ended, sets `started`.
+fn after(ended: Result<(), Stop>, started: &mut bool) -> Result<Option<String>, String> {
+    match ended {
+        Ok(()) => {
+            *started = true;
+            Ok(None)
+        }
+        Err(Stop::Open(e)) if !*started => Err(e),
+        Err(Stop::Open(e)) => Ok(Some(e)),
+        Err(Stop::Lost(e)) => {
+            *started = true;
+            Ok(Some(e))
+        }
+    }
 }
 
 /// The URL as the log shows it: without its password.
@@ -1090,6 +1103,16 @@ mod tests {
         for name in read {
             assert!(OWN_NUMBERS.contains(&name), "{name}");
         }
+    }
+
+    #[test]
+    fn a_source_that_ran_goes_on_trying_a_broker_that_it_cannot_reach() {
+        let mut started = false;
+        let unreachable = || Err(Stop::Open("unreachable".into()));
+        assert_eq!(after(unreachable(), &mut started), Err("unreachable".to_string()));
+        // a session that ends on a lost lease, then an opening that fails
+        assert_eq!(after(Ok(()), &mut started), Ok(None));
+        assert_eq!(after(unreachable(), &mut started), Ok(Some("unreachable".to_string())));
     }
 
     /// Models an AMQP queue's manual-ack semantics: a delivered message is the
