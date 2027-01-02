@@ -3,10 +3,10 @@
 # ADR-0042, ADR-0043), against a real RabbitMQ and without the runtime: emits
 # are emulated with `nats pub` and the headers the runtime would set on them.
 #  a) a round trip, bus → queue → bus, stores every message, though each comes
-#     back with the id of the emit it was: a source sets no id by default. What
-#     a message carries goes and comes back, but not a time before 1970, nor
-#     the headers http-in let in; and a bare relay from a source to a sink
-#     sends none of the headers the source let in;
+#     back with the id of the emit it was as its message_id: the source draws an
+#     id of its own for each. What a message carries goes and comes back, but
+#     not a time before 1970, nor the headers http-in let in; and a bare relay
+#     from a source to a sink sends none of the headers the source let in;
 #  a2) with VEJAS_AMQP_DEDUPE_MESSAGE_ID=1, two copies of one message_id are
 #     stored once and the log counts the copy dropped; two bridges with units
 #     of their own, reading copies of one message from same-named queues into
@@ -266,16 +266,17 @@ nats -s $URL pub vx.e2e.out '{"n":2}' -H "Nats-Msg-Id:VEJAS:e2e:2" > /dev/null 2
 nats -s $URL pub vx.e2e.out '{"n":3}' -H "Nats-Msg-Id:VEJAS:e2e:3" -H "Vejas-Time:-5000" > /dev/null 2>&1
 nats -s $URL pub vx.e2e.out '{"n":4}' -H "Nats-Msg-Id:VEJAS:e2e:4" -H "x-forwarded-for:10.0.0.1" -H "Vejas-Implicit:headers" > /dev/null 2>&1
 if waitfor vx.e2e.back 4; then
-  ok "the 4 messages came back, each with the id of the emit it was on the way out"
+  ok "the 4 messages came back, each with the message_id of the emit it was on the way out"
 else
   ko "vx.e2e.back holds $(stored vx.e2e.back) of 4"
 fi
 get VEJAS vx.e2e.back > "$S/back.jsonl"
-python3 - "$S/back.jsonl" <<'PY' && ok "headers and time came back, the source's own; no id, no time before 1970, no header http-in let in" || ko "back: $(cut -c1-400 "$S/back.jsonl")"
-import json, sys
+python3 - "$S/back.jsonl" <<'PY' && ok "headers and time came back, and an id that the source drew for each; no time before 1970, no header http-in let in" || ko "back: $(cut -c1-400 "$S/back.jsonl")"
+import json, re, sys
 back = {json.loads(m["body"])["n"]: m["headers"] for m in map(json.loads, open(sys.argv[1]))}
 assert sorted(back) == [1, 2, 3, 4], back
-assert not any("Nats-Msg-Id" in h for h in back.values()), back
+ids = [h.get("Nats-Msg-Id", "") for h in back.values()]
+assert len(set(ids)) == 4 and all(re.fullmatch(r"amqp:connector:vx\.e2e\.back:e2e\.loop:\d+-\d+", i) for i in ids), back
 assert back[1].get("eventType") == "order.accepted", back[1]
 assert back[1].get("Vejas-Time") == "1795774500000", back[1]
 assert back[1].get("Vejas-Implicit") == "headers", back[1]
