@@ -1734,7 +1734,7 @@ async fn heard(
 ) -> Result<(), String> {
     let waiting = async {
         for (index, subject, payload, answer) in answers.drain(..) {
-            match answer.await {
+            match answer.await.and_then(taken) {
                 Ok(ack) if ack.duplicate => answered.duplicates.push(index),
                 Ok(_) => {}
                 Err(error) => {
@@ -1774,6 +1774,22 @@ impl Said {
     fn no_stream() -> Said {
         Said { error: NO_STREAM.into(), lasting: false, of_the_bus: false }
     }
+}
+
+/// What the answer that gives a publish a place in its stream says. A stored
+/// message has a sequence of 1 at least: "duplicate" with 0 is from a server
+/// that knows the id of a message that it has not stored yet. It is read as the
+/// error 10158, which newer servers answer then.
+fn taken(ack: jetstream::publish::PublishAck) -> Result<jetstream::publish::PublishAck, jetstream::context::PublishError> {
+    use jetstream::context::{PublishError, PublishErrorKind};
+    if !(ack.duplicate && ack.sequence == 0) {
+        return Ok(ack);
+    }
+    let in_process = json!({"code": 409, "err_code": 10158, "description": "duplicate message id is in process"});
+    Err(match serde_json::from_value::<jetstream::Error>(in_process) {
+        Ok(said) => PublishError::with_source(PublishErrorKind::Other, said),
+        Err(e) => PublishError::with_source(PublishErrorKind::Other, e),
+    })
 }
 
 /// What the stream's error answer to one publish says: the reason it refused
@@ -3883,7 +3899,7 @@ impl JetStream {
                 Some(headers) => js.publish_with_headers(subject.to_string(), headers, bytes).await,
                 None => js.publish(subject.to_string(), bytes).await,
             };
-            let ack = ack?.await?;
+            let ack = taken(ack?.await?)?;
             Ok(Stored { sequence: ack.sequence, duplicate: ack.duplicate })
         }))
         .unwrap_or_else(|| Err(PublishError::new(PublishErrorKind::TimedOut)))
@@ -9243,6 +9259,39 @@ pub(crate) mod live {
             let reply = line.split_whitespace().nth(3).unwrap().to_string();
             to.write_all(format!("PUB {reply} {}\r\n{said}\r\n", said.len()).as_bytes()).unwrap();
         });
+    }
+
+    /// A message that is stored has a sequence of 1 at least: "duplicate" with
+    /// none is a message that is still being stored, for a publish alone as for
+    /// one of a batch.
+    #[test]
+    #[ignore]
+    fn a_duplicate_with_no_sequence_is_not_stored_yet() {
+        let server = Server::without_jetstream();
+        let bus = connect_own(&server.url()).unwrap();
+        let js = bus.jetstream();
+        let duplicate = |sequence: u64| json!({"stream": "VEJAS", "seq": sequence, "duplicate": true});
+        let envelope = Envelope { id: Some("1".into()), ..Envelope::default() };
+        let in_process = "duplicate message id is in process (code 409, error code 10158)";
+
+        answers_once(&server, "s.one", duplicate(0));
+        let refused = js.publish_carrying("s.one", "x", &envelope).unwrap_err();
+        assert_eq!((refused.error.as_str(), refused.lasting), (in_process, false));
+        answers_once(&server, "s.one", duplicate(7));
+        assert_eq!(js.publish_carrying("s.one", "x", &envelope), Ok(Stored { sequence: 7, duplicate: true }));
+
+        let sent = || {
+            let mut batch = bus.batch_stored("s");
+            batch.publish("s.one", "x").unwrap();
+            batch.confirm_answered().unwrap()
+        };
+        answers_once(&server, "s.one", duplicate(0));
+        let answered = sent();
+        let said: Vec<_> = answered.refused.iter().map(|r| (r.error.as_str(), r.lasting, r.of_the_bus)).collect();
+        assert_eq!((said, answered.duplicates), (vec![(in_process, false, true)], vec![]));
+        answers_once(&server, "s.one", duplicate(7));
+        let answered = sent();
+        assert_eq!((answered.refused.len(), answered.duplicates), (0, vec![0]));
     }
 
     #[test]

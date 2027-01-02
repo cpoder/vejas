@@ -353,6 +353,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `503 not ready: the bus has no leader`, once the JetStream API has given no
   good answer for 10 s. Without `$JS.API.INFO` in a NATS user's list of
   permissions, `/readyz` does not see that a machine is cut from the others.
+- **A message counts as stored once its stream has given it a sequence.** An
+  answer "duplicate" with no sequence, which a cluster can give while the first
+  copy is being stored, is read as "duplicate message id is in process"
+  (10158), and the publish is tried again.
 - **A source whose file is renamed goes on where it stopped**: the offsets and
   shares of `kafka-in`, the schedule of a timer or a poll, the lease and the
   MQTT session follow the file (ADR-0047). `GET /topology` gives each
