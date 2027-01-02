@@ -479,6 +479,7 @@ pub(in super::super) enum Way {
     /// It is closed as soon as it is open.
     Closed,
     /// It is closed when the client sends this text, which the server gets.
+    /// Nothing of its answer passes.
     After(&'static str),
     /// The same, and the server does not get it.
     Before(&'static str),
@@ -494,15 +495,18 @@ pub(in super::super) struct Proxy {
     sockets: Arc<Mutex<Vec<TcpStream>>>,
 }
 
-fn pass(mut from: TcpStream, mut to: TcpStream, way: Option<Way>) {
+/// Passes the bytes of one side to the other. `over` is of both: it is set
+/// before the last of them leave, and nothing passes back then.
+fn pass(mut from: TcpStream, mut to: TcpStream, way: Option<Way>, over: Arc<AtomicBool>) {
     std::thread::spawn(move || {
         let mut bytes = [0; 4096];
         while let Ok(n @ 1..) = from.read(&mut bytes) {
             let sends = |text: &str| bytes[..n].windows(text.len()).any(|part| part == text.as_bytes());
-            if matches!(way, Some(Way::Before(text)) if sends(text)) || to.write_all(&bytes[..n]).is_err() {
+            let last = matches!(way, Some(Way::After(text)) if sends(text));
+            if over.fetch_or(last, Ordering::SeqCst) || matches!(way, Some(Way::Before(text)) if sends(text)) {
                 break;
             }
-            if matches!(way, Some(Way::After(text)) if sends(text)) {
+            if to.write_all(&bytes[..n]).is_err() || last {
                 break;
             }
         }
@@ -536,8 +540,9 @@ impl Proxy {
                 let mut all = sockets.lock().unwrap();
                 all.push(client.try_clone().unwrap());
                 all.push(server.try_clone().unwrap());
-                pass(client.try_clone().unwrap(), server.try_clone().unwrap(), way);
-                pass(server, client, None);
+                let over = Arc::new(AtomicBool::new(false));
+                pass(client.try_clone().unwrap(), server.try_clone().unwrap(), way, over.clone());
+                pass(server, client, None, over);
             }
         });
         proxy

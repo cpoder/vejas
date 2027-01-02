@@ -43,6 +43,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   transaction. `ONCE` names a table that keeps a message from being written
   twice. While the database is down the connector holds its messages. See the
   guide "Messages into a database".
+- **A connector makes a message of each row of a PostgreSQL table** (ADR-0059).
+  `driver "sql-poll"` runs one statement that takes rows out of their table and
+  returns them (`delete … returning`, or an `update` that marks them), publishes
+  each one, and commits once the bus has them all. A row whose take is undone
+  comes again under the same id. `KEY_FIELD` and `TIME_FIELD` give the key and
+  the time of the messages. See the guide "Rows of a table into messages".
 - **A Helm chart** (ADR-0057), in `deploy/helm/vejas`. It runs instances of the
   runtime on a Kubernetes cluster, against a NATS server installed on its own:
   flows from ConfigMaps or from an image built on the published one, governed

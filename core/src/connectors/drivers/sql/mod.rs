@@ -4,11 +4,13 @@
 
 mod client;
 pub(crate) mod out;
+pub(crate) mod poll;
 mod pool;
 pub(crate) mod rpc;
 mod statement;
 #[cfg(test)]
 mod statement_tests;
+mod take;
 mod transaction;
 mod types;
 mod values;

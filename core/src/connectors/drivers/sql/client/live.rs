@@ -434,6 +434,99 @@ fn the_client_leaves_at_its_time_limit() {
     }
 }
 
+/// A transaction that stays open until its caller ends it, by a commit, by a
+/// rollback, or with its session; and what another session is told of it.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_transaction_that_stays_open_and_how_it_ended() {
+    let mut db = Db::new("opened");
+    let s = db.s.clone();
+    let name = format!("{s}_open");
+    let mut c = open(&db.at, &name);
+    let begin = |c: &mut Connection, text: &str| {
+        let text = text.replace("$s", &s);
+        let described = c.describe(&text, soon()).unwrap();
+        c.begin(30_000, &[Work { described, ..w(&text) }], soon()).unwrap().unwrap()
+    };
+    let opened = begin(&mut c, "insert into $s.t values (1, 'a') returning id");
+    assert_eq!(opened.done[0].rows, [[Some("1".to_string())]]);
+    let number = opened.number.expect("it wrote");
+    assert_eq!(db.count(), 0);
+    let wrote = format!("select n_tup_ins from pg_stat_xact_all_tables where relid = '{s}.t'::regclass");
+    assert_eq!(c.ask(&wrote, soon()).unwrap(), [Some("1".to_string())]);
+    c.commit(soon()).unwrap();
+    assert_eq!(db.c.how_ended(number, soon()).unwrap(), Ended::Done);
+    assert_eq!(db.count(), 1);
+
+    let number = begin(&mut c, "delete from $s.t returning id").number.expect("it wrote");
+    assert!(c.undo(soon()));
+    assert_eq!((db.c.how_ended(number, soon()).unwrap(), db.count()), (Ended::Undone, 1));
+
+    // its time is written as the values that it gives to rows
+    let opened = begin(&mut c, "insert into $s.t values (2, 'b') returning now(), now()::timestamp, clock_timestamp()");
+    let row: Vec<String> = opened.done[0].rows[0].iter().flatten().cloned().collect();
+    assert_eq!((&row[..2], opened.times.contains(&row[2])), (&opened.times[..], false));
+    assert!(c.undo(soon()));
+
+    // one that reads has no number, and one that locks a row has one
+    assert_eq!(begin(&mut c, "select id from $s.t").number, None);
+    assert!(c.undo(soon()));
+    assert!(begin(&mut c, "select id from $s.t for update").number.is_some());
+    c.commit(soon()).unwrap();
+
+    // a question that the server refuses leaves nothing to commit
+    begin(&mut c, "delete from $s.t returning id");
+    assert!(c.ask("select nobody", soon()).is_err());
+    let error = c.commit(soon()).unwrap_err();
+    assert!(!error.left, "{error}");
+    assert_eq!(db.count(), 1);
+
+    drop(c);
+    gone(&mut db.c, &name);
+    let mut c = open(&db.at, &name);
+    let number = begin(&mut c, "delete from $s.t returning id").number.expect("it wrote");
+    drop(c);
+    gone(&mut db.c, &name);
+    assert_eq!((db.c.how_ended(number, soon()).unwrap(), db.count()), (Ended::Undone, 1));
+    // one that the server has not reached, and what is open stays so
+    let mut c = open(&db.at, &name);
+    begin(&mut c, "insert into $s.t values (3, 'c') returning id");
+    assert_eq!(c.how_ended(number + 1_000_000_000, soon()).unwrap(), Ended::Undone);
+    // and one of when the server was made
+    assert_eq!(c.how_ended(100, soon()).unwrap(), Ended::Unknown);
+    c.commit(soon()).unwrap();
+    assert_eq!(db.count(), 2);
+}
+
+/// Whatever isolation the role has, the second statement of a transaction that
+/// stays open sees what was committed while the first one waited.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_transaction_that_stays_open_sees_what_it_waited_for() {
+    let mut db = Db::new("waited");
+    let s = db.s.clone();
+    db.c.ask(&format!("insert into {s}.t values (1, 'a') returning 1"), soon()).unwrap();
+    let (mut one, mut two) = (open(&db.at, "one"), open(&db.at, "two"));
+    two.ask("select set_config('default_transaction_isolation', 'repeatable read', false)", soon()).unwrap();
+    let begin = |c: &mut Connection, texts: [&str; 2]| {
+        let work = texts.map(|text| {
+            let text = text.replace("$s", &s);
+            Work { described: c.describe(&text, soon()).unwrap(), ..w(&text) }
+        });
+        c.begin(30_000, &work, soon()).unwrap().unwrap()
+    };
+    let waits = "select 1 from pg_advisory_xact_lock(hashtext('$s'))";
+    let first = begin(&mut one, [waits, "delete from $s.t returning id"]);
+    let ends = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        one.commit(soon()).unwrap();
+    });
+    let second = begin(&mut two, [waits, "delete from $s.t returning id"]);
+    ends.join().unwrap();
+    assert_eq!((second.done[1].rows.len(), two.how_ended(first.number.unwrap(), soon()).unwrap()), (0, Ended::Done));
+    assert!(two.undo(soon()));
+}
+
 /// A table that changes between the description of a statement and its run:
 /// what it takes, what it gives, and that it gives anything.
 #[test]
@@ -450,16 +543,18 @@ fn a_statement_that_is_not_what_was_described() {
     // (the change, whether each statement is seen to differ; the server itself
     // refuses the one that names a column which is gone)
     for (change, differs) in [
-        ("alter column v type varchar(1)", [Ok(true), Ok(true), Ok(true)]),
-        ("alter column v type bytea using v::bytea", [Ok(true), Ok(true), Ok(true)]),
-        ("add column more int", [Ok(false), Ok(false), Ok(true)]),
-        ("rename column v to w", [Ok(false), Err("42703"), Ok(true)]),
-        ("alter column v set default 'x'", [Ok(false), Ok(false), Ok(false)]),
+        ("alter table $s.u alter column v type varchar(1)", [Ok(true), Ok(true), Ok(true)]),
+        ("alter table $s.u alter column v type bytea using v::bytea", [Ok(true), Ok(true), Ok(true)]),
+        ("alter table $s.u add column more int", [Ok(false), Ok(false), Ok(true)]),
+        ("alter table $s.u rename column v to w", [Ok(false), Err("42703"), Ok(true)]),
+        ("alter table $s.u alter column v set default 'x'", [Ok(false), Ok(false), Ok(false)]),
+        // another table under the name of the first one, which is no other
+        ("drop table $s.u; create table $s.u (id int, v text)", [Ok(false), Ok(false), Ok(false)]),
     ] {
         for (text, differs) in texts.iter().zip(differs) {
             let described = db.c.describe(text, soon()).unwrap();
             let values = described.parameters.iter().map(|_| Some("a".to_string())).collect();
-            db.run(&format!("alter table $s.u {change}"));
+            change.split("; ").for_each(|sql| db.run(sql));
             let work = [Work { text: text.clone(), isolates: false, described, values, rows_max: Some(1), least: 0 }];
             let done = db.c.transaction(false, 0, &work, soon());
             let seen = done.map(|done| done.is_none()).map_err(|error| error.code.clone().unwrap_or_else(|| error.to_string()));
@@ -840,6 +935,27 @@ mod tls {
         let error = run(&mut c, false, 0, &[w("do $$ begin perform pg_sleep(1); end $$")], within(300)).unwrap_err();
         assert!(!error.left && !c.at_rest(), "{error}");
         gone(&mut db.c, "sqlc_tls_late");
+    }
+
+    /// A session that the server ends while its transaction is open commits
+    /// nothing, and that is known: its end is read before the commit leaves.
+    #[test]
+    #[ignore = "needs VEJAS_TEST_POSTGRES_TLS"]
+    fn an_end_over_tls_is_heard_before_a_commit() {
+        let mut db = Db::on(tls_server(), "tls_end");
+        for (id, ended) in [(1, false), (2, true)] {
+            let text = format!("insert into {}.t values ({id}, 'a') returning pg_backend_pid()", db.s);
+            let mut c = over_tls(&db.at, "sqlc_tls_end");
+            let described = c.describe(&text, soon()).unwrap();
+            let opened = c.begin(30_000, &[Work { described, ..w(&text) }], soon()).unwrap().unwrap();
+            let pid = opened.done[0].rows[0][0].clone().unwrap();
+            if ended {
+                assert_eq!(one(&mut db.c, &format!("select pg_terminate_backend({pid}, 5000)")), "t");
+            }
+            let said = c.commit(soon()).map_err(|error| (error.code, error.left));
+            assert_eq!(said, if ended { Err((Some("57P01".to_string()), false)) } else { Ok(()) });
+            assert_eq!(db.count(), 1);
+        }
     }
 
     #[test]

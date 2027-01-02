@@ -13,7 +13,6 @@ use super::client::{self, Done};
 use super::pool::{self, Session};
 use super::statement::Statement;
 use super::transaction::{self, database, describe_each, key, open, place, typed, Asked, Database, Given, Time, DATABASE, TIMEOUT_MS};
-use super::values;
 pub(crate) use super::transaction::refuses_the_login;
 use crate::connectors::{trust, Config};
 
@@ -119,13 +118,7 @@ pub(crate) fn callable(config: &Config, args: &Map<String, Value>) -> Result<(),
 fn documents(done: Done) -> Value {
     let Done { columns, rows, count, .. } = done;
     let count = count.unwrap_or(rows.len() as u64);
-    let rows: Vec<Value> = rows
-        .into_iter()
-        .map(|row| {
-            let fields = columns.iter().zip(row);
-            Value::Object(fields.map(|(column, value)| (column.name.clone(), values::read(column.oid, value.as_deref()))).collect())
-        })
-        .collect();
+    let rows: Vec<Value> = rows.into_iter().map(|row| transaction::document(&columns, row)).collect();
     json!({"rows": rows, "count": count})
 }
 

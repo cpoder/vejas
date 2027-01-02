@@ -29,8 +29,10 @@ flows ([the certified catalog](../connectors/catalog.md)).
 
 ## The schedule of a poll and of a timer
 
-`timer`, `http-poll`, `oauth-poll`, `exec-source` and
-[`file-poll`](../guides/files.md) take turns, one every `INTERVAL_SECS`.
+`timer`, `http-poll`, `oauth-poll`, `exec-source`,
+[`file-poll`](../guides/files.md) and
+[`sql-poll`](../guides/rows-of-a-table.md) take turns, one every
+`INTERVAL_SECS`.
 The schedule is kept on the bus, in `<stream>_OFFSETS` under
 `schedule.<place>`, so it holds over a restart, and for the instance that takes
 over in a cluster. The place is the name of the file that the unit was made for:
@@ -44,8 +46,9 @@ the schedule holds over a new name too.
   at once and a timer waits one interval, counted from that start.
 - A turn counts once it went through: a timer's event is stored, or each
   endpoint of a poll has been asked, whatever it answered, the command of
-  an `exec-source` has ended, or `file-poll` has gone through its folder or
-  failed to. A run that ends
+  an `exec-source` has ended, `file-poll` has gone through its folder or
+  failed to, or `sql-poll` has taken until nothing was left or a take failed.
+  A run that ends
   before that, a token endpoint that refuses for one, takes the turn again.
 - A clock set back puts the next turn one interval away at most.
 - When `<stream>_OFFSETS` does not answer, a start waits for it, 30 s at most,
@@ -334,8 +337,8 @@ own.
 
 ### A connector's own authority and certificate
 
-`http-poll`, `oauth-poll`, `http-rpc`, `sql-rpc`, `sql-out`, `http-out`,
-`mqtt-in`, `mqtt-out`, `kafka-in` and `kafka-out` take three settings:
+`http-poll`, `oauth-poll`, `http-rpc`, `sql-rpc`, `sql-out`, `sql-poll`,
+`http-out`, `mqtt-in`, `mqtt-out`, `kafka-in` and `kafka-out` take three settings:
 
 | Setting | What it is |
 |---|---|
@@ -355,7 +358,7 @@ CLIENT_KEY = secret("crm/client-key")
 
 A file that `CA` or `CLIENT_CERT` names is a file of the machine or the
 container that runs the runtime. The three go with `https://`, with
-`TLS = true` for MQTT, with `sql-rpc` and `sql-out` unless they say
+`TLS = true` for MQTT, with `sql-rpc`, `sql-out` and `sql-poll` unless they say
 `TLS = false`, and with `SECURITY = SSL` or `SASL_SSL` for Kafka: where nothing
 would read them, the unit does not start, and a call of the service fails.
 `oauth-poll` uses them
@@ -369,8 +372,8 @@ these settings, as they call.
 
 The HTTP drivers and services read the files again within the hour, with no
 restart, and within a minute once a certificate was refused, the system's or
-theirs. MQTT reads them at each connection, and `sql-rpc` and `sql-out` each
-time they open one. Kafka reads them when the unit starts: restart the runtime,
+theirs. MQTT reads them at each connection, and `sql-rpc`, `sql-out` and
+`sql-poll` each time they open one. Kafka reads them when the unit starts: restart the runtime,
 or change the manifest (a comment counts).
 
 **A certificate with a new key**: write the file first, then the secret. Until
@@ -447,7 +450,9 @@ its own.
 For `http-rpc`, the settings that its URL names are its own. `sql-rpc` is a
 [PostgreSQL database](../guides/databases.md): it takes the settings of its
 table and no other. The sink that writes
-[messages into a database](../guides/messages-to-a-database.md) is `sql-out`.
+[messages into a database](../guides/messages-to-a-database.md) is `sql-out`,
+and the source that makes [messages of the rows of a
+table](../guides/rows-of-a-table.md) is `sql-poll`.
 
 On its port, `http-in` answers `GET /healthz`, that it listens, and
 `GET /readyz`, whether the instance takes a request, for a load balancer in
@@ -751,6 +756,25 @@ Neither asks for a signature.
 | `ATTEMPTS` | a whole number, 1 to 1000000 | `3` | the tries in hand, the first one included, before the unit says that it holds |
 | `DELAY_MS` | a whole number, 1 to 86400000 | `1000` | the wait between two tries in hand, and before the first probe |
 | `PROBE_MAX_MS` | a whole number, 1 to 86400000 | `60000` | the longest wait between two probes (an hour at most is waited) |
+
+### `sql-poll`
+
+| Setting | Value | Unless set | What it does |
+|---|---|---|---|
+| `URL` | a text | needed | the database: postgres://host:port/database |
+| `USERNAME` | a text | needed | the role that logs in |
+| `PASSWORD` | a text |  | its password, given with secret() |
+| `TLS` | true or false | `true` | false: everything goes in clear, for a server on this machine or a private network |
+| `SQL` | a text | needed | the statement that takes rows and gives them: delete ... returning, or update ... returning of those that a mark says are to be sent |
+| `SUBJECT` | a text | needed | where each row is published |
+| `INTERVAL_SECS` | a whole number, 1 to 31536000 | `60` | the seconds between two turns; a turn takes until nothing is left |
+| `KEY_FIELD` | a text |  | a column that gives the key of the messages |
+| `TIME_FIELD` | a text |  | a column that gives their time |
+| `ROWS_MAX` | a whole number, 1 to 10000 | `1000` | the most rows that one take may give |
+| `TIMEOUT_MS` | a whole number, 1 to 86400000 | `10000` | how long a take lasts at most, with its publishing |
+| `CA` | a text |  | a PEM file of the authority that signed the system's certificate; the public ones and the machine's when unset |
+| `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
+| `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
 
 ### `file-poll`
 
