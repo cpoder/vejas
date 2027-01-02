@@ -363,6 +363,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **A watch of a shared unit's keys that gives nothing is opened again**: when
   an instance does not see its own member key for a lease's length, it says so
   and watches anew. The parts it holds stay with it.
+- **A part whose work keeps failing stays with an instance that is alone**,
+  such as a partition of `kafka-in` whose fetches fail: it is tried on there,
+  and given up once another instance is there to try it.
 - **A start in a cluster waits for the whole list of the consumers.** A
   consumer that elects its leader does not answer the list for some seconds. A
   start or a replay that decides on that consumer asks again for ten seconds,

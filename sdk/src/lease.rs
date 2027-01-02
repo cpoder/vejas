@@ -33,9 +33,11 @@
 //! leases. With `M` members alive and `P` parts, an instance takes free parts
 //! up to `ceil(P / M)`. One that holds more gives the excess up at its next
 //! renewal: its owner stops each such part, commits, then releases it. A part
-//! whose work keeps failing on an instance is given up too, and that instance
-//! marks it, `u.failing.<p>.<instance>`, for three TTLs: its cool-down, during
-//! which it does not take the part again. It then deletes the mark, and every
+//! whose work keeps failing on an instance is given up too, while another
+//! member is alive, and that instance marks it,
+//! `u.failing.<p>.<instance>`, for three TTLs: its cool-down, during which it
+//! does not take the part again. An instance that is alone keeps such a part
+//! and tries on, without a mark. It then deletes the mark, and every
 //! instance ignores a mark older than three TTLs, so that one left behind
 //! counts for nobody. Another instance may take a marked part above its share
 //! when no live member without a mark on it is below its share (ADR-0044
@@ -918,7 +920,8 @@ impl Share {
     }
 
     /// The work of `held` failed (a fetch): after three TTLs of nothing but
-    /// failures, the part is given up.
+    /// failures, the part is given up, as soon as another member is there to
+    /// try it.
     pub fn failed(&self, held: Held) {
         let mut state = self.inner.state();
         if state.holds(held) {
@@ -1072,7 +1075,7 @@ fn token(name: &str) -> String {
 enum GiveUp {
     /// More than this instance's share.
     Excess,
-    /// Its work kept failing for three TTLs.
+    /// Its work kept failing for three TTLs, and another member is there.
     Failing,
     /// The unit no longer has it.
     Gone,
@@ -1360,7 +1363,7 @@ impl Inner {
             }
             let now = Instant::now();
             lost.extend(self.overdue(now));
-            let marked = self.give_up_failing(now);
+            let mut marked = false;
             self.abandon(now);
             self.end_marks(now);
             let mut members = 1;
@@ -1384,6 +1387,11 @@ impl Inner {
                     self.state().holders = holders;
                     members = view.members(&self.token);
                     let ready = view.ready(now, self.ttl);
+                    // alone, a failing part is kept; with another member it
+                    // goes, before the shares are looked at
+                    if !(ready && members == 1) {
+                        marked = self.give_up_failing(now);
+                    }
                     if keep && ready {
                         self.give_up_excess(members, view, now);
                         if said != Some((members, parts)) {
@@ -1400,6 +1408,8 @@ impl Inner {
                     }
                     take &= ready;
                 }
+            } else {
+                marked = self.give_up_failing(now);
             }
             // each holder named from the view as this pass refreshed it, so
             // that a part another instance took within the tick is named for it
@@ -1829,7 +1839,8 @@ impl Inner {
     }
 
     /// Give up the parts that failed for three TTLs, and mark them. True if
-    /// one was: its mark goes out at once.
+    /// one was: its mark goes out at once. Not called while the view of a
+    /// share says this instance is alone.
     fn give_up_failing(&self, now: Instant) -> bool {
         let mut given = Vec::new();
         {
@@ -3099,6 +3110,93 @@ mod tests {
         assert!(a.running().is_empty(), "A did not take it back");
     }
 
+    /// P = 1 on one instance: its work fails for five TTLs, and it keeps the
+    /// part, with no mark. A second instance comes: the part is given up,
+    /// marked, and run by that one.
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_lone_instance_keeps_its_failing_part_until_another_comes() {
+        let server = Server::start();
+        let bucket = bucket(&server, 1);
+        let a = Share::join_as(&bucket, "kafka_l", "test", "A");
+        a.set_parts(1);
+        let (mut runs_a, mut runs_b) = (BTreeSet::new(), BTreeSet::new());
+        until("A takes the part", Duration::from_secs(5), || own(&a, &mut runs_a) == [0]);
+        let held = *runs_a.first().unwrap();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            a.failed(held);
+            assert!(a.running().contains(&held), "a lone instance keeps its failing part");
+            assert_eq!(holder(&bucket, "kafka_l.failing.0.A"), None, "and marks nothing");
+            thread::sleep(Duration::from_millis(100));
+        }
+        let b = Share::join_as(&bucket, "kafka_l", "test", "B");
+        b.set_parts(1);
+        until("A gives the part up for B", Duration::from_secs(5), || {
+            a.failed(held);
+            !own(&a, &mut runs_a).contains(&0)
+        });
+        until("A marks it", Duration::from_secs(1), || holder(&bucket, "kafka_l.failing.0.A").is_some());
+        until("B runs it", Duration::from_secs(5), || own(&b, &mut runs_b) == [0]);
+        assert_eq!(holder(&bucket, "kafka_l.0").as_deref(), Some("B"));
+    }
+
+    /// P = 2 on one instance: part 0 fails for four TTLs, part 1 works. When a
+    /// second instance comes, part 0 moves and part 1 does not. A's thread is
+    /// held while B joins, so that the pass that first sees B also looks at
+    /// the shares.
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn the_failing_part_of_a_lone_instance_moves_and_the_healthy_one_stays() {
+        let server = Server::start();
+        let bucket = bucket(&server, 2);
+        let a = Share::join_as(&bucket, "kafka_2", "test", "A");
+        a.set_parts(2);
+        let (mut runs_a, mut runs_b) = (BTreeSet::new(), BTreeSet::new());
+        until("A takes both", Duration::from_secs(5), || own(&a, &mut runs_a) == [0, 1]);
+        // one owner round of A's: part 0 fails, part 1 works
+        let round = |runs: &mut BTreeSet<Held>| {
+            let on = own(&a, runs);
+            for held in runs.iter() {
+                if held.part == 0 {
+                    a.failed(*held);
+                } else {
+                    a.worked(*held);
+                }
+            }
+            on
+        };
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(8) {
+            assert_eq!(round(&mut runs_a), [0, 1], "a lone instance keeps both");
+            thread::sleep(Duration::from_millis(100));
+        }
+        a.pause(true);
+        let paused = Instant::now();
+        thread::sleep(TICK * 2); // a pass under way ends
+        let b = Share::join_as(&bucket, "kafka_2", "test", "B");
+        b.set_parts(2);
+        until("B is a member", Duration::from_secs(5), || holder(&bucket, "kafka_2.member.B").is_some());
+        // until A's member key is due, its parts renewed from here
+        while paused.elapsed() < Duration::from_millis(900) {
+            for held in runs_a.iter() {
+                assert!(a.renew(*held));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        a.pause(false);
+        until("A gives part 0 up", Duration::from_secs(5), || !round(&mut runs_a).contains(&0));
+        until("B takes it", Duration::from_secs(5), || {
+            round(&mut runs_a);
+            own(&b, &mut runs_b) == [0]
+        });
+        let steady = Instant::now();
+        while steady.elapsed() < Duration::from_secs(2) {
+            assert_eq!((round(&mut runs_a), own(&b, &mut runs_b)), (vec![1], vec![0]), "part 1 stays on A");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// P = M = 2, and part 0 fails on A only (amendment A). A gives it up; B
     /// takes it above its share, since A's mark names it, and gives its own
     /// part up instead: the two swap, and nothing moves after, past A's
@@ -3194,8 +3292,9 @@ mod tests {
         }
     }
 
-    /// P = 1 on one instance: its work fails for three TTLs, and the part is
-    /// given up and marked. The instance does not take it again for three
+    /// P = 1, and a member B played by the test: its member key, and nothing
+    /// more. A's work fails for three TTLs, and the part is given up and
+    /// marked. The instance does not take it again for three
     /// TTLs, its cool-down; then it deletes the mark and takes the part again,
     /// within its share. A share dropped while it cools down deletes its mark.
     #[test]
@@ -3203,6 +3302,17 @@ mod tests {
     fn a_mark_ends_with_its_cool_down() {
         let server = Server::start();
         let bucket = bucket(&server, 1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let b = {
+            let (kv, stop) = (bucket.kv.clone(), stop.clone());
+            thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let _ = kv.put("kafka_c.member.B", b"B");
+                    thread::sleep(Duration::from_millis(200));
+                }
+            })
+        };
+        thread::sleep(Duration::from_millis(300));
         let a = Share::join_as(&bucket, "kafka_c", "test", "A");
         a.set_parts(1);
         let mut runs = BTreeSet::new();
@@ -3223,7 +3333,7 @@ mod tests {
         let given = given_up(&mut runs);
         // its thread sends the mark once the part is given up
         until("A marks it", Duration::from_secs(1), || holder(&bucket, "kafka_c.failing.0.A").is_some());
-        until("A takes it again, alone", Duration::from_secs(6), || own(&a, &mut runs) == [0]);
+        until("A takes it again", Duration::from_secs(6), || own(&a, &mut runs) == [0]);
         let back = given.elapsed();
         assert!(back >= Duration::from_millis(2850), "not before three TTLs: {back:?}");
         assert!(back <= Duration::from_millis(4800), "at its next try once they are over: {back:?}");
@@ -3233,6 +3343,8 @@ mod tests {
         until("A marks it again", Duration::from_secs(1), || holder(&bucket, "kafka_c.failing.0.A").is_some());
         drop(a);
         assert!(holder(&bucket, "kafka_c.failing.0.A").is_none(), "the mark is deleted with the share");
+        stop.store(true, Ordering::SeqCst);
+        b.join().unwrap();
     }
 
     /// A's own mark holds for its whole cool-down, above its share too. P = 2,

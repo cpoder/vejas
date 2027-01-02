@@ -502,7 +502,7 @@ impl Task {
 
     /// A fetch failed, or a request it needs (a connection to the leader, an
     /// offset): the share hears it, and gives the part up after three TTLs
-    /// of nothing else (rule 6).
+    /// of nothing else, when another instance is there (rule 6).
     fn fetch_failed(&mut self, what: &str) {
         self.health.set(true);
         self.health.failed(self.asked, what);
