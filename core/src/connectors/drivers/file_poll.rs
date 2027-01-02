@@ -21,6 +21,8 @@ use crate::connectors::drivers::key_token;
 mod parts;
 #[cfg(test)]
 mod parts_tests;
+#[cfg(test)]
+mod take_tests;
 
 use parts::{At as Stored, Split};
 use crate::connectors::folder::{
@@ -514,7 +516,9 @@ impl Settings {
     /// (`again`).
     fn put_away(&self, take: &Take, again: bool, say: &dyn Fn(String)) -> Result<(), String> {
         let Take { found: Found { file, ready }, why, read } = take;
-        if let Some(ready) = ready {
+        // the ready file of a newer file stays with it
+        let newer = again && ready.is_some() && file.seen.changed == 0 && self.newer(file, read.as_deref()).map_err(|e| format!("it cannot be put away: {e}"))?;
+        if let Some(ready) = ready.as_ref().filter(|_| !newer) {
             let ready = Aside { file: ready, what: What::Ready, read: None, again };
             let removed = self.set_aside(&ready).and_then(|aside| match aside {
                 // the one that was listed, or one that a newer one followed
@@ -543,6 +547,15 @@ impl Settings {
         put.map_err(|why| format!("{why}; it is {aside:?} until then"))
     }
 
+    /// Whether what has the name of `file` and all that was seen of it holds
+    /// another content than was `read`.
+    fn newer(&self, file: &Listed, read: Option<&str>) -> io::Result<bool> {
+        match self.folder.look(At::top(&file.name))? {
+            Some(seen) if seen.same(&file.seen) => Ok(!self.holds(&file.name, &seen, read)?),
+            _ => Ok(false),
+        }
+    }
+
     /// Take the name from a file that was listed: the name under which it
     /// stands then, and true. None: it is in the folder no more. What took its
     /// place before the rename has its name back; when that is taken again,
@@ -554,12 +567,15 @@ impl Settings {
     /// puts the file.
     fn set_aside(&self, it: &Aside) -> io::Result<Option<(OsString, bool)>> {
         let (name, file) = (At::top(&it.file.name), &it.file.seen);
+        // a server says no last change: after a stop, a file with the same
+        // name, size and second may be another one
+        let coarse = it.again && file.changed == 0;
         let there = match self.folder.look(name)? {
-            Some(seen) if seen.untouched(file) => true,
+            Some(seen) if seen.untouched(file) && !coarse => true,
             // with another last change it has other rights, or it was written
             // again in place and given its time back; after a stop, somebody
             // may have put it back
-            Some(seen) if seen.same(file) && !it.again => self.holds(name.1, &seen, it.read)?,
+            Some(seen) if seen.same(file) && (!it.again || coarse) => self.holds(name.1, &seen, it.read)?,
             _ => false,
         };
         if there {
@@ -772,6 +788,22 @@ struct Take {
     read: Option<String>,
 }
 
+/// 16 hex digits that no other instance draws.
+fn own_mark() -> String {
+    let drawn = ring::rand::generate::<[u8; 8]>(&ring::rand::SystemRandom::new());
+    format!("{:016x}", drawn.map_or_else(|_| once(), |drawn| u64::from_be_bytes(drawn.expose())))
+}
+
+/// What a write over the record came to.
+#[derive(PartialEq)]
+enum Written {
+    Done,
+    /// Another instance wrote it since it was read.
+    Another,
+    /// The unit is to stop, and the bus has not taken it.
+    Stopped,
+}
+
 /// What reading a file and publishing it came to.
 #[derive(Debug, PartialEq)]
 enum Taken {
@@ -796,7 +828,17 @@ struct Poll<'a> {
     /// The offsets, whose `key` holds the take under way, or nothing.
     kept: Option<bus::Kv>,
     key: String,
-    /// The take that the key holds is over.
+    /// The last write of the key, as this instance read or made it: 0 when
+    /// there is none.
+    revision: u64,
+    /// In each record that this instance writes, so that no other writes the
+    /// same one.
+    turn: String,
+    /// This turn wrote the record.
+    wrote: bool,
+    /// Another instance wrote it since: the rest of the turn is its.
+    replaced: bool,
+    /// The record that the key holds has no take to end.
     over: bool,
     /// The parts of the take under way that the key says are on the bus.
     parted: Option<u64>,
@@ -817,6 +859,10 @@ impl<'a> Poll<'a> {
             subject: ctx.subject(&ctx.config.need("SUBJECT")?)?,
             kept: None,
             key: format!("file.{}", key_token(&ctx.place)),
+            revision: 0,
+            turn: own_mark(),
+            wrote: false,
+            replaced: false,
             over: false,
             parted: None,
             waiting: Vec::new(),
@@ -893,29 +939,118 @@ impl<'a> Poll<'a> {
         record["ready"] = found.ready.as_ref().map(Listed::kept).into();
         record["why"] = why.into();
         record["read"] = read.into();
+        record["turn"] = self.turn.as_str().into();
         record
     }
 
-    /// Write the record of the take under way. False: the unit is to stop.
+    /// Write the record of the take under way. False: the turn is to end, as
+    /// the unit is to stop or another instance takes the files.
     fn write_record(&mut self, name: &OsStr, record: Value) -> bool {
-        let (key, record) = (self.key.clone(), record.to_string());
-        self.over = false;
+        match self.write(&record.to_string(), &format!("that {name:?} is taken")) {
+            Written::Done => {
+                self.over = false;
+                true
+            }
+            Written::Another => {
+                self.leave();
+                false
+            }
+            Written::Stopped => false,
+        }
+    }
+
+    /// Before a file is published or given its name back, write over the
+    /// record that was read: from here on, an instance that read it before
+    /// writes nothing.
+    fn claim(&mut self) -> Written {
+        let written = self.write(&json!({"turn": self.turn}).to_string(), "that a turn takes the files");
+        if written == Written::Done {
+            self.over = true;
+        }
+        written
+    }
+
+    /// Write `record` over the one that was read or written last, and over no
+    /// other, however long the bus is away. `what` says what is not written.
+    fn write(&mut self, record: &str, what: &str) -> Written {
+        let (key, expected) = (self.key.clone(), self.revision);
         let (mut pause, mut waits) = (Duration::from_millis(500), false);
-        while let Err(why) = self.store().and_then(|kept| kept.put(&key, &record)) {
+        let written = loop {
+            let why = match self.store().and_then(|kept| kept.update(&key, record, expected)) {
+                Ok(revision) => {
+                    self.revision = revision;
+                    break Written::Done;
+                }
+                Err(why) => why,
+            };
+            // what the bus holds says what became of it: a write whose answer
+            // was lost may have been made
+            if let Ok(last) = self.store().and_then(|kept| kept.last(&key)) {
+                let revision = last.as_ref().map_or(0, |last| last.revision);
+                if revision != expected {
+                    if last.and_then(|last| last.value).is_some_and(|value| value == record.as_bytes()) {
+                        self.revision = revision;
+                        break Written::Done;
+                    }
+                    break Written::Another;
+                }
+            }
             if !std::mem::replace(&mut waits, true) {
-                let why = format!("that {name:?} is taken cannot be written: {why}; it is tried again until the bus takes it");
+                let why = format!("{what} cannot be written: {why}; it is tried again until the bus takes it");
                 eprintln!("[{}] {why}", self.ctx.name);
                 self.ctx.host.trouble(&self.ctx.name, "take", Some(&why));
             }
             if !self.ctx.pause(pause) {
-                return false;
+                return Written::Stopped;
             }
             pause = (pause * 2).min(Duration::from_secs(30));
-        }
+        };
         if waits {
             self.ctx.host.trouble(&self.ctx.name, "take", None);
         }
-        true
+        self.wrote |= written == Written::Done;
+        written
+    }
+
+    /// Another instance wrote the record: nothing more is published, moved or
+    /// said to have failed in this turn.
+    fn leave(&mut self) {
+        (self.replaced, self.over) = (true, false);
+        self.log("another instance takes the files of this folder now: this one leaves the rest of its turn".into());
+    }
+
+    /// Whether what this turn has to say of a file is still its to say: a turn
+    /// that wrote the record looks whether it was written since. A bus that
+    /// does not answer leaves it said.
+    fn still_mine(&mut self) -> bool {
+        if self.replaced || !self.wrote {
+            return !self.replaced;
+        }
+        let key = self.key.clone();
+        match self.store().and_then(|kept| kept.last(&key)) {
+            Ok(last) if last.as_ref().map_or(0, |last| last.revision) != self.revision => {
+                self.leave();
+                false
+            }
+            _ => true,
+        }
+    }
+
+    /// Delete the record, whose takes are all put away.
+    fn forget(&mut self) {
+        let (key, expected) = (self.key.clone(), self.revision);
+        let Err(why) = self.store().and_then(|kept| kept.delete_answered(&key, expected).map_err(|unwritten| unwritten.error)) else {
+            // what the key holds now is this instance's own doing
+            (self.over, self.wrote) = (false, false);
+            return;
+        };
+        match self.store().and_then(|kept| kept.last(&key)) {
+            // its answer alone was lost
+            Ok(None) => (self.over, self.wrote) = (false, false),
+            Ok(Some(last)) if last.value.is_none() => (self.over, self.wrote) = (false, false),
+            Ok(Some(last)) if last.revision != expected => self.leave(),
+            _ => self.failed(format!("that every file taken is put away cannot be written: {why}")),
+        }
     }
 
     /// Put away the file of a take. An error: it is not, and no other file is
@@ -934,9 +1069,16 @@ impl<'a> Poll<'a> {
         self.parted = None;
         let key = self.key.clone();
         let cannot = |why: String| format!("which file was taken last cannot be read: {why}");
-        let kept = self.store().map_err(cannot)?.get(&key).map_err(cannot)?;
-        let Some(record) = kept.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else { return Ok(()) };
+        let last = self.store().map_err(cannot)?.last(&key).map_err(cannot)?;
+        self.revision = last.as_ref().map_or(0, |last| last.revision);
+        let Some(mut record) = last.and_then(|last| last.value).and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else { return Ok(()) };
         let Some(file) = Listed::of(&record) else { return Ok(()) };
+        // it is this instance's from here on: the one that took the file
+        // writes nothing more
+        record["turn"] = self.turn.as_str().into();
+        if !self.write_record(&file.name, record.clone()) {
+            return Ok(());
+        }
         let former = record["folder"].as_str().unwrap_or_default();
         let at = Stored::of(&record["at"]);
         if !self.settings.folder.is_at(former).map_err(|e| self.settings.unread(e).to_string())? {
@@ -963,7 +1105,7 @@ impl<'a> Poll<'a> {
     }
 
     /// Take one file. An error ends the turn; Ok(false) when the unit is to
-    /// stop.
+    /// stop, or another instance takes the files.
     fn take(&mut self, found: Found) -> Result<bool, String> {
         let name = &found.file.name;
         let mut read = None;
@@ -972,6 +1114,11 @@ impl<'a> Poll<'a> {
             Some(split) => self.publish_parts(&found, found.file.seen, split, None, &mut read),
             None => self.publish(&found.file, &mut read),
         });
+        // what follows says or does something of the file, which may be in
+        // another instance's hands by now
+        if !matches!(published, Ok(Taken::Stored | Taken::Before | Taken::Stopped)) && !self.still_mine() {
+            return Ok(false);
+        }
         let why = match published {
             Ok(Taken::Stored) => None,
             Ok(Taken::Before) => {
@@ -990,12 +1137,12 @@ impl<'a> Poll<'a> {
             // stop, from its record
             Ok(Taken::Changed) if self.parted.is_some() && self.rights_alone(name, &found.file.seen).map_err(|e| format!("{name:?}: {e}. The other files wait until it can"))? => {
                 self.finish()?;
-                return Ok(self.ctx.alive());
+                return Ok(self.ctx.alive() && !self.replaced);
             }
             // parts of it are on the bus: it is another file from here on
             Ok(Taken::Changed) if self.parted.is_some() => {
                 self.lost_in(name, "another one")?;
-                return Ok(true);
+                return Ok(!self.replaced);
             }
             Ok(Taken::Changed) => {
                 self.waiting.push((found.file.name, Why::Changes));
@@ -1045,8 +1192,11 @@ impl<'a> Poll<'a> {
 
     /// One turn. False when the unit is to stop.
     fn turn(&mut self) -> bool {
+        // what the turn before wrote, or lost, says nothing of this one
+        (self.wrote, self.replaced) = (false, false);
         let goes_on = self.take_all().unwrap_or_else(|why| {
-            if self.ctx.alive() {
+            if !self.still_mine() {
+            } else if self.ctx.alive() {
                 self.failed(why);
             } else {
                 // what a stop cut short is no failure, and is done by the next start
@@ -1056,11 +1206,7 @@ impl<'a> Poll<'a> {
         });
         // a file put back from here on is a new one
         if self.over {
-            let key = self.key.clone();
-            match self.store().and_then(|kept| kept.delete(&key)) {
-                Ok(()) => self.over = false,
-                Err(why) => self.failed(format!("that every file taken is put away cannot be written: {why}")),
-            }
+            self.forget();
         }
         self.settings.folder.rest();
         goes_on
@@ -1068,19 +1214,31 @@ impl<'a> Poll<'a> {
 
     fn take_all(&mut self) -> Result<bool, String> {
         self.settings.cannot_move().map_err(|e| e.to_string())?;
-        self.finish()?;
-        if !self.ctx.alive() {
-            return Ok(false);
-        }
         let ctx = self.ctx;
-        let Listing { mut whole, waiting, strays } = self.settings.whole_files(|settle| ctx.pause(settle))?;
+        let Listing { mut whole, waiting, strays } = loop {
+            (self.wrote, self.replaced) = (false, false);
+            self.finish()?;
+            if !ctx.alive() || self.replaced {
+                return Ok(ctx.alive());
+            }
+            let listing = self.settings.whole_files(|settle| ctx.pause(settle))?;
+            if listing.whole.is_empty() && listing.strays.is_empty() {
+                break listing;
+            }
+            match self.claim() {
+                Written::Done => break listing,
+                // what was listed may be another instance's by now
+                Written::Another => {}
+                Written::Stopped => return Ok(false),
+            }
+        };
         self.waiting = waiting;
         self.settings.give_back(&strays, &|why| self.failed(why), &|line| self.log(line)).map_err(|e| self.settings.unread(e).to_string())?;
         self.ended.retain(|name, _| whole.iter().any(|found| found.file.name == *name));
         whole.sort_by_key(|found| self.ended.get(&found.file.name).is_some_and(|turns| *turns >= ENDED_TURNS));
         for found in whole {
             if !self.ctx.alive() || !self.take(found)? {
-                return Ok(false);
+                return Ok(self.ctx.alive());
             }
         }
         // a turn that the unit's stop cut says nothing and counts nothing
@@ -1203,6 +1361,7 @@ pub(super) mod tests {
         a_take_of_another_folder_is_told_once,
         a_take_is_ended_in_its_folder_however_the_url_writes_it,
         a_file_waits_in_the_folder_while_the_bus_is_away,
+        a_file_put_back_as_it_was_seen_but_with_another_content_is_taken,
         a_rename_done_late_at_any_step_loses_no_file,
         what_a_take_did_not_read_is_not_put_away_for_it,
         a_file_that_waits_is_said_among_the_errors_of_its_unit,
@@ -2200,6 +2359,36 @@ pub(super) mod tests {
                     break;
                 }
             }
+        }
+    }
+
+    /// A server says of a file its name, its size and the second it was
+    /// written: what stands there after a stop is read before it is put away.
+    fn a_file_put_back_as_it_was_seen_but_with_another_content_is_taken(on: Kind) {
+        let server = Server::start();
+        for (nth, more) in [json!({}), json!({"READY": "{name}.ok"})].into_iter().enumerate() {
+            let folder = Temp::on(on);
+            let with_ready = !more["READY"].is_null();
+            let put = |content: &str| {
+                folder.write("a", content);
+                written_at(&folder, "a", 7);
+                if with_ready {
+                    folder.write("a.ok", "");
+                    written_at(&folder, "a.ok", 7);
+                }
+            };
+            put("1");
+            let (mut ctx, hops) = source(&server, &folder, more);
+            ctx.place = format!("connector:files-{nth}");
+            let before = server.published().len();
+            // a stop once the file is put away, its take still among the offsets
+            let mut poll = Poll::open(&ctx).unwrap();
+            assert!(poll.take_all().unwrap());
+            put("2");
+            let mut poll = Poll::open(&ctx).unwrap();
+            assert!(poll.turn());
+            assert_eq!(bodies(&server)[before..], ["1", "2"], "{nth}: {:?}", hops.errors());
+            assert!(folder.read("a").is_none() && done(&folder).len() == 2, "{:?}", folder.all());
         }
     }
 

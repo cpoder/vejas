@@ -468,8 +468,9 @@ for try in 1 2 3; do
   until_true 10 log "consuming vx.heavy"
   halt
   # the bus freezes in the middle of the runs, and stays frozen until the round
-  # under way has waited for its answers in vain, however fast the machine is
-  nats -s $URL pub vx.heavy "$(heavy 19)" --count=40 > /dev/null 2>&1
+  # under way has waited for its answers in vain, however fast the machine is.
+  # A round is ten runs, each of which goes over 4 GiB of text
+  nats -s $URL pub vx.heavy "$(heavy 19)" --count=10 > /dev/null 2>&1
   nats -s $URL sub 'vx.out.heavy' --raw > "$S/heavy.out" 2>/dev/null & SYS=$!
   VEJAS_ACK_WAIT_SECS=3 runtime "frozenflow$try" 8
   until_true 10 log "consuming vx.heavy"
@@ -478,7 +479,7 @@ for try in 1 2 3; do
   until_true 90 log "flush before ack failed"
   sleep 10
   kill -CONT $NP
-  until_true 30 all_told 40 heavy "$S/heavy.out" && ok "40 messages: each run or with its letter" || ko "40 messages: $(sort -u "$S/heavy.out" | grep -c .) run, $(letters heavy) letters"
+  until_true 30 all_told 10 heavy "$S/heavy.out" && ok "10 messages: each run or with its letter" || ko "10 messages: $(sort -u "$S/heavy.out" | grep -c .) run, $(letters heavy) letters"
   got=$(letters heavy)
   stop
   [ "$got" -gt 0 ] && break

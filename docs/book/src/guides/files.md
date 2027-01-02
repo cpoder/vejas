@@ -278,6 +278,12 @@ minutes on the stream that the runtime makes, with the default ack wait. A
 runtime is stopped in the middle of its take, sends it again too, as a new
 message.
 
+In a cluster, an instance that was held longer than its lease, frozen for one,
+may still be in its turn when another instance begins one. It leaves that turn
+as soon as it sees the other at work: it logs `another instance takes the files
+of this folder now: this one leaves the rest of its turn`. A file that it had
+just published comes at most twice, under one id.
+
 Where a second time matters, the flow remembers what it has done
 ([`seen`](../concepts/flows.md)):
 
@@ -595,6 +601,9 @@ and 4,800 written.
   bus remembers the first one, three minutes with the default ack wait. It is
   put away again, and the log says `it is not published twice`. To send it again
   sooner, give it another time, as `touch` does.
+- After a stop between the moment a file is written down and the end of its
+  take, a file with the same name, size and second is read before it is put
+  away. With another content it is a new file, and it is published.
 - A file that replaces another one, in `file-out`, does it in one step on a
   server of OpenSSH. Another server may have no such operation and refuse a name
   that is taken. The former file is removed first there, and the name is without

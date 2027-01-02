@@ -6716,6 +6716,30 @@ fn trimmed<'s>(s: &'s str, meter: &mut crate::budget::Meter) -> Result<&'s str, 
 /// release: 30 ns for `ı`, 70 ns for `Σ`, against 0.6 ns a byte of ASCII.
 const CASED: usize = 256;
 
+/// An ASCII text whose letters from `first` on, `a` or `A`, are in the other
+/// case. Eight bytes at a time: a program that is built for its size has no
+/// vector instructions for a loop over bytes, which takes four times as long.
+fn in_the_other_case(text: &str, first: u8) -> String {
+    const EACH: u64 = u64::from_ne_bytes([1; 8]);
+    let mut bytes = text.as_bytes().to_vec();
+    let (eights, rest) = bytes.as_chunks_mut::<8>();
+    for eight in eights {
+        // the high bit of a byte of ASCII is free: it says, of each sum, that
+        // the byte is `first` or more, or that it is past the last letter
+        let all = u64::from_ne_bytes(*eight);
+        let from = all + EACH * u64::from(0x80 - first);
+        let past = all + EACH * u64::from(0x80 - 26 - first);
+        let letters = from & !past & (EACH << 7);
+        *eight = (all ^ (letters >> 2)).to_ne_bytes();
+    }
+    for byte in rest {
+        if (first..first + 26).contains(byte) {
+            *byte ^= 0x20;
+        }
+    }
+    String::from_utf8(bytes).expect("ASCII in either case")
+}
+
 /// `l + r`: numbers add up, lists go end to end, and anything else is put
 /// together as text.
 fn add(l: Value, r: Value, meter: &mut crate::budget::Meter) -> Result<Value, String> {
@@ -6850,7 +6874,12 @@ fn builtin(name: &str, args: &[&Value], meter: &mut crate::budget::Meter) -> Res
                     }
                 };
                 meter.room(size)?;
-                Value::String(if name == "upper" { text.to_uppercase() } else { text.to_lowercase() })
+                Value::String(match (name, wide) {
+                    ("upper", 0) => in_the_other_case(&text, b'a'),
+                    (_, 0) => in_the_other_case(&text, b'A'),
+                    ("upper", _) => text.to_uppercase(),
+                    _ => text.to_lowercase(),
+                })
             }
         },
         "trim" => match arg(0) {
@@ -10165,6 +10194,19 @@ mod budget_tests {
             let spent = spent_on(&src, event);
             assert!(spent >= TIMES * mib * 1024, "{what}: {spent} steps");
         }
+    }
+
+    #[test]
+    fn a_text_of_ascii_changes_case_as_any_other_does() {
+        for each in (0..128u8).map(char::from) {
+            // at each place of eight bytes, and after them
+            for before in 0..17 {
+                let text = format!("{}{each}[`z{{A@", "m".repeat(before));
+                assert_eq!(in_the_other_case(&text, b'a'), text.to_uppercase(), "{text:?}");
+                assert_eq!(in_the_other_case(&text, b'A'), text.to_lowercase(), "{text:?}");
+            }
+        }
+        assert_eq!(in_the_other_case("", b'a'), "");
     }
 
     #[test]
