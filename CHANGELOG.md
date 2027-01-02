@@ -465,6 +465,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - A detect rule that takes over asks again, while it runs, for the removal of
   a former holder's consumer that got no answer.
 - A reload takes a file whose text changed, whatever its time.
+- A flow that stops, for a reload or a deploy, gives back every message that
+  the bus had sent it and that it did not run, so the next version takes them
+  at once, in their order.
 - **An `api` flow's first requests find the stream made.** In a project with
   no unit that makes it, the first request does, and those that come meanwhile
   wait for it. As long as the stream cannot be made, a request whose flow
