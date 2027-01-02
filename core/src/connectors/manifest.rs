@@ -439,7 +439,7 @@ mod tests {
             (BOTH, &[("USERNAME", "\"u\"")], "USERNAME", "USERNAME goes with sftp://"),
             (BOTH, &[SERVER, PASSWORD, HOST_KEY], "URL", "USERNAME is needed"),
             (BOTH, &[SERVER, USER, HOST_KEY], "URL", "PASSWORD or KEY is needed"),
-            (BOTH, &[SERVER, USER, PASSWORD], "URL", "HOST_KEY is needed"),
+            (BOTH, &[SERVER, USER, PASSWORD, ("HOST_KEY", "\"SHA256:abc\"")], "HOST_KEY", "HOST_KEY is the server's public key"),
             (POLL, &[("AFTER", "\"keep\"")], "AFTER", "AFTER moves a published file"),
             (POLL, &[("READY", "\"{name}.ok\""), ("SETTLE_SECS", "3")], "SETTLE_SECS", "READY says when a file is whole"),
             (POLL, &[("READY", "\"ok\"")], "READY", "READY is a file name"),
@@ -520,6 +520,18 @@ mod tests {
             }
         }
         assert!(reached.len() >= 40, "{reached:?}");
+    }
+
+    /// The file of a server whose key nobody knows yet is written, and read for
+    /// the connector test, which shows the server's keys.
+    #[test]
+    fn a_file_without_the_key_of_its_server_is_read() {
+        for driver in ["file-poll", "file-out"] {
+            let written: Lines = &[("URL", "\"sftp://files.example.com/in\""), ("USERNAME", "\"u\""), ("PASSWORD", "\"p\"")];
+            let file = manifest(driver, written, None);
+            assert_eq!(check_source(&file), Ok(()), "{file}");
+            assert_eq!(at_start(driver, &file).err(), None, "{file}");
+        }
     }
 
     fn repository() -> PathBuf {

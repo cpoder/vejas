@@ -223,11 +223,15 @@ fn user_of(config: &Config) -> Result<String, String> {
     Ok(user)
 }
 
+/// What `HOST_KEY` holds, when it is given.
+fn keys_of(config: &Config) -> Option<String> {
+    config.str("HOST_KEY").filter(|keys| !keys.trim().is_empty())
+}
+
 /// The lines of known hosts for `HOST_KEY`, which a server is not called
 /// without.
 fn known_of(config: &Config, place: &Place) -> Result<String, String> {
-    let keys = config.str("HOST_KEY").filter(|keys| !keys.trim().is_empty());
-    let keys = keys.ok_or("HOST_KEY is needed, the server's public key: the connector test without it says which keys the server shows")?;
+    let keys = keys_of(config).ok_or("HOST_KEY is needed, the server's public key: the connector test without it says which keys the server shows")?;
     known_hosts(&place.known_as(), &keys)
 }
 
@@ -267,9 +271,14 @@ pub(in crate::connectors) const RULES: &[Rule] = &[
         reads: &["URL", "PASSWORD", "KEY", "KEY_PASSWORD"],
         of: |config| server_of(config)?.map_or(Ok(()), |_| secret(config).map(drop)),
     },
+    // One that is not given is refused by the run alone: such a file is written
+    // and tested first, as its test shows the server's keys ([`compared`]).
     Rule {
         reads: &["URL", "HOST_KEY"],
-        of: |config| server_of(config)?.map_or(Ok(()), |place| known_of(config, &place).map(drop)),
+        of: |config| match server_of(config)?.zip(keys_of(config)) {
+            Some((place, keys)) => known_hosts(&place.known_as(), &keys).map(drop),
+            None => Ok(()),
+        },
     },
 ];
 
@@ -466,7 +475,7 @@ fn another_key(said: &str) -> Option<String> {
 /// compares it.
 pub(in crate::connectors) fn compared(config: &Config) -> Result<(), String> {
     let url = config.need("URL")?;
-    if !url.starts_with(SCHEME) || config.str("HOST_KEY").is_some_and(|keys| !keys.trim().is_empty()) {
+    if !url.starts_with(SCHEME) || keys_of(config).is_some() {
         return Ok(());
     }
     Err(keys_shown(&place(&url)?, &"ssh-keyscan".into())?)
