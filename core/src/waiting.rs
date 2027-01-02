@@ -233,6 +233,8 @@ enum Event {
     LetGo { unit: String, loss: Loss },
     Unseen { from: i64, to: i64, messages: u64 },
     Starved { unit: String, consumer: String, leader: String, since: i64 },
+    /// What `leader` leads beside a consumer that it starves.
+    LedToo { leader: String, consumers: Vec<String> },
     Fed { unit: String, consumer: String },
     /// `since` in seconds since 1970.
     Silent { unit: String, folder: String, since: u64 },
@@ -304,7 +306,34 @@ impl Looks {
         }
         let missing = &self.missing;
         self.nothing_to.retain(|name, _| missing.contains(name) || read.iter().any(|consumer| &consumer.name == name));
+        let led = self.led_too(&events, read);
+        events.extend(led);
         events
+    }
+
+    /// The consumers that the leaders of those found starved at this look lead
+    /// too: what starves one is its leader's copy of the stream, which all of
+    /// them read. Each is led elsewhere from here on, and a doubt about it
+    /// begins again.
+    fn led_too(&mut self, events: &[Event], read: &[Consumer]) -> Vec<Event> {
+        let leaders: std::collections::BTreeSet<&String> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Starved { leader, .. } => Some(leader),
+                _ => None,
+            })
+            .collect();
+        let mut led_too = Vec::new();
+        for leader in leaders {
+            let led = read.iter().filter(|consumer| consumer.leader.as_ref() == Some(leader));
+            let fed = led.filter(|consumer| self.unfed.get(&consumer.name).is_none_or(|unfed| !unfed.starved));
+            let consumers: Vec<String> = fed.map(|consumer| consumer.name.clone()).collect();
+            self.unfed.retain(|name, _| !consumers.contains(name));
+            if !consumers.is_empty() {
+                led_too.push(Event::LedToo { leader: leader.clone(), consumers });
+            }
+        }
+        led_too
     }
 
     /// What the next look asks of the stream for its consumers.
@@ -717,6 +746,41 @@ fn ask_another_leader(js: &bus::JetStream, stream: &str, consumer: &str, led: &s
     }
 }
 
+/// Ask for another leader of `consumers`, which `led` led at this look beside
+/// one that it starves: the line that says so, when it leads one of them still.
+fn ask_another_leader_too(js: &bus::JetStream, stream: &str, led: &str, consumers: &[String]) -> Option<String> {
+    // another instance may have asked already
+    let now = js.consumers(stream).ok()?.consumers;
+    let still = |name: &String| now.iter().any(|info| info["name"] == name.as_str() && info["cluster"]["leader"] == led);
+    let consumers: Vec<&String> = consumers.iter().filter(|name| still(name)).collect();
+    if consumers.is_empty() {
+        return None;
+    }
+    let too = |what: String| Some(format!("{led} leads other consumers of {stream} too: {what}"));
+    let (leader, current) = match js.stream_copies(stream) {
+        Ok(copies) => copies,
+        Err(why) => return too(format!("the stream's copies cannot be asked ({why})")),
+    };
+    let Some(other) = preferred(led, leader, current) else {
+        return too("no other copy of the stream is up to date".into());
+    };
+    let (mut asked, mut failed) = (Vec::new(), Vec::new());
+    for consumer in consumers {
+        match js.consumer_step_down(stream, consumer, &other) {
+            Ok(()) => asked.push(consumer.as_str()),
+            Err((answered, why)) => {
+                failed.push(format!("the request for {other} to lead {consumer} fails ({why})"));
+                // the next one would wait as long
+                if !answered {
+                    break;
+                }
+            }
+        }
+    }
+    let asked = (!asked.is_empty()).then(|| format!("{other} is asked to lead {}", asked.join(", ")));
+    too(asked.into_iter().chain(failed).collect::<Vec<_>>().join("; "))
+}
+
 /// Say an event: a line, and the event on `<root>.dlq.events`.
 fn say(js: &bus::JetStream, stream: &str, state: &bus::StreamState, event: Event) {
     let age = state.max_age.as_secs();
@@ -768,6 +832,12 @@ fn say(js: &bus::JetStream, stream: &str, state: &bus::StreamState, event: Event
             said["server"] = leader.into();
             said["since"] = iso(since).into();
             ("starved", Some(unit), since)
+        }
+        Event::LedToo { leader, consumers } => {
+            if let Some(line) = ask_another_leader_too(js, stream, &leader, &consumers) {
+                eprintln!("[vejas] {line}");
+            }
+            return;
         }
         Event::Silent { unit, folder, since } => {
             // its line was written when the folder was found silent
@@ -1539,6 +1609,55 @@ mod tests {
         assert_eq!(fed_at(&mut looks, 14, &pending, at, 340), []);
         assert_eq!(fed_at(&mut looks, 14, &idle(9, holds(10)), at, 345), [fed()], "given a message: over");
         assert_eq!(looks.units["flow:a"].since, None);
+    }
+
+    /// `idle`, for a unit and a consumer of their own, led by `leader`.
+    fn led(name: &str, leader: &str, given: u64, ahead: Ahead) -> Consumer {
+        let [mut read] = idle(given, ahead);
+        (read.unit, read.name, read.leader) = (format!("flow:{name}"), format!("flow_{name}"), Some(leader.into()));
+        read
+    }
+
+    #[test]
+    fn what_a_server_leads_beside_a_consumer_that_it_starves_is_led_elsewhere_too() {
+        let (mut looks, at) = (Looks::default(), Instant::now());
+        let at_secs = |looks: &mut Looks, last_seq: u64, read: &[Consumer], secs: u64| {
+            let state = bus::StreamState { last_seq, ..stream(1, Some(0), 0) };
+            let said = look(looks, &state, read, 1000 * S, at + Duration::from_secs(secs));
+            let too = said.into_iter().filter_map(|event| match event {
+                Event::LedToo { leader, consumers } => Some((leader, consumers)),
+                _ => None,
+            });
+            too.collect::<Vec<_>>()
+        };
+        let all = |b: u64| {
+            [
+                led("a", "m2", 8, holds(9)),
+                led("b", "m2", b, holds(b + 1)),
+                led("c", "m2", 20, Ahead::Nothing),
+                led("d", "m1", 20, Ahead::Nothing),
+            ]
+        };
+        assert_eq!(at_secs(&mut looks, 10, &all(18), 0), []);
+        assert_eq!(at_secs(&mut looks, 20, &all(18), 30), [], "one is suspect, and nothing is asked");
+        // b has a doubt of its own by now
+        let both = [("m2".to_string(), vec!["flow_b".to_string(), "flow_c".to_string()])];
+        assert_eq!(at_secs(&mut looks, 20, &all(19), 35), both);
+        assert!(!looks.unfed.contains_key("flow_b"), "it is led elsewhere from here on");
+        assert_eq!(at_secs(&mut looks, 20, &all(19), 40), [], "once for a consumer that is starved");
+        assert!(!looks.unfed["flow_b"].starved, "its doubt begins again");
+        // two at one look are one question for what is left
+        let (mut looks, both) = (Looks::default(), |given| [led("a", "m2", given, holds(9)), led("b", "m2", given, holds(9)), led("c", "m2", 20, Ahead::Nothing)]);
+        for (secs, last_seq) in [(0, 10), (30, 10)] {
+            assert_eq!(at_secs(&mut looks, last_seq, &both(8), secs), []);
+        }
+        assert_eq!(at_secs(&mut looks, 10, &both(8), 35), [("m2".to_string(), vec!["flow_c".to_string()])]);
+        // and none is asked for when it led nothing else
+        let (mut looks, alone) = (Looks::default(), [led("a", "m2", 8, holds(9)), led("d", "m1", 20, Ahead::Nothing)]);
+        for secs in [0, 30, 35] {
+            assert_eq!(at_secs(&mut looks, 10, &alone, secs), [], "{secs}");
+        }
+        assert!(looks.unfed["flow_a"].starved);
     }
 
     #[test]

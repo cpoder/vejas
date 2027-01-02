@@ -385,6 +385,9 @@ LETTERS=$(letters) || ko "the dead letters cannot be counted"
 LINE=$(cat "$S"/m?.runtime.log | grep -E 'the bus gives its consumer [^ ]+, which m2 leads, nothing' | head -1)
 [ -n "$LINE" ] && ok "a runtime said: $LINE" || ko "no runtime says that the bus gives a consumer of m2 nothing"
 grep -q 'led by m2, nothing' "$S/said" && ok "/topology said it: $(grep -m1 'led by m2' "$S/said")" || ko "/topology never said it"
+# what it led beside a consumer that it starved was led elsewhere at that look
+none_left(){ local all elsewhere; all=$(consumers names) && elsewhere=$(consumers elsewhere) && [ -n "$all" ] && [ "$all" = "$elsewhere" ]; }
+until_ok 30 none_left && ok "m2 leads no consumer of the stream any more" || ko "m2 still leads some: all $(consumers names | xargs), elsewhere $(consumers elsewhere | xargs)"
 quiet(){ [ ! -s "$S/now" ]; }
 until_ok 90 quiet && ok "and says it no more" || ko "/topology says still: $(head -3 "$S/now")"
 
