@@ -1211,8 +1211,11 @@ impl<'a> Poll<'a> {
 
     /// One turn. False when the unit is to stop.
     fn turn(&mut self) -> bool {
-        // what the turn before wrote, or lost, says nothing of this one
-        (self.wrote, self.replaced) = (false, false);
+        // what the turn before wrote, lost, listed or had to remove says
+        // nothing of this one: a take that it left is put away again, and the
+        // record removed then
+        (self.wrote, self.replaced, self.over) = (false, false, false);
+        self.waiting.clear();
         let goes_on = self.take_all().unwrap_or_else(|why| {
             if !self.still_mine() {
             } else if self.ctx.alive() {
@@ -2904,6 +2907,41 @@ pub(super) mod tests {
         let absent: Vec<&str> = waiting.iter().filter(|(_, why)| matches!(why, Why::Absent(_))).map(|(name, _)| name.to_str().unwrap()).collect();
         assert_eq!(absent, ["a.csv", "b.csv", "c.csv", "d.csv", "e.csv"]);
         assert_eq!(looks.load(Ordering::SeqCst), 0);
+    }
+
+    /// What waits is what this turn listed: a turn that cannot list the folder
+    /// names none.
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_turn_that_does_not_list_the_folder_has_no_file_that_waits() {
+        let (server, folder) = (Server::start(), Temp::new());
+        folder.write("a", "a");
+        let (ctx, hops) = source(&server, &folder, json!({"READY": "{name}.ok"}));
+        let mut poll = Poll::open(&ctx).unwrap();
+        assert!(poll.turn());
+        assert_eq!(poll.waiting, [("a".into(), Why::NoReady)]);
+        let away = folder.0.with_extension("away");
+        std::fs::rename(&folder.0, &away).unwrap();
+        assert!(poll.turn());
+        std::fs::rename(&away, &folder.0).unwrap();
+        assert_eq!(poll.waiting, [], "{:?}", hops.errors());
+    }
+
+    /// A turn removes a record that it has put away itself, and no other: one
+    /// whose removal failed is not owed by the turns that follow.
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_turn_leaves_the_claim_of_another_instance() {
+        let (server, folder) = (Server::start(), Temp::new());
+        let (ctx, hops) = source(&server, &folder, json!({}));
+        let [mut first, mut next] = [(); 2].map(|()| Poll::open(&ctx).unwrap());
+        // a record that `first` could not remove, as after a bus that failed
+        assert!(first.claim() == Written::Done);
+        next.finish().unwrap();
+        assert!(next.claim() == Written::Done);
+        let claim = record(&mut next);
+        assert!(first.turn());
+        assert_eq!(record(&mut next), claim, "{:?}", hops.errors());
     }
 
     // The partner that sends no file after its ready file, and the file whose
