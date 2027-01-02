@@ -304,8 +304,11 @@ The connector test describes the statement and does not run it.
   as `clock_timestamp()`.
 - Two equal rows are two messages.
 - An `update` with no `where` that leaves out what it marked ends its turn where
-  a row of the first take comes again, and the log says so: its rows leave once
-  an interval, and a table that is larger than a take leaves whole at each turn.
+  a row of the first take comes again, and the log says so: the next turn is
+  after the interval. A table that is larger than a take leaves whole, once a
+  round, where the statement takes the oldest mark first
+  (`order by sent_at nulls first`). Without that order PostgreSQL gives the rows
+  as they lie, and the first ones may not come back: so put that order.
 - So give each row of an `update` something of its own among its columns, as
   its key: a row that is equal to one of the first take of its turn ends the
   turn like a row that comes again.

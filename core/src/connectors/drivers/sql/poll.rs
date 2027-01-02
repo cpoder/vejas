@@ -564,7 +564,7 @@ impl<'a> Poll<'a> {
             }
         }
         if !std::mem::replace(&mut self.again, true) {
-            self.say("SQL gives rows of this turn again: the turn ends here. An `update` has a `where` that leaves out what it has marked");
+            self.say("SQL gives rows of this turn again: the turn ends here. An `update` leaves out what it has marked by its `where`, and gives a column that tells its rows apart, as their key");
         }
         Ok(true)
     }
