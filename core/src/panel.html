@@ -2956,7 +2956,7 @@ function traceHtml(view, ring) {
       const failed = st.failed === true ? ' <span class="bad">failed here</span>' : '';
       const caught = st.caught === true ? ' <span class="tag">failed here, the catch ran</span>' : '';
       const ind = st.service ? 'in' : '';
-      const kept = st.kept && typeof st.kept.age_ms === 'number' ? ` <span class="tag">${keptStep(st.kept.age_ms)}</span>` : '';
+      const kept = st.kept && typeof st.kept.age_ms === 'number' ? `, ${keptStep(st.kept.age_ms)}` : '';
       if (st.version) return `<div class="did ${ind}">into ${esc(st.service)} <span title="version ${esc(st.version)}">${esc(String(st.version).slice(0, 8))}</span>${kept}</div>`;
       const did = st.emit != null ? ` <span class="did">sent to ${esc(st.emit)}</span>` : st.respond != null ? ` <span class="did">answered ${esc(String(st.respond))}</span>` : '';
       return `<div class="${ind}${failed ? ' fail' : ''}"><span class="n">${esc(String(st.line))}</span>${esc(st.code || '')}${did}${failed}${caught}</div>`;
