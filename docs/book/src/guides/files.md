@@ -220,7 +220,8 @@ same `SUBJECT` and the same `BODY`.
 
 A file is written under a name that begins with `.vejas-`, then renamed. A
 reader of the folder sees the whole file or none. Have it leave out the names
-that begin with a dot.
+that begin with a dot. What a stop leaves under such a name is removed as later
+files are written, once it is ten minutes old.
 
 ### A name that is there
 
@@ -279,7 +280,10 @@ can then get it twice.
 - `file-out` has to write in its folder and to enter it, and does without
   listing it, as in a drop box with the rights `0733`. The connector test then
   says what that costs: `the folder can be written · it cannot be listed: after a
-  power cut, the name of a file just written can be missing`.
+  power cut, the name of a file just written can be missing`. What a stop leaves
+  there, `.vejas-….part`, stays.
+- The names that begin with `.vejas-` are the runtime's own, for a file that is
+  being written or put away. Leave them: it goes on with them after a stop.
 - `done` and `failed` are folders on the same file system as the one that is
   read. A link in their place is not followed.
 - In a container, mount the folder as a volume and give it to the user of the
@@ -398,17 +402,26 @@ connector says `No user exists for uid 12345`: add the line.
 `file-poll` opens a session at each turn and closes it at the end. `file-out`
 keeps one while messages come, and closes it after a minute without any. A
 session that is lost in the middle of a turn ends it, and the next turn goes on
-from there. `file-out` [holds its
+from there. A file on which three turns have ended lets the others go first,
+and the log says so. `file-out` [holds its
 messages](../concepts/composition.md#while-a-system-is-down-the-hold) until it
 can log in again. A session that is lost in the middle of a write is an error
 of that message, which is tried again. When its last try is lost so and the
 message after it passes, it is a [dead letter](dlq-replay.md), and nothing is
 wrong with it: replay it.
 
+A server that was slow or hung can do a thing long after the session that asked
+for it was lost. No file is harmed by that. One that was set aside so has its
+name back at the next turn, and the log says it:
+
+```text
+"orders-17.csv" was set aside and left there, as when a server does late what a lost session asked: it has its name back
+```
+
 A login that the server refuses is tried again too. Once its password or its key
 is another one in the [secret store](../concepts/secrets.md), the connector
-starts again with that one. Some servers lock a user after a few refusals:
-remove the connector until you have the right secret.
+starts again with that one. Some servers lock a user after a few refusals, and
+each try is one: remove the connector until you have the right secret.
 
 What is said then is what `ssh` or the server says:
 
@@ -446,8 +459,16 @@ and 4,800 written.
   put away again, and the log says `it is not published twice`. To send it again
   sooner, give it another time, as `touch` does.
 - A file that replaces another one, in `file-out`, does it in one step on a
-  server of OpenSSH. Another server may have no such operation: the name is then
-  without a file for a moment.
+  server of OpenSSH. Another server may have no such operation and refuse a name
+  that is taken. The former file is removed first there, and the name is without
+  a file for a moment. Where the session is lost just then, and the server
+  removes the file late, the new one can go with it: on such a server, give each
+  file a name of its own.
+- A server has one answer for a disk that is full and for most of what else can
+  be. `file-out` then asks how much room there is, which a server of OpenSSH
+  says, and holds its messages while there is too little. Where the server does
+  not say it, a file that is too large for the room is a dead letter once a
+  smaller one passes.
 - The folders `done` and `failed` are on the same disk of the server as the one
   that is read. Where they are not, the first file is published, cannot be moved
   and is said, and nothing else is taken.
