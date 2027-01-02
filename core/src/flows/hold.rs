@@ -134,7 +134,7 @@ impl Again for Holding<'_> {
 
 /// A held message has a hop of its own from the start of its hold (ADR-0040),
 /// failed and marked `vejas.hold`: in the events ring and in the record.
-fn held_hop(flow: &Unit, msg: &bus::Message, hop: &trace::Hop, why: String, preview: String, event: Option<Processed>) {
+pub(super) fn held_hop(flow: &Unit, msg: &bus::Message, hop: &trace::Hop, why: String, preview: String, event: Option<Processed>) {
     let name = &flow.handle.spec.name;
     record_trace(name, &msg.subject, false, Some(why.clone()), vec![], preview, event, Some(hop), msg.delivery());
     if metrics::observing() {
@@ -144,7 +144,7 @@ fn held_hop(flow: &Unit, msg: &bus::Message, hop: &trace::Hop, why: String, prev
 }
 
 /// The message a unit holds on, as its state and its events name it.
-fn held_on(msg: &bus::Message, carried: &trace::Context) -> On {
+pub(super) fn held_on(msg: &bus::Message, carried: &trace::Context) -> On {
     On { subject: msg.subject.clone(), stream_seq: msg.delivery().map(|d| d.stream_seq), trace: carried.clone() }
 }
 

@@ -3,10 +3,12 @@
 use super::*;
 
 pub(crate) mod hold;
+mod room;
 mod runs;
 mod settle;
 mod waiting;
 pub(crate) use hold::*;
+pub(crate) use room::*;
 pub(crate) use runs::*;
 pub(crate) use settle::*;
 pub(crate) use waiting::*;
@@ -312,7 +314,9 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     if !connectors::subject_matches(&source, &msg.subject) {
                         let _ = msg.nak_after(Duration::from_secs(1));
                         guard.put_down();
-                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping, &mut owed);
+                        if let After::Stopped = settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping, &mut owed, Behind { holder: &holder, hand: None, round: &mut *fetch, ahead: &mut next }) {
+                            break 'rounds;
+                        }
                         give_back_the_rest(fetch, next.take(), Some(Duration::from_secs(1)));
                         return Err(format!(
                             "received {}, which this flow does not read ({source}): {durable} was given other \
@@ -327,7 +331,9 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     }
                     if !alive() {
                         guard.put_down();
-                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping, &mut owed);
+                        if let After::Stopped = settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping, &mut owed, Behind { holder: &holder, hand: Some(&msg), round: &mut *fetch, ahead: &mut next }) {
+                            break 'rounds;
+                        }
                         owed.give_back();
                         give_back_at_a_stop(Some(&msg), fetch, next.take());
                         break 'rounds;
@@ -339,7 +345,11 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     }
                     if owed.full(ran.len()) {
                         guard.put_down();
-                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping, &mut owed);
+                        match settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping, &mut owed, Behind { holder: &holder, hand: Some(&msg), round: &mut *fetch, ahead: &mut next }) {
+                            After::Stopped => break 'rounds,
+                            After::Lost => continue,
+                            After::Settled | After::Waited => {}
+                        }
                         if owed.full(0) {
                             let _ = msg.nak();
                             give_back_the_rest(fetch, next.take(), None);
@@ -356,7 +366,11 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         // run that passes there starts the count again, and
                         // the message is a dead letter as any other.
                         guard.put_down();
-                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping, &mut owed);
+                        match settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping, &mut owed, Behind { holder: &holder, hand: Some(&msg), round: &mut *fetch, ahead: &mut next }) {
+                            After::Stopped => break 'rounds,
+                            After::Lost => continue,
+                            After::Settled | After::Waited => {}
+                        }
                         guard.take(mark, Some(msg.keeper()));
                     }
                     if panics >= MessageGuard::LIMIT && guard.trips() {
@@ -402,7 +416,11 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     let alone = panics > 0 || delivered > 1;
                     if alone {
                         guard.put_down();
-                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping, &mut owed);
+                        match settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping, &mut owed, Behind { holder: &holder, hand: Some(&msg), round: &mut *fetch, ahead: &mut next }) {
+                            After::Stopped => break 'rounds,
+                            After::Lost => continue,
+                            After::Settled | After::Waited => {}
+                        }
                         guard.take(mark, Some(msg.keeper()));
                     }
                     // The hop continues the trace the message carries, or starts
@@ -529,9 +547,10 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         // before the call. A round of one has neither.
                         one_by_one = true;
                         give_back_the_rest(fetch, next.take(), after);
-                        // the round's runs, not this message's
+                        // the round's runs, not this message's; the hold
+                        // below sees a stop, and keeps this message
                         guard.put_down();
-                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping, &mut owed);
+                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping, &mut owed, Behind { holder: &holder, hand: None, round: &mut *fetch, ahead: &mut next });
                         held = batch.held();
                         let Some(hand) = keeping.hand() else { unreachable!("a held message is kept") };
                         let mut holding = Holding {
@@ -607,6 +626,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                 alone,
                                 runs,
                                 msg,
+                                released: false,
                             });
                             keeping.ran();
                             // settled with its round: until then, what
@@ -710,8 +730,11 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     // run is settled under its own slot (`settle`).
                     if alone {
                         guard.put_down();
-                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping, &mut owed);
-                        guard.passed(mark);
+                        match settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping, &mut owed, Behind { holder: &holder, hand: None, round: &mut *fetch, ahead: &mut next }) {
+                            After::Stopped => break 'rounds,
+                            After::Lost => continue,
+                            After::Settled | After::Waited => guard.passed(mark),
+                        }
                     }
                 }
                 // Publish-before-ack for the batch: the stream's answers confirm
@@ -723,21 +746,10 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 guard.put_down();
                 metrics::observe_fetch(&handle.spec.name, fetched);
                 let processed_at = Instant::now();
-                let confirmed = batch.confirm_answered();
-                if let Err(e) = &confirmed {
-                    eprintln!("[vejas] {}: flush before ack failed: {e} (batch redelivers)", handle.spec.name);
+                let after = settle_ran(&nc, &mut batch, ran, &mut settled, &unit, &mut guard, &mut keeping, &mut owed, Behind { holder: &holder, hand: None, round: &mut *fetch, ahead: &mut next });
+                if let After::Stopped = after {
+                    break;
                 }
-                #[cfg(feature = "test-faults")]
-                faults::confirm(ran.iter().map(|r| &r.msg.data[..]));
-                let acked = settle(ran, &confirmed, &unit, &mut guard, &mut owed);
-                // done, whether or not the acks get through
-                for msg in &acked {
-                    settled.add(msg);
-                }
-                if let Err(e) = nc.ack_all(&acked) {
-                    eprintln!("[vejas] {}: ack: {e} (redelivers)", handle.spec.name);
-                }
-                keeping.settled();
                 if !one_by_one && engine.made_a_call() {
                     one_by_one = true;
                 }
@@ -752,6 +764,10 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         sub.round_of(if one_by_one { 1 } else { owed.room() })?
                     }
                 };
+                // what it waited for the bus is no time of its own
+                if !matches!(after, After::Settled) {
+                    continue;
+                }
                 let first = first_at.unwrap_or(processed_at);
                 metrics::observe_round(
                     &handle.spec.name,
@@ -1119,6 +1135,9 @@ pub(crate) struct Ran {
     alone: bool,
     /// Which run of its message it is (`Runs`).
     runs: i64,
+    /// A person released its message while its emits waited for the bus: it is
+    /// a dead letter now (ADR-0040, point 5).
+    released: bool,
 }
 
 /// Run a flow over one event, holding its emits in `batch` for the round's
@@ -1148,19 +1167,12 @@ pub(crate) fn run_into(
             let bytes = serde_json::to_vec(payload).unwrap_or_default();
             let own = options.next_if(|(i, _)| *i == n).map(|(_, o)| o);
             // held; sent and confirmed once per batch
-            let held = match (own, &emitting.ids) {
-                (None, None) => batch.publish_traced(subj, bytes, carried),
-                (own, ids) => {
-                    let mut envelope = own.cloned().unwrap_or_default();
-                    if let Some(ids) = ids {
-                        let hash = emit_hash(subj, &bytes, own, None);
-                        hashes.push(hash);
-                        envelope.id = Some(record::emit_id(ids, n, emitting.unit, hash));
-                    }
-                    batch.publish_with(subj, bytes, carried, &envelope)
-                }
-            };
-            held.map_err(|e| {
+            let id = emitting.ids.as_ref().map(|ids| {
+                let hash = emit_hash(subj, &bytes, own, None);
+                hashes.push(hash);
+                record::emit_id(ids, n, emitting.unit, hash)
+            });
+            publish_emit(batch, subj, bytes, carried, own, id).map_err(|e| {
                 emitting.too_large.set(bus::over_the_limit(&e));
                 format!("publish {subj}: {e}")
             })?;
@@ -1171,6 +1183,26 @@ pub(crate) fn run_into(
         batch.rollback(held);
     }
     outcome
+}
+
+/// Hold one emit of a flow in the batch, in its trace: with its options, if it
+/// set some, and under its id, if emits have ids (ADR-0042, ADR-0043).
+pub(crate) fn publish_emit(
+    batch: &mut bus::Batch,
+    subject: &str,
+    payload: impl Into<bytes::Bytes>,
+    carried: &trace::Context,
+    own: Option<&vejas_connector::Envelope>,
+    id: Option<String>,
+) -> Result<(), String> {
+    if own.is_none() && id.is_none() {
+        return batch.publish_traced(subject, payload, carried);
+    }
+    let mut envelope = own.cloned().unwrap_or_default();
+    if id.is_some() {
+        envelope.id = id;
+    }
+    batch.publish_with(subject, payload, carried, &envelope)
 }
 
 /// What a run of a bus flow is given beside its event, and what names its

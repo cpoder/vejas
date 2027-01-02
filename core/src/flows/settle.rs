@@ -5,11 +5,11 @@ use super::*;
 /// Settle the runs of a batch once it has been confirmed, and give back the
 /// messages to ack: the runs that succeeded and the dead letters. A run whose
 /// emits the stream stored succeeded, and is recorded so. A run with an emit
-/// the stream refused failed as a run that errs does: its message comes back
-/// after ack_wait, and is a dead letter once its deliveries are spent
-/// (ADR-0015), or at once when no delivery could change the refusal (a
-/// message over the stream's size limit); one whose letter the queue refuses
-/// is kept ([`Waiting`]). Its other emits may be stored
+/// the stream refused for what it is ([`set_aside`]) failed as a run that errs
+/// does: its message comes back after ack_wait, and is a dead letter once its
+/// deliveries are spent (ADR-0015), or at once when no delivery could change
+/// the refusal (a message over the stream's size limit), or when a person
+/// released it; one whose letter the queue refuses is kept ([`Waiting`]). Its other emits may be stored
 /// already, and are sent again with it (at least once). A batch that is not
 /// confirmed acks none of its runs, and each redelivers.
 pub(crate) fn settle(
@@ -34,10 +34,12 @@ pub(crate) fn settle(
         let failed = match confirmed {
             Err(e) if never => Some((format!("its emits were never confirmed: {e}"), false)),
             Err(e) => Some((format!("flush before ack failed: {e} (redelivers)"), false)),
+            // one refused for the state of the bus says the least of the run
             Ok(answered) => answered
                 .refused
                 .iter()
-                .find(|r| run.emits.contains(&r.index))
+                .filter(|r| run.emits.contains(&r.index))
+                .min_by_key(|r| r.of_the_bus)
                 .map(|r| (format!("publish {}: {}", r.subject, r.error), r.lasting)),
         };
         let Some((error, lasting)) = failed else {
@@ -115,7 +117,7 @@ pub(crate) fn settle(
         let mut refused = None;
         if confirmed.is_ok() || never {
             eprintln!("[vejas] {name}: {error}");
-            if lasting || run.runs >= MAX_DELIVERIES {
+            if lasting || run.released || run.runs >= MAX_DELIVERIES {
                 let carried = run.hop.context();
                 match dead_letter(unit, owed, msg, run.mark, run.runs, &error, &carried) {
                     Ok(()) => {
@@ -161,23 +163,28 @@ pub(crate) fn settle(
 /// Settle the runs of a round so far, before its end (ADR-0002): the
 /// stream's answers confirm their emits, then each run is settled, and the
 /// messages of those settled are acked. A batch the bus does not confirm
-/// acks none, and they redeliver.
+/// acks none, and they redeliver. Runs whose emits the bus has no room for
+/// now wait for it, once the others are settled ([`wait`]): what the flow has
+/// in hand behind them is `behind`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn settle_ran(
     nc: &bus::Bus,
     batch: &mut bus::Batch,
-    ran: Vec<Ran>,
+    mut ran: Vec<Ran>,
     settled: &mut Settled,
     unit: &Unit,
     guard: &mut MessageGuard,
     keeping: &mut Keeping,
     owed: &mut Waiting,
-) {
-    let confirmed = batch.confirm_answered();
+    behind: Behind,
+) -> After {
+    let mut confirmed = batch.confirm_answered();
     if let Err(e) = &confirmed {
         eprintln!("[vejas] {}: flush before ack failed: {e} (batch redelivers)", unit.handle.spec.name);
     }
     #[cfg(feature = "test-faults")]
     faults::confirm(ran.iter().map(|r| &r.msg.data[..]));
+    let unstored = set_aside(&mut ran, &mut confirmed);
     // a message that may have a mark runs alone
     let alone = ran.iter().any(|run| run.alone);
     let acked = settle(ran, &confirmed, unit, guard, owed);
@@ -190,7 +197,13 @@ pub(crate) fn settle_ran(
     if alone {
         unit.runs.acked(&acked);
     }
+    let after = match unstored.is_empty() {
+        true => After::Settled,
+        false => wait(nc, batch, unstored, settled, unit, guard, owed, behind),
+    };
+    // settled, or given back, or the bus's to give again: kept no more
     keeping.settled();
+    after
 }
 
 /// A message a flow panicked on twice, each time in an attempt of its own
