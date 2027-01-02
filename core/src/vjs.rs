@@ -56,6 +56,8 @@ mod acting_tests;
 #[cfg(test)]
 mod dated_tests;
 #[cfg(test)]
+mod kept_tests;
+#[cfg(test)]
 mod received_tests;
 #[cfg(test)]
 mod patterns_tests;
@@ -3750,6 +3752,9 @@ pub struct Engine {
     open_args: Vec<String>,
     /// Whether a run of this engine has called a system.
     called: bool,
+    /// The age of the answer that the invoke in hand was given without a call,
+    /// for its span.
+    kept_ms: Option<u64>,
     /// The delivery of the message the run takes, when a later one may
     /// follow: a message on the bus. None for a request, which has none.
     delivery: Option<i64>,
@@ -4227,6 +4232,10 @@ pub struct InvokeSpan {
     pub start_nanos: u128,
     pub end_nanos: u128,
     pub error: Option<String>,
+    /// The age of the answer that the service gave without a call, from what it
+    /// keeps (`CACHE_SECS`); None when it made one.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub kept_ms: Option<u64>,
 }
 
 impl Engine {
@@ -4289,6 +4298,7 @@ impl Engine {
             unrecorded: None,
             open_args: Vec::new(),
             called: false,
+            kept_ms: None,
             delivery: None,
             received: None,
             asked_received: false,
@@ -4373,7 +4383,7 @@ impl Engine {
     fn answer(
         &mut self,
         name: &str,
-        resolved: &str,
+        resolved: &Arc<str>,
         declared: &Declared,
         args: &Map<String, Value>,
         hop: Option<&crate::trace::Hop>,
@@ -4413,23 +4423,41 @@ impl Engine {
             }
             self.calls = Calls::Reads { left: self.one_call_less(left, name)? };
         }
-        let answer = self.reach(name, declared, args, hop, false);
+        let answer = self.reach(name, resolved, declared, args, hop, false);
         self.taken(answer)
     }
-    /// The call, made: the one that acts by `answer::act`.
+    /// The call, made: the one that acts by `answer::act`. A run that is made,
+    /// and that of a tool that only reads, take the answer that a declaration
+    /// keeps instead of a call (`kept`); a preview and an approved action ask
+    /// the system, and neither read nor keep.
     fn reach(
         &mut self,
         name: &str,
+        resolved: &Arc<str>,
         declared: &Declared,
         args: &Map<String, Value>,
         hop: Option<&crate::trace::Hop>,
         acts: bool,
     ) -> Result<Map<String, Value>, crate::connectors::answer::Failure> {
         use crate::connectors::answer::{act, call};
-        self.called = true;
         let trace = hop.map(|hop| hop.context()).or_else(|| self.carried.clone());
         let made = if acts { act } else { call };
-        made(name, &declared.driver, &declared.config, args, trace.as_ref())
+        let made = || made(name, &declared.driver, &declared.config, args, trace.as_ref());
+        let read = !acts && matches!(self.calls, Calls::Made | Calls::Reads { .. });
+        let Some(keeps) = declared.keeps.filter(|_| read) else {
+            self.called = true;
+            return made();
+        };
+        let mut called = false;
+        let given = crate::connectors::kept::table().answer(resolved, name, &declared.driver, &declared.config, keeps, args, || {
+            called = true;
+            made()
+        });
+        // a failure was waited for as a call is, whoever made it
+        self.called |= called || given.is_err();
+        let given = given?;
+        self.kept_ms = given.kept.map(|age| u64::try_from(age.as_millis()).unwrap_or(u64::MAX));
+        Ok(Arc::unwrap_or_clone(given.answer))
     }
     /// What a call gave, its failure kept for what takes the run's error.
     fn taken(
@@ -5611,6 +5639,7 @@ fn run_service(name: &str, args: Map<String, Value>, engine: &mut Engine, caller
             .and_then(|()| exec_block(&service.stmts, &mut ctx, engine))
         }
     };
+    let kept_ms = engine.kept_ms.take();
     engine.caller_pkg = saved_pkg;
     if let Some(saved) = saved_service {
         engine.in_service = saved;
@@ -5629,6 +5658,7 @@ fn run_service(name: &str, args: Map<String, Value>, engine: &mut Engine, caller
             start_nanos,
             end_nanos: crate::metrics::now_nanos(),
             error: result.as_ref().err().filter(|_| !stopped).cloned(),
+            kept_ms,
         });
     }
     if result.is_err() && engine.stopped() {
