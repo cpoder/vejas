@@ -929,6 +929,7 @@ struct Parsed {
     stamp: Stamp,
     key: String,
     held: Option<Arc<Held>>,
+    table: Arc<crate::configured::Table>,
     running: Arc<Running>,
 }
 
@@ -941,10 +942,13 @@ pub fn running(root: &Path, path: &Path) -> Result<Arc<Running>, String> {
     static PARSED: OnceLock<Mutex<HashMap<PathBuf, Parsed>>> = OnceLock::new();
     let lock = || PARSED.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let stamp = stamp(path)?;
+    // and again when the values of the environment were read again
+    let table = crate::configured::current();
     let (key, held) = match lock().get(path) {
         Some(parsed) => {
             let held = held_of(&parsed.key)?;
-            if parsed.stamp == stamp && held.as_ref().map(Arc::as_ptr) == parsed.held.as_ref().map(Arc::as_ptr) {
+            let same = held.as_ref().map(Arc::as_ptr) == parsed.held.as_ref().map(Arc::as_ptr);
+            if parsed.stamp == stamp && same && Arc::ptr_eq(&parsed.table, &table) {
                 return Ok(parsed.running.clone());
             }
             (parsed.key.clone(), held)
@@ -958,7 +962,7 @@ pub fn running(root: &Path, path: &Path) -> Result<Arc<Running>, String> {
     let baseline = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let running = Running::of(over(held.as_deref(), &file, baseline));
     if settled(&stamp) {
-        lock().insert(path.to_path_buf(), Parsed { stamp, key, held, running: running.clone() });
+        lock().insert(path.to_path_buf(), Parsed { stamp, key, held, table, running: running.clone() });
     }
     Ok(running)
 }

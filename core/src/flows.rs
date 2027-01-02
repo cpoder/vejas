@@ -86,6 +86,8 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 s
             };
             let prog = vjs::parse(&src)?;
+            let configured = prog.configured.iter().map(|c| (c.name.clone(), c.value.clone())).collect();
+            set_state(&handle, |st| st.configured = configured);
             let kept = vjs::Engine::shadow(root.clone(), handle.spec.pkg.clone()).kept_constants(&prog);
             for warning in prog.warnings.iter().chain(&kept).chain(&credential_warnings(&prog)) {
                 eprintln!("[vejas] {}: {warning}", handle.spec.name);

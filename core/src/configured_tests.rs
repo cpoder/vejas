@@ -59,13 +59,13 @@ fn a_value_is_the_variable_then_the_chosen_file_and_nothing_under_it() {
     let over = table(
         &root,
         Some("prod"),
-        &[("VEJAS_CONFIG_ERP_URL", "9"), ("VEJAS_CONFIG_ERP_PORT", "8443"), ("VEJAS_CONFIG_ERP_SITES", "[\"b\"]"), ("VEJAS_CONFIG_NEW", "true")],
+        &[(variable_of("erp/url").as_str(), "9"), (variable_of("erp/port").as_str(), "8443"), (variable_of("erp/sites").as_str(), "[\"b\"]"), (variable_of("new").as_str(), "true")],
     );
-    let of = |value: Value, variable: &str| Ok((value, Origin::Variable(variable.into())));
-    assert_eq!(over.value("erp/url"), of("9".into(), "VEJAS_CONFIG_ERP_URL"));
-    assert_eq!(over.value("erp/port"), of(8443.into(), "VEJAS_CONFIG_ERP_PORT"));
-    assert_eq!(over.value("erp/sites"), of(serde_json::json!(["b"]), "VEJAS_CONFIG_ERP_SITES"));
-    assert_eq!(over.value("new"), of("true".into(), "VEJAS_CONFIG_NEW"));
+    let of = |value: Value, variable: &str| Ok((value, Origin::Variable(variable.to_string())));
+    assert_eq!(over.value("erp/url"), of("9".into(), &variable_of("erp/url")));
+    assert_eq!(over.value("erp/port"), of(8443.into(), &variable_of("erp/port")));
+    assert_eq!(over.value("erp/sites"), of(serde_json::json!(["b"]), &variable_of("erp/sites")));
+    assert_eq!(over.value("new"), of("true".into(), &variable_of("new")));
     for (text, name) in [("x", "erp/port"), ("\"8\"", "erp/port"), ("{}", "erp/sites")] {
         let variable = variable_of(name);
         let said = why(&table(&root, Some("prod"), &[(&variable, text)]), name);
@@ -78,7 +78,8 @@ fn a_value_is_the_variable_then_the_chosen_file_and_nothing_under_it() {
 #[test]
 fn a_file_that_is_not_there() {
     let root = two("absent");
-    let given = [("VEJAS_CONFIG_ERP_URL", "u")];
+    let url = variable_of("erp/url");
+    let given = [(url.as_str(), "u")];
     // one that is named gives nothing, a variable neither
     let chosen = table(&root, Some("prdo"), &given);
     let said = "environments/prdo.json is not there, and VEJAS_ENVIRONMENT names it (there are: default, prod, test)";
@@ -120,8 +121,8 @@ fn a_file_that_is_not_as_meant_is_refused_with_the_name() {
     }
     // a plain word under such a name is a word of a configuration
     assert!(bare.with_text("prod", r#"{"auth": "basic", "token": "", "password_field": "password"}"#).is_ok());
-    let secret = table(Path::new("/nonexistent"), None, &[("VEJAS_CONFIG_API_TOKEN", "Zk9-qq71x!")]);
-    assert!(why(&secret, "api/token").starts_with("VEJAS_CONFIG_API_TOKEN: api/token reads as a credential"));
+    let secret = table(Path::new("/nonexistent"), None, &[(variable_of("api/token").as_str(), "Zk9-qq71x!")]);
+    assert!(why(&secret, "api/token").starts_with(&format!("{}: api/token reads as a credential", variable_of("api/token"))));
 }
 
 #[test]
@@ -233,4 +234,87 @@ fn an_edit_in_place_leaves_what_the_environment_gives() {
         assert_eq!(vjs::get_literal(src, "ERP_URL", None), Some("https://prod".into()));
     });
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A project that runs one flow per value, and a registry of it.
+fn running(name: &str) -> (PathBuf, crate::Registry) {
+    let files = [
+        ("environments/default.json", r#"{"a": 1, "b": 1, "unread": 1}"#),
+        ("flows/a.vjs", "N = config(\"a\")\napi \"GET /a\"\nrespond 200, {n: N}\n"),
+        ("flows/b.vjs", "N = config(\"b\")\napi \"GET /b\"\nrespond 200, {n: N}\n"),
+    ];
+    (project(name, &files), crate::Registry::default())
+}
+
+fn stop(registry: &crate::Registry) {
+    for handle in registry.lock().unwrap().values() {
+        handle.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn a_value_that_changed_starts_the_units_that_read_it_and_no_other() {
+    let (root, registry) = running("restart");
+    let file = root.join("environments/default.json");
+    let reload = || under(&table(&root, None, &[]), || crate::units::reload_now(&registry, &root));
+    assert_eq!(reload(), (2, 2, 0));
+    // another value of the file, which nobody reads
+    std::fs::write(&file, r#"{"a": 1, "b": 1, "unread": 2}"#).unwrap();
+    let waits = |runs: &Arc<Table>| under(runs, || crate::units::not_reloaded(&registry, &root));
+    assert_eq!(waits(&table(&root, None, &[])), Vec::<String>::new());
+    assert_eq!(reload(), (2, 0, 0));
+    std::fs::write(&file, r#"{"a": 2, "b": 1}"#).unwrap();
+    assert_eq!(waits(&table(&root, None, &[])), ["flow:a"]);
+    assert_eq!(reload(), (2, 1, 1));
+    // and one that lost its value
+    std::fs::write(&file, r#"{"a": 2}"#).unwrap();
+    assert_eq!(reload().1, 1);
+    // what a running program holds, which its file may not name: a version
+    let handle = registry.lock().unwrap().get("flow:a").unwrap().clone();
+    crate::units::set_state(&handle, |st| st.configured = vec![("other".into(), 1.into())]);
+    assert_eq!(waits(&table(&root, None, &[])), ["flow:a"]);
+    stop(&registry);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn the_file_of_an_environment_is_written_by_the_doors() {
+    let (root, registry) = running("doors");
+    let runs = table(&root, None, &[]);
+    under(&runs, || {
+        crate::units::reload_now(&registry, &root);
+        let path = crate::files::guard_path(&root, "environments/default.json").expect("a path");
+        for other in ["environments/x.vjs", "environments/a/b.json", "environments/a b.json", "environments.json", "detects/x.json"] {
+            assert_eq!(crate::files::guard_path(&root, other), None, "{other}");
+        }
+        let checked = |name: &str, text: &str| {
+            crate::files::checked(&root, &root.join(file_of(name)), text).map(drop)
+        };
+        // a script that loads would not: its name
+        let refused = checked("default", r#"{"a": 1}"#).unwrap_err();
+        assert!(refused.starts_with("flows/b.vjs: line 1: config(\"b\") has no value"), "{refused}");
+        assert!(checked("default", r#"{"a": 1, "b": {"x/y": 1}}"#).unwrap_err().contains("holds a `/`"));
+        // another environment's file is read, and no script is asked
+        assert_eq!(checked("prod", "{}"), Ok(()));
+        // a script that is refused already does not stop the values being written
+        std::fs::write(root.join("flows/c.vjs"), "X = config(\"c\")\nY = config(\"d\")\n").unwrap();
+        assert_eq!(checked("default", r#"{"a": 1, "b": 2, "c": 3}"#), Ok(()));
+        std::fs::remove_file(root.join("flows/c.vjs")).unwrap();
+        // the file edited on the disk does not stand in the way of its own write
+        std::fs::write(&path, r#"{"a": 5, "b": 1}"#).unwrap();
+        under(&table(&root, None, &[]), || {
+            let text = r#"{"a": 6, "b": 1}"#;
+            let answer = crate::files::write_file(&registry, &root, &path, text, None, "test");
+            let answer = answer.map_err(|refused| refused.1).expect("written");
+            assert_eq!(answer["ok"], true);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        });
+    });
+    // the first file of a project makes its folder
+    let bare = project("first", &[]);
+    let path = crate::files::guard_path(&bare, "environments/default.json").expect("a path");
+    crate::files::write_unit(&bare, &path, "{}").map_err(|refused| refused.1).unwrap();
+    stop(&registry);
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::remove_dir_all(&bare).unwrap();
 }

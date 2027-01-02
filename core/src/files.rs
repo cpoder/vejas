@@ -1,6 +1,8 @@
 //! The files of units: paths, fixtures, writes, promotes, rollbacks and refusals.
 
 use super::*;
+use crate::configured;
+use std::collections::BTreeSet;
 
 /// A unit's file as traces and the panel name it: relative to the project
 /// root when it is under it.
@@ -147,11 +149,57 @@ pub(crate) fn overlay_refusal(root: &Path, file: &str) -> Result<(), String> {
 /// `path` of the project `root`, or the warnings it loads with. Every door
 /// that writes a file asks before it writes. It needs no bus and no secret.
 pub(crate) fn checked(root: &Path, path: &Path, text: &str) -> Result<Vec<String>, String> {
+    if let Some(name) = path.strip_prefix(root).ok().and_then(environment_of) {
+        return checked_environment(root, name, text).map(|()| Vec::new());
+    }
     match path.extension().and_then(|ext| ext.to_str()) {
         Some("vpl") => check_detect(text),
         Some("json") => checked_alone(path, text).map(|()| Vec::new()),
         _ => checked_script(root, path, text),
     }
+}
+
+/// The environment whose file `inner`, a path from the root, is:
+/// `environments/<name>.json`.
+pub(crate) fn environment_of(inner: &Path) -> Option<&str> {
+    use std::path::Component;
+    let mut parts = inner.components();
+    let (Some(Component::Normal(folder)), Some(Component::Normal(file)), None) = (parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    let name = file.to_str()?.strip_suffix(".json")?;
+    (folder == std::ffi::OsStr::new(configured::FOLDER) && configured::is_name(name)).then_some(name)
+}
+
+/// An environment's file: it reads as one, and for the environment that runs,
+/// no script of the project is refused with it that loads without.
+fn checked_environment(root: &Path, name: &str, text: &str) -> Result<(), String> {
+    let runs = configured::current();
+    let written = std::sync::Arc::new(runs.with_text(name, text)?);
+    if name != runs.name() {
+        return Ok(());
+    }
+    for path in scripts_of_the_environment(root) {
+        let Ok(src) = fs::read_to_string(&path) else { continue };
+        let load = || script_alone(&path, &src).map(drop);
+        if let Err(why) = configured::under(&written, load) {
+            if configured::under(&runs, load).is_ok() {
+                return Err(format!("{}: {why}", relative_to(root, &path)));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The scripts of the project that read a value of the environment.
+fn scripts_of_the_environment(root: &Path) -> BTreeSet<PathBuf> {
+    let units = vjs_files(root).into_iter().chain(connector_files(root)).map(|(path, _)| path);
+    let manifests = package_folders(root).map(|dir| dir.join("package.vjs"));
+    let reads = |path: &PathBuf| {
+        fs::read_to_string(path).is_ok_and(|src| !configured::names_read(&src).is_empty())
+    };
+    units.chain(manifests).filter(reads).collect()
 }
 
 /// `checked`, short of what the file asks of the others of its project.
@@ -357,7 +405,12 @@ pub(crate) fn write_file(
         // what is wrong in the request is said first, the state of the disk
         // last; the file's own text is replaced, so its own unit may wait
         outside_the_root_package(root, path)?;
-        let own = own_units(registry, root, std::slice::from_ref(&path.to_path_buf()));
+        let mut replaced = vec![path.to_path_buf()];
+        // a value's file replaces the units that read a value
+        if path.strip_prefix(root).ok().and_then(environment_of).is_some() {
+            replaced.extend(scripts_of_the_environment(root));
+        }
+        let own = own_units(registry, root, &replaced);
         let writing = refuse_unreloaded(registry, root, vec![path.to_path_buf()], |name| !own.contains(name))?;
         write_recorded(root, path, text, FILE_WRITTEN, actor)?;
         (warnings, writing)
@@ -1007,7 +1060,7 @@ pub(crate) fn guard_path(root: &Path, rel: &str) -> Option<PathBuf> {
         if ["flows", "services", "connectors", "packages"].iter().any(|ok| d == std::ffi::OsStr::new(ok)))
         && parts.next().is_some();
     let ok_ext = rel.ends_with(".vjs") || rel.ends_with(".json");
-    if !(ok_dir && ok_ext) {
+    if !(ok_dir && ok_ext || environment_of(Path::new(rel)).is_some()) {
         return None;
     }
     // one spelling of a file for its lock, its record and what reads them: a
@@ -1044,7 +1097,8 @@ pub(crate) fn make_unit_dir(root: &Path, path: &Path) -> Result<bool, String> {
         return Ok(false);
     }
     let inner = path.strip_prefix(root).map_err(|_| REFUSED)?;
-    if !["flows", "services", "connectors", "detects"].iter().any(|unit| in_unit_dir(inner, unit)) {
+    let of_units = ["flows", "services", "connectors", "detects"].iter().any(|unit| in_unit_dir(inner, unit));
+    if !of_units && environment_of(inner).is_none() {
         return Err(REFUSED.into());
     }
     // one level: a package that is not there is not made
