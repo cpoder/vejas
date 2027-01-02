@@ -171,7 +171,7 @@ fn refused_to_open(place: &Place) -> Error {
 
 /// A statement with no parameter, described as what it gives.
 fn work(text: &str, gives: &[(&str, u32)], rows_max: u32) -> Work {
-    let columns = gives.iter().map(|(name, oid)| Column { name: name.to_string(), oid: *oid }).collect();
+    let columns = gives.iter().map(|(name, oid)| Column { name: name.to_string(), oid: *oid, of: (0, 0) }).collect();
     Work { text: text.into(), isolates: false, described: Described { parameters: vec![], columns }, values: vec![], rows_max: Some(rows_max), least: 0 }
 }
 
@@ -441,6 +441,77 @@ fn an_open_transaction_whose_commit_is_refused_or_lost_says_which() {
     }
 }
 
+/// What the server has said since its last answer is read before the commit
+/// leaves. A session that it has ended commits nothing, and nobody has to ask
+/// what became of it. This side closes it too.
+#[test]
+fn no_commit_leaves_once_the_session_has_ended() {
+    let ends = error_of("FATAL", "57P01", "terminating connection due to administrator command");
+    let told = [&msg(b'N', b"Mgoing down\0\0")[..], &ends].concat();
+    for tls in [false, true] {
+        // the server closes its side, or waits for the other one
+        for (says, closes, why) in [
+            (ends.clone(), true, "Postgres 57P01: terminating connection"),
+            (told.clone(), false, "Postgres 57P01: terminating connection"),
+            (ends[..20].to_vec(), true, "the server closed the connection"),
+            (vec![], true, "the server closed the connection"),
+            (msg(b'C', b"COMMIT\0"), false, "a message 'C' where the protocol allows none"),
+        ] {
+            let (port, gone) = serve(move |peer| {
+                let mut peer = if tls { secured(peer.0, SERVER) } else { peer };
+                peer.trusts();
+                peer.batch();
+                peer.say(&opened(Some("9")));
+                peer.say(&says);
+                if !closes {
+                    peer.until_gone();
+                }
+            });
+            let mut place = place(port);
+            place.tls = if tls { trusting(ROOT) } else { None };
+            let mut connection = Connection::open(&place, soon()).unwrap();
+            connection.begin(5000, &insert(), soon()).unwrap().unwrap();
+            while connection.wire.quiet() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let error = connection.commit(soon()).unwrap_err();
+            assert!(error.why.contains(why) && error.kind == Kind::Down, "{error}");
+            assert_eq!((error.left, error.unclear, connection.at_rest()), (false, true, false), "{error}");
+            assert!(gone.recv_timeout(Duration::from_secs(5)).is_ok(), "the session is left open: {error}");
+        }
+    }
+}
+
+/// A notice that comes before the commit holds nothing back, nor does one that
+/// has only begun to come.
+#[test]
+fn a_notice_before_the_commit_is_passed_over() {
+    for tls in [false, true] {
+        let (port, heard) = serve(move |peer| {
+            let mut peer = if tls { secured(peer.0, SERVER) } else { peer };
+            peer.trusts();
+            peer.batch();
+            let (notice, setting) = (msg(b'N', b"Mgoing down soon\0\0"), msg(b'S', b"TimeZone\0UTC\0"));
+            peer.say(&[&opened(Some("9"))[..], &notice, &setting, &notice[..9]].concat());
+            std::thread::sleep(Duration::from_millis(200));
+            peer.say(&notice[9..]);
+            let (_, texts) = peer.batch();
+            peer.say(COMMITTED);
+            peer.until_gone();
+            texts
+        });
+        let mut place = place(port);
+        place.tls = if tls { trusting(ROOT) } else { None };
+        let mut connection = Connection::open(&place, soon()).unwrap();
+        connection.begin(5000, &insert(), soon()).unwrap().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        connection.commit(soon()).unwrap();
+        assert!(connection.at_rest());
+        drop(connection);
+        assert_eq!(heard.recv().unwrap(), ["commit"]);
+    }
+}
+
 /// Too many rows: nothing is open, and nothing can be committed.
 #[test]
 fn a_transaction_that_gives_too_many_rows_does_not_stay_open() {
@@ -498,7 +569,7 @@ fn held(rows_max: u32, first: Vec<u8>, second: Vec<u8>) -> (Result<Option<Vec<Do
 fn a_write_that_gives_rows_commits_once_they_are_read() {
     let (done, texts, _) = held(10, RETURNED.to_vec(), COMMITTED.to_vec());
     let done = done.unwrap().unwrap();
-    assert_eq!(done[0].columns, [Column { name: "id".into(), oid: 23 }, Column { name: "v".into(), oid: 25 }]);
+    assert_eq!(done[0].columns, [Column { name: "id".into(), oid: 23, of: (24278, 1) }, Column { name: "v".into(), oid: 25, of: (24278, 2) }]);
     assert_eq!(done[0].rows, [vec![Some("2".into()), None]]);
     assert_eq!((done[0].count, done[0].more), (Some(1), false));
     assert_eq!(texts[texts.len() - 2..], ["|", "commit"]);
@@ -738,7 +809,7 @@ fn a_statement_is_described() {
     let mut connection = Connection::open(&place(port), soon()).unwrap();
     let described = connection.describe("select id, v from rec_sqlcl.t where id = $1", soon()).unwrap();
     assert_eq!(described.parameters, [23]);
-    assert_eq!(described.columns, [Column { name: "id".into(), oid: 23 }, Column { name: "v".into(), oid: 25 }]);
+    assert_eq!(described.columns, [Column { name: "id".into(), oid: 23, of: (24278, 1) }, Column { name: "v".into(), oid: 25, of: (24278, 2) }]);
     assert!(connection.at_rest());
     drop(connection);
     assert_eq!(heard.recv().unwrap().0, "PDS");

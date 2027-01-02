@@ -152,8 +152,10 @@ impl<'a> Schedule<'a> {
     fn keep(&mut self, due: u64) {
         let key = self.key.clone();
         let record = json!({"due": due, "manifest": self.manifest}).to_string();
-        if let Err(why) = self.bucket().and_then(|bucket| bucket.put(&key, record)) {
-            self.unanswered(&why);
+        match self.bucket().and_then(|bucket| bucket.put(&key, record)) {
+            Ok(_) if std::mem::take(&mut self.said) => eprintln!("[{}] the schedule is kept again", self.ctx.name),
+            Ok(_) => {}
+            Err(why) => self.unanswered(&why),
         }
     }
 
@@ -317,6 +319,43 @@ mod tests {
         // the clock was set back during the turn
         assert_eq!(after(2_000, 1_000, 60), 1_060);
         assert_eq!(after(u64::MAX - 1, u64::MAX, 60), u64::MAX);
+    }
+
+    /// The bus not answering is said once, and so is that it answers again:
+    /// the next time that it does not is said too.
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_bus_that_answers_again_is_said() {
+        let server = crate::flows::hold::tests::Server::start();
+        let signal = |name: &str| std::process::Command::new("kill").args([name, &server.pid().to_string()]).status().unwrap();
+        let ctx = Ctx {
+            name: "connector:s".into(),
+            place: "connector:s".into(),
+            nats_url: String::new(),
+            stream: String::new(),
+            subj_root: "vx".into(),
+            config: crate::connectors::Config(Default::default()),
+            running: Default::default(),
+            host: crate::connectors::host(),
+            acts: Default::default(),
+            health: None,
+            durable_as: None,
+            load: vejas_connector::durable::Load::now(),
+        };
+        let mut schedule = Schedule::open(&ctx, &server.js, 60, First::AtOnce);
+        schedule.done(1);
+        assert!(!schedule.said && schedule.kept() == Ok(Some(1)));
+        // it may answer a last time once it is told to stop, and comes back in
+        // its time
+        for (due, name, said) in [(2, "-STOP", true), (3, "-CONT", false), (4, "-STOP", true), (5, "-CONT", false)] {
+            assert!(signal(name).success());
+            let until = Instant::now() + Duration::from_secs(30);
+            while schedule.said != said {
+                assert!(Instant::now() < until, "{name}");
+                schedule.done(due);
+            }
+            assert!(said || schedule.kept() == Ok(Some(due)));
+        }
     }
 
     #[test]

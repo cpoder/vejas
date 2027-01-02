@@ -49,7 +49,8 @@ is to run one. Drivers today:
 - **sql-poll** (source:poll) — takes rows out of a PostgreSQL table with the
   statement of SQL, publishes each one on SUBJECT, then commits (ADR-0059).
   INTERVAL_SECS, KEY_FIELD, TIME_FIELD, ROWS_MAX. The id of a row is
-  `sql:<place>:<32 hex>`; a row whose take was undone comes again under it.
+  `sql:<place>:<32 hex>`; a row whose take was undone comes again under it
+  while it is as it was.
 - **sql-out** (sink) — consumes SUBJECT → writes each message in a PostgreSQL
   database by the statements of SQL, in one transaction (ADR-0058). `ONCE`
   names a table that keeps the name of each message that is written.

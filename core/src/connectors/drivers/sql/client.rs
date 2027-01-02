@@ -58,6 +58,10 @@ pub(crate) struct Connection {
 pub(crate) struct Column {
     pub(crate) name: String,
     pub(crate) oid: u32,
+    /// The table that it is a column of, and its number there, as the server
+    /// gives them through a `returning` and a `with` too. 0 of what a
+    /// statement computes.
+    pub(crate) of: (u32, u16),
 }
 
 /// What a statement takes and gives, as the server describes it.
@@ -65,6 +69,17 @@ pub(crate) struct Column {
 pub(crate) struct Described {
     pub(crate) parameters: Vec<u32>,
     pub(crate) columns: Vec<Column>,
+}
+
+impl Described {
+    /// Whether the values are written and the rows are read as for `other`.
+    /// The tables may be others, made again under the names of the former ones.
+    fn is_as(&self, other: &Described) -> bool {
+        fn read(described: &Described) -> impl Iterator<Item = (&str, u32)> {
+            described.columns.iter().map(|one| (one.name.as_str(), one.oid))
+        }
+        self.parameters == other.parameters && read(self).eq(read(other))
+    }
 }
 
 /// One statement of a transaction.
@@ -330,12 +345,11 @@ fn columns_of(body: &[u8]) -> io::Result<(Vec<Column>, bool)> {
         let name = body.name()?;
         text &= std::str::from_utf8(name).is_ok();
         let name = String::from_utf8_lossy(name).into_owned();
-        // the table and its column come before the type; the size, the
-        // modifier and the format after it
-        body.take(6)?;
+        let of = (body.u32()?, body.u16()?);
         let oid = body.u32()?;
+        // the size, the modifier and the format
         body.take(8)?;
-        columns.push(Column { name, oid });
+        columns.push(Column { name, oid, of });
     }
     body.end()?;
     Ok((columns, text))
@@ -934,6 +948,15 @@ impl Connection {
         })
     }
 
+    /// The numbers of the columns that are the primary key of a table. None:
+    /// it has no such key.
+    pub(crate) fn key_of(&mut self, table: u32, until: Instant) -> Result<Vec<u16>, Error> {
+        let key = "pg_catalog.array_to_string(conkey, ' ') from pg_catalog.pg_constraint";
+        let said = self.ask(&format!("select (select {key} where conrelid = {table} and contype = 'p')"), until)?;
+        let numbers = said.first().and_then(Option::as_deref).unwrap_or_default().split(' ');
+        Ok(numbers.filter_map(|number| number.parse().ok()).collect())
+    }
+
     /// A connection that is not used again is closed at once: a session that
     /// stayed would keep an open transaction and its locks.
     fn close_if_broken(&mut self) {
@@ -1012,7 +1035,7 @@ impl Connection {
         // one that is refused is the last that is read
         let last = got.len().checked_sub(1).filter(|&last| steps[last].described);
         let works: Vec<Got> = got.into_iter().zip(&steps).filter(|(_, step)| step.described).map(|(got, _)| got).collect();
-        let stands = |(got, work): (&Got, &Work)| got.described.as_ref().is_none_or(|now| *now == work.described);
+        let stands = |(got, work): (&Got, &Work)| got.described.as_ref().is_none_or(|now| now.is_as(&work.described));
         let stands = works.iter().zip(work).all(stands);
         let short = works.iter().zip(work).any(|(got, work)| got.count().is_some_and(|rows| rows < work.least));
         let told = |works: Vec<Got>| -> Vec<Done> { works.into_iter().zip(work).map(|(got, work)| done(got, work.rows_max)).collect() };
@@ -1079,12 +1102,32 @@ impl Connection {
         Ok(Some(Opened { done, number, times: of_it.flatten().collect() }))
     }
 
+    /// Whether the session goes on, by what the server has said of itself since
+    /// its last answer.
+    fn goes_on(&mut self) -> Result<(), Error> {
+        loop {
+            match self.wire.heard() {
+                Ok(None) => return Ok(()),
+                Ok(Some((kind, _))) if at_any_time(kind) => {}
+                Ok(Some((b'E', body))) => return Err(Said::of(&body).error(false)),
+                Ok(Some((kind, _))) => return Err(lost(&self.at, &wrong_kind(kind), false)),
+                Err(e) => return Err(lost(&self.at, &e, false)),
+            }
+        }
+    }
+
     /// Commits what was run. Once the commit has left, an error says whether
     /// the server had undone it.
     fn send_commit(&mut self) -> Result<(), Error> {
         if Instant::now() >= self.wire.until {
             self.rollback();
             let error = local(Kind::Down, &format!("Postgres at {}: no time left to commit: nothing is written", self.at));
+            return Err(Error { unclear: true, ..error });
+        }
+        // An end that came before is not taken for an answer to the commit:
+        // nobody would know then whether it was done.
+        if let Err(error) = self.goes_on() {
+            self.broken = true;
             return Err(Error { unclear: true, ..error });
         }
         let mut out = Vec::new();

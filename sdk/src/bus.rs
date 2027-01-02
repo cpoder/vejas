@@ -4530,6 +4530,18 @@ impl Kv {
         self.update_bytes(key, Bytes::copy_from_slice(value.as_ref()), revision)
     }
 
+    /// [`Kv::update_answered`], whose answer is waited for `within` at most.
+    pub fn update_within(&self, key: &str, value: impl AsRef<[u8]>, revision: u64, within: Duration) -> Result<u64, KvUnwritten> {
+        self.update_bytes_within(key, Bytes::copy_from_slice(value.as_ref()), revision, within)
+    }
+
+    fn update_bytes_within(&self, key: &str, value: Bytes, revision: u64, within: Duration) -> Result<u64, KvUnwritten> {
+        match wait_for(within, self.store.update(key, value, revision)) {
+            Some(written) => written.map_err(|e| KvUnwritten::of(&e)),
+            None => Err(KvUnwritten { error: "timed out".into(), answered: false }),
+        }
+    }
+
     fn update_bytes(&self, key: &str, value: Bytes, revision: u64) -> Result<u64, KvUnwritten> {
         wait(self.store.update(key, value, revision)).map_err(|e| KvUnwritten::of(&e))
     }

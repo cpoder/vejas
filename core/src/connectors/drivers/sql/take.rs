@@ -7,12 +7,16 @@
 //! number of the transaction is written with them: whoever goes on, after a
 //! stop too, asks the server how that transaction ended.
 //!
+//! An id is kept for a row that comes again as it was. One that has changed
+//! since is published as it is now, and ends what was kept of it: when it
+//! changes back, its message is no copy of the first one. What tells it from
+//! the others is the key of its table, where the statement gives it.
+//!
 //! Nothing here asks the database.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::Duration;
 
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine as _;
 use ring::digest::{digest, Context, SHA256};
 use serde_json::{json, Value};
 use vejas_connector::offsets::open_offset_store;
@@ -28,18 +32,36 @@ pub(super) const OWED_MAX: usize = 10_000;
 /// back it is another message, which its former id would have taken for a copy.
 const OWED_FOR: u64 = 120_000_000;
 
-/// The bytes of a row in the record: its digest, then its id.
-const ROW: usize = 32;
-/// More than what the record writes beside its rows.
+/// The bytes of a row in the record: its digest, its id, and what tells it
+/// from the others.
+const ROW: usize = 40;
+/// More than what the record writes before its rows.
 const REST: usize = 128;
 /// No clock gives a later time.
 const LAST_MARK: u64 = i64::MAX as u64;
 
-/// A row: what tells its text from another one, and the id of its message.
+/// What tells a row from the others of its table, whatever becomes of it: a
+/// digest of its key. Zeros when nothing says it.
+pub(super) type Which = [u8; 8];
+
+/// [`Which`], by the values of a row's key.
+pub(super) fn which<'a>(key: impl Iterator<Item = Option<&'a str>>) -> Which {
+    let mut all = Context::new(&SHA256);
+    for value in key {
+        all.update(&value.map_or(u64::MAX, |value| value.len() as u64).to_be_bytes());
+        all.update(value.unwrap_or_default().as_bytes());
+    }
+    let whole = all.finish();
+    std::array::from_fn(|at| whole.as_ref()[at])
+}
+
+/// A row: what tells its text from another one, the id of its message, and
+/// what tells it from the other rows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Row {
     digest: [u8; 16],
     id: [u8; 16],
+    which: Which,
 }
 
 impl Row {
@@ -81,8 +103,14 @@ impl Record {
     /// A row that is owed has the id that it had. Any other one has the digest
     /// of the take's mark, its text, and how many equal rows that are not owed
     /// stand before it. So the same text, sent again on purpose, is another
-    /// message. Those that are still owed after [`OWED_FOR`] are let go.
-    pub(super) fn next<'a>(&self, now: u64, number: Option<u64>, texts: impl Iterator<Item = &'a [u8]>) -> Record {
+    /// message.
+    ///
+    /// A row that comes with another text is owed no more as it was, whatever
+    /// becomes of this take: a later state of it is published. Several rows
+    /// can have one key, as the lines of an order that a statement joins: what
+    /// one of them still says is owed. Those that are still owed after
+    /// [`OWED_FOR`] are let go.
+    pub(super) fn next<'a>(&self, now: u64, number: Option<u64>, rows: impl Iterator<Item = (&'a [u8], Which)>) -> Record {
         let mark = now.max(self.mark + 1);
         let mut owed: HashMap<[u8; 16], VecDeque<usize>> = HashMap::new();
         for (at, row) in self.owed.iter().enumerate() {
@@ -90,12 +118,12 @@ impl Record {
         }
         let mut came = vec![false; self.owed.len()];
         let mut ranks: HashMap<[u8; 16], u64> = HashMap::new();
-        let rows = texts.map(|text| {
+        let rows = rows.map(|(text, which)| {
             let whole = digest(&SHA256, text);
             let digest = half(whole.as_ref());
             if let Some(at) = owed.get_mut(&digest).and_then(VecDeque::pop_front) {
                 came[at] = true;
-                return self.owed[at];
+                return Row { which, ..self.owed[at] };
             }
             let rank = ranks.entry(digest).or_default();
             let mut id = Context::new(&SHA256);
@@ -103,12 +131,15 @@ impl Record {
             id.update(whole.as_ref());
             id.update(&rank.to_be_bytes());
             *rank += 1;
-            Row { digest, id: half(id.finish().as_ref()) }
+            Row { digest, id: half(id.finish().as_ref()), which }
         });
-        let rows = rows.collect();
+        let rows: Vec<Row> = rows.collect();
         let since = if self.since == 0 { mark } else { self.since };
+        let texts: HashSet<[u8; 16]> = rows.iter().map(|row| row.digest).collect();
+        let whose: HashSet<Which> = rows.iter().map(|row| row.which).filter(|which| *which != Which::default()).collect();
+        let changed = |row: &Row| whose.contains(&row.which) && !texts.contains(&row.digest);
         let stays = mark - since <= OWED_FOR;
-        let owed = self.owed.iter().zip(came).filter(|(_, came)| stays && !came).map(|(row, _)| *row).collect();
+        let owed = self.owed.iter().zip(came).filter(|(row, came)| stays && !came && !changed(row)).map(|(row, _)| *row).collect();
         Record { mark, number, rows, owed, since }
     }
 
@@ -150,25 +181,35 @@ impl Record {
     /// As the bus keeps it, in `room` bytes, and how many of the oldest rows
     /// that are owed are let go for that. An error when its own rows are more
     /// than that.
-    pub(super) fn written(&mut self, room: usize) -> Result<(String, usize), String> {
-        let bytes = REST + in_base64(self.rows.len() * ROW);
+    ///
+    /// A line says what it is, and how many of each there are. Their bytes
+    /// follow.
+    pub(super) fn written(&mut self, room: usize) -> Result<(Vec<u8>, usize), String> {
+        let bytes = REST + self.rows.len() * ROW;
         let Some(left) = room.checked_sub(bytes) else {
             return Err(format!("the record of a take of {} rows is {bytes} bytes, and the bus takes {room}: put a smaller limit", self.rows.len()));
         };
-        let gone = self.owes_at_most(left / 4 * 3 / ROW);
-        let packed = |rows: &[Row]| B64.encode(rows.iter().flat_map(|row| [row.digest, row.id]).flatten().collect::<Vec<u8>>());
-        let record = json!({"mark": self.mark, "number": self.number, "since": self.since, "rows": packed(&self.rows), "owed": packed(&self.owed)});
-        Ok((record.to_string(), gone))
+        let gone = self.owes_at_most(left / ROW);
+        let line = json!({"mark": self.mark, "number": self.number, "since": self.since, "rows": self.rows.len(), "owed": self.owed.len()});
+        let mut written = format!("{line}\n").into_bytes();
+        for row in self.rows.iter().chain(&self.owed) {
+            written.extend([&row.digest[..], &row.id, &row.which].concat());
+        }
+        Ok((written, gone))
     }
 
     /// What `bytes` hold of a take. An error says that they are damaged.
     fn read(bytes: &[u8]) -> Result<Record, String> {
-        let record: Value = serde_json::from_slice(bytes).map_err(|_| "it is no JSON")?;
-        let rows = |name: &str| {
-            let packed = record[name].as_str().and_then(|text| B64.decode(text).ok()).filter(|bytes| bytes.len() % ROW == 0);
-            let packed = packed.ok_or_else(|| format!("its {name} are not as they were written"))?;
-            Ok::<_, String>(packed.chunks_exact(ROW).map(|row| Row { digest: half(row), id: half(&row[16..]) }).collect())
-        };
+        let end = bytes.iter().position(|byte| *byte == b'\n').ok_or("it has no first line")?;
+        let record: Value = serde_json::from_slice(&bytes[..end]).map_err(|_| "its first line is no JSON")?;
+        let count = |name: &str| record[name].as_u64().filter(|count| *count <= OWED_MAX as u64).ok_or(format!("its {name} are not counted"));
+        let (taken, owed, packed) = (count("rows")? as usize, count("owed")? as usize, &bytes[end + 1..]);
+        if packed.len() != (taken + owed) * ROW {
+            return Err("its rows are not as many as it says".into());
+        }
+        let row = |row: &[u8]| Row { digest: half(row), id: half(&row[16..]), which: std::array::from_fn(|at| row[32 + at]) };
+        let mut rows: Vec<Row> = packed.chunks_exact(ROW).map(row).collect();
+        let owed = rows.split_off(taken);
         // far under what a number holds: each take has one that is more
         let time = |name: &str| record[name].as_u64().filter(|time| *time <= LAST_MARK).ok_or(format!("its {name} is no time"));
         let mark = time("mark")?;
@@ -176,13 +217,8 @@ impl Record {
             Value::Null => None,
             number => Some(number.as_u64().ok_or("its number is none")?),
         };
-        Ok(Record { mark, number, rows: rows("rows")?, owed: rows("owed")?, since: time("since")?.min(mark) })
+        Ok(Record { mark, number, rows, owed, since: time("since")?.min(mark) })
     }
-}
-
-/// The length of `bytes` bytes in base64.
-fn in_base64(bytes: usize) -> usize {
-    bytes.div_ceil(3) * 4
 }
 
 /// The record of a unit on the bus, under a key of its own beside the schedules.
@@ -231,11 +267,12 @@ impl Kept {
 
     /// Writes `record` over the one that was read or written last, and over no
     /// other: an instance that another one has replaced writes nothing. After
-    /// an error nobody knows what the bus holds, which is read again.
-    pub(super) fn write(&mut self, record: &str) -> Result<(), String> {
+    /// an error nobody knows what the bus holds, which is read again. The bus
+    /// is waited for `within` at most.
+    pub(super) fn write(&mut self, record: &[u8], within: Duration) -> Result<(), String> {
         let revision = self.revision.take().ok_or("which record the bus holds is not known")?;
         let key = self.key.clone();
-        let written = self.bucket()?.update_answered(&key, record, revision);
+        let written = self.bucket()?.update_within(&key, record, revision, within);
         self.revision = Some(written.map_err(|unwritten| unwritten.error)?);
         Ok(())
     }

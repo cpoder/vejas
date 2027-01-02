@@ -52,6 +52,11 @@ impl Time {
         Time { whole, stop: end - GRACE.min(whole / 5), end }
     }
 
+    /// What is left of it for what is not the server's.
+    pub(super) fn rest(&self) -> Duration {
+        self.end.saturating_duration_since(Instant::now())
+    }
+
     /// What the server is given, in milliseconds rounded up: what it stops by
     /// itself ends at `stop` at the earliest, which tells it from a statement
     /// that somebody cancels. None when none is left.

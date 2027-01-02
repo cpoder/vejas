@@ -36,7 +36,7 @@ const TEXT: u32 = 25;
 const TIMESTAMPTZ: u32 = 1184;
 
 fn columns() -> Vec<Column> {
-    let named = |(name, oid): (&str, u32)| Column { name: name.into(), oid };
+    let named = |(name, oid): (&str, u32)| Column { name: name.into(), oid, of: (0, 0) };
     [("id", INT8), ("kind", TEXT), ("at", TIMESTAMPTZ)].map(named).into()
 }
 
@@ -83,7 +83,7 @@ fn a_statement_gives_columns_and_those_that_the_manifest_names() {
 fn a_row_is_a_message_with_its_key_and_its_time() {
     let message = |given: Value, row: [Option<&str>; 3]| {
         let ctx = ctx(given);
-        Source::of(&ctx).unwrap().message(&columns(), row.map(|text| text.map(str::to_string)).into(), &[])
+        Source::of(&ctx).unwrap().message(&columns(), row.map(|text| text.map(str::to_string)).into(), &[], &[])
     };
     let row = [Some("9007199254740993"), Some("new"), Some("2027-01-01 11:00:00.5+01")];
     let plain = message(json!({}), row);
@@ -114,7 +114,7 @@ fn a_row_is_known_without_the_time_of_its_take() {
     let source = Source::of(&ctx).unwrap();
     let message = |at: Option<&str>, times: [&str; 2]| {
         let row = [Some("1"), Some("new"), at].map(|text| text.map(str::to_string));
-        source.message(&columns(), row.into(), &times.map(str::to_string))
+        source.message(&columns(), row.into(), &times.map(str::to_string), &[])
     };
     let (one, two) = ("2027-01-01 11:00:00.5+01", "2027-01-01 11:00:07+01");
     let (first, second) = (message(Some(one), [one, "x"]), message(Some(two), ["x", two]));

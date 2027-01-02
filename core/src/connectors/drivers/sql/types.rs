@@ -34,7 +34,7 @@ where t.typtype <> 'd' and (u.listed or t.typinput <> 'pg_catalog.array_in'::pg_
 
 /// What [`UNDER`] takes and gives: an array of oids; oid, bool, text.
 fn under() -> Described {
-    let column = |(name, oid): (&str, u32)| Column { name: name.into(), oid };
+    let column = |(name, oid): (&str, u32)| Column { name: name.into(), oid, of: (0, 0) };
     let columns = [("asked", 26), ("listed", 16), ("oid", 26), ("comma", 16), ("name", 25)];
     Described { parameters: vec![1028], columns: columns.map(column).to_vec() }
 }

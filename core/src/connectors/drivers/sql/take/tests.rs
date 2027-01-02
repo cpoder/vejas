@@ -9,8 +9,14 @@ use crate::flows::hold::tests::Server;
 
 const PLACE: &str = "connector:shop.orders";
 
+/// Of rows that nothing tells from others but their texts.
 fn after(record: &Record, now: u64, texts: &[&str]) -> Record {
-    record.next(now, Some(now), texts.iter().map(|text| text.as_bytes()))
+    record.next(now, Some(now), texts.iter().map(|text| (text.as_bytes(), Which::default())))
+}
+
+/// Of rows with a key each, and a text.
+fn with_keys(record: &Record, now: u64, rows: &[(&str, &str)]) -> Record {
+    record.next(now, Some(now), rows.iter().map(|(key, text)| (text.as_bytes(), which([Some(*key)].into_iter()))))
 }
 
 fn first(texts: &[&str]) -> Record {
@@ -128,8 +134,59 @@ fn what_is_owed_ends_two_minutes_after_the_first_take_that_follows() {
     assert!(!three.owes() && ids(&later(&three, OWED_FOR + 2, "a")) != had[..1]);
     // a take that is undone begins the two minutes again, for all
     let again = later(&undone(two), 2 * OWED_FOR, "d");
-    let again = Record::read(again.clone().written(1 << 20).unwrap().0.as_bytes()).unwrap();
+    let again = Record::read(&again.clone().written(1 << 20).unwrap().0).unwrap();
     assert_eq!(ids(&later(&again, 3 * OWED_FOR, "a")), had[..1]);
+}
+
+/// Row 1 was published as "a" by a take that was undone, and then as "b": its
+/// "a" is over, whatever became of the take of its "b".
+#[test]
+fn a_row_that_changed_back_has_another_id() {
+    for committed in [true, false] {
+        let first = with_keys(&Record::default(), 1, &[("1", "a"), ("2", "a")]);
+        let had = ids(&first);
+        let one = undone(first);
+        let mut two = with_keys(&one, 2, &[("1", "b")]);
+        let also = ids(&two);
+        assert!(two.owes(), "row 2 is where it was");
+        if !committed {
+            two = undone(two);
+        }
+        let three = with_keys(&two, 3, &[("1", "a"), ("2", "a")]);
+        // equal rows but for their keys have equal texts here, and the first
+        // one that comes has the id that is owed
+        assert_eq!((distinct(ids(&three)), ids(&three)[0] == had[1], three.owes()), (2, true, false), "{committed}");
+        assert!(!had.contains(&ids(&three)[1]) && !also.contains(&ids(&three)[1]), "{committed}");
+        // and back to "b": another one again
+        let four = with_keys(&undone(three.clone()), 4, &[("1", "b")]);
+        assert!(!also.contains(&ids(&four)[0]) && four.owed == [three.rows[0], three.rows[1]][1..], "{committed}");
+    }
+}
+
+/// The lines of an order that a statement gives with the order's key alone.
+/// What one of them still says is owed, and they may come in two takes.
+#[test]
+fn rows_of_one_key_are_owed_as_long_as_one_says_the_same() {
+    let first = with_keys(&Record::default(), 1, &[("5", "bolt"), ("5", "nut"), ("5", "nut"), ("6", "nail")]);
+    let had = ids(&first);
+    let one = undone(first);
+    // all but one, which is equal to one that came
+    let two = with_keys(&one, 2, &[("5", "nut"), ("5", "bolt")]);
+    assert_eq!((ids(&two), &two.owed[..]), (vec![had[1].clone(), had[0].clone()], &one.owed[2..]));
+    // another text, and no "nut" any more
+    let three = with_keys(&two, 3, &[("5", "screw")]);
+    assert_eq!(three.owed, one.owed[3..]);
+    // a row without a key says nothing of the others
+    let four = after(&three, 4, &["bolt"]);
+    assert_eq!(four.owed, three.owed);
+}
+
+/// A key of several values is not that of other ones, nor of none.
+#[test]
+fn a_key_is_told_from_any_other() {
+    let keys: [&[Option<&str>]; 8] = [&[Some("1"), Some("2")], &[Some("12"), Some("")], &[Some(""), Some("12")], &[Some("2"), Some("1")], &[Some("12")], &[None, Some("12")], &[None], &[Some("")]];
+    let told: HashSet<Which> = keys.iter().map(|key| which(key.iter().copied())).collect();
+    assert!(told.len() == keys.len() && !told.contains(&Which::default()), "{told:?}");
 }
 
 #[test]
@@ -169,20 +226,24 @@ fn a_record_is_read_as_it_was_written_and_has_a_place_on_the_bus() {
     let one = undone(first(&texts[..OWED_MAX]));
     let largest = after(&one, LAST_MARK, &texts[OWED_MAX..]);
     let largest = Record { number: Some(u64::MAX), ..largest };
-    for mut record in [Record::default(), first(&["a"]), one.settled(), one, largest] {
+    let mut keyed = with_keys(&one, LAST_MARK - 1, &[("1", "x"), ("2", "y")]);
+    assert_eq!(keyed.undone(), 2);
+    let keyed = with_keys(&keyed, LAST_MARK, &[("1", "z")]);
+    assert_eq!((keyed.rows.len(), keyed.owed.len()), (1, OWED_MAX - 1));
+    for mut record in [Record::default(), first(&["a"]), one.settled(), one, largest, keyed] {
         let (written, gone) = record.clone().written(1 << 20).unwrap();
         assert!(written.len() <= 1 << 20 && gone == 0, "{} bytes", written.len());
-        assert_eq!(Record::read(written.as_bytes()).unwrap(), record);
+        assert_eq!(Record::read(&written).unwrap(), record);
         // in less room, what is owed gives way, the oldest first
         let rows = record.rows.len();
-        let room = REST + in_base64(rows * ROW) + in_base64(5 * ROW);
+        let room = REST + (rows + 5) * ROW;
         let owed = record.owed.clone();
         let (written, gone) = record.written(room).unwrap();
         assert!(written.len() <= room, "{} bytes in {room}", written.len());
-        let read = Record::read(written.as_bytes()).unwrap();
+        let read = Record::read(&written).unwrap();
         assert_eq!((read.rows.len(), &read.owed[..], gone), (rows, &owed[owed.len().saturating_sub(5)..], owed.len().saturating_sub(5)));
         if rows > 0 {
-            let why = record.written(REST + in_base64(rows * ROW) - 1).unwrap_err();
+            let why = record.written(REST + rows * ROW - 1).unwrap_err();
             assert!(why.contains(&format!("{rows} rows")) && why.ends_with("put a smaller limit"), "{why}");
         }
     }
@@ -190,21 +251,28 @@ fn a_record_is_read_as_it_was_written_and_has_a_place_on_the_bus() {
 
 #[test]
 fn a_record_that_is_damaged_says_so() {
-    let good = first(&["a"]).written(1 << 20).unwrap().0;
-    let good: Value = serde_json::from_str(&good).unwrap();
-    assert!(Record::read(good.to_string().as_bytes()).is_ok());
+    let good = first(&["a", "\n"]).written(1 << 20).unwrap().0;
+    assert!(Record::read(&good).is_ok());
+    let end = good.iter().position(|byte| *byte == b'\n').unwrap();
+    let line: Value = serde_json::from_slice(&good[..end]).unwrap();
     let with = |name: &str, value: Value| {
-        let mut record = good.clone();
-        record[name] = value;
-        record.to_string()
+        let mut line = line.clone();
+        line[name] = value;
+        [line.to_string().as_bytes(), &good[end..]].concat()
     };
-    let short = B64.encode([7; ROW - 1]);
     let damaged = [
-        String::new(),
-        "{".into(),
-        "[]".into(),
-        "{}".into(),
-        good.to_string()[1..].into(),
+        vec![],
+        b"\n".into(),
+        b"{".into(),
+        b"{}\n".into(),
+        b"[]\n".into(),
+        good[1..].into(),
+        good[..end].into(),
+        good[..=end].into(),
+        good[..good.len() - 1].into(),
+        good[..good.len() - ROW].into(),
+        [&good[..], &[7]].concat(),
+        [&good[..], &[7; ROW]].concat(),
         with("mark", json!("1")),
         with("mark", json!(-1)),
         with("mark", json!(1.5)),
@@ -213,13 +281,14 @@ fn a_record_that_is_damaged_says_so() {
         with("number", json!("4")),
         with("number", json!(-4)),
         with("rows", Value::Null),
-        with("rows", json!("é")),
-        with("rows", json!(short)),
-        with("owed", json!(["a"])),
-        with("owed", json!(short)),
+        with("rows", json!("2")),
+        with("rows", json!(1)),
+        with("rows", json!(u64::MAX)),
+        with("owed", json!(1)),
+        with("owed", json!([])),
     ];
     for record in damaged {
-        assert!(Record::read(record.as_bytes()).is_err(), "{record}");
+        assert!(Record::read(&record).is_err(), "{}", String::from_utf8_lossy(&record));
     }
 }
 
@@ -269,9 +338,9 @@ fn in_drawn_histories_each_row_is_published_under_one_id() {
                 }
                 continue;
             }
-            let mut next = record.next(now, Some(step), taken.iter().map(|text| text.as_bytes()));
+            let mut next = record.next(now, Some(step), taken.iter().map(|text| (text.as_bytes(), Which::default())));
             if drawn.below(4) == 0 {
-                next = Record::read(next.written(1 << 20).unwrap().0.as_bytes()).unwrap();
+                next = Record::read(&next.written(1 << 20).unwrap().0).unwrap();
             }
             for (text, id) in taken.iter().zip(ids(&next)) {
                 published.entry(text.clone()).or_default().push(id);
@@ -293,6 +362,61 @@ fn in_drawn_histories_each_row_is_published_under_one_id() {
     }
 }
 
+/// The rows of a table with a key and a mark change and change back, and are
+/// to be sent after each change; takes of some of them are committed or undone.
+///
+/// The judge knows nothing of what is owed. A row is published under the id of
+/// its last message when the take of that one was undone and its text is the
+/// same, unless a take has given no row since; and under a new one else. So
+/// whoever drops the copies of an id has the last text of each row.
+#[test]
+fn in_drawn_histories_a_row_has_the_id_of_its_last_message_or_a_new_one() {
+    for seed in 1..=400u64 {
+        let mut drawn = Drawn(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut record = Record::default();
+        // the text of each row, and whether it is to be sent
+        let mut table = [(0, false); 5];
+        // the text and the id of its last message, and whether that is owed
+        let mut last: [Option<(usize, String, bool)>; 5] = Default::default();
+        let (mut given, mut again) = (HashSet::new(), 0);
+        for step in 0..80 {
+            for _ in 0..drawn.below(4) {
+                table[drawn.below(5)] = (drawn.below(3), true);
+            }
+            let mut due: Vec<usize> = (0..5).filter(|row| table[*row].1).collect();
+            if due.is_empty() {
+                record = record.settled();
+                last.iter_mut().flatten().for_each(|last| last.2 = false);
+                continue;
+            }
+            let taken: Vec<usize> = (0..=drawn.below(due.len())).map(|_| due.swap_remove(drawn.below(due.len()))).collect();
+            let texts: Vec<String> = taken.iter().map(|row| format!("row {row} says {}", table[*row].0)).collect();
+            let keys: Vec<String> = taken.iter().map(|row| row.to_string()).collect();
+            let rows = texts.iter().zip(&keys).map(|(text, key)| (text.as_bytes(), which([Some(key.as_str())].into_iter())));
+            record = record.next(step, Some(step), rows);
+            let committed = drawn.below(2) == 0;
+            for (row, id) in taken.iter().zip(ids(&record)) {
+                let text = table[*row].0;
+                let owed = last[*row].as_ref().filter(|last| last.2 && last.0 == text).map(|last| last.1.clone());
+                match owed {
+                    Some(owed) => assert_eq!(id, owed, "seed {seed}, step {step}: row {row} comes again"),
+                    None => assert!(given.insert(id.clone()), "seed {seed}, step {step}: row {row} has a former id"),
+                }
+                again += usize::from(last[*row].as_ref().is_some_and(|last| last.1 == id));
+                last[*row] = Some((text, id, !committed));
+                table[*row].1 = !committed;
+            }
+            if !committed {
+                assert_eq!(record.undone(), 0);
+            }
+            if drawn.below(4) == 0 {
+                record = Record::read(&record.written(1 << 20).unwrap().0).unwrap();
+            }
+        }
+        assert!(again > 3 && given.len() > 20, "seed {seed}: {again} and {}", given.len());
+    }
+}
+
 /// What another instance wrote since is not written over, nor anything under
 /// the keys of others.
 #[test]
@@ -306,17 +430,18 @@ fn a_record_is_written_over_the_one_that_was_read_and_no_other() {
     }
     let none = |why: String| panic!("{why}");
     let written = |record: &Record| record.clone().written(1 << 20).unwrap().0;
+    let within = Duration::from_secs(5);
     let (mut one, mut two) = (Kept::of(&server.js, PLACE), Kept::of(&server.js, PLACE));
-    assert!(one.write("{}").is_err(), "before it was read");
+    assert!(one.write(b"{}\n", within).is_err(), "before it was read");
     assert_eq!((one.read(none).unwrap(), two.read(none).unwrap()), Default::default());
     let (a, b) = (first(&["a"]), first(&["b"]));
-    one.write(&written(&a)).unwrap();
-    assert!(two.is_known() && two.write(&written(&b)).is_err(), "the key was empty for it");
+    one.write(&written(&a), within).unwrap();
+    assert!(two.is_known() && two.write(&written(&b), within).is_err(), "the key was empty for it");
     assert!(!two.is_known());
     assert_eq!(two.read(none).unwrap(), a);
-    two.write(&written(&b)).unwrap();
-    two.write(&written(&a)).unwrap();
-    assert!(one.write(&written(&b)).is_err(), "the other one goes on");
+    two.write(&written(&b), within).unwrap();
+    two.write(&written(&a), within).unwrap();
+    assert!(one.write(&written(&b), within).is_err(), "the other one goes on");
     assert_eq!(one.read(none).unwrap(), a);
 
     // damaged, then deleted: as if there were none, and the next one is written
@@ -324,11 +449,11 @@ fn a_record_is_written_over_the_one_that_was_read_and_no_other() {
     bucket.put(key, "{\"mark\":").unwrap();
     let mut said = Vec::new();
     assert_eq!(one.read(|why| said.push(why)).unwrap(), Record::default());
-    assert!(said.len() == 1 && said[0].contains(key) && said[0].contains("no JSON"), "{said:?}");
-    one.write(&written(&b)).unwrap();
+    assert!(said.len() == 1 && said[0].contains(key) && said[0].contains("no first line"), "{said:?}");
+    one.write(&written(&b), within).unwrap();
     bucket.delete(key).unwrap();
     assert_eq!(one.read(none).unwrap(), Record::default());
-    one.write(&written(&a)).unwrap();
+    one.write(&written(&a), within).unwrap();
     assert_eq!(two.read(none).unwrap(), a);
 
     for (key, value) in others {
@@ -336,4 +461,15 @@ fn a_record_is_written_over_the_one_that_was_read_and_no_other() {
     }
     let keys: Vec<String> = server.js.open_key_value(&names::here().offsets).unwrap().keys().unwrap();
     assert_eq!(keys.len(), others.len() + 1, "{keys:?}");
+
+    // a bus that does not answer is not waited for longer than it may be
+    assert!(std::process::Command::new("kill").args(["-STOP", &server.pid().to_string()]).status().unwrap().success());
+    // it may answer a last time once it is told to stop
+    let (why, took) = loop {
+        let began = std::time::Instant::now();
+        if let Err(why) = two.write(&written(&b), Duration::from_millis(300)) {
+            break (why, began.elapsed());
+        }
+    };
+    assert!(why == "timed out" && !two.is_known() && took < Duration::from_secs(3), "{why} {took:?}");
 }

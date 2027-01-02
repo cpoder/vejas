@@ -180,17 +180,25 @@ taken without its message. A take may be undone after its rows were published,
 by a cut connection or a killed runtime. They come again with the same ids,
 which the bus (for its duplicate window), the
 [`ONCE`](messages-to-a-database.md#each-message-once) of a sink and a flow that
-does `remember envelope.id` know.
+does `remember envelope.id` know. A row that was changed meanwhile is another
+message.
 
-A row can still come twice, under two ids, in three cases:
+**Return the primary key of the table, as it is**, as the two statements above
+do with `id`. A row can be changed after such a take, published as it is then,
+and changed back. By its key, the connector knows that this is another message.
+Without the whole key (an expression in its place, a view, a table that has
+none), the row keeps the id of its first message until a take finds nothing
+more, or for two minutes, and the bus can drop its last state as a copy.
 
-- the database's server crashes at the very moment of a commit, or a copy that
-  had not received it takes over, or a backup is restored;
-- after a take that was undone, somebody else holds the row locked at the next
-  take;
-- `SQL` was changed while rows of a take that was undone were still to come.
+A row can come twice, under two ids, in these cases:
 
-It is not lost: it is in the table.
+- the database's server crashes, or its machine stops, while a take is published
+  or committed; or a copy that had not received the commit takes over; or a
+  backup is restored;
+- after a take that was undone, somebody else holds the row locked until the
+  takes find nothing more, or for two minutes;
+- `SQL` was changed while rows of a take that was undone were still to come;
+- more than 10,000 rows of such takes are still to come. The log says it.
 
 ## When something is wrong
 
@@ -203,6 +211,8 @@ The log says it once, and `GET /topology` has it as the unit's `last_error`.
 | `SQL gives rows and writes nothing` | a statement that only reads: refused, and nothing is published. Use `delete … returning` or a mark |
 | `row 1 of the take … and a message of the bus takes …` | that row is too large. Its take stays undone, and nothing is taken before it is shorter, or out of the table |
 | `SQL gives more than 1000 rows` | put a `limit` in the statement, or raise `ROWS_MAX` |
+| `TIMEOUT_MS has passed before the first of its rows could be published` | the statement, or the bus, took the whole time of the take. Raise `TIMEOUT_MS`, lower the `limit`, or look for the index that the statement needs |
+| `its rows are published, and not committed` | the take failed at its end, or the connection was lost there. The next one learns how it ended, and its rows come again under the same ids if it was undone |
 | `another take of this unit has not ended on the database's server` | a session that was lost still holds its transaction. It ends within `TIMEOUT_MS`, and the unit goes on |
 
 ## How fast

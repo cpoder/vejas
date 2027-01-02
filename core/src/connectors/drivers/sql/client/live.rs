@@ -543,16 +543,18 @@ fn a_statement_that_is_not_what_was_described() {
     // (the change, whether each statement is seen to differ; the server itself
     // refuses the one that names a column which is gone)
     for (change, differs) in [
-        ("alter column v type varchar(1)", [Ok(true), Ok(true), Ok(true)]),
-        ("alter column v type bytea using v::bytea", [Ok(true), Ok(true), Ok(true)]),
-        ("add column more int", [Ok(false), Ok(false), Ok(true)]),
-        ("rename column v to w", [Ok(false), Err("42703"), Ok(true)]),
-        ("alter column v set default 'x'", [Ok(false), Ok(false), Ok(false)]),
+        ("alter table $s.u alter column v type varchar(1)", [Ok(true), Ok(true), Ok(true)]),
+        ("alter table $s.u alter column v type bytea using v::bytea", [Ok(true), Ok(true), Ok(true)]),
+        ("alter table $s.u add column more int", [Ok(false), Ok(false), Ok(true)]),
+        ("alter table $s.u rename column v to w", [Ok(false), Err("42703"), Ok(true)]),
+        ("alter table $s.u alter column v set default 'x'", [Ok(false), Ok(false), Ok(false)]),
+        // another table under the name of the first one, which is no other
+        ("drop table $s.u; create table $s.u (id int, v text)", [Ok(false), Ok(false), Ok(false)]),
     ] {
         for (text, differs) in texts.iter().zip(differs) {
             let described = db.c.describe(text, soon()).unwrap();
             let values = described.parameters.iter().map(|_| Some("a".to_string())).collect();
-            db.run(&format!("alter table $s.u {change}"));
+            change.split("; ").for_each(|sql| db.run(sql));
             let work = [Work { text: text.clone(), isolates: false, described, values, rows_max: Some(1), least: 0 }];
             let done = db.c.transaction(false, 0, &work, soon());
             let seen = done.map(|done| done.is_none()).map_err(|error| error.code.clone().unwrap_or_else(|| error.to_string()));

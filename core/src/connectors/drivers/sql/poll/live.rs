@@ -205,11 +205,11 @@ impl Bench {
     fn keeps(&self, opened: &Opened, number: u64) -> Vec<String> {
         let ctx = self.ctx(json!({}));
         let (source, done) = (Source::of(&ctx).unwrap(), opened.done.last().unwrap());
-        let rows: Vec<Bytes> = done.rows.iter().map(|row| source.message(&done.columns, row.clone(), &opened.times).known_by).collect();
-        let mut record = Record::default().next(1, Some(number), rows.iter().map(|row| &row[..]));
+        let rows: Vec<Message> = done.rows.iter().map(|row| source.message(&done.columns, row.clone(), &opened.times, &[])).collect();
+        let mut record = Record::default().next(1, Some(number), rows.iter().map(|row| (&row.known_by[..], row.which)));
         let mut kept = Kept::of(&self.bus.js, &ctx.place);
         kept.read(|why| panic!("{why}")).unwrap();
-        kept.write(&record.written(1 << 20).unwrap().0).unwrap();
+        kept.write(&record.written(1 << 20).unwrap().0, Duration::from_secs(5)).unwrap();
         record.rows.iter().map(|row| row.id(&ctx.place)).collect()
     }
 }
@@ -648,13 +648,17 @@ fn a_bus_that_does_not_answer_is_waited_for_as_long_as_a_take_lasts() {
     let ctx = bench.ctx(json!({"TIMEOUT_MS": 1500}));
     let poll = Poll::of(&ctx).unwrap();
     signals(&bench.bus, "-STOP")();
-    let row = poll.source.message(&[Column { name: "id".into(), oid: 20 }], vec![Some("1".into())], &[]);
+    let row = poll.source.message(&[Column { name: "id".into(), oid: 20, of: (0, 0) }], vec![Some("1".into())], &[], &[]);
     let began = Instant::now();
     let why = poll.publish_each(&[row], poll.source.time()).unwrap_err();
     assert!(why.starts_with("the bus has not confirmed its rows"), "{why}");
     let lasted = began.elapsed();
     // by itself, a publish waits for five seconds
     assert!(lasted > Duration::from_secs(1) && lasted < Duration::from_secs(4), "{lasted:?}");
+    // and the bus is not blamed for what came before
+    let row = poll.source.message(&[Column { name: "id".into(), oid: 20, of: (0, 0) }], vec![Some("1".into())], &[], &[]);
+    let why = poll.publish_each(&[row], Time { stop: Instant::now(), ..poll.source.time() }).unwrap_err();
+    assert!(why.starts_with("TIMEOUT_MS has passed before") && !why.contains("the bus"), "{why}");
 }
 
 /// A row was published by a take that was undone. Somebody takes it out of the
@@ -680,6 +684,109 @@ fn a_row_that_is_gone_is_owed_no_more() {
     bench.put(&["a"]);
     poll.turn();
     assert_eq!((bench.said.failed().len(), bench.kinds().len(), distinct(bench.ids())), (0, 2, 2));
+}
+
+/// A row was published by a take that was undone. It changes, and is published
+/// as it is then, by a take that is committed or not. Then it changes back:
+/// its last message is no copy of the first one. The other row of the first
+/// take did not change, and has one id throughout.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_row_that_changed_back_is_another_message() {
+    for undone in [false, true] {
+        let proxy = Proxy::new();
+        let mut bench = Bench::new("back");
+        bench.port = proxy.port;
+        bench.db.sql("create table $s.orders (id int primary key, kind text, sent_at timestamptz)");
+        bench.db.sql("insert into $s.orders values (1, 'a'), (2, 'x')");
+        let ctx = bench.ctx(json!({"SQL": "update $s.orders set sent_at = now() where sent_at is null returning id, kind"}));
+        // the first connection, and perhaps the second one
+        proxy.ways.lock().unwrap().extend([true, undone].into_iter().filter(|cut| *cut).map(|_| Way::Before(COMMIT)));
+        let mut poll = started(&ctx);
+        // one take and no more: others could come all the time
+        let mut take = |undone: bool| assert_eq!(poll.take().is_err(), undone);
+        take(true);
+        bench.db.sql("update $s.orders set kind = 'b' where id = 1");
+        take(undone);
+        bench.db.sql("update $s.orders set kind = 'a', sent_at = null where id = 1");
+        take(false);
+        assert_eq!((bench.kinds(), distinct(bench.ids())), (["a", "x", "b", "a"].map(String::from).into(), 4), "{undone}");
+    }
+}
+
+/// What tells a row from the others is the primary key of each table that has
+/// a column in the statement, when all of it is there as it stands in the
+/// table, under any name.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn the_columns_that_tell_a_row_from_the_others() {
+    let mut bench = Bench::new("keys");
+    for table in [
+        "lines (kind text, n int, of_order int, primary key (of_order, n) include (kind))",
+        "orders (id int primary key, kind text, sent_at timestamptz)",
+        "plain (id int unique not null, kind text)",
+        "parted (day int, id int, kind text, primary key (id, day)) partition by list (day)",
+        "parted_1 partition of $s.parted for values in (1)",
+    ] {
+        bench.db.sql(&format!("create table $s.{table}"));
+    }
+    bench.db.sql("create view $s.seen as select * from $s.orders");
+    let ctx = bench.ctx(json!({}));
+    let mut poll = Poll::of(&ctx).unwrap();
+    let mut session = poll.source.session(soon()).unwrap();
+    for (sql, key) in [
+        ("with taken as (delete from $s.outbox returning id, kind, body) select * from taken order by id", &[0][..]),
+        ("update $s.orders set sent_at = now() where sent_at is null returning kind, id as number", &[1]),
+        ("delete from $s.lines returning n, kind, of_order, n + 1 as next", &[0, 2]),
+        ("delete from $s.parted returning id, kind, day", &[0, 2]),
+        ("with taken as (delete from $s.outbox returning id, kind) select o.*, t.id as of from taken t join $s.orders o on o.kind = t.kind", &[0, 3]),
+        ("with taken as (delete from $s.orders returning *) select a.id, b.id as other, b.kind from taken a join taken b on a.kind = b.kind", &[0, 1]),
+        // one of its columns is missing, or computed, or a table has none
+        ("delete from $s.outbox returning kind, body", &[]),
+        ("delete from $s.outbox returning id + 0 as id, kind", &[]),
+        ("delete from $s.lines returning n, kind", &[]),
+        ("delete from $s.plain returning id, kind", &[]),
+        ("delete from $s.seen returning id, kind", &[]),
+        ("with taken as (delete from $s.outbox returning id, kind) select t.id, o.kind from taken t join $s.orders o on o.kind = t.kind", &[]),
+        ("with taken as (delete from $s.outbox returning id, kind) select t.id, p.id as of from taken t join $s.plain p on p.kind = t.kind", &[]),
+        ("with taken as (delete from $s.outbox returning id) select count(*) as n from taken", &[]),
+    ] {
+        let described = session.connection.describe(&sql.replace("$s", &bench.db.schema), soon()).unwrap();
+        assert_eq!(poll.key(&mut session, &described.columns, poll.source.time()).unwrap(), key, "{sql}");
+    }
+    // a turn asks again: a table may have been given one
+    let columns = session.connection.describe(&format!("select id from {}.plain", bench.db.schema), soon()).unwrap().columns;
+    bench.db.sql("alter table $s.plain add primary key (id)");
+    assert_eq!(poll.key(&mut session, &columns, poll.source.time()).unwrap(), [0; 0]);
+    drop(session);
+    poll.turn();
+    let mut session = poll.source.session(soon()).unwrap();
+    assert_eq!(poll.key(&mut session, &columns, poll.source.time()).unwrap(), [0]);
+}
+
+/// The server ends the session of a take while its rows are published: no
+/// commit leaves, and the take is undone, whatever the server would say of its
+/// number once it has started again.
+#[test]
+#[ignore = "needs VEJAS_TEST_POSTGRES"]
+fn a_session_that_ends_while_its_rows_are_published() {
+    let mut bench = Bench::new("ends");
+    bench.put(&["a", "b"]);
+    let ctx = bench.ctx(json!({}));
+    let (session, _) = bench.goes_on(&["select 1"]);
+    let (session, name) = (Mutex::new(session), format!("vejas:{}", ctx.service()));
+    *bench.said.then.lock().unwrap() = Some((2, Box::new(move || {
+        let mut session = session.lock().unwrap();
+        session.ask(&format!("select count(pg_terminate_backend(pid))::text from pg_stat_activity where application_name = '{name}' and pid <> pg_backend_pid()"), soon()).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+    })));
+    let mut poll = started(&ctx);
+    poll.turn();
+    let failed = bench.said.failed();
+    assert!(failed.len() == 1 && failed[0].starts_with("its rows are published, and not committed: Postgres 57P01"), "{failed:?}");
+    assert!(!poll.unsure && poll.record.owes(), "nobody has to ask");
+    poll.turn();
+    assert_eq!((bench.said.failed().len(), bench.left(), bench.kinds()), (0, 0, ["a", "b"].map(String::from).into()));
 }
 
 /// A take is published and not committed, and the session of the next one is

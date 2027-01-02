@@ -8,6 +8,7 @@
 //! the rows of any other are back in the table or gone from it, those of a
 //! session that was lost too, and of an instance that was replaced.
 
+use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -22,7 +23,7 @@ use vejas_connector::{bus, trace, trace_preview, HopEvent};
 use super::client::{self, Column, Ended, Opened, Place};
 use super::pool::{self, Key, Session, Slot};
 use super::statement::Statement;
-use super::take::{Kept, Record, OWED_MAX};
+use super::take::{which, Kept, Record, Which, OWED_MAX};
 use super::transaction::{self, Asked, Database, Given, Time, DATABASE, TIMEOUT_MS};
 use crate::connectors::schedule::{First, Schedule};
 use crate::connectors::{trust, Ctx, Driver};
@@ -200,9 +201,11 @@ impl Source<'_> {
     }
 
     /// The message of a row that a transaction of this time took
-    /// ([`Opened::times`]). Its id is not known yet.
-    fn message(&self, columns: &[Column], row: Vec<Option<String>>, times: &[String]) -> Message {
+    /// ([`Opened::times`]), whose key are the values `key` of it. Its id is not
+    /// known yet.
+    fn message(&self, columns: &[Column], row: Vec<Option<String>>, times: &[String], key: &[usize]) -> Message {
         let known_by = known_by(columns, &row, times);
+        let which = if key.is_empty() { Which::default() } else { which(key.iter().map(|&at| row[at].as_deref())) };
         let row = transaction::document(columns, row);
         let mut envelope = Envelope::default();
         let (mut said, mut not_sent) = (None, Vec::new());
@@ -224,7 +227,7 @@ impl Source<'_> {
         }
         let payload = Bytes::from(row.to_string());
         let known_by = known_by.unwrap_or_else(|| payload.clone());
-        Message { payload, known_by, envelope, said, not_sent }
+        Message { payload, known_by, which, envelope, said, not_sent }
     }
 }
 
@@ -263,6 +266,7 @@ fn time_of(field: &str, value: &Value) -> (Option<i64>, Option<String>) {
 struct Message {
     payload: Bytes,
     known_by: Bytes,
+    which: Which,
     envelope: Envelope,
     /// What its hop says beside it.
     said: Option<String>,
@@ -294,6 +298,9 @@ struct Poll<'a> {
     record: Record,
     /// The commit of that take left, and nobody has heard how it ended.
     unsure: bool,
+    /// The primary keys of the tables that the statement gives columns of, as
+    /// this turn has asked for them.
+    keys: HashMap<u32, Vec<u16>>,
     /// That a take gives the rows of the one before was said.
     again: bool,
     /// Why the last turn failed, which is said once.
@@ -313,6 +320,7 @@ impl<'a> Poll<'a> {
             js,
             record: Record::default(),
             unsure: false,
+            keys: HashMap::new(),
             again: false,
             why: None,
             source,
@@ -345,6 +353,7 @@ impl<'a> Poll<'a> {
     /// One take after the other, until one gives no row or fails.
     fn turn(&mut self) {
         let ctx = self.source.ctx;
+        self.keys.clear();
         while ctx.alive() {
             match self.take() {
                 Ok(more) => {
@@ -448,7 +457,7 @@ impl<'a> Poll<'a> {
         }
         self.learn(session, time)?;
         if done.rows.is_empty() {
-            self.nothing()?;
+            self.nothing(time)?;
             session.connection.commit(time.end).map_err(|error| error.why)?;
             return Ok(false);
         }
@@ -456,8 +465,10 @@ impl<'a> Poll<'a> {
             return Err(format!("SQL gives rows and writes nothing, and they would be published at each take: {FORMS}").into());
         }
         self.source.fits(&done.columns)?;
-        let mut messages: Vec<Message> = done.rows.into_iter().map(|row| self.source.message(&done.columns, row, &times)).collect();
-        let mut next = self.record.next((now_nanos() / 1_000) as u64, number, messages.iter().map(|message| &message.known_by[..]));
+        let key = self.key(session, &done.columns, time)?;
+        let mut messages: Vec<Message> = done.rows.into_iter().map(|row| self.source.message(&done.columns, row, &times, &key)).collect();
+        let rows = messages.iter().map(|message| (&message.known_by[..], message.which));
+        let mut next = self.record.next((now_nanos() / 1_000) as u64, number, rows);
         for (at, row) in next.rows.iter().enumerate() {
             let message = &mut messages[at];
             message.envelope.id = Some(row.id(&self.source.ctx.place));
@@ -470,7 +481,7 @@ impl<'a> Poll<'a> {
         let again = self.record.same_rows(&next) && self.comes_again(session, messages.len(), time)?;
         // on the bus before any row of it is
         let (record, gone) = next.written(self.room())?;
-        self.kept.write(&record).map_err(|why| format!("the bus does not keep what the take is: {why}"))?;
+        self.kept.write(&record, time.rest()).map_err(|why| format!("the bus does not keep what the take is: {why}"))?;
         self.let_go(gone);
         self.record = next;
         // its commit has not left: it is undone, whoever hears of it
@@ -488,15 +499,36 @@ impl<'a> Poll<'a> {
         Ok(!again)
     }
 
+    /// Which of these columns tell a row from the others of its table: those
+    /// of the primary key of each table that has one here. None when one of
+    /// them is missing: two rows could then be taken for one.
+    fn key(&mut self, session: &mut Session, columns: &[Column], time: Time) -> Result<Vec<usize>, String> {
+        let mut all = Vec::new();
+        for (at, column) in columns.iter().enumerate().filter(|(_, column)| column.of.0 != 0) {
+            let (table, number) = column.of;
+            if !self.keys.contains_key(&table) {
+                let key = session.connection.key_of(table, time.end);
+                self.keys.insert(table, key.map_err(|error| format!("the key of its table cannot be asked: {}", error.why))?);
+            }
+            let key = &self.keys[&table];
+            let given = |number: &u16| columns.iter().any(|one| one.of == (table, *number));
+            if key.is_empty() || !key.iter().all(given) {
+                return Ok(Vec::new());
+            }
+            all.extend(key.contains(&number).then_some(at));
+        }
+        Ok(all)
+    }
+
     /// A take gave no row. All that was in the table was seen, and nothing is
     /// owed any more.
-    fn nothing(&mut self) -> Result<(), String> {
+    fn nothing(&mut self, time: Time) -> Result<(), String> {
         // an equal row that comes later is another one
         self.record.rows.clear();
         if self.record.owes() {
             let mut settled = self.record.settled();
             let (record, _) = settled.written(self.room())?;
-            self.kept.write(&record).map_err(|why| format!("the bus does not keep that nothing is left: {why}"))?;
+            self.kept.write(&record, time.rest()).map_err(|why| format!("the bus does not keep that nothing is left: {why}"))?;
             self.record = settled;
         }
         Ok(())
@@ -536,7 +568,10 @@ impl<'a> Poll<'a> {
             if !self.source.ctx.alive() {
                 return Err("the unit is to stop".into());
             }
-            let left = time.left().ok_or("the bus does not take its rows within TIMEOUT_MS")?;
+            let left = time.left().ok_or(match turn {
+                0 => "TIMEOUT_MS has passed before the first of its rows could be published",
+                _ => "the bus does not take its rows within TIMEOUT_MS",
+            })?;
             let which = |at: usize| self.which(turn * AT_ONCE + at, &messages[at]);
             let mut batch = self.bus.batch_of_a_source();
             batch.wait_at_most(Duration::from_millis(left));
