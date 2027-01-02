@@ -35,6 +35,11 @@ pub(crate) mod trust;
 mod place;
 pub(crate) mod places;
 mod process;
+// nothing calls it yet: `file-poll` is to cut its large files by it
+#[allow(dead_code)]
+mod records;
+#[cfg(test)]
+mod records_tests;
 mod schedule;
 mod sftp;
 mod slot;
