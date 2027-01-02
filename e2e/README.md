@@ -31,3 +31,5 @@ docker compose down
 Share it: `ffmpeg -i e2e/out/vejas-demo-metier.webm vejas-demo.mp4`.
 Captions are French (a business audience); the strings live in one `CAPTIONS`
 object in `demo.mjs`.
+
+`e2e/lives/` plays random lives of a cluster of three servers whose bus is in trouble, each night on GitHub; its [README](lives/README.md) says what is drawn and judged.
