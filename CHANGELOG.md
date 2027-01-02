@@ -357,6 +357,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   answer "duplicate" with no sequence, which a cluster can give while the first
   copy is being stored, is read as "duplicate message id is in process"
   (10158), and the publish is tried again.
+- **Nothing is handed to the bus while the connection is known to be down.** A
+  publish that waits for its stream, and a write or a delete of a key that no
+  revision guards, wait for the connection within their 5 s, and are not sent
+  when it does not come back in that time.
 - **A source whose file is renamed goes on where it stopped**: the offsets and
   shares of `kafka-in`, the schedule of a timer or a poll, the lease and the
   MQTT session follow the file (ADR-0047). `GET /topology` gives each
