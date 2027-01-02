@@ -27,5 +27,6 @@ ring = "0.17"
 
 [features]
 # What a connector's own tests need of the bus and nothing in a build that runs
-# does: deleting a stream. Enabled from [dev-dependencies] only.
+# does: deleting a stream, and reading the streams again before their time.
+# Enabled from [dev-dependencies] only.
 test-support = []

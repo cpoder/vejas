@@ -315,7 +315,10 @@ anything else. They carry metadata the runtime wrote itself.
   "filling", ts, letters, limit}` and `{transition: "dropped", ts, count,
   letters, limit}`. Two are the stream's: `{transition: "stream_filling", ts,
   bytes, limit}` and `{transition: "stream_full", ts, bytes, limit}`, for a
-  stream that refuses what comes past its limit in bytes.
+  stream that refuses what comes past its limit in bytes or in messages: at
+  80 % of the nearer one, and at 90 %, from where sources wait. When that is the
+  limit in messages, both also have `messages` and `max_msgs`, and `limit` is
+  null without a limit in bytes.
   The looks at what waits add `{transition: "starved", ts, unit, consumer,
   server, since}`: in a cluster, the bus gives a consumer nothing though the
   stream holds a message for it, stored at `since`, and another leader than

@@ -154,6 +154,15 @@ which differs from one machine to another and cannot be raised while it runs.
   as a lost one.
 - A limit is raised while the cluster runs, and not lowered.
 
+## Amendment (02/01/2027): sources leave a tenth of the stream
+
+From 90 % of the limit of the runtime's stream on, what a source brings is not
+published to it: a webhook gets 503 and the sources try again later. What is left
+is for the emits of flows, rules and approved actions and for dead letters. With
+an age limit, the room that old messages give back then goes to what flows send
+before it goes to sources. The mark is read at a look, so a fast source can pass
+it, and a program that publishes on the bus by itself is not held back.
+
 ## Consequences
 
 - A cluster costs three machines. Three replicas write each message three

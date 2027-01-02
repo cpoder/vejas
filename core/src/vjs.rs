@@ -5509,7 +5509,7 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    fn new(vars: Map<String, Value>) -> Ctx {
+    pub(crate) fn new(vars: Map<String, Value>) -> Ctx {
         Ctx {
             vars,
             emits: Vec::new(),

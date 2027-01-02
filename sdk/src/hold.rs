@@ -98,6 +98,12 @@ impl Pace {
             health,
         }
     }
+
+    /// A hold on the bus: a probe is one small publish, which is cheap to make
+    /// often.
+    pub fn of_the_bus() -> Pace {
+        Pace { attempts: 3, delay: Duration::from_secs(1), max: Duration::from_secs(5), health: None }
+    }
 }
 
 // ───────────────────────── a person's acts ─────────────────────────
@@ -503,6 +509,9 @@ pub struct Down {
     /// How long the system asked to be left alone (`Retry-After`).
     pub after: Option<Duration>,
     pub pace: Pace,
+    /// This try had something pass before it met the refusal: the next ones
+    /// start from the first delay.
+    pub went_on: bool,
 }
 
 /// Which try [`Again::again`] makes.
@@ -633,13 +642,19 @@ pub fn hold<A: Again>(holder: &Holder, first: Down, what: &mut A) -> Ended<A::En
                 return Ended::Over(over.end, hold.note());
             }
             Err(next) => {
-                // another system is down now: its probes start from its delay
-                pause = if next.service == down.service { pause * 2 } else { next.pace.delay }.min(next.pace.max);
+                pause = after_a_probe(pause, &down, &next);
                 down = next;
                 failed(&mut hold, &down, what.on());
             }
         }
     }
+}
+
+/// The wait before the probe that follows one which found `next`: twice the
+/// last, and the first delay once another system is down, or once a try went
+/// on before it met the refusal.
+fn after_a_probe(pause: Duration, down: &Down, next: &Down) -> Duration {
+    if next.service == down.service && !next.went_on { pause * 2 } else { next.pace.delay }.min(next.pace.max)
 }
 
 fn failed(hold: &mut Hold, down: &Down, on: On) {
@@ -942,8 +957,24 @@ mod tests {
         fn next(&mut self) -> Option<Down> {
             let why = (!self.0.is_empty()).then(|| self.0.remove(0))?;
             let pace = Pace { attempts: 3, delay: Duration::ZERO, max: Duration::ZERO, health: None };
-            Some(Down { service: "crm".into(), why: why.into(), status: None, after: None, pace })
+            Some(Down { service: "crm".into(), why: why.into(), status: None, after: None, pace, went_on: false })
         }
+    }
+
+    #[test]
+    fn a_hold_on_the_bus_probes_after_5_s_at_most_and_from_1_s_once_a_try_went_on() {
+        let down = |went_on| {
+            let pace = Pace::of_the_bus();
+            Down { service: THE_BUS.into(), why: String::new(), status: None, after: None, pace, went_on }
+        };
+        let pace = down(false).pace;
+        assert_eq!((pace.attempts, pace.delay.as_secs()), (3, 1));
+        let mut pause = pace.delay;
+        let pauses = [false, false, false, false, true, false].map(|went_on| {
+            pause = after_a_probe(pause, &down(false), &down(went_on));
+            pause.as_secs()
+        });
+        assert_eq!(pauses, [2, 4, 5, 5, 1, 2]);
     }
 
     impl Again for Fails {

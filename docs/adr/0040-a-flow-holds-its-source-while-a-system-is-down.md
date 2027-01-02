@@ -365,3 +365,11 @@ have loops of their own.
   both cases, and past it the message would be a dead letter for an outage.
 - **Ask a health URL who is at fault.** Few systems have one that tells. It
   stays an option (`HEALTH_URL`), asked before a probe.
+
+## Amendment (02/01/2027): the pace of a hold on the bus
+
+A probe of a hold on the bus is one small publish. It comes after 1 s, then twice
+as long each time, up to 5 s, and after 1 s again once a probe had something
+stored. A stream that is removed during the hold keeps it: what is sent again
+waits for a stream's answer, and that no stream stores its subject is a state of
+the bus.
