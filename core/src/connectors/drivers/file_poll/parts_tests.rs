@@ -10,7 +10,7 @@ use vejas_connector::{Host, HopEvent};
 
 use super::tests::{comes, config, done, record, source, written_at, Hops, Server};
 use super::*;
-use crate::connectors::folder::tests::{on_each_kind, runs, Kind, Meddled, Temp};
+use crate::connectors::folder::tests::{changed, on_each_kind, runs, Kind, Meddled, Temp, RIGHTS};
 use crate::connectors::folder::Piece;
 use crate::connectors::records::{self, Cut, Rules};
 use crate::vjs::charsets::Charset;
@@ -19,6 +19,7 @@ on_each_kind!(live on_kinds:
     the_parts_of_a_file_are_its_records_in_order,
     a_stop_at_any_step_leaves_each_part_once,
     a_file_changed_or_removed_in_the_middle_is_not_gone_on_with,
+    a_file_whose_rights_alone_change_goes_on_with_its_parts,
     a_file_written_again_between_the_two_readings_is_not_mixed,
     the_manifest_edited_in_the_middle,
     a_file_that_cannot_be_cut_publishes_nothing,
@@ -251,6 +252,50 @@ fn a_file_changed_or_removed_in_the_middle_is_not_gone_on_with(on: Kind) {
     assert_eq!(parts(&server), expected(9, 2)[..1]);
     assert!(poll.turn());
     assert_eq!(parts(&server)[1..], expected(3, 2));
+}
+
+/// A change of the rights, or a backup that puts the times back, is no other
+/// file: the parts that follow are those of the first look, once each.
+fn a_file_whose_rights_alone_change_goes_on_with_its_parts(on: Kind) {
+    let server = Server::start();
+    // while the unit is down
+    let folder = Temp::on(on);
+    folder.write("a", orders(9));
+    let place = "connector:rights-down";
+    killed_after(&server, &folder, &cut(2), place, 2);
+    changed(&folder, "a", RIGHTS);
+    let (mut ctx, hops) = source(&server, &folder, cut(2));
+    ctx.place = place.into();
+    let mut poll = open(&ctx, 16);
+    assert!(poll.turn());
+    assert_eq!(parts(&server), expected(9, 2));
+    assert_eq!((hops.errors(), record(&mut poll), done(&folder)), (vec![], None, vec!["a".to_string()]));
+    // while it is published, once and then twice: what a second change leaves
+    // is for the next turn
+    for (place, times) in [("connector:rights-once", 1), ("connector:rights-twice", 2)] {
+        empty(&server);
+        let folder = Arc::new(Temp::on(on));
+        folder.write("a", orders(9));
+        let partner = folder.clone();
+        let (ctx, hops) = with_host(&server, &folder, cut(2), place, move |passed| {
+            if passed <= times {
+                changed(&partner, "a", RIGHTS);
+            }
+        });
+        let mut poll = open(&ctx, 4);
+        assert!(poll.turn());
+        // SFTP says nothing of a change of the rights
+        if times == 2 && parts(&server).len() < 5 {
+            assert_eq!(hops.hops.errors().len(), 1, "{:?}", hops.hops.errors());
+            assert!(hops.hops.errors()[0].contains("it goes on at the next turn"), "{:?}", hops.hops.errors());
+            assert_eq!(folder.names(), ["a"]);
+            assert!(poll.turn());
+        } else {
+            assert_eq!(hops.hops.errors(), Vec::<String>::new());
+        }
+        assert_eq!(parts(&server), expected(9, 2), "{times}");
+        assert_eq!((record(&mut poll), done(&folder)), (None, vec!["a".to_string()]));
+    }
 }
 
 /// Over SFTP a file written again within the second, with the same size and

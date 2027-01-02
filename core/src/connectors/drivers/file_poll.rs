@@ -901,7 +901,7 @@ impl<'a> Poll<'a> {
         let mut read = None;
         self.parted = None;
         let published = self.settings.movable(&found).and_then(|()| match self.settings.split {
-            Some(split) => self.publish_parts(&found, split, None, &mut read),
+            Some(split) => self.publish_parts(&found, found.file.seen, split, None, &mut read),
             None => self.publish(&found.file, &mut read),
         });
         let why = match published {
@@ -917,6 +917,12 @@ impl<'a> Poll<'a> {
                 let why = self.with_parts(why);
                 self.failed(format!("{name:?} goes to {:?}: {why}", self.settings.failed));
                 Some(why)
+            }
+            // its last change alone is another: the take goes on as after a
+            // stop, from its record
+            Ok(Taken::Changed) if self.parted.is_some() && self.rights_alone(name, &found.file.seen).map_err(|e| format!("{name:?}: {e}. The other files wait until it can"))? => {
+                self.finish()?;
+                return Ok(self.ctx.alive());
             }
             // parts of it are on the bus: it is another file from here on
             Ok(Taken::Changed) if self.parted.is_some() => {
