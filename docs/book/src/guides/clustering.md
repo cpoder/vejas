@@ -270,6 +270,9 @@ every instance says it. For the deployment, look at `/metrics`
 
 On [a bus of three servers](#a-bus-of-three-servers), an instance whose server
 is killed goes over to another at once, and is not ready for that moment alone.
+The others it knows from `NATS_URL` and from the servers themselves: once a
+minute at first, then every ten minutes, it opens a second connection, reads
+which servers the cluster has, and closes it.
 One whose server is frozen, or whose machine is gone without closing the
 connection, answers `503` within 2 s and until it has gone over, about half a
 minute later. The other instances stay ready, and streams that elect new

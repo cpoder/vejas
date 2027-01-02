@@ -815,7 +815,9 @@ memory of large messages once they have passed.
 
 - `/topology` also says `bus`: `{"connected": true, "since": null, "error": null}`,
   or `false` with the time the connection was lost, in seconds since the epoch,
-  and why the last try to connect failed (`authorization violation`, say).
+  and why the last try to connect failed (`authorization violation`, say). Of a
+  certificate that is refused, the words come within a minute of the loss; with
+  several servers, the address of the one that was tried follows them.
   `vejas_bus_connected` is 1 or 0. A server that stands still without closing
   its connections is seen away once the client's pings get no answer.
 - `vejas_unit_failing{unit,kind}` is 1 while a unit is `failing`, `held` or

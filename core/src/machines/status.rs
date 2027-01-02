@@ -153,8 +153,9 @@ pub(crate) enum Runtime {
     Silent,
     /// The machine is gone, and nobody says where it was.
     NotAsked,
-    /// The runtimes answer over TLS, which this command does not speak.
-    OverTls,
+    /// The runtimes ask for a client certificate, which this command does not
+    /// have.
+    AsksCertificate,
 }
 
 /// A stream, or a consumer of one: its copies, as the one that leads them sees
@@ -764,7 +765,7 @@ impl Seen {
         if !self.full().is_empty() {
             return false;
         }
-        let told = self.machines.iter().all(|machine| machine.runtime != Runtime::OverTls);
+        let told = self.machines.iter().all(|machine| machine.runtime != Runtime::AsksCertificate);
         let wait = told && self.also().is_empty() && !self.lacks();
         self.said().contains("ask again in a few seconds") || wait && !self.well()
     }
@@ -1086,7 +1087,7 @@ impl Seen {
                 (Runtime::Ready, _) => "ready".to_string(),
                 (Runtime::NotReady(why), _) => format!("not ready: {why}"),
                 (Runtime::Silent, _) => "runtime does not answer".into(),
-                (Runtime::OverTls, _) => "runtime not asked (TLS)".into(),
+                (Runtime::AsksCertificate, _) => "runtime not asked (client certificates)".into(),
                 (Runtime::NotAsked, Server::Gone(Some(ago))) => format!("last heard {} ago", long(*ago)),
                 (Runtime::NotAsked, _) => String::new(),
             };
@@ -1242,8 +1243,8 @@ impl Seen {
                 lines.push(format!("Replace {name}, if it is lost: `vejas-runtime cluster invite --in-place-of {name}`."));
             }
         }
-        if self.machines.iter().any(|machine| machine.runtime == Runtime::OverTls) {
-            lines.push("The runtimes answer over TLS, which this command does not speak: ask each `/readyz` yourself.".into());
+        if self.machines.iter().any(|machine| machine.runtime == Runtime::AsksCertificate) {
+            lines.push("The runtimes ask for a client certificate, which this command does not have: ask each `/readyz` yourself.".into());
         }
         lines
     }

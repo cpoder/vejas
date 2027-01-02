@@ -133,7 +133,17 @@ fn a_watch_made_deaf_is_opened_again_and_hears() {
     let store = crate::versions::open_store(&js).unwrap();
     let bucket = &vejas_connector::names::here().versions;
     // an entry of no file: the watch that is given it deletes it
-    let write = |key: &str| store.put(key, r#"{"flow":"f"}"#).unwrap();
+    let write = |key: &str| {
+        let began = Instant::now();
+        // on a machine with much to do a put can get no answer in its time,
+        // and the value be there or not
+        while let Err(why) = store.put(key, r#"{"flow":"f"}"#) {
+            if matches!(store.get(key), Ok(Some(_))) {
+                break;
+            }
+            assert!(began.elapsed() < Duration::from_secs(60), "{why:?}");
+        }
+    };
     let within = |what: &str, most: Duration, done: &dyn Fn() -> bool| {
         let began = Instant::now();
         while !done() {
