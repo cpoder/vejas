@@ -2,6 +2,7 @@
 //! on, on amiquip. Every wait here is bounded, and looks at whether the bridge
 //! is to stop.
 
+use std::io;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc;
 use std::thread;
@@ -20,6 +21,8 @@ use crate::tls;
 const OPEN_WAIT: Duration = Duration::from_secs(10);
 /// What is kept of it to say what each address of a name did.
 const NAMED: Duration = Duration::from_millis(500);
+/// How long a connection is quiet before the system probes it.
+const KEEPALIVE: Duration = Duration::from_secs(60);
 /// Closing a connection.
 pub const CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// How often a wait looks at whether to stop.
@@ -142,12 +145,7 @@ impl Address {
             if share.is_zero() {
                 break;
             }
-            let socket = TcpStream::connect_timeout(address, share).and_then(|socket| {
-                socket.set_nonblocking(true)?;
-                socket.set_nodelay(true)?;
-                mio::net::TcpStream::from_stream(socket)
-            });
-            let socket = match socket {
+            let socket = match socket(address, share) {
                 Ok(socket) => socket,
                 Err(e) if one => return Err(format!("tcp connect to {address}: {e}")),
                 Err(e) => {
@@ -176,6 +174,18 @@ impl Address {
             false => Err(failed.join("; ")),
         }
     }
+}
+
+/// A TCP connection to `address`, as amiquip takes it. The system probes one
+/// that is quiet for [`KEEPALIVE`], so that a cut that nobody announces is
+/// seen without heartbeats too.
+fn socket(address: &SocketAddr, within: Duration) -> io::Result<mio::net::TcpStream> {
+    let socket = TcpStream::connect_timeout(address, within)?;
+    socket.set_nonblocking(true)?;
+    socket.set_nodelay(true)?;
+    let socket = mio::net::TcpStream::from_stream(socket)?;
+    socket.set_keepalive(Some(KEEPALIVE))?;
+    Ok(socket)
 }
 
 /// Run `work` in a thread of its own, for `bound` at most: Ok(None) when
@@ -543,5 +553,11 @@ mod tests {
         let (alone, _took) = listener(drop);
         let why = read("amqp://broker").unwrap().connect_to(&[alone], Duration::from_secs(2)).err().unwrap();
         assert!(!why.contains(&alone.to_string()), "{why}");
+    }
+
+    #[test]
+    fn a_connected_socket_is_probed_after_a_minute_of_quiet() {
+        let (address, _took) = listener(silent);
+        assert_eq!(socket(&address, OPEN_WAIT).unwrap().keepalive().unwrap(), Some(Duration::from_secs(60)));
     }
 }

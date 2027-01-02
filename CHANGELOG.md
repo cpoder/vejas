@@ -441,6 +441,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **An AMQP sink asks a broker that confirms nothing whether it is there**,
   each 30 s. While the broker answers, the sink holds, sends nothing again and
   can be released; with no answer within 10 s, it opens the connection again.
+- **The AMQP bridge gets through to a broker behind a name of several
+  addresses**, each of which has its share of the 10 s, **and sees a connection
+  that is cut without a word** when heartbeats are off.
 - **The MQ and RabbitMQ bridges refuse their own numbers at the start**:
   `VEJAS_AMQP_WAIT_SECS`, `VEJAS_MQ_WAIT_SECS` and, for RabbitMQ,
   `VEJAS_STOP_SECS` take what the page of the variables says, and any other
