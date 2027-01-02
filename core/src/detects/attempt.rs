@@ -193,7 +193,7 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
     let lease = if stateful {
         let unit = handle.clone();
         let alive = move || RUNNING.load(Ordering::SeqCst) && !unit.stop.load(Ordering::SeqCst);
-        match lease::stand_by(&js, &lease::unit_key(&place), "vejas", alive) {
+        match lease::stand_by(&js, &lease::unit_key(&place), "vejas", alive, |why| health::trouble(&handle.spec.name, "lease", why)) {
             Some(lease::Singleton::Leased(held)) => Some(held),
             Some(lease::Singleton::Unleased) => None,
             None => return Ok(Ended::Stopped),

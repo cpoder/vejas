@@ -1281,7 +1281,9 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                 set_state(&handle, |st| st.status = format!("standby ({})", driver.kind()));
                 let h3 = handle.clone();
                 let alive = move || RUNNING.load(Ordering::SeqCst) && !h3.stop.load(Ordering::SeqCst);
-                match lease::stand_by(&js, &key, "vejas", alive) {
+                let name = handle.spec.name.clone();
+                let hear = |why: Option<&str>| health::trouble(&name, "lease", why);
+                match lease::stand_by(&js, &key, "vejas", alive, hear) {
                     Some(lease::Singleton::Leased(held)) => {
                         set_state(&handle, |st| st.status = format!("running ({}, leader)", driver.kind()));
                         if !cluster::clustered() {

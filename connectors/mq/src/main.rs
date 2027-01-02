@@ -611,7 +611,7 @@ fn source(cfg: &Config, mqi: Mqi, js: &bus::JetStream) -> Result<(), String> {
     let (key, former) = lease_keys(&cfg.queue, &settings.unit, &cfg.qmgr);
     loop {
         let asked = Instant::now();
-        let held = match lease::stand_by_after(js, &key, &former, "vejas-mq", alive) {
+        let held = match lease::stand_by_after(js, &key, &former, "vejas-mq", alive, |_| {}) {
             Some(lease::Singleton::Leased(held)) => Some(held),
             Some(lease::Singleton::Unleased) => None,
             None => {

@@ -318,6 +318,9 @@ pub(crate) fn view_at(name: &str, status: &str, supervision: &Supervision, away:
         View {
             health: match away {
                 Some(_) => "waiting",
+                // a unit that no instance can take the lease of does not
+                // stand by for a holder
+                None if status.starts_with("standby") && unit.troubles.iter().any(|t| t.key == "lease") => "failing",
                 None => word(status, oldest.is_some() || attempt.is_some(), failed),
             },
             failures: unit.failures,
@@ -418,6 +421,17 @@ mod tests {
         let at = Instant::now() + Duration::from_secs(later);
         let v = view_at(name, status, &Supervision::default(), away, at);
         (v.health, v.last_error, v.failing_since, v.last_error_at)
+    }
+
+    #[test]
+    fn a_unit_whose_lease_the_bus_does_not_write_is_not_one_that_stands_by() {
+        let name = "connector:health_lease";
+        assert_eq!(shown(name, "standby (source:timer)", None, 0).0, "standby");
+        trouble(name, "lease", Some("the bus does not write it"));
+        let (word, why, ..) = shown(name, "standby (source:timer)", None, 0);
+        assert_eq!((word, why.as_deref()), ("failing", Some("the bus does not write it")));
+        trouble(name, "lease", None);
+        assert_eq!(shown(name, "standby (source:timer)", None, 0).0, "standby");
     }
 
     #[test]

@@ -361,6 +361,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `503 not ready: the bus has no leader`, once the JetStream API has given no
   good answer for 10 s. Without `$JS.API.INFO` in a NATS user's list of
   permissions, `/readyz` does not see that a machine is cut from the others.
+- **A holder reads the date of its lease itself**, so that it stops at its
+  deadline also while its log takes no line.
+- **A stand-by whose take of a lease the bus refuses says it** (a full store, a
+  limit on the bucket, no leader): a line once it has lasted the lease's time,
+  and the unit is `failing` in `/topology` and the metrics until the key is
+  written again.
 - **A source whose file is renamed goes on where it stopped**: the offsets and
   shares of `kafka-in`, the schedule of a timer or a poll, the lease and the
   MQTT session follow the file (ADR-0047). `GET /topology` gives each
