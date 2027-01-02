@@ -165,6 +165,10 @@
   .fields > div { padding: 5px 0; border-bottom: 1px solid var(--line); min-width: 0; }
   .fields .k { font: 600 13.5px var(--mono); }
   .fields .v { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* a shape: a long name wraps, and its kind stays in sight */
+  .fields.shape { grid-template-columns: fit-content(62%) minmax(0, 1fr); }
+  .fields.shape .k { overflow-wrap: anywhere; }
+  .fields.shape .v { white-space: normal; }
   .names { margin-top: 10px; display: flex; gap: 6px 14px; flex-wrap: wrap; font: 600 13.5px var(--mono); }
   .sv { font: 600 13px var(--mono); background: var(--sunk); border-radius: 6px; padding: 2px 8px; color: var(--ink);
         display: inline-block; max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -1963,6 +1967,11 @@ function stopReceives(f, shape, ctx, preview) {
     : 'Nothing in this runtime publishes it: it arrives on the bus from outside.';
   let body = `<p class="note">${from}</p>`;
   const reads = shape.reads || [];
+  // the shape it takes (`EVENT`): a line a name, ahead of what it reads
+  if (shape.takes) {
+    body += `<p class="note">It takes this shape, and refuses another.</p><div class="fields shape">${shape.takes.map(t => `<div class="k">${esc(t.name)}</div><div class="v">${esc(t.kind)}${t.optional ? ', optional' : ''}</div>`).join('')}</div>`;
+    if (reads.length) body += '<p class="note">It reads:</p>';
+  }
   if (!reads.length) {
     const whole = (shape.sends || []).some(s => s.whole === 'event');
     body += `<p class="note">${whole ? 'It passes the event on as it came.' : 'It reads no field of the event.'}</p>`;
@@ -2094,7 +2103,8 @@ function stopSends(f, shape, ctx, preview) {
 function valuesSections(ctx, shape) {
   const technical = new Set((shape.sends || []).map(s => s.constant).filter(Boolean));
   const all = Object.values(ctx.entries);
-  const rest = all.filter(e => !ctx.shown.has(e.name) && !technical.has(e.name));
+  // `EVENT` is the shape shown where the event comes in, no value to edit
+  const rest = all.filter(e => !ctx.shown.has(e.name) && !technical.has(e.name) && !(shape.takes && e.name === 'EVENT'));
   const tech = all.filter(e => technical.has(e.name) && !ctx.shown.has(e.name));
   let html = '';
   if (rest.length) {

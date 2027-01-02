@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use super::model::{self, Kind, Model};
+use super::model::{self, Kind, Model, Of};
 use super::texts::{quoted, Literal, Shaped, WRITTEN};
 use super::{told, At, Expr, SLOT};
 use crate::budget::Meter;
@@ -147,7 +147,7 @@ type Scope = Vec<(String, String)>;
 
 pub(super) fn look(model: &Expr, literal: &mut Literal) -> Result<Xml, String> {
     let model = literal(model, WRITTEN)?;
-    let Model::Doc(roots) = model::read(&model, true).map_err(|why| format!("the model: {why}"))? else {
+    let Model::Doc(roots) = model::read(&model, Of::Xml).map_err(|why| format!("the model: {why}"))? else {
         return Err("a model of an XML is a document: the name of its root, with what it holds".into());
     };
     let top = parts(roots, &mut Vec::new(), &mut Vec::new(), "").map_err(|why| format!("the model: {why}"))?;
@@ -252,7 +252,7 @@ fn parts(written: Vec<(String, Model)>, path: &mut Vec<String>, scope: &mut Scop
                 Model::List(_) => {
                     return Err(format!("{at}: a list holds the model of an element, a document or a kind, never a list"))
                 }
-                Model::Held(_) => return Err(format!("{at}: a list holds the model of an element")),
+                Model::Held(_) | Model::Optional(_) => return Err(format!("{at}: a list holds the model of an element")),
             };
             taken_once(&parts, &parts.elements, &name, path, &key)?;
             parts.elements.entry(name.local().to_string()).or_default().push(parts.items.len());

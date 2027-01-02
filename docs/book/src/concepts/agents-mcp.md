@@ -32,6 +32,11 @@ approves → cluster-wide promote in 20 ms → replay, from the panel in governe
 mode, `vejas_dlq_replay` otherwise. A replay or a purge names its letters:
 one by `seq`, a unit's by `unit`, or `all: true`.
 
+A tool whose flow has an [`EVENT`](flows.md#what-a-flow-takes) gives it as its
+`inputSchema`, so the agent knows what to send. A call with other arguments is
+a failed call whose text holds every reason, which the agent can correct. A
+tool that acts refuses it before anything waits for a person.
+
 ## Tools that only read
 
 The runtime says of each flow's tool whether it only reads: it emits nothing,

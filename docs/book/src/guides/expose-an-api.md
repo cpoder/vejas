@@ -196,6 +196,29 @@ flows/order_status.vjs in.json`, with `{"id": "A-1"}` in `in.json`, prints
 `expect_respond`. There is no request in such a run: a path parameter is given
 as a field of the input.
 
+## A body with a shape
+
+```
+# flow: order_checked
+api "POST /checked-orders"
+EVENT = {customer: "string", total: "number", note?: "string"}
+
+respond 201, {customer: customer, total: total}
+```
+
+A body that has not this [shape](../concepts/flows.md#what-a-flow-takes) is
+answered 400 before the first statement, with each reason and its place. The
+body `{"total": "12"}` gets:
+
+```json
+{"error":"the body is not what this flow takes","problems":[{"at":"customer","why":"missing"},{"at":"total","why":"a text, and a number is expected"}]}
+```
+
+`problems` holds 20 reasons at most, and `more` counts the others.
+`/api/openapi.json` gives the schema of the request from `EVENT`, so leave
+`API_REQUEST` out. `API_RESPONSE` takes the same notation, for the description
+alone: the answer is not checked. A GET has no body, and takes no `EVENT`.
+
 ## An answer that is not JSON
 
 `respond` takes a third part, the type of what it sends:

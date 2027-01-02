@@ -1,6 +1,7 @@
 //! Flows served over HTTP.
 
 use super::*;
+use crate::vjs::shape;
 
 /// What a shown run says of a flow.
 #[derive(Debug)]
@@ -87,9 +88,12 @@ pub(crate) struct ApiRoute {
     pkg: String,
     summary: String,
     op_id: String,
-    /// Optional typed schemas (field -> type name) from API_REQUEST / API_RESPONSE.
+    /// The schemas of its body and of its answer: from `EVENT` (ADR-0061) or
+    /// `API_REQUEST`, and from `API_RESPONSE`.
     req_schema: Option<Value>,
     resp_schema: Option<Value>,
+    /// The flow refuses a body that has not the shape it takes.
+    checks_body: bool,
     /// The flow takes a body that is not JSON (it reads `unreadable`).
     takes_unreadable: bool,
     /// The headers it names in `API_HEADERS`, as written.
@@ -194,8 +198,15 @@ pub(crate) fn routes_of(
             pkg: pkg.clone(),
             summary: prog.tool.clone().unwrap_or_else(|| stem.clone()),
             op_id: stem,
-            req_schema: literal("API_REQUEST"),
-            resp_schema: literal("API_RESPONSE"),
+            req_schema: match &prog.event {
+                Some(model) => Some(shape::schema(model, shape::Dialect::OpenApi)),
+                None => literal("API_REQUEST").as_ref().map(json_schema_from_literal),
+            },
+            resp_schema: match &prog.response {
+                Some(model) => Some(shape::schema(model, shape::Dialect::OpenApi)),
+                None => literal("API_RESPONSE").as_ref().map(json_schema_from_literal),
+            },
+            checks_body: prog.event.is_some(),
             takes_unreadable: prog.reads_var("unreadable"),
             headers: api_headers_wanted(prog),
             flow: flow.clone(),
@@ -470,6 +481,20 @@ pub(crate) fn api_event(body: &[u8], takes_unreadable: bool) -> Result<Value, St
     }
 }
 
+/// What a caller is told of a body that has not the shape the flow takes:
+/// each reason with its place, and no value.
+pub(crate) fn not_taken(unfit: Option<&shape::Unfit>) -> String {
+    let mut out = json!({"error": "the body is not what this flow takes"});
+    if let Some(unfit) = unfit {
+        let problems = unfit.problems.iter().map(|p| json!({"at": p.at, "why": p.why}));
+        out["problems"] = Value::Array(problems.collect());
+        if unfit.more > 0 {
+            out["more"] = unfit.more.into();
+        }
+    }
+    out.to_string()
+}
+
 /// Where the marks of a run are written: its flow's memory.
 pub(crate) trait Marks {
     fn hold(&self, marks: &[(String, Duration)]);
@@ -620,6 +645,8 @@ pub(crate) fn run_api_flow(
     input["request"]["path"] = Value::String(call.recorded_path.clone());
     let mut not_json = false;
     let mut refused = false;
+    // why the body has not the shape that the flow takes: the caller's error
+    let mut unfit = None;
     let result = (|| -> Result<vjs::Ctx, String> {
         let path = path.as_deref().ok_or("path not allowed")?;
         version = versions::hash_content(&flow.src);
@@ -649,6 +676,10 @@ pub(crate) fn run_api_flow(
         let mut engine = vjs::Engine::live(root.to_path_buf(), pkg_of_path(root, path));
         engine.allow(budget::run_time().min(API_RUN_TIME));
         engine.arrived(Some(call.received));
+        // a body in JSON is checked, whatever its form
+        if prog.event.is_some() && prog.reads_var("unreadable") {
+            engine.not_json(serde_json::from_slice::<serde::de::IgnoredAny>(&call.body).is_err());
+        }
         engine.trace_under(traced.then_some(&hop));
         engine.carry(Some(hop.context()));
         engine.record_steps(record::on());
@@ -657,6 +688,7 @@ pub(crate) fn run_api_flow(
         invoked = engine.take_spans();
         steps = engine.take_steps();
         failure = engine.take_failure();
+        unfit = engine.take_unfit();
         received = engine.received_read();
         // the body goes to the record once the run is done with it, not copied
         input["event"] = event;
@@ -672,7 +704,7 @@ pub(crate) fn run_api_flow(
     }
     // a body that is not JSON is the caller's error: a 400, as a flow's
     // `respond 400` is, and no failure of the flow
-    let failed = (result.is_err() && !not_json) || unsent.is_some();
+    let failed = (result.is_err() && !not_json && unfit.is_none()) || unsent.is_some();
     // A failed request counts no emit, as a failed run of the flow loop.
     let emits = match &result {
         Ok(ctx) if !failed => ctx.emits.len() as u64,
@@ -697,7 +729,7 @@ pub(crate) fn run_api_flow(
             Err(_) => Vec::new(),
         };
         let subject = format!("{method} {route}");
-        record_trace(&unit, &subject, !failed, error.map(str::to_string), subjects, String::new(), None, Some(&hop), None);
+        record_trace(&unit, &subject, !failed && unfit.is_none(), error.map(str::to_string), subjects, String::new(), None, Some(&hop), None);
     }
     let told = |e: &str| json!({"error": record::shown().error(e)}).to_string();
     // the type and the bytes of the flow's own answer, when it gave a type
@@ -716,6 +748,7 @@ pub(crate) fn run_api_flow(
             None => (202, json!({"ok": true}).to_string()),
         },
         (Err(e), _) if not_json => (400, told(e)),
+        (Err(_), _) if unfit.is_some() => (400, not_taken(unfit.as_deref())),
         (Err(e), _) if refused => (503, told(e)),
         // no room for it among the runs: the server says when to ask again
         (Err(e), _) if budget::crowded() => (503, told(e)),
@@ -803,7 +836,7 @@ pub(crate) fn say_undeclared(root: &Path) {
 fn responses(route: &ApiRoute) -> Value {
     let (written, computed) = route.flow.prog.as_ref().map(|prog| prog.statuses()).unwrap_or_default();
     let replies = route.flow.prog.as_ref().map(|prog| prog.replies()).unwrap_or_default();
-    let schema = || route.resp_schema.as_ref().map(json_schema_from_literal).unwrap_or_else(|| json!({"type": "object"}));
+    let schema = || route.resp_schema.clone().unwrap_or_else(|| json!({"type": "object"}));
     // the types that the responds of `status` write, beside the JSON of
     // `API_RESPONSE` where one of them sends its value as JSON, or none is
     let content = |status: Option<u16>, typed: bool| {
@@ -847,7 +880,8 @@ fn responses(route: &ApiRoute) -> Value {
     // a body that is not JSON, whatever the method, unless the flow reads
     // `unreadable`
     let not_json = (!route.takes_unreadable).then_some(("400", "The body is not JSON", "the body is not JSON"));
-    for (status, alone, beside) in not_json.into_iter().chain([("500", "Flow error", "flow error")]) {
+    let unfit = route.checks_body.then_some(("400", "The body is not what this flow takes", "the body is not what this flow takes"));
+    for (status, alone, beside) in not_json.into_iter().chain(unfit).chain([("500", "Flow error", "flow error")]) {
         let description = &mut all[status]["description"];
         *description = match description.as_str() {
             Some(reason) => format!("{reason}, or {beside}").into(),
@@ -906,12 +940,12 @@ pub(crate) fn openapi_json(root: &Path, only: Option<&Client>) -> Result<Value, 
         if matches!(r.method.as_str(), "POST" | "PUT" | "PATCH") {
             // the body as sent (ADR-0039): any JSON, none at all, and any
             // bytes for a flow that reads `unreadable`
-            let req_schema = r.req_schema.as_ref().map(json_schema_from_literal).unwrap_or_else(|| json!({}));
+            let req_schema = r.req_schema.clone().unwrap_or_else(|| json!({}));
             let mut content = json!({"application/json": {"schema": req_schema}});
             if r.takes_unreadable {
                 content["*/*"] = json!({"schema": {"type": "string", "format": "binary"}});
             }
-            op["requestBody"] = json!({"required": false, "content": content});
+            op["requestBody"] = json!({"required": r.checks_body, "content": content});
         }
         let entry = paths.entry(path_str).or_insert_with(|| json!({}));
         entry[r.method.to_ascii_lowercase()] = op;

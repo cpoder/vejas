@@ -253,6 +253,13 @@ What the runtime calls over TLS trusts the authorities of the machine's store,
 or of `SSL_CERT_FILE`, beside the public ones; a connector with a `CA` trusts
 that one alone ([Certificates](../concepts/connectors.md#certificates)).
 
+### A constant named `EVENT`
+
+`EVENT` now says [the shape of what a flow takes](../concepts/flows.md#what-a-flow-takes).
+A flow or a service in which `EVENT` is a constant of another use, such as
+`EVENT = "push"`, does not load: give the constant another name.
+`vejas-runtime check <folder>` names the file and the line.
+
 ### The answer of a service, and its charset
 
 The answer of an `http-rpc` service whose `Content-Type` names a charset, such
