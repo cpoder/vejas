@@ -570,7 +570,8 @@ fn message(name: &str, seen: Seen, piece: Option<Piece>, body: &str) -> Vec<u8> 
     format!(r#"{{"name":{name},"size":{},"modified":{modified},{piece}"body":{body}}}"#, seen.size).into_bytes()
 }
 
-/// The name and the body of an event, as `file-out` reads it; the rest of it
+/// The name and the body of an event, as `file-out` reads it. One part of a
+/// file that `SPLIT` cut is refused: it is not the file. The rest of the event
 /// is not looked at.
 pub(super) fn read_event(data: &[u8]) -> Result<(String, Box<RawValue>), String> {
     let mut event: BTreeMap<String, Box<RawValue>> =
@@ -578,6 +579,16 @@ pub(super) fn read_event(data: &[u8]) -> Result<(String, Box<RawValue>), String>
     let name = event.get("name").ok_or("the message has no name")?;
     let name = serde_json::from_str(name.get()).map_err(|_| "the message's name is no text".to_string())?;
     let body = event.remove("body").ok_or("the message has no body")?;
+    let part = event.get("part").and_then(|part| serde_json::from_str::<u64>(part.get()).ok());
+    let last = event.get("last").and_then(|last| serde_json::from_str::<bool>(last.get()).ok());
+    if let (Some(part), Some(last)) = (part, last) {
+        if part != 1 || !last {
+            return Err(format!(
+                "this is part {part} of a file that SPLIT cut, and a file with this name would hold that part alone: \
+                 a flow that writes each part emits {{name, body}} with a name of its own"
+            ));
+        }
+    }
     Ok((name, body))
 }
 
