@@ -26,7 +26,8 @@ the limits of ADR-0055, and the holds and dead letters of ADR-0040.**
    in a container on the development machine made 160 to 260 commits a second
    with one message each, and took 4,800 messages a second with 64 to a commit.
    There is no setting. A list that sets the isolation level, sets something
-   for the transaction or makes a table has one message in each.
+   for the transaction, makes a table or calls a function by a statement that
+   writes nothing itself (`select`, `call`, `do`) has one message in each.
 
 3. **A transaction that fails is undone whole.** When the server says which
    message it refused, those before it are written without it, and it is then
