@@ -235,8 +235,9 @@ hook(){ python3 -I -c 'import sys, urllib.request
 urllib.request.urlopen(urllib.request.Request(f"http://10.77.0.1:{sys.argv[1]}/ingest/in.a", data=sys.argv[2].encode()), timeout=5)' $HOOK "$1" 2>/dev/null; }
 until_ok 60 hook '{"id": "w0"}' || ko "no webhook is taken"
 until_ok 60 grep -q w0 "$S/came.a" || ko "a first webhook does not come out: $(tail -n 5 "$S/m1.runtime.log")"
-three_units(){ [ "$(consumers names 2>/dev/null | wc -l)" -ge 3 ]; }
-until_ok 60 three_units || ko "the units have no consumer: $(consumers names | xargs)"
+# the two sinks, the flow and the detect
+all_units(){ [ "$(consumers names 2>/dev/null | grep -cE '^(connector_out_a|connector_out_pair|flow_once|detect-pair-.*)$')" = 4 ]; }
+until_ok 60 all_units || ko "the units have no consumer: $(consumers names | xargs)"
 leads_all(){
   local name others
   others=$(consumers elsewhere) || return 1
