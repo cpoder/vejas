@@ -122,8 +122,9 @@ async fn dial(configured: &[ServerAddr], servers: Vec<ServerAddr>) -> Result<Cli
 
 /// With the shared connection up: add the servers that a greeting names and
 /// that are not known, to its list, to those of the connections apart and to
-/// what a new connection is opened with. Whether there was one. A server that does not take this connection,
-/// for its number of connections for one, says nothing of the shared one.
+/// what a new connection is opened with. Whether there was one. A server that
+/// does not take this connection, for its number of connections for one, says
+/// nothing of the shared one.
 async fn look(url: &str, link: &Link) -> bool {
     let Ok(configured) = written(url) else { return false };
     // what a greeting names is no address of a WebSocket

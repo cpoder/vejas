@@ -413,12 +413,21 @@ fn note_up(url: &str) {
     AWAY.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|away| away.url != url);
 }
 
-/// It is down: the first word of it keeps its time, the last its reason.
+/// It is down: the first word of it keeps its time, the last its reason. What
+/// a look found stands for as long as the client says less of the same, and no
+/// longer than that: another reason is newer.
 fn note_down(url: &str, why: Option<&str>) {
     let mut all = AWAY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let why = why.map(str::to_string);
     match all.iter_mut().find(|away| away.url == url) {
-        Some(away) => away.why = why.or(away.why.take()),
+        Some(away) => {
+            if let (Some(why), Some(named)) = (&why, &away.named) {
+                if !named.starts_with(why.as_str()) {
+                    away.named = None;
+                }
+            }
+            away.why = why.or(away.why.take());
+        }
         None => {
             let since = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
             all.push(Away { url: url.to_string(), since, why, named: None });
@@ -499,13 +508,6 @@ impl Link {
                 let refusals = heard_refused.clone();
                 let shared_as = shared_as.clone();
                 async move {
-                    // of a try that failed, what a look found says more
-                    let named = match (&shared_as, &event) {
-                        (Some(url), Event::ClientError(ClientError::Other(_))) => {
-                            away(url, |away| away.named.clone()).flatten()
-                        }
-                        _ => None,
-                    };
                     match (&shared_as, &event) {
                         (Some(url), Event::Connected) => note_up(url),
                         (Some(url), Event::Disconnected) => note_down(url, None),
@@ -515,6 +517,13 @@ impl Link {
                         }
                         _ => {}
                     }
+                    // of a try that failed, what a look found says more
+                    let named = match (&shared_as, &event) {
+                        (Some(url), Event::ClientError(ClientError::Other(_))) => {
+                            away(url, |away| away.named.clone()).flatten()
+                        }
+                        _ => None,
+                    };
                     match event {
                         Event::Connected | Event::Closed => {}
                         Event::Disconnected => eprintln!("[bus] disconnected, reconnecting"),
@@ -6284,6 +6293,15 @@ mod tests {
         note_down(url, Some("authorization violation"));
         note_down(url, None);
         assert_eq!((away_since(url), away_because(url).as_deref()), (since, Some("authorization violation")));
+        // a look says more of a failure, and nothing of another one since
+        note_down(url, Some("IO error"));
+        note_named(url, Some("IO error: Connection refused (os error 111)".into()));
+        note_down(url, Some("IO error"));
+        assert_eq!(away_because(url).as_deref(), Some("IO error: Connection refused (os error 111)"));
+        note_down(url, Some("authorization violation"));
+        assert_eq!(away_because(url).as_deref(), Some("authorization violation"));
+        note_down(url, Some("IO error"));
+        assert_eq!((away_since(url), away_because(url).as_deref()), (since, Some("IO error")));
         note_up(url);
         assert_eq!((away_since(url), away_because(url)), (None, None));
     }
