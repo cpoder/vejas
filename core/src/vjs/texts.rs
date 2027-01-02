@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use serde_json::Value;
 
 use super::model::Kind;
-use super::{csv, walk, xml, Expr, Node, Stmt};
+use super::{csv, model, walk, xml, Expr, Node, Stmt};
 use crate::budget::Meter;
 
 /// What a call's model says, read once as the flow loads. The parser makes
@@ -19,6 +19,8 @@ pub(crate) type Shape = Arc<OnceLock<Shaped>>;
 pub enum Shaped {
     Csv(csv::Csv),
     Xml(xml::Xml),
+    /// The model of a `check`.
+    Check(model::Model),
 }
 
 /// The characters of a name that an error quotes, and the names it lists.
@@ -34,18 +36,14 @@ pub(super) type Literal<'a> = dyn FnMut(&Expr, &str) -> Result<Expr, String> + '
 
 /// Whether a call of `name` takes a model, as its second argument.
 pub(super) fn shaped(name: &str) -> bool {
-    csv::NAMES.contains(&name) || xml::NAMES.contains(&name)
+    name == "check" || csv::NAMES.contains(&name) || xml::NAMES.contains(&name)
 }
 
 /// Reads the model and the options of each call, from the literal in the call
 /// or from the one its constant was written with (`written`, None for a name
-/// that is no constant set once), and refuses what is wrong in them.
-pub(super) fn check(stmts: &[Stmt], written: &mut dyn FnMut(&str) -> Option<Expr>) -> Result<(), String> {
-    let mut literal = |expr: &Expr, what: &str| match expr {
-        Expr::Doc(_) => Ok(expr.clone()),
-        Expr::Var(constant) => written(constant).ok_or_else(|| what.to_string()),
-        _ => Err(what.to_string()),
-    };
+/// that is no constant set once), and refuses what is wrong in them. `written`
+/// says too whether its constant writes a `name?:`.
+pub(super) fn check(stmts: &[Stmt], written: &mut dyn FnMut(&str) -> Option<(Expr, bool)>) -> Result<(), String> {
     let mut refused = None;
     walk(stmts, &mut |node| {
         let Node::Expr(Expr::Call(name, args, at)) = node else { return };
@@ -53,9 +51,36 @@ pub(super) fn check(stmts: &[Stmt], written: &mut dyn FnMut(&str) -> Option<Expr
             return;
         }
         let Some(Expr::Shaped(shape, model)) = args.get(1) else { return };
-        let read = match xml::NAMES.contains(&name.as_str()) {
-            true => xml::look(model, &mut literal).map(Shaped::Xml),
-            false => csv::look(model, args.get(2), &mut literal).map(Shaped::Csv),
+        let checks = name == "check";
+        // in a model of a text, a name has no "may be missing": `name?:` is
+        // refused there, and `"name?":` is a name, as it was
+        let mut optional = !checks && at.writes_optional();
+        let mut literal = |expr: &Expr, what: &str| match expr {
+            Expr::Doc(_) => Ok(expr.clone()),
+            Expr::Array(_) if checks => Ok(expr.clone()),
+            Expr::Var(constant) => {
+                let (expr, writes) = written(constant).ok_or_else(|| what.to_string())?;
+                optional |= !checks && writes;
+                match expr {
+                    // a list is a model of `check` alone
+                    Expr::Array(_) if !checks => Err(what.to_string()),
+                    expr => Ok(expr),
+                }
+            }
+            _ => Err(what.to_string()),
+        };
+        let read = if checks {
+            literal(model, WRITTEN)
+                .and_then(|written| model::read(&written, model::Of::Shape).map_err(|why| format!("the model: {why}")))
+                .map(Shaped::Check)
+        } else if xml::NAMES.contains(&name.as_str()) {
+            xml::look(model, &mut literal).map(Shaped::Xml)
+        } else {
+            csv::look(model, args.get(2), &mut literal).map(Shaped::Csv)
+        };
+        let read = match read {
+            _ if optional => Err("`name?:` says that a name may be missing, which only EVENT and check() read".into()),
+            read => read,
         };
         match read {
             Ok(read) => {
@@ -93,7 +118,8 @@ pub(super) fn quoted(name: &str) -> String {
 /// What a text that is not empty is as a number, a whole one or a boolean.
 pub(super) fn of_kind(text: &str, kind: Kind) -> Option<Value> {
     match kind {
-        Kind::Text => Some(Value::String(text.to_string())),
+        // no model of a text holds the kinds of a shape alone
+        Kind::Text | Kind::Instant | Kind::Day | Kind::Any => Some(Value::String(text.to_string())),
         Kind::Boolean => {
             let is = |word: &str| text.eq_ignore_ascii_case(word);
             (is("true") || is("false")).then(|| Value::Bool(is("true")))
@@ -112,7 +138,7 @@ pub(super) fn of_kind(text: &str, kind: Kind) -> Option<Value> {
 
 pub(super) fn kind_named(kind: Kind) -> &'static str {
     match kind {
-        Kind::Text => "a text",
+        Kind::Text | Kind::Instant | Kind::Day | Kind::Any => "a text",
         Kind::Number => "a number",
         Kind::Integer => "a whole number",
         Kind::Boolean => "true or false",

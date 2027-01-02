@@ -56,6 +56,22 @@ API_RESPONSE = {id: "string", status: "string"}
 
 respond 200, {id: id, status: "shipped"}
 VJS
+# a body with a shape, from guides/expose-an-api.md
+cat > "$R/flows/order_checked.vjs" << 'VJS'
+# flow: order_checked
+api "POST /checked-orders"
+EVENT = {customer: "string", total: "number", note?: "string"}
+
+respond 201, {customer: customer, total: total}
+VJS
+# what a flow takes, from concepts/flows.md
+cat > "$R/flows/order_in.vjs" << 'VJS'
+# flow: order_in
+source "vx.orders.in"
+EVENT = {id: "string", qty: "integer", note?: "string", lines: [{sku: "string"}]}
+
+emit "vx.orders.checked", {id: id, qty: qty}
+VJS
 # the async ingestion example, from guides/expose-an-api.md
 printf '# connector: orders_webhook\ndriver "http-in"\nPORT = 8787\n' > "$R/connectors/orders_webhook.vjs"
 # service composition example, from concepts/composition.md
@@ -123,6 +139,20 @@ echo "$BODY" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["id
 curl -sf http://127.0.0.1:8740/api/openapi.json | matches '"/orders/{id}"' \
   && ok "route present in openapi.json" \
   || ko "openapi.json misses the documented route" "guides/expose-an-api.md"
+
+say "guides/expose-an-api — a body with a shape"
+BODY=$(curl -s -w ' %{http_code}' -X POST -d '{"total":"12"}' http://127.0.0.1:8740/api/checked-orders)
+[ "$BODY" = '{"error":"the body is not what this flow takes","problems":[{"at":"customer","why":"missing"},{"at":"total","why":"a text, and a number is expected"}]} 400' ] \
+  && ok "a body of another shape gets 400 with each reason, as the guide shows" \
+  || ko "shape of a body ($BODY)" "guides/expose-an-api.md"
+
+say "concepts/flows — what a flow takes"
+nats -s nats://127.0.0.1:4270 pub vx.orders.in '{"id":"a","qty":"2"}' > /dev/null 2>&1
+WHY='what came is not what this flow takes: qty: a text, and an integer is expected; lines: missing'
+for _ in $(seq 100); do curl -s http://127.0.0.1:8740/dlq | matches 'what came' && break; sleep 0.1; done
+curl -s http://127.0.0.1:8740/dlq | matches -F "$WHY" \
+  && ok "a message of another shape is a dead letter with the sentence of the page" \
+  || ko "dead letter of a shape ($(curl -s http://127.0.0.1:8740/dlq))" "concepts/flows.md"
 
 say "guides/expose-an-api — async ingestion (202 after pub-ack)"
 ( timeout 10 nats -s nats://127.0.0.1:4270 sub vx.helpdesk.tickets --count=1 --raw > "$S/ing" 2>/dev/null ) &

@@ -435,9 +435,13 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     let observing = metrics::observing();
                     let traced = metrics::tracing() && hop.sampled;
                     let start_nanos = metrics::now_nanos();
+                    let mut not_json = false;
                     let event: Value = match serde_json::from_slice(&msg.data) {
                         Ok(v) => v,
-                        Err(e) if takes_unreadable => unreadable_event(&msg.data, &e),
+                        Err(e) if takes_unreadable => {
+                            not_json = true;
+                            unreadable_event(&msg.data, &e)
+                        }
                         Err(e) => {
                             // Not JSON: permanent poison. Dead-letter it (ADR-0015)
                             // — publish before ack, nak if the DLQ write fails.
@@ -504,6 +508,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     engine.delivered(Some(runs));
                     // what `received()` gives: the same at each delivery and replay
                     engine.arrived(msg.received());
+                    engine.not_json(not_json);
                     // Holding an emit is local, so a refusal is final for this message:
                     // it can never leave, however often it redelivers. That makes it
                     // a failed run, capped by MAX_DELIVERIES and dead-lettered, and

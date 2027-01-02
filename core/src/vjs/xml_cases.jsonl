@@ -4,7 +4,7 @@
 {"load": "M = [\"string\"]\nx = read_xml(event.t, M)", "error": "a model is written in the flow"}
 {"load": "x = read_xml(event.t, {a: \"int\"})", "error": "line 1: read_xml: the model: a: `int` is no kind: write `integer`"}
 {"load": "x = read_xml(event.t, {a: {b: \"text\"}})", "error": "line 1: read_xml: the model: a.b: `text` is no kind: write `string`"}
-{"load": "x = read_xml(event.t, {a: {b: 0}})", "error": "line 1: read_xml: the model: a.b: write the kind, `string`, `number` or `boolean`"}
+{"load": "x = read_xml(event.t, {a: {b: 0}})", "error": "line 1: read_xml: the model: a.b: write the kind, `string`, `number`, `integer` or `boolean`"}
 {"load": "x = read_xml(event.t, {a: {b: []}})", "error": "line 1: read_xml: the model: a.b: a list holds one item"}
 {"load": "x = read_xml(event.t, {a: {}})", "error": "line 1: read_xml: the model: a: an empty document names nothing"}
 {"load": "x = read_xml(event.t, {a: {b: \"string\", b: \"string\"}})", "error": "the key \"b\" is written twice"}

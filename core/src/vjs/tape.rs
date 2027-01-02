@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use vejas_connector::hold::Pace;
 
-use super::{ctx_of, exec_block, start, tool_calls_max, Calls, Ctx, Declared, Engine, Program};
+use super::{ctx_of, exec_block, start, taken, tool_calls_max, Calls, Ctx, Declared, Engine, Program};
 use crate::connectors::answer::{self, Failure};
 use crate::tool_reach::Snapshot;
 
@@ -297,7 +297,11 @@ impl Engine {
 pub(crate) fn run_acting(prog: &Program, event: &Value, given: Map<String, Value>, engine: &mut Engine) -> (Ctx, Result<(), String>) {
     start(engine);
     let mut ctx = ctx_of(prog, event, given);
-    let mut ran = exec_block(&prog.stmts, &mut ctx, engine);
+    let mut ran = match &prog.event {
+        Some(model) => taken(prog, model, event, engine),
+        None => Ok(()),
+    }
+    .and_then(|()| exec_block(&prog.stmts, &mut ctx, engine));
     engine.meter.release();
     if engine.stopped() {
         ran = Ok(());

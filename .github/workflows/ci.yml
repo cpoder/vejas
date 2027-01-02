@@ -621,6 +621,8 @@ jobs:
         run: e2e/flow-runs.sh
       - name: A flow owns its failures and its duplicates (ADR-0039)
         run: e2e/flow-owns-failures.sh
+      - name: A flow says the shape of what it takes, and another is refused with every reason (ADR-0061)
+        run: e2e/shape.sh
       - name: An emit the stream has no room for is waited for, one it never takes fails its run
         run: e2e/emit-stored.sh
       - name: An emit the bus has no room for is waited for, over reloads and stops (ADR-0040)

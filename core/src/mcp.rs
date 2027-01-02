@@ -145,11 +145,21 @@ pub(crate) fn mcp_tools(root: &Path, governed: bool) -> Result<Value, String> {
         tools.push(json!({
             "name": name,
             "description": action::door::described(root, &file, &desc),
-            "inputSchema": {"type": "object", "description": "the input event for this flow"},
+            "inputSchema": input_schema(root, Path::new(&file)),
             "annotations": {"readOnlyHint": only_reads(root, Path::new(&file))},
         }));
     }
     Ok(Value::Array(tools))
+}
+
+/// What to send the tool at `path`: the shape it takes (`EVENT`, ADR-0061),
+/// as it runs now, else any document.
+fn input_schema(root: &Path, path: &Path) -> Value {
+    let running = versions::running(root, path).ok();
+    match running.as_ref().and_then(|tool| tool.prog.as_ref().ok()?.event.as_deref()) {
+        Some(model) => vjs::shape::schema(model, vjs::shape::Dialect::JsonSchema),
+        None => json!({"type": "object", "description": "the input event for this flow"}),
+    }
 }
 
 /// Whether the tool at `path`, as it runs now, changes nothing (ADR-0045).
