@@ -21,10 +21,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 ### Added
 
 - **Sort, patterns, digests and ids in a flow.** `sort(list, path, "down")`,
-  `matches`, `capture` and `rewrite` with a pattern written in the file,
-  `hash`, `hmac` and `uuid`. A search of a long text with a long pattern is
-  refused. See the language reference and "Signing a request" in the guide
-  "Texts that are not JSON".
+  `matches`, `capture` and `rewrite` with a pattern written in the file
+  (`capture` takes one that names a group), `hash`, `hmac` and `uuid`. A
+  search of a long text with a long pattern is refused. See the language
+  reference and "Signing a request" in the guide "Texts that are not JSON".
 - **Files in a folder** (ADR-0056). `driver "file-poll"` publishes each file
   that comes into a folder once, as `{name, size, modified, body}`, then moves
   or removes it; `driver "file-out"` writes a file from a message, which a
@@ -363,6 +363,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **A watch of a shared unit's keys that gives nothing is opened again**: when
   an instance does not see its own member key for a lease's length, it says so
   and watches anew. The parts it holds stay with it.
+- **A part whose work keeps failing stays with an instance that is alone**,
+  such as a partition of `kafka-in` whose fetches fail: it is tried on there,
+  and given up once another instance is there to try it.
 - **A start in a cluster waits for the whole list of the consumers.** A
   consumer that elects its leader does not answer the list for some seconds. A
   start or a replay that decides on that consumer asks again for ten seconds,
@@ -464,6 +467,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   says when the broker has no session for it.
 - **A `kafka-in` partition held at a record** sends that record again at each
   try, and not the ones behind it that the stream has stored.
+- **A `kafka-in` offset that cannot be committed is said**: after 60 s of it,
+  the unit's `last_error` names the partition, since when, and the bus's words,
+  until the commits are written again.
 - **A `kafka-in` unit on a bus that came back empty** goes on where it was under
   `START=latest`, whoever made the buckets again, and says the event
   `offsets_lost`: it knows what it kept on the bus by the record of its first

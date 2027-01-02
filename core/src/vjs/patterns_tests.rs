@@ -128,6 +128,15 @@ fn a_group_with_no_name_is_refused_by_capture_alone() {
 }
 
 #[test]
+fn capture_refuses_a_pattern_that_names_no_group() {
+    let why = "the pattern names no group, and capture gives the groups that it names: write (?<name>…) around what it takes, or ask matches whether it is there";
+    assert_eq!(refused("x = capture(event.t, \"[0-9]+\")"), format!("line 1: capture: {why}"));
+    assert_eq!(refused("P = \"(?:x)y\"\nd = capture(event.t, P)"), format!("line 2: capture: P, {why}"));
+    assert_eq!(of("matches(event.t, \"[0-9]+\")", json!("1")), Ok(json!(true)));
+    assert_eq!(of("rewrite(event.t, \"[0-9]+\", \"n\")", json!("1")), Ok(json!("n")));
+}
+
+#[test]
 fn a_constant_of_a_pattern_is_edited_and_a_wrong_one_refused() {
     let src = "P = \"^a\"\nemit \"vx.o\", matches(event.t, P)\n";
     let edited = set_literal(src, "P", None, &json!("^b")).unwrap();
