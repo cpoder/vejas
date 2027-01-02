@@ -151,6 +151,13 @@ END
 helm install vejas deploy/helm/vejas -f values.yaml --wait
 ```
 
+The chart of NATS gives each server the size of its volume as the most it keeps
+(`max_file_store`; `config.jetstream.fileStore.pvc.size`, 10Gi). A server past it
+follows no stream any more, so give the stream of the messages a limit well below
+it, under `env` in `values.yaml`:
+`{name: VEJAS_STREAM_MAX_BYTES, value: "6000000000"}`. Full, it refuses what comes
+and loses nothing ([how it is said](observability.md#a-stream-that-fills)).
+
 For the resources of a NATS server in production, see
 [its chart](https://github.com/nats-io/k8s/tree/main/helm/charts/nats#nats-container-resources).
 
