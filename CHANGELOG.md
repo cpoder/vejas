@@ -418,7 +418,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   holds something else than a link is a failure of the endpoint, and the
   connector test says whether the first page names a next one.
 - **An endpoint of `oauth-poll` ends at a page that its turn has read.** A next
-  link that names such a page is not followed, and the unit says so.
+  link that leads back to one, the same answer under the same address, ends the
+  endpoint, and the unit says so.
 - **A turn of `oauth-poll` at a calendar's time keeps what it has read while no
   token comes.** The try fails and the turn is taken again.
 - **`oauth-poll` asks for another token ten minutes after an endpoint refused

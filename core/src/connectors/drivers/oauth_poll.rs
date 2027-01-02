@@ -1,7 +1,9 @@
 //! oauth-poll: the OAuth2 client-credentials REST poller.
 
 use crate::connectors::manifest::Rule;
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::Hasher as _;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -241,13 +243,27 @@ struct InHand {
     stands: Vec<Stand>,
 }
 
+/// The pages of a route that a turn has read.
+#[derive(Clone, Default)]
+struct Read {
+    pages: u64,
+    /// The digest of the last answer of each address.
+    last: HashMap<String, u64>,
+}
+
+fn digest(answer: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(answer);
+    hasher.finish()
+}
+
 /// Where a route stands in the turn in hand.
 #[derive(Clone)]
 enum Stand {
     Unbegun,
-    /// The page at `url` could not be read; `read` are the addresses of those
-    /// before it, and `left` is why something of them was left out.
-    Unread { url: String, read: HashSet<String>, left: Option<String> },
+    /// The page at `url` could not be read; `read` are those before it, and
+    /// `left` is why something of them was left out.
+    Unread { url: String, read: Read, left: Option<String> },
     /// No try of this turn reads it again.
     Through,
 }
@@ -297,7 +313,7 @@ impl Walk<'_> {
     fn route(&self, tc: &mut TokenCache, route: &Route, from: &Stand) -> Option<Stand> {
         let (url, read, mut left) = match from {
             Stand::Unread { url, read, left } => (url.clone(), read.clone(), left.clone()),
-            _ => (join_url(&self.base, route.path), HashSet::new(), None),
+            _ => (join_url(&self.base, route.path), Read::default(), None),
         };
         let stand = self.pages(tc, route, url, read, &mut left)?;
         // two routes may have one name: paths that differ in their query
@@ -312,7 +328,7 @@ impl Walk<'_> {
         tc: &mut TokenCache,
         route: &Route,
         mut url: String,
-        mut read: HashSet<String>,
+        mut read: Read,
         left: &mut Option<String>,
     ) -> Option<Stand> {
         let skipped = if route.expand.is_some() { "expand skipped this tick" } else { "endpoint skipped this tick" };
@@ -335,6 +351,15 @@ impl Walk<'_> {
                     return Some(Stand::Unread { url, read, left: before });
                 }
             };
+            // a link that leads back would be followed to MAX_PAGES; an API may
+            // give each of its pages under one address too, and they differ
+            let digest = digest(&text);
+            if read.last.get(&url) == Some(&digest) {
+                let pages = read.pages;
+                let why = format!("the next page named by page {pages} is one that this turn has read, and is not published again");
+                self.leave(left, format!("{}: {why}", route.name));
+                return Some(Stand::Through);
+            }
             if let Some(spec) = route.expand {
                 let size = serde_json::to_vec(&page).map_or(0, |bytes| bytes.len());
                 if let Some(items) = page.get_mut(&spec.list_field).and_then(|v| v.as_array_mut()) {
@@ -368,16 +393,10 @@ impl Walk<'_> {
                 Through::Refused(why) => *left = Some(why),
                 Through::Stopped(_) => return None,
             }
-            read.insert(url.clone());
+            read.pages += 1;
+            read.last.insert(url.clone(), digest);
             match next {
-                // a next link that leads back would be followed to MAX_PAGES
-                Ok(Some(next)) if read.contains(&next) => {
-                    let page = read.len();
-                    let why = format!("page {page} names as its next one a page that this turn has read, which is not read again");
-                    self.leave(left, format!("{}: {why}", route.name));
-                    return Some(Stand::Through);
-                }
-                Ok(Some(_)) if read.len() as u64 >= self.max_pages => {
+                Ok(Some(_)) if read.pages >= self.max_pages => {
                     self.leave(left, format!("{}: MAX_PAGES ({}) reached, a next page is not read", route.name, self.max_pages));
                     return Some(Stand::Through);
                 }
@@ -770,10 +789,15 @@ mod tests {
     #[ignore = "starts a nats-server"]
     fn a_route_ends_at_a_page_that_the_turn_has_read() {
         let server = Server::start();
-        let tries = AtomicU32::new(0);
+        let (tries, told) = (AtomicU32::new(0), AtomicU32::new(0));
         let (base, asked) = served(move |path, here| {
             let next = |page: &str| Some((200, format!(r#"{{"next":"{here}{page}"}}"#)));
             match path {
+                // each answer of this address is the next page, the third the last
+                "/cursor" => match told.fetch_add(1, Ordering::SeqCst) {
+                    2 => Some((200, r#"{"n":2}"#.to_string())),
+                    n => Some((200, format!(r#"{{"n":{n},"next":"{here}/cursor"}}"#))),
+                },
                 // the page before the one that a second try reads is kept too
                 "/x" => next("/y"),
                 "/y" if tries.fetch_add(1, Ordering::SeqCst) == 0 => Some((500, "{}".to_string())),
@@ -785,15 +809,19 @@ mod tests {
             }
         });
         let said = |path: &str, page: u32| {
-            format!("{path}: page {page} names as its next one a page that this turn has read, which is not read again")
+            format!("{path}: the next page named by page {page} is one that this turn has read, and is not published again")
         };
         let (published, errors) = one_turn(&server, &base, "next", &[route("/self"), route("/a")]);
-        assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), ["/self", "/a", "/b"]);
+        assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), ["/self", "/self", "/a", "/b", "/a"]);
         assert_eq!(published, 3);
         assert_eq!(errors, [said("/self", 1), said("/a", 2)]);
         let (published, errors) = one_turn(&server, &base, "next", &[route("/x")]);
-        assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), ["/x", "/y", "/y"]);
+        assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), ["/x", "/y", "/y", "/x"]);
         assert_eq!((published, errors.last()), (2, Some(&said("/x", 2))));
+        // pages under one address are read, each once
+        let (published, errors) = one_turn(&server, &base, "next", &[route("/cursor")]);
+        assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), ["/cursor"; 3]);
+        assert_eq!((published, errors), (3, Vec::new()));
     }
 
     #[test]
