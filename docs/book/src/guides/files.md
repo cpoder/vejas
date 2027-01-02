@@ -377,10 +377,12 @@ can then get it twice.
 - One unit reads a folder. Two units that read one folder may both publish a
   file.
 - The user that the runtime runs as reads, writes and renames in it. Where it
-  cannot move a file, the file is published once and waits under a hidden name,
-  and nothing else is taken until it can: `"r.csv" is published, and it cannot be
-  moved to "done": Permission denied (os error 13); it is
-  ".vejas-….gone.r.csv" until then. The other files wait until it can`.
+  cannot rename a file, the file is published once and stays, and nothing else
+  is taken until it can: `"r.csv" is published, and it cannot be put away:
+  Permission denied (os error 13). The other files wait until it can`. Where it
+  cannot write in `done` alone, the file waits under a hidden name: `"r.csv" is
+  published, and it cannot be moved to "done": Permission denied (os error 13);
+  it is ".vejas-….gone.r.csv" until then. The other files wait until it can`.
 - In a folder with the sticky bit, as `/tmp`, a file of another user can be
   moved by its owner alone. `file-poll` does not take it, says so at each turn,
   and takes the others. Have the folder belong to the user of the runtime, or
