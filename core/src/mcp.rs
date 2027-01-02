@@ -151,7 +151,7 @@ pub(crate) fn mcp_tools(root: &Path, governed: bool) -> Result<Value, String> {
     Ok(Value::Array(tools))
 }
 
-/// What to send the tool at `path`: the shape it takes (`EVENT`, ADR-0060),
+/// What to send the tool at `path`: the shape it takes (`EVENT`, ADR-0061),
 /// as it runs now, else any document.
 fn input_schema(root: &Path, path: &Path) -> Value {
     let running = versions::running(root, path).ok();

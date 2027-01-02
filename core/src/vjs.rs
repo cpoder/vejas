@@ -94,7 +94,8 @@ pub enum Tok {
     Comma,
     Dot,
     QDot,
-    /// `?` alone: a name of a document that may be missing, `name?:`.
+    /// The `?` of `name?:`, a name of a model that may be missing: no token
+    /// where no `:` follows.
     Q,
     QQ,
     LBrace,
@@ -234,7 +235,7 @@ fn lex_from(src: &str, from: usize, within: usize) -> Result<Vec<Spanned>, Strin
                     "<=" => (Tok::Le, 2),
                     ">=" => (Tok::Ge, 2),
                     _ => match c {
-                        '?' => (Tok::Q, 1),
+                        '?' if src[i + 1..].trim_start_matches([' ', '\t', '\r']).starts_with(':') => (Tok::Q, 1),
                         ':' => (Tok::Colon, 1),
                         ',' => (Tok::Comma, 1),
                         '.' => (Tok::Dot, 1),
@@ -741,7 +742,7 @@ pub struct Program {
     /// When set, this file is a connector instance manifest: `driver "http-in"`
     /// plus UPPERCASE literal config. It is run by a native driver, not as a flow.
     pub driver: Option<String>,
-    /// The shape of what it takes, `EVENT` (ADR-0060): checked at the head of
+    /// The shape of what it takes, `EVENT` (ADR-0061): checked at the head of
     /// each run, before the first statement.
     pub(crate) event: Option<Arc<model::Model>>,
     /// The shape that `API_RESPONSE` writes, for OpenAPI alone.
@@ -1715,6 +1716,8 @@ struct Parser<'a> {
     /// Each `remember` window a constant holds, with where it is named: the
     /// constant is checked once the file is read, wherever it is written.
     windows: Vec<(String, usize)>,
+    /// Where the model of each `check` is written.
+    models: Vec<ModelAt>,
     /// The first line that gives each UPPERCASE name a value, a constant or a
     /// statement: no constant is written below it.
     assigned: HashMap<String, u32>,
@@ -1727,7 +1730,55 @@ struct Parser<'a> {
     text: Arc<Source>,
 }
 
+/// What a flow that holds a constant of another use under `EVENT` is told.
+const OTHER_NAME: &str = "; a constant of another use takes another name";
+
+/// Where the model of a `check` is written: at the call, as these bytes, or
+/// as the literal of a constant.
+enum ModelAt {
+    Here(usize, usize),
+    Constant(String),
+}
+
+/// Each `name?` of `toks`, those of the f-strings too: where the name stands,
+/// and where its `?` does.
+fn optional_names(toks: &[Spanned], out: &mut Vec<(usize, usize, usize)>) {
+    for (n, t) in toks.iter().enumerate() {
+        match &t.tok {
+            Tok::Q => {
+                if let Some(name) = n.checked_sub(1).map(|before| &toks[before]) {
+                    out.push((name.pos, name.end, t.pos));
+                }
+            }
+            Tok::FStr(parts) => {
+                for part in parts {
+                    if let FPart::Expr(inner) = part {
+                        optional_names(inner, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl<'a> Parser<'a> {
+    /// Refuses a `name?:` that no model reads (ADR-0061): the key would be
+    /// sent with its `?`. `models` are the bytes that a model is written in.
+    fn only_models_write_optional(&self, models: &[(usize, usize)]) -> Result<(), String> {
+        let mut names = Vec::new();
+        optional_names(self.toks, &mut names);
+        let within = |at: usize| models.iter().any(|&(from, to)| from <= at && at < to);
+        match names.into_iter().find(|&(_, _, at)| !within(at)) {
+            None => Ok(()),
+            Some((from, to, at)) => {
+                let name: String = self.src[from..to].chars().take(40).collect();
+                let why = format!("`{name}?:` says that a name may be missing, which only a model says (EVENT, API_RESPONSE, check)");
+                Err(self.err_on(at, &why))
+            }
+        }
+    }
+
     /// What `read` reads, one level deeper than here: refused past
     /// `CODE_DEPTH` before it is read, so that the parser's own stack stays
     /// within the bound.
@@ -1953,7 +2004,8 @@ impl<'a> Parser<'a> {
                     let start = self.pos();
                     if let Some((value, entry_spans, end)) = self.try_literal()? {
                         if let Some(first) = self.assigned.insert(name.clone(), line) {
-                            return Err(format!("line {line}: the constant {name} is written twice, first on line {first}"));
+                            let other = if name == "EVENT" && driver.is_none() { OTHER_NAME } else { "" };
+                            return Err(format!("line {line}: the constant {name} is written twice, first on line {first}{other}"));
                         }
                         written.insert(name.clone(), save + 2);
                         constants.push(0, Stmt::Assign(vec![name.clone()], Expr::Lit(value.clone())));
@@ -2043,15 +2095,20 @@ impl<'a> Parser<'a> {
             let shaped = |name: &str| set_once.contains_key(name);
             if counts.contains_key("EVENT") {
                 let refused = |why: String| format!("EVENT: {why}");
+                let no_shape = |why: &str| format!("EVENT: {why}{OTHER_NAME}");
                 if !shaped("EVENT") {
-                    return Err(refused("the shape of what the flow takes is a literal, `EVENT = {…}`, written once".into()));
+                    return Err(no_shape("the shape of what the flow takes is a literal, `EVENT = {…}`, written once"));
                 }
                 let at = event_at;
                 let read = literal("EVENT").map(|(expr, _)| model::read(&expr, model::Of::Shape));
                 let model = match read {
                     Some(Ok(model)) => model,
+                    // a text or a number: no model was meant there
+                    Some(Err(why)) if !set_once.get("EVENT").is_some_and(|v| v.is_object() || v.is_array()) => {
+                        return Err(self.err_on(at, &no_shape(&why)))
+                    }
                     Some(Err(why)) => return Err(self.err_on(at, &refused(why))),
-                    None => return Err(self.err_on(at, &refused("it is the model of a document or of a list: `{name: \"string\"}`".into()))),
+                    None => return Err(self.err_on(at, &no_shape("it is the model of a document or of a list: `{name: \"string\"}`"))),
                 };
                 match &model {
                     model::Model::Doc(_) => {}
@@ -2059,10 +2116,13 @@ impl<'a> Parser<'a> {
                     model::Model::List(_) => {
                         return Err(self.err_on(at, &refused("the arguments of a tool are a document, never a list".into())))
                     }
-                    _ => return Err(self.err_on(at, &refused("it is the model of a document or of a list".into()))),
+                    _ => return Err(self.err_on(at, &no_shape("it is the model of a document or of a list"))),
                 }
                 if api.is_some() && counts.contains_key("API_REQUEST") {
                     return Err(self.err_on(at, "API_REQUEST stands beside EVENT: EVENT says it, and checks it. Leave API_REQUEST out"));
+                }
+                if api.as_deref().is_some_and(|spec| spec.starts_with("GET ")) {
+                    return Err(self.err_on(at, "EVENT is the shape of a body, and a GET has none"));
                 }
                 event = Some(Arc::new(model));
             }
@@ -2073,6 +2133,19 @@ impl<'a> Parser<'a> {
                 response = read.map(Arc::new);
             }
         }
+        // `name?:` is read in a model, and nowhere else
+        let mut models = Vec::new();
+        for at in &self.models {
+            match at {
+                ModelAt::Here(from, to) => models.push((*from, *to)),
+                ModelAt::Constant(name) => models.extend(surface.iter().filter(|e| e.name == *name).map(|e| e.value_span)),
+            }
+        }
+        if driver.is_none() {
+            let named = |e: &&SurfaceEntry| e.name == "EVENT" || e.name == "API_RESPONSE";
+            models.extend(surface.iter().filter(named).map(|e| e.value_span));
+        }
+        self.only_models_write_optional(&models)?;
         let constants: HashMap<&str, &str> = surface
             .iter()
             .filter(|e| counts.get(e.name.as_str()) == Some(&1))
@@ -2562,6 +2635,7 @@ impl<'a> Parser<'a> {
                                 text: self.text.clone(),
                                 newlines: self.newlines,
                                 windows: Vec::new(),
+                                models: Vec::new(),
                                 assigned: HashMap::new(),
                                 depth: self.depth,
                                 quiet: false,
@@ -2572,6 +2646,7 @@ impl<'a> Parser<'a> {
                                 return Err(sub.err("a hole holds one expression: nothing follows it before the `}`"));
                             }
                             deepest = deepest.max(depth);
+                            self.models.append(&mut sub.models);
                             out.push(FStringPart::Expr(expr));
                         }
                     }
@@ -2653,8 +2728,15 @@ impl<'a> Parser<'a> {
                     let mut args = Vec::new();
                     let mut deepest = 0;
                     while *self.peek() != Tok::RParen {
+                        let from = self.pos();
                         let (arg, depth) = self.expr_deep(0)?;
                         deepest = deepest.max(depth);
+                        if name == "check" && args.len() == 1 {
+                            self.models.push(match &arg {
+                                Expr::Var(constant) => ModelAt::Constant(constant.clone()),
+                                _ => ModelAt::Here(from, self.read_to()),
+                            });
+                        }
                         args.push(arg);
                         self.separator(Tok::RParen, false)?;
                     }
@@ -3518,6 +3600,7 @@ fn parse_as(src: &str, service: Option<&str>) -> Result<Program, String> {
         src,
         newlines: &newlines,
         windows: Vec::new(),
+        models: Vec::new(),
         assigned: HashMap::new(),
         depth: 0,
         quiet: false,
@@ -3855,6 +3938,9 @@ struct Service {
     stmts: Block,
     constants: Arc<[String]>,
     keeps_merged: bool,
+    /// The shape of its arguments, its `EVENT`, checked before its first
+    /// statement (ADR-0061).
+    takes: Option<Arc<model::Model>>,
     /// A service that answers from a system instead of running statements.
     answers: Option<Declared>,
     /// `package:service`, as its steps name it.
@@ -4862,6 +4948,7 @@ impl Engine {
             stmts: prog.stmts,
             constants: prog.constants,
             keeps_merged: prog.keeps_merged,
+            takes: prog.event,
             name: Arc::from(key),
             src: Box::from(&*src),
             version: std::sync::OnceLock::new(),
@@ -5387,11 +5474,25 @@ fn taken(prog: &Program, model: &model::Model, event: &Value, engine: &mut Engin
     let (unfit, walked) = shape::check(model, event, engine.masked());
     engine.meter.walk(walked)?;
     let Some(unfit) = unfit else { return Ok(()) };
-    let failure = crate::connectors::answer::Failure::unfit(format!("this flow does not take this: {unfit}"));
+    let failure = crate::connectors::answer::Failure::unfit(format!("what came is not what this flow takes: {unfit}"));
     let error = failure.error.clone();
     engine.failure = Some(failure);
     engine.unfit = Some(Box::new(unfit));
     Err(error)
+}
+
+/// Refuses, before the first statement of a service, arguments that have not
+/// the shape of its `EVENT`: a failure of the `invoke`, which a `catch` takes
+/// and a later delivery may not meet, since what the flow passed may come from
+/// a system that answers otherwise then.
+#[inline(never)]
+fn passed(name: &str, model: &model::Model, ctx: &Ctx, engine: &mut Engine) -> Result<(), String> {
+    let (unfit, walked) = shape::check(model, ctx.vars.get("event").unwrap_or(&NULL), engine.masked());
+    engine.meter.walk(walked)?;
+    match unfit {
+        None => Ok(()),
+        Some(unfit) => Err(format!("invoke {name}: {unfit}")),
+    }
 }
 
 /// Whether `event` is what the runtime makes of a message that is not JSON.
@@ -5482,7 +5583,11 @@ fn run_service(name: &str, args: Map<String, Value>, engine: &mut Engine, caller
             ctx.vars.insert("event".into(), Value::Object(args));
             ctx.constants = service.constants.clone();
             ctx.merged = service.keeps_merged.then(Default::default);
-            exec_block(&service.stmts, &mut ctx, engine)
+            match &service.takes {
+                Some(model) => passed(name, model, &ctx, engine),
+                None => Ok(()),
+            }
+            .and_then(|()| exec_block(&service.stmts, &mut ctx, engine))
         }
     };
     engine.caller_pkg = saved_pkg;
@@ -6841,7 +6946,7 @@ pub fn audit_key(src: &str, name: &str, key: Option<&str>) -> Value {
 /// The entries of the table written at `at`, each with where its value stands.
 fn entries_at(src: &str, toks: &[Spanned], at: usize) -> Result<Vec<(String, (usize, usize))>, String> {
     let i = toks.binary_search_by_key(&at, |t| t.pos).map_err(|_| "malformed table literal")?;
-    let mut p = Parser { toks, i, src, newlines: &[], windows: Vec::new(), assigned: HashMap::new(), depth: 0, quiet: false, text: Arc::new(Source { text: "".into(), service: None }) };
+    let mut p = Parser { toks, i, src, newlines: &[], windows: Vec::new(), models: Vec::new(), assigned: HashMap::new(), depth: 0, quiet: false, text: Arc::new(Source { text: "".into(), service: None }) };
     Ok(p.literal_value()?.1)
 }
 

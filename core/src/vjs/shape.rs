@@ -1,5 +1,5 @@
 //! Whether a document has the shape that a model says, and every reason when it
-//! has not (ADR-0060). A reason says where, what kind of value is there and
+//! has not (ADR-0061). A reason says where, what kind of value is there and
 //! what is expected, and never the value itself: it goes to a dead letter, to
 //! the log and to a caller. Nothing here is of the runtime: a model and a
 //! document come in, the reasons go out.
@@ -276,8 +276,13 @@ pub(crate) fn schema(model: &Model, dialect: Dialect) -> Value {
         Model::Kind(Kind::Boolean) => json!({"type": "boolean"}),
         Model::Kind(Kind::Instant) => json!({"type": "string", "format": "date-time"}),
         Model::Kind(Kind::Day) => json!({"type": "string", "format": "date"}),
-        // `not` of the one value null, which both dialects read
-        Model::Kind(Kind::Any) => json!({"not": {"enum": [null]}}),
+        // whatever is there. The check still refuses a null, which the schema
+        // of a tool says by its types, clients reading `not` badly, and that
+        // of OpenAPI 3.0 leaves unsaid
+        Model::Kind(Kind::Any) => match dialect {
+            Dialect::JsonSchema => json!({"type": ["string", "number", "boolean", "object", "array"]}),
+            Dialect::OpenApi => json!({}),
+        },
         Model::List(item) => json!({"type": "array", "items": schema(item, dialect)}),
         Model::Doc(parts) => {
             let mut properties = Map::new();
@@ -294,6 +299,7 @@ pub(crate) fn schema(model: &Model, dialect: Dialect) -> Value {
             }
             out
         }
+        Model::Optional(model) if matches!(**model, Model::Kind(Kind::Any)) => json!({}),
         Model::Optional(model) => {
             let mut out = schema(model, dialect);
             match (dialect, out.get("type").cloned()) {

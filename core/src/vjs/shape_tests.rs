@@ -1,4 +1,4 @@
-//! The shape that a flow takes, and its reasons (ADR-0060).
+//! The shape that a flow takes, and its reasons (ADR-0061).
 
 use serde_json::{json, Value};
 
@@ -121,7 +121,7 @@ fn the_schema_says_what_is_required_and_what_may_be_null() {
         "id": "string", "at": "instant", "on?": "day", "n?": "integer", "x?": "any",
         "lines?": [{"q": "number", "r": "any"}],
     }));
-    let any = json!({"not": {"enum": [null]}});
+    let any = json!({"type": ["string", "number", "boolean", "object", "array"]});
     let item = json!({"type": "object", "properties": {"q": {"type": "number"}, "r": any}, "required": ["q", "r"]});
     assert_eq!(
         schema(&model, Dialect::JsonSchema),
@@ -137,6 +137,7 @@ fn the_schema_says_what_is_required_and_what_may_be_null() {
     let open = schema(&model, Dialect::OpenApi);
     assert_eq!(open["properties"]["n"], json!({"type": "integer", "nullable": true}));
     assert_eq!(open["properties"]["x"], json!({}));
+    assert_eq!(open["properties"]["lines"]["items"]["properties"]["r"], json!({}));
 }
 
 /// `EVENT` is read as the flow loads, and what is no model is refused there.
@@ -166,7 +167,7 @@ fn a_shape_that_is_none_is_refused_at_load_with_its_place() {
     // quoted, a `?` at the end of a column's name is a character of it, as it was
     assert_eq!(refused("x = read_csv(\"\", {\"done?\": \"boolean\"})"), "");
     // the same in quotes, and no shape for a connector's settings
-    for src in ["EVENT = {\"a?\": \"string\"}", "driver \"http-in\"\nEVENT = \"order\"", "d = {a?: 1}\nx = d?.a ?? 2"] {
+    for src in ["EVENT = {\"a?\": \"string\"}", "driver \"http-in\"\nEVENT = \"order\""] {
         assert_eq!(refused(src), "", "{src}");
     }
 }
@@ -182,7 +183,7 @@ fn a_run_is_refused_at_its_head_and_no_later_delivery_changes_it() {
     let src = "EVENT = {id: \"string\", qty: \"integer\"}\nemit \"vx.o\", {id: id}\n";
     let (ran, mut engine) = run(src, json!({"qty": "7421"}));
     let why = ran.err().unwrap();
-    assert_eq!(why, "this flow does not take this: id: missing; qty: a text, and an integer is expected");
+    assert_eq!(why, "what came is not what this flow takes: id: missing; qty: a text, and an integer is expected");
     assert!(engine.take_failure().is_some_and(|f| !f.retry && !f.holds()));
     assert_eq!(engine.take_unfit().unwrap().problems.len(), 2);
     let (ran, mut engine) = run(src, json!({"id": "a", "qty": 2, "more": 1}));
@@ -227,4 +228,117 @@ fn the_names_of_a_shape_are_a_line_each() {
     let model = model_of(&json!({"a?": {"b": "day"}, "l": [{"q?": "integer"}], "t": ["string"]}));
     let said: Vec<String> = lines(&model).iter().map(|l| format!("{} {} {}", l.name, l.kind, l.optional)).collect();
     assert_eq!(said, ["a document true", "a.b day false", "l list false", "l[].q integer true", "t list false", "t[] text false"]);
+}
+
+fn refused(src: &str) -> String {
+    vjs::parse(src).err().unwrap_or_default()
+}
+
+/// `name?:` is read where a model is written, and nowhere else: a key sent
+/// with its `?` is written in quotes.
+#[test]
+fn a_name_that_may_be_missing_is_written_in_a_model_alone() {
+    const SAID: &str = "says that a name may be missing, which only a model says (EVENT, API_RESPONSE, check)";
+    for (src, line) in [
+        ("emit \"vx.o\", {note?: 1}", 1),
+        ("x = 1\nd = {a: {note ?: x}}", 2),
+        ("D = {note?: 1}\nemit \"vx.o\", D", 1),
+        ("d = f\"{ {note?: 1} }\"", 1),
+        ("API_REQUEST = {note?: \"string\"}", 1),
+        ("driver \"http-in\"\nEVENT = {note?: \"string\"}", 2),
+        ("x = check({note?: 1}, {note: \"integer\"})", 1),
+        ("M = {note?: \"string\"}\nemit \"vx.o\", M", 1),
+    ] {
+        let why = refused(src);
+        assert_eq!(why, format!("line {line}: `note?:` {SAID}"), "{src}");
+    }
+    for src in [
+        "EVENT = {a?: \"string\", b: {c ?: \"any\"}}",
+        "api \"POST /a\"\nAPI_RESPONSE = {at?: \"instant\"}\nrespond 200, {}",
+        "x = check(event, {a?: \"string\"})",
+        "x = f\"{check(event, {a?: \"string\"})}\"",
+        "M = {a?: \"string\"}\nx = check(event, M)",
+        "x = check(event, M)\nM = [{a?: \"string\"}]",
+        "emit \"vx.o\", {\"note?\": 1}",
+    ] {
+        assert_eq!(refused(src), "", "{src}");
+    }
+}
+
+/// A `?` that no `:` follows is a character the language does not have.
+#[test]
+fn any_other_question_mark_is_no_character_of_the_language() {
+    for src in ["a ? b : c", "x = 1 ?", "x = d? .a"] {
+        let why = refused(src);
+        assert!(why.contains("unexpected character '?'"), "{src}: {why}");
+    }
+    assert_eq!(refused("d = {a: 1}\nx = d?.a ?? 2"), "");
+}
+
+#[test]
+fn a_get_has_no_body_to_give_a_shape() {
+    assert_eq!(refused("api \"GET /a\"\nEVENT = {a: \"string\"}"), "line 2: EVENT is the shape of a body, and a GET has none");
+    assert_eq!(refused("api \"DELETE /a\"\nEVENT = {a: \"string\"}"), "");
+}
+
+#[test]
+fn a_constant_event_of_another_use_is_told_to_take_another_name() {
+    for src in [
+        "EVENT = \"push\"",
+        "EVENT = 3",
+        "EVENT = {a: \"string\"}\nEVENT = {a: \"string\"}",
+        "x = \"a\"\nEVENT = x",
+        "EVENT = {a: \"string\"}\nEVENT.b = 1",
+    ] {
+        let why = refused(src);
+        assert!(why.ends_with("; a constant of another use takes another name"), "{src}: {why}");
+    }
+}
+
+/// A service of statements checks what it is passed before its first one.
+#[test]
+fn a_service_checks_its_arguments_and_the_failure_is_caught_as_any_other() {
+    let root = std::env::temp_dir().join(format!("vejas-shape-service-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("services")).unwrap();
+    std::fs::write(root.join("services/price.vjs"), "EVENT = {qty: \"integer\"}\ncost = qty * 2\n").unwrap();
+    let src = "try:\n  invoke price(qty: event.qty)\ncatch e:\n  emit \"vx.e\", {why: e.error}\nend\n\
+               invoke price(qty: event.then)\nemit \"vx.o\", {cost: cost}\n";
+    let run = |event: Value| {
+        let mut engine = vjs::Engine::live(root.clone(), "default".into());
+        let ran = vjs::run(&vjs::parse(src).unwrap(), &event, &mut engine);
+        (ran, engine)
+    };
+    let (ran, mut engine) = run(json!({"qty": "7421", "then": 4}));
+    let ctx = ran.unwrap();
+    assert_eq!(ctx.emits[0].1, json!({"why": "invoke price: qty: a text, and an integer is expected"}));
+    assert_eq!(ctx.emits[1].1, json!({"cost": 8}));
+    assert!(engine.take_unfit().is_none());
+    // not caught, delivered again as any error of a run
+    let (ran, mut engine) = run(json!({"qty": 1}));
+    assert_eq!(ran.err().unwrap(), "invoke price: qty: null, and an integer is expected");
+    assert!(engine.take_failure().is_none() && engine.take_unfit().is_none());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A name that the masks know: no value is written. The letter and the log
+/// hide what follows the name and its colon, as they do of any text; the
+/// answer to a caller holds each reason apart, with its place.
+#[test]
+fn a_reason_about_a_name_that_the_masks_know_holds_no_value() {
+    for (event, reason) in [
+        (json!({}), "missing"),
+        (json!({"password": 7421, "api_key": ["s3cr3t-7421"]}), "a number, and a text is expected"),
+    ] {
+        let (ran, mut engine) = run("EVENT = {password: \"string\", api_key: \"string\"}", event);
+        let why = ran.err().unwrap();
+        let letter = engine.take_failure().unwrap().error;
+        let unfit = engine.take_unfit().unwrap();
+        let log = crate::record::shown().error(&why);
+        let answer = crate::api::not_taken(Some(&unfit));
+        for said in [&why, &letter, &log] {
+            assert_eq!(said, "what came is not what this flow takes: password: <masked>");
+        }
+        assert!(answer.contains(r#""at":"password""#) && answer.contains(reason), "{answer}");
+        assert!(!format!("{why}{letter}{log}{answer}").contains("7421"));
+    }
 }

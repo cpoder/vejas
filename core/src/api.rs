@@ -88,7 +88,7 @@ pub(crate) struct ApiRoute {
     pkg: String,
     summary: String,
     op_id: String,
-    /// The schemas of its body and of its answer: from `EVENT` (ADR-0060) or
+    /// The schemas of its body and of its answer: from `EVENT` (ADR-0061) or
     /// `API_REQUEST`, and from `API_RESPONSE`.
     req_schema: Option<Value>,
     resp_schema: Option<Value>,
@@ -483,7 +483,7 @@ pub(crate) fn api_event(body: &[u8], takes_unreadable: bool) -> Result<Value, St
 
 /// What a caller is told of a body that has not the shape the flow takes:
 /// each reason with its place, and no value.
-fn not_taken(unfit: Option<&shape::Unfit>) -> String {
+pub(crate) fn not_taken(unfit: Option<&shape::Unfit>) -> String {
     let mut out = json!({"error": "the body is not what this flow takes"});
     if let Some(unfit) = unfit {
         let problems = unfit.problems.iter().map(|p| json!({"at": p.at, "why": p.why}));

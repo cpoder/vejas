@@ -3,7 +3,7 @@
 //! is read at load from the flow's text, which is where the order of its keys
 //! is: a document that is a value keeps none.
 //!
-//! The shape of what a flow takes (`EVENT`, `check`, ADR-0060) is the same
+//! The shape of what a flow takes (`EVENT`, `check`, ADR-0061) is the same
 //! literal with three things more: a name that may be missing, and the kinds
 //! `instant`, `day` and `any`.
 
@@ -47,7 +47,7 @@ pub(crate) enum Of {
     Csv,
     /// A key `@xmlns` or `@xmlns:…` holds its value instead of a kind.
     Xml,
-    /// What a flow takes, or `check` asks for (ADR-0060).
+    /// What a flow takes, or `check` asks for (ADR-0061).
     Shape,
 }
 

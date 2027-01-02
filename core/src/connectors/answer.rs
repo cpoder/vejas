@@ -200,11 +200,7 @@ impl Failure {
 }
 
 impl Failure {
-    /// What a run needed from the runtime did not come: a secret store, or
-    /// the flow's memory, did not answer. A later delivery may get it, at the
-    /// pace a message comes back when nothing says otherwise, up to the last
-    /// delivery the runtime makes (ADR-0039).
-    /// What a flow does not take (`EVENT`, ADR-0060): no later delivery
+    /// What a flow does not take (`EVENT`, ADR-0061): no later delivery
     /// changes it, and no service failed.
     pub(crate) fn unfit(error: String) -> Self {
         let mut failure = Failure::unanswered(error);
@@ -213,6 +209,10 @@ impl Failure {
         failure
     }
 
+    /// What a run needed from the runtime did not come: a secret store, or
+    /// the flow's memory, did not answer. A later delivery may get it, at the
+    /// pace a message comes back when nothing says otherwise, up to the last
+    /// delivery the runtime makes (ADR-0039).
     pub fn unanswered(error: String) -> Self {
         Failure {
             error: shown(error),
