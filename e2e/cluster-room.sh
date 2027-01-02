@@ -1,11 +1,12 @@
 #!/bin/bash
 # The room of a cluster (ADR-0046): each server keeps at most what `cluster
 # init --store` wrote, and the stream of the messages less than that. Messages
-# of 100 kB fill the stream until it refuses: the runtime says that it is full, a
-# webhook gets 503 even when it would fit, the other streams go on, `status` ends with 0, and once the limits are raised as the
-# guide says, every message that was taken has come out, each once. Then a
-# server is given less than it holds: `status` names it and what to do, and
-# what it lacked comes once that is done.
+# of 100 kB fill the stream until it refuses: the runtime says that it is full,
+# a webhook gets 503 even when it would fit, the other streams go on, `status`
+# ends with 0, and once the limits are raised as the guide says, every message
+# that was taken has come out, each once. Then a server is given less than it
+# holds: `status` names it and what to do, and what it lacked comes once that is
+# done.
 #
 # The machines are 127.0.0.2 to 127.0.0.4, with the same ports and no container.
 # It writes some 5 GB, with the smallest store that `init` takes, and needs the

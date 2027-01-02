@@ -223,9 +223,11 @@ and approved actions, dead letters, replays and events pass. A program that
 publishes on the bus by itself, the IBM MQ and AMQP connectors included, is not
 held back. Sources go on once the stream is under 90 %.
 
-The runtime looks every 30 s at most. While the stream fills it looks sooner, in
-half the time that it would take to reach 90 % at that pace, and from 85 % on
-every 5 s at most. A fast source can take the stream past 90 % between two looks.
+A look at the stream comes 30 s after the last one at the latest, and 5 s after it
+from 85 % on. While the stream fills, it comes sooner: after half the time that
+the stream would take to reach 90 % at that pace. Once sources may go on again,
+the next one comes after a second. A fast source can take the stream past 90 %
+between two looks.
 A unit whose emit the stream refuses
 [holds on the bus](../concepts/composition.md#an-emit-the-bus-has-no-room-for)
 until there is room.

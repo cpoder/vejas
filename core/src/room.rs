@@ -97,8 +97,14 @@ fn pause(before: f64, held: f64, between: Duration) -> Option<Duration> {
 
 impl Looks {
     /// [`pause`] from the look before this one, made at `at`, to this one.
+    /// Once sources go on again the next look comes after [`SOONEST`]: all that
+    /// waited comes at once, and a stream that has just shrunk gives no pace.
     fn pace(&mut self, part: Part, at: Instant) -> Option<Duration> {
         let (then, before) = self.last.replace((at, part.held)).unwrap_or((at, part.held));
+        let full = FULL as f64 / 100.0;
+        if before >= full && part.held < full {
+            return Some(SOONEST);
+        }
         pause(before, part.held, at.saturating_duration_since(then))
     }
 

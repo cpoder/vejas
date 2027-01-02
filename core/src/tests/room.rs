@@ -71,6 +71,22 @@ fn a_stream_that_fills_is_looked_at_in_half_the_time_that_it_has_left() {
 }
 
 #[test]
+fn a_stream_that_is_no_longer_full_for_sources_is_looked_at_again_after_a_second() {
+    let at = Instant::now();
+    let paces = |held: &[u64]| {
+        let mut looks = Looks { filling: false, full: false, last: None };
+        let paces = held.iter().enumerate().map(|(second, &held)| {
+            looks.pace(Part::of(&fill(held * 10, Some(1_000), true)), at + Duration::from_secs(second as u64))
+        });
+        paces.collect::<Vec<_>>()
+    };
+    let secs = |s: f64| Some(Duration::from_secs_f64(s));
+    // 45 % left at 5 % a second: half of 9 s
+    assert_eq!(paces(&[95, 40, 45]), [Some(STREAM_LOOK_AGAIN), secs(1.0), secs(4.5)]);
+    assert_eq!(paces(&[60, 40]), [None, None], "it shrinks, and was never full");
+}
+
+#[test]
 fn a_stream_that_is_never_full_is_not_said() {
     let mut looks = Looks { filling: false, full: false, last: None };
     assert_eq!(looks.look(&fill(999, Some(1_000), false)), None, "it drops its oldest");
