@@ -157,28 +157,37 @@ impl Poll<'_> {
     /// `why`, and how much of the file the bus has by then.
     pub(super) fn with_parts(&self, why: String) -> String {
         match self.parted {
-            Some(n) => format!("{why}; {} of it {} on the bus", published(n), if n == 1 { "is" } else { "are" }),
+            Some(n) => format!("{why}; {}{} of it {} on the bus", self.least(), published(n), if n == 1 { "is" } else { "are" }),
             None => why,
         }
     }
 
-    /// The file of which parts are on the bus is there no more: the rest of it
-    /// is never published.
-    pub(super) fn lost(&mut self, name: &OsStr, now: &str) {
-        if !self.still_mine() {
-            return;
+    /// What stands before the number of parts on the bus, when it is that of
+    /// the record: a stop may have come after one more was stored.
+    fn least(&self) -> &'static str {
+        if self.recorded {
+            "at least "
+        } else {
+            ""
         }
-        let n = self.parted.take().unwrap_or(0);
-        self.failed(format!("{name:?} was published up to part {n}, and the file is {now} now: the rest of it is not published"));
-        self.over = true;
     }
 
-    /// [`Poll::lost`], once the folder shows that it is there: one that is away
-    /// has no file, and says nothing of it.
-    pub(super) fn lost_in(&mut self, name: &OsStr, now: &str) -> Result<(), String> {
-        let there = self.settings.folder.list(&|_| false);
-        there.map_err(|e| format!("{name:?}: {e}. The other files wait until it can"))?;
-        self.lost(name, now);
+    /// The file of which parts are on the bus is gone, or another one: the rest
+    /// of it is never published. A folder that is away has no file, and says
+    /// nothing of it.
+    pub(super) fn lost_in(&mut self, name: &OsStr) -> Result<(), String> {
+        let away = |e: io::Error| format!("{name:?}: {e}. The other files wait until it can");
+        self.settings.folder.list(&|_| false).map_err(away)?;
+        let now = match self.settings.folder.look(folder::At::top(name)).map_err(away)? {
+            Some(_) => "another one",
+            None => "gone",
+        };
+        if !self.still_mine() {
+            return Ok(());
+        }
+        let (least, n) = (self.least(), self.parted.take().unwrap_or(0));
+        self.failed(format!("{name:?} was published up to {least}part {n}, and the file is {now} now: the rest of it is not published"));
+        self.over = true;
         Ok(())
     }
 
@@ -198,19 +207,18 @@ impl Poll<'_> {
     /// `read` is the digest of the whole file.
     pub(super) fn go_on(&mut self, mut found: Found, at: At, read: String) -> Result<(), String> {
         let name = found.file.name.clone();
-        self.parted = Some(at.part);
+        (self.parted, self.recorded) = (Some(at.part), true);
         let failed = |e: io::Error| format!("{name:?}: {e}. The other files wait until it can");
         // With another last change and nothing else, it is read as it is now,
         // and the digest says whether it holds what it held. The ids of the
         // parts stay those of the first look.
         let now = match self.settings.folder.look(folder::At::top(&name)).map_err(failed)? {
             Some(seen) if seen.same(&found.file.seen) => seen,
-            Some(_) => return self.lost_in(&name, "another one"),
-            None => return self.lost_in(&name, "gone"),
+            _ => return self.lost_in(&name),
         };
         let Some(split) = self.settings.split else {
             self.log(format!(
-                "{name:?} was published up to part {}, and SPLIT is set no more: the file is taken from its beginning, as a whole",
+                "{name:?} was published up to at least part {}, and SPLIT is set no more: the file is taken from its beginning, as a whole",
                 at.part
             ));
             self.over = true;
@@ -221,7 +229,7 @@ impl Poll<'_> {
             Some((at, read.clone()))
         } else {
             self.log(format!(
-                "{name:?} was published up to part {}, and the settings that cut it are others now: its parts are published again from the first",
+                "{name:?} was published up to at least part {}, and the settings that cut it are others now: its parts are published again from the first",
                 at.part
             ));
             None
@@ -239,7 +247,7 @@ impl Poll<'_> {
                 Some(why)
             }
             Taken::Changed if self.rights_alone(&name, &now).map_err(failed)? => return Err(Self::again_later(&name)),
-            Taken::Changed => return self.lost_in(&name, "another one"),
+            Taken::Changed => return self.lost_in(&name),
             Taken::Stopped => return Ok(()),
         };
         // what is put away is the file as it is now
@@ -408,7 +416,7 @@ impl Poll<'_> {
         if !self.write_record(&found.file.name, record) {
             return Ok(Some(Taken::Stopped));
         }
-        self.parted = Some(part.number);
+        (self.parted, self.recorded) = (Some(part.number), false);
         Ok(None)
     }
 }

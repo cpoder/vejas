@@ -160,6 +160,9 @@ there, and the connector says it:
 "stock.csv" was published up to part 2, and the file is another one now: the rest of it is not published
 ```
 
+A file that was removed is said to be `gone now`. After a stop the line says
+`up to at least part 2`: the bus may have one part more than was written down.
+
 A change of its rights or of its times alone, as a `chmod` or a backup tool
 makes, is not another file: it is read again, and when it holds what it held
 the parts go on after the last one.

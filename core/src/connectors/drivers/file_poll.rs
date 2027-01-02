@@ -857,6 +857,8 @@ struct Poll<'a> {
     over: bool,
     /// The parts of the take under way that the key says are on the bus.
     parted: Option<u64>,
+    /// `parted` is what the record of an earlier turn said.
+    recorded: bool,
     /// The files that wait in the turn under way.
     waiting: Vec<(OsString, Why)>,
     /// What the last listing had of names that the pattern takes and that are
@@ -883,6 +885,7 @@ impl<'a> Poll<'a> {
             replaced: false,
             over: false,
             parted: None,
+            recorded: false,
             waiting: Vec::new(),
             left: Vec::new(),
             waits: HashMap::new(),
@@ -1101,7 +1104,7 @@ impl<'a> Poll<'a> {
         let former = record["folder"].as_str().unwrap_or_default();
         let at = Stored::of(&record["at"]);
         if !self.settings.folder.is_at(former).map_err(|e| self.settings.unread(e).to_string())? {
-            let published = at.as_ref().map_or_else(String::new, |at| format!(". The bus has {} of it", parts::published(at.part)));
+            let published = at.as_ref().map_or_else(String::new, |at| format!(". The bus has at least {} of it", parts::published(at.part)));
             self.failed(format!(
                 "{name:?} of the folder {former:?} was taken, and whether it was put away is not known: the unit reads {} now. \
                  If it was not, it is still {name:?} in the former folder, or has a name there that begins with {:?}{published}",
@@ -1160,7 +1163,7 @@ impl<'a> Poll<'a> {
             }
             // parts of it are on the bus: it is another file from here on
             Ok(Taken::Changed) if self.parted.is_some() => {
-                self.lost_in(name, "another one")?;
+                self.lost_in(name)?;
                 return Ok(!self.replaced);
             }
             Ok(Taken::Changed) => {
