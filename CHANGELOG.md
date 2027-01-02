@@ -260,6 +260,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **A constant named `EVENT` is the shape of what a flow takes**: a file that
   gives that name another use does not load. Give the constant another name
   ([upgrading](https://vejas.dev/docs/guides/upgrading.html)).
+- **The start of a computed subject is looked at whole when the flow loads**: an
+  `emit f"vx.a b.{x}"` is refused as the same literal is. Each of its runs
+  failed.
 - **A service's answer is read by the charset that its `Content-Type` names**,
   where that is one of the encodings of `decode`, and no longer as UTF-8
   whatever it says. JSON in UTF-8 is read as before. A flow that calls a system
