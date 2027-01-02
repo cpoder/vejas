@@ -403,6 +403,7 @@ mod tests {
             "exec-sink" => vec![("CMD", "\"cat\""), subject],
             "mqtt-in" | "mqtt-out" => vec![("BROKER", "\"localhost:1883\""), ("TOPIC", "\"a\""), subject],
             "kafka-in" | "kafka-out" => vec![("BROKERS", "\"localhost:9092\""), ("TOPIC", "\"a\""), subject],
+            "http-rpc" => vec![("URL", "\"http://a\"")],
             "sql-rpc" => database.to_vec(),
             "sql-out" | "sql-poll" => [&database[..], &[subject]].concat(),
             other => panic!("no manifest for {other}"),
@@ -425,6 +426,7 @@ mod tests {
         const SINK: &[&str] = &["kafka-out"];
         const SQL: &[&str] = &["sql-rpc", "sql-out", "sql-poll"];
         const EXEC: &[&str] = &["exec-sink"];
+        const ASKED: &[&str] = &["http-rpc", "sql-rpc"];
         const SERVER: (&str, &str) = ("URL", "\"sftp://files.example.com/in\"");
         const USER: (&str, &str) = ("USERNAME", "\"u\"");
         const PASSWORD: (&str, &str) = ("PASSWORD", "\"p\"");
@@ -457,6 +459,8 @@ mod tests {
             (EXEC, &[("CMD", "\"cat\\u0000\"")], "CMD", "CMD holds a NUL byte"),
             (MQTT, &[NO_TLS, CA], "TLS", "CA goes with TLS = true"),
             (SQL, &[NO_TLS, CA], "TLS", "CA goes with TLS: with TLS = false"),
+            (ASKED, &[("CACHE_SECS", "60")], "CACHE_SECS", "CACHE_SECS needs READS = true"),
+            (ASKED, &[("CACHE_SECS", "\"60\""), ("READS", "false")], "READS", "CACHE_SECS needs READS = true"),
             (KAFKA, &[("BROKERS", "\"b1\"")], "BROKERS", "BROKERS: \"b1\" is no host:port"),
             (KAFKA, &[PLAIN, CA], "SECURITY", "CA goes with SECURITY = SSL"),
             (KAFKA, &[PLAIN, ("USERNAME", "\"u\"")], "SECURITY", "USERNAME goes with SECURITY = SASL_PLAINTEXT"),

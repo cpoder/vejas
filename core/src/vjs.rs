@@ -3972,6 +3972,9 @@ struct Declared {
     settings: Vec<String>,
     /// Whether the declaration holds `READS = true`.
     reads: bool,
+    /// How long an answer is kept, its `CACHE_SECS`: only where `READS = true`
+    /// holds.
+    keeps: Option<std::time::Duration>,
     /// What says which arguments it takes, its `URL` or its `SQL`, when the
     /// declaration writes it as a literal.
     takes: Option<Value>,
@@ -4945,10 +4948,17 @@ impl Engine {
                         }
                     }
                 };
+                let reads = matches!(reads_claim(&prog), Some(Ok(())));
+                let config = crate::connectors::Config(config);
+                // asked only where it is written: an absent one costs nothing
+                let keeps = (reads && config.0.contains_key("CACHE_SECS"))
+                    .then(|| config.whole("CACHE_SECS").ok().map(std::time::Duration::from_secs))
+                    .flatten();
                 Some(Declared {
-                    reads: matches!(reads_claim(&prog), Some(Ok(()))),
+                    reads,
+                    keeps,
                     driver: Arc::from(driver.as_str()),
-                    config: crate::connectors::Config(config),
+                    config,
                     settings,
                     takes,
                 })

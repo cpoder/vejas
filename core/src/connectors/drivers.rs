@@ -75,7 +75,7 @@ pub fn driver_for(name: &str) -> Option<Box<dyn Driver>> {
 /// What each driver refuses from its settings alone: the `run` of each calls the
 /// same functions, on the values that it goes on with.
 pub(super) fn rules_of(driver: &str) -> &'static [&'static [Rule]] {
-    use crate::connectors::sftp;
+    use crate::connectors::{kept, sftp};
     match driver {
         "file-poll" => &[sftp::RULES, file_poll::RULES],
         "file-out" => &[sftp::RULES, file_out::RULES],
@@ -87,7 +87,9 @@ pub(super) fn rules_of(driver: &str) -> &'static [&'static [Rule]] {
         "mqtt-in" | "mqtt-out" => &[mqtt::RULES],
         "kafka-in" => &[kafka::CONNECTION_RULES, kafka::IN_RULES],
         "kafka-out" => &[kafka::CONNECTION_RULES, kafka::OUT_RULES],
-        "sql-rpc" | "sql-out" | "sql-poll" => &[sql::RULES],
+        "http-rpc" => &[kept::RULES],
+        "sql-rpc" => &[sql::RULES, kept::RULES],
+        "sql-out" | "sql-poll" => &[sql::RULES],
         _ => &[],
     }
 }
