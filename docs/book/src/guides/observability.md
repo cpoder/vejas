@@ -530,7 +530,9 @@ no room for:
   of an invoked service with its `service`, the subject an `emit` sent to, the
   status a `respond` set, and where an invoked service started, the version of
   its source. `services` gives each service the run invoked, with that
-  version. A business-surface constant (`LIMIT = 500`) is left out, since
+  version. A service that answered from what it
+  [keeps](../concepts/composition.md#an-answer-that-is-kept) says how old that
+  answer was where it started, as `"kept": {"age_ms": 3200}`. A business-surface constant (`LIMIT = 500`) is left out, since
   every run assigns it the same way. A run keeps its first 192 steps and its
   last 64, and `{"skipped": n}` stands for the ones between.
 - A run that fails ends on the statement it failed on, which says

@@ -67,6 +67,13 @@ fn a_run_that_is_made_takes_what_is_kept_and_says_so() {
     assert_eq!((ctx.vars["n"].clone(), ctx.vars["id"].clone()), (json!(1), json!(1)));
     assert!(!engine.made_a_call());
     assert!(engine.take_spans()[0].kept_ms.is_some());
+    // the steps of a run say which service answered from what it keeps
+    let mut engine = Engine::live(root.clone(), "default".into());
+    engine.record_steps(true);
+    run_on_engine(&mut engine, ASK).unwrap();
+    let steps = engine.take_steps().unwrap();
+    assert!(steps.head().iter().any(|step| matches!(step.what, What::Kept(..))));
+    assert!(!steps.head().iter().any(|step| matches!(step.what, What::Enter(_))));
     // a service that keeps nothing is called each time, and so is one whose
     // READS = true does not hold
     for name in ["each", "posts"] {

@@ -947,6 +947,17 @@ function changeHtml(lines) {
 }
 const ago = ts => { const s = Math.max(0, Math.floor(Date.now() / 1000) - (ts || 0));
   return s < 60 ? `${s} s` : s < 3600 ? `${Math.floor(s / 60)} min` : `${Math.floor(s / 3600)} h`; };
+// (kept answers)
+// A span of time as a person writes it: the largest unit that says it whole.
+function howLong(secs) {
+  const unit = [[86400, 'day'], [3600, 'h'], [60, 'min']].find(([n]) => secs >= n && secs % n === 0);
+  if (!unit) return `${secs.toLocaleString('en-US')} s`;
+  const n = secs / unit[0];
+  return unit[1] === 'day' ? plural(n, 'day') : `${n} ${unit[1]}`;
+}
+// A step whose service answered from what it keeps (`CACHE_SECS`).
+const keptStep = ageMs => `no call: an answer kept for ${howLong(Math.floor(ageMs / 1000))}`;
+// (end of kept answers)
 // Evidence is the whole point of the queue: show it, below the change and as the
 // agent's own words, and if there is none say so plainly (approving blind is a
 // decision the operator should make on purpose).
@@ -2933,7 +2944,8 @@ function traceHtml(view, ring) {
       const failed = st.failed === true ? ' <span class="bad">failed here</span>' : '';
       const caught = st.caught === true ? ' <span class="tag">failed here, the catch ran</span>' : '';
       const ind = st.service ? 'in' : '';
-      if (st.version) return `<div class="did ${ind}">into ${esc(st.service)} <span title="version ${esc(st.version)}">${esc(String(st.version).slice(0, 8))}</span></div>`;
+      const kept = st.kept && typeof st.kept.age_ms === 'number' ? ` <span class="tag">${keptStep(st.kept.age_ms)}</span>` : '';
+      if (st.version) return `<div class="did ${ind}">into ${esc(st.service)} <span title="version ${esc(st.version)}">${esc(String(st.version).slice(0, 8))}</span>${kept}</div>`;
       const did = st.emit != null ? ` <span class="did">sent to ${esc(st.emit)}</span>` : st.respond != null ? ` <span class="did">answered ${esc(String(st.respond))}</span>` : '';
       return `<div class="${ind}${failed ? ' fail' : ''}"><span class="n">${esc(String(st.line))}</span>${esc(st.code || '')}${did}${failed}${caught}</div>`;
     }).join('');

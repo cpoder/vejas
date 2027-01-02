@@ -4096,6 +4096,9 @@ pub enum What {
     Respond(u32, u16),
     /// An invoked service started, at this version of its source.
     Enter(Arc<str>),
+    /// An invoked service that gave an answer it kept (`CACHE_SECS`), this old
+    /// in milliseconds, and made no call.
+    Kept(Arc<str>, u64),
     /// The statement on this line failed, and a `catch` took the failure.
     Caught(u32),
 }
@@ -4116,6 +4119,15 @@ impl Steps {
     pub(crate) fn entered(&mut self, name: &Arc<str>, version: &Arc<str>) {
         if self.services.len() < SERVICES_MAX && !self.services.iter().any(|(n, _)| n == name) {
             self.services.push((name.clone(), version.clone()));
+        }
+    }
+
+    /// The service that started at the `k`th step answered from what it keeps.
+    fn answered_kept(&mut self, k: u64, age_ms: u64) {
+        if let Some(step) = self.get_mut(k) {
+            if let What::Enter(version) = &step.what {
+                step.what = What::Kept(version.clone(), age_ms);
+            }
         }
     }
 
@@ -4234,7 +4246,6 @@ pub struct InvokeSpan {
     pub error: Option<String>,
     /// The age of the answer that the service gave without a call, from what it
     /// keeps (`CACHE_SECS`); None when it made one.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub kept_ms: Option<u64>,
 }
 
@@ -5602,8 +5613,8 @@ fn run_service(name: &str, args: Map<String, Value>, engine: &mut Engine, caller
     let saved_service = engine.steps.as_mut().map(|steps| {
         let version = service.version();
         steps.entered(&service.name, &version);
-        steps.push(Step { service: Some(service.name.clone()), what: What::Enter(version) });
-        engine.in_service.replace(service.name.clone())
+        let entered = steps.push(Step { service: Some(service.name.clone()), what: What::Enter(version) });
+        (entered, engine.in_service.replace(service.name.clone()))
     });
     // A span for this invoke, under whatever is running it (ADR-0034).
     let span = engine.trace.as_mut().map(|t| {
@@ -5641,8 +5652,11 @@ fn run_service(name: &str, args: Map<String, Value>, engine: &mut Engine, caller
     };
     let kept_ms = engine.kept_ms.take();
     engine.caller_pkg = saved_pkg;
-    if let Some(saved) = saved_service {
+    if let Some((entered, saved)) = saved_service {
         engine.in_service = saved;
+        if let (Some(age_ms), Some(steps)) = (kept_ms, engine.steps.as_mut()) {
+            steps.answered_kept(entered, age_ms);
+        }
     }
     engine.depth -= 1;
     if let (Some((hop, start_nanos)), Some((service, file))) = (span, names) {
@@ -8919,6 +8933,7 @@ HEADERS = {Authorization: f"Bearer {secret("orders/token")}"}
                 What::Emit(l, subject) => format!("{at}{l}>{subject}"),
                 What::Respond(l, status) => format!("{at}{l}<{status}"),
                 What::Enter(_) => format!("enter {}", st.service.as_deref().unwrap_or("?")),
+                What::Kept(..) => format!("kept {}", st.service.as_deref().unwrap_or("?")),
                 What::Caught(l) => format!("{at}{l} caught"),
             }
         };
