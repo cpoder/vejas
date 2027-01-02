@@ -298,9 +298,10 @@ The connector test describes the statement and does not run it.
 
 ## What to know
 
-- Return the columns of the message, and not `*`. A column that has another
-  value at each try, such as `clock_timestamp()`, gives a row another id each
-  time that it comes again.
+- Return the columns of the message, and not `*`: a column that is added to the
+  table would be in the messages too, and a row that comes again would have
+  another id. So it has with a column that gives another value at each try, such
+  as `clock_timestamp()`.
 - Two equal rows are two messages.
 - An `update` with no `where` that leaves out what it marked gives its rows once
   an interval, and the log says so.

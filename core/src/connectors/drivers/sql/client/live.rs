@@ -937,6 +937,27 @@ mod tls {
         gone(&mut db.c, "sqlc_tls_late");
     }
 
+    /// A session that the server ends while its transaction is open commits
+    /// nothing, and that is known: its end is read before the commit leaves.
+    #[test]
+    #[ignore = "needs VEJAS_TEST_POSTGRES_TLS"]
+    fn an_end_over_tls_is_heard_before_a_commit() {
+        let mut db = Db::on(tls_server(), "tls_end");
+        for (id, ended) in [(1, false), (2, true)] {
+            let text = format!("insert into {}.t values ({id}, 'a') returning pg_backend_pid()", db.s);
+            let mut c = over_tls(&db.at, "sqlc_tls_end");
+            let described = c.describe(&text, soon()).unwrap();
+            let opened = c.begin(30_000, &[Work { described, ..w(&text) }], soon()).unwrap().unwrap();
+            let pid = opened.done[0].rows[0][0].clone().unwrap();
+            if ended {
+                assert_eq!(one(&mut db.c, &format!("select pg_terminate_backend({pid}, 5000)")), "t");
+            }
+            let said = c.commit(soon()).map_err(|error| (error.code, error.left));
+            assert_eq!(said, if ended { Err((Some("57P01".to_string()), false)) } else { Ok(()) });
+            assert_eq!(db.count(), 1);
+        }
+    }
+
     #[test]
     #[ignore = "needs VEJAS_TEST_POSTGRES_TLS"]
     fn the_ways_to_log_in() {
