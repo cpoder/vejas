@@ -135,6 +135,25 @@ The need, in order: survive the loss of a machine, then add capacity.
      TTL and one election. With ADR-0020's settings that is about 15 to 20 s;
      the measured figures go in this ADR.
 
+## Amendment (02/01/2027): the room of a server is written
+
+A NATS server past its own limit of storage follows no stream, not even a purge
+([nats-server 9047](https://github.com/nats-io/nats-server/issues/9047)). Without
+a setting, that limit is a share of what was free on its disk when it started,
+which differs from one machine to another and cannot be raised while it runs.
+
+- `cluster init` writes a limit (`--store`, half of the free disk by default, 2 GB
+  at least) as `max_file_store` on every machine, the same.
+- The runtime's stream has a limit below it (`VEJAS_STREAM_MAX_BYTES`, with
+  `discard: new`): the store less a quarter, or less 1 GB when a quarter is
+  smaller. Full, it refuses what comes and loses nothing. The rest is for the
+  other streams, of which the traces and the proposals have limits of their own
+  (256 MiB and 128 MiB); the dead letters, the audit trail and the buckets have
+  none in bytes.
+- `cluster status` reads what each server holds: past its limit, a machine counts
+  as a lost one.
+- A limit is raised while the cluster runs, and not lowered.
+
 ## Consequences
 
 - A cluster costs three machines. Three replicas write each message three

@@ -16,6 +16,11 @@ use vejas_connector::settings::{joined, needed, setting, text, Kind, Setting, YE
 
 use crate::bus;
 use crate::connectors::drivers::key_token;
+mod parts;
+#[cfg(test)]
+mod parts_tests;
+
+use parts::{At as Stored, Split};
 use crate::connectors::folder::{
     self, because, digest, is_away, nothing_there, on_another_file_system, once, one_name, writable, At, Entry, Folder, Seen, Way,
     NAME_MAX, OWN,
@@ -50,6 +55,10 @@ static FILE_POLL: LazyLock<Vec<Setting>> = LazyLock::new(|| {
         text("READY", "the name of the file that says one is whole, as \"{name}.done\": no wait then, and it is removed with its file"),
         needed("AFTER", "what becomes of a file once published: \"done\", or the name of another folder inside this one, it is moved there; \"delete\""),
         setting("FAILED", Kind::Text { default: Some("failed") }, "the folder inside this one for a file that cannot be published"),
+        setting("SPLIT", Kind::Whole { least: 1, most: parts::MOST, default: None }, "the most records in one message: a file is published in parts, in order; only with BODY = \"text\""),
+        setting("HEADER", Kind::Flag, "needed with SPLIT: true where the first record names the columns, and stands at the head of each part"),
+        setting("QUOTES", Kind::Flag, "with SPLIT: false where no field is between quotes, and each line is a record (true when unset)"),
+        text("SEPARATOR", "with SPLIT: what stands between two fields, asked to know where a quote opens one (\",\" when unset)"),
     ];
     joined(&[&own, sftp::SETTINGS])
 });
@@ -253,6 +262,8 @@ struct Settings {
     /// The folder a published file is moved to; None: it is removed.
     after: Option<String>,
     failed: String,
+    /// `SPLIT`: how a file is published in parts.
+    split: Option<Split>,
 }
 
 impl Settings {
@@ -268,12 +279,14 @@ impl Settings {
         if pattern.is_empty() || pattern.contains('/') {
             return Err(format!("PATTERN is what the names of the files look like, as \"*.csv\", with no folder in it: {pattern:?} takes none"));
         }
+        let way = Way::of(config)?;
         Ok(Settings {
+            split: Split::of(config, way)?,
             folder,
             path,
             own,
             renews: OnceLock::new(),
-            way: Way::of(config)?,
+            way,
             pattern,
             ready,
             settle: Duration::from_secs(settle.unwrap_or(SETTLE_SECS)),
@@ -520,7 +533,16 @@ impl Settings {
     /// too large, its size says all that matters.
     fn holds(&self, name: &OsStr, seen: &Seen, read: Option<&str>) -> io::Result<bool> {
         let Some(read) = read else { return Ok(true) };
-        Ok(self.folder.read(name, seen)?.is_some_and(|bytes| digest(&bytes) == read))
+        // by windows: a file that was cut may be larger than the memory has room for
+        let (mut whole, mut from) = (parts::Whole::new(), 0);
+        loop {
+            let Some(window) = self.folder.read_range(name, seen, from, parts::WINDOW)? else { return Ok(false) };
+            whole.update(&window);
+            from += window.len() as u64;
+            if window.is_empty() || from >= seen.size {
+                return Ok(whole.digest() == read);
+            }
+        }
     }
 
     /// Whether the folder gives a file another time as it is renamed, as a
@@ -708,6 +730,8 @@ struct Poll<'a> {
     key: String,
     /// The take that the key holds is over.
     over: bool,
+    /// The parts of the take under way that the key says are on the bus.
+    parted: Option<u64>,
     /// The files that wait in the turn under way.
     waiting: Vec<(OsString, Why)>,
     /// What was counted of them, which a restart begins anew.
@@ -726,6 +750,7 @@ impl<'a> Poll<'a> {
             kept: None,
             key: format!("file.{}", key_token(&ctx.place)),
             over: false,
+            parted: None,
             waiting: Vec::new(),
             waits: HashMap::new(),
             ended: HashMap::new(),
@@ -758,6 +783,10 @@ impl<'a> Poll<'a> {
         let mut envelope = Envelope { id: Some(file.id(&self.ctx.place, "")), ..Envelope::default() };
         let room = self.js.room(&envelope);
         let too_large = |bytes: u64| Taken::Cannot(format!("more than a message of the bus takes: {bytes} bytes, {room} at most"));
+        let too_large = |bytes: u64| match too_large(bytes) {
+            Taken::Cannot(why) if parts::can_cut(self.settings.way) => Taken::Cannot(format!("{why}; SPLIT publishes such a file in parts")),
+            other => other,
+        };
         if file.seen.size > room as u64 {
             return Ok(too_large(file.seen.size));
         }
@@ -786,17 +815,27 @@ impl<'a> Poll<'a> {
     /// here on the file is only put away, by this turn or by the next. False:
     /// the unit is to stop.
     fn mark(&mut self, take: &Take) -> bool {
-        let mut record = take.found.file.kept();
+        let record = self.record_of(&take.found, take.why.as_deref(), take.read.as_deref());
+        self.write_record(&take.found.file.name, record)
+    }
+
+    fn record_of(&self, found: &Found, why: Option<&str>, read: Option<&str>) -> Value {
+        let mut record = found.file.kept();
         record["folder"] = self.settings.path.as_str().into();
-        record["ready"] = take.found.ready.as_ref().map(Listed::kept).into();
-        record["why"] = take.why.as_deref().into();
-        record["read"] = take.read.as_deref().into();
+        record["ready"] = found.ready.as_ref().map(Listed::kept).into();
+        record["why"] = why.into();
+        record["read"] = read.into();
+        record
+    }
+
+    /// Write the record of the take under way. False: the unit is to stop.
+    fn write_record(&mut self, name: &OsStr, record: Value) -> bool {
         let (key, record) = (self.key.clone(), record.to_string());
         self.over = false;
         let (mut pause, mut waits) = (Duration::from_millis(500), false);
         while let Err(why) = self.store().and_then(|kept| kept.put(&key, &record)) {
             if !std::mem::replace(&mut waits, true) {
-                let why = format!("that {:?} is taken cannot be written: {why}; it is tried again until the bus takes it", take.found.file.name);
+                let why = format!("that {name:?} is taken cannot be written: {why}; it is tried again until the bus takes it");
                 eprintln!("[{}] {why}", self.ctx.name);
                 self.ctx.host.trouble(&self.ctx.name, "take", Some(&why));
             }
@@ -824,16 +863,19 @@ impl<'a> Poll<'a> {
 
     /// End the take that the key holds, which a stop or a failure left.
     fn finish(&mut self) -> Result<(), String> {
+        self.parted = None;
         let key = self.key.clone();
         let cannot = |why: String| format!("which file was taken last cannot be read: {why}");
         let kept = self.store().map_err(cannot)?.get(&key).map_err(cannot)?;
         let Some(record) = kept.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else { return Ok(()) };
         let Some(file) = Listed::of(&record) else { return Ok(()) };
         let former = record["folder"].as_str().unwrap_or_default();
+        let at = Stored::of(&record["at"]);
         if !self.settings.folder.is_at(former).map_err(|e| self.settings.unread(e).to_string())? {
+            let published = at.as_ref().map_or_else(String::new, |at| format!(". The bus has {} of it", parts::published(at.part)));
             self.failed(format!(
                 "{name:?} of the folder {former:?} was taken, and whether it was put away is not known: the unit reads {} now. \
-                 If it was not, it is still {name:?} in the former folder, or has a name there that begins with {:?}",
+                 If it was not, it is still {name:?} in the former folder, or has a name there that begins with {:?}{published}",
                 self.settings.path,
                 self.settings.own,
                 name = file.name
@@ -843,6 +885,9 @@ impl<'a> Poll<'a> {
         }
         let found = Found { file, ready: Listed::of(&record["ready"]) };
         let text = |field: &str| record[field].as_str().map(String::from);
+        if let Some(at) = at {
+            return self.go_on(found, at, text("read").unwrap_or_default());
+        }
         let take = Take { found, why: text("why"), read: text("read") };
         self.put_away(&take, true)?;
         self.log(format!("{:?} was taken before, and is put away now", take.found.file.name));
@@ -854,7 +899,12 @@ impl<'a> Poll<'a> {
     fn take(&mut self, found: Found) -> Result<bool, String> {
         let name = &found.file.name;
         let mut read = None;
-        let why = match self.settings.movable(&found).and_then(|()| self.publish(&found.file, &mut read)) {
+        self.parted = None;
+        let published = self.settings.movable(&found).and_then(|()| match self.settings.split {
+            Some(split) => self.publish_parts(&found, split, None, &mut read),
+            None => self.publish(&found.file, &mut read),
+        });
+        let why = match published {
             Ok(Taken::Stored) => None,
             Ok(Taken::Before) => {
                 eprintln!(
@@ -864,8 +914,14 @@ impl<'a> Poll<'a> {
                 None
             }
             Ok(Taken::Cannot(why)) => {
+                let why = self.with_parts(why);
                 self.failed(format!("{name:?} goes to {:?}: {why}", self.settings.failed));
                 Some(why)
+            }
+            // parts of it are on the bus: it is another file from here on
+            Ok(Taken::Changed) if self.parted.is_some() => {
+                self.lost_in(name, "another one")?;
+                return Ok(true);
             }
             Ok(Taken::Changed) => {
                 self.waiting.push((found.file.name, Why::Changes));
@@ -879,6 +935,8 @@ impl<'a> Poll<'a> {
                 let last = if *turns < ENDED_TURNS { "" } else { ". Several turns ended on this file: the others go first until it is taken" };
                 return Err(format!("{name:?}: {e}{last}"));
             }
+            // the key holds this take: no other one begins before it ends
+            Err(e) if self.parted.is_some() => return Err(format!("{name:?}: {e}. The other files wait until it can")),
             Err(e) => {
                 // this one alone: the others may be taken
                 self.failed(format!("{name:?}: {e}"));
@@ -937,6 +995,9 @@ impl<'a> Poll<'a> {
     fn take_all(&mut self) -> Result<bool, String> {
         self.settings.cannot_move().map_err(|e| e.to_string())?;
         self.finish()?;
+        if !self.ctx.alive() {
+            return Ok(false);
+        }
         let ctx = self.ctx;
         let Listing { mut whole, waiting, strays } = self.settings.whole_files(|settle| ctx.pause(settle))?;
         self.waiting = waiting;
@@ -1109,7 +1170,7 @@ pub(super) mod tests {
     }
 
     /// Say when a file was last written.
-    fn written_at(folder: &Temp, name: &str, secs: u64) {
+    pub(super) fn written_at(folder: &Temp, name: &str, secs: u64) {
         let file = std::fs::OpenOptions::new().write(true).open(folder.0.join(name)).unwrap();
         file.set_modified(UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
     }
@@ -1795,19 +1856,32 @@ pub(super) mod tests {
             Server { child, store, port, url, js }
         }
 
-        fn stop(&mut self) {
+        pub(super) fn stop(&mut self) {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
 
-        fn again(&mut self) {
-            self.child = nats_server_at(&self.store, &self.port.to_string(), &["-c", &Server::conf(&self.store)]).0;
+        pub(super) fn again(&mut self) {
+            let conf = Server::conf(&self.store);
+            self.run(&conf);
+        }
+
+        /// The same store, under another configuration.
+        pub(super) fn with(&mut self, conf: &str) {
+            let path = self.store.join("server.conf");
+            std::fs::write(&path, conf).unwrap();
+            self.run(path.to_str().unwrap());
+        }
+
+        fn run(&mut self, conf: &str) {
+            self.child = nats_server_at(&self.store, &self.port.to_string(), &["-c", conf]).0;
         }
 
         /// The messages of the runtime's stream, read as JSON.
         pub(crate) fn published(&self) -> Vec<Value> {
-            let held = self.js.stream_state("VEJAS").unwrap().messages;
-            (1..=held).map(|n| serde_json::from_slice(&self.js.get_message("VEJAS", n).unwrap().data).unwrap()).collect()
+            let held = self.js.stream_state("VEJAS").unwrap();
+            let all = if held.messages == 0 { 1..=0 } else { held.first_seq..=held.last_seq };
+            all.map(|n| serde_json::from_slice(&self.js.get_message("VEJAS", n).unwrap().data).unwrap()).collect()
         }
     }
 
@@ -1830,7 +1904,7 @@ pub(super) mod tests {
     }
 
     /// A source at work on `folder`, and what it told its host.
-    fn source(server: &Server, folder: &Temp, more: Value) -> (Ctx, Arc<Hops>) {
+    pub(super) fn source(server: &Server, folder: &Temp, more: Value) -> (Ctx, Arc<Hops>) {
         let hops = Arc::new(Hops::default());
         let mut settings = if more["READY"].is_null() { json!({"SETTLE_SECS": 0}) } else { json!({}) };
         settings.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
@@ -1846,12 +1920,12 @@ pub(super) mod tests {
         }))
     }
 
-    fn done(folder: &Temp) -> Vec<String> {
+    pub(super) fn done(folder: &Temp) -> Vec<String> {
         Temp::names(&std::mem::ManuallyDrop::new(folder.inner("done")))
     }
 
     /// What the offsets keep of the take under way.
-    fn record(poll: &mut Poll) -> Option<Value> {
+    pub(super) fn record(poll: &mut Poll) -> Option<Value> {
         let key = poll.key.clone();
         poll.store().unwrap().get(&key).unwrap().map(|bytes| serde_json::from_slice(&bytes).unwrap())
     }

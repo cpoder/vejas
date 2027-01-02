@@ -312,7 +312,9 @@ anything else. They carry metadata the runtime wrote itself.
   `VEJAS_DLQ_EVENT_SECS`, with `count` for the letters it stands for. Never the
   payload or the error text. Two more are the queue's own: `{transition:
   "filling", ts, letters, limit}` and `{transition: "dropped", ts, count,
-  letters, limit}`.
+  letters, limit}`. Two are the stream's: `{transition: "stream_filling", ts,
+  bytes, limit}` and `{transition: "stream_full", ts, bytes, limit}`, for a
+  stream that refuses what comes past its limit in bytes.
 - `vx.flow.events`: a flow or a sink holds its message while a system is down, and
   goes on (ADR-0040). `{transition, ts, unit, service, subject, stream_seq,
   since, held_secs, probes, status, trace_id}`, `transition` one of `held`,

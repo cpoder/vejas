@@ -194,8 +194,9 @@ mod tests {
             (include_str!("drivers/file_poll.rs"), &["file-poll"]),
             (include_str!("drivers/file_out.rs"), &["file-out"]),
             (include_str!("folder.rs"), &["file-poll", "file-out"]),
+            (include_str!("drivers/file_poll/parts.rs"), &["file-poll"]),
         ];
-        let getters = ["need", "str", "whole", "switch", "texts", "fields", "value", "lists"];
+        let getters = ["need", "str", "whole", "switch", "flag", "texts", "fields", "value", "lists"];
         for (source, drivers) in sources {
             let code = source.split("mod tests {").next().unwrap();
             for getter in getters {
@@ -206,6 +207,7 @@ mod tests {
                     let fits = match getter {
                         "whole" => matches!(kind, Kind::Whole { .. }),
                         "switch" => matches!(kind, Kind::Switch { .. }),
+                        "flag" => matches!(kind, Kind::Flag),
                         "texts" => matches!(kind, Kind::Texts),
                         "fields" => matches!(kind, Kind::Fields),
                         "lists" => matches!(kind, Kind::Statuses),

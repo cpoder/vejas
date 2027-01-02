@@ -845,6 +845,10 @@ Neither asks for a signature.
 | `READY` | a text |  | the name of the file that says one is whole, as "{name}.done": no wait then, and it is removed with its file |
 | `AFTER` | a text | needed | what becomes of a file once published: "done", or the name of another folder inside this one, it is moved there; "delete" |
 | `FAILED` | a text | `failed` | the folder inside this one for a file that cannot be published |
+| `SPLIT` | a whole number, 1 to 1000000 |  | the most records in one message: a file is published in parts, in order; only with BODY = "text" |
+| `HEADER` | true or false |  | needed with SPLIT: true where the first record names the columns, and stands at the head of each part |
+| `QUOTES` | true or false |  | with SPLIT: false where no field is between quotes, and each line is a record (true when unset) |
+| `SEPARATOR` | a text |  | with SPLIT: what stands between two fields, asked to know where a quote opens one ("," when unset) |
 | `USERNAME` | a text |  | with sftp://, the user that logs in |
 | `PASSWORD` | a text |  | with sftp://, their password, given with secret(); or else KEY |
 | `KEY` | a text |  | with sftp://, their private key, its text given with secret(); or else PASSWORD |

@@ -12,6 +12,7 @@ use crate::ready::VERSIONS_UNREAD;
 
 use super::exchange::Place;
 use super::folder::{Machine, MACHINES};
+use crate::room::size;
 
 /// What the servers answered, one document each.
 #[derive(Default)]
@@ -39,6 +40,8 @@ pub(crate) struct Answers {
 pub(crate) struct Seen {
     /// Its machines, in the order they came.
     pub(crate) machines: Vec<There>,
+    /// What each server holds and what it may, as it says.
+    room: BTreeMap<String, Room>,
     /// The one whose folder is looked at.
     here: Machine,
     /// How many servers the bus counts: more than half must be up.
@@ -86,6 +89,27 @@ pub(crate) enum Server {
     WithoutStreams,
     /// It does not answer, and how long ago another one last heard from it.
     Gone(Option<Duration>),
+}
+
+/// What a server holds on its disk and what it may (`max_file_store`), in
+/// bytes. Past it, it takes nothing more of any stream, not even a purge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Room {
+    held: u64,
+    most: u64,
+}
+
+/// From this share of what a server may keep on, it is said, in percent.
+const NEARLY_FULL: u64 = 80;
+
+fn room_of(kept: &[Value]) -> BTreeMap<String, Room> {
+    let room = |answer: &Value| {
+        let name = answer["server"]["name"].as_str()?;
+        let held = answer["data"]["storage"].as_u64()?;
+        let most = answer["data"]["config"]["max_storage"].as_u64().filter(|most| *most > 0)?;
+        Some((name.to_string(), Room { held, most }))
+    };
+    kept.iter().filter_map(room).collect()
 }
 
 /// A server, as the leader of the servers counts it.
@@ -276,6 +300,7 @@ impl Seen {
         let away = machines.iter().any(|machine| machine.server != Server::Up);
         Seen {
             machines,
+            room: room_of(&answers.kept),
             here: me.clone(),
             counted: meta().filter_map(|(_, meta)| meta["cluster_size"].as_u64()).max().unwrap_or(0) as usize,
             members: members_of(&answers.kept),
@@ -641,11 +666,73 @@ impl Seen {
         self.kept.iter().map(|kept| kept.copies).max().unwrap_or(0).max(self.asked).max(MACHINES as u64) as usize
     }
 
+    /// The machines that are up and whose server is past what it may keep.
+    fn full(&self) -> Vec<(&str, Room)> {
+        let past = |name: &str| self.room.get(name).copied().filter(|room| room.held > room.most);
+        self.up().into_iter().filter_map(|name| Some((name, past(name)?))).collect()
+    }
+
+    /// So many servers have no room left that no stream can take anything.
+    fn stopped(&self) -> bool {
+        !self.full().is_empty() && self.total() - self.away().len() - self.full().len() < self.majority()
+    }
+
+    /// The sentence of a cluster where a server has no room left: such a
+    /// machine is as good as lost.
+    fn no_room(&self) -> Option<String> {
+        let full = self.full();
+        if full.is_empty() {
+            return None;
+        }
+        let of = |room: Room| format!("{} of the {} that it may", size(room.held), size(room.most));
+        let away = self.away();
+        let gone = if away.is_empty() {
+            String::new()
+        } else {
+            format!("{} {} not up, and ", named(&away), if away.len() == 1 { "is" } else { "are" })
+        };
+        let what = match full.as_slice() {
+            [(name, room)] => format!("{name} has no room left: its bus holds {}", of(*room)),
+            full => {
+                let names: Vec<String> = full.iter().map(|(name, _)| name.to_string()).collect();
+                let holds: Vec<String> = full.iter().map(|(name, room)| format!("that of {name} holds {}", of(*room))).collect();
+                format!("{} have no room left: {}", named(&names), listed(&holds, "and"))
+            }
+        };
+        let left = self.total() - away.len() - full.len();
+        let then = match left.checked_sub(self.majority()) {
+            None => "Nothing is taken and nothing goes out, and a purge is refused.".to_string(),
+            Some(0) => "It takes nothing more: none of the others may stop.".to_string(),
+            Some(spare) => format!("It takes nothing more: only {} of the others may stop.", word(spare)),
+        };
+        Some(format!("{}. {then}", begun(format!("{gone}{what}"))))
+    }
+
+    /// A line for each server that is near what it may keep.
+    fn room_lines(&self) -> Vec<String> {
+        let near = |name: &str| {
+            let room = self.room.get(name)?;
+            let part = room.held.saturating_mul(100) / room.most;
+            (room.held <= room.most && part >= NEARLY_FULL).then(|| {
+                format!(
+                    "The bus of {name} holds {} of the {} that it may: past that it takes nothing more.",
+                    size(room.held),
+                    size(room.most)
+                )
+            })
+        };
+        self.up().into_iter().filter_map(near).collect()
+    }
+
     /// The sentence, a line a machine, the streams, and what there is to do.
     pub(crate) fn said(&self) -> String {
         let mut lines = vec![self.sentence()];
         lines.extend(self.machine_lines());
-        lines.extend(self.stream_lines());
+        lines.extend(self.room_lines());
+        // with nothing going, what waits for whom says nothing more
+        if !self.stopped() {
+            lines.extend(self.stream_lines());
+        }
         lines.extend(self.to_do());
         lines.into_iter().map(|line| line + "\n").collect()
     }
@@ -654,6 +741,7 @@ impl Seen {
     pub(crate) fn well(&self) -> bool {
         self.built()
             && self.twins().is_none()
+            && self.full().is_empty()
             && self.up().len() == self.total()
             && self.led
             && self.machines.iter().all(|machine| machine.runtime == Runtime::Ready)
@@ -672,6 +760,10 @@ impl Seen {
 
     /// Something is not well, and there is only to wait.
     pub(crate) fn settles(&self) -> bool {
+        // a server that has no room left stays so until somebody gives it more
+        if !self.full().is_empty() {
+            return false;
+        }
         let told = self.machines.iter().all(|machine| machine.runtime != Runtime::OverTls);
         let wait = told && self.also().is_empty() && !self.lacks();
         self.said().contains("ask again in a few seconds") || wait && !self.well()
@@ -795,6 +887,9 @@ impl Seen {
         };
         if !self.built() && up < total {
             return format!("{count} Nothing runs before {} are: each stream has {} copies.", word(total), word(self.first()));
+        }
+        if let Some(sentence) = self.no_room() {
+            return sentence;
         }
         let (needed, away) = (self.majority(), self.away());
         if !away.is_empty() && !self.empty.is_empty() {
@@ -1124,6 +1219,14 @@ impl Seen {
         }
         // too few are up to forget one
         lines.extend(self.way_back());
+        for (name, room) in self.full() {
+            let here = self.machines.iter().any(|machine| machine.name == name && self.is_here(machine));
+            let on = if here { "Here".to_string() } else { format!("On {name}") };
+            lines.push(format!(
+                "{on}: raise `max_file_store` in machine/nats.conf above {}, then `docker compose kill -s HUP nats`.",
+                room.held
+            ));
+        }
         let away: Vec<&There> = self.machines.iter().filter(|machine| machine.server != Server::Up).collect();
         // its copies can go to the others, or need a new machine, which needs every other
         let enough = self.up().len() >= self.enough();

@@ -47,6 +47,7 @@ mod ready;
 mod refusals;
 mod pages;
 mod dlq_gauge;
+mod room;
 mod record;
 mod review;
 mod secrets;
@@ -436,9 +437,9 @@ fn main() {
         });
     }
 
-    // The stream's age limit, when the operator set one: a stream made by an
-    // earlier start takes it too.
-    if bus::bus_max_age().is_some() {
+    // The stream's limits, when the operator set one: a stream made by an
+    // earlier start takes them too.
+    if bus::bus_max_age().is_some() || bus::bus_max_bytes().is_some() {
         background("stream-retention", stream_retention);
     }
 

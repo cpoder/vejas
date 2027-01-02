@@ -12,13 +12,14 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 
 use super::asking;
-use super::folder::{is_a_name, Cluster, Machine, Passwords, Ports, EMPTY, SETTINGS_FILE, TOP};
+use super::folder::{is_a_name, Cluster, Machine, Passwords, Ports, EMPTY, SETTINGS_FILE, SMALLEST_STORE, TOP};
 use super::forgetting::Forget;
 use super::here::{self, New};
 use super::invitation::HEAD;
 use super::inviting::Invite;
 use super::joining::Join;
 use crate::command_line::meant;
+use crate::room::size;
 
 /// What the arguments after `cluster` ask for.
 #[derive(Debug, PartialEq)]
@@ -42,6 +43,8 @@ pub(crate) struct Init {
     name: String,
     dir: PathBuf,
     ports: Ports,
+    /// What each server keeps at most, in bytes, when it is given.
+    store: Option<u64>,
     /// The address may be one that anyone reaches.
     public: bool,
 }
@@ -81,6 +84,7 @@ const TABLE: &[Row] = &[Row {
         Choice { name: "--bus-port", value: Some(("<port>", "4222")), does: "the port of the bus" },
         Choice { name: "--route-port", value: Some(("<port>", "6222")), does: "the port between the bus's servers" },
         Choice { name: "--http-port", value: Some(("<port>", "8686")), does: "the port of the runtime" },
+        Choice { name: "--store", value: Some(("<size>", "")), does: "what each server keeps, as 40GB: half the free disk" },
         Choice { name: PUBLIC, value: None, does: "takes an address that is not of a private network" },
     ],
     of: |given| {
@@ -93,6 +97,7 @@ const TABLE: &[Row] = &[Row {
                 routes: given.port("--route-port")?,
                 http: given.port("--http-port")?,
             },
+            store: given.store()?,
             public: given.options.contains_key(PUBLIC),
         }))
     },
@@ -178,6 +183,28 @@ impl Given {
 
     fn address(&self) -> Result<IpAddr, String> {
         address_of(&self.argument.to_string_lossy())
+    }
+
+    /// What `--store` gives: none when it is not there.
+    fn store(&self) -> Result<Option<u64>, String> {
+        let given = self.text("--store");
+        if !self.options.contains_key("--store") || given.is_empty() {
+            return Ok(None);
+        }
+        let upper = given.to_ascii_uppercase();
+        let units = [("MB", 1_000_000), ("GB", 1_000_000_000), ("TB", 1_000_000_000_000_u64)];
+        let read = units.into_iter().find_map(|(unit, bytes)| {
+            let count = upper.strip_suffix(unit)?;
+            let digits = !count.is_empty() && count.chars().all(|c| c.is_ascii_digit());
+            count.parse::<u64>().ok().filter(|_| digits)?.checked_mul(bytes).filter(|bytes| *bytes <= i64::MAX as u64)
+        });
+        let store = read.ok_or_else(|| {
+            format!("`--store {given}`: a size is a whole number of MB, GB or TB, in powers of ten, as 40GB")
+        })?;
+        if store < SMALLEST_STORE {
+            return Err(format!("`--store {given}`: a server of a cluster keeps 2 GB at least: give `--store 2GB` or more"));
+        }
+        Ok(Some(store))
     }
 
     /// A time of minutes, `15m`, or of hours, `2h`.
@@ -352,7 +379,12 @@ impl Init {
                 (http, ": stop it, or give another port with --http-port"),
             ],
         )?;
+        let store = match self.store {
+            Some(store) => store,
+            None => half_of_free(here::free(&self.dir)?, &here::shown(&self.dir))?,
+        };
         let cluster = Cluster {
+            store,
             name: self.name.clone(),
             ports: self.ports,
             passwords: Passwords { vejas: secret::<32>()?, sys: secret::<32>()?, route: secret::<32>()?, join: secret::<16>()? },
@@ -367,7 +399,7 @@ impl Init {
             new.make(folder)?;
         }
         let kept = new.in_place()?;
-        print!("{}", self.said(kept));
+        print!("{}", self.said(kept, store));
         Ok(0)
     }
 
@@ -391,7 +423,7 @@ impl Init {
     }
 
     /// What is said once the folder is there. `kept`: its workspace was there.
-    fn said(&self, kept: bool) -> String {
+    fn said(&self, kept: bool, store: u64) -> String {
         let workspace = if kept { "yours, as it was" } else { "your flows, connectors, services, packages and detects" };
         let trial = if self.address.is_loopback() {
             format!("\n{} is reached from this machine alone: this is a trial.\n", self.address)
@@ -408,14 +440,30 @@ impl Init {
                workspace/     {workspace}\n\
              {trial}\n\
              The panel: http://{panel}/, with the token VEJAS_TOKEN of {SETTINGS_FILE}\n\
-             Nothing runs before the three machines are there: each stream has a copy on each.\n\n\
+             Nothing runs before the three machines are there: each stream has a copy on each.\n\
+             Each server of the bus keeps {store} at most (--store): the other machines need as much disk free.\n\n\
              Next, in that folder:\n\n  \
                docker compose up -d\n",
             name = self.name,
             dir = here::shown(&self.dir),
             panel = std::net::SocketAddr::new(self.address, self.ports.http),
+            store = size(store),
         )
     }
+}
+
+/// What a server keeps when `--store` does not say: half of what is free on
+/// the disk of the folder, in whole GB.
+fn half_of_free(free: u64, dir: &str) -> Result<u64, String> {
+    let half = free / 2 / 1_000_000_000 * 1_000_000_000;
+    if half < SMALLEST_STORE {
+        return Err(format!(
+            "the disk of {dir} has {} free, and a server of the cluster keeps half of that, 2 GB at least: \
+             make room on it, choose another folder with --dir, or give --store 2GB",
+            size(free)
+        ));
+    }
+    Ok(half)
 }
 
 /// `N` random bytes, as a text that a URL, a shell and the server's

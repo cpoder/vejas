@@ -17,6 +17,7 @@
 # chroot), and vejas-sftp-trixie, OpenSSH 10.0, where a key with a passphrase
 # opens the user's own folder (sftp-server, on a port that is not 22).
 # What it shows:
+#   - a file of 3 MB goes in three parts, which together are the file;
 #   - the two connectors of the page, read from it, take a file from a server
 #     and write one on the other;
 #   - without HOST_KEY the connector test shows the keys of the server, with the
@@ -45,7 +46,7 @@ PAGE=docs/book/src/guides/files.md
 ports_free "$NP_PORT" "$HP" "$PP" "$KP" "$NOWHERE" || exit 1
 
 S=$(mktemp -d); R=$S/root; B=$S/bookworm; T=$S/trixie
-mkdir -p "$R/connectors" "$S"/{bus,page,tmp,keys} "$B"/{in,out} "$T/out"
+mkdir -p "$R/connectors" "$S"/{bus,page,tmp,keys} "$B"/{in,out,stock} "$T/out"
 RT=""; NP=""; DEAF=""; WRITER=""; fail=0
 ok(){ echo "✓ $1"; }
 ko(){ echo "✗ $1"; fail=1; }
@@ -103,7 +104,7 @@ image vejas-sftp-trixie trixie <<'EOF'
 RUN mkdir -p /home/partner && chown partner /home/partner && printf '%s\n' 'Port 2222' 'PasswordAuthentication no' 'KbdInteractiveAuthentication no' 'UsePAM no' \
   'PerSourcePenalties no' 'StrictModes no' 'AuthorizedKeysFile /etc/ssh/keys/%u' 'Subsystem sftp /usr/lib/openssh/sftp-server' > /etc/ssh/sshd_config
 EOF
-docker run -d --name vejas-sftp-bookworm -p "127.0.0.1:$PP:22" -v "$B/in:/srv/partner/in" -v "$B/out:/srv/partner/out" vejas-sftp-bookworm > /dev/null
+docker run -d --name vejas-sftp-bookworm -p "127.0.0.1:$PP:22" -v "$B/in:/srv/partner/in" -v "$B/out:/srv/partner/out" -v "$B/stock:/srv/partner/stock" vejas-sftp-bookworm > /dev/null
 docker run -d --name vejas-sftp-trixie -p "127.0.0.1:$KP:2222" -v "$S/keys:/etc/ssh/keys:ro" -v "$T/out:/home/partner/out" vejas-sftp-trixie > /dev/null
 printf 'partner:%s\n' "$PASSWORD" | docker exec -i vejas-sftp-bookworm chpasswd
 answers(){ ssh-keyscan -T 2 -p "$1" 127.0.0.1 2> /dev/null | matches ssh-ed25519; }
@@ -127,6 +128,10 @@ declare_connector(){
     printf 'TIMEOUT_MS = 6000\n'; [ $# = 0 ] || printf '%s\n' "$@"; } > "$R/connectors/$name.vjs"
 }
 quick=('INTERVAL_SECS = 1' 'SETTLE_SECS = 0')
+# the connector of "Larger than a message" (its stock_in), on the server that a password opens
+{ sed -e "s#^URL = .*#URL = \"sftp://127.0.0.1:$PP/stock\"#" "$S/page/stock_in"
+  printf 'USERNAME = "partner"\nPASSWORD = secret("partner/password")\nHOST_KEY = "%s"\nTIMEOUT_MS = 6000\n' "$PASSWORD_KEY"
+  printf '%s\n' "${quick[@]}"; } > "$R/connectors/stock_in.vjs"
 declare_connector partner_in "$PASSWORD_KEY" "${quick[@]}"
 declare_connector partner_out "$KEY_KEY"
 # the same login, for what the page says in words: LINE... after the URL
@@ -281,6 +286,26 @@ wait_for 30 logged '"orders.csv" is on the bus already' && wait_for 30 there "$B
   && ok "the same file, put back, is no new message" || ko "put back: $(count vx.partner.file) messages, $(tail -3 "$S/rt.log")"
 pub vx.partner.out '{"name": "slip.txt", "body": "é\n"}'
 wait_for 30 there "$T/out/slip.txt" && [ "$(cat "$T/out/slip.txt")" = é ] && ok "a file is written" || ko "the file is not written: $(tail -3 "$S/rt.log")"
+
+echo "── a file larger than a message"
+python3 -c 'print("id,amount"); [print(f"{n:0>997},1") for n in range(1, 3001)]' > "$S/stock.csv"
+cp "$S/stock.csv" "$B/stock/.stock" && mv "$B/stock/.stock" "$B/stock/stock.csv"
+wait_for 90 there "$B/stock/done/stock.csv" && ok "the large file is put away" || ko "the large file is not taken: $(tail -3 "$S/rt.log")"
+logged '"stock.csv" is cut in 3 parts: 3000010 bytes' && logged '"stock.csv": its last part, 3, is stored' && counts vx.stock.file 3 \
+  && ok "in three parts" || ko "$(count vx.stock.file) parts: $(grep stock.csv "$S/rt.log" | tail -3)"
+# the records of the parts are those of the file
+for seq in $(seq 1 "$(nats -s $NURL stream info VEJAS --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"]["last_seq"])')"); do
+  nats -s $NURL stream get VEJAS "$seq" --json 2>/dev/null
+done | python3 -c 'import base64,json,sys
+d = json.JSONDecoder(); text = sys.stdin.read().strip(); at = 0; parts = []
+while at < len(text):
+    m, at = d.raw_decode(text, at)
+    while at < len(text) and text[at].isspace(): at += 1
+    if m["subject"] == "vx.stock.file": parts.append(json.loads(base64.b64decode(m["data"])))
+assert [(p["part"], p["last"], p["first_record"]) for p in parts] == [(1, False, 1), (2, False, 1001), (3, True, 2001)]
+file = open(sys.argv[1]).read()
+assert "".join(p["body"][len("id,amount\n"):] for p in parts) == file[len("id,amount\n"):]' "$S/stock.csv" \
+  && ok "the parts together are the file" || ko "the parts are not the file"
 
 echo "── files that go on coming, through an upgrade of the program and kills"
 installed

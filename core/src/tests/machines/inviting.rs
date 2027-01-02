@@ -115,7 +115,7 @@ fn a_time_is_written_as_a_person_says_it() {
 fn the_first_machine_has_its_whole_list_before_it_invites() {
     let scratch = Scratch::new("completes");
     let passwords = Passwords { vejas: "v".into(), sys: "s".into(), route: "r".into(), join: "j".into() };
-    let cluster = Cluster { name: "vejas".into(), ports: Ports { bus: 4222, routes: 6222, http: 8686 }, passwords, public: false };
+    let cluster = Cluster { name: "vejas".into(), ports: Ports { bus: 4222, routes: 6222, http: 8686 }, passwords, store: 40_000_000_000, public: false };
     let first = Machine { name: "m1".into(), address: "10.0.0.1".parse().unwrap() };
     fs::create_dir(scratch.0.join("machine")).unwrap();
     for file in cluster.files("write", "read").iter().chain(&cluster.files_of(&first, &[], 1, (1000, 1000))) {

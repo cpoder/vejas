@@ -118,3 +118,13 @@ fn what_is_said_once_the_folder_is_there() {
     assert!(trial.contains("\n127.0.0.3 is reached from this machine alone: this is a trial.\n"), "{trial}");
     assert!(!format!("{join:?}").contains("secret"), "{join:?}");
 }
+
+#[test]
+fn a_disk_with_less_free_than_the_store_is_said() {
+    assert_eq!(short_of(40_000_000_000, 40_000_000_000), None);
+    assert_eq!(
+        short_of(1_200_000_000, 20_000_000_000).unwrap(),
+        "The disk of this machine has 1.2 GB free, less than the 20 GB that a server keeps at most: this one keeps what \
+         it can, and once its disk is full the cluster counts on the others."
+    );
+}
