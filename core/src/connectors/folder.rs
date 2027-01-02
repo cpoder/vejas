@@ -20,6 +20,7 @@ use serde_json::Value;
 use vejas_connector::clock::iso8601_utc;
 use vejas_connector::settings::{setting, Kind, Setting};
 
+use super::silent::Timed;
 use super::{body, sftp, Config, Ctx};
 use crate::vjs::charsets::{decode, encode, Charset};
 
@@ -69,8 +70,9 @@ pub(super) fn as_written(path: &str) -> Result<(), String> {
 
 /// The folder that the settings name, and its name as it is said and kept: the
 /// one of a server has its user there. `running` is whether the unit is to go
-/// on: what waits for a server ends with it.
-pub(super) fn of(config: &Config, running: &Arc<AtomicBool>) -> Result<(Box<dyn Folder>, String), String> {
+/// on: what waits for a server ends with it. A folder of this machine is timed,
+/// under the name of the `unit` that reads or writes it ([`Timed`]).
+pub(super) fn of(config: &Config, running: &Arc<AtomicBool>, unit: &str) -> Result<(Box<dyn Folder>, String), String> {
     let url = config.need("URL")?;
     #[cfg(test)]
     if let Some(folder) = sftp::server_tests::folder(&url, running) {
@@ -83,7 +85,12 @@ pub(super) fn of(config: &Config, running: &Arc<AtomicBool>) -> Result<(Box<dyn 
     let path = path_of(&url)?;
     sftp::refused(config)?;
     let name = path.display().to_string();
-    Ok((Box::new(Local(path)), name))
+    Ok((Box::new(Timed::new(Box::new(Local(path)), unit, &name)), name))
+}
+
+/// Whether the URL of these settings names a folder of this machine.
+pub(super) fn of_this_machine(config: &Config) -> bool {
+    config.str("URL").is_some_and(|url| url.starts_with("file://"))
 }
 
 /// Whether `name` is one name in a folder: it leads nowhere else.
@@ -685,7 +692,7 @@ pub(super) mod tests {
         /// It, as a driver has it.
         pub(crate) fn made(&self) -> Box<dyn Folder> {
             let config = json!({"URL": self.url()});
-            of(&Config(config.as_object().unwrap().clone()), &runs()).unwrap().0
+            of(&Config(config.as_object().unwrap().clone()), &runs(), "connector:files").unwrap().0
         }
 
         pub(crate) fn under(base: &Path) -> Temp {

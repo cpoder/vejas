@@ -52,7 +52,7 @@ fn running() -> Arc<AtomicBool> {
 
 /// The name of the folder that the settings say, or why they say none.
 fn named(changes: Value) -> Result<String, String> {
-    folder::of(&config(changes), &running()).map(|(_, name)| name)
+    folder::of(&config(changes), &running(), "connector:login").map(|(_, name)| name)
 }
 
 #[test]
@@ -108,7 +108,7 @@ fn a_folder_is_that_of_its_server_user_and_path_whatever_the_login() {
     ] {
         assert_eq!(of(same.clone()), first, "{same}");
     }
-    let here = folder::of(&config(json!({})), &running()).unwrap().0;
+    let here = folder::of(&config(json!({})), &running(), "connector:login").unwrap().0;
     assert!(here.is_at(&first).unwrap());
     for other in [
         json!({"USERNAME": "other"}),
@@ -180,7 +180,7 @@ fn each_setting_of_a_login_is_refused_with_its_reason() {
 fn a_folder_of_this_machine_takes_no_setting_of_a_server() {
     for setting in SETTINGS {
         let config = Config(json!({"URL": "file:///in", setting.name: 7}).as_object().unwrap().clone());
-        let why = folder::of(&config, &running()).map(drop).unwrap_err();
+        let why = folder::of(&config, &running(), "connector:login").map(drop).unwrap_err();
         assert_eq!(why, format!("{} goes with sftp://: over file:// nothing would read it", setting.name));
     }
 }
@@ -399,7 +399,7 @@ fn nothing_of_a_login_outlives_it() {
 fn a_login_that_fails_is_a_folder_that_is_away() {
     // nothing listens there, whether ssh is installed or not
     let config = config(json!({"URL": "sftp://127.0.0.1:1/in"}));
-    let (folder, name) = folder::of(&config, &running()).unwrap();
+    let (folder, name) = folder::of(&config, &running(), "connector:login").unwrap();
     assert_eq!(name, "sftp://127.0.0.1:1/in as partner");
     let why = folder.look(At::top("a")).unwrap_err();
     assert!(folder::is_away(&why) && !why.to_string().contains(PASSWORD), "{why}");

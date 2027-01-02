@@ -34,7 +34,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   messages. See the guide "Files in a folder". A text larger than a message of the bus is published in parts
   with `SPLIT`, in order, each a run of its records with the header before them.
   `file-out` refuses a part of such a file, and writes a file in one part. A
-  change of rights or of times alone does not end a take in parts.
+  change of rights or of times alone does not end a take in parts. A folder of
+  the machine that does not answer is said by a line, in `/topology` and by a
+  `silent` event, and the connector test of one ends after 30 s.
 - **Files on an SFTP server**: `URL = "sftp://files.example.com/in"` in
   `file-poll` and `file-out`, with a password or a key, and always with the key
   of the server, which the connector test shows. It goes through the system's
