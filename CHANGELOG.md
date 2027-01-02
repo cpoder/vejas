@@ -75,7 +75,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   runtime on a Kubernetes cluster, against a NATS server installed on its own:
   flows from ConfigMaps or from an image built on the published one, governed
   mode, an optional Ingress. It needs Kubernetes 1.27 and Vejas 0.11.0 or later.
-  See the guide "Kubernetes".
+  A pod has the time that `VEJAS_DRAIN_SECS` and `VEJAS_STOP_SECS` add up to,
+  and 5 s more, to stop, 15 s at least. See the guide "Kubernetes".
 - **A shown run says what the flow answers.** `vjs-run` prints a `respond` line
   after the emits, a golden case holds the answer under `expect_respond`,
   `vejas_run_flow`, `GET /preview` and `vejas_preview` give `respond`, a case

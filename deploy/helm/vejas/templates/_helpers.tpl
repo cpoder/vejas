@@ -66,6 +66,15 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- join "," (prepend (rest $servers) $first) }}
 {{- end }}
 
+{{/* The delay before a pod is killed: the time it goes on once the stop is asked, the time of the stop, as its environment gives the two, and 5 s more. 15 at least. */}}
+{{- define "vejas.grace" -}}
+{{- $secs := 5 }}
+{{- range include "vejas.env" . | fromYamlArray }}
+{{- if has .name (list "VEJAS_DRAIN_SECS" "VEJAS_STOP_SECS") }}{{ $secs = add $secs (dig "value" "0" . | int) }}{{ end }}
+{{- end }}
+{{- max 15 $secs }}
+{{- end }}
+
 {{- define "vejas.env" -}}
 {{- $env := list }}
 {{- if .Values.bus.secret }}
