@@ -1,11 +1,12 @@
 #!/bin/bash
 # The room of a cluster (ADR-0046): each server keeps at most what `cluster
 # init --store` wrote, and the stream of the messages less than that. Messages
-# of 100 kB fill the stream until it refuses: a webhook gets 503, the other
-# streams go on, `status` ends with 0, and once the limits are raised as the
-# guide says, every message that was taken has come out, each once. Then a
-# server is given less than it holds: `status` names it and what to do, and
-# what it lacked comes once that is done.
+# of 100 kB fill the stream until it refuses: the runtime says that it is full,
+# a webhook gets 503 even when it would fit, the other streams go on, `status`
+# ends with 0, and once the limits are raised as the guide says, every message
+# that was taken has come out, each once. Then a server is given less than it
+# holds: `status` names it and what to do, and what it lacked comes once that is
+# done.
 #
 # The machines are 127.0.0.2 to 127.0.0.4, with the same ports and no container.
 # It writes some 5 GB, with the smallest store that `init` takes, and needs the
@@ -55,8 +56,9 @@ all_well(){ until_ok 90 well && ok "$1: $(head -1 "$S/status")" || ko "$1: $(cat
 # sends N: a webhook with the id N; its status is printed
 sends(){ curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$IN/ingest/in.a" -d "{\"id\": $1}"; }
 taken(){ [ "$(sends "$1")" = 202 ]; }
-out(){ [ "$(tr -dc '0-9\n' < "$S/sink" 2>/dev/null | sort -n | xargs)" = "${TAKEN[*]}" ]; }
-came_out(){ [ ${#TAKEN[@]} -gt 0 ] && until_ok 60 out && ok "$1: each of the ${#TAKEN[@]} webhooks taken came out, once" || ko "$1: taken ${TAKEN[*]}, out $(xargs < "$S/sink")"; }
+taken_ids(){ printf '%s\n' "${TAKEN[@]}" | sort -n | xargs; }
+out(){ [ "$(tr -dc '0-9\n' < "$S/sink" 2>/dev/null | sort -n | xargs)" = "$(taken_ids)" ]; }
+came_out(){ [ ${#TAKEN[@]} -gt 0 ] && until_ok 60 out && ok "$1: each of the ${#TAKEN[@]} webhooks taken came out, once" || ko "$1: taken $(taken_ids), out $(xargs < "$S/sink")"; }
 
 echo "── a cluster of three machines with the smallest store"
 mkdir "$S/m1"
@@ -113,6 +115,9 @@ answer=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:
 [ "$answer" = 503 ] && ok "a webhook that does not fit gets 503" || ko "a webhook to the full stream got $answer"
 said_full(){ cat "$S"/m?.runtime.log | matches -F "stream VEJAS is full"; }
 until_ok 45 said_full && ok "$(grep -h -m1 -o 'stream VEJAS is full: .* it may' "$S"/m?.runtime.log | head -1)" || ko "no line says that the stream is full"
+# each runtime looks at the stream by itself: one may take a webhook until it has
+n=901; refused_small(){ answer=$(sends $n); case $answer in 503) return 0;; 202) TAKEN+=($n);; esac; n=$((n + 1)); return 1; }
+until_ok 45 refused_small && ok "a small webhook gets 503 too: sources wait" || ko "a small webhook got $answer"
 api "http://127.0.0.2:$HTTP/metrics" | matches -x "vejas_stream_max_bytes 1000000000" && ok "the metrics have the limit" || ko "no vejas_stream_max_bytes"
 [ "$(code -X POST "http://127.0.0.2:$HTTP/surface/set" -d '{"file": "flows/copy.vjs", "name": "TIMES", "value": 2}')" = 200 ] \
   && ok "a version is published" || ko "surface/set: $(cat "$S/answer")"

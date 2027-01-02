@@ -92,6 +92,7 @@ pub(crate) fn wait(
     for Unstored { run, .. } in &unstored {
         // the run is done, and counts none: what comes again at a stop runs
         // again, as the message did not fail
+        run.msg.because("its run is done, and its emits waited for the bus");
         unit.runs.ended(&run.msg, run.runs, End::Held);
     }
     let hand = InHand::start();
@@ -167,8 +168,8 @@ impl Unstored {
     }
 
     fn down(&self) -> Down {
-        let pace = Pace::of(&vejas_connector::Config(serde_json::Map::new()), None);
-        Down { service: THE_BUS.to_string(), why: self.why(), status: None, after: None, pace }
+        let pace = Pace::of_the_bus();
+        Down { service: THE_BUS.to_string(), why: self.why(), status: None, after: None, pace, went_on: false }
     }
 }
 
@@ -225,11 +226,13 @@ impl Again for Resending<'_, '_> {
     fn again(&mut self, at: Try) -> Result<Over<()>, Down> {
         let _busy = self.hand.busy();
         self.tries += 1;
+        // an emit was stored in this try
+        let mut went_on = false;
         while let Some(first) = self.unstored.front_mut() {
             let mut refused = None;
             while let Some((n, emit)) = first.emits.front() {
                 let n = *n;
-                let sent = first.run.again(self.batch, &self.unit.handle.spec.name, n, emit).map(|()| self.batch.confirm_answered());
+                let sent = first.run.again(self.batch, &self.unit.handle.spec.name, n, emit).map(|()| self.batch.confirm_sent_again());
                 let answer = match sent {
                     // it can never leave, as the run's own refusal says
                     Err(error) => Some(bus::Refused {
@@ -241,7 +244,7 @@ impl Again for Resending<'_, '_> {
                         payload: emit.payload.clone(),
                     }),
                     // whether it is stored is not known: sent again, under its id
-                    Ok(Err(e)) => return Err(Down { why: format!("publish {}: {e}", emit.subject), ..first.down() }),
+                    Ok(Err(e)) => return Err(Down { why: format!("publish {}: {e}", emit.subject), went_on, ..first.down() }),
                     Ok(Ok(answered)) => {
                         if !answered.duplicates.is_empty() {
                             first.duplicates.push(first.run.emits.start + n);
@@ -252,12 +255,13 @@ impl Again for Resending<'_, '_> {
                 match answer {
                     None => {
                         first.emits.pop_front();
+                        went_on = true;
                     }
                     Some(r) if r.of_the_bus => {
                         if let Some((_, emit)) = first.emits.front_mut() {
                             *emit = r;
                         }
-                        return Err(first.down());
+                        return Err(Down { went_on, ..first.down() });
                     }
                     Some(r) => {
                         refused = Some(r);

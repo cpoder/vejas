@@ -704,6 +704,9 @@ struct Shared {
     replicas: AtomicU64,
     /// The account's streams, as last read.
     streams: Mutex<StreamsSeen>,
+    /// What is left of the runtime's stream is for what flows and rules send
+    /// ([`JetStream::keep_for_flows`]).
+    sources_wait: AtomicBool,
 }
 
 /// The streams of the account as the bus last read them.
@@ -938,7 +941,7 @@ fn open(url: &str, shared_as: Option<String>) -> Result<Bus, String> {
             .max_ack_inflight(ACKS_IN_FLIGHT)
             .build(link.client.clone());
         let replicas = AtomicU64::new(crate::environment::number("VEJAS_REPLICAS"));
-        Ok(Bus(Arc::new(Shared { link, js, replicas, streams: Mutex::default() })))
+        Ok(Bus(Arc::new(Shared { link, js, replicas, streams: Mutex::default(), sources_wait: AtomicBool::new(false) })))
     })
 }
 
@@ -1017,15 +1020,28 @@ impl Bus {
             held: Vec::new(),
             stored: None,
             stored_only: false,
+            of_a_source: false,
             wait: BARRIER_WAIT,
         }
     }
 
     /// The same, for a source that counts what a stream stored and nothing
     /// else: each publish waits for a stream's answer, and one to a subject
-    /// no stream stores is refused, as one that may clear.
+    /// no stream stores is refused, as one that may clear. Nor is one sent
+    /// while sources wait ([`JetStream::keep_for_flows`]).
     pub fn batch_of_a_source(&self) -> Batch {
-        Batch { stored_only: true, ..self.batch() }
+        Batch { stored_only: true, of_a_source: true, ..self.batch() }
+    }
+
+    /// Why a source may not publish `subject` now: sources wait, and the
+    /// runtime's own stream takes it.
+    pub(crate) fn kept_from_sources(&self, subject: &str) -> Option<String> {
+        if !self.0.sources_wait.load(Ordering::Relaxed) {
+            return None;
+        }
+        let names = crate::names::here();
+        let taken = taker(self.streams_seen().as_deref(), &format!("{}.>", names.root), subject) == Some(names.stream.as_str());
+        taken.then(|| format!("the stream {} is full for sources: what is left of it is for what flows send", names.stream))
     }
 
     /// The same, for the emits of units: a publish to a subject a stream
@@ -1041,6 +1057,7 @@ impl Bus {
             held: Vec::new(),
             stored: Some(format!("{root}.>")),
             stored_only: false,
+            of_a_source: false,
             wait: BARRIER_WAIT,
         }
     }
@@ -1078,6 +1095,14 @@ impl Bus {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Read the account's streams now, whether or not what was read before is
+    /// old: for a test that takes a stream away.
+    #[cfg(feature = "test-support")]
+    pub fn read_streams_again(&self) {
+        self.streams_lock().read_at = None;
+        self.read_streams();
     }
 
     /// The account's streams as last read. Past [`STREAMS_SEEN_FOR`], a call
@@ -1338,6 +1363,8 @@ pub struct Batch {
     stored: Option<String>,
     /// Every publish waits for a stream's answer ([`Bus::batch_of_a_source`]).
     stored_only: bool,
+    /// What it holds a source let in ([`Batch::as_a_source`]).
+    of_a_source: bool,
     /// How long the stream has to answer a group of publishes.
     wait: Duration,
 }
@@ -1400,6 +1427,13 @@ impl Batch {
         let limit = self.bus.0.link.client.max_payload();
         let headers = envelope_headers(envelope, Some(trace), payload.len(), limit)?;
         self.hold(subject, headers, payload)
+    }
+
+    /// What it holds a source let in: none of it goes to the runtime's
+    /// stream while sources wait ([`JetStream::keep_for_flows`]).
+    pub fn as_a_source(mut self) -> Batch {
+        self.of_a_source = true;
+        self
     }
 
     /// Waits for each group of answers no longer than `wait`, for a source
@@ -1492,6 +1526,19 @@ impl Batch {
     /// holds (ADR-0043): their id was stored within its window, and this copy
     /// was dropped. Each is stored, once.
     pub fn confirm_answered(&mut self) -> Result<Answered, String> {
+        self.confirm_as(false)
+    }
+
+    /// The same, for publishes that a stream refused before for the state of
+    /// the bus: each waits for a stream's answer, and that no stream stores its
+    /// subject is a state of the bus too. The stream may be made again, and a
+    /// publish that nothing stores would be lost with no word of it. No such
+    /// publish waits as a source's does.
+    pub fn confirm_sent_again(&mut self) -> Result<Answered, String> {
+        self.confirm_as(true)
+    }
+
+    fn confirm_as(&mut self, again: bool) -> Result<Answered, String> {
         if self.held.is_empty() {
             return Ok(Answered::default());
         }
@@ -1507,7 +1554,8 @@ impl Batch {
         };
         let (epoch, group_wait) = (link.epoch(), self.wait);
         let js = &self.bus.0.js;
-        let every = self.stored_only;
+        let (every, of_a_source) = (self.stored_only || again, self.of_a_source && !again);
+        let stored_only = self.stored_only;
         let bus = &self.bus;
         let held = &mut self.held;
         wait(async {
@@ -1519,6 +1567,11 @@ impl Batch {
             // the publishes no one answered, by their place in the batch
             let mut no_one: Vec<(usize, Subject)> = Vec::new();
             for (index, (subject, headers, payload)) in held.drain(..).enumerate() {
+                if let Some(error) = of_a_source.then(|| bus.kept_from_sources(&subject)).flatten() {
+                    let subject = subject.to_string();
+                    answered.refused.push(Refused { index, subject, error, lasting: false, of_the_bus: true, payload });
+                    continue;
+                }
                 let stored = match known.iter().find(|(s, _)| *s == subject) {
                     Some((_, stored)) => *stored,
                     None => {
@@ -1567,7 +1620,7 @@ impl Batch {
                 };
                 let unheard = unheard(&link.client, &no_one, streams.as_deref(), &root, by).await;
                 // a source tries its whole batch again
-                if let (true, Some((_, why))) = (every, unheard.first()) {
+                if let (true, Some((_, why))) = (stored_only, unheard.first()) {
                     return Err(why.clone());
                 }
                 // by their place: another publish on the subject may have an
@@ -1577,6 +1630,10 @@ impl Batch {
                         (refused.error, refused.of_the_bus) = (unheard[at].1.clone(), true);
                     }
                 }
+            }
+            if again {
+                let none_stores = answered.refused.iter_mut().filter(|refused| refused.error == NO_STREAM);
+                none_stores.for_each(|refused| refused.of_the_bus = true);
             }
             Ok(answered)
         })
@@ -1710,9 +1767,12 @@ struct Said {
     of_the_bus: bool,
 }
 
+/// The refusal of a publish that no stream stores.
+const NO_STREAM: &str = "no stream stores this subject";
+
 impl Said {
     fn no_stream() -> Said {
-        Said { error: "no stream stores this subject".into(), lasting: false, of_the_bus: false }
+        Said { error: NO_STREAM.into(), lasting: false, of_the_bus: false }
     }
 }
 
@@ -1752,7 +1812,8 @@ fn refusal(error: jetstream::context::PublishError) -> Result<Option<Said>, Stri
 /// Whether the server refused a publish for how the bus is now, and not for
 /// the message: its stream is full and discards new messages, the server or
 /// the account has no storage or resources left, the stream or the cluster has
-/// no leader, or the stream is offline. The code says it, except that one code is that of every store
+/// no leader, the stream is offline, or it is still storing a copy with this
+/// id. The code says it, except that one code is that of every store
 /// that did not take a message: its words say whether it is one subject that
 /// has its messages, or a message too large for the store.
 fn of_the_bus(code: jetstream::ErrorCode, words: &str) -> bool {
@@ -1768,6 +1829,8 @@ fn of_the_bus(code: jetstream::ErrorCode, words: &str) -> bool {
         | ErrorCode::CLUSTER_NOT_ASSIGNED
         | ErrorCode::CLUSTER_NOT_AVAILABLE
         | ErrorCode::CLUSTER_NOT_LEADER
+        // a copy with this id is being stored, and whether it will be is not known yet
+        | ErrorCode::STREAM_DUPLICATE_MESSAGE_CONFLICT
         // a server too old for the stream's settings, until it is upgraded
         | ErrorCode::STREAM_OFFLINE
         | ErrorCode::STREAM_OFFLINE_REASON => true,
@@ -3646,6 +3709,15 @@ impl JetStream {
         envelope: &Envelope,
     ) -> Result<u64, String> {
         self.publish_answered(subject, payload, trace, envelope).map(|stored| stored.sequence).map_err(|refusal| refusal.error)
+    }
+
+    /// Keep what is left of the runtime's stream for what flows and rules
+    /// send, or no longer: meanwhile what a source publishes to it is refused,
+    /// as a refusal that may clear. The runtime says it at each look at the
+    /// stream, for the connection that its units share. A program that makes
+    /// no such look is never held back.
+    pub fn keep_for_flows(&self, keep: bool) {
+        self.bus().0.sources_wait.store(keep, Ordering::Relaxed);
     }
 
     /// [`JetStream::publish_with`], saying whether the stream took it for a
@@ -8991,6 +9063,7 @@ pub(crate) mod live {
             (ErrorCode::INSUFFICIENT_RESOURCES, "insufficient resources", true),
             (ErrorCode::CLUSTER_NOT_AVAILABLE, "JetStream system temporarily unavailable", true),
             (ErrorCode::CLUSTER_NOT_LEADER, "JetStream cluster can not handle request", true),
+            (ErrorCode::STREAM_DUPLICATE_MESSAGE_CONFLICT, "duplicate message id is in process", true),
             (ErrorCode::STREAM_MESSAGE_EXCEEDS_MAXIMUM, "message size exceeds maximum allowed", false),
             (ErrorCode::STREAM_SEALED, "invalid operation on sealed stream", false),
             (ErrorCode::STREAM_WRONG_LAST_SEQUENCE, "wrong last sequence: 3", false),
@@ -9074,9 +9147,33 @@ pub(crate) mod live {
         for subject in subjects {
             batch.publish(subject, "x").unwrap();
         }
-        let refused = batch.confirm_each()?;
+        batch.confirm_each().map(lines)
+    }
+
+    fn lines(refused: Vec<Refused>) -> Vec<String> {
         let bus = |r: &Refused| if r.of_the_bus { ", the bus" } else { "" };
-        Ok(refused.into_iter().map(|r| format!("{} {} {}{}", r.subject, r.error, r.lasting, bus(&r))).collect())
+        refused.into_iter().map(|r| format!("{} {} {}{}", r.subject, r.error, r.lasting, bus(&r))).collect()
+    }
+
+    #[test]
+    #[ignore]
+    fn no_leader_a_publish_sent_again_takes_no_stream_for_a_state_of_the_bus() {
+        let server = Server::without_jetstream();
+        let cluster = Cluster::on(&server, json!({"total": 1, "streams": [stream("VEJAS", "vx.>")]}));
+        let bus = connect_own(&server.url()).unwrap();
+        bus.read_streams();
+        cluster.says(Some(error(STREAM_NOT_FOUND)));
+        // the subject of a stream that went, and one that no stream ever stored
+        let subjects = ["vx.a", "u.one"];
+        let none = |of_the_bus: &str| subjects.map(|s| format!("{s} no stream stores this subject false{of_the_bus}"));
+        // a run's own emit to a subject that no stream stores counts as read
+        assert_eq!(confirmed(bus.batch_stored("vx"), &subjects).unwrap(), none("")[..1]);
+        for made in [bus.batch_stored("vx"), bus.batch_of_a_source()] {
+            let mut batch = made;
+            batch.wait = Duration::from_secs(1);
+            subjects.iter().for_each(|subject| batch.publish(subject, "x").unwrap());
+            assert_eq!(batch.confirm_sent_again().map(|answered| lines(answered.refused)).unwrap(), none(", the bus"));
+        }
     }
 
     #[test]

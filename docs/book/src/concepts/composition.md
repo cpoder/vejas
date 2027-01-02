@@ -319,13 +319,17 @@ PROBE_MAX_MS = 60000
 
 A flow or a detect unit also holds when the stream of one of its emits has no
 room for it now: full and discarding new messages, no storage or resources
-left, no leader, or no server that answers for it. The run is done, so what
+left, no leader, no server that answers for it, or a copy under the same id that
+it is still storing. The run is done, so what
 waits is the emit: it is sent again, the same bytes under the same id, until
 the stream stores it. The emits of the run that are stored are not sent again.
 
 - The hold shows as any other, with `the bus` in place of a service, and its
   `last_error` says what the stream answered. It probes after a second, then
-  twice as long each time, up to 60 s. `POST /hold/probe` sends at once.
+  twice as long each time, up to 5 s, and after a second again once a probe had
+  something stored. `POST /hold/probe` sends at once.
+- A stream that is removed during the hold keeps it, with `no stream stores this
+  subject`, until the stream is there again.
 - The messages whose emits wait stay in progress, and none behind them goes
   first. The runs of the same batch whose emits are all stored are acked
   before the wait.
