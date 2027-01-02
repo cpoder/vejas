@@ -236,7 +236,7 @@ pub(super) fn refused_login(e: &KafkaError) -> Option<String> {
 }
 
 /// A partition's task: its lease is `held`, and `stop` tells it to stop.
-pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<bool>, health: Arc<Health>) -> Exit {
+pub(super) async fn run(unit: Arc<Unit>, held: Held, was: Option<i64>, mut stop: watch::Receiver<bool>, health: Arc<Health>) -> Exit {
     let mut task = Task { unit, held, health, said: None, pause: PAUSE_FIRST, asked: Instant::now() };
     let stopped = |next| Exit::Stopped { next, committed: None };
     let commit = loop {
@@ -266,7 +266,7 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<b
     if let Err(exit) = task.same_log(&mut stop).await {
         return exit;
     }
-    let Place::From { start, committed } = log::place(&commit, &task.unit.log, held.part, &task.unit.first) else {
+    let Place::From { start, committed } = log::place(&commit, &task.unit.log, held.part, &task.unit.first, was) else {
         return stopped(None); // an unreadable commit does not leave the loop above
     };
     let mut next = match start {
@@ -313,7 +313,12 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<b
                 }
                 if matches!(e, KafkaError::ServerError { protocol_error: ProtocolError::OffsetOutOfRange, .. }) {
                     match task.out_of_range(&client, next, &mut stop).await {
-                        Ok(Some(at)) => next = at,
+                        Ok(Some(at)) => {
+                            if at != next {
+                                skips.moved();
+                            }
+                            next = at;
+                        }
                         Ok(None) => return Exit::Stopped { next: Some(next), committed: commits.committed },
                         Err(exit) => return exit,
                     }

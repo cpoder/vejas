@@ -103,9 +103,9 @@ fi
 TTL=6
 S=$(mktemp -d)
 declare -A PID PORT
-NP=""; NP2=""; NP3=""; MOCK=""; FEED=""; WATCH=""; TXN=""
+NP=""; NP2=""; NP3=""; NP4=""; MOCK=""; FEED=""; WATCH=""; TXN=""
 # KEEP=<dir>: the runtimes' logs are copied there at the end
-trap '{ kill -9 ${PID[*]} $FEED; kill $NP $NP2 $NP3 $MOCK $WATCH $TXN; pkill -f "kcat .* -t $P-kc"; wait; } 2>/dev/null; [ -n "${KEEP:-}" ] && mkdir -p "$KEEP" && cp "$S"/*.log "$KEEP"/; rm -rf "$S"' EXIT
+trap '{ kill -9 ${PID[*]} $FEED; kill $NP $NP2 $NP3 $NP4 $MOCK $WATCH $TXN; pkill -f "kcat .* -t $P-kc"; wait; } 2>/dev/null; [ -n "${KEEP:-}" ] && mkdir -p "$KEEP" && cp "$S"/*.log "$KEEP"/; rm -rf "$S"' EXIT
 FAILED=0
 ok() { echo "  ok: $*"; }
 ko() { echo "  FAIL: $*"; FAILED=1; }
@@ -1686,6 +1686,107 @@ else
   ko "the log of the rename: $(grep -F 'connector:moved' "$S/M.log" | head -c 600)"
 fi
 stop M
+
+# ------------------------- phase 13: a bus that came back empty, two units
+echo "== phase 13: a bus that comes back empty under two units at latest and an interval"
+RB="$S/root-b"
+topic lost-a 1
+topic lost-b 1
+for u in a b; do { plain "lost-$u" "lost.$u"; echo 'START = "latest"'; } | unit "$RB" "lost_$u"; done
+printf 'INTERVAL_SECS = 5\nSUBJECT = "kafka.lost.beat"\nPAYLOAD = {beat: true}\n' | DRIVER=timer unit "$RB" beat
+many lost-a 100 none
+many lost-b 100 none
+NPORT4=$(free_port)
+URL4=nats://127.0.0.1:$NPORT4
+bus4() {
+  nats-server -js -sd "$S/nats4" -a 127.0.0.1 -p "$NPORT4" >> "$S/nats4.out" 2>&1 & NP4=$!
+  for _ in $(seq 100); do nats -s "$URL4" server check connection > /dev/null 2>&1 && return 0; sleep 0.1; done
+  ko "the fourth nats-server never came up"
+}
+bus4
+BUS_URL=$URL4 start O "$RB" || exit 1
+for _ in $(seq 60); do [ "$(grep -c -E "first start on topic $P-lost-[ab]: from now on" "$S/O.log")" = 2 ] && break; sleep 0.5; done
+many lost-a 50 none --value-prefix 1
+many lost-b 50 none --value-prefix 1
+for u in a b; do await_count "lost.$u" 50 60 "$URL4" || ko "lost_$u did not read the first records"; done
+sleep 2
+{ kill "$NP4"; wait "$NP4"; } 2>/dev/null
+many lost-a 50 none --value-prefix 2
+many lost-b 50 none --value-prefix 2
+rm -rf "$S/nats4"
+bus4
+# others make the offsets' bucket again before the units look, as another unit
+# or another instance does
+nats -s "$URL4" kv add VEJAS_OFFSETS > /dev/null 2>&1 || ko "VEJAS_OFFSETS could not be made"
+# a look comes every 30 s
+for _ in $(seq 180); do [ "$(grep -c -F "offsets_lost" "$S/O.log")" -ge 2 ] && break; sleep 0.5; done
+many lost-a 1 none --value-prefix 3
+many lost-b 1 none --value-prefix 3
+for u in a b; do
+  for _ in $(seq 120); do read_bus "lost.$u" "$NPORT4" | matches -F '"text": "3.0"' && break; sleep 0.5; done
+  read_bus "lost.$u" "$NPORT4" > "$S/lost.$u.jsonl"
+  if out=$(python3 -c '
+import collections, json, sys
+got = collections.Counter(json.loads(l)["text"] for l in sys.stdin)
+came = ["2.%d" % n for n in range(50)] + ["3.0"]
+missing = [v for v in came if not got[v]]
+often = [v for v in came if got[v] > 3]
+old = sorted(set(got) - set(came))
+assert not missing and not often and not old, "%d of %d missing, %d more than 3 times, %d old ones again" % (len(missing), len(came), len(often), len(old))
+print("%d records, %d messages" % (len(came), sum(got.values())))' < "$S/lost.$u.jsonl" 2>&1); then
+    ok "lost_$u, what came while the bus was away is stored, and nothing read before: $out"
+  else
+    ko "lost_$u on the bus that came back empty: $(echo "$out" | tail -1)"
+  fi
+done
+stop O
+{ kill "$NP4"; wait "$NP4"; } 2>/dev/null
+
+# ------------------------- phase 14: the same, after a partition was handed over
+echo "== phase 14: a bus that comes back empty after a partition went to an instance that is then killed"
+RH="$S/root-h"
+topic handed 2
+{ plain handed handed; echo 'START = "latest"'; } | unit "$RH" handed_in
+# "prefix.0" on, under ten keys, for both partitions to have some
+keyed() { # topic prefix
+  python3 -c 'import sys
+for n in range(40): print("n:1\tk%d|%s.%d" % (n % 10, sys.argv[1], n))' "$2" | produce "$1" none
+}
+rm -rf "$S/nats4"
+bus4
+BUS_URL=$URL4 start H1 "$RH" || exit 1
+for _ in $(seq 60); do grep -q -F "first start on topic $P-handed: from now on" "$S/H1.log" && break; sleep 0.5; done
+keyed handed 0
+await_count handed 40 60 "$URL4" || ko "H1 did not read the first records"
+BUS_URL=$URL4 start H2 "$RH" || exit 1
+for _ in $(seq 60); do [ "$(metric H2 vejas_kafka_partitions_held handed_in)" = 1 ] && break; sleep 0.2; done
+[ "$(metric H2 vejas_kafka_partitions_held handed_in)" = 1 ] || ko "no partition was handed to H2"
+keyed handed 1
+await_count handed 80 60 "$URL4" || ko "the records after the hand-over were not read"
+kill9 H2
+{ kill "$NP4"; wait "$NP4"; } 2>/dev/null
+keyed handed 2
+rm -rf "$S/nats4"
+bus4
+nats -s "$URL4" kv add VEJAS_OFFSETS > /dev/null 2>&1 || ko "VEJAS_OFFSETS could not be made"
+for _ in $(seq 180); do grep -q -F "offsets_lost" "$S/H1.log" && break; sleep 0.5; done
+keyed handed 3
+for _ in $(seq 120); do [ "$(read_bus handed "$NPORT4" | grep -c '"text": "3\.')" -ge 40 ] && break; sleep 0.5; done
+read_bus handed "$NPORT4" > "$S/handed.jsonl"
+# what H2 read and H1 did not may come again; what was read before H2 may not
+if out=$(python3 -c '
+import collections, json, sys
+got = collections.Counter(json.loads(l)["text"] for l in sys.stdin)
+missing = ["%d.%d" % (p, n) for p in (2, 3) for n in range(40) if not got["%d.%d" % (p, n)]]
+old = [v for v in got if v.startswith("0.")]
+assert not missing and not old, "%d of 80 missing (%s), %d read before the hand-over again" % (len(missing), missing[:3], len(old))
+print("%d messages" % sum(got.values()))' < "$S/handed.jsonl" 2>&1); then
+  ok "handed_in: what came while the bus was away is stored, on both partitions: $out"
+else
+  ko "handed_in after a hand-over, on the bus that came back empty: $(echo "$out" | tail -1)"
+fi
+stop H1
+{ kill "$NP4"; wait "$NP4"; } 2>/dev/null; NP4=""
 
 echo
 if [ "$FAILED" = 0 ]; then
