@@ -619,6 +619,8 @@ jobs:
         run: e2e/flow-runs.sh
       - name: A flow owns its failures and its duplicates (ADR-0039)
         run: e2e/flow-owns-failures.sh
+      - name: A flow says the shape of what it takes, and another is refused with every reason (ADR-0056)
+        run: e2e/shape.sh
       - name: The commands alone make a cluster of three machines, and put another in the place of a lost one (ADR-0046)
         timeout-minutes: 6
         run: e2e/cluster-join.sh
