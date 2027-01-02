@@ -974,7 +974,8 @@ PASSWORD = secret("kafka/wrong")
 TOPIC = "$P-probed"
 SUBJECT = "kafka.wrong"
 V
-printf 'BROKERS = "127.0.0.1:%s"\nTOPIC = "%s-probed"\nSUBJECT = "kafka.nowhere"\n' "$(free_port)" "$P" | unit "$I" nowhere
+# nothing listens on port 1, which no program takes by chance
+printf 'BROKERS = "127.0.0.1:1"\nTOPIC = "%s-probed"\nSUBJECT = "kafka.nowhere"\n' "$P" | unit "$I" nowhere
 nats -s "$URL" kv put VEJAS_OFFSETS "kafka.connector=3Aidle=3Aaged.$P-aged.0" 2 > /dev/null || ko "aged: no offset stored"
 nats -s "$URL" kv put VEJAS_OFFSETS "kafka.connector=3Aidle=3Ashort.$P-short.0" 9 > /dev/null || ko "short: no offset stored"
 start P1 "$RPR" || exit 1
