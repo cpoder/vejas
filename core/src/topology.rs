@@ -79,12 +79,43 @@ pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
             Err(_) => {}
         }
     }
-    json!({
+    let mut topology = json!({
         "not_reloaded": not_reloaded(registry, root),
         "services": service_files(root),
         "flows": flows, "connectors": connectors, "detects": detects,
         "dead_letters": dead_letter_queue(), "bus": health::bus_state(),
-    })
+    });
+    if let Some(said) = crate::configured::said() {
+        let environment = &mut topology["environment"];
+        *environment = json!({"name": said.name, "file": said.file, "names": said.names, "digest": said.digest});
+        if let Some(why) = said.error {
+            environment["error"] = json!(why);
+        }
+    }
+    topology
+}
+
+/// Which values of the environment the constant of a card holds: `from`, one
+/// for each, with the place inside the constant and what gives it. A card
+/// with none has no `from`.
+fn say_from(entry: &mut Value, prog: &vjs::Program, constant: &str) {
+    let from: Vec<Value> = prog
+        .configured
+        .iter()
+        .filter(|given| given.constant == constant)
+        .map(|given| {
+            let (key, by) = match &given.from {
+                crate::configured::Origin::File(file) => ("file", file),
+                crate::configured::Origin::Variable(variable) => ("variable", variable),
+            };
+            let mut from = json!({"at": given.at.join("."), "name": given.name});
+            from[key] = json!(by);
+            from
+        })
+        .collect();
+    if !from.is_empty() {
+        entry["from"] = json!(from);
+    }
 }
 
 /// Each service's file as it is, and its version: no unit moves when one
@@ -374,6 +405,9 @@ pub(crate) fn surface_json(root: &Path) -> Result<Value, String> {
                 "pkg": pkg,
                 "service": is_service,
             }));
+            if let Some(entry) = entries.last_mut() {
+                say_from(entry, prog, &e.name);
+            }
         }
         // ensure a card exists even without surface entries
         if entries
@@ -426,6 +460,7 @@ pub(crate) fn surface_json(root: &Path) -> Result<Value, String> {
             o.insert("kind".into(), json!(vjs_kind_of(&e.name, &e.value)));
             o.insert("value".into(), e.value.clone());
             o.insert("list".into(), json!(e.value.is_array()));
+            say_from(&mut v, &prog, &e.name);
             entries.push(v);
             pushed = true;
         }

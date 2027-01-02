@@ -1,6 +1,7 @@
 #!/bin/bash
 # The panel keeps what a value was: which fields a value's editor offers, and
-# what is sent for what is typed in them. And what it says of a change: the
+# what is sent for what is typed in them. A value of the environment takes no
+# typing, and says its name and its file. And what it says of a change: the
 # fields that move, the files that wait for a reload, the day of a time, what
 # differs between two topologies. And when it asks for the token to read. The
 # panel's own script runs under node.
@@ -11,11 +12,12 @@ command -v node > /dev/null || { echo "node is needed: the panel's own script is
 node - core/src/panel.html <<'JS'
 const page = require('fs').readFileSync(process.argv[2], 'utf8');
 const at = mark => { const i = page.indexOf(mark); if (i < 0) throw new Error('no ' + mark); return i; };
+const oneLine0 = re => re.exec(page)[0];
 const code = [/^const show = .*$/m, /^const trunc = .*$/m].map(re => re.exec(page)[0]).join('\n')
   + '\n' + page.slice(at('// Values:'), at('// (end of values)'))
   + '\n' + /^function lineDiff[\s\S]*?\n}$/m.exec(page)[0];
-const {editorLines, fieldText, typedValue, itemLines, lineDiff} =
-  new Function(code + '\nreturn {editorLines, fieldText, typedValue, itemLines, lineDiff};')();
+const {editorLines, valueLines, fieldText, typedValue, itemLines, lineDiff} =
+  new Function(code + '\nreturn {editorLines, valueLines, fieldText, typedValue, itemLines, lineDiff};')();
 
 let failed = 0;
 const is = (name, got, want) => {
@@ -63,6 +65,24 @@ is('false is the boolean', typedValue(true, 'false'), false);
 is('a text that reads as a boolean stays a text', typedValue('yes', 'true'), 'true');
 is('a number refuses a word', refused(() => typedValue(12, 'twelve')), true);
 is('a list of numbers refuses a word', refused(() => typedValue([1], '1, two')), true);
+
+// what the environment gives takes no typing; the rest of its table does
+const prod = (at, name) => ({at, name, file: 'environments/prod.json'});
+const typed = (value, from, kind = 'constant') => valueLines({value, kind, from}).map(l => [l.label, l.edit, l.given.map(f => f.name)]);
+is('the whole value', typed('https://prod', [prod('', 'erp/url')]), [[null, false, ['erp/url']]]);
+is('one row of a table', typed({a: 'x', b: 'y'}, [prod('a', 'erp/a')]), [['a', false, ['erp/a']], ['b', true, []]]);
+is('a row named as the start of another', typed({a: 'x', ab: 'y'}, [prod('a', 'erp/a')]).map(l => l[1]), [false, true]);
+is('a part inside a row', typed({n: [1, 443], m: 2}, [prod('n.1', 'erp/port')]), [['n', false, ['erp/port']], ['m', true, []]]);
+is('one item of a list on one line', typed(['a', 'b'], [prod('1', 'erp/site')]), [[null, false, ['erp/site']]]);
+const rules = {out: {map: {id: 'a', url: 'b'}}};
+is('one rule of a mapping', typed(rules, [prod('out.map.url', 'erp/url')], 'mapping'), [['out.id', true, []], ['out.url', false, ['erp/url']]]);
+is('a table of values alone', typed({a: 'x'}, undefined), [['a', true, []]]);
+const originHtml = new Function(oneLine0(/^const esc = .*$/m) + '\n' + /^function originHtml[\s\S]*?\n}$/m.exec(page)[0] + '\nreturn originHtml;')();
+const origins = (from, path) => originHtml(from, path).replace(/<\/span><span>/g, '|').replace(/<[^>]*>/g, '');
+is('a value says its name and its file', origins([prod('', 'erp/url')], ''), 'erp/url, environments/prod.json');
+is('a variable in place of the file', origins([{at: '', name: 'erp/url', variable: 'VEJAS_CONFIG_ERP_URL'}], ''), 'erp/url, VEJAS_CONFIG_ERP_URL');
+is('a part says its place', origins([prod('n.1', 'erp/port')], 'n'), '1: erp/port, environments/prod.json');
+is('a long table says how many more', origins([1, 2, 3, 4, 5].map(i => prod('k' + i, 'v' + i)), '').split('|').at(-1), 'and 2 more');
 
 // which values take typing, on one line
 const lines = (value, kind = 'constant') => editorLines({value, kind}).map(l => [l.key, l.edit]);

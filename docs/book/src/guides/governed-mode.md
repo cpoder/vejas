@@ -127,7 +127,9 @@ nothing else:
   says that a flow's file that exists is proposed whole (`vejas_propose`,
   kind `version`), and that a human makes any other write in the
   repository. `vejas_set_secret` says that a human writes the secret in the
-  secret store itself.
+  secret store itself. No proposal takes the file of an
+  [environment](two-machines.md): it is changed where the project is deployed,
+  and read at the next reload.
 
 - **Refused, with the reason:** the tools that reach a system and can act
   there, and the one that changes what runs. `sap_call` runs a remote

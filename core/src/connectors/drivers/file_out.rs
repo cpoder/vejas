@@ -5,8 +5,9 @@ use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::io;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, LazyLock};
+use std::thread::Scope;
 use std::time::Duration;
 
 use vejas_connector::hold::HOLD;
@@ -92,20 +93,32 @@ impl Part {
     }
 }
 
-/// What an error of the folder says of the message: the folder takes none, as
-/// it is missing, full, refused or cannot be reached, or nothing says whose
-/// fault it is, as when a session was open and broke.
+/// What an error of the folder says of the message. A failure of this machine
+/// is the folder's, which holds the sink, unless it speaks of the name or of
+/// the size. What a server says, or the session with it, is the folder's where
+/// it says that the folder takes none; else nothing says whose fault it is.
 fn failed(name: &str, e: &io::Error) -> Failed {
     use io::ErrorKind::{
-        NotADirectory, NotConnected, NotFound, PermissionDenied, QuotaExceeded, ReadOnlyFilesystem, StaleNetworkFileHandle, StorageFull,
+        AlreadyExists, DirectoryNotEmpty, FileTooLarge, InvalidFilename, InvalidInput, IsADirectory, NotADirectory, NotConnected,
+        NotFound, PermissionDenied, QuotaExceeded, ReadOnlyFilesystem, StaleNetworkFileHandle, StorageFull,
     };
     let why = format!("{name:?} cannot be written: {e}");
-    match e.kind() {
-        NotFound | NotADirectory | StorageFull | QuotaExceeded | ReadOnlyFilesystem | PermissionDenied | StaleNetworkFileHandle
-        | NotConnected => Failed::down(why),
-        // a disk that fails has no kind
-        _ if e.raw_os_error() == Some(libc::EIO) => Failed::down(why),
-        _ => Failed::answered(why),
+    let folder = match e.raw_os_error() {
+        Some(code) => {
+            code != libc::EILSEQ
+                && !matches!(e.kind(), InvalidFilename | InvalidInput | FileTooLarge | IsADirectory | AlreadyExists | DirectoryNotEmpty)
+        }
+        // what comes through a server has no number
+        None => matches!(
+            e.kind(),
+            NotFound | NotADirectory | StorageFull | QuotaExceeded | ReadOnlyFilesystem | PermissionDenied | StaleNetworkFileHandle
+                | NotConnected
+        ),
+    };
+    if folder {
+        Failed::down(why)
+    } else {
+        Failed::answered(why)
     }
 }
 
@@ -127,6 +140,16 @@ fn let_go(folder: &dyn Folder, idle: Duration, messages: Receiver<()>) {
             }
         }
     }
+}
+
+/// The thread that lets go of a folder which keeps something open, and what
+/// tells it of each message. None for a folder that keeps nothing.
+fn watched<'s>(scope: &'s Scope<'s, '_>, folder: &'s dyn Folder) -> Option<Sender<()>> {
+    folder.rest().then(|| {
+        let (comes, messages) = mpsc::channel();
+        scope.spawn(move || let_go(folder, IDLE, messages));
+        comes
+    })
 }
 
 pub(super) const RULES: &[Rule] = &[Rule { reads: &["BODY", "CHARSET"], of: |config| Way::of(config).map(drop) }];
@@ -223,8 +246,11 @@ impl Out {
         // nothing was asked for this message yet
         let parts = self.clear(&mut parts, sequence).map_err(|e| Failed::down(format!("{name:?} cannot be written: {e}")))?;
         let there = || format!("{name:?} is there already");
+        // the name may be in memory only: the run that gave it may have ended
+        // before its flush
+        let flushed = || self.folder.sync().map(|()| there()).map_err(cannot);
         if self.done_before(name, bytes)? {
-            return Ok(there());
+            return flushed();
         }
         let part = Part::begun(&self.own, sequence);
         let (at, under) = (At::top(name), At::top(&part.name));
@@ -243,7 +269,7 @@ impl Out {
         if let Err(e) = named {
             return match e.kind() {
                 // the name was taken since the look
-                io::ErrorKind::AlreadyExists if self.done_before(name, bytes)? => Ok(there()),
+                io::ErrorKind::AlreadyExists if self.done_before(name, bytes)? => flushed(),
                 // the folder took the file under another name: this one is
                 // refused, as that of another user's file can be, and not every
                 // file system says so in the same way
@@ -293,19 +319,18 @@ impl Driver for FileOut {
         let subject = ctx.filter(&ctx.config.need("SUBJECT")?)?;
         let out = Out::of(&ctx.config, &ctx.running, &ctx.name, folder::own(ctx))?;
         let sends = ctx.sends(self.carries(), self.carries())?;
-        let (comes, messages) = mpsc::channel();
         std::thread::scope(|scope| {
             // the loop below says nothing while it waits for a message: a
             // folder that keeps something open is watched from a thread of its
             // own, which ends with the sink
-            if out.folder.rest() {
-                scope.spawn(|| let_go(out.folder.as_ref(), IDLE, messages));
-            }
+            let comes = watched(scope, out.folder.as_ref());
             let out = &out;
             ctx.consume_numbered(&subject, sends, move |data, _, _, sequence| {
                 let (name, bytes) = out.file_of(data).map_err(Failed::Lasting)?;
                 let written = out.write(&name, &bytes, sequence.unwrap_or(0));
-                let _ = comes.send(());
+                if let Some(comes) = &comes {
+                    let _ = comes.send(());
+                }
                 written.map(Some)
             })
         })
@@ -331,6 +356,7 @@ mod tests {
         a_folder_that_takes_no_file_holds_the_sink,
         a_folder_that_may_be_written_and_not_listed_takes_files,
         a_name_that_the_folder_refuses_is_a_failure_of_its_message,
+        a_file_that_is_there_already_is_flushed_before_its_ack,
         exists_refuse_says_that_a_file_cannot_be_compared,
         what_a_lost_session_left_goes_before_another_file_is_begun,
         what_a_server_does_late_harms_no_file,
@@ -553,9 +579,21 @@ mod tests {
         ] {
             assert!(matches!(failed("a", &io::Error::from_raw_os_error(code)), Failed::Down { .. }), "{code}");
         }
-        for code in [libc::EINVAL, libc::ETIMEDOUT, libc::ECONNABORTED] {
+        // a share whose machine is away or silent, a network that is down,
+        // and what this process lacks
+        for code in [
+            libc::ETIMEDOUT, libc::EHOSTDOWN, libc::EHOSTUNREACH, libc::ENETDOWN, libc::ENETUNREACH, libc::ECONNABORTED,
+            libc::ECONNRESET, libc::EMFILE, libc::ENFILE, libc::ENOMEM,
+        ] {
+            assert!(matches!(failed("a", &io::Error::from_raw_os_error(code)), Failed::Down { .. }), "{code}");
+        }
+        // what speaks of the name or of the size is the message's
+        for code in [libc::ENAMETOOLONG, libc::EINVAL, libc::EILSEQ, libc::EFBIG, libc::EISDIR, libc::EEXIST, libc::ENOTEMPTY] {
             assert!(matches!(failed("a", &io::Error::from_raw_os_error(code)), Failed::Answered { .. }), "{code}");
         }
+        // what a session with a server ends with has no number either
+        assert!(matches!(failed("a", &io::ErrorKind::TimedOut.into()), Failed::Answered { .. }));
+        assert!(matches!(failed("a", &io::ErrorKind::ConnectionAborted.into()), Failed::Answered { .. }));
         // what a server answers has a kind and no number
         assert!(matches!(failed("a", &io::ErrorKind::NotConnected.into()), Failed::Down { .. }));
         assert!(matches!(failed("a", &io::Error::other("Failure")), Failed::Answered { .. }));
@@ -602,6 +640,35 @@ mod tests {
             out_.folder = refuses(&folder, operation, code);
             assert!(matches!(out_.write("b", b"new", 1), Err(Failed::Down { .. })), "{operation} {code}");
         }
+    }
+
+    /// There already, before the look or since: the ack waits for the flush
+    /// of the folder.
+    fn a_file_that_is_there_already_is_flushed_before_its_ack(on: Kind) {
+        for since in [false, true] {
+            let folder = Temp::on(on);
+            if !since {
+                folder.write("a", "mine");
+            }
+            let mut out_ = out(&folder, json!({"EXISTS": "refuse"}));
+            let inside = folder.0.clone();
+            out_.folder = Box::new(Meddled(folder.made(), move |operation: &str, _: &OsStr| match operation {
+                "rename_new" => std::fs::write(inside.join("a"), "mine"),
+                "sync" => Err(io::Error::from_raw_os_error(libc::EIO)),
+                _ => Ok(()),
+            }));
+            let written = out_.write("a", b"mine", 1);
+            assert!(matches!(written, Err(Failed::Down { .. })), "{since} {written:?}");
+            assert_eq!(folder.all(), ["a=mine"]);
+        }
+    }
+
+    /// Nothing would read what is sent for a folder that keeps nothing open.
+    #[test]
+    fn a_folder_of_this_machine_has_no_watch() {
+        let folder = Temp::new();
+        let out_ = out(&folder, json!({}));
+        std::thread::scope(|scope| assert!(watched(scope, out_.folder.as_ref()).is_none()));
     }
 
     /// What it will hold is not known yet: the next try says.

@@ -28,6 +28,10 @@ deployments on one bus each have their own of both
 | Detect units without state (a filter, a threshold) | **All N run** on a shared durable | Competing consumers, as for flows |
 | Detect units with state (`->`, windows, joins, timers) | **Exactly one runs**, under a lease | N instances would each see part of the events and lose matches |
 
+A [folder of files](files.md) is one that all the instances mount: on a folder of
+each machine's own, `file-out` spreads its files over the machines, and
+`file-poll` looks at the one of the machine that has its turn.
+
 A singleton source takes a **lease** in a JetStream KV bucket
 (`<stream>_LEASES`) before it runs:
 
@@ -207,6 +211,13 @@ leaves `GET /proposals` open in governed mode, and admits submissions with
 neither the cap nor the room kept for decisions, so it can fill the
 bucket and leave the newer instances unable to record a decision. It also
 decides without a compare-and-set, and its events carry the whole record.
+
+## Values of each machine
+
+Each machine has its own [file of the environment](two-machines.md), and none
+is written through the cluster. Compare `vejas_environment_info{name,digest}`
+in the `/metrics` of the machines: one digest means that they give the same
+values.
 
 ## Changing meaning across the cluster
 

@@ -47,6 +47,14 @@ flows/orders.vjs:4: unexpected RParen in expression
 12 files read, 2 refused
 ```
 
+Each `environments/*.json` is an
+[environment](../guides/two-machines.md), and the files are read under each of
+them in turn, without `VEJAS_ENVIRONMENT` or a `VEJAS_CONFIG_*` of the shell.
+A problem that some of them give alone names them: `flows/orders.vjs:2: in
+environments/test.json: config("erp/page") has no value`. A value that nothing
+reads is a warning. `vjs-check` reads one script the same way. `vjs-run` and
+`vjs-test` take the values as a runtime of the shell would.
+
 After the problems, each [tool](../concepts/agents-mcp.md#tools-that-only-read)
 has a line: `tool flow_order: reads`, or `tool flow_close: acts:` and why.
 

@@ -6,6 +6,7 @@ use vejas_connector::settings::letters_apart;
 use vejas_connector::{HopEvent, Host};
 
 use super::*;
+use crate::configured;
 use crate::connectors::places;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Component;
@@ -61,6 +62,9 @@ pub(crate) struct ProcState {
     /// The subjects it reads, as it last started to: what a replay of its
     /// dead letter asks. Empty until then.
     pub(crate) reads: Vec<String>,
+    /// The values of the environment that the program it runs holds, by
+    /// name: a version reads some that its file does not.
+    pub(crate) configured: Vec<(String, Value)>,
     /// Since when the unit waits for the run it replaces to end, before it
     /// takes anything ([`after_the_runs_it_replaces`]).
     pub(crate) waiting: Option<u64>,
@@ -371,10 +375,32 @@ pub(crate) fn mtime_of(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+/// The digest of a file's text, and for a script of the values that the
+/// environment gives it: a value that changed is a changed file.
 fn digest_of(path: &Path) -> u64 {
     let mut digest = DefaultHasher::new();
-    fs::read(path).ok().hash(&mut digest);
+    let text = fs::read(path).ok();
+    text.hash(&mut digest);
+    let script = path.extension().is_some_and(|ext| ext == "vjs");
+    if let Some(src) = text.filter(|_| script).and_then(|text| String::from_utf8(text).ok()) {
+        let names = configured::names_read(&src);
+        if !names.is_empty() {
+            let table = configured::current();
+            for name in names {
+                // a name without a value counts as such
+                let value = table.value(&name).ok().map(|(value, _)| value.to_string());
+                (name, value).hash(&mut digest);
+            }
+        }
+    }
     digest.finish()
+}
+
+/// Whether what a unit's program holds of the environment is no longer what
+/// `table` gives.
+fn values_changed(handle: &Handle, table: &configured::Table) -> bool {
+    let state = handle.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.configured.iter().any(|(name, value)| table.value(name).ok().is_none_or(|(now, _)| now != *value))
 }
 
 // ───────────────────────── package scan ─────────────────────────
@@ -675,8 +701,9 @@ fn holder_of(path: &Path) -> Option<PathBuf> {
     let scripts = path
         .ancestors()
         .skip(1)
-        .find(|dir| matches!(dir.file_name().and_then(|n| n.to_str()), Some("flows" | "services")));
-    scripts.and_then(Path::parent).map(|holder| match holder.parent() {
+        .find(|dir| matches!(dir.file_name().and_then(|n| n.to_str()), Some("flows" | "services" | "connectors")));
+    let manifest = || path.parent().filter(|_| path.file_name().is_some_and(|name| name == "package.vjs"));
+    scripts.and_then(Path::parent).or_else(manifest).map(|holder| match holder.parent() {
         Some(packages) if packages.file_name().is_some_and(|n| n == "packages") => {
             packages.parent().unwrap_or(holder).to_path_buf()
         }
@@ -956,6 +983,7 @@ fn start_proc_at(registry: &Registry, spec: Spec, root: &Path, at: Option<Instan
             consumer: None,
             place: None,
             reads: Vec::new(),
+            configured: Vec::new(),
             waiting: None,
             rebuilding: Default::default(),
         }),
@@ -1113,6 +1141,7 @@ pub(crate) fn refuse_proc(registry: &Registry, spec: Spec, why: String) {
             consumer: None,
             place: None,
             reads: Vec::new(),
+            configured: Vec::new(),
             waiting: None,
             rebuilding: Default::default(),
         }),
@@ -1946,6 +1975,9 @@ pub(crate) fn reload_answer(registry: &Registry, root: &Path) -> Value {
     if let Some(of_the_file) = api_clients {
         said["api_clients"] = of_the_file;
     }
+    if let Some(why) = configured::refused() {
+        said["environment"] = json!({"error": why});
+    }
     said
 }
 
@@ -1956,7 +1988,11 @@ fn reload_with_clients(registry: &Registry, root: &Path) -> (Counts, Option<Valu
     crate::connectors::kept::table().empty();
     // first, so that a client taken out of the file is refused at once
     let api_clients = api_clients_reload();
-    let counts = reload_units(registry, root);
+    let counts = RELOADS.reload(|| {
+        // before the files are scanned
+        configured::reload(root);
+        reload_now(registry, root)
+    });
     if api_clients.is_some() {
         say_undeclared(root);
     }
@@ -1964,7 +2000,8 @@ fn reload_with_clients(registry: &Registry, root: &Path) -> (Counts, Option<Valu
 }
 
 /// Rescan the files and run the units they give ([`reload_now`]), one reload
-/// at a time ([`Reloads`]). The clients are not read: the start has read them.
+/// at a time ([`Reloads`]). The clients and the environment are not read: the
+/// start has read them.
 pub(crate) fn reload_units(registry: &Registry, root: &Path) -> Counts {
     RELOADS.reload(|| reload_now(registry, root))
 }
@@ -1972,9 +2009,14 @@ pub(crate) fn reload_units(registry: &Registry, root: &Path) -> Counts {
 /// The units a reload would start, start again or stop, by name: where the
 /// files are not what runs.
 pub(crate) fn not_reloaded(registry: &Registry, root: &Path) -> Vec<String> {
-    let not_running = packages_not_running(root);
-    let all = scan_packages(root, &not_running);
-    let not_loaded = unloaded(&all, &not_running);
+    // with the values as the disk gives them now, which a reload would take
+    let table = configured::on_disk(root);
+    let (all, not_loaded) = configured::under(&table, || {
+        let not_running = packages_not_running(root);
+        let all = scan_packages(root, &not_running);
+        let not_loaded = unloaded(&all, &not_running);
+        (all, not_loaded)
+    });
     // of two files that give one name, the last is kept, as a reload does
     let wanted: HashMap<String, Spec> = all.into_iter().map(|spec| (spec.name.clone(), spec)).collect();
     let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1985,7 +2027,7 @@ pub(crate) fn not_reloaded(registry: &Registry, root: &Path) -> Vec<String> {
             let refused = not_loaded.contains_key(&spec.name);
             !handle.removed.load(Ordering::SeqCst)
                 && handle.stop.load(Ordering::SeqCst) == refused
-                && (refused || handle.spec.file() == spec.file())
+                && (refused || handle.spec.file() == spec.file() && !values_changed(handle, &table))
         })
     };
     let changed = wanted.values().filter(|spec| !runs_as_is(spec)).map(|spec| &spec.name);
@@ -2210,8 +2252,10 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
     }
     let mut started = 0;
     let mut stopped = 0;
-    // of each unit: whether it is stopped, its file, and the route refusal it shows
-    let current: HashMap<String, (bool, (u64, u64), Option<String>)> = {
+    // of each unit: whether it is stopped, its file, the route refusal it
+    // shows, and whether a value it holds changed
+    let table = configured::current();
+    let current: HashMap<String, (bool, (u64, u64), Option<String>, bool)> = {
         let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for (name, handle) in reg.iter() {
             if !wanted.contains_key(name) {
@@ -2223,9 +2267,10 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
         }
         reg.iter()
             .map(|(n, h)| {
+                let changed = values_changed(h, &table);
                 let state = h.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let refused = state.last_error.text().filter(|why| why.starts_with("its route, ")).map(String::from);
-                (n.clone(), (h.stop.load(Ordering::SeqCst), h.spec.file(), refused))
+                (n.clone(), (h.stop.load(Ordering::SeqCst), h.spec.file(), refused, changed))
             })
             .collect()
     };
@@ -2261,7 +2306,9 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
         let restart = match current.get(name) {
             None => true,
             Some((true, ..)) => true,
-            Some((false, old_file, refused)) if *old_file != spec.file() || refused.as_ref() != routes.get(&spec.path) => {
+            Some((false, old_file, refused, changed))
+                if *old_file != spec.file() || refused.as_ref() != routes.get(&spec.path) || *changed =>
+            {
                 if let Some(handle) = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(name) {
                     handle.stop.store(true, Ordering::SeqCst);
                 }

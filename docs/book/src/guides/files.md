@@ -73,7 +73,8 @@ the time it was last written in `modified`, and its content in `body`.
 - `PATTERN` takes the names, with `*` for any characters and `?` for one. It is
   `*` unless set. A name that begins with a dot is taken only by a pattern that
   begins with a dot. The files are those of the folder itself: a pattern that is
-  empty or holds a `/` is refused.
+  empty or holds a `/` is refused. Letters count: `*.csv` does not take
+  `ORDERS.CSV`.
 - `INTERVAL_SECS` is the time between two turns, 60 seconds unless set.
 - The oldest file goes first, by the time it was last written.
 - A file goes whole in one message, so the message has to fit on the bus: about
@@ -210,6 +211,18 @@ once as long as the file waits without a break:
 Files that reach this in the same turn share one line for each reason, which
 names two of them. A restart begins the count anew.
 
+With `READY`, a ready file whose file is not in the folder has such a line too,
+by the same count, with the time the ready file was written. It covers the
+partner who sends no file, and a file of theirs whose own name has the form of a
+ready file, which is not taken:
+
+```text
+"to_ship.csv" is announced by "ready_to_ship.csv" since 2027-01-04T09:15:00Z, and is not there
+```
+
+With `CRON`, the turns of the calendar are the ones counted, and such a file
+does not have a turn tried again.
+
 With a second file, the connector for PDF documents reads:
 
 ```
@@ -322,8 +335,11 @@ With the two orders above, `/data/out` then holds `order-A-1.json` and
 `BODY` and `CHARSET` say how `body` is written: a text, a JSON document, or the
 bytes of a base64. A message of `file-poll` is a message that `file-out` writes,
 so a copy of the files of one folder into another needs no flow: give both the
-same `SUBJECT` and the same `BODY`. `SPLIT` does not go with it, as `file-out`
-writes no part of a file.
+same `SUBJECT`, and `BODY = "base64"`, which copies the bytes as they are. With
+`"text"` and `"json"`, the file that is written holds the text or the document
+that was read: a byte order mark of UTF-8 is not written, and `utf-16` is written
+little-endian, with its mark. `SPLIT` does not go with a copy, as
+`file-out` writes no part of a file.
 
 A file is written under a name that begins with `.vejas-`, then renamed. A
 reader of the folder sees the whole file or none. Have it leave out the names
@@ -348,6 +364,9 @@ needs a name of its own each time, or the date of the state in its name.
 A file that is there and that the runtime may not read, to compare it, is a dead
 letter too.
 
+On a share that ignores the case of letters, two names that differ by it alone
+are one file.
+
 A name that the folder refuses is tried again, and is a dead letter once a later
 message passes. So it is for the file of another user in a folder with the
 sticky bit, as `/tmp`.
@@ -368,7 +387,11 @@ says:
 A folder that is missing, full, read-only or refused is a system that is down:
 the connector [holds its
 messages](../concepts/composition.md#while-a-system-is-down-the-hold) and writes
-them once the folder is back.
+them once the folder is back. On a folder of the machine, so does every error of
+the system that does not speak of the file's name or size: a share that times
+out or whose machine is down, a network that is down, too many open files. A
+name that the file system refuses, a file that is too large for it and a folder
+under the file's name are faults of the message.
 
 ```text
 held while its system is down: "held.json" cannot be written: No such file or directory (os error 2)
@@ -382,6 +405,10 @@ can then get it twice.
 
 - One unit reads a folder. Two units that read one folder may both publish a
   file.
+- With several instances of the runtime, the folder is one that all of them
+  mount. On a folder of each machine's own, `file-out` spreads its files over
+  the machines, and `file-poll` looks at the one of the machine that has its
+  turn.
 - The user that the runtime runs as reads, writes and renames in it. Where it
   cannot rename a file, the file is published once and stays, and nothing else
   is taken until it can: `"r.csv" is published, and it cannot be put away:

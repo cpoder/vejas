@@ -61,6 +61,9 @@
   .brand { display: flex; align-items: center; gap: 10px; padding: 2px 8px; font-weight: 700; font-size: 18px;
            color: var(--rail-ink); text-decoration: none; }
   .brand svg path { stroke: #5fc4cf; stroke-width: 2.6; fill: none; stroke-linecap: round; }
+  .rail .env-name { margin: -12px 0 0; padding: 0 8px; font-size: 13px; color: var(--rail-ink2); overflow-wrap: anywhere; }
+  .rail .env-name b { color: var(--rail-ink); }
+  .rail .env-name .unread { display: block; font-weight: 600; color: #ffb4a8; }
   .rail h2 { margin: 0 0 4px; padding: 0 8px; font-size: 12.5px; font-weight: 600; color: var(--rail-ink2); }
   .rail .item { display: flex; align-items: center; gap: 9px; padding: 7px 8px; border-radius: 8px;
                 color: var(--rail-ink); text-decoration: none; font-size: 14.5px; min-width: 0; }
@@ -227,6 +230,9 @@
          background: var(--edit); border: 1.5px solid var(--edit-line); border-radius: 7px; padding: 0 7px 0 6px;
          cursor: pointer; vertical-align: baseline; white-space: nowrap; }
   .val:hover, .val[aria-expanded="true"] { background: var(--edit-hi); }
+  .env { display: inline-block; vertical-align: top; max-width: 100%; }
+  .origin { display: block; font: 12px/1.45 var(--mono); color: var(--ink3); white-space: normal; overflow-wrap: anywhere; }
+  .origin span { display: block; }
   .val svg.i { width: 14px; height: 14px; color: var(--edit-ink); vertical-align: 0; }
   .val .n { font: 600 12px var(--sans); color: var(--edit-ink); }
   .editor { margin: 4px 0 6px; border: 1.5px solid var(--edit-line); border-radius: 10px; background: var(--edit);
@@ -522,7 +528,8 @@
     .rail { position: static; height: auto; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 4px 18px;
             padding: 8px 12px 6px; }
     /* the line of health beside the name, on its own line once it has more to say */
-    .rail .health { flex: 1 1 60%; min-width: 0; }
+    .rail .env-name { margin: 0; min-width: 0; }
+    .rail .health { flex: 1 1 40%; min-width: 0; }
     .rail.open .health, .rail .health:has([data-key="bus-away"]) { flex-basis: 100%; }
     /* the page comes before the lists: a bar, and `Units` that opens them */
     .rail .watch { display: contents; }
@@ -587,6 +594,7 @@
     <svg width="28" height="28" viewBox="0 0 34 34" aria-hidden="true"><path d="M3 11 h17 a4.5 4.5 0 1 0 -4.5 -4.5"/><path d="M3 18 h24 a4.5 4.5 0 1 1 -4.5 4.5"/><path d="M3 25 h13"/></svg>
     Vejas
   </a>
+  <p class="env-name" id="rail-env" hidden></p>
   <div class="health" id="rail-status"></div>
   <div><a class="item" href="#/" data-key="map"><svg class="i" aria-hidden="true"><use href="#i-map"/></svg><span class="t">Map</span></a></div>
   <button class="units-btn" type="button" id="units-btn" data-act="units" aria-expanded="false" aria-controls="units-flows rail-rules-sec units-setup">Units<svg class="i" aria-hidden="true"><use href="#i-chev"/></svg></button>
@@ -1533,6 +1541,9 @@ function renderRail() {
   const ns = $('#n-secrets');
   ns.textContent = missing ? `${missing} missing` : '';
   ns.className = missing ? 'pill' : 'meta';
+  const env = S.topo.environment;
+  $('#rail-env').hidden = !env;
+  rewrite($('#rail-env'), env ? `environment <b>${esc(env.name)}</b>${env.error ? `<span class="unread" title="${esc(env.error)}">its file was not read</span>` : ''}` : '');
   const rules = S.topo.detects || [];
   $('#rail-rules-sec').hidden = !rules.length;
   rewrite($('#rail-rules'), rules.map(u => unitParts(u).name).sort().map(name =>
@@ -1828,8 +1839,22 @@ function chip(ctx, name, bare = false) {
   const e = ctx.entries[name];
   if (!e) return esc(name);
   ctx.shown.add(name);
-  if (PUBLIC) return `<span class="val ro" title="${esc(e.doc || name)}">${bare ? chipValue(e) : chipLabel(e)}</span>`;
-  return `<button type="button" class="val" data-lit="${esc(name)}" aria-expanded="false"${bare ? ` aria-label="Change ${esc(name)}"` : ''} title="${esc(e.doc || 'Change ' + name)}">${icon('edit')}${bare ? chipValue(e) : chipLabel(e)}</button>`;
+  const val = opens(e)
+    ? `<button type="button" class="val" data-lit="${esc(name)}" aria-expanded="false"${bare ? ` aria-label="Change ${esc(name)}"` : ''} title="${esc(e.doc || 'Change ' + name)}">${icon('edit')}${bare ? chipValue(e) : chipLabel(e)}</button>`
+    : `<span class="val ro" title="${esc(e.doc || name)}">${bare ? chipValue(e) : chipLabel(e)}</span>`;
+  return e.from ? `<span class="env">${val}${originHtml(e.from, '')}</span>` : val;
+}
+// A value opens its editor when something in it takes typing.
+const opens = e => !PUBLIC && (!e.from || valueLines(e).some(l => l.edit));
+// What the environment gives, in small beneath it: the name and the file or the
+// variable, behind the place inside the value at `path` where it is a part.
+function originHtml(given, path) {
+  const lines = given.slice(0, 3).map(f => {
+    const part = f.at !== path && f.at.startsWith(path && path + '.') ? f.at.slice(path ? path.length + 1 : 0) + ': ' : '';
+    return `<span>${esc(part + f.name + ', ' + (f.file || f.variable))}</span>`;
+  });
+  if (given.length > 3) lines.push(`<span>and ${given.length - 3} more</span>`);
+  return `<span class="origin">${lines.join('')}</span>`;
 }
 function chipValue(e) {
   const v = e.value;
@@ -2063,7 +2088,8 @@ function stopChecks(shape, ctx) {
     // where it is used, and the form of the condition stays the agent's
     const lits = (r.literals || []).filter(n => ctx.entries[n]);
     if (!lits.length) return `<div class="rule raw"><span class="kw">${kw}</span> <code>${esc(r.raw)}</code><span class="hint">A composed condition: ask the agent to change it, it is not edited here.</span></div>`;
-    return `<div class="rule raw" data-slot><span class="kw">${kw}</span> <code class="how">${codeHtml(r.raw, ctx, lits)}</code><span class="hint">A composed condition: change its yellow ${lits.length === 1 ? 'value' : 'values'} here, and ask the agent for the rest.</span></div>`;
+    const yellow = lits.filter(n => opens(ctx.entries[n])).length;
+    return `<div class="rule raw" data-slot><span class="kw">${kw}</span> <code class="how">${codeHtml(r.raw, ctx, lits)}</code><span class="hint">A composed condition: ${yellow ? `change its yellow ${yellow === 1 ? 'value' : 'values'} here, and ask the agent for the rest.` : 'ask the agent to change it, it is not edited here.'}</span></div>`;
   });
   const steps = shape.steps || [], sends = shape.sends || [];
   const onlyInside = sends.length && sends.every(s => s.inside === 'when') && !steps.some(s => s.kind === 'invoke' || s.kind === 'emit');
@@ -2181,7 +2207,7 @@ function typedValue(original, text) {
 // is typed in as a whole value or as a rule of a mapping, never as a table's row.
 function editorLines(e) {
   const v = e.value, mapping = e.kind === 'mapping';
-  const line = (label, key, val, list) => ({label, key, val,
+  const line = (label, key, val, list) => ({label, key, val, at: key == null ? '' : key.replaceAll('/', '.'),
     edit: Array.isArray(val) ? list && listOnOneLine(val) : val === null || typeof val !== 'object'});
   if (!v || typeof v !== 'object' || Array.isArray(v)) return [line(null, null, v, true)];
   return Object.entries(v).flatMap(([k, val]) =>
@@ -2190,6 +2216,16 @@ function editorLines(e) {
       ? Object.entries(val.map || {}).map(([sub, rule]) => line(`${k}.${sub}`, `${k}/map/${sub}`, rule, true))
       : [line(k, k, val, mapping)]);
 }
+// What of `from` (/surface) is at `path` in a value, holds it or is held by it:
+// names of keys and places in a list, `.` between them, '' for the whole.
+const givenAt = (e, path) => (e.from || []).filter(f => !f.at || !path || f.at === path
+  || f.at.startsWith(path + '.') || path.startsWith(f.at + '.'));
+// The editor's lines: what the environment gives takes no typing, since it is
+// changed where it is written.
+const valueLines = e => editorLines(e).map(l => {
+  const given = givenAt(e, l.at);
+  return {...l, given, edit: l.edit && !given.length};
+});
 // A list shown read only: one item a line, each as the code writes it.
 function itemLines(items) {
   const lines = items.slice(0, 20).map(x => trunc(JSON.stringify(x), 120));
@@ -2245,17 +2281,20 @@ function buildEditor(ctx, e) {
     });
   };
   // a list says why it takes no typing; a nested value says it on hover
-  const addReadOnly = (label, val, veiled) => {
+  const addReadOnly = (label, val, veiled, given, at) => {
     const hidden = secret || veiled || (label != null && isSecretKey(label));
-    grid.insertAdjacentHTML('beforeend', Array.isArray(val)
-      ? `<div><code class="ro items">${esc(hidden ? 'hidden' : itemLines(maskDeep(val)))}</code><div class="muted">Change it in the code.</div></div>`
-      : `<code class="ro" title="A nested value: change it in the code">${esc(hidden ? 'hidden' : trunc(maskDeep(val), 60))}</code>`);
+    const list = Array.isArray(val);
+    const shown = esc(hidden ? 'hidden' : list ? itemLines(maskDeep(val)) : trunc(maskDeep(val), 60));
+    grid.insertAdjacentHTML('beforeend', given.length
+      ? `<div><code class="ro${list ? ' items' : ''}">${shown}</code>${originHtml(given, at)}</div>`
+      : list ? `<div><code class="ro items">${shown}</code><div class="muted">Change it in the code.</div></div>`
+      : `<code class="ro" title="A nested value: change it in the code">${shown}</code>`);
   };
   grid.className = v && typeof v === 'object' && !Array.isArray(v) ? 'pairs' : 'pairs single';
-  for (const {label, key, val, edit} of editorLines(e)) {
+  for (const {label, key, val, edit, given, at} of valueLines(e)) {
     if (label != null) grid.insertAdjacentHTML('beforeend', `<span class="from">${esc(label)}</span><span class="arrow">${icon('chev')}</span>`);
     const veiled = label != null && pairValue(v, label);
-    if (edit) addField(label, key, val, veiled); else addReadOnly(label, val, veiled);
+    if (edit) addField(label, key, val, veiled); else addReadOnly(label, val, veiled, given, at);
   }
   box.appendChild(grid);
   const result = document.createElement('div'); result.className = 'result'; result.hidden = true;
