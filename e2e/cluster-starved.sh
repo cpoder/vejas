@@ -9,6 +9,8 @@
 # hand: every webhook that was taken comes out within 90 s of the last one, none
 # twice, no dead letter; a runtime says the line that names the server, and
 # /topology says it for as long as it lasts, then no more.
+# The second machine leads what two flows remember too. Once it is past its
+# limit, each machine still answers a question that reads it.
 #
 # The machines are network namespaces of a user namespace of their own: no root,
 # and nothing outside the script's namespaces and its temporary folder. Where a
@@ -77,6 +79,14 @@ else:
   remember id for "1h"
   emit "vx.out.a", {id: id}
 end
+VJS
+cat > "$W/flows/asked.vjs" <<'VJS'
+# flow: asked
+api "GET /asked/{id}"
+if id == "first":
+  remember id for "1h"
+end
+respond 200, {seen: seen(id)}
 VJS
 cat > "$W/detects/pair.vpl" <<'VPL'
 event Step:
@@ -251,6 +261,37 @@ leads_all(){
 until_ok 60 leads_all || ko "m2 does not lead: $(consumers elsewhere | xargs)"
 ok "m2 leads $(consumers names | xargs)"
 
+# asked N [KEY]: what machine N answers to a request that reads what its flow remembers
+asked(){ TOKEN=$TOKEN timeout 20 python3 -I -c 'import os, sys, urllib.request
+ask = urllib.request.Request(f"http://10.77.0.{sys.argv[1]}:{sys.argv[2]}/api/asked/{sys.argv[3]}", headers={"Authorization": "Bearer " + os.environ["TOKEN"]})
+try:
+    with urllib.request.urlopen(ask, timeout=15) as answer:
+        print(answer.status, answer.read().decode())
+except OSError as why:
+    print(why)' "$1" $HTTP "${2:-x}"; }
+# memory FLOW: the stream of what the flow remembers
+memory(){ bus req '$JS.API.STREAM.NAMES' '' --raw | python3 -I -c 'import json, sys
+print(next(name for name in json.load(sys.stdin)["streams"] if name.startswith("KV_VEJAS_SEEN_flow_" + sys.argv[1])))' "$1" 2>/dev/null; }
+# moved STREAM SERVER: whether SERVER leads STREAM; asks for it when not
+leader_of(){ bus req "\$JS.API.STREAM.INFO.$1" '' --raw | python3 -I -c 'import json, sys
+print(json.load(sys.stdin)["cluster"].get("leader", ""))' 2>/dev/null; }
+moved(){
+  [ "$(leader_of "$1")" = "$2" ] && return 0
+  bus req "\$JS.API.STREAM.LEADER.STEPDOWN.$1" "{\"placement\":{\"preferred\":\"$2\"}}" --raw > /dev/null
+  sleep 1
+  return 1
+}
+# the request for `first` makes the memory of the flow that answers it
+answered(){ asked 1 first | matches -F '200 '; }
+until_ok 60 answered || ko "no answer of the flow asked: $(asked 1)"
+made(){ [ -n "$(memory once)" ] && [ -n "$(memory asked)" ]; }
+until_ok 60 made || ko "the two flows have no memory"
+ONCE=$(memory once) ASKED=$(memory asked)
+for stream in "$ONCE" "$ASKED"; do
+  until_ok 60 moved "$stream" m2 || ko "m2 does not lead $stream: $(leader_of "$stream")"
+done
+ok "m2 leads what the two flows remember"
+
 : > "$S/taken.a"; : > "$S/taken.pair"; : > "$S/said"; : > "$S/now"
 TOKEN=$TOKEN python3 -I "$S/watch.py" "$S" $HTTP > "$S/watch.log" 2>&1 &
 python3 -I "$S/sender.py" "$S" $HOOK > "$S/sender.log" 2>&1 & SENDER=$!
@@ -273,6 +314,18 @@ done
 [ -n "$full" ] || ko "m2 is not past its limit after 400 messages"
 ok "m2 is past its limit: $full bytes; webhooks go on"
 
+# m2 has a copy of what the flow asked remembers, and no longer leads it
+until_ok 60 moved "$ASKED" m1 || ko "m1 does not lead $ASKED: $(leader_of "$ASKED")"
+sleep 5
+for n in 1 2 3; do
+  good=0
+  for _ in $(seq 20); do
+    case $(asked $n) in '200 '*false*) good=$((good + 1));; *) ;; esac
+  done
+  [ $good = 20 ] || ko "m$n answers $good of 20 requests that read what a flow remembers: $(asked $n)"
+done
+ok "each machine answers 20 of 20 requests that read what a flow remembers"
+
 sleep 90
 touch "$S/stop"
 until_ok 120 eval "! kill -0 $SENDER 2>/dev/null" || ko "the sender does not end"
@@ -280,11 +333,34 @@ read -r _ TAKEN _ <<< "$(judge a never)"
 read -r _ PAIRS _ <<< "$(judge pair never)"
 [ "$TAKEN" -ge 100 ] && [ "$PAIRS" -ge 20 ] || ko "too little traffic: $TAKEN webhooks and $PAIRS pairs taken"
 
+# where KEY...: of each webhook, whether a dead letter holds it, with its reason,
+# or the stream, or neither
+where(){ NATS_USER=vejas NATS_PASSWORD=$PASSWORD timeout 300 python3 -I -c 'import base64, json, subprocess, sys
+def ask(stream, query):
+    said = subprocess.run(["nats", "-s", sys.argv[1], "--timeout", "3s", "req", "--raw", f"$JS.API.STREAM.MSG.GET.{stream}", json.dumps(query)], capture_output=True, text=True, timeout=10).stdout
+    return json.loads(said).get("message")
+def kept(stream, subject):
+    seq = 1
+    while message := ask(stream, {"seq": seq, "next_by_subj": subject}):
+        yield message["seq"], json.loads(base64.b64decode(message["data"]))
+        seq = message["seq"] + 1
+def read(stream, subject):
+    try:
+        return list(kept(stream, subject))
+    except (OSError, ValueError, subprocess.SubprocessError) as why:
+        print(f"\n      {stream} is not read: {why}", end="")
+        return []
+letters, stored = read("VEJAS_DLQ", ">"), read("VEJAS", "vx.in.a")
+for key in sys.argv[2:]:
+    held = ["a dead letter of " + str(letter.get("unit")) + ": " + str(letter.get("last_error")) for _, letter in letters if json.dumps(key) in letter.get("payload", "")]
+    held += [f"in the stream at {seq}" for seq, body in stored if body.get("id") == key]
+    print(f"\n      {key}: " + ("; ".join(held) or "nowhere"), end="")' "nats://10.77.0.1:$BUS" "$@"; }
+
 echo "── what came of it, with no hand"
 if ! until_ok 90 all_out; then
   read -r never _ first <<< "$(judge a never)"
   read -r nopair _ _ <<< "$(judge pair never)"
-  ko "never out, 90 s after the last one: $never of $TAKEN webhooks ($first ...), $nopair of $PAIRS pairs"
+  ko "never out, 90 s after the last one: $never of $TAKEN webhooks ($first ...), $nopair of $PAIRS pairs$(where $first)"
 fi
 ok "every webhook that was taken came out: $TAKEN, and $PAIRS pairs"
 settled(){ local busy; busy=$(consumers busy) && [ -z "$busy" ]; }

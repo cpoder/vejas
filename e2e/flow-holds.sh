@@ -255,7 +255,7 @@ d = json.load(sys.stdin)
 print(d["ack_floor"]["consumer_seq"], d["num_ack_pending"])'; }
 # free CONSUMER: the ids of the messages another reader gets at once, those
 # the flow gave back; it gives them back too, in order. A message the flow
-# keeps in hand is not among them.
+# keeps in hand is not among them. One given back can come twice: each once.
 free(){ nats -s $URL consumer next VEJAS "$1" --count 2 --no-ack --nak --timeout 1s 2>/dev/null \
   | python3 -c 'import json,sys
 ids = []
@@ -264,7 +264,7 @@ for line in sys.stdin:
         ids.append(json.loads(line)["id"])
     except (ValueError, KeyError, TypeError):
         pass
-print(" ".join(ids))'; }
+print(" ".join(dict.fromkeys(ids)))'; }
 
 echo "── a system down: the flow holds its message, and the others wait"
 down
