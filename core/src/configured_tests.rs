@@ -736,3 +736,15 @@ fn a_default_json_that_is_no_longer_there_leaves_the_values_that_run() {
     assert_eq!((runs.value("erp/url").is_err(), said), (true, None));
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn a_blank_variable_is_no_value() {
+    let table = erp(&[("erp/url", ""), ("erp/page", " \t"), ("erp", ""), ("erp/new", " ")]);
+    assert_eq!((got(&table, "erp/url"), got(&table, "erp/page")), ("https://test".into(), 50.into()));
+    assert_eq!(table.value("erp").unwrap().1.places(), ["environments/default.json"]);
+    assert_eq!(why(&table, "erp/new"), "config(\"erp/new\") has no value in environments/default.json");
+    assert_eq!((table.count(), table.digest()), (4, erp(&[]).digest()));
+    // the file can give an empty text
+    let bare = Table::of(Path::new("/nonexistent"), None, variables(&[("VEJAS_CONFIG_A", " ")]));
+    assert_eq!(got(&bare.with_text("default", r#"{"a": ""}"#).unwrap(), "a"), "");
+}

@@ -226,8 +226,9 @@ impl Table {
     }
 
     /// [`Table::read`], with the choice and the variables given. An empty
-    /// choice is none.
-    pub(crate) fn of(root: &Path, set: Option<&str>, variables: BTreeMap<String, String>) -> Table {
+    /// choice is none, and so is an empty or blank variable.
+    pub(crate) fn of(root: &Path, set: Option<&str>, mut variables: BTreeMap<String, String>) -> Table {
+        variables.retain(|_, value| vejas_connector::environment::given(Some(value.as_str())).is_some());
         let set = set.filter(|set| !set.is_empty());
         let folder = root.join(FOLDER).is_dir();
         let name = set.unwrap_or("default").to_string();
