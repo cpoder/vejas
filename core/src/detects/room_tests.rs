@@ -1,6 +1,7 @@
 //! A detect unit whose alerts wait for room on the bus, run whole against a
 //! server of its own.
 
+use std::sync::atomic::AtomicUsize;
 use crate::flows::room_tests::{out_takes, take_out_away_and_back, starts_again_once_one_is_stored, until, Kit, Run};
 
 use super::*;
@@ -431,4 +432,72 @@ fn an_alert_the_stream_refuses_for_good_has_one_letter() {
 #[ignore = "starts a nats-server"]
 fn an_alert_over_the_limit_of_a_message_has_one_letter() {
     letters_of_a_message_read_twice("large", &"x".repeat(250_000), |_| {});
+}
+
+/// A server in front of `upstream` that swallows the first removal of the
+/// consumer `name`: it gets no answer. Its URL, and how many it swallowed.
+fn swallows_one_removal(upstream: &str, name: &str) -> (String, Arc<AtomicUsize>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("nats://{}", listener.local_addr().unwrap());
+    let upstream = upstream.trim_start_matches("nats://").to_string();
+    let removal = format!("CONSUMER.DELETE.VEJAS.{name} ");
+    let swallowed = Arc::new(AtomicUsize::new(0));
+    let count = swallowed.clone();
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let server = TcpStream::connect(&upstream).unwrap();
+            let (mut from_server, mut to_client) = (server.try_clone().unwrap(), client.try_clone().unwrap());
+            std::thread::spawn(move || std::io::copy(&mut from_server, &mut to_client));
+            let (removal, count) = (removal.clone(), count.clone());
+            std::thread::spawn(move || {
+                let (mut from_client, mut to_server) = (BufReader::new(client), server);
+                let mut line = Vec::new();
+                while from_client.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+                    let text = String::from_utf8_lossy(&line).into_owned();
+                    if text.starts_with("PUB ") || text.starts_with("HPUB ") {
+                        let size: usize = text.split_whitespace().last().unwrap().parse().unwrap();
+                        let mut body = vec![0; size + 2];
+                        if from_client.read_exact(&mut body).is_err() {
+                            return;
+                        }
+                        line.extend(body);
+                    }
+                    if !(text.contains(&removal) && count.fetch_add(1, Ordering::SeqCst) == 0) && to_server.write_all(&line).is_err() {
+                        return;
+                    }
+                    line.clear();
+                }
+            });
+        }
+    });
+    (url, swallowed)
+}
+
+/// The removal of a former holder's consumer that got no answer at the start
+/// is asked again while the unit runs.
+#[test]
+#[ignore = "starts a nats-server"]
+fn the_consumer_of_a_former_holder_is_removed_while_the_unit_runs() {
+    let kit = Kit::start();
+    std::env::set_var("VEJAS_SNAPSHOT_SECS", "1");
+    let consumers = || -> Vec<String> {
+        let all = kit.api("CONSUMER.NAMES.VEJAS", String::new());
+        all["consumers"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(String::from)).collect()
+    };
+    let mut unit = detect(&kit, "former", &format!("{BIG}{COUNTED}")).start();
+    until(30, "it reads", || consumers().len() == 1);
+    unit.stop();
+    let old = consumers().remove(0);
+    let (url, swallowed) = swallows_one_removal(&std::env::var("NATS_URL").unwrap(), &old);
+    std::env::set_var("NATS_URL", url);
+    unit.go();
+    // the removal has no answer, and the start goes on
+    until(60, "the unit runs", || swallowed.load(Ordering::SeqCst) == 1 && unit.handle.state.lock().unwrap().status == "running");
+    assert!(consumers().contains(&old));
+    until(60, "the former consumer is gone", || !consumers().contains(&old));
+    assert_eq!(unit.handle.state.lock().unwrap().restarts, 0);
+    unit.stop();
+    std::env::remove_var("VEJAS_SNAPSHOT_SECS");
 }
