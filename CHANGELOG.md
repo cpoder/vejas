@@ -298,6 +298,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **An answer in gzip is decompressed by the runtime itself**: one with no byte,
   a 204 or the answer to a `HEAD` among them, is an empty body whatever its
   `Content-Encoding` says.
+- **A status that a service does not take refuses the call, whatever comes of the
+  answer's body**: one cut short or over its bound changes nothing there.
 - **The API's description lists the statuses that a flow answers**: those its
   `respond`s write, with their usual reasons, and `default` where one is
   computed. `API_RESPONSE` types the lowest of the 2xx, else what is computed.

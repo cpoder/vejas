@@ -137,7 +137,7 @@ fn probe(config: &Config, timeout_ms: u64, own_tls: bool, up: fn(u16) -> bool) -
     Ok(Some(Arc::new(move || {
         let agent = if own_tls { call_agent_of(&config) } else { Ok(call_agent().clone()) };
         let agent = agent.map_err(|e| shown(format!("HEALTH_URL: {e}")))?;
-        match http_call(&agent, "GET", &url, &headers, None, timeout, None).map_err(|no| no.why) {
+        match http_call(&agent, "GET", &url, &headers, None, timeout, None, &|_| true).map_err(|no| no.why) {
             Ok(answer) if up(answer.status) => Ok(()),
             Ok(answer) => Err(format!("HEALTH_URL answered {}", answer.status)),
             Err(NoAnswer::TimedOut) => Err(format!("HEALTH_URL: timeout after {} ms", timeout.as_millis())),
@@ -413,7 +413,8 @@ fn http_rpc(
     let timeout = config.whole("TIMEOUT_MS").unwrap_or(TIMEOUT_MS);
     // files that cannot be read: a later delivery may find them written
     let agent = agent_of(config).map_err(|error| Why { retry: true, ..Why::fixed(error) })?;
-    let answer = http_call(&agent, &method, &url, &headers, body.as_deref(), Duration::from_millis(timeout), trace)
+    let takes = |status: u16| config.lists("ANSWERS", status).unwrap_or((200..300).contains(&status));
+    let answer = http_call(&agent, &method, &url, &headers, body.as_deref(), Duration::from_millis(timeout), trace, &takes)
         .map_err(|Unanswered { connected, why }| {
             let why = match why {
                 NoAnswer::TimedOut => Why { retry: true, timed_out: true, ..Why::fixed(format!("timeout after {timeout} ms")) },
@@ -423,7 +424,7 @@ fn http_rpc(
             Why { left: connected, ..why }
         })?;
     let status = answer.status;
-    if !config.lists("ANSWERS", status).unwrap_or((200..300).contains(&status)) {
+    if !takes(status) {
         return Err(Why {
             error: format!("HTTP {status}{}", refusal(&url, &answer.body)),
             retry: config.lists("RETRY_ON", status).unwrap_or(retried(status)),
@@ -831,5 +832,32 @@ mod tests {
         assert_eq!(refusal("http://h/x", b"{\"error\":\"gone\"}"), ": {\"error\":\"gone\"}");
         let url = "http://h/x?key=LIT-K3Y-1234&page=1";
         assert_eq!(refusal(url, b"no key LIT-K3Y-1234 here"), ": no key <masked> here");
+    }
+
+    /// What a service gets of a system that answers `answer`, byte for byte.
+    fn answered(answer: Vec<u8>) -> Result<Map<String, Value>, Failure> {
+        let (url, _) = crate::connectors::served(answer);
+        call("s", "http-rpc", &config(json!({"URL": url})), &Map::new(), None)
+    }
+
+    #[test]
+    fn a_status_that_is_not_taken_refuses_whatever_came_of_its_body() {
+        // a body cut short, one that is not the gzip it says, and one over its bound
+        let cut = b"HTTP/1.1 504 X\r\nContent-Length: 100\r\nConnection: close\r\n\r\ngateway".to_vec();
+        let no_gzip = b"HTTP/1.1 504 X\r\nContent-Encoding: gzip\r\nContent-Length: 7\r\nConnection: close\r\n\r\ngateway".to_vec();
+        let mut long = b"HTTP/1.1 504 X\r\nConnection: close\r\n\r\ngateway".to_vec();
+        long.resize(long.len() + (9 << 20), b' ');
+        for (answer, error) in [(cut, "s: HTTP 504: gateway"), (no_gzip, "s: HTTP 504"), (long, "s: HTTP 504: gateway")] {
+            let failure = answered(answer).unwrap_err();
+            assert_eq!((failure.status, failure.retry), (Some(504), true), "{}", failure.error);
+            assert!(failure.error.starts_with(error), "{}", failure.error);
+        }
+        // under a status that it takes, such a body is no answer
+        let failure = answered(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhalf".to_vec()).unwrap_err();
+        assert_eq!((failure.status, failure.left, failure.retry), (None, true, true), "{}", failure.error);
+        let mut long = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        long.resize(long.len() + (9 << 20), b' ');
+        let failure = answered(long).unwrap_err();
+        assert_eq!((failure.status, failure.error.as_str()), (None, "s: its answer is over 8 MiB"));
     }
 }

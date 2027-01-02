@@ -437,9 +437,11 @@ pub(super) fn http_request_within(
     let ok = (200..300).contains(&code);
     let most = if ok { bound.saturating_add(1) } else { ERROR_BODY_MOST };
     let coding = response.all("content-encoding").join(", ");
-    decoded(response.into_reader(), &coding)
-        .and_then(|body| body.take(most).read_to_end(&mut buf))
-        .map_err(|e| e.to_string())?;
+    let read = decoded(response.into_reader(), &coding).and_then(|body| body.take(most).read_to_end(&mut buf));
+    // outside 2xx the status says it all, whatever came of the body
+    if ok {
+        read.map_err(|e| e.to_string())?;
+    }
     if ok && buf.len() as u64 > bound {
         return Err(over(bound));
     }
@@ -730,7 +732,8 @@ impl<R: std::io::BufRead> std::io::Read for Body<R> {
 
 /// One call of a service that answers: any method, a timeout of its own, the
 /// run's trace carried on. Every status is an answer here; the service decides
-/// which ones it takes.
+/// which ones it takes (`takes`). Of another, the answer stands with as much of
+/// its body as came, cut short or over its bound.
 pub(crate) fn http_call(
     agent: &ureq::Agent,
     method: &str,
@@ -739,11 +742,12 @@ pub(crate) fn http_call(
     body: Option<&[u8]>,
     timeout: Duration,
     trace: Option<&trace::Context>,
+    takes: &dyn Fn(u16) -> bool,
 ) -> Result<Answer, Unanswered> {
     let req = agent.request(method, url).timeout(timeout);
     let (answer, cut) = ask(req, url, headers, body, trace, |_| (true, ANSWER_MAX + 1))?;
     let too_long = (answer.body.len() as u64 > ANSWER_MAX).then(|| NoAnswer::Broken(over(ANSWER_MAX)));
-    match cut.or(too_long) {
+    match cut.or(too_long).filter(|_| takes(answer.status)) {
         Some(why) => Err(Unanswered { connected: true, why }),
         None => Ok(answer),
     }
@@ -1073,7 +1077,7 @@ pub(crate) mod tests {
         // nobody listens there: the connection is refused
         let port = 1;
         let url = format!("http://svc:pw-SECRET-1@127.0.0.1:{port}/orders/1?api_key=SECRET-2");
-        let Err(Unanswered { connected: false, why: NoAnswer::Network(e) }) = http_call(call_agent(), "GET", &url, &[], None, Duration::from_secs(2), None) else {
+        let Err(Unanswered { connected: false, why: NoAnswer::Network(e) }) = http_call(call_agent(), "GET", &url, &[], None, Duration::from_secs(2), None, &|_| true) else {
             panic!("the connection was not refused")
         };
         assert!(e.starts_with(&format!("127.0.0.1:{port}: Connection Failed: ")), "{e}");
@@ -1082,7 +1086,7 @@ pub(crate) mod tests {
         assert!(e.starts_with("http: 127.0.0.1:") && !e.contains("SECRET"), "{e}");
         // a header that cannot be sent is not quoted, value included
         let headers = [("Authorization".to_string(), "Bearer SECRET-3\n".to_string())];
-        let Err(Unanswered { connected: false, why: NoAnswer::Broken(e) }) = http_call(call_agent(), "GET", &url, &headers, None, Duration::from_secs(2), None) else {
+        let Err(Unanswered { connected: false, why: NoAnswer::Broken(e) }) = http_call(call_agent(), "GET", &url, &headers, None, Duration::from_secs(2), None, &|_| true) else {
             panic!("the header was sent")
         };
         assert!(e.contains("Bad Header") && !e.contains("SECRET"), "{e}");
@@ -1255,7 +1259,7 @@ pub(crate) mod tests {
         let at = echoing();
         let got = |url: &str, headers: &[(String, String)]| {
             let (_, body) = http_request("GET", url, headers, None).unwrap();
-            let answer = http_call(call_agent(), "GET", url, headers, None, Duration::from_secs(5), None).ok().unwrap();
+            let answer = http_call(call_agent(), "GET", url, headers, None, Duration::from_secs(5), None, &|_| true).ok().unwrap();
             assert_eq!(body, answer.body);
             String::from_utf8(body).unwrap()
         };
@@ -1475,7 +1479,7 @@ pub(crate) mod tests {
         let Err(Failed::Down { why, status, after }) = post(&system(&[&busy]), &[], json!({})) else { panic!("down") };
         assert_eq!((why.as_str(), status, after), ("HTTP 503: wait", Some(503), Some(Duration::from_secs(7))));
         // a flow's call reads the same answer, and one cut is none
-        let call = |answer: &str| http_call(call_agent(), "GET", &system(&[answer]), &[], None, Duration::from_secs(5), None);
+        let call = |answer: &str| http_call(call_agent(), "GET", &system(&[answer]), &[], None, Duration::from_secs(5), None, &|_| true);
         let whole = call(&format!("{interim}HTTP/1.1 200 OK\r\nX-A: 1\r\nX-A: 2\r\nContent-Length: 2\r\n\r\nok")).ok().unwrap();
         assert_eq!((whole.status, whole.headers["x-a"].as_str(), whole.body.as_slice()), (200, Some("1, 2"), &b"ok"[..]));
         for cut in ["Content-Length: 9\r\n\r\nok", "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n", ""] {
@@ -1633,7 +1637,7 @@ pub(crate) mod tests {
     /// a request, which read the same body.
     fn got(method: &str, answer: Vec<u8>) -> Result<(u16, Map<String, Value>, String), String> {
         let (url, _) = served(answer);
-        let call = http_call(call_agent(), method, &url, &[], None, Duration::from_secs(5), None);
+        let call = http_call(call_agent(), method, &url, &[], None, Duration::from_secs(5), None, &|_| true);
         let request = http_request(method, &url, &[], None);
         match (call, request) {
             (Ok(call), Ok((status, body))) => {
@@ -1680,7 +1684,7 @@ pub(crate) mod tests {
         let mut answer = b"HTTP/1.1 100 Continue\r\n\r\n".to_vec();
         answer.extend(answering(GZIPPED, &gzip("after")));
         let (url, _) = served(answer);
-        let call = http_call(call_agent(), "POST", &url, &[], None, Duration::from_secs(5), None).ok().unwrap();
+        let call = http_call(call_agent(), "POST", &url, &[], None, Duration::from_secs(5), None, &|_| true).ok().unwrap();
         assert_eq!((call.status, String::from_utf8_lossy(&call.body).as_ref()), (200, "after"));
         assert!(!call.headers.contains_key("content-encoding") && !call.headers.contains_key("content-length"), "{:?}", call.headers);
     }
@@ -1707,7 +1711,7 @@ pub(crate) mod tests {
     fn a_request_asks_for_gzip_unless_it_says_what_it_takes() {
         let asked = |headers: &[(String, String)]| {
             let (url, heads) = served(answering("HTTP/1.1 200 OK\r\n", b""));
-            let _ = http_call(call_agent(), "GET", &url, headers, None, Duration::from_secs(5), None);
+            let _ = http_call(call_agent(), "GET", &url, headers, None, Duration::from_secs(5), None, &|_| true);
             let _ = http_request("GET", &url, headers, None);
             let heads = heads.lock().unwrap();
             let lines = |head: &String| {
@@ -1730,6 +1734,18 @@ pub(crate) mod tests {
         let within = |bound| http_request_within(http_agent(), "GET", &url, &[], None, bound).map(|(_, body)| body.len());
         assert_eq!(within(4096), Ok(4096));
         assert_eq!(within(4095), Err(over(4095)));
+    }
+
+
+    #[test]
+    fn a_status_outside_2xx_is_given_whatever_came_of_its_body() {
+        let cut = |status: u16| {
+            let answer = format!("HTTP/1.1 {status} X\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhalf");
+            let (url, _) = served(answer.into_bytes());
+            http_request("GET", &url, &[], None)
+        };
+        assert_eq!(cut(502), Ok((502, b"half".to_vec())));
+        assert!(cut(200).is_err());
     }
 
 }
