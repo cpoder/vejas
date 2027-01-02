@@ -71,11 +71,20 @@ explicit envelope — never a silent drop
 ([DLQ & replay](../guides/dlq-replay.md)). While the system a flow calls or a
 sink delivers to is down, the message counts no attempt: it is
 [held](composition.md#while-a-system-is-down-the-hold), and the ones behind
-it wait. An emit the stream refuses to
-store (a stream that is full and discards new messages, a full disk, no
-leader in a cluster) fails its run like an error: the message comes back,
-then becomes a dead letter that names the refusal. A detect unit's alert is
-a dead letter of its own instead, since its engine has taken the message in.
+it wait.
+
+A message is acked once the stream has stored what it emits. When the bus has
+no room for an emit now (a stream that is full and discards new messages, no
+storage or resources left, no leader in a cluster, a stream no server answers
+for), the unit waits: it sends the same emit again, under the same id, until
+the stream stores it. The run is not run again and its calls are not made
+again. The flow or detect unit [holds](composition.md#an-emit-the-bus-has-no-room-for)
+on the bus, and the messages behind wait their turn. A refusal about the emit
+itself, or about one subject (a stream with `discard_new_per_subject`), is
+different: it fails the run like an error, so the message comes back, then
+becomes a dead letter that names the refusal, at the first delivery when no
+later try could change it. A detect unit's alert refused that way is a dead
+letter of its own, since its engine has taken the message in.
 Consumers must be idempotent or
 carry a dedup key; the transport invariants are CI-tested on a live bus
 (FIFO, redelivery→cap→DLQ, kill -9 no-loss, reconnection).

@@ -1,0 +1,206 @@
+//! A detect unit whose alerts wait for room on the bus, run whole against a
+//! server of its own.
+
+use crate::flows::room_tests::{until, Kit, Run};
+
+use super::*;
+
+const HEAD: &str = r#"connector Bus = nats (
+    url: "ignored-by-vejas: the bus is NATS_URL"
+)
+
+event Order:
+    id: str
+    total: float
+"#;
+
+/// An alert for each order over 100.
+const BIG: &str = r#"
+stream Big = Order
+    .where(total > 100.0)
+    .emit(id: id, total: total)
+    .to(Bus, topic: "vx.out.big")
+"#;
+
+/// What gives a program a state: a count that no order of these tests reaches.
+const COUNTED: &str = r#"
+stream Often = Order
+    .partition_by(id)
+    .window(5m)
+    .aggregate(id: last(id), n: count())
+    .where(n >= 3)
+    .emit(id: id, n: n)
+    .to(Bus, topic: "vx.out.often")
+"#;
+
+fn detect(kit: &Kit, name: &str, rules: &str) -> Run {
+    fs::create_dir_all(kit.root.join("detects")).unwrap();
+    let path = kit.root.join("detects").join(format!("{name}.vpl"));
+    let source = format!("{HEAD}\nstream Orders = Order\n    .from(Bus, topic: \"vx.s.{name}\")\n{rules}");
+    fs::write(&path, source).unwrap();
+    kit.unit(&format!("detect:{name}"), path, Kind::Detect)
+}
+
+fn orders(kit: &Kit, name: &str, ids: std::ops::RangeInclusive<usize>) {
+    for n in ids {
+        kit.js.publish(&format!("vx.s.{name}"), format!(r#"{{"id":"o{n}","total":150.0}}"#)).unwrap();
+    }
+}
+
+fn alerts(kit: &Kit) -> Vec<String> {
+    kit.stored("OUT", "vx.out.>").iter().map(|(_, v)| v["id"].as_str().unwrap_or_default().to_string()).collect()
+}
+
+fn ids(all: std::ops::RangeInclusive<usize>) -> Vec<String> {
+    all.map(|n| format!("o{n}")).collect()
+}
+
+fn sorted(mut all: Vec<String>) -> Vec<String> {
+    all.sort();
+    all
+}
+
+/// Room after some seconds, longer than an ack wait: each alert once, and
+/// none again once the unit starts anew.
+#[test]
+#[ignore = "starts a nats-server"]
+fn a_detect_unit_waits_for_room_and_raises_each_alert_once() {
+    let kit = Kit::start();
+    let unit = detect(&kit, "room", &format!("{BIG}{COUNTED}"));
+    orders(&kit, "room", 1..=300);
+    kit.fill();
+    let mut unit = unit.start();
+    unit.held();
+    std::thread::sleep(Duration::from_secs(6));
+    assert_eq!((alerts(&kit).len(), kit.letters()), (0, 0));
+    kit.free();
+    until(90, "all stored", || alerts(&kit).len() >= 300);
+    assert_eq!(alerts(&kit), ids(1..=300));
+    // each was taken once, however long the wait
+    until(20, "all counted", || unit.ran() >= 300);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!((unit.ran(), kit.letters(), unit.hold()), (300, 0, None));
+    unit.stop();
+    let mut sent = kit.nc.subscribe("vx.out.>").unwrap();
+    kit.nc.read_by_the_server().unwrap();
+    unit.go();
+    assert!(sent.next_timeout(Duration::from_secs(6)).is_err(), "an alert was raised again");
+    unit.stop();
+}
+
+/// A unit without state, whose messages come back while it waits: no second
+/// alert is stored.
+#[test]
+#[ignore = "starts a nats-server"]
+fn a_unit_without_state_stores_no_second_alert() {
+    let kit = Kit::start();
+    let unit = detect(&kit, "stateless", BIG);
+    orders(&kit, "stateless", 1..=300);
+    kit.fill();
+    let mut unit = unit.start();
+    unit.held();
+    std::thread::sleep(Duration::from_secs(6));
+    kit.free();
+    until(90, "all stored", || alerts(&kit).len() >= 300);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(sorted(alerts(&kit)), sorted(ids(1..=300)));
+    assert_eq!(kit.letters(), 0);
+    unit.stop();
+}
+
+/// The message of an alert that waits stays in the unit's hand: past its ack
+/// wait, the bus gives it to nobody who asks.
+#[test]
+#[ignore = "starts a nats-server"]
+fn the_message_of_a_waiting_alert_is_given_to_nobody() {
+    let kit = Kit::start();
+    let unit = detect(&kit, "kept", BIG);
+    orders(&kit, "kept", 1..=1);
+    kit.fill();
+    let mut unit = unit.start();
+    unit.held();
+    std::thread::sleep(Duration::from_secs(5));
+    let asks = kit.js.pull_durable("VEJAS", "detect_kept", None).unwrap();
+    let given = asks.round().unwrap().count();
+    let info = kit.consumer("detect:kept");
+    assert_eq!((given, &info["num_redelivered"]), (0, &serde_json::json!(0)), "{info}");
+    kit.free();
+    until(30, "stored", || alerts(&kit) == ids(1..=1));
+    unit.stop();
+}
+
+/// A stop during the wait: each alert that waited is a letter, and the unit
+/// that starts again raises none of them; those behind are raised.
+#[test]
+#[ignore = "starts a nats-server"]
+fn a_stop_makes_a_letter_of_each_alert_that_waits() {
+    let kit = Kit::start();
+    let unit = detect(&kit, "stopped", &format!("{BIG}{COUNTED}"));
+    orders(&kit, "stopped", 1..=10);
+    kit.fill();
+    let mut unit = unit.start();
+    unit.held();
+    unit.stop();
+    let letters = kit.letters();
+    assert!(letters > 0);
+    kit.free();
+    unit.go();
+    until(30, "the rest", || alerts(&kit).len() + letters >= 10);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(kit.letters(), letters);
+    assert_eq!(alerts(&kit), ids(letters + 1..=10));
+    unit.stop();
+}
+
+/// The lease lost during the wait: no letter, and the next holder raises each
+/// alert once.
+#[test]
+#[ignore = "starts a nats-server"]
+fn a_lease_lost_during_the_wait_leaves_the_alerts_to_the_next_holder() {
+    let kit = Kit::start();
+    let unit = detect(&kit, "lease", &format!("{BIG}{COUNTED}"));
+    orders(&kit, "lease", 1..=10);
+    kit.fill();
+    let mut unit = unit.start();
+    let first = unit.held()["generation"].as_u64();
+    let leases = format!("KV_{}", vejas_connector::names::here().leases);
+    kit.api(&format!("STREAM.PURGE.{leases}"), String::new());
+    until(60, "the unit holds again, started anew", || {
+        unit.hold().is_some_and(|h| h["generation"].as_u64() != first)
+    });
+    assert_eq!(kit.letters(), 0);
+    kit.free();
+    until(60, "all stored", || alerts(&kit).len() >= 10);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!((alerts(&kit), kit.letters()), (ids(1..=10), 0));
+    unit.stop();
+}
+
+/// An alert that no message raised, a window that time closed, waits like the
+/// others.
+#[test]
+#[ignore = "starts a nats-server"]
+fn an_alert_that_silence_raised_waits_too() {
+    let kit = Kit::start();
+    let few = r#"
+stream Few = Order
+    .window(2s)
+    .aggregate(id: last(id), n: count())
+    .emit(id: id, n: n)
+    .to(Bus, topic: "vx.out.few")
+"#;
+    let unit = detect(&kit, "silence", few);
+    // the kit keeps the other live tests of units away meanwhile
+    std::env::set_var("VEJAS_IDLE_CLOSE_SECS", "2");
+    orders(&kit, "silence", 1..=3);
+    kit.fill();
+    let mut unit = unit.start();
+    let held = unit.held();
+    assert_eq!((held["subject"].as_str(), held["stream_seq"].as_u64()), (Some(""), None), "{held}");
+    kit.free();
+    until(30, "stored", || !alerts(&kit).is_empty());
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!((alerts(&kit), kit.letters()), (ids(3..=3), 0));
+    unit.stop();
+    std::env::remove_var("VEJAS_IDLE_CLOSE_SECS");
+}

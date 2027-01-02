@@ -642,6 +642,7 @@ pub(super) mod tests {
                         subject: "vx.k".into(),
                         error: if *lasting { "message too large".into() } else { "maximum messages exceeded".into() },
                         lasting: *lasting,
+                        of_the_bus: !lasting,
                         payload: Bytes::new(),
                     });
                 } else if self.copies.contains(&offset) {

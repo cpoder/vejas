@@ -1303,6 +1303,12 @@ pub struct Refused {
     /// stream's size limit, headers over the stream's, a sealed stream. A full
     /// stream or account, or no leader, may clear.
     pub lasting: bool,
+    /// It says how the bus is, and nothing of the message ([`of_the_bus`]): the
+    /// stream holds its most messages or bytes and takes no new one, the server
+    /// or the account has no storage or resources left, the stream has no leader
+    /// or none of its servers answers. The same publish, sent again as it is,
+    /// may be stored once that has changed.
+    pub of_the_bus: bool,
     /// What was published, for a caller that keeps it elsewhere.
     pub payload: Bytes,
 }
@@ -1422,9 +1428,11 @@ impl Batch {
     /// within the barrier's wait.
     ///
     /// A publish that no one answered, on a subject a known stream takes, is
-    /// such an answer unless the server, asked for that stream, says that it
-    /// is not there or does not take the subject: a stream of a cluster has no
-    /// leader for a moment when a server dies.
+    /// refused too, and for the state of the bus ([`Refused::of_the_bus`]),
+    /// unless the server, asked for that stream, says that it is not there or
+    /// does not take the subject: a stream of a cluster has no leader for a
+    /// moment when a server dies. For a source ([`Bus::batch_of_a_source`]) it
+    /// is an answer that did not come.
     ///
     /// A publish to a subject no stream stores, or one answered by a service
     /// that listens on its subject instead of by the stream, counts as read,
@@ -1458,8 +1466,8 @@ impl Batch {
             // the subjects of this batch already looked up: a batch has few
             let mut known: Vec<(Subject, bool)> = Vec::new();
             let mut plain = false;
-            // the subjects whose publish no one answered
-            let mut no_one: Vec<Subject> = Vec::new();
+            // the publishes no one answered, by their place in the batch
+            let mut no_one: Vec<(usize, Subject)> = Vec::new();
             for (index, (subject, headers, payload)) in held.drain(..).enumerate() {
                 let stored = match known.iter().find(|(s, _)| *s == subject) {
                     Some((_, stored)) => *stored,
@@ -1507,7 +1515,18 @@ impl Batch {
                     // a source's batch read none before it left
                     None => (format!("{}.>", crate::names::here().root), bus.streams_seen()),
                 };
-                gone(&link.client, &no_one, streams.as_deref(), &root, by).await?;
+                let unheard = unheard(&link.client, &no_one, streams.as_deref(), &root, by).await;
+                // a source tries its whole batch again
+                if let (true, Some((_, why))) = (every, unheard.first()) {
+                    return Err(why.clone());
+                }
+                // by their place: another publish on the subject may have an
+                // answer of its own
+                for refused in &mut answered.refused {
+                    if let Ok(at) = unheard.binary_search_by_key(&refused.index, |(index, _)| *index) {
+                        (refused.error, refused.of_the_bus) = (unheard[at].1.clone(), true);
+                    }
+                }
             }
             Ok(answered)
         })
@@ -1541,38 +1560,52 @@ fn taker<'a>(streams: Option<&'a [Stream]>, root: &str, subject: &str) -> Option
     }
 }
 
-/// Whether the publishes no one answered, on these subjects, are refused: for
-/// each, the server has not the stream known to take it, or that stream does
-/// not take it. Err when a stream is there for one of them, or nothing says it
-/// is not: its answer did not come. Each stream is asked once, until `by`.
-async fn gone(
+/// Of the publishes no one answered, each by its place in the batch and its
+/// subject, those whose stream is there, or may be, by their place, with why
+/// none of its servers answers: each is refused for
+/// the state of the bus ([`Refused::of_the_bus`]). The others are refused as
+/// no stream stores them: the server has not the stream known to take them, or
+/// that stream does not take them. Each stream is asked once, until `by` and for
+/// a second at most.
+async fn unheard(
     client: &async_nats::Client,
-    subjects: &[Subject],
+    publishes: &[(usize, Subject)],
     streams: Option<&[Stream]>,
     root: &str,
     by: tokio::time::Instant,
-) -> Result<(), String> {
-    // each stream asked, with what it takes: None when there is no such stream
-    let mut asked: Vec<(&str, Option<Vec<String>>)> = Vec::new();
-    for subject in subjects {
+) -> Vec<(usize, String)> {
+    // each stream asked, with what it takes: None when there is no such stream,
+    // an error when nothing says it
+    let mut asked: Vec<(&str, Result<Option<Vec<String>>, ()>)> = Vec::new();
+    let mut unheard = Vec::new();
+    // a server that is there says so at once: the publish waits for no more
+    let by = by.min(tokio::time::Instant::now() + Duration::from_secs(1));
+    for (index, subject) in publishes {
         let Some(stream) = taker(streams, root, subject) else { continue };
-        let unheard = || format!("{stream} takes {subject}, and none of its servers answers for it now");
         if !asked.iter().any(|(name, _)| *name == stream) {
             let ask = ask(client, format!("$JS.API.STREAM.INFO.{stream}"), Bytes::new());
-            let reply = tokio::time::timeout_at(by, ask).await.map_err(|_| unheard())?.map_err(|_| unheard())?;
-            let takes = match answer_of(&reply.payload) {
-                Ok(info) => Some(subjects_of(&info["config"])),
-                Err((Some(STREAM_NOT_FOUND), _)) => None,
-                Err(_) => return Err(unheard()),
+            let takes = match tokio::time::timeout_at(by, ask).await {
+                Ok(Ok(reply)) => match answer_of(&reply.payload) {
+                    Ok(info) => Ok(Some(subjects_of(&info["config"]))),
+                    Err((Some(STREAM_NOT_FOUND), _)) => Ok(None),
+                    Err(_) => Err(()),
+                },
+                _ => Err(()),
             };
             asked.push((stream, takes));
         }
-        let takes = asked.iter().find(|(name, _)| *name == stream).and_then(|(_, takes)| takes.as_deref());
-        if takes.is_some_and(|all| all.iter().any(|f| crate::pull::subject_matches(f, subject))) {
-            return Err(unheard());
+        let Some((_, takes)) = asked.iter().find(|(name, _)| *name == stream) else { continue };
+        // one that does not say takes it, as far as the bus knows
+        let takes_it = match takes {
+            Ok(Some(all)) => all.iter().any(|f| crate::pull::subject_matches(f, subject)),
+            Ok(None) => false,
+            Err(()) => true,
+        };
+        if takes_it {
+            unheard.push((*index, format!("{stream} takes {subject}, and none of its servers answers for it now")));
         }
     }
-    Ok(())
+    unheard
 }
 
 /// The subjects of a stream's config, as the server writes it.
@@ -1582,13 +1615,13 @@ fn subjects_of(config: &Value) -> Vec<String> {
 }
 
 /// Await the answers of the publishes sent so far, for `within` at most, and
-/// note which ones the stream refused, which it took for a duplicate, and the
-/// subjects of those no one answered.
+/// note which ones the stream refused, which it took for a duplicate, and
+/// which ones no one answered.
 /// Awaited, an answer gives its permit back.
 async fn heard(
     answers: &mut Vec<(usize, Subject, Bytes, jetstream::context::PublishAckFuture)>,
     answered: &mut Answered,
-    no_one: &mut Vec<Subject>,
+    no_one: &mut Vec<(usize, Subject)>,
     within: Duration,
     stored_only: bool,
 ) -> Result<(), String> {
@@ -1599,14 +1632,14 @@ async fn heard(
                 Ok(_) => {}
                 Err(error) => {
                     let unanswered = error.kind() == jetstream::context::PublishErrorKind::StreamNotFound;
-                    if unanswered && !no_one.contains(&subject) {
-                        no_one.push(subject.clone());
+                    if unanswered {
+                        no_one.push((index, subject.clone()));
                     }
                     // None: counted as read, which a source does not take
                     // for stored
-                    let refused = refusal(error)?.or_else(|| stored_only.then(|| ("no stream stores this subject".into(), false)));
-                    if let Some((error, lasting)) = refused {
-                        answered.refused.push(Refused { index, subject: subject.to_string(), error, lasting, payload });
+                    let refused = refusal(error)?.or_else(|| stored_only.then(|| Said::no_stream()));
+                    if let Some(Said { error, lasting, of_the_bus }) = refused {
+                        answered.refused.push(Refused { index, subject: subject.to_string(), error, lasting, of_the_bus, payload });
                     }
                 }
             }
@@ -1619,17 +1652,31 @@ async fn heard(
     }
 }
 
+/// What an answer that refuses a publish says: why, and whether it lasts and
+/// whether it says how the bus is ([`Refused`]).
+struct Said {
+    error: String,
+    lasting: bool,
+    of_the_bus: bool,
+}
+
+impl Said {
+    fn no_stream() -> Said {
+        Said { error: "no stream stores this subject".into(), lasting: false, of_the_bus: false }
+    }
+}
+
 /// What the stream's error answer to one publish says: the reason it refused
-/// it and whether that lasts (see [`Refused::lasting`]), None when it counts
-/// as read after all, Err when the answer did not come.
-fn refusal(error: jetstream::context::PublishError) -> Result<Option<(String, bool)>, String> {
+/// it (see [`Refused`]), None when it counts as read after all, Err when the
+/// answer did not come.
+fn refusal(error: jetstream::context::PublishError) -> Result<Option<Said>, String> {
     use jetstream::context::PublishErrorKind;
     match error.kind() {
         // no one answered the publish: the stream went away since the bus read
-        // the streams, or has no leader, and may be back
-        PublishErrorKind::StreamNotFound => Ok(Some(("no stream stores this subject".into(), false))),
+        // the streams, or has no leader, and may be back ([`unheard`])
+        PublishErrorKind::StreamNotFound => Ok(Some(Said::no_stream())),
         PublishErrorKind::TimedOut | PublishErrorKind::BrokenPipe => Err(error.to_string()),
-        PublishErrorKind::MaxPayloadExceeded => Ok(Some((error.to_string(), true))),
+        PublishErrorKind::MaxPayloadExceeded => Ok(Some(Said { error: error.to_string(), lasting: true, of_the_bus: false })),
         _ => {
             let stream = std::error::Error::source(&error).and_then(|source| source.downcast_ref::<jetstream::Error>());
             match stream {
@@ -1641,13 +1688,40 @@ fn refusal(error: jetstream::context::PublishError) -> Result<Option<(String, bo
                         ErrorCode::STREAM_SEALED,
                     ]
                     .contains(&said.error_code());
-                    Ok(Some((said.to_string(), lasting)))
+                    let error = said.to_string();
+                    Ok(Some(Said { lasting, of_the_bus: of_the_bus(said.error_code(), &error), error }))
                 }
                 // a service on the subject answered first: read, as with the barrier
                 None if error.kind() == PublishErrorKind::Other => Ok(None),
-                None => Ok(Some((error.to_string(), false))),
+                None => Ok(Some(Said { error: error.to_string(), lasting: false, of_the_bus: false })),
             }
         }
+    }
+}
+
+/// Whether the server refused a publish for how the bus is now, and not for
+/// the message: its stream is full and discards new messages, the server or
+/// the account has no storage or resources left, the stream or the cluster has
+/// no leader, or the stream is offline. The code says it, except that one code is that of every store
+/// that did not take a message: its words say whether it is one subject that
+/// has its messages, or a message too large for the store.
+fn of_the_bus(code: jetstream::ErrorCode, words: &str) -> bool {
+    use jetstream::ErrorCode;
+    match code {
+        ErrorCode::STREAM_STORE_FAILED => !words.contains("per subject") && !words.contains("too large"),
+        ErrorCode::ACCOUNT_RESOURCES_EXCEEDED
+        | ErrorCode::STORAGE_RESOURCES_EXCEEDED
+        | ErrorCode::MEMORY_RESOURCES_EXCEEDED
+        | ErrorCode::INSUFFICIENT_RESOURCES
+        | ErrorCode::CLUSTER_INCOMPLETE
+        | ErrorCode::CLUSTER_NOT_ACTIVE
+        | ErrorCode::CLUSTER_NOT_ASSIGNED
+        | ErrorCode::CLUSTER_NOT_AVAILABLE
+        | ErrorCode::CLUSTER_NOT_LEADER
+        // a server too old for the stream's settings, until it is upgraded
+        | ErrorCode::STREAM_OFFLINE
+        | ErrorCode::STREAM_OFFLINE_REASON => true,
+        _ => false,
     }
 }
 
@@ -3406,7 +3480,7 @@ impl Refusal {
     fn of(error: jetstream::context::PublishError) -> Refusal {
         let said = error.to_string();
         match refusal(error) {
-            Ok(Some((error, lasting))) => Refusal { error, lasting },
+            Ok(Some(Said { error, lasting, .. })) => Refusal { error, lasting },
             // an answer that is no stream's, or none in time: it may be one next time
             Ok(None) => Refusal { error: said, lasting: false },
             Err(error) => Refusal { error, lasting: false },
@@ -8839,6 +8913,71 @@ pub(crate) mod live {
         assert_eq!(fewer_copies(&AtomicBool::new(false), &names, &streams[1..2], 3), None, "none has fewer");
     }
 
+    /// What the server says of a publish it does not store, and whether that is
+    /// the state of the bus. The words are the server's own.
+    #[test]
+    fn a_refusal_of_a_publish_says_whether_it_is_the_state_of_the_bus() {
+        use jetstream::ErrorCode;
+        for (code, words, waits) in [
+            (ErrorCode::STREAM_STORE_FAILED, "maximum bytes exceeded", true),
+            (ErrorCode::STREAM_STORE_FAILED, "maximum messages exceeded", true),
+            (ErrorCode::STREAM_STORE_FAILED, "no space left on device", true),
+            (ErrorCode::STREAM_STORE_FAILED, "maximum messages per subject exceeded", false),
+            (ErrorCode::STREAM_STORE_FAILED, "message too large", false),
+            (ErrorCode::ACCOUNT_RESOURCES_EXCEEDED, "resource limits exceeded for account", true),
+            (ErrorCode::STREAM_OFFLINE, "stream is offline", true),
+            (ErrorCode::STREAM_OFFLINE_REASON, "stream is offline: unsupported - required API level: 3", true),
+            (ErrorCode::STORAGE_RESOURCES_EXCEEDED, "insufficient storage resources available", true),
+            (ErrorCode::MEMORY_RESOURCES_EXCEEDED, "insufficient memory resources available", true),
+            (ErrorCode::INSUFFICIENT_RESOURCES, "insufficient resources", true),
+            (ErrorCode::CLUSTER_NOT_AVAILABLE, "JetStream system temporarily unavailable", true),
+            (ErrorCode::CLUSTER_NOT_LEADER, "JetStream cluster can not handle request", true),
+            (ErrorCode::STREAM_MESSAGE_EXCEEDS_MAXIMUM, "message size exceeds maximum allowed", false),
+            (ErrorCode::STREAM_SEALED, "invalid operation on sealed stream", false),
+            (ErrorCode::STREAM_WRONG_LAST_SEQUENCE, "wrong last sequence: 3", false),
+        ] {
+            assert_eq!(of_the_bus(code, words), waits, "{code:?}: {words}");
+        }
+    }
+
+    /// A stream that is full, in messages or in bytes, and one that holds a
+    /// message for the subject and takes no second one: the server's own
+    /// answers.
+    #[test]
+    #[ignore]
+    fn a_batch_tells_a_full_stream_from_a_refusal_of_one_subject() {
+        let server = Server::start();
+        let bus = connect_own(&server.url()).unwrap();
+        let js = bus.jetstream();
+        let make = |name: &str, more: &str| {
+            let config = format!(r#"{{"name":"{name}","subjects":["{}.>"],"storage":"file","discard":"new"{more}}}"#, name.to_lowercase());
+            js.api(format!("STREAM.CREATE.{name}"), config.into()).unwrap();
+        };
+        make("MSGS", r#","max_msgs":1"#);
+        make("BYTES", r#","max_bytes":300"#);
+        make("SUBJ", r#","max_msgs_per_subject":1,"discard_new_per_subject":true"#);
+        bus.read_streams();
+        for subject in ["msgs.a", "bytes.a", "subj.a"] {
+            js.publish(subject, vec![b'x'; 100]).unwrap();
+        }
+        let mut batch = bus.batch_stored("vx");
+        for subject in ["msgs.b", "bytes.b", "subj.a", "subj.b"] {
+            batch.publish(subject, vec![b'y'; 150]).unwrap();
+        }
+        let refused = batch.confirm_each().unwrap();
+        let said: Vec<_> = refused.iter().map(|r| (r.subject.as_str(), r.error.split(" (").next().unwrap_or_default(), r.lasting, r.of_the_bus)).collect();
+        assert_eq!(said, [
+            ("msgs.b", "maximum messages exceeded", false, true),
+            ("bytes.b", "maximum bytes exceeded", false, true),
+            ("subj.a", "maximum messages per subject exceeded", false, false),
+        ]);
+        // sent again as it was, once there is room
+        js.api("STREAM.PURGE.MSGS".into(), "{}".into()).unwrap();
+        let mut batch = bus.batch_stored("vx");
+        batch.publish("msgs.b", refused[0].payload.clone()).unwrap();
+        assert!(batch.confirm_each().unwrap().is_empty());
+    }
+
     #[test]
     fn a_refusal_of_the_copies_is_told_apart_from_the_others() {
         let said = |replicas, code| refused_copies("T", replicas, code, "said");
@@ -8877,18 +9016,20 @@ pub(crate) mod live {
             batch.publish(subject, "x").unwrap();
         }
         let refused = batch.confirm_each()?;
-        Ok(refused.into_iter().map(|r| format!("{} {} {}", r.subject, r.error, r.lasting)).collect())
+        let bus = |r: &Refused| if r.of_the_bus { ", the bus" } else { "" };
+        Ok(refused.into_iter().map(|r| format!("{} {} {}{}", r.subject, r.error, r.lasting, bus(&r))).collect())
     }
 
     #[test]
     #[ignore]
-    fn no_leader_a_publish_no_one_answers_is_not_confirmed_while_its_stream_is_there() {
+    fn no_leader_a_publish_no_one_answers_waits_for_the_bus_while_its_stream_is_there() {
         let server = Server::without_jetstream();
         let cluster = Cluster::on(&server, json!({"total": 1, "streams": [stream("S", "s.>")]}));
         let bus = connect_own(&server.url()).unwrap();
         bus.read_streams();
         assert_eq!(cluster.asked(), ["LIST"]);
-        let unheard = Err("S takes s.one, and none of its servers answers for it now".to_string());
+        let unheard = |subject: &str| format!("{subject} S takes {subject}, and none of its servers answers for it now false, the bus");
+        let unheard = Ok(vec![unheard("s.one"), unheard("s.two"), unheard("s.one")]);
         let emits = ["s.one", "s.two", "s.one"];
         // no answer, "temporarily unavailable", and an answer: it is there
         for info in [None, Some(error(10008)), Some(stream("S", "s.>"))] {
@@ -8902,7 +9043,8 @@ pub(crate) mod live {
             assert_eq!(confirmed(bus.batch_stored("s"), &emits), unheard);
             assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
             assert_eq!(cluster.asked(), once);
-            assert_eq!(confirmed(bus.batch_of_a_source(), &emits), unheard);
+            let of_a_source = Err("S takes s.one, and none of its servers answers for it now".to_string());
+            assert_eq!(confirmed(bus.batch_of_a_source(), &emits), of_a_source);
             assert_eq!(cluster.asked(), once);
         }
         // the server has no such stream, or it does not take the subject
@@ -8916,6 +9058,51 @@ pub(crate) mod live {
         assert_eq!(confirmed(bus.batch_of_a_source(), &["u.one"]).unwrap(), ["u.one no stream stores this subject false"]);
         assert!(confirmed(bus.batch_stored("s"), &["u.one"]).unwrap().is_empty());
         assert!(cluster.asked().is_empty());
+    }
+
+    /// A client of the server that takes one publish on `subject`, answers it
+    /// with `said`, and is gone from the subject.
+    fn answers_once(server: &Server, subject: &str, said: Value) {
+        use std::io::{BufRead, BufReader, Write};
+        let mut to = std::net::TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+        to.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let mut from = BufReader::new(to.try_clone().unwrap());
+        let hello = "CONNECT {\"verbose\":false,\"headers\":true}\r\n";
+        to.write_all(format!("{hello}SUB {subject} 1\r\nUNSUB 1 1\r\nPING\r\n").as_bytes()).unwrap();
+        let mut line = String::new();
+        while line.trim_end() != "PONG" {
+            line.clear();
+            from.read_line(&mut line).unwrap();
+        }
+        let said = said.to_string();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            while !line.contains("MSG ") {
+                line.clear();
+                if from.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+            }
+            // MSG or HMSG: the subject, the subscription, then the reply
+            let reply = line.split_whitespace().nth(3).unwrap().to_string();
+            to.write_all(format!("PUB {reply} {}\r\n{said}\r\n", said.len()).as_bytes()).unwrap();
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn no_leader_a_refusal_keeps_what_it_says_beside_a_publish_no_one_answers() {
+        let server = Server::without_jetstream();
+        let cluster = Cluster::on(&server, json!({"total": 1, "streams": [stream("S", "s.>")]}));
+        cluster.says(Some(stream("S", "s.>")));
+        let bus = connect_own(&server.url()).unwrap();
+        bus.read_streams();
+        let too_large = json!({"error": {"code": 400, "err_code": 10054, "description": "message size exceeds maximum allowed"}});
+        answers_once(&server, "s.one", too_large);
+        let refused = confirmed(bus.batch_stored("s"), &["s.one", "s.one"]).unwrap();
+        assert!(refused[0].starts_with("s.one message size exceeds maximum allowed"), "{refused:?}");
+        assert!(refused[0].ends_with(" true"), "{refused:?}");
+        assert_eq!(refused[1], "s.one S takes s.one, and none of its servers answers for it now false, the bus");
     }
 
     #[test]
@@ -8985,9 +9172,10 @@ pub(crate) mod live {
         let cluster = Cluster::on(&server, error(10008));
         let bus = connect_own(&server.url()).unwrap();
         bus.read_streams();
-        let unheard = Err("VEJAS takes vx.a, and none of its servers answers for it now".to_string());
-        assert_eq!(confirmed(bus.batch_stored("vx"), &["vx.a"]), unheard);
-        assert_eq!(confirmed(bus.batch_of_a_source(), &["vx.a"]), unheard);
+        let unheard = "VEJAS takes vx.a, and none of its servers answers for it now".to_string();
+        assert_eq!(confirmed(bus.batch_stored("vx"), &["vx.a"]), Ok(vec![format!("vx.a {unheard} false, the bus")]));
+        // a source's batch is tried again whole
+        assert_eq!(confirmed(bus.batch_of_a_source(), &["vx.a"]), Err(unheard));
         cluster.says(Some(error(STREAM_NOT_FOUND)));
         assert_eq!(confirmed(bus.batch_stored("vx"), &["vx.a"]).unwrap(), ["vx.a no stream stores this subject false"]);
     }
@@ -9016,8 +9204,8 @@ pub(crate) mod live {
         let without = json!({"total": 2, "streams": [stream("A", "a.>")], "missing": ["B"]});
         assert_eq!(read(Some(without)), ["A a.>", "B b.>"]);
         cluster.asked();
-        let unheard = Err("B takes b.one, and none of its servers answers for it now".to_string());
-        assert_eq!(confirmed(bus.batch_stored("vx"), &["b.one"]), unheard);
+        let unheard = "b.one B takes b.one, and none of its servers answers for it now false, the bus";
+        assert_eq!(confirmed(bus.batch_stored("vx"), &["b.one"]), Ok(vec![unheard.to_string()]));
     }
 
     #[test]

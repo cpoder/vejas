@@ -153,6 +153,9 @@ The recommendation was `hold`, and the founder chose hold as the default,
 - A `secret()` or a `seen()` whose store does not answer keeps the
   delivery's pace (ADR-0039).
 
+A unit also holds, on the bus in place of a service, while a stream has no room
+for what it emits (ADR-0015, amendment of 2027-01-02).
+
 ## Consequences
 
 - An outage no longer fills the DLQ, and the flow resumes alone, in order.

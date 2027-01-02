@@ -134,7 +134,7 @@ impl Again for Holding<'_> {
 
 /// A held message has a hop of its own from the start of its hold (ADR-0040),
 /// failed and marked `vejas.hold`: in the events ring and in the record.
-fn held_hop(flow: &Unit, msg: &bus::Message, hop: &trace::Hop, why: String, preview: String, event: Option<Processed>) {
+pub(super) fn held_hop(flow: &Unit, msg: &bus::Message, hop: &trace::Hop, why: String, preview: String, event: Option<Processed>) {
     let name = &flow.handle.spec.name;
     record_trace(name, &msg.subject, false, Some(why.clone()), vec![], preview, event, Some(hop), msg.delivery());
     if metrics::observing() {
@@ -144,7 +144,7 @@ fn held_hop(flow: &Unit, msg: &bus::Message, hop: &trace::Hop, why: String, prev
 }
 
 /// The message a unit holds on, as its state and its events name it.
-fn held_on(msg: &bus::Message, carried: &trace::Context) -> On {
+pub(super) fn held_on(msg: &bus::Message, carried: &trace::Context) -> On {
     On { subject: msg.subject.clone(), stream_seq: msg.delivery().map(|d| d.stream_seq), trace: carried.clone() }
 }
 
@@ -406,6 +406,10 @@ pub(crate) mod tests {
 
     use super::*;
 
+    /// Held by a test that sets `NATS_URL` for a unit it runs, for as long as
+    /// the unit may read it.
+    pub(crate) static NATS_URL_SET: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// A `nats-server` of the test's own, on a port that it chooses, with the
     /// stream `T` of `vx.>` and one message in it.
     pub(crate) struct Server {
@@ -507,6 +511,7 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "starts a nats-server"]
     fn a_message_kept_after_one_that_was_lost_is_the_flows() {
+        let _env = NATS_URL_SET.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         std::env::set_var("VEJAS_ACK_WAIT_SECS", "1");
         let mut server = Server::start();
         let msg = server.message("keeping");

@@ -22,6 +22,10 @@ use crate::{Config, RUNNING};
 
 // ───────────────────────── the settings ─────────────────────────
 
+/// What a unit holds on while the bus does not store what it sends: its stream
+/// is full, or has no leader. In place of a system's name ([`Held::service`]).
+pub const THE_BUS: &str = "the bus";
+
 /// The longest wait between two tries, whatever a setting or a system says.
 pub const LONGEST: Duration = Duration::from_secs(3600);
 
@@ -381,6 +385,7 @@ impl<'a> Hold<'a> {
     pub fn say(&mut self) {
         self.state.generation = self.holder.acts.next_generation();
         match self.system() {
+            Some(THE_BUS) => eprintln!("{} held, the bus does not store what it sends: {}", self.holder.says, self.state.last_error),
             Some(system) => eprintln!("{} held while {system} is down: {}", self.holder.says, self.state.last_error),
             None => eprintln!("{} {}", self.holder.says, self.state.last_error),
         }
@@ -425,6 +430,7 @@ impl<'a> Hold<'a> {
         if let Some(system) = self.system() {
             let says = self.holder.says;
             match transition {
+                "resumed" if system == THE_BUS => eprintln!("{says} the bus stores what it sends again, resumed"),
                 "resumed" | "failed" => eprintln!("{says} {system} answers again, {transition}"),
                 other => eprintln!("{says} held for {} s, {other}", self.began.elapsed().as_secs()),
             }

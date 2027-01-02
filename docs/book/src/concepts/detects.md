@@ -264,7 +264,8 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
 - **Poison.** A payload that is not one event, or an event the engine refuses
   with an error, is parked in the DLQ at once
   ([ADR-0015](../../../adr/0015-dead-letter-queue.md)). So is an event whose
-  emit the server refuses. A message the engine fails on without an error
+  emit the server refuses for what it is; an alert the bus only has no room
+  for now is [waited for](composition.md#an-emit-the-bus-has-no-room-for). A message the engine fails on without an error
   gets one more try, and is parked after a second failure: see
   [A message the engine fails on](#a-message-the-engine-fails-on).
 - **What the engine keeps of an event.** Its decoder keeps the first 256 KiB
