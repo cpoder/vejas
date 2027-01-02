@@ -5,13 +5,105 @@ use std::sync::{Arc, Barrier};
 #[test]
 fn each_answer() {
     let not_asked = || -> bool { panic!("the bus is not asked") };
-    assert_eq!(why(true, true, true, not_asked, true), Some("stopping"));
-    assert_eq!(why(true, false, false, not_asked, false), Some("stopping"));
-    assert_eq!(why(false, false, true, not_asked, false), Some("starting"));
-    assert_eq!(why(false, true, false, not_asked, false), Some("the bus is not reached"));
-    assert_eq!(why(false, true, true, || false, false), Some("the bus does not answer"));
-    assert_eq!(why(false, true, true, || true, false), Some("the published versions are not read yet"));
-    assert_eq!(why(false, true, true, || true, true), None);
+    assert_eq!(why(true, true, true, not_asked, true, not_asked), Some("stopping"));
+    assert_eq!(why(true, false, false, not_asked, false, not_asked), Some("stopping"));
+    assert_eq!(why(false, false, true, not_asked, false, not_asked), Some("starting"));
+    assert_eq!(why(false, true, false, not_asked, false, not_asked), Some("the bus is not reached"));
+    assert_eq!(why(false, true, true, || false, false, not_asked), Some("the bus does not answer"));
+    assert_eq!(why(false, true, true, || true, false, not_asked), Some("the published versions are not read yet"));
+    assert_eq!(why(false, true, true, || true, true, || false), Some("the bus has no leader"));
+    assert_eq!(why(false, true, true, || true, true, || true), None);
+}
+
+/// What the questions say when they are answered `good` or not, each at its
+/// second.
+fn there(leader: &Leader, start: Instant, second: u64, good: bool) -> bool {
+    leader.there(start + Duration::from_secs(second), || good)
+}
+
+#[test]
+fn ten_seconds_without_a_good_answer_are_said() {
+    let (leader, start) = (Leader::new(), Instant::now());
+    assert!(there(&leader, start, 0, true));
+    for second in [2, 4, 6, 8, 10] {
+        assert!(there(&leader, start, second, false), "{second}");
+    }
+    assert!(!there(&leader, start, 12, false));
+    assert!(!there(&leader, start, 14, false));
+    assert!(there(&leader, start, 16, true), "one good answer ends it");
+    // an election: a few seconds, and the ten count again from its first
+    for second in [18, 20, 22, 24, 26] {
+        assert!(there(&leader, start, second, false), "{second}");
+    }
+    assert!(!there(&leader, start, 28, false));
+}
+
+#[test]
+fn a_bus_that_never_gave_a_good_answer_is_not_judged() {
+    let (leader, start) = (Leader::new(), Instant::now());
+    for second in (0..120).step_by(2) {
+        assert!(there(&leader, start, second, false), "{second}");
+    }
+}
+
+#[test]
+fn it_is_asked_every_two_seconds_at_most() {
+    let (leader, start) = (Leader::new(), Instant::now());
+    assert!(there(&leader, start, 8, true));
+    assert!(there(&leader, start, 10, false));
+    let early = start + Duration::from_millis(11_900);
+    assert!(leader.there(early, || panic!("asked again within its time")));
+    assert!(there(&leader, start, 12, false));
+    assert!(!there(&leader, start, 22, false));
+    assert!(!leader.there(start + Duration::from_millis(23_000), || panic!("asked again within its time")));
+}
+
+#[test]
+fn one_server_is_asked_for_no_leader() {
+    assert!(led(false, &Leader::new(), || panic!("asked outside a cluster")));
+    let asked = std::cell::Cell::new(false);
+    assert!(led(true, &Leader::new(), || !asked.replace(true)));
+    assert!(asked.get());
+}
+
+#[test]
+fn a_balancer_that_asks_every_five_minutes_hears_it_at_the_second_question() {
+    let (leader, start) = (Leader::new(), Instant::now());
+    assert!(there(&leader, start, 0, true));
+    assert!(there(&leader, start, 300, false));
+    assert!(!there(&leader, start, 600, false));
+}
+
+#[test]
+fn a_long_silence_of_the_askers_starts_over() {
+    let (leader, start) = (Leader::new(), Instant::now());
+    assert!(there(&leader, start, 0, true));
+    assert!(there(&leader, start, 2, false));
+    // nobody asked for eleven minutes, and the answers may have been good
+    // meanwhile
+    assert!(there(&leader, start, 662, false));
+    assert!(there(&leader, start, 670, false));
+    assert!(!there(&leader, start, 672, false));
+}
+
+#[test]
+fn a_request_does_not_wait_for_the_question_of_another() {
+    let leader = Arc::new(Leader::new());
+    let (asking, started) = std::sync::mpsc::channel();
+    let (answer, answered) = std::sync::mpsc::channel::<bool>();
+    let one = {
+        let leader = leader.clone();
+        std::thread::spawn(move || {
+            leader.there(Instant::now(), || {
+                asking.send(()).unwrap();
+                answered.recv().unwrap()
+            })
+        })
+    };
+    started.recv().unwrap();
+    assert!(leader.there(Instant::now(), || panic!("asked twice at once")));
+    answer.send(true).unwrap();
+    assert!(one.join().unwrap());
 }
 
 #[test]
