@@ -1,8 +1,10 @@
-//! How much room the runtime's stream has under its limit in bytes. The look
-//! of `waiting.rs` gives what the stream holds: it is in `/metrics`, and a
-//! stream that fills, and one that is full, are said in a line and on
-//! `<root>.dlq.events`. Nothing is said of a stream that lets go of its oldest
-//! messages to stay under its limit: that one is never full.
+//! How much room the runtime's stream has under its limit, in bytes or in
+//! messages. The look of `waiting.rs` gives what the stream holds: it is in
+//! `/metrics`, and a stream that fills, and one that is full for sources, are
+//! said in a line and on `<root>.dlq.events`. From nine tenths of the limit on
+//! sources wait, and what is left is for what flows and rules send. Nothing is
+//! said or held of a stream that lets go of its oldest messages to stay under
+//! its limit: that one is never full.
 
 use super::*;
 use vejas_connector::names;
@@ -11,9 +13,11 @@ use vejas_connector::names;
 /// again only once it went under the next, in percent.
 const FILLING: u64 = 80;
 const FILLED_NO_MORE: u64 = 70;
-/// It is full from this share on. A message is refused where it does not fit,
-/// so a stream that refuses stands a message's size under its limit.
-const FULL: u64 = 99;
+/// It is full for sources from this share on: they wait.
+const FULL: u64 = 90;
+/// From this share on the next look comes soon, so that sources neither pass
+/// [`FULL`] by much nor wait long once the stream went under it.
+const NEAR: u64 = 85;
 
 /// What the last look saw.
 static SEEN: Mutex<Option<bus::Fill>> = Mutex::new(None);
@@ -43,10 +47,37 @@ enum Event {
     Full,
 }
 
+/// How much of its nearer limit a stream that refuses new messages holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Part {
+    percent: u64,
+    /// The nearer limit is the one in messages.
+    in_messages: bool,
+}
+
+impl Part {
+    fn of(fill: &bus::Fill) -> Part {
+        let of = |held: u64, max: Option<u64>| {
+            max.filter(|&max| max > 0 && fill.refuses_new).map_or(0, |max| held.saturating_mul(100) / max)
+        };
+        let (bytes, messages) = (of(fill.bytes, fill.max_bytes), of(fill.state.messages, fill.max_msgs));
+        Part { percent: bytes.max(messages), in_messages: messages > bytes }
+    }
+
+    /// Sources wait.
+    fn full(self) -> bool {
+        self.percent >= FULL
+    }
+
+    /// The next look is to come soon.
+    fn near(self) -> bool {
+        self.percent >= NEAR
+    }
+}
+
 impl Looks {
     fn look(&mut self, fill: &bus::Fill) -> Option<Event> {
-        let limit = fill.max_bytes.filter(|&max| max > 0 && fill.refuses_new);
-        let part = limit.map_or(0, |max| fill.bytes.saturating_mul(100) / max);
+        let part = Part::of(fill).percent;
         self.filling &= part >= FILLED_NO_MORE;
         self.full &= part >= FILLING;
         if part >= FULL && !self.full {
@@ -63,31 +94,37 @@ impl Looks {
 
 /// The line of an event.
 fn line(stream: &str, fill: &bus::Fill, event: &Event) -> String {
-    let (held, limit) = (size(fill.bytes), size(fill.max_bytes.unwrap_or(0)));
-    let what = match event {
-        Event::Filling => "is filling",
-        Event::Full => "is full",
+    let (held, limit, raise) = match Part::of(fill).in_messages {
+        true => (fill.state.messages.to_string(), format!("{} messages", fill.max_msgs.unwrap_or(0)), "the stream's max_msgs"),
+        false => (size(fill.bytes), size(fill.max_bytes.unwrap_or(0)), "VEJAS_STREAM_MAX_BYTES"),
     };
-    let then = match event {
-        Event::Filling => "Full, it refuses what comes and loses nothing",
-        Event::Full => "It refuses what comes and loses nothing of what it holds",
+    let (what, then) = match event {
+        Event::Filling => ("is filling", format!(". From {FULL} % on, webhooks get 503 and sources wait")),
+        Event::Full => ("is full", ", and keeps the rest for what flows send. Webhooks get 503 and sources wait".to_string()),
     };
     format!(
-        "[vejas] stream {stream} {what}: it holds {held} of the {limit} it may. {then}. \
-         Set an age limit (VEJAS_STREAM_MAX_AGE_SECS), purge what is not needed, or raise VEJAS_STREAM_MAX_BYTES"
+        "[vejas] stream {stream} {what}: it holds {held} of the {limit} it may{then}. \
+         Set an age limit (VEJAS_STREAM_MAX_AGE_SECS), purge what is not needed, or raise {raise}"
     )
 }
 
-/// Take in what the stream holds now, and say what there is to say.
-pub(crate) fn look(js: &bus::JetStream, stream: &str, fill: &bus::Fill) {
+/// Take in what the stream holds now: make sources wait or go on, and say what
+/// there is to say. True while the next look is to come soon.
+pub(crate) fn look(js: &bus::JetStream, stream: &str, fill: &bus::Fill) -> bool {
     *SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(*fill);
-    let Some(event) = LOOKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).look(fill) else { return };
+    let part = Part::of(fill);
+    js.keep_for_flows(part.full());
+    let near = part.near();
+    let Some(event) = LOOKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).look(fill) else { return near };
     eprintln!("{}", line(stream, fill, &event));
     let transition = match event {
         Event::Filling => "stream_filling",
         Event::Full => "stream_full",
     };
-    let said = json!({"ts": now_secs(), "transition": transition, "bytes": fill.bytes, "limit": fill.max_bytes});
+    let mut said = json!({"ts": now_secs(), "transition": transition, "bytes": fill.bytes, "limit": fill.max_bytes});
+    if part.in_messages {
+        (said["messages"], said["max_msgs"]) = (fill.state.messages.into(), fill.max_msgs.into());
+    }
     // one of each is kept by the bus, whatever the number of instances
     let id = format!("{stream}:{}:{transition}:{}", fill.state.created.unwrap_or(0), fill.state.first_seq);
     let envelope = vejas_connector::Envelope { id: Some(id), ..Default::default() };
@@ -96,6 +133,7 @@ pub(crate) fn look(js: &bus::JetStream, stream: &str, fill: &bus::Fill) {
     if let Err(refused) = js.publish_carrying(&subject, serde_json::to_vec(&said).unwrap_or_default(), &envelope) {
         eprintln!("[vejas] the {transition} event not published: {}", refused.error);
     }
+    near
 }
 
 /// The stream's lines of `/metrics`.

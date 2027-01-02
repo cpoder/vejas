@@ -672,6 +672,9 @@ struct Shared {
     replicas: AtomicU64,
     /// The account's streams, as last read.
     streams: Mutex<StreamsSeen>,
+    /// What is left of the runtime's stream is for what flows and rules send
+    /// ([`JetStream::keep_for_flows`]).
+    sources_wait: AtomicBool,
 }
 
 /// The streams of the account as the bus last read them.
@@ -888,7 +891,7 @@ fn open(url: &str, shared_as: Option<String>) -> Result<Bus, String> {
             .max_ack_inflight(ACKS_IN_FLIGHT)
             .build(link.client.clone());
         let replicas = AtomicU64::new(crate::environment::number("VEJAS_REPLICAS"));
-        Ok(Bus(Arc::new(Shared { link, js, replicas, streams: Mutex::default() })))
+        Ok(Bus(Arc::new(Shared { link, js, replicas, streams: Mutex::default(), sources_wait: AtomicBool::new(false) })))
     })
 }
 
@@ -967,15 +970,28 @@ impl Bus {
             held: Vec::new(),
             stored: None,
             stored_only: false,
+            of_a_source: false,
             wait: BARRIER_WAIT,
         }
     }
 
     /// The same, for a source that counts what a stream stored and nothing
     /// else: each publish waits for a stream's answer, and one to a subject
-    /// no stream stores is refused, as one that may clear.
+    /// no stream stores is refused, as one that may clear. Nor is one sent
+    /// while sources wait ([`JetStream::keep_for_flows`]).
     pub fn batch_of_a_source(&self) -> Batch {
-        Batch { stored_only: true, ..self.batch() }
+        Batch { stored_only: true, of_a_source: true, ..self.batch() }
+    }
+
+    /// Why a source may not publish `subject` now: sources wait, and the
+    /// runtime's own stream takes it.
+    pub(crate) fn kept_from_sources(&self, subject: &str) -> Option<String> {
+        if !self.0.sources_wait.load(Ordering::Relaxed) {
+            return None;
+        }
+        let names = crate::names::here();
+        let taken = taker(self.streams_seen().as_deref(), &format!("{}.>", names.root), subject) == Some(names.stream.as_str());
+        taken.then(|| format!("the stream {} is full for sources: what is left of it is for what flows send", names.stream))
     }
 
     /// The same, for the emits of units: a publish to a subject a stream
@@ -991,6 +1007,7 @@ impl Bus {
             held: Vec::new(),
             stored: Some(format!("{root}.>")),
             stored_only: false,
+            of_a_source: false,
             wait: BARRIER_WAIT,
         }
     }
@@ -1288,6 +1305,8 @@ pub struct Batch {
     stored: Option<String>,
     /// Every publish waits for a stream's answer ([`Bus::batch_of_a_source`]).
     stored_only: bool,
+    /// What it holds a source let in ([`Batch::as_a_source`]).
+    of_a_source: bool,
     /// How long the stream has to answer a group of publishes.
     wait: Duration,
 }
@@ -1350,6 +1369,13 @@ impl Batch {
         let limit = self.bus.0.link.client.max_payload();
         let headers = envelope_headers(envelope, Some(trace), payload.len(), limit)?;
         self.hold(subject, headers, payload)
+    }
+
+    /// What it holds a source let in: none of it goes to the runtime's
+    /// stream while sources wait ([`JetStream::keep_for_flows`]).
+    pub fn as_a_source(mut self) -> Batch {
+        self.of_a_source = true;
+        self
     }
 
     /// Waits for each group of answers no longer than `wait`, for a source
@@ -1457,7 +1483,7 @@ impl Batch {
         };
         let (epoch, group_wait) = (link.epoch(), self.wait);
         let js = &self.bus.0.js;
-        let every = self.stored_only;
+        let (every, of_a_source) = (self.stored_only, self.of_a_source);
         let bus = &self.bus;
         let held = &mut self.held;
         wait(async {
@@ -1469,6 +1495,11 @@ impl Batch {
             // the publishes no one answered, by their place in the batch
             let mut no_one: Vec<(usize, Subject)> = Vec::new();
             for (index, (subject, headers, payload)) in held.drain(..).enumerate() {
+                if let Some(error) = of_a_source.then(|| bus.kept_from_sources(&subject)).flatten() {
+                    let subject = subject.to_string();
+                    answered.refused.push(Refused { index, subject, error, lasting: false, of_the_bus: true, payload });
+                    continue;
+                }
                 let stored = match known.iter().find(|(s, _)| *s == subject) {
                     Some((_, stored)) => *stored,
                     None => {
@@ -3596,6 +3627,15 @@ impl JetStream {
         envelope: &Envelope,
     ) -> Result<u64, String> {
         self.publish_answered(subject, payload, trace, envelope).map(|stored| stored.sequence).map_err(|refusal| refusal.error)
+    }
+
+    /// Keep what is left of the runtime's stream for what flows and rules
+    /// send, or no longer: meanwhile what a source publishes to it is refused,
+    /// as a refusal that may clear. The runtime says it at each look at the
+    /// stream, for the connection that its units share. A program that makes
+    /// no such look is never held back.
+    pub fn keep_for_flows(&self, keep: bool) {
+        self.bus().0.sources_wait.store(keep, Ordering::Relaxed);
     }
 
     /// [`JetStream::publish_with`], saying whether the stream took it for a

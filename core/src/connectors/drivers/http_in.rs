@@ -526,7 +526,7 @@ impl Framing {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::process::Child;
     use std::sync::atomic::AtomicBool;
@@ -658,6 +658,23 @@ mod tests {
             let _ = self.child.wait();
             let _ = std::fs::remove_dir_all(&self.store);
         }
+    }
+
+    /// The client's end of a connection that `http-in` serves on `js`.
+    pub(crate) fn served(js: &bus::JetStream) -> TcpStream {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let (mut sock, _) = listener.accept().unwrap();
+        let js = js.clone();
+        thread::spawn(move || handle_http_in(&Quiet, "connector:t", &mut sock, &js, "vx", None, None, &[], &|| true));
+        client
+    }
+
+    /// The status of the answer to a `POST` of `body` to `path`, and its body.
+    pub(crate) fn posted(js: &bus::JetStream, path: &str, body: &str) -> (u16, Value) {
+        let (head, said) = ask(&mut served(js), &post(path, body));
+        (head[9..12].parse().unwrap(), said)
     }
 
     struct Quiet;

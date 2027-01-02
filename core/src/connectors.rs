@@ -27,7 +27,7 @@ pub mod answer;
 mod audit;
 mod body;
 mod calendar;
-mod drivers;
+pub(crate) mod drivers;
 mod folder;
 mod host;
 mod http_client;

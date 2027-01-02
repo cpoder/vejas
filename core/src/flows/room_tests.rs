@@ -223,6 +223,78 @@ pub(crate) fn until(secs: u64, what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// `VEJAS` with a limit of 1 MB, which refuses what it has no room for, or
+/// with none.
+fn limited(kit: &Kit, max_bytes: i64) {
+    let subjects = r#"["vx.s.>","vx.in.>","vx.dlq.>","vx.flow.>","vx.proposals.>"]"#;
+    let stream = format!(r#"{{"name":"VEJAS","storage":"file","subjects":{subjects},"discard":"new","max_bytes":{max_bytes}}}"#);
+    kit.api("STREAM.UPDATE.VEJAS", stream);
+}
+
+/// From nine tenths of the stream's limit on, a webhook gets 503, as the
+/// other sources and an `api` flow's request are refused: what flows, rules
+/// and approved actions send is still stored. Under it, and on a stream with
+/// no limit, the next look lets them go on.
+#[test]
+#[ignore = "starts a nats-server"]
+fn from_nine_tenths_of_its_limit_the_stream_is_for_what_flows_send() {
+    use crate::connectors::drivers::http_in::tests::posted;
+    let kit = Kit::start();
+    limited(&kit, 1_000_000);
+    let fill = || kit.js.stream_fill("VEJAS").unwrap().unwrap();
+    let look = || crate::room::look(&kit.js, "VEJAS", &fill());
+    let mut pads = Vec::new();
+    while fill().bytes < 920_000 {
+        pads.push(kit.js.publish("vx.s.pad", vec![b'x'; 10_000]).unwrap());
+    }
+    let (status, _) = posted(&kit.js, "/ingest/in.a", "{}");
+    assert_eq!(status, 202, "nothing holds it before a look");
+    assert!(look(), "the next look comes soon");
+    let (status, said) = posted(&kit.js, "/ingest/in.a", "{}");
+    assert_eq!(status, 503, "{said}");
+    assert!(said["error"].as_str().unwrap().contains("the stream VEJAS is full for sources: what is left of it is for what flows send"), "{said}");
+    // a source that publishes in batches: its own stream's subjects alone
+    // the runtime reads the streams as it connects
+    kit.nc.read_streams();
+    let mut batch = kit.nc.batch_of_a_source();
+    batch.publish("vx.in.b", "{}").unwrap();
+    batch.publish("vx.out.of.another.stream", "{}").unwrap();
+    let refused = batch.confirm_answered().unwrap().refused;
+    assert_eq!(refused.iter().map(|r| (r.index, r.lasting)).collect::<Vec<_>>(), [(0, false)], "{refused:?}");
+    // an api flow's request, and an approved action
+    let mut ctx = vjs::Ctx::new(Default::default());
+    ctx.emits.push(("vx.in.emit".into(), serde_json::json!({})));
+    let carried = trace::Hop::begin(None).context();
+    let unsent = crate::api::publish_emits(&ctx, &carried);
+    assert!(matches!(&unsent, Err(crate::api::Unsent::Unconfirmed(why)) if why.contains("full for sources")));
+    let approved = crate::api::publish_each(&ctx, &carried, Some("a1"), &[0]);
+    assert!(matches!(&approved, Ok(refused) if refused.is_empty()));
+    // and a flow's emit
+    let unit = kit.flow("copy", r#"emit f"vx.s.done.{n}", {n: n}"#);
+    kit.publish("vx.s.copy", 1, "");
+    let mut unit = unit.start();
+    until(20, "the flow's emit is stored", || kit.stored("VEJAS", "vx.s.done.>").len() == 1);
+    unit.stop();
+    let stored = kit.stored("VEJAS", "vx.in.>");
+    assert_eq!(stored.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), ["vx.in.a", "vx.in.emit"]);
+    // room again: under nine tenths
+    while fill().bytes >= 885_000 {
+        kit.js.delete_message("VEJAS", pads.pop().unwrap(), bus::Erase::AsItIs).unwrap();
+    }
+    assert_eq!(posted(&kit.js, "/ingest/in.a", "{}").0, 503, "the look has not come");
+    assert!(look());
+    assert_eq!(posted(&kit.js, "/ingest/in.a", "{}").0, 202);
+    // closed again, and the limit goes
+    while fill().bytes < 920_000 {
+        kit.js.publish("vx.s.pad", vec![b'x'; 10_000]).unwrap();
+    }
+    assert!(look());
+    assert_eq!(posted(&kit.js, "/ingest/in.a", "{}").0, 503);
+    limited(&kit, -1);
+    assert!(!look());
+    assert_eq!(posted(&kit.js, "/ingest/in.a", "{}").0, 202);
+}
+
 const ONE_EMIT: &str = r#"emit f"vx.out.{n}", {n: n}"#;
 
 /// A backlog longer than two rounds waits for room: each message runs once,

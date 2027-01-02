@@ -804,7 +804,7 @@ impl Watch {
         // a bus that does not answer leaves what was seen last
         let Some(js) = &self.js else { return };
         let Ok(Some(fill)) = js.stream_fill(stream) else { return };
-        room::look(js, stream, &fill);
+        let near_full = room::look(js, stream, &fill);
         let state = fill.state;
         let now = i64::try_from(vejas_connector::span::now_nanos()).unwrap_or(i64::MAX);
         // a stream that refuses at its limit in messages or bytes lets go of
@@ -817,6 +817,9 @@ impl Watch {
             reach(js, stream, &state, planned);
         }
         self.pause = every(state.max_age, held.map(|first| Duration::from_nanos(now.saturating_sub(first).max(0) as u64)));
+        if near_full {
+            self.pause = self.pause.min(LOOK_AGAIN);
+        }
         self.looked = None;
         copies::note_while(limited);
         // what was seen under a limit says nothing without one
