@@ -354,3 +354,18 @@ fn a_run_that_is_shown_takes_what_a_record_masked() {
     let mut live = vjs::Engine::live(std::env::temp_dir(), String::new());
     assert!(vjs::run(&prog, &event, &mut live).is_err());
 }
+
+/// Nothing of the flow runs on what has not its shape, in a run and in the
+/// run of a tool that acts: the reasons are the shape's, not those of a
+/// first statement that could not take the value.
+#[test]
+fn no_statement_runs_before_the_check() {
+    let prog = vjs::parse("EVENT = {qty: \"integer\"}\nx = qty * 2\n").unwrap();
+    let why = "what came is not what this flow takes: qty: a text, and an integer is expected";
+    let event = json!({"qty": "a"});
+    let mut engine = vjs::Engine::live(std::env::temp_dir(), String::new());
+    assert_eq!(vjs::run(&prog, &event, &mut engine).err().unwrap(), why);
+    let mut engine = vjs::Engine::live(std::env::temp_dir(), String::new());
+    let (_, ran) = vjs::tape::run_acting(&prog, &event, Default::default(), &mut engine);
+    assert_eq!(ran.err().unwrap(), why);
+}
