@@ -83,7 +83,7 @@ for. It stops nothing.
 | `VEJAS_DLQ_EVENT_SECS` | a whole number of seconds from 0 to 31536000 | 60 |
 | `VEJAS_LEASE_TTL_SECS` | a whole number of seconds from 1 to 31536000 | 10 |
 | `VEJAS_STREAM_MAX_AGE_SECS` | a whole number of seconds from 0 to 3153600000 | for ever |
-| `VEJAS_STREAM_MAX_BYTES` | a whole number of bytes from 0 to 9223372036854775807 | no limit |
+| `VEJAS_STREAM_MAX_BYTES` | a whole number of bytes, 0 or more | no limit |
 | `OTEL_TRACES_SAMPLER_ARG` | a fraction from 0 to 1 | 1 |
 | `VEJAS_REPLICAS` | 1, 3 or 5 | 1 |
 | `VEJAS_STATUS_SECS` | a whole number of seconds from 1 to 31536000 | 60 |

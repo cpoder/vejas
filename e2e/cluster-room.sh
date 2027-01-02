@@ -8,7 +8,8 @@
 # what it lacked comes once that is done.
 #
 # The machines are 127.0.0.2 to 127.0.0.4, with the same ports and no container.
-# It writes some 3 GB, with the smallest store that `init` takes.
+# It writes some 5 GB, with the smallest store that `init` takes, and needs the
+# nats-server of CI: 2.10.24 does not take a higher limit while it runs.
 #   e2e/cluster-room.sh      (needs nats-server and the nats CLI; BIN=path/to/vejas-runtime)
 set -uo pipefail
 cd "$(dirname "$0")/.."
