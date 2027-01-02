@@ -14,7 +14,9 @@
 //!
 //! A message that was sent in a take that was undone may still be on its way.
 //! So the id of a state that is over is kept as a former one of its row, under
-//! which its next state is offered: the bus stores one message of an id.
+//! which its next state is offered: the bus stores one message of an id. A row
+//! that was published under a former id has not answered for its own one,
+//! which is a former one once its take is committed.
 //!
 //! Nothing here asks the database.
 
@@ -100,9 +102,10 @@ pub(super) struct Record {
     /// Those of takes before it that were undone, and that came again neither
     /// in a take that was committed nor in this one. The oldest come first.
     owed: Vec<Row>,
-    /// The ids of the states of rows that are over, and what tells their rows
-    /// from the others: of each row that no take has committed since. The
-    /// oldest come first.
+    /// The former ids of rows, each with what tells its row from the others:
+    /// those of states that are over, and once a take was committed, for a row
+    /// that had some, the id that the take gave it alone. The oldest come
+    /// first.
     past: Vec<(Which, [u8; 16])>,
     /// The mark of the first take after the last one that was undone. 0: none
     /// was made yet.
@@ -157,8 +160,7 @@ impl Record {
     /// it had is a former one. Several rows
     /// can have one key, as the lines of an order that a statement joins: what
     /// one of them still says is owed. Those that are still owed after
-    /// [`OWED_FOR`] are let go, and the former ids with them. Those of the rows
-    /// of a take that was committed are over.
+    /// [`OWED_FOR`] are let go, and the former ids with them.
     pub(super) fn next<'a>(&self, now: u64, number: Option<u64>, rows: impl Iterator<Item = (&'a [u8], Which)>) -> Record {
         let mark = now.max(self.mark + 1);
         let mut owed: HashMap<[u8; 16], VecDeque<usize>> = HashMap::new();
@@ -185,11 +187,11 @@ impl Record {
         let rows: Vec<Row> = rows.collect();
         let since = if self.since == 0 { mark } else { self.since };
         let texts: HashSet<[u8; 16]> = rows.iter().map(|row| row.digest).collect();
-        let (of_these, committed) = (whose(&rows), whose(&self.rows));
+        let of_these = whose(&rows);
         let changed = |row: &Row| of_these.contains(&row.which) && !texts.contains(&row.digest);
         let (mut owed, mut past) = (Vec::new(), Vec::new());
         if mark - since <= OWED_FOR {
-            past = self.past.iter().filter(|(which, _)| !committed.contains(which)).copied().collect();
+            past = self.past_left();
             for (row, _) in self.owed.iter().zip(came).filter(|(_, came)| !came) {
                 match changed(row) {
                     true => past.push((row.which, row.id)),
@@ -214,6 +216,20 @@ impl Record {
         gone
     }
 
+    /// The former ids once its rows are committed: those of the rows that it
+    /// does not have, and of each of its rows that had some, its own. A record
+    /// whose take was undone has no rows, and keeps them all.
+    fn past_left(&self) -> Vec<(Which, [u8; 16])> {
+        if self.past.is_empty() {
+            return Vec::new();
+        }
+        let committed = whose(&self.rows);
+        let had: HashSet<Which> = self.past.iter().map(|(which, _)| *which).collect();
+        let mut left: Vec<_> = self.past.iter().filter(|(which, _)| !committed.contains(which)).copied().collect();
+        left.extend(self.rows.iter().filter(|row| had.contains(&row.which)).map(|row| (row.which, row.id)));
+        left
+    }
+
     /// The former ids of each row that has some, of the unit whose place is
     /// `place`: the oldest first.
     pub(super) fn former(&self, place: &str) -> HashMap<Which, Vec<String>> {
@@ -233,15 +249,14 @@ impl Record {
     /// was seen, and nothing is owed. What was owed may still be on its way,
     /// and ends when it would have.
     pub(super) fn settled(&self) -> Record {
-        let committed = whose(&self.rows);
-        let mut past: Vec<_> = self.past.iter().filter(|(which, _)| !committed.contains(which)).copied().collect();
+        let mut past = self.past_left();
         past.extend(self.owed.iter().filter(|row| row.which != Which::default()).map(|row| (row.which, row.id)));
         Record { mark: self.mark, past, since: self.since, ..Record::default() }
     }
 
     /// Whether [`Record::settled`] ends something of it.
     pub(super) fn settles(&self, settled: &Record) -> bool {
-        self.owes() || self.past.len() != settled.past.len()
+        self.owes() || self.past != settled.past
     }
 
     /// Whether `next` has the rows of this take, in any order.

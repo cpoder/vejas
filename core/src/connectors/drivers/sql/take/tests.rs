@@ -231,16 +231,40 @@ fn rows_of_one_key_have_their_former_ids_together() {
 }
 
 #[test]
-fn a_take_that_was_committed_ends_what_is_former() {
+fn a_take_that_was_committed_keeps_of_its_keys_their_own_ids_alone() {
     let one = undone(of_keys(&Record::default(), 1, &[("1", "a"), ("2", "a")]));
     // committed: "1" is published under its former id, or after it
     let two = of_keys(&one, 2, &[("1", "b"), ("2", "a")]);
     assert_eq!(formers(&two, "1").len(), 1);
+    let own = ids(&two)[..1].to_vec();
     let three = of_keys(&two, 3, &[("1", "c")]);
-    assert!(three.former(PLACE).is_empty(), "{:?}", three.former(PLACE));
+    assert_eq!((formers(&three, "1"), formers(&three, "2")), (own.clone(), vec![]));
     // and so where the next take gives no row
     let settled = two.settled();
-    assert!(settled.former(PLACE).is_empty() && !settled.owes());
+    assert_eq!((formers(&settled, "1"), formers(&settled, "2"), settled.owes()), (own, vec![], false));
+    // a take that gives no row again ends nothing more
+    assert!(two.settles(&settled) && !settled.settles(&settled.settled()));
+}
+
+/// A row that a committed take published may have done so under a former id,
+/// and what it was given itself may still be on its way.
+#[test]
+fn a_key_that_had_former_ids_keeps_those_of_the_rows_that_were_committed() {
+    // lines of one order: one changes, and the other does not
+    let one = of_keys(&Record::default(), 1, &[("5", "nut"), ("5", "bolt")]);
+    let had = ids(&one);
+    let two = of_keys(&undone(one), 2, &[("5", "nut"), ("5", "nail")]);
+    assert_eq!(formers(&two, "5"), had[1..]);
+    let three = of_keys(&two, 3, &[("5", "nut"), ("5", "screw")]);
+    assert_eq!(formers(&three, "5"), ids(&two));
+    // one row, undone as "a" and as "b", and committed as "b"
+    let one = of_keys(&Record::default(), 1, &[("1", "a")]);
+    let two = undone(of_keys(&undone(one), 2, &[("1", "b")]));
+    let three = of_keys(&two, 3, &[("1", "b"), ("2", "a")]);
+    let own = ids(&three)[..1].to_vec();
+    assert_eq!(formers(&three.settled(), "1"), own);
+    let four = of_keys(&three, 4, &[("1", "c")]);
+    assert_eq!((formers(&four, "1"), formers(&four, "2")), (own, vec![]));
 }
 
 #[test]
