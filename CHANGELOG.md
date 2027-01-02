@@ -20,12 +20,6 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Added
 
-- **A service that only reads can keep its answers for a while**:
-  `CACHE_SECS = 600` beside `READS = true`, in `http-rpc` and `sql-rpc`. Calls
-  that ask the same in that time are answered without calling the system. The
-  trace of a run, `/metrics` (`vejas_service_answers_total`,
-  `vejas_service_kept_bytes`), `/topology` and the panel say it. See "An answer
-  that is kept" in the book.
 - **Sort, patterns, digests and ids in a flow.** `sort(list, path, "down")`,
   `matches`, `capture` and `rewrite` with a pattern written in the file,
   `hash`, `hmac` and `uuid`. A search of a long text with a long pattern is
@@ -59,6 +53,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `e.code` says in a `catch` what the server refused. `READS = true` makes the
   transaction read only. A flow on the bus keeps its message while the database
   is down or refuses the login. See the guide "A database from a flow".
+- **A service that only reads can keep its answers for a while**:
+  `CACHE_SECS = 600` beside `READS = true`, in `http-rpc` and `sql-rpc`. Calls
+  that ask the same in that time are answered without calling the system. The
+  trace of a run, `/metrics` (`vejas_service_answers_total`,
+  `vejas_service_kept_bytes`), `/topology` and the panel say it. See "An answer
+  that is kept" in the book.
 - **A connector writes each message in a PostgreSQL database** (ADR-0058).
   `driver "sql-out"` runs the statements of its manifest for each message of a
   subject, without a flow. The messages that wait are written together, in one
