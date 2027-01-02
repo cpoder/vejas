@@ -223,6 +223,186 @@ pub(crate) fn until(secs: u64, what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// `VEJAS` with a limit of 1 MB, which refuses what it has no room for, or
+/// with none.
+fn limited(kit: &Kit, max_bytes: i64) {
+    let subjects = r#"["vx.s.>","vx.in.>","vx.dlq.>","vx.flow.>","vx.proposals.>"]"#;
+    let stream = format!(r#"{{"name":"VEJAS","storage":"file","subjects":{subjects},"discard":"new","max_bytes":{max_bytes}}}"#);
+    kit.api("STREAM.UPDATE.VEJAS", stream);
+}
+
+/// From nine tenths of the stream's limit on, a webhook gets 503, as the
+/// other sources and an `api` flow's request are refused: what flows, rules
+/// and approved actions send is still stored. Under it, and on a stream with
+/// no limit, the next look lets them go on.
+#[test]
+#[ignore = "starts a nats-server"]
+fn from_nine_tenths_of_its_limit_the_stream_is_for_what_flows_send() {
+    use crate::connectors::drivers::http_in::tests::posted;
+    let kit = Kit::start();
+    limited(&kit, 1_000_000);
+    let fill = || kit.js.stream_fill("VEJAS").unwrap().unwrap();
+    let look = || crate::room::look(&kit.js, "VEJAS", &fill());
+    let mut pads = Vec::new();
+    while fill().bytes < 920_000 {
+        pads.push(kit.js.publish("vx.s.pad", vec![b'x'; 10_000]).unwrap());
+    }
+    let (status, _) = posted(&kit.js, "/ingest/in.a", "{}");
+    assert_eq!(status, 202, "nothing holds it before a look");
+    let soon = || look().is_some_and(|next| next <= crate::waiting::STREAM_LOOK_AGAIN);
+    assert!(soon(), "the next look comes soon");
+    let (status, said) = posted(&kit.js, "/ingest/in.a", "{}");
+    assert_eq!(status, 503, "{said}");
+    assert!(said["error"].as_str().unwrap().contains("the stream VEJAS is full for sources: what is left of it is for what flows send"), "{said}");
+    // a source that publishes in batches: its own stream's subjects alone
+    // the runtime reads the streams as it connects
+    kit.nc.read_streams();
+    let mut batch = kit.nc.batch_of_a_source();
+    batch.publish("vx.in.b", "{}").unwrap();
+    batch.publish("vx.out.of.another.stream", "{}").unwrap();
+    let refused = batch.confirm_answered().unwrap().refused;
+    assert_eq!(refused.iter().map(|r| (r.index, r.lasting)).collect::<Vec<_>>(), [(0, false)], "{refused:?}");
+    // an api flow's request, and an approved action
+    let mut ctx = vjs::Ctx::new(Default::default());
+    ctx.emits.push(("vx.in.emit".into(), serde_json::json!({})));
+    let carried = trace::Hop::begin(None).context();
+    let unsent = crate::api::publish_emits(&ctx, &carried);
+    assert!(matches!(&unsent, Err(crate::api::Unsent::Unconfirmed(why)) if why.contains("full for sources")));
+    let approved = crate::api::publish_each(&ctx, &carried, Some("a1"), &[0]);
+    assert!(matches!(&approved, Ok(refused) if refused.is_empty()));
+    // and a flow's emit
+    let unit = kit.flow("copy", r#"emit f"vx.s.done.{n}", {n: n}"#);
+    kit.publish("vx.s.copy", 1, "");
+    let mut unit = unit.start();
+    until(20, "the flow's emit is stored", || kit.stored("VEJAS", "vx.s.done.>").len() == 1);
+    unit.stop();
+    let stored = kit.stored("VEJAS", "vx.in.>");
+    assert_eq!(stored.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), ["vx.in.a", "vx.in.emit"]);
+    // room again: under nine tenths
+    while fill().bytes >= 885_000 {
+        kit.js.delete_message("VEJAS", pads.pop().unwrap(), bus::Erase::AsItIs).unwrap();
+    }
+    assert_eq!(posted(&kit.js, "/ingest/in.a", "{}").0, 503, "the look has not come");
+    assert!(soon(), "85 % or more is held");
+    assert_eq!(posted(&kit.js, "/ingest/in.a", "{}").0, 202);
+    // closed again, and the limit goes
+    while fill().bytes < 920_000 {
+        kit.js.publish("vx.s.pad", vec![b'x'; 10_000]).unwrap();
+    }
+    assert!(soon());
+    assert_eq!(posted(&kit.js, "/ingest/in.a", "{}").0, 503);
+    limited(&kit, -1);
+    assert!(soon(), "sources go on again: the next look comes soon");
+    assert_eq!(posted(&kit.js, "/ingest/in.a", "{}").0, 202);
+    assert_eq!(look(), None);
+}
+
+/// `OUT`, with room for `most` messages, or with no limit on their number.
+pub(crate) fn out_takes(kit: &Kit, most: i64) {
+    let subjects = r#"["vx.out.>","vx.fill.>"]"#;
+    let stream = format!(r#"{{"name":"OUT","storage":"file","subjects":{subjects},"discard":"new","max_bytes":200000,"max_msgs":{most}}}"#);
+    kit.api("STREAM.UPDATE.OUT", stream);
+}
+
+/// Wait until a probe or two failed far apart, give `OUT` room for one message
+/// more, and see that the next probe then comes after the first delay.
+pub(crate) fn starts_again_once_one_is_stored(kit: &Kit, unit: &Run, stored: impl Fn() -> usize) {
+    until(20, "the probes are 5 s apart", || unit.hold().is_some_and(|h| h["probes"].as_u64() >= Some(3)));
+    out_takes(kit, 2);
+    until(10, "one is stored", || stored() == 1);
+    std::thread::sleep(Duration::from_millis(300));
+    let next = unit.held()["next_probe_at"].as_u64().unwrap();
+    assert!(next <= now_secs() + 2, "the next probe in {} s", next - now_secs());
+    out_takes(kit, -1);
+    until(20, "the other is stored", || stored() == 2);
+}
+
+/// A try that had an emit stored before the stream refused the next goes on
+/// from the first delay.
+#[test]
+#[ignore = "starts a nats-server"]
+fn a_flow_asks_again_at_once_after_a_try_that_stored_something() {
+    let kit = Kit::start();
+    kit.js.publish("vx.fill.x", "x").unwrap();
+    out_takes(&kit, 1);
+    let unit = kit.flow("again", "emit \"vx.out.a\", {n: n}\nemit \"vx.out.b\", {n: n}");
+    kit.publish("vx.s.again", 1, "");
+    let mut unit = unit.start();
+    unit.held();
+    starts_again_once_one_is_stored(&kit, &unit, || kit.out().len());
+    unit.stop();
+}
+
+/// `OUT` is removed while the unit holds: the unit goes on holding, and says
+/// why, until the stream is made again.
+pub(crate) fn take_out_away_and_back(kit: &Kit, unit: &Run) {
+    kit.api("STREAM.DELETE.OUT", String::new());
+    kit.nc.read_streams_again();
+    let probes = unit.held()["probes"].as_u64().unwrap();
+    until(30, "two probes more", || !unit.hold().is_some_and(|h| h["probes"].as_u64() < Some(probes + 2)));
+    let held = unit.held();
+    assert!(held["last_error"].as_str().unwrap().contains("no stream stores this subject"), "{held}");
+    kit.stream("OUT", r#""subjects":["vx.out.>","vx.fill.>"],"discard":"new","max_bytes":200000"#);
+}
+
+/// An emit that the stream refused waits for a stream's word, though its
+/// stream is gone meanwhile: each is stored once the stream is made again.
+#[test]
+#[ignore = "starts a nats-server"]
+fn what_a_flow_sends_again_waits_for_a_stream_that_was_removed() {
+    let kit = Kit::start();
+    kit.fill();
+    let unit = kit.flow("gone", ONE_EMIT);
+    for n in 1..=3 {
+        kit.publish("vx.s.gone", n, "");
+    }
+    let mut unit = unit.start();
+    unit.held();
+    take_out_away_and_back(&kit, &unit);
+    until(30, "all stored", || kit.out().len() >= 3 && unit.hold().is_none());
+    assert_eq!((kit.out(), kit.letters()), (vec![1, 2, 3], 0));
+    unit.stop();
+}
+
+/// The letter of a message whose run is done, and whose emits waited, says
+/// so: who replays it may call a service again. One that did not run says
+/// only that the stream let go of it.
+#[test]
+#[ignore = "starts a nats-server"]
+fn the_letter_of_a_message_whose_emits_waited_says_that_it_ran() {
+    let kit = Kit::start();
+    kit.fill();
+    // with an age limit the stream lets go of messages, and a letter is kept
+    let subjects = r#"["vx.s.>","vx.dlq.>","vx.flow.>","vx.proposals.>"]"#;
+    let aged = format!(r#"{{"name":"VEJAS","storage":"file","subjects":{subjects},"max_age":3600000000000}}"#);
+    kit.api("STREAM.UPDATE.VEJAS", aged);
+    let unit = kit.flow("said", ONE_EMIT);
+    kit.publish("vx.s.said", 1, "");
+    let mut unit = unit.start();
+    unit.held();
+    unit.stop();
+    // delivered again, the first runs alone: the second stays in hand behind it
+    kit.publish("vx.s.said", 2, "");
+    unit.go();
+    unit.held();
+    kit.js.purge_stream("VEJAS").unwrap();
+    unit.stop();
+    until(30, "both letters", || kit.letters() == 2);
+    let (stream, root) = letters_stream();
+    let mut said: Vec<(String, String)> = kit
+        .stored(&stream, &format!("{root}.>"))
+        .iter()
+        .map(|(_, letter)| {
+            let text = |field: &str| letter[field].as_str().unwrap_or_default().to_string();
+            (text("payload"), text("last_error"))
+        })
+        .collect();
+    said.sort();
+    let of = |n: u64, why: &str| (format!(r#"{{"n":{n}}}"#), why.to_string());
+    let waited = "its run is done, and its emits waited for the bus: the stream let go of it before its next run";
+    assert_eq!(said, [of(1, waited), of(2, "the stream let go of it before it was run")]);
+}
+
 const ONE_EMIT: &str = r#"emit f"vx.out.{n}", {n: n}"#;
 
 /// A backlog longer than two rounds waits for room: each message runs once,

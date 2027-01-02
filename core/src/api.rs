@@ -386,6 +386,10 @@ pub(crate) fn publish_each(
     let root = vejas_connector::names::here().root.clone();
     crate::connectors::ensure_stream(&nc, &root);
     let mut batch = nc.batch_stored(&root);
+    // a request is let in as a source's message is; an action was approved
+    if id.is_none() {
+        batch = batch.as_a_source();
+    }
     // An api flow's emits have no message, so no id (ADR-0043): their
     // options alone, when they set some. An approved action's have the id
     // of the action.

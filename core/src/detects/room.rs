@@ -50,6 +50,14 @@ impl Waiter<'_> {
         let lease_lost = || lease.as_ref().is_some_and(|held| held.lost());
         let hand = InHand::start();
         for msg in self.messages {
+            // a letter of a message that raised one of these says that it ran
+            let seq = msg.delivery().map(|d| d.message());
+            let raised = |(about, _): &(About, bus::Refused)| {
+                about.message.as_ref().is_some_and(|(subject, of)| *subject == msg.subject && *of == seq)
+            };
+            if waiting.iter().any(raised) {
+                msg.because("its run is done, and its alert waited for the bus");
+            }
             let _ = msg.in_progress();
             hand.keep(msg.keeper(), Moment::now());
         }
@@ -115,8 +123,8 @@ impl Resending<'_> {
     }
 
     fn down(&self) -> Down {
-        let pace = Pace::of(&vejas_connector::Config(serde_json::Map::new()), None);
-        Down { service: THE_BUS.to_string(), why: self.why(), status: None, after: None, pace }
+        let pace = Pace::of_the_bus();
+        Down { service: THE_BUS.to_string(), why: self.why(), status: None, after: None, pace, went_on: false }
     }
 
     /// One alert the stream refuses for what it is: a dead letter of its own.
@@ -143,10 +151,12 @@ impl Again for Resending<'_> {
     fn again(&mut self, _: Try) -> Result<Over<()>, Down> {
         let _busy = self.hand.busy();
         let unit = &self.unit.handle.spec.name;
+        // an alert was stored in this try
+        let mut went_on = false;
         while let Some((about, refused)) = self.left.front() {
             let index = refused.index;
             let held = publish_emit(self.outbox, &refused.subject, refused.payload.clone(), &about.trace, None, about.id.clone());
-            let answer = match held.map(|()| self.outbox.confirm_answered()) {
+            let answer = match held.map(|()| self.outbox.confirm_sent_again()) {
                 Err(error) => Some(bus::Refused {
                     index,
                     subject: refused.subject.clone(),
@@ -156,7 +166,7 @@ impl Again for Resending<'_> {
                     payload: refused.payload.clone(),
                 }),
                 // whether it is stored is not known: sent again, under its id
-                Ok(Err(why)) => return Err(Down { why: format!("publish {}: {why}", refused.subject), ..self.down() }),
+                Ok(Err(why)) => return Err(Down { why: format!("publish {}: {why}", refused.subject), went_on, ..self.down() }),
                 Ok(Ok(answered)) => {
                     if !answered.duplicates.is_empty() {
                         metrics::inc_emit_duplicates(unit, 1);
@@ -168,12 +178,13 @@ impl Again for Resending<'_> {
             match answer {
                 None => {
                     self.left.pop_front();
+                    went_on = true;
                 }
                 Some(r) if r.of_the_bus => {
                     if let Some((_, waits)) = self.left.front_mut() {
                         *waits = r;
                     }
-                    return Err(self.down());
+                    return Err(Down { went_on, ..self.down() });
                 }
                 Some(r) => {
                     let Some((about, _)) = self.left.pop_front() else { break };

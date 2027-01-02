@@ -288,6 +288,11 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   run is not run again. Alerts on dead letters no longer tell that the bus is
   full: watch holds (`vejas_flow_held{service="the bus"}`). A refusal about the
   emit itself, or about one subject of its stream, is handled as before.
+- **Sources leave room for what flows send.** From nine tenths of the limit of
+  the runtime's stream on, webhooks get 503 and sources wait; a hold on the bus
+  probes every 5 s at most; and the letter of a message whose emits waited says
+  that it ran
+  ([how it is said](https://vejas.dev/docs/guides/observability.html#a-stream-that-fills)).
 - **The log says that a flow does not start** (`flow:x: does not start: line 3:
   …`), apart from what it says of a run that failed.
 - **On a narrow screen the panel shows the page first.** The bar at the top holds
