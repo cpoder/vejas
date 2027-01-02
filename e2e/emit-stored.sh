@@ -1,14 +1,13 @@
 #!/bin/bash
-# An emit the stream refuses to store fails its run: its message is not acked
-# for it, comes back, and is a dead letter naming the refusal once its
-# deliveries are spent. The other runs of its batch stand, and an api flow
-# whose emit is refused answers 503. Before, the emit was lost and its message
-# acked. Then, with streams of their own for some subjects under the root: a
-# refusal no later try changes is a dead letter at the first delivery (500 for an api flow), and a
-# detect unit's alert that a stream refuses is a dead letter of its own, which
-# a replay publishes, while its message is acked and not delivered again.
-# Last, a detect unit whose acks never reach the server: the engine of a
-# program with state takes each message in once, however often it comes back.
+# An emit the stream does not store. One the stream has no room for now is
+# waited for: the run is done, its emit is sent again until it is stored, and
+# its message is acked then, with no letter. An api flow answers 503. Then,
+# with streams of their own for some subjects under the root: a refusal no
+# later try changes is a dead letter at the first delivery (500 for an api
+# flow), and a detect unit's alert that a full stream refuses waits too, its
+# message acked once the alert is stored. Last, a detect unit whose acks never
+# reach the server: the engine of a program with state takes each message in
+# once, however often it comes back.
 #   e2e/emit-stored.sh                       (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -56,30 +55,48 @@ for d in json.load(sys.stdin)["dead_letters"]:
     if sys.argv[1] in json.dumps(d.get("payload")):
         print(d.get("attempts"), d.get("last_error")); break' "$1"; }
 
-echo "── a batch of two runs: one emit stored, one refused"
-L=""; for _ in $(seq 1 150); do L=$(letter ev-b); [ -n "$L" ] && break; sleep 0.1; done
-echo "$L" | matches "publish vx.s6.out.ev-b: maximum messages exceeded" \
-  && ok "b is a dead letter that names the refusal: $L" || ko "letter of b: '$L'"
-echo "$L" | matches "^5 " && ok "after its 5 deliveries" || ko "attempts: '$L'"
-[ -z "$(letter ev-a)" ] && ok "a is no dead letter" || ko "a was dead-lettered: $(letter ev-a)"
-nats -s $URL stream subjects VEJAS --json 2>/dev/null > "$S/subjects"
-grep -q '"vx.s6.out.ev-a"' "$S/subjects" && ok "a's emit is stored" || ko "subjects: $(cat "$S/subjects")"
-! grep -q '"vx.s6.out.ev-b"' "$S/subjects" && ok "b's emit is not" || ko "b's emit is stored"
-PENDING=$(nats -s $URL consumer info VEJAS flow_fan --json 2>/dev/null | python3 -c 'import json,sys; c=json.load(sys.stdin); print(c["num_ack_pending"], c["num_pending"])')
-[ "$PENDING" = "0 0" ] && ok "both messages are settled: a acked, b acked after its dead letter" || ko "ack pending, pending: $PENDING"
-curl -s -m 5 "$H/events" > "$S/events"
-python3 - "$S/events" <<'PY' && ok "/events shows b's runs as failed, with the refusal" || ko "/events: $(head -c 600 "$S/events")"
+# whether the unit $1, of the list $2 of /topology, holds on the bus
+held(){ curl -s -m 5 "$H/topology" | python3 -c '
 import json, sys
-rows = json.load(open(sys.argv[1]))
-rows = rows.get("events", rows) if isinstance(rows, dict) else rows
-b = [r for r in rows if "ev-b" in (r.get("preview") or "")]
-assert b and not any(r.get("ok") for r in b), b
-assert any("maximum messages exceeded" in (r.get("error") or "") for r in b), b
-PY
+u = next(u for u in json.load(sys.stdin)[sys.argv[2]] if u["name"] == sys.argv[1])
+h = u.get("hold") or {}
+sys.exit(0 if h.get("service") == "the bus" and "maximum messages exceeded" in h.get("last_error", "") else 1)' "$1" "$2"; }
+probe(){ curl -s -m 10 -o /dev/null -X POST -H 'Content-Type: application/json' -d "{\"flow\":\"$1\"}" "$H/hold/probe"; }
+pending(){ nats -s $URL consumer info VEJAS "$1" --json 2>/dev/null | python3 -c '
+import json, sys; c = json.load(sys.stdin); print(c["num_ack_pending"], c["num_pending"])'; }
+subjects(){ nats -s $URL stream subjects VEJAS --json 2>/dev/null > "$S/subjects"; }
+
+echo "── a batch of two runs: one emit stored, one that the stream has no room for"
+wait_for 20 held flow:fan flows && ok "the flow holds on the bus, with the refusal" || ko "no hold: $(grep 'flow:fan' "$S/rt.log" | tail -3)"
+sleep 6   # six ack waits: a run that failed would be a dead letter by now
+subjects
+grep -q '"vx.s6.out.ev-a"' "$S/subjects" && ! grep -q '"vx.s6.out.ev-b"' "$S/subjects" \
+  && ok "a's emit is stored, b's waits" || ko "subjects: $(cat "$S/subjects")"
+[ -z "$(letter ev-a)$(letter ev-b)" ] && ok "no dead letter" || ko "letters: $(letter ev-a)$(letter ev-b)"
+P=$(pending flow_fan)
+[ "$P" = "1 0" ] && ok "a is acked, b is kept" || ko "ack pending, pending: $P"
 
 echo "── an api flow whose emit the stream refuses"
 C=$(curl -s -m 10 -o "$S/answer" -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"id":"ev-c"}' "$H/api/post")
 [ "$C" = "503" ] && grep -q "maximum messages exceeded" "$S/answer" && ok "503: $(cat "$S/answer")" || ko "$C: $(cat "$S/answer")"
+
+echo "── room is made"
+nats -s $URL req '$JS.API.STREAM.UPDATE.VEJAS' \
+  '{"name":"VEJAS","subjects":["vx.>"],"retention":"limits","storage":"file","discard":"new","max_msgs":100}' > "$S/update" 2>&1
+! grep -q '"error"' "$S/update" || ko "stream update: $(cat "$S/update")"
+probe flow:fan
+stored(){ subjects; grep -q '"vx.s6.out.ev-b": *1' "$S/subjects" && [ "$(pending flow_fan)" = "0 0" ]; }
+wait_for 20 stored && ok "b's emit is stored once, and b is acked" || ko "subjects: $(cat "$S/subjects"), pending: $(pending flow_fan)"
+[ -z "$(letter ev-b)" ] && ok "with no letter" || ko "letter of b: $(letter ev-b)"
+curl -s -m 5 "$H/events" > "$S/events"
+python3 - "$S/events" <<'PY' && ok "/events shows b's hold, then its success" || ko "/events: $(head -c 600 "$S/events")"
+import json, sys
+rows = json.load(open(sys.argv[1]))
+rows = rows.get("events", rows) if isinstance(rows, dict) else rows
+b = [r for r in rows if r.get("flow", r.get("unit")) == "flow:fan" and "ev-b" in (r.get("preview") or "")]
+assert any("held until the bus stores it" in (r.get("error") or "") for r in b), b
+assert any(r.get("ok") for r in b), b
+PY
 
 # Part two, on a bus of its own.
 kill $RT $NP 2>/dev/null; wait $RT $NP 2>/dev/null; RT=""; NP=""
@@ -126,25 +143,23 @@ import json, sys
 for d in json.load(sys.stdin)["dead_letters"]:
     print(d.get("seq"), d.get("unit"), d.get("original_subject"), d.get("attempts"), bool(d.get("emit")),
           json.dumps(d.get("payload")), d.get("last_error"))'; }
-L=""; for _ in $(seq 1 150); do L=$(letters); echo "$L" | matches "detect:big" && echo "$L" | matches "flow:wide" && break; sleep 0.1; done
+L=""; for _ in $(seq 1 150); do L=$(letters); echo "$L" | matches "flow:wide" && break; sleep 0.1; done
 
-echo "── a detect unit's alert that a stream of its own refuses"
-A=$(echo "$L" | grep " detect:big ")
-echo "$A" | matches " vx.alerts.big 1 True " && echo "$A" | matches 'o2' && echo "$A" | matches "maximum messages exceeded" \
-  && ok "o2's alert is a dead letter of its own: $(echo "$A" | cut -c1-150)" || ko "alert letter: '$A'"
-[ "$(echo "$A" | grep -c .)" = "1" ] && ok "o1's alert is stored, so one letter" || ko "letters of detect:big: $(echo "$A" | grep -c .)"
+echo "── a detect unit's alert that a full stream of its own refuses"
+wait_for 20 held detect:big detects && ok "the unit holds on the bus" || ko "no hold: $(grep 'detect:big' "$S/rt2.log" | tail -3)"
+sleep 3   # three ack waits
+! letters | matches " detect:big " && ok "no dead letter" || ko "letters: $(letters)"
+nats -s $URL stream purge ALERTS -f > /dev/null 2>&1
+probe detect:big
+last(){ nats -s $URL stream get ALERTS "$(nats -s $URL stream info ALERTS --json 2>/dev/null \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"]["last_seq"])')" --json 2>/dev/null | python3 -c '
+import json, sys, base64; print(base64.b64decode(json.load(sys.stdin).get("data", "")).decode())' 2>/dev/null; }
+alerted(){ last | matches '"o2"'; }
+wait_for 20 alerted && ok "o2's alert is stored once there is room: $(last)" || ko "stored: '$(last)'"
 sleep 3   # three ack waits: a message left un-acked would be back by now
 P=$(nats -s $URL consumer info VEJAS detect_big --json 2>/dev/null | python3 -c '
 import json, sys; c = json.load(sys.stdin); print(c["num_ack_pending"], c["num_pending"], c["delivered"]["consumer_seq"])')
 [ "$P" = "0 0 2" ] && ok "both orders settled, each delivered once" || ko "ack pending, pending, deliveries: $P"
-SEQ=$(echo "$A" | awk 'NR==1 {print $1}')
-nats -s $URL stream purge ALERTS -f > /dev/null 2>&1
-REPLAY=$(curl -s -m 10 -X POST -H 'Content-Type: application/json' -d "{\"seq\":${SEQ:-0}}" "$H/dlq/replay")
-LAST=$(nats -s $URL stream info ALERTS --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"]["last_seq"])')
-GOT=$(nats -s $URL stream get ALERTS "${LAST:-0}" --json 2>/dev/null | python3 -c '
-import json, sys, base64; print(base64.b64decode(json.load(sys.stdin).get("data", "")).decode())' 2>/dev/null)
-echo "$REPLAY" | matches '"replayed":1' && echo "$GOT" | matches '"o2"' \
-  && ok "its replay publishes it where it was going: $GOT" || ko "replay: $REPLAY, stored: '$GOT'"
 
 echo "── an emit no later try could store"
 W=$(echo "$L" | grep " flow:wide ")
