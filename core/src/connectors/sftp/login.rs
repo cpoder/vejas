@@ -466,8 +466,8 @@ const ASKED: &str = "VEJAS_ASKPASS";
 /// place since, which answers `ssh` as this one does.
 pub(crate) static OURS: LazyLock<Option<PathBuf>> = LazyLock::new(|| std::env::current_exe().ok());
 
-/// What this program says on its errors when `ssh` asks it again: the server
-/// did not take the password, or wants more than that.
+/// What this program says when `ssh` asks it again: the server did not take
+/// the password, or wants more than that.
 const AGAIN: &str = "Permission denied (the password was given, and something is asked again: ";
 /// How long it waits then, for the runtime to end the login.
 const TO_BE_ENDED: Duration = Duration::from_secs(10);
@@ -481,22 +481,26 @@ const TO_BE_ENDED: Duration = Duration::from_secs(10);
 pub(crate) fn answer_ssh(to: &mut impl Write) -> Option<i32> {
     let path = std::env::var_os(ASKED)?;
     let asks = std::env::args_os().nth(1).unwrap_or_default();
-    let answered = password_at(&PathBuf::from(path), &asks.to_string_lossy(), to, &mut io::stderr());
-    if answered.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::UnexpectedEof) {
+    let Err(why) = password_at(&PathBuf::from(path), &asks.to_string_lossy(), to) else {
+        return Some(0);
+    };
+    // on the errors of `ssh`, which the runtime reads
+    eprintln!("{why}");
+    if why.kind() == io::ErrorKind::UnexpectedEof {
         std::thread::sleep(TO_BE_ENDED);
     }
-    Some(if answered.is_ok() { 0 } else { 1 })
+    Some(1)
 }
 
 /// Writes the password that `path` holds, which is read once. `asks` is the
-/// question, and a second one is said on the `errors`.
-pub(super) fn password_at(path: &PathBuf, asks: &str, to: &mut impl Write, errors: &mut impl Write) -> io::Result<()> {
+/// question, which the error of a second one says.
+pub(super) fn password_at(path: &PathBuf, asks: &str, to: &mut impl Write) -> io::Result<()> {
     let mut line = Vec::new();
-    File::open(path)?.take(PASSWORD_MAX as u64 + 1).read_to_end(&mut line)?;
+    let read = File::open(path).and_then(|held| held.take(PASSWORD_MAX as u64 + 1).read_to_end(&mut line));
+    read.map_err(|e| io::Error::new(e.kind(), format!("the password cannot be given: {e}")))?;
     if line.is_empty() {
         let asks: String = asks.trim().chars().take(200).collect();
-        errors.write_all(format!("{AGAIN}{asks:?})\n").as_bytes())?;
-        return Err(io::ErrorKind::UnexpectedEof.into());
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("{AGAIN}{asks:?})")));
     }
     to.write_all(&line)?;
     to.flush()
