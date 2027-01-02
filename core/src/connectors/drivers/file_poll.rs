@@ -2,7 +2,8 @@
 //! away.
 
 use crate::connectors::manifest::Rule;
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -375,11 +376,18 @@ impl Settings {
     /// those the pattern takes, or whose ready file it takes, as the name of a
     /// file of a partner can have the form of a ready file.
     fn looked(&self) -> Result<Listing, String> {
+        // with READY, each name of the folder, whatever it is and whether the
+        // listing takes it: none of the announced ones is then looked at
+        let names = RefCell::new(HashSet::new());
         let wanted = |name: &OsStr| {
+            if self.ready.is_some() {
+                names.borrow_mut().insert(name.to_os_string());
+            }
             let said = name.to_string_lossy();
             self.takes(&said) || self.is_ready(&said) || self.is_own(name)
         };
         let listed = self.folder.list(&wanted).map_err(|e| self.unread(e).to_string())?;
+        let names = names.into_inner();
         let (listed, not_files): (HashMap<OsString, Seen>, HashMap<OsString, Seen>) =
             listed.into_iter().partition(|(_, seen)| seen.entry == Entry::File);
         let folder_of_its_own = |name: &OsStr| name == self.failed.as_str() || self.after.as_deref().is_some_and(|after| name == after);
@@ -406,8 +414,8 @@ impl Settings {
             .filter_map(|(ready, seen)| {
                 let file = self.ready.as_ref()?.announces(ready)?;
                 let asked = (takes(file) || takes(ready)) && !self.is_own(ready) && !file.as_bytes().starts_with(OWN.as_bytes());
-                // one that the pattern leaves is not listed: it is looked at
-                let there = || listed.contains_key(file) || matches!(self.folder.look(At::top(file)), Ok(Some(_)) | Err(_));
+                // `.` and `..` are in every folder and in no listing
+                let there = || !one_name(file) || names.contains(file);
                 let since = u64::try_from(seen.modified / 1_000_000_000).unwrap_or(0);
                 (asked && !there()).then(|| (file.to_os_string(), Why::Absent(since)))
             })
@@ -2868,6 +2876,34 @@ pub(super) mod tests {
             // more than twice the room: its message cannot fit, and it is not read
             assert_eq!(bytes(&errors[1]), Some(140_002), "{charset}: {errors:?}");
         }
+    }
+
+    /// The listing says of each announced file whether it is there, those that
+    /// the pattern leaves and what is no file too: none is looked at by itself.
+    #[test]
+    fn announced_files_are_not_looked_at_one_by_one() {
+        let folder = Temp::new();
+        for name in ["a", "b", "c", "d", "e"] {
+            folder.write(&format!("{name}.csv.ok.csv"), "");
+        }
+        // one that is whole, one of a file that the pattern leaves, one of a link
+        for name in ["whole.csv", "whole.csv.ok.csv", "kept.txt", "kept.txt.ok.csv", "link.csv.ok.csv"] {
+            folder.write(name, "x");
+        }
+        std::os::unix::fs::symlink("/vejas-nowhere", folder.0.join("link.csv")).unwrap();
+        let mut settings = settings(&folder, json!({"READY": "{name}.ok.csv", "PATTERN": "*.csv"}));
+        let looks = Arc::new(AtomicUsize::new(0));
+        let counted = looks.clone();
+        settings.folder = Box::new(Meddled(folder.made(), move |operation: &str, _: &OsStr| {
+            if operation == "look" {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }));
+        let waiting = settings.whole_files(|_| panic!("no wait")).unwrap().waiting;
+        let absent: Vec<&str> = waiting.iter().filter(|(_, why)| matches!(why, Why::Absent(_))).map(|(name, _)| name.to_str().unwrap()).collect();
+        assert_eq!(absent, ["a.csv", "b.csv", "c.csv", "d.csv", "e.csv"]);
+        assert_eq!(looks.load(Ordering::SeqCst), 0);
     }
 
     // The partner that sends no file after its ready file, and the file whose
