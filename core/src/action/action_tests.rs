@@ -523,7 +523,7 @@ fn files_changed_since_the_preview_run_nothing() {
     let outcome = system.perform(&asked);
     assert_eq!((came(&outcome), &outcome.trace_id), (("failed", Some((Went::NotSent, None))), &None));
     assert_eq!(outcome.not_remembered, vec!["close".to_string()]);
-    assert_eq!(outcome.error.as_deref(), Some("the files have changed since this was asked: nothing was made"));
+    assert_eq!(outcome.error.as_deref(), Some("the files of the tool, or a value of its environment, changed since this was asked: nothing was made"));
     assert_eq!(outcome.not_sent, vec!["vx.closed".to_string()]);
     assert_eq!((system.asked("POST"), system.world.published.lock().unwrap().len()), (0, 0));
 }

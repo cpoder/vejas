@@ -858,7 +858,7 @@ fn cut(mut text: String) -> String {
 /// `tool_run::may_run` is the caller's to ask.
 fn perform_in(world: &impl World, root: &Path, tool: Checked, asked: &Asked) -> Outcome {
     if tool.snapshot.sha() != asked.baseline {
-        return Outcome::unrun(&asked.shown, "the files have changed since this was asked: nothing was made");
+        return Outcome::unrun(&asked.shown, "the files of the tool, or a value of its environment, changed since this was asked: nothing was made");
     }
     let started = Instant::now();
     let hop = trace::Hop::begin(None);
