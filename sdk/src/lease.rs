@@ -2616,7 +2616,7 @@ mod tests {
         thread::scope(|scope| {
             // a log that takes no line, let go as soon as the answer is there:
             // the other tests of this process write on it too
-            let log = std::io::stderr().lock();
+            let log = crate::said::taking_no_line();
             let fence = scope.spawn(|| a.fence());
             let free = (0..100).any(|_| {
                 thread::sleep(Duration::from_millis(10));
