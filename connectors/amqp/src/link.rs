@@ -165,14 +165,23 @@ impl Address {
             };
             match opened {
                 Ok(connection) => return Ok(connection),
-                Err(e) if one => return Err(e.to_string()),
-                Err(e) => failed.push(format!("{address}: {e}")),
+                Err(e) if one => return Err(unopened(e)),
+                Err(e) => failed.push(format!("{address}: {}", unopened(e))),
             }
         }
         match failed.is_empty() {
             true => Err(format!("{} has no address", self.host)),
             false => Err(failed.join("; ")),
         }
+    }
+}
+
+/// What an opening that failed says. amiquip says `InvalidCredentials` of any
+/// end of the link while it logs in.
+fn unopened(e: amiquip::Error) -> String {
+    match e {
+        amiquip::Error::InvalidCredentials => "the broker ended the connection at the login: it refuses the user or the password, or it stopped".into(),
+        e => e.to_string(),
     }
 }
 
@@ -559,5 +568,19 @@ mod tests {
     fn a_connected_socket_is_probed_after_a_minute_of_quiet() {
         let (address, _took) = listener(silent);
         assert_eq!(socket(&address, OPEN_WAIT).unwrap().keepalive().unwrap(), Some(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn a_link_that_ends_at_the_login_is_not_said_to_be_the_password_alone() {
+        use std::io::{Read, Write};
+        // its `connection.start`, then the end once the login came
+        let (address, _took) = listener(|mut socket| {
+            socket.read_exact(&mut [0; 8]).unwrap();
+            let start = b"\x01\0\0\0\0\0\x1c\0\x0a\0\x0a\x00\x09\0\0\0\0\0\0\0\x05PLAIN\0\0\0\x05en_US\xce";
+            socket.write_all(start).unwrap();
+            let _ = socket.read(&mut [0; 512]);
+        });
+        let why = read("amqp://broker").unwrap().connect_to(&[address], Duration::from_secs(2)).err().unwrap();
+        assert_eq!(why, "the broker ended the connection at the login: it refuses the user or the password, or it stopped");
     }
 }

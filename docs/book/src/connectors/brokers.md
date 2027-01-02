@@ -85,7 +85,14 @@ Operational notes that matter:
     one for each sink.
   - While the connection is away the sink holds, opens it again after half a
     second, then twice as long each time up to 30 s, and sends again what has
-    no answer. No answer within 30 s is a lost connection.
+    no answer.
+  - After 30 s without a confirm the sink asks the broker, on the channel it
+    publishes on, whether it is there, and again each 30 s. A broker that
+    answers within 10 s, such as one whose quorum queue has no majority, gets
+    nothing again: the sink holds, the log and `/topology` say `the broker
+    answers, and has confirmed none of <n> messages for <s> s`, and a person
+    can release a message, which leaves the others waited for. A confirm ends
+    the hold. With no answer within 10 s, the connection is lost.
   - While the broker blocks its publishers (a memory or disk alarm) the sink
     says `the broker is blocked: <reason>` and waits with its messages in hand.
   - A message the broker returns (312 NO_ROUTE), refuses (`basic.nack`) or
@@ -103,7 +110,13 @@ Operational notes that matter:
   address, the vhost `/` when the URL has no path. Its parameters are
   `heartbeat`, `connection_timeout` and `channel_max`; another one stops the
   start. Opening a connection has 10 s, closing it 5 s, and no line of the
-  bridge shows a password.
+  bridge shows a password. Each address of the host's name has its share of
+  the 10 s, and one that says nothing or fails its opening leaves its place to
+  the next.
+- **A connection cut without a word**, by a firewall or a balancer that
+  forgets it, is seen after two heartbeats. With `heartbeat=0`, or a broker
+  whose heartbeat is 0 (the smaller of the two counts), it is seen after about
+  twelve minutes: 60 s, then the system's nine probes, 75 s apart.
 - **At its start** a bridge, IBM MQ or AMQP, needs the bus and its broker: with
   one of them away it ends with status 1 and a line that says `fatal`. Run it
   under something that starts it again, `restart: unless-stopped` in a compose
@@ -114,13 +127,17 @@ Operational notes that matter:
   it: a classic or a quorum queue, with any arguments. It declares it
   passively, so it makes no queue and changes none, and one that is not there
   stops the start. It takes 64 messages at most before it acks them
-  (`basic.qos`), and each is acked once the stream stored it.
+  (`basic.qos`), and each is acked once the stream stored it. Those 64 are in
+  its memory whatever their size.
   - A refusal that may clear (a full stream, no leader) keeps the message in
     hand: it is tried again after a pause that doubles up to 30 s, and nothing
     behind it goes before it. At a stop, or when the lease is lost, the
     connection closes and the broker puts back what was not acked, where it
     was. An instance that is frozen for longer than its lease closes it only
     when it runs again: what it had taken then comes after later messages.
+    The same holds when the broker does not answer the close within 5 s: the
+    source reads on through a new connection, and what it had taken on the
+    former one comes after later messages.
     RabbitMQ closes a channel that holds a message unacked for its
     `consumer_timeout` (30 minutes by default): the source then opens it again,
     and a message stored meanwhile may be stored twice.
