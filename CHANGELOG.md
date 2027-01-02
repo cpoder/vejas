@@ -229,6 +229,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   A client generated from the description sees these statuses.
 - **The log says that a flow does not start** (`flow:x: does not start: line 3:
   …`), apart from what it says of a run that failed.
+- **On a narrow screen the panel shows the page first.** The bar at the top holds
+  the name, the line of health, `Map`, `To review` and a button `Units` that
+  opens the lists of flows, rules and connectors and the other pages.
 - **The proposal queue is listed in a few round trips to the bus**, however
   many records it has. A record that the bus does not give fails the listing,
   with the reason.
