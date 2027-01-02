@@ -253,6 +253,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Fixed
 
+- **A cluster where one server answers that it knows no leader**: the runtime
+  takes the leader's answer to what it asks the bus, which comes beside the
+  other (error 10008), for the reads of its buckets, objects and streams too.
+  A request that changes something is sent once.
 - **A source whose file is renamed goes on where it stopped**: the offsets and
   shares of `kafka-in`, the schedule of a timer or a poll, the lease and the
   MQTT session follow the file (ADR-0047). `GET /topology` gives each
