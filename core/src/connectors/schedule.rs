@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use vejas_connector::clock::iso8601_utc;
+use vejas_connector::drawn_id;
 use vejas_connector::envelope::Envelope;
 use vejas_connector::offsets::open_offset_store;
 use vejas_connector::publish_answered;
@@ -727,8 +728,7 @@ fn refused(ctx: &Ctx, subject: &str, why: String) -> Through {
 pub(super) fn publish_page(ctx: &Ctx, js: &bus::JetStream, subject: &str, label: &str, bytes: &[u8]) -> Through {
     // an id of its own, so that a try the bus took without saying so is not
     // stored twice
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let envelope = Envelope { id: Some(format!("poll:{}:{nanos}", ctx.place)), ..Envelope::default() };
+    let envelope = Envelope { id: Some(drawn_id(&format!("poll:{}", ctx.place))), ..Envelope::default() };
     if !js.fits(bytes.len(), &envelope) {
         let why = format!(
             "{label}: a page of {} bytes, more than the bus takes ({} at most): ask for smaller pages",

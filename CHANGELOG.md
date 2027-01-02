@@ -479,6 +479,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   when the dedupe setting is off, so a flow's `envelope.id` is no longer null
   for these messages. Where the broker's own id is the id on the bus, a try
   that the stream had already taken is not counted as a copy.
+- **A record of an `exec-source` or an `exec-stream-source` has an id on the
+  bus,** the same at every try to store it. A flow reads it in `envelope.id`,
+  and a sink that reads the source's subject sends it on.
 - **An `api` flow's first requests find the stream made.** In a project with
   no unit that makes it, the first request does, and those that come meanwhile
   wait for it. As long as the stream cannot be made, a request whose flow

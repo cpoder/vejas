@@ -88,7 +88,9 @@ itself: after a kill it may be the beginning of a longer one, and is skipped.
 - While the bus does not take a record and may later (no answer, no leader,
   a full stream or account), the source tries it again after 1 s, 2 s, 4 s,
   up to 30 s apart, and the unit's `last_error` says so. Nothing after it is
-  published meanwhile, and the command waits on its pipe.
+  published meanwhile, and the command waits on its pipe. Every try of a record
+  has the same id, its `envelope.id`, so the stream stores it once within its
+  duplicate window; a record that has room only without the id goes without.
 - A record that the bus takes at no later try, over its size limit or on a
   sealed stream, is a dead letter with the reason, and its offset when it has
   one. The letter keeps what fits of the record, to be read; it cannot be

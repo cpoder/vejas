@@ -19,7 +19,7 @@ use nix::poll::{poll, PollFd, PollFlags};
 use serde_json::value::RawValue;
 use serde_json::Value;
 use vejas_connector::dlq::beginning_to_dlq;
-use vejas_connector::{answer_text, Carries, Envelope, Failed, HopEvent, RUNNING};
+use vejas_connector::{answer_text, drawn_id, Carries, Envelope, Failed, HopEvent, RUNNING};
 use vejas_connector::offsets::{offset_get, offset_put, open_offset_store};
 use vejas_connector::hold::HOLD;
 use vejas_connector::settings::{joined, needed, setting, text, whole, Kind, Setting, DAY_MS, YEAR_SECS};
@@ -523,7 +523,8 @@ enum Kept {
 }
 
 /// Put one record of a source on the bus. While the bus does not take it and
-/// may later, it is tried again, and the source reads nothing more. One that
+/// may later, it is tried again under one id, and the source reads nothing
+/// more. A record that has no room with its id goes without it. One that
 /// the bus takes at no later try is a dead letter, which holds its beginning;
 /// a command that is `told` has all of it, and there is no letter.
 ///
@@ -539,8 +540,16 @@ fn kept(
     comes_again: bool,
     told: bool,
 ) -> Kept {
-    let envelope = Envelope::default();
-    let why = match publish_waiting(ctx, js, subject, record, &envelope, Duration::from_secs(1), true) {
+    let publish = |envelope: &Envelope| {
+        publish_waiting(ctx, js, subject, record, envelope, Duration::from_secs(1), true)
+    };
+    // one id for all the tries, so that the stream stores the record once
+    let drawn = Envelope { id: Some(drawn_id(&format!("exec:{}", ctx.place))), ..Envelope::default() };
+    let through = match js.fits(record.len(), &drawn).then(|| publish(&drawn)) {
+        None | Some(Through::Refused(_)) => publish(&Envelope::default()),
+        Some(through) => through,
+    };
+    let why = match through {
         Through::Stored(_) => return Kept::Yes,
         Through::Refused(error) if told => {
             return Kept::No(format!(
@@ -1201,6 +1210,7 @@ impl Driver for ExecStreamSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::flows::hold::tests::Server;
 
     #[test]
     fn a_command_gets_what_its_message_carries_and_a_nul_byte_is_refused() {
@@ -1608,4 +1618,100 @@ mod tests {
         assert!(at("2 lines that it had printed") < at("letter: publish to vx.rows"), "{said:?}");
     }
 
+
+    /// An `exec-stream-source` running `cmd` against `server`, and what stops it.
+    fn streaming(server: &Server, cmd: &str, recorded: &Arc<Recorded>) -> (thread::JoinHandle<()>, Arc<std::sync::atomic::AtomicBool>) {
+        let mut ctx = ctx(serde_json::json!({"CMD": cmd, "SUBJECT": "rows", "RESTART_SECS": 5,
+            "OFFSET_FIELD": "offset", "OFFSET_START": "0", "OFFSET_COMMIT_MS": 100}));
+        (ctx.nats_url, ctx.stream, ctx.host) = (format!("nats://{}", server.at), "T".into(), recorded.clone());
+        ctx.running.store(true, Ordering::SeqCst);
+        let running = ctx.running.clone();
+        (thread::spawn(move || ExecStreamSource.run(&ctx).unwrap()), running)
+    }
+
+    /// The records of the stream `T` once it holds `count`, and what came in
+    /// the moment after. It has the message of the server's start before them.
+    fn stored(server: &Server, count: u64) -> Vec<String> {
+        let held = || server.js.stream_state("T").unwrap().last_seq - 1;
+        let until = Instant::now() + Duration::from_secs(60);
+        while held() < count {
+            assert!(Instant::now() < until, "{} of {count}", held());
+            thread::sleep(Duration::from_millis(100));
+        }
+        thread::sleep(Duration::from_millis(500));
+        (2..=held() + 1).map(|at| String::from_utf8_lossy(&server.js.get_message("T", at).unwrap().data).into_owned()).collect()
+    }
+
+    /// The stream `T` stores messages of so many bytes at most.
+    fn stores_at_most(server: &Server, bytes: i64) {
+        let ask = |verb: &str, body: String| -> Value {
+            let said = server.nc.request(&format!("$JS.API.STREAM.{verb}.T"), body, Duration::from_secs(5)).unwrap();
+            let said: Value = serde_json::from_slice(&said.data).unwrap();
+            assert!(said["error"].is_null(), "{said}");
+            said
+        };
+        let mut config = ask("INFO", String::new())["config"].clone();
+        config["max_msg_size"] = bytes.into();
+        ask("UPDATE", config.to_string());
+    }
+
+    /// A server that stands still takes every try once it goes on: the record
+    /// is in the stream once.
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn every_try_of_a_record_has_the_id_of_the_record() {
+        let server = Server::start();
+        let go = std::env::temp_dir().join(format!("vejas-exec-go-{}", std::process::id()));
+        let cmd = format!(
+            r#"while [ ! -e {} ]; do sleep 0.1; done; echo '{{"n":1}}'; echo '{{"n":2}}'; sleep 60"#,
+            go.display()
+        );
+        let recorded = Arc::new(Recorded::default());
+        let (source, running) = streaming(&server, &cmd, &recorded);
+        // the source is connected and its command waits
+        thread::sleep(Duration::from_secs(1));
+        let signal = |name: &str| assert!(Command::new("kill").args([name, &server.pid().to_string()]).status().unwrap().success());
+        signal("-STOP");
+        std::fs::write(&go, "").unwrap();
+        // each failed try is a hop
+        let until = Instant::now() + Duration::from_secs(60);
+        while recorded.0.lock().unwrap().len() < 2 {
+            assert!(Instant::now() < until, "two tries");
+            thread::sleep(Duration::from_millis(100));
+        }
+        signal("-CONT");
+        let bodies = stored(&server, 2);
+        running.store(false, Ordering::SeqCst);
+        source.join().unwrap();
+        let _ = std::fs::remove_file(&go);
+        assert_eq!(bodies, [r#"{"n":1}"#, r#"{"n":2}"#]);
+    }
+
+    /// A record that the stream, or the server, has room for without an id
+    /// alone is stored without one.
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_record_that_fits_only_without_its_id_goes_without() {
+        let conf = std::env::temp_dir().join(format!("vejas-exec-{}.conf", std::process::id()));
+        std::fs::write(&conf, "max_payload: 4096\n").unwrap();
+        // the server's limit, then a stream's, whose refusal is the server's to give
+        for (more, most, record) in [(vec!["-c", conf.to_str().unwrap()], -1, 4096 - 20), (vec![], 1100, 1000)] {
+            let server = Server::start_with(&more, "");
+            stores_at_most(&server, most);
+            let line = format!(r#"{{"n":"{}"}}"#, "x".repeat(record - 8));
+            let cmd = format!("echo '{line}'; echo '{{\"n\":2}}'; sleep 60");
+            let recorded = Arc::new(Recorded::default());
+            let (source, running) = streaming(&server, &cmd, &recorded);
+            let bodies = stored(&server, 2);
+            running.store(false, Ordering::SeqCst);
+            source.join().unwrap();
+            assert_eq!(bodies, [line.as_str(), r#"{"n":2}"#]);
+            let rows = ["vx.rows".to_string()];
+            server.js.create_pull_consumer_with("T", "ids", &rows, crate::connectors::ack_wait(), None, None).unwrap();
+            let pulled = server.js.pull_durable("T", "ids", Some("vx.rows")).unwrap();
+            let ids: Vec<_> = pulled.round_of(2).unwrap().map(|message| message.envelope().id.is_some()).collect();
+            assert_eq!(ids, [false, true], "{most}");
+        }
+        let _ = std::fs::remove_file(&conf);
+    }
 }
