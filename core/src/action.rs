@@ -917,6 +917,7 @@ fn perform_in(world: &impl World, root: &Path, tool: Checked, asked: &Asked) -> 
         span = span.attr("vejas.remember.error", why.clone());
     }
     let options = (!ctx.options.is_empty()).then(|| record::EmitOptions {
+        unit: None,
         ids: None,
         numbers: Vec::new(),
         hashes: Vec::new(),

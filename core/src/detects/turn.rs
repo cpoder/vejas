@@ -31,6 +31,48 @@ pub(super) struct Books {
     pub(super) quiet: Quiet,
     /// It said that its consumer cannot be asked ([`Books::all_is_read`]).
     unasked: bool,
+    left: Left,
+}
+
+/// The consumers of former holders whose removal got no answer at the start,
+/// asked for again while the attempt runs. What is left when it ends is said.
+struct Left {
+    unit: String,
+    stream: String,
+    names: std::collections::VecDeque<String>,
+    asked: Instant,
+}
+
+impl Left {
+    /// One round: once `fence` says that the key is still held, ask `remove`
+    /// for each, up to the first that fails, which goes last: the loop waits
+    /// for one removal that gets no answer, at most.
+    fn round(&mut self, fence: impl FnOnce() -> bool, mut remove: impl FnMut(&str) -> Result<(), String>) {
+        self.asked = Instant::now();
+        if self.names.is_empty() || !fence() {
+            return;
+        }
+        while let Some(name) = self.names.pop_front() {
+            if remove(&name).is_err() {
+                self.names.push_back(name);
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        if self.names.is_empty() {
+            return;
+        }
+        eprintln!(
+            "[vejas] {}: the consumers of a former holder stay on {}, as the bus did not answer: {}; the next start removes them",
+            self.unit,
+            self.stream,
+            Vec::from_iter(self.names.iter().map(String::as_str)).join(", "),
+        );
+    }
 }
 
 /// How many snapshot cadences pass between two looks at how far the unit read
@@ -39,8 +81,14 @@ pub(super) struct Books {
 pub(super) const LOOK_EVERY: u32 = 12;
 
 impl Books {
-    fn new(begun: &Begun) -> Self {
+    fn new(unit: &Attempt, begun: &Begun) -> Self {
         Books {
+            left: Left {
+                unit: unit.handle.spec.name.clone(),
+                stream: unit.stream.to_string(),
+                names: begun.left.iter().cloned().collect(),
+                asked: Instant::now(),
+            },
             stand: begun.place.stand,
             messages: 0,
             moved: begun.owes,
@@ -197,12 +245,12 @@ pub(super) fn turns(
     losses: &mut LossWatch,
     guard: &mut PanicGuard,
 ) -> Result<Ended, String> {
-    let Attempt { handle, nc, js, subj_root, timed, consumes, stateful, lease, store, .. } = *unit;
+    let Attempt { handle, nc, js, stream, subj_root, timed, consumes, stateful, lease, store, .. } = *unit;
     let Settings { snapshot_every, snapshot_every_acks, .. } = *unit.settings;
     // Once the lease is lost, the unit feeds nothing more: another
     // instance may hold it, and feed the same messages.
     let lease_lost = || lease.as_ref().is_some_and(|held| held.lost());
-    let mut at = Books::new(begun);
+    let mut at = Books::new(unit, begun);
     // the snapshot of the start counts as a try
     if let Some((began, ended, stored)) = begun.tried {
         at.tried(&handle.spec.name, began, ended, stored, snapshot_every);
@@ -367,6 +415,11 @@ pub(super) fn turns(
         if stateful && at.last_look.elapsed() >= snapshot_every.saturating_mul(LOOK_EVERY) {
             at.look(unit, begun, false);
         }
+        // busy or not, as often as the unit looks
+        if !at.left.names.is_empty() && !lease_lost() && at.left.asked.elapsed() >= snapshot_every.saturating_mul(LOOK_EVERY) {
+            let fence = || lease.as_ref().is_some_and(|held| held.fence());
+            at.left.round(fence, |name| js.remove_consumer(stream, name));
+        }
         // Whatever the turn did, a snapshot is taken here once one is due:
         // after a batch, a timer, an alert that silence raised, or nothing
         // at all, for what the turns before moved.
@@ -380,5 +433,36 @@ pub(super) fn turns(
                 eprintln!("[vejas] {}: snapshot: {e} (the next try is in {next} s)", handle.spec.name);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod left_tests {
+    use super::*;
+
+    fn left(names: &[&str]) -> Left {
+        let names = names.iter().map(|name| name.to_string()).collect();
+        Left { unit: "detect:pair".into(), stream: "VEJAS".into(), names, asked: Instant::now() }
+    }
+
+    /// Nothing is asked once the key is lost. A round stops at the first
+    /// removal that fails, which the next one asks last.
+    #[test]
+    fn a_round_asks_under_the_fence_and_stops_where_the_bus_fails() {
+        let mut left = left(&["a", "b", "c"]);
+        let mut asked = Vec::new();
+        left.round(|| false, |name| {
+            asked.push(name.to_string());
+            Ok(())
+        });
+        assert_eq!((asked.len(), left.names.len()), (0, 3));
+        left.round(|| true, |name| {
+            asked.push(name.to_string());
+            if name == "b" { Err("no answer".into()) } else { Ok(()) }
+        });
+        assert_eq!(asked, ["a", "b"]);
+        assert_eq!(Vec::from_iter(&left.names), ["c", "b"]);
+        left.round(|| true, |_| Ok(()));
+        assert!(left.names.is_empty());
     }
 }

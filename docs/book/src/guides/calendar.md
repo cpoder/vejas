@@ -98,8 +98,9 @@ place. The log says when, and a restart meanwhile takes it at once:
 ```
 
 A turn of `oauth-poll` that is taken again reads only the pages that could not be
-read: what was published is not asked for again. After a restart the turn begins
-again with all of them.
+read: what was published is not asked for again, and a token that does not come
+meanwhile is a failure of that try. After a restart, or when another instance
+takes the unit, the turn begins again with all of them.
 
 An `exec-source` is not run again, as its command may have done a part of its
 work. A timer has nothing to take again.

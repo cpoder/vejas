@@ -123,6 +123,8 @@ impl<'a> AlertIds<'a> {
 pub(crate) struct Held {
     subjects: Vec<String>,
     ids: Option<String>,
+    /// The unit that the ids name: its place (ADR-0047).
+    unit: String,
     numbers: Vec<usize>,
     hashes: Vec<u64>,
     stray: Vec<Stray>,
@@ -139,17 +141,19 @@ pub(crate) struct Stray {
 
 impl Held {
     /// The id of the alert at `n`, when they have ids.
-    fn id(&self, n: usize, unit: &str) -> Option<String> {
+    fn id(&self, n: usize) -> Option<String> {
         let (number, hash) = self.numbers.get(n).zip(self.hashes.get(n))?;
-        Some(record::emit_id(self.ids.as_deref()?, *number, unit, *hash))
+        Some(record::emit_id(self.ids.as_deref()?, *number, &self.unit, *hash))
     }
 
     /// What the trace record says of the alerts' ids, with the places of the
     /// `copies` the stream dropped. None when they have none.
-    fn options(&mut self, copies: Vec<usize>) -> Option<record::EmitOptions> {
+    /// `name` is the unit's own, as its span says it.
+    fn options(&mut self, name: &str, copies: Vec<usize>) -> Option<record::EmitOptions> {
         let ids = self.ids.take()?;
         Some(record::EmitOptions {
             ids: Some(ids),
+            unit: (self.unit != name).then(|| std::mem::take(&mut self.unit)),
             numbers: std::mem::take(&mut self.numbers),
             hashes: std::mem::take(&mut self.hashes),
             duplicates: copies,
@@ -173,21 +177,25 @@ pub(crate) fn hold_alerts(
     mut ids: Option<&mut AlertIds>,
 ) -> Result<Held, String> {
     let first = outbox.held();
-    let names = ids.as_ref().map(|ids| ids.message.clone());
-    let mut all = Held { subjects: Vec::with_capacity(emits.len()), ids: names, ..Default::default() };
+    // what the numbers were before, for the letters of a run that does not
+    // leave (`park_run`); empty for a message's, which allocates nothing
+    let before = ids.as_ref().map(|ids| ids.alike.clone());
+    let mut all = Held { subjects: Vec::with_capacity(emits.len()), ..Default::default() };
+    if let Some(ids) = &ids {
+        all.ids = Some(ids.message.clone());
+        all.unit = ids.unit.to_string();
+    }
     for emit in emits {
-        let subject = emit_subject(emit, subj_root, stem);
-        let payload = emit.to_payload();
-        let named = ids.as_mut().map(|ids| ids.next(&subject, &payload));
+        let Named { subject, payload, id } = Named::of(emit, subj_root, stem, &mut ids);
         // a topic the program writes is judged at load (`under_the_root`)
         if emit.sink.as_ref().is_some_and(|sink| sink.dynamic_topic) {
             if let Err(why) = subject::own(subj_root, &subject) {
                 let error = format!("publish {why}");
-                all.stray.push(Stray { subject, payload, id: named.map(|(id, ..)| id), error });
+                all.stray.push(Stray { subject, payload, id: id.map(|(id, ..)| id), error });
                 continue;
             }
         }
-        let held = match named {
+        let held = match id {
             None => outbox.publish_traced(&subject, payload, carried),
             Some((id, number, hash)) => {
                 all.numbers.push(number);
@@ -198,6 +206,9 @@ pub(crate) fn hold_alerts(
         };
         if let Err(e) = held {
             outbox.rollback(first);
+            if let (Some(ids), Some(before)) = (ids, before) {
+                ids.alike = before;
+            }
             return Err(format!("publish {subject}: {e}"));
         }
         all.subjects.push(subject);
@@ -205,8 +216,26 @@ pub(crate) fn hold_alerts(
     Ok(all)
 }
 
+/// One alert of a run as it is sent: where to, its payload whole, and its id
+/// with the id's number and hash, when it has one.
+struct Named {
+    subject: String,
+    payload: Vec<u8>,
+    id: Option<(String, usize, u64)>,
+}
+
+impl Named {
+    fn of(emit: &varpulis_engine::Emit, subj_root: &str, stem: &str, ids: &mut Option<&mut AlertIds>) -> Named {
+        let subject = emit_subject(emit, subj_root, stem);
+        let payload = emit.to_payload();
+        let id = ids.as_mut().map(|ids| ids.next(&subject, &payload));
+        Named { subject, payload, id }
+    }
+}
+
 /// The alerts of a run that the batch would not hold: none left, and each is a
-/// dead letter, the one too large cut to fit (see `confirm_alerts`).
+/// dead letter under its id, the one too large cut to fit (see
+/// `confirm_alerts`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn park_run(
     js: &bus::JetStream,
@@ -217,10 +246,12 @@ pub(crate) fn park_run(
     error: &str,
     version: &str,
     carried: &trace::Context,
+    mut ids: Option<&mut AlertIds>,
 ) -> Result<(), String> {
     for emit in emits {
-        let subject = emit_subject(emit, subj_root, stem);
-        alert_letter(js, unit, version, &subject, &emit.to_payload(), error, Some(carried), None)?;
+        let Named { subject, payload, id } = Named::of(emit, subj_root, stem, &mut ids);
+        let id = id.as_ref().map(|(id, ..)| id.as_str());
+        alert_letter(js, unit, version, &subject, &payload, error, Some(carried), id)?;
     }
     eprintln!("[vejas] {unit}: {error}: none of the run's {} alerts left, each is a dead letter", emits.len());
     Ok(())
@@ -320,7 +351,8 @@ pub(crate) fn confirm_alerts(
             continue;
         }
         let error = format!("publish {}: {}", r.subject, r.error);
-        alert_letter(js, unit, version, &r.subject, &r.payload, &error, about.as_ref().map(|a| &a.trace), None)?;
+        let (trace, id) = (about.as_ref().map(|a| &a.trace), about.as_ref().and_then(|a| a.id.as_deref()));
+        alert_letter(js, unit, version, &r.subject, &r.payload, &error, trace, id)?;
         eprintln!("[vejas] {unit}: {error}: the alert is a dead letter");
         parked.push((r.index, error));
     }
@@ -395,7 +427,7 @@ impl Unprompted {
         outbox: &mut bus::Batch,
         unit: &Attempt,
         emits: &[varpulis_engine::Emit],
-        ids: Option<&mut AlertIds>,
+        mut ids: Option<&mut AlertIds>,
         timer: bool,
     ) -> Result<Unprompted, String> {
         let Attempt { handle, js, subj_root, stem, version, .. } = *unit;
@@ -403,13 +435,13 @@ impl Unprompted {
         let carried = hop.context();
         let (start_nanos, began) = (metrics::now_nanos(), Instant::now());
         let first = outbox.held();
-        let (held, parked) = match hold_alerts(outbox, emits, subj_root, stem, &carried, ids) {
+        let (held, parked) = match hold_alerts(outbox, emits, subj_root, stem, &carried, ids.as_deref_mut()) {
             Ok(mut held) => {
                 let stray = park_stray(js, &handle.spec.name, &mut held, version, &carried)?;
                 (held, stray.into_iter().next())
             }
             Err(error) => {
-                park_run(js, &handle.spec.name, emits, subj_root, stem, &error, version, &carried)?;
+                park_run(js, &handle.spec.name, emits, subj_root, stem, &error, version, &carried, ids)?;
                 (Held::default(), Some(error))
             }
         };
@@ -422,7 +454,7 @@ impl Unprompted {
         let Attempt { handle, js, version, .. } = *unit;
         // No message to deliver again stands behind them: see `confirm_alerts`.
         let about = |index: usize| {
-            Some(About { trace: self.hop.context(), id: self.held.id(index - self.emits.start, &handle.spec.name), message: None })
+            Some(About { trace: self.hop.context(), id: self.held.id(index - self.emits.start), message: None })
         };
         let confirmed = confirm_alerts(outbox, js, &handle.spec.name, version, about, Some(&Waiter { unit, messages: &[] }));
         self.settled(unit, confirmed.as_ref());
@@ -463,7 +495,7 @@ impl Unprompted {
         let span = if self.timer { span.attr("vejas.timer", true) } else { span };
         let span = if copies.is_empty() { span } else { span.attr("vejas.emit.duplicates", copies.len() as i64) };
         let span = if dead { span.attr("vejas.dlq", true) } else { span };
-        let options = self.held.options(copies);
+        let options = self.held.options(name, copies);
         record::end(
             match lost {
                 Some(e) => span.failed(e),
@@ -1222,6 +1254,16 @@ mod tests {
         assert_eq!(stored, ["vx.out.a.b", "vx.out.last"], "one copy of each");
         let letters = vejas_connector::names::stream_of(&server.js, vejas_connector::names::Record::Letters).unwrap();
         assert_eq!(server.js.stream_state(letters).unwrap().messages, strays.len() as u64);
+    }
+
+    /// The record of a run names the unit of its ids only where it is not the
+    /// unit's own name.
+    #[test]
+    fn the_record_is_told_the_place_of_a_renamed_unit() {
+        let held = || Held { ids: Some("VEJAS:7".into()), unit: "detect:was".into(), numbers: vec![0], hashes: vec![5], ..Default::default() };
+        assert_eq!(held().id(0).as_deref(), Some("VEJAS:7:0:detect:was:0000000000000005"));
+        let said = |name: &str| held().options(name, Vec::new()).unwrap().unit;
+        assert_eq!((said("detect:now").as_deref(), said("detect:was")), (Some("detect:was"), None));
     }
 }
 

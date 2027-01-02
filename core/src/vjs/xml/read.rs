@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use serde_json::{Map, Value};
 
@@ -91,7 +92,10 @@ struct Reader<'t, 'm, 'a> {
     top: Box<Doc<'m>>,
     open: Vec<Open<'t, 'm>>,
     /// The addresses of each prefix, the nearest last; "" is the default.
-    bound: HashMap<&'t str, Vec<Cow<'t, str>>>,
+    bound: HashMap<&'t str, Vec<Rc<str>>>,
+    /// The addresses declared so far, each once: the names under one hold no
+    /// copy of it, and two addresses are the same where they stand in one place.
+    addresses: HashSet<Rc<str>>,
     /// The prefixes declared by the open elements, in order.
     declared: Vec<&'t str>,
     attributes: Vec<Attribute<'t>>,
@@ -136,6 +140,7 @@ pub(super) fn read(text: &str, xml: &Xml, from: Option<&Expr>, meter: &mut Meter
         top: Doc::new(0, &xml.top, false),
         open: Vec::new(),
         bound: HashMap::new(),
+        addresses: HashSet::new(),
         declared: Vec::new(),
         attributes: Vec::new(),
         made: xml.top.frame,
@@ -162,6 +167,7 @@ pub(in crate::vjs) fn learn(text: &str) -> Result<Learnt, String> {
         top: Doc::new(0, &none, false),
         open: Vec::new(),
         bound: HashMap::new(),
+        addresses: HashSet::new(),
         declared: Vec::new(),
         attributes: Vec::new(),
         made: 0,
@@ -507,8 +513,8 @@ impl<'t, 'm> Reader<'t, 'm, '_> {
         let nil = self.resolve(meter)?;
         let uri = self.element_name(name, at)?;
         let holds = match self.learnt {
-            Some(_) => self.learns(name, &uri, nil, declared, at)?,
-            None => self.holds(name, &uri, nil, at)?,
+            Some(_) => self.learns(name, uri, nil, declared, at)?,
+            None => self.holds(name, uri, nil, at)?,
         };
         let open = Open { name, at, declared, holds };
         // what is not kept takes no room
@@ -608,18 +614,18 @@ impl<'t, 'm> Reader<'t, 'm, '_> {
 
     /// The address that a prefix stands for where the reading is; "" for a
     /// name in no namespace.
-    fn address(&self, prefix: &str, at: usize) -> Result<Cow<'t, str>, String> {
+    fn address(&self, prefix: &str, at: usize) -> Result<&str, String> {
         if prefix == "xml" {
-            return Ok(Cow::Borrowed(XML_NS));
+            return Ok(XML_NS);
         }
         match self.bound.get(prefix).and_then(|stack| stack.last()) {
-            Some(address) => Ok(address.clone()),
-            None if prefix.is_empty() => Ok(Cow::Borrowed("")),
+            Some(address) => Ok(address),
+            None if prefix.is_empty() => Ok(""),
             None => Err(self.bad(at, format_args!("the prefix {} is declared nowhere", self.named(prefix)))),
         }
     }
 
-    fn element_name(&self, name: &'t str, at: usize) -> Result<Cow<'t, str>, String> {
+    fn element_name(&self, name: &'t str, at: usize) -> Result<&str, String> {
         match split(name) {
             Some((prefix, _)) if prefix != "xmlns" => self.address(prefix, at),
             _ => Err(self.bad(at, format_args!("{} is no name that an element may have", self.named(name)))),
@@ -649,7 +655,7 @@ impl<'t, 'm> Reader<'t, 'm, '_> {
                 Some(_) => continue,
                 None => return Err(self.bad(at, format_args!("{} is no name that XML has", self.named(name)))),
             };
-            let value = value.clone();
+            let value: &str = value;
             let allowed = match prefix {
                 "xml" => value == XML_NS,
                 "xmlns" => false,
@@ -658,12 +664,21 @@ impl<'t, 'm> Reader<'t, 'm, '_> {
             if !allowed {
                 return Err(self.bad(at, "a namespace is declared as XML does not allow"));
             }
-            self.bound.entry(prefix).or_default().push(value);
+            let address = match self.addresses.get(value) {
+                Some(address) => Rc::clone(address),
+                None => {
+                    let address: Rc<str> = value.into();
+                    self.addresses.insert(Rc::clone(&address));
+                    address
+                }
+            };
+            self.bound.entry(prefix).or_default().push(address);
             self.declared.push(prefix);
         }
         meter.walk(self.declared.len().min(self.attributes.len()).saturating_mul(SLOT))?;
         let mut nil = false;
-        let mut expanded: HashSet<(Cow<str>, &str)> = HashSet::new();
+        // a name by the place of its address, which may be long and stand for many
+        let mut expanded: HashSet<(*const u8, &str)> = HashSet::new();
         for attribute in &self.attributes {
             let Some((prefix, local)) = split(attribute.name) else { continue };
             if prefix.is_empty() || prefix == "xmlns" {
@@ -673,7 +688,7 @@ impl<'t, 'm> Reader<'t, 'm, '_> {
             if address == XSI_NS && local == "nil" {
                 nil = matches!(attribute.value.trim_matches(is_space), "true" | "1");
             }
-            if !expanded.insert((address, local)) {
+            if !expanded.insert((address.as_ptr(), local)) {
                 let why = format_args!("the attribute {} is written twice, under two prefixes of one address", self.named(local));
                 return Err(self.bad(attribute.at, why));
             }
@@ -767,8 +782,8 @@ impl<'t, 'm> Reader<'t, 'm, '_> {
                 "" => None,
                 prefix => Some(self.address(prefix, attribute.at)?),
             };
-            if !(address.as_deref() == Some(XSI_NS) && local == "nil") {
-                found.push((Id::attribute(address.as_deref(), local), attribute.name));
+            if !(address == Some(XSI_NS) && local == "nil") {
+                found.push((Id::attribute(address, local), attribute.name));
             }
         }
         let Some(Open { holds: Holds::Learnt(seen), .. }) = self.open.last_mut() else { return Ok(()) };
@@ -809,14 +824,14 @@ impl<'t, 'm> Reader<'t, 'm, '_> {
                 continue;
             }
             let address = match prefix {
-                "" => Cow::Borrowed(""),
+                "" => "",
                 prefix => self.address(prefix, attribute.at)?,
             };
             // `xsi:nil` says that the element is null, and is no value of it
             if address == XSI_NS && local == "nil" {
                 continue;
             }
-            let Some(part) = parts.find(&parts.attributes, &address, local) else { continue };
+            let Some(part) = parts.find(&parts.attributes, address, local) else { continue };
             let plain = prefix.is_empty();
             match &mut taken[part] {
                 slot @ None => *slot = Some((n, plain, false)),

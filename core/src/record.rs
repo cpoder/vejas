@@ -208,6 +208,9 @@ pub struct EmitOptions {
     /// `<stream>:<sequence>`: the id of the emit at `n` is
     /// `<ids>:<number>:<unit>:<hash>`, its hash at `hashes[n]`.
     pub ids: Option<String>,
+    /// The unit that the ids name, when it is not the span's: the place of a
+    /// renamed detect unit (ADR-0047).
+    pub unit: Option<String>,
     /// Each emit's number in its id, for a detect unit's alerts; none for a
     /// flow's emits, whose number is their place `n`.
     pub numbers: Vec<usize>,
@@ -3941,6 +3944,7 @@ fn render_without(span: &Span, extras: &Extras, scrub: &Scrub, cut: &[&str]) -> 
 /// name reads as a credential's, or a key named as one, shows `<masked>`.
 fn write_options(out: &mut String, options: &EmitOptions, unit: &str, scrub: &Scrub) {
     out.push_str(r#","emit_options":["#);
+    let unit = options.unit.as_deref().unwrap_or(unit);
     let mut set = options.options.iter().peekable();
     let mut first = true;
     let mut shown = String::new();
@@ -4693,7 +4697,7 @@ mod tests {
     #[test]
     fn an_emits_options_are_shown_with_its_id_and_masked() {
         let options = EmitOptions {
-            ids: Some("VEJAS:42".into()),
+            ids: Some("VEJAS:42".into()), unit: None,
             numbers: vec![],
             hashes: vec![0x1f, 0xab_cdef_0123_4567, 7],
             duplicates: vec![2],
@@ -4748,19 +4752,19 @@ mod tests {
             assert!(!text.contains(secret), "{secret}: {text}");
         }
         // a detect unit's alerts say their number, whatever their place
-        let alerts = EmitOptions { ids: Some("VEJAS:7".into()), numbers: vec![0, 0, 1], hashes: vec![5, 6, 5], duplicates: vec![], count: 3, options: vec![] };
+        let alerts = EmitOptions { ids: Some("VEJAS:7".into()), unit: None, numbers: vec![0, 0, 1], hashes: vec![5, 6, 5], duplicates: vec![], count: 3, options: vec![] };
         let r = rendered(&span(), Extras::new().options(Some(alerts)), &[]);
         let ids: Vec<&str> = r["emit_options"].as_array().unwrap().iter().map(|o| o["id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["VEJAS:7:0:flow:orders:0000000000000005", "VEJAS:7:0:flow:orders:0000000000000006", "VEJAS:7:1:flow:orders:0000000000000005"]);
         // no ids and no options: nothing to show
-        let r = rendered(&span(), Extras::new().options(Some(EmitOptions { ids: None, numbers: vec![], hashes: vec![], duplicates: vec![], count: 2, options: vec![] })), &[]);
+        let r = rendered(&span(), Extras::new().options(Some(EmitOptions { ids: None, unit: None, numbers: vec![], hashes: vec![], duplicates: vec![], count: 2, options: vec![] })), &[]);
         assert!(r.get("emit_options").is_none(), "{r}");
         // a public record keeps none of it: a key or a header is the event's text
         let mut sc = scrub(&[]);
         sc.public = Some(Declared::of(vec!["vx.>".into()]));
         let extras = Extras::new()
             .options(Some(EmitOptions {
-                ids: Some("VEJAS:1".into()),
+                ids: Some("VEJAS:1".into()), unit: None,
                 numbers: vec![],
                 hashes: vec![1],
                 duplicates: vec![0],
@@ -7455,11 +7459,31 @@ mod tests {
     }
 
     #[test]
+    fn an_emits_id_names_the_unit_that_the_options_give() {
+        let shown = |unit: Option<String>| {
+            let options = EmitOptions {
+                ids: Some("VEJAS:7".into()),
+                unit,
+                numbers: vec![0],
+                hashes: vec![5],
+                duplicates: Vec::new(),
+                count: 1,
+                options: Vec::new(),
+            };
+            let mut out = String::new();
+            write_options(&mut out, &options, "detect:now", &scrub(&[]));
+            out
+        };
+        assert!(shown(Some("detect:was".into())).contains(r#""id":"VEJAS:7:0:detect:was:0000000000000005""#));
+        assert!(shown(None).contains(r#""id":"VEJAS:7:0:detect:now:0000000000000005""#));
+    }
+
+    #[test]
     fn a_record_past_its_size_leaves_parts_out_and_says_which() {
         let emits: Vec<String> = (0..100).map(|n| format!("vx.out.{n}")).collect();
         let envelope = Envelope { key: Some("k".repeat(9000)), ..Envelope::default() };
         let options = EmitOptions {
-            ids: None,
+            ids: None, unit: None,
             numbers: Vec::new(),
             hashes: Vec::new(),
             duplicates: Vec::new(),
