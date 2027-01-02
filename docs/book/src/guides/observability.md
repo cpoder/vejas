@@ -191,7 +191,8 @@ line, with the time at which it began:
 [vejas] connector:orders_in: the folder /mnt/in has not answered since 2027-01-02T11:05:10Z
 ```
 
-While it lasts, the unit is `failing` and `last_error` has the same words. The
+While it lasts, `last_error` of the unit has the same words, and its `health` is
+`failing`, or `waiting` after a change of its file. The
 event on [`vx.dlq.events`](dlq-replay.md#being-told) is
 `{"transition": "silent", "unit": …, "ts": …, "since": …, "folder": "/mnt/in"}`;
 with the bus away, it is published once the bus is back. The unit goes on by
@@ -203,7 +204,8 @@ itself when the folder answers, and a line says so:
 
 The runtime looks every 30 s at the latest, so a `VEJAS_BEHIND_SECS` shorter
 than that may be said later than it. Nothing can end an operation that waits on
-such a folder: a change of the unit's file does not free its thread.
+such a folder: a change of the unit's file does not free its thread, and the new
+run waits for the former one.
 
 The [test of the connector](../concepts/connectors.md) waits 30 s for the
 folder, then answers `the folder /mnt/in has not answered within 30 s`. While
