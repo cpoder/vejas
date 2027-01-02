@@ -42,6 +42,7 @@ mod records;
 mod records_tests;
 mod schedule;
 mod sftp;
+pub(crate) mod silent;
 mod slot;
 mod snapshots;
 
