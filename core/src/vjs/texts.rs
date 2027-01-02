@@ -158,13 +158,16 @@ pub(super) fn field_of<'v>(value: &'v Value, kind: Kind, meter: &mut Meter) -> R
             (kind == Kind::Text || text.is_empty() || of_kind(text, kind).is_some()).then_some(Cow::Borrowed(text.as_str()))
         }
         Value::Bool(_) if matches!(kind, Kind::Text | Kind::Boolean) => Some(Cow::Owned(meter.json_text(value)?)),
-        Value::Number(number) if kind != Kind::Boolean => {
-            let whole = kind != Kind::Integer || super::numbers::whole(number).is_some();
-            match whole {
-                true => Some(Cow::Owned(meter.json_text(value)?)),
+        // a float without decimals is the whole number that it is, `12.0` being
+        // `12`, while it is exact: the kind reads no exponent
+        Value::Number(number) if kind == Kind::Integer && number.is_f64() => {
+            let whole = super::numbers::num(number.as_f64().unwrap_or(f64::NAN));
+            match whole.is_i64() {
+                true => Some(Cow::Owned(meter.json_text(&whole)?)),
                 false => None,
             }
         }
+        Value::Number(_) if kind != Kind::Boolean => Some(Cow::Owned(meter.json_text(value)?)),
         _ => None,
     })
 }
